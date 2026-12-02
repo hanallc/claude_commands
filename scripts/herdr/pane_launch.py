@@ -24,6 +24,7 @@ from scripts.herdr.place import HerdrPlace
 from scripts.herdr import herdr_types
 from scripts.lib.probe_session import PROBE_ENV
 from scripts.lib import atomic_file, legacy_identity, models_registry
+from scripts.lib.claude_flags import LaunchArguments, parse_claude_arguments
 from scripts.production import staff
 
 # The launch environment a resume must give back. Credentials never enter the record.
@@ -1153,54 +1154,6 @@ def finish_restore(path: Path, original: PaneLaunch, attempt: ResumeAttempt,
         retire_launch(path, original["pane_id"], original, replacement=retained)
     else:
         retire_launch(path, original["pane_id"], original)
-
-
-@dataclass(frozen=True)
-class ClaudeArguments:
-    values: dict[str, str]
-    has_prompt: bool
-    plugin_directories: tuple[str, ...] = ()
-
-    def value(self, flags: frozenset[str]) -> str:
-        return next((value for name, value in reversed(tuple(self.values.items())) if name in flags), "")
-
-
-# Claude options used by launch commands; all consumers share this parse.
-CLAUDE_VALUE_FLAGS = frozenset({"--resume", "-r", "--remote-control", "--settings",
-    "--model", "--name", "-n", "--effort", "--autocompact", "--permission-mode", "--session-id", "--plugin-dir"})
-RESUME_FLAGS = frozenset({"--resume", "-r"})
-
-
-LaunchArguments = list[str] | tuple[str, ...]
-
-
-def parse_claude_arguments(arguments: LaunchArguments) -> ClaudeArguments:
-    return parse_claude_flags(arguments[1:])
-
-
-def parse_claude_flags(arguments: Sequence[str]) -> ClaudeArguments:
-    values: dict[str, str] = {}
-    prompt = False
-    plugin_directories: list[str] = []
-    index = 0
-    while index < len(arguments):
-        argument = arguments[index]
-        index += 1
-        if argument == "--":
-            prompt = prompt or index < len(arguments)
-            break
-        option, equals, value = argument.partition("=")
-        if option in CLAUDE_VALUE_FLAGS:
-            if not equals and index < len(arguments) and not arguments[index].startswith("-"):
-                value = arguments[index]
-                index += 1
-            _ = values.pop(option, None)
-            values[option] = value
-            if option == "--plugin-dir" and value:
-                plugin_directories.append(value)
-        elif not argument.startswith("-"):
-            prompt = True
-    return ClaudeArguments(values, prompt, tuple(plugin_directories))
 
 
 def launch(pane_id: str, session_id: str, cwd: str, environment: Mapping[str, str],

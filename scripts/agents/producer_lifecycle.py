@@ -80,14 +80,6 @@ def _profile(profiles: dict[str, str], name: str) -> models_registry.ProducerPro
         raise ValueError(f"{path}: producers.{name}: {error}") from error
 
 
-def check_name(name: str) -> None:
-    if name.casefold() == "morty":
-        raise ValueError("morty: reserved producer name")
-    staff.validate_name("producer", name)
-    if name in {".", ".."} or any(mark in name for mark in "#[]="):
-        raise ValueError(f"{name!r}: invalid producer name")
-
-
 def require_free_name(name: str, record: staff.StaffSnapshot, *,
                        own: staff.StaffRow | None = None, pane: str = "") -> None:
     key = name.casefold()
@@ -139,7 +131,7 @@ def _create_readme(path: Path, text: str) -> None:
 
 def add(name: str, *, model: str = "", effort: str = "", job: str = "") -> int:
     """Save the creation request before it changes the registry or document."""
-    check_name(name)
+    producer_creation.check_name(name)
     if len(job.splitlines()) > 1 or "\n" in job or "\r" in job:
         raise ValueError("--job must contain one line")
     folder = stop_resume.producer_folder(name)
@@ -233,7 +225,7 @@ def _require_no_admission(name: str) -> None:
 
 def rename(old: str, new: str, repair_displays: Callable[[staff.StaffRow], bool]) -> int:
     """Move the key and repair displays without moving the document."""
-    check_name(new)
+    producer_creation.check_name(new)
     path = _path("rename", old)
     with staff.slot_operation("producer-lifecycle", old):
         record = staff.initial_snapshot()

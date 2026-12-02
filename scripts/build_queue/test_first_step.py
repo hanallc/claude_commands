@@ -369,6 +369,24 @@ class FirstStepTests(unittest.TestCase):
             self.assertEqual(dict(inherited.exclusions), {
                 "aws": placement.GATE_CALLER_EXCLUSION, "natedev": placement.GATE_CALLER_EXCLUSION})
 
+    def test_pinned_gate_keeps_only_aws_and_refuses_a_pin_that_aws_cannot_take(self) -> None:
+        # List 931: a pinned run never runs on another machine.
+        command = (*GATE_COMMAND, "--box-type", "c7a.8xlarge")
+        with PlacementFixture() as fixture:
+            source = gate_source(fixture, "claude_commands")
+            with mock.patch("scripts.aws_target.gate_pin.read_pin_refusal", return_value=None):
+                with mock.patch.dict(os.environ, {"BUILDLOG_GATE_TARGETS": "natedev,claude-aws"}):
+                    pinned = first_step.gate_targets(command, source=source)
+                with (mock.patch.dict(os.environ, {"BUILDLOG_GATE_TARGETS": "natedev"}),
+                      self.assertRaisesRegex(first_step.FirstStepRefused, "^gate.py --box-type c7a.8xlarge runs only on AWS: ")):
+                    _ = first_step.gate_targets(command, source=source)
+            self.assertEqual(pinned.names, ("claude-aws",))
+            self.assertEqual(dict(pinned.exclusions)["natedev"], "gate.py --box-type c7a.8xlarge runs only on AWS")
+            with (mock.patch("scripts.aws_target.gate_pin.read_pin_refusal", return_value="--box-type c7a.8xlarge is not a deployed gate type"),
+                  mock.patch.dict(os.environ, {"BUILDLOG_GATE_TARGETS": "claude-aws"}),
+                  self.assertRaisesRegex(first_step.FirstStepRefused, "not a deployed gate type")):
+                _ = first_step.gate_targets(command, source=source)
+
     def test_copies_run_nested_named_gate_reuses_the_parent_with_target_overrides(self) -> None:
         with PlacementFixture() as fixture:
             source = gate_source(fixture, "claude_commands")
@@ -636,6 +654,23 @@ class FirstStepTests(unittest.TestCase):
             admitted.close()
             cancel.assert_called_once()
             self.assertIsInstance(admitted.grant, first_step.HandedOff)
+
+    def test_a_source_mismatch_gives_both_keys_and_the_read_result(self) -> None:
+        def assignment(source_key: execution_identity.SourceIdentity) -> placement.PlacementAssignment:
+            return placement.PlacementAssignment("episode", "attempt",
+                placement.PlacementDestination("local", "natedev", "fixture-host", claim_state.WHOLE_MAC),
+                source_key, placement.SubmittingOwner("fixture-host", 1, "2"), NoOwningSession(), 0)
+
+        placed = assignment(execution_identity.SourceKeyKnown("placed"))
+        for read, expected in (("placed", None),
+                               ("changed", "placement key placed, checkout key changed"),
+                               (None, "placement key placed, checkout key read failed")):
+            with self.subTest(read=read), mock.patch.object(treekey, "tree_key", return_value=read):
+                self.assertEqual(first_step.source_mismatch(placed, Path("/fixture")), expected)
+        with mock.patch.object(treekey, "tree_key", return_value="placed"):
+            self.assertEqual(first_step.source_mismatch(
+                assignment(execution_identity.SourceKeyUnavailable("git failed")), Path("/fixture")),
+                "placement key unavailable (git failed), checkout key placed")
 
     def test_named_gate_places_one_request_and_exports_the_assignment(self) -> None:
         self.check_gate_placement((*GATE_COMMAND[:2], "--affected"),

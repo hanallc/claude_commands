@@ -334,7 +334,7 @@ The Builds page shows both attempts in Running with the recorded job, unit, and 
 The Machine cell shows one bright Tux icon with a small Apple badge.
 The Apple badge has a white fill and a black outline in light and dark modes.
 The cell shows the unconfirmed state next to the icon. A confirmed row shows the icon alone.
-The tooltip shows `Runs on` and `Named targets`.
+The tooltip shows `Runs on` and `Targets`.
 The tooltip keeps label and title words intact. Long values wrap or clip in the value column.
 On a viewport 900 px or wider, a step tooltip with a Folder can grow to 36rem, so each label and the title use one line.
 A step tooltip with program memory charts is 36rem wide on such a viewport, and the charts fill that width.
@@ -349,7 +349,8 @@ The feed also checks the sample age on natedev before it writes a new or retaine
 The page displays the memory reading from the feed.
 The Builds page shows the guest's measured memory in the same bar as a Mac run.
 The guest tooltip shows Uses, Reading age, and In queue cap.
-The memory column shows `Used unavailable` when the guest has no fresh sample.
+When the guest has no fresh sample, the memory column shows the row's Stage word, such as `testing`, or nothing when the stage is unknown (List 913).
+Every row with no memory sample follows the same rule, and its tooltip title shows the run state. No Builds page row cell says unavailable. The Mac reading row with no reading yet keeps its tooltip status `Mac reading is old · age unavailable`.
 The guest uses the same progress bar as other runs when it has a counter.
 The gate caller saves the CPU count from the guest request with the placement attempt.
 The vCPU column shows the count after the service confirms the attempt.
@@ -366,14 +367,16 @@ Its row has `scaler_run` with the target name and the state `running`.
 While the scaler assignment is current, the queue keeps the natedev fallback place of the run until the remote start hold ends.
 That place keeps the run's own need in the natedev room.
 It is not a head hold: rows behind it start in the room that is left (List 705).
-The AWS gate reports no start, so its hold ends only when the run ends or `remote_start_hold_seconds` passes.
+The first box log that the AWS gate pushes moves the run's cloud progress past `requesting`.
+That progress, written after the launch permission, proves the start and ends the hold and the place (List 1027).
+Without it, the hold ends when the run ends or `remote_start_hold_seconds` passes.
 The view leaves that place out of Waiting, so the run shows one time, in Running.
-The Machine cell shows the cloud icon with a 🐧 badge.
+The Machine cell shows the cloud icon with a small Tux badge.
 One run has one box, so the box memory is the memory of the run (List 864).
 The AWS gate writes the newest box `memory_used_bytes` from each pushed log into the run's remote use record.
 The feed puts that value in `used` and its time in `read_at`.
-The memory column shows the used bar in the same form as a Mac or guest row, or `Used unavailable` before the first log push.
-The tooltip shows `Runs on`, `Named targets`, and Uses, Reading age and In queue cap `no`.
+The memory column shows the used bar in the same form as a Mac or guest row. Before the first log push, it shows the row's Stage word, or nothing when the stage is unknown.
+The tooltip shows `Runs on`, `Targets`, and Uses, Reading age and In queue cap `no`.
 The admission service reads the module counter of a consumed scaler assignment from its placement request sidecar.
 The AWS gate worker writes that counter. Stage and Done show it. Without a counter, they show `—`.
 The console server sends `X-Builds-Page-Version` on GET and HEAD for the published Builds page.
@@ -413,7 +416,6 @@ The sweep also reads old six-character shell suffixes until 2026-12-03.
 `SystemTemporaryParent` uses the short system parent for socket and index folders.
 `UnitRunParent` reads the current root from `unit_runs.run_roots()`.
 The gate checks the checkout’s `test-runs` parent before admission.
-The native Mac gate uses `/private/tmp` until it has a fixed build folder.
 
 Shell callers use these forms:
 
@@ -712,6 +714,9 @@ The service retries a failed history write before it applies another change.
 
 `/build:bump` resolves the waiting step's recorded unit before it checks roster labels.
 The no-unit display placeholder supplies no unit.
+A step with no unit gets a bump record with an empty unit (List 949).
+The service applies it as the head move of that row, with the same pin as a drag to place 1 on the Builds page.
+It adds no unit priority.
 Unknown units keep the saved priority and return exit 3 with a refusal on stdout.
 Each pass applies bump records in file order before it ranks the waiters.
 The service saves the byte offset with the priority change in `admission/state.json`.
@@ -724,9 +729,7 @@ An applied record leaves the list of pending records.
 The priority tooltip shows the units in order and one `Bump` line for each entry.
 Each entry shows the unit, the actor's name, and the user's words.
 The service saves an applied move with the admission episode and the journal offset.
-Moved is the last column.
-It shows the actor in an orange mark for a moved row and a dash for other rows.
-The mark's tooltip shows the actor, source place, destination, and request time in the user's zone.
+The Builds page tables have no Moved column, and the feed rows carry no move (nate, 11-30, List 919).
 
 Mutation requests have replay ids. The service persists each terminal reply before delivery.
 A replay returns the same reply. Live grants remain in the ledger until their reservation ends.
@@ -756,6 +759,20 @@ Each background reader publishes immutable evidence through the service wake pat
 The loop takes no provider lock and performs no remote probe.
 Evidence expires after the existing waiting poll interval plus the target probe timeout.
 Stale evidence prevents a new decision that needs it; it never releases a provider claim.
+The Mac Linux worker keeps the last placement probe result for each pair of SSH hops and guest account.
+The worker records an answer for a commit or an empty guest main branch.
+It records no answer for a timeout or an unusable reply.
+An inner SSH refusal still counts as no answer if the next SSH launch fails.
+The last completed placement probe supplies the result.
+The worker keeps the result across switch changes and removal of a policy key.
+An off, blocked, busy, or backoff reading leaves the result as it is.
+Skipped probes, bundle probes, and end-proof probes leave the result as it is.
+When the reading expires, a last result of no answer keeps natedev available.
+The service keeps one deadline per waiting episode and Mac Linux destination.
+The service sets the deadline with its monotonic clock when placement gives `EvidenceNeeded`.
+If placement still needs evidence at the guest probe time limit, it can choose natedev.
+A different placement answer clears the deadline.
+The service also clears deadlines for episodes that are no longer active.
 Mac and SSH records retain their claim id, episode, attempt and submitting session through adoption.
 Release compares the exact claim identity under the provider lock.
 The Mac allows one claim per repository.
@@ -824,6 +841,10 @@ The record also keeps a queue id and the session and folder of the failed run's 
 The view uses the queue rank, including priority, to place each kept row in the waiting order.
 A kept place is a member of the move line, so a move or a bump moves it as it moves a waiting step (List 835).
 The next run of the same key takes the kept place's place, and a moved kept place hands its move to that run.
+A `KeptPlaceEndRequest` from the service account ends one kept place by its queue id (List 1010).
+`admission_client.end_kept_place(kept_id, actor, words)` sends it; the Builds page Kill uses it.
+The request needs an actor and words. The `held_place_ended` line in `queue_times.jsonl` adds `killed_by` and `words`.
+A kept place that is already gone gives `Refused`.
 The service supplies the full waiting order for moves, including waiters without a display name.
 The Builds page uses that order to number the preview and the confirmed move.
 The Builds page shows the unit in its role color in the row label.
@@ -2393,7 +2414,34 @@ For Verify, the running `verify.sh` process must lead the recorded command group
 The server checks that the Verify leader and the step holder belong to the record's run slice.
 Kill uses that record to stop the whole Verify call, including later steps.
 The Verify reference stays the same when a new step starts in the same call.
-All running gate rows show **Kill is not available for this run yet**.
+A test run row (step `gate`, `test-affected`, `merge-gate` or `targeted-test`) gets Kill through its `copies.py` run (List 1010).
+The service saves that run in the row's `owner_run` from the request's run identity; a local row uses its `run`.
+Kill needs a live `copies.py` with exactly one child, and that child is `gate.py`.
+The caller session must match exactly one staff row.
+The server sends one TERM to the checked `gate.py` child through its pidfd.
+`gate.py` settles its AWS claim, and `copies.py` returns its copy and ends.
+The row shows **Stopping** until the `copies.py` run ends, then **Stopped**, and the server sends the notice.
+A `copies.py` run that ends before TERM shows **Run already ended**.
+The Kill notice names the job, such as "test all", and never the gate program.
+A detached run's `copies.py` keeps the PID of its gate shell, so the supervisor watcher is also its child; the check does not count that watcher.
+A Verify call that `copies.py` runs has no detached record of its own, so it stops through its `copies.py` run (List 1010).
+The nearest `verify.sh` above the step holder must be the one checked child of a live `copies.py` run.
+The server sends one TERM to that `verify.sh`, which stops its step; the row shows **Stopped** when `copies.py` ends.
+At confirmation the server checks this route again from the queued rows.
+A Cargo step that a session shell started has no detached record, so it stops as one process tree (List 1010).
+The cargo wrapper becomes `queue_place.py`, which holds the queue place; Cargo and its compilers run below it.
+Kill needs a live `queue_place.py` holder outside a detached scope and with no detached record.
+No `verify.sh`, `copies.py`, `gate.py`, `validate_ci.sh` or `ci_cargo_front.py` can be above it; each owns its own stop.
+The server stops the holder's tree through pidfds, as for a row outside the queue, and checks the route again at confirmation.
+A Verify call that a session shell started has no detached record, so it stops by one TERM to its top `verify.sh` (List 1010).
+The top `verify.sh` is the highest `verify.sh` above the step holder, with no `copies.py` or other stop owner above it.
+It must be outside a detached scope and have no detached record.
+`verify.sh` stops its step on TERM and ends with 143; the row shows **Stopped** when that `verify.sh` ends.
+`kill_action.queued_target` picks the route of a queued row in this order: detached record, `copies.py` run, session Cargo tree, session Verify call.
+A hold row between steps keeps the Kill of its steps (List 1010).
+Its `verify.sh` holds no queue place then, so the route starts from the run's own `verify.sh` with the session of the hold's staff row.
+The row then has the same reference as its step rows, so Kill takes the same route.
+A live run between steps that holds no memory is not in the Running table and gets no Kill.
 The confirmation shows the row, process tree, progress, and recorded caller.
 The server identifies the caller from the reservation's session ID and the current staff record.
 
@@ -2435,7 +2483,10 @@ If the server saved **Stopped**, it resumes only pending delivery.
 The server retains a verified handle for two `page_refresh_seconds` intervals.
 If the live row disappears, the retained handle can report an already ended run.
 The Tests outside the queue table offers **Kill this run** for local commands with a verified starter and stop path.
-Rows with `gate.py` or `copies.py run` in their stop boundary show **Kill is not available for this run yet**.
+A row below a test run with a stop route uses the Kill reference of that test run row (List 1010).
+Both rows then show one Kill action, and Kill takes the test run route above.
+The ancestor must match the `copies.py` run by PID and start time.
+Other rows with `gate.py` or `copies.py run` in their stop boundary show **Kill is not available for this run yet**.
 The server checks for gate ownership again when the operator confirms.
 The confirmation shows the command, PID, age, and starter.
 The server checks the handle against the current reading when the operator confirms.
@@ -2767,6 +2818,7 @@ For running rows, the table shows `Stage`, `Done`, `Dur`, `Verify`, `Step`, `Pid
 The waiting table uses `#` and `Waiting`, and omits `Tokens`.
 The headers and values for `Done`, `Dur`, `Pid`, `vCPU`, and `Tokens` align to the right.
 The waiting rows also align the `#` and `Waiting` headers and values to the right.
+The waiting `vCPU` cell spans the `Tokens` slot, and the page shifts its value under the running `vCPU` column.
 The table has no `Unit` or `Slot` column.
 The Disks page reads its own drive and session data.
 On 2026-11-23, Nate asked again for the Unit column to go because the row start shows the unit.
@@ -2778,7 +2830,7 @@ On 2026-11-23, Nate approved the machine icons proposal of bob (List item 260): 
 - `natedev` uses a drawing of the full Tux figure.
 - `mac` uses the Apple silhouette.
 - `mac-linux` uses Tux with a small Apple badge.
-- `aws` uses the cloud with a small Tux badge.
+- `aws` and `claude-aws` use the cloud with a small Tux badge.
 - `hana-aws` uses the cloud with a 🌸 badge.
 - `hana-gpu` uses the cloud with a ⚡ badge.
 
@@ -2803,7 +2855,7 @@ The folder appears once the queue confirms that attempt.
 The page fits and positions the open hover again after a feed refresh.
 The AWS progress record has no working path.
 The CI summary and hand-made Mac Linux runs have no `Folder` field.
-The hover lists the other machines that the step named under `Named targets`.
+The hover shows the machines that the step named under `Targets`, as the Machine column icons.
 A waiting row's `Machine` cell shows one icon at half opacity for each machine that can take the step, in the feed's order.
 A waiting CI step has one target: the host machine, where the CI runners run (`memory_feed.ci_target_notes`). The running CI row shows the same machine.
 Its hover names those machines in words under `Runs on`, after the `Waits for` reason.
@@ -3233,16 +3285,26 @@ Speculative Mac copy rows show the newest-first rule.
 A speculative Mac copy waits for placement outside the table while its parent holds local memory.
 A refusal before launch keeps the pin. Closing the attempt removes the local waiter and drops its slot claim.
 
-The service checks the order revision for all rows, including rows without handles.
+A move applies in each queue state (List 944). The service checks no order revision and no unit.
+The service refuses a move only when the moved row left the queue: `That step left the queue.`
+A drop beside a row that left goes after the nearest remaining row above that row.
+The service finds that place in the line of the page's revision, from the last 32 lines it saved in memory.
+For an older revision, the moved row keeps its place.
+A bump of a run with no unit uses the same move path as a page move.
 The replay ledger records the reply and the anchor from before the move.
 Undo restores the step to that anchor in the full order.
 The anchor is the head or the row that directly preceded the step.
 If that row left the full order, the service refuses Undo.
 Undo saves pins as a new move.
-A conflict supplies the current order. If the revision changed, the page waits for a fresh reading.
+A conflict supplies the current order and its reason.
 A move sends the drop target.
 A drop above the first shown row uses the head anchor, ahead of unnamed and absent waits.
 Other drops use their neighbor in the full order.
 An Undo request identifies the move to restore. The service reads the saved anchor from the replay ledger.
-The page applies the confirmed order to the rows it shows.
+The page shows a move at once and sends it behind the screen; moves go to the service in the order the person made them.
+A drag can start while an earlier move is still sending.
+The move answer carries `answered_at`, the time the page server got the answer.
+The page applies each sent move to every new reading until a reading has `read_at` after its `answered_at`.
+The service writes its view in the same loop that handles moves, so such a reading holds the move.
+A reading without the moved row ends that move. A refusal or a failed send ends it and shows the reason.
 The confirmation uses the table numbers, including the places of waits without handles.

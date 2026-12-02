@@ -9,6 +9,8 @@ import threading
 import time
 import unittest
 
+from scripts.aws_target.daily_limit import DailyLimitScope
+from scripts.aws_target.gate_pin import GatePin, gate_pin
 from scripts.build_queue import placement
 from scripts.build_queue.scaler_reading import UNAVAILABLE_PROVIDER, ScalerChild, ScalerReadingFailed
 from scripts.production.gate_routes import SuiteMode
@@ -22,8 +24,12 @@ VIEW_ANSWER_SECONDS = 0.5
 LIVE_SWITCH_INTERVAL = 0.05
 
 
-def availability(*, mode: SuiteMode) -> placement.Available | placement.Unavailable:
+def availability(*, mode: SuiteMode, daily_limit: DailyLimitScope, pin: GatePin
+                 ) -> placement.Available | placement.Unavailable:
     """Use CPU time without a pause, as the ledger reading of the real provider does."""
+    _ = daily_limit
+    if pin.pinned:
+        return placement.Unavailable(pin.words())
     if mode is SuiteMode.TARGETED:
         return placement.Unavailable(TARGETED_FULL)
     end = time.process_time() + READING_CPU_SECONDS
@@ -37,6 +43,9 @@ class ScalerChildTests(unittest.TestCase):
         child = ScalerChild(__name__)
         try:
             self.assertEqual(child.read(SuiteMode.TARGETED), placement.TemporaryExclusion(TARGETED_FULL))
+            # The child gets the pin of the run (List 931).
+            self.assertEqual(child.read(SuiteMode.GATE, pin=gate_pin("c7a.8xlarge", "")),
+                             placement.TemporaryExclusion("--box-type c7a.8xlarge"))
             first = child.availability.process
             assert first is not None
             _ = first.kill()
@@ -74,7 +83,7 @@ class ScalerChildTests(unittest.TestCase):
             root = Path(directory)
             settings = root / 'aws_target.conf'
             install_aws_fixture_settings(root)
-            numeric_settings(settings, {'daily_limit_usd': '1', 'limit_reserve_usd': '0'})
+            numeric_settings(settings, {'daily_limit_usd': '1'})
             account = account_fixture_path(root)
             account.parent.mkdir(parents=True)
             _ = account.write_bytes(settings.read_bytes())
@@ -116,7 +125,7 @@ class ScalerChildTests(unittest.TestCase):
             root = Path(directory)
             settings = root / 'aws_target.conf'
             install_aws_fixture_settings(root)
-            numeric_settings(settings, {'daily_limit_usd': '1', 'limit_reserve_usd': '0'})
+            numeric_settings(settings, {'daily_limit_usd': '1'})
             account = account_fixture_path(root)
             account.parent.mkdir(parents=True)
             _ = account.write_bytes(settings.read_bytes())

@@ -1,12 +1,18 @@
 {
   "accounts": {
     "claude_credit_accounts": 45,
-    "codex_credit_accounts": 38,
+    "codex_credit_accounts": 63,
     "login_sitting_interval_days": 25
+  },
+  "agent_notes": {
+    "job.timeout_seconds": 61,
+    "parts.quota.timeout_seconds": 60,
+    "parts.vault_save.interval_seconds": 54
   },
   "aws_target": {
     "accounting_zone": 8,
-    "daily_limit_usd": 48
+    "daily_limit_usd": 48,
+    "limit_reserve_usd": 56
   },
   "build_admission": {
     "cloud_gate_slots": 49,
@@ -21,7 +27,7 @@
   "cloud_gate": {
     "enabled": 53,
     "hana_gpu_route_enabled": 3,
-    "instance_types": 36,
+    "instance_types": 62,
     "max_gate_minutes": 37
   },
   "console": {
@@ -41,7 +47,7 @@
   },
   "mac_test": {
     "free_floor_gib": 27,
-    "offload": 21,
+    "offload": 65,
     "probe_timeout_s": 26
   },
   "send": {

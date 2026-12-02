@@ -58,8 +58,8 @@ from scripts.build_queue.admission_records import (
 from scripts.production.staff import CopyOwner, RoleCopyOwner, StaffCopyOwner, copy_owner
 from scripts.lib.build_steps import (
     GATE_SCRIPTS,
-    OtherCommand, StepJob, VerifyCommand, build_call_arguments, command_job, command_program,
-    parse_command_program, read_step_names, verify_command,
+    TYPE_CHECK_BRANCH, OtherCommand, StepJob, VerifyCommand, build_call_arguments, command_job, command_program,
+    parse_command_program, read_step_names, type_check_command, verify_command,
 )
 from scripts.lib.conf import UseConfiguredValue
 from scripts.lib.process_failure import failure_detail
@@ -2429,99 +2429,6 @@ def _remote_mirror_lock(host: str, path: Path) -> Generator[file_lock.LockResult
         yield state
 
 
-def path_missing_command(path: str) -> str:
-    """Build a remote check that succeeds only when lstat reports a missing path."""
-    program = "\n".join((
-        "import os, sys",
-        "try:",
-        "    os.lstat(sys.argv[1])",
-        "except FileNotFoundError:",
-        "    sys.exit(0)",
-        "sys.exit(1)",
-    ))
-    return '"$HOME/.claude/scripts/lib/py" -c ' + shlex.join([program, path])
-
-
-@dataclass(frozen=True)
-class IdleRemoteMirror:
-    """The record of a mirror that was idle before the probe."""
-
-    mirror: RemoteMirror
-    record_path: Path
-    record: str
-
-
-def idle_remote_mirrors(host: str, select: Callable[[RemoteMirror], bool]) -> list[IdleRemoteMirror]:
-    candidates: list[IdleRemoteMirror] = []
-    for path in sorted(remote_registry().glob("*.json")):
-        try:
-            record = path.read_text()
-            mirror = decode_remote_mirror(record)
-            if (mirror.host != host or mirror.removal is not RemoteRemoval.KEEP
-                    or path != remote_record_path(mirror) or not select(mirror)):
-                continue
-            with remote_lease(mirror):
-                if path.read_text() == record:
-                    candidates.append(IdleRemoteMirror(mirror, path, record))
-        except (CopyError, OSError, ValueError):
-            continue
-    return candidates
-
-
-def probe_remote_mirrors(host: str, candidates: Sequence[IdleRemoteMirror]) -> list[IdleRemoteMirror]:
-    """Use one remote command to check the paths on this host."""
-    program = "\n".join((
-        "import os, sys",
-        "from pathlib import Path",
-        "sys.path.insert(0, str(Path.home() / '.claude'))",
-        "from scripts.lib import scratch",
-        "from scripts.mac_test import floor_claims",
-        "def missing(path):",
-        "    try:",
-        "        os.lstat(path)",
-        "    except FileNotFoundError:",
-        "        return True",
-        "    return False",
-        "for path in sys.argv[1:]:",
-        "    tree = floor_claims.mirror_local_path(path)",
-        "    paths = (tree, floor_claims.removal_authority_path(tree),",
-        "             scratch.removal_mark(tree), scratch.cargo_removal_mark(tree))",
-        "    print('absent' if all(missing(item) for item in paths) else 'present')",
-    ))
-    command = '"$HOME/.claude/scripts/lib/py" -c ' + shlex.join(
-        [program, *(candidate.mirror.path for candidate in candidates)])
-    answer = subprocess.run(["ssh", "-n", "-o", "BatchMode=yes", "--", host, command],
-                            capture_output=True, text=True, timeout=REMOTE_MIRROR_PROBE_TIMEOUT_S)
-    if answer.returncode:
-        raise CopyError(failure_detail(answer))
-    states = answer.stdout.splitlines()
-    if len(states) != len(candidates) or any(state not in ("present", "absent") for state in states):
-        raise CopyError("the host did not confirm the state of every path")
-    return [candidate for candidate, state in zip(candidates, states, strict=True) if state == "absent"]
-
-
-def reconcile_remote_mirrors(host: str, select: Callable[[RemoteMirror], bool]) -> None:
-    """Unregister a selected, unchanged mirror only after the host confirms its removal."""
-    try:
-        candidates = idle_remote_mirrors(host, select)
-        if not candidates:
-            return
-        missing = probe_remote_mirrors(host, candidates)
-    except (CopyError, OSError, subprocess.SubprocessError, UnicodeError) as error:
-        detail = ("the probe timed out" if isinstance(error, subprocess.TimeoutExpired)
-                  else " ".join(str(error).split()))
-        print(f"anomaly: remote mirror check on {host}: {detail}", file=sys.stderr)
-        return
-    for candidate in missing:
-        path = candidate.record_path
-        try:
-            with remote_lease(candidate.mirror), file_lock.exclusive(path.parent / "records.lock"):
-                if path.read_text() == candidate.record:
-                    path.unlink()
-        except (CopyError, OSError, UnicodeError):
-            continue
-
-
 def remote_copies_command(action: str, mirror: RemoteMirror, *tail: str) -> str:
     """Build the remote command with one mirror identity."""
     mirror_word = (shlex.quote(mirror.path) if mirror.path.startswith("/")
@@ -2825,6 +2732,28 @@ def _remove_mirror_tree(tree: Path, pending: dict[str, object]) -> None:
         raise CopyError(f"{tree}: guarded removal refused")
 
 
+def mirror_blocks(tree: Path) -> int:
+    """Return the allocated bytes of a mirror before its removal, or 0 when du cannot read it."""
+    # du counts each hard link once and does not follow symbolic links, on the Mac and on Linux.
+    try:
+        answer = subprocess.run(["du", "-sk", str(tree)], capture_output=True, text=True, check=False,
+                                timeout=load_config().git_timeout_seconds)
+    except (OSError, subprocess.TimeoutExpired):
+        return 0
+    size = answer.stdout.split(maxsplit=1)[:1]
+    return int(size[0]) * 1024 if answer.returncode == 0 and size and size[0].isdigit() else 0
+
+
+def record_mirror_removal(tree: Path, freed: int) -> None:
+    """Write one build log row for a whole mirror removal, as the sweep takes do."""
+    from scripts.buildlog import record
+
+    try:
+        record.sweep_trim(os.path.abspath(tree), freed, "whole", "mirror removal", time.time())
+    except OSError as error:
+        print(f"copies: could not record removal of {tree}: {error}", file=sys.stderr)
+
+
 def recover_mirror_stage(tree: Path, pending: dict[str, object]) -> None:
     """Remove the saved stage before using or clearing the authority."""
     try:
@@ -2927,6 +2856,7 @@ def remove_leased_mirror(tree: Path, args: CopyArguments) -> int:
                             or copy_owner(str(task.fields.get("clone_owner", ""))) != copy_owner(args.owner)):
                         raise CopyError(f"{tree}: clone registration changed")
                     task_record = tree / copy_record.RECORD
+                freed = 0 if tree.is_symlink() else mirror_blocks(tree)
                 write_text_atomic(authority, json.dumps(raw) + "\n")
                 # A task clone or a temporary gate goes as one task folder; an editable copy keeps its folder rules.
                 if task_record is not None and copy_record.copy_folder(tree) != tree.resolve():
@@ -2942,10 +2872,96 @@ def remove_leased_mirror(tree: Path, args: CopyArguments) -> int:
                             lock.unlink(missing_ok=True)
                 else:
                     _remove_mirror_tree(tree, raw)
+                if freed and not tree.exists():
+                    record_mirror_removal(tree, freed)
             if scratch.removal_mark(tree).exists() or scratch.cargo_removal_mark(tree).exists():
                 scratch.remove_marked(tree)
             authority.unlink(missing_ok=True)
     return 0
+
+
+class RunTerminated(BaseException):
+    """TERM ended a copies run before its command ended (List 1010)."""
+
+
+TERMINATED_EXIT = 128 + signal.SIGTERM
+
+
+@dataclass
+class RunStop:
+    """The TERM state of one copies run and the command child that TERM reaches first."""
+
+    child: subprocess.Popen[str] | None = None
+    # True while the command child starts: TERM then waits for the child instead of ending the run.
+    starting: bool = False
+    requested: bool = False
+    forwarded: bool = False
+
+    def forward(self) -> None:
+        """Send TERM to the command child once."""
+        if self.child is not None and not self.forwarded:
+            self.forwarded = True
+            self.child.send_signal(signal.SIGTERM)
+
+
+RUN_STOP: ContextVar[RunStop] = ContextVar("run_stop", default=RunStop())
+
+
+@contextmanager
+def term_ends_run() -> Generator[None]:
+    """End the run on TERM: stop the command child first, then leave the queue and free the copy."""
+    stop = RunStop()
+
+    def terminate(_number: int, _frame: object) -> None:
+        if stop.requested:
+            # A second TERM must not cut the cleanup of the first.
+            return
+        stop.requested = True
+        if stop.child is not None or stop.starting:
+            stop.forward()
+            return
+        raise RunTerminated
+
+    token = RUN_STOP.set(stop)
+    previous = signal.signal(signal.SIGTERM, terminate)
+    try:
+        yield
+    finally:
+        _ = signal.signal(signal.SIGTERM, previous)
+        RUN_STOP.reset(token)
+
+
+def wait_command_child(start: Callable[[], subprocess.Popen[str]]) -> int:
+    """Wait for the command child; after a TERM, end the run once the child has exited."""
+    stop = RUN_STOP.get()
+    # Start the child with TERM open: a child keeps a blocked signal mask, and bash never opens it again.
+    stop.starting = True
+    try:
+        child = start()
+        stop.child = child
+    finally:
+        stop.starting = False
+    if stop.requested:
+        stop.forward()
+    try:
+        status = child.wait()
+    except BaseException:
+        with cancellation.defer_cleanup_signals():
+            child.kill()
+            _ = child.wait()
+        raise
+    finally:
+        stop.child = None
+    if stop.requested:
+        raise RunTerminated
+    return status
+
+
+def launch_command(arguments: Sequence[str], *, cwd: Path, pass_fds: tuple[int, ...],
+                   env: dict[str, str], text: bool) -> subprocess.CompletedProcess[str]:
+    """Run a command that is not the canonical gate; a TERM reaches it before the run ends."""
+    return subprocess.CompletedProcess(arguments, wait_command_child(lambda: subprocess.Popen(
+        arguments, cwd=cwd, pass_fds=pass_fds, env=env, text=text)))
 
 
 def command_tail(command: list[str]) -> list[str]:
@@ -2974,17 +2990,19 @@ def run_prepared_gate(command: Sequence[str], *, cwd: Path, descriptors: tuple[i
         _ = pipes.callback(os.close, reader)
         _ = pipes.callback(os.close, writer)
         environment[PREPARED_GATE_FD] = str(reader)
-        with subprocess.Popen(command, cwd=cwd, pass_fds=(*descriptors, reader),
-                              env=environment, text=True) as child:
+
+        def start() -> subprocess.Popen[str]:
+            child = subprocess.Popen(command, cwd=cwd, pass_fds=(*descriptors, reader), env=environment, text=True)
             try:
                 _ = os.write(writer, f"{child.pid}\n".encode("ascii"))
                 pipes.close()
-                return subprocess.CompletedProcess(command, child.wait())
             except BaseException:
-                with cancellation.defer_cleanup_signals():
-                    child.kill()
-                    _ = child.wait()
+                child.kill()
+                _ = child.wait()
                 raise
+            return child
+
+        return subprocess.CompletedProcess(command, wait_command_child(start))
 
 
 def run_copy(args: CopyArguments, command: Sequence[str], policy: SourcePolicy, merge: MergePolicy) -> int:
@@ -3005,6 +3023,8 @@ def run_copy(args: CopyArguments, command: Sequence[str], policy: SourcePolicy, 
     check_source = gate_command_source_check(command, numbered_copy=True)
     verification = verify_command(command)
     with ExitStack() as scope:
+        # Enter first so the handler stays in place until the queue place and the copy are released.
+        scope.enter_context(term_ends_run())
         captured = ""
         if isinstance(verification, VerifyCommand):
             tree = scope.enter_context(requested_source(source, policy, merge))
@@ -3049,7 +3069,7 @@ def run_copy(args: CopyArguments, command: Sequence[str], policy: SourcePolicy, 
             child_environment = {**os.environ, **environment}
             _ = child_environment.pop(PREPARED_GATE_FD, None)
             if not first_step.canonical_gate_command(arguments, tree):
-                return subprocess.run(arguments, cwd=tree, pass_fds=locks, env=child_environment, text=True)
+                return launch_command(arguments, cwd=tree, pass_fds=locks, env=child_environment, text=True)
             return run_prepared_gate(arguments, cwd=tree, descriptors=locks, environment=child_environment)
 
         if isinstance(prepared, AdmittedCommandCopy):
@@ -3449,6 +3469,8 @@ class CopyArguments(argparse.Namespace):
     pid: int = 0
     verify_pid: int = 0
     scratch: bool = False
+    branch: str = TYPE_CHECK_BRANCH
+    production: str = ""
 
 
 def removal_allowance_seconds() -> float:
@@ -3527,7 +3549,40 @@ def parse_copy_arguments(argv: list[str] | None) -> CopyArguments:
                          help="copy a built relative path into a scratch folder")
     _ = run.add_argument("command", nargs=argparse.REMAINDER)
     _ = commands.add_parser("list", help="list standing trees and their busy state")
+    types = commands.add_parser("basedpyright", help="type check origin/<branch> through the queue")
+    _ = types.add_argument("--repo", required=True)
+    _ = types.add_argument("--branch", default=CopyArguments.branch)
+    _ = types.add_argument("--production", required=True, help="the production staff id or name that gets a red")
+    _ = types.add_argument("--owner", default="", help="select a fixed owner or staff member ID (default: nightly)")
     return parser.parse_args(argv, namespace=CopyArguments())
+
+
+def run_type_check(args: CopyArguments) -> int:
+    """Fetch origin/<branch> and type check it through the queue. A run with no result tells the owner."""
+    from scripts.production import nightly_run
+    from scripts.production.gate_modules import GateRefused
+
+    def tell(reason: str) -> None:
+        nightly_run.tell_not_run(args.branch, args.production, reason)
+
+    source = Path(args.repo or "").expanduser().resolve()
+    try:
+        _ = nightly_run.git(source, "check-ref-format", f"refs/heads/{args.branch}")
+        _ = nightly_run.git(source, "fetch", "origin", f"+refs/heads/{args.branch}:refs/remotes/origin/{args.branch}")
+        commit = nightly_run.git(source, "rev-parse", f"refs/remotes/origin/{args.branch}")
+        args.owner = args.owner or fallback_owner("nightly")
+        command = list(type_check_command(args.branch, args.production))
+        status = run_copy(args, command, CommittedSource(commit), NO_MERGE)
+    except GateRefused as error:
+        tell(nightly_run.not_run_reason(error))
+        raise CopyError(str(error)) from error
+    except (Exception, KeyboardInterrupt) as error:
+        tell(nightly_run.not_run_reason(error) if isinstance(error, Exception) else "interrupted by SIGINT")
+        raise
+    # The gate reports its own pass, red or failure. Another exit, such as a placement exit, gives no result.
+    if status not in (0, 1):
+        tell(f"The type check ended with exit {status}")
+    return status
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -3596,12 +3651,17 @@ def main(argv: list[str] | None = None) -> int:
             return run_copy(args, command, policy, merge)
         if args.action == "gate-step":
             return run_gate_step(args, command_tail(args.command))
+        if args.action == "basedpyright":
+            return run_type_check(args)
         if args.action == "list":
             list_trees()
         else:
             scope = (ALL_REPOSITORIES if args.repo is None else
                      SelectedRepository(repository_name(Path(args.repo).expanduser().resolve())))
             remove_trees(caller_owner(), scope)
+    except RunTerminated:
+        print("copies: stopped by TERM; the run left the queue and freed its copy", file=sys.stderr)
+        return TERMINATED_EXIT
     except _reported_errors() as error:
         from scripts.build_queue import first_step
 

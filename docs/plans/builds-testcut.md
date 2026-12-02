@@ -450,32 +450,341 @@ Closed: the AWS pair gains 0.80 CPU s, under the 3 CPU s bar (before gate-1a5133
 - A partial rerun reads fewer files than the first attempt. A reader of the reads record joins the reads of all attempts, as `full_run_reads` does.
 - A subtest failure records under its parent test, so the parent test reruns.
 
-### Phase 16 — Round 15: test_list_page runs as three modules  · status: todo
+### Phase 16 — Round 15: test_list_page runs as three modules  · status: done
+
+#### As-built
+
+`review_links/test_list_page.py` runs as three modules, so the last module of each AWS gate ends sooner. The 500 tests and 3154 checks stay, and each test body is the same.
+- `list_page_test_support.py` holds `ListPageFixture` (class setup, browsers, all helpers), the module constants and the test order (`load_tests`).
+- A test that patches Chrome patches it in `ListPageFixture.__module__`.
+- `lib/test_live_state_tests.py` `KEPT_PLACES` and `docs/as-built/staff-accessors.md` name the split modules.
+- The AWS pair (c7a.8xlarge) shows 14 s less gate time. The gate keeps all 32 places full, so the module wall sum / 32 is the floor.
+
+**Files:**
+- `scripts/review_links/list_page_test_support.py` — the shared fixture, constants and test order
+- `scripts/review_links/test_list_page_firefox.py` — 72 tests that start the shared Firefox
+- `scripts/review_links/test_list_page_delivery.py` — 68 send, delivery, receipt and Not fixed tests
+- `scripts/review_links/test_list_page.py` — the other 360 tests
+
+**Gotchas:**
+- A branch that edits the old `test_list_page.py` rejoins by a split of main's file with the current placements kept.
+
+### Phase 17 — List 899: a daily basedpyright run through the queue, and no nightly test run of main  · status: todo
 
 #### Work Order
 
-**Goal:** `review_links/test_list_page.py` (328-343 s AWS wall, 188-202 CPU s, the last module of each AWS gate) runs as three modules of about equal wall, so the box ends sooner. Each test and each assertion stays.
+**Goal:** the nightly run of all test modules on main ends. basedpyright on all of `scripts` runs once a day through the configured queue placement, AWS first by `config/build_targets.conf`.
 
 **Spec:**
-1. `review_links/list_page_test_support.py` holds `ListPageFixture` (class setup, browsers, all helpers), the module constants and the test order (`load_tests`).
-2. `test_list_page_firefox.py` holds every test that starts the shared Firefox (72 tests, about 164 s natedev wall). `test_list_page_delivery.py` holds the send, delivery, receipt and Not fixed tests (about 159 s). `test_list_page.py` keeps the rest (about 139 s).
-3. The move is mechanical: each test body stays byte for byte. Only the import blocks, the class headers and the Chrome patch target of `test_replacing_chrome_leaves_its_leader_unreaped_until_cleanup` change.
-4. `config/mac_gate_modules.txt` needs two new lines; they go to builds for nate's go and are not committed before it.
+1. `copies.py basedpyright` is one more claude_commands verb. It fetches `origin/<branch>` and runs basedpyright over `NIGHTLY_TYPE_DIRS` under the configured placement. It has no placement rule of its own.
+2. The AWS box runs the type check itself; today the gate runs AWS type checks on natedev after the box result.
+3. Each type error goes to the unit that changed the code; a red goes to sdlc. A red or a failed start sends a message.
+4. The 03:00 `claude-nightly` job calls the verb, not `gate.py --nightly`. That is one prepared `/etc/nixos` hand step for nate: a diff of `modules/linux/claude-nightly.nix`, then `rebuild`. The job keeps its name, because the not-run push reads the next run time from `claude-nightly.timer`.
+5. The first run assigns the open errors.
+6. Order: the tip with the verb keeps `gate.py --nightly` working. nate runs the hand step after that tip is on main. A second small tip then removes `gate.py --nightly` and `nightly_result_modules`. So no 03:00 run calls a removed flag.
 
 **Files:**
-- `scripts/review_links/test_list_page.py`
-- `scripts/review_links/test_list_page_delivery.py`
-- `scripts/review_links/test_list_page_firefox.py`
-- `scripts/review_links/list_page_test_support.py`
-- `docs/as-built/staff-accessors.md`
+- `scripts/copies/copies.py`
+- `scripts/copies/test_copies.py`
+- `scripts/production/gate.py`
+- `scripts/production/test_gate.py`
+- `scripts/aws_target/gate_box.py`
+- `scripts/aws_target/test_gate_box.py`
+- `docs/as-built/merge-gate-and-test-speed.md`
 
 **Workers:** none.
 
 **State:** none.
 
 **Constraints from prior phases:**
-- builds 14:30 EST: "A with 3 parts". Measure both the module CPU and the whole run's tests-to-end time on the box in the AWS pair.
-- builds 14:41 EST: merge main first; the split goes into the merge line behind each of the 9 open branches that edit test_list_page.py and are in a merge line then. testcut ports the hunks of each branch that merges after the split.
-- builds 15:05 EST: hold the split until nate's go on the two `config/mac_gate_modules.txt` lines. Without them, the Mac gate loses two files.
+- nate 15:33 EST via builds: List 899. nate 16:14 EST: no placement rule of its own; normal configured queue behavior.
+- Each new or changed config key goes to builds for nate's go before it is written.
+- Phase 20: basedpyright on main's scripts is 0/0 with `reportImportCycles` on (865a6eb8b8). A red on the first daily run is a new regression.
 
-**Acceptance gate:** the same test count and assertion count before and after. `basedpyright` 0/0/0 on the four files. Each module passes through the queue. The Round flow `--affected` run on the tip is green. An AWS pair run by builds shows the module CPU and the box tests-to-end time.
+**Acceptance gate:** a fixture run of the verb places through the queue and reports type errors per unit. A red and a failed start each send a message. `basedpyright` 0/0/0 on the changed files. The Round flow `--affected` run on the tip is green.
+
+### Phase 18 — List 929 step e: a pass of the same tree on AWS is reused, with no second AWS run  · status: todo
+
+#### Work Order
+
+**Goal:** a test run whose code tree already passed on AWS does not start a second AWS box. It reuses the pass.
+
+**Spec:**
+1. Today the passed-trees ledger in `scripts/production/gate.py` reuses only a pass from the same host. Each AWS box is a new host, so an AWS pass is never reused.
+2. An AWS pass record keeps the tree id, the suites, and the set of modules that passed.
+3. A later run reuses that pass only when all of these match: the git tree id, the suites, the target kind (AWS), and each module the run selects is in the passed set. A full pass covers each selection. A red, killed or partial result is never reused.
+4. A reused run starts no box. Its run record and the Builds page show that it reused the pass, and name the attempt and time of that pass.
+5. The exact rule and the Builds page text go to builds with the tip. Main waits until bob brings the rule to nate.
+
+**Code today (read Nov 30 19:30 EST):**
+- Reuse: `gate.py` about line 2214. Only an `AllModules` run that is not `--full` and has no full-required marker calls `PassedTreeLedger.reuse()`. It needs a record of kind `full`, the same tree, `host == host_name()` and the same suites.
+- So an `--affected` run and a merge line subset run (`SelectedModules`) never reuse a pass.
+- Publish: `gate.py` about line 2645. A passed run makes a `PendingTestPass`; a routed gate holds it in `RoutedGateTree.pending_pass`, else it publishes at once. `finalize_gate` (about line 1832) publishes it in the process that ran the suites. On AWS that is the box, so the pass goes to the box's own ledger file and is lost with the box. natedev decodes the box result but writes no pass record. Confirmed: no file in `scripts/aws_target/` writes or reads `passed-trees.jsonl`.
+
+**Measure (Nov 30, from AWS run records):** 71 of 707 runs tested a tree that had a pass before they started. They used 5.2 box h (about 2.4 USD). 54 were merge line subset runs, 14 were affected runs, 3 were full runs. The module-set rule decides how many of the 71 a pass covers.
+
+**Files:**
+- `scripts/production/gate.py`
+- `scripts/production/test_gate.py`
+- `scripts/aws_target/cloud_gate.py`
+- `scripts/aws_target/test_cloud_gate.py`
+- `scripts/build_queue/queue_view.py` — the Builds page rows
+- `docs/as-built/merge-gate-and-test-speed.md`
+
+**Workers:** none.
+
+**State:** none.
+
+**Constraints from prior phases:**
+- bob's go 18:45 EST via builds. Start after the List 899 tip, about 22:30 EST.
+- No check is removed or made weaker. No config key without nate's go.
+
+**Acceptance gate:** fixture tests prove each match rule and each refusal. A reused run starts no box and shows the reuse on the Builds page. `basedpyright` 0/0/0 on the changed files. The Round flow `--affected` run on the tip is green.
+
+### Phase 19 — List 943: remove the old route that ran test files on macOS itself  · status: done
+
+#### As-built
+
+The old macOS test route is gone. Each test run runs on natedev, Linux on the Mac, or AWS.
+- Removed files: `scripts/mac_test/mac_gate.py`, `scripts/mac_test/test_mac_gate.py`, `scripts/production/mac_gate_process.py`, `scripts/production/mac_route_test_support.py`, `config/mac_gate_modules.txt`.
+- Removed code: `NativeMacGateParent` and the Mac gate re-exports in `gate.py`; `MacGateRoute`, `MacGateCancellation`, `MacGateExclusions` and `MacGateExcludeFileMissing` in `gate_routes.py`; `copies.reconcile_remote_mirrors` with its helpers; the `cleanup-ended` callback in `mac_queue_run.py`.
+- Removed config: the key `roots.gate.nates-macbook-pro-2023` in `config/build_folders.conf`.
+- Removed tests: 54 (the 46 of `test_mac_gate.py`, 7 Mac child tests in `test_gate_suites_mac.py`, 1 in `test_remote_copies.py`). Tests that also cover natedev, mac-linux, AWS or `mac_queue_run.py` stay without their Mac part.
+
+**Files:**
+- `scripts/production/gate.py` — no Mac gate parent
+- `scripts/production/gate_routes.py` — no Mac gate route
+- `scripts/copies/copies.py` — no remote mirror reconcile
+- `scripts/mac_test/mac_queue_run.py` — the Mac route for Rust work
+
+**Gotchas:**
+- The Mac route for Rust work stays: `mac_queue_run.py`, Mac claims, `config/mac_gate.conf`.
+
+### Phase 20 — Main's type check is clean: the single errors and the import cycle set  · status: done
+
+#### As-built
+
+basedpyright 1.39.10 on main's scripts reports 0 errors and 0 warnings, with `reportImportCycles` on and no check made weaker.
+- The single errors are fixed: the Herdr fake, `vault.project_rule_roots`, the `Pressure` assert, the `merge_lock` imports and an unused keyword parameter.
+- Four moves of used code to modules below the cycle remove the cyclic set:
+  - The producer clone admission is `producer_creation.admit_clone`. `staff.admit_producer_clone` keeps the staff write. The staff CLI verb runs through `producer_creation.cli_admit_clone`, so the remote protocol is the same as the move and live verbs.
+  - The Claude flag parser is in `lib/claude_flags.py`.
+  - `codex_thread_host` is in `lib/agent_program.py`.
+  - The hold reads are in `hold_registry.py`. The `holds.py` command stays.
+- `lib/session_folder.py` ships in the Hana guest and imports `lib/claude_flags.py`. The guest marks that import as not shipped, because the guest does not run `claude_launch`.
+
+**Files:**
+- `scripts/agents/producer_creation.py` — the producer clone admission and its CLI verb
+- `scripts/lib/claude_flags.py` — the Claude flag parser
+- `scripts/lib/agent_program.py` — `codex_thread_host`
+- `scripts/production/hold_registry.py` — the hold reads
+
+**Gotchas:**
+- basedpyright counts an import inside a function and an import under `TYPE_CHECKING` as cycle edges.
+- The whole check needs more node heap than the 2 GB probe cap gives on natedev. Prove it on the Mac.
+
+### Phase 21 — The Firefox test helper waits for a complete Marionette port write  · status: done
+
+#### As-built
+
+`marionette_port(root, process, deadline)` in `browser_test_support.py` waits until `MarionetteActivePort` holds the port text, and returns the port. `Firefox` and `MarionetteFirefox` both use it. The deadline and the exit check stay, and each raises with the Firefox log. A test in `test_browser_test_support` starts with the empty file.
+
+**Files:**
+- `scripts/review_links/browser_test_support.py` — `marionette_port`
+- `scripts/review_links/test_browser_test_support.py` — the empty-file start test
+
+**Gotchas:**
+- Firefox opens `MarionetteActivePort` with `O_CREAT|O_TRUNC` and writes the port in a separate write call. A wait for the file alone reads `''`.
+
+### Phase 22 — Bug: copies.py imports no module that reaches back to it  · status: todo
+
+#### Work Order
+
+**Goal:** basedpyright reports no import cycle through `copies.py` and `nightly_run.py`, with `reportImportCycles` on and no check made weaker.
+
+**Spec:**
+1. `copies.run_type_check` imports `nightly_run`. `nightly_run.not_run_values` imports `pushover` for `phone_message_limit`. `pushover` imports `the_list`, and that chain reaches `worktrees`, `lint/sweep` and `mac_test/offload`, which import `copies`. This closes the cycle.
+2. `pushover` is the only `nightly_run` import that reaches `copies`.
+3. Move the phone footer layout (`MESSAGE_MAX`, `SESSION_SOURCE`, `FREE_TEXT`, `sender_name`, the footer and `phone_message_limit`) from `pushover.py` to a new low module `notify/phone_footer.py`. `pushover` and each caller import it from there. No `TYPE_CHECKING` import and no `import_module`.
+4. Each test and assert stays.
+
+**Files:**
+- `scripts/notify/phone_footer.py`
+- `scripts/notify/pushover.py`
+- `scripts/notify/test_pushover.py`
+- `scripts/production/nightly_run.py`
+- `scripts/production/test_gate_suites_types.py`
+- `scripts/agents/stop_resume.py`
+- `scripts/agents/test_stop_resume.py`
+
+**Workers:** none.
+
+**Constraints from prior phases:**
+- builds 07:06 EST Dec 1: bug priority. Break the `copies` → `nightly_run` edge at its cause, by a plain move. Prove basedpyright 0 on the files. The `gate_pin` cycle is aws's fix (6e07655655).
+- nate's rule of 11-19: no type check on merges.
+
+### Phase 23 — List 643: a design that cuts the cost of tool starts, with a profile of the open 1604 CPU s  · status: todo
+
+#### Work Order
+
+**Goal:** builds gets one design that cuts the CPU of Python process starts in tests and tools. A profile of the full AWS test run shows where the open 1604 CPU s of the List 643 gap go. No code before builds accepts the design.
+
+**Spec:**
+1. Profile: rank the gate modules by median AWS CPU now (`show.py top --host aws`). Compare each with its Nov 19 cost. Name the growers that make up the open gap.
+2. Find the share of each top module that goes to new process starts and to imports in each start. Use the existing records first. A new measure run goes through the queue, and only on bob's order.
+3. Design: the levers that cut start cost across many modules (for example a shared start helper, a forked server, lighter imports at start), each with its expected gain, its risk to each test and assert, and how an AWS pair proves it.
+4. Each test and assert stays. No config value changes without nate's go.
+
+**Files:**
+- `docs/plans/builds-testcut.md` — the design and the profile go in this phase
+
+**Workers:** none.
+
+**Constraints from prior phases:**
+- builds 09:13 EST Dec 1: send the time of the design first, today. The design comes to builds before any code.
+- nate's announce: runs only by bob or whom nate tells.
+- A gain counts only with its AWS pair (List 643 rules).
+
+#### Design — profile and levers (to builds, Dec 1)
+
+**Sources.** Each number comes from AWS gate records that already exist (the gate index), or from 428 saved `module_cost` tables of Nov 29 and Nov 30 (natedev). The design used no new run.
+
+**1. Where the CPU went since Nov 19.** The median of 5 green full AWS runs on each side:
+
+| | Test files | Tests | CPU s |
+| --- | ---: | ---: | ---: |
+| Nov 19 (16 vCPU) | 867 | 21,690 | 5,595 |
+| Dec 1 (32 vCPU) | 978 | 28,988 | 8,962 (`show.py top`: 9,059) |
+
+| Part of the rise | CPU s |
+| --- | ---: |
+| More tests in 325 old files | about +1,630 |
+| 162 new files, less 51 removed files (moves and splits included) | about +690 |
+| Fewer tests in 21 old files | about −30 |
+| Each test costs more | about +1,090 |
+| — of it: the used-read hook of List 780 | +1,094 (pair) |
+| Machine size, 16 to 32 vCPU | about +1% (4 near pairs of Nov 17 and 18) |
+| Total | +3,368 |
+
+Without the hook, one test costs about the same as on Nov 19. The gap comes from 34% more tests and from the hook.
+
+Largest growers since Nov 19 (CPU s on Nov 19 → now, tests on Nov 19 → now): `review_links/test_serve.py` 6.6 → 155.8 (111 → 511), `review_links/test_review_page.py` 5.7 → 132.3 (118 → 289), `agents/test_shutdown_cli.py` 33.6 → 114.6 (149 → 164), `build_queue/test_memory_feed.py` 24.8 → 104.0 (137 → 299), `production/test_merge_checkpoint_batch.py` 15.1 → 76.8 (8 → 49), `hooks/test_codex_hooks.py` 19.9 → 76.0 (36 → 44), `worktree/test_worktrees.py` 27.6 → 80.1 (11 → 191). New files: `build_targets/test_mac_linux.py` 163.0, `copies/test_copy_order.py` 99.8, `review_links/test_list_page_firefox.py` 76.0.
+
+**2. The rise from 7,258 to 9,059 in one day (bob, 09:19 EST).** Windows: 5 green runs of Nov 30 near 00:00 EST against the 5 newest.
+
+| Part | CPU s |
+| --- | ---: |
+| The used-read hook (List 780), on main since Dec 1 04:20 EST (69f80df0dd) | +842 to +1,121 (3 pairs) |
+| More tests in 179 old files | +250 |
+| 28 new files, less 2 removed files | +185 |
+| Other slower tests | about +230 to +500 |
+| Machine type | 0 |
+
+- Hook pairs: 90d7d0d57b → e8cf2e17ea, where only the 5 hook commits differ (same region, same 958 files and test counts): +1,094, +14%. 3ecd5da3a3 → 5fefca8e62 (same region, 14 minutes apart): +842. f8f0a0354d → e8cf2e17ea (same region, 4 minutes apart): +1,121.
+- Machine type: all runs since Nov 28 21:41 EST use c7a.8xlarge or m7a.8xlarge (32 vCPU, one CPU family). The 5 newest runs ran in eu-south-2, where the per-file cost was normal on Nov 30.
+- Separate finding: 5 linus merge runs cost 40% to 50% more on each file than other runs of near-same code (d480796165 against a67b35d39a: +2,668, and d480796165 has no commit that a67b35d39a lacks). The cause is the box. The gate record does not name the instance type. These runs are not in the 7,258 or the 9,059 medians. This goes to the owner of List 775 and List 859.
+
+**3. Process starts.** The 428 tables cover 79% of the AWS CPU. They are from before the hook.
+
+| Kind | Starts | CPU per start | Share of module CPU | Scaled to AWS CPU s |
+| --- | ---: | ---: | ---: | ---: |
+| Python child (a tool or a fixture script) | 19,411 | 99 ms | 38% | about 2,500 |
+| The test process itself | — | — | 37% | about 2,730 |
+| Browser | 1,329 | 234 ms | 6% | about 430 |
+| git | 242,713 | 1.2 ms | 6% | about 460 |
+| Shell | 144,912 | 1.4 ms | 4% | about 310 |
+| Other programs | 94,925 | 2.7 ms | 5% | about 370 |
+
+A bare Python start costs about 10 ms (1,905 small starts in `hooks/test_hook_dispatch.py`: 21 CPU s). So about 90% of a Python child start is the imports and the work of its tool, not the interpreter start.
+
+| Python child command | AWS CPU s | Starts | ms per start |
+| --- | ---: | ---: | ---: |
+| small `python3 -c` scripts | 549 | 6,608 | 83 |
+| `scripts/direct/verify_helper.py` | 412 | 757 | 544 |
+| `scripts/build_queue/admission_client.py` | 167 | 577 | 290 |
+| `scripts/lib/models_registry.py` | 80 | 479 | 167 |
+| `scripts/mac_test/mac_test.py` | 54 | 270 | 198 |
+| `scripts/lib/build_folders.py` | 45 | 284 | 160 |
+| `scripts/direct/assign.py` | 42 | 51 | 832 |
+| `scripts/direct/pass_record.py` | 39 | 212 | 186 |
+| `scripts/production/gate.py` | 35 | 35 | 1,006 |
+| `scripts/copies/copies.py` | 26 | 36 | 717 |
+
+`admission_client.py` uses 111 ms of each start for imports (import profile of Nov 29). `verify_helper.py` already runs programs with a top-level `main` inside its own process, so its 544 ms include the work of those programs.
+
+**4. Levers.**
+
+Lever A — the used-read hook (List 780, owner aws, nate's item).
+- Cost: +1,094 CPU s in each full AWS run. It also runs in each natedev gate run.
+- The hook runs a check for each file open in each test process and each Python child, and each import opens files.
+- No code reads the record yet. The record is data for the List 780 test selection, which waits on nate's yes.
+- A1: record the used reads in one full run of main each day, and in a run that asks for them. Other runs do not install the hook. Gain: about 1,094 in each other full run. Risk: the selection reads a record up to one day old. The selection keeps each file with no record, and the import rule still finds each importer.
+- A2: keep the hook in each run and make it cheaper. Take imports from `sys.modules` at the end, not from each open. Do not walk the frames or read the working folder for each event. Gain: not known before a natedev `module_cost` pair.
+- Recommendation: A1. A2 only if List 780 needs a record of each run. A1 changes behavior that nate asked for, so it needs nate's go through bob.
+- Tests: no test or assert changes.
+- Proof: one AWS pair of one tip with and without the hook, or the next green full run on main against the pair above.
+
+Lever B — lighter imports in the most-started tools.
+- Scope: the tools in the table above.
+- Change: move an import that one command path uses into that path. Import names for type checks only under `TYPE_CHECKING`. What each tool does stays the same.
+- Gain: about 250 to 400 CPU s (estimate: half of the import part of these starts). The same tools also start faster in production (`verify.sh`, the build queue).
+- Risk: an import error shows only on its path. Each path keeps its test.
+- Proof: an import profile of each tool before and after, for scope. One AWS `gate.py --tests-only --module` pair over the files that start these tools.
+
+Lever C — one real start of each tool in each test file.
+- Many tests start the same tool again and again to check one function. One test in each file keeps the real start of each tool (the rule of Nov 29 08:33). The other tests call the tool's `main` in the test process through one shared helper. The helper takes the arguments, environment, folder and input, and gives back the exit code, output and error output.
+- Precedent: the List 80 changes of resources (13.8 and 7.83 CPU s), and `verify_helper.py`.
+- Gain: about 300 to 500 CPU s over the 20 files with the most Python starts (estimate).
+- Risk: a call in the test process can see a mock or a cache of the test. The helper refuses a call while a mock patch is active or another thread runs; that test keeps the real start. Each assert stays.
+- Proof: one AWS pair for each batch of files.
+
+Rejected — a forked start server. It saves only the interpreter start (about 10 ms of 99 ms) when it does not load the tools first. When it loads the tools, it has the risks of lever C and more: the parent process changes for process tree checks, a value that a module reads at import gets old, and each caller needs a new process client. It is not simple. Reconsider it only if A to C do not reach the goal.
+
+**5. What A to C give.**
+- After A: about 7,970 CPU s.
+- After B and C (estimates): about 7,070 to 7,420.
+- The goal is 5,597 with 28,988 tests. That is 0.193 CPU s for each test: 38% less than now, and 25% less than on Nov 19 (0.258).
+- A to C close about half of the gap of about 3,460 CPU s. The next levers by size: the test process itself (37%: the imports of each test file and its setup), browser starts (one browser for each file; one Firefox process waits on nate), and git fixture repositories.
+
+**6. Order and times (estimates).**
+1. A1: the aws unit, after nate's go. About 2 hours of work.
+2. B: testcut, Dec 1 to Dec 3.
+3. C: testcut, Dec 3 to Dec 5.
+
+List 643 estimate: Dec 5 18:00 EST for A to C (about 7,100 to 7,400 CPU s). For the full goal: Dec 10 18:00 EST, estimate. Basis: about 400 CPU s for each day of lever work after C.
+
+**7. Runs.** Each lever proof is one AWS pair, on bob's order.
+
+### Phase 24 — List 643: the List 780 used-read hook records in one merge gate each day  · status: done
+
+#### Work Order
+
+**Goal:** a full test run on AWS pays the cost of the List 780 used-read hook (+1,094 CPU s, phase 23 design) only once each day. The first AWS merge gate runs of the day record used reads; every other test run skips the hook. The measurement that nate said yes to (List 780, Nov 30) stays.
+
+**Spec:**
+1. An AWS merge gate records used reads when no green AWS merge gate run started earlier in the same day (user zone). So the first green merge gate run of each day holds a record.
+2. The `--affected` runs, the natedev runs and the pair runs skip the hook.
+3. No new config key and no new flag. `gate.py` reads the gate index, and the AWS request carries `record_used_reads`. The box sets `RECORD_USED_READS=1` for its test modules. `module_run.py` starts the hook only with that variable.
+4. A run that skips the hook writes no `used_reads`, so the record of the last good day stays the newest record.
+5. The recording run prints "used reads: this run records them (no green merge gate run yet today)" at its start, and the box log prints the number of modules recorded at its end.
+6. Each test and assert stays. A test of the hook itself sets the variable and still runs the hook.
+7. Proof: one AWS pair of a tip that skips the hook against main. bob runs it; testcut sends the modules, the two shas and the controls.
+
+**Files:**
+- `scripts/test_times/module_run.py` — the hook starts only with `RECORD_USED_READS=1`
+- `scripts/test_times/gate_record.py` — `used_reads_due`: the index query of the day's green merge gate
+- `scripts/production/gate.py` — `used_reads_due`: the index read for the request
+- `scripts/aws_target/cloud_gate.py` — the `record_used_reads` request field and the start line
+- `scripts/aws_target/gate_box.py` — the box sets the variable and prints the count
+- the tests of each: `test_used_reads.py`, `test_gate_record.py`, `test_cloud_gate.py`, `test_gate_box.py`
+- `docs/plans/builds-testcut.md` — this phase
+
+**Workers:** none.
+
+**Constraints from prior phases:**
+- builds 09:33 EST Dec 1, from bob's decision: turn off the hook until nate says yes to List 780.
+- testcut stopped before code: the List 780 log has nate's yes to the measuring tool (Nov 30 12:13 and 12:36 EST).
+- bob 09:36 EST Dec 1, option 2: "the hook records in one full run of main each day; each other run skips it. The hook stays." The recording run is green today, not the nightly. No new config key. A day with no record keeps the last good record.
+- The List 780 selection design (aws) states how old a record can be before a run falls back to all tests. testcut recommends 3 days.
+- aws owns the hook code and knows of this order. Before the tip: merge-tree against origin/aws-unit-l1022 and origin/aws-unit-l781c.
+- A tip goes to builds with a green `--affected` log and a checkpoint.

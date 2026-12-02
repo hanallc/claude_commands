@@ -233,7 +233,8 @@ The hook reads the file on each call through `scripts.lib.conf`.
 The hook uses `transcript.tail_bytes` for the first scan.
 If this value is unusable, the hook scans once with the 4 MiB retry limit.
 Tests select a temporary config folder with `CONF_DIR`.
-The hook still reads the transcript and writes its debug log.
+The hook still reads the transcript.
+It writes a debug log only when `CLAUDE_CONTEXT_HOOK_DEBUG=1`, in the session folder.
 Compaction runs by itself during work.
 
 ## context_deferral.conf
@@ -449,7 +450,7 @@ An empty `ci_repo` disables GitHub calls.
 
 `monthly_limit_usd` and `daily_limit_usd` are the user's spending limits. `aws_target.conf` holds each value on one line.
 The AWS Budget must read `monthly_limit_usd`. Code must never raise either limit.
-The spending reserve and maximum drain time come from `limit_reserve_usd` and `drain_max_minutes`.
+The maximum drain time comes from `drain_max_minutes`. No reserve sits below a limit: work runs until the count reaches the limit.
 The fixed and hourly costs are estimates from the design's queue replay.
 
 Cloud gates use `~/.claude/config/aws_target.conf` for the account money check, regardless of the checkout's `CONF_DIR`.
@@ -463,10 +464,10 @@ The older builder's SSH eligibility guard retains its target settings.
 
 The installed account file supplies these settings:
 
-- Limits: `daily_limit_usd`, `monthly_limit_usd`, `limit_reserve_usd`, `limit_action`, and `accounting_zone`.
+- Limits: `daily_limit_usd`, `monthly_limit_usd`, `limit_action`, and `accounting_zone`.
 - Estimates: `fallback_usd_per_hour`, `fixed_usd_per_month`, `retained_storage_usd_per_month`, `root_storage_usd_per_month`, and `ipv4_usd_per_month`.
 - Other estimates: `gp3_iops_usd_per_month`, `gp3_throughput_usd_per_month`, `instance_type`, `spot_max_usd_per_hour`, and `box_minimum_seconds`.
-- Evidence: `price_refresh_seconds`, `price_max_age_seconds`, `observation_max_age_seconds`, `cost_explorer_interval_seconds`, `cost_explorer_lookback_days`, `cost_explorer_watch_days`, and `cost_explorer_read_usd`.
+- Evidence: `price_refresh_seconds`, `price_max_age_seconds`, `observation_max_age_seconds`, `cost_explorer_interval_seconds`, `cost_explorer_lookback_days`, `cost_explorer_watch_days`, `cost_explorer_read_usd`, and `paid_calls.cost_explorer.daily_limit`.
 - Notices: `notification_recipient`, `notification_timeout_s`, and `notification_retry_s`.
 - AWS access and tags: `credentials_profile`, `region`, `cost_explorer_tag_key`, and `cost_explorer_tag_value`.
 
@@ -488,7 +489,7 @@ The installed account limits decide whether that reservation fits.
 
 The spending guard requires usable live spending settings through `ConfigRead.origin`.
 A missing or malformed live limit refuses spending, even when committed history supplies a usable value.
-`daily_limit_usd` and `monthly_limit_usd` include `limit_reserve_usd` when the guard compares costs.
+The guard compares the counted cost with `daily_limit_usd` and `monthly_limit_usd` directly. The count includes the fixed costs of the day and the reserve of the run that starts.
 Equality refuses deployment, starts and new admission. `limit_action=drain` rejects new work.
 `offload=off` disables ordinary builder accounting and controller AWS calls when no external activation record overrides it.
 Cloud gates still read account charges and enforce the spending caps.
@@ -508,6 +509,9 @@ The reader makes one scheduled query each day.
 AWS charges USD 0.01 for each page of the answer.
 The 45-day answer can take more than one page.
 The ledger records the actual fee for each read.
+`paid_calls.cost_explorer.daily_limit=24` caps the Cost Explorer reads in one UTC day, good or failed.
+A read past the cap is refused, and gate starts use the last good costs.
+The read that reaches the cap sends one notice to `cost_explorer_change_recipient`.
 `cost_explorer_change_recipient=bob` names the session that receives notices of changes to settled amounts.
 
 Both the controller and the gate worker use one Cost Explorer reader.
@@ -631,7 +635,7 @@ A corrupt or unreadable ledger refuses spending and remains unchanged.
 `notification_recipient` selects the showrunner through the existing message interface.
 `notification_timeout_s` bounds each delivery attempt.
 Each limit event stores a pending or delivered state.
-The guard sends pending events after releasing the ledger lock.
+The guard, a refused gate booking and a refused Hana start send pending events after releasing the ledger lock.
 Each pending event stores its retry deadline and delivery owner.
 `notification_retry_s=300` sets the minimum interval between delivery attempts.
 A separate delivery lock prevents concurrent sends.

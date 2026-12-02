@@ -57,7 +57,8 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.transcript_test_support import compressed_copy
 from scripts.lib.test_models_registry import claude_catalog_environment, write_registry
 from scripts.lib.atomic_file import create_text_atomic, write_text_atomic
-from scripts.production.staff_test_support import fixture_member
+from scripts.production.staff_test_support import StaffTestCase, fixture_member
+from scripts.worktree import worktree_links
 from scripts.herdr.fake_herdr import herdr_listener
 from scripts.direct import pass_record, progress_history
 from scripts.agents.test_support import ShutdownTestCase, registry_confirmation
@@ -1372,6 +1373,8 @@ class RestartTests(RestartTestCase):
 
         for row in self.rows:
             fixture_session(str(row.current_session), staff.ClaudeBackend())
+            # A stopped conversation sits in the project folder of its launch folder, so a restart moves nothing.
+            worktree_links.conversation_move(str(row.current_session), self.root).apply()
         self.running = {str(row.current_session) for row in self.rows}
         self.launches = []
         self.stops = []
@@ -4185,7 +4188,7 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
         self.running.clear()
         home = self.root / ".claude2"
         requested = herdr.SessionTranscript(home, str(row.current_session))
-        original = home / "projects/fixture" / f"{row.current_session}.jsonl"
+        original = home / "projects" / worktree_links.project_folder(self.root) / f"{row.current_session}.jsonl"
         history = json.dumps({"timestamp": "2020-01-01T00:00:00+00:00", "type": "assistant",
                               "message": {"role": "assistant", "content": "prelaunch-only-history"}}) + "\n"
         for native_identity_changes in (False, True):
@@ -5364,7 +5367,7 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
     def test_socketless_running_sessions_restart_or_print_and_unassigned_sessions_print_once(self) -> None:
         for row in self.rows:
             assert isinstance(row.home, staff.SessionHome)
-            (row.home.path / "projects/fixture" / f"{row.current_session}.jsonl").unlink()
+            (row.home.path / "projects" / worktree_links.project_folder(self.root) / f"{row.current_session}.jsonl").unlink()
         for dry_run in (True, False):
             with self.subTest(dry_run=dry_run):
                 records = self.records_for(self.running | {"orphan"})
@@ -5930,3 +5933,45 @@ class RetainedSplitRestartTests(RestartTestCase):
             self.assertEqual(staff.snapshot().by_id(row.id), replace(row, role=staff.KnownWorkerRole("impl")))
         self.assertEqual({world.processes[pid].current_identity for pid, _family, _arguments in world.foreground.values()},
                          {row.current_session for row in (holder, *children)})
+
+
+class ConversationPlacementTests(StaffTestCase):
+    def test_restart_moves_a_stopped_conversation_to_its_launch_folder_project(self) -> None:
+        # List 921: hana and spacetime kept writing conversations named for earlier launch folders.
+        account = self.root / "home/.claude"
+        _ = self.enterContext(patch.object(worktree_links, "config_dirs", return_value=[account]))
+        row = fixture_member("showrunner", name="placed")
+        launch = self.root / "launch"
+        earlier = account / "projects" / worktree_links.project_folder(self.root / "earlier")
+        transcript = earlier / f"{row.current_session}.jsonl"
+        transcript.parent.mkdir(parents=True)
+        _ = transcript.write_text("conversation")
+        place = cast(Callable[[staff.StaffRow, Path], None], getattr(restart, "_place_conversation"))
+
+        output = io.StringIO()
+        with redirect_stdout(output):
+            place(row, launch)
+
+        moved = account / "projects" / worktree_links.project_folder(launch) / transcript.name
+        self.assertEqual(moved.read_text(), "conversation")
+        self.assertIn("placed: conversation moved", output.getvalue())
+
+    def test_a_conflict_keeps_the_conversation_and_reports_it(self) -> None:
+        account = self.root / "home/.claude"
+        _ = self.enterContext(patch.object(worktree_links, "config_dirs", return_value=[account]))
+        row = fixture_member("showrunner", name="kept")
+        launch = self.root / "launch"
+        for folder in (self.root / "earlier", launch):
+            side = account / "projects" / worktree_links.project_folder(folder) / str(row.current_session) / "same.txt"
+            side.parent.mkdir(parents=True)
+            _ = side.write_text(str(folder))
+        transcript = account / "projects" / worktree_links.project_folder(self.root / "earlier") / f"{row.current_session}.jsonl"
+        _ = transcript.write_text("conversation")
+        place = cast(Callable[[staff.StaffRow, Path], None], getattr(restart, "_place_conversation"))
+
+        errors = io.StringIO()
+        with redirect_stderr(errors):
+            place(row, launch)
+
+        self.assertEqual(transcript.read_text(), "conversation")
+        self.assertIn("kept: restart anomaly: conversation file kept in place", errors.getvalue())

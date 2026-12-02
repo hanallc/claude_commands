@@ -109,7 +109,6 @@ READER_EXCEPTIONS: tuple[ReaderException, ...] = (
             ("scripts/lib/names.py", "config/names.toml"),
             ("scripts/lint/folder_audit.py", "config/rust_roots.txt"),
             ("scripts/lint/style_review.py", "config/review/style.md"),
-            ("scripts/mac_test/mac_gate.py", "config/mac_gate_modules.txt"),
             ("scripts/orphans/orphans.py", "config/orphans_expected.json"),
         )
     ),
@@ -237,6 +236,10 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
         "Limit the search for the nearest Claude process to six processes.",
     ),
     InternalLiteral(
+        "scripts/lib/prompt_ledger.py", "TAIL_BYTES",
+        "Read the last line of a month file from a fixed tail.",
+    ),
+    InternalLiteral(
         "scripts/lib/python_startup/sitecustomize.py", "_GATE_ANCESTOR_LIMIT",
         "Bound the gate ancestor scan during Python startup.",
     ),
@@ -257,12 +260,12 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
         "Claude Code caps relay requests at one Mi UTF-16 code units.",
     ),
     ExternalLiteral(
-        "scripts/notify/pushover.py", "TITLE_MAX",
-        "The Pushover Message API sets the title character limit.",
+        "scripts/notify/phone_footer.py", "MESSAGE_MAX",
+        "The Pushover Message API sets the message character limit.",
     ),
     ExternalLiteral(
-        "scripts/notify/pushover.py", "MESSAGE_MAX",
-        "The Pushover Message API sets the message character limit.",
+        "scripts/notify/pushover.py", "TITLE_MAX",
+        "The Pushover Message API sets the title character limit.",
     ),
     ExternalLiteral(
         "scripts/prioritize/strip_generated.py", "PACKET_DATA_LIMIT",
@@ -317,7 +320,6 @@ DATA_FILES: tuple[FileException, ...] = tuple(
         "config/settings-orders.json",
         "config/bake_textures_example.json",
         "config/rust_roots.txt",
-        "config/mac_gate_modules.txt",
         "config/acknowledgements.txt",
         "config/context_deferral_patterns.txt",
     )
@@ -377,7 +379,6 @@ KEY_FORM_KEYS: tuple[KeyException, ...] = tuple(
             "prefixes.verify-hold",
             "prefixes.verify-tree",
             "removal.path_templates.nates-macbook-pro-2023",
-            "roots.gate.nates-macbook-pro-2023",
         )),
         ("build_steps", "The build steps use hyphenated step names.", ExceptionLifetime.PERMANENT, (
             "about.between-steps",

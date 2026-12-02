@@ -2956,7 +2956,8 @@ def _write_move_progress(batch: MoveBatch, session: str, result: MoveResult | mo
                 reason = "No saved session was found."
                 failure_kind = moves.MoveFailureKind.NO_SAVED_SESSION
             elif isinstance(result, moves.MoveWaitingForRow):
-                reason = "Another operation held this row."
+                reason = moves.ROW_HELD_REASON
+                failure_kind = moves.MoveFailureKind.ROW_HELD
             else:
                 reason = result.reason
                 failure_kind = moves.refusal_failure_kind(reason)
@@ -2987,7 +2988,7 @@ def record_refused_hand_move(member: str, target: str, reason: str,
 
 
 def _alert_pending_moves(batch: MoveBatch, entries: Mapping[str, pane_record.PaneLaunch]) -> None:
-    from scripts.notify import pushover
+    from scripts.notify.phone_footer import phone_message_limit
     from scripts.notify.push_texts import render
 
     probes = {pane_launch.reference_id(entry) for entry in entries.values() if entry["environment"].get(PROBE_ENV) == "1"}
@@ -3016,7 +3017,7 @@ def _alert_pending_moves(batch: MoveBatch, entries: Mapping[str, pane_record.Pan
                   action=f"Retry pending moves on {machine} with `{moves.RETRY_COMMAND}`.",
                   body=f"These sessions did not finish their move {destination}: " + ", ".join(names) + ".")
     try:
-        needs_shorter_body = len(push.message) > pushover.phone_message_limit(push.sender, push.id)
+        needs_shorter_body = len(push.phone_message) > phone_message_limit(push.sender, push.id)
     except conf.Unusable:
         needs_shorter_body = False
     if needs_shorter_body:

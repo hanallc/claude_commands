@@ -1091,7 +1091,8 @@ verify_helper() {
         VERIFY_HELPER_STARTED=1
         local script="$VERIFY_START_DIR/verify_helper.py" input output
         [[ -f "$script" ]] || return 0
-        VERIFY_HELPER_LOCK="$(mktemp 2>/dev/null)" || return 0
+        # A restarted helper keeps the lock file of the stopped helper.
+        [[ -n "${VERIFY_HELPER_LOCK:-}" ]] || VERIFY_HELPER_LOCK="$(mktemp 2>/dev/null)" || return 0
         coproc VERIFY_CALLS { exec "$VERIFY_START_DIR/../lib/py" "$script" "$VERIFY_HELPER_LOCK"; } 2>/dev/null
         VERIFY_HELPER_PID=${VERIFY_CALLS_PID:-}
         input=${VERIFY_CALLS[1]:-}
@@ -1433,7 +1434,8 @@ run_step() {
     if [[ -n "${HOLD_WAIT_DIR:-}" && -s "$HOLD_WAIT_DIR/ssh-reservation" ]]; then
         release_wait_claim
     fi
-    local attempt status started ended step_log monitor=0 LINT_REPAIR_REUSED_GRANT=0
+    # The second attempt after a memory stop asks the queue for room and calm pressure (List 888).
+    local attempt status started ended step_log monitor=0 LINT_REPAIR_REUSED_GRANT=0 RUN_MEMORY_KILL_RETRY=0
     local STEP_WRITES_TREE=0
     local VERIFY_COPY_SOURCE="" VERIFY_COPY_TREE="" VERIFY_COPY_HEAD=""
     if [[ "${PLACEMENT_OUTCOME:-}" == unresolved ]] && buildlog_step_compiles "$@"; then
@@ -1497,6 +1499,7 @@ run_step() {
         started="$(date '+%Y-%m-%d %H:%M:%S %z')"
         monitor=0
         [[ $- != *m* ]] || monitor=1
+        # The step group stays in the caller's session for guardian cleanup.
         set -m
         RUN_STEP_PREVIOUS_JOB=${!:-}
         RUN_STEP_LAUNCHING=1
@@ -1606,6 +1609,7 @@ run_step() {
         echo "killed for memory: $*; retrying once" >&2
         : > "$step_log"
         attempt=2
+        RUN_MEMORY_KILL_RETRY=1
     done
 }
 
@@ -2419,6 +2423,19 @@ collect_hold_wait() {
     fi
 }
 
+# A signal to the verify process group also stops the helper, and a request that
+# the signal cuts leaves its reply for the next request. One new helper runs all
+# cleanup requests: a new Python process for each request made the exit slow.
+restart_verify_helper() {
+    if [[ -n "${VERIFY_HELPER_PID:-}" ]]; then
+        kill -KILL "$VERIFY_HELPER_PID" 2>/dev/null || true
+        wait "$VERIFY_HELPER_PID" 2>/dev/null || true
+    fi
+    exec 70>&- 71<&-
+    VERIFY_HELPER_INPUT="" VERIFY_HELPER_OUTPUT="" VERIFY_HELPER_PID="" VERIFY_HELPER_STARTED=0
+    verify_helper --start
+}
+
 interrupt_hold_wait() {
     local waiter_pid=$HOLD_WAITER_PID last_job_pid=${!:-}
     if [[ "${PLACEMENT_CLIENT_ACTIVE:-0}" == 1 ]]; then
@@ -2433,13 +2450,8 @@ interrupt_hold_wait() {
                 [[ $? == 3 ]] || printf 'verify.sh: process group helper failed for pid %s\n' "$waiter_pid" >&2
             }
         fi
-        # Stop the helper before cleanup makes another request.
-        if [[ -n "${VERIFY_HELPER_PID:-}" ]]; then
-            kill -TERM "$VERIFY_HELPER_PID" 2>/dev/null || true
-            VERIFY_HELPER_PID=""
-        fi
-        exec 70>&- 71<&-
-        VERIFY_HELPER_INPUT="" VERIFY_HELPER_OUTPUT=""
+        # The placement request keeps the helper busy, so cleanup needs a new helper.
+        restart_verify_helper
         PLACEMENT_CLIENT_ACTIVE=0
     elif [[ -n "$waiter_pid" ]]; then
         kill -TERM "$waiter_pid" 2>/dev/null || true
@@ -3521,6 +3533,7 @@ placement_once() {
     fi
     [[ "${LOCAL_ONLY:-0}" == 0 ]] || placement_args+=(--local-only --local-reason "$LOCAL_REASON")
     [[ "${STEP_WRITES_TREE:-0}" == 0 ]] || placement_args+=(--writes-tree)
+    [[ "${RUN_MEMORY_KILL_RETRY:-0}" == 0 ]] || placement_args+=(--memory-kill-retry)
     [[ "${MAC_ONLY:-0}" == 0 ]] || placement_args+=(--mac-only)
     if [[ -n "${BUILDLOG_FIRST_STEP_REQUEST:-}" ]]; then
         verify_helper "$BUILDLOG_MEM_ADMIT_SCRIPT" "${placement_args[@]}" \
@@ -3648,18 +3661,22 @@ wait_for_placement() {
         ) &
     fi
     HOLD_WAITER_PID=$!
-    wait "$HOLD_WAITER_PID" || true
+    local status=0
+    wait "$HOLD_WAITER_PID" || status=$?
     HOLD_WAITER_PID=""
+    return "$status"
 }
 
 wait_for_claim_recovery() {
+    local status=0
     (
         [[ -z "${VERIFY_EXIT_STDERR_FD:-}" ]] || close_verify_exit_stderr
         exec sleep "${BUILD_TARGETS_POLL_S:-15}"
     ) &
     HOLD_WAITER_PID=$!
-    wait "$HOLD_WAITER_PID" || true
+    wait "$HOLD_WAITER_PID" || status=$?
     HOLD_WAITER_PID=""
+    return "$status"
 }
 
 take_local_placement() {
@@ -3744,7 +3761,7 @@ route_test() {
                 PLACEMENT_TOKEN_CHECK_EPISODE=$PLACEMENT_EPISODE
                 continue
             fi
-            wait_for_placement
+            wait_for_placement || return $?
             continue
         fi
         (( placement_status == 0 )) || return "$placement_status"
@@ -3804,7 +3821,7 @@ route_test() {
                 while (( recovered == 78 )); do
                     recovered=0
                     verify_helper "$BUILD_TARGETS_SCRIPT" recover-reservation "${reservation_words[@]}" || recovered=$?
-                    if (( recovered == 78 )); then wait_for_claim_recovery; fi
+                    if (( recovered == 78 )); then wait_for_claim_recovery || return $?; fi
                 done
                 if (( recovered == 0 || recovered == 13 )); then
                     claim_status=$recovered
@@ -4214,6 +4231,8 @@ hold_interrupted() {
         if [[ "$MAC_ONLY" == 1 ]]; then signal_name=TERM; fi
         collect_child "$HOLD_WAITER_PID" "$signal_name"
     fi
+    # interrupt_hold_wait stops a placement request before it starts a new helper.
+    [[ "${PLACEMENT_CLIENT_ACTIVE:-0}" == 1 ]] || restart_verify_helper
     interrupt_hold_wait
     note_event interrupted "$SECONDS" 0 "" 0 "$code"
     exit "$code"
@@ -4549,7 +4568,15 @@ acquire_token() {
             token_wait_note still "$waited"
             noted=$waited
         fi
-        (( TOKEN_SUPERSEDED )) || sleep "$pause"
+        if (( ! TOKEN_SUPERSEDED )); then
+            sleep "$pause" || {
+                status=$?
+                if (( ! TOKEN_SUPERSEDED )); then
+                    token_wait_left
+                    return "$status"
+                fi
+            }
+        fi
     done
     phase_wait_finish token
     TOKEN_WAITER_PID=""
@@ -4576,10 +4603,8 @@ if [[ -n "${BOARD_DIR}" && -n "${BOARD_SLOT}" && -f "${BOARD_HELPER}" ]]; then
     supersede_older_waiters
 fi
 
-# Fork before starting each step. The child creates its own session, records
-# its group leader under the token guard, and only then starts the command.
-# This also covers the first instant of a step, when a killed verify cannot
-# leave a command that a periodic process scan has not found yet.
+# The guardian ends the step when the owner pipe closes. The owner forwards a stop signal to the step.
+# The workload records its group leader under the token guard before it starts the command.
 STEP_OWNER_PY='
 import fcntl
 import json
@@ -4589,15 +4614,13 @@ import signal
 import subprocess
 import sys
 
-lock = Path(sys.argv[1])
-holder = sys.argv[2]
-command = sys.argv[3:]
 wait_group = os.environ.pop("VERIFY_WAIT_STEP_GROUP", "") == "1"
 
 def shell_status(status: int) -> int:
     return status if status >= 0 else 128 - status
 
 with open(Path(os.environ["VERIFY_PROCESS_GROUP_LIB"]) / "package_root.py") as package_root: exec(package_root.read(), {"__file__": package_root.name})
+from scripts.lib import process_supervisor
 from scripts.lib.process_start import Started, process_start, process_start_format
 
 def identity(pid):
@@ -4606,51 +4629,43 @@ def identity(pid):
         raise RuntimeError("cannot read the step owner start")
     return result.start
 
-child = os.fork()
-if child:
-    def forward(signum, _frame):
+if sys.argv[1] == "--workload":
+    lock = Path(sys.argv[2])
+    holder = sys.argv[3]
+    command = sys.argv[4:]
+    with (lock.parent / "cargo.guard").open("a+") as guard:
+        fcntl.flock(guard, fcntl.LOCK_EX)
         try:
-            if (sent := subprocess.run([str(Path(os.environ["VERIFY_PROCESS_GROUP_LIB"]) / "py"), str(Path(os.environ["VERIFY_PROCESS_GROUP_LIB"]) / "process_group.py"), str(child), str(signum)], capture_output=True, text=True)).returncode: raise ProcessLookupError if sent.returncode == 3 else SystemExit("verify.sh: process group helper failed: " + " ".join(sent.stderr.splitlines()))
-        except ProcessLookupError:
-            # The child has not created its new group yet, or has exited.
-            try:
-                os.kill(child, signum)
-            except ProcessLookupError:
-                pass
+            recorded = (lock / "holder_pid").read_text()
+        except OSError:
+            recorded = ""
+        if recorded != holder:
+            lost_file = os.environ.get("VERIFY_TOKEN_LOST_FILE")
+            if lost_file:
+                Path(lost_file).write_text("lost")
+            print("verify.sh: lost the cargo token before its step started", file=sys.stderr)
+            sys.exit(125)
+        record = lock / f"owned.{os.getpid()}.tmp"
+        record.write_text(json.dumps({"group": os.getpid(), "start": identity(os.getpid()), "start_format": process_start_format()}))
+        os.replace(record, lock / "owned")
+        # The admission service uses the sidecar to tell that the guard allowed the step.
+        if sidecar := os.environ.pop("BUILDLOG_SCOPE_SIDECAR", ""):
+            Path(sidecar).write_text(os.environ["BUILDLOG_STEP_SCOPE"] + "\n")
+        fcntl.flock(guard, fcntl.LOCK_UN)
+    os.environ.pop("BUILDLOG_DEFER_SCOPE_SIDECAR", None)
+    sys.exit(shell_status(subprocess.call(command)))
 
+with process_supervisor.launch([sys.executable, "-I", "-S", "-c", os.environ["VERIFY_STEP_OWNER_SOURCE"],
+                                "--workload", *sys.argv[1:]]) as workload:
+    # A stop of the step group reaches the workload group, so the command can handle it.
     for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
-        signal.signal(signum, forward)
-    _, status = os.waitpid(child, 0)
+        signal.signal(signum, lambda signum, _frame: workload.send_group_signal(signum))
+    status = workload.wait()
     if wait_group:
+        # Wait inside the guardian scope: its cleanup would end the members that still run.
         from scripts.direct.verify_temp import wait_step_group
-        wait_step_group(child)
-    sys.exit(shell_status(os.waitstatus_to_exitcode(status)))
-
-os.setsid()
-with (lock.parent / "cargo.guard").open("a+") as guard:
-    fcntl.flock(guard, fcntl.LOCK_EX)
-    # A token released or reclaimed after the grant leaves no holder_pid,
-    # or a holder that recorded none: either way this run no longer holds it.
-    try:
-        recorded = (lock / "holder_pid").read_text()
-    except OSError:
-        recorded = ""
-    if recorded != holder:
-        lost_file = os.environ.get("VERIFY_TOKEN_LOST_FILE")
-        if lost_file:
-            Path(lost_file).write_text("lost")
-        print("verify.sh: lost the cargo token before its step started", file=sys.stderr)
-        sys.exit(125)
-    record = lock / f"owned.{os.getpid()}.tmp"
-    record.write_text(json.dumps({"group": os.getpid(), "start": identity(os.getpid()), "start_format": process_start_format()}))
-    os.replace(record, lock / "owned")
-    # The admission service uses the sidecar to tell that the guard allowed the step.
-    if sidecar := os.environ.pop("BUILDLOG_SCOPE_SIDECAR", ""):
-        Path(sidecar).write_text(os.environ["BUILDLOG_STEP_SCOPE"] + "\n")
-    fcntl.flock(guard, fcntl.LOCK_UN)
-
-os.environ.pop("BUILDLOG_DEFER_SCOPE_SIDECAR", None)
-sys.exit(shell_status(subprocess.call(command)))
+        wait_step_group(workload.pid)
+    sys.exit(shell_status(status))
 '
 
 # Preserve the shared invocation policy (including systemd scopes and its
@@ -4735,7 +4750,8 @@ buildlog_exec() {
         VERIFY_TOKEN_LOST_FILE="${HOLD_WAIT_DIR:+$HOLD_WAIT_DIR/token-lost}" \
             BUILDLOG_DEFER_SCOPE_SIDECAR=1 \
             VERIFY_WAIT_STEP_GROUP="${VERIFY_SESSION_TEMP_FD:+1}" \
-            VERIFY_PY_HELPER=STEP_OWNER_PY buildlog_exec_unowned env VERIFY_PROCESS_GROUP_LIB="$(dirname -- "${STEP_RECORD_SCRIPT:-$BOARD_HELPER}")/../lib" "$PY" -c "$STEP_OWNER_PY" \
+            VERIFY_PY_HELPER=STEP_OWNER_PY buildlog_exec_unowned env VERIFY_PROCESS_GROUP_LIB="$(dirname -- "${STEP_RECORD_SCRIPT:-$BOARD_HELPER}")/../lib" \
+                VERIFY_STEP_OWNER_SOURCE="$STEP_OWNER_PY" "$PY" -c "$STEP_OWNER_PY" \
                 "${BOARD_DIR}/locks/cargo.d" "$$" "$@" || step_status=$?
         stop_token_renewer
         return "$step_status"
@@ -5135,6 +5151,8 @@ verify_interrupted() {
     trap '' INT TERM HUP
     EXIT_STATUS=$((128 + $1))
     finish_verify_temp_allocation
+    # interrupt_hold_wait stops a placement request before it starts a new helper.
+    [[ "${PLACEMENT_CLIENT_ACTIVE:-0}" == 1 ]] || restart_verify_helper
     interrupt_hold_wait >&2
     stop_verify_step "$1"
     verify_cleanup interrupted >&2

@@ -338,12 +338,22 @@ try:
             margin_s = conf.read(repo / 'config' / 'cloud_gate.conf').number('result_margin_s')
             life_s = max(0.0, float(links['expires']) - time.time() - margin_s)
             history_s = float(links.get('gate_time_limit_s', 0))
-            gate = gate_runner.run_suites(repo, full=gate_request.get('full', False), machine=gate_runner.WholeMachine(timings),
+            recording = gate_request.get('record_used_reads') is True
+            if recording:
+                from scripts.test_times.module_run import RECORD_USED_READS
+                os.environ[RECORD_USED_READS] = '1'
+            gate = gate_runner.run_suites(repo, gate_runner.box_type_dirs(gate_request.get('type_dirs', ()),
+                                                                          gate_request.get('type_checker', '')),
+                                        full=gate_request.get('full', False), machine=gate_runner.WholeMachine(timings),
                                         suite_location=suite_location,
                                         time_limit=gate_runner.gate_record.GateTimeLimit(min(history_s, life_s) if history_s > 0 else life_s),
                                         module_time_limit_s=links['module_time_limit_s'],
                                         selected=gate_runner.SelectedModules(tuple(gate_request['modules'])),
                                         mode=gate_runner.SuiteMode(links['mode']))
+            if recording:
+                measured = [job.times for job in gate.jobs if isinstance(job.times, dict)]
+                print(f"used reads: recorded for {sum('used_reads' in times for times in measured)} "
+                      + f'of {len(measured)} modules', flush=True)
         else:
             gate = gate_runner.run_suites(repo, full=True, machine=gate_runner.WholeMachine(timings),
                                         suite_location=suite_location,
@@ -904,7 +914,7 @@ def encode_run(run: object) -> dict[str, object]:
         if isinstance(times, dict) and 'tests_run' in times:
             # The record carries the test times and read lists; natedev reads only the counts here.
             row['times'] = {key: value for key, value in cast(dict[str, object], times).items()
-                            if key not in ('config_reads', 'folder_scans', 'content_reads')} | {'tests': []}
+                            if key not in ('config_reads', 'folder_scans', 'content_reads', 'used_reads')} | {'tests': []}
         return row
 
     jobs = [encode_job(job) for job in run.jobs]

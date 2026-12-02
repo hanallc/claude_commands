@@ -49,7 +49,8 @@ Standalone named module tests use the same default targets as full gates.
 Direct gates can use natedev or `mac-linux`.
 The prepared gate wrappers can also use AWS when the queue grants an AWS assignment.
 Named module tests on `mac-linux` use `run.time_limit_seconds` for each module and the full run.
-The controller writes a gate record for a full-suite guest request in the `mac-linux` folder of Buildlog.
+The controller writes a gate record for a full or `--affected` guest run in the `mac-linux` folder of Buildlog.
+The record selection is `full` or `affected`, as on natedev. A named run writes no record.
 The record includes module times and Mac load at the start and end.
 A nested named gate reuses its live parent reservation on natedev.
 Copy wrappers apply this rule before target overrides.
@@ -60,8 +61,10 @@ A named-machine request is a `--targets` list, `BUILDLOG_GATE_TARGETS`, or a `ve
 The admission service reads the peer process from the socket and walks its parent chain to the first Claude session.
 The staff record of that session must have the kind `showrunner`.
 A detached run has no session on its chain. Its run record (`UNIT_DETACHED_RECORD`) names the staff row, and its supervisor must be on the chain.
-A Codex process on the chain, a unit or producer session, no session, or an unreadable staff record gets one refusal line.
+A Codex process on the chain, a unit or producer session, no session, or an unreadable staff record or session registry gets one refusal line.
+A failed read refuses only that request; the service keeps serving.
 The configured default needs no proof. `--mac` and `--local` are not named machines.
+`mac_queue_run.py` sends each Mac command as the Mac queue route (`--mac-queue`), also from a timer. The route pins the command to the Mac target. List 845 lets it pass with no showrunner only when the caller's cgroup is `claude-nightly.service` and the service finds the installed `mac_queue_run.py` on the caller's process chain. A session process is never in that cgroup, so a unit's Mac queue run still needs a showrunner. The flag alone proves nothing, and a `verify.sh --target mac` pin is still a named machine.
 Checkpoint gates and batch probes pass no target names; `copies.py gate-step` selects the configured default.
 A gate that does not request placement uses natedev.
 The gate uses `ANY_ELIGIBLE_TARGET` with the candidates in its requested list.
@@ -130,12 +133,14 @@ The retained remote helpers remain unreachable from these three commands.
 Both accept `--keep PID` and require `--release-eta HH:MM --zone IANA`.
 The dated form `YYYY-MM-DDTHH:MM` permits a later date in that zone.
 The release time must be in the future.
-Both keep the target held until explicit release.
+Both keep the target held until the release time or an earlier release.
 A holder file uses its holder's fixed staff ID.
 Its `release_eta` stores the release instant; old `"unknown"` values remain readable.
-At that instant, status shows `release overdue since HH:MM <zone>`.
-The enforcer sends the holder one overdue message and keeps the hold in force.
-The holder releases the hold or repeats clear or drain with a later ETA.
+At that instant, the enforcer releases the hold and sends the holder one message (List 288).
+The user gets no message for a hold that ends.
+The holder can release the hold earlier, or repeat clear or drain with a later ETA to extend it.
+Under the release lock, the enforcer reads the holder file again, so an extended hold stays.
+If the enforcer does not run, status shows `release overdue since HH:MM <zone>`.
 `HolderIdentity.name` supplies the current display name.
 An explicit holder outside staff keeps its given key.
 Without `--holder`, the caller's native session must resolve to a staff member.
@@ -502,7 +507,8 @@ clones, mktemp folders, scratchpad clones, scratch.py folders, other `/tmp`,
 Real budget and floor takes write one `sweep_trim` build-log row per affected
 target through `record.sweep_trim`. It records the host, absolute `folder`, UTC
 `at`, confirmed `bytes_freed`, `extent` (`whole` or `partial`) and `cause`
-(`budget take` or `floor take`). `whole` means none of the scanned build units
+(`budget take` or `floor take`). Mac session and mirror removals also write the causes
+`abandoned session` and `mirror removal`; the natedev readers skip them. `whole` means none of the scanned build units
 or incremental directories remain. Only successful last-link unlinks count as
 freed bytes; artifacts still linked from a clone free nothing. The floor writes
 the row before releasing the target's locks. Orphan cleanup alone writes no

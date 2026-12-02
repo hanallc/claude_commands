@@ -23,7 +23,8 @@ from urllib.parse import urlsplit
 from unittest.mock import patch
 
 from scripts.lib import conf
-from scripts.lib.process_group import group_leader_has_exited, stop_process_group
+from scripts.lib.process_group import STOP_WAIT_SECONDS
+from scripts.lib.process_supervisor import ManagedProcess, launch
 from scripts.lib.socket_test_support import (BROWSER_PREFIX, ShortSocketDirectory, browser_socket_variables,
                                              short_socket_directory)
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -32,13 +33,12 @@ from scripts.review_links import console
 
 
 def start_pipe_chrome(command: list[str], log: BinaryIO, environment: Mapping[str, str]
-                      ) -> tuple[subprocess.Popen[bytes], ShortSocketDirectory]:
+                      ) -> tuple[ManagedProcess[bytes], ShortSocketDirectory]:
     """Start Chrome on its debugging pipe with its sockets in a short private folder."""
     sockets = short_socket_directory(BROWSER_PREFIX)
     try:
-        process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, bufsize=0,
-                                   env={**environment, **browser_socket_variables(sockets.name)},
-                                   start_new_session=True)
+        process = launch(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, bufsize=0,
+                         env={**environment, **browser_socket_variables(sockets.name)})
     except BaseException:
         sockets.cleanup()
         raise
@@ -63,7 +63,7 @@ def browser_stall_text(problem: str, method: str, waited: float, process_state: 
     return f"{problem} (last command {method}, waited {waited:.1f} s, {process_state}; {pressure_text()})"
 
 
-def chrome_stall_text(process: subprocess.Popen[bytes], method: str, started: float) -> str:
+def chrome_stall_text(process: ManagedProcess[bytes], method: str, started: float) -> str:
     """Give the Chrome did not answer text for a pipe Chrome that stopped answering a command."""
     returncode = process.poll()
     state = f"Chrome pid {process.pid} alive" if returncode is None else f"Chrome pid {process.pid} exited {returncode}"
@@ -71,14 +71,14 @@ def chrome_stall_text(process: subprocess.Popen[bytes], method: str, started: fl
 
 
 class Browser:
-    def __init__(self, process: subprocess.Popen[bytes], sockets: ShortSocketDirectory | None = None) -> None:
-        self.process: subprocess.Popen[bytes] = process
+    def __init__(self, process: ManagedProcess[bytes], sockets: ShortSocketDirectory | None = None) -> None:
+        self.process: ManagedProcess[bytes] = process
         self.closed: bool = False
         self.resources: ExitStack = ExitStack()
         # The process stops before its socket folder goes.
         if sockets is not None:
             _ = self.resources.callback(sockets.cleanup)
-        _ = self.resources.callback(stop_process_group, process)
+        _ = self.resources.callback(process.stop, STOP_WAIT_SECONDS)
 
     def close(self) -> None:
         if not self.closed:
@@ -304,6 +304,20 @@ class Chrome(Browser):
             return subprocess.CompletedProcess(destination, 0, str(result.get("value", "")), "")
 
 
+def marionette_port(root: Path, process: ManagedProcess[bytes], deadline: float) -> int:
+    """Wait for Firefox to write its Marionette port in the profile under root, and return the port.
+
+    Firefox opens MarionetteActivePort with O_TRUNC and then writes the port in one write call.
+    A read between the two calls gets an empty file, so the wait is for the port text, not for the file.
+    """
+    port_file = root / "firefox" / "MarionetteActivePort"
+    while not (text := port_file.read_text() if port_file.exists() else ""):
+        if process.poll() is not None or time.monotonic() >= deadline:
+            raise RuntimeError((root / "firefox.log").read_text(errors="replace"))
+        time.sleep(0.02)
+    return int(text)
+
+
 class Firefox(Browser):
     """Keep Firefox open and control its private profile through Marionette."""
 
@@ -313,19 +327,13 @@ class Firefox(Browser):
         _ = (profile / "user.js").write_text(
             FIREFOX_TEST_PREFS + 'user_pref("browser.sessionhistory.max_total_viewers", 0);\n')
         with (root / "firefox.log").open("wb") as log:
-            process = subprocess.Popen(
+            process = launch(
                 ["firefox", "--headless", "--no-remote", "--profile", str(profile),
                  "--marionette", "--remote-allow-system-access", "about:blank"],
-                stdout=log, stderr=log, start_new_session=True)
+                stdout=log, stderr=log)
         super().__init__(process)
         with self.stop_on_error():
-            port_file = profile / "MarionetteActivePort"
-            deadline = time.monotonic() + (30 if timeout is None else timeout)
-            while not port_file.exists():
-                if group_leader_has_exited(process) or time.monotonic() >= deadline:
-                    raise RuntimeError((root / "firefox.log").read_text(errors="replace"))
-                time.sleep(0.02)
-            address = ("127.0.0.1", int(port_file.read_text()))
+            address = ("127.0.0.1", marionette_port(root, process, time.monotonic() + (30 if timeout is None else timeout)))
             self.connection: socket.socket = self.resources.enter_context(
                 socket.create_connection(address, timeout=45 if timeout is None else timeout))
             self.stream: BinaryIO = self.resources.enter_context(self.connection.makefile("rb"))
@@ -444,19 +452,13 @@ class MarionetteFirefox(Browser):
         _ = (profile / "user.js").write_text(
             FIREFOX_TEST_PREFS + 'user_pref("browser.sessionhistory.max_total_viewers", 0);\n')
         with (root / "firefox.log").open("wb") as log:
-            process = subprocess.Popen(
+            process = launch(
                 ["firefox", "--headless", "--no-remote", "--profile", str(profile),
                  "--marionette", "--remote-allow-system-access", "about:blank"],
-                stdout=log, stderr=log, env=shared_browser_environment(), start_new_session=True)
+                stdout=log, stderr=log, env=shared_browser_environment())
         super().__init__(process)
         with self.stop_on_error():
-            port_file = profile / "MarionetteActivePort"
-            deadline = time.monotonic() + 30
-            while not port_file.exists():
-                if group_leader_has_exited(process) or time.monotonic() >= deadline:
-                    raise RuntimeError((root / "firefox.log").read_text(errors="replace"))
-                time.sleep(0.02)
-            address = ("127.0.0.1", int(port_file.read_text()))
+            address = ("127.0.0.1", marionette_port(root, process, time.monotonic() + 30))
             self.connection: socket.socket = self.resources.enter_context(socket.create_connection(address, timeout=45))
             self.stream: BinaryIO = self.resources.enter_context(self.connection.makefile("rb"))
             _ = self.read()
@@ -580,7 +582,7 @@ def _close_shared_firefox(browser: MarionetteFirefox, root: Path) -> None:
 def shared_firefox() -> MarionetteFirefox:
     """Return the shared Firefox; start it on first use and again after a failure closed it."""
     browser = _SharedFirefox.browser
-    if browser is not None and not browser.closed and not group_leader_has_exited(browser.process):
+    if browser is not None and not browser.closed and browser.process.poll() is None:
         return browser
     if browser is not None:
         browser.close()
@@ -691,7 +693,7 @@ def chrome_page_dom(chrome: str, destination: str, window_size: tuple[int, int] 
     """Load one page in the module's Chrome for these arguments; start it on first use and again after it stopped."""
     key = (chrome, *arguments)
     browser = _SharedPageChrome.browsers.get(key)
-    if browser is not None and (browser.closed or group_leader_has_exited(browser.process)):
+    if browser is not None and (browser.closed or browser.process.poll() is not None):
         browser.close()
         browser = None
     if browser is None:
@@ -720,7 +722,7 @@ def shared_chrome(case: unittest.TestCase) -> Chrome:
     storage and emulation, so a test sees no state of an earlier test.
     """
     browser = _SharedChrome.browser
-    if browser is not None and (browser.closed or group_leader_has_exited(browser.process)):
+    if browser is not None and (browser.closed or browser.process.poll() is not None):
         browser.close()
         browser = None
     if browser is None:
@@ -848,6 +850,11 @@ def firefox_probe_results(page: bytes, *, window_size: tuple[int, int] | None = 
                 self.send_header("Content-Type", "application/json")
                 self.end_headers()
                 _ = self.wfile.write(body)
+                return
+            if not payload:
+                # A page can send an empty keepalive POST on pagehide; it is not a probe result.
+                self.send_response(204)
+                self.end_headers()
                 return
             results.append(cast(list[str], json.loads(payload)))
             complete.set()

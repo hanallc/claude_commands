@@ -66,35 +66,6 @@ class Standby(NamedTuple):
     permanent: bool = False
 
 
-class StandardLaunch(NamedTuple):
-    pass
-
-
-class ProfiledLaunch(NamedTuple):
-    """A unit that runs outside its worktree, with flags of its own and one more line of duty."""
-
-    cwd: Path
-    flags: tuple[str, ...]
-    duty: str
-
-
-LaunchProfile = StandardLaunch | ProfiledLaunch
-
-
-def launch_profile(responsibilities: tuple[str, ...]) -> LaunchProfile:
-    """The nightly-review unit reads every repository from ~/rust under its own read-only settings."""
-    if "nightly-review" not in responsibilities:
-        return StandardLaunch()
-    home = Path.home()
-    return ProfiledLaunch(
-        home / "rust",
-        ("--add-dir", "/etc/nixos", "--add-dir", str(home / ".claude"),
-         "--settings", str(SCRIPTS / "nightly_review" / "settings.json")),
-        "You run read-only from ~/rust; your worktree holds no work. Each night the nightly timer sends you "
-        + "the night's review: follow ~/.claude/commands/nightly_review.md for the night and modes it names.",
-    )
-
-
 class NewSession(NamedTuple):
     pass
 
@@ -208,21 +179,15 @@ class UnitLaunchConfiguration:
         return "brief" if isinstance(self.plan, BriefGiven) else self.plan_cell
 
     @property
-    def profile(self) -> LaunchProfile:
-        return launch_profile(self.responsibilities)
-
-    @property
     def unit_id(self) -> str:
         raise NotImplementedError
 
     @property
     def session_cwd(self) -> Path:
-        """Where the session runs: a resumed one where its transcript lives, a new one in the worktree
-        or where its launch profile names."""
+        """Where the session runs: a resumed one where its transcript lives, a new one in the worktree."""
         if isinstance(self.session, ResumedSession):
             return self.session.cwd
-        profile = self.profile
-        return profile.cwd if isinstance(profile, ProfiledLaunch) else self.worktree
+        return self.worktree
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -831,10 +796,8 @@ def prompt_for(request: UnitLaunch) -> str:
                   f"~/.claude/scripts/production/showrunners.py address {production.name}` prints (look it up "
                   "before each message: it changes when the showrunner restarts)")
     if isinstance(request.plan, Standby):
-        profile = request.profile
         kept = " You are permanent: wrap never retires you." if request.plan.permanent else ""
-        place = (f" {profile.duty} Do nothing until it or the showrunner sends you work." if isinstance(profile, ProfiledLaunch)
-                 else f" Work only in your worktree {request.worktree}, branch {request.branch}. "
+        place = (f" Work only in your worktree {request.worktree}, branch {request.branch}. "
                  + "Do nothing until the showrunner sends you work.")
         prompt = (f"You are {request.identity.unit} in production {production.name} (doc {doc}), under "
                   f"{showrunner}, on standby.{kept}{place}")
@@ -918,9 +881,7 @@ def launch_session(
     environment = configuration.environment(environment)
     saved_name = request.identity.session
     session_name = LaunchNames.read().name(session_id, saved_name)
-    profile = request.profile
-    flags = profile.flags if isinstance(profile, ProfiledLaunch) else ("--settings", '{"disableAgentView": true}')
-    arguments.extend(["--remote-control", session_name, "-n", session_name, *flags])
+    arguments.extend(["--remote-control", session_name, "-n", session_name, "--settings", '{"disableAgentView": true}'])
     timeout_ms = int(request.timeout * 1000)
     pending = opening_record(request.production, request.unit_id)
     pending.parent.mkdir(parents=True, exist_ok=True)

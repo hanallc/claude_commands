@@ -144,7 +144,6 @@ TEST_CONFIG_DEFAULTS = {
         "patterns.legacy-stable={purpose}\n"
         "repo_word.claude_commands=claude\n"
         "roots.gate=/dev/shm\n"
-        "roots.gate.nates-macbook-pro-2023=/private/tmp\n"
         "roots.copies=/tmp/claude/copies\n"
         "roots.session.natedev=/session\n"
         "removal.path_templates.natedev=/build/<repo>/<unit>/<short> /build/<repo>/<unit>/<number> /build/<repo>/ci/<number> /build/<repo>/<unit> /build/<repo> /build/<repo>/main\n"
@@ -639,12 +638,8 @@ TEST_CONFIG_DEFAULTS = {
     ),
     "nightly_review.conf": (
         "state_folder=nightly-review\n"
-        "review_modes=config rust messages\n"
         "note_path=~/rust/hanadocs/nightly improvement list.md\n"
-        "primary_showrunner_name=natedev\n"
-        "sessions_directory=~/.claude/sessions\n"
         "state_directory=~/.local/state\n"
-        "command_path=~/.claude/commands/nightly_review.md\n"
     ),
     "nix_env.conf": (
         "command_timeout_seconds=30\n"
@@ -820,6 +815,8 @@ TEST_CONFIG_DEFAULTS = {
     ),
     "style_reader.conf": (
         "reader=rust\n"
+        "selection=python\n"
+        "membership=python\n"
         "minimum_version=0.1.0\n"
     ),
     "test_times.conf": (
