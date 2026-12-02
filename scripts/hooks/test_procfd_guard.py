@@ -98,6 +98,20 @@ class ProcFdGuardTests(unittest.TestCase):
                 self.assert_refused(f"{program} -e '{path}' < {path}", program, path)
         self.assert_refused(f"grep x --label -e {path}", "grep", path)
 
+    def test_checks_values_in_grep_short_option_clusters(self) -> None:
+        path = "/proc/123/fd/4"
+        for command in (f"grep -rn -e {path} .", f"grep -rne{path} .",
+                        f"grep -nm 1 -e {path} .", f"grep -nm1 -e {path} .",
+                        f"rg -nrformat -e {path} .", f"ugrep -ng '*.txt' -e {path} ."):
+            with self.subTest(command=command):
+                self.assertEqual(self.run_hook(command), "")
+        for program in ("grep", "ugrep", "rg"):
+            with self.subTest(program=program):
+                self.assert_refused(f"{program} -Ff{path} x", program, path)
+                self.assert_refused(f"{program} -Ff {path} x", program, path)
+        self.assert_refused(f"grep -rn -e pat {path}", "grep", path)
+        self.assert_refused(f"rg -e pat -nr '-e' {path}", "rg", path)
+
     def test_refuses_head(self) -> None:
         self.assert_refused("head -c 10 /proc/*/fd/7", "head", "/proc/*/fd/7")
 

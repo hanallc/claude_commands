@@ -35,9 +35,14 @@ ENV_SPLIT_OPTION = re.compile(r"(?:-[iv]*S(?P<short>.+)?|--split-string(?:=(?P<l
 SHELL_SYNTAX = frozenset(";|&()<>\n$`#")
 SAFE_PROGRAMS = frozenset({"ls", "readlink", "realpath", "stat"})
 GREP_PROGRAMS = frozenset({"grep", "egrep", "fgrep", "ugrep", "rg"})
-GREP_FLAGS = re.compile(
-    r"-[EFHILPcilnoqsuvwxz]+|--(?:fixed-strings|ignore-case|invert-match|line-number|quiet|word-regexp)",
-)
+GREP_SHORT_VALUE_OPTIONS = {
+    "grep": "ABCDdefm",
+    "ugrep": "ABCDJKMNOdefgmt?",
+    "rg": "ABCEMTdefgjmrt",
+}
+GREP_LONG_FLAGS = frozenset({
+    "--fixed-strings", "--ignore-case", "--invert-match", "--line-number", "--quiet", "--word-regexp",
+})
 UNSAFE_FIND_ACTIONS = frozenset({"-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprintf", "-fls"})
 KNOWN_READERS = GREP_PROGRAMS | frozenset({
     "cat", "head", "tail", "less", "more", "strings",
@@ -133,25 +138,35 @@ def command_words(words: list[str]) -> list[str]:
     return []
 
 
-def grep_file_words(arguments: list[str]) -> Iterator[str]:
-    """Skip explicit pattern values when the option is clear."""
+def grep_file_words(program: str, arguments: list[str]) -> Iterator[str]:
+    """Skip explicit pattern values and keep file operands."""
+    value_options = GREP_SHORT_VALUE_OPTIONS.get(program, GREP_SHORT_VALUE_OPTIONS["grep"])
     words = iter(arguments)
     for word in words:
-        if word in {"-e", "--regexp"}:
-            _ = next(words, "")
-        elif word.startswith(("-e", "--regexp=")):
+        if word.startswith("--"):
+            option, equals, value = word.partition("=")
+            if option in {"--regexp", "--file"}:
+                value = value if equals else next(words, "")
+                if option == "--file":
+                    yield value
+            else:
+                yield word
+                # An unknown long option can take the next word as its value.
+                if word == "--" or (not equals and option not in GREP_LONG_FLAGS):
+                    yield from words
+                    return
             continue
-        elif word in {"-f", "--file"}:
-            yield next(words, "")
-        elif word.startswith("-f/"):
-            yield word[2:]
+        if not word.startswith("-"):
+            yield word
+            continue
+        for index, option in enumerate(word[1:], start=2):
+            if option in value_options:
+                value = word[index:] or next(words, "")
+                if option != "e":
+                    yield value
+                break
         else:
             yield word
-            # An unknown option can take the next word as its value.
-            if word == "--" or (word.startswith("-") and word != "-" and "=" not in word
-                                and GREP_FLAGS.fullmatch(word) is None):
-                yield from words
-                return
 
 
 def read_in_command(words: list[str], redirects: tuple[tuple[str, str], ...] = ()) -> Iterator[ProcFdRead]:
@@ -177,7 +192,7 @@ def read_in_command(words: list[str], redirects: tuple[tuple[str, str], ...] = (
                 yield ProcFdRead(program, path)
         if UNSAFE_FIND_ACTIONS.isdisjoint(arguments):
             return
-    operands = grep_file_words(arguments) if program in GREP_PROGRAMS else iter(arguments)
+    operands = grep_file_words(program, arguments) if program in GREP_PROGRAMS else iter(arguments)
     for word in [*operands, *(path for _, path in targets)]:
         path = word if word.startswith("/") else word.partition("=")[2]
         if is_proc_fd(path):
