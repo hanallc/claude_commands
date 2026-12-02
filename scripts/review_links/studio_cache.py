@@ -211,12 +211,17 @@ class StudioPage:
 @dataclass
 class _QuerySlot:
     read_at: float
+    read_sequence: int = 0
     page: StudioPage | None = None
     rendering: Future[StudioPage] | None = None
 
 
 # The query of the Studio page that opens without filters.
 START_QUERY = ""
+
+# The Dec 2 journal peaked at 83 distinct read queries in a rolling hour.
+# Keep space for that peak, the start query and 12 more queries.
+MAX_QUERY_SLOTS = 96
 
 
 def clock_seconds() -> float:
@@ -239,6 +244,7 @@ class StudioPageCache:
     # The live console writes one line for each render: its count, query, seconds, CPU seconds and cause (List 1104).
     report: Callable[[str], None] | None = field(default=None, kw_only=True)
     _renders: int = field(default=0, init=False)
+    _read_sequence: int = field(default=0, init=False)
     _slots: dict[str, _QuerySlot] = field(default_factory=dict, init=False)
     _lock: threading.Lock = field(default_factory=threading.Lock, init=False)
     _stop: threading.Event = field(default_factory=threading.Event, init=False)
@@ -261,15 +267,30 @@ class StudioPageCache:
     def read(self, query: str) -> StudioPage:
         """Return a current page. A write to a file that the render read makes the next read render again."""
         with self._lock:
-            self._slots.setdefault(query, _QuerySlot(time.monotonic())).read_at = time.monotonic()
-        return self._page(query, "read")
+            slot = self._slot(query)
+            self._read_sequence += 1
+            slot.read_sequence = self._read_sequence
+            slot.read_at = time.monotonic()
+        return self._page(query, slot, "read")
+
+    def _slot(self, query: str) -> _QuerySlot:
+        """Get or add a slot while the caller holds the lock."""
+        if (slot := self._slots.get(query)) is not None:
+            return slot
+        if len(self._slots) >= MAX_QUERY_SLOTS:
+            oldest = min((key for key in self._slots if key != START_QUERY),
+                         key=lambda key: self._slots[key].read_sequence)
+            del self._slots[oldest]
+        slot = _QuerySlot(time.monotonic())
+        self._slots[query] = slot
+        return slot
 
     def current(self, page: StudioPage) -> bool:
         """A page is current while its inputs and the stamps of the files it read stay the same."""
         return page.inputs.same(self.inputs()) and all(
             record_store.file_stamp(path) == stamp for path, stamp in page.stamps.items())
 
-    def _page(self, query: str, cause: str) -> StudioPage:
+    def _page(self, query: str, slot: _QuerySlot, cause: str) -> StudioPage:
         """Serve a current page, wait for a render in progress, or render. Each page is checked once.
 
         A background render of a current page does not hold back a read: the read gets the kept page.
@@ -277,7 +298,6 @@ class StudioPageCache:
         checked: StudioPage | None = None
         while True:
             with self._lock:
-                slot = self._slots.setdefault(query, _QuerySlot(time.monotonic()))
                 kept, pending = slot.page, slot.rendering
             if kept is not None and kept is not checked:
                 if self.current(kept):
@@ -291,6 +311,9 @@ class StudioPageCache:
                 continue
             owned: Future[StudioPage] = Future()
             with self._lock:
+                # A warm pass can still hold a slot after a read drops it.
+                if cause == "change" and kept is not None and self._slots.get(query) is not slot:
+                    return kept
                 claimed = slot.rendering is None and slot.page is kept
                 if claimed:
                     slot.rendering = owned
@@ -350,7 +373,7 @@ class StudioPageCache:
                 if first:
                     first = False
                     with self._lock:
-                        _ = self._slots.setdefault(START_QUERY, _QuerySlot(time.monotonic()))
+                        _ = self._slot(START_QUERY)
                 self._warm_once()
                 last_failure = ''
             except Exception as error:
@@ -372,18 +395,18 @@ class StudioPageCache:
                           if query != START_QUERY and now - slot.read_at > window and slot.rendering is None]:
                 del self._slots[query]
             # A read query without a page failed its last read, and its next read tries again.
-            pages = [(query, slot.page) for query, slot in self._slots.items()
+            pages = [(query, slot, slot.page) for query, slot in self._slots.items()
                      if slot.rendering is None and (slot.page is not None or query == START_QUERY)]
-        for query, page in pages:
+        for query, slot, page in pages:
             if self._stop.is_set():
                 return
             if page is None:
                 # A failed start render tries again at the clock age, not on each pass.
                 if time.monotonic() - self._start_tried >= clock:
                     self._start_tried = time.monotonic()
-                    _ = self._page(query, "start")
+                    _ = self._page(query, slot, "start")
             elif not self.current(page):
-                _ = self._page(query, "change")
+                _ = self._page(query, slot, "change")
             # Start early enough that the new page is ready when the kept page reaches its clock age.
             elif time.monotonic() - page.rendered_at + page.render_seconds + self.interval > clock:
                 self._render_again(query, page)
