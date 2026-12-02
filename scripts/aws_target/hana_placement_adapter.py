@@ -638,25 +638,31 @@ def read_gpu_evidence(transport: HanaGpuNextestTransport, key: placement.HostEvi
     paths = claim_state.state_paths(destination.target)
     adopted: list[placement.AdoptedProviderClaim] = []
     cleanup: list[placement.RetainedCleanupClaim] = []
+    reconcile_trials: set[str] = set()
     with claim_state.locked(paths.lock):
         for held in claim_state.read_claims(paths):
             record = held.record
             running = process_start.process_start(record['pid'])
-            if (not isinstance(running, process_start.Unreadable)
-                    and running != process_start.Started(record['proc_start'])
-                    and (not record.get('cleanup_pending') or gpu_size_trial.assigned_gpu_cleanup_confirmed(record['claim_id']))):
+            holder_ended = (not isinstance(running, process_start.Unreadable)
+                            and running != process_start.Started(record['proc_start']))
+            cleanup_pending = record.get('cleanup_pending')
+            if holder_ended and (not cleanup_pending or gpu_size_trial.assigned_gpu_cleanup_confirmed(record['claim_id'])):
                 held.path.unlink()
                 continue
             reference = placement.ProviderClaimReference('ssh', destination.target, held.scope,
                 record['claim_id'], record['episode'], record['attempt'])
-            if record.get('cleanup_pending'):
+            if cleanup_pending:
                 cleanup.append(placement.RetainedCleanupClaim(reference, 'Hana GPU cleanup is pending'))
+                if holder_ended:
+                    reconcile_trials.add(record['claim_id'])
             elif 'remote_host' in record:
                 sid = record['submitting_session']
                 adopted.append(placement.AdoptedProviderClaim(reference,
                     placement.ClaimHolderIdentity(store.host_name(), record['pid'], record['proc_start']),
                     OwningSession(sid) if sid else NoOwningSession(), record['remote_host'],
                     record.get('instance_generation', '')))
+    for trial in reconcile_trials:
+        gpu_size_trial.request_assigned_gpu_cleanup(trial)
     if isinstance(policy, placement.AllowedHost):
         if not isinstance(mac_test.blocking_claim_block(paths, request.constraints.session), mac_test.NoMacBlock):
             policy = placement.TemporaryExclusion('blocked')

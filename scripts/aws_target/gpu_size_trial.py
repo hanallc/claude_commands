@@ -1314,6 +1314,13 @@ def assigned_gpu_cleanup_pending(trial: str) -> bool:
                    for held in claim_state.read_claims(paths))
 
 
+def _read_assigned_gpu_bookings(directory: Path, trial: str) -> tuple[ledger.GateReservation, ...]:
+    with (directory / 'gpu-size-trial/controller.lock').open('rb') as lock:
+        fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        return tuple(row for row in ledger.CostLedger(directory).read_snapshot().gate_reservations
+                     if isinstance(row.trial, ledger.GateTrialBudget) and row.trial.trial_id == trial)
+
+
 def assigned_gpu_cleanup_confirmed(trial: str) -> bool:
     """Read the exact trial's cleanup evidence without waiting for the worker."""
     if not re.fullmatch(r'[0-9a-f]{32}', trial):
@@ -1326,13 +1333,27 @@ def assigned_gpu_cleanup_confirmed(trial: str) -> bool:
 
     directory = target_config.ssh_target_state_directory('aws')
     try:
-        with (directory / 'gpu-size-trial/controller.lock').open('rb') as lock:
-            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
-            rows = [row for row in ledger.CostLedger(directory).read_snapshot().gate_reservations
-                    if isinstance(row.trial, ledger.GateTrialBudget) and row.trial.trial_id == trial]
-            return bool(rows) and all(not ledger.gate_is_open(row) for row in rows)
+        rows = _read_assigned_gpu_bookings(directory, trial)
+        return bool(rows) and all(not ledger.gate_is_open(row) for row in rows)
     except (OSError, ValueError):
         return False
+
+
+def request_assigned_gpu_cleanup(trial: str) -> None:
+    """Request reconciliation for a retained GPU claim without waiting for cleanup."""
+    try:
+        directory = target_config.ssh_target_state_directory('aws')
+        rows = _read_assigned_gpu_bookings(directory, trial)
+        now = int(time.time())
+        if not any(cloud_gate.cleanup_due(row, now) for row in rows):
+            return
+    except (OSError, ValueError, RuntimeError):
+        return
+    try:
+        cloud_gate.start_reconcile_service(cloud_gate.reconcile_command(directory, start_only=True),
+            cloud_gate.settings().number('api_timeout_s'), existing_unit='cloud-gate-reconcile')
+    except (OSError, ValueError, RuntimeError, KeyError, TypeError, ArithmeticError, subprocess.SubprocessError) as error:
+        cloud_gate.warn_reconcile_start_once(trial, error)
 
 
 def stop_assigned_gpu_service(trial: str) -> int:
