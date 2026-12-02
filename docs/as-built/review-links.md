@@ -3569,6 +3569,7 @@ One staff id receives one message if it serves both roles.
 The server resolves each recipient to its current session at each try.
 The send uses `delivery_tries` and `delivery_pause_seconds` from `config/review_links.conf`.
 An answer message gives the verdict and any feedback.
+**Send Feedback** asks the recipients to show the user a new picture unless the feedback asks them to skip it.
 For a current picture it also gives the image links, the title, the look-for points, the subject, and the delete command.
 The question message also includes the title and the look-for points.
 For a removed picture it gives the picture id.
