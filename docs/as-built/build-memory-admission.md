@@ -1695,6 +1695,7 @@ The execution guard still checks the token owner before cargo starts.
 The client reports the retry interval once when a connection fails.
 A successful connection resets that interval.
 At the limit, the client exits with status 2, and verify starts no cargo.
+The client writes one line to the shared limit record when the configured `unreachable_limit_seconds` stops or refuses work.
 
 Cancellation, a hold, and departure for the Mac release the token.
 A later local attempt takes the token again after its next grant.

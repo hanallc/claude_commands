@@ -38,7 +38,7 @@ from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
 from scripts.production import staff
 from scripts.production.staff_test_support import fixture_member, fixture_worker, fixture_runtime_id, isolated_staff_file
 from typing import cast, override
-from scripts.lib import conf
+from scripts.lib import conf, limit_stops
 from scripts.build_queue import admission_client as client, admission_protocol as wire
 from scripts.build_queue import queue_place as shell_place
 from scripts.build_targets import target_config
@@ -2454,13 +2454,27 @@ print("placement image", flush=True)
             self.assertEqual(output.getvalue().count("admission service unavailable:"), 2)
 
     def test_unreachable_limit_stops_missing_and_refused_connections(self) -> None:
-        for error in (FileNotFoundError(), ConnectionRefusedError()):
-            with self.subTest(error=type(error).__name__), AdmissionFixture() as fixture:
+        for error, timing in ((FileNotFoundError(), "configured"), (ConnectionRefusedError(), "configured"),
+                              (ConnectionRefusedError(), "protocol")):
+            with self.subTest(error=type(error).__name__, timing=timing), AdmissionFixture() as fixture:
                 fixture.configure(reconnect_seconds=3, unreachable_limit_seconds=5)
+                if timing == "protocol":
+                    service_request = fixture.service_request()
+                    _ = self.use_transport(fixture, *(Exchange(connect_error=error) for _ in range(151)))
+                    with (redirect_stderr(io.StringIO()), mock.patch.object(limit_stops, "record") as stop):
+                        result = client.service_admit(service_request, lambda _wait: None)
+                    self.assertEqual(result, wire.Refused(
+                        "build queue unreachable for 5 min; step stopped; cargo token given back"))
+                    self.assertEqual(fixture.clock.monotonic(), 300)
+                    stop.assert_not_called()
+                    self.doCleanups()
+                    continue
                 request = fixture.request()
                 transport = self.use_transport(fixture, *(Exchange(connect_error=error) for _ in range(3)))
-                with redirect_stderr(io.StringIO()) as output:
+                with (redirect_stderr(io.StringIO()) as output, mock.patch.object(limit_stops, "record") as stop):
                     result = client.admit(request, lambda _wait: None, lambda: request)
+                stop.assert_called_once_with(limit_stops.ConfigLimit("build_admission", "unreachable_limit_seconds"),
+                                             5.0, "nextest")
                 self.assertIsInstance(result, wire.Refused)
                 self.assertEqual(fixture.clock.monotonic(), 5)
                 self.assertEqual(transport.attempts, [0, 3])
@@ -2494,10 +2508,11 @@ print("placement image", flush=True)
                 Exchange(ConnectionResetError(errno.ECONNRESET, "reset")),
                 Exchange(TimedChunk(0.15, reply_bytes(WAIT)), TimedChunk(0.25, b"")),
                 Exchange(reply_bytes(WAIT) + reply_bytes(GRANTED)))
-            with redirect_stderr(io.StringIO()) as output:
+            with (redirect_stderr(io.StringIO()) as output, mock.patch.object(limit_stops, "record") as stop):
                 started = fixture.clock.monotonic()
                 result = client.admit(request, waits.append, lambda: request)
                 elapsed = fixture.clock.monotonic() - started
+            stop.assert_not_called()
             self.assertEqual(result, GRANTED)
             self.assertGreater(elapsed, 0.35)
             self.assertEqual(transport.requests, [request] * 3)
@@ -3376,9 +3391,11 @@ print("placement image", flush=True)
                                  [Exchange(TimedChunk(1, b'{"kind":'), ConnectionResetError(errno.ECONNRESET, "reset"))
                                   for _ in range(limit)])
                     transport = self.use_transport(fixture, *exchanges)
-                    with redirect_stderr(io.StringIO()) as errors:
+                    with (redirect_stderr(io.StringIO()) as errors, mock.patch.object(limit_stops, "record") as stop):
                         result = client.main(["cancel-placement", "--episode", "waiting-test",
                             "--pid", str(os.getpid()), "--reason", "another machine is free"])
+                    stop.assert_called_once_with(limit_stops.ConfigLimit("build_admission", "unreachable_limit_seconds"),
+                                                 limit, "CancelPlacement")
                     self.assertEqual(result, 2)
                     self.assertEqual(fixture.clock.monotonic(), limit)
                     duration = "1 min" if limit == 60 else f"{limit} s"
