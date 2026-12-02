@@ -2910,8 +2910,13 @@ def release_exact_claims(
                     command = offload.start_fence_command(identity, paths.target, settle=True, scope_key=scope_key,
                         report_holders=True, leftover_observation=(observation, connection.leftover_timeout_s, machine_id))
                 elif fence_pending:
+                    if isinstance(remote_work, EndStoppedWork):
+                        # The suffix preserves the final newline in command substitution.
+                        command = "leftover_reply=$(\n(\n" + command + ") && printf .\n) || exit $?\n"
                     command += offload.start_fence_command(identity, paths.target, settle=True, scope_key=scope_key,
                                                          report_holders=paths.platform == "macos") + "\n"
+                    if isinstance(remote_work, EndStoppedWork):
+                        command += 'printf \'%s\' "${leftover_reply%.}"\n'
                 if watched_claim is None and isinstance(remote_work, KeepRemoteWork):
                     # This status confirms fence settlement. It does not count processes.
                     command += "printf 'leftovers=0\\nrc=0\\n'\n"
@@ -2929,13 +2934,14 @@ def release_exact_claims(
                         actual = claim_state.mac_machine_id(reported_id)
                         if actual is not None and actual != machine_id:
                             return ClaimReleaseRefused("the Mac identity changed", idle_only=True)
-                    prefix = [identity_reply + machine_id, "leftovers=0", "rc=0"]
+                    receipt = ["leftovers=0", "rc=0"]
                     fence_missing = (isinstance(observed.result, offload.LeftoversEnded)
-                                     and lines == [*prefix, f"dispatch_start_missing={key}"])
+                                     and lines == [identity_reply + machine_id, f"dispatch_start_missing={key}", *receipt])
                     if fence_missing:
                         if not watched_idle:
                             return ClaimReleaseRefused("the exact start fence is missing", fence_missing=True)
-                    elif not isinstance(observed.result, offload.LeftoversEnded) or lines != [*prefix, f"dispatch_start_settled={key}"]:
+                    elif not isinstance(observed.result, offload.LeftoversEnded) or lines != [
+                            identity_reply + machine_id, f"dispatch_start_settled={key}", *receipt]:
                         return ClaimReleaseRefused(watched_mirror_refusal(record, identity, observed),
                                                    fence_holders=held_fence_holders(identity, observed.output))
                 elif fence_pending:

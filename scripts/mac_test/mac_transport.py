@@ -63,7 +63,7 @@ class MacCommandUnconfirmed:
 
 def run_mac_command[CaptureFailure](
     ssh: Sequence[str], work: str,
-    capture: Callable[[list[str]], subprocess.CompletedProcess[str] | CommandOutput | CaptureFailure],
+    capture: Callable[[list[str]], subprocess.CompletedProcess[str] | subprocess.CompletedProcess[bytes] | CommandOutput | CaptureFailure],
     *, marker: MacStatusMarker = MacStatusMarker.APPEND_RC, final_marker: bool = False,
 ) -> MacCommandExited | MacCommandUnconfirmed | CaptureFailure:
     """Get the command status from one complete marker in the SSH output."""
@@ -72,8 +72,10 @@ def run_mac_command[CaptureFailure](
         marker = MacStatusMarker.RC
     reply = capture([*ssh, work])
     if isinstance(reply, subprocess.CompletedProcess):
-        completed = cast(subprocess.CompletedProcess[str], reply)
-        ssh_status, stdout, stderr = completed.returncode, completed.stdout, completed.stderr
+        completed = cast(subprocess.CompletedProcess[str] | subprocess.CompletedProcess[bytes], reply)
+        ssh_status = completed.returncode
+        stdout = completed.stdout.decode(errors="replace") if isinstance(completed.stdout, bytes) else completed.stdout
+        stderr = completed.stderr.decode(errors="replace") if isinstance(completed.stderr, bytes) else completed.stderr
     elif isinstance(reply, CommandOutput):
         ssh_status, stdout, stderr = reply.status, reply.stdout, reply.stderr
     else:

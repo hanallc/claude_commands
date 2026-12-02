@@ -73,12 +73,13 @@ def hold_offload_folder(machine: str, repository_request: str, unit: str, state:
     """Hold the folder until the offload coordinator confirms clearance."""
     from scripts.agents import remote
     from scripts.lib import build_folders
-    from scripts.mac_test.offload import recover_idle_fixed_offload_folder, retire_fixed_offload_fence
+    from scripts.mac_test.offload import check_fixed_folder_clearance, recover_idle_fixed_offload_folder, retire_fixed_offload_fence
 
     if "/" in repository_request:
         raise ValueError("the offload request must name only a repository")
     if state.is_absolute() or ".." in state.parts or state.suffix != ".folder":
         raise ValueError("the offload record must name a relative folder record")
+    target = machine
     if machine != "mac-linux":
         machine = remote.this_machine()
     record = Path.home() / state
@@ -91,7 +92,7 @@ def hold_offload_folder(machine: str, repository_request: str, unit: str, state:
         except BlockingIOError:
             path = build_folders.check_fixed_repository_placement(name, machine=machine)
             try:
-                recovered = recover_idle_fixed_offload_folder(path, machine)
+                recovered = recover_idle_fixed_offload_folder(path, target)
             except (OSError, ValueError) as error:
                 raise BlockingIOError(str(error)) from error
             if not recovered:
@@ -118,6 +119,7 @@ def hold_offload_folder(machine: str, repository_request: str, unit: str, state:
         if sys.stdin.read(1) != "\n":
             return 1
         with retire_fixed_offload_fence(fence):
+            check_fixed_folder_clearance(checkout, target)
             marker.unlink()
             sync_folder(marker.parent)
             record.unlink()

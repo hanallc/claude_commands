@@ -351,6 +351,9 @@ class LinuxProcessTests(unittest.TestCase):
         handle.unlink()
         handle.symlink_to(self.mirror.with_name("10") / "artifact")
         linux_runner.check_open_checkout_files(self.mirror, self.proc)
+        with mock.patch.object(linux_runner, "PROC_ROOT", self.proc):
+            self.assertEqual(linux_runner.print_slot_processes(self.mirror, include_open_files=True), 0)
+        self.assertFalse(marker.exists())
 
     def deny_reads(self, *, environ: tuple[int, ...] = (), cwd: tuple[int, ...] = (),
                    cmdline: tuple[int, ...] = ()) -> None:

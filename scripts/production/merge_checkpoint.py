@@ -1659,8 +1659,8 @@ def pull_mac_checkout(mac: PurePosixPath, source: Path,
     attempt = 0
     while True:
         result = mac_transport.run_mac_command(["ssh", "mac"], remote,
-            lambda argv: subprocess.run(argv, capture_output=True, text=True, check=False),
-            marker=mac_transport.MacStatusMarker.RC)
+            lambda argv: subprocess.run(argv, capture_output=True, check=False),
+            marker=mac_transport.MacStatusMarker.RC, final_marker=True)
         if isinstance(result, mac_transport.MacCommandExited) and result.status == 0:
             if isinstance(pull, main_publish.ProductionMacPull):
                 main_publish.clear_mac_pull(pull)

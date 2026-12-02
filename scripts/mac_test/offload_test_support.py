@@ -422,6 +422,8 @@ class OffloadCommandFixture(unittest.TestCase):
         self.write_executable(self.stub_directory / "fixed-folder-holder", FIXED_FOLDER_HOLDER)
         for name in ("ssh", "rsync", "gh", "systemd-run"):
             (self.bin_directory / name).symlink_to(stub)
+        self.write_executable(self.bin_directory / "pgrep", "raise SystemExit(1)\n")
+        self.write_executable(self.bin_directory / "lsof", "raise SystemExit(0)\n")
         self.config = {
             "mirror_root": "~/" + FIXTURE_MIRROR_ROOT,
             "mirror_busy_backoff_s": "120",
@@ -983,6 +985,12 @@ raise SystemExit(offload.main())
             self.fixture["cleanup_lines"] = ["leftovers=3", "rc=0"]
         elif outcome == "missing_status":
             self.fixture["cleanup_lines"] = ["leftovers=0"]
+        elif outcome == "early_status":
+            self.fixture["cleanup_lines"] = ["rc=0", "leftovers=0"]
+        elif outcome == "duplicate_count":
+            self.fixture["cleanup_lines"] = ["leftovers=3", "leftovers=0", "rc=0"]
+        elif outcome == "bare_cr":
+            self.fixture["cleanup_lines"] = ["leftovers=0", "diagnostic\rrc=0"]
         elif outcome == "timeout":
             # Remain blocked until the cleanup deadline, regardless of machine load.
             self.fixture["hold_cleanup"] = True

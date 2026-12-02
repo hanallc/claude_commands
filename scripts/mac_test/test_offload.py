@@ -1367,6 +1367,12 @@ class FixedFolderRouteTests(unittest.TestCase):
         _ = write_config_fixture(self.root / "mac_test.conf", "leftover_timeout_s=1\n")
         # The fixture runs the Mac entry point on Linux.
         _ = (self.root / "machines.conf").write_text("aliases=mac\nmac.platform=linux\nmac.hosts=fixture\n")
+        write_mac_target_registry(self.root, "mac_test.conf")
+        selectors = self.root / "selectors"
+        selectors.mkdir()
+        write_stdlib_tool(selectors / "pgrep", "raise SystemExit(1)\n")
+        write_stdlib_tool(selectors / "lsof", "raise SystemExit(0)\n")
+        self.environment["PATH"] = str(selectors) + os.pathsep + self.environment["PATH"]
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, self.environment, clear=True)))
         self.checkout = home / "build/hana/mac"
 
@@ -1452,6 +1458,56 @@ if "-d" not in sys.argv:
             self.assertEqual(marker.read_text().strip(), str(record))
             self.assertTrue(record.exists())
 
+    def test_holder_checks_open_files_before_acknowledging_clearance(self) -> None:
+        for open_file in (True, False):
+            with self.subTest(open_file=open_file), ExitStack() as files:
+                identity = claim_state.ClaimIdentity("old", "episode", "attempt")
+                state = offload.fixed_folder_record(identity, "mac", f"completion-{open_file}").path
+                record = Path.home() / state
+                marker = build_folders.copy_keep_file(self.checkout)
+                data = self.checkout / "open-data"
+                trace = self.root / "open-file"
+                write_stdlib_tool(self.root / "selectors/lsof", f'''
+import fcntl
+from pathlib import Path
+import sys
+if "-d" in sys.argv:
+    sys.exit("the clearance scan must inspect open files")
+for lock in ({str(self.checkout.with_suffix(".lock"))!r}, {str(record.with_suffix(".lock"))!r}):
+    with open(lock) as locked:
+        try:
+            fcntl.flock(locked, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            continue
+        sys.exit("the clearance scan must hold both locks")
+if Path({str(trace)!r}).exists():
+    print({f"p{os.getpid()}\nf3\nn{data}"!r})
+''')
+                handshake = io.StringIO("+\n")
+
+                def read(length: int) -> str:
+                    answer = handshake.read(length)
+                    if answer == "\n" and open_file:
+                        _ = data.write_text("held data")
+                        _ = files.enter_context(data.open())
+                        trace.touch()
+                    return answer
+
+                with mock.patch.object(sys.stdin, "read", side_effect=read), redirect_stdout(io.StringIO()) as output:
+                    if open_file:
+                        with self.assertRaisesRegex(BlockingIOError, "the checkout can still have work"):
+                            _ = mac_queue_worker.hold_offload_folder("mac", "hana", "demo", state)
+                    else:
+                        self.assertEqual(mac_queue_worker.hold_offload_folder("mac", "hana", "demo", state), 0)
+                self.assertEqual("build_folder_cleared\n" in output.getvalue(), not open_file)
+                self.assertEqual(record.exists(), open_file)
+                self.assertEqual(record.with_suffix(".lock").exists(), open_file)
+                self.assertEqual(marker.exists(), open_file)
+                if open_file:
+                    files.close()
+                    trace.unlink()
+                    offload.clear_fixed_folder_record(offload.SavedOffloadFolder(record))
+
     def test_stale_fixed_folder_stops_scan_children_at_the_deadline(self) -> None:
         identity = claim_state.ClaimIdentity("old", "episode", "attempt")
         state = offload.fixed_folder_record(identity, "mac", "slow-scan").path
@@ -1534,11 +1590,13 @@ time.sleep(2)
             self.assertEqual(mac_queue_worker.hold_offload_folder("mac", "hana", "demo", state), 1)
         record = offload.SavedOffloadFolder(Path.home() / state)
         read_record = offload.read_fixed_folder_record
+        selector = offload.mirror_selector_script
 
         with ExitStack() as next_run:
             def delayed_read(saved: offload.SavedOffloadFolder) -> offload.RecordedOffloadCheckout:
                 folder = read_record(saved)
-                with mock.patch.object(offload, "read_fixed_folder_record", read_record):
+                with (mock.patch.object(offload, "read_fixed_folder_record", read_record),
+                      mock.patch.object(offload, "mirror_selector_script", selector)):
                     offload.clear_fixed_folder_record(saved)
                 checkout = next_run.enter_context(
                     build_folders.fixed_repository_build_folder("hana", machine="mac", unit="next-run"))
@@ -1565,7 +1623,7 @@ time.sleep(2)
             with self.assertRaises(BlockingIOError):
                 offload.clear_fixed_folder_record(record)
             self.assertTrue(record.path.exists())
-            return f"test -e /dev/fd/{descriptor} || exit 1"
+            return f"test -e /dev/fd/{descriptor} || exit 1\nselect_leftovers() {{ :; }}"
 
         checks = "printf 'leftovers=0\\nrc=0\\n'\n"
         with mock.patch.object(offload, "mirror_selector_script", side_effect=selector), redirect_stdout(io.StringIO()) as output:
@@ -2100,7 +2158,9 @@ exec(compile(program, "<fixture fence>", "exec"))
             with record.with_suffix(".lock").open("r") as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 if not release_on_check:
-                    return read_leftovers(connection, host, script, target)
+                    # Let the remote fence deadline expire while the lock is still held.
+                    transport = replace(connection, leftover_timeout_s=TEST_HANG_GUARD_SECS)
+                    return read_leftovers(transport, host, script, target)
 
                 def release() -> None:
                     wait_for_file(blocked)

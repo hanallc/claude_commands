@@ -3274,7 +3274,8 @@ fi
             self.assertEqual((arguments[0], arguments[-2]), ("ssh", "claim-mac"))
             if "dispatch_mac_id=" not in arguments[-1]:
                 return self.run_private_shell(arguments[-1], self.root)
-            _, script, limit, _ = arguments[-1].rsplit(" ", 3)
+            _, script, limit, _, target = arguments[-1].rsplit(" ", 4)
+            self.assertEqual(target, "mac")
             self.assertNotIn("kill ", bytes.fromhex(script).decode())
             self.assertEqual(float(limit), options["timeout"])
             return self.run_private_shell(arguments[-1], self.root)
@@ -3317,8 +3318,8 @@ fi
                                               self.root, mac_scope=claim.scope), "busy")
 
         ended = offload.LeftoversEnded()
-        answer = f"dispatch_mac_id={self.machine_id}\nleftovers=0\nrc=0\n"
-        answer += f"dispatch_start_settled={claim_state.pending_start_key(identity)}\n"
+        answer = (f"dispatch_mac_id={self.machine_id}\n"
+                  + f"dispatch_start_settled={claim_state.pending_start_key(identity)}\nleftovers=0\nrc=0\n")
         with (mock.patch.object(offload, "mac_cleanup_lease"),
               mock.patch.object(offload, "read_leftovers", side_effect=(
                   offload.LeftoverObservation(offload.LeftoverCheckFailed("fixture unreachable"), ""),
@@ -3467,8 +3468,8 @@ fi
             return cast(object, json.loads(output.getvalue()))
 
         self.assertEqual(reply(), {"repositories": ["hana"], "mirrors": []})
-        observed = (f"dispatch_mac_id={self.machine_id}\nleftovers=0\nrc=0\n"
-                    + f"dispatch_start_settled={claim_state.pending_start_key(identity)}\n")
+        observed = (f"dispatch_mac_id={self.machine_id}\n"
+                    + f"dispatch_start_settled={claim_state.pending_start_key(identity)}\nleftovers=0\nrc=0\n")
         with (mock.patch.object(offload, "mac_cleanup_lease"),
               mock.patch.object(eligibility, "read_connection_settings"),
               mock.patch.object(offload, "read_leftovers",

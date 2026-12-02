@@ -245,7 +245,7 @@ class OffloadCommandTests(SeededCleanupFixture):
     def test_run_keeps_claim_when_leftover_check_does_not_prove_completion(self) -> None:
         self.fixture["run_status_reported"] = True
         self.fixture["run_cleanup_line"] = ""
-        for outcome in ("remaining", "missing_status", "timeout", "ssh_error"):
+        for outcome in ("remaining", "missing_status", "early_status", "duplicate_count", "bare_cr", "timeout", "ssh_error"):
             with self.subTest(outcome=outcome):
                 self.reset_leftover_case()
                 self.set_leftover_answer(outcome)

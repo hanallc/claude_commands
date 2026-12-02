@@ -4268,13 +4268,6 @@ def fixed_folder_cleanup_lease(path: Path, record: Path) -> Generator[HeldFixedF
             yield FixedFolderKeepAbsent()
 
 
-def clear_fixed_folder_keep(path: Path, record: Path) -> None:
-    """Clear the keep file after proof for its exact run."""
-    with fixed_folder_cleanup_lease(path, record) as lease:
-        if isinstance(lease, HeldFixedFolderCleanup):
-            lease.clear_keep()
-
-
 @contextmanager
 def copy_build_folder(spec: BuildFolderSpec) -> Generator[Path]:
     """Keep the checkout locked and record its last use before release."""

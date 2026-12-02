@@ -718,7 +718,7 @@ def start_fence_command(identity: claim_state.ClaimIdentity, target: str, *, set
         except OSError:
             pass
 '''
-        observation = MAC_MACHINE_ID_PROGRAM + '''import os, pathlib, sys, time
+        observation = MAC_MACHINE_ID_PROGRAM + '''import os, pathlib, re, sys, time
 
 deadline = time.monotonic() + float(sys.argv[4])
 
@@ -737,12 +737,15 @@ def check_leftovers():
                                 check=False, timeout=remaining())
     except subprocess.TimeoutExpired:
         sys.exit("the mirror check timed out")
-    sys.stdout.buffer.write(result.stdout)
-    sys.stdout.flush()
-    if result.stderr:
+    if result.returncode != 0 or result.stderr:
         sys.stderr.buffer.write(result.stderr)
+        sys.stderr.buffer.write(result.stdout)
         sys.exit(1)
-    if result.returncode != 0 or result.stdout != b"leftovers=0\\nrc=0\\n":
+    if result.stdout != b"leftovers=0\\nrc=0\\n":
+        if re.fullmatch(rb"leftovers=[1-9][0-9]*\\nrc=0\\n", result.stdout):
+            sys.stdout.buffer.write(result.stdout)
+            sys.exit(0)
+        sys.stderr.buffer.write(result.stdout)
         sys.exit(1)
 
 def clear_folder(base):
@@ -751,7 +754,8 @@ def clear_folder(base):
         command = [
             str(pathlib.Path.home() / ".claude/scripts/lib/py"), "-c",
             "import sys; from pathlib import Path; from scripts.mac_test.offload import SavedOffloadFolder, clear_fixed_folder_record; "
-            "clear_fixed_folder_record(SavedOffloadFolder(Path(sys.argv[1])), fence_checked=True)", str(record),
+            "clear_fixed_folder_record(SavedOffloadFolder(Path(sys.argv[1])), sys.argv[2], fence_checked=True)",
+            str(record), sys.argv[6],
         ]
         try:
             subprocess.run(command, check=True, timeout=remaining())
@@ -763,6 +767,7 @@ def clear_folder(base):
         sys.exit(1)
     clear_folder(base)
     print("dispatch_start_missing=" + sys.argv[2], flush=True)
+    print("leftovers=0\\nrc=0", flush=True)
 ''' if leftover_observation is not None else '''    print("dispatch_start_settled=" + sys.argv[2], flush=True)
 ''')
         remove = ('''    check_leftovers()
@@ -788,11 +793,12 @@ with lock:
         sys.exit(0)
 ''' + remove + '''\
     print("dispatch_start_settled=" + sys.argv[2], flush=True)
-'''
+''' + ('''    print("leftovers=0\\nrc=0", flush=True)
+''' if leftover_observation is not None else "")
         arguments = ["python3", "-c", program, encoded, key]
         if leftover_observation is not None:
             script, timeout, machine_id = leftover_observation
-            arguments.extend((script.encode().hex(), str(timeout), machine_id))
+            arguments.extend((script.encode().hex(), str(timeout), machine_id, target))
         return shlex.join(arguments)
     acquire = '''import time
 deadline = time.monotonic() + float(sys.argv[3])
@@ -3510,15 +3516,36 @@ def retire_fixed_offload_fence(fence: Path) -> Generator[None]:
         fence.unlink(missing_ok=True)
 
 
-def clear_fixed_folder_record(record: SavedOffloadFolder, *, fence_checked: bool = False) -> None:
+def check_fixed_folder_clearance(checkout: Path, target: str) -> None:
+    """Check open files while the caller holds the folder and fence locks."""
+    from scripts.lib import process_supervisor
+
+    selector = mirror_selector_script(KnownRepository(checkout.parent.name), target,
+                                      saved_checkout=RecordedOffloadCheckout(checkout), include_open_files=True)
+    command = ["sh", "-c", selector + "\n" + SELECT_LEFTOVERS + COUNT_LEFTOVERS]
+    timeout = eligibility.read_target_settings().number("leftover_timeout_s")
+    try:
+        result = process_supervisor.run(command, timeout=timeout,
+                                        pass_fds=build_folders.held_build_folder_descriptors())
+    except subprocess.TimeoutExpired as error:
+        raise BlockingIOError(f"{checkout}: the clearance scan timed out") from error
+    if result.returncode or not isinstance(parse_leftover_check(result.stdout), LeftoversEnded):
+        detail = result.stderr.strip() or "the checkout can still have work"
+        raise BlockingIOError(f"{checkout}: {detail}")
+
+
+def clear_fixed_folder_record(record: SavedOffloadFolder, target: str = "mac", *, fence_checked: bool = False) -> None:
     """Clear the keep file for a saved attempt after confirmed clearance."""
     try:
         folder = read_fixed_folder_record(record)
     except FileNotFoundError:
         return
-    with nullcontext() if fence_checked else retire_fixed_offload_fence(record.path.with_suffix(".lock")):
-        build_folders.clear_fixed_folder_keep(folder.path, record.path)
-        record.path.unlink(missing_ok=True)
+    with build_folders.fixed_folder_cleanup_lease(folder.path, record.path) as lease:
+        with nullcontext() if fence_checked else retire_fixed_offload_fence(record.path.with_suffix(".lock")):
+            if isinstance(lease, build_folders.HeldFixedFolderCleanup):
+                check_fixed_folder_clearance(folder.path, target)
+                lease.clear_keep()
+            record.path.unlink(missing_ok=True)
 
 
 class SavedFolderRecovery(Enum):
@@ -3568,8 +3595,9 @@ def recover_fixed_offload_folder(record: SavedOffloadFolder, repository: MirrorS
                 if result.stderr:
                     print(result.stderr, file=sys.stderr, end="", flush=True)
             else:
-                result = subprocess.run(command, stdout=subprocess.PIPE, text=True,
+                raw = subprocess.run(command, stdout=subprocess.PIPE,
                                         check=False, pass_fds=descriptors)
+                result = subprocess.CompletedProcess(command, raw.returncode, raw.stdout.decode(errors="replace"))
             output = result.stdout
             if result.returncode or not isinstance(parse_leftover_check(output), LeftoversEnded):
                 if isinstance(recovery, ReclaimIdleFixedFolder):
@@ -3580,6 +3608,8 @@ def recover_fixed_offload_folder(record: SavedOffloadFolder, repository: MirrorS
             if recovery is SavedFolderRecovery.CLEAR:
                 _ = locks.enter_context(retire_fixed_offload_fence(fence))
             if isinstance(lease, build_folders.HeldFixedFolderCleanup):
+                if recovery is SavedFolderRecovery.CLEAR:
+                    check_fixed_folder_clearance(folder.path, target)
                 lease.clear_keep()
             record.path.unlink(missing_ok=True)
         if isinstance(recovery, SavedFolderRecovery):
@@ -3665,22 +3695,24 @@ sys.exit(status)
 
 
 def parse_leftover_check(output: str) -> LeftoverCheckResult:
-    status = next((line for line in reversed(output.splitlines()) if line.startswith("rc=")), "")
-    if status != "rc=0":
+    receipt = mac_transport.read_mac_status(0, output, "", final_marker=True)
+    if not isinstance(receipt, mac_transport.MacCommandExited) or receipt.status != 0:
         return LeftoverCheckFailed("the leftover check answer could not be read")
-    return parse_leftover_count(output)
+    return parse_leftover_count(receipt.output)
 
 
 def parse_leftover_count(output: str) -> LeftoverCheckResult:
-    values: dict[str, str] = {}
-    for line in output.splitlines():
-        key, separator, value = line.partition("=")
-        if separator:
-            values[key] = value
-    count_text = values.get("leftovers", "")
+    counts = [line.removeprefix("leftovers=").removesuffix("\r")
+              for line in output.split("\n")[:-1] if line.startswith("leftovers=")]
+    if len(counts) != 1:
+        return LeftoverCheckFailed("the leftover check answer could not be read")
+    count_text, = counts
     if not count_text.isascii() or not count_text.isdecimal():
         return LeftoverCheckFailed("the leftover check answer could not be read")
-    count = int(count_text)
+    try:
+        count = int(count_text)
+    except ValueError:
+        return LeftoverCheckFailed("the leftover check answer could not be read")
     return LeftoversEnded() if count == 0 else LeftoversRemain(count)
 
 
@@ -3701,28 +3733,26 @@ def read_leftovers(config: SshConnectionSettings, host: str, script: str,
     if timeout <= 0:
         return LeftoverObservation(LeftoverCheckFailed("the claim release deadline expired before SSH"), "")
 
-    def capture(arguments: list[str]) -> subprocess.CompletedProcess[str]:
-        result = subprocess.run(
+    def capture(arguments: list[str]) -> subprocess.CompletedProcess[bytes]:
+        return subprocess.run(
             arguments,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            text=True,
             check=False,
             timeout=timeout,
         )
-        ledger = transfer_bytes.active_transfers.get()
-        if isinstance(ledger, transfer_bytes.TransferLedger):
-            ledger.observe("ssh_cleanup", arguments, result.stdout, result.stderr)
-        return result
-
     prefix = ["ssh", *ssh_options(config), host]
     try:
-        result = mac_transport.run_mac_command(prefix, script, capture, marker=mac_transport.MacStatusMarker.RC)
+        result = mac_transport.run_mac_command(prefix, script, capture, marker=mac_transport.MacStatusMarker.RC,
+                                               final_marker=True)
     except subprocess.TimeoutExpired:
         return LeftoverObservation(LeftoverCheckFailed(f"SSH leftover check timed out after {timeout:g} s"), "")
     except OSError:
         return LeftoverObservation(LeftoverCheckFailed(f"SSH leftover check could not start (time limit {timeout:g} s)"), "")
+    ledger = transfer_bytes.active_transfers.get()
+    if isinstance(ledger, transfer_bytes.TransferLedger):
+        ledger.observe("ssh_cleanup", [*prefix, script], result.stdout, result.stderr)
     if isinstance(result, mac_transport.MacCommandExited):
         status = result.status
         answer = parse_leftover_count(result.output)

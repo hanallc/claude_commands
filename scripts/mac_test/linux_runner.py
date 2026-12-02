@@ -432,7 +432,7 @@ def slot_processes(mirror: Path, proc_root: Path = PROC_ROOT, *,
 
 
 def check_open_checkout_files(checkout: Path, proc_root: Path) -> None:
-    """Refuse stale recovery when a process still has a checkout file open."""
+    """Refuse clearance when a process still has a checkout file open."""
     root = checkout.resolve()
     own_uid = os.getuid()
     for process in proc_root.iterdir():
@@ -458,7 +458,7 @@ def print_slot_processes(mirror: Path, *, require_boot_identity: bool = False, i
     try:
         if include_open_files:
             check_open_checkout_files(mirror, PROC_ROOT)
-        pids = slot_processes(mirror, require_boot_identity=require_boot_identity)
+        pids = slot_processes(mirror, PROC_ROOT, require_boot_identity=require_boot_identity)
     except SlotProcessesUnresolved:
         return SLOT_PROCESSES_UNRESOLVED
     except (OSError, ValueError):

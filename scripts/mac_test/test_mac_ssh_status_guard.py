@@ -77,12 +77,16 @@ def mac_ssh_argv(node: ast.AST, variables: set[str], mac_file: bool) -> bool:
         for part in node.elts[1:]))
 
 
-def mac_ssh_process(node: ast.AST, argv: set[str], mac_file: bool) -> bool:
+def process_call_name(node: ast.AST, aliases: dict[str, str]) -> str:
+    return aliases.get(node.id, node.id) if isinstance(node, ast.Name) else name(node)
+
+
+def mac_ssh_process(node: ast.AST, argv: set[str], mac_file: bool, aliases: dict[str, str]) -> bool:
     if not isinstance(node, ast.Call):
         return False
     if name(node.func) == "enter_context" and node.args:
-        return mac_ssh_process(node.args[0], argv, mac_file)
-    if name(node.func) not in PROCESS_CALLS:
+        return mac_ssh_process(node.args[0], argv, mac_file, aliases)
+    if process_call_name(node.func, aliases) not in PROCESS_CALLS:
         return False
     arguments = node.args[0] if node.args else next((arg.value for arg in node.keywords if arg.arg == "args"), node)
     return mac_ssh_argv(arguments, argv, mac_file)
@@ -97,11 +101,18 @@ def statement_text(node: ast.AST, parents: dict[ast.AST, ast.AST]) -> str:
 def python_status_reads(source: str, path: str) -> Iterator[tuple[str, int, str]]:
     tree = ast.parse(source, filename=path)
     mac_file = Path(path).name in MAC_FILES
+    module_aliases: dict[str, str] = {}
     for block in ast.walk(tree):
         if not isinstance(block, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             continue
         scope = "<module>" if isinstance(block, ast.Module) else block.name
         nodes = list(block_nodes(block))
+        aliases = module_aliases.copy()
+        for node in nodes:
+            if isinstance(node, ast.ImportFrom) and node.level == 0 and node.module == "subprocess":
+                aliases.update((alias.asname or alias.name, alias.name) for alias in node.names)
+        if isinstance(block, ast.Module):
+            module_aliases = aliases
         bindings: list[tuple[ast.AST, ast.AST]] = []
         for node in nodes:
             if isinstance(node, ast.Assign):
@@ -115,12 +126,12 @@ def python_status_reads(source: str, path: str) -> Iterator[tuple[str, int, str]
         for target, value in bindings:
             if mac_ssh_argv(value, argv, mac_file):
                 argv.add(name(target))
-            if mac_ssh_process(value, argv, mac_file) or isinstance(value, ast.Name) and value.id in processes:
+            if mac_ssh_process(value, argv, mac_file, aliases) or isinstance(value, ast.Name) and value.id in processes:
                 processes.add(name(target))
         parents = {child: node for node in nodes for child in ast.iter_child_nodes(node)}
         for node in nodes:
             if isinstance(node, ast.Attribute) and node.attr in STATUS_READS:
-                if name(node.value) not in processes and not mac_ssh_process(node.value, argv, mac_file):
+                if name(node.value) not in processes and not mac_ssh_process(node.value, argv, mac_file, aliases):
                     continue
                 if node.attr in {"wait", "poll"}:
                     parent = parents.get(node)
@@ -131,8 +142,8 @@ def python_status_reads(source: str, path: str) -> Iterator[tuple[str, int, str]
                         and any(isinstance(value, ast.Constant) and value.value is None for value in consumer.comparators)):
                         continue
                 yield scope, node.lineno, statement_text(node, parents)
-            elif isinstance(node, ast.Call) and mac_ssh_process(node, argv, mac_file):
-                if name(node.func) in REQUIRED_SSH_STATUS or any(
+            elif isinstance(node, ast.Call) and mac_ssh_process(node, argv, mac_file, aliases):
+                if process_call_name(node.func, aliases) in REQUIRED_SSH_STATUS or any(
                     arg.arg == "check" and isinstance(arg.value, ast.Constant) and arg.value.value is True
                     for arg in node.keywords
                 ):
@@ -195,8 +206,12 @@ class MacSshStatusGuardTests(unittest.TestCase):
         self.assertEqual(exceptions, ALLOW)
 
     def test_status_guard_finds_keyword_arguments_and_shell_status_reads(self) -> None:
-        source = 'result = subprocess.run(args=["ssh", "mac", "work"])\nif result.returncode:\n    pass'
-        self.assertEqual(list(python_status_reads(source, "file.py")), [("<module>", 2, "result.returncode")])
+        for imported, call in (("", "subprocess.run"), ("import subprocess as sp\n", "sp.run"),
+                               ("from subprocess import run as r\n", "r")):
+            with self.subTest(call=call):
+                source = imported + f'result = {call}(args=["ssh", "mac", "work"])\nif result.returncode:\n    pass'
+                line = 3 if imported else 2
+                self.assertEqual(list(python_status_reads(source, "file.py")), [("<module>", line, "result.returncode")])
         self.assertEqual(list(shell_status_reads('ssh "$host" work && echo done', "file.sh")),
                          [("<shell>", 1, 'ssh "$host" work && echo done')])
         source = 'ssh "$host" work\nstatus=$?'
