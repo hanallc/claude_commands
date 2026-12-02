@@ -18999,6 +18999,9 @@ class ServerStartupTests(unittest.TestCase):
             try:
                 status, reply = request("POST", version_notice.PATH, clear, hold=True)
                 self.assertEqual(status, 202, reply)
+                # The hold reply can arrive before the handler releases the store lock.
+                with store_access(wait=True):
+                    pass
                 held = cast(send_hold.HeldFields, json.loads(reply))
                 hold_id = held["hold"]
                 endpoint = f"{send_hold.HOLD_PATH}/{hold_id}"
