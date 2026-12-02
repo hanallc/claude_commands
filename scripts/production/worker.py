@@ -3729,21 +3729,25 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
                         if isinstance(fresh_evidence, detached_runs.UncertainResultDelivery):
                             failed(state.row, fresh_evidence.reason, action=RestoreFailureAction.INSPECT_WORKER)
                             continue
-                        if fresh_evidence != evidence or not _accepted_result_assignment(state.row, passed, evidence):
+                        if (not isinstance(fresh_evidence, detached_runs.ConfirmedWorkerResults)
+                                or fresh_evidence.assignment != evidence.assignment
+                                or not set(evidence.receipts).issubset(fresh_evidence.receipts)
+                                or not _accepted_result_assignment(state.row, passed, fresh_evidence)):
                             failed(state.row, "The result or assignment evidence changed during restore")
                             continue
                         if recovery is CompletionRecovery.WAITING_ON_RUNS:
                             delivery = pass_recorder.dispatch_delivery(passed)
-                            waiting = dispatch_receipt(state.row, delivery.line, evidence.assignment.completion,
+                            waiting = dispatch_receipt(state.row, delivery.line, fresh_evidence.assignment.completion,
                                                        run=run, require_transcript=True)
-                            if not (isinstance(waiting, DispatchWaitingForRuns) and waiting.has_live_run
-                                    and isinstance(waiting.reply, DispatchAwaitingReply)
-                                    and any(receipt.run_id in waiting.reply.runs for receipt in evidence.receipts)):
+                            if isinstance(waiting, DispatchWaitingForRuns) and not waiting.waits_only_for_reap:
+                                waiting = waiting.reply
+                            if not (isinstance(waiting, DispatchAwaitingReply)
+                                    and any(receipt.run_id in waiting.runs for receipt in fresh_evidence.receipts)):
                                 failed(state.row, recovery.value, notice=f"{name}: {recovery.value}")
                                 continue
                         if progress_history.parked_worker_pass(passed):
                             result_park = worker_panes.ParkWaitingPass(
-                                run, evidence.assignment.instance, evidence.assignment.completion)
+                                run, fresh_evidence.assignment.instance, fresh_evidence.assignment.completion)
                         if isinstance(state, worker_panes.OpenWorker):
                             if state.status in (herdr.AgentStatus.WORKING, herdr.AgentStatus.RUNNING):
                                 if result_park is not None and not clear_result_park(state.row, result_park):
@@ -3755,7 +3759,7 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
                             if not state.status.idle:
                                 failed(state.row, "The result arrived", action=RestoreFailureAction.INSPECT_WORKER)
                                 continue
-                        plan = ResumeUnansweredResult(evidence.assignment)
+                        plan = ResumeUnansweredResult(fresh_evidence.assignment)
                     elif recovery is not CompletionRecovery.PENDING_CLOSE and parked:
                         if isinstance(state, worker_panes.ClosedWorker):
                             if isinstance(report, RestoreReport):
@@ -3836,7 +3840,7 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
                         continue
                     if (workers_held and not isinstance(state, worker_panes.OpenWorker)
                             and isinstance(staff.backend(state.row), staff.CodexBackend)):
-                        if isinstance(evidence, detached_runs.ConfirmedWorkerResults) or (
+                        if isinstance(plan, ResumeUnansweredResult) or (
                                 isinstance(plan, WorkerResume) and plan.detached):
                             failed(state.row, "No-worker mode keeps this worker stopped",
                                    notice=f"{name}: not resumed: no-worker mode")

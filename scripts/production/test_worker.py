@@ -890,7 +890,10 @@ class WorkerCommandTests(unittest.TestCase):
         parent = self.fixture.parent.id
         world = self.fixture.world
         self.agent.finish_after = 1
-        cases = (("stopped", "stopped"), ("closed", "closed"), ("stopped", "live"),
+        cases = (("stopped", "last-sibling-finished"), ("stopped", "receipt-added"),
+                 ("stopped", "receipt-removed"), ("stopped", "receipt-changed"),
+                 ("stopped", "assignment-changed"), ("stopped", "fresh-evidence-uncertain"),
+                 ("stopped", "stopped"), ("closed", "closed"), ("stopped", "live"),
                  ("closed", "replacement"), ("stopped", "new-terminal"), ("stopped", "retry"),
                  ("stopped", "older-receipt-last"), ("stopped", "done-before-stall"),
                  ("stopped", "started-before-timeout"))
@@ -911,8 +914,12 @@ class WorkerCommandTests(unittest.TestCase):
                 world.locations[pane]["agent_status"] = "idle"
 
                 reject_resume = stall_resume = scenario == "retry"
-                live_run = scenario in ("live", "older-receipt-last")
+                live_run = scenario in ("live", "older-receipt-last", "receipt-added")
+                sibling_finishes = scenario in ("receipt-added", "last-sibling-finished")
+                refusal = scenario in ("receipt-removed", "receipt-changed", "assignment-changed",
+                                       "fresh-evidence-uncertain")
                 older_result_id = f"z-{result_id}"
+                sibling_result_id = f"{name}-sibling"
 
                 def accept_input(*arguments: str, deadline: float = math.inf) -> str:
                     nonlocal reject_resume
@@ -927,7 +934,8 @@ class WorkerCommandTests(unittest.TestCase):
                             raise herdr_types.HerdrFailure("fixture worker did not start", "agent_prompt_stalled")
                         return result
                     if prompt and (resume_prompt or any(
-                            f"Detached run: {run_id}\n" in arguments[3] for run_id in (result_id, name, older_result_id))):
+                            f"Detached run: {run_id}\n" in arguments[3]
+                            for run_id in (result_id, name, older_result_id, sibling_result_id))):
                         self.agent.append(arguments[2], "user", arguments[3])
                         world.locations[arguments[2]]["agent_status"] = "working"
                     if resume_prompt and scenario == "done-before-stall":
@@ -961,8 +969,68 @@ class WorkerCommandTests(unittest.TestCase):
                         atomic_file.write_text_atomic(path, json.dumps(record))
                     self.assertEqual(detached_runs.deliver(record, detached_runs.CompletedCommand(0)),
                                      f"sent: worker {name} at {pane}")
-                    self.assertIsInstance(detached_runs.read_worker_result_receipt(worker_lifecycle.read_json_object(path)),
+                    saved = worker_lifecycle.read_json_object(path)
+                    self.assertIsInstance(detached_runs.read_worker_result_receipt(saved),
                                           detached_runs.WorkerResultReceipt)
+                    if scenario == "receipt-added":
+                        self.agent.append(pane, "assistant", f"The first result passed.\nDONE {completion}")
+                    completion_path, completion_record = self.detached_record(row, sibling_result_id)
+                    if sibling_finishes or scenario == "receipt-removed":
+                        if sibling_finishes:
+                            _ = live.enter_context(pane_fixtures.live_detached_run(
+                                self.run_dir, replace(row, name=sibling_result_id)))
+                            supervisor_pid = worker_lifecycle.read_json_object(completion_path)["pid"]
+                            assert isinstance(supervisor_pid, int)
+                            completion_record["status"] = "running"
+                            completion_record["pid"] = supervisor_pid
+                        exit_code = 1 if scenario == "last-sibling-finished" else 0
+                        completion_record.update(pane_dispatch_id=instance, exit_code=exit_code,
+                            finished_at=datetime.now(timezone.utc).isoformat())
+                        if scenario == "last-sibling-finished":
+                            completion_record["done_message_file"] = str(self.reply)
+                        atomic_file.write_text_atomic(completion_path, json.dumps(completion_record))
+                        world.locations[pane]["agent_status"] = "idle"
+                        expected = ("nothing delivered: exit 1 with a done message" if scenario == "last-sibling-finished"
+                                    else f"sent: worker {name} at {pane}")
+                        self.assertEqual(detached_runs.deliver(completion_record,
+                            detached_runs.CompletedCommand(exit_code)), expected)
+
+                    recover_completion = turn_end.recover_completion
+
+                    def change_after_recovery(worker_row: staff.StaffRow, holder: staff.StaffRow, run: Path,
+                                              hold: worker_panes.WorkerLockHold, *, record: staff.StaffSnapshot,
+                                              pane: worker.CloseCompletedPane | worker.ReuseCompletedPane |
+                                              worker.KeepCompletedPane = worker.CloseCompletedPane.CLOSE,
+                                              ) -> worker.CompletionRecovery:
+                        recovery = recover_completion(worker_row, holder, run, hold, record=record, pane=pane)
+                        if isinstance(pane, worker.KeepCompletedPane):
+                            return recovery
+                        if sibling_finishes:
+                            self.assertIs(recovery, worker.CompletionRecovery.WAITING_ON_RUNS)
+                            latest = worker_lifecycle.read_json_object(completion_path)
+                            latest["status"] = "finished"
+                            atomic_file.write_text_atomic(completion_path, json.dumps(latest))
+                        if scenario == "receipt-removed":
+                            path.unlink()
+                        if scenario in ("receipt-changed", "assignment-changed"):
+                            receipt = detached_runs.read_worker_result_receipt(saved)
+                            assert isinstance(receipt, detached_runs.WorkerResultReceipt)
+                            if scenario == "receipt-changed":
+                                receipt = replace(receipt, terminal=f"{receipt.terminal}-changed")
+                                saved["result_delivery_terminal"] = receipt.terminal
+                            else:
+                                delivery = pass_recorder.dispatch_delivery(passed)
+                                assignment = detached_runs.ResultSubmissionPass(instance, f"{completion}-2")
+                                progress_history.save_dispatch_delivery(run, instance,
+                                    replace(delivery, completion_id=assignment.completion))
+                                receipt = replace(receipt, assignment=assignment)
+                            saved["worker_result_receipt"] = receipt.to_json()
+                        if scenario == "fresh-evidence-uncertain":
+                            saved["worker_result_receipt"] = "invalid receipt"
+                        if scenario in ("receipt-changed", "assignment-changed", "fresh-evidence-uncertain"):
+                            atomic_file.write_text_atomic(path, json.dumps(saved))
+                        return recovery
+
                     if scenario == "new-terminal":
                         original_terminal = world.locations[pane]["terminal_id"]
                         backend = staff.backend(row)
@@ -999,8 +1067,19 @@ class WorkerCommandTests(unittest.TestCase):
                         before = len(self.fixture.prompts())
 
                     report = worker.RestoreReport()
-                    self.assertIs(worker.restore(parent, only=frozenset({row.id}), started_panes=started, report=report),
-                                  worker.ExitCode.OK, report.failures)
+                    with (patch.object(turn_end, "recover_completion", new=change_after_recovery)
+                          if sibling_finishes or refusal else nullcontext()):
+                        restored = worker.restore(parent, only=frozenset({row.id}), started_panes=started, report=report)
+                    if refusal:
+                        self.assertIs(restored, worker.ExitCode.UNCERTAIN, report.failures)
+                        self.assertEqual(self.fixture.prompts()[before:], [])
+                        reason = ("the result delivery is uncertain" if scenario == "fresh-evidence-uncertain"
+                                  else "The result or assignment evidence changed during restore")
+                        self.assertIn(reason, report.failures[row.id][1])
+                        continue
+                    self.assertIs(restored, worker.ExitCode.OK, report.failures)
+                    if scenario == "last-sibling-finished":
+                        self.assertEqual(worker_panes.worker_pass(row, self.run_dir)["status"], "active")
                     if live_run:
                         self.assertEqual(worker_panes.worker_pass(row, self.run_dir)["status"], "active")
                         live.close()
