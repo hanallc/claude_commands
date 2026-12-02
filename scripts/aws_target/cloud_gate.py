@@ -2313,8 +2313,22 @@ def start_reconcile_service(command: Sequence[str], timeout: float, *, existing_
         raise OSError(detail or f'systemd-run exited with status {result.returncode}')
 
 
-_reconcile_start_warnings: set[tuple[str, int]] = set()
+type ReconcileStartWarningKey = tuple[str, int] | str
+
+
+_reconcile_start_warnings: set[ReconcileStartWarningKey] = set()
 _reconcile_start_warnings_lock = Lock()
+
+
+def warn_reconcile_start_once(key: ReconcileStartWarningKey, error: Exception) -> None:
+    """Warn once per CPU episode and attempt or GPU trial."""
+    with _reconcile_start_warnings_lock:
+        if key in _reconcile_start_warnings:
+            return
+        _reconcile_start_warnings.add(key)
+    detail = ' '.join(str(error).split())
+    with suppress(OSError):
+        print(f'The cloud gate reconcile did not start: {detail}', file=sys.stderr, flush=True)
 
 
 def reconcile_expired(episode: str, attempt: int) -> None:
@@ -2334,13 +2348,7 @@ def reconcile_expired(episode: str, attempt: int) -> None:
             return
         start_reconcile_service(command, timeout)
     except (OSError, ValueError, KeyError, TypeError, ArithmeticError, subprocess.SubprocessError) as error:
-        key = (episode, attempt)
-        with _reconcile_start_warnings_lock:
-            if key in _reconcile_start_warnings:
-                return
-            _reconcile_start_warnings.add(key)
-        detail = ' '.join(str(error).split())
-        print(f'The cloud gate reconcile did not start: {detail}', file=sys.stderr, flush=True)
+        warn_reconcile_start_once((episode, attempt), error)
 
 
 def _dispatch_holder_ended(holder: placement.ClaimHolderIdentity) -> bool:
@@ -2385,11 +2393,7 @@ def reconcile_dispatch(binding: gate_dispatch.GateDispatchBinding) -> None:
         start_reconcile_service(command, settings().number('api_timeout_s'), existing_unit='cloud-gate-reconcile')
     except (OSError, ValueError, KeyError, TypeError, ArithmeticError, subprocess.SubprocessError) as error:
         key = (binding.claim.episode, placement.scaler_attempt_number(binding.claim.attempt))
-        with _reconcile_start_warnings_lock:
-            if key in _reconcile_start_warnings:
-                return
-            _reconcile_start_warnings.add(key)
-        print('The cloud gate reconcile did not start: ' + ' '.join(str(error).split()), file=sys.stderr, flush=True)
+        warn_reconcile_start_once(key, error)
 
 
 def end_open_gates(directory: Path, service: Callable[[Sequence[str]], int]) -> None:
