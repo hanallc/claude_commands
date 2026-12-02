@@ -274,6 +274,11 @@ The kernel lock determines when the copy is free.
 The owner passes the lock descriptor to children.
 The last holder releases the lock when it closes the descriptor.
 
+A copy folder can be gone while its lock and lease files stay, for example after a hand removal or a killed maker.
+That pair uses no Git objects, so the borrower scan skips it when its lock is free and the lease marks no removal.
+A pair whose lock is held stays an unreadable record, because a maker can be creating the copy.
+A lease marked `removing` stays a pending removal record, because its Git directory can remain.
+
 The Nix environment check uses the lease to verify the numbered copy's `.envrc` against the recorded commit in a trusted source. Style lint passes its copy lease to the verifier. Legacy temporary cleanup excludes these folders and their lock and lease files.
 
 The Hana AWS guest fetches verified bundles into its main checkout at `~/rust/hana`.
