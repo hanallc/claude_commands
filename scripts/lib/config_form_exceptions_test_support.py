@@ -284,6 +284,14 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
         "Bound the bytes read from a saved batch record while the origin ledger is locked.",
     ),
     InternalLiteral(
+        "scripts/review_links/new_item_dialog.py", "CAPTURE_MAX_WIDTH",
+        "Bound the screenshot viewport width that the renderer accepts (4K).",
+    ),
+    InternalLiteral(
+        "scripts/review_links/new_item_dialog.py", "CAPTURE_MAX_HEIGHT",
+        "Bound the screenshot viewport height that the renderer accepts (4K).",
+    ),
+    InternalLiteral(
         "scripts/review_links/new_item_dialog.py", "MAX_REQUEST_ID_LENGTH",
         "Bound the request ID that identifies a submission.",
     ),
