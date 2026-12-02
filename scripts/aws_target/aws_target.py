@@ -1,6 +1,11 @@
 #!/usr/bin/env -S ${HOME}/.claude/scripts/lib/py
 """Reconcile Hana lifecycle state and refresh regional prices and account charges."""
 from __future__ import annotations
+
+import time
+
+SERVE_IMPORT_STARTED_AT_NS = time.time_ns()
+
 try:
     with open(__file__[:__file__.rfind("/") + 1] + "../lib/package_root.py") as _package_root: exec(_package_root.read(), {"__file__": _package_root.name})
 except FileNotFoundError:
@@ -20,7 +25,6 @@ import re
 import os
 import subprocess
 import sys
-import time
 from time import monotonic
 from typing import cast, final
 from uuid import uuid4
@@ -38,6 +42,7 @@ from scripts.message import send_budget, send_result
 from scripts.message.session_send import send_argv
 from scripts.notify import push_texts
 from scripts.lib.atomic_file import write_text_atomic
+from scripts.lib.code_version import changed_since, loaded_source_paths, source_version
 
 
 SNAPSHOT_ERROR_PATTERNS = (
@@ -788,10 +793,23 @@ def controller_tick(settings_path: Path, directory: Path, workload_path: Path, *
 
 def serve(settings_path: Path, directory: Path, workload_path: Path, *,
           run: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
-          pause: Callable[[float], None] = time.sleep, keep_running: Callable[[], bool] = lambda: True) -> int:
+          pause: Callable[[float], None] = time.sleep, keep_running: Callable[[], bool] = lambda: True,
+          code_version: Callable[[], str] | None = None) -> int:
     """Bound each tick in a child process and release all tick locks between attempts."""
     from scripts.aws_target.hana_box import read_settings as lifecycle_settings
+    if code_version is None:
+        source_root = Path(__file__).resolve().parents[2]
+        paths = loaded_source_paths(source_root)
+        code_version = partial(source_version, source_root, paths)
+        started_version = code_version()
+        if changed_since(source_root, paths, SERVE_IMPORT_STARTED_AT_NS):
+            started_version = 'source changed during import'
+    else:
+        started_version = code_version()
     while keep_running():
+        if code_version() != started_version:
+            print('aws_target: the installed code changed; exiting so systemd restarts the service', file=sys.stderr)
+            return 1
         settings = lifecycle_settings(conf.read(workload_path))
         try:
             _ = run([sys.executable, str(Path(__file__).resolve()), 'tick', '--settings', str(settings_path),

@@ -5036,6 +5036,14 @@ class CodexWeeklyFreshness(Enum):
 
 
 @dataclass(frozen=True)
+class FableObservationTime:
+    """The time and reset of the cached Fable percent."""
+
+    at: datetime
+    reset: datetime | note_file.NoResetKnown
+
+
+@dataclass(frozen=True)
 class StatusRow:
     """One account's values, shared by the table and JSON renderers."""
     label: str
@@ -5073,6 +5081,7 @@ class StatusRow:
         default_factory=agent_accounts.NoClaudeCreditReading)
     claude_credit_use: agent_accounts.CreditUseSetting = field(default_factory=agent_accounts.CreditsOff)
     claude_credit_read_at: datetime | StatusUnavailable = field(default_factory=StatusUnavailable)
+    fable_observation_time: FableObservationTime | StatusUnavailable = field(default_factory=StatusUnavailable)
 
 
 def weekly_quotas(rows: Iterable[StatusRow]) -> dict[str, WeeklyQuota]:
@@ -5487,6 +5496,7 @@ def _status_row(
     claude_reading: ObservedClaudeCreditUsage | agent_accounts.NoClaudeCreditReading = agent_accounts.NoClaudeCreditReading()
     read_at: datetime | StatusUnavailable = StatusUnavailable()
     fable_left: float | StatusUnavailable = StatusUnavailable()
+    fable_time: FableObservationTime | StatusUnavailable = StatusUnavailable()
     codex_readiness: agent_accounts.CodexWorkReadiness = agent_accounts.CodexWorkUnknown("no stored Codex reading")
     codex_weekly_freshness = CodexWeeklyFreshness.NO_FRESH_WINDOW
     credits_setting = agent_accounts.codex_credits_setting(status.label) if tool == "codex" else agent_accounts.CreditsOff()
@@ -5518,6 +5528,8 @@ def _status_row(
                 claude_reading = _claude_credit_reading(held, now, account_config=account_config)
                 if (fable := held.get("weekly_fable")) is not None and 0 <= fable["left"] <= 100 and _is_current(fable, now):
                     fable_left = fable["left"]
+                    if (at := _stored_time(fable["at"])) is not None:
+                        fable_time = FableObservationTime(at, _stored_time(fable["resets"]) or note_file.NoResetKnown())
     return StatusRow(status.label, tool, status.folder, login, roles,
         weekly, resets, credits.balance, credits.in_use,
         isinstance(credits_setting, agent_accounts.CreditsOn),
@@ -5530,7 +5542,8 @@ def _status_row(
         codex_weekly_freshness=codex_weekly_freshness, stored_weekly_reset=stored_weekly_reset,
         credit_read_at=credits.observed_at, claude_credit_use=claude_credit_use,
         claude_credits=claude_reading.usage if isinstance(claude_reading, ObservedClaudeCreditUsage) else claude_reading,
-        claude_credit_read_at=claude_reading.at if isinstance(claude_reading, ObservedClaudeCreditUsage) else StatusUnavailable())
+        claude_credit_read_at=claude_reading.at if isinstance(claude_reading, ObservedClaudeCreditUsage) else StatusUnavailable(),
+        fable_observation_time=fable_time)
 
 
 def _codex_limit_reset_count(label: str) -> int | StatusUnavailable:

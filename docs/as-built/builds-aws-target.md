@@ -203,7 +203,7 @@ Bucket policies added outside the stack are out of scope.
 To plan a gate infrastructure update, run this command in a terminal on natedev.
 
 ```sh
-deploy.py up --workload merge-gates --plan
+deploy.py up --workload gates --plan
 ```
 
 The plan checks the home StackId, account, region, deployment parameters, and installed scaler credentials.
@@ -412,6 +412,9 @@ So a person sets `enabled=off` in both `cloud_gate.conf` and `hana_aws.conf`, ke
 An unusable `enabled` value does not count as off for this rule.
 An unreadable record holds the calls, as a refusal does.
 `scripts/aws_target/key_refusal.py` owns the record.
+
+When an install changes a loaded Python source, the serve loop exits with status 1 before the next tick.
+Systemd restarts the service with the new code.
 The supervisor continues after a failed or timed-out child.
 It releases all child-owned locks when the child exits.
 
@@ -1309,7 +1312,7 @@ The snapshot test derives IAM actions from every request in the real snapshot pa
 It checks the scaler policy for each action, all resources, and no regional condition.
 The scaler policy also allows `ec2:GetSpotPlacementScores` on all resources.
 The grant has no regional condition because a score request can name several target regions.
-A missing deployed policy requires `deploy.py up --workload merge-gates --approve-resources`.
+A missing deployed policy requires `deploy.py up --workload gates --approve-resources`.
 The table and snapshot commands never deploy a policy.
 The snapshot atomically writes prices and quota values together in `spot-prices.json`.
 The existing `prices` array keeps its ranking format: `region`, `zone`, `instance_type`, `usd_per_hour`, and `read_at`.
@@ -1502,7 +1505,7 @@ It names Runs only when the price table has run-cost columns.
    One region has no column scale or column box.
 4. The cheapest line names the cheapest estimate in the chosen regions (`RunCosts.estimates`, cheapest first).
 5. A snapshot line for one region shows only when that region is chosen.
-6. The page keeps the region choice in browser storage. The URL keeps Show, Types, and Runs as `?show=spot,cost,quota&types=standard&runs=merge-gate`.
+6. The page keeps the region choice in browser storage. The URL keeps Show, Types, and Runs as `?show=spot,cost,quota&types=standard&runs=gate`.
 
 ### Billed hours check
 
@@ -1769,7 +1772,7 @@ python3 -m scripts.aws_target.gpu_size_trial compare --trial-folder DIR
 The user installs the policy and starts the service:
 
 ```sh
-python3 scripts/aws_target/deploy.py up --workload merge-gates --approve-resources
+python3 scripts/aws_target/deploy.py up --workload gates --approve-resources
 python3 scripts/aws_target/deploy.py gpu-size-trial run --trial-folder DIR --approve-resources
 ```
 
@@ -1824,7 +1827,7 @@ It uses the regional gate template and its NixOS image.
 A separate policy statement permits the configured GPU types with the existing tags and a `GpuSizeTrial` tag.
 The CPU gate statement remains unchanged.
 
-After deployment, `deploy.py up --workload merge-gates --approve-resources` checks GPU access with the trial scaler profile.
+After deployment, `deploy.py up --workload gates --approve-resources` checks GPU access with the trial scaler profile.
 Setup compares the profile's caller ARN with the stack's scaler user ARN. A mismatch fails setup.
 It reads instances, offerings, Spot prices, and quota in the home region.
 It uses the trial's Cost Explorer reader and probes local credential export.
@@ -2176,7 +2179,7 @@ Phase E adds no stored shape or queue wire field.
 Run the gate setup command on natedev.
 
 ```sh
-python3 scripts/aws_target/deploy.py up --workload merge-gates --approve-resources
+python3 scripts/aws_target/deploy.py up --workload gates --approve-resources
 ```
 
 Approved gate setup removes the old `gate-probe.json` before it can change gate resources.
