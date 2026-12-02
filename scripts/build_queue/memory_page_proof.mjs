@@ -374,6 +374,27 @@ function observeFirstCapPaint() {
   });
 }
 
+async function recoverFirstCapPaint() {
+  const style = document.createElement('style');
+  style.textContent = '#l-room { padding-inline: 2000px; }';
+  document.head.append(style);
+  const label = document.querySelector('#l-room');
+  const labelState = () => ({hidden:label.classList.contains('hide'), opacity:getComputedStyle(label).opacity,
+    animations:label.getAnimations().map(animation => animation.transitionProperty ?? animation.animationName)});
+  const before = labelState();
+  let painted;
+  const observer = new MutationObserver(() => { painted ??= labelState(); });
+  observer.observe(label, {attributes:true, attributeFilter:['class']});
+  try {
+    await pageRefresh.refresh(true);
+  } finally {
+    observer.disconnect();
+  }
+  return {before, painted, table:Boolean(document.querySelector('.walk-table')),
+    status:document.querySelector('[data-page-status]').dataset.state,
+    firstClass:document.body.classList.contains('memory-first-paint')};
+}
+
 function capProofTools() {
   const cap = () => document.querySelector('.walk-bud');
   const row = tip => document.querySelector('.wrow[data-tip="' + CSS.escape(tip) + '"]');
@@ -491,13 +512,17 @@ function capProofTools() {
     const final = boxes(), finalParts = lineParts();
     const fixed = ['walk cap', 'top cap', 'table'];
     const bars = Object.keys(final).filter(key => expectedStart[key] && key.includes('/') &&
-      (Math.abs(final[key].left - expectedStart[key].left) >= 1 || Math.abs(final[key].width - expectedStart[key].width) >= 1));
+      (expectedStart[key].width === 0 || Math.abs(final[key].left - expectedStart[key].left) >= 1 ||
+        Math.abs(final[key].width - expectedStart[key].width) >= 1));
     const properties = (key, fields) => {
       const effect = targets.get(key), timing = effect?.getTiming();
       return timing?.duration === 600 && timing.easing === 'ease' &&
         effect.getKeyframes().every(({offset, computedOffset, easing, composite, ...values}) =>
           fields.length === Object.keys(values).length && fields.every(field => field in values));
     };
+    const movesFromOverlap = key => properties(key, ['left', 'width']) && allMatch(start, expectedStart, [key]) &&
+      ['left', 'width'].every(field => near(expectedStart[key][field], final[key][field]) ||
+        between(middle[key][field], expectedStart[key][field], final[key][field]));
 
     render({...b, read_at:b.read_at + 1});
     const sameCap = document.getAnimations().length;
@@ -506,7 +531,10 @@ function capProofTools() {
       update();
       const resumed = document.getAnimations();
       const resumedStart = frame(resumed, 0);
-      const samePlace = allMatch(resumedStart, clippedBoxes(middle), [...fixed, ...bars]);
+      const clipped = clippedBoxes(middle);
+      const resumedEnd = frame(resumed, 600);
+      const samePlace = allMatch(resumedStart, clipped, fixed) && bars.every(key =>
+        allMatch(resumedStart, clipped[key].width === 0 ? resumedEnd : clipped, [key]));
       const continued = resumed.length > 0 && animations.every(animation => animation.playState === 'idle');
       await finish();
       return continued && samePlace;
@@ -568,14 +596,27 @@ function capProofTools() {
     await finish(railMoves);
     const railFinal = remoteBar().getBoundingClientRect();
 
+    render(a);
+    await finish();
+    const waitBar = () => row(waitTip).querySelector('.waitb');
+    const oldWait = waitBar(), oldTrack = oldWait.parentElement;
+    oldTrack.style.left = (oldTrack.getBoundingClientRect().left - oldWait.getBoundingClientRect().right - 4) + 'px';
+    const waitFrom = oldWait.getBoundingClientRect();
+    render(b);
+    const newWait = waitBar();
+    const waitMoves = document.getAnimations();
+    frame(waitMoves, 0);
+    const waitStart = box(newWait);
+    const waitTrackLeft = newWait.parentElement.getBoundingClientRect().left;
+    await finish(waitMoves);
+    const waitFinal = box(newWait);
+
     const moving = moves.length > 0;
     const checks = {
       'cap-and-table-midpoint': fixed.every(key => properties(key, ['transform']) &&
         near(start[key].left, old[key].left) && between(middle[key].left, old[key].left, final[key].left)),
-      'bars-midpoint': bars.length > 0 && bars.every(key => properties(key, ['left', 'width']) &&
-        allMatch(start, expectedStart, [key]) && ['left', 'width'].every(field =>
-          near(expectedStart[key][field], final[key][field]) ||
-          between(middle[key][field], expectedStart[key][field], final[key][field]))),
+      'bars-midpoint': bars.some(key => expectedStart[key].width > 0) && bars.every(key =>
+        expectedStart[key].width === 0 ? !targets.has(key) && allMatch(start, final, [key]) : movesFromOverlap(key)),
       'final-geometry': moving && allMatch(end, final),
       'text-gaps': moving && note.left < old['walk cap'].left && note.right > old['walk cap'].left &&
         coversNote(oldParts) && !coversNote(movingParts) && coversNote(finalParts) && !equalParts(movingParts, finalParts),
@@ -592,11 +633,15 @@ function capProofTools() {
         near(now.left, trackBounds.left) && near(now.right, trackBounds.right) &&
         firstStep && samples.every(parts => parts.every(part => part.contained)) &&
         near(railFinal.width, trackBounds.width / 2),
+      'disjoint-wait-bar-immediate': waitFrom.width > 2 && waitFrom.right < waitTrackLeft &&
+        waitFinal.width > 2 && waitMoves.length > 0 && !waitMoves.some(animation => animation.effect.target === newWait) &&
+        allMatch({wait:waitStart}, {wait:waitFinal}),
     };
     return {checks, gaps:{oldParts, movingParts, finalParts, noteY, noteLeft:note.left, noteRight:note.right,
       oldCap:old['walk cap'].left, finalCap:final['walk cap'].left},
       track:{from:[from.left, from.right], to:[trackBounds.left, trackBounds.right], start:[now.left, now.right],
-        final:railFinal.width, firstStep, contained:samples.map(parts => parts.every(part => part.contained))}};
+        final:railFinal.width, firstStep, contained:samples.map(parts => parts.every(part => part.contained))},
+      wait:{oldRight:waitFrom.right, trackLeft:waitTrackLeft, start:waitStart, final:waitFinal}};
   };
   return {measure, state, cancelState, pauseMove, prepareResize, refreshWhileReduced};
 }
@@ -629,8 +674,12 @@ async function checkCapMotion(openReading, evaluate, call, desktopWidth) {
   const still = paint => paint.reads === 1 && !paint.firstClass && paint.chartAnimations.length === 0 && paint.animations === 0;
   checks['first-paint-still'] = firstPaint.cap && still(firstPaint);
   checks['first-paint-no-cap'] = noCap.table && !noCap.cap && noCap.status !== 'Failed' && still(noCap);
+  const recovery = httpError.recovery;
   checks['first-paint-http-error'] = httpError.reads === 1 && httpError.status === 'Failed' &&
-    httpError.reason === 'HTTP 503' && !httpError.table && !httpError.firstClass;
+    httpError.reason === 'HTTP 503' && !httpError.table && httpError.firstClass &&
+    !recovery.before.hidden && recovery.before.opacity === '1' && recovery.painted?.hidden &&
+    recovery.painted.opacity === '0' && recovery.painted.animations.length === 0 &&
+    recovery.table && ['Live', 'Late'].includes(recovery.status) && !recovery.firstClass;
   checks['first-paint-render-error'] = renderError.reads === 1 && renderError.status === 'Failed' &&
     renderError.table && !renderError.firstClass;
   const begin = 'capProof.pauseMove().then(() => capProof.state())';
@@ -1218,7 +1267,10 @@ try {
             memoryReadStatus = mode === 'http-error' ? 503 : 200;
             try {
               await openPage('memory_live.html');
-              return await evaluate('window.firstCapPaint');
+              const paint = await evaluate('window.firstCapPaint');
+              if (mode !== 'http-error') return paint;
+              memoryReadStatus = 200;
+              return {...paint, recovery:await evaluate(`(${recoverFirstCapPaint})()`)};
             } finally {
               servedReading = base;
               memoryReadStatus = 200;
