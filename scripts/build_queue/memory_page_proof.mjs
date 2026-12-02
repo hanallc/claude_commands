@@ -101,7 +101,10 @@ const killControlProof = previousPage === '--kill-control';
 const killCellProof = previousPage === '--kill-cell' ? comparison.split(',') : undefined;
 const killStripProof = previousPage === '--kill-strip';
 const killBothShot = previousPage === '--kill-both-shot';
-const killProof = killShot || killVerifyShot || killControlProof || killBothShot || killCellProof || killStripProof;
+// List 1010: each running row kind shows Kill when its run has a stop route.
+const killEveryRow = previousPage === '--kill-every-row';
+const killProof = killShot || killVerifyShot || killControlProof || killBothShot || killCellProof || killStripProof
+  || killEveryRow;
 const focusedProof = verifyCallProof || buildToolsProof || ciServicesProof || queueDragProof || queueConflictProof
   || queueRowsProof || guestTipProof || guestMemoryProof || runningTipProof || standingProof || handlerTipProof
   || outsideQueueProof || killProof || newItemProof || swapFocusProof || parentSpaceProof;
@@ -233,16 +236,19 @@ async function checkStandingOrders(navigate, evaluate, call, path, shotFolder) {
           const {left,width} = cell.getBoundingClientRect();
           return [left,width];
         });
+        const vcpuEdges = groups.map(([headingRow]) =>
+          table.querySelector(headingRow + ' > th.vcpus').getBoundingClientRect().right);
         const right = positions();
         for (const cell of leftBefore) cell.style.textAlign = 'left';
         fitLabels();
         const left = positions();
         for (const cell of leftBefore) cell.style.removeProperty('text-align');
         fitLabels();
-        return {mismatches,fourIcons:true,right,left};
+        return {mismatches,fourIcons:true,vcpuEdges,right,left};
       })()`);
       assert.deepEqual(alignment.mismatches, [], `The numeric cells do not align at ${width} px.`);
       assert.ok(alignment.fourIcons, 'The proof needs a waiting row with four machine icons.');
+      assert.equal(alignment.vcpuEdges[0], alignment.vcpuEdges[1], `The vCPU headers have different right edges at ${width} px.`);
       assert.deepEqual(alignment.right, alignment.left, `Numeric alignment moves a column at ${width} px.`);
     }
     assert.deepEqual(shown.headers.filter(header => ['Unit', 'Slot'].includes(header)), [],
@@ -514,6 +520,10 @@ try {
     recipient_name:'impl3',step:killStep,
     message:killMessage(killStep, 2712994)};
   const researchRef = 'c'.repeat(64);
+  // A test run row on AWS and on the mac-linux guest: Kill stops its copies.py run (List 1010).
+  const everyRowOffers = Object.fromEntries([['f'.repeat(64), 'test affected'], ['9'.repeat(64), 'test all']]
+    .map(([reference, step]) => [reference, {handle:'a'.repeat(64), pid:3785160, started_by:'aws, a unit director',
+      recipient_name:'aws', step, message:killMessage(step, 3785160)}]));
   const researchOffer = {handle:'e'.repeat(64),pid:2637799,started_by:'test, a worker of research',
     recipient_name:'test',step:'nextest',
     message:killMessage('nextest', 2637799)};
@@ -542,6 +552,9 @@ try {
   let killReadCount = 0;
   let killRowListed = true;
   let killOfferAvailable = true;
+  // List 281: with a hold time, the fixture holds the Kill as the console server does.
+  let killHoldSeconds = 0;
+  let killUndone = false;
   let submittedItem;
   let queueFixture = null;
   let queuePost;
@@ -629,12 +642,24 @@ try {
       confirmedQueueLine = line();
       return json(200, {line:confirmedQueueLine, answered_at:queueFixture.read_at - 0.5});
     }
+    if (killHoldSeconds && req.url.startsWith('/send-hold/')) {
+      res.setHeader('Content-Type','application/json');
+      if (req.method === 'POST' && req.url.endsWith('/undo')) {
+        killUndone = true;
+        res.end(JSON.stringify({outcome:'undone'}));
+        return;
+      }
+      // The held Kill leaves after the Undo time; the page reads its answer here.
+      killPostReply = outcome => res.end(JSON.stringify(typeof outcome === 'string' ? {reason:outcome} : {result:outcome}));
+      server.emit('kill-post');
+      return;
+    }
     if (req.url === killPath || req.url.startsWith(killPath + '?')) {
       res.setHeader('Content-Type','application/json');
       if (!killProof) {
         res.writeHead(403).end('{}');
       } else if (req.method === 'POST') {
-        if (killShot || killVerifyShot || killBothShot) {
+        if (killShot || killVerifyShot || killBothShot || killEveryRow) {
           res.writeHead(405).end('{}');
           return;
         }
@@ -643,6 +668,11 @@ try {
         req.on('data', part => fields.push(part));
         req.on('end', () => {
           killPost = Object.fromEntries(new URLSearchParams(fields.join('')));
+          if (killHoldSeconds && req.headers['x-undo-hold'] === '1') {
+            res.writeHead(202, {'X-Send-Hold':'held'})
+              .end(JSON.stringify({hold:req.headers['x-undo-request'], seconds:killHoldSeconds}));
+            return;
+          }
           killPostReply = outcome => {
             if (outcome instanceof Error) {
               res.end('{');
@@ -664,6 +694,7 @@ try {
         }
         const offers = {[killRef]:killOffer, ...(killShot || killVerifyShot ? {} : outsideOffers)};
         if (killBothShot) offers[researchRef] = researchOffer;
+        if (killEveryRow) Object.assign(offers, everyRowOffers);
         const query = new URL(req.url, 'http://localhost').searchParams;
         killReadReferences = new Set(query.getAll('reference'));
         const listed = [
@@ -941,6 +972,58 @@ try {
           await checkRunningTip(navigate, evaluate, call, desktopWidth);
           break browserProof;
         }
+        if (killEveryRow) {
+          const reading = readings.verify_calls;
+          const local = reading.walk.find(row => row.queued && row.verify);
+          const real = JSON.parse(await readFile(join(repo, 'scripts/build_queue/builds_page_real_rows.json'), 'utf8'));
+          const aws = real.walk.find(row => row.queued && row.title.step === 'test affected');
+          const guest = readings.guest_gate.walk.find(row => row.guest_run);
+          const mac = readings.mac_three.walk.find(row => row.kind === 'mac-build');
+          assert.ok(local && aws && guest && mac, 'The fixture needs a Verify, an AWS test run, a guest test run and a Mac row.');
+          // The feed gives each row with a stop route its Kill reference; the Mac route comes with verify's mac_kill.py.
+          const rows = [
+            {...local, key:'every-verify', kill_ref:killRef, started_at:fixtureTime - 660},
+            {...aws, key:'every-aws', kill_ref:'f'.repeat(64), started_at:fixtureTime - 180},
+            // The feed names a guest row by its job, never "gate" (List 834).
+            {...guest, key:'every-guest', kill_ref:'9'.repeat(64), started_at:fixtureTime - 120,
+              name:'queue: test all', unit:'queue', showrunner:'builds', title:{unit:'queue',step:'test all'},
+              name_parts:[{kind:'text',text:'queue: test all'}]},
+            {...mac, key:'every-mac', kill_ref:undefined, started_at:fixtureTime - 60},
+          ];
+          // A test command below the AWS test run shares its Kill reference, so both rows stop one run.
+          const below = readings.outside_queue?.outside_queue?.find(row => row.pid === 8102);
+          assert.ok(below, 'The fixture needs an outside test command.');
+          const outsideBelow = {...below, command:'unittest', kill_ref:'f'.repeat(64)};
+          servedReading = {...base, walk:rows, waiters:[], held_places:[], outside_queue:[outsideBelow],
+            staff_names:{...real.staff_names, ...reading.staff_names}};
+          await call('Emulation.setDeviceMetricsOverride',{width:1440,height:1200,deviceScaleFactor:1,mobile:false});
+          await navigate('memory_live.html');
+          const result = await evaluate(`(async () => {
+            await refreshKill();
+            return [...[...document.querySelectorAll('#walk tr[data-tip^="row:every-"]')].map(row => [
+              row.dataset.tip, row.querySelector('.kill-run')?.getAttribute('aria-label') ?? null]),
+              ...[...document.querySelectorAll('#outside-queue [data-kill-ref]')].map(row => [
+                'outside:' + row.dataset.killRef.slice(0, 4), row.querySelector('.kill-run')?.getAttribute('aria-label') ?? null])];
+          })()`);
+          if (comparison) {
+            // An optional dark desktop shot of the Running table and the outside table for the change review.
+            const clip = await evaluate(`(() => {
+              const top = document.querySelector('#walk').getBoundingClientRect();
+              const bottom = document.querySelector('#outside-queue').getBoundingClientRect();
+              return {x:top.left+scrollX,y:top.top+scrollY,width:Math.max(top.width,bottom.width),
+                height:bottom.bottom-top.top,scale:1};
+            })()`);
+            const shot = await call('Page.captureScreenshot',{format:'png',captureBeyondViewport:true,clip});
+            await writeFile(resolve(comparison),Buffer.from(shot.data,'base64'));
+          }
+          assert.deepEqual(result, [
+            ['row:every-verify', 'Kill this run'], ['row:every-aws', 'Kill this run'],
+            ['row:every-guest', 'Kill this run'],
+            // Expected gap until List 1010 row m: the Mac row has no stop route yet.
+            ['row:every-mac', null], ['outside:ffff', 'Kill this run']]);
+          console.log(JSON.stringify({pass:true, rows:result}));
+          break browserProof;
+        }
         if (killVerifyShot) {
           const reading = readings.verify_calls;
           const local = reading.walk.find(row => row.queued && row.verify);
@@ -1199,6 +1282,37 @@ try {
               };
               if (row === 'C') killResults = [oldRecord];
               await read();
+              if (row === 'U') {
+                // List 281: U1 undoes the held Kill; U2 lets it leave after the Undo time.
+                killHoldSeconds = column === '1' ? 30 : 1;
+                await evaluate(`${cell}.querySelector('.kill-run').click()`);
+                await evaluate(`document.querySelector('#kill-submit').click()`);
+                await evaluate(`new Promise(resolve => {
+                  const shown = () => document.querySelector('[data-send-undo] button') ? resolve(true) : setTimeout(shown, 20);
+                  shown();
+                })`);
+                const toast = await evaluate(`document.querySelector('[data-send-undo] span').textContent`);
+                assert.equal(toast, `Kill ${killStep}.`, name);
+                assert.deepEqual(await display(), ['Kill waits for Undo', false, ''], name);
+                assert.equal(killPost.kill_number, '0');
+                if (column === '1') {
+                  await evaluate(`document.querySelector('[data-send-undo] button').click()`);
+                  await evaluate('window.killSubmit');
+                  await read();
+                  assert.equal(killUndone, true, name);
+                  assert.equal(killPostReply, undefined, 'An undone Kill reads no result.');
+                  assert.deepEqual(await display(), ['', true, ''], name);
+                  return;
+                }
+                await new Promise(resolve => server.once('kill-post', resolve));
+                assert.deepEqual(await display(), pending, name);
+                killPostReply(stoppingResult);
+                await evaluate('window.killSubmit');
+                killResults = [newRecord];
+                await read();
+                assert.deepEqual(await display(), [`Killed by you at ${killTime} · worker impl3 informed`, false, ''], name);
+                return;
+              }
               if (retry) {
                 const firstReply = await submit();
                 killResults = [oldRecord];
@@ -1314,6 +1428,8 @@ try {
                 killOfferAvailable = true;
                 killPost = undefined;
                 killPostReply = undefined;
+                killHoldSeconds = 0;
+                killUndone = false;
                 await navigate('memory_live.html');
                 try {
                   await checkCell(name);
@@ -1904,11 +2020,11 @@ try {
           Object.assign(rust, {unit:'natest',showrunner:'builds',machine:'natedev',caller:'test',
             title:{unit:'natest',step:'nextest'}});
           const {verify:_verify, ...unverified} = rust;
-          const guest = {...unverified, key:'shot-guest', pid:rust.pid + 1, name:'queue: gate', unit:'queue', caller:'impl3',
+          const guest = {...unverified, key:'shot-guest', pid:rust.pid + 1, name:'queue: test all', unit:'queue', caller:'impl3',
             used:{kind:'RunUseUnavailable'},
             changes:'report/keep-all-long-tooltip-values-inside-the-builds-page-at-desktop-and-narrow-widths',
             machine:'mac-linux', guest_run:{target:'mac-linux',attempt:'82ba556d347749b08184ad3ab38ea22a'},
-            targets:['natedev','mac-linux','hana-aws'], runs_on:'natedev or mac-linux or hana-aws', title:{unit:'queue',step:'gate'}};
+            targets:['natedev','mac-linux','hana-aws'], runs_on:'natedev or mac-linux or hana-aws', title:{unit:'queue',step:'test all'}};
           // admin-console is longer than every running label, so its widest word sets the label column.
           Object.assign(waiting, {unit:'admin-console',showrunner:'builds',caller:'impl3',
             title:{unit:'admin-console',step:'test affected'},targets:['natedev','hana-aws']});
@@ -1933,7 +2049,8 @@ try {
             waiting.place = 2;
             waiting.move = {row_id:'shot-admin-console', movable:true, kept_before:1};
             reading.held_places = [{kind:'held', key:'proof-kept', unit:'admin-console',
-              position:1, failed_step:'test affected', verify:'', step:'test affected', kept_until:keptUntil,
+              // List 834: the kept place of a gate run names its job, as the feed sends it, never "gate".
+              position:1, failed_step:'test all', verify:'', step:'test all', kept_until:keptUntil,
               targets:['natedev','hana-aws']}];
             reading.move_line = {revision:reading.move_revision, members:[waiting.move], kept_runs:['proof-kept']};
           }
@@ -2000,6 +2117,8 @@ try {
               return {headers:[...walk.querySelectorAll('thead th:not(.row-action)')].map(cell => cell.textContent),
                 tight:walk.classList.contains('tight'),
                 keptDeadline:keptDeadline?.textContent,
+                keptStep:table('held:proof-kept')?.querySelector('.step')?.textContent,
+                keptNote:chart('held:proof-kept')?.textContent,
                 runAge:table(keys[0]).querySelector('.duration').textContent,
                 heading:walk.querySelector('.walk-chart .queue-title').firstElementChild.textContent,
                 names:keys.map(key => [name(chart(key)),owner(chart(key)),table(key).querySelector('.verify').textContent,
@@ -2025,7 +2144,7 @@ try {
               await assertRowCenters(evaluate);
               assert.deepEqual(rows.headers, runningHeaders);
               assert.deepEqual(rows.names, [['natest','builds',rust.verify.verb,'nextest'],
-                ['queue','builds','','gate'],['trunk','hana','','nextest'],['hana CI','','',''],
+                ['queue','builds','','test all'],['trunk','hana','','nextest'],['hana CI','','',''],
                 ['admin-console','builds','','test affected']]);
               assert.deepEqual(rows.icons, [[runningIcon('natedev')],[runningIcon('mac-linux')],[runningIcon('mac')],
                 [runningIcon('natedev')],waitingIcons(waiting.targets)]);
@@ -2039,6 +2158,9 @@ try {
               assert.equal(rows.heading, 'Waiting, in queue order');
               assert.equal(rows.runAge, `${runAgeMinutes}m`);
               assert.equal(rows.keptDeadline, `until ${keptUntil.split(' ', 1)[0]}`);
+              assert.equal(rows.keptStep, 'test all');
+              assert.match(rows.keptNote, /last run failed in test all/);
+              assert.doesNotMatch(rows.keptNote, /\bgate\b/);
               if (width === 1440) assert.ok(rows.handleFits, 'The move handle covers the waiting name at 1440 px.');
               if (width !== 900) assert.equal(rows.tight, width === 800, `The walk at ${width} px has the wrong tight state.`);
               assert.deepEqual(rows.machineColors.filter(([, color, row]) => color === row).map(([name]) => name), [],
@@ -2386,7 +2508,11 @@ try {
             emphasis.top === chart.top && Math.abs(emphasis.top - table.top) < 1;
         })()`));
         assert.deepEqual(preview.places, queueDragProof ? ['1','2','3','4','5'] : ['1','2','3','4','5','cloud']);
-        await evaluate('renderReading({...latest, read_at:latest.read_at+1}); true');
+        // A newer reading during the drag keeps the drag. The fixture clock moves to it, so the move answer
+        // is newer than every reading the page holds, as on the live service.
+        const dragReadAt = await evaluate('latest.read_at + 1');
+        queueFixture.read_at = Math.max(queueFixture.read_at, dragReadAt);
+        await evaluate(`renderReading({...latest, read_at:${dragReadAt}}); true`);
         assert.deepEqual(await snapshot(),preview);
         await call('Input.dispatchMouseEvent',{type:'mouseReleased', ...target, button:'left', buttons:0, clickCount:1});
         // The page writes the line in the same event as the drop, the key or the click. When the page has
@@ -3121,9 +3247,9 @@ try {
             totalTime,regions,machines,units,idleTimes,rawRows,week,month,year,billed,savedDay,savedMonthDay};
         })()`);
         assert.equal(result.sameContent,true);
-        assert.deepEqual(result.dayLimit, [['Daily limit',''],['Limit','$35.00'],['New work stops at','$32.00'],
+        assert.deepEqual(result.dayLimit, [['Daily limit',''],['Limit','$35.00'],
           ['Starts again','Thu Nov 19, 7:00 PM EST']]);
-        assert.deepEqual(result.monthLimit, [['Monthly limit',''],['Limit','$400.00'],['New work stops at','$397.00'],
+        assert.deepEqual(result.monthLimit, [['Monthly limit',''],['Limit','$400.00'],
           ['Starts again','Mon Nov 30, 7:00 PM EST']]);
         assert.deepEqual(result.dayTip, [['Thu Nov 19 (UTC)',''],['Starts','Wed Nov 18, 7:00 PM EST'],
           ['Ends','Thu Nov 19, 7:00 PM EST']]);

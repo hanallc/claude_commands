@@ -793,7 +793,7 @@ STATUS_PAGES = (
     ("aws_machines", "AWS Machines", "server", "AWS Machines", 3900),
     ("builds", "Builds", "hammer", "Builds", 15),
     ("disks", "Disks", "hard-drive", "Disks", 600),
-    ("images", "Images", "image", "Images", 45),
+    ("images", "Mockups", "image", "Mockups", 45),
     ("list", "List", "list-checks", "The List", 45),
     ("review", "Review", "inbox", "Review", 45),
 )
@@ -850,6 +850,11 @@ def firefox_probe_results(page: bytes, *, window_size: tuple[int, int] | None = 
                 self.send_header("Content-Type", "application/json")
                 self.end_headers()
                 _ = self.wfile.write(body)
+                return
+            if not payload:
+                # A page can send an empty keepalive POST on pagehide; it is not a probe result.
+                self.send_response(204)
+                self.end_headers()
                 return
             results.append(cast(list[str], json.loads(payload)))
             complete.set()

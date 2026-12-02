@@ -37,8 +37,10 @@ The remote claim checks the place again before the step starts.
 
 A gate that runs in the Mac Linux guest runs its requested type checks and tests in the same numbered copy.
 The guest puts the type-check environment in the copy's gate tool folder.
-For a run with type checks, the guest checks for `basedpyright` and `uv` before it starts the gate.
-If a tool is missing, the guest stops the run before a test starts.
+For a run with type checks, natedev puts its own basedpyright version in the request (`type_checker`, from `gate.type_checker_requirement`).
+The guest image has no basedpyright. Before the gate starts, the guest installs that version with `uv` and runs it with the guest node, as the AWS box does (`gate.install_type_checker`).
+A set `GATE_BASEDPYRIGHT` names the tool, and then the guest installs nothing.
+If `uv` is missing, the request has no version, or the install fails, the guest stops the run before a test starts.
 The guest returns the type-check result with the test results.
 The guest runner writes the `mac-linux run start` line to standard error before the gate starts its suites.
 The caller reads guest standard error while the run is active and keeps all its bytes for the result.
@@ -550,12 +552,18 @@ The remote claim stays available for recovery until the runner confirms cleanup.
   It preserves recent sessions and finished sessions.
   A Mac step skips this removal when it has an explicit `--target-dir`.
   A missing target or a failed removal does not stop the build.
+  The Mac writes one `sweep_trim` row for the target when the removal frees measured space.
+  The row records the bytes freed, the `abandoned session` cause, and the `partial` extent.
+  The recorder runs in the background. The build continues if the recorder waits for the build-log lock or fails.
 - **Cleanup.** The remote command trims the mirror target after it reports the verdict.
   A custom `--target-dir` produces `mac_cleanup=skipped`. A request that fetches output keeps the mirror target.
   The trim uses `mac_budget_gib.<repo>` or the default `mac_budget_gib`.
   It holds the exclusive mirror lease and uses the shared removal guard.
   It removes Cargo groups and loose files in `deps`, `build`, `.fingerprint`, and `incremental` by access time.
   It checks for open files before each removal. It removes the oldest output first and keeps the target directory.
+  The trim stops before the next Cargo group when `floor_sweep_timeout_s` has passed since its start. Natedev waits the same time.
+  A stopped trim above its budget prints `trim time limit reached` and has status 1.
+  Each output that frees space gets one `sweep_trim` row with the `budget take` cause and the `partial` extent.
   The `mac_trim` marker gives the status, elapsed seconds, budget result, remaining size in KiB, and budget in GiB.
   The reader treats the marker as diagnostic text.
   Its final `detail` field contains up to 240 printable ASCII bytes from the last nonblank trim output line.
@@ -630,7 +638,7 @@ The remote claim stays available for recovery until the runner confirms cleanup.
 - `eligibility.ssh_options(config)` sets `BatchMode=yes`, `ConnectTimeout`, and `ServerAliveInterval=15`.
   It sets `ServerAliveCountMax` from `unreachable_wait_seconds` divided by 15, rounded up.
   `offload.ssh_options` is the same function. `eligibility.mac_ssh_options()` reads the Mac settings for it.
-  The SSH and scp calls to the Mac in `mac_gate.py`, `mac_queue_run.py`, `mac_transport.py` and `mac_run.sh` use these options.
+  The SSH and scp calls to the Mac in `mac_queue_run.py`, `mac_transport.py` and `mac_run.sh` use these options.
   A long call (a clone, a removal, a copy) has no time limit; the keepalive ends it when the Mac stops answering.
   A short call (a probe, a folder create, a commit check, a stop) also has the probe time limit.
 - Each offload `rsync` call gets `--timeout=<stall_timeout_seconds>` from `config/build_targets.conf` (120 s).
@@ -716,26 +724,10 @@ An interrupted run stops and reaps both log readers after recording its result. 
 
 - Routing reads configured targets through `targets.py`. `verify.sh` waits on held natedev, or tries the Mac while natedev is held; it never falls back to a held target. While both are unavailable it prints `verify.sh: natedev is held by <holder> for <reason>.` and `verify.sh: waiting for the Mac (<reason>) or natedev's release.`, once and again only on change. A local run prints `verify.sh: running on natedev`. Calls carry `mac`, `mac_reason`, `local_reason`, `mac_s`, `mac_holder`, `target` and `hold_wait_s`; `BUILDLOG_MAC_HOLDER` carries the busy holder, is never exported, and is cleared when a later answer is no longer busy. An interrupted retry keeps the earlier decline and holder.
 
-### Mac gate cleanup
+### Ended run callbacks
 
-An active Mac gate uses the lifecycle script that started the run.
-Preparation prints `mac_gate_started=<attempt>` when the queue places the run.
-The gate time limit (`MAC_TIME_LIMIT_S`, 3600 s) starts at that line, so the queue wait does not count.
-At the limit, the gate sends SIGINT to the queue call, as a cancel does.
-The queue call then runs its cleanup, returns its place and removes its receipts.
-SIGKILL follows only if the queue call does not end within the same limit.
-A failed, stopped or lost Mac run writes its full queue output to stderr after `Mac queue output:`.
-The caller's run log keeps it under the detached run log rule; the returned reason keeps only the last line.
-Its close hook stops the attempt with the script uploaded to the Mac during preparation.
-Each preparation records its own Mac attempt directory.
-A retry uses a fresh directory even if cleanup retains the previous checkout.
-When a later queue run finds an ended gate, it calls the installed natedev lifecycle script.
+When a later queue run finds an ended run, it calls the installed natedev lifecycle script.
 The saved script name identifies the callback.
-The current callback invokes the installed Mac gate script to stop the attempt.
-It checks the saved checkout path even if the attempt folder is absent.
-For older inline checkouts without a journal, it checks for test processes before removal.
-Cleanup checks the disk device and mount before it makes one detach attempt per gate image.
-A failed detach reports the error and keeps the gate folder.
 Custom callbacks use their saved path.
 The queue removes its run record and receipt after the callback confirms cleanup.
 
@@ -818,6 +810,7 @@ The CI settings are `ci_repo=hanallc/hana`, `ci_variable=MACOS_CI`, `ci_workflow
 - A confirmed verdict survives an SSH failure. Reach and control checks require their own `rc=<n>` answer.
 - Tests run nothing on the Mac: stand-in `ssh`, `rsync`, `gh` on `PATH`, state under `MAC_TEST_STATE_DIR`, config under `MAC_TEST_CONFIG`. Tests set these variables for a checkout's scripts; installed scripts refuse to run with either set. A test reaching the footer sets `MAC_TEST_STATE_DIR` too.
 - The Mac stores its mirrors under `mirror_root`. The floor sweep can also remove Cargo output under `~/build`. It keeps the source checkouts and their target links. The Mac writes step records. Natedev writes call records.
+- Each Mac floor removal that frees space writes one `sweep_trim` row with the `floor take` cause. A whole output removal has the `whole` extent, or `partial` when an entry failed; a trim of a recent repository has `partial`.
 - The claim files live on natedev. Process-bound claims expire when their owner ends. Remote claims require release.
   The watcher releases a kept claim when its saved mirror is empty and its exact fence settles, or when the Mac idle rule permits release.
 - One live claim can hold a repository. A whole-Mac claim in `run.json` excludes all other claims.

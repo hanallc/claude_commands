@@ -228,8 +228,12 @@ class RepositoryReadAudit:
 #
 # A record that can be incomplete (a full event queue or a watch that cannot be added) is not written,
 # so the module has no record and a selection keeps it.
+#
+# The record costs about 14% of the test CPU, so only a module run with RECORD_USED_READS=1 records.
+# The AWS merge gate sets it until the first green merge gate of the day (bob, List 643, Dec 1).
 
 USED_READS_LOG: Final = "USED_READS_LOG"
+RECORD_USED_READS: Final = "RECORD_USED_READS"
 TIMES_KEY: Final = "used_reads"
 
 IN_MOVED_TO: Final = 0x00000080
@@ -530,7 +534,8 @@ def record_roots(repository: Path, temporary: Path) -> tuple[str, ...]:
 
 def start_watch(module_folder: Path, log: Path) -> ChildReadWatch | NoChildReadWatch:
     """Watch the module folder and name the log for the test process and its Python children."""
-    if "TEST_TIMES_OUT" not in os.environ or not sys.platform.startswith("linux"):
+    if ("TEST_TIMES_OUT" not in os.environ or os.environ.get(RECORD_USED_READS) != "1"
+            or not sys.platform.startswith("linux")):
         return NoChildReadWatch()
     try:
         watch = ChildReadWatch(module_folder)
@@ -1210,15 +1215,23 @@ def run_module(config_log: Path | NoConfigReadLog, run_root: Path, violation_log
 
 @contextmanager
 def private_run_roots(owner: RunnerFolderOwner) -> Generator[Path]:
-    """Keep imported run roots and child processes under one private folder."""
-    names = ("SCRATCH_ROOT", "ASTRA_REVIEW_DIR")
+    """Keep imported run roots and child processes under one private folder, and stop detached Git maintenance.
+
+    A commit starts detached maintenance, which writes in .git/objects after the commit returns.
+    A fixture folder removal at that time fails. This command-line config stays in force when a test
+    sets GIT_CONFIG_GLOBAL; a test that drops the GIT_ variables adds git_test_support.NO_DETACHED_MAINTENANCE.
+    """
+    count = int(os.environ.get("GIT_CONFIG_COUNT", "0"))
+    git_config = {"GIT_CONFIG_COUNT": str(count + 1), f"GIT_CONFIG_KEY_{count}": "maintenance.auto",
+                  f"GIT_CONFIG_VALUE_{count}": "false"}
+    names = ("SCRATCH_ROOT", "ASTRA_REVIEW_DIR", *git_config)
     previous = {name: os.environ[name] for name in names if name in os.environ}
     with ExitStack() as cleanup:
         root = cleanup.enter_context(runner_folder(owner, "test-run-roots"))
         if isinstance(owner, GateModuleLease):
             _ = cleanup.enter_context(runner_folder(owner, "config-reads"))
         try:
-            os.environ.update(SCRATCH_ROOT=str(root / "scratch"), ASTRA_REVIEW_DIR=str(root / "astra"))
+            os.environ.update(git_config, SCRATCH_ROOT=str(root / "scratch"), ASTRA_REVIEW_DIR=str(root / "astra"))
             yield root
         finally:
             for name in names:

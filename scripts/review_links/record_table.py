@@ -257,6 +257,12 @@ function updateEmptyResult(table,{empty,noun='item',search='',labels=[],clearSea
 '''
 
 
+
+def with_empty_result(source: str) -> str:
+    """Include the shared empty row in a published page."""
+    return source.replace('</head>', EMPTY_RESULT_STYLE + '<script>' + EMPTY_RESULT_SCRIPT + '</script></head>', 1)
+
+
 STYLE = EMPTY_RESULT_STYLE + '''<style>
 [hidden]{display:none!important}body{background:var(--bg);color:var(--ink)}
 main{font-size:15px;line-height:1.5}
@@ -683,7 +689,7 @@ const contentProxy=()=>options.content();
 const defaultShow=options.defaultShow ?? 'open';
 let content=contentProxy(),owner='',show=defaultShow,query='',sort='',direction='asc',type='',sourceOwner='',keys=new Set();
 const pendingFilterIds=new Set();
-let linkedItem='',revealedLinkedItem='',pendingItem=false;
+let linkedItem='',revealedLinkedItem='',pendingItem=false,awaitedJump='';
 let placeHash=location.hash;
 let highlightedRow,highlightTimer;
 const opened=new Set(),filterNames=options.filters || [],filters={};
@@ -1071,7 +1077,7 @@ function filterSelection(name){
   return {
    set(value,fallback='all'){
     const stored=isStaffChipFilter(name) ? encodeIdentity(value) : value;
-    const allowHidden=name!=='show' || Boolean(options.selectShow);
+    const allowHidden=name!=='show' || Boolean(options.selectShow) || Boolean(options.keepHiddenShow?.(value,type));
     return filterValue(filterControl.select(row,filterChipValue(name,stored),{allowHidden,fallback}));
    },
    bind(change){filterControl.bind(row,value=>change(filterValue(value)));},
@@ -1169,6 +1175,7 @@ function followItemLink({inheritFilters=false,unappliedOnly=false,beforeJump}={}
  const params=placeParams();
  const {key,pending}=recordItemLink(params,linkLookup);
  if(!key) return false;
+ const focusTarget=Boolean(params.get('jump')) || resolveStoredItem(key)===awaitedJump;
  const motion=rowMotion.size ? motionsByKey().get(key) : undefined;
  if(motion){
   const hash=location.hash;
@@ -1184,7 +1191,7 @@ function followItemLink({inheritFilters=false,unappliedOnly=false,beforeJump}={}
  }
  const hasKeyParams=['key','filter-key','filter-id'].some(name=>params.has(name));
  readPlace(params,{followingItemLink:true,keepKeys:inheritFilters && !hasKeyParams});
- jump(key,{pushPlace:false,focusTarget:Boolean(params.get('jump')),keepMatchingFilters:true,unresolved:pending});
+ jump(key,{pushPlace:false,focusTarget,keepMatchingFilters:true,unresolved:pending});
  return true;
 }
 function retryLinks(){
@@ -1355,7 +1362,7 @@ function applyRows(write,{animate=false,dismissMissingItem=false,normalizeOwner=
  if(normalizeOwner) owner=options.selectOwner?.(rows,currentSelection({now})) ?? owner;
  owner=filterSelection('owner').set(owner);
  if(previousOwner && !owner) sourceOwner='';
- if(chipRow('type')) filterSelection('type').set(type,null);
+ if(chipRow('type')) type=filterSelection('type').set(type,null) ?? '';
  show=options.selectShow?.(show,type) ?? show;
  show=filterSelection('show').set(show);
  if(!sharedWords()) words().value=query;
@@ -1532,6 +1539,8 @@ function jump(key,{pushPlace=true,focusTarget=true,keepMatchingFilters=false,pre
  key=resolveStoredItem(key);
  if(pushPlace) saveDeparturePlace();
  const target=itemWithKey(key);
+ // A clicked link to a row that loads later goes to that row when it arrives.
+ awaitedJump=!target && focusTarget ? key : '';
  linkedItem=options.missingItem ? key : '';
  pendingItem=unresolved;
  if(target){

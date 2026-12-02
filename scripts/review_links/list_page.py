@@ -25,12 +25,12 @@ from scripts.accounts import accounts
 from scripts.lib import conf
 from scripts.lib.file_lock import exclusive
 from scripts.lib.user_zone import user_zone
-from scripts.production import investigation, list_exchange, record_store
+from scripts.production import investigation, list_exchange, new_item_answer, record_store
 from scripts.production import change_review, delivery_state, footer_counts, repeat_rule, session_staff, staff, the_list
 from scripts.production.the_list import list_time
 from scripts.production.update_registration import QuestionStaff, RegistrationFailure
 from scripts.review_links import change_browser, change_page, console, console_theme, fuzzy_search, go_ledger
-from scripts.review_links import new_item_dialog, page_frame, page_version
+from scripts.review_links import new_item_dialog, page_frame, page_version, pasted_image
 from scripts.review_links import question_path, record_table, review_actions, review_events, review_items, review_legacy, review_link, review_page
 from scripts.review_links import review_save_bug, search_fold, settings_page, staff_names, studio_page
 from scripts.review_links import question_record
@@ -54,6 +54,7 @@ FIELD_LABELS = {
     "requested_by": "Requested by", "next_step": "Next step", "latest_status": "Latest status",
     "evidence": "Evidence", "done_when": "Done when", "parked_until": "Parked until",
     "closing_words": "Closing words", "needs_me_sentence": "Needs me", "description": "Description",
+    "item_type": "Type",
 }
 HEADERS = ("#", FIELD_LABELS["owner"], FIELD_LABELS["producer"], "Item",
            *(FIELD_LABELS[field] for field in ("state", "next_step", "eta")), "Update")
@@ -137,6 +138,13 @@ class ListChip(StrEnum):
     NEW = "new"
     WORKING = "working"
     NEEDS_ME = "needs-me"
+    # Item 1037: a question item is in one of three chips until it closes.
+    # Question: the question waits for nate's answer.
+    QUESTION = "question"
+    # Answering: nate asked, and the producer has not answered.
+    ANSWERING = "answering"
+    # Answered: the answer is back for nate to read.
+    ANSWERED = "answered"
     BLOCKED = "blocked"
     PAUSED = "paused"
     DELIVERED = "delivered"
@@ -148,11 +156,11 @@ class ListChip(StrEnum):
         return self.value.replace("-", " ").capitalize()
 
 
-# Answered waits for nate to read the answer. A Scheduled task waits for its start.
+# A Scheduled task waits for its start.
 CHIP_BY_STATE = {
     the_list.ItemState.NEW: ListChip.NEW,
     the_list.ItemState.WORKING: ListChip.WORKING,
-    the_list.ItemState.ANSWERED: ListChip.NEEDS_ME,
+    the_list.ItemState.ANSWERED: ListChip.ANSWERED,
     # The scheduler sets Working at the start time; until then no one works on the item.
     the_list.ItemState.SCHEDULED: ListChip.NEW,
     the_list.ItemState.BLOCKED: ListChip.BLOCKED,
@@ -161,8 +169,16 @@ CHIP_BY_STATE = {
     the_list.ItemState.PAUSED: ListChip.PAUSED,
     the_list.ItemState.CLOSED: ListChip.CLOSED,
 }
+# The Show row shows these chips for a question item only when they hold an item.
+QUESTION_CHIPS = (ListChip.QUESTION, ListChip.ANSWERING)
+# With Type Question, the Show row has only the chips that a question item can have.
+QUESTION_TYPE_CHIPS = (ListChip.ALL, ListChip.QUESTION, ListChip.ANSWERING, ListChip.ANSWERED, ListChip.CLOSED,
+                       ListChip.PARKED)
+# The row pill of an open question item names its chip.
+QUESTION_PILLS = {ListChip.QUESTION: "state-needs-me", ListChip.ANSWERING: "state-working",
+                  ListChip.ANSWERED: "state-answered"}
 # Old links can name a Show chip that the model removed.
-RETIRED_SHOWS = {"questions": ListChip.NEEDS_ME, "answers": ListChip.NEEDS_ME,
+RETIRED_SHOWS = {"questions": ListChip.NEEDS_ME, "answers": ListChip.ANSWERED,
                  "producer-answering": ListChip.WORKING, "waiting-answer": ListChip.WORKING,
                  "morty-answering": ListChip.WORKING, "scheduled": ListChip.NEW,
                  "done": ListChip.CLOSED}
@@ -217,17 +233,55 @@ SHOW_ALIASES = show_aliases()
 
 
 def list_chip(state: the_list.ItemState, *, parked: bool, unread_answer: bool = False, open_ask: bool = False,
-              question_item: bool = False, open_followup: bool = False) -> ListChip:
-    """Find the one Show chip. Needs me holds what waits for nate, Parked the hidden items, else the state."""
+              question: bool = False, open_followup: bool = False) -> ListChip:
+    """Find the one Show chip. Needs me, Question and Answered hold what waits for nate, Parked the hidden items."""
+    if question:
+        return question_chip(state, parked=parked, unread_answer=unread_answer, open_ask=open_ask,
+                             open_followup=open_followup)
     if state is the_list.ItemState.CLOSED:
-        # A closed question stays in view until nate reads its answer.
-        return ListChip.NEEDS_ME if question_item and unread_answer else ListChip.CLOSED
+        return ListChip.CLOSED
     if open_followup and not parked:
         # The producer has the next move: an answer to nate's follow-up.
         return ListChip.WORKING
     if unread_answer or open_ask:
         return ListChip.NEEDS_ME
     return ListChip.PARKED if parked else CHIP_BY_STATE[state]
+
+
+def question_chip(state: the_list.ItemState, *, parked: bool, unread_answer: bool, open_ask: bool,
+                  open_followup: bool) -> ListChip:
+    """Put a question item in Question, Answering or Answered until it closes (item 1037)."""
+    if state is the_list.ItemState.CLOSED:
+        # A closed question stays in view until nate reads its answer.
+        return ListChip.ANSWERED if unread_answer else ListChip.CLOSED
+    if open_followup and not parked:
+        # nate asked a follow-up, and the producer has the next move.
+        return ListChip.ANSWERING
+    if unread_answer or state in (the_list.ItemState.ANSWERED, the_list.ItemState.DELIVERED):
+        return ListChip.ANSWERED
+    if parked:
+        return ListChip.PARKED
+    if open_ask or state is the_list.ItemState.NEEDS_ME:
+        return ListChip.QUESTION
+    return ListChip.ANSWERING
+
+
+def is_question(item: the_list.ListItem) -> bool:
+    """Read a question item: its type is Question, or it is a native question."""
+    return (the_list.item_type(item) is the_list.ItemType.QUESTION
+            or the_list.question_item(item) is not the_list.NoQuestionItem.ORDINARY)
+
+
+def show_chips(counts: Counter[str], *, item_type: str, show: str, show_closed: bool) -> list[record_table.Chip]:
+    """Show each chip, with the question chips only where a question item can be (item 1037).
+
+    The selected chip always shows. Closed is left out when the Studio setting hides closed items.
+    """
+    question_type = item_type == type_value(the_list.ItemType.QUESTION)
+    return [record_table.Chip(chip.value, chip.label, counts[chip],
+                              hidden=chip != show and ((chip not in QUESTION_TYPE_CHIPS) if question_type
+                                                       else chip in QUESTION_CHIPS and not counts[chip]))
+            for chip in ListChip if show_closed or chip is not ListChip.CLOSED]
 
 
 class ListRecord(NamedTuple):
@@ -642,29 +696,36 @@ class NoSignedPriority(Enum):
 type SignedPriority = staff.PriorityRevision | staff.LegacyTopPriority | NoSignedPriority
 
 
-def type_icon(kind: the_list.ItemType) -> str:
-    """Show the one type of an item as its icon before the title."""
+NO_TYPE = "no-type"
+
+
+def type_icon(kind: the_list.ItemType | the_list.NoItemType) -> str:
+    """Show the one type of an item as its icon before the title. An item with no type shows no icon."""
+    if isinstance(kind, the_list.NoItemType):
+        return ""
     icon, color = page_frame.ITEM_TYPE_STYLES[kind.value.lower()]
     return (f'<span class="list-type" role="img" aria-label="{kind.value}" title="{kind.value}" '
             + f'data-item-type="{kind.value.lower()}" style="color:{color}">' + page_frame.icon_svg(icon) + '</span>')
 
 
-def type_value(kind: the_list.ItemType) -> str:
+def type_value(kind: the_list.ItemType | the_list.NoItemType) -> str:
     """Name a type in the row data and the type query."""
-    return kind.value.lower()
+    return NO_TYPE if isinstance(kind, the_list.NoItemType) else kind.value.lower()
 
 
 TYPE_VALUES = frozenset(type_value(kind) for kind in the_list.ItemType)
 
 
-def type_chips(counts: Counter[str]) -> list[record_table.Chip]:
-    """Show All, then each type with its icon and count."""
+def type_chips(counts: Counter[str], *, untyped: bool) -> list[record_table.Chip]:
+    """Show All, then each type with its icon and count, then No type while an item has no type (item 753)."""
     chips = [record_table.Chip("all", "All", counts["all"])]
     for kind in the_list.ItemType:
         value = type_value(kind)
         icon, color = page_frame.ITEM_TYPE_STYLES[value]
         label = f'<span class="list-type-chip" style="color:{color}">' + page_frame.icon_svg(icon) + '</span>' + kind.value
         chips.append(record_table.Chip(value, label, counts[value]))
+    if untyped:
+        chips.append(record_table.Chip(NO_TYPE, "No type", counts[NO_TYPE]))
     return chips
 
 
@@ -720,6 +781,15 @@ def numbered_item_link(entry: ListRecord) -> str:
     """Link the item number to its card and follow it with the plain title."""
     return (f'<a data-list-linked-card aria-haspopup="dialog" href="{item_card_href(entry)}">#{entry.item.number}</a> '
             + html.escape(entry.item.title))
+
+
+def list_item_link(keeper: staff.StaffId, number: int, found: the_list.ListItem | None, words: str = "") -> str:
+    """Link an item number and its words to the item card; a missing item says so."""
+    if found is None:
+        return (f'<a data-list-linked-card aria-haspopup="dialog" href="{html.escape(item_link(keeper, number))}">'
+                + f'#{number} not found</a>')
+    return (f'<a data-list-linked-card aria-haspopup="dialog" href="{item_card_href(ListRecord(keeper, found))}">'
+            + f'#{number} {html.escape(words or found.title)}</a>')
 
 
 def titled_item_link(entry: ListRecord) -> str:
@@ -914,7 +984,7 @@ def schedule_fields(entry: ListRecord, schedule: DisplayedSchedule,
         words = schedule.words
     return (f'<div class="list-schedule-fields" data-schedule-fields{attributes}>'
             + f'<label for="schedule-words-{key}">At that time, do this</label>'
-            + f'<textarea id="schedule-words-{key}" rows="3" maxlength="10000" data-schedule-words>'
+            + f'<textarea id="schedule-words-{key}" rows="3" maxlength="10000" data-schedule-words {pasted_image.ATTRIBUTE}>'
             + html.escape(words) + '</textarea>'
             + f'<small>Goes to {owner}, the owner. A copy goes to {producer}, the producer.</small>'
             + f'<label data-repeat-field for="repeat-{key}" hidden>Repeat</label>'
@@ -1043,7 +1113,7 @@ def feedback_form(entry: ListRecord, secret: str, *, members: staff.StaffSnapsho
             + f'<div class="list-park"{" data-park-only" if question else ""}>' + record_table.park_control(
                 picker_label, field="until", action="action", value="park", identity="park-" + key, allow_delivery=True)
             + '</div></div></div>'
-            + f'<textarea name="words" id="words-{key}" rows="4" maxlength="10000" '
+            + f'<textarea name="words" id="words-{key}" rows="4" maxlength="10000" {pasted_image.ATTRIBUTE} '
             + f'placeholder="{words_label}" aria-label="{words_label}"></textarea>'
             + repair + '<div class="list-tell"><span role="status" data-send-status hidden></span>'
             + ask + tell + '</div>' + schedule_editor + '</form>')
@@ -1130,7 +1200,7 @@ def question_time_html(stamp: str, today: datetime) -> str:
 
 
 def panel_questions(item: the_list.ListItem, today: datetime, unread_answers: frozenset[the_list.UnreadAnswerId],
-                    failed: frozenset[str] = NO_FAILED_QUESTIONS) -> str:
+                    failed: frozenset[str] = NO_FAILED_QUESTIONS, *, answer_links: AnswerLinks | None = None) -> str:
     sections: list[str] = []
     for question in item.questions:
         answer = question.answer
@@ -1145,14 +1215,47 @@ def panel_questions(item: the_list.ListItem, today: datetime, unread_answers: fr
         if answer is not None:
             marker = ' <span class="question-unread">Unread</span>' if unread else ''
             body += (f'<h3>Answer{marker}</h3>'
-                     + question_time_html(answer.answered_at, today) + f'<p>{item_text_html(answer.text)}</p>')
+                     + question_time_html(answer.answered_at, today) + answer_html(answer.text, answer_links))
         sections.append(body + '</section>')
     return ''.join(sections)
 
 
+@dataclass(frozen=True)
+class AnswerLinks:
+    """Item 1021: the folder of the shown item and its links, so an answer can link the new item that it names."""
+
+    keeper: staff.StaffId
+    links: ListLinks
+
+
+def answer_html(text: str, answer_links: AnswerLinks | None) -> str:
+    """Show the answer, then each new item that it names as a link with its title."""
+    numbers = new_item_answer.numbers(text)
+    if not numbers or answer_links is None:
+        return f'<p>{item_text_html(text)}</p>'
+    keeper, links = answer_links.keeper, answer_links.links
+    return (f'<p>{item_text_html(new_item_answer.body(text))}</p>'
+            + ''.join(f'<p data-new-item="{number}">New item: {list_item_link(keeper, number, links.read(number))}</p>'
+                      for number in numbers))
+
+
+def from_question_html(entry: ListRecord, links: ListLinks, today: datetime, names: staff_names.StaffNames) -> str:
+    """Item 1021: link a new item back to the question whose answer names it."""
+    source = links.sources.get(entry.item.number)
+    if source is None:
+        return ''
+    answerer = source.answerer
+    who = (html.escape(answerer.name) if isinstance(answerer, list_exchange.RecordedAnswerer)
+           else names.html(answerer, owner_name(names.members, answerer)))
+    when = ', ' + time_html(source.answered, today) if isinstance(source.answered, datetime) else ''
+    return ('<section class="list-field-from-question" data-from-question><h3>From question</h3><p>'
+            + list_item_link(entry.keeper, source.number, links.read(source.number), source.question)
+            + f' · answered by {who}{when}</p></section>')
+
+
 def filed_exchange_sections(item: the_list.ListItem, today: datetime, names: staff_names.StaffNames,
                             unread_answers: frozenset[the_list.UnreadAnswerId], *,
-                            change_keys: frozenset[str] = NO_CHANGE_KEYS) -> str:
+                            change_keys: frozenset[str] = NO_CHANGE_KEYS, answer_links: AnswerLinks | None = None) -> str:
     returned = {entry.what.identity for entry in item.log if isinstance(entry.what, the_list.ReturnedAnswer)}
     native = item.question_kind is not the_list.NoQuestionItem.ORDINARY
     sections: list[str] = []
@@ -1185,7 +1288,7 @@ def filed_exchange_sections(item: the_list.ListItem, today: datetime, names: sta
                       if item.state is not the_list.ItemState.CLOSED
                       and (identity in unread_answers if native else answer.read is list_exchange.AnswerRead.UNREAD)
                       else "")
-            body += f'<h3>Answer from {answerer}{unread}</h3>{answered}<p>{item_text_html(answer.text)}</p>'
+            body += f'<h3>Answer from {answerer}{unread}</h3>{answered}' + answer_html(answer.text, answer_links)
         sections.append(f'<section class="page-question"{answer_key}>' + body + '</section>')
     return ''.join(sections)
 
@@ -1208,9 +1311,17 @@ def staff_role_html(member: staff.StaffRow, names: staff_names.StaffNames) -> st
     return article + " " + names.role_label(role, role) + (" of " + names.html(parent.id, parent.name) if parent is not None else "")
 
 
+def go_sent_html(ask: the_list.Ask, names: staff_names.StaffNames) -> str:
+    """Say where a given Go went until its target starts; the log then shows the start and the result."""
+    agent = names.html(ask.target, owner_name(names.members, ask.target))
+    return (f'<p class="list-go-sent" data-go-sent="{html.escape(ask.ask_id, quote=True)}" role="status">'
+            + f'<b>Go sent to</b> {agent}. This log shows when {agent} starts and when it is done.</p>')
+
+
 def ask_boxes(entry: ListRecord, secret: str, names: staff_names.StaffNames) -> str:
-    """Show one box with a Go or Approved button for each open ask."""
-    boxes: list[str] = []
+    """Show one box with a Go or Approved button for each open ask, and where each given Go went."""
+    boxes = [go_sent_html(ask, names) for ask in entry.item.asks
+             if ask.kind is the_list.AskKind.GO and ask.state is the_list.GoState.GIVEN]
     row_id = entry.key.replace("/", "-")
     for ask in the_list.answerable_asks(entry.item, names.members):
         member = names.members.by_id(ask.target)
@@ -1229,7 +1340,9 @@ def ask_boxes(entry: ListRecord, secret: str, names: staff_names.StaffNames) -> 
             + f'<form method="post" action="{go_ledger.GO_PATH}" data-go-form>' + hidden
             + f'<button type="submit" aria-describedby="{box_id}-note">{ASK_BUTTONS[ask.kind]}</button>'
             + f'<small id="{box_id}-note">{ASK_NOTES[ask.kind].format(agent=names.html(member.id, member.name))}</small>'
-            + '</form></section>')
+            + '</form>'
+            + (f'<template data-go-sent>{go_sent_html(ask, names)}</template>' if ask.kind is the_list.AskKind.GO else '')
+            + '</section>')
     return '<div class="list-asks">' + ''.join(boxes) + '</div>' if boxes else ''
 
 
@@ -1397,7 +1510,7 @@ def console_item_label(address: SplitResult) -> str:
     if path.endswith(("/console/images", "/console/list", "/console/studio")):
         fragment = parse_qs(address.fragment)
         if path.endswith("/console/images") and fragment.get("image"):
-            return "Images page"
+            return "Mockups page"
         if path.endswith(("/console/list", "/console/studio")):
             item = re.fullmatch(r"(?:[^/]+/)?L?([0-9]+)", fragment.get("item", [""])[0])
             if item:
@@ -1448,19 +1561,23 @@ def linked_numbers(item: the_list.ListItem) -> tuple[int, ...]:
 
 @dataclass(frozen=True)
 class ListLinks:
-    """The After numbers of one List folder and a reader for its items."""
+    """The After numbers of one List folder, the answer that names each new item, and a reader for its items."""
 
     befores: Mapping[int, Sequence[int]]
     read: Callable[[int], the_list.ListItem | None]
+    sources: Mapping[int, the_list.NewItemSource]
 
     @staticmethod
     def of_records(entries: Iterable[ListRecord]) -> dict[Path, ListLinks]:
         """Index the shown rows by folder; a full page has every row in memory."""
         folders: dict[Path, dict[int, the_list.ListItem]] = {}
-        for entry in entries:
-            folders.setdefault(the_list.list_folder_identity(entry.keeper), {})[entry.item.number] = entry.item
+        sources: dict[Path, dict[int, the_list.NewItemSource]] = {}
+        for entry in sorted(entries, key=lambda entry: entry.item.number, reverse=True):
+            folder = the_list.list_folder_identity(entry.keeper)
+            folders.setdefault(folder, {})[entry.item.number] = entry.item
+            sources.setdefault(folder, {}).update(the_list.new_item_sources(entry.keeper, entry.item))
         return {folder: ListLinks({number: befores for number, item in items.items()
-                                   if (befores := the_list.after_numbers(item))}, items.get)
+                                   if (befores := the_list.after_numbers(item))}, items.get, sources[folder])
                 for folder, items in folders.items()}
 
     @staticmethod
@@ -1476,10 +1593,11 @@ class ListLinks:
                     read_items[number] = None
             return read_items[number]
 
-        return ListLinks(the_list.after_links(keeper), read)
+        befores, sources = the_list.folder_links(keeper)
+        return ListLinks(befores, read, sources)
 
 
-NO_LINKS = ListLinks({}, lambda _: None)
+NO_LINKS = ListLinks({}, lambda _: None, {})
 SEQUENCE_NOTE = "Items can run in parallel. The next item starts when all items before it are Delivered."
 
 
@@ -1504,6 +1622,13 @@ def waits_html(item: the_list.ListItem, links: ListLinks) -> str:
 
 def state_with_waits_html(item: the_list.ListItem, links: ListLinks) -> str:
     return state_badge(item.state) + waits_html(item, links)
+
+
+def row_state_badge(state: the_list.ItemState, chip: ListChip) -> str:
+    """Name the chip of an open question item in its pill, and the state of every other item."""
+    if chip not in QUESTION_PILLS:
+        return state_badge(state)
+    return f'<span class="list-state {QUESTION_PILLS[chip]}">{html.escape(chip.label)}</span>'
 
 
 @dataclass(frozen=True)
@@ -1632,9 +1757,10 @@ def linked_items_html(entry: ListRecord, linked_records: Mapping[tuple[Path, int
             + LINK_TABLE_HEAD + ''.join(rows) + '</ul><p data-unlink-error="" role="status" hidden="hidden"></p></section>')
 
 
-def single_linked_items_html(entry: ListRecord, secret: str) -> str:
+def single_linked_items_html(entry: ListRecord, secret: str, links: ListLinks | None = None) -> str:
     """Show the links of one item that the page reads alone."""
-    return linked_items_html(entry, related_records(entry), secret, ListLinks.loaded(entry.keeper))
+    return linked_items_html(entry, related_records(entry), secret,
+                             ListLinks.loaded(entry.keeper) if links is None else links)
 
 
 def related_records(entry: ListRecord) -> dict[tuple[Path, int], ListRecord]:
@@ -1854,7 +1980,9 @@ def list_answer_ids(item: the_list.ListItem, change_keys: frozenset[str]) -> fro
 def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff_names.StaffNames,
                  unread_answers: frozenset[the_list.UnreadAnswerId], progress: ListProgress, asks: str = "",
                  *, schedule: DisplayedSchedule = the_list.NoSchedule.UNSET, linked_items: str = "",
-                 changes_html: str = '', change_keys: frozenset[str] = NO_CHANGE_KEYS, description: str = '') -> str:
+                 changes_html: str = '', change_keys: frozenset[str] = NO_CHANGE_KEYS, description: str = '',
+                 links: ListLinks | None = None) -> str:
+    links = ListLinks.loaded(entry.keeper) if links is None else links
     log = item_log(entry, today, names, unread_answers)
     log_id = html.escape('log-' + entry.key.replace('/', '-'), quote=True)
     item = entry.item
@@ -1879,8 +2007,9 @@ def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff
     report = (review_page.list_report_details(
         item.report, words=the_list.item_description(item).strip() != item.report.words.strip())
         if isinstance(item.report, the_list.ListReport) else '')
-    links = item_links_html(entry, log, progress.next_step)
-    exchanges = filed_exchange_sections(item, today, names, unread_answers, change_keys=change_keys)
+    item_links = item_links_html(entry, log, progress.next_step)
+    exchanges = filed_exchange_sections(item, today, names, unread_answers, change_keys=change_keys,
+                                        answer_links=AnswerLinks(entry.keeper, links))
     fingerprint = f' data-question-update="{the_list.question_update_fingerprint(item, change_keys)}"' if question else ''
     question_first = item.state is the_list.ItemState.NEEDS_ME and item.question_kind is the_list.QuestionItemKind.TO_NATE
     done = ('<section class="list-done" data-list-done><p class="list-done-mark"><span>✓ Done</span></p>'
@@ -1889,7 +2018,8 @@ def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff
             + '</section>') if delivered else ''
     return ('<div class="list-panel"><div>' + needs_me_html(item) + done + report + asks
             + (exchanges if question_first else '')
-            + '<div class="list-item-fields">' + description + fields + '</div>' + changes_html + linked_items + links
+            + '<div class="list-item-fields">' + description + from_question_html(entry, links, today, names) + fields
+            + '</div>' + changes_html + linked_items + item_links
             + ('' if question_first else exchanges)
             + f'<div data-list-item-content{fingerprint}>' + sections + '</div>'
             + '</div>' + record_table.log_panel(log_id, log.markup) + '</div>')
@@ -2183,15 +2313,17 @@ def details(entry: ListRecord, today: datetime, secret: str, reviews: ReviewDisp
             unread_answers: frozenset[the_list.UnreadAnswerId], *, parking_label: str,
             schedule: DisplayedSchedule, mark: TopPriorityMark, progress: ListProgress,
             routing: the_list.ListQuestionRouting, linked_items: str = "", changes_html: str = '',
-            change_keys: frozenset[str] = NO_CHANGE_KEYS, change_read: str = '') -> str:
+            change_keys: frozenset[str] = NO_CHANGE_KEYS, change_read: str = '', links: ListLinks | None = None) -> str:
     item = entry.item
+    links = ListLinks.loaded(entry.keeper) if links is None else links
     if item.state is the_list.ItemState.CLOSED:
         return closed_detail(entry, today, secret, names, unread_answers, progress, linked_items=linked_items,
-                             reviews={} if reviews is LinkedReviewRead.AFTER_RENDER else reviews)
+                             reviews={} if reviews is LinkedReviewRead.AFTER_RENDER else reviews, links=links)
     waiting = isinstance(visibility, the_list.WaitingForAnswer) and not awaits_check(item)
     sections = review_links(item, reviews, today, change_keys=change_keys) + waiting_note(entry, names, hidden=not waiting)
     failed = visibility.failed if isinstance(visibility, the_list.QuestionAttention) else NO_FAILED_QUESTIONS
-    questions = panel_questions(item, today, unread_answers, failed) if isinstance(schedule, the_list.NoSchedule) else ''
+    questions = (panel_questions(item, today, unread_answers, failed, answer_links=AnswerLinks(entry.keeper, links))
+                 if isinstance(schedule, the_list.NoSchedule) else '')
     if waiting:
         questions = '<div data-waiting-questions>' + questions + '</div>'
     waits_for_answer = (the_list.question_item(item) is the_list.QuestionItemKind.TO_NATE
@@ -2206,20 +2338,21 @@ def details(entry: ListRecord, today: datetime, secret: str, reviews: ReviewDisp
     return detail_panel(
         entry, sections + questions + form + saved_words_retry_source(entry, secret), today, names, unread_answers, progress, ask_boxes(entry, secret, names),
         schedule=schedule, linked_items=linked_items, changes_html=changes_html, change_keys=change_keys,
-        description=description_section(entry, secret))
+        description=description_section(entry, secret), links=links)
 
 
 def closed_detail(entry: ListRecord, today: datetime, secret: str, names: staff_names.StaffNames,
                   unread_answers: frozenset[the_list.UnreadAnswerId], progress: ListProgress,
-                  *, reviews: ReviewRecords, linked_items: str = "") -> str:
+                  *, reviews: ReviewRecords, linked_items: str = "", links: ListLinks | None = None) -> str:
     item = entry.item
+    links = ListLinks.loaded(entry.keeper) if links is None else links
     can_read = the_list.question_can_mark_read(item, unread_answers)
     sections = _report_review_details(item, reviews)
     if can_read:
-        sections += panel_questions(item, today, unread_answers) + waiting_feedback_form(
+        sections += panel_questions(item, today, unread_answers, answer_links=AnswerLinks(entry.keeper, links)) + waiting_feedback_form(
             entry, secret, "", names.members, unread=True, mark=TopPriorityMark.HIDDEN)
     return detail_panel(entry, sections, today, names, unread_answers if can_read else frozenset(), progress,
-                        linked_items=linked_items, description=description_section(entry, secret))
+                        linked_items=linked_items, description=description_section(entry, secret), links=links)
 
 
 def render_item_detail(root: Path, entry: ListRecord, *, status: change_page.DeliveryStatus,
@@ -2243,11 +2376,12 @@ def render_item_detail(root: Path, entry: ListRecord, *, status: change_page.Del
     routing = the_list.ListQuestionRouting(
         names.members, check_available=partial(_list_producer_availability.check, max_age=availability_seconds))
     secret = form_secret(root)
+    links = ListLinks.loaded(entry.keeper)
     body = details(entry, today, secret, reviews, names, visibility, list_answer_ids(item, changes.keys),
                    parking_label=field_html("parked_until", item.parked_until, today, names) if parked else "",
                    schedule=schedule, mark=top_priority_mark(TopPriority.SHOWN, names.members, item),
                    progress=item_progress(item, names, schedule), routing=routing,
-                   linked_items=single_linked_items_html(entry, secret),
+                   linked_items=single_linked_items_html(entry, secret, links), links=links,
                    changes_html=render_item_changes(item, changes, change_card_browser(root) if changes.items else None,
                                                     change_answers, names.members),
                    change_keys=changes.keys, change_read=change_read_data(change_answers))
@@ -2326,7 +2460,8 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
               linked_records: Mapping[tuple[Path, int], ListRecord], links: ListLinks, changes_html: str = '',
               change_keys: frozenset[str] = NO_CHANGE_KEYS, change_unread: datetime | None = None,
               change_read: str = '',
-              change_versions: tuple[tuple[review_items.ReviewItem, change_page.LinkedChange], ...] = ()) -> str:
+              change_versions: tuple[tuple[review_items.ReviewItem, change_page.LinkedChange], ...] = (),
+              chip: ListChip) -> str:
     item = entry.item
     producer = owner_name(names.members, item.producer)
     unread_at = item.unread_at
@@ -2388,7 +2523,7 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
         attrs += f' data-tags="{tags}"'
         title += '<div class="list-row-tags" data-row-tags>' + ''.join(
             tag_chip(tag.text, "row", pressed=tag.text in selected_tags) for tag in item.tags) + '</div>'
-    state = state_with_waits_html(item, links) + state_note_html(item)
+    state = row_state_badge(item.state, chip) + waits_html(item, links) + state_note_html(item)
     if stamp := report_state_time(item, today):
         state += '<small data-list-state-time>' + stamp + '</small>'
     if open_question:
@@ -2442,7 +2577,7 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
         body = details(entry, today, secret, reviews, names, visibility, unread_answers, parking_label=parking_label,
                        schedule=schedule, mark=mark, progress=progress, routing=routing,
                        linked_items=linked_items_html(entry, linked_records, secret, links, sequence),
-                       changes_html=changes_html, change_keys=change_keys, change_read=change_read)
+                       changes_html=changes_html, change_keys=change_keys, change_read=change_read, links=links)
     revision = detail_revision(item, body, secret) if body else card_version
     return (f'<tbody data-list-item{attrs} data-list-card-version="{card_version}" data-detail-revision="{revision}"'
             + f'{hidden_attr}><tr class="list-row">' + row
@@ -3702,7 +3837,8 @@ class ListQuery:
 
     @classmethod
     def read(cls, query: str, items: list[ListRecord], producers: set[the_list.ItemOwner],
-             aliases: Mapping[str, str]) -> ListQuery:
+             aliases: Mapping[str, str], *, untyped: bool) -> ListQuery:
+        """Read the place query. A No type query counts only while an item has no type."""
         fields = {name: values for name, values in parse_qs(query, keep_blank_values=True).items()
                   if name in LIST_QUERY_FIELDS}
 
@@ -3724,7 +3860,7 @@ class ListQuery:
                 keys -= {item}
         kind = first("type")
         return cls({
-            "type": kind if kind in TYPE_VALUES else "",
+            "type": kind if kind in TYPE_VALUES or (untyped and kind == NO_TYPE) else "",
             "show": show if show in ListChip and show != ListChip.ALL else "",
             "owner": owner if owner and any(entry.item.owner == owner for entry in items) else "",
             "producer": producer if producer in producers else "",
@@ -3855,7 +3991,7 @@ def closed_row(entry: ListRecord, index: int, *, names: staff_names.StaffNames, 
         search_text=closed_search_text(entry, owner_display), parked=False, open_question=False, open_ask=False,
         visibility=the_list.QuestionAttention(), unread_answers=frozenset(), schedule=the_list.NoSchedule.UNSET,
         mark=TopPriorityMark.HIDDEN, routing=routing, selected_tags=selected_tags, hidden=True,
-        linked_records=linked_records, links=links)
+        linked_records=linked_records, links=links, chip=ListChip.CLOSED)
 
 
 def list_routing(members: staff.StaffSnapshot, settings: conf.ConfigRead) -> the_list.ListQuestionRouting:
@@ -3947,7 +4083,8 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
     deadline_attr = f' data-park-deadline="{park_deadline}"' if park_deadline is not None else ''
     secret = form_secret(root)
     producers = studio_page.producer_ids(members, (entry.item.producer for entry in (*items, *closed)))
-    selection = ListQuery.read(query, items, producers, aliases)
+    untyped = any(isinstance(the_list.item_type(entry.item), the_list.NoItemType) for entry in (*items, *closed))
+    selection = ListQuery.read(query, items, producers, aliases, untyped=untyped)
     chip_totals: dict[str, Counter[str]] = {facet.name: Counter() for facet in FILTER_FACETS}
     tag_totals: Counter[str] = Counter()
     tag_all_count = 0
@@ -3983,8 +4120,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
         asked_after_park = parked and the_list.asked_after_park(entry.item)
         chip = list_chip(entry.item.state, parked=parked and not asked_after_park,
                          unread_answer=bool(unread_answers) or change_unread is not None, open_ask=open_ask,
-                         question_item=the_list.question_item(entry.item) is not the_list.NoQuestionItem.ORDINARY,
-                         open_followup=the_list.has_open_followup(entry.item))
+                         question=is_question(entry.item), open_followup=the_list.has_open_followup(entry.item))
         owner_cell, owner_sort, owner_search = owner_display(entry.item.owner)
         search_text = SearchText(owner_search, normalize_search_text(entry.item.title),
                                  normalize_search_text(request_search_words(entry.item)))
@@ -4018,18 +4154,20 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                         changes_html=(render_item_changes(entry.item, linked_changes, change_browser_view, change_answers,
                                                           members) if version_item is not None else ''),
                         change_keys=change_keys, change_unread=change_unread,
-                        change_read=change_read_data(change_answers), change_versions=linked_changes.items,
+                        change_read=change_read_data(change_answers), change_versions=linked_changes.items, chip=chip,
                         **({"embedded_detail": True} if version_item is not None else {}))
         if linked:
             linked_row = row
         else:
             rows.append(row)
     # The Closed rows load after the first paint, but All, Closed and the other filters count them now.
+    # Item 1009: with the Settings switch off, the Studio hides closed items and counts none.
+    show_closed = settings_page.studio_shows_closed(root)
     for index, entry in enumerate(closed):
         owners.add(entry.item.owner)
         tags = {tag.text for tag in entry.item.tags}
         matches_tags = selection.tags <= tags
-        counted = selection.eligible(entry, closed_search_text(entry, owner_display), search, parked=False) and (
+        counted = show_closed and selection.eligible(entry, closed_search_text(entry, owner_display), search, parked=False) and (
             record_table.count_filter_row(
                 FILTER_FACETS, {"itemType": type_value(the_list.item_type(entry.item)), "chip": ListChip.CLOSED,
                                 "owner": entry.item.owner, "producer": entry.item.producer},
@@ -4044,13 +4182,15 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                                    owner_display=owner_display,
                                    links=folder_links.get(the_list.list_folder_identity(entry.keeper), NO_LINKS)))
     closed_rows = closed_filter_rows(closed, owner_display)
-    shows = [record_table.Chip(chip.value, chip.label, chip_totals["show"][chip])
-             for chip in ListChip]
+    shows = show_chips(chip_totals["show"], item_type=selection.selected["type"], show=selection.selected["show"],
+                       show_closed=show_closed)
     owner_chips = staff_chips(members, owners, chip_totals["owner"])
     producer_chips = staff_chips(members, producers, chip_totals["producer"])
     owner_selected = f'staff:{selection.selected["owner"]}' if selection.selected["owner"] else "all"
     producer_selected = f'staff:{selection.selected["producer"]}' if selection.selected["producer"] else "all"
-    show_selected = selection.selected["show"] or "all"
+    # With the switch off, the Closed chip is gone, so a Closed selection shows All.
+    hidden_show = not show_closed and selection.selected["show"] == ListChip.CLOSED
+    show_selected = "all" if hidden_show else selection.selected["show"] or "all"
     words = selection.words
     hide_empty = ' hidden' if shown or not query else ''
     hide_link = '' if linked_row else ' hidden'
@@ -4102,6 +4242,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                + f' data-tag-undo-seconds="{undo_seconds}"'
                + f' {card_motion.attributes()}'
                + f' data-item-aliases="{html.escape(json.dumps(aliases), quote=True)}"'
+               + f' data-show-closed="{str(show_closed).lower()}"'
                + f' data-closed-rows="{html.escape(closed_rows, quote=True)}"'
                + f' data-closed-version="{closed_version(closed_rows, today)}"'
                + (f' data-closed-rows-url="{studio_page.PAGE_PATH}?{CLOSED_ROWS_QUERY}"' if version_item is None else '')
@@ -4110,7 +4251,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                + '<div data-record-filters>'
                + tag_filter(tag_totals, tag_all_count, selection.tags)
                + record_table.chip_row('Owner', owner_chips, owner_selected, encode_values=True)
-               + record_table.chip_row('Type', type_chips(chip_totals["type"]), selection.selected["type"] or "all")
+               + record_table.chip_row('Type', type_chips(chip_totals["type"], untyped=untyped), selection.selected["type"] or "all")
                + '<div class="list-show-filter"><div class="list-show-controls">' + record_table.chip_row('Show', shows, show_selected)
                + '</div>'
                + '<p data-hidden-action-status role="status" hidden></p></div></div>'
@@ -4211,6 +4352,11 @@ border-radius:999px;overflow-wrap:anywhere;cursor:pointer}
 .list-tag-chip:hover{border-color:var(--ink-3)}
 .list-tag-chip[aria-pressed=true]{background:var(--filter-selected-bg);border-color:var(--filter-selected-ink);
 color:var(--filter-selected-ink)}
+/* Item 941: a tag under the title is a small filled pill with a #, so it differs from the unit words. */
+.list-row-tags .list-tag-chip{min-height:22px;padding:1px 8px;font-size:12px;
+background:color-mix(in srgb,var(--accent) 12%,var(--card));border-color:transparent}
+.list-row-tags .list-tag-chip [data-tag-label]::before{content:"#";color:var(--ink-2);margin-right:1px}
+.list-row-tags .list-tag-chip[aria-pressed=true]{background:var(--filter-selected-bg);border-color:var(--filter-selected-ink)}
 .list-tag-field{position:relative;max-width:100%}
 .list-tag-field input{width:8rem;min-height:26px;border-radius:8px}
 .list-tag-field input:is(:focus,:not(:placeholder-shown)){border-color:var(--accent)}
@@ -4488,6 +4634,9 @@ a:is(.list-top-link,[data-list-linked-card]){color:var(--accent);overflow-wrap:a
 font-weight:600;cursor:pointer}
 .list-ask button:disabled{opacity:.45;cursor:default}
 .list-ask small{color:var(--ink-3)}
+.list-go-sent{margin:0 0 12px;padding:10px 14px;border-left:3px solid var(--done);border-radius:4px;background:var(--done-bg);
+overflow-wrap:anywhere}
+.list-go-sent b{color:var(--done)}
 .list-parking-actions{display:flex;gap:inherit;margin-inline-start:auto}
 .list-table [data-parked]:not([data-parked="false"]) [data-list-check]{display:none}
 .list-table .list-row.open :is([data-parked-note],[data-scheduled-note]){display:none}
@@ -4504,6 +4653,7 @@ font-weight:600;cursor:pointer}
 .list-state-note.state-needs-me{color:light-dark(#835600,#edc46d)}
 .list-state.state-blocked{color:light-dark(#b42323,#ff7070);background:light-dark(#fde8e8,rgb(255 112 112/.13))}
 .list-state.state-paused{color:light-dark(#5b3fb0,#b49cff);background:light-dark(#efeafd,rgb(180 156 255/.13))}
+.list-state.state-answered{color:light-dark(#6a45c2,#af90ed);background:light-dark(#f1ecfd,rgb(175 144 237/.15))}
 .list-state.state-delivered{color:light-dark(#1d7a3c,#6fd08c);background:light-dark(#e5f6ea,rgb(111 208 140/.13))}
 .list-state.state-closed{color:light-dark(#767676,#8c8c8c);background:transparent}
 .list-park [data-later-menu]{max-height:calc(100dvh - 32px);overflow:auto;
@@ -5014,14 +5164,58 @@ const questionNeedsRead=data=>data.questionItem!==undefined &&
  (data.state==='Answered' || data.unreadAnswer==='true');
 const chipFor=data=>{
  if(data.undoPending==='true' || data.sendHeld!==undefined) return;
- if(data.state==='Closed') return questionNeedsRead(data) ? 'needs-me' : 'closed';
  const parked=isParked(data) && data.askedAfterPark!=='true';
+ const unreadAnswer=((data.questionItem!==undefined || data.unread==='true') && data.unreadAnswer==='true') ||
+  data.unreadChange==='true';
+ if(isQuestion(data)) return questionChipFor(data,parked,unreadAnswer);
+ if(data.state==='Closed') return 'closed';
  if(data.openFollowup==='true' && !parked) return 'working';
- const native=data.questionItem!==undefined;
- const unreadAnswer=(native || data.unread==='true') && data.unreadAnswer==='true';
- if(unreadAnswer || data.openAsk==='true' || data.unreadChange==='true') return 'needs-me';
+ if(unreadAnswer || data.openAsk==='true') return 'needs-me';
  return parked ? 'parked' : chipByState[data.state];
 };
+// Item 1037: the same rule as question_chip on the server.
+const questionType=''' + json.dumps(type_value(the_list.ItemType.QUESTION)) + r''';
+const isQuestion=data=>data.itemType===questionType || data.questionItem!==undefined;
+function questionChipFor(data,parked,unreadAnswer){
+ if(data.state==='Closed') return unreadAnswer ? 'answered' : 'closed';
+ if(data.openFollowup==='true' && !parked) return 'answering';
+ if(unreadAnswer || data.state==='Answered' || data.state==='Delivered') return 'answered';
+ if(parked) return 'parked';
+ return data.openAsk==='true' || data.state==='Needs me' ? 'question' : 'answering';
+}
+const questionPills=''' + json.dumps({chip.value: [chip.label, tone] for chip, tone in QUESTION_PILLS.items()}) + r''';
+const questionChips=new Set(''' + json.dumps([chip.value for chip in QUESTION_CHIPS]) + r''');
+const questionTypeChips=new Set(''' + json.dumps([chip.value for chip in QUESTION_TYPE_CHIPS]) + r''');
+/** Name the chip of an open question item in its pill, as row_state_badge does. */
+function showQuestionPill(item){
+ const pill=questionPills[chipFor(item.dataset)];
+ if(!pill) return;
+ const badge=item.querySelector('.list-row .list-state');
+ badge.textContent=pill[0];
+ badge.className='list-state '+pill[1];
+}
+/** Show the question chips only where a question item can be, as show_chips does. The selected chip always shows. */
+function showQuestionChips(type){
+ const row=filterControl.row(content,'show');
+ for(const button of filterControl.buttons(row)){
+  const value=filterControl.value(button);
+  if(value==='all' || button.getAttribute('aria-pressed')==='true'){button.hidden=false;continue;}
+  button.hidden=questionRuleHides(button,type);
+ }
+}
+/** Hide a chip by the question rule of show_chips: by Type Question, or a question chip at zero. */
+function questionRuleHides(button,type){
+ const value=filterControl.value(button);
+ return type===questionType ? !questionTypeChips.has(value)
+  : questionChips.has(value) && button.dataset.filterCount==='0';
+}
+/** Keep a selected Show chip that the question rule hides; another hidden chip falls back to All. */
+function questionChipKept(show,type){
+ // A refresh renders the Show row with no selection, so a chip at zero arrives hidden.
+ // showQuestionChips shows the kept chip again.
+ const button=filterControl.buttons(filterControl.row(content,'show')).find(button=>filterControl.value(button)===show);
+ return Boolean(button) && questionRuleHides(button,type);
+}
 let content=document.querySelector('[data-list]');
 function hiddenListControl(control){
  return control.closest('[data-list-item][hidden],[data-list-item] [data-detail][hidden],[data-record-motion]');
@@ -5041,9 +5235,15 @@ const versionHost=versionItem && window.frameElement?.hasAttribute('data-version
 const actionPath=content.dataset.listPath || location.pathname;
 const goPath=''' + json.dumps(go_ledger.GO_PATH) + r''';
 const closedFilterRows=list=>JSON.parse(list.dataset.closedRows || '[]');
+// Item 1009: the Settings switch; when it is off, a closed item shows only while a link or the reader opens it.
+const closedShown=()=>content.dataset.showClosed!=='false';
+const closedHidden=data=>!closedShown() && chipFor(data)==='closed' &&
+ data.key!==tableView.linkedItem && !tableView.opened.has(data.key);
 let closedKeys=new Set(closedFilterRows(content).map(row=>row.key));
 // Until the Closed rows load, the filters count them from their filter values.
 let closedPending=pendingClosedRows(content),closedRowsRead=null,closedRowsVersion='',closedRowsFailed=false;
+// Item 713: the page reads the Closed rows only when one can show; the last table filter tells which.
+let closedRowsSelection=null,closedRowsLoaded=false,closedRowsEndSeen=false;
 function pendingClosedRows(list){
  return closedFilterRows(list).filter(row=>!rowIn(list,row.key)).map(dataset=>({dataset}));
 }
@@ -5090,6 +5290,9 @@ function loadClosedRows(){
   const rows=document.createElement('template');
   rows.innerHTML='<table>'+markup+'</table>';
   const table=list.querySelector('.list-table table');
+  const linked=tableView.linkedItem;
+  // A link clicked before this read names a row that arrives now; the page goes to it.
+  const linkedArrives=Boolean(linked && closedKeys.has(linked) && !rowIn(list,linked));
   for(const row of rows.content.querySelectorAll('[data-list-item]')){
    if(row.dataset.key.includes('%')) row.dataset.key=decodeURIComponent(row.dataset.key);
    if(!closedKeys.has(row.dataset.key)) continue;
@@ -5099,14 +5302,44 @@ function loadClosedRows(){
    if(!existing) table.append(row);
    else if(existing.hasAttribute('data-closed-row') && existing!==tableView.openItem) existing.replaceWith(row);
   }
-  closedPending=[];
+  closedPending=[];closedRowsLoaded=true;
   closedRowsVersion=list.dataset.closedVersion;
-  const linked=tableView.linkedItem;
   // A link that named a closed item before its row loaded opens the item now.
-  if(linked && closedKeys.has(linked) && !tableView.opened.has(linked)) tableView.followItemLink({inheritFilters:true});
+  if(linkedArrives || linked && closedKeys.has(linked) && !tableView.opened.has(linked))
+   tableView.followItemLink({inheritFilters:true});
   else tableView.preserveRecordRowTop(()=>tableView.apply(false));
  })().finally(()=>{closedRowsRead=null;});
  return closedRowsRead;
+}
+// A Closed row can show under the Closed chip, for a search or a link, when no open row matches,
+// or under All when the reader reaches the end of the open rows.
+function closedRowsShown(){
+ if(!closedRowsSelection || !closedPending.length) return false;
+ const {active,matches,count}=closedRowsSelection;
+ if(closedKeys.has(tableView.linkedItem) || [...active.keys].some(key=>closedKeys.has(key))) return true;
+ if(!closedShown() || !closedPending.some(entry=>matches(entry,active))) return false;
+ return active.show==='closed' || Boolean(active.query) || count===0 || closedRowsEndSeen;
+}
+// Rows that the page read once stay current on each new version.
+// A row that closed on this page stays in place until the read replaces it.
+function loadClosedRowsWhenShown(){
+ if(closedRowsLoaded || content.querySelector('[data-closed-row]') || closedRowsShown()) void loadClosedRows();
+}
+const closedRowsEnd=typeof IntersectionObserver==='function' ? new IntersectionObserver(entries=>{
+ if(!entries.some(entry=>entry.isIntersecting)) return;
+ closedRowsEndSeen=true;
+ loadClosedRowsWhenShown();
+},{rootMargin:'0px 0px 100% 0px'}) : null;
+if(!closedRowsEnd) closedRowsEndSeen=true;
+// Watch a mark after the table, so the rows read before the reader sees the end.
+function watchClosedRowsEnd(){
+ const table=content.querySelector('.list-table');
+ if(!closedRowsEnd || !table) return;
+ closedRowsEnd.disconnect();
+ const end=document.createElement('div');
+ end.dataset.closedRowsEnd='';
+ table.after(end);
+ closedRowsEnd.observe(end);
 }
 // A refresh keeps each Closed row it already has, also a row that just closed; a new version reads them again.
 function keepClosedRows(fresh){
@@ -5748,6 +5981,7 @@ function showListState(item,value){
  const badge=item.querySelector('.list-row .list-state');
  badge.textContent=value;
  badge.className='list-state '+(''' + json.dumps(STATE_TONES) + r'''[value] || 'muted');
+ showQuestionPill(item);
  const note=item.querySelector('.list-row [data-state-note]');
  if(note) note.hidden=note.dataset.stateNote!==value;
  const sortValues=JSON.parse(item.dataset.sortValues);
@@ -6025,6 +6259,7 @@ function presentListDetail(item,result,view=tableView){
 const tableView=createRecordTable({content:()=>content,
  shows,
  defaultShow:'all',
+ keepHiddenShow:questionChipKept,
  normalizeWords,
  expandFilters:params=>{
   expandStateAlias(params,(show,state)=>{
@@ -6075,7 +6310,11 @@ const tableView=createRecordTable({content:()=>content,
   if(closedKeys.has(key)) return closedRowsFailed ? 'Item #'+number+' is closed' : '';
   return 'Item #'+number+' is not on the List';
  },
- applied:(_items,active,{rows,matches})=>{
+ applied:(_items,active,{rows,matches,count})=>{
+  closedRowsSelection={active,matches,count};
+  for(const row of rows) if(isQuestion(row.dataset)) showQuestionPill(row);
+  showQuestionChips(active.type);
+  queueMicrotask(loadClosedRowsWhenShown);
   releaseClosedQuestionUpdate();
   showListTagSelection(active,[...rows,...closedPending],matches);
   mountTitleControls(tableView.openItem);
@@ -6089,11 +6328,14 @@ const tableView=createRecordTable({content:()=>content,
    if(!tags.every(tag=>itemTags.includes(tag))) return;
   }
   if(versionHost) return 'all';
+  if(closedHidden(data)) return;
   return chipFor(data);
  },
  filterFacets,
  counts:(items,count,{counts,keys})=>
-  count+' of '+(items.length+(keys.size ? 0 : closedPending.length))+' items shown · '+(counts.show['needs-me'] ?? 0)+' need you',
+  count+' of '+(items.filter(item=>!closedHidden(item.dataset)).length+
+   (keys.size ? 0 : closedPending.filter(entry=>!closedHidden(entry.dataset)).length))+' items shown · '+
+   ((counts.show['needs-me'] ?? 0)+(counts.show.question ?? 0)+(counts.show.answered ?? 0))+' need you',
 });
 function listOwnsFocus(){
  if(parent===window || document.hasFocus()) return true;
@@ -7559,7 +7801,10 @@ document.addEventListener('submit',async event=>{
   saved=true;
   view.preserveRecordRowTop(()=>{
    const asks=box.parentElement;
-   box.remove();
+   // A Go box becomes the line that says where the Go went; an approval box goes away.
+   const sent=box.querySelector('template[data-go-sent]');
+   if(sent) box.replaceWith(sent.content.cloneNode(true));
+   else box.remove();
    if(!asks.children.length) asks.remove();
    // The row's feedback form applies the saved state, so a Go that sets Working moves the row as Mark read does.
    recordDetails(item).querySelector('[data-feedback-form]')?.applySavedState?.(result);
@@ -7851,7 +8096,7 @@ function applyListSnapshot(fresh){
   (button || row?.querySelector('.list-toggle') || content.querySelector('#list-search')).focus({preventScroll:true});
  }
  void loadListCounts();
- void loadClosedRows();
+ watchClosedRowsEnd();loadClosedRowsWhenShown();
 }
 const reviewDialog=document.querySelector('[data-list-review-dialog]');
 const listOverlay=reviewDialog.querySelector('[data-list-linked-overlay]');
@@ -8629,7 +8874,7 @@ document.addEventListener('review-item-saved',refreshAfterNewItem);
 document.addEventListener('review-item-created',refreshAfterNewItem);
 scheduleParkExpiry(pageRefreshFacts(),performance.getEntriesByType('navigation')[0]?.requestStart ?? 0);
 void loadListCounts();
-void loadClosedRows();
+watchClosedRowsEnd();loadClosedRowsWhenShown();
 })();''')
 VERSION_PARTS = (change_page.DOCUMENT_ASSETS, STYLE, studio_page.STYLE, DIALOGS, SCHEDULE_TEMPLATES, SCRIPT)
 SCRIPT_VERSION = page_version.script_version(*VERSION_PARTS)

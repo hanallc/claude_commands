@@ -40,7 +40,7 @@ from scripts.lib.git_test_support import commit_repository, fixture_git_environm
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.mac_test.claim_state import WHOLE_MAC
-from scripts.production import gate
+from scripts.production import gate, nightly_run
 from scripts.production.gate_routes import GateResultUnknown, ModuleCoverage
 
 
@@ -768,7 +768,7 @@ class GateDefaultPlacementTests(unittest.TestCase):
                   mock.patch.object(copies, "caller_owner", return_value="fixture"),
                   mock.patch("scripts.copies.copies._command_copy",
                              return_value=nullcontext(copies.DirectCommandCopy(tree))),
-                  mock.patch.object(subprocess, "run", side_effect=launch),
+                  mock.patch.object(copies, "launch_command", side_effect=launch),
                   mock.patch.object(gate, "run_tests_only", return_value=0) as run,
                   mock.patch.object(first_step, "admitted_run") as admit,
                   redirect_stderr(io.StringIO()) as errors):
@@ -990,6 +990,40 @@ class GateDefaultPlacementTests(unittest.TestCase):
                     self.assertEqual(guest.call_args.kwargs['type_dirs'], ('scripts',) if tools else ())
                 self.assertEqual(aws.call_count, int(target == 'aws'))
 
+    def test_guest_type_tools_read_the_printed_word_not_the_exit_status(self) -> None:
+        bash = shutil.which('bash')
+        assert bash is not None
+
+        class ExitZeroSettings:
+            """Like the Mac SSH hop: the command always exits 0."""
+
+            def command(self, shell: str) -> tuple[str, ...]:
+                return (bash, '-c', f'{shell}\nexit 0')
+
+        class FakeGuest:
+            def new_run_settings(self) -> ExitZeroSettings:
+                return ExitZeroSettings()
+
+        with TemporaryDirectory() as directory:
+            tools = Path(directory)
+            launcher = tools / 'basedpyright'
+            # The guest installs basedpyright for each run, so only uv is needed; a set GATE_BASEDPYRIGHT must exist.
+            for name, given, present in (('none', {}, False), ('uv', {}, True),
+                                         ('uv, missing tool named', {'GATE_BASEDPYRIGHT': str(launcher)}, False),
+                                         ('uv, tool named', {'GATE_BASEDPYRIGHT': str(launcher)}, True)):
+                if name == 'uv':
+                    _ = (tools / 'uv').write_text('#!/bin/sh\n')
+                    (tools / 'uv').chmod(0o755)
+                if name == 'uv, tool named':
+                    _ = launcher.write_text('#!/bin/sh\n')
+                    launcher.chmod(0o755)
+                environment = {key: value for key, value in os.environ.items()
+                               if key not in ('GATE_BASEDPYRIGHT', 'GATE_UV')}
+                with (self.subTest(name),
+                      mock.patch.dict(os.environ, {**environment, **given, 'PATH': str(tools)}, clear=True)):
+                    found = gate.guest_has_type_tools(cast(gate.MacLinuxGateRoute, cast(object, FakeGuest())))
+                self.assertEqual(found, present, name)
+
     def test_types_only_runs_no_test_module_on_each_target(self) -> None:
         box_types = gate.GateJobResult('types', 'basedpyright', 0, 0, '', kind=gate.GateJobKind.TYPE_CHECK)
         with TemporaryDirectory() as directory:
@@ -1148,7 +1182,8 @@ class GateDefaultPlacementTests(unittest.TestCase):
                       mock.patch.object(gate, '_sweep_nightly_build_folders'),
                       mock.patch.object(gate, 'gate_state_dir', return_value=repo),
                       mock.patch.object(gate, 'nightly_red_lock', side_effect=AssertionError('unexpected nightly red')),
-                      mock.patch.object(gate, 'push_nightly_result') as publish,
+                      mock.patch.object(nightly_run, 'tell_not_run') as publish,
+                      mock.patch.object(nightly_run, 'not_run_reason', wraps=nightly_run.not_run_reason) as reasons,
                       mock.patch.object(gate, 'run_gate_suites', side_effect=error),
                       redirect_stderr(io.StringIO()) as errors):
                     self.assertEqual(gate.main(arguments), status, errors.getvalue())
@@ -1156,9 +1191,10 @@ class GateDefaultPlacementTests(unittest.TestCase):
                     if failed:
                         self.assertIn(f'fixture {failed} cleanup failed', errors.getvalue())
                     publish.assert_called_once()
-                    published = cast(GateResultUnknown | gate.MacLinuxTookNoRun, publish.call_args.args[1])
+                    published = cast(GateResultUnknown | gate.MacLinuxTookNoRun, reasons.call_args.args[0])
                     self.assertEqual(published.status, status)
                     self.assertIn(str(error), str(published))
+                    self.assertEqual(publish.call_args.args[2], nightly_run.not_run_reason(published))
                     self.assertFalse((repo / 'full-required').exists())
 
     def test_prepared_guest_no_run_ends_with_79_without_replacement(self) -> None:

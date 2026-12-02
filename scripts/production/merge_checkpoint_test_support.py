@@ -16,7 +16,7 @@ from scripts.production.fake_unit_host import labeled as labeled_host
 from scripts.copies.copies_test_support import copies_environment
 from scripts.lint.memory_test_support import config_environment
 from collections.abc import Generator, Mapping, Sequence
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, suppress
 import fcntl
 import json
 import os
@@ -633,8 +633,7 @@ class MergeCheckpointFixture(unittest.TestCase):
         ))
 
         def cleanup() -> None:
-            if process.poll() is None:
-                process_group.send_process_group(process.pid, signal.SIGKILL)
+            process.send_group_signal(signal.SIGKILL)
             _ = process.wait(timeout=TEST_HANG_GUARD_SECS)
 
         self.addCleanup(cleanup)
@@ -710,8 +709,10 @@ class MergeCheckpointFixture(unittest.TestCase):
         if run.checkout == self.checkout:
             return
         if isinstance(sessions.process_liveness(run.gate_pid, run.gate_start), sessions.LiveSessionProcess):
-            self.assertEqual(os.getsid(run.gate_pid), run.gate_pid, "fixture gate must own its session")
-            process_group.send_process_group(run.gate_pid, signal.SIGKILL)
+            # The gate is not a child of this test; its reaper can remove it after the liveness check.
+            with suppress(ProcessLookupError):
+                self.assertEqual(os.getsid(run.gate_pid), run.gate_pid, "fixture gate must own its session")
+                process_group.send_process_group(run.gate_pid, signal.SIGKILL)
             try:
                 _ = os.waitpid(run.gate_pid, 0)
             except ChildProcessError:

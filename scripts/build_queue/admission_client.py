@@ -1644,6 +1644,12 @@ def move_queue(request: wire.QueueMoveRequest | wire.QueueUndoRequest, timeout: 
     raise CheckerFailure("invalid queue move answer")
 
 
+def end_kept_place(kept_id: str, actor: str, words: str) -> wire.Ok | wire.Refused:
+    """End one kept place; the service records the actor and the words (List 1010)."""
+    return cast(wire.Ok | wire.Refused, _call(wire.KeptPlaceEndRequest(uuid.uuid4().hex, kept_id, actor, words),
+                                              lambda waiting: None))
+
+
 def priority_set(unit: str, why: str | wire.WordsNotGiven, actor: str) -> wire.Ok | wire.Refused:
     return _mutation(wire.PrioritySetRequest(uuid.uuid4().hex, unit, why, actor))
 
@@ -1725,6 +1731,7 @@ class WaitOutput:
     last_resource: wire.PlacementResourceWait | wire.PlacementEvidenceWait = field(default_factory=wire.PlacementEvidenceWait)
     elapsed_memory_seconds: float = 0.0
     last_provider_diagnostics: tuple[placement.BusyProviderDiagnostic, ...] = ()
+    last_disk_exclusions: tuple[str, ...] = ()
     announced_retries: set[str] = field(default_factory=set)
     announced_hana_image_stale: bool = False
     status_open: bool = False
@@ -1760,7 +1767,9 @@ class WaitOutput:
 
         if isinstance(reply, (wire.PlacementWait, wire.Assignment, wire.LocalPlacementGranted)):
             self.provider_diagnostics(reply.provider_diagnostics)
-            if reply.mac_disk_exclusions:
+            # An empty list is sent too, so the step record drops an exclusion when the Mac gets room.
+            if reply.mac_disk_exclusions != self.last_disk_exclusions:
+                self.last_disk_exclusions = reply.mac_disk_exclusions
                 self.on_event("disk " + ",".join(reply.mac_disk_exclusions))
         if isinstance(reply, wire.PlacementWait):
             self.retry_notices(reply.retry_notices, placement_events=placement_events)

@@ -86,6 +86,9 @@ class CliArguments(argparse.Namespace):
         self.attempt: str = ""
         self.assignment_file: str = ""
         self.result_file: str = ""
+        self.box_type: str = ""
+        self.region: str = ""
+        self.daily_limit_words: str = ""
         self.argv: list[str] = []
 
 
@@ -110,11 +113,17 @@ def parser() -> argparse.ArgumentParser:
     _ = reserve.add_argument("--target", default="")
     _ = reserve.add_argument("--recover-only", action="store_true")
     _ = reserve.add_argument("--new-step", action="store_true")
+    from scripts.aws_target.daily_limit import OUTSIDE_DAILY_LIMIT_FLAG
+    from scripts.aws_target.gate_pin import BOX_TYPE_FLAG, REGION_FLAG
     gpu = commands.add_parser("run-hana-gpu")
     _ = gpu.add_argument("--assignment-file", required=True)
     _ = gpu.add_argument("--repo-root", required=True)
     _ = gpu.add_argument("--package", required=True)
     _ = gpu.add_argument("--result-file", required=True)
+    _ = gpu.add_argument("--kind", default="test")
+    _ = gpu.add_argument(BOX_TYPE_FLAG, dest="box_type", default="")
+    _ = gpu.add_argument(REGION_FLAG, dest="region", default="")
+    _ = gpu.add_argument(OUTSIDE_DAILY_LIMIT_FLAG, dest="daily_limit_words", default="")
     _ = gpu.add_argument("argv", nargs=argparse.REMAINDER)
     stop_gpu = commands.add_parser("stop-hana-gpu")
     _ = stop_gpu.add_argument("--assignment-file", required=True)
@@ -1905,13 +1914,17 @@ def main() -> int:
             return stop_service(execution_identity.assigned_claim_id(saved.assignment.episode, saved.assignment.attempt))
         if args.command == "run-hana-gpu":
             from scripts.aws_target import hana_placement
+            from scripts.aws_target.daily_limit import daily_limit_scope
+            from scripts.aws_target.gate_pin import gate_pin
             from scripts.build_queue import admission_wire as wire
 
             saved = wire.read_assignment(Path(args.assignment_file))
             if not isinstance(saved, wire.Assignment) or args.argv[:1] != ["--"]:
                 raise ValueError("The Hana GPU runner requires a remote assignment and a command")
             return hana_placement.run_gpu_assignment(saved.assignment, Path(args.repo_root), args.package,
-                                      tuple(args.argv[1:]), Path(args.result_file))
+                                      tuple(args.argv[1:]), Path(args.result_file), kind=args.kind,
+                                      pin=gate_pin(args.box_type, args.region),
+                                      daily_limit=daily_limit_scope(args.daily_limit_words))
         if args.command == "assigned-info":
             from scripts.build_queue import admission_protocol as wire
 

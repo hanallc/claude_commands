@@ -426,6 +426,9 @@ body:has(.queue-lift) #tip { visibility: hidden; }
 .walk-table td.machine > * + * { margin-left: var(--machine-icon-gap); }
 .walk-table :is(.duration, .done, .pid, .vcpus, .tokens) { font-variant-numeric: tabular-nums; }
 .walk-table :is(.duration, .done, .pid, .vcpus, .tokens, :is(.queue-head, .wait, .held) > .place) { text-align: right; }
+/* Keep the shared cell in the table grid. Show only its vCPU part. */
+.walk-table .vcpus[colspan="2"] { position: relative; right: var(--tokens-width, 0px);
+  clip-path: inset(0 0 0 var(--tokens-width, 0px)); }
 .kill-run { position: relative; display: inline-flex; vertical-align: middle; align-items: center; justify-content: center;
   width: 26px; height: 26px; margin-left: 4px; padding: 0; border: 0; border-radius: 6px;
   color: var(--ink-3); background: transparent; cursor: pointer; }
@@ -831,7 +834,7 @@ __BUILDS_PAGE_DIALOGS__
     <p id="kill-warning">The run stops at once and its work is lost. This message goes to <span id="kill-recipient"></span>:</p>
     <p id="kill-message"></p>
     <label for="kill-words">Your own words, added to the message (optional)</label>
-    <textarea id="kill-words" name="words" rows="2"></textarea>
+    <textarea id="kill-words" name="words" rows="2" data-paste-image></textarea>
     <div class="kill-buttons">
       <button id="kill-cancel" type="button" autofocus>Cancel</button>
       <button id="kill-submit" type="submit">Kill the run</button>
@@ -1582,9 +1585,8 @@ const awsLimitTips = new Map(), awsPeriodTips = new Map();
 function awsCostTip(id) {
   return awsLimitTips.get(id) ?? awsPeriodTips.get(id) ?? [];
 }
-function awsLimitTip(title, limit, reserve, end) {
-  return [field(title, "", "title"), field("Limit", awsMoney(limit)),
-    field("New work stops at", awsMoney(limit - reserve)), field("Starts again", awsDateTime(end))];
+function awsLimitTip(title, limit, end) {
+  return [field(title, "", "title"), field("Limit", awsMoney(limit)), field("Starts again", awsDateTime(end))];
 }
 function awsTile(label, amount, note, state, limit) {
   return `<div class="aws-total"><div class="aws-total-label"><span>${label}</span>${state ? awsState(state) : ""}</div>
@@ -1622,7 +1624,7 @@ function awsCostTiles(costs, monthTotal, tips) {
   const tileAmount = row => awsMoney(row?.amount_usd == null ? null : awsCents(row.amount_usd), row?.state === "estimate");
   const limit = (id, title, amount, used, reset) => {
     const cents = awsCents(amount);
-    tips.set(id, awsLimitTip(title, cents, awsCents(costs.limits.reserve_usd), reset));
+    tips.set(id, awsLimitTip(title, cents, reset));
     return {id, cents, used};
   };
   const monthNote = Object.keys(AWS_STATES).filter(state => monthTotal.states.has(state)).map(state =>
@@ -2135,7 +2137,9 @@ function stepTooltip(key, data) {
   const title = group ? field(row.name, group.text, 'title')
     : stepTitle(row, row.kind === 'mac-unavailable' ? row.status : [state, duration].filter(Boolean).join(' '));
   const rows = [title];
-  if (row.changes && !unavailable) rows.push(...detailRows('Work', row.about));
+  // Each gate job carries a changes value. It is empty when the job only tests, and then the Changes line stays hidden.
+  const gateJob = typeof row.changes === 'string';
+  if (gateJob && !unavailable) rows.push(...detailRows('Work', row.about));
   else if (row.about) rows.push(field('', row.about, 'caption'));
   if (row.changes) rows.push(field('Changes', row.changes));
   const detail = waiting ? '' : visibleDetail(row);
@@ -3635,6 +3639,7 @@ function killView(row, item, outside) {
   const unavailable = "Kill is not available for this run yet";
   const offer = row?.offer, status = row?.status;
   if (row && item && (status?.kill_number ?? 0) <= item.number) {
+    if (item.held) return {text: "Kill waits for Undo", button: false, title: ""};
     if (!item.error) return {text: "Stopping", button: false, title: ""};
     return {text: `Not stopped: ${item.error}`, button: Boolean(offer), title: offer || status ? "" : unavailable};
   }
@@ -3806,20 +3811,35 @@ $("kill-form").addEventListener("submit", async event => {
   event.preventDefault();
   if (!killConfirmation) return;
   const {reference, offer, token} = killConfirmation;
-  const item = {number: offer.kill_number, error: ""};
+  const item = {number: offer.kill_number, error: "", held: false};
   const body = new URLSearchParams({reference, token, handle: offer.handle, words: $("kill-words").value,
     kill_number: String(item.number)});
   killItems.set(reference, item);
   closeKillDialog();
   showKillResults();
   let reason = "";
+  // The server holds the Kill for the Undo time. Undo stops it, and the run keeps going.
+  const held = value => () => {
+    item.held = value;
+    if (killItems.get(reference) === item) showKillResults();
+  };
   try {
-    const reply = fetch(KILL_PATH, {method: "POST", body});
+    const reply = window.heldFetch
+      ? window.heldFetch(KILL_PATH, {method: "POST", body, undoText: `Kill ${offer.step}.`},
+        undefined, held(true), undefined, held(false))
+      : fetch(KILL_PATH, {method: "POST", body});
     void refreshKill();
     const response = await reply;
+    item.held = false;
     const payload = await response.json();
     if (!response.ok) reason = payload.reason || "The request failed.";
-  } catch {
+  } catch (error) {
+    item.held = false;
+    if (window.SendUndone && error instanceof window.SendUndone) {
+      if (killItems.get(reference) === item) killItems.delete(reference);
+      showKillResults();
+      return;
+    }
     reason = "The request failed.";
   }
   if (killItems.get(reference) !== item) return;
@@ -4245,6 +4265,8 @@ function fitWalkDetails() {
   const queueRow = table.querySelector("tr.queue-head");
   const queueSpacer = walk.querySelector(".walk-chart .queue-head");
   if (queueRow && queueSpacer) {
+    const tokensWidth = table.querySelector("thead .tokens").getBoundingClientRect().width;
+    table.style.setProperty("--tokens-width", `${tokensWidth}px`);
     queueRow.style.height = queueSpacer.style.height = "";
     const height = Math.ceil(Math.max(queueRow.getBoundingClientRect().height, queueSpacer.getBoundingClientRect().height));
     queueRow.style.height = queueSpacer.style.height = `${height}px`;

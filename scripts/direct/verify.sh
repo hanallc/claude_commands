@@ -79,6 +79,9 @@
 # --local "<reason>" runs on natedev for a test that cannot pass on macOS.
 # --target <name> selects one configured target, including natedev.
 # The command waits for that target without a fallback.
+# With --target hana-gpu, --box-type <type> and --region <region> pin the box,
+# and --outside-daily-limit "<nate's words>" puts the run outside
+# daily_limit_usd.
 #
 # A manual run without a worker session always runs the tests.
 # UNIT_RUN_DIR, UNIT_SESSION_DIR or --session-dir enables saved results.
@@ -259,6 +262,7 @@ parse_routing_arguments() {
     MAC_FETCH=""
     MAC_FETCH_GIVEN=0
     PINNED_TARGET=""
+    GPU_RUN_FLAGS=()
     ARGS=()
     while [[ $# -gt 0 ]]; do
         case "$1" in
@@ -268,6 +272,14 @@ parse_routing_arguments() {
                     exit 2
                 fi
                 PINNED_TARGET=$2
+                shift 2
+                ;;
+            --box-type|--region|--outside-daily-limit)
+                if [[ $# -lt 2 || "${2:-}" =~ ^[[:space:]]*$ || "${2:-}" == --* ]]; then
+                    printf 'verify.sh: %s needs a value.\n' "$1" >&2
+                    exit 2
+                fi
+                GPU_RUN_FLAGS+=("$1" "$2")
                 shift 2
                 ;;
             --no-cache)
@@ -369,6 +381,10 @@ parse_routing_arguments() {
             printf 'verify.sh: --fetch %s: git does not ignore it; name a folder the tests write, such as one under target/.\n' "$MAC_FETCH" >&2
             exit 2
         fi
+    fi
+    if [[ ${#GPU_RUN_FLAGS[@]} -gt 0 && "$PINNED_TARGET" != hana-gpu ]]; then
+        echo 'verify.sh: --box-type, --region and --outside-daily-limit need --target hana-gpu.' >&2
+        exit 2
     fi
     if [[ -n "$PINNED_TARGET" ]]; then
         if [[ "$LOCAL_ONLY" == 1 || "$MAC_ONLY" == 1 ]]; then
@@ -1091,7 +1107,8 @@ verify_helper() {
         VERIFY_HELPER_STARTED=1
         local script="$VERIFY_START_DIR/verify_helper.py" input output
         [[ -f "$script" ]] || return 0
-        VERIFY_HELPER_LOCK="$(mktemp 2>/dev/null)" || return 0
+        # A restarted helper keeps the lock file of the stopped helper.
+        [[ -n "${VERIFY_HELPER_LOCK:-}" ]] || VERIFY_HELPER_LOCK="$(mktemp 2>/dev/null)" || return 0
         coproc VERIFY_CALLS { exec "$VERIFY_START_DIR/../lib/py" "$script" "$VERIFY_HELPER_LOCK"; } 2>/dev/null
         VERIFY_HELPER_PID=${VERIFY_CALLS_PID:-}
         input=${VERIFY_CALLS[1]:-}
@@ -1244,6 +1261,9 @@ lint_code_key() {
     printf '%s\n' "$hash"
 }
 LINT_LOADED_CODE_KEY="$(lint_code_key)"
+# Read the live runner before invoke.sh: its memory_gate.sh sets BUILD_TARGETS_SCRIPT to the script copy.
+# The script copy has no config/ folder, so a runner in the copy cannot read copies.conf.
+LIVE_BUILD_TARGETS_SCRIPT="${BUILD_TARGETS_SCRIPT:-$VERIFY_LIVE_HELPER_ROOT/build_targets/build_targets.py}"
 
 # The single bottom layer: run(), lint.conf gating, fmt_cargo, run_nextest,
 # invoke_clippy_fix, invoke_clippy, and sandbox-failure detection come from here.
@@ -1254,7 +1274,6 @@ source "$BUILD_HELPER_ROOT/lint/invoke.sh" || {
 }
 # The queue selects the host before the local hold check.
 LINT_QUEUE_PLACEMENT=1
-LIVE_BUILD_TARGETS_SCRIPT="${BUILD_TARGETS_SCRIPT:-$VERIFY_LIVE_HELPER_ROOT/build_targets/build_targets.py}"
 BUILD_TARGETS_SCRIPT="${BUILD_TARGETS_SCRIPT:-$BUILD_HELPER_ROOT/build_targets/build_targets.py}"
 LOCAL_RELEASE_WAIT_SCRIPT="${VERIFY_LOCAL_RELEASE_WAIT_SCRIPT:-$BUILD_HELPER_ROOT/direct/local_release_wait.py}"
 STEP_RECORD_SCRIPT="$BUILD_HELPER_ROOT/direct/step_record.py"
@@ -1901,6 +1920,8 @@ take_build_args() {
 # One `binary: <path>` line per binary the build made, for the caller to launch.
 print_built_binaries() {
     local binary path
+    # The Hana GPU box ends with its step, so no binary path stays to print.
+    if [[ "${STEP_ASSIGNED_TARGET:-}" == hana-gpu ]]; then return 0; fi
     for binary in "${BUILD_BINARIES[@]}"; do
         path="${BUILD_TARGET_DIR}/${BUILD_PROFILE_DIR}/${binary}"
         if [[ "$STEP_RAN_ON_MAC" == 1 ]]; then
@@ -2422,6 +2443,19 @@ collect_hold_wait() {
     fi
 }
 
+# A signal to the verify process group also stops the helper, and a request that
+# the signal cuts leaves its reply for the next request. One new helper runs all
+# cleanup requests: a new Python process for each request made the exit slow.
+restart_verify_helper() {
+    if [[ -n "${VERIFY_HELPER_PID:-}" ]]; then
+        kill -KILL "$VERIFY_HELPER_PID" 2>/dev/null || true
+        wait "$VERIFY_HELPER_PID" 2>/dev/null || true
+    fi
+    exec 70>&- 71<&-
+    VERIFY_HELPER_INPUT="" VERIFY_HELPER_OUTPUT="" VERIFY_HELPER_PID="" VERIFY_HELPER_STARTED=0
+    verify_helper --start
+}
+
 interrupt_hold_wait() {
     local waiter_pid=$HOLD_WAITER_PID last_job_pid=${!:-}
     if [[ "${PLACEMENT_CLIENT_ACTIVE:-0}" == 1 ]]; then
@@ -2436,13 +2470,8 @@ interrupt_hold_wait() {
                 [[ $? == 3 ]] || printf 'verify.sh: process group helper failed for pid %s\n' "$waiter_pid" >&2
             }
         fi
-        # Stop the helper before cleanup makes another request.
-        if [[ -n "${VERIFY_HELPER_PID:-}" ]]; then
-            kill -TERM "$VERIFY_HELPER_PID" 2>/dev/null || true
-            VERIFY_HELPER_PID=""
-        fi
-        exec 70>&- 71<&-
-        VERIFY_HELPER_INPUT="" VERIFY_HELPER_OUTPUT=""
+        # The placement request keeps the helper busy, so cleanup needs a new helper.
+        restart_verify_helper
         PLACEMENT_CLIENT_ACTIVE=0
     elif [[ -n "$waiter_pid" ]]; then
         kill -TERM "$waiter_pid" 2>/dev/null || true
@@ -2967,7 +2996,8 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         runner="${LIVE_BUILD_TARGETS_SCRIPT:-$BUILD_TARGETS_SCRIPT}"
         runner_args=(run-hana-gpu --assignment-file "$PLACEMENT_ASSIGNMENT_FILE"
             --repo-root "$runner_root" --package "$PKG"
-            --result-file "$MAC_RESULT_FILE" -- "${PLACEMENT_COMMAND[@]}")
+            --result-file "$MAC_RESULT_FILE" --kind "$remote_kind"
+            ${GPU_RUN_FLAGS[@]+"${GPU_RUN_FLAGS[@]}"} -- "${PLACEMENT_COMMAND[@]}")
     fi
     MAC_RUNNER_PRIOR_JOB=${!:-}
     MAC_RUNNER_LAUNCHING=1
@@ -4222,6 +4252,8 @@ hold_interrupted() {
         if [[ "$MAC_ONLY" == 1 ]]; then signal_name=TERM; fi
         collect_child "$HOLD_WAITER_PID" "$signal_name"
     fi
+    # interrupt_hold_wait stops a placement request before it starts a new helper.
+    [[ "${PLACEMENT_CLIENT_ACTIVE:-0}" == 1 ]] || restart_verify_helper
     interrupt_hold_wait
     note_event interrupted "$SECONDS" 0 "" 0 "$code"
     exit "$code"
@@ -5140,6 +5172,8 @@ verify_interrupted() {
     trap '' INT TERM HUP
     EXIT_STATUS=$((128 + $1))
     finish_verify_temp_allocation
+    # interrupt_hold_wait stops a placement request before it starts a new helper.
+    [[ "${PLACEMENT_CLIENT_ACTIVE:-0}" == 1 ]] || restart_verify_helper
     interrupt_hold_wait >&2
     stop_verify_step "$1"
     verify_cleanup interrupted >&2

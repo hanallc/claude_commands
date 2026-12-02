@@ -306,7 +306,8 @@ class ConsoleTests(unittest.TestCase):
         self.assertIn('<a class="rebuild-link" id="rebuild-link" href="?page=rebuilds" data-page="rebuilds"', source)
         self.assertIn("const pages = [...entries, rebuildLink];", source)
         self.assertIn("if (shown) shown.replaceWith(shown.ownerDocument.importNode(parsed, true));", source)
-        self.assertIn("open: current === rebuildLink ? '' : current.dataset.page", source)
+        self.assertIn("const opened = current === rebuildLink || !document.hasFocus() ? '' : current.dataset.page;", source)
+        self.assertIn("body: new URLSearchParams({open: opened})", source)
         self.assertNotIn("<iframe", source)
         self.assertIn(".frame-area iframe[hidden]{display:block!important;visibility:hidden;pointer-events:none}", source)
 

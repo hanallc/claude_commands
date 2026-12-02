@@ -34,7 +34,7 @@ from scripts.build_queue import admission_protocol as wire, admission_records as
 from scripts.build_queue import admission_client as client, mac_run, queue_snapshot
 from scripts.build_queue import admission_wire as status_wire
 from scripts.build_queue import snapshot_codec as codec
-from scripts.build_queue import limits_view, memory_feed, progress_profile
+from scripts.build_queue import cloud_progress, limits_view, memory_feed, progress_profile
 from scripts.build_queue.admission_jobs import StepJob
 from scripts.build_queue.admission_test_support import (
     AdmissionFixture, FixedSystemReader, GIB, only_admitted,
@@ -49,7 +49,7 @@ from scripts.lint.memory_test_support import write_config_fixture as write_confi
 from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE, write_pressure_reading
 from scripts.lint import memory_admit as gate
 from scripts.production import gate as production_gate
-from scripts.production.gate_routes import ALL_MODULES, GateJobResult, GuestGateBlocked, ModuleCoverage, SuiteMode
+from scripts.production.gate_routes import ALL_MODULES, GateJobResult, GuestGateBlocked, ModuleCoverage, RecordSelection, SuiteMode
 from scripts.message.unit_labels import UnitLabels
 from scripts.lib import atomic_file, conf, free_space, process_start
 from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
@@ -604,7 +604,7 @@ class AwsGatePlacementTests(unittest.TestCase):
                     now = int(fixture.clock.now())
                     expected = aws_gate_spending((), now)
                     self.assertEqual(isinstance(expected, placement.AllowedHost), daily_room)
-                    child = ScalerChild()
+                    child = ScalerChild(answer_limit=lambda: TEST_HANG_GUARD_SECS)
                     try:
                         woken = threading.Event()
                         self.assertEqual(child.spending((), now, woken.set).result(timeout=TEST_HANG_GUARD_SECS),
@@ -620,7 +620,7 @@ class AwsGatePlacementTests(unittest.TestCase):
                     finally:
                         child.close()
         # A child that ends before its answer refuses the AWS gate.
-        dead = ScalerChild("scripts.build_queue.no_such_provider")
+        dead = ScalerChild("scripts.build_queue.no_such_provider", answer_limit=lambda: TEST_HANG_GUARD_SECS)
         try:
             failed = dead.spending((), 0, lambda: None).result(timeout=TEST_HANG_GUARD_SECS)
         finally:
@@ -1098,6 +1098,38 @@ class PlacementTests(unittest.TestCase):
             self.assertEqual(decoded.reading.view.waiting, ())
             self.assertEqual(list(decoded.reading.ordered), [])
             self.assertIn(cloud.destination.host, [step.assignment_host for step in decoded.reading.view.running])
+
+    def test_an_aws_box_log_ends_the_natedev_fallback_place(self) -> None:
+        # List 1027: an AWS run keeps no memory place on natedev once its box proves the start.
+        with PlacementFixture(private_child_starts=True) as fixture:
+            request = scaler_gate_request(fixture)
+            cloud, _guest, local = request.constraints.candidates
+            request = replace(request, constraints=replace(request.constraints, candidates=(cloud, local)))
+            _ = publish_candidate(fixture, request)
+            assignment = assignment_for(fixture, request)
+            binding, _folder = scaler_launch(fixture, request, assignment)
+            authorization, = fixture.server.handle_request(consume_permission("launch", assignment, binding.claim))
+            assert isinstance(authorization, wire.FirstAuthorization), authorization
+            _ = fixture.run_pass()
+            assignment_id = fixture.server.current_assignments[request.episode]
+            permission = fixture.server.assignments[assignment_id].permission
+            assert isinstance(permission, placement.PermissionConsumed), permission
+            assert isinstance(request.local, wire.LocalAdmissionContext)
+            sidecar = Path(request.local.sidecar)
+            kept: tuple[tuple[cloud_progress.CloudState, float], ...] = (
+                ("requesting", permission.consumed_at + 1), ("running", permission.consumed_at - 1))
+            for state, updated_at in kept:
+                with self.subTest(kept=state, updated_at=updated_at):
+                    cloud_progress.publish(sidecar, cloud_progress.CloudProgress(state, 32, 0, updated_at))
+                    _ = fixture.run_pass()
+                    saved = fixture.server.assignments[assignment_id]
+                    self.assertIsInstance(saved.remote_start_hold, records.RemoteStartHold)
+                    self.assertIn(request.episode, fixture.server.waiters)
+            cloud_progress.publish(sidecar, cloud_progress.CloudProgress("running", 32, 0, permission.consumed_at + 1))
+            _ = fixture.run_pass()
+            saved = fixture.server.assignments[assignment_id]
+            self.assertIsInstance(saved.remote_start_hold, records.RemoteStartHoldEnded)
+            self.assertNotIn(request.episode, fixture.server.waiters)
 
     def test_the_aws_limit_counts_a_run_on_a_scaler_target(self) -> None:
         with PlacementFixture(private_child_starts=True) as fixture:
@@ -1956,7 +1988,8 @@ class PlacementTests(unittest.TestCase):
                       mock.patch.object(mac_linux, "_guest_queue_query", side_effect=send) as sent,
                       redirect_stderr(io.StringIO()) as errors):
                     verdict = mac_linux.route(fixture.root, mode=SuiteMode.GATE, full=True, module_time_limit_s=3,
-                        selected=ALL_MODULES, gate_job=StepJob("gate", "fixture"), assignment=assignment)
+                        selected=ALL_MODULES, record=RecordSelection("full"), gate_job=StepJob("gate", "fixture"),
+                        assignment=assignment)
                 self.assertEqual(errors.getvalue(), "")
                 if checkout_change:
                     self.assertEqual(verdict, GuestGateBlocked("the checkout changed during the guest run"))
@@ -3647,7 +3680,8 @@ class PlacementTests(unittest.TestCase):
                   mock.patch.object(client, "consume_permission", side_effect=consume),
                   self.assertRaisesRegex(mac_linux.GuestEndUnproven, "guest still running")):
                 _ = mac_linux.route(fixture.root, mode=SuiteMode.GATE, full=True, module_time_limit_s=3,
-                                    selected=ALL_MODULES, gate_job=StepJob("test-all", unit="fixture"), assignment=guest)
+                                    selected=ALL_MODULES, record=RecordSelection("full"),
+                                    gate_job=StepJob("test-all", unit="fixture"), assignment=guest)
             attempt = execution_identity.attempt_key(guest.episode, guest.attempt)
             fixture.restart()
             saved = fixture.server.assignments[attempt]

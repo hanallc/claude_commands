@@ -79,7 +79,7 @@ from scripts.message import codex_daemon
 from scripts.message.codex_test_support import FakeDaemon, daemon_session_row, receive_frame, reply, write_codex_account
 from scripts.message import roster
 from scripts.message import sessions, session_records
-from scripts.accounts import accounts
+from scripts.accounts import accounts, role_map
 from scripts.agents.test_support import ShutdownTestCase, write_machine_config
 from scripts.lib.user_zone import user_zone
 from scripts.notify.user_action import REFUSED_BEFORE_SENDING, ActionRequired, NoActionRequired
@@ -225,7 +225,7 @@ class RelayAccountTests(unittest.TestCase):
             approved = {"to": RELAY_FIXTURE_TARGET, "message": "body\nSender native id: unavailable",
                         "summary": "Preview"}
             _ = expected.write_text(json.dumps(approved))
-            command = [sys.executable, "-I", "-c", send.RELAY_TOOL_GUARD, str(expected), str(approval)]
+            command = [sys.executable, "-I", "-S", "-c", send.RELAY_TOOL_GUARD, str(expected), str(approval)]
             inputs = {"to": "session:other", "message": "body", "summary": "Different", "extra": "keep"}
             for tool, tool_id in (("ListAgents", "t0"), ("SendMessage", "")):
                 with self.subTest(tool=tool, tool_id=tool_id):
@@ -3217,6 +3217,16 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         self.assertEqual(len(self.relayed), 2)
         self.assertEqual([row["outcome"] for row in self.log()], outcomes)
         self.assertEqual(self.send("--text", "Morty recovered").outcome, "sent")
+
+    def test_repeat_guard_held_copy_keeps_its_key_claim(self) -> None:
+        _ = write_config_fixture(self.root / "config/send_repeat_guard.conf", "repeat_count=3\n")
+        self.session("recipient", "Recipient")
+        plain = ["--to", "session:recipient", "--from", "shutdown", "--text", "Continue where you stopped."]
+        keyed = [*plain, "--key", "quota-continue-recipient-entry", "--repeat-minutes", "10080"]
+        outcomes = [send.send(local_options(plain)).outcome for _ in range(2)]
+        outcomes += [send.send(local_options(keyed)).outcome for _ in range(2)]
+        self.assertEqual(outcomes, ["sent", "sent", "held", "skipped"])
+        self.assertEqual(len(self.relayed), 2)
 
     def test_named_processes_are_distinct_and_a_busy_guard_admits_delivery(self) -> None:
         for name in ("Ada", "Abe", "Bea"):
@@ -7145,6 +7155,19 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         self.assertNotIn(unrelated, errors.getvalue())
         self.assertIn("roster problems omitted: 1", errors.getvalue())
         self.assertEqual(self.relayed, [])
+
+    def test_peer_read_supplies_this_machines_staff_document(self) -> None:
+        membership = staff.snapshot()
+        known = role_map.RoleMap.__new__(role_map.RoleMap)
+        with (mock.patch.object(role_map, "read_role_map", return_value=known),
+              mock.patch.object(roster, "peer_roster", return_value=roster.Roster([], [])) as peer):
+            _ = send.matching_recipients("session:absent", send.LocalThenPeer(), roster.Roster([], []),
+                                         membership=membership)
+        _environment, authority = cast(tuple[object, object], peer.call_args.args)
+        # A supplied document spares the peer its own staff and roster reads on each send.
+        assert isinstance(authority, roster.PeerAuthority)
+        self.assertIs(authority.membership, membership)
+        self.assertIs(authority.accounts, known)
 
     def test_failed_lookup_with_only_recipient_problems_has_no_omitted_count(self) -> None:
         own = "missing-person: session record is unreadable"

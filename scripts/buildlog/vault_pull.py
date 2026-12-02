@@ -9,6 +9,7 @@ import shlex
 import subprocess
 import sys
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -22,10 +23,14 @@ from scripts.lib.process_failure import failure_detail
 from scripts.buildlog import store
 from scripts.buildlog import sync
 from scripts.lib import conf
+from scripts.production import showrunners, staff
 
 STATE_NAME = "vault_pull.json"
 LOCAL_VAULT = Path("/home/natepiano/rust/hanadocs")
 REGISTRATION = Path.home() / ".claude/scripts/production/update_registration.py"
+SEND = Path.home() / ".claude/scripts/message/send.py"
+# send.py exit 0 is SENT, SKIPPED or KEPT; exit 1 is QUEUED for a recipient that is not running.
+SEND_ACCEPTED = frozenset((0, 1))
 UNREACHABLE_GRACE_S = 24 * 60 * 60
 COMMAND_TIMEOUT_S = 120
 ORIGIN_MAIN = "refs/remotes/origin/main"
@@ -187,6 +192,13 @@ case $? in
   *) outcome failed ;;
 esac
 count=$(g rev-list --count HEAD..refs/remotes/origin/main) || outcome failed
+# A conflict found here leaves no half merge in the work tree, so it needs no abort.
+tree=$(g merge-tree --write-tree --name-only --no-messages HEAD refs/remotes/origin/main)
+case $? in
+  0) ;;
+  1) printf '%s\\n' "$tree" | sed '1d;/^$/d;s/^/VAULT_CONFLICT=/'; outcome conflict ;;
+  *) outcome failed ;;
+esac
 if ! retry_git merge --ff --no-edit --no-overwrite-ignore refs/remotes/origin/main; then
   files=$(g diff --name-only --diff-filter=U) || outcome failed
   [ -n "$files" ] || outcome failed
@@ -430,7 +442,7 @@ def stop_details(outcome: PullStop) -> tuple[StopCause, str, StopQuestion]:
     match outcome:
         case VaultConflict(files):
             return ("conflict", f"The hanadocs merge has a conflict on Mac. Files: {', '.join(files)}.", StopQuestion(
-                "In a terminal on the Mac, run `git -C ~/rust/hanadocs merge --ff origin/main`, then resolve the conflicting edits.",
+                "On the Mac, run `git -C ~/rust/hanadocs merge --ff origin/main` and resolve the conflicts.",
                 "Both copies changed the same content. The commits remain available.",
                 ("Combine the edits and commit the result. This keeps the wanted content from both copies.",
                  "Choose one copy for each file and commit the result. This replaces the other copy's content."),
@@ -455,7 +467,7 @@ def stop_details(outcome: PullStop) -> tuple[StopCause, str, StopQuestion]:
                 "Remove an unused lock: the sync starts again."))
         case VaultCommandFailed(detail, machine):
             return ("command_failed", f"The hanadocs sync has an unknown command error on {machine}. Detail: {detail}",
-                    StopQuestion("In the natedev session on natedev, examine the buildlog.service log for the failing command and machine.",
+                    StopQuestion("On natedev, read the buildlog.service log for the failing command and machine.",
                                  "",
                                  ("Repair the command error. The next hourly sync retries.",
                                   "Leave the error unresolved. The vault sync remains stopped."),
@@ -467,15 +479,65 @@ def question_text(since: float) -> str:
     return f"Hanadocs vault sync stopped, {opened.isoformat()}"
 
 
-def registration(command: str, *args: str) -> bool:
-    production = conf.read("build_targets").text("vault.question_production")
-    result = run([
-        "python3", str(REGISTRATION), command, "--production", production, *args,
-    ], COMMAND_TIMEOUT_S)
-    return result is not None and result.returncode == 0
+@dataclass(frozen=True)
+class Done:
+    pass
 
 
-def ask_question(reason: str, question: StopQuestion, since: float) -> bool:
+@dataclass(frozen=True)
+class Refused:
+    detail: str
+
+
+def outcome_of(result: subprocess.CompletedProcess[str] | None, accepted: frozenset[int]) -> Done | Refused:
+    if result is None:
+        return Refused("the command did not complete")
+    return Done() if result.returncode in accepted else Refused(" ".join(failure_detail(result).split()))
+
+
+def repository(folder: Path) -> Path | None:
+    """The shared Git folder of the repository that holds the folder, or None outside a repository."""
+    result = run(["git", "-C", str(folder), "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                 COMMAND_TIMEOUT_S)
+    return Path(result.stdout.strip()) if result is not None and result.returncode == 0 else None
+
+
+def root_showrunner(rows: list[staff.StaffRow], home: Path | None,
+                    repository_of: Callable[[Path], Path | None]) -> staff.StaffId | Refused:
+    """The one root showrunner whose production document is in the repository of this code."""
+    found = [row.id for row in rows if isinstance(row.parent, staff.StaffRoot) and isinstance(row.doc, staff.LiveDoc)
+             and home is not None and repository_of(row.doc.path.parent) == home]
+    if len(found) == 1:
+        return found[0]
+    return Refused(f"{len(found)} root showrunners have a production document in the repository {home}")
+
+
+def owner() -> staff.StaffId | Refused:
+    """The staff ID of the showrunner that owns the sync, read from staff at each use."""
+    return root_showrunner(showrunners.showrunner_rows(staff.snapshot()), repository(Path(__file__).parent), repository)
+
+
+def registration(command: str, *args: str) -> Done | Refused:
+    if isinstance(receiver := owner(), Refused):
+        return receiver
+    result = run(["python3", str(REGISTRATION), command, "--production", receiver, *args], COMMAND_TIMEOUT_S)
+    return outcome_of(result, frozenset((0,)))
+
+
+def tell_owner(key: str, text: str) -> Done | Refused:
+    """Send the owner one message for each key; a refused or failed send repeats on the next hour."""
+    if isinstance(receiver := owner(), Refused):
+        return receiver
+    result = run(["python3", str(SEND), "--to", receiver, "--from", "vault sync", "--key", key, "--once-per-key",
+                  "--text", text], COMMAND_TIMEOUT_S)
+    return outcome_of(result, SEND_ACCEPTED)
+
+
+def stop_message(cause: StopCause, reason: str, question: StopQuestion) -> str:
+    return f"The hanadocs vault sync stopped ({cause}). {reason} Step: {question.ask}"
+
+
+def ask_question(reason: str, question: StopQuestion, since: float) -> Done | Refused:
     opened = datetime.fromtimestamp(since, UTC)
     context = f"{reason} {question.context}".strip()
     choices = [part for choice in question.choices for part in ("--choice", choice)]
@@ -488,7 +550,7 @@ def ask_question(reason: str, question: StopQuestion, since: float) -> bool:
 
 
 def withdraw_question(since: float) -> bool:
-    return registration("withdraw", "--item", question_text(since))
+    return isinstance(registration("withdraw", "--item", question_text(since)), Done)
 
 
 def vault() -> int:
@@ -539,17 +601,30 @@ def _vault_locked() -> int:
         sleeping = isinstance(outcome, MacUnreachable) and now - last_good < UNREACHABLE_GRACE_S
         retrying_lock = isinstance(index_lock, ObservedIndexLock) and (
             now - index_lock.first_seen < conf.read("build_targets").number("vault.lock_question_age_s"))
+        failures: list[str] = []
+        if not sleeping and not retrying_lock:
+            told = tell_owner(f"vault-stop:{int(outage.since)}:{cause}", stop_message(cause, reason, question))
+            if isinstance(told, Refused):
+                failures.append(f"the showrunner message failed: {told.detail}")
         if isinstance(previous, OpenOutage) and not outage.asked and not sleeping and not retrying_lock:
             outage = replace(outage, asked=True)
             write_state(replace(state, outage=outage))
-            if not ask_question(reason, question, outage.since):
+            asked = ask_question(reason, question, outage.since)
+            if isinstance(asked, Refused):
                 outage = replace(outage, asked=False)
                 write_state(replace(state, outage=outage))
+                failures.append(f"the question was refused: {asked.detail}")
+                alerted = tell_owner(f"vault-ask-refused:{int(outage.since)}",
+                                     f"The hanadocs vault stop question was refused. {asked.detail}")
+                if isinstance(alerted, Refused):
+                    failures.append(f"the refusal message failed: {alerted.detail}")
         else:
             write_state(replace(state, outage=outage))
         description = "Mac unreachable; the next hour retries" if sleeping else " ".join(reason.splitlines())
         if retrying_lock:
             description += "; the next hour retries"
-        print("buildlog vault: stopped: " + description)
+        print("; ".join(["buildlog vault: stopped: " + description, *failures]))
+        if failures:
+            return 1
         return 0 if sleeping or retrying_lock or (not isinstance(outcome, VaultCommandFailed)
                                  and (outage.asked or isinstance(previous, NoOutage))) else 1

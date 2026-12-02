@@ -22,6 +22,7 @@ import signal
 import stat
 import subprocess
 from enum import Enum, auto
+from functools import cache
 from importlib import import_module
 from pathlib import Path
 import sys
@@ -534,6 +535,48 @@ def _parse_number(name: str) -> int:
 
 _selected_build_root: ContextVar[Path | UseConfiguredValue] = ContextVar(
     "selected_build_root", default=UseConfiguredValue.CURRENT)
+# The private folder of the test run in this process. A test can clear the environment, so the process keeps it too.
+_test_run_folder: Path | None = None
+
+
+class LiveBuildRootInTest(AssertionError):
+    """A test fixture configuration gives the live build root."""
+
+
+@cache
+def _template_build_root() -> str:
+    """Return the build root that the repository configuration gives this host."""
+    from scripts.lib import conf
+
+    return conf.read(conf.repository_root() / "config" / "build_folders.conf").text("roots.build")
+
+
+@contextmanager
+def mark_test_run_folder(folder: Path) -> Generator[None]:
+    """Name the private folder of the test run in this process."""
+    global _test_run_folder
+    previous = _test_run_folder
+    _test_run_folder = folder.resolve()
+    try:
+        yield
+    finally:
+        _test_run_folder = previous
+
+
+def _refuse_live_root_in_test(root: Path, configured: str) -> None:
+    """Refuse a fixture build root that keeps the template value and holds the test run folder: it is the live root."""
+    if "CONF_DIR" not in os.environ:
+        return
+    run = _test_run_folder
+    if run is None and (inherited := os.environ.get(TEST_RUN_FOLDER_ENV)):
+        run = Path(inherited).resolve()
+    if run is None:
+        return
+    resolved = root.resolve()
+    if run == resolved or not run.is_relative_to(resolved) or configured != _template_build_root():
+        return
+    raise LiveBuildRootInTest(f"{root}: the fixture keeps the live build root, which holds the test run folder {run}. "
+                              + "Give the fixture a private build root.")
 
 
 @contextmanager
@@ -553,7 +596,10 @@ def build_root(*, settings: ConfigRead | UseConfiguredValue = UseConfiguredValue
         if isinstance(root, Path):
             return root
         settings = _settings()
-    return Path(settings.text("roots.build")).expanduser()
+    configured = settings.text("roots.build")
+    root = Path(configured).expanduser()
+    _refuse_live_root_in_test(root, configured)
+    return root
 
 
 def repo_word(repository: Path) -> str:
@@ -2128,6 +2174,43 @@ def recheck_kept_copy(copy: KeptCopy, scan: CheckoutProcessScan) -> KeptCopyChec
         return CheckFailed(str(error))
 
 
+def removed_copy_pair(path: Path) -> bool:
+    """Check that a numbered copy folder is gone, that no removal is pending, and that no process holds its lock.
+
+    A removal of the folder by hand, or the end of a process that was killed, leaves the lock and lease pair.
+    That copy uses no Git objects, so it is not a borrower. A maker holds the lock while it creates the copy.
+    A pending removal keeps its record, because its Git directory can remain.
+    """
+    try:
+        with build_folder_lock.folder_parent(path, build_root(), create=False) as directory:
+            if _folder_exists(path, directory) or _read_folder_lease(path, directory).get("removing") is True:
+                return False
+            try:
+                descriptor = build_folder_lock.open_lock(path, directory, create=False)
+            except FileNotFoundError:
+                return not _folder_exists(path, directory)
+            try:
+                return (_take_lock(descriptor, fcntl.LOCK_EX, wait=False)
+                        and build_folder_lock.lock_current(path, directory, descriptor)
+                        and not _folder_exists(path, directory))
+            finally:
+                os.close(descriptor)
+    except (OSError, ValueError):
+        return False
+
+
+def remove_copy_pair(path: Path) -> bool:
+    """Remove the lock and lease pair of a numbered copy whose folder is gone, under its free lock.
+
+    The removal keeps a folder that a maker created after the check. Return True when the pair is gone.
+    """
+    _ = _record_numbered_copy_path(path)
+    if not removed_copy_pair(path):
+        return False
+    _ = _remove_build_folder(path, wait=False, prepare=lambda: False)
+    return not os.path.lexists(path) and not os.path.lexists(lease_path(path))
+
+
 def numbered_copy_records() -> Iterator[NumberedSourceEvidence]:
     """List numbered copy records, including interrupted removals and unreadable entries."""
     for unit in copy_unit_folders(build_root()):
@@ -2141,6 +2224,8 @@ def numbered_copy_records() -> Iterator[NumberedSourceEvidence]:
             continue
         for number in sorted(numbers):
             path = unit / str(number)
+            if not numbers[number] and removed_copy_pair(path):
+                continue
             record = numbered_copy_record(path)
             if not isinstance(record, NoNumberedCopySource):
                 yield record
@@ -3246,6 +3331,35 @@ def remove_folder(path: Path) -> None:
     removal = _remove_build_folder(path, repair_access=True)
     if removal is not _FolderRemoval.REMOVED:
         raise PermissionError(f"{path}: {removal.value}")
+
+
+def _form_children(parent: Path) -> Iterator[Path]:
+    """List real child directories without following links."""
+    with os.scandir(parent) as entries:
+        for entry in entries:
+            if entry.is_dir(follow_symlinks=False):
+                yield Path(entry.path)
+
+
+def form_folders(root: Path, protected: Container[str]) -> Iterator[tuple[Path, FolderForm]]:
+    """List each folder with a form under the repository folders of the build root.
+
+    Skip the root exceptions, the protected names, old-* folders and links. Report an unverified path.
+    """
+    for repo in sorted(_form_children(root)):
+        if repo.name in BUILD_ROOT_EXCEPTIONS or repo.name in protected or repo.name.startswith("old-"):
+            continue
+        yield from _form_paths(repo)
+
+
+def _form_paths(repo: Path) -> Iterator[tuple[Path, FolderForm]]:
+    for entry in _form_children(repo):
+        for path in (entry,) if entry.name == "main" else _form_children(entry):
+            form = parse_form(path)
+            if isinstance(form, (WorktreeOutput, BuildCopy, MainOutput, CiOutput)):
+                yield path, form
+            elif isinstance(form, UnverifiedFolderPath):
+                print(f"build folders: {path}: {form.error}", file=sys.stderr)
 
 
 def expired_folder(path: Path, *, cutoff: float) -> bool:

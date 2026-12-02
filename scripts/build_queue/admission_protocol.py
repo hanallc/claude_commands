@@ -64,6 +64,7 @@ from scripts.build_queue.admission_wire import (
     QueueDrop as QueueDrop,
     QueueHeadDrop as QueueHeadDrop,
     QueueUndoRequest as QueueUndoRequest,
+    KeptPlaceEndRequest as KeptPlaceEndRequest,
     QueueMoved as QueueMoved,
     QueueMoveConflict as QueueMoveConflict,
     PrioritySetRequest as PrioritySetRequest,

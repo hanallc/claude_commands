@@ -49,10 +49,10 @@ from scripts.production.issues import Issue
 from scripts.production import issues as issue_store
 from scripts.production import list_exchange
 from scripts.production.staff_test_support import fixture_member
-from scripts.production import change_review, change_routing, footer_counts, investigation, next_item, proposal_issue, record_store, staff, the_list, update_registration
+from scripts.production import change_review, change_routing, footer_counts, investigation, investigation_items, next_item, proposal_issue, record_store, staff, the_list, update_registration
 from scripts.review_links import answer_sources, change_browser, change_page, console, for_you, page_frame, record_table, review_items, review_page
-from scripts.review_links import page_version, question_path, question_record, review_link
-from scripts.review_links import list_page, send_hold, staff_names, test_change_page
+from scripts.review_links import image_store, page_version, question_path, question_record, reply_proofs, review_link
+from scripts.review_links import decision_items, list_page, send_hold, staff_names, test_change_page
 from scripts.review_links import efficiency_reviews, new_item_dialog, reply_tokens, review_actions, review_events, review_later, review_submissions
 from scripts.review_links.browser_test_support import (
     FIREFOX_TEST_PREFS, UNDO_ACTION_SCRIPT, assert_status_states, firefox_probe_results, newer_script_reload_results,
@@ -165,7 +165,7 @@ function fixtureSaveState(){
   start:time(animation.startTime),current:time(animation.currentTime),
   duration:animation.effect?.getComputedTiming().duration,target:animation.effect?.target?.className || ''}));
  return JSON.stringify({...page,animations,timeline:time(document.timeline.currentTime),
-  visibility:document.visibilityState,now:Math.round(performance.now()),trace:fixtureSaveTrace});
+  visibility:document.visibilityState,focus:document.hasFocus(),now:Math.round(performance.now()),trace:fixtureSaveTrace});
 }
 let onSaveRefresh,saveRefreshStep=0;
 function nextSaveRefresh(){
@@ -2505,6 +2505,120 @@ function installCardTransport(view){
         revision = re.search(rb'name="revision" value="([^"]+)"', snapshot.body(key))
         return fields+'&'+urlencode({'revision':revision[1].decode()}) if revision else fields
 
+    def test_efficiency_lines_become_tagged_list_items_that_close_as_declined_or_assign_as_approved(self) -> None:
+        keeper = fixture_member("producer", name="morty")
+        unit = fixture_member("producer", name="ledger-owner")
+        ledger = self.fixture.temporary / 'efficiency.md'
+        _ = ledger.write_text('- 2026-11-01 tests: Faster checks — proposed\n'
+                              + '- 2026-11-02 tests: An old change — declined\n'
+                              + '- 2026-11-03 tests: Fewer builds — proposed\n')
+        doc = self.fixture.production
+        _ = doc.write_text(doc.read_text() + f'- **Efficiency ledger:** {ledger}\n')
+        open_key, closed_key = f'efficiency/{ledger}/0', f'efficiency/{ledger}/1'
+        with patch.object(review_link, 'review_root', return_value=self.root), redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(decision_items.move('efficiency', write=True), 0)
+            self.assertEqual(decision_items.move('efficiency', write=True), 0)
+        self.assertEqual(output.getvalue().splitlines(),
+                         ['3 efficiencies move: 2 open, 1 closed.', '0 List items of efficiencies get the tag efficiency.',
+                          '0 List items of closed efficiencies close.', 'page-owner/E1: List item 1', 'page-owner/E2: List item 2',
+                          'page-owner/E3: List item 3',
+                          '0 efficiencies move: 0 open, 0 closed.', '0 List items of efficiencies get the tag efficiency.',
+                          '0 List items of closed efficiencies close.'])
+        opened, closed, _ = sorted(the_list.records(keeper.id, include_closed=True), key=lambda row: row.number)
+        efficiency = the_list.Tag('efficiency')
+        self.assertEqual((opened.title, opened.state, opened.tags), ('tests: Faster checks', the_list.ItemState.NEW, (efficiency,)))
+        self.assertEqual((closed.state, closed.tags, closed.closing_words),
+                         (the_list.ItemState.CLOSED, (efficiency,), 'The efficiency ledger records: declined.'))
+        self.assertEqual([row.report for row in (opened, closed)],
+                         [the_list.ListReport(the_list.ReportKind.EFFICIENCY, key, title)
+                          for key, title in ((open_key, 'tests: Faster checks'), (closed_key, 'tests: An old change'))])
+        snapshot = review_page.build_snapshot(self.root)
+        self.assertFalse([entry['key'] for entry in snapshot.entries if entry['key'].startswith('efficiency/')])
+        with self.assertRaisesRegex(LookupError, 'no longer open'):
+            _ = snapshot.body(open_key, view=review_page.ReviewBodyView.STUDIO_INLINE, studio_item=f'{keeper.id}/L1')
+        with patch.object(list_page, "item_rows", new=partial(list_page.item_rows, embedded_detail=True)):
+            detail = list_page.render(self.root, include_counts=False).decode()
+        self.assertIn('value="top">Make top priority</button>', detail)
+        self.assertNotIn('value="approve"', detail)
+        self.assertNotIn('value="decline"', detail)
+        _ = the_list.update(keeper.id, 'L3', {'owner': unit.id}, source='morty')
+        lines = ledger.read_text().splitlines()
+        self.assertTrue(lines[2].endswith(' — proposed'))
+        self.assertEqual([(event.words, event.who) for event in efficiency_reviews.read(ledger)['E3'].log],
+                         [('moved to List item 3', 'nate'), ('Approve: List item 3 assigned to ledger-owner', 'nate')])
+        self.assertIs(efficiency_reviews.read(ledger)['E3'].mark, review_events.ReviewMark.DONE)
+        with patch.object(review_link, 'review_root', return_value=self.root), redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(decision_items.move('efficiency', write=True), 0)
+        self.assertIn('0 List items of closed efficiencies close.', output.getvalue().splitlines())
+        self.assertIs(the_list.load(keeper.id, 'L3').state, the_list.ItemState.NEW)
+        _ = the_list.close(keeper.id, 'L3', 'Done with it.', source='morty')
+        self.assertTrue(ledger.read_text().splitlines()[2].endswith(' — proposed'))
+        _ = the_list.close(keeper.id, 'L1', 'Not now.', source=the_list.PAGE_SOURCE)
+        self.assertTrue(ledger.read_text().splitlines()[0].endswith(' — declined'))
+        self.assertEqual([event.words for event in efficiency_reviews.read(ledger)['E1'].log],
+                         ['moved to List item 1', 'Decline: List item 1 closed'])
+        done = the_list.load(keeper.id, 'L1')
+        self.assertEqual((done.state, done.closing_words), (the_list.ItemState.CLOSED, 'Not now.'))
+
+    def test_proposals_become_untagged_list_items_that_close_as_declined_or_assign_as_approved(self) -> None:
+        keeper = fixture_member("producer", name="morty")
+        folder = self.fixture.temporary / 'moved-proposals'
+        folder.mkdir()
+        head = f'---\ntags: [proposal]\nstage: backlog\nproposed_by: {self.fixture.unit.id}\ndate_created: 2026-11-01\n'
+        for number, extra, title in ((1, 'status: open\n', 'Fewer checks'),
+                                     (2, 'status: open\nstyle_answer: declined\n', 'Old idea'),
+                                     (3, 'status: open\n', 'Some later idea'),
+                                     (4, 'status: open\n', 'Tidy logs')):
+            _ = (folder / f'{title}.md').write_text(f'{head}{extra}proposal_id: P{number}\n---\n# {title}\n\nRun fewer checks.\n')
+        doc = self.fixture.production
+        _ = doc.write_text(doc.read_text() + f'- **Proposals:** {folder}\n')
+        open_key, declined_key, later_key, logs_key = (f'proposal/{folder}/{title}.md' for title in
+                                                       ('Fewer checks', 'Old idea', 'Some later idea', 'Tidy logs'))
+        with patch.object(review_link, 'review_root', return_value=self.root), redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(decision_items.move('proposal', write=True), 0)
+        lines = output.getvalue().splitlines()
+        self.assertEqual(lines[:2], ['4 proposals move: 3 open, 1 closed.', '0 List items of closed proposals close.'])
+        opened, declined, later, logs = sorted(the_list.records(keeper.id, include_closed=True), key=lambda row: row.number)
+        self.assertEqual([(row.title, row.state, row.tags) for row in (opened, declined, later, logs)],
+                         [('Fewer checks', the_list.ItemState.NEW, ()),
+                          ('Old idea', the_list.ItemState.CLOSED, ()),
+                          ('Some later idea', the_list.ItemState.NEW, ()),
+                          ('Tidy logs', the_list.ItemState.NEW, ())])
+        self.assertEqual(declined.closing_words, 'You declined the proposal.')
+        self.assertEqual([(row.report.kind, row.report.evidence_key) for row in (opened, declined, later, logs)
+                          if isinstance(row.report, the_list.ListReport)],
+                         [(the_list.ReportKind.PROPOSAL, key) for key in (open_key, declined_key, later_key, logs_key)])
+        snapshot = review_page.build_snapshot(self.root)
+        self.assertFalse([entry['key'] for entry in snapshot.entries if entry['key'].startswith('proposal/')])
+        with self.assertRaisesRegex(LookupError, 'no longer open'):
+            _ = snapshot.body(open_key, view=review_page.ReviewBodyView.STUDIO_INLINE, studio_item=f'{keeper.id}/L1')
+        with patch.object(list_page, "item_rows", new=partial(list_page.item_rows, embedded_detail=True)):
+            detail = list_page.render(self.root, include_counts=False).decode()
+        self.assertIn('Run fewer checks.', detail)
+        self.assertIn('value="top">Make top priority</button>', detail)
+        self.assertNotIn('value="approve"', detail)
+        self.assertNotIn('value="decline"', detail)
+        _ = the_list.update(keeper.id, 'L1', {'owner': self.fixture.unit.id}, source='morty')
+        issue = Issue(folder / 'Fewer checks.md', issue_store.frontmatter(folder / 'Fewer checks.md'))
+        self.assertIsInstance(proposal_issue.proposal_progress(issue), proposal_issue.InProgress)
+        self.assertEqual(issue.value('unit'), self.fixture.unit.id)
+        self.assertIn('Approve: List item 1 assigned to', proposal_issue.review_log(issue)[-1].words)
+        self.assertIs(the_list.load(keeper.id, 'L1').state, the_list.ItemState.NEW)
+        _ = the_list.close(keeper.id, 'L4', 'Not now.', source=the_list.PAGE_SOURCE)
+        logs_issue = Issue(folder / 'Tidy logs.md', issue_store.frontmatter(folder / 'Tidy logs.md'))
+        self.assertIsInstance(proposal_issue.decision_answer(logs_issue), proposal_issue.DeclinedDecision)
+        self.assertEqual(logs_issue.value('style_answer_words'), 'Not now.')
+        self.assertEqual(proposal_issue.review_log(logs_issue)[-1].words, 'Decline: List item 4 closed')
+        later_issue = folder / 'Some later idea.md'
+        _ = later_issue.write_text(later_issue.read_text().replace('status: open', 'status: closed', 1))
+        with patch.object(review_link, 'review_root', return_value=self.root), redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(decision_items.move('proposal', write=True), 0)
+        self.assertEqual(output.getvalue().splitlines(),
+                         ['0 proposals move: 0 open, 0 closed.', '1 List items of closed proposals close.',
+                          'List item 3: closed'])
+        self.assertEqual(the_list.load(keeper.id, 'L3').closing_words, 'The proposal is closed.')
+        self.assertIs(the_list.load(keeper.id, 'L1').state, the_list.ItemState.NEW)
+
     def test_save_projection_matches_the_current_snapshot_for_every_source(self) -> None:
         issue, efficiency = self.decisions()
         question = self.question()
@@ -3263,6 +3377,19 @@ function installCardTransport(view){
         snapshot = review_page.build_snapshot(self.root)
         self.assertIn(proposal, snapshot.records, 'F016: a malformed neighbor does not hide a proposal.')
         self.assertIn(bad, snapshot.source_stamps)
+
+    def test_snapshot_stamps_each_input_without_a_record_stamp(self) -> None:
+        change = next(item for item in review_items.read(self.root) if isinstance(item.source, review_items.ChangeSource))
+        assert isinstance(change.source, review_items.ChangeSource)
+        image = replace(change, source=replace(change.source, row={**change.source.row, 'Image': 'fixture-image'}))
+        with patch.object(review_items, 'read', return_value=[image]), patch.object(
+                change_review, 'image_path', return_value='/fixture-image.svg'):
+            snapshot = review_page.build_snapshot(self.root)
+        # With a stamp on each input, the worker needs no timed full check.
+        for path in (conf.path('change_review'), conf.path('console'), conf.path('machines'), reply_proofs.folder(),
+                     change_routing.review_root() / image_store.CHANGE_FOLDER / 'fixture-image'):
+            with self.subTest(path=path.name):
+                self.assertIn(path, snapshot.source_stamps)
 
     def test_snapshot_captures_the_change_list_stamp_before_the_read(self) -> None:
         target = self.fixture.review_list
@@ -5324,7 +5451,9 @@ return (Math.max(ink, fill) + 0.05) / (Math.min(ink, fill) + 0.05);
         def open_tab(send: Callable[..., object]) -> str:
             try:
                 original = window_handle(send('WebDriver:GetWindowHandle'), 'value')
-                tab = window_handle(send('WebDriver:NewWindow', type='tab'), 'handle')
+                # A tab opened in the background and then selected can keep a page that never paints,
+                # so its new animations stay pending.
+                tab = window_handle(send('WebDriver:NewWindow', type='tab', focus=True), 'handle')
                 if tab == original:
                     raise AssertionError('Firefox returned the original window as the new tab.')
                 _ = send('WebDriver:SwitchToWindow', handle=tab)
@@ -5832,7 +5961,9 @@ window.fetch=(url,options)=>String(url).includes('for-you.json') ? Promise.resol
   await until(()=>listConnected && list()?.readyState==='interactive' && aliasLink('questions'),
    'the connected interactive List document');
   aliasLink('questions').click();
-  await until(()=>review()!==failed && review().querySelector('[data-review-loading]'),'the second Review request');
+  // Firefox can keep the end of a held response unparsed, so wait for the loading document, not its last element.
+  await until(()=>review()!==failed && new URL(review().URL).pathname===REVIEW_PATH && review().readyState==='loading',
+   'the second Review request');
   check(review().readyState==='loading','The second Review document waits for the fixture.');
   check(frame.contentWindow.location.hash.startsWith('#') && !frame.contentWindow.location.search,
    'The alias reloads Review at a fragment URL.');
@@ -5913,12 +6044,13 @@ window.fetch=(url,options)=>String(url).includes('for-you.json') ? Promise.resol
 })();
 </script>"""
         for name, value in (('KEY', opened.key), ('COMMAND', opened.command), ('COMPLETED', completed.key),
-                            ('WITHDRAWN', withdrawn.key), ('REBUILD', rebuild.key)):
+                            ('WITHDRAWN', withdrawn.key), ('REBUILD', rebuild.key),
+                            ('REVIEW_PATH', review_page.PAGE_PATH)):
             probe = probe.replace(name, json.dumps(value))
         shell_html = shell.replace('</body>', '<script>'+NEXT_FRAME_SCRIPT+'</script>'+
                                    probe+'<img hidden src="/complete"></body>', 1).encode()
         review_head, review_body = review.split('</head>', 1)
-        review_start = (review_head+'</head><body><span hidden data-review-loading></span>').encode()
+        review_start = (review_head+'</head><body>').encode()
         review_end = review_body.removeprefix('<body>').encode()
         results: list[list[str]] = []
         review_requests: list[tuple[int, str]] = []
@@ -6514,6 +6646,52 @@ void fetch('/results',{method:'POST',body:JSON.stringify(marked ? [] : ['The Ope
             payload = source.split('data-review-index>', 1)[1].split('</script>', 1)[0]
             self.assertEqual(unpack_index(payload), entries, 'Every Show carries the same complete index.')
             self.assertNotIn('<span data-list-count', source)
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_browser_empty_state_filter_names_the_state_and_resets_to_all(self) -> None:
+        deadline = datetime(2099, 1, 1, tzinfo=user_zone())
+        for key in ('page-owner/C1', 'page-owner/C2', 'page-owner/C3'):
+            review_later.save(key, deadline)
+        markup = browser_markup(self.root)
+        probe = r'''<script>
+const failures=[];
+const clock=Date.now;
+try{
+ const ordinary=document.querySelector('[data-empty]');
+ if(index.size!==3 || [...index.values()].some(entry=>entry.hiddenUntil<=Date.now()))
+  failures.push('All three items are parked.');
+ const checkEmpty=()=>{
+  if(ordinary.hidden || ordinary.textContent!=='No items in this view.' ||
+   document.querySelector('[data-empty-result]'))
+   failures.push('The page shows its usual empty text while every item is parked.');
+ };
+ checkEmpty();
+ const search=document.querySelector('#list-search');
+ search.value='no match';
+ search.dispatchEvent(new Event('input',{bubbles:true}));
+ checkEmpty();
+ const all=document.querySelector('#filter-show-all');
+ all.click();
+ checkEmpty();
+
+ Date.now=()=>AFTER_LATER;
+ search.value='';
+ search.dispatchEvent(new Event('input',{bubbles:true}));
+ [...document.querySelectorAll('[data-filter-row="show"] [data-filter-value]')]
+  .find(button=>button.firstChild.textContent.trim()==='Done').click();
+ const table=document.querySelector('.review-queue table');
+ const empty=table.querySelector('[data-empty-result]');
+ if(empty?.querySelector('[role="status"]').textContent!=='No item matches Show: Done.')
+  failures.push('The table names the empty Show filter.');
+ empty.querySelector('[data-reset-empty-filters]').click();
+ if(table.querySelector('[data-empty-result]') || !table.querySelector('[data-list-item]:not([hidden])') ||
+  all.getAttribute('aria-pressed')!=='true' || document.activeElement!==search)
+  failures.push('Show all items reveals the Review rows and focuses search.');
+}catch(error){failures.push(String(error));}
+finally{Date.now=clock;}
+fetch('/results',{method:'POST',body:JSON.stringify(failures)});
+</script>'''.replace("AFTER_LATER", str(int(deadline.timestamp() * 1000) + 1))
+        self.assertEqual(firefox_probe_results(markup.replace("</body>", probe + "</body>", 1).encode()), [[]])
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_browser_show_chips_keep_counts_address_reload_and_refresh(self) -> None:
@@ -7135,7 +7313,9 @@ window.fetch=async(url,options)=>{
   form.querySelector('[data-later-preset="soon"]').click();
   if(!form.dataset.sending) throw new Error('Later did not start.');
   await saved;
-  check(rows().length===0 && !review.querySelector('[data-empty]').hidden,'Later empties the selected Question view.');
+  const emptyResult=review.querySelector('[data-empty-result]:not([hidden]) [role="status"]');
+  check(rows().length===0 && review.querySelector('[data-empty]').hidden && emptyResult?.textContent.startsWith('No item matches '),
+   'Later empties the selected Question view and the empty row names the filter: '+emptyResult?.textContent);
   for(const button of [chip('type','question'),chip('show','all'),chip('owner',owner)]){
    check(button.getAttribute('aria-pressed')==='true' && button.querySelector('b').textContent==='0',
     'The selected chip displays zero in the empty view.');
@@ -7689,7 +7869,7 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
         self.addCleanup(cache.close)
         key = 'page-owner/C1'
         words = 'Check the dialog twice.'
-        linked = the_list.add_review_item(keeper.id, 'Check the dialog', owner=self.fixture.unit.id,
+        linked = the_list.add_review_item(keeper.id, 'Check the dialog', item_type=the_list.ItemType.TASK, owner=self.fixture.unit.id,
                                           producer=keeper.id, unit='', words='The existing List item.',
                                           evidence='', review_key=key, source='morty',
                                           reservation=self.fixture.temporary/'validation-number')
@@ -9464,6 +9644,46 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
                     until = now + delay
                     self.assert_optional_action_words(item, 'later', words, later=until.isoformat())
                     self.assertEqual(review_later.times()[key], until)
+
+    def test_investigation_move_files_and_closes_each_investigation(self) -> None:
+        unit = self.fixture.unit.id
+        waiting = investigation.file(unit, 'Why is the page slow?', 'Time the page.',
+                                     waiting_why='The owner must complete the investigation.')
+        _ = self.investigation()
+        legacy = self.legacy_investigation()
+        _ = investigation.mark_read(unit, legacy.id)
+
+        def items() -> dict[str, the_list.ListItem]:
+            return {report.evidence_key if isinstance(report := entry.item.report, the_list.ListReport) else entry.item.id:
+                    entry.item for entry in the_list.display_list_records(include_closed=True)}
+
+        def move(*arguments: str) -> str:
+            output = io.StringIO()
+            with redirect_stdout(output):
+                self.assertEqual(investigation_items.main(['move', *arguments]), 0)
+            return output.getvalue()
+
+        with patch.object(review_link, 'review_root', return_value=self.root):
+            before = items()
+            self.assertEqual(move(), '2 investigations move: 1 open or not read, 1 read.\n')
+            self.assertEqual(items(), before)
+            _ = move('--write')
+            after = items()
+            self.assertEqual(len(after), len(before) + 2)
+            moved = after[review_items.investigation_record_key(waiting)]
+            # The report kind gives the type; a moved investigation gets no tag (item 941).
+            self.assertIsInstance(moved.report, the_list.ListReport)
+            assert isinstance(moved.report, the_list.ListReport)
+            self.assertEqual((moved.report.kind, moved.tags, moved.state),
+                             (the_list.ReportKind.INVESTIGATION, (), the_list.ItemState.NEW))
+            self.assertEqual(moved.title, 'Why is the page slow?')
+            self.assertIsNot(moved.state, the_list.ItemState.CLOSED)
+            self.assertIs(after[review_items.investigation_record_key(legacy)].state, the_list.ItemState.CLOSED)
+            self.assertFalse(any(entry['key'].startswith('investigation/')
+                                 for entry in review_page.build_snapshot(self.root).entries))
+            _ = investigation.answer(unit, waiting.id, 'The page reads every file twice.')
+            self.assertIsInstance(items()[review_items.investigation_record_key(waiting)].unread_since, datetime)
+            self.assertEqual(move(), '0 investigations move: 0 open or not read, 0 read.\n')
 
     def test_efficiency_decline_sends_words_to_its_owner(self) -> None:
         _, efficiency = self.decisions()

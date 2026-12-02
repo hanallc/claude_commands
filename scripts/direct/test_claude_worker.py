@@ -29,7 +29,6 @@ from scripts.direct import worker_state
 from scripts.lib import models_registry, nix_env, session_folder
 from scripts.direct import claude_worker
 from scripts.lib.test_models_registry import write_registry
-from scripts.lib.process_group import send_process_group
 from scripts.message import sessions
 from scripts.production import staff, worker_admission
 from scripts.usage import agents_log
@@ -398,7 +397,7 @@ class NativeClaudeWorkerTests(StaffTestCase):
                         output, errors = launcher.communicate(timeout=TEST_HANG_GUARD_SECS)
                     finally:
                         if launcher.poll() is None:
-                            send_process_group(launcher.pid, signal.SIGKILL)
+                            launcher.send_group_signal(signal.SIGKILL)
                             _ = launcher.communicate(timeout=TEST_HANG_GUARD_SECS)
                     self.assertEqual(launcher.returncode, 143 if cancel else 0, output + errors)
                 path = worker_admission.switch_record_path(self.fixture.run_dir, "fresh-impl")

@@ -166,7 +166,7 @@ The page hides the card when no login is due.
 The action reads the latest saved usage on each machine under the timer lock.
 It skips the wait between timer exchanges.
 A new login appears after that machine's next usage read.
-In `config/agent_notes.toml`, `mac_usage.interval_seconds` sets the Claude usage read interval on the Mac.
+In `config/agent_notes.conf`, `mac_usage.interval_seconds` sets the Claude usage read interval on the Mac.
 On natedev, `parts.notes.interval_seconds` sets the interval for scheduled notes updates, which read usage.
 A busy lock causes the action to refuse the request.
 The action updates the card in place when the read succeeds.
@@ -594,6 +594,14 @@ An unfinished Claude switch or failed restoration retains the flag until recover
 The state context saves each flag change and releases the lock before it starts a separate broadcast unit.
 When the flag goes on after a refusal, the same step starts `scripts/production/worker_capacity.py stop` as a second transient unit.
 That command uses pane proof to stop the Codex workers of local parents.
+It stops at most `worker.stop_parallel` workers at one time (`config/shutdown.conf`).
+More stops at one time slowed the Herdr reads past each stop deadline, and then no stop was proved.
+The stop keeps each staff row and Codex thread, ends each open pass as canceled and closes only the pane.
+While the flag stays on, the quota pass starts `worker_capacity.py stop --repeat` every `no_worker_stop_repeat_minutes` (`config/accounts.conf`).
+Both stops use the unit name `codex-worker-stop`, so only one stop runs at a time.
+`no_worker_stop_at` in the quota state records the last start; it is removed when the flag goes off.
+A repeat stop sends a report to a director or to the fault reader only when the text changed in this flag episode.
+`worker-stop-reports.json` beside the quota state holds a digest of each sent report.
 At weekly zero with credits off, the quota pass first checks if it can move the workers to an account with room.
 The quota pass checks every Codex account at weekly zero with credits off.
 The quota pass holds the workers move run lock through each stop.
@@ -620,6 +628,8 @@ The SSH input stays open until the weekly reset, and the Mac checks it before ea
 The Mac stops each Codex home that holds the login, and skips a linked home.
 It selects a process when its own Codex home and its nearest Codex ancestor use that account.
 It reads processes through libproc and signals each one by its PID version.
+A process that fails a read is read again after 0, 0.05 and 0.2 seconds.
+So a short-lived process that exits during the scan is skipped, not reported as unverified.
 It refuses a signal when a newer Mac reading shows allowance or the home's login changed.
 The Mac stop does not clean up worker records; the natedev pass reports `<label> on mac` lines.
 The quota pass keeps the account tracked until the natedev stop and the Mac stop both report done.
@@ -907,6 +917,7 @@ The last known good rate can appear while the current weekly balance is unavaila
 The **empty at** cell needs a current weekly balance and uses the displayed rate.
 Both **empty at** and **weekly reset** show the time today, the weekday and time within six days, or the day and month.
 The **empty at** value uses the **left** percentage color from the same row.
+The **empty at** and **weekly reset** headers and values are right-aligned.
 For Codex with paid credits enabled and a current weekly balance of 0%, both forecast columns use credits.
 The credit rate includes the balance from the usage store at its recorded time.
 A zero Codex credit balance shows a dash and the tooltip **The paid credits are used up.**

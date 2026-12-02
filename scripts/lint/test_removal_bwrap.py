@@ -112,7 +112,7 @@ claims = floor_claims.ClaimSnapshot(frozenset({"claimed"}))
 leased = frozenset(path for path in mirror.iterdir() if path.name != "leased")
 policy = sweep.MacFloor((str(mirror),), claims, mirror, frozenset({mirror / "leased"}), leased)
 with (patch.object(sweep, "free_bytes", return_value=0),
-      patch.object(sweep, "mac_output_in_use", return_value=False),
+      patch.object(sweep, "mac_outputs_in_use", return_value=False),
       patch.object(floor_claims, "read_claims", return_value=claims)):
     result = sweep.cull_mac_floor(policy, settings, 1, 0, str(home), False, lint_settings=conf.read("lint"))
 assert result.status == 0, result

@@ -848,17 +848,27 @@ def _refresh_studio_question_route(saved: review_submissions.SavedSubmission, re
     return review_submissions.retry_list_filing_route(saved, route, members)
 
 
+SUBMISSION_TYPES = {new_item_dialog.SubmissionKind.BUG: the_list.ItemType.BUG,
+                    new_item_dialog.SubmissionKind.QUESTION: the_list.ItemType.QUESTION,
+                    new_item_dialog.SubmissionKind.PROPOSAL: the_list.ItemType.PROPOSAL,
+                    new_item_dialog.SubmissionKind.INVESTIGATION: the_list.ItemType.INVESTIGATION}
+
+
 def _add_submission_list_row(saved: review_submissions.SavedSubmission, route: review_submissions.ListFilingRoute,
                              reservation: Path) -> investigation.ListDestination:
     key = review_items.submission_review_key(saved)
     evidence = REVIEW_PATH + "?show=all#" + urlencode({"show": "open", "jump": key})
     words = saved.words
     keeper = route["keeper"]
-    return the_list.file_review_item(keeper, review_submissions.submission_title(words),
+    title = review_submissions.submission_title(words)
+    # An Enhancement saves as a bug whose words start "Enhancement:".
+    named = the_list.title_type(title)
+    return the_list.file_review_item(keeper, title,
                                      owner=route["owner"], producer=route["producer"],
                                      unit=the_list.ReviewListUnit(route["unit_id"]) if "unit_id" in route else route["unit"],
                                      words=words, evidence=evidence, review_key=key, source=route["source"],
-                                     reservation=reservation)
+                                     reservation=reservation,
+                                     item_type=named if isinstance(named, the_list.ItemType) else SUBMISSION_TYPES[saved.kind])
 
 
 def _ensure_studio_question_filing(saved: review_submissions.SavedSubmission,
@@ -1115,7 +1125,7 @@ def claim_saved_assignee_copy(delivery: change_page.MessageDelivery | change_pag
 def recover_interrupted_list_reports() -> None:
     """Complete native reports even when a delivery claim has no first-message marker."""
     pending = ([investigation.InvestigationPurpose.BUG_REPORT], [investigation.InvestigationPurpose.ENHANCEMENT],
-               [investigation.InvestigationPurpose.LIST_INVESTIGATION])
+               [investigation.InvestigationPurpose.TASK], [investigation.InvestigationPurpose.LIST_INVESTIGATION])
     try:
         owners = record_store.store_owners(record_store.RecordKind.INVESTIGATION, strict=True)
     except OSError as error:

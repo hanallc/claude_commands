@@ -456,7 +456,7 @@ ACCOUNT_COLUMNS = tuple(
                          heading=heading, align="right" if align == "right" else "left")
     for heading, align in (
         ("", "left"), ("account", "left"), ("", "left"), ("left", "right"), ("Fable left", "right"),
-        ("used / hour", "right"), ("empty at", "left"), ("role", "left"), ("", "left"), ("next", "left"),
+        ("used / hour", "right"), ("empty at", "right"), ("role", "left"), ("", "left"), ("next", "left"),
         ("weekly reset", "right"), ("resets", "right"), ("credits", "right"), ("enabled", "left"),
     )
 )
@@ -830,7 +830,7 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
             _cell(f'<span title="{dot}" aria-label="{dot}">{_spans(cells["dot"])}</span>')
             + f'<td class="left" data-account-name>{name}</td>'
             + _cell(_swatch(cells["label"])) + _cell(left, "right") + _cell(fable_text, "right")
-            + _cell(rate_text, "right", title=rate_title) + _cell(empty_text)
+            + _cell(rate_text, "right", title=rate_title) + _cell(empty_text, "right")
         )
         enabled = (_credit_switch(label, credit_use) if live_settings.is_credit_account_label(label, row.tool)
                    else _spans(cells["enabled"]))
@@ -847,7 +847,7 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
             paired = pair_text and move == "auto"
             rows.append(f'<tr{pair_row if paired else ""} data-account-row="{html.escape(label, quote=True)}">'
                         + (account_start if index == 0 else _cell("") + '<td class="left" data-account-name></td>'
-                           + _cell("") + _cell("", "right") * 3 + _cell(""))
+                           + _cell("") + _cell("", "right") * 4)
                         + _cell(_spans(visible_role)) + _cell(_swatch(visible_role))
                         + _cell(_tip_target(f"pair-auto-{label}", "next-muted", "", "auto", pair_text) if paired else _next_cell(line, move, labels), "left next-cell")
                         + (account_end if index == 0 else _cell("", "right") * 3 + _cell("")) + "</tr>")
@@ -1299,6 +1299,10 @@ def move_failure_text(kind: moves.MoveFailureKind, member_name: str = "") -> str
             return "Another move is in progress. Try again when it ends."
         case moves.MoveFailureKind.NO_SAVED_SESSION:
             return f"{member_name} has no saved session."
+        case moves.MoveFailureKind.ROW_HELD:
+            return "Another task held its row. Try again when it ends."
+        case moves.MoveFailureKind.MOVE_ENDED:
+            return "The move ended before it reached this row. Try again."
         case moves.MoveFailureKind.OTHER:
             return "The retry did not start. Try again."
 
@@ -1330,7 +1334,9 @@ def _move_members(move: moves.MoveProgress) -> str:
             word = f'<span class="success">moved{destination}</span>'
             if state.recovered_holder:
                 word += f' <span class="next-muted">after a hung {html.escape(state.recovered_holder)}</span>'
-            elapsed = _move_duration(state.elapsed)
+            if state.later:
+                word += ' <span class="next-muted">at a later start</span>'
+            elapsed = "" if state.later else _move_duration(state.elapsed)
         elif isinstance(state, moves.MemberAlreadyOnTarget):
             word = f'<span class="next-muted">already on {html.escape(state.target)}</span>'
             elapsed = _move_duration(state.elapsed)

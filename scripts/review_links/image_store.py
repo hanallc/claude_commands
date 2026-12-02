@@ -27,6 +27,9 @@ IDENTITY = re.compile(r"[0-9a-f]{12}")
 _ANSWERS_PREFIX = ".review-link-image-answers-"
 _LIST_ITEM_ID = re.compile(r"L[1-9][0-9]*")
 LOCK = ".review-link-images.lock"
+# The first line of a Mockups page answer message is this prefix and then the answer.
+ANSWER_PREFIX = "From the user (via the Mockups page): "
+APPROVED_ANSWER = "your image is approved."
 # Chrome clips a headless screenshot below about 150 pixels.
 MIN_OUTPUT_IMAGE_HEIGHT = 160
 
@@ -174,6 +177,22 @@ def read_answers(directory: Path, identity: str) -> ImageAnswers:
             saved["words"] = words
         answers["attempts"][key] = saved
     return answers
+
+
+def approved_at(identity: str) -> datetime | None:
+    """Return when the last Mockups page answer for the picture said approved, or None."""
+    if not IDENTITY.fullmatch(identity):
+        return None
+    directory = change_routing.review_root() / IMAGES_FOLDER
+    try:
+        answers = read_answers(directory, identity)
+        saved = _answers_path(directory, identity).stat().st_mtime
+    except (OSError, ValueError):
+        return None
+    last = next(reversed(answers["attempts"].values()), None)
+    if last is None or last["message"].partition("\n")[0] != ANSWER_PREFIX + APPROVED_ANSWER:
+        return None
+    return datetime.fromtimestamp(saved, UTC)
 
 
 def write_answers(directory: Path, answers: ImageAnswers) -> None:
@@ -366,7 +385,7 @@ def change_image(root: Path, identity: str) -> str:
 
 
 def copy_page_image(identity: str) -> str:
-    """Copy an Images page file into the change store and return its new id, or an empty string."""
+    """Copy a Mockups page file into the change store and return its new id, or an empty string."""
     if not IDENTITY.fullmatch(identity):
         return ""
     file = _checked_image_file(change_routing.review_root() / IMAGES_FOLDER / identity)

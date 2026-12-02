@@ -2,6 +2,9 @@
 
 The List tracks work that needs more than one action.
 Each item has a number, owner, producer, and state.
+The owner is a showrunner, a unit or a producer (List 1114).
+A Blocked item that waits only on After links goes to Working when those items are done.
+The List then sends its owner one message with the done items (List 1114). A failed send keeps the item Working.
 
 Bug, Enhancement, Investigation, Change, and Validation use one report workflow.
 The report type names the work in the List details.
@@ -30,6 +33,9 @@ The native record keeps the reply and the source log.
 Standalone change review links file the same reports.
 Review files a **Does not work** report before it saves the verdict.
 Review files on the item that holds the review key.
+A close of an Efficiency or Proposal report item records `declined` in its source record while the record is open.
+A new owner of an open Efficiency or Proposal report item records it as approved.
+The List saves the item first; a failed record write prints a warning and keeps the item as saved.
 If no item holds the key, Review uses the `Item` cell when it names an open item.
 If the cell has no open item, Review uses an open report for the same change or creates an item.
 When Review adds a report to an item, it keeps the New, Working, and Closed states.
@@ -103,8 +109,8 @@ An interrupted command with the same words resumes the filing until it prints th
 
 Run `the_list.py model-move` from the Morty session to see what the item model move (item 941) changes.
 It is a dry run and writes no record. It counts the state renames and lists each open item that needs a check:
-a Needs me item without a sentence, a Working item without an owner or a dated ETA, a Blocked item without
-item numbers, an Efficiency item without the tag `efficiency`, and each tag that goes away.
+a Needs me item without a sentence, a Working item without an owner or an ETA (a date, or `Waiting for nate`),
+a Blocked item without item numbers, an Efficiency item without the tag `efficiency`, and each tag that goes away.
 
 Run `the_list.py move-review-waits` from the Morty session to move open Waiting and Validating Review records.
 The command retains the native record and adds `moved to List item <n>` to its log.
