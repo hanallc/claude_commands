@@ -10316,7 +10316,9 @@ addEventListener('DOMContentLoaded', async () => {
         morty, case, cache = self.review_save_bug_fixture()
         key = 'page-owner/C1'
         form = case.card_body(cache.get(), key, 'works', 'Keep these saved words.')
-        attempt, unsaved = secrets.token_hex(16), secrets.token_hex(16)
+        respaced = case.card_body(cache.get(), key, 'works', ' Keep  these\nsaved words. ')
+        wordless = case.card_body(cache.get(), key, 'works', '')
+        attempt, unsaved, silent = secrets.token_hex(16), secrets.token_hex(16), secrets.token_hex(16)
         _ = write_config_fixture(conf.path('review_links'), 'undo_seconds=30\n')
         attempts = self.server.review_attempts
         write_atomic = atomic_file.write_text_atomic
@@ -10343,8 +10345,14 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertNotIn(key, cache.get().records)
         reopened = serve.ReviewSaveAttempts(attempts.folder)
         _ = reopened.start_save(unsaved)
+        _ = reopened.start_save(silent)
+        # The save of the words is in the log after this start.
+        earlier = time.time() - 60
+        os.utime(attempts.folder / silent[:2] / f'{silent}.json', (earlier, earlier))
         with patch.object(self.server, 'review_attempts', reopened):
-            self.assertEqual(self.review_save_report(form, attempt, 'The connection dropped.'), (200, saved))
+            self.assertEqual(self.review_save_report(respaced, attempt, 'The connection dropped.'), (200, saved))
+            self.assertEqual(self.review_save_report(wordless, silent, 'The connection dropped.'),
+                             (202, {'outcome': 'pending'}))
             unsent = case.card_body(cache.get(), 'page-owner/C2', 'works', 'These words are not saved.')
             self.assertEqual(self.review_save_report(unsent, unsaved, 'The connection dropped.'),
                              (202, {'outcome': 'pending'}))

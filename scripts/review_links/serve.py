@@ -3408,8 +3408,12 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
     @staticmethod
     def review_save_logged(server: ReviewLinksServer, key: str, words: str, since: datetime) -> bool:
         """Recover confirmation from the item's log if the attempt has no result."""
+        wanted = ' '.join(words.split())
+        if not wanted:
+            # Words are the only sign of this save in the log. An action with no words stays pending.
+            return False
         item = next((item for item in review_items.read(server.root, include_filed=True) if item.key == key), None)
-        return item is not None and any(event.who == 'nate' and event.time >= since and words.strip() in event.words
+        return item is not None and any(event.who == 'nate' and event.time >= since and wanted in ' '.join(event.words.split())
                                         for event in item.log)
 
     @staticmethod
