@@ -612,6 +612,9 @@ if(row.hidden || row.dataset.unread!=='true') failures.push('Delivered shows the
 row.querySelector('.list-toggle').click();
 if(!recordDetails(row).querySelector('[value="read"]') || !recordDetails(row).querySelector('[data-list-review-card]'))
  failures.push('The waiting row shows Mark read and its change link');
+const suggested=[...recordDetails(row).querySelectorAll('[data-feedback-form] [data-suggested]')];
+if(suggested.length!==1 || suggested[0].value!=='read')
+ failures.push('The ordinary unread Delivered item suggests Mark read.');
 document.getElementById('filter-show-working').click();
 if(!row.hidden) failures.push('Working excludes the unread delivery');
 const result=document.createElement('p');result.id='probe-results';
@@ -676,7 +679,12 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                 self.assertIn(f'<strong>{native.title}</strong>', page)
                 self.assertIn('<h3>How to try</h3>', page[:page.index('</main>')])
                 self.assertIn(instructions, page[:page.index('</main>')])
-                self.assertIn('value="works">Works</button>', page)
+                rendered_row = page.split(f'data-number="{item.number}"', 1)[1].split('</tbody>', 1)[0]
+                form = rendered_row.split('data-feedback-form', 1)[1].split('</form>', 1)[0]
+                suggested = [button.group() for button in re.finditer(
+                    r'<button\b[^>]*\bdata-suggested\b[^>]*>[^<]*</button>', form)]
+                self.assertEqual(len(suggested), 1)
+                self.assertRegex(suggested[0], r'\bvalue="works"[^>]*>Works</button>$')
                 self.assertIn('value="not works">Not fixed</button>', page)
                 self.assertEqual(repaired.state_entered, NOW + timedelta(minutes=2))
                 stale = self.fields(repaired, "works")

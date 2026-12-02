@@ -16,7 +16,8 @@ from scripts.aws_target import config as aws_config, ledger, measurement
 
 @dataclass(frozen=True)
 class Spend:
-    # Every billed day, then each estimate day after the newest bill through the last day; newest first.
+    # Every billed day, each estimate day of the month of the last day through the last day,
+    # and each older estimate day after the newest bill; newest first.
     days: tuple[ledger.DailySpend, ...]
     daily_limit: Decimal
     monthly_limit: Decimal
@@ -47,7 +48,9 @@ def spend_from(inputs: measurement.MeasurementInputs, snapshot: measurement.AwsM
         return inputs.settings
     spends = ledger.CostLedger(directory).spend_days(inputs.settings, instant)
     newest_bill_day = max((spend.day for spend in spends if spend.source == 'AWS bill'), default='')
-    days = sorted((spend for spend in spends if spend.source == 'AWS bill' or newest_bill_day < spend.day <= last_day),
+    month_start = last_day[:7] + '-01'
+    days = sorted((spend for spend in spends if spend.source == 'AWS bill'
+                   or (spend.day <= last_day and (spend.day >= month_start or spend.day > newest_bill_day))),
                   key=lambda spend: spend.day, reverse=True)
     return Spend(tuple(days), inputs.settings.daily_limit_usd, inputs.settings.monthly_limit_usd)
 

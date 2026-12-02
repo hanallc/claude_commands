@@ -42,13 +42,13 @@ from scripts.accounts import accounts, moves
 from scripts.production.staff import STAFF_ROOT
 from scripts.whoami import account as account_reader
 from scripts.whoami import agent_accounts, note_file
-from scripts.lib import agent_program, conf, limit_stops, lock_holder, models_registry, nix_env, operation_deadline, session_folder
+from scripts.lib import agent_program, conf, file_lock, limit_stops, lock_holder, models_registry, nix_env, operation_deadline, session_folder
 from scripts.lib.probe_session import PROBE_ENV
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.script_envelope import script_prompt
 from scripts.lib.transcripts import open_transcript, transcript_paths
 from scripts.message import session_records, session_send
-from scripts.agents import member_account, pane_record, producer_creation, remote, shutdown_record, worker_lifecycle
+from scripts.agents import code_mode, member_account, pane_record, producer_creation, remote, shutdown_record, worker_lifecycle
 from scripts.agents.launch_names import LaunchNames, LaunchNamesNotRead
 from scripts.agents.codex_trust import trust_arguments
 from scripts.herdr import pane_launch
@@ -91,7 +91,8 @@ class LiveAccountUnproved(ResumeFailed):
 class RowStarter(Protocol):
     def session_launch(self, identity: str, name: str) -> tuple[Literal["claude", "codex"], dict[str, str], list[str]]: ...
     def producer_resume(self, row: StaffRow, entry: pane_record.PaneLaunch, *,
-                        configuration: models_registry.LaunchModelConfiguration | None = None
+                        configuration: models_registry.LaunchModelConfiguration | None = None,
+                        mode: staff.CodeMode | staff.NoCodeMode | pane_record.ResumeModeSource = pane_record.ResumeModeSource.SAVED
                         ) -> tuple[Literal["claude", "codex"], dict[str, str], list[str]]: ...
     def producer_arguments(self, name: str, settings: models_registry.LaunchSettings,
                            configuration: models_registry.LaunchModelConfiguration) -> list[str]: ...
@@ -1345,7 +1346,9 @@ def stop_unit_workers(unit: StaffId, record: StaffSnapshot, *,
 
 
 def resume_arguments(entry: pane_launch.NativePaneLaunch, *,
-                     configuration: models_registry.LaunchModelConfiguration | None = None) -> list[str]:
+                     configuration: models_registry.LaunchModelConfiguration | None = None,
+                     mode: staff.CodeMode | staff.NoCodeMode | pane_record.ResumeModeSource = pane_record.ResumeModeSource.SAVED
+                     ) -> list[str]:
     names = _resume_names.get()
     if isinstance(names, LaunchNamesNotRead):
         names = LaunchNames.read()
@@ -1353,7 +1356,7 @@ def resume_arguments(entry: pane_launch.NativePaneLaunch, *,
     current = names.resume(entry)
     if row is not None and row.kind == "producer":
         restart = cast(RowStarter, cast(object, import_module("scripts.agents.restart")))
-        return restart.producer_resume(row, current, configuration=configuration)[2]
+        return restart.producer_resume(row, current, configuration=configuration, mode=mode)[2]
     if (row is not None and row.kind == "worker" and isinstance(row.role, staff.KnownWorkerRole)
             and pane_launch.saved_kind(current) == "claude"):
         role = row.role.value
@@ -1369,11 +1372,12 @@ def resume_arguments(entry: pane_launch.NativePaneLaunch, *,
             return pane_record.ClaudeResumeSettings(settings.model, settings.effort)
 
         return pane_record.resume_arguments(current, claude_role_fallback=claude_role_fallback, record=names.tab_record,
-                                            configuration=worker_configuration)
-    return pane_record.resume_arguments(current, record=names.tab_record, configuration=configuration)
+                                            configuration=worker_configuration, mode=mode)
+    return pane_record.resume_arguments(current, record=names.tab_record, configuration=configuration, mode=mode)
 
 
-def _pane_environment(tab: herdr.TabSession, entry: pane_launch.NativePaneLaunch) -> tuple[list[str], dict[str, str]]:
+def _pane_environment(tab: herdr.TabSession, entry: pane_launch.NativePaneLaunch
+                      ) -> tuple[list[str], dict[str, str], staff.CodeMode | staff.NoCodeMode]:
     """Read the pane environment and remove inherited launch proofs."""
     client = herdr.Herdr(herdr.shared_session())
     pane = next((pane for pane in client.panes() if pane["pane_id"] == tab.pane_id), None)
@@ -1382,13 +1386,21 @@ def _pane_environment(tab: herdr.TabSession, entry: pane_launch.NativePaneLaunch
     unset = ["HERDR_TAB_ID", "STAFF_ID", "STAFF_OPERATION_FD", "PYTHONUNBUFFERED", "REFUSAL_WATCH_INVENTORY",
              *sorted(key for key in os.environ.keys() | entry["environment"].keys() if key.startswith("STAFF_ROW_FD_"))]
     environment = {key: value for key, value in entry["environment"].items() if key not in unset}
+    mode: staff.CodeMode | staff.NoCodeMode = staff.NoCodeMode()
+    if pane_launch.saved_kind(entry) == "claude":
+        names = _resume_names.get()
+        record = (LaunchNames.read() if isinstance(names, LaunchNamesNotRead) else names).tab_record
+        mode = pane_record.claude_resume_mode(entry, record)
+        environment = code_mode.launch_environment(mode, environment)
+        if isinstance(mode, staff.NoCodeMode):
+            unset.append(code_mode.CODE_MODE_ENV)
     implicit = pane_launch.implicit_claude_home(entry)
     if isinstance(implicit, pane_launch.ImplicitClaudeHome):
         unset.append("CLAUDE_CONFIG_DIR")
         environment = implicit.environment(environment)
     environment = {**environment, "HERDR_PANE_ID": tab.pane_id,
                    "HERDR_WORKSPACE_ID": pane["workspace_id"], "RELAUNCH_PROMPT_DELIVERY": "pane"}
-    return unset, environment
+    return unset, environment, mode
 
 
 def _launch_home(entry: pane_launch.NativePaneLaunch) -> staff.SessionHome:
@@ -1406,10 +1418,17 @@ def _launch_home(entry: pane_launch.NativePaneLaunch) -> staff.SessionHome:
 def _pane_command(tab: herdr.TabSession, entry: pane_launch.NativePaneLaunch, account: str, *,
                   configuration: models_registry.LaunchModelConfiguration | None = None) -> list[str]:
     """Build the account command for a shell in another pane."""
-    unset, environment = _pane_environment(tab, entry)
+    unset, environment, mode = _pane_environment(tab, entry)
     kind = pane_launch.saved_kind(entry)
     implicit = pane_launch.implicit_claude_home(entry)
     if kind == "claude":
+        if isinstance(mode, staff.CodeMode):
+            settings_environment = environment.copy()
+            if account == "claude":
+                _ = settings_environment.pop("CLAUDE_CONFIG_DIR", None)
+            elif not settings_environment.get("CLAUDE_CONFIG_DIR") and not isinstance(implicit, pane_launch.ImplicitClaudeHome):
+                settings_environment["CLAUDE_CONFIG_DIR"] = str(_launch_home(entry).path)
+            code_mode.ensure_launch(settings_environment)
         trust = (herdr.ClaudeTrustFile(implicit.settings_file) if isinstance(implicit, pane_launch.ImplicitClaudeHome)
                  else Path(environment.get("CLAUDE_CONFIG_DIR") or _launch_home(entry).path))
         herdr.trust_claude_launch(Path(entry["cwd"]), trust)
@@ -1419,7 +1438,7 @@ def _pane_command(tab: herdr.TabSession, entry: pane_launch.NativePaneLaunch, ac
         program = [agent_program.resolve_program("codex", environment={**os.environ, **environment})]
     if kind == "claude" and configuration is None:
         configuration = models_registry.optional_launch_snapshot()
-    arguments = resume_arguments(entry, configuration=configuration)
+    arguments = resume_arguments(entry, configuration=configuration, mode=mode)
     if configuration is not None:
         environment = configuration.environment(environment)
     return ["env", *(argument for key in unset for argument in ("-u", key)),
@@ -1434,28 +1453,31 @@ def _exec_in_own_pane(tab: herdr.TabSession, entry: pane_launch.NativePaneLaunch
     """Replace the foreground command with the saved account launch."""
     kind = pane_launch.saved_kind(entry)
     environment = accounts.launch_shell_environment(Path(entry["cwd"]))
-    unset, pane_environment = _pane_environment(tab, entry)
+    unset, pane_environment, mode = _pane_environment(tab, entry)
     environment.update(pane_environment)
     for key in unset:
         _ = environment.pop(key, None)
     implicit = pane_launch.implicit_claude_home(entry)
     if kind == "claude":
+        trust: Path | herdr.ClaudeTrustFile
         if isinstance(implicit, pane_launch.ImplicitClaudeHome):
             _ = environment.pop("CLAUDE_CODE_OAUTH_TOKEN", None)
-            herdr.trust_claude_launch(Path(entry["cwd"]), herdr.ClaudeTrustFile(implicit.settings_file))
+            trust = herdr.ClaudeTrustFile(implicit.settings_file)
         else:
             prepared = accounts.prepare_claude_launch(account, resume=True)
             for key in prepared.remove:
                 _ = environment.pop(key, None)
             environment.update(prepared.variables)
-            home = environment.get("CLAUDE_CONFIG_DIR") or str(_launch_home(entry).path)
-            herdr.trust_claude_launch(Path(entry["cwd"]), Path(home))
+            trust = Path(environment.get("CLAUDE_CONFIG_DIR") or _launch_home(entry).path)
+        environment = code_mode.launch_environment(mode, environment)
+        code_mode.ensure_launch(environment)
+        herdr.trust_claude_launch(Path(entry["cwd"]), trust)
     else:
         environment["CODEX_HOME"] = environment.get("CODEX_HOME") or str(_launch_home(entry).path)
     program = agent_program.resolve_program(kind, environment=environment)
     if kind == "claude" and configuration is None:
         configuration = models_registry.optional_launch_snapshot()
-    arguments = resume_arguments(entry, configuration=configuration)
+    arguments = resume_arguments(entry, configuration=configuration, mode=mode)
     if configuration is not None:
         arguments = models_registry.claude_arguments(arguments, configuration.environment(environment))
     command = [program, *trust_arguments(kind, entry["cwd"], arguments)]
@@ -2515,7 +2537,9 @@ def _early_exit(identity: str, pane: str, account: str, elapsed: float, *, reque
         reference = session_name if unique and not reserved else identity
         notice = unit_watchdog.RestartFailureNotice(account=account, generation=generation,
                                                     session=session_name, reference=reference)
-    exited = unit_watchdog.ExitRecovery(identity, notice)
+    exited = unit_watchdog.ExitRecovery(identity, notice, origin=(
+        unit_watchdog.WatchdogResumeExit(unit, account) if unit and why == unit_watchdog.RECOVERY_REASON
+        else unit_watchdog.OtherResumeExit()))
     if unit:
         try:
             recovery = unit_watchdog.run(datetime.now(timezone.utc), dry_run=False, exited=exited)
@@ -4104,9 +4128,16 @@ def main(argv: list[str] | None = None) -> int:
     # Even a directly invoked batch must not hand itself off a second time.
     _ = os.environ.pop("CLAUDE_CODE_SESSION_ID", None)
     if cast(str, args.command) == "stay":
+        identity = cast(str, args.session)
+        locks = shutdown_state_root() / "stays"
+        locks.mkdir(parents=True, exist_ok=True)
+        path = locks / (sha256(identity.encode()).hexdigest() + ".lock")
         log = cast(Path, args.log)
-        with log.open("a", encoding="utf-8") as output, redirect_stdout(output):
-            cause = _check_stay(cast(str, args.session), cast(str, args.pane), cast(str, args.account),
+        with file_lock.exclusive(path, wait=False) as lock, log.open("a", encoding="utf-8") as output, redirect_stdout(output):
+            if lock is file_lock.LockResult.BUSY:
+                _ = output.write(f"{identity}: a stay check already holds this session\n")
+                return 0
+            cause = _check_stay(identity, cast(str, args.pane), cast(str, args.account),
                                 cast(int, args.pid), cast(str, args.generation), cast(str, args.requester), cast(str, args.why))
             _ = output.write(cause + "\n")
         return int(bool(cause))

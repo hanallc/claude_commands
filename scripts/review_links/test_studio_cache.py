@@ -8,6 +8,7 @@ import re
 from pathlib import Path
 import tempfile
 import threading
+import time
 import unittest
 from typing import cast
 from unittest.mock import patch
@@ -107,6 +108,87 @@ class StudioPageCacheTests(unittest.TestCase):
             self.assertEqual(case.cache.read("").body, b":first:1")
             self.assertEqual(case.cache.read("show=answered").body, b"show=answered:first:2")
             self.assertEqual(case.cache.read("").body, b":first:1")
+
+    def test_the_query_cap_drops_the_least_recent_read_and_keeps_the_start_page(self) -> None:
+        case = self.fixture()
+        with (patch.object(studio_cache, "MAX_QUERY_SLOTS", 3, create=True),
+              patch.object(time, "monotonic", return_value=1.0)):
+            start = case.cache.read(studio_cache.START_QUERY)
+            answered = case.cache.read("show=answered")
+            parked = case.cache.read("show=parked")
+            self.assertIs(case.cache.read("show=answered"), answered)
+            working = case.cache.read("show=working")
+            self.assertIs(case.cache.read(studio_cache.START_QUERY), start)
+            self.assertIs(case.cache.read("show=answered"), answered)
+            self.assertIs(case.cache.read("show=working"), working)
+            self.assertIsNot(case.cache.read("show=parked"), parked)
+
+    def test_a_dropped_query_renders_the_same_page_again(self) -> None:
+        case = self.fixture()
+
+        def build(query: str) -> bytes:
+            return case.renderer.build(query).rpartition(b":")[0]
+
+        cache = studio_cache.StudioPageCache(build, case.inputs.read)
+        with patch.object(studio_cache, "MAX_QUERY_SLOTS", 2, create=True):
+            _ = cache.read(studio_cache.START_QUERY)
+            first = cache.read("show=answered")
+            _ = cache.read("show=parked")
+            fresh = cache.read("show=answered")
+        self.assertEqual(case.renderer.queries, [studio_cache.START_QUERY, "show=answered", "show=parked", "show=answered"])
+        self.assertEqual(fresh.body, first.body)
+        self.assertEqual(fresh.gzip_body, first.gzip_body)
+        self.assertNotEqual(fresh.etag, first.etag)
+        self.assertIs(fresh.previous, studio_cache.NoPreviousStudioRender.FIRST_RENDER)
+
+    def test_the_query_cap_keeps_a_rendering_slot_and_trims_after_a_render(self) -> None:
+        case = self.fixture()
+        parked: list[studio_cache.StudioPage] = []
+
+        def build(query: str) -> bytes:
+            if query == "show=answered":
+                parked.append(case.cache.read("show=parked"))
+            return case.renderer.build(query)
+
+        with patch.object(studio_cache, "MAX_QUERY_SLOTS", 2):
+            start = case.cache.read(studio_cache.START_QUERY)
+            with patch.object(case.cache, "build", side_effect=build):
+                answered = case.cache.read("show=answered")
+            self.assertIs(case.cache.read("show=answered"), answered)
+            self.assertEqual(case.renderer.queries, [studio_cache.START_QUERY, "show=parked", "show=answered"])
+            self.assertIs(case.cache.read(studio_cache.START_QUERY), start)
+            self.assertIsNot(case.cache.read("show=parked"), parked[0])
+
+    def test_a_read_keeps_its_render_after_the_warm_pass_drops_its_slot(self) -> None:
+        case = self.fixture()
+        page = case.cache._page  # pyright: ignore[reportPrivateUsage]
+        warm = case.cache._warm_once  # pyright: ignore[reportPrivateUsage]
+
+        def expire_then_read(query: str, slot: studio_cache._QuerySlot, cause: str) -> studio_cache.StudioPage:  # pyright: ignore[reportPrivateUsage]
+            with patch.object(time, "monotonic", return_value=301.0):
+                warm()
+                return page(query, slot, cause)
+
+        with periods(60, warm_minutes=5):
+            with (patch.object(time, "monotonic", return_value=0.0),
+                  patch.object(case.cache, "_page", side_effect=expire_then_read)):
+                first = case.cache.read("show=answered")
+            self.assertIs(case.cache.read("show=answered"), first)
+        self.assertEqual(case.renderer.queries, ["show=answered"])
+
+    def test_a_cap_of_one_keeps_the_start_page_and_serves_other_queries(self) -> None:
+        case = self.fixture()
+
+        def build(query: str) -> bytes:
+            self.assertIs(case.cache.read(studio_cache.START_QUERY), start)
+            return case.renderer.build(query)
+
+        with patch.object(studio_cache, "MAX_QUERY_SLOTS", 1):
+            start = case.cache.read(studio_cache.START_QUERY)
+            with patch.object(case.cache, "build", side_effect=build):
+                first = case.cache.read("show=answered")
+                self.assertIsNot(case.cache.read("show=answered"), first)
+        self.assertEqual(case.renderer.queries, [studio_cache.START_QUERY, "show=answered", "show=answered"])
 
     def test_a_list_write_makes_the_next_read_render_again(self) -> None:
         case = self.fixture()
