@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from bisect import bisect_left, bisect_right
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
 from datetime import date, datetime, time as day_time, timedelta
@@ -911,6 +911,9 @@ class LimitEvent:
 
 # The limit period of the Hana daily budget; the limit notice names it (List 1025).
 HANA_DAILY_PERIOD = "daily Hana"
+
+# The account refresh delivers notices that remain after these passes.
+_LIMIT_NOTICE_PASSES = 4
 
 
 @dataclass(frozen=True)
@@ -3078,8 +3081,8 @@ class CostLedger:
         """Project the booking and report a limit refusal."""
         settings = read_settings(settings_path)
         breach = self._book_gate(snapshot, settings, request)
-        if isinstance(breach, LimitBreach):
-            self.publish_limit_breach(snapshot, settings_path, settings, request.at, breach)
+        if isinstance(breach, LimitBreach) and self.save_limit_breach(snapshot, settings, request.at, breach):
+            self.deliver_limit_notices(settings_path, request.at)
         return breach_reason(breach)
 
     def _book_gate(self, state: LedgerEvidence, settings: SpendingSettings, request: GateReservation
@@ -3101,8 +3104,8 @@ class CostLedger:
             prior = replace(state, gate_reservations=[row for row in state.gate_reservations if row is not booking])
             costs = _charges(prior, settings, now, current_window=True, require_fresh=False)
             breach = self.reservation_breach(state, settings, now, costs, daily_limit=booking.daily_limit)
-        if isinstance(breach, LimitBreach):
-            self.publish_limit_breach(state, settings_path, settings, now, breach)
+        if isinstance(breach, LimitBreach) and self.save_limit_breach(state, settings, now, breach):
+            self.deliver_limit_notices(settings_path, now)
         return breach_reason(breach)
 
     @contextmanager
@@ -3417,13 +3420,16 @@ class CostLedger:
         Only the hourly account refresh calls this. A failed read is saved with its fee, and the caller gets the error,
         so a refused key still stops every later call. The saved bills stay the last good bill.
         """
+        started = time.monotonic()
         configuration = conf.read(settings_path)
         settings = read_settings(configuration)
         day = charge_period_day(now)
         start, end = period_bounds(day, ZoneInfo('UTC'))
         lookback_day = (day - timedelta(days=settings.cost_explorer_lookback_days - 1)).isoformat()
         start -= (settings.cost_explorer_watch_days - 1) * 86400
-        with self._locked() as state:
+        with ExitStack() as notices, self._locked() as state:
+            if any(event.delivery is DeliveryState.PENDING for event in state.events):
+                _ = notices.callback(lambda: self.deliver_limit_notices(settings_path, now + (time.monotonic() - started)))
             # Recover every day from the last query before applying its schedule.
             last_good, complete = self._recover_saved_bills(state, settings)
             if complete and isinstance(last_good, ChargeRead) and now < last_good.at + settings.cost_explorer_interval_seconds:
@@ -3594,21 +3600,24 @@ class CostLedger:
         except (OSError, ValueError, ArithmeticError) as error:
             return SpendingUnavailable(now, str(error), evidence)
 
-    def publish_limit_breach(self, snapshot: LedgerEvidence, settings_path: Path, settings: SpendingSettings,
-                             now: int, breach: LimitBreach) -> None:
-        """Publish a notice for a booking that reached a spending limit."""
+    def save_limit_breach(self, snapshot: LedgerEvidence, settings: SpendingSettings, now: int, breach: LimitBreach) -> bool:
+        """Save the booking notice and report if it is pending."""
         event_id = f"{breach.period}:{breach.key}"
         if any(event.event_id == event_id and event.delivery is not DeliveryState.PENDING for event in snapshot.events):
-            return
+            return False
         event = LimitEvent(event_id, now, breach.period, breach.count, breach.limit,
                            settings.notification_recipient, settings.notification_timeout_s)
-        self.publish_limit_events(settings_path, now, (event,))
+        return self._save_limit_events((event,))
 
     def publish_limit_events(self, settings_path: Path, now: int, events: Sequence[LimitEvent],
                              notify: Callable[[LimitEvent], bool] | None = None) -> None:
         """Save the new notices of a projection that holds no lock, then send the pending ones."""
+        if self._save_limit_events(events):
+            self.deliver_limit_notices(settings_path, now, notify)
+
+    def _save_limit_events(self, events: Sequence[LimitEvent]) -> bool:
         if not events:
-            return
+            return False
         try:
             with self._locked() as state:
                 by_id = {event.event_id: event for event in state.events}
@@ -3616,12 +3625,10 @@ class CostLedger:
                 if added:
                     state.events.extend(added)
                     self._save(state)
-                pending = bool(added) or any(by_id[event.event_id].delivery is DeliveryState.PENDING for event in events)
+                return bool(added) or any(by_id[event.event_id].delivery is DeliveryState.PENDING for event in events)
         except (OSError, ValueError, ArithmeticError) as error:
             print(f"AWS limit notice could not be saved: {error}", file=sys.stderr)
-            return
-        if pending:
-            self.deliver_limit_notices(settings_path, now, notify)
+            return False
 
     def deliver_limit_notices(self, settings_path: Path, now: float,
                               notify: Callable[[LimitEvent], bool] | None = None) -> None:
@@ -3644,46 +3651,51 @@ class CostLedger:
                 fcntl.flock(delivery_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 return
-            try:
+            attempted: set[str] = set()
+            for _ in range(_LIMIT_NOTICE_PASSES):
                 with self._locked() as state:
-                    pending = tuple(event for event in state.events
-                                    if event.delivery is DeliveryState.PENDING)
-                for candidate in pending:
-                    owner = DeliveryOwner(uuid4().hex)
-                    with self._locked() as state:
-                        event = next(saved for saved in state.events if saved.event_id == candidate.event_id)
-                        if event.delivery is not DeliveryState.PENDING:
-                            continue
-                        settings = read_settings(settings_path)
-                        attempt_at = clock()
-                        expired = event.period_has_ended(attempt_at, settings.accounting_zone)
-                        if expired:
-                            event = replace(event, delivery=DeliveryState.EXPIRED, owner=DeliveryUnowned())
-                        elif event.retry_after > attempt_at:
-                            continue
-                        else:
-                            # Older readers require a whole-second retry deadline.
-                            event = replace(event, retry_after=ceil(attempt_at + settings.notification_retry_s),
-                                            owner=owner)
-                        state.events = [event if saved.event_id == event.event_id else saved for saved in state.events]
-                        self._save(state)
-                    if expired:
-                        continue
-                    notice = replace(event, recipient=settings.notification_recipient,
-                                     timeout_s=settings.notification_timeout_s)
-                    delivery = DeliveryState.EXPIRED
-                    if not event.period_has_ended(clock(), settings.accounting_zone):
-                        try:
-                            delivery = DeliveryState.DELIVERED if notify(notice) else DeliveryState.PENDING
-                        except Exception:
-                            delivery = DeliveryState.PENDING
-                    with self._locked() as state:
-                        state.events = [replace(saved, owner=DeliveryUnowned(), delivery=delivery)
-                                        if saved.event_id == event.event_id and saved.owner == owner else saved
-                                        for saved in state.events]
-                        self._save(state)
-            finally:
-                fcntl.flock(delivery_lock, fcntl.LOCK_UN)
+                    pending = [event.event_id for event in state.events
+                               if event.delivery is DeliveryState.PENDING and event.event_id not in attempted]
+                    if not pending:
+                        # Release before another caller can save a notice and miss the delivery lock.
+                        fcntl.flock(delivery_lock, fcntl.LOCK_UN)
+                        return
+                for event_id in pending:
+                    attempted.add(event_id)
+                    self._deliver_notice(event_id, settings_path, clock, notify)
+
+    def _deliver_notice(self, event_id: str, settings_path: Path, clock: Callable[[], float],
+                        notify: Callable[[LimitEvent], bool]) -> None:
+        owner = DeliveryOwner(uuid4().hex)
+        with self._locked() as state:
+            event = next(saved for saved in state.events if saved.event_id == event_id)
+            if event.delivery is not DeliveryState.PENDING:
+                return
+            settings = read_settings(settings_path)
+            attempt_at = clock()
+            expired = event.period_has_ended(attempt_at, settings.accounting_zone)
+            if expired:
+                event = replace(event, delivery=DeliveryState.EXPIRED, owner=DeliveryUnowned())
+            elif event.retry_after > attempt_at:
+                return
+            else:
+                # Older readers require a whole-second retry deadline.
+                event = replace(event, retry_after=ceil(attempt_at + settings.notification_retry_s), owner=owner)
+            state.events = [event if saved.event_id == event_id else saved for saved in state.events]
+            self._save(state)
+        if expired:
+            return
+        notice = replace(event, recipient=settings.notification_recipient, timeout_s=settings.notification_timeout_s)
+        delivery = DeliveryState.EXPIRED
+        if not event.period_has_ended(clock(), settings.accounting_zone):
+            try:
+                delivery = DeliveryState.DELIVERED if notify(notice) else DeliveryState.PENDING
+            except Exception:
+                delivery = DeliveryState.PENDING
+        with self._locked() as state:
+            state.events = [replace(saved, owner=DeliveryUnowned(), delivery=delivery)
+                            if saved.event_id == event_id and saved.owner == owner else saved for saved in state.events]
+            self._save(state)
 
     def guard(self, settings_path: Path, purpose: SpendingPurpose, now: float,
               notify: Callable[[LimitEvent], bool] = send_limit_event, *,
@@ -4116,7 +4128,7 @@ class GateSpendingReader:
         self._require_current_inputs(snapshot)
         if isinstance(breach, LimitBreach):
             _ = state.gate_reservations.pop()
-            self._book.publish_limit_breach(state, settings_path, settings, now, breach)
+            _ = self._book.save_limit_breach(state, settings, now, breach)
         return breach_reason(breach)
 
     def _require_current_inputs(self, snapshot: GateSpendingSnapshot) -> None:

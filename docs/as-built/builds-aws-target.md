@@ -25,6 +25,9 @@ The notice shows the estimate and the limit with two decimal places.
 The ledger saves the full precision of the estimate.
 Placement refusals, gate booking refusals, launch rechecks, and Hana start refusals use the same account limit notices.
 The ledger saves one notice for each limit and period. The sender runs after the ledger lock releases.
+The gate placement child saves the notice and returns the refusal. The account refresh sends pending notices.
+The sender makes up to four passes to include notices that arrive during delivery.
+The next account refresh handles any notices that remain pending.
 The Hana budget sends one notice per day to builds. Alerts row 23 controls delivery.
 The Hana notice reads "The daily Hana limit for <day> applies."
 The guard retries a failed notice after its saved retry deadline if the accounting period is still open.

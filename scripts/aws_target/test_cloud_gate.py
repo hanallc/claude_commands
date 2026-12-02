@@ -47,7 +47,7 @@ from scripts.aws_target.controller_lock import control_lock
 from scripts.aws_target.daily_limit import OUTSIDE_DAILY_LIMIT, OutsideDailyLimit
 from scripts.aws_target.gate_pin import BOX_TYPE_PIN, REGION_PIN, gate_pin
 from scripts.aws_target.ledger_test_support import (
-    CostFixture, account_fixture_path, account_reply, install_aws_fixture_settings, install_cost_settings, instant,
+    CostFixture, account_fixture_path, account_reply, charge_readings, install_aws_fixture_settings, install_cost_settings, instant,
     numeric_settings, override_fixture_settings, text_setting,
 )
 from scripts.build_queue import admission_client, admission_wire, admission_protocol as wire, cloud_progress, execution_identity, placement, progress_profile, queue_place
@@ -674,8 +674,11 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
             self.assertIn('quota', self.unavailable_reason())
             cloud_gate.save(quotas, {'regions': [row]})
             numeric_settings(self.settings, {'daily_limit_usd': '0.01'})
-            self.assertIn('daily_limit', self.unavailable_reason())
-            self.assertEqual([notice.event_id for notice in self.limit_notices], ['daily:2026-01-15'])
+            before_refusal = self.book.read_snapshot()
+            self.assertEqual(self.unavailable_reason(), 'daily_limit')
+            after_refusal = self.book.read_snapshot()
+            self.assertEqual(replace(after_refusal, events=before_refusal.events), before_refusal)
+            self.assertEqual(self.limit_notices, [])
             outside = OutsideDailyLimit('run the ten box trials')
             self.assertIsInstance(cloud_gate.availability(daily_limit=outside), cloud_gate.Available)
             numeric_settings(self.settings, {'daily_limit_usd': '100', 'monthly_limit_usd': '0.01'})
@@ -685,9 +688,14 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
             self.assertIn('monthly_limit', outside_monthly.reason)
             events = self.book.read_snapshot().events
             self.assertEqual([(event.event_id, event.delivery) for event in events], [
-                ('daily:2026-01-15', ledger.DeliveryState.DELIVERED),
-                ('monthly:2026-01', ledger.DeliveryState.DELIVERED),
+                ('daily:2026-01-15', ledger.DeliveryState.PENDING),
+                ('monthly:2026-01', ledger.DeliveryState.PENDING),
             ])
+            self.assertEqual(self.limit_notices, [])
+            _ = self.book.refresh_charges(self.settings, int(self.now),
+                                          lambda start, end: charge_readings(start, end, Decimal(0), Decimal(0)))
+            self.assertEqual([event.delivery for event in self.book.read_snapshot().events],
+                             [ledger.DeliveryState.DELIVERED, ledger.DeliveryState.DELIVERED])
             self.assertEqual([notice.event_id for notice in self.limit_notices], ['daily:2026-01-15', 'monthly:2026-01'])
             numeric_settings(self.settings, {'monthly_limit_usd': '500'})
             with self.book.transaction() as state:

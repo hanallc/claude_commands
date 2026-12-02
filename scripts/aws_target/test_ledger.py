@@ -2460,6 +2460,43 @@ class LedgerTests(CostFixture):
         self.assertEqual(len(self.notices), 1)
         self.assertEqual(self.saved_events()[0]["delivery"], "delivered")
 
+    def test_delivery_lock_holder_sends_notices_saved_during_each_send(self) -> None:
+        settings = config.read_settings(self.settings)
+        events = tuple(ledger.LimitEvent(event_id, self.start, period, Decimal(2), Decimal(1),
+                                         settings.notification_recipient, settings.notification_timeout_s)
+                       for event_id, period in (('daily:2026-01-15', 'daily'), ('monthly:2026-01', 'monthly'),
+                                               ('daily Hana:2026-01-15', ledger.HANA_DAILY_PERIOD)))
+        entered = [Event(), Event()]
+        release = [Event(), Event()]
+
+        def blocked_notice(event: ledger.LimitEvent) -> bool:
+            position = len(self.notices)
+            self.notices.append(event)
+            if position < len(entered):
+                entered[position].set()
+                return release[position].wait(timeout=5)
+            return True
+
+        other = ledger.CostLedger(self.state)
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            first = executor.submit(self.book.publish_limit_events, self.settings, self.start, events[:1], blocked_notice)
+            try:
+                for index, event in enumerate(events[1:]):
+                    self.assertTrue(entered[index].wait(timeout=5), f'The sender did not reach notice {index + 1}')
+                    other.publish_limit_events(self.settings, self.start, (event,))
+                    saved = self.book.read_snapshot().events
+                    self.assertEqual(saved[-1], event)
+                    self.assertEqual(self.limit_notices, [])
+                    release[index].set()
+            finally:
+                for ready in release:
+                    ready.set()
+            first.result(timeout=5)
+
+        self.assertEqual([event.event_id for event in self.notices], [event.event_id for event in events])
+        self.assertEqual([event.delivery for event in self.book.read_snapshot().events],
+                         [ledger.DeliveryState.DELIVERED] * len(events))
+
     def test_failed_notice_waits_for_its_saved_retry_deadline_across_restart(self) -> None:
         now = self.reach_limit()
         attempts: list[ledger.LimitEvent] = []
