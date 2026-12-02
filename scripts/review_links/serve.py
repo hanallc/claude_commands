@@ -19,6 +19,7 @@ import json
 import os
 import re
 import secrets
+import select
 import shutil
 import socket
 import subprocess
@@ -27,7 +28,7 @@ import tempfile
 import time
 import threading
 from collections.abc import Callable, Generator, Mapping
-from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext, suppress
 from enum import Enum, StrEnum
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
@@ -1538,6 +1539,37 @@ def restart(server: ReviewLinksServer) -> None:
     descriptor = server.socket.fileno()
     os.set_inheritable(descriptor, True)
     os.execve(sys.executable, sys.orig_argv, os.environ | {LISTEN_FD: str(descriptor)})
+
+
+def reap_children_from_previous_image() -> None:
+    """Take ownership of children whose waiters ended at exec."""
+    if sys.platform != "linux" or LISTEN_FD not in os.environ:
+        return
+    # Collect the exact children before the server starts any new work.
+    children = tuple(int(pid) for pid in Path("/proc/thread-self/children").read_text().split())
+    if not children:
+        return
+
+    def wait_for_children() -> None:
+        waiting = select.poll()
+        pending: dict[int, int] = {}
+        try:
+            for pid in children:
+                descriptor = os.pidfd_open(pid)
+                pending[descriptor] = pid
+                waiting.register(descriptor, select.POLLIN)
+            while pending:
+                for descriptor, _ in waiting.poll():
+                    with suppress(ChildProcessError):
+                        _ = os.waitpid(pending[descriptor], 0)
+                    waiting.unregister(descriptor)
+                    del pending[descriptor]
+                    os.close(descriptor)
+        finally:
+            for descriptor in pending:
+                os.close(descriptor)
+
+    threading.Thread(target=wait_for_children, name="review-restart-children", daemon=True).start()
 
 
 def sweep_snapshots(root: Path, now: float) -> int:
@@ -5500,6 +5532,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
 
 
 def main(arguments: list[str]) -> int:
+    reap_children_from_previous_image()
     parser = argparse.ArgumentParser(description=__doc__)
     _ = parser.add_argument("--port", type=int, default=conf.read("review_links").whole("server_port"), help="override the configured server port")
     _ = parser.add_argument("--list-fixture", type=Path, help="serve a private List store and exit when its folder is removed")
