@@ -158,7 +158,7 @@ async function sendSaved() {
    check(dialog.open && dialog.matches(':modal'), 'The dialog opens as a native modal.');
    check(document.activeElement.id === 'new-item-title' &&
          dialog.querySelector('[name="kind"]:checked').value === 'bug', 'Bug is selected when the dialog opens.');
-   check(dialog.querySelectorAll('[name="kind"]').length === 6, 'Six keyboard-selectable types are present.');
+   check(dialog.querySelectorAll('[name="kind"]').length === 7, 'Seven keyboard-selectable types are present.');
    check(!!recipient() && recipient().tabIndex === 0, 'To uses native keyboard-selectable radios.');
    check(send.disabled, 'Send needs words and a recipient.');
    dialog.querySelector('[name="include_page"]').click();
@@ -358,7 +358,7 @@ async function sendSaved() {
     check(morty() && !morty().checked, 'The page dialog also offers morty.');
     check(to()[0].nextElementSibling.hasAttribute('data-button-face'), 'The owner chip uses the shared button style.');
     const shown = [...dialog.querySelectorAll('[data-kind]:not([hidden])')].map(chip=>chip.textContent.trim());
-    check(shown.join(',') === 'Bug,Question,Proposal,Investigation,Enhancement,Scheduled', 'The dialog has all six types.');
+    check(shown.join(',') === 'Bug,Question,Proposal,Investigation,Enhancement,Task,Scheduled', 'The dialog has all seven types.');
    }
    async function sendOwner() {
     selectType('investigation');
@@ -727,7 +727,7 @@ OWNER_OPTIONS_PROBE = r"""
   if (!dialog.open) throw new Error('The owner button must open the dialog.');
   await loaded;
   const types = [...dialog.querySelectorAll('[data-kind-label]')].map(label => label.textContent);
-  check(types.join(',') === 'Bug,Question,Proposal,Investigation,Enhancement,Scheduled', 'All six types appear in order.');
+  check(types.join(',') === 'Bug,Question,Proposal,Investigation,Enhancement,Task,Scheduled', 'All seven types appear in order.');
   check(dialog.querySelector('[name="kind"]:checked').value === 'bug', 'Bug starts selected.');
   const inputs = () => [...recipients.querySelectorAll('input')];
   check(inputs().map(input => input.value).join() === __RECIPIENTS__.map(row => row.id).join(),
@@ -3785,7 +3785,7 @@ window.fetch = (path, options = {}) => {
         self.assertEqual(fixture.results, [])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
-    def test_owner_button_opens_six_types_and_selects_the_owner_from_all_recipients(self) -> None:
+    def test_owner_button_opens_seven_types_and_selects_the_owner_from_all_recipients(self) -> None:
         temporary = Path(self.enterContext(tempfile.TemporaryDirectory()))
         owner_probe = OWNER_OPTIONS_PROBE.replace("__SEND_SCHEDULED__", "true")
         probes = {1440: owner_probe, 390: owner_probe}

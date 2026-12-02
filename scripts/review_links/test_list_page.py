@@ -4791,7 +4791,7 @@ window.fetch=()=>new Promise(resolve=>{
         self.assertNotIn("09:00 CST", log)
 
     def test_question_item_shows_only_item_numbers(self) -> None:
-        item = self.add("Ask about the review")
+        item = self.add("Ask about the review", item_type=the_list.ItemType.QUESTION)
         _ = self.add("First related item", number=750)
         _ = self.add("Second related item", number=916)
         _ = the_list.link(MORTY.id, item.id, ("question/morty/Q748",), source="morty")
@@ -9345,7 +9345,7 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
             if state is the_list.ItemState.DELIVERED:
                 item = replace(item, report=the_list.ListReport(the_list.ReportKind.BUG, "L999", "The gate failed."))
             if state is the_list.ItemState.ANSWERED:
-                item = replace(item, native_question=the_list.NativeQuestionItem(
+                item = replace(item, item_type=the_list.ItemType.QUESTION, native_question=the_list.NativeQuestionItem(
                     the_list.QuestionItemKind.FROM_NATE, "submission/question/chip-matrix"))
             # The producer has the next move before the answer, and nate after it.
             before_answer = list_page.ListChip.PARKED if parked else STATE_CHIPS[state]

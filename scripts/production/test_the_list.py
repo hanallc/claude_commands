@@ -4408,7 +4408,8 @@ the_list.fire_scheduled(timedelta(minutes=2))
                     the_list.ReportKind.VALIDATION: the_list.ItemType.TASK,
                     the_list.ReportKind.QUESTION: the_list.ItemType.QUESTION,
                     the_list.ReportKind.PROPOSAL: the_list.ItemType.PROPOSAL,
-                    the_list.ReportKind.EFFICIENCY: the_list.ItemType.PROPOSAL}
+                    the_list.ReportKind.EFFICIENCY: the_list.ItemType.PROPOSAL,
+                    the_list.ReportKind.TASK: the_list.ItemType.TASK}
         self.assertEqual(set(expected), set(the_list.ReportKind))
         for kind, shown in expected.items():
             report = the_list.ListReport(kind, "key", "words")
@@ -5696,7 +5697,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
                     _ = the_list.load(MORTY.id, item.id)
                 _ = path.write_text(before)
         for args in (("add", "--item-type", "Task", "--title", "Bad\ntitle", "--owner", RUNNER.id, "--source", "nate"),
-                     ("add", "--item-type", "Task", "--title", "Title", "--owner", OWNER.id, "--source", "nate"),
+                     ("add", "--item-type", "Task", "--title", "Title", "--owner", "4bd6593c-bd3b-4de7-ae06-bd5186db2f4a", "--source", "nate"),
                      ("add", "--item-type", "Task", "--title", "Title", "--owner", RUNNER.id, "--number", "1", "--source", "nate"),
                      ("add", "--item-type", "Task", "--title", "Title", "--owner", RUNNER.id, "--producer", RUNNER.id, "--source", "nate"),
                      ("update", "--id", "L1", "--producer", "show", "--source", "morty"),
