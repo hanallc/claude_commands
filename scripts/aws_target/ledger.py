@@ -3671,6 +3671,7 @@ class CostLedger:
                             fetch: Callable[[], Sequence[ChargeRead]],
                             ) -> Generator[tuple[LedgerEvidence, Sequence[ChargeRead]]]:
         """Read without the ledger lock. Hold it while saving the result."""
+        clear_alert = False
         try:
             try:
                 readings = fetch()
@@ -3685,8 +3686,14 @@ class CostLedger:
                 if not isinstance(state.charge_read_notice, NoChargeReadNotice):
                     state.charge_read_notice = NoChargeReadNotice()
                     self._save(state)
+                clear_alert = True
                 yield state, readings
         finally:
+            if clear_alert:
+                try:
+                    active.clear(COST_READ_FAILED_ALERT)
+                except OSError as error:
+                    print(f'ledger: cannot clear the cost read alert: {error}', file=sys.stderr)
             self._retry_read_limit_notices(settings, now, last_good, pending_limits)
 
     def _retry_read_limit_notices(self, settings: SpendingSettings, now: int,
@@ -3719,9 +3726,17 @@ class CostLedger:
                 notice = ChargeReadNoticePending(now)
                 state.charge_read_notice = notice
             self._save(state)
-            if isinstance(notice, ChargeReadNoticeDelivered):
-                return
-            first = next(failure for failure in state.charge_read_failures if failure.at == notice.at)
+        try:
+            active.record(COST_READ_FAILED_ALERT, active.ActiveAlert(
+                happened='A paid Cost Explorer read failed.', since=notice.at,
+                action='Wait for the next hourly refresh.',
+                notice='AWS costs cannot be read. The hourly refresh tries again.',
+                sent_to=settings.cost_explorer_change_recipient, clears='The next Cost Explorer read succeeds.'))
+        except OSError as write_error:
+            print(f'ledger: cannot record the cost read alert: {write_error}', file=sys.stderr)
+        if isinstance(notice, ChargeReadNoticeDelivered):
+            return
+        first = next(failure for failure in state.charge_read_failures if failure.at == notice.at)
         try:
             delivered = send_read_failure_notice(settings, notice.at, first.reason, last_good)
         except Exception:

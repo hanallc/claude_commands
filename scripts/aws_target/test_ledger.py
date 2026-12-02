@@ -20,7 +20,7 @@ from unittest import mock
 import unittest
 from zoneinfo import ZoneInfo
 
-from scripts.alerts import switch
+from scripts.alerts import active, switch
 from scripts.aws_target import aws_target, aws_trial, config, key_refusal, ledger, measurement, run_cost, spend
 from scripts.aws_target.daily_limit import COUNTED_IN_DAILY_LIMIT, DailyLimitScope, OutsideDailyLimit
 from scripts.aws_target.ledger_test_support import (
@@ -56,6 +56,7 @@ class LedgerTests(CostFixture):
         self.book = ledger.CostLedger(self.state)
         self.notices = []
         _ = self.enterContext(mock.patch.object(subprocess, "run", side_effect=git_only))
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {'XDG_STATE_HOME': str(self.state)})))
 
     def inventory(self, at: int, monthly: str = "0") -> None:
         self.book.record_inventory(ledger.ResourceInventory(
@@ -2223,12 +2224,15 @@ class LedgerTests(CostFixture):
                 with self.assertRaises(ledger.ChargeReadError):
                     _ = ledger.CostLedger(self.state).refresh_charges(self.settings, at + offset, failing)
                 self.assertEqual(self.book.read_snapshot().charge_read_notice, delivery)
+                self.assertEqual(active.active(now=at + offset)[68].since, at)
             self.assertEqual(sender.call_count, 2)
 
             _ = self.book.refresh_charges(self.settings, at + 180, good)
             self.assertEqual(self.book.read_snapshot().charge_read_notice, ledger.NoChargeReadNotice())
+            self.assertNotIn(68, active.active(now=at + 180))
             with self.assertRaises(ledger.ChargeReadError):
                 _ = self.book.refresh_charges(self.settings, at + 240, failing)
+            self.assertEqual(active.active(now=at + 240)[68].since, at + 240)
         commands = [cast(list[str], call.args[0]) for call in sender.call_args_list]
         for command in commands:
             self.assertIn('--once-per-key', command)
@@ -2237,6 +2241,30 @@ class LedgerTests(CostFixture):
                          [f'aws-cost-read-failed:{at}'] * 2 + [f'aws-cost-read-failed:{at + 240}'])
         self.assertEqual([failure.at for failure in self.book.read_snapshot().charge_read_failures],
                          [at, at + 60, at + 120, at + 240])
+
+    def test_cost_read_alert_recovers_from_record_and_clear_errors(self) -> None:
+        at = self.start + 60
+        error = ledger.ChargeReadError('The read failed', Decimal(0))
+        fetch = mock.Mock(side_effect=error)
+        with (mock.patch.object(active, 'record', side_effect=OSError('disk full')),
+              mock.patch.object(ledger, 'send_read_failure_notice', return_value=True) as send_notice,
+              self.assertRaises(ledger.ChargeReadError) as raised):
+            self.book.probe_charges(self.settings, lambda: at, fetch)
+        self.assertIs(raised.exception, error)
+        send_notice.assert_called_once()
+        self.assertNotIn(68, active.active(now=at))
+
+        with self.assertRaises(ledger.ChargeReadError):
+            self.book.probe_charges(self.settings, lambda: at + 60, fetch)
+        self.assertEqual(active.active(now=at + 60)[68].since, at)
+
+        with mock.patch.object(active, 'clear', side_effect=OSError('permission denied')):
+            self.book.probe_charges(self.settings, lambda: at + 120, mock.Mock(return_value=()))
+        self.assertEqual(self.book.read_snapshot().charge_read_notice, ledger.NoChargeReadNotice())
+        self.assertIn(68, active.active(now=at + 120))
+
+        self.book.probe_charges(self.settings, lambda: at + 180, mock.Mock(return_value=()))
+        self.assertNotIn(68, active.active(now=at + 180))
 
     def test_notice_error_preserves_the_aws_error_and_credential_hold(self) -> None:
         at = self.start + 60
