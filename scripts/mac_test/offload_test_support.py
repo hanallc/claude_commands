@@ -1151,7 +1151,7 @@ raise SystemExit(offload.main())
                 self.fail(self.hang_diagnostic(waiting_for))
             chunk = os.read(output.fileno(), 4096)
             if not chunk:
-                self.fail(f"runner ended before output {expected!r}")
+                self.fail(f"runner ended before output {expected!r}; it printed:\n{received.decode(errors='replace')}")
             received += chunk
         return received.decode(errors="replace")
 
