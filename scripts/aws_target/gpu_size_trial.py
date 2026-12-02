@@ -1748,7 +1748,8 @@ class GpuTrialWorker:
             raise ValueError('An earlier GPU trial booking remains open. Complete cleanup for that run, then retry.')
 
     def select_nextest_offer(self, deployment: dict[str, object], prices: dict[str, Decimal], *,
-                             lifetime_minutes: int, root_gib: int, extra_allowance: Decimal, request: HanaGpuRequest
+                             lifetime_minutes: int, root_gib: int, extra_allowance: Decimal, request: HanaGpuRequest,
+                             excluded_regions: Sequence[str] = ()
                              ) -> tuple[EligibleHanaGpuOffer, ...] | NoEligibleHanaGpuOffer:
         if not prices:
             return NoEligibleHanaGpuOffer()
@@ -1764,7 +1765,7 @@ class GpuTrialWorker:
         if isinstance(request.region, Pinned) and request.region.value not in regions:
             raise ValueError(f'{REGION_FLAG} {request.region.value} is not a gate deployment region ({", ".join(regions)})')
         for region in dict.fromkeys(request.regions(gate_settings.words('spot_candidate_regions'))):
-            if region not in regions:
+            if region in excluded_regions or region not in regions:
                 continue
             regional = regions[region]
             quota = self.available_gpu_vcpus(region, smallest)
@@ -2059,27 +2060,32 @@ class GpuTrialWorker:
                 cloud_gate.save(path, online)
         if (folder / 'online-result.json').exists():
             return
+
+        def rank_trial_offers(request: HanaGpuRequest, excluded_regions: Sequence[str] = ()
+                              ) -> tuple[EligibleHanaGpuOffer, ...] | NoEligibleHanaGpuOffer:
+            prices = {size: conf.decimal(str(cap)) for size, cap in mapping(online['prices']).items() if size in allowed_types}
+            if starting_trial and not prices:
+                raise ValueError('The gate deployment record allows none of the requested Hana GPU types. Update the gate setup.')
+            ranked = self.select_nextest_offer(deployment, prices, request=request, excluded_regions=excluded_regions,
+                lifetime_minutes=ledger.instant(online, 'lifetime_minutes'), root_gib=ledger.instant(online, 'root_gib'),
+                extra_allowance=conf.decimal(ledger.text(online, 'box_extra_usd')))
+            online['ranked_offers'] = [] if isinstance(ranked, NoEligibleHanaGpuOffer) else [offer.fields() for offer in ranked]
+            return ranked
+
         ranked_offers: tuple[EligibleHanaGpuOffer, ...] = ()
         if isinstance(mode, HanaGpuRequest):
-            if 'ranked_offers' in online:
-                ranked_offers = tuple(EligibleHanaGpuOffer.from_fields(row) for row in ledger.rows(online, 'ranked_offers'))
-            else:
-                prices = {size: conf.decimal(str(cap)) for size, cap in mapping(online['prices']).items() if size in allowed_types}
-                if starting_trial and not prices:
-                    raise ValueError('The gate deployment record allows none of the requested Hana GPU types. Update the gate setup.')
-                ranked = self.select_nextest_offer(deployment, prices, request=mode,
-                    lifetime_minutes=ledger.instant(online, 'lifetime_minutes'), root_gib=ledger.instant(online, 'root_gib'),
-                    extra_allowance=conf.decimal(ledger.text(online, 'box_extra_usd')))
+            if starting_trial:
+                ranked = rank_trial_offers(mode)
                 if isinstance(ranked, NoEligibleHanaGpuOffer):
-                    if starting_trial:
-                        raise ValueError(ranked.reason)
-                else:
-                    ranked_offers = ranked
-                    if starting_trial:
-                        cheapest = ranked[0]
-                        online.update(region=cheapest.region, types=[cheapest.instance_type], selected_zone=cheapest.zone)
-                online['ranked_offers'] = [offer.fields() for offer in ranked_offers]
+                    raise ValueError(ranked.reason)
+                ranked_offers = ranked
+                candidate = next_hana_gpu_offer(ranked_offers)
+                if isinstance(candidate, NoEligibleHanaGpuOffer):
+                    raise ValueError(candidate.reason)
+                online.update(region=candidate.region, types=[candidate.instance_type], selected_zone=candidate.zone)
                 save_online_trial(path, online)
+            elif 'ranked_offers' in online:
+                ranked_offers = tuple(EligibleHanaGpuOffer.from_fields(row) for row in ledger.rows(online, 'ranked_offers'))
         while True:
             try:
                 self.run_boxes(folder, deployment, manifest, mode, online, allowed_types)
@@ -2104,6 +2110,11 @@ class GpuTrialWorker:
                 save_online_trial(path, online)
                 if 'stop_at' in online and self.gates.clock() >= ledger.instant(online, 'stop_at'):
                     raise ValueError('The GPU trial reached its stop time before launch') from error
+                if 'ranked_offers' not in online:
+                    ranked = rank_trial_offers(mode, refused_regions)
+                    if not isinstance(ranked, NoEligibleHanaGpuOffer):
+                        ranked_offers = ranked
+                    save_online_trial(path, online)
                 candidate = next_hana_gpu_offer(ranked_offers, excluded_regions=refused_regions, refused_offers=refused_offers)
                 if isinstance(candidate, NoEligibleHanaGpuOffer):
                     if any(offer.code in CAPACITY_REFUSALS for offer in refused_offers):
@@ -2282,8 +2293,14 @@ class GpuTrialWorker:
                 first_error = error
                 raise
             finally:
-                if not self.cleanup(folder) and not launch_failed:
-                    cleanup_error = 'GPU box termination remains unconfirmed; the next box cannot launch'
+                cleanup_error = 'GPU box termination remains unconfirmed; the next box cannot launch'
+                try:
+                    terminated = self.cleanup(folder)
+                except Exception as cleanup_failure:
+                    if first_error is not None:
+                        raise ValueError(f'{first_error}. {cleanup_failure}. {cleanup_error}') from first_error
+                    raise
+                if not terminated and not launch_failed:
                     if first_error is not None:
                         raise ValueError(f'{first_error}. {cleanup_error}') from first_error
                     raise ValueError(cleanup_error)

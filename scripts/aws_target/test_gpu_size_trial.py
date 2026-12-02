@@ -1311,6 +1311,7 @@ class FakeGpuAws:
         self.region = region
         self.now = 1768478400.0
         self.quotas: dict[str, int] = {region: largest_gate_vcpus(tuple(trial.settings().spot_max_usd_per_hour))}
+        self.quota_timeouts: set[str] = set()
         self.missing: set[str] = set()
         self.expensive: set[str] = set()
         self.live_prices: dict[tuple[str, str], Decimal] = {}
@@ -1383,6 +1384,8 @@ class FakeGpuAws:
         reply: dict[str, object]
         if operation == 'get-service-quota':
             self.events[-1] += ':' + region
+            if region in self.quota_timeouts:
+                raise subprocess.TimeoutExpired(arguments, timeout=5)
             reply = {'Quota': {'Value': self.quotas.get(region, 0)}}
         elif operation == 'describe-instance-type-offerings':
             size = arguments[arguments.index('--filters') + 1].split('Values=')[1]
@@ -1958,11 +1961,11 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
 
     def test_hana_resumes_after_a_saved_capacity_refusal(self) -> None:
         region, size = self.fake.region, 'g6.2xlarge'
+        refused_region, unavailable_region = conf.read('cloud_gate').words('spot_candidate_regions')[1:]
         zone_a, zone_b = region + 'a', region + 'b'
         self.add_nextest_zone(zone_b)
         self.fake.zone_prices[region, size] = {zone_a: Decimal('.2'), zone_b: Decimal('.3')}
-        self.fake.launch_errors[region, size, zone_a] = (
-            'An error occurred (InsufficientInstanceCapacity) when calling the RunInstances operation: fixture')
+        refusal = 'An error occurred (InsufficientInstanceCapacity) when calling the RunInstances operation: fixture'
         save = cloud_gate.save
 
         def interrupt_after_refusal(path: Path, fields: dict[str, object]) -> None:
@@ -1970,39 +1973,65 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
             if path.name == 'result.json' and 'InsufficientInstanceCapacity' in fields.values():
                 raise InterruptedError('The fixture stops after saving the refusal')
 
-        for saved_offers, offer_reads in ((True, 0), (False, 1)):
-            with self.subTest(saved_offers=saved_offers):
+        cases = (
+            ('saved offers', True, False, 0),
+            ('older trial with a refusal', False, False, 1),
+            ('older trial with a running box and a result', False, True, 0),
+        )
+        for name, saved_offers, running_box, offer_reads in cases:
+            with self.subTest(case=name):
                 self.fake.objects.clear()
+                self.fake.quota_timeouts.clear()
+                self.fake.launch_errors = {} if running_box else {(region, size, zone_a): refusal}
                 request_start = len(self.fake.launch_requests)
                 booking_start = len(self.book.read_snapshot().gate_reservations)
                 uploads = self.fake.events.count('put-object')
 
                 def restart(folder: Path, deployment: dict[str, object]) -> None:
                     manifest = trial.read_json(folder / 'manifest.json')
-                    with (mock.patch.object(cloud_gate, 'save', new=interrupt_after_refusal),
-                          self.assertRaisesRegex(InterruptedError, 'after saving the refusal')):
-                        self.worker.run_trial(folder, deployment, manifest)
+                    if running_box:
+                        with (mock.patch.object(self.fake, 'unconfirmed', True),
+                              self.assertRaisesRegex(ValueError, 'termination remains unconfirmed')):
+                            self.worker.run_trial(folder, deployment, manifest)
+                        booking, = self.book.read_snapshot().gate_reservations[booking_start:]
+                        self.assertIsInstance(booking.state, ledger.GateRunning)
+                    else:
+                        with (mock.patch.object(cloud_gate, 'save', new=interrupt_after_refusal),
+                              self.assertRaisesRegex(InterruptedError, 'after saving the refusal')):
+                            self.worker.run_trial(folder, deployment, manifest)
                     first, = self.fake.launch_requests[request_start:]
                     self.assertEqual(first[:3], (region, size, zone_a))
                     if not saved_offers:
                         path = folder / 'online.json'
                         online = trial.read_json(path)
                         del online['ranked_offers']
+                        online.update(quota_refused_regions=[refused_region], selected_attempt=first[3])
                         trial.write_json(path, online)
+                        self.fake.quota_timeouts.add(refused_region)
+                        if running_box:
+                            self.fake.quota_timeouts.add(unavailable_region)
                     event_start = len(self.fake.events)
                     trial.GpuTrialWorker(self.worker.gates).execute(folder, deployment)
                     retry_events = self.fake.events[event_start:]
                     self.assertEqual(retry_events.count('describe-instance-type-offerings'), offer_reads)
-                    self.assertEqual(retry_events.count('describe-spot-price-history'), offer_reads + 1)
+                    self.assertEqual(retry_events.count('describe-spot-price-history'), offer_reads + int(not running_box))
+                    self.assertNotIn('get-service-quota:' + refused_region, retry_events)
+                    if running_box:
+                        self.assertFalse(any(event.startswith('get-service-quota:') for event in retry_events))
 
                 with mock.patch.object(self.worker, 'execute', new=restart):
                     code, _, errors = self.nextest_cli((size,), ('--test', 'shader_variants'))
 
                 self.assertEqual(code, 0, errors)
-                self.assertEqual([request[:3] for request in self.fake.launch_requests[request_start:]],
-                                 [(region, size, zone_a), (region, size, zone_b)])
-                refused, launched = self.book.read_snapshot().gate_reservations[booking_start:]
-                self.assertIsInstance(refused.state, ledger.GateAbsent)
+                requests = [request[:3] for request in self.fake.launch_requests[request_start:]]
+                bookings = self.book.read_snapshot().gate_reservations[booking_start:]
+                if running_box:
+                    self.assertEqual(requests, [(region, size, zone_a)])
+                    launched, = bookings
+                else:
+                    self.assertEqual(requests, [(region, size, zone_a), (region, size, zone_b)])
+                    refused, launched = bookings
+                    self.assertIsInstance(refused.state, ledger.GateAbsent)
                 self.assertIsInstance(launched.state, ledger.GateTerminated)
                 self.assertEqual(self.fake.events.count('put-object') - uploads, 3)
 
@@ -2804,9 +2833,16 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
 
     def test_uncertain_termination_prevents_next_launch(self) -> None:
         cleanup_error = 'GPU box termination remains unconfirmed; the next box cannot launch'
+        cleanup_failure = 'Cannot read the fixture launch record'
+        read_json = trial.read_json
         self.fake.unconfirmed = True
-        for name, fail_result in (('result-read', False), ('result-read-failed', True)):
-            with self.subTest(fail_result=fail_result):
+        cases = (
+            ('result-read', False, False),
+            ('result-read-failed', True, False),
+            ('result-read-and-cleanup-failed', True, True),
+        )
+        for name, fail_result, fail_cleanup in cases:
+            with self.subTest(case=name):
                 folder = self.folder.with_name(name)
                 _ = shutil.copytree(self.folder, folder)
                 manifest_path = folder / 'manifest.json'
@@ -2817,7 +2853,13 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
                 booking_start = len(self.book.read_snapshot().gate_reservations)
                 self.fake.fail_result = fail_result
 
+                def read_launch(path: Path) -> dict[str, object]:
+                    if fail_cleanup and path.name == 'launch.json':
+                        raise OSError(cleanup_failure)
+                    return read_json(path)
+
                 with (redirect_stdout(StringIO()),
+                      mock.patch.object(trial, 'read_json', new=read_launch),
                       self.assertRaisesRegex(ValueError, 'termination remains unconfirmed') as raised):
                     self.worker.execute(folder, self.deployment)
 
@@ -2828,6 +2870,8 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
                     self.assertTrue(text.endswith(cleanup_error), text)
                     self.assertIsInstance(raised.exception.__cause__, AwsUnavailable)
                     self.assertEqual(str(raised.exception.__cause__), first_error)
+                    if fail_cleanup:
+                        self.assertEqual(text, f'{first_error}. {cleanup_failure}. {cleanup_error}')
                 else:
                     self.assertEqual(text, cleanup_error)
                 self.assertEqual(trial.read_json(folder / 'run-error.json')['reason'], text)
