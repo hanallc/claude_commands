@@ -30,7 +30,6 @@ const parts = new WeakMap();
 const shown = new Set();
 const uploadsByBox = new WeakMap();
 let pendingUploads = 0;
-document.hasPendingImagePaste = () => pendingUploads > 0;
 function unresolvedUpload(box) {
  const upload = uploadsByBox.get(box);
  return Boolean(upload && (upload.active || upload.failed.length));
