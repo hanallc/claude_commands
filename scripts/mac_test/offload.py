@@ -1455,19 +1455,28 @@ def defer_capture_interrupts(owner: ProcessController) -> Generator[None]:
             _ = signal.signal(number, defer)
         yield
     finally:
-        for number, handler in handlers.items():
-            _ = signal.signal(number, handler)
-        for number, frame in pending:
-            handler = handlers[number]
-            if callable(handler):
+        first_error: BaseException | None = None
+        try:
+            with cancellation.defer_cleanup_signals():
                 try:
-                    handler(number, frame)
-                except BaseException:
-                    owner.stop()
-                    raise
-            else:
-                owner.stop()
-                signal.raise_signal(number)
+                    if pending:
+                        owner.stop()
+                finally:
+                    for number, handler in handlers.items():
+                        _ = signal.signal(number, handler)
+                for number, frame in pending:
+                    handler = handlers[number]
+                    try:
+                        if callable(handler):
+                            handler(number, frame)
+                        else:
+                            signal.raise_signal(number)
+                    except BaseException as error:
+                        if first_error is None:
+                            first_error = error
+        finally:
+            if first_error is not None:
+                raise first_error
 
 
 class ProcessController:
