@@ -1366,12 +1366,12 @@ def _move_cause(move: moves.MoveProgress) -> str:
     return f"by hand · {html.escape(source)}"
 
 
-def _move_result(moved: int, total: int, failed: int, already: int, stopped: int = 0) -> str:
+def _move_result(moved: int, total: int, failed: int, already: int, starting_text: str = "") -> str:
     counts = f"{moved} of {total} moved"
     if moved == total:
         return f'<span class="success bold">{counts}</span>'
     return (f'<span class="bold">{counts}</span>'
-            + (f' · <span class="next-muted">{stopped} stopped</span>' if stopped else "")
+            + (f' · <span class="next-muted">{starting_text}</span>' if starting_text else "")
             + (f' · <span class="error">{failed} failed</span>' if failed else "")
             + (f' · <span class="next-muted">{already} already on target</span>' if already else ""))
 
@@ -1412,18 +1412,20 @@ def _retryable_members(history: Sequence[moves.MoveProgress], reading: accounts.
     return retryable
 
 
-def move_failure_text(kind: moves.MoveFailureKind, member_name: str = "") -> str:
+def move_failure_text(kind: moves.MoveFailureKind, member_name: str = "", *,
+                      source: Literal["retry request", "move row"] = "retry request") -> str:
+    """Give the text for a move row or a failed retry request."""
     match kind:
         case moves.MoveFailureKind.MOVE_IN_PROGRESS:
-            return "Another move is in progress. Try again when it ends."
+            return "Another move is in progress."
         case moves.MoveFailureKind.NO_SAVED_SESSION:
             return f"{member_name} has no saved session."
         case moves.MoveFailureKind.ROW_HELD:
-            return "Another task held its row. Try again when it ends."
+            return "Another task held its row."
         case moves.MoveFailureKind.MOVE_ENDED:
-            return "The move ended before it reached this row. Try again."
+            return "The move ended before it reached this row."
         case moves.MoveFailureKind.OTHER:
-            return "The retry did not start. Try again."
+            return "The retry did not start. Try again." if source == "retry request" else ""
 
 
 def _move_failure(move: moves.MoveProgress, member: moves.MoveMember,
@@ -1437,8 +1439,9 @@ def _move_failure(move: moves.MoveProgress, member: moves.MoveMember,
     if (move.batch_id, member.reference) in retryable:
         retry = (f' <button type="button" data-retry-move="{html.escape(move.batch_id, quote=True)}"'
                  + f' data-move-member="{html.escape(member.reference, quote=True)}">Move {name} again</button>')
-    text = html.escape(move_failure_text(failure.failure_kind, member.name))
-    return f'<p class="mv-line mv-fault"><span class="error">{message}</span> {text}{stopped}{retry}</p>'
+    detail = move_failure_text(failure.failure_kind, member.name, source="move row")
+    text = f" {html.escape(detail)}" if detail else ""
+    return f'<p class="mv-line mv-fault"><span class="error">{message}</span>{text}{stopped}{retry}</p>'
 
 
 def _move_members(move: moves.MoveProgress) -> str:
@@ -1520,9 +1523,10 @@ def _move_current(move: moves.MoveProgress, now: datetime, zone: tzinfo, wait_se
         segments = (("done", len(moved)), ("stopped", len(starting)), ("now", len(stopping)), ("failed", len(failed)))
         bar = "".join(f'<span class="mv-{state}" style="width:{count / total:.3%}"></span>'
                       for state, count in segments if count)
-        label = f"{len(moved)} of {total} moved" + (f", {len(starting)} stopped" if starting else "")
+        starting_text = f"{len(starting)} {'starts' if len(starting) == 1 else 'start'}" if starting else ""
+        label = f"{len(moved)} of {total} moved" + (f", {starting_text}" if starting_text else "")
         lines.extend((f'<div class="mv-bar" role="img" aria-label="{label}">{bar}</div>',
-                      f'<p class="mv-line">{_move_result(len(moved), total, len(failed), len(already), len(starting))}'
+                      f'<p class="mv-line">{_move_result(len(moved), total, len(failed), len(already), starting_text)}'
                       + f'<span class="next-muted"> · {timing}</span></p>'))
     else:
         lines.append(f'<p class="mv-line"><span class="next-muted">{timing}</span></p>')
@@ -1817,7 +1821,7 @@ color:var(--filter-selected-ink);font:inherit;font-weight:600;cursor:pointer}
 .mv-card summary{width:fit-content;margin-left:-6px;padding:2px 6px;border-radius:4px;font-weight:700;cursor:pointer}
 .mv-card :focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 .mv-units summary{font-size:.93rem}
-#accounts-moves-dialog{--column-gap:1.125rem;--table-font-size:.86rem;width:min(943px,calc(100vw - 32px))}
+#accounts-moves-dialog{--column-gap:1.125rem;--table-font-size:.86rem;width:max-content;max-width:calc(100vw - 32px)}
 #accounts-faults-dialog{width:min(1040px,calc(100vw - 32px))}
 .mv-clear-all{display:flex;justify-content:flex-end;margin:0 0 8px}
 .mv-clear{padding:5px 12px;border-radius:8px;background:var(--card);color:var(--ink);border:1px solid var(--line);
@@ -1828,7 +1832,8 @@ font:13px/18px system-ui,sans-serif;cursor:pointer}
 #accounts-faults-dialog td:first-child{white-space:normal;min-width:24ch}
 #accounts-faults-dialog a{color:var(--accent)}
 .fault-note{margin:12px 0 0;font-size:.93rem}
-[data-moves-history] .mv-line{white-space:normal;min-width:16ch}
+[data-moves-history] td:nth-child(3),[data-moves-history] .mv-line{white-space:normal;overflow-wrap:anywhere;min-width:16ch}
+[data-moves-history] td:nth-child(4){width:100%}
 .card{--column-gap:1.125rem;--table-font-size:.86rem;width:fit-content;max-width:100%;padding-right:var(--column-gap)}
 .lg-card,.github-unlock-card{box-sizing:border-box;width:895px;max-width:100%}
 .lg-heading{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:4px}

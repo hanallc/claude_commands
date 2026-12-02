@@ -761,8 +761,21 @@ class MoveResume:
     process: sessions.LiveSessionProcess | ResumeProcessUnproved = _RESUME_PROCESS_UNPROVED
 
 
+class ReportMoveFailureNow:
+    """Report the failure without waiting for a move lock."""
+
+
+@dataclass(frozen=True)
+class DeferredUnitMoveFailure:
+    """Report this unit's failure after the move releases its row lock."""
+
+    name: str
+
+
 _move_resume: ContextVar[MoveResume | ResumeOutsideMove] = ContextVar("move_resume", default=ResumeOutsideMove())
-_report_move_failure: ContextVar[bool] = ContextVar("report_move_failure", default=True)
+_REPORT_MOVE_FAILURE_NOW = ReportMoveFailureNow()
+_move_failure_reporting: ContextVar[ReportMoveFailureNow | DeferredUnitMoveFailure] = ContextVar(
+    "move_failure_reporting", default=_REPORT_MOVE_FAILURE_NOW)
 # A user command checks a held row again after this time. A poll is necessary: flock has no timeout, and the
 # wait also watches the restart activity lock.
 _ROW_POLL_SECONDS = 0.2
@@ -2585,10 +2598,10 @@ def send_restart_failure(identity: str, notice: RestartFailureNotice) -> bool:
 def _early_exit(identity: str, pane: str, account: str, elapsed: float, *, requester: str = "",
                 why: str = "", failure: str = "", generation: str = "") -> str:
     """Build one actionable outcome for the showrunner, user push and stay log."""
+    reporting = _move_failure_reporting.get()
+    if isinstance(reporting, DeferredUnitMoveFailure):
+        return failure or f"{reporting.name} stopped {elapsed:.1f} s after its move to {account}"
     from scripts.production import showrunners, staff_sources
-    if not _report_move_failure.get():
-        # A move reports a unit's failed start once, after its row lock closes.
-        return failure or f"{identity} stopped {elapsed:.1f} s after its move to {account}"
     from scripts.accounts import unit_watchdog
 
     try:
@@ -3915,19 +3928,19 @@ def _move_now(selected: list[str], target: str, *, why: str, requester: str,
 
         client = herdr.Herdr(herdr.shared_session())
 
-        units = {session for session, plan in plans.items()
+        units = {session: DeferredUnitMoveFailure(admitted_record.qualified_name(row)) for session, plan in plans.items()
                  if (row := plan.member.staff_row(admitted_record)) is not None and row.kind == "unit"}
 
-        def resume_stopped(identity: str, unit: bool) -> ResumeResult:
-            # A unit's failed start is reported after its row lock closes, so the watchdog can restart it.
-            token = _report_move_failure.set(not unit)
+        def resume_stopped(identity: str, reporting: ReportMoveFailureNow | DeferredUnitMoveFailure) -> ResumeResult:
+            token = _move_failure_reporting.set(reporting)
             try:
                 with worker_panes.use_checked_resume_policies(worker_policies):
                     return _resume_move(identity, target, requester, why, began, client, move_deadline)
             finally:
-                _report_move_failure.reset(token)
+                _move_failure_reporting.reset(token)
 
-        resumes = {pool.submit(resume_stopped, result.session_id, selected[index] in units): (index, result.session_id)
+        resumes = {pool.submit(resume_stopped, result.session_id, units.get(selected[index], _REPORT_MOVE_FAILURE_NOW)):
+                   (index, result.session_id)
                    for index, result in enumerate(stopped) if isinstance(result, (Stopped, NotRunning))}
         down: list[ResumePending] = []
         outcomes: dict[int, ClaudeUp | StopFailed | SessionNotFound | ResumePending] = {}

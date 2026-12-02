@@ -23,7 +23,9 @@ from scripts.accounts import role_map, worker_names
 from scripts.agents.stop_results import MoveHandedOff, StopFailed
 from scripts.lib import file_lock, process_start
 from scripts.lib.atomic_file import write_text_atomic
+from scripts.message import session_records
 from scripts.production import staff
+from scripts.whoami import account
 
 if TYPE_CHECKING:
     from scripts.whoami.account import ResolvedHistoryLabel, HistoricalAccountUnresolved
@@ -233,7 +235,7 @@ class MemberMoved:
     elapsed: timedelta
     recovered_holder: str = ""
     target: MoveDestination = field(default_factory=MoveDestinationUnselected)
-    # The move skipped the held row; the row started on the target later. Only a read sets it.
+    # The staff record shows a later start on the target.
     later: bool = False
 
 
@@ -452,7 +454,7 @@ def _progress_member(value: object, target: MoveDestination) -> MoveMemberProgre
     ended, duration = _progress_time(fields.get("ended")), timedelta(seconds=elapsed)
     if state == "moved" and isinstance(holder := fields.get("recovered_holder", ""), str):
         return MoveMemberProgress(member, MemberMoved(ended, duration, "task" if holder == "operation" else holder,
-                                                       destination), kind)
+                                                       destination, later=fields.get("later") is True), kind)
     if state == "already on target" and isinstance(destination, str):
         return MoveMemberProgress(member, MemberAlreadyOnTarget(ended, duration, destination), kind)
     if state == "failed" and isinstance(reason := fields.get("reason"), str):
@@ -475,7 +477,8 @@ def _encode_member(row: MoveMemberProgress) -> dict[str, object]:
             {"stopped": True} if state.stopped else {})
     fields |= {"ended": state.ended.isoformat(), "elapsed": state.elapsed.total_seconds()}
     if isinstance(state, MemberMoved):
-        return fields | {"state": "moved", "recovered_holder": state.recovered_holder}
+        return fields | {"state": "moved", "recovered_holder": state.recovered_holder} | (
+            {"later": True} if state.later else {})
     if isinstance(state, MemberAlreadyOnTarget):
         return fields | {"state": "already on target"}
     return fields | {"state": "failed", "reason": move_failure_reason(state.reason),
@@ -512,16 +515,14 @@ def read_tracked_move(batch_id: str) -> TrackedMove:
                        else "auto" if origin is MoveInitiator.AUTOMATIC else "by hand")
     progress = MoveProgress(batch_id, group, target, reason, origin, _progress_time(fields.get("started")), rows, cause)
     updated = _progress_time(fields.get("updated"))
-    ended = fields.get("ended", updated.isoformat() if not progress.active else None)
+    ended = fields.get("ended")
     return TrackedMove(progress, ClaimOwner(pid, start), updated,
                        _progress_time(ended) if ended is not None else MoveNotEnded())
 
 
-def write_move_progress(record: TrackedMove) -> None:
+def _write_move_progress(record: TrackedMove, path: Path) -> None:
     progress, owner = record.progress, record.owner
     origin = progress.initiator
-    path = _progress_path(progress.batch_id)
-    path.parent.mkdir(parents=True, exist_ok=True)
     fields = {"group": progress.group, "target": progress.target if isinstance(progress.target, str) else None,
               "reason": _progress_reason(progress.reason, origin), "cause": progress.cause,
               "initiator": "session" if isinstance(origin, HandMoveSession) else origin.value,
@@ -530,6 +531,13 @@ def write_move_progress(record: TrackedMove) -> None:
               "ended": record.ended.isoformat() if isinstance(record.ended, datetime) else None,
               "pid": owner.pid, "start": owner.start, "members": [_encode_member(row) for row in progress.members]}
     write_text_atomic(path, json.dumps(fields), new_file_mode=0o600)
+
+
+def write_move_progress(record: TrackedMove) -> None:
+    path = _progress_path(record.progress.batch_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with file_lock.exclusive(path.parent / ".lock"):
+        _write_move_progress(record, path)
 
 
 def finish_move_progress(record: TrackedMove) -> None:
@@ -545,22 +553,25 @@ def clear_moves(batch_id: str | None) -> int:
     """Remove one ended move, or all ended moves when batch_id is None; give the count removed."""
     directory = _progress_folder()
     paths = [_progress_path(batch_id)] if batch_id is not None else sorted(directory.glob("*.json"))
+    if not directory.is_dir():
+        return 0
     removed = 0
-    for path in paths:
-        try:
-            progress = visible_move_progress(read_tracked_move(path.stem))
-        except FileNotFoundError:
-            continue
-        except (OSError, ValueError):
-            if batch_id is not None:
-                raise
-            continue
-        if progress.active:
-            if batch_id is not None:
-                raise ActiveMoveNotCleared("A running move cannot be cleared.")
-            continue
-        path.unlink(missing_ok=True)
-        removed += 1
+    with file_lock.exclusive(directory / ".lock"):
+        for path in paths:
+            try:
+                progress = visible_move_progress(read_tracked_move(path.stem))
+            except FileNotFoundError:
+                continue
+            except (OSError, ValueError):
+                if batch_id is not None:
+                    raise
+                continue
+            if progress.active:
+                if batch_id is not None:
+                    raise ActiveMoveNotCleared("A running move cannot be cleared.")
+                continue
+            path.unlink(missing_ok=True)
+            removed += 1
     return removed
 
 
@@ -606,13 +617,13 @@ def _unfinished_row(row: MoveMemberProgress) -> bool:
             and row.state.failure_kind in _SETTLED_LATER)
 
 
-def _staff_accounts() -> dict[str, str]:
-    """The account that each staff row last started on, by staff id."""
+def _move_staff() -> dict[str, staff.StaffRow]:
+    """Read the current session and last account of each staff member."""
     try:
         rows = staff.initial_snapshot().rows
     except (OSError, ValueError, staff.StaffRefused):
         return {}
-    return {str(row.id): row.home.path.name.removeprefix(".") for row in rows if isinstance(row.home, staff.SessionHome)}
+    return {str(row.id): row for row in rows}
 
 
 def _settle_held_rows(progress: MoveProgress, accounts: dict[str, str]) -> MoveProgress:
@@ -626,17 +637,104 @@ def _settle_held_rows(progress: MoveProgress, accounts: dict[str, str]) -> MoveP
     return replace(progress, members=tuple(members))
 
 
+@dataclass(frozen=True)
+class ClaudeMoveTarget:
+    """The native session and destination folder that can confirm a failed move."""
+
+    identity: str
+    directory: Path
+
+
+def _failed_claude_targets(progress: MoveProgress, owners: dict[str, staff.StaffRow]) -> dict[str, ClaudeMoveTarget]:
+    from scripts.accounts import accounts
+
+    targets: dict[str, ClaudeMoveTarget] = {}
+    for row in progress.members:
+        state = row.state
+        if (row.kind is MoveMemberKind.REQUEST or not isinstance(state, MemberMoveFailed)
+                or not isinstance(state.target, str) or not state.target.startswith("claude")):
+            continue
+        reference = row.member.reference
+        identity = reference
+        if row.kind is MoveMemberKind.STAFF:
+            owner = owners.get(reference)
+            if owner is None:
+                continue
+            identity = str(owner.current_session)
+        if _is_native_session_id(identity):
+            targets[reference] = ClaudeMoveTarget(identity, accounts.account_dir(state.target))
+    return targets
+
+
+def _live_claude_targets(wanted: set[ClaudeMoveTarget]) -> set[ClaudeMoveTarget]:
+    """Prove each selected session's process generation and account."""
+    identities = {target.identity for target in wanted}
+    try:
+        registry = session_records.read_registry()
+    except (OSError, ValueError):
+        return set()
+    found: set[ClaudeMoveTarget] = set()
+    for observation in registry.entries:
+        row = observation.record
+        identity, pid, started = row["sessionId"], row["pid"], row.get("procStart", "")
+        if identity not in identities or not started or not session_records.running_session(row):
+            continue
+        setting = account.process_config_dir(pid)
+        if isinstance(setting, account.ConfiguredClaudeFolder) and session_records.process_start(pid) == started:
+            target = ClaudeMoveTarget(identity, setting.path)
+            if target in wanted:
+                found.add(target)
+    return found
+
+
+def _save_recovered_members(original: TrackedMove, recovered: MoveProgress) -> None:
+    """Preserve newer writes and leave a cleared record absent."""
+    path = _progress_path(original.progress.batch_id)
+    try:
+        with file_lock.exclusive(path.parent / ".lock"):
+            if read_tracked_move(path.stem) == original:
+                _write_move_progress(replace(original, progress=recovered), path)
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError) as error:
+        print(f"moves: {path.stem}: could not save live move results ({type(error).__name__})", file=sys.stderr)
+
+
 def read_move_progress() -> tuple[MoveProgress, ...]:
     directory = _progress_folder()
-    records: list[MoveProgress] = []
+    tracked: list[TrackedMove] = []
     for path in directory.glob("*.json"):
         try:
-            records.append(visible_move_progress(read_tracked_move(path.stem)))
+            tracked.append(read_tracked_move(path.stem))
         except (OSError, ValueError):
             continue
+    records = [visible_move_progress(record) for record in tracked]
+    owners = (_move_staff() if any(row.kind is MoveMemberKind.STAFF and isinstance(row.state, MemberMoveFailed)
+                                  for record in records for row in record.members) else {})
+    targets: list[dict[str, ClaudeMoveTarget]] = []
+    for original, progress in zip(tracked, records):
+        candidates = _failed_claude_targets(progress, owners) if not progress.active else {}
+        if (candidates and isinstance(original.ended, MoveNotEnded)
+                and _claim_owner_is_live(original.owner)):
+            candidates = {}
+        targets.append(candidates)
+    wanted = {target for batch in targets for target in batch.values()}
+    live: set[ClaudeMoveTarget] = _live_claude_targets(wanted) if wanted else set()
+    for index, (original, progress, batch) in enumerate(zip(tracked, records, targets)):
+        if not batch:
+            continue
+        members = tuple(
+            replace(row, state=MemberMoved(state.ended, state.elapsed, target=state.target, later=_unfinished_row(row)))
+            if isinstance(state := row.state, MemberMoveFailed) and batch.get(row.member.reference) in live
+            else row for row in progress.members)
+        if members != progress.members:
+            recovered = replace(progress, members=members)
+            records[index] = recovered
+            _save_recovered_members(original, recovered)
     if any(_unfinished_row(row) for record in records for row in record.members):
-        accounts = _staff_accounts()
-        records = [_settle_held_rows(record, accounts) for record in records]
+        homes = {identity: row.home.path.name.removeprefix(".") for identity, row in owners.items()
+                 if isinstance(row.home, staff.SessionHome)}
+        records = [_settle_held_rows(record, homes) for record in records]
     return tuple(sorted(records, key=lambda move: (move.started, move.batch_id), reverse=True))
 
 

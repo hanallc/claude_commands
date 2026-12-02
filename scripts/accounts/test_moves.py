@@ -204,9 +204,9 @@ class MoveRegistryTests(unittest.TestCase):
         _ = self.enterContext(patch.object(session_records, "process_start", return_value="generation"))
         _ = self.enterContext(patch.object(os, "kill"))
 
-    def register(self, pid: int, identity: str) -> Path:
+    def register(self, pid: int, identity: str, *, started: str = "generation") -> Path:
         path = self.directory / f"{pid}.json"
-        _ = path.write_text(json.dumps({"pid": pid, "sessionId": identity, "procStart": "generation",
+        _ = path.write_text(json.dumps({"pid": pid, "sessionId": identity, "procStart": started,
                                         "name": "fixture", "messagingSocketPath": "", "updatedAt": 1}))
         return path
 
@@ -442,6 +442,51 @@ class MoveRegistryTests(unittest.TestCase):
                                       session_records.SessionLivenessUnknown)
                 self.assertIsInstance(session_records.session_liveness(self.identity),
                                       session_records.SessionLivenessUnknown)
+
+    def test_a_proved_target_repairs_a_saved_failure(self) -> None:
+        now = datetime(2026, 12, 2, tzinfo=timezone.utc)
+        failure = moves.MemberMoveFailed(now, timedelta(seconds=1), "session registry unreadable", "claude6")
+        owner = staff.StaffRow(staff.StaffId(fixture_runtime_id("moved unit")), "unit", "fixture", staff.StaffRoot(),
+                               current_session=staff.native_id(self.identity), unit_type=staff.UnitDetails("direct"))
+        cases = (
+            (456, self.identity, ".claude6", "generation", True),
+            (457, fixture_runtime_id("on the source"), ".claude4", "generation", False),
+            (458, fixture_runtime_id("reused pid"), ".claude6", "old generation", False),
+            (459, fixture_runtime_id("moved native session"), ".claude6", "generation", True),
+            (460, fixture_runtime_id("different folder"), "example/.claude6", "generation", False),
+        )
+        members: list[moves.MoveMemberProgress] = []
+        expected: list[moves.MoveMemberState] = []
+        homes: dict[int, Path] = {}
+        for pid, identity, directory, started, recovered in cases:
+            reference, kind = ((owner.id, moves.MoveMemberKind.STAFF) if identity == owner.current_session
+                               else (identity, moves.MoveMemberKind.NATIVE))
+            members.append(moves.MoveMemberProgress(moves.MoveMember(reference, Path(directory).name[1:]), failure, kind))
+            expected.append(moves.MemberMoved(now, failure.elapsed, target="claude6") if recovered else failure)
+            homes[pid] = self.home / directory
+            _ = self.register(pid, identity, started=started)
+        move = moves.MoveProgress("b" * 32, "units", "claude6", "", moves.MoveInitiator.HAND, now, tuple(members))
+        tracked = moves.TrackedMove(move, moves.ClaimOwner(21, "move process"), now)
+
+        def configured(pid: int) -> account.ConfiguredClaudeFolder:
+            return account.ConfiguredClaudeFolder(homes[pid])
+
+        for ended, writer, recovers in (
+                (False, process_probe.Started("move process"), False),
+                (False, process_probe.Unreadable("writer status unreadable"), False),
+                (True, process_probe.Started("move process"), True),
+                (False, process_probe.Gone(), True)):
+            with (self.subTest(ended=ended, writer=writer),
+                  patch.object(process_probe, "process_start", return_value=writer),
+                  patch.object(account, "process_config_dir", side_effect=configured),
+                  patch.object(staff, "initial_snapshot", return_value=staff.StaffSnapshot((owner,)))):
+                if ended:
+                    moves.finish_move_progress(tracked)
+                else:
+                    moves.write_move_progress(tracked)
+                visible, = moves.read_move_progress()
+                self.assertEqual(moves.read_tracked_move(move.batch_id).progress, visible)
+                self.assertEqual([row.state for row in visible.members], expected if recovers else [failure] * len(members))
 
 
 class MoveJournalTests(unittest.TestCase):
