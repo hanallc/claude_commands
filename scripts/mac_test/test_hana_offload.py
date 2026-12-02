@@ -482,7 +482,7 @@ route_test
         else:
             self.assertIsInstance(self.controller.hana_settlement, offload.NoHanaSettlement)
         self.assertEqual(self.fixture.objects.envelopes, [])
-        self.assertEqual(placement.retry_decision(self.fixture.assignment.destination, sent.outcome, 1000),
+        self.assertEqual(placement.retry_decision(self.fixture.assignment.destination, sent.outcome, 1000, 180),
                          placement.DoNotRetry(reason))
         result_path = self.root / 'result'
         with (mock.patch.dict(os.environ, {'BUILDLOG_PINNED_TARGET': self.request.target}),

@@ -664,27 +664,35 @@ class NotifierTests(unittest.TestCase):
         _ = self.successful("remove", "example")
         self.assertEqual(self.run_cli("status", "example").returncode, 1)
 
-    def test_health_fails_after_two_failed_runs(self) -> None:
-        _ = self.successful("new", "example", "--every", "1", "--run", "/bin/sh -c 'exit 3'")
+    def test_health_reports_the_first_failed_tick_without_sending(self) -> None:
+        _ = self.successful("new", "example", "--every", "1", "--run", "/bin/sh -c 'exit 7'")
         _ = self.successful("tick")
         fire_log = self.state_dir / "example" / "fire.log"
         _ = fire_log.write_text("earlier | run exit 3\nlater | run timeout\n")
-        _ = self.successful("fire", "example")
         self.assertEqual(self.successful("health", "example").strip(), "ok")
-        _ = self.successful("new", "example", "--every", "1", "--run", "/bin/sh -c 'exit 7'")
-        _ = self.successful("fire", "example")
-        failing = self.run_cli("health", "example")
-        self.assertEqual(failing.returncode, 1)
-        self.assertEqual(failing.stdout.strip(), "failing: last two runs exit 3, exit 7")
+        for code, minute in ((7, 1), (9, 2)):
+            with self.subTest(code=code):
+                now = MINUTE + minute * 60
+                _ = self.successful("new", "example", "--every", "1", "--run", f"/bin/sh -c 'exit {code}'", now=now)
+                _ = self.successful("tick", now=now)
+                _ = self.wait_for_text(fire_log, f"run result exit {code}")
+                self.assertFalse(self.send_args.exists())
+                failing = self.run_cli("health", "example", now=now)
+                self.assertEqual(failing.returncode, 1)
+                self.assertEqual(failing.stdout.strip(), f"failing: last run exit {code}")
+                self.assertFalse(self.send_args.exists())
 
-    def test_health_is_ok_after_a_success_between_failed_runs(self) -> None:
-        for code in (3, 0, 7):
-            _ = self.successful("new", "example", "--every", "1", "--run", f"/bin/sh -c 'exit {code}'")
-            _ = self.successful("fire", "example")
+    def test_health_recovers_after_a_successful_run(self) -> None:
         _ = self.successful("tick")
+        for code in (3, 0, 7):
+            with self.subTest(code=code):
+                _ = self.successful("new", "example", "--every", "1", "--run", f"/bin/sh -c 'exit {code}'")
+                _ = self.successful("fire", "example")
+                health = self.run_cli("health", "example")
+                self.assertEqual(health.returncode, 1 if code else 0)
+                self.assertEqual(health.stdout.strip(), f"failing: last run exit {code}" if code else "ok")
         self.assertEqual([line.rsplit(" | ", 1)[-1] for line in self.lines()],
                          ["run result exit 3", "run result exit 0", "run result exit 7"])
-        self.assertEqual(self.successful("health", "example").strip(), "ok")
 
     def test_run_only_tick_logs_success_without_sending(self) -> None:
         output = self.root / "runs"
@@ -702,22 +710,18 @@ class NotifierTests(unittest.TestCase):
         _ = self.successful("tick", now=MINUTE + 120)
         self.assertEqual(self.wait_for_text(output, "runrun"), "runrun")
 
-    def test_run_only_timeout_counts_as_a_failed_run_in_health(self) -> None:
-        _ = self.successful("new", "example", "--every", "1", "--run", "/bin/sh -c 'exit 7'")
-        _ = self.successful("tick", now=MINUTE + 60)
-        _ = self.wait_for_text(self.state_dir / "example" / "fire.log", "run result exit 7")
-        self.assertFalse(self.send_args.exists())
+    def test_health_fails_after_one_run_timeout(self) -> None:
         slow = self.root / "slow-run"
         blocked = self.root / "run-blocked"
         os.mkfifo(blocked)
         _ = slow.write_text(f"#!/bin/sh\nprintf '%s\\n' \"$$\" >> {self.blocked_pids}\nexec /bin/cat < {blocked}\n")
         slow.chmod(0o755)
         _ = self.successful("new", "example", "--every", "1", "--run", str(slow), "--timeout", "1")
-        _ = self.successful("tick", now=MINUTE + 120)
+        _ = self.successful("tick", now=MINUTE + 60)
         _ = self.wait_for_text(self.state_dir / "example" / "fire.log", "run result timeout")
-        failing = self.run_cli("health", "example", now=MINUTE + 120)
+        failing = self.run_cli("health", "example", now=MINUTE + 60)
         self.assertEqual(failing.returncode, 1)
-        self.assertEqual(failing.stdout.strip(), "failing: last two runs exit 7, timeout")
+        self.assertEqual(failing.stdout.strip(), "failing: last run timeout")
         self.assertFalse(self.send_args.exists())
 
     def test_run_marker_wait_reports_an_exited_child(self) -> None:

@@ -18,7 +18,7 @@ from typing import cast, override
 from unittest import mock
 
 from scripts.agents.remote import local_machine
-from scripts.lib import build_copies, build_folders, conf, removal_guard
+from scripts.lib import build_copies, build_folders, conf, finished_output, removal_guard
 from scripts.lib.build_copies_test_support import private_copy_config
 from scripts.lib.git_test_support import commit_repository
 from scripts.lib.removal_bwrap_test_support import LINUX_CHECKOUT, RemovalSandbox
@@ -68,7 +68,7 @@ class FinishedFolderTests(unittest.TestCase):
         text = io.StringIO()
         read = (mock.patch.object(removal_guard, "read", side_effect=guard) if isinstance(guard, Exception)
                 else mock.patch.object(removal_guard, "read", return_value=guard))
-        with read, mock.patch.object(sweep, "assess_whole_folder", self.assess), redirect_stdout(text):
+        with read, mock.patch.object(finished_output, "assess_whole_folder", self.assess), redirect_stdout(text):
             self.assertEqual(sweep.sweep_unused_folders(False, now=time.time(), lint_settings=conf.read("lint")), 0)
         return text.getvalue()
 
@@ -80,7 +80,7 @@ class FinishedFolderTests(unittest.TestCase):
             _ = output(self.build, name, repo=repo, unit=unit)
         (self.build / "proof" / "unit" / "link").symlink_to(gone)
         _ = self.sweep()
-        self.assertEqual(self.assessed, [(gone, sweep.FINISHED_REASON)])
+        self.assertEqual(self.assessed, [(gone, finished_output.FINISHED_REASON)])
 
     def test_a_repository_without_a_worktree_folder_assesses_nothing(self) -> None:
         _ = output(self.build, "gone")
@@ -469,7 +469,7 @@ class FinishedFolderProofTests(unittest.TestCase):
         lists = list(sandbox.host_path(sandbox.home / removal_guard.LIST_DIRECTORY).glob("*.jsonl"))
         self.assertEqual(len(lists), 1, printed)
         rows = [removal_guard.ListedEntry.parse(line) for line in lists[0].read_text().splitlines()]
-        self.assertEqual([(row.path, row.reason) for row in rows], [(PRIVATE / "gone", sweep.FINISHED_REASON)])
+        self.assertEqual([(row.path, row.reason) for row in rows], [(PRIVATE / "gone", finished_output.FINISHED_REASON)])
         self.assertTrue(rows[0].fingerprint)
         self.assertEqual(keep.read_text(), CANARY)
         self.assertEqual(sandbox.outside.read_bytes(), outside)

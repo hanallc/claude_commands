@@ -5,7 +5,7 @@ from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime
-from enum import StrEnum
+from enum import Enum, StrEnum
 from functools import lru_cache
 from importlib import import_module
 import json
@@ -51,6 +51,11 @@ SourceFailureFiler = Callable[[str, str], None]
 """File one Bug for a source label and its failure reason."""
 
 
+class SourceFailureReport(Enum):
+    NOTICE_ONLY = 'show and log a notice'
+    FILE_BUG = 'show and log a notice and file a Bug'
+
+
 class ReviewSourceStamps(record_store.DerivedSources):
     """Record each source and its parent before a snapshot reads them."""
     def __init__(self, failure_filer: SourceFailureFiler | None = None) -> None:
@@ -78,7 +83,8 @@ class ReviewSourceStamps(record_store.DerivedSources):
                 elif path.suffix == '.md' and path.is_file():
                     yield path
 
-    def skipped(self, path: Path, entry: str, error: Exception) -> None:
+    def skipped(self, path: Path, entry: str, error: Exception, *,
+                report: SourceFailureReport = SourceFailureReport.FILE_BUG) -> None:
         if path not in self.before_read:
             self.append(path)
         # The path names the file, so the last key part names the record in every reader.
@@ -91,7 +97,7 @@ class ReviewSourceStamps(record_store.DerivedSources):
             # One Git fault reaches each document in the repository, so the report names the repository once.
             label = str(error.repository)
             reason = utf8_display(f'Could not read the Git history in {label}: {error.detail}')
-        if self.failure_filer is None:
+        if self.failure_filer is None or report is SourceFailureReport.NOTICE_ONLY:
             return
         try:
             self.failure_filer(label, reason)
@@ -123,8 +129,9 @@ class LinkedReviewSourceStamps(ReviewSourceStamps):
         self.retry_without_stamps: bool = False
 
     @override
-    def skipped(self, path: Path, entry: str, error: Exception, *, retry: bool = True) -> None:
-        super().skipped(path, entry, error)
+    def skipped(self, path: Path, entry: str, error: Exception, *,
+                report: SourceFailureReport = SourceFailureReport.FILE_BUG, retry: bool = True) -> None:
+        super().skipped(path, entry, error, report=report)
         self.retry_without_stamps |= retry
 
 

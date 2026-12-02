@@ -3481,8 +3481,10 @@ the_list.fire_scheduled(timedelta(minutes=2))
             _ = the_list.file_change_verdict_report(plain.id, "runner/C12", "Check the gap.", title=plain.title)
         rows = the_list.handoff_list_records({"runner/C12"})
         self.assertEqual([row.item.id for row in rows], [plain.id], "an unrecorded write must cause a rebuild")
-        scanned = json.dumps(the_list._scanned_handoff_index(), ensure_ascii=False, indent=1,  # pyright: ignore[reportPrivateUsage]
-                             sort_keys=True) + "\n"
+        report_read_error = Mock()
+        scan = the_list._scanned_handoff_index(on_read_error=report_read_error)  # pyright: ignore[reportPrivateUsage]
+        report_read_error.assert_not_called()
+        scanned = json.dumps(scan, ensure_ascii=False, indent=1, sort_keys=True) + "\n"
         self.assertEqual(index.read_text(encoding="utf-8"), scanned)
         index.unlink()
         self.assertEqual([row.item.id for row in the_list.handoff_list_records({"runner/C11", "runner/C12"})],
@@ -3495,12 +3497,13 @@ the_list.fire_scheduled(timedelta(minutes=2))
         held = self.add("Report item")
         _ = the_list.file_change_verdict_report(held.id, "runner/C11", "Check the margin.", title=held.title)
         error = the_list.ListError("damaged row")
-        reported: list[tuple[Path, Exception]] = []
+        reported: list[tuple[Path, Exception, the_list.SavedHandoffMatch]] = []
         with (patch.object(the_list, "load", side_effect=error), redirect_stderr(io.StringIO()) as printed):
-            rows = the_list.handoff_list_records({"runner/C11"},
-                                                 on_read_error=lambda path, failure: reported.append((path, failure)))
+            rows = the_list.handoff_list_records(
+                {"runner/C11"}, on_read_error=lambda path, failure, match: reported.append((path, failure, match)))
         self.assertEqual(rows, [])
-        self.assertEqual(reported, [(the_list.folder(MORTY.id) / f"{held.id}.md", error)])
+        self.assertEqual(reported, [(the_list.folder(MORTY.id) / f"{held.id}.md", error,
+                                     the_list.SavedHandoffMatch.KNOWN)])
         self.assertEqual(printed.getvalue(), f"List item {MORTY.id}/{held.id}: damaged row\n")
 
     def test_previous_reader_loads_the_exact_change_verdict_words(self) -> None:
