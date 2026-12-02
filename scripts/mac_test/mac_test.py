@@ -286,7 +286,7 @@ class MacTestConfig:
     connect_timeout_s: float = 6.0
     claim_idle_minutes: float = 15.0
     claim_poll_seconds: float = 60.0
-    kept_fence_end_minutes: float = 30.0
+    kept_run_cleanup_minutes: float = 30.0
 
 
 @dataclass(frozen=True)
@@ -431,7 +431,7 @@ def read_config(target: str = "") -> MacTestConfig:
         connect_timeout_s=config.number("connect_timeout_s"),
         claim_idle_minutes=config.number("claim_idle_minutes"),
         claim_poll_seconds=config.number("claim_poll_seconds"),
-        kept_fence_end_minutes=config.number("kept_fence_end_minutes"),
+        kept_run_cleanup_minutes=config.number("kept_run_cleanup_minutes"),
     )
 
 
@@ -1954,7 +1954,7 @@ def end_kept_fence_holders(paths: StatePaths, config: MacTestConfig, path: Path,
         _ = holds.first_seen.pop(owner, None)
         return
     first_seen = holds.first_seen.setdefault(owner, now)
-    if now - first_seen < timedelta(minutes=config.kept_fence_end_minutes):
+    if now - first_seen < timedelta(minutes=config.kept_run_cleanup_minutes):
         return
     from scripts.mac_test import eligibility, offload
 

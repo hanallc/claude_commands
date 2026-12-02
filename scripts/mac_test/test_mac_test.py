@@ -3757,7 +3757,7 @@ fi
         fence.parent.mkdir(parents=True)
         fence.touch()
         _ = write_config_fixture(self.root / "mac_test.conf",
-                                  "host=config-mac\nclaim_idle_minutes=15\nclaim_poll_seconds=60\nkept_fence_end_minutes=30\n")
+                                  "host=config-mac\nclaim_idle_minutes=15\nclaim_poll_seconds=60\nkept_run_cleanup_minutes=30\n")
         orphan = self.start_orphan_fence_holder(fence)
         times = [self.now, self.now + timedelta(minutes=31), self.now + timedelta(minutes=32)]
 
