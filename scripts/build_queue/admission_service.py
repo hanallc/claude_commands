@@ -5302,7 +5302,7 @@ class AdmissionServer:
         if profile.step == "build":
             shape = build_shape(list(request.argv)).key
         elif profile.step in {"gate", "merge-gate"}:
-            shape = gate.merge_gate_shape(request.argv)
+            shape = gate.gate_shape(request.argv)
         else:
             shape = ""
         cloud = isinstance(request.place, wire.CloudPlace)
