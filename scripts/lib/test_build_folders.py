@@ -67,7 +67,8 @@ class FolderFormTests(unittest.TestCase):
             "roots.workspace=~/worktrees\nroots.build=~/build\n"
             + f"roots.build.natedev=~/{machine_root}\nrepo_word.claude_commands={alias}\n"
             + "# whole: 1..\nfolders.unused_days=2\n# range: 0..60\nlocks.probe_wait_seconds=0.25\n"
-            + "# range: 0.001..1\nlocks.probe_retry_seconds=0.005\n",
+            + "# range: 0.001..1\nlocks.probe_retry_seconds=0.005\n"
+            + "# one of: report, remove\nremoval.mode=report\n",
             encoding="utf-8",
         )
 

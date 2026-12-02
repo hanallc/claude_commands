@@ -12,9 +12,11 @@ from typing import cast, override
 from scripts.direct.verify_mac_offload_test_support import VerifyMacOffloadFixture, ASSIGNED_RUNNER_SETUP
 from scripts.build_queue.admission_test_support import caller_admission, caller_provider_controls
 from scripts.build_queue import admission_protocol as wire, admission_service as service, placement
+from scripts.build_targets.target_config import LocalRequired
 from scripts.lib.fixture_test_support import register_fixture_class_cleanup, set_up_fixture
 from scripts.lib.git_test_support import commit_repository
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.lint.memory_test_support import write_config_fixture
 
 
 TARGETS = r'''
@@ -46,7 +48,8 @@ def main() -> object:
     holders = Path(os.environ["BUILD_HOLD_DIR"])
     with Path(os.environ["TEST_ROUTE_EVENTS"]).open("a") as output:
         output.write(json.dumps({"command": command, "args": sys.argv[2:], "call_id": os.environ.get("BUILDLOG_CALL_ID", "")}) + "\n")
-    if command in ("constraints", "submitting-session", "source-key", "assigned-info", "reserve", "release-wait"):
+    if command in ("constraints", "submitting-session", "source-key", "assigned-info", "reserve", "release-wait",
+                   "natedev-coverage"):
         if command == "constraints" and os.environ.get("TEST_MAC_ALLOWED", "1") != "1":
             sys.argv.extend(("--local", "creates a Linux install"))
         return real_main()
@@ -88,6 +91,14 @@ record = read_step_row(call_id)
 with Path(os.environ["TEST_MAC_EVENTS"]).open("a") as output:
     output.write(json.dumps({"args": words, "record": record, "run": os.environ.get("BUILDLOG_RUN", "")}) + "\n")
 verb = words[words.index("--verb") + 1] if "--verb" in words else "nextest"
+if verb == "check":
+    if os.environ.get("TEST_EDIT_AFTER_MAC_COPY") == "1":
+        (Path(os.environ["PACKAGE_ROOT"]) / "src/lib.rs").write_text("pub fn edited_after_copy() {}\n")
+    settings = Path(os.environ["MAC_TEST_CONFIG"])
+    if os.environ.get("TEST_CHANGE_MAC_SETTINGS") == "linux-only":
+        settings.write_text(settings.read_text().replace("linux_only.cargo-liner=", "linux_only.cargo-liner=cargo-tonnage"))
+    elif os.environ.get("TEST_CHANGE_MAC_SETTINGS") == "remove":
+        settings.unlink()
 needs_repair = ((verb == "clippy" and os.environ.get("TEST_REQUIRE_CLIPPY_FIX") == "1")
                 or (verb == "mend-check" and os.environ.get("TEST_REQUIRE_MEND_FIX") == "1"))
 if needs_repair and not (Path(os.environ["PACKAGE_ROOT"]) / "local-repair").exists():
@@ -130,7 +141,8 @@ class VerifyStepRouteTools(VerifyMacOffloadFixture):
                     placement.TemporaryExclusion(request.outcome.reason))
             replies = previous(request, connection)
             if (isinstance(request, wire.PlacementRequest)
-                    and ("--fix" in request.constraints.command or self.environment.get("TEST_MAC_ALLOWED") == "0")):
+                    and ("--fix" in request.constraints.command or self.environment.get("TEST_MAC_ALLOWED") == "0"
+                         or request.route == LocalRequired("the package has Linux-only code"))):
                 for reply in replies:
                     if not isinstance(reply, wire.PlacementWait):
                         continue
@@ -214,6 +226,40 @@ class VerifyStepRoutesFixture(unittest.TestCase):
         metadata = cast(dict[str, object], json.loads(self.fixture.environment["TEST_METADATA"]))
         metadata["target_directory"] = str(self.fixture.root / "target")
         self.fixture.environment["TEST_METADATA"] = json.dumps(metadata)
+
+    def prepare_linux_only_repository(self) -> None:
+        root = self.fixture.root
+        manifest = root / "Cargo.toml"
+        _ = manifest.write_text(manifest.read_text().replace('"sample"', '"cargo-tonnage"')
+                                + '\n[workspace]\nmembers = ["portable"]\n')
+        portable = root / "portable"
+        (portable / "src").mkdir(parents=True)
+        _ = (portable / "Cargo.toml").write_text('[package]\nname = "portable"\nversion = "0.1.0"\n')
+        _ = (portable / "src/lib.rs").write_text("pub fn portable() {}\n")
+        self.prepare_repository("portable")
+        source = root.parent / "cargo-liner"
+        git = self.fixture.bin_directory / "git"
+        _ = subprocess.run([str(git), "init", "-q", str(source)], env=self.fixture.environment,
+                           check=True, capture_output=True, timeout=TEST_HANG_GUARD_SECS)
+        _ = subprocess.run([str(git), "remote", "add", "origin", str(source)], cwd=root, env=self.fixture.environment,
+                           check=True, capture_output=True, timeout=TEST_HANG_GUARD_SECS)
+        settings = Path(self.fixture.environment["MAC_TEST_CONFIG"])
+        _ = write_config_fixture(settings, "linux_only.cargo-liner=cargo-tonnage\n", template="mac_test")
+        metadata = cast(dict[str, object], json.loads(self.fixture.environment["TEST_METADATA"]))
+        package, = cast(list[dict[str, object]], metadata["packages"])
+        package["name"] = "cargo-tonnage"
+        metadata["packages"] = [package, {**package, "name": "portable", "id": "portable-id",
+            "manifest_path": str(portable / "Cargo.toml"), "targets": [{"name": "portable", "kind": ["lib"],
+                "test": True, "src_path": str(portable / "src/lib.rs")}]}]
+        metadata["workspace_members"] = ["sample-id", "portable-id"]
+        self.fixture.environment["TEST_METADATA"] = json.dumps(metadata)
+        cargo = self.fixture.bin_directory / "cargo"
+        source_text, end = cargo.read_text().rsplit("raise SystemExit(0)", 1)
+        _ = cargo.write_text(source_text + '''if arguments[:1] in (["check"], ["clippy"]):
+    raise SystemExit(int(os.environ.get("TEST_LOCAL_" + arguments[0].upper() + "_STATUS", "0")))
+if arguments[:1] == ["mend"] and os.environ.get("TEST_HOLD_AFTER_MEND") == "1":
+    (Path(os.environ["BUILD_HOLD_DIR"]) / "other").write_text("hold after mend")
+raise SystemExit(0)''' + end)
 
     def mac_rows(self) -> list[dict[str, object]]:
         return [cast(dict[str, object], json.loads(line)) for line in self.mac_events.read_text().splitlines()] if self.mac_events.exists() else []
