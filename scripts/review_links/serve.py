@@ -3538,8 +3538,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         if not wanted:
             # Words are the only sign of this save in the log. An action with no words stays pending.
             return False
-        items = review_items.read(server.root, include_filed=True, unrouted_alerts=change_routing.UnroutedAlerts.LOG_ONLY)
-        item = next((item for item in items if item.key == key), None)
+        item = next((item for item in review_items.read(server.root, include_filed=True) if item.key == key), None)
         return item is not None and any(event.who == 'nate' and event.time >= since and wanted in ' '.join(event.words.split())
                                         for event in item.log)
 
@@ -5570,6 +5569,7 @@ def main(arguments: list[str]) -> int:
                 raise ValueError(f"List fixture folder is missing or is not a directory: {fixture}")
             fixture = fixture.resolve(strict=True)
         address = tailscale_ip(), cast(int, args.port)
+        change_routing.set_unrouted_alert_policy(change_routing.UnroutedAlertPolicy.LOG_ONLY)
         if fixture is None:
             root = change_routing.review_root()
             root.mkdir(parents=True, exist_ok=True)

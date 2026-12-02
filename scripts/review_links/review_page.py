@@ -318,7 +318,7 @@ class ReviewSnapshot:
             found = [record for record in self.records.values() if matches(record)] if allow_shown_id else []
             if not found and include_done:
                 found = [record for record in review_items.read(root, members=self.members, kinds=TYPES,
-                    show=ReviewState.DONE, unrouted_alerts=change_routing.UnroutedAlerts.LOG_ONLY) if matches(record)]
+                                                                show=ReviewState.DONE) if matches(record)]
             if len(found) == 1:
                 item = found[0]
         if item is not None and isinstance(handoff := item.exchange_handoff, review_items.FiledReviewExchange):
@@ -630,8 +630,7 @@ def moved_report_evidence(members: staff.StaffSnapshot, sources: ReviewSourceSta
     return items
 
 
-def build_snapshot(root: Path, *,
-                   unrouted_alerts: change_routing.UnroutedAlerts = change_routing.UnroutedAlerts.NOTIFY) -> ReviewSnapshot:
+def build_snapshot(root: Path) -> ReviewSnapshot:
     """Read the stores before publication and retain all request dependencies."""
     started, read_at = time.perf_counter(), time.time()
     folder = root / change_page.CONSOLE_FOLDER
@@ -654,7 +653,7 @@ def build_snapshot(root: Path, *,
     unavailable_cards: set[str] = set()
     status = change_page.DeliveryStatus(root)
     items = review_items.read(root, members=members, show='active', sources=sources, zone=zone,
-                              include_filed=True, retain_moved_questions=True, unrouted_alerts=unrouted_alerts)
+                              include_filed=True, retain_moved_questions=True)
     items.extend(moved_report_evidence(members, sources, zone))
     track_list_folders(sources)
     notices_before_handoffs = len(sources.notices)
@@ -1323,8 +1322,7 @@ def legacy_completed_item(root: Path, path: str, query: str, members: staff.Staf
 
 def completed_item(root: Path, reference: str, members: staff.StaffSnapshot, *, legacy: str) -> ReviewItem | None:
     kinds = {'change': (ReviewType.CHANGE,), 'investigation': review_items.INVESTIGATION_TYPES}.get(legacy, TYPES)
-    items = review_items.read(root, members=members, kinds=kinds, show=ReviewState.DONE,
-                              unrouted_alerts=change_routing.UnroutedAlerts.LOG_ONLY)
+    items = review_items.read(root, members=members, kinds=kinds, show=ReviewState.DONE)
     exact = next((item for item in items if item.key == reference), None)
     if exact is not None or not legacy:
         return exact
@@ -1659,8 +1657,7 @@ def read_linked_changes(root: Path, keys: set[str], members: staff.StaffSnapshot
     sources = ReviewSourceStamps()
     for path, wanted in selected.items():
         selection = LinkedChangeRecords(path, '', staff.StaffId(''), keys=frozenset(wanted))
-        for item in review_items.change_items(root, members, zone=zone, sources=sources, selection=selection,
-                                              unrouted_alerts=change_routing.UnroutedAlerts.LOG_ONLY):
+        for item in review_items.change_items(root, members, zone=zone, sources=sources, selection=selection):
             found[item.key] = review_items.normalize_times(item, zone)
     return found
 
@@ -2402,9 +2399,7 @@ def submit(root: Path, body: str, status: change_page.DeliveryStatus, *,
     key = fields['row'][0]
 
     if snapshot is not None or 'receiver' in fields or 'studio_item' in fields:
-        if snapshot is None:
-            snapshot = build_snapshot(root, unrouted_alerts=change_routing.UnroutedAlerts.LOG_ONLY)
-        saved = submit_snapshot(root, snapshot, fields, status)
+        saved = submit_snapshot(root, snapshot if snapshot is not None else build_snapshot(root), fields, status)
         return ReviewActionResult(saved.delivery, saved.answer)
     browser = change_page.ReviewBrowser(*change_browser.browser_manifest(change_page.console_folder(root)))
     if not secrets.compare_digest(fields['token'][0],change_browser.row_token(browser,key)):
@@ -2420,8 +2415,7 @@ def submit(root: Path, body: str, status: change_page.DeliveryStatus, *,
         question_item = next((item for item in review_items.read(root, kinds=review_items.QUESTION_TYPES)
                               if item.key == key), None)
         if question_item is not None and studio_question_open(question_item) and outcome in ('answer', 'question', 'later'):
-            snapshot = build_snapshot(root, unrouted_alerts=change_routing.UnroutedAlerts.LOG_ONLY)
-            saved = submit_snapshot(root, snapshot, fields, status)
+            saved = submit_snapshot(root, build_snapshot(root), fields, status)
             return ReviewActionResult(saved.delivery, saved.answer)
         if question_item is not None and repeats_response_followup(question_item, outcome, words, status):
             raise review_items.ReviewRecordChanged(REVIEW_REVISION_CHANGED)
@@ -2438,8 +2432,7 @@ def submit(root: Path, body: str, status: change_page.DeliveryStatus, *,
     else:
         question_item = None
     if outcome == 'read':
-        item = question_item or next((item for item in review_items.read(
-            root, unrouted_alerts=change_routing.UnroutedAlerts.LOG_ONLY) if item.key == key), None)
+        item = question_item or next((item for item in review_items.read(root) if item.key == key), None)
         if item is not None and can_acknowledge_answer(item):
             def verify_answer() -> None:
                 if review_items.read_current(root, item, staff.snapshot()) != item:
@@ -2448,8 +2441,7 @@ def submit(root: Path, body: str, status: change_page.DeliveryStatus, *,
             saved = acknowledge_answer(root, item, verify_answer)
             return ReviewActionResult(saved.delivery, saved.answer)
     if outcome == 'later' or key.startswith(('investigation/', 'proposal/', 'efficiency/')):
-        item = next((item for item in review_items.read(
-            root, unrouted_alerts=change_routing.UnroutedAlerts.LOG_ONLY) if item.key == key), None)
+        item = next((item for item in review_items.read(root) if item.key == key), None)
         if item is None:
             raise question_record.AnswerRefused('this item is not on the page')
         if review_items.pending_list_move(item) is not investigation.NoListMove.ABSENT:

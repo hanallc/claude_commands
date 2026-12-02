@@ -501,23 +501,19 @@ def display_id(row: dict[str, str], showrunner: str) -> str:
     return f"{showrunner}/{row['#'].rpartition('/')[2]}"
 
 
-def review_routing(paths: Iterable[Path], *,
-                   unrouted_alerts: change_routing.UnroutedAlerts = change_routing.UnroutedAlerts.UNTRACKED
-                   ) -> change_routing.StaffRouting:
+def review_routing(paths: Iterable[Path]) -> change_routing.StaffRouting:
     """Prepare the shared staff resolver for the requested lists."""
-    return _routing_from_snapshots(_review_snapshots(paths), unrouted_alerts=unrouted_alerts)
+    return _routing_from_snapshots(_review_snapshots(paths))
 
 
-def _routing_from_snapshots(snapshots: Mapping[Path, ReviewListSnapshot], *,
-                            unrouted_alerts: change_routing.UnroutedAlerts = change_routing.UnroutedAlerts.UNTRACKED
-                            ) -> change_routing.StaffRouting:
+def _routing_from_snapshots(snapshots: Mapping[Path, ReviewListSnapshot]) -> change_routing.StaffRouting:
     """Resolve ownership from the same list reads used for row lookup."""
     record = staff.snapshot()
     documents = {member.name: member.doc.path for member in record.find(kind="showrunner")
                  if isinstance(member.doc, (staff.LiveDoc, staff.WrappedDoc))}
     documents = change_routing.production_documents(documents,
         ((_owner(path), snapshot.text) for path, snapshot in snapshots.items()))
-    return change_routing.StaffRouting(record, documents, unrouted_alerts=unrouted_alerts)
+    return change_routing.StaffRouting(record, documents)
 
 
 def row_display_id(path: Path, row: str) -> str:
@@ -1691,9 +1687,7 @@ def routed_review_entries(path: Path, doc: Path, below: bool = False,
 
 
 def _routed_review_entries(path: Path, doc: Path, below: bool, record: staff.StaffSnapshot, *,
-                           sources: list[Path] | None = None,
-                           unrouted_alerts: change_routing.UnroutedAlerts = change_routing.UnroutedAlerts.UNTRACKED
-                           ) -> list[tuple[ProductionReviewList, change_routing.ChangeOwner, dict[str, str]]]:
+                           sources: list[Path] | None = None) -> list[tuple[ProductionReviewList, change_routing.ChangeOwner, dict[str, str]]]:
     """Route all rows with one consistent staff snapshot."""
     if sources is not None:
         sources.append(doc)
@@ -1706,7 +1700,7 @@ def _routed_review_entries(path: Path, doc: Path, below: bool, record: staff.Sta
     snapshots = _review_snapshots(listed, sources=sources, include_reviewed=False)
     documents = change_routing.production_documents(documents,
         ((listed[source].default_production, snapshot.text) for source, snapshot in snapshots.items()))
-    routing = change_routing.StaffRouting(record, documents, sources=sources, unrouted_alerts=unrouted_alerts)
+    routing = change_routing.StaffRouting(record, documents, sources=sources)
     names = {path.name for path in issues.source_paths(
         change_routing.review_root(sources=sources), ".review-link-delivery-*", sources=sources)}
     return _route_review_snapshots(listed, snapshots, routing, names, sources=sources)
@@ -1740,16 +1734,14 @@ def review_scope(doc: Path, below: bool, record: staff.StaffSnapshot) -> set[str
 
 
 def scoped_review_entries(path: Path, doc: Path, below: bool = False, *,
-                          prepared: PreparedChangeLists | None = None,
-                          unrouted_alerts: change_routing.UnroutedAlerts = change_routing.UnroutedAlerts.UNTRACKED
-                          ) -> list[ScopedReviewEntry]:
+                          prepared: PreparedChangeLists | None = None) -> list[ScopedReviewEntry]:
     """Use the same staff tab as the change page."""
     record = staff.snapshot() if prepared is None else prepared.routing.record
     scope = review_scope(doc, below, record)
     grouped: dict[Path, tuple[ProductionReviewList, list[dict[str, str]]]] = {}
     owners: dict[tuple[Path, str], change_routing.ChangeOwner] = {}
     if prepared is None:
-        routed = _routed_review_entries(path, doc, below, record, unrouted_alerts=unrouted_alerts)
+        routed = _routed_review_entries(path, doc, below, record)
     else:
         lists = dict.fromkeys(item.path.absolute() for item in scope_lists(path, doc, below, record=record))
         lists.update(dict.fromkeys(source.absolute() for source in prepared.snapshots))
@@ -1782,12 +1774,10 @@ def scope_rows(path: Path, doc: Path, below: bool = False) -> list[dict[str, str
 
 
 def scope_entries(path: Path, doc: Path, below: bool = False, *,
-                  prepared: PreparedChangeLists | None = None,
-                  unrouted_alerts: change_routing.UnroutedAlerts = change_routing.UnroutedAlerts.UNTRACKED
-                  ) -> list[urgency.Entry[dict[str, str]]]:
+                  prepared: PreparedChangeLists | None = None) -> list[urgency.Entry[dict[str, str]]]:
     """Show the responsible showrunner while retaining list-based queue keys and prerequisites."""
     entries: list[urgency.Entry[dict[str, str]]] = []
-    for scoped in scoped_review_entries(path, doc, below, prepared=prepared, unrouted_alerts=unrouted_alerts):
+    for scoped in scoped_review_entries(path, doc, below, prepared=prepared):
         entry = scoped.entry
         prefix = (f"{_owner(scoped.review_list.path)}/"
                   if scoped.review_list.path.absolute() != path.absolute() else "")
@@ -1813,11 +1803,10 @@ class ChangeQueue:
 
 
 def change_queue(path: Path, scope: Path | WholeReviewList, below: bool = False, *,
-                 prepared: PreparedChangeLists | None = None,
-                 unrouted_alerts: change_routing.UnroutedAlerts = change_routing.UnroutedAlerts.UNTRACKED) -> ChangeQueue:
+                 prepared: PreparedChangeLists | None = None) -> ChangeQueue:
     """The same change rows and pin for /next and change_review show."""
     if isinstance(scope, WholeReviewList):
-        routing = review_routing((path,), unrouted_alerts=unrouted_alerts)
+        routing = review_routing((path,))
         entries = row_entries(change_routing.waiting_rows(path, pending(path)))
         return ChangeQueue(queue(path), [replace(entry, item=entry.item | {
             "#": display_id(entry.item, routing.owner(entry.item, path).tab)},
@@ -1826,8 +1815,7 @@ def change_queue(path: Path, scope: Path | WholeReviewList, below: bool = False,
     record = staff.snapshot() if prepared is None else prepared.routing.record
     name = unit_lookup.doc_owner(scope, record).name
     name = queue(path) if name == showrunner_tree.root_of(name, record=record) else f"{queue(path)}-{name}"
-    entries = scope_entries(path, scope, below, prepared=prepared, unrouted_alerts=unrouted_alerts)
-    return ChangeQueue(urgency.scope_queue(name, below), entries)
+    return ChangeQueue(urgency.scope_queue(name, below), scope_entries(path, scope, below, prepared=prepared))
 
 
 def row_production(production: Path, record: staff.StaffSnapshot) -> str:

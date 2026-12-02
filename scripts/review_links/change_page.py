@@ -2370,13 +2370,7 @@ def answer_row(page: ReviewPage, row_id: str) -> dict[str, str]:
 def list_routing(snapshots: dict[Path, change_review.ReviewListSnapshot]) -> change_routing.StaffRouting:
     documents = change_routing.production_documents(dict(showrunners.timer_docs()),
         ((listing.stem.removeprefix(change_review.PREFIX), snapshot.text) for listing, snapshot in snapshots.items()))
-    return change_routing.StaffRouting(staff.snapshot(), documents, unrouted_alerts=change_routing.UnroutedAlerts.LOG_ONLY)
-
-
-def page_change_queue(production: Path) -> next_item.Queue:
-    queue = change_review.change_queue(change_review.scope_list(production), production,
-                                       unrouted_alerts=change_routing.UnroutedAlerts.LOG_ONLY)
-    return next_item.change_queue(production, prepared=queue)
+    return change_routing.StaffRouting(staff.snapshot(), documents)
 
 
 def render(page: ReviewPage, delivery: DeliveryStatus, notice: AnswerNotice = NO_ANSWER_NOTICE) -> bytes:
@@ -2407,7 +2401,7 @@ def render(page: ReviewPage, delivery: DeliveryStatus, notice: AnswerNotice = NO
         sections.append(f'<section id="{row_id}" data-change-card>' + change_content(row, content) + '</section>')
     if notice.reason and not notice.row:
         sections.insert(0, page_frame.action_failure("change-save-failure", "Not saved: " + notice.reason))
-    queue = page_change_queue(page.production)
+    queue = next_item.change_queue(page.production)
     moved = urgency.ended(queue.name)
     if saved or any(queue_key(page, row) in moved for row in page.rows):
         if queue.entries:
@@ -2433,7 +2427,7 @@ def publish_next(page: ReviewPage, body: str) -> str:
             or len(fields["token"]) != 1
             or not secrets.compare_digest(fields["token"][0].encode("utf-8"), page.token.encode("utf-8"))):
         raise question_record.AnswerRefused("use the Next control on this page")
-    queue = page_change_queue(page.production)
+    queue = next_item.change_queue(page.production)
     moved = urgency.ended(queue.name)
     if not any(row.get("Verdict") or queue_key(page, row["#"]) in moved for row in shown_rows(page)):
         raise question_record.AnswerRefused("answer a change first")
@@ -2483,8 +2477,7 @@ def row_production(page: ReviewPage, row: dict[str, str]) -> Path:
     """Resolve the row's Production cell for the existing feature-log closeout rule."""
     record = staff.snapshot()
     if not row.get("Verdict"):
-        routing = change_routing.StaffRouting(record, {}, unrouted_alerts=change_routing.UnroutedAlerts.LOG_ONLY)
-        assignment = routing.owner_and_production(page.review_list, row)
+        assignment = change_routing.StaffRouting(record, {}).owner_and_production(page.review_list, row)
         if isinstance(assignment.production, Path):
             return assignment.production
         raise question_record.AnswerRefused(assignment.production.reason)
@@ -3993,8 +3986,7 @@ def _change_answer_item(status: DeliveryStatus, page: ReviewPage, row: str,
     path = page.review_list
     key = path.stem.removeprefix(change_review.PREFIX) + "/" + row
     selection = review_items.ExactReviewRecord(path, key, staff.StaffId(""))
-    items = review_items.change_items(status.root, members, zone=user_zone(), sources=[], selection=selection,
-                                     unrouted_alerts=change_routing.UnroutedAlerts.LOG_ONLY)
+    items = review_items.change_items(status.root, members, zone=user_zone(), sources=[], selection=selection)
     return next((item for item in items if item.key == key), None)
 
 
