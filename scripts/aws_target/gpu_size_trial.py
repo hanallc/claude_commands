@@ -675,8 +675,8 @@ def preparation_place(repo: Path, source: Path, hold: gate.BuildHoldWait) -> Gen
     first = step_estimator.memory_config().program_first_peaks.get('test-affected')
     if first is None:
         raise GateRefused(f"{conf.path('build_admission')}: program_first_peak_gib.test-affected is missing or invalid")
-    # A Hana row reads the test-affected first need: a preparation measured about 4.5 GiB,
-    # and the Cargo first need of 12 GiB makes the first trial wait for no cause.
+    # A Hana row reads the test-affected first need: the Cargo first need of 12 GiB makes the first
+    # trial wait for no cause. No full preparation is measured yet; its learned need replaces this one.
     sizing = admission_records.HistoryPeakSizing(first, admission_records.FirstProgramPeak(first), 0.0)
     try:
         with queue_place('build', source, sizing=sizing, row=RepositoryProgramRow(name),
