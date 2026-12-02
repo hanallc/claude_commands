@@ -1101,7 +1101,7 @@ def _control_reply(request: wire.Request, retry: AcquisitionRetry,
             raise _unreachable(configuration, holds_step=not placement_control)
         return wire.Refused(LAUNCH_WAIT_LIMIT_REASON) if generation_query else refuse(LAUNCH_WAIT_LIMIT_REASON, checker=True)
 
-    last_valid = last_notice = CLOCK.monotonic()
+    last_valid = CLOCK.monotonic()
     reconnect = ReconnectNotice()
     while True:
         if retry.left_queue():
@@ -1119,9 +1119,10 @@ def _control_reply(request: wire.Request, retry: AcquisitionRetry,
                 if send_timeout < timeout:
                     connection.settimeout(send_timeout)
                 connection.sendall(outgoing)
+                reply_deadline = CLOCK.monotonic() + configuration.silence_seconds
                 pending = bytearray()
                 while True:
-                    deadline = max(last_valid, last_notice) + configuration.silence_seconds
+                    deadline = reply_deadline
                     if generation_query:
                         deadline = min(deadline, CLOCK.monotonic() + configuration.reconnect_seconds)
                     try:
@@ -1141,7 +1142,7 @@ def _control_reply(request: wire.Request, retry: AcquisitionRetry,
                             return deadline_reply()
                         _silence_notice(last_valid)
                         reconnect.disconnected()
-                        last_notice = CLOCK.monotonic()
+                        reply_deadline = CLOCK.monotonic() + configuration.silence_seconds
                         continue
                     reply = _parse_acquisition_reply(line, request)
                     if CLOCK.monotonic() > retry.deadline:

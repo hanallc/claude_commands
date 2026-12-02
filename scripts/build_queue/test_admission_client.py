@@ -1754,6 +1754,62 @@ print("placement image", flush=True)
                 self.assertEqual(second.profile.build_history_generation, records.BuildHistoryGeneration(7))
                 self.doCleanups()
 
+    def test_waiting_placement_resumes_after_the_history_silence_deadline(self) -> None:
+        from scripts.build_queue.placement import CargoFolder
+        from scripts.build_queue.placement_test_support import PlacementFixture, local_cargo_request
+
+        for operation in ("history", "placement"):
+            with self.subTest(operation=operation), PlacementFixture() as fixture, redirect_stderr(io.StringIO()) as errors:
+                fixture.configure(silence_seconds=3, reconnect_seconds=1)
+                fixture.free(0)
+                fixture.hold_starts()
+                folder = CargoFolder(fixture.root / "target")
+                request = local_cargo_request(fixture)
+                request = replace(request, constraints=replace(request.constraints, cargo_folder=folder))
+                fixture.clock.advance(1)
+                later_request = local_cargo_request(fixture)
+                later_request = replace(later_request, constraints=replace(later_request.constraints, cargo_folder=folder))
+                with fixture.serving():
+                    waiting = client.request_placement(request)
+                    later_waiting = client.request_placement(later_request)
+                assert isinstance(waiting, wire.PlacementWait)
+                assert isinstance(later_waiting, wire.PlacementWait)
+                self.assertLess(waiting.position, later_waiting.position)
+                if operation == "placement":
+                    fixture.server.close()
+
+                def resume_service(seconds: float) -> None:
+                    if len(fixture.clock.sleeps) > 1:
+                        self.fail(errors.getvalue().strip())
+                    fixture.clock.advance(records.read_memory_config().silence_seconds + seconds)
+                    if operation == "placement":
+                        fixture.restart()
+                    _ = fixture.enter_context(fixture.serving())
+
+                fixture.clock.on_sleep = resume_service
+                with mock.patch.object(client, "CLOCK", fixture.clock), client.placement_acquisition():
+                    if operation == "history":
+                        generation = client.build_history_generation()
+                        self.assertEqual(generation, records.BuildHistoryGeneration(fixture.server.build_history_generation))
+                    resumed = client.request_placement(request)
+
+                assert isinstance(resumed, wire.PlacementWait)
+                self.assertEqual((resumed.episode, resumed.since, resumed.position),
+                                 (waiting.episode, waiting.since, waiting.position))
+                self.assertNotIn("admission service not answering", errors.getvalue())
+
+                later_resumed = client.request_placement(later_request)
+                assert isinstance(later_resumed, wire.PlacementWait)
+                self.assertLess(resumed.position, later_resumed.position)
+
+                with fixture.loop_turn():
+                    fixture.free(60 * GIB)
+                    _ = fixture.run_pass()
+                self.assertIsInstance(client.request_placement(later_request), wire.PlacementWait)
+                first_grant = client.request_placement(request)
+                assert isinstance(first_grant, wire.LocalPlacementGranted), first_grant
+                self.assertEqual(first_grant.assignment.episode, request.episode)
+
     def test_cached_build_estimate_keeps_its_original_history_generation(self) -> None:
         with AdmissionFixture() as fixture:
             request = fixture.request(step="build")

@@ -1329,6 +1329,7 @@ BRP launches use `launch`; launch permission creates no reservation.
 
 Transport failures never permit a start and never select another admitter.
 The client reconnects with its first request identity. It reports unavailable transport periodically and waits.
+Each control retry starts a new reply deadline after it sends the request, within the existing launch, leave, and outage limits.
 The client checks the staff name, the exported name, and the session folder name in that order.
 `admission_records.request_owner(worktree)` finds who started a request. It uses the first rule that matches:
 1. A session (`CODEX_THREAD_ID` or `CLAUDE_CODE_SESSION_ID`), `BUILDLOG_OWNER_STAFF_ID`, or `CLAUDE_SESSION_NAME`.
