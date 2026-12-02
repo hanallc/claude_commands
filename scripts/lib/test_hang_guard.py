@@ -223,6 +223,12 @@ class LauncherHangGuard:
         if threading.current_thread() is not threading.main_thread():
             raise RuntimeError("synchronous hang protection requires the main test thread")
 
+        remaining = self.remaining()
+        outer_remaining, _ = signal.getitimer(signal.ITIMER_REAL)
+        if 0 < outer_remaining <= remaining:
+            yield
+            return
+
         def expired(_signum: int, _frame: FrameType | None) -> None:
             # Product recovery also catches Exception. The one-shot alarm must
             # escape that boundary so recovery cannot silently consume it.
@@ -235,15 +241,21 @@ class LauncherHangGuard:
             finally:
                 raise failure from None
 
+        replaced_timer: tuple[float, tuple[float, float]] | None = None
         handler = signal.signal(signal.SIGALRM, expired)
         try:
-            previous = signal.setitimer(signal.ITIMER_REAL, self.remaining())
-            try:
-                yield
-            finally:
-                _ = signal.setitimer(signal.ITIMER_REAL, *previous)
+            remaining = self.remaining()
+            replaced_timer = monotonic(), signal.setitimer(signal.ITIMER_REAL, remaining)
+            yield
         finally:
+            if replaced_timer is not None:
+                _ = signal.setitimer(signal.ITIMER_REAL, 0)
             _ = signal.signal(signal.SIGALRM, handler)
+            if replaced_timer is not None:
+                replaced_at, (first, interval) = replaced_timer
+                if first > 0:
+                    remaining = first - (monotonic() - replaced_at)
+                    _ = signal.setitimer(signal.ITIMER_REAL, max(1e-6, remaining), interval)
 
     def callback[**P, T](self, callback: Callable[P, T]) -> Callable[P, T]:
         @functools.wraps(callback)

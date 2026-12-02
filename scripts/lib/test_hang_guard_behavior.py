@@ -1,4 +1,4 @@
-"""Test the shared wall-clock escape hatch without sleeping."""
+"""Test the shared wall-clock hang guard."""
 
 from collections.abc import Iterator
 from concurrent.futures import Future
@@ -63,6 +63,26 @@ class HangGuardTests(unittest.TestCase):
             self.assertIn("provider refusal RPC: no /proc on this machine, so no process tree", diagnostic)
         self.assertEqual(signal.getsignal(signal.SIGALRM), handler)
         self.assertEqual(signal.getitimer(signal.ITIMER_REAL), (0.0, 0.0))
+
+    def test_nested_guards_keep_the_earliest_deadline(self) -> None:
+        def alarm_deadline() -> float:
+            return time.monotonic() + signal.getitimer(signal.ITIMER_REAL)[0]
+
+        for inner_age in (0, 60):
+            with self.subTest(inner_age=inner_age):
+                outer = test_hang_guard.LauncherHangGuard("outer", time.monotonic() - 30)
+                with outer.protect():
+                    outer_deadline = alarm_deadline()
+                    inner = test_hang_guard.LauncherHangGuard("inner", time.monotonic() - inner_age)
+                    with inner.protect():
+                        inner_deadline = alarm_deadline()
+                        time.sleep(0.2)
+                    restored_deadline = alarm_deadline()
+                self.assertAlmostEqual(restored_deadline, outer_deadline, delta=0.1)
+                if inner_age == 0:
+                    self.assertAlmostEqual(inner_deadline, outer_deadline, delta=0.1)
+                else:
+                    self.assertLess(inner_deadline, outer_deadline)
 
     def test_synchronous_alarm_reports_missing_proc(self) -> None:
         with tempfile.TemporaryDirectory() as directory, \
