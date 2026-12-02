@@ -3339,18 +3339,22 @@ window.fetch=()=>new Promise(resolve=>{
         with self.studio_linked_changes_fixture(target) as (_, page, status, _deliveries):
             self.seed_linked_change_question(page, status)
             self.check_studio_linked_changes(r"""
+ const rowsReady=()=>row(1) && row(2);
+ if(!rowsReady()) turn();
+ await ready(rowsReady,'both List rows');
  await openRow(row(2));
- await openLinked(2);
- const overlay=dialog.querySelector('[data-list-item]');
- check(overlay.querySelector('.list-row .list-state').textContent==='New','The header starts at New.');
+ const overlay=await openLinked(2);
+ check(overlay.isConnected && overlay.querySelector('.list-row .list-state').textContent==='New',
+       'The open dialog header starts at New.');
 """)
             _ = the_list.update(MORTY.id, target.id, {'state': the_list.ItemState.WORKING}, source='morty')
             self.answer_linked_change(page, status, 'C1', 'The window stays open.')
             self.check_studio_linked_changes(r"""
- const overlay=dialog.querySelector('[data-list-item]');
+ const overlay=await readyLinkedItem();
  turn();
  await ready(()=>overlay.querySelector('[data-studio-change="sdlc/C1"] [data-new-answer]'),'the change answer');
- check(overlay.querySelector('.list-row .list-state').textContent==='Working' && overlay.dataset.state==='Working',
+ check(overlay.isConnected && overlay.querySelector('.list-row .list-state').textContent==='Working' &&
+       overlay.dataset.state==='Working',
        'The header shows Working.');
 """)
 
