@@ -279,3 +279,64 @@ class NumberedRecordsTests(unittest.TestCase):
         _ = record.write_text("---\nstatus: open\nowner: z\n---\n")
         with record_store.shared_record_headers():
             self.assertEqual(record_store.read_header(record), {"status": ["open"], "owner": ["z"]})
+
+
+class SourceChecksTests(unittest.TestCase):
+    def folder(self) -> Path:
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        _ = (folder / "record.md").write_text("first\n")
+        return folder
+
+    @staticmethod
+    def checks(folder: Path) -> tuple[record_store.SourceChecks, dict[Path, record_store.FileStamp]]:
+        sources = record_store.DerivedSources()
+        stamp = record_store.file_stamp(folder)
+        sources.note_folder(folder, stamp)
+        return sources.checks(), {folder: stamp}
+
+    @staticmethod
+    def moved(stamps: dict[Path, record_store.FileStamp]) -> dict[Path, record_store.FileStamp]:
+        return {path: now for path, stamp in stamps.items() if (now := record_store.file_stamp(path)) != stamp}
+
+    def test_a_folder_with_the_same_entries_reads_the_same(self) -> None:
+        folder = self.folder()
+        checks, stamps = self.checks(folder)
+        temporary = folder / "record.md.tmp"
+        _ = temporary.write_text("draft\n")
+        temporary.unlink()
+        moved = self.moved(stamps)
+        self.assertEqual(moved.keys(), {folder})
+        self.assertTrue(checks.same_read(moved))
+
+    def test_a_new_or_replaced_entry_needs_a_full_read(self) -> None:
+        for change in ("new", "replaced"):
+            with self.subTest(change=change):
+                folder = self.folder()
+                checks, stamps = self.checks(folder)
+                if change == "new":
+                    _ = (folder / "second.md").write_text("second\n")
+                else:
+                    replacement = folder / "record.md.tmp"
+                    _ = replacement.write_text("changed\n")
+                    _ = replacement.replace(folder / "record.md")
+                self.assertFalse(checks.same_read(self.moved(stamps)))
+
+    def test_a_derived_result_decides_for_its_paths(self) -> None:
+        folder = self.folder()
+        ref = folder / "HEAD"
+        _ = ref.write_text("one\n")
+        for expected in (True, False):
+            sources = record_store.DerivedSources()
+            sources.derive([ref], lambda _moved, result=expected: result)
+            self.assertEqual(sources.checks().same_read({ref: record_store.MISSING_STAMP}), expected)
+
+        def fail(_moved: frozenset[Path]) -> bool:
+            raise OSError("Git cannot read the refs.")
+        sources = record_store.DerivedSources()
+        sources.derive([ref], fail)
+        self.assertFalse(sources.checks().same_read({ref: record_store.MISSING_STAMP}))
+        # A moved path that no check covers always needs a full read.
+        sources = record_store.DerivedSources()
+        sources.derive([ref], lambda _moved: True)
+        self.assertFalse(sources.checks().same_read({ref: record_store.MISSING_STAMP,
+                                                     folder / "record.md": record_store.MISSING_STAMP}))

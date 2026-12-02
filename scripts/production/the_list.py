@@ -330,7 +330,7 @@ class PageRequest:
 
     request: str
     action: Literal["tell", "remove", "park", "unpark", "read", "question", "scheduled-assignee", "action-words",
-                    "unlink-item", "undo-unlink-item", "link-order", "edit-title", "edit-description",
+                    "unlink-item", "undo-unlink-item", "link-order", "link-item", "edit-title", "edit-description",
                     ReportVerdict.WORKS, ReportVerdict.NOT_FIXED]
     words: str
     form_words: str = ""
@@ -3572,6 +3572,10 @@ def add(keeper: staff.StaffId, title: str, *, owner: ItemOwner, source: str,
             raise ListError(f"{identity}: the next available number is L{next_number}")
         item = _new_item(chosen, title, owner, keeper, source, changes, requested_by=requested_by,
                          new_item_draft_id=new_item_draft_id)
+        # Item 753 (nate, 12-01): no new item is without a type. The title type word or the likely type fills it.
+        if isinstance(item_type(item), NoItemType):
+            item = _new_item(chosen, title, owner, keeper, source, {**changes, "item_type": likely_type(title)},
+                             requested_by=requested_by, new_item_draft_id=new_item_draft_id)
         if state_rules is StateRules.MODEL:
             _require_model_state(ItemState.NEW, item, changes)
         if isinstance(assignee_copy, ScheduledAssigneeCopy):
@@ -6290,6 +6294,34 @@ def save_related_item_action(keeper: staff.StaffId, identity: str, request: Page
     return _change(keeper, identity, change, event, PAGE_SOURCE, page_action=request).item
 
 
+def save_link_item(keeper: staff.StaffId, identity: str, request: PageRequest) -> ListItem:
+    """Item 1089: link another item from the linked items table, as Related or After.
+
+    The words name the item number and the order.
+    """
+    number, rest = _shown_link(request.words)
+    shown_order = rest[0] if len(rest) == 1 else None
+    if not isinstance(shown_order, str) or shown_order not in tuple(LinkOrder):
+        raise ListError("Choose Related or After.")
+    order = LinkOrder(shown_order)
+    try:
+        _ = load(keeper, f"L{number}")
+    except (ListError, OSError):
+        raise ListError(f"Item {number} does not exist.") from None
+
+    def edit(item: ListItem) -> ListItem:
+        if number == item.number:
+            raise ListError("An item cannot link to itself.")
+        if number in item.related_to or number in after_numbers(item):
+            raise ListError(f"Item {number} is already linked.")
+        if order is LinkOrder.AFTER:
+            return _wait_after(keeper, item, number)
+        return replace(item, related_to=(*item.related_to, number))
+
+    change, event = _link_edit(edit)
+    return _change(keeper, identity, change, event, PAGE_SOURCE, page_action=request).item
+
+
 _LAUNCHER = "~/.claude/scripts/lib/py ~/.claude/scripts/production/the_list.py"
 _PRODUCER_UPDATE_FIELDS = ("title", "done_when", "unit", "latest_status", "next_step", "eta", "state", "next_check",
                            "owner", "related_to", "blocked_by", "evidence", "add_evidence", "needs_me_sentence",
@@ -6391,8 +6423,13 @@ def _update(keeper: staff.StaffId, identity: str, changes: ItemChanges, *, sourc
     def require_related(number: int) -> None:
         _ = read_reference(number)
 
+    # A type is a label, not work: a Closed item takes a new type and stays Closed (morty, 12-01).
+    type_only = (set(changes) == {"item_type"} and not schedule_edits and not add_evidence
+                 and isinstance(page_edit, NoPageRequest))
+
     def edit(item: ListItem, moment: datetime) -> ListItem:
-        _open(item)
+        if not type_only:
+            _open(item)
         if isinstance(page_edit, PageRequest):
             if page_edit.action == "edit-description":
                 if item_description(item) != page_edit.form_words:
@@ -6400,7 +6437,7 @@ def _update(keeper: staff.StaffId, identity: str, changes: ItemChanges, *, sourc
             elif item.title != page_edit.form_words:
                 raise ListError("The title changed. Check the current title before saving.")
         state = changes.get("state", item.state)
-        if state is ItemState.CLOSED:
+        if state is ItemState.CLOSED and not type_only:
             raise ListError("use close to record closing words and a time")
         if delivery is DeliveryRule.SCRIPTED and item.state is ItemState.DELIVERED:
             raise ListError(FIXED_DELIVERY)
@@ -7547,7 +7584,7 @@ def _read_page_activity(fields: dict[str, object], source: str, *, receipt: bool
         if action == ReportVerdict.NOT_FIXED and request.startswith('change-verdict:list-') and not (words or form_words):
             return PageRequest(request, ReportVerdict.NOT_FIXED, '')
         if action not in ("read", "remove", "park", "unpark", "question", "works", "unlink-item",
-                          "undo-unlink-item", "link-order", "edit-title", "edit-description"):
+                          "undo-unlink-item", "link-order", "link-item", "edit-title", "edit-description"):
             raise ListError("invalid List request receipt")
         if action not in ("read", ReportVerdict.WORKS) and not words.strip():
             raise ListError("invalid List request receipt")

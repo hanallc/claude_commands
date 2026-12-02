@@ -442,6 +442,13 @@ KEPT_PLACES: tuple[KeptPlace, ...] = (
         ("test_wrapped_rows_preserve_text_and_remove_only_empty_columns",
          'settings = conf.read_or_repository("production")'),
     )),
+    *kept_sites("scripts/production/test_fast_track.py", Access.PROCESS, Effect.READ,
+                "Check that recovery reaped the stalled module child; the child writes its PID to a private file.", (
+        ("test_check_time_limit_recovers_a_gate_with_relative_state",
+         'state = Path(f"/proc/{pid}/stat").read_text().rpartition(") ")[2].split()[0]'),
+        ("test_check_time_limit_recovers_a_module_group_when_the_gate_stalls",
+         'state = Path(f"/proc/{pid}/stat").read_text().rpartition(") ")[2].split()[0]'),
+    )),
     *kept_sites("scripts/production/test_gate_suites_signals.py", Access.PROCESS, Effect.READ,
                 "Read the state of the child that the fixture gate records.", (
         ("test_termination_signals_roll_back_and_clean_module_groups",
@@ -516,6 +523,13 @@ KEPT_PLACES: tuple[KeptPlace, ...] = (
         ("test_a_caller_watch_failure_after_ready_stops_the_queue_group",
          'os.kill(watchers[0], signal.SIGKILL)'),
     )),
+    *kept_sites("scripts/production/test_fast_track.py", Access.SIGNAL, Effect.PRIVATE_WRITE,
+                "Kill the stalled module child that the fixture gate started; the child writes its PID to a private file.", (
+        ("test_check_time_limit_recovers_a_gate_with_relative_state",
+         "os.kill(int(pid_file.read_text()), signal.SIGKILL)"),
+        ("test_check_time_limit_recovers_a_module_group_when_the_gate_stalls",
+         "os.kill(int(pid_file.read_text()), signal.SIGKILL)"),
+    )),
     *kept_sites("scripts/production/test_gate.py", Access.SIGNAL, Effect.PRIVATE_WRITE,
                 "Kill the gate fixture member by its pidfd; a zombie live-thread leader fails the descendant check.", (
         ("test_tests_only_sigterm_closes_the_active_record",
@@ -541,6 +555,11 @@ KEPT_PLACES: tuple[KeptPlace, ...] = (
                 "On macOS, pause the verifier PID from the lint fixture report.", (
         ("test_a_stopped_verifier_is_killed_after_the_term_grace_period",
          'os.kill(verifier, signal.SIGSTOP)'),
+    )),
+    *kept_sites("scripts/test_times/test_coverage_overlap.py", Access.SIGNAL, Effect.PRIVATE_WRITE,
+                "Kill the fixture coverage child that still holds its private lock; the child writes its PID into the lock file.", (
+        ("test_macos_coverage_stops_its_child_on_sigterm",
+         "os.kill(int(lock.read()), signal.SIGKILL)"),
     )),
 )
 
