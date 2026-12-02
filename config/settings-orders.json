@@ -24,7 +24,7 @@
     "roots.gate.mac-linux": 67
   },
   "build_targets": {
-    "enabled.mac-linux": 22,
+    "enabled.mac-linux": 71,
     "notices.mac": 32
   },
   "cloud_gate": {
