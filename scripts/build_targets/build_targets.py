@@ -86,6 +86,7 @@ class CliArguments(argparse.Namespace):
         self.episode: str = ""
         self.attempt: str = ""
         self.assignment_file: str = ""
+        self.settings: str = ""
         self.result_file: str = ""
         self.box_type: str = ""
         self.region: str = ""
@@ -148,6 +149,11 @@ def parser() -> argparse.ArgumentParser:
     _ = commands.add_parser("submitting-session")
     source = commands.add_parser("source-key")
     _ = source.add_argument("--repo-root", required=True)
+    coverage = commands.add_parser("natedev-coverage")
+    _ = coverage.add_argument("--assignment-file", required=True)
+    _ = coverage.add_argument("--settings", required=True)
+    _ = coverage.add_argument("--repo-root", required=True)
+    _ = coverage.add_argument("--package", default="")
     backoff = commands.add_parser("probe-backoff")
     _ = backoff.add_argument("--target", required=True)
     _ = backoff.add_argument("--no-probe", action="store_true")
@@ -591,6 +597,35 @@ def natedev_followup_targets(constraints: placement.PlacementConstraints, target
         if isinstance(excluded, set) and excluded and eligibility.has_linux_only(repo_root, package, excluded):
             names.append(target.name)
     return names
+
+
+def command_natedev_coverage(args: CliArguments) -> int:
+    """Read the assigned Mac's current Linux-only policy after its pass."""
+    from scripts.build_queue import admission_wire
+    from scripts.mac_test import eligibility
+
+    try:
+        saved = admission_wire.read_assignment(Path(args.assignment_file))
+        if not isinstance(saved, admission_wire.Assignment):
+            raise ValueError("expected a Mac assignment")
+        assignment = saved.assignment
+        scope = assignment.destination.scope
+        if assignment.destination.provider != "mac" or not isinstance(scope, claim_state.RepositoryScope):
+            raise ValueError("expected a Mac assignment for the repository")
+        config = conf.read(Path(args.settings))
+        key = f"linux_only.{scope.name}"
+        if not isinstance(config.settings, dict) or config.effective_key(key) not in config.settings:
+            raise ValueError(f"{config.source}: cannot read {key}")
+        excluded = config.value(key, eligibility.comma_values, allow_blank=True, recover_invalid=False)
+        if excluded and eligibility.has_linux_only(Path(args.repo_root), args.package, excluded):
+            source = assignment.source_key
+            print(f"required {source.key}" if isinstance(source, execution_identity.SourceKeyKnown) else "required")
+        else:
+            print("not-required")
+    except (OSError, ValueError, admission_wire.AdmissionUnavailable) as error:
+        print(f"build targets: cannot check Linux-only package coverage after the Mac pass: {error}", file=sys.stderr)
+        return 2
+    return 0
 
 
 def command_constraints(args: CliArguments) -> int:
@@ -1939,6 +1974,8 @@ def main() -> int:
 
             print(treekey.tree_key(args.repo_root) or "")
             return 0
+        if args.command == "natedev-coverage":
+            return command_natedev_coverage(args)
         if args.command == "submitting-session":
             print(claim_state.session_id(claim_state.submitting_session(args.session)))
             return 0

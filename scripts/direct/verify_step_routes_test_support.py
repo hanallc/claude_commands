@@ -48,7 +48,8 @@ def main() -> object:
     holders = Path(os.environ["BUILD_HOLD_DIR"])
     with Path(os.environ["TEST_ROUTE_EVENTS"]).open("a") as output:
         output.write(json.dumps({"command": command, "args": sys.argv[2:], "call_id": os.environ.get("BUILDLOG_CALL_ID", "")}) + "\n")
-    if command in ("constraints", "submitting-session", "source-key", "assigned-info", "reserve", "release-wait"):
+    if command in ("constraints", "submitting-session", "source-key", "assigned-info", "reserve", "release-wait",
+                   "natedev-coverage"):
         if command == "constraints" and os.environ.get("TEST_MAC_ALLOWED", "1") != "1":
             sys.argv.extend(("--local", "creates a Linux install"))
         return real_main()
@@ -90,6 +91,14 @@ record = read_step_row(call_id)
 with Path(os.environ["TEST_MAC_EVENTS"]).open("a") as output:
     output.write(json.dumps({"args": words, "record": record, "run": os.environ.get("BUILDLOG_RUN", "")}) + "\n")
 verb = words[words.index("--verb") + 1] if "--verb" in words else "nextest"
+if verb == "check":
+    if os.environ.get("TEST_EDIT_AFTER_MAC_COPY") == "1":
+        (Path(os.environ["PACKAGE_ROOT"]) / "src/lib.rs").write_text("pub fn edited_after_copy() {}\n")
+    settings = Path(os.environ["MAC_TEST_CONFIG"])
+    if os.environ.get("TEST_CHANGE_MAC_SETTINGS") == "linux-only":
+        settings.write_text(settings.read_text().replace("linux_only.cargo-liner=", "linux_only.cargo-liner=cargo-tonnage"))
+    elif os.environ.get("TEST_CHANGE_MAC_SETTINGS") == "remove":
+        settings.unlink()
 needs_repair = ((verb == "clippy" and os.environ.get("TEST_REQUIRE_CLIPPY_FIX") == "1")
                 or (verb == "mend-check" and os.environ.get("TEST_REQUIRE_MEND_FIX") == "1"))
 if needs_repair and not (Path(os.environ["PACKAGE_ROOT"]) / "local-repair").exists():
@@ -246,8 +255,8 @@ class VerifyStepRoutesFixture(unittest.TestCase):
         self.fixture.environment["TEST_METADATA"] = json.dumps(metadata)
         cargo = self.fixture.bin_directory / "cargo"
         source_text, end = cargo.read_text().rsplit("raise SystemExit(0)", 1)
-        _ = cargo.write_text(source_text + '''if arguments[:1] == ["check"]:
-    raise SystemExit(int(os.environ.get("TEST_LOCAL_CHECK_STATUS", "0")))
+        _ = cargo.write_text(source_text + '''if arguments[:1] in (["check"], ["clippy"]):
+    raise SystemExit(int(os.environ.get("TEST_LOCAL_" + arguments[0].upper() + "_STATUS", "0")))
 if arguments[:1] == ["mend"] and os.environ.get("TEST_HOLD_AFTER_MEND") == "1":
     (Path(os.environ["BUILD_HOLD_DIR"]) / "other").write_text("hold after mend")
 raise SystemExit(0)''' + end)
