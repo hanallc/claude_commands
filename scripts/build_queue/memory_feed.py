@@ -83,7 +83,7 @@ from scripts.herdr.herdr_types import HerdrFailure
 from scripts.lint import memory_admit as gate
 from scripts.message import sessions, unit_labels
 from scripts.production import staff
-from scripts.lib import agent_program, conf, process_start, waits
+from scripts.lib import agent_program, code_version, conf, process_start, waits
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.proc_text import read_proc_text
 from scripts.lib.user_zone import user_zone
@@ -116,12 +116,7 @@ def feed_code_paths() -> tuple[str, ...]:
     paths.update((*STARTUP_FILES, "scripts/build_queue/memory_live.html", "scripts/direct/verify.sh",
                   "config/memory_feed.conf"))
     paths.update(f"scripts/review_links/lucide/{icon}.svg" for icon in BUILD_LIMIT_ICONS.values())
-    for module in tuple(sys.modules.values()):
-        source = getattr(module, "__file__", None)
-        if isinstance(source, str) and source.endswith(".py"):
-            path = Path(source).resolve()
-            if path.is_relative_to(source_root):
-                paths.add(path.relative_to(source_root).as_posix())
+    paths.update(code_version.loaded_source_paths(source_root))
     return tuple(sorted(paths))
 
 
@@ -130,14 +125,7 @@ FEED_CODE_PATHS = feed_code_paths()
 
 def installed_feed_code_version(code_root: Path) -> str:
     """Hash the fixed feed sources and startup files in the installed copy."""
-    digest = hashlib.sha256()
-    for relative in FEED_CODE_PATHS:
-        try:
-            content = (code_root / relative).read_bytes()
-        except OSError:
-            return ""
-        digest.update(relative.encode() + b"\0" + content + b"\0")
-    return digest.hexdigest()
+    return code_version.source_version(code_root, FEED_CODE_PATHS)
 
 
 def loaded_feed_code_version(code_root: Path) -> str:
@@ -145,10 +133,7 @@ def loaded_feed_code_version(code_root: Path) -> str:
     if admission_code.admission_code_version(code_root / "scripts") != ADMISSION_VERSION_AT_IMPORT:
         return ""
     version = installed_feed_code_version(code_root)
-    try:
-        if any((code_root / relative).stat().st_mtime_ns > FEED_IMPORT_STARTED_AT_NS for relative in FEED_CODE_PATHS):
-            return ""
-    except OSError:
+    if code_version.changed_since(code_root, FEED_CODE_PATHS, FEED_IMPORT_STARTED_AT_NS):
         return ""
     return version
 

@@ -8391,6 +8391,38 @@ addEventListener('DOMContentLoaded', async () => {
         send.assert_called_once()
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for Studio.")
+    def test_browser_studio_item_accepts_a_pasted_image(self) -> None:
+        _ = self.check_console_browser(console_probe(br"""
+ const studio=document.querySelector('iframe[data-console-page="studio"]');
+ const row=()=>studio.contentDocument.querySelector('[data-number="504"]');
+ const ready=()=>row() && typeof studio.contentWindow.recordDetails==='function';
+ await until(ready,'Studio did not open.');
+ const page=studio.contentDocument,win=studio.contentWindow;
+ row().querySelector('.list-toggle').click();
+ const words=()=>win.recordDetails(row())?.querySelector('textarea[name="words"]');
+ await until(words,'The Studio item did not show the words box.');
+ const box=words();
+ const canvas=page.createElement('canvas');
+ canvas.width=canvas.height=4;
+ const png=await new Promise(resolve=>canvas.toBlob(resolve,'image/png'));
+ const clipboard=new win.DataTransfer();
+ clipboard.items.add(new win.File([png],'pasted.png',{type:'image/png'}));
+ const paste=new win.ClipboardEvent('paste',{bubbles:true,cancelable:true});
+ Object.defineProperty(paste,'clipboardData',{value:clipboard});
+ box.focus();
+ box.setSelectionRange(box.value.length,box.value.length);
+ box.dispatchEvent(paste);
+ check(paste.defaultPrevented,'Studio did not handle the image paste.');
+ const preview=()=>box.nextElementSibling?.querySelector('img');
+ await until(preview,'Studio did not show the pasted image preview.');
+ const saved=await fetch(preview().src);
+ check(saved.ok,'The pasted image could not be read.');
+ const image=await createImageBitmap(await saved.blob());
+ check(box.value.includes('Image: ') && image.width===4,'Studio did not add the saved image.');
+ image.close();
+"""))
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for Studio.")
     def test_browser_studio_row_closes_one_second_after_tell(self) -> None:
         self.check_browser_close_during_tell(seconds=1)
 
