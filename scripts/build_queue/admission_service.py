@@ -5824,6 +5824,10 @@ class AdmissionServer:
         configuration = self.last_usable_configuration
         return configuration.waiting_pass_seconds if isinstance(configuration, records.MemoryConfig) else 0.0
 
+    def _decline_wait_seconds(self) -> float:
+        configuration = self.last_usable_configuration
+        return configuration.remote_decline_wait_seconds if isinstance(configuration, records.MemoryConfig) else 0.0
+
     def _request_host_evidence(self, request: wire.PlacementRequest,
                                destination: placement.PlacementDestination, keys: PlacementEvidenceKeys | None = None
                                ) -> placement.HostEvidence | placement.EvidenceNeeded:
@@ -6911,6 +6915,9 @@ done
                 and (destination.provider == "scaler" or is_mac_linux_guest(destination))
                 and isinstance(report, placement.TerminalAttemptReport)
                 and isinstance(report.outcome, placement.PrelaunchRefused)):
+            # The decline wait closes the target first; after it, the target needs a reading taken after the decline.
+            if retry.deadline > self.clock.now():
+                return retry
             return RetryAfterAvailability(report.received_at, report.outcome.reason)
         if (isinstance(retry, placement.DoNotRetry) and retry.reason in placement.SETTINGS_REFUSAL_REASONS
                 and saved.state == placement.ClosedAssignment(retry.reason)):
@@ -7456,7 +7463,8 @@ done
         if isinstance(selection, placement.PinnedHost):
             selected = tuple(candidate for candidate in candidates if candidate.destination.target == selection.target)
             if selected and all(isinstance(candidate.eligibility, (placement.FixedExclusion, placement.TemporaryExclusion))
-                    and isinstance(placement.retry_decision(candidate.destination, candidate.eligibility.reason, self.clock.now()),
+                    and isinstance(placement.retry_decision(candidate.destination, candidate.eligibility.reason, self.clock.now(),
+                                                            self._decline_wait_seconds()),
                         placement.DoNotRetry) for candidate in selected):
                 reason = "; ".join(candidate.eligibility.reason for candidate in selected
                     if isinstance(candidate.eligibility, (placement.FixedExclusion, placement.TemporaryExclusion)))
@@ -8220,21 +8228,26 @@ done
                 return False
             if (record.binding, record.holder, record.state) != (binding, holder, settlement):
                 return False
-        refusal = gate_dispatch.NoWorkerRunWordRefusal()
+        refusal: placement.AttemptCancelled | placement.PrelaunchRefused | gate_dispatch.NoWorkerRefusal = (
+            gate_dispatch.NoWorkerRefusal())
         if (saved.aws_refusal != "none" and isinstance(report, placement.TerminalAttemptReport)
                 and isinstance(report.outcome, placement.AttemptCancelled)):
             refusal = report.outcome
         elif record.folders and (isinstance(report, placement.NoTerminalReport)
                                  or not isinstance(report.outcome, placement.AttemptCompleted)):
-            refusal = gate_dispatch.worker_run_word_refusal(record.folders[-1])
+            refusal = gate_dispatch.worker_refusal(record.folders[-1])
         key = execution_identity.attempt_key(assignment.episode, assignment.attempt)
-        if isinstance(refusal, placement.AttemptCancelled) and saved.aws_refusal == "none":
-            # The final refusal takes precedence over a caller's retryable decline.
+        if (isinstance(refusal, placement.AttemptCancelled) and saved.aws_refusal == "none"
+                or isinstance(refusal, placement.PrelaunchRefused)
+                and (isinstance(report, placement.NoTerminalReport)
+                     or isinstance(report.outcome, (placement.PrelaunchRefused, placement.AttemptDeclined))
+                     and report.outcome != refusal)):
+            # The worker runs main code, so its final refusal takes precedence over an old caller's retryable decline.
             report = (replace(report, outcome=refusal) if isinstance(report, placement.TerminalAttemptReport)
                       else placement.TerminalAttemptReport(refusal,
                           placement.DispatchPathPending("launch settlement is pending"), self.clock.now()))
             saved = replace(saved, terminal_report=report, retry=placement.DoNotRetry(refusal.reason),
-                            aws_refusal="worker")
+                            aws_refusal="worker" if isinstance(refusal, placement.AttemptCancelled) else saved.aws_refusal)
             self.assignments[key] = saved
         if isinstance(settlement, placement.DispatchPathPending):
             settled_holder = holder
@@ -8460,13 +8473,17 @@ done
                                   persist_change=persist_change)
         elif isinstance(outcome, execution_identity.HanaCommandAdmissionRefused):
             self._close_placement(saved, outcome.reason,
-                placement.retry_decision(saved.assignment.destination, outcome, report.received_at),
+                placement.retry_decision(saved.assignment.destination, outcome, report.received_at,
+                                         self._decline_wait_seconds()),
                 persist_change=persist_change)
         elif (isinstance(outcome, (placement.PrelaunchRefused, placement.AttemptDeclined))
                 and not self._settle_hana_prelaunch(saved, report)):
+            # The queue asked for this settlement; AWS did not decline, so the run takes the next placement at once.
+            wait = 0.0 if outcome.reason == SCALER_SETTLEMENT_REQUESTED.reason else self._decline_wait_seconds()
             self._close_placement(saved, outcome.reason,
                 saved.retry if isinstance(saved.retry, placement.RetryAt) else
-                placement.retry_decision(saved.assignment.destination, outcome.reason, report.received_at),
+                placement.retry_decision(saved.assignment.destination, outcome.reason, report.received_at,
+                    wait, outcome.decline_kind if isinstance(outcome, placement.PrelaunchRefused) else "temporary"),
                 persist_change=persist_change)
 
     def _report_lost_attempt(self, request: wire.ExecutionReport, outcome: placement.AttemptLost) -> wire.DispatchStatus:
@@ -8717,7 +8734,8 @@ done
                 refused = replace(saved, terminal_report=terminal, provider=retained,
                                   refusal_settings=request.refusal_settings)
                 if guest or not self._settle_hana_prelaunch(refused, terminal):
-                    retry = placement.retry_decision(assignment.destination, request.reason, terminal.received_at)
+                    retry = placement.retry_decision(assignment.destination, request.reason, terminal.received_at,
+                                                     self._decline_wait_seconds())
                     if assignment.destination.provider == "scaler":
                         refused = replace(refused, retry=retry)
                         self.assignments[key] = refused
@@ -8787,7 +8805,8 @@ done
                         retry = placement.DoNotRetry(outcome.reason)
                         aws_refusal = "caller"
                     elif isinstance(outcome, placement.PrelaunchRefused) and not isinstance(retry, placement.RetryAt):
-                        retry = placement.retry_decision(assignment.destination, outcome.reason, terminal.received_at)
+                        retry = placement.retry_decision(assignment.destination, outcome.reason, terminal.received_at,
+                                                         self._decline_wait_seconds(), outcome.decline_kind)
                     self.assignments[key] = replace(saved, terminal_report=terminal, provider=request.claim,
                                                     retry=retry, aws_refusal=aws_refusal)
                 elif previous.outcome == outcome:

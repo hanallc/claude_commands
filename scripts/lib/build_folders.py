@@ -1131,9 +1131,15 @@ def _parent_lease_lock(path: Path, root: Path, *, publish: bool, create: bool) -
 @contextmanager
 def build_folder_claim_lock(path: Path, root: Path, *, exclusive: bool, create: bool = True) -> Generator[int | None]:
     """Lock the name outside the folder so removal cannot release the lock."""
-    lock = root / _CLAIM_LOCKS / path.relative_to(root)
+    relative = path.relative_to(root)
+    lock = root / _CLAIM_LOCKS / relative
     mode = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
     with ExitStack() as locks:
+        parts = relative.parts
+        if len(parts) > 2 and parts[0] != TEST_RUNS_NAME and not excluded_build_root_child(parts[0]):
+            unit = root.joinpath(*parts[:2])
+            if unit not in _shared_folder_claims.get():
+                _ = locks.enter_context(build_folder_claim_lock(unit, root, exclusive=False, create=create))
         if (exclusive and path.parent.parent == root and is_temporary_build_folder(path, require_lease=False)
                 and is_temporary_build_folder(path.parent, require_lease=False)):
             _ = locks.enter_context(_parent_lease_lock(path.parent, root, publish=False, create=create))
@@ -1173,12 +1179,12 @@ def _shared_claims(folders: set[Path], root: Path) -> Generator[tuple[int, ...]]
         return
     with ExitStack() as stack:
         claims = dict(_shared_folder_claims.get())
-        for folder in sorted(folders.difference(claims)):
-            descriptor = stack.enter_context(build_folder_claim_lock(folder, root, exclusive=False))
-            assert descriptor is not None
-            claims[folder] = descriptor
         token = _shared_folder_claims.set(claims)
         try:
+            for folder in sorted(folders.difference(claims)):
+                descriptor = stack.enter_context(build_folder_claim_lock(folder, root, exclusive=False))
+                assert descriptor is not None
+                claims[folder] = descriptor
             yield tuple(claims[folder] for folder in sorted(folders))
         finally:
             _shared_folder_claims.reset(token)
@@ -1243,6 +1249,15 @@ def parse_resolved_form(path: Path, build_root: Path) -> ParsedFolder:
                 return InvalidFolderComponents("the path has the wrong number of components")
     except ValueError as error:
         return InvalidFolderComponents(str(error))
+
+
+def worktree_removed(form: WorktreeOutput, workspace: Path) -> bool:
+    """Check that the output's worktree is gone and its repository folder exists."""
+    from scripts.lib import removal_guard
+
+    repository = workspace / form.repo
+    return (not form.unit.startswith(".") and removal_guard.is_real_directory(repository)
+            and not os.path.lexists(repository / form.unit / form.short_name))
 
 
 # The parents that hold test runs, as folder names.
@@ -4756,6 +4771,132 @@ def prune_build_unit(parent: BuildUnitParent) -> None:
     with (build_folder_lock.folder_parent(path, Path(path.anchor), create=False) as directory,
           unit_allocation_lock(path, root=build_root().resolve(), exclusive=True)):
         _rmdir_with_current_parent(path, directory)
+
+
+@dataclass(frozen=True)
+class _OpenUnitLockEntry:
+    path: Path
+    parent: int
+    descriptor: int
+    created: bool = False
+
+    def recheck(self) -> os.stat_result:
+        if not build_folder_lock.parent_current(self.path, self.parent) or _parent_has_symlink(self.path.parent):
+            raise ValueError(f"{self.path}: the unit lock tree changed")
+        held = os.fstat(self.descriptor)
+        if stat.S_ISDIR(held.st_mode):
+            current = os.path.samestat(held, os.stat(self.path.name, dir_fd=self.parent, follow_symlinks=False))
+        else:
+            current = held.st_nlink == 1 and build_folder_lock.lock_current(
+                self.path.with_suffix(""), self.parent, self.descriptor)
+        if not current:
+            raise ValueError(f"{self.path}: the unit lock tree changed")
+        return held
+
+    def unlink(self) -> None:
+        _ = self.recheck()
+        os.unlink(self.path.name, dir_fd=self.parent)
+
+
+@contextmanager
+def _hold_unit_removal_lock(path: Path, parent: int, *, create: bool = False) -> Generator[_OpenUnitLockEntry]:
+    lock = path.with_suffix("")
+    try:
+        descriptor = build_folder_lock.open_lock(lock, parent, create=create, exclusive=True)
+    except FileExistsError:
+        descriptor = build_folder_lock.open_lock(lock, parent, create=False)
+        created = False
+    else:
+        created = create
+    try:
+        if not build_folder_lock.take_lock(descriptor, fcntl.LOCK_EX, build_folder_lock.NO_WAIT):
+            raise BlockingIOError(f"{path}: the lock is held")
+        entry = _OpenUnitLockEntry(path, parent, descriptor, created)
+        _ = entry.recheck()
+        try:
+            yield entry
+        except BaseException:
+            if created:
+                with suppress(OSError, ValueError):
+                    entry.unlink()
+            raise
+    finally:
+        os.close(descriptor)
+
+
+def _hold_unit_claim_tree(path: Path, parent: int, held: ExitStack) -> Iterator[_OpenUnitLockEntry]:
+    directory = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY, dir_fd=parent)
+    _ = held.callback(os.close, directory)
+    folder = _OpenUnitLockEntry(path, parent, directory)
+    _ = folder.recheck()
+    for name in sorted(os.listdir(directory)):
+        child = path / name
+        inode = os.stat(name, dir_fd=directory, follow_symlinks=False)
+        if stat.S_ISDIR(inode.st_mode):
+            yield from _hold_unit_claim_tree(child, directory, held)
+        elif stat.S_ISREG(inode.st_mode) and child.suffix == ".lock":
+            yield held.enter_context(_hold_unit_removal_lock(child, directory))
+        else:
+            raise ValueError(f"{child}: expected a regular lock file or directory")
+    yield folder
+
+
+def _recheck_unit_claim_tree(claim_tree: Path, parent: int, entries: Sequence[_OpenUnitLockEntry]) -> None:
+    """Check every opened inode and directory before any unlink."""
+    children: dict[Path, set[str]] = {}
+    for entry in entries:
+        children.setdefault(entry.path.parent, set()).add(entry.path.name)
+    if _folder_exists(claim_tree, parent) != bool(entries):
+        raise ValueError(f"{claim_tree}: the unit lock tree changed")
+    for entry in entries:
+        if stat.S_ISDIR(entry.recheck().st_mode) and set(os.listdir(entry.descriptor)) != children.get(entry.path, set()):
+            raise ValueError(f"{entry.path}: the unit lock tree changed")
+
+
+def remove_gone_unit_locks(parent: BuildUnitParent, *, require_authority: Callable[[], str],
+                           record_removal: Callable[[Path, str], None]) -> bool:
+    """Check authority and remove locks. Return whether a pre-existing lock was removed."""
+    path = parent.path
+    root = build_root().resolve()
+    repo, unit = path.relative_to(root).parts
+    if (parent.unit != unit or path != unit_folder(repo, unit, root=root)
+            or excluded_build_root_child(repo) or repo == TEST_RUNS_NAME):
+        raise ValueError(f"{path}: expected a build unit path")
+    relative = path.relative_to(root)
+    claim_tree = root / _CLAIM_LOCKS / relative
+    claim_file = claim_tree.with_name(claim_tree.name + ".lock")
+    allocation_file = root / _UNIT_LOCKS / relative.with_name(relative.name + ".lock")
+    _ = require_authority()
+    with ExitStack() as held:
+        allocation_parent = held.enter_context(
+            build_folder_lock.open_folder_parent(allocation_file, root, create=True))
+        allocation = held.enter_context(_hold_unit_removal_lock(allocation_file, allocation_parent, create=True))
+        claims_parent = held.enter_context(build_folder_lock.open_folder_parent(claim_file, root, create=True))
+        claim = held.enter_context(_hold_unit_removal_lock(claim_file, claims_parent, create=True))
+        if not may_remove_folder_tree(claim_tree, claim_file, allocation_file):
+            raise ValueError(f"{path}: a mount protects its lock tree")
+        entries = list(_hold_unit_claim_tree(claim_tree, claims_parent, held)) if _folder_exists(claim_tree, claims_parent) else []
+        caller = require_authority()
+        try:
+            _ = path.lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            raise ValueError(f"{path}: the unit folder exists")
+        _recheck_unit_claim_tree(claim_tree, claims_parent, entries)
+        _ = claim.recheck()
+        _ = allocation.recheck()
+        removed_lock = False
+        # Remove the allocation lock last. A new copy can start after that unlink.
+        for entry in (*entries, claim, allocation):
+            if stat.S_ISDIR(entry.recheck().st_mode):
+                os.rmdir(entry.path.name, dir_fd=entry.parent)
+            else:
+                if not entry.created:
+                    record_removal(entry.path, caller)
+                entry.unlink()
+                removed_lock |= not entry.created
+        return removed_lock
 
 
 def leftover_lease_fields(path: Path) -> dict[str, object]:
