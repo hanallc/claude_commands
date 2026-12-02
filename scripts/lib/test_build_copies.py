@@ -369,6 +369,60 @@ class BuildCopiesTests(unittest.TestCase):
         self.assertFalse(os.path.lexists(path.with_name(path.name + ".lock")))
         self.assertNotIn(path, self.record_paths())
 
+    def test_remove_numbered_copy_finishes_a_saved_removal(self) -> None:
+        with self.take_queue_copy() as copy:
+            path = copy.path
+        record = build_folders.numbered_copy_record(path)
+        assert isinstance(record, build_folders.NumberedCopySource)
+        parent = build_folders.test_runs_parent(path, placement=build_folders.TestRunPlacement.GATE)
+        parent.mkdir(parents=True)
+        with build_folders.folder_removal_lease(path):
+            build_folders.mark_numbered_copy_removal(record)
+            shutil.rmtree(path)
+            with self.assertRaises(build_copies.BuildFolderInUse):
+                _ = build_copies.remove_numbered_copy(path)
+            self.assertTrue(record.git_directory.is_dir())
+            self.assertIsInstance(build_folders.numbered_copy_record(path), build_folders.NumberedCopyRemovalPending)
+
+        self.assertEqual(build_copies.remove_numbered_copy(path, unused_before=0),
+                         build_copies.CopyRemoval("saved removal of a removed copy", (parent, parent.parent)))
+        for entry in (path, build_folders.lease_path(path), path.with_suffix(".lock"), record.git_directory, parent,
+                      parent.parent):
+            self.assertFalse(os.path.lexists(entry), entry)
+        self.assertNotIn(str(path), self.git(self.source, "worktree", "list", "--porcelain"))
+
+    def test_saved_removal_finishes_when_the_git_entry_has_no_pointer(self) -> None:
+        with self.take_queue_copy() as copy:
+            path = copy.path
+        record = build_folders.numbered_copy_record(path)
+        assert isinstance(record, build_folders.NumberedCopySource)
+        with build_folders.folder_removal_lease(path):
+            build_folders.mark_numbered_copy_removal(record)
+            shutil.rmtree(path)
+            (record.git_directory / "gitdir").unlink()
+        self.assertTrue(record.git_directory.is_dir())
+
+        self.assertEqual(build_copies.remove_numbered_copy(path),
+                         build_copies.CopyRemoval("saved removal of a removed copy"))
+        for entry in (record.git_directory, build_folders.lease_path(path), path.with_suffix(".lock")):
+            self.assertFalse(os.path.lexists(entry), entry)
+
+    def test_saved_removal_keeps_the_git_entry_of_a_moved_checkout(self) -> None:
+        with self.take_queue_copy() as copy:
+            path = copy.path
+        record = build_folders.numbered_copy_record(path)
+        assert isinstance(record, build_folders.NumberedCopySource)
+        moved = self.root / "moved"
+        with build_folders.folder_removal_lease(path):
+            build_folders.mark_numbered_copy_removal(record)
+            _ = self.git(self.source, "worktree", "move", str(path), str(moved))
+
+        with self.assertRaisesRegex(build_copies.BuildFolderInUse, "names a different checkout"):
+            _ = build_copies.remove_numbered_copy(path)
+        self.assertTrue(record.git_directory.is_dir())
+        self.assertEqual(self.git(moved, "rev-parse", "HEAD"), self.base)
+        self.assertIsInstance(build_folders.numbered_copy_record(path), build_folders.NumberedCopyRemovalPending)
+
     def test_remove_numbered_copy_refuses_a_held_copy(self) -> None:
         with self.take_queue_copy() as copy:
             with self.assertRaises(build_copies.BuildFolderInUse):

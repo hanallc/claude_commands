@@ -65,7 +65,7 @@ from scripts.lib.cancellation import CANCELLATION_SIGNALS
 from scripts.lib.build_copies import (
     BuildHoldTarget as BuildHoldTarget, ConfirmedDeletion as ConfirmedDeletion,
     DELETED_SUFFIX as DELETED_SUFFIX, DOC_DIR as DOC_DIR, DOC_LOCK_NAME as DOC_LOCK_NAME,
-    FINISHED_REASON as FINISHED_REASON, FINGERPRINT_DIR as FINGERPRINT_DIR,
+    FINGERPRINT_DIR as FINGERPRINT_DIR,
     HASHED_DIRS as HASHED_DIRS, INCREMENTAL_DIR as INCREMENTAL_DIR, LOCK_NAMES as LOCK_NAMES,
     MAC_BUILD_PS as MAC_BUILD_PS, MAC_BUILD_PS_TIMEOUT as MAC_BUILD_PS_TIMEOUT,
     LeasedCargoGroup as LeasedCargoGroup, PendingUnlink as PendingUnlink,
@@ -2063,24 +2063,8 @@ def assess_form_folders(guard: removal_guard.RemovalGuard, plan: removal_guard.R
                 if inner.is_dir(follow_symlinks=False):
                     collect(Path(inner.path))
     for _, path in sorted(candidates):
-        assess_whole_folder(guard, path, plan, "idle build folder")
-
-
-def assess_whole_folder(guard: removal_guard.RemovalGuard, path: Path,
-                        plan: removal_guard.RemovalList | removal_guard.ListMode, reason: str,
-                        uses: Mapping[str, TargetUse] | None = None) -> None:
-    """List one whole folder that passes the guard, the folder locks and the use check."""
-    try:
-        result = build_copies.check_whole_folder(
-            guard, path, plan, reason, check_use=lambda target, guard: form_folder_use(target, guard, uses),
-        )
-    except (OSError, removal_guard.Refused) as error:
-        print(f"kept {path}: {removal_guard.single_line(error)}")
-        return
-    if isinstance(result, removal_guard.Kept):
-        print(f"kept {str(path)!r}: {result.reason}")
-        return
-    print(f"would remove {path}: {gib(result)}" + ("" if reason == "idle build folder" else f" ({reason})"))
+        build_copies.assess_whole_folder(guard, path, plan, "idle build folder",
+                                         check_use=form_folder_use)
 
 
 def remove_listed_output(row: removal_guard.ListedEntry, guard: removal_guard.RemovalGuard,
@@ -5606,62 +5590,34 @@ def remove_finished_worktree(row: FinishedWorktree) -> int:
     return 0 if record_sweep_removal(str(row.path), "finished worktree", size, "whole", time.time()) else 1
 
 
-def finished_build_folders(root: Path, plan: removal_guard.RemovalList | removal_guard.ListMode,
-                           cutoff: float) -> list[Path]:
-    """List saved copy removals and expired folders for review, and assess finished worktree output."""
-    for record in build_folders.numbered_copy_records():
-        if isinstance(record, build_folders.NumberedCopyRemovalPending):
-            path = record.copy.path
-            print(f"kept for a manual removal list: {path} (sweep, saved numbered copy removal)")
-            if isinstance(plan, removal_guard.RemovalList):
-                _ = plan.add_manual(removal_guard.Tool.BUILD, path, root, 0, "saved numbered copy removal")
-    finished: list[Path] = []
-    for path, form in build_folders.form_folders(root, removal_guard.PROTECTED_TOP):
-        if (isinstance(form, build_folders.WorktreeOutput)
-                and build_folders.worktree_removed(form, copy_record.worktree_root())):
-            finished.append(path)
-            continue
-        if isinstance(form, build_folders.CiOutput) or not build_folders.expired_folder(path, cutoff=cutoff):
-            continue
-        print(f"kept for a manual removal list: {path} (sweep, expired build folder)")
-        if isinstance(plan, removal_guard.RemovalList):
-            _ = plan.add_manual(removal_guard.Tool.BUILD, path, root, 0, "expired build folder")
-    if finished:
-        try:
-            guard = removal_guard.read()
-        except removal_guard.Refused as error:
-            print(f"kept {len(finished)} finished build folders: {removal_guard.single_line(error)}")
-        else:
-            uses = process_uses([str(path) for path in finished])
-            for path in finished:
-                assess_whole_folder(guard, path, plan, FINISHED_REASON, uses)
-    return finished
-
-
 def sweep_unused_folders(dry_run: bool, *, now: float, lint_settings: conf.ConfigRead) -> int:
     """List expired build folders, finished worktree output and finished worktrees for review.
 
     Output is finished at once when its worktree is removed. Other folders expire by their use stamp.
-    With removal.mode=remove, it also removes the free finished output and the finished worktrees.
+    With removal.mode=remove, remove free finished output, finished worktrees, and idle numbered copies.
     """
     _ = lint_settings
     root = build_folders.build_root()
     settings = conf.read_or_repository("build_folders")
     cutoff = now - settings.whole("folders.unused_days") * 86400
     plan = removal_guard.ListMode.PRINT_ONLY if dry_run else removal_guard.RemovalList(removal_guard.Tool.BUILD)
-    finished = finished_build_folders(root, plan, cutoff) if removal_guard.is_real_directory(root) else []
+    finished = (build_copies.finished_build_folders(root, plan, cutoff) if removal_guard.is_real_directory(root)
+                else build_copies.FinishedBuildFolders())
     worktree_rows = finished_worktree_rows(plan)
     if not isinstance(plan, removal_guard.RemovalList):
         return 0
     listing = plan.publish()
     print(f"removal list: {listing}")
-    if not (finished or worktree_rows) or settings.text("removal.mode") != "remove":
+    if not (finished.worktree_outputs or finished.numbered_copies or worktree_rows) or settings.text("removal.mode") != "remove":
         return 0
     # The published list is the record of each removal, and it exists before the first removal.
-    status = removal_guard.remove_list(listing, hashlib.sha256(listing.read_bytes()).hexdigest()) if finished else 0
+    status = (removal_guard.remove_list(listing, hashlib.sha256(listing.read_bytes()).hexdigest())
+              if finished.worktree_outputs else 0)
     # A removed worktree makes its build output finished; the next sweep removes that output.
     for row in worktree_rows:
         status |= remove_finished_worktree(row)
+    for copy in finished.numbered_copies:
+        status |= build_copies.remove_finished_numbered_copy(copy, cutoff=cutoff)
     return status
 
 

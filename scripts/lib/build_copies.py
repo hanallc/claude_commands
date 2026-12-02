@@ -37,6 +37,7 @@ from scripts.lib.conf import UseConfiguredValue
 from scripts.lib.display_text import display_field
 from scripts.lib.process_start import ProcessStart, proc_table_start
 from scripts.lib import removal_guard
+from scripts.lib.sizes import gib
 from scripts.mac_test.mirror_root import MacMirrorRoot
 
 
@@ -353,6 +354,10 @@ class BuildFolderInUse(RuntimeError):
     """The folder is busy or the claim cannot verify that it is free."""
 
 
+class CopyNoLongerExpired(BuildFolderInUse):
+    """The copy no longer meets the expiry cutoff."""
+
+
 class BuildFolderReviewOnly(BuildFolderInUse):
     """The inventory can list this folder, but the claim cannot admit it."""
 
@@ -576,10 +581,18 @@ def _finish_saved_removal(path: Path) -> CopyRelease:
     if not isinstance(record, build_folders.NumberedCopyRemovalPending):
         return KeptCopy(path, f"{path}: the copy records remain without a saved removal")
     root = build_folders.build_root()
-    with build_folders.build_folder_claim_lock(path, root, exclusive=True, create=False):
-        _remove_worktree_entry(record.copy)
-        if not build_folders.remove_build_folder(path, wait=False):
-            return KeptCopy(path, "the guarded removal kept the copy records")
+    try:
+        with build_folders.build_folder_claim_lock(path, root, exclusive=True):
+            with build_folders.folder_removal_lease(path, root=root, wait=False) as lease:
+                if isinstance(lease, build_folders.RefusedRemovalLease):
+                    return KeptCopy(path, f"{path}: the copy lock or keep file prevents removal")
+                if os.path.lexists(path) or build_folders.numbered_copy_record(path) != record:
+                    return KeptCopy(path, f"{path}: the saved removal changed")
+                _remove_worktree_entry(record.copy)
+            if not build_folders.remove_build_folder(path, wait=False):
+                return KeptCopy(path, "the guarded removal kept the copy records")
+    except build_folders.BuildFolderClaimHeld as error:
+        return KeptCopy(path, str(error))
     return ReleasedCopy(path, 0)
 
 
@@ -593,6 +606,22 @@ def _remove_worktree_entry(copy: build_folders.NumberedCopySource) -> None:
     if (entry.parent != copy.common_directory / "worktrees"
             or build_folders.CopyDirectoryIdentity.from_stat(info) != copy.git_identity):
         raise BuildFolderInUse(f"{entry}: the Git worktree entry changed")
+    pointer = entry / "gitdir"
+    try:
+        try:
+            descriptor = os.open(pointer, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except FileNotFoundError:
+            # An earlier removal can delete the pointer before it deletes the entry.
+            pass
+        else:
+            with os.fdopen(descriptor, encoding="utf-8") as stream:
+                if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                    raise ValueError("expected a regular file")
+                target = stream.read().strip()
+            if not target or (entry / target).resolve() != copy.path / ".git":
+                raise ValueError("the file names a different checkout")
+    except (OSError, ValueError, RuntimeError) as error:
+        raise BuildFolderInUse(f"{pointer}: cannot verify the Git back-pointer: {error}") from error
     shutil.rmtree(entry)
 
 
@@ -616,22 +645,36 @@ def _removed_with_pruning(description: str, parent: build_folders.GateTestRunsPa
     return CopyRemoval(description)
 
 
-def remove_numbered_copy(path: Path) -> CopyRemoval:
-    """Remove a free numbered copy and its Git worktree entry, or the pair that a removed copy left.
+def remove_numbered_copy(path: Path, *, unused_before: float | Literal["any age"] = "any age") -> CopyRemoval:
+    """Remove a free numbered copy or finish the cleanup of an absent copy.
 
     Return what was removed. Raise BuildFolderInUse when the copy is busy, kept, borrowed or cannot be verified.
+    If the caller gives a cutoff, verify the age of an idle copy while holding the claim.
+    Raise CopyGitFailure if Git pruning fails after removal.
+    git worktree prune drops only entries whose checkout folder is gone.
     """
     parent = build_folders.gate_test_runs_parent(path, build_folders.build_root().resolve())
     if not os.path.lexists(path):
+        if isinstance(build_folders.numbered_copy_record(path), build_folders.NumberedCopyRemovalPending):
+            result = _finish_saved_removal(path)
+            if isinstance(result, KeptCopy):
+                raise BuildFolderInUse(result.reason)
+            return _removed_with_pruning("saved removal of a removed copy", parent)
         if build_folders.remove_copy_pair(path):
             return _removed_with_pruning("lock and lease pair of a removed copy", parent)
         raise BuildFolderInUse(f"{path}: the copy folder is gone, but its lock is held or its removal is pending")
     with claim_unused_build_folder(path):
+        if (unused_before != "any age"
+                and not isinstance(build_folders.numbered_copy_record(path), build_folders.NumberedCopyRemovalPending)
+                and not build_folders.expired_folder(path, cutoff=unused_before)):
+            raise CopyNoLongerExpired("the numbered copy no longer meets the expiry cutoff")
         copy = _copy_source(path)
         if not build_folders.remove_build_folder(path, wait=False):
             raise BuildFolderInUse(f"{path}: the guarded removal kept the copy")
     try:
         _ = _git(copy.source, "worktree", "prune")
+    except OSError as error:
+        raise CopyGitFailure(f"git worktree prune in {copy.source}: {error}") from error
     finally:
         removal = _removed_with_pruning("numbered copy", parent)
     return removal
@@ -1240,6 +1283,11 @@ def folder_file_blocks(directory: str, excluded: Collection[str] = ()) -> Iterat
                 yield (info.st_dev, info.st_ino), info.st_blocks * 512
 
 
+def _folder_file_bytes(directory: str) -> int:
+    """Count each file inode once."""
+    return sum(dict(folder_file_blocks(directory)).values())
+
+
 @dataclass(frozen=True)
 class ConfirmedDeletion:
     """Blocks freed, failed attempts, and successful unlinks or directory removals."""
@@ -1324,7 +1372,9 @@ def remove_checked_entry(checked: removal_guard.CheckedEntry,
 
 
 def record_sweep_removal(target: str,
-                         cause: Literal["budget take", "floor take", "abandoned session", "finished worktree"],
+                         cause: Literal[
+                             "budget take", "floor take", "abandoned session", "finished worktree", "copy release",
+                         ],
                          bytes_freed: int, extent: Literal["whole", "partial"], at: float) -> bool:
     """One build-log row per target take, including when stdout is discarded."""
     from scripts.buildlog import record
@@ -1430,11 +1480,31 @@ def check_whole_folder(guard: removal_guard.RemovalGuard, path: Path,
         kept = lease if isinstance(lease, str) else check_use(path, guard)
         if kept:
             return removal_guard.Kept(kept)
-        size = sum(dict(folder_file_blocks(str(path))).values())
+        size = _folder_file_bytes(str(path))
         stamp = removal_guard.fingerprint(path, checked)
         if isinstance(plan, removal_guard.RemovalList):
             _ = plan.add_checked(checked, size, reason, stamp)
         return size
+
+
+def assess_whole_folder(guard: removal_guard.RemovalGuard, path: Path,
+                        plan: removal_guard.RemovalList | removal_guard.ListMode, reason: str,
+                        uses: Mapping[str, TargetUse] | None = None, *,
+                        check_use: Callable[
+                            [Path, removal_guard.RemovalGuard, Mapping[str, TargetUse] | None], str,
+                        ] = form_folder_use) -> None:
+    """List one whole folder that passes the guard, the folder locks and the use check."""
+    try:
+        result = check_whole_folder(
+            guard, path, plan, reason, check_use=lambda target, guard: check_use(target, guard, uses),
+        )
+    except (OSError, removal_guard.Refused) as error:
+        print(f"kept {path}: {removal_guard.single_line(error)}")
+        return
+    if isinstance(result, removal_guard.Kept):
+        print(f"kept {str(path)!r}: {result.reason}")
+        return
+    print(f"would remove {path}: {gib(result)}" + ("" if reason == "idle build folder" else f" ({reason})"))
 
 
 @contextmanager
@@ -1519,6 +1589,78 @@ def remove_finished_output(path: Path) -> removal_guard.Removed | removal_guard.
         return remove_listed_output(plan.rows[path], guard, check_use=form_folder_use)
     except (OSError, removal_guard.Refused, ValueError, conf.Unusable) as error:
         return removal_guard.Kept(removal_guard.single_line(error))
+
+
+@dataclass(frozen=True)
+class FinishedNumberedCopy:
+    """A numbered copy selected for the guarded removal check."""
+
+    path: Path
+
+
+@dataclass(frozen=True)
+class FinishedBuildFolders:
+    """Candidates for the sweep's two guarded removal paths."""
+
+    worktree_outputs: tuple[Path, ...] = ()
+    numbered_copies: tuple[FinishedNumberedCopy, ...] = ()
+
+
+def finished_build_folders(root: Path, plan: removal_guard.RemovalList | removal_guard.ListMode,
+                           cutoff: float) -> FinishedBuildFolders:
+    """List saved copy removals and expired folders for review, and assess finished worktree output."""
+    copy_paths: set[Path] = set()
+    for record in build_folders.numbered_copy_records():
+        if isinstance(record, build_folders.NumberedCopyRemovalPending):
+            path = record.copy.path
+            copy_paths.add(path)
+            print(f"kept for a manual removal list: {path} (sweep, saved numbered copy removal)")
+            if isinstance(plan, removal_guard.RemovalList):
+                _ = plan.add_manual(removal_guard.Tool.BUILD, path, root, 0, "saved numbered copy removal")
+    finished: list[Path] = []
+    for path, form in build_folders.form_folders(root, removal_guard.PROTECTED_TOP):
+        if (isinstance(form, build_folders.WorktreeOutput)
+                and build_folders.worktree_removed(form, copy_record.worktree_root())):
+            finished.append(path)
+            continue
+        if isinstance(form, build_folders.CiOutput) or not build_folders.expired_folder(path, cutoff=cutoff):
+            continue
+        if isinstance(form, build_folders.BuildCopy):
+            copy_paths.add(path)
+        print(f"kept for a manual removal list: {path} (sweep, expired build folder)")
+        if isinstance(plan, removal_guard.RemovalList):
+            _ = plan.add_manual(removal_guard.Tool.BUILD, path, root, 0, "expired build folder")
+    if finished:
+        try:
+            guard = removal_guard.read()
+        except removal_guard.Refused as error:
+            print(f"kept {len(finished)} finished build folders: {removal_guard.single_line(error)}")
+        else:
+            uses = process_uses([str(path) for path in finished])
+            for path in finished:
+                assess_whole_folder(guard, path, plan, FINISHED_REASON, uses)
+    return FinishedBuildFolders(tuple(finished), tuple(FinishedNumberedCopy(path) for path in sorted(copy_paths)))
+
+
+def remove_finished_numbered_copy(row: FinishedNumberedCopy, *, cutoff: float) -> int:
+    """Use the numbered copy claim to check a listed copy again before removal."""
+    path = str(row.path)
+    status = 0
+    try:
+        size = _folder_file_bytes(path)
+        try:
+            _ = remove_numbered_copy(row.path, unused_before=cutoff)
+        except CopyGitFailure as error:
+            print(f"kept Git entry for {path!r}: {removal_guard.single_line(error)}")
+            status = 1
+    except CopyNoLongerExpired as error:
+        print(f"kept {path!r}: {error}")
+        return 0
+    except (BuildFolderInUse, OSError, subprocess.SubprocessError) as error:
+        print(f"kept {path!r}: {removal_guard.single_line(error)}")
+        return 1
+    print(f"removed numbered copy {path!r}")
+    return status if record_sweep_removal(path, "copy release", size, "whole", time.time()) else 1
 
 
 def _inventory_entry(path: Path, root: Path, borrowers: BorrowerIndex) -> UnusedBuildFolder | None:
