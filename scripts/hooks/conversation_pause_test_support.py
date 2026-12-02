@@ -9,7 +9,9 @@ import io
 import json
 import os
 from pathlib import Path
+import select
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -26,6 +28,7 @@ from scripts.production import staff
 from scripts.production.staff_test_support import fixture_member, isolated_staff_file
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS, LauncherHangGuard
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
+from scripts.message.process_test_support import direct_children
 
 LIBRARY = Path(__file__).with_name("conversation_pause.py")
 PROMPT_HOOK = Path(__file__).with_name("user-prompt-submit-conversation-pause.py")
@@ -116,6 +119,29 @@ def retain_children[**Arguments](
     return launch
 
 
+def retain_spawns[**Arguments](spawn: Callable[Arguments, int], pids: list[int]) -> Callable[Arguments, int]:
+    """Keep each detached pid so the fixture reaps it before the hook call returns."""
+    def launch(*args: Arguments.args, **kwargs: Arguments.kwargs) -> int:
+        pid = spawn(*args, **kwargs)
+        pids.append(pid)
+        return pid
+
+    return launch
+
+
+def reap(pid: int) -> None:
+    """Wait for a detached child, and end it when it outlives the hang guard."""
+    if sys.platform == "linux":
+        descriptor = os.pidfd_open(pid)
+        try:
+            ready, _, _ = select.select([descriptor], [], [], TEST_HANG_GUARD_SECS)
+            if not ready:
+                os.kill(pid, signal.SIGKILL)
+        finally:
+            os.close(descriptor)
+    _ = os.waitpid(pid, 0)
+
+
 class ConversationPauseFixture(unittest.TestCase):
     run_in_subprocess: ClassVar[bool] = False
     fixture_snapshot: ClassVar[Path]
@@ -154,10 +180,15 @@ class ConversationPauseFixture(unittest.TestCase):
         # only into that test's root, never into the root of the next test.
         self.root = Path(tempfile.mkdtemp(prefix="case-", dir=self.fixture_snapshot.parent))
         self.addCleanup(shutil.rmtree, self.root)
+        self.addCleanup(self.assert_no_child_left, direct_children())
         _ = shutil.copytree(self.fixture_snapshot, self.root, dirs_exist_ok=True)
         self.bind_environment()
         _ = self.enterContext(isolated_staff_file(self.root / "staff.json", self.environment))
         _ = self.showrunner_timer("demo")
+
+    def assert_no_child_left(self, before: set[int]) -> None:
+        """Before the root goes, prove that no child of this test still runs or waits to be reaped."""
+        self.assertEqual(direct_children() - before, set())
 
     def build_fixture(self) -> None:
         self.root.mkdir()
@@ -312,9 +343,8 @@ with open(os.environ["AUTO_SILENCE_LOG"], "a") as log:
             "SEND_LOG": str(self.send_log),
             "SESSION_SOCKET": str(self.socket_path),
             "SESSION_RUNNING": "1",
-            # The detached auto silence call outlives the hook, so a stub that writes could still
-            # be writing in the temp dir as it is removed. Only a test that waits for the log
-            # writes one (`record_activity`).
+            # The detached auto silence call outlives the hook. Only a test that reads the log
+            # writes one (`record_activity`); in-process calls reap it before they return.
             "AUTO_SILENCE_COMMAND": shutil.which("true") or "/bin/true",
             "AUTO_SILENCE_LOG": str(self.activity_log),
         }
@@ -562,16 +592,19 @@ print("SENT: delivered")
                             check=check, timeout=timeout)
 
         children: list[subprocess.Popen[str] | subprocess.Popen[bytes]] = []
+        spawned: list[int] = []
         try:
             with LauncherHangGuard("conversation-pause fixture").protect(), patch.object(
                 subprocess, "run", run_child,
             ), patch.object(
                 subprocess, "Popen", retain_children(subprocess.Popen, children),
-            ):
+            ), patch.object(os, "posix_spawnp", retain_spawns(os.posix_spawnp, spawned)):
                 return self.execute_script(Path(command[1]), command[2:], env, input)
         finally:
             for child in children:
                 _ = child.wait(timeout=TEST_HANG_GUARD_SECS)
+            for pid in spawned:
+                reap(pid)
 
     def execute_script(self, script: Path, arguments: list[str], environment: dict[str, str],
                        stdin: str = "") -> subprocess.CompletedProcess[str]:
