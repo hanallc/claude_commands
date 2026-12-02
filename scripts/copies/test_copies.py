@@ -237,16 +237,27 @@ class CopyRemoverTests(unittest.TestCase):
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, environment)))
         showrunner = fixture_member("showrunner", name="current")
         other = fixture_member("showrunner", name="other")
-        _ = fixture_member("unit", name="moved", parent=showrunner.id)
+        moved = fixture_member("unit", name="moved", parent=showrunner.id)
         _ = fixture_member("unit", name="elsewhere", parent=other.id)
-        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
-            "CLAUDE_CODE_SESSION_ID": showrunner.current_session, "CODEX_THREAD_ID": ""})))
-        for fields, allowed in (({"unit": "moved", "showrunner": "old"}, True),
-                                ({"unit": "elsewhere", "showrunner": "current"}, True),
-                                ({"unit": "elsewhere", "showrunner": "old"}, False),
-                                ({"unit": "gone", "showrunner": "old"}, False)):
-            with self.subTest(fields=fields):
-                self.assertEqual(copies.caller_copy_owner().may_remove(fields), allowed)
+        removed = staff.RemovedWorktree(host_name(), folder / "workspaces/old")
+        _ = fixture_member("unit", name="retired", parent=showrunner.id, worktree=removed)
+        _ = fixture_member("unit", name="retired-elsewhere", parent=other.id, worktree=removed)
+        # bob 2026-12-02 (List 969): a unit name that no active staff row holds can be removed by its showrunner.
+        cases: tuple[tuple[dict[str, str], bool], ...] = (({"unit": "moved", "showrunner": "old"}, True),
+                                                            ({"unit": "elsewhere", "showrunner": "current"}, True),
+                                                            ({"unit": "elsewhere", "showrunner": "old"}, False),
+                                                            ({"unit": "gone", "showrunner": "old"}, True),
+                                                            ({"unit": "Retired"}, True),
+                                                            ({"unit": "retired-elsewhere"}, False),
+                                                            ({"unit": "", "showrunner": ""}, True),
+                                                            ({}, True))
+        for caller, rows in ((showrunner, cases),
+                             (moved, tuple((fields, fields.get("unit") == "moved") for fields, _ in cases))):
+            with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": caller.current_session, "CODEX_THREAD_ID": ""}):
+                remover = copies.caller_copy_owner()
+            for fields, allowed in rows:
+                with self.subTest(caller=caller.name, fields=fields):
+                    self.assertEqual(remover.may_remove(fields), allowed)
 
     def test_remove_copy_accepts_only_an_owned_empty_test_run_parent_of_a_removed_copy(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
