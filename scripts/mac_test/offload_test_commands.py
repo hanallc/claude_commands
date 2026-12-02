@@ -213,14 +213,16 @@ if [[ $remote == *sweep.sweep_workspace* && $remote != *'~/.claude/scripts/lint/
     printf '%s\n' "$run_cleanup_line"
     exit 0
 fi
-if [[ $remote == *'sweep.py --floor-only --host mac' ]]; then
+if [[ $remote == *'sweep.py --floor-only --host mac'* ]]; then
     printf 'called\n' >> "$root/sweeps"
     if [[ -p $root/continue-sweep ]]; then await_release continue-sweep; fi
     if [[ -f $root/sweep-failure ]]; then
         cat "$root/sweep-failure" >&2
-        exit 7
+        printf 'rc=7\n'
+        exit 0
     fi
     printf 'done\n' > "$root/sweep-finished"
+    printf 'rc=0\n'
     exit 0
 fi
 if [[ $remote == *fetch_kib=* ]]; then
@@ -310,6 +312,10 @@ SETTLE_FENCE
     exit "$run_ssh_status"
 fi
 printf 'started\n' > "$root/probe-started"
+if [[ $remote == printf*'.build-target-script-commit'* ]]; then
+    /bin/bash -c "$remote"
+    exit 0
+fi
 if (( hold_probe )); then await_release continue-probe; fi
 if [[ -n $probe_error ]]; then printf '%s\n' "$probe_error" >&2; fi
 if [[ -f $root/sweep-finished && -f $root/free-after-sweep ]]; then

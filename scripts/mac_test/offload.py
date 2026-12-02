@@ -75,7 +75,8 @@ from scripts.buildlog import store
 from scripts.buildlog import repository as buildlog_repository
 from scripts.buildlog import transfer_bytes
 from scripts.build_targets import target_config
-from scripts.mac_test import eligibility, floor_claims, nextest_log
+from scripts.mac_test import eligibility, floor_claims, mac_transport, nextest_log
+from scripts.mac_test.mac_transport import CommandOutput as CommandOutput
 from scripts.mac_test.eligibility import (
     MacVerb,
     NonBusyMacDeclineReason,
@@ -938,15 +939,6 @@ class LeftoverCheckFailed:
 
 
 LeftoverCheckResult = LeftoversEnded | LeftoversRemain | LeftoverCheckFailed
-
-
-@dataclass(frozen=True)
-class CommandOutput:
-    """Exit status and text from a command that completed."""
-
-    status: int
-    stdout: str
-    stderr: str
 
 
 class CommandTimedOut:
@@ -2215,7 +2207,7 @@ def remote_fixed_folder(controller: ProcessController, config: OffloadConfig, re
 _MAC_DISK_PROBE = (
     "free_bytes=$(" + free_space.important_usage_shell('"$HOME"') + ")\n"
     + 'free_gib=$(awk -v bytes="$free_bytes" \'BEGIN { if (bytes ~ /^[0-9]+$/) print bytes / 1073741824 }\')\n'
-    + 'printf \'free_gib=%s\\nhost=%s\\nrc=0\\n\' "$free_gib" "$(hostname -s)"'
+    + 'printf \'free_gib=%s\\nhost=%s\\n\' "$free_gib" "$(hostname -s)"'
 )
 
 
@@ -2235,8 +2227,6 @@ def parse_probe(output: str) -> ProbeResult:
         key, separator, value = line.partition("=")
         if separator:
             values[key] = value
-    if values.get("rc") != "0":
-        return UNAVAILABLE_PROBE
     try:
         free_gib = float(values["free_gib"])
         hostname = values["host"]
@@ -2540,10 +2530,20 @@ def copy_tracked_scripts(controller: ProcessController, config: OffloadConfig) -
             or not isinstance(current_commit, CommandOutput) or current_commit.status != 0
             or current_commit.stdout != commit.stdout):
         return False
-    stamp = controller.capture_copy([*ssh_prefix(config),
-        "printf '%s\\n' " + shlex.quote(commit.stdout.strip())
-        + ' > "$HOME/.claude/.build-target-script-commit"'], CommandTimeLimit(config.probe_timeout_s))
-    return isinstance(stamp, CommandOutput) and stamp.status == 0
+    command = ("printf '%s\\n' " + shlex.quote(commit.stdout.strip())
+               + ' > "$HOME/.claude/.build-target-script-commit"; printf "rc=%s\\n" "$?"')
+    stamp = mac_transport.run_mac_command(ssh_prefix(config), command,
+        lambda argv: controller.capture_copy(argv, CommandTimeLimit(config.probe_timeout_s)),
+        marker=mac_transport.MacStatusMarker.RC)
+    if isinstance(stamp, (mac_transport.MacCommandExited, mac_transport.MacCommandUnconfirmed)):
+        if isinstance(stamp, mac_transport.MacCommandExited) and stamp.status == 0:
+            return True
+        detail = "; ".join(stamp.stderr.strip().splitlines())
+        if not detail:
+            detail = (f"stamp exited with status {stamp.status}" if isinstance(stamp, mac_transport.MacCommandExited)
+                      else "the Mac did not confirm the stamp write")
+        controller.copy_failure_detail = f"copy: ssh: {detail}"
+    return False
 
 
 def record_reachable(target: str, *, probe_started_ns: int) -> None:
@@ -2611,14 +2611,16 @@ def _record_probe_failure(target: str, reason: str) -> UnavailableProbe:
     return UNAVAILABLE_PROBE
 
 
-def _probe_failure_reason(result: CapturedCommandResult, timeout_s: float) -> str:
+def _probe_failure_reason(result: mac_transport.MacCommandExited | mac_transport.MacCommandUnconfirmed
+                          | CommandTimedOut | CommandCouldNotStart, timeout_s: float) -> str:
     if isinstance(result, CommandTimedOut):
         return f"SSH probe timed out after {timeout_s:g} s"
     if isinstance(result, CommandCouldNotStart):
         return f"SSH probe could not start (time limit {timeout_s:g} s)"
-    if result.status != 0:
+    status = result.status if isinstance(result, mac_transport.MacCommandExited) else result.ssh_status
+    if status != 0:
         return next((line.strip() for line in reversed(result.stderr.splitlines()) if line.strip()),
-                    f"SSH probe exited with status {result.status}")
+                    f"SSH probe exited with status {status}")
     return "the probe answer could not be read"
 
 
@@ -2664,9 +2666,10 @@ def probe_mac_host(controller: ProcessController, config: eligibility.SshProbeSe
                 "done", ")"))
         script.append("fi")
     started_ns = time.time_ns()
-    result = controller.capture([*ssh_prefix(config), "\n".join(script)], CommandTimeLimit(timeout))
-    if isinstance(result, CommandOutput) and result.status == 0:
-        disk = parse_probe(result.stdout)
+    result = mac_transport.run_mac_command(ssh_prefix(config), "\n".join(script),
+                                           lambda argv: controller.capture(argv, CommandTimeLimit(timeout)))
+    if isinstance(result, mac_transport.MacCommandExited) and result.status == 0:
+        disk = parse_probe(result.output)
         if isinstance(disk, ProbeSnapshot):
             record_reachable(target, probe_started_ns=started_ns)
             processes: dict[str, MacMirrorProcess] = {}
@@ -2720,12 +2723,10 @@ def probe_mac(
                   + "if [ \"$probe_status\" -eq 0 ]; then\n"
                   + prepare + " || exit 1\nfi\n"
                   + 'exit "$probe_status"')
-    result = controller.capture(
-        [*ssh_prefix(config), script],
-        CommandTimeLimit(timeout_s),
-    )
-    if isinstance(result, CommandOutput) and result.status == 0:
-        probe = parse_probe(result.stdout)
+    result = mac_transport.run_mac_command(ssh_prefix(config), script,
+                                           lambda argv: controller.capture(argv, CommandTimeLimit(timeout_s)))
+    if isinstance(result, mac_transport.MacCommandExited) and result.status == 0:
+        probe = parse_probe(result.output)
         if isinstance(probe, ProbeSnapshot):
             if watch_root is not None:
                 with suppress(OSError, claim_state.StateReadError):
@@ -2826,16 +2827,19 @@ def ensure_mac_disk_floor(
                 sweep_command = ("~/.claude/scripts/lib/py ~/.claude/scripts/lint/sweep.py "
                                  + f"--mac-floor-deadline {mac_deadline} --floor-only --host mac")
                 # The dedicated terminal lets the Mac supervisor detect a closed connection.
-                result = controller.capture(
-                    ["ssh", "-n", "-tt", "-S", "none", *ssh_options(config), config.host, sweep_command],
-                    CommandTimeLimit(timeout),
-                )
+                result = mac_transport.run_mac_command(
+                    ["ssh", "-n", "-tt", "-S", "none", *ssh_options(config), config.host], sweep_command,
+                    lambda argv: controller.capture(argv, CommandTimeLimit(timeout)))
                 if isinstance(result, CommandTimedOut):
                     cause = f"floor sweep timed out after {timeout:g} s. {MAC_FLOOR_CLEANUP_UNCONFIRMED}"
                 elif isinstance(result, CommandCouldNotStart):
                     cause = "floor sweep could not start"
+                elif isinstance(result, mac_transport.MacCommandUnconfirmed):
+                    detail = " ".join((result.stdout + "\n" + result.stderr).split())
+                    cause = "floor sweep returned no valid status" + (f": {detail}" if detail else "")
+                    cause += f". {MAC_FLOOR_CLEANUP_UNCONFIRMED}"
                 elif result.status != 0:
-                    output = result.stdout.splitlines()
+                    output = result.output.rstrip("\n").splitlines()
                     confirmed = output[-1:] == [MAC_FLOOR_CLEANUP_RECORD]
                     if confirmed:
                         del output[-1]
@@ -2844,7 +2848,7 @@ def ensure_mac_disk_floor(
                     else:
                         detail = " ".join("\n".join((*output, result.stderr)).split())
                         cause = f"floor sweep exited with status {result.status}" + (f": {detail}" if detail else "")
-                    if not confirmed or result.status == 255 or result.status < 0:
+                    if not confirmed or result.status == 255:
                         cause += f". {MAC_FLOOR_CLEANUP_UNCONFIRMED}"
                 else:
                     cause = "ok"
@@ -3264,12 +3268,14 @@ def fetch_folder(
             settings = eligibility.config_path() if isinstance(config.source, DefaultMacSettings) else config.source
             timeout += conf.read(settings).number("floor_sweep_timeout_s")
             size_command = after_mac_floor_group(mirror, shlex.join(["/bin/sh", "-c", size_command]))
-        size = controller.capture([*ssh_prefix(config), fence_setup + size_command], CommandTimeLimit(timeout))
-        if not isinstance(size, CommandOutput) or size.status != 0:
+        size = mac_transport.run_mac_command(ssh_prefix(config), fence_setup + size_command,
+                                             lambda argv: controller.capture(argv, CommandTimeLimit(timeout)),
+                                             marker=mac_transport.MacStatusMarker.RC)
+        if not isinstance(size, mac_transport.MacCommandExited) or size.status != 0:
             return FetchFailed("the Mac folder size could not be read")
-        if size.stdout.strip() == "fetch=missing\nrc=0":
+        if size.output.strip() == "fetch=missing":
             return FetchMissing()
-        measured = re.fullmatch(r"fetch_kib=([0-9]+)\nrc=0\n?", size.stdout)
+        measured = re.fullmatch(r"fetch_kib=([0-9]+)\n?", size.output)
         if measured is None:
             return FetchFailed("the Mac folder size was not usable")
         kib = int(measured.group(1))
@@ -3618,13 +3624,20 @@ sys.exit(status)
 
 
 def parse_leftover_check(output: str) -> LeftoverCheckResult:
+    status = next((line for line in reversed(output.splitlines()) if line.startswith("rc=")), "")
+    if status != "rc=0":
+        return LeftoverCheckFailed("the leftover check answer could not be read")
+    return parse_leftover_count(output)
+
+
+def parse_leftover_count(output: str) -> LeftoverCheckResult:
     values: dict[str, str] = {}
     for line in output.splitlines():
         key, separator, value = line.partition("=")
         if separator:
             values[key] = value
     count_text = values.get("leftovers", "")
-    if values.get("rc") != "0" or not count_text.isascii() or not count_text.isdecimal():
+    if not count_text.isascii() or not count_text.isdecimal():
         return LeftoverCheckFailed("the leftover check answer could not be read")
     count = int(count_text)
     return LeftoversEnded() if count == 0 else LeftoversRemain(count)
@@ -3646,8 +3659,8 @@ def read_leftovers(config: SshConnectionSettings, host: str, script: str,
                else config.leftover_timeout_s)
     if timeout <= 0:
         return LeftoverObservation(LeftoverCheckFailed("the claim release deadline expired before SSH"), "")
-    try:
-        arguments = ["ssh", *ssh_options(config), host, script]
+
+    def capture(arguments: list[str]) -> subprocess.CompletedProcess[str]:
         result = subprocess.run(
             arguments,
             stdin=subprocess.DEVNULL,
@@ -3657,24 +3670,34 @@ def read_leftovers(config: SshConnectionSettings, host: str, script: str,
             check=False,
             timeout=timeout,
         )
+        ledger = transfer_bytes.active_transfers.get()
+        if isinstance(ledger, transfer_bytes.TransferLedger):
+            ledger.observe("ssh_cleanup", arguments, result.stdout, result.stderr)
+        return result
+
+    prefix = ["ssh", *ssh_options(config), host]
+    try:
+        result = mac_transport.run_mac_command(prefix, script, capture, marker=mac_transport.MacStatusMarker.RC)
     except subprocess.TimeoutExpired:
         return LeftoverObservation(LeftoverCheckFailed(f"SSH leftover check timed out after {timeout:g} s"), "")
     except OSError:
         return LeftoverObservation(LeftoverCheckFailed(f"SSH leftover check could not start (time limit {timeout:g} s)"), "")
-    ledger = transfer_bytes.active_transfers.get()
-    if isinstance(ledger, transfer_bytes.TransferLedger):
-        ledger.observe("ssh_cleanup", arguments, result.stdout, result.stderr)
-    if result.returncode != 0:
-        if not target_config.uses_legacy_mac_layout(eligibility.configured_ssh_target(target or "mac").platform):
+    if isinstance(result, mac_transport.MacCommandExited):
+        status = result.status
+        answer = parse_leftover_count(result.output)
+    else:
+        status = result.ssh_status
+        if status and not target_config.uses_legacy_mac_layout(eligibility.configured_ssh_target(target or "mac").platform):
             from scripts.mac_test import linux_runner
-            if result.returncode == linux_runner.SLOT_PROCESSES_UNRESOLVED:
+
+            if status == linux_runner.SLOT_PROCESSES_UNRESOLVED:
                 return LeftoverObservation(LeftoversRemain(UnresolvedLeftoverCount()), result.stdout)
-        return LeftoverObservation(LeftoverCheckFailed(" ".join(result.stderr.split()) or f"SSH cleanup exited with status {result.returncode}"), result.stdout)
-    answer = parse_leftover_check(result.stdout)
-    if isinstance(answer, LeftoverCheckFailed):
-        reason = " ".join(result.stderr.split())
-        if reason:
-            return LeftoverObservation(LeftoverCheckFailed(reason), result.stdout)
+        answer = LeftoverCheckFailed("the leftover check answer could not be read")
+    if status != 0:
+        reason = " ".join(result.stderr.split()) or f"SSH cleanup exited with status {status}"
+        return LeftoverObservation(LeftoverCheckFailed(reason), result.stdout)
+    if isinstance(answer, LeftoverCheckFailed) and (reason := " ".join(result.stderr.split())):
+        return LeftoverObservation(LeftoverCheckFailed(reason), result.stdout)
     return LeftoverObservation(answer, result.stdout)
 
 

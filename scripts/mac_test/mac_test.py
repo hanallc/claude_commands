@@ -1651,29 +1651,35 @@ printf 'active=%s\nwork=%s\nrc=0\n' "$active_count" "$work_count"
 
 def check_mac_activity(config: MacTestConfig, host: str) -> MacActivity:
     from scripts.buildlog import transfer_bytes
+    from scripts.mac_test import mac_transport
 
-    arguments = ["ssh", "-o", "BatchMode=yes", "-o",
-                 f"ConnectTimeout={config.connect_timeout_s:g}", host, mac_activity_script()]
-    try:
+    def capture(arguments: list[str]) -> subprocess.CompletedProcess[str]:
         result = subprocess.run(
             arguments,
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             text=True, check=False, timeout=10,
         )
+        ledger = transfer_bytes.active_transfers.get()
+        if isinstance(ledger, transfer_bytes.TransferLedger):
+            ledger.observe("ssh_activity", arguments, result.stdout, result.stderr)
+        return result
+
+    prefix = ["ssh", "-o", "BatchMode=yes", "-o", f"ConnectTimeout={config.connect_timeout_s:g}", host]
+    try:
+        result = mac_transport.run_mac_command(prefix, mac_activity_script(), capture,
+                                                 marker=mac_transport.MacStatusMarker.RC)
     except subprocess.TimeoutExpired:
         return ActivityCheckFailed("SSH activity check timed out after 10 s")
     except OSError as error:
         return ActivityCheckFailed(f"SSH activity check could not start: {error}")
     except UnicodeError:
         return ActivityCheckFailed("the activity check answer could not be read")
-    ledger = transfer_bytes.active_transfers.get()
-    if isinstance(ledger, transfer_bytes.TransferLedger):
-        ledger.observe("ssh_activity", arguments, result.stdout, result.stderr)
-    if result.returncode != 0:
-        reason = " ".join(result.stderr.split()) or f"SSH exited {result.returncode}"
-        return ActivityCheckFailed(reason)
-    lines = result.stdout.splitlines()
-    if (len(lines) != 3 or lines[2] != "rc=0" or not lines[0].startswith("active=")
+    if isinstance(result, mac_transport.MacCommandUnconfirmed):
+        if result.ssh_status:
+            return ActivityCheckFailed(" ".join(result.stderr.split()) or f"SSH exited {result.ssh_status}")
+        return ActivityCheckFailed("the activity check answer could not be read")
+    lines = result.output.splitlines()
+    if (result.status != 0 or len(lines) != 2 or not lines[0].startswith("active=")
             or not lines[1].startswith("work=")):
         return ActivityCheckFailed("the activity check answer could not be read")
     counts = [lines[0].removeprefix("active="), lines[1].removeprefix("work=")]

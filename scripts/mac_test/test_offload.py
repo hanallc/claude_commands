@@ -2855,6 +2855,37 @@ select.select([], [], [], 2)
         self.assertIn("--compress", commands[-1])
         self.assertIn("-rlpc", commands[-1])
 
+    def test_tracked_script_stamp_fails_when_the_ssh_stub_exits_zero(self) -> None:
+        controller = offload.ProcessController()
+        config = eligibility.read_config(self.config_path)
+        ssh = self.root / "stamp-ssh"
+        home = self.root / "stamp-home"
+        home.mkdir()
+        _ = ssh.write_text("#!/bin/bash\n/bin/sh -c \"${!#}\"\nexit 0\n")
+        ssh.chmod(0o755)
+
+        def capture(arguments: Sequence[str], _deadline: offload.CommandDeadline) -> offload.CommandOutput:
+            if arguments[0] == "ssh":
+                result = subprocess.run([str(ssh), *arguments[1:]], env={**os.environ, "HOME": str(home)},
+                                        capture_output=True, text=True, check=False, timeout=5)
+                self.assertEqual(result.returncode, 0)
+                return offload.CommandOutput(result.returncode, result.stdout, result.stderr)
+            if "ls-files" in arguments:
+                return offload.CommandOutput(0, "scripts/mac_test/linux_runner.py\0", "")
+            if "rev-parse" in arguments:
+                return offload.CommandOutput(0, "fixture-commit\n", "")
+            return offload.CommandOutput(0, "", "")
+
+        parity: offload.PublicToolParity = {"rustc": "fixture", "nextest": "fixture",
+                                           "mend": "fixture", "scripts_commit": "fixture-commit"}
+        with (mock.patch.object(controller, "capture", side_effect=capture),
+              mock.patch.object(offload, "expected_linux_parity", return_value=parity)):
+            self.assertFalse(offload.copy_tracked_scripts(controller, config))
+            self.assertIn(".build-target-script-commit", controller.copy_failure_detail)
+            (home / ".claude").mkdir()
+            self.assertTrue(offload.copy_tracked_scripts(controller, config))
+        self.assertEqual((home / ".claude/.build-target-script-commit").read_text(), "fixture-commit\n")
+
     def test_each_mac_verb_keeps_arguments_and_names_its_claim(self) -> None:
         self.write_portable_workspace()
         self.config["mac_skip.hana"] = "test(skip-this)"
