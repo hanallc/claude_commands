@@ -464,6 +464,26 @@ class WorkerCapacityTests(StaffTestCase):
         self.assertEqual(self.sent, [(str(self.parent.id), worker_capacity.SENDER, "\n".join([
             HEADING, "Passes ended as canceled: implementer. Continue that work yourself from the worktree."]))])
 
+    def test_unreadable_runs_of_one_parent_fault_only_the_closed_workers_of_that_parent(self) -> None:
+        parent, row = self.second_parent()
+        pass_runs = worker_panes.PassRuns
+
+        def read(record: staff.StaffSnapshot, *, scanned: dict[str, list[str]] | None = None) -> worker_panes.PassRuns:
+            if record.by_id(self.codex.id) is not None:
+                raise ValueError("run state is unreadable")
+            return pass_runs(record, scanned=scanned)
+
+        with (mock.patch.object(worker_panes, "observe_parents", return_value={
+                  self.parent.id: [worker_panes.ClosedWorker(self.codex)], parent.id: [worker_panes.ClosedWorker(row)]}),
+              mock.patch.object(worker_panes, "PassRuns", side_effect=read)):
+            self.assertEqual(self.stop([]), 1)
+        self.stop_row.assert_not_called()
+        self.assertEqual(self.sent, [
+            (str(self.parent.id), worker_capacity.SENDER, "\n".join([
+                HEADING, "Not proved stopped: implementer: run state is unreadable. Send it no work."])),
+            (FAULTS_TO, worker_capacity.SENDER, "\n".join([
+                FAULT_HEADING, "capacity-unit: implementer: not proved stopped: run state is unreadable"]))])
+
     def test_a_closed_codex_worker_with_an_older_open_pass_gets_its_pass_canceled(self) -> None:
         older = self.root / "older-run"
         atomic_file.write_text_atomic(older / unit_runs.STATE_FILE, json.dumps({

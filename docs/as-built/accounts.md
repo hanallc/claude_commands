@@ -593,6 +593,10 @@ That command uses pane proof to stop the Codex workers of local parents.
 It stops at most `worker.stop_parallel` workers at one time (`config/shutdown.conf`).
 More stops at one time slowed the Herdr reads past each stop deadline, and then no stop was proved.
 The stop keeps each staff row and Codex thread, ends each open pass as canceled and closes only the pane.
+A closed worker gets a stop only when one of its runs has an open pass.
+The stop reads each run of a parent once for all its closed workers, and reads only the dispatch links of those workers.
+A pass over 818 closed workers with no open pass took 1 s of CPU; a read per worker took 68 s.
+An unreadable run of one parent makes only the closed workers of that parent faults.
 While the flag stays on, the quota pass starts `worker_capacity.py stop --repeat` every `no_worker_stop_repeat_minutes` (`config/accounts.conf`).
 Both stops use the unit name `codex-worker-stop`, so only one stop runs at a time.
 `no_worker_stop_at` in the quota state records the last start; it is removed when the flag goes off.
