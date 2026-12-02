@@ -159,6 +159,8 @@ If a borrower uses the source, the retry leaves the stage and removal record in 
 Style lint keeps a linked checkout's Git registration until scratch deletes the checkout.
 
 `copies.py list` reads numbered copy leases and remote mirror rows.
+It checks the numbered copy lock before it looks for a holder.
+A free copy can appear as idle with an unprepared source record.
 `copies.py remove` removes owned legacy editable copies and remote mirrors.
 It also releases the caller unit's idle numbered copies in each repository, or only in the `--repo` repository (List 1091).
 Each copy is checked under its claim lock with `build_copies.claim_unused_build_folder`.

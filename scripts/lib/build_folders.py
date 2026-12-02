@@ -2621,14 +2621,14 @@ def _lease_time(value: object) -> datetime:
     return date
 
 
-def _copy_owner_record(path: Path, form: BuildCopy, fields: dict[str, object], *, held: bool) -> KnownFolderLease:
+def _copy_owner_record(path: Path, form: BuildCopy, fields: dict[str, object]) -> KnownFolderLease:
     pid = fields.get("pid")
     identity = fields.get("process_start")
     commit = fields.get("commit")
     if (type(pid) is not int or pid <= 0 or not isinstance(identity, str) or not identity
             or not isinstance(commit, str) or not _COMMIT_ID.fullmatch(commit)
             or fields.get("unit") != form.unit or fields.get("repository") != form.repo
-            or type(fields.get("released")) is not bool or (held and fields["released"] is True)):
+            or fields.get("released") is not False):
         raise ValueError("incomplete owner record")
     return KnownFolderLease(path, pid, identity, _lease_time(fields.get("start_time")),
                             form.unit, form.repo, commit, _lease_time(fields.get("last_use")))
@@ -2668,7 +2668,6 @@ def _copy_leases_in_unit(unit: Path, root: Path, timing: build_folder_lock.Probe
     for number in sorted(numbers):
         path = unit / str(number)
         try:
-            form = BuildCopy(unit.parent.name, unit.name, number)
             with build_folder_lock.folder_parent(path, root, create=False) as directory:
                 descriptor = build_folder_lock.open_lock(path, directory, create=False)
                 try:
@@ -2678,20 +2677,18 @@ def _copy_leases_in_unit(unit: Path, root: Path, timing: build_folder_lock.Probe
                     try:
                         entry = os.stat(path.name, dir_fd=directory, follow_symlinks=False)
                     except FileNotFoundError:
-                        if free:
-                            continue
+                        pass
                     else:
                         if not stat.S_ISDIR(entry.st_mode):
                             raise ValueError("copy is not a directory")
+                    if free:
+                        continue
+                    form = BuildCopy(unit.parent.name, unit.name, number)
                     fields = _read_folder_lease(path, directory)
-                    owner = _copy_owner_record(path, form, fields, held=not free)
-                    if free and (fields.get("ready") is not True or not isinstance(
-                            _validate_numbered_copy_record(path, form, directory, fields), NumberedCopySource)):
-                        raise ValueError("copy has no prepared source record")
+                    owner = _copy_owner_record(path, form, fields)
                 finally:
                     os.close(descriptor)
-            if not free:
-                yield owner
+            yield owner
         except (OSError, ValueError, RuntimeError) as error:
             yield UnknownFolderLease(path, str(error))
 
