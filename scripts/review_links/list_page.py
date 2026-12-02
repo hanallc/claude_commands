@@ -7906,6 +7906,14 @@ function bindFeedbackForm(form,view=tableView){
      throw new Error(result.reason || 'The server has not confirmed the priority save.');
     return result;
    };
+   const readSavedItem=async()=>{
+    const query=new URLSearchParams({'item-state':data.get('id'),keeper:data.get('keeper'),
+     'park-request':attempt.request});
+    try{
+     const response=await fetch(actionPath+'?'+query,{cache:'no-store',signal:listRequestSignal()});
+     if(response.ok) return await response.json();
+    }catch(_){}
+   };
    try{
     let result;
     try{result=await post();}
@@ -7918,6 +7926,12 @@ function bindFeedbackForm(form,view=tableView){
     }
     if(!latestRequest()) return;
     saved=true;
+    if(action==='remove' && result.detail_unavailable){
+     const current=await readSavedItem();
+     if(!latestRequest()) return;
+     stale=!currentRequest();
+     if(current?.item_state==='Closed') result={...result,...current,detail_unavailable:false};
+    }
     removeConfirmedClosed=action==='remove' && result?.item_state==='Closed';
     if(clearsPriority) return;
     priority?.confirm(result);
@@ -8022,13 +8036,7 @@ function bindFeedbackForm(form,view=tableView){
     const wasHidden=item.hidden;
     let current;
     if((!refused || retried) && (parkingReceipt || action==='remove')){
-     try{
-      const query=new URLSearchParams({'item-state':data.get('id'),keeper:data.get('keeper')});
-      if(parkingReceipt || action==='remove') query.set('park-request',attempt.request);
-      const response=await fetch(actionPath+'?'+query,{cache:'no-store',signal:listRequestSignal()});
-      if(!response.ok) throw new Error('HTTP '+response.status);
-      current=await response.json();
-     }catch(_){}
+     current=await readSavedItem();
      stale=!currentRequest();
      if(!latestRequest()) return;
      // A failed read back after a retry does not show that the server refused the park.
