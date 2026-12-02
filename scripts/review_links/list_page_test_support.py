@@ -2081,13 +2081,11 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
   methods.push(args[1]?.method || 'GET');return Reflect.apply(fetch,receiver,args);
  }});
  refreshMarkup=fixture.saved;
+ // Item 1084: the log is folded under its button. Open it before the save: the row in motion takes no click.
+ if(!parks) recordDetails(prior).querySelector('[data-log-toggle]').click();
  submit(parks ? 'park-until-delivered' : 'unpark',recordDetails(prior).querySelector('[data-feedback-form]'));
  if(parks) editOther();
- else{
-  // Item 1084: the log is folded under its button, so open it before the focus moves there.
-  recordDetails(prior).querySelector('[data-log-toggle]').click();
-  recordDetails(prior).querySelector('.list-log-scroll').focus();
- }
+ else recordDetails(prior).querySelector('.list-log-scroll').focus();
  finishPost(fixture.response);
  await flush();
  check(methods.join()==='POST,GET','The save makes one List GET while the item waits.');

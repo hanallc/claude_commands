@@ -4915,7 +4915,7 @@ window.fetch=()=>new Promise(resolve=>{
     def test_question_item_log_shows_no_field_that_repeats_the_question(self) -> None:
         """List 1029: the log of a question item does not repeat the words of the question."""
         words = "Why is the memory chart empty for the active build?"
-        item = self.add("Why is the memory chart empty")
+        item = self.add("Why is the memory chart empty", item_type=the_list.ItemType.QUESTION)
         item = the_list.update(MORTY.id, item.id, {"description": words, "next_step": "Read the chart."}, source="morty")
         question = replace(item, native_question=the_list.NativeQuestionItem(
             the_list.QuestionItemKind.FROM_NATE, "submission/question/repeat"))
