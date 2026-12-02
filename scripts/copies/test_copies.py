@@ -148,6 +148,55 @@ class CopyRemoverTests(unittest.TestCase):
             with self.subTest(fields=fields):
                 self.assertEqual(copies.caller_copy_owner().may_remove(fields), allowed)
 
+    def test_remove_copy_accepts_only_an_owned_empty_test_run_parent_of_a_removed_copy(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.enterContext(mock.patch.dict(os.environ, private_copy_config(root).environment))
+        build = build_folders.build_root()
+        unit = build / "test-runs/claude/queue"
+        orphaned, live, occupied, link = (unit / str(number) for number in (1, 2, 3, 4))
+        orphaned.mkdir(parents=True)
+        live.mkdir()
+        (build / "claude/queue/2").mkdir(parents=True)
+        marker = occupied / "run"
+        marker.mkdir(parents=True)
+        outside = root / "outside"
+        outside.mkdir()
+        link.symlink_to(outside, target_is_directory=True)
+        (unit.parent / "linked").symlink_to(unit, target_is_directory=True)
+
+        def remove(path: Path, owner: str) -> tuple[int, str, str]:
+            with (mock.patch.object(copies, "caller_copy_owner", return_value=copies.CopyRemover(owner, frozenset())),
+                  redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors):
+                status = copies.main(["remove", "--copy", str(path)])
+            return status, output.getvalue(), errors.getvalue()
+
+        status, _, error = remove(orphaned, "other")
+        self.assertNotEqual(status, 0)
+        self.assertIn("belongs to unit 'queue'", error)
+        self.assertTrue(orphaned.is_dir())
+        self.assertEqual(remove(orphaned, "queue"), (0, f"pruned {orphaned}\n", ""))
+        self.assertFalse(orphaned.exists())
+        self.assertTrue(unit.is_dir())
+        self.assertEqual(remove(occupied, "queue"),
+                         (0, f"kept {occupied}: the test-run copy parent is not empty\n", ""))
+        self.assertTrue(marker.is_dir())
+        status, _, error = remove(live, "queue")
+        self.assertNotEqual(status, 0)
+        self.assertIn("the numbered copy or its lock exists", error)
+        self.assertTrue(live.is_dir())
+        for path in (link, unit.parent / "linked" / occupied.name):
+            with self.subTest(path=path):
+                self.assertNotEqual(remove(path, "queue")[0], 0)
+        self.assertTrue(link.is_symlink())
+        self.assertTrue(outside.is_dir())
+        self.assertTrue(marker.is_dir())
+        sole = unit.with_name("sole") / "1"
+        sole.mkdir(parents=True)
+        self.assertEqual(remove(sole, "sole"), (0, f"pruned {sole}, {sole.parent}\n", ""))
+        self.assertFalse(sole.exists())
+        self.assertFalse(sole.parent.exists())
+        self.assertTrue(sole.parent.parent.is_dir())
+
 
 class RunCopyTests(unittest.TestCase):
     def test_remote_copy_commands_keep_the_plain_path_in_argv(self) -> None:

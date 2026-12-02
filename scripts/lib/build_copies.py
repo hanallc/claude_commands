@@ -583,41 +583,76 @@ def _remove_worktree_entry(copy: build_folders.NumberedCopySource) -> None:
     shutil.rmtree(entry)
 
 
-def remove_numbered_copy(path: Path) -> str:
+@dataclass(frozen=True)
+class CopyRemoval:
+    description: str
+    pruned: tuple[Path, ...] = ()
+
+
+def _removed_with_pruning(description: str, copy: Path) -> CopyRemoval:
+    parent = build_folders.copy_test_runs_parent(copy)
+    if parent is not None:
+        try:
+            result = build_folders.prune_copy_test_runs(parent)
+            if isinstance(result, build_folders.PrunedTestRunsParents):
+                return CopyRemoval(description, result.paths)
+        except OSError as error:
+            print(f"kept {parent.path}: {error}", file=sys.stderr)
+    return CopyRemoval(description)
+
+
+def remove_numbered_copy(path: Path) -> CopyRemoval:
     """Remove a free numbered copy and its Git worktree entry, or the pair that a removed copy left.
 
     Return what was removed. Raise BuildFolderInUse when the copy is busy, kept, borrowed or cannot be verified.
     """
     if not os.path.lexists(path):
         if build_folders.remove_copy_pair(path):
-            return "lock and lease pair of a removed copy"
+            return _removed_with_pruning("lock and lease pair of a removed copy", path)
         raise BuildFolderInUse(f"{path}: the copy folder is gone, but its lock is held or its removal is pending")
     with claim_unused_build_folder(path):
         copy = _copy_source(path)
         if not build_folders.remove_build_folder(path, wait=False):
             raise BuildFolderInUse(f"{path}: the guarded removal kept the copy")
-    _ = _git(copy.source, "worktree", "prune")
-    return "numbered copy"
+    try:
+        _ = _git(copy.source, "worktree", "prune")
+    finally:
+        removal = _removed_with_pruning("numbered copy", path)
+    return removal
 
 
-def remove_leftover(pair: build_folders.LeftoverPair) -> str:
-    """Remove a lock and lease pair whose folder is gone, or a test run folder whose owner has ended.
+def remove_leftover(pair: build_folders.LeftoverPair | build_folders.CopyTestRunsParent,
+                    ) -> CopyRemoval | build_folders.PrunedTestRunsParents | build_folders.TestRunsParentPrune:
+    """Remove a leftover pair, an ended test run, or empty test-run parents.
 
-    Return what was removed. Raise BuildFolderInUse when a process holds the lock or the proof fails.
+    For LeftoverPair, return CopyRemoval with the removal description and any pruned paths.
+    For CopyTestRunsParent, return PrunedTestRunsParents or TestRunsParentPrune.ABSENT, NOT_EMPTY, or BUSY.
+    Raise BuildFolderInUse if the copy or its lock exists, a process holds a lock or claim, or removal proof fails.
     """
     path = pair.path
+    if isinstance(pair, build_folders.CopyTestRunsParent):
+        result = build_folders.prune_copy_test_runs(pair)
+        if result is build_folders.TestRunsParentPrune.COPY_PRESENT or result is build_folders.TestRunsParentPrune.COPY_CLAIMED:
+            raise BuildFolderInUse(result.value)
+        return result
     if not os.path.lexists(path):
         result = build_folders.release_removed_folder(path)
         if result is not build_folders.FolderPairRelease.RELEASED:
             raise BuildFolderInUse(f"{path}: {result.value}")
-        return "lock and lease pair of a removed folder"
+        description = "lock and lease pair of a removed folder"
+    else:
+        if not pair.test_run:
+            raise BuildFolderInUse(f"{path}: the folder exists; remove the worktree or output with its own tool")
+        if not build_folders.test_run_owner_ended(path):
+            raise BuildFolderInUse(f"{path}: the lease does not prove that the test run process has ended")
+        if not build_folders.remove_build_folder(path, wait=False):
+            raise BuildFolderInUse(f"{path}: the guarded removal kept the test run folder")
+        description = "test run folder of an ended process"
     if not pair.test_run:
-        raise BuildFolderInUse(f"{path}: the folder exists; remove the worktree or output with its own tool")
-    if not build_folders.test_run_owner_ended(path):
-        raise BuildFolderInUse(f"{path}: the lease does not prove that the test run process has ended")
-    if not build_folders.remove_build_folder(path, wait=False):
-        raise BuildFolderInUse(f"{path}: the guarded removal kept the test run folder")
-    return "test run folder of an ended process"
+        return CopyRemoval(description)
+    root = build_folders.build_root().resolve()
+    copy = root / path.parent.relative_to(root / build_folders.TEST_RUNS_NAME)
+    return _removed_with_pruning(description, copy)
 
 
 def _inventory_entry(path: Path, root: Path, borrowers: BorrowerIndex) -> UnusedBuildFolder | None:

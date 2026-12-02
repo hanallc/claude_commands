@@ -1977,13 +1977,12 @@ def caller_copy_owner() -> CopyRemover:
 
 
 def remove_numbered_copy(path: Path) -> None:
-    """Remove one numbered copy, named folder pair or ended test run folder of the caller's units."""
+    """Remove an owned copy, leftover folder pair or test run folder."""
     from scripts.lib import build_copies
 
-    numbered = isinstance(build_folders.parse_form(path), build_folders.BuildCopy)
-    pair = None if numbered else build_folders.leftover_pair(path)
-    if not numbered and pair is None:
-        raise CopyError(f"{path}: expected a numbered copy, a named folder pair or a test run folder")
+    pair = build_folders.leftover_pair(path)
+    if pair is None and not isinstance(build_folders.parse_form(path), build_folders.BuildCopy):
+        raise CopyError(f"{path}: expected a numbered copy, a named folder pair, a test run folder or its copy parent")
     try:
         if pair is None:
             fields = build_folders.folder_lease_fields(path)
@@ -2002,7 +2001,15 @@ def remove_numbered_copy(path: Path) -> None:
     except (build_copies.BuildFolderInUse, build_copies.CopyGitFailure, OSError, ValueError,
             subprocess.SubprocessError) as error:
         raise CopyError(f"{path}: kept: {error}") from error
-    print(f"removed {path}: {removed}")
+    if isinstance(removed, build_folders.TestRunsParentPrune):
+        print(f"kept {path}: {removed.value}")
+        return
+    if isinstance(removed, build_folders.PrunedTestRunsParents):
+        print("pruned " + ", ".join(map(str, removed.paths)))
+        return
+    pruned = ", ".join(map(str, removed.pruned))
+    suffix = f". Pruned {pruned}" if pruned else ""
+    print(f"removed {path}: {removed.description}{suffix}")
 
 
 REMOTE_MIRROR_PROBE_TIMEOUT_S = 5
@@ -3750,7 +3757,7 @@ def parse_copy_arguments(argv: list[str] | None) -> CopyArguments:
     _ = run.add_argument("--repo", required=True)
     _ = remove.add_argument("--repo")
     _ = remove.add_argument("--copy", default="", metavar="PATH",
-                            help="remove one of the caller's numbered copies, or the pair that its removed folder left")
+                            help="remove an owned numbered copy, leftover folder pair, ended test run or empty copy parent")
     _ = run.add_argument("--commit", required=True)
     _ = run.add_argument("--owner", default="", help="select a fixed owner or staff member ID")
     _ = run.add_argument("--apply-uncommitted")

@@ -921,6 +921,18 @@ def numbered_copy_gate_test_runs_parent(checkout: Path, root: Path) -> Path:
     return parent
 
 
+def make_test_runs_parent(parent: Path) -> None:
+    """Retry if pruning removes an ancestor during mkdir."""
+    for attempt in range(3):
+        try:
+            parent.mkdir(parents=True, exist_ok=True)
+        except FileNotFoundError:
+            if attempt == 2:
+                raise
+        else:
+            return
+
+
 def gate_parent_in_checkout(parent: Path) -> bool:
     """Check the gate parent or its first existing ancestor for a Git checkout."""
     resolved = parent.resolve()
@@ -3532,12 +3544,26 @@ class LeftoverPair:
     test_run: bool
 
 
-def leftover_pair(path: Path) -> LeftoverPair | None:
-    """Read the unit from a named build output, a named worktree or a test run folder path.
+@dataclass(frozen=True)
+class CopyTestRunsParent:
+    """The gate test runs parent and the numbered copy that uses it."""
 
-    The forms are <build>/<repo>/<unit>/<name>, <workspace>/<repo>/<unit>/<name> and
-    <build>/test-runs/<repo>/<unit>/<copy>/<name>. Return None for another path.
-    """
+    path: Path
+    copy: Path
+    unit: str
+
+
+def copy_test_runs_parent(copy: Path) -> CopyTestRunsParent | None:
+    """Identify the gate parent of a numbered copy, even after the copy is gone."""
+    root = build_root().resolve()
+    form = parse_resolved_form(copy, root)
+    if isinstance(form, BuildCopy):
+        return CopyTestRunsParent(root / TEST_RUNS_NAME / copy.relative_to(root), copy, form.unit)
+    return None
+
+
+def leftover_pair(path: Path) -> LeftoverPair | CopyTestRunsParent | None:
+    """Read the unit from a named folder pair, a test run folder or its copy parent."""
     absolute = path.absolute()
     try:
         if absolute.parent.resolve() != absolute.parent:
@@ -3545,6 +3571,8 @@ def leftover_pair(path: Path) -> LeftoverPair | None:
         build = build_root().resolve()
         if absolute.is_relative_to(build):
             parts = absolute.relative_to(build).parts
+            if len(parts) == 4 and parts[0] == TEST_RUNS_NAME:
+                return copy_test_runs_parent(build.joinpath(*parts[1:]))
             if len(parts) == 5 and parts[0] == TEST_RUNS_NAME:
                 return LeftoverPair(absolute, _unit_name(parts[2]), test_run=True)
             form = parse_resolved_form(absolute, build)
@@ -3556,6 +3584,74 @@ def leftover_pair(path: Path) -> LeftoverPair | None:
     except (OSError, ValueError, RuntimeError):
         return None
     return None
+
+
+class TestRunsParentPrune(Enum):
+    ABSENT = "the test-run copy parent is absent"
+    NOT_EMPTY = "the test-run copy parent is not empty"
+    BUSY = "the test-run copy parent is busy"
+    COPY_PRESENT = "the numbered copy or its lock exists"
+    COPY_CLAIMED = "the numbered copy claim is held"
+
+
+@dataclass(frozen=True)
+class PrunedTestRunsParents:
+    paths: tuple[Path, ...]
+
+
+def _prune_test_runs_unit(unit: Path, unit_directory: int) -> bool:
+    """Remove the same unit directory if it is still empty."""
+    try:
+        with build_folder_lock.folder_parent(unit, Path(unit.anchor), create=False) as repository:
+            current = os.stat(unit.name, dir_fd=repository, follow_symlinks=False)
+            if (not os.path.samestat(current, os.fstat(unit_directory))
+                    or not build_folder_lock.parent_current(unit, repository)
+                    or _parent_has_symlink(unit.parent)):
+                return False
+            os.rmdir(unit.name, dir_fd=repository)
+    except OSError as error:
+        if error.errno not in (errno.ENOENT, errno.ENOTEMPTY, errno.EBUSY):
+            print(f"kept {unit}: {error}", file=sys.stderr)
+        return False
+    return True
+
+
+def prune_copy_test_runs(parent: CopyTestRunsParent) -> PrunedTestRunsParents | TestRunsParentPrune:
+    """Prune the empty gate parents while no allocator can create this numbered copy."""
+    path = parent.path
+    root = build_root().resolve()
+    pruned: list[Path] = []
+    try:
+        with build_folder_lock.folder_parent(path, Path(path.anchor), create=False) as directory:
+            with build_folder_claim_lock(parent.copy, root, exclusive=True):
+                try:
+                    with build_folder_lock.folder_parent(parent.copy, Path(path.anchor), create=False) as copy_directory:
+                        if (_folder_exists(parent.copy, copy_directory)
+                                or _folder_exists(parent.copy.with_name(parent.copy.name + ".lock"), copy_directory)):
+                            return TestRunsParentPrune.COPY_PRESENT
+                except FileNotFoundError:
+                    pass
+                if not build_folder_lock.parent_current(path, directory) or _parent_has_symlink(path.parent):
+                    raise BuildFolderParentChanged(str(path.parent))
+                try:
+                    os.rmdir(path.name, dir_fd=directory)
+                except FileNotFoundError:
+                    pass
+                else:
+                    pruned.append(path)
+                if _prune_test_runs_unit(path.parent, directory):
+                    pruned.append(path.parent)
+    except BuildFolderClaimHeld:
+        return TestRunsParentPrune.COPY_CLAIMED
+    except FileNotFoundError:
+        return TestRunsParentPrune.ABSENT
+    except OSError as error:
+        if error.errno == errno.ENOTEMPTY:
+            return TestRunsParentPrune.NOT_EMPTY
+        if error.errno == errno.EBUSY:
+            return TestRunsParentPrune.BUSY
+        raise
+    return PrunedTestRunsParents(tuple(pruned)) if pruned else TestRunsParentPrune.ABSENT
 
 
 def leftover_lease_fields(path: Path) -> dict[str, object]:

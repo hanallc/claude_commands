@@ -325,16 +325,46 @@ class BuildCopiesTests(unittest.TestCase):
     def test_remove_numbered_copy_removes_a_free_copy_and_its_worktree_entry(self) -> None:
         with self.take_queue_copy() as copy:
             path = copy.path
-        self.assertEqual(build_copies.remove_numbered_copy(path), "numbered copy")
+        parent = build_folders.test_runs_parent(path, placement=build_folders.TestRunPlacement.GATE)
+        parent.mkdir(parents=True)
+        self.assertEqual(build_copies.remove_numbered_copy(path),
+                         build_copies.CopyRemoval("numbered copy", (parent, parent.parent)))
+        self.assertFalse(parent.exists())
+        self.assertFalse(parent.parent.exists())
+        self.assertTrue(parent.parent.parent.is_dir())
         for entry in (path, build_folders.lease_path(path), path.with_name(path.name + ".lock")):
             self.assertFalse(os.path.lexists(entry), entry)
         self.assertNotIn(str(path), self.git(self.source, "worktree", "list", "--porcelain"))
 
+    def test_remove_numbered_copy_prunes_parents_when_git_prune_fails(self) -> None:
+        with self.take_queue_copy() as copy:
+            path = copy.path
+        parent = build_folders.test_runs_parent(path, placement=build_folders.TestRunPlacement.GATE)
+        parent.mkdir(parents=True)
+        failure = build_copies.CopyGitFailure("git worktree prune timed out")
+
+        with (mock.patch.object(build_copies, "_git", side_effect=failure) as git,
+              self.assertRaises(build_copies.CopyGitFailure) as raised):
+            _ = build_copies.remove_numbered_copy(path)
+        git.assert_called_once_with(self.source, "worktree", "prune")
+        self.assertIs(raised.exception, failure)
+        self.assertFalse(path.exists())
+        self.assertFalse(parent.exists())
+        self.assertFalse(parent.parent.exists())
+        self.assertTrue(parent.parent.parent.is_dir())
+
     def test_remove_numbered_copy_clears_the_pair_of_a_removed_folder(self) -> None:
         with self.take_queue_copy() as copy:
             path = copy.path
+        parent = build_folders.test_runs_parent(path, placement=build_folders.TestRunPlacement.GATE)
+        sibling = parent.with_name("2")
+        sibling.mkdir(parents=True)
+        parent.mkdir()
         shutil.rmtree(path)
-        self.assertEqual(build_copies.remove_numbered_copy(path), "lock and lease pair of a removed copy")
+        self.assertEqual(build_copies.remove_numbered_copy(path),
+                         build_copies.CopyRemoval("lock and lease pair of a removed copy", (parent,)))
+        self.assertFalse(parent.exists())
+        self.assertTrue(sibling.is_dir())
         self.assertFalse(os.path.lexists(build_folders.lease_path(path)))
         self.assertFalse(os.path.lexists(path.with_name(path.name + ".lock")))
         self.assertNotIn(path, self.record_paths())
@@ -388,9 +418,51 @@ class BuildCopiesTests(unittest.TestCase):
                               (lone, "lock and lease pair of a removed folder"),
                               (test_run, "test run folder of an ended process")):
             with self.subTest(path=path):
-                self.assertEqual(self.remove_as_queue(path), f"removed {path}: {removed}\n")
+                pruned = f". Pruned {path.parent}, {path.parent.parent}" if path == test_run else ""
+                self.assertEqual(self.remove_as_queue(path), f"removed {path}: {removed}{pruned}\n")
                 for entry in (path, build_folders.lease_path(path), path.with_name(path.name + ".lock")):
                     self.assertFalse(os.path.lexists(entry), entry)
+        self.assertFalse(test_run.parent.exists())
+        self.assertFalse(test_run.parent.parent.exists())
+        self.assertTrue(test_run.parent.parent.parent.is_dir())
+
+    def test_copies_remove_copy_prunes_parents_on_a_test_run_removal_retry(self) -> None:
+        with subprocess.Popen(["true"]) as owner:
+            self.assertEqual(owner.wait(timeout=TEST_HANG_GUARD_SECS), 0)
+            pid = owner.pid
+        path = build_folders.build_root() / "test-runs/claude/queue/1/t-ended"
+        run = self.leftover(path, folder=True, lease={"unit": "", "pid": pid})
+        shutil.rmtree(run)
+        lock = run.with_name(run.name + ".lock")
+        lease = build_folders.lease_path(run)
+        self.assertTrue(lock.is_file())
+        self.assertTrue(lease.is_file())
+
+        self.assertEqual(self.remove_as_queue(run), (
+            f"removed {run}: lock and lease pair of a removed folder. "
+            + f"Pruned {run.parent}, {run.parent.parent}\n"
+        ))
+        for removed in (lock, lease, run.parent, run.parent.parent):
+            self.assertFalse(os.path.lexists(removed), removed)
+        self.assertTrue(run.parent.parent.parent.is_dir())
+
+    def test_removing_a_test_run_keeps_a_parent_that_its_copy_or_another_run_uses(self) -> None:
+        with subprocess.Popen(["true"]) as owner:
+            self.assertEqual(owner.wait(timeout=TEST_HANG_GUARD_SECS), 0)
+            pid = owner.pid
+        build = build_folders.build_root()
+        unit = build / "test-runs/claude/queue"
+        copy, lock, other_run = (build / "claude/queue/1", build / "claude/queue/2.lock", unit / "3/other")
+        copy.mkdir(parents=True)
+        lock.touch()
+        other_run.mkdir(parents=True)
+        for number in (1, 2, 3):
+            parent = unit / str(number)
+            run = self.leftover(parent / "t-ended", folder=True, lease={"unit": "", "pid": pid})
+            with self.subTest(parent=parent):
+                self.assertEqual(self.remove_as_queue(run), f"removed {run}: test run folder of an ended process\n")
+                self.assertFalse(run.exists())
+                self.assertTrue(parent.is_dir())
 
     def test_copies_remove_copy_keeps_a_leftover_without_proof(self) -> None:
         build = build_folders.build_root()

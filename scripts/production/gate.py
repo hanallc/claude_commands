@@ -2100,7 +2100,7 @@ def gate_suite_parent(repo: Path, location: GateSuiteLocation) -> PreparedTestRu
         if build_folders.gate_parent_in_checkout(parent):
             raise GateRefused(f"{parent}: the gate folder is inside a Git checkout")
         if isinstance(location, (CheckoutTestRuns, MacLinuxGuestGateParent)):
-            parent.mkdir(parents=True, exist_ok=True)
+            build_folders.make_test_runs_parent(parent)
     except (OSError, RuntimeError, build_folders.InvalidFolderForm, git_files.GitFilesError) as error:
         raise GateRefused(f"cannot prepare the test-runs parent for {repo}: {error}") from error
     if not parent.is_dir() or not os.access(parent, os.W_OK):
