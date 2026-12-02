@@ -110,9 +110,10 @@ class MigrateGateWordsTests(unittest.TestCase):
             "Admission progress profiles": 2, "Admission snapshots and sidecars": 2, "Admission journals": 2,
             "Pending buildlog steps": 1, "Retained gate fixture folders": 1, "Buildlog call and step history": 2,
         }
-        self.assertEqual(preview.splitlines(), [f"{name}: would rewrite {n} records" for name, n in expected.items()])
+        self.assertEqual(preview.splitlines(), [
+            *(f"{name}: would rewrite {n} records" for name, n in expected.items()), "Unidentified profile hashes: 0"])
         self.assertEqual(self.run_migration(case).splitlines(), [
-            f"{name}: rewrote {n} records" for name, n in expected.items()])
+            *(f"{name}: rewrote {n} records" for name, n in expected.items()), "Unidentified profile hashes: 0"])
         self.assertEqual(charges.read_bytes(), original[charges])
         self.assertEqual(cast(object, json.loads(cost.read_text())), {
             "gate_reservations": [{"mode": "gate"}, {"mode": "test-affected"}, {"mode": ""}],
@@ -145,7 +146,8 @@ class MigrateGateWordsTests(unittest.TestCase):
                                     datetime.fromtimestamp(3, UTC), "us-east-2")
         self.assertCountEqual([run.mode for run in report.runs], ["gate", "test-affected"])
         after = contents()
-        self.assertEqual(self.run_migration(case).splitlines(), [f"{name}: rewrote 0 records" for name in expected])
+        self.assertEqual(self.run_migration(case).splitlines(), [
+            *(f"{name}: rewrote 0 records" for name in expected), "Unidentified profile hashes: 0"])
         self.assertEqual(contents(), after)
 
     def test_refuses_to_write_when_a_writer_holds_a_store_lock(self) -> None:
@@ -211,6 +213,70 @@ class MigrateGateWordsTests(unittest.TestCase):
         self.assertEqual(len(path.read_text()), 2 * len(row))
         for line in path.read_text().splitlines():
             self.assertEqual(cast(object, json.loads(line)), {"step": "gate", "failed_step": "owner\ttest-affected\tfull"})
+
+    def test_reports_unidentified_profile_hashes_and_keeps_their_records(self) -> None:
+        case = StateCopy(self.enterContext(test_run_folder()).resolve())
+        folder = case.admission / "progress_profiles"
+        legacy = profile_key(("fixture", "orphan", migration.OLD_AFFECTED, "", "full", "", ["module"], 2))
+        current = profile_key(("fixture", "other", "test", "", "full", "", ["module"], 2))
+        _ = case.save(case.admission / "anon_peaks.jsonl", json.dumps({
+            "repo": "other", "step": "test", "filters": ["module"], "test_threads": 2,
+        }) + "\n")
+        old_record = case.save(folder / legacy / "run.json", "old profile")
+        new_record = case.save(folder / current / "run.json", "current profile")
+
+        for arguments in (("--dry-run",), ()):
+            with self.subTest(arguments=arguments):
+                output = self.run_migration(case, *arguments)
+                self.assertEqual(output.splitlines()[-2:], ["Unidentified profile hashes: 1", legacy])
+                self.assertNotIn(current, output)
+                self.assertEqual(old_record.read_text(), "old profile")
+                self.assertEqual(new_record.read_text(), "current profile")
+
+    def test_finds_nested_gate_fixtures_only_in_retained_suite_folders(self) -> None:
+        case = StateCopy(self.enterContext(test_run_folder()).resolve())
+        case.buildlog.mkdir()
+        fallback = case.root / "gate-test-runs" / "g-retained" / "gate-test-runs" / "mg-outer"
+        outer = fallback / migration.OLD_FIXTURE_FOLDER
+        inner = outer / "some-module" / "gate-test-runs" / "mg-inner" / migration.OLD_FIXTURE_FOLDER
+        _ = case.save(inner / "result", "nested")
+        custom = case.root / "custom"
+        other = custom / "unrelated" / "mg-case" / migration.OLD_FIXTURE_FOLDER / "result"
+        _ = case.save(other, "unrelated")
+        retained = custom / "t-retained" / "gate-test-runs" / "mg-case"
+        _ = case.save(retained / migration.OLD_FIXTURE_FOLDER / "result", "retained")
+
+        self.assertIn("Retained gate fixture folders: rewrote 3 records",
+                      self.run_migration(case, "--gate-parent", str(custom)))
+        self.assertEqual((fallback / "gate-tests/some-module/gate-test-runs/mg-inner/gate-tests/result").read_text(),
+                         "nested")
+        self.assertFalse(outer.exists())
+        self.assertEqual((retained / "gate-tests/result").read_text(), "retained")
+        self.assertEqual(other.read_text(), "unrelated")
+
+    def test_reclaims_only_migration_stages_under_the_writer_locks(self) -> None:
+        case = StateCopy(self.enterContext(test_run_folder()).resolve())
+        month = case.save(case.buildlog / "fixture/2026-01.jsonl", '{"step":"gate"}\n')
+        stage = case.save(month.with_name(f".{month.name}{migration.STAGING_SUFFIX}"), "partial month")
+        pending = case.save(case.buildlog / "pending-steps" / f".missing.json{migration.STAGING_SUFFIX}",
+                            "partial document")
+        other = case.save(month.with_name(f".{month.name}.other.tmp"), "other program's file")
+        unexpected = case.save(month.with_name(f".notes.log{migration.STAGING_SUFFIX}"), "outside the store")
+
+        _ = self.run_migration(case, "--dry-run")
+        self.assertTrue(stage.is_file())
+        self.assertTrue(pending.is_file())
+        with month.open("rb") as writer:
+            fcntl.flock(writer, fcntl.LOCK_EX)
+            with self.assertRaisesRegex(ValueError, "A writer holds .*2026-01.jsonl"):
+                _ = migration.migrate(case.root, dry_run=False, host="fixture")
+            self.assertTrue(stage.is_file())
+        _ = self.run_migration(case)
+        self.assertFalse(stage.exists())
+        self.assertFalse(pending.exists())
+        self.assertEqual(month.read_text(), '{"step":"gate"}\n')
+        self.assertEqual(other.read_text(), "other program's file")
+        self.assertEqual(unexpected.read_text(), "outside the store")
 
     def test_refuses_the_live_root_when_the_queue_is_running(self) -> None:
         case = StateCopy(self.enterContext(test_run_folder()).resolve())

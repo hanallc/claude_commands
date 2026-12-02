@@ -6,7 +6,7 @@ from collections.abc import Callable, Generator, Iterator, Sequence
 from contextlib import ExitStack, contextmanager
 import fcntl
 from heapq import merge
-from itertools import batched, chain
+from itertools import batched
 import json
 import mmap
 import os
@@ -16,14 +16,13 @@ from shutil import which
 import stat
 import subprocess
 import sys
-import tempfile
-from typing import IO, cast
+from typing import BinaryIO, cast
 
 from scripts.aws_target.ledger import LAUNCH_JOURNAL_LOCK
 from scripts.build_queue import progress_profile, step_estimator
 from scripts.buildlog import index, record, store, sync
 from scripts.lib import build_folders
-from scripts.lib.atomic_file import sync_folder, write_text_atomic
+from scripts.lib.atomic_file import sync_folder
 
 WORDS = {"merge-gate": "gate", "targeted-test": "test-affected"}
 OLD_GATE, OLD_AFFECTED = WORDS
@@ -38,6 +37,12 @@ LIVE_ROOT = Path.home() / ".local" / "state"
 MONTH_LOG = "*/[0-9][0-9][0-9][0-9]-[0-9][0-9].jsonl"
 OLD_FIXTURE_FOLDER = f"{OLD_GATE}-tests"
 SCAN_CHUNK = 4 * 1024 * 1024
+STAGING_SUFFIX = ".gate-word-migration.tmp"
+AWS_LAUNCH_LOG = "cloud-gate-launches.jsonl"
+AWS_COST_LEDGER = "cost-ledger.json"
+ADMISSION_SNAPSHOTS = ("state.json", "view.json", "queue.json", "queue_priority.json")
+ADMISSION_SIDECARS = ("*.reservation", "*.waiting", "*.token-wait")
+ADMISSION_JOURNALS = ("anon_peaks.jsonl", "queue_times.jsonl", "mac_grants.jsonl")
 
 
 def require_stopped(*units: str, user: bool = False) -> None:
@@ -62,6 +67,54 @@ def writer_lock(path: Path) -> Generator[None]:
         except BlockingIOError as error:
             raise ValueError(f"A writer holds {path}. Stop the writer before migration.") from error
         yield
+
+
+@contextmanager
+def locked_log(path: Path, *, dry_run: bool) -> Generator[BinaryIO | None]:
+    check_path(path)
+    try:
+        source = path.open("rb")
+    except FileNotFoundError:
+        yield None
+        return
+    with source:
+        try:
+            fcntl.flock(source, (fcntl.LOCK_SH if dry_run else fcntl.LOCK_EX) | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise ValueError(f"A writer holds {path}. Stop the writer before migration.") from error
+        yield source
+
+
+@contextmanager
+def staged_replacement(path: Path, mode: int) -> Generator[BinaryIO]:
+    """Publish a complete file while the caller holds its writer locks."""
+    temporary = path.with_name(f".{path.name}{STAGING_SUFFIX}")
+    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(descriptor, "wb") as output:
+            yield output
+            output.flush()
+            os.fchmod(output.fileno(), stat.S_IMODE(mode))
+            os.fsync(output.fileno())
+        os.replace(temporary, path)
+        sync_folder(path.parent)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def remove_stale_stages(root: Path, patterns: Sequence[str], *, logs: bool = False) -> None:
+    """Remove migration files while the caller holds the store locks."""
+    for pattern in patterns:
+        target = Path(pattern)
+        stage = target.with_name(f".{target.name}{STAGING_SUFFIX}")
+        for temporary in root.glob(str(stage)):
+            check_path(temporary)
+            if logs:
+                source = temporary.with_name(temporary.name[1:-len(STAGING_SUFFIX)])
+                with locked_log(source, dry_run=False):
+                    temporary.unlink(missing_ok=True)
+            else:
+                temporary.unlink(missing_ok=True)
 
 
 def has_old_word(data: bytes) -> bool:
@@ -133,7 +186,8 @@ def migrate_document(path: Path, change: Callable[[object], int], *, dry_run: bo
     except ValueError as error:
         raise ValueError(f"{path}: {error}") from error
     if count and not dry_run:
-        write_text_atomic(path, json.dumps(document, ensure_ascii=False, separators=(",", ":")) + "\n")
+        with staged_replacement(path, path.stat().st_mode) as output:
+            _ = output.write((json.dumps(document, ensure_ascii=False, separators=(",", ":")) + "\n").encode())
     return count
 
 
@@ -165,7 +219,7 @@ def matching_lines(source: mmap.mmap) -> Generator[tuple[int, int]]:
             yield start, end
 
 
-def copy_span(output: IO[bytes], source: mmap.mmap, start: int, end: int) -> None:
+def copy_span(output: BinaryIO, source: mmap.mmap, start: int, end: int) -> None:
     chunk = 1024 * 1024
     for offset in range(start, end, chunk):
         _ = output.write(source[offset:min(end, offset + chunk)])
@@ -192,7 +246,6 @@ def month_log_candidates(root: Path) -> Iterator[Path]:
 
 def migrate_log(path: Path, fields: frozenset[str], *, dry_run: bool) -> int:
     """Keep byte offsets and leave unrelated rows and incomplete tails intact."""
-    check_path(path)
     keys = {json.dumps(key).encode(): key for key in fields}
 
     def rewrite(match: re.Match[bytes]) -> bytes:
@@ -209,15 +262,9 @@ def migrate_log(path: Path, fields: frozenset[str], *, dry_run: bool) -> int:
             raise ValueError(f"{path}: the replacement must preserve row offsets.")
         return match[0][:-len(value)] + replacement.ljust(len(value))
 
-    try:
-        source = path.open("rb")
-    except FileNotFoundError:
-        return 0
-    with source, ExitStack() as cleanup:
-        try:
-            fcntl.flock(source, (fcntl.LOCK_SH if dry_run else fcntl.LOCK_EX) | fcntl.LOCK_NB)
-        except BlockingIOError as error:
-            raise ValueError(f"A writer holds {path}. Stop the writer before migration.") from error
+    with locked_log(path, dry_run=dry_run) as source, ExitStack() as cleanup:
+        if source is None:
+            return 0
         info = os.fstat(source.fileno())
         if not info.st_size:
             return 0
@@ -238,29 +285,28 @@ def migrate_log(path: Path, fields: frozenset[str], *, dry_run: bool) -> int:
             if dry_run:
                 continue
             if output is None:
-                output = cleanup.enter_context(tempfile.NamedTemporaryFile(
-                    dir=path.parent, prefix=f".{path.name}.", suffix=".tmp", delete=False))
-                _ = cleanup.callback(Path(output.name).unlink, missing_ok=True)
-            copy_span(output.file, data, copied, start)
+                output = cleanup.enter_context(staged_replacement(path, info.st_mode))
+            copy_span(output, data, copied, start)
             _ = output.write(updated)
             copied = end
         if output is not None:
-            copy_span(output.file, data, copied, info.st_size)
-            os.fchmod(output.fileno(), stat.S_IMODE(info.st_mode))
-            output.flush()
-            os.fsync(output.fileno())
-            os.replace(output.name, path)
-            sync_folder(path.parent)
+            copy_span(output, data, copied, info.st_size)
     return count
 
 
-def affected_profile_parts(row: dict[str, object], host: str) -> tuple[object, ...] | None:
-    if row.get("step") != OLD_AFFECTED or not isinstance(row.get("repo"), str):
+def profile_parts(row: dict[str, object], host: str) -> tuple[object, ...] | None:
+    step = row.get("step")
+    if not isinstance(step, str):
+        return None
+    saved_host = row.get("host") or host
+    if step in (OLD_GATE, WORDS[OLD_GATE]):
+        return (saved_host, step, row.get("shape", "tests"))
+    if not isinstance(row.get("repo"), str):
         return None
     width = row.get("test_threads")
     if isinstance(tagged := row.get("test_width"), dict):
         width = cast(dict[str, object], tagged).get("threads")
-    return (row.get("host", host), row.get("repo_identity") or row["repo"], OLD_AFFECTED,
+    return (saved_host, row.get("repo_identity") or row["repo"], step,
             row.get("shape", ""), row.get("test_scope", "full"), row.get("package", ""),
             sorted(step_estimator.history_arguments(row.get("filters"))), width if type(width) is int else "unknown")
 
@@ -271,8 +317,6 @@ def profile_source_rows(admission: Path) -> Iterator[dict[str, object]]:
         try:
             data = source.read_bytes()
         except FileNotFoundError:
-            continue
-        if not has_old_word(data):
             continue
         raw = cast(object, json.loads(data))
         if not isinstance(raw, dict):
@@ -289,27 +333,28 @@ def profile_source_rows(admission: Path) -> Iterator[dict[str, object]]:
             yield row
     peaks = admission / "anon_peaks.jsonl"
     check_path(peaks)
-    if peaks.is_file():
-        with peaks.open("rb") as source:
-            fcntl.flock(source, fcntl.LOCK_SH | fcntl.LOCK_NB)
-            if os.fstat(source.fileno()).st_size:
-                with mmap.mmap(source.fileno(), 0, access=mmap.ACCESS_READ) as data:
-                    for start, end in matching_lines(data):
-                        row = cast(object, json.loads(data[start:end]))
-                        if isinstance(row, dict):
-                            yield cast(dict[str, object], row)
+    yield from store.streamed_rows(peaks)
 
 
 def profile_directories(admission: Path, host: str,
-                        saved_keys: Sequence[tuple[object, ...]]) -> dict[str, str]:
-    """Find the old profile keys from the original reservation identities."""
+                        saved_keys: Sequence[tuple[object, ...]]) -> tuple[dict[str, str], set[str]]:
+    """Find renamed and current hashes from the recorded keys."""
     key = progress_profile.profile_key
     pairs = {key((host, OLD_GATE, shape)): key((host, WORDS[OLD_GATE], shape)) for shape in ("tests", "types")}
-    observed = (parts for row in profile_source_rows(admission)
-                if (parts := affected_profile_parts(row, host)) is not None)
-    for parts in chain(observed, saved_keys):
+    current: set[str] = set()
+    for row in profile_source_rows(admission):
+        parts = profile_parts(row, host)
+        if parts is None:
+            continue
+        if row["step"] == OLD_GATE:
+            pairs[key(parts)] = key((parts[0], WORDS[OLD_GATE], parts[2]))
+        elif row["step"] == OLD_AFFECTED:
+            pairs[key(parts)] = key((*parts[:2], WORDS[OLD_AFFECTED], *parts[3:]))
+        else:
+            current.add(key(parts))
+    for parts in saved_keys:
         pairs[key(parts)] = key((*parts[:2], WORDS[OLD_AFFECTED], *parts[3:]))
-    return pairs
+    return pairs, current | set(pairs.values())
 
 
 def read_profile_keys(path: Path) -> list[tuple[object, ...]]:
@@ -334,13 +379,14 @@ def read_profile_keys(path: Path) -> list[tuple[object, ...]]:
 
 
 def migrate_profiles(admission: Path, host: str, saved_keys: Sequence[tuple[object, ...]], *,
-                     dry_run: bool) -> int:
+                     dry_run: bool) -> tuple[int, list[str]]:
     folder = admission / "progress_profiles"
     check_path(folder)
     if not folder.is_dir():
-        return 0
+        return 0, []
     count = 0
-    for old, new in profile_directories(admission, host, saved_keys).items():
+    pairs, current = profile_directories(admission, host, saved_keys)
+    for old, new in pairs.items():
         source, destination = folder / old, folder / new
         check_path(source)
         check_path(destination)
@@ -359,32 +405,39 @@ def migrate_profiles(admission: Path, host: str, saved_keys: Sequence[tuple[obje
                 sync_folder(source)
                 sync_folder(folder)
             count += 1
-    return count
+    unidentified: list[str] = []
+    for path in sorted(folder.iterdir()):
+        if (path.name not in current and path.name not in pairs and re.fullmatch("[0-9a-f]{64}", path.name)
+                and path.is_dir() and not path.is_symlink()
+                and any(entry.suffix in (".json", ".active") and entry.is_file() for entry in path.iterdir())):
+            unidentified.append(path.name)
+    return count, unidentified
 
 
 def retained_gate_folders(root: Path, parents: Sequence[Path]) -> set[Path]:
-    candidates = {root / build_folders.GATE_TEST_RUNS_NAME}
-    trees = {root / build_folders.TEST_RUNS_NAME}
+    trees = {root / build_folders.GATE_TEST_RUNS_NAME, root / build_folders.TEST_RUNS_NAME}
+    candidates = set(parents)
     if root == LIVE_ROOT.resolve():
         temporary = {build_folders.configured_gate_root().resolve(), Path("/tmp").resolve()}
         temporary.update(Path(value).resolve() for name in ("TMPDIR", "TEMP", "TMP") if (value := os.environ.get(name)))
         candidates.update(temporary)
-        candidates.update(path / build_folders.GATE_TEST_RUNS_NAME for path in temporary)
         trees.add(build_folders.build_root().resolve() / build_folders.TEST_RUNS_NAME)
+    suite_prefixes = ("mg-", "g-", "t-", f"{OLD_GATE}-", f"{OLD_AFFECTED}-", "gate-", "test-affected-")
+    for parent in candidates:
+        if parent.is_dir() and parent.resolve() == parent:
+            trees.update(path for path in parent.iterdir() if path.name.startswith(suite_prefixes)
+                         and path.is_dir() and not path.is_symlink())
     folders: set[Path] = set()
-    for parent in {*candidates, *parents}:
-        folders.update(parent.glob(f"mg-*/{OLD_FIXTURE_FOLDER}"))
     for tree in trees:
         if tree.resolve() == tree:
             for parent, dirs, _ in os.walk(tree):
-                runs = [name for name in dirs if name.startswith("mg-")]
-                folders.update(Path(parent) / name / OLD_FIXTURE_FOLDER for name in runs)
-                dirs[:] = [name for name in dirs if name not in runs]
+                if Path(parent).name.startswith("mg-") and OLD_FIXTURE_FOLDER in dirs:
+                    folders.add(Path(parent) / OLD_FIXTURE_FOLDER)
     return {path for path in folders if path.is_dir() and path.resolve() == path}
 
 
 def migrate_gate_folders(root: Path, parents: Sequence[Path], *, dry_run: bool) -> int:
-    folders = sorted(retained_gate_folders(root, parents))
+    folders = sorted(retained_gate_folders(root, parents), key=lambda path: (-len(path.parts), path))
     for path in folders:
         target = path.with_name("gate-tests")
         check_path(target)
@@ -399,7 +452,7 @@ def migrate_gate_folders(root: Path, parents: Sequence[Path], *, dry_run: bool) 
 
 def migrate(root: Path, *, dry_run: bool, host: str, gate_parents: Sequence[Path] = (),
             profile_keys: Sequence[tuple[object, ...]] = (),
-            report: Callable[[str, int], None] | None = None) -> dict[str, int]:
+            report: Callable[[str, int], None] | None = None) -> list[str]:
     buildlog = root / "buildlog"
     admission = buildlog / "admission"
     aws = root / "build-targets" / "aws"
@@ -408,37 +461,41 @@ def migrate(root: Path, *, dry_run: bool, host: str, gate_parents: Sequence[Path
     if root == LIVE_ROOT.resolve() and not dry_run and sys.platform.startswith("linux"):
         require_stopped("build-admission.service", "build-admission.socket")
         require_stopped("aws-target.service", "buildlog.service", "buildlog.timer", user=True)
-    counts: dict[str, int] = {}
-
     def count(name: str, records: int) -> None:
-        counts[name] = records
         if report is not None:
             report(name, records)
 
+    pending_steps = buildlog / "pending-steps"
     with ExitStack() as locks:
         if not dry_run:
             for path in (admission / "lock", aws / "cost-ledger.lock", aws / LAUNCH_JOURNAL_LOCK, buildlog / sync.LOCK_NAME,
                          buildlog / record.LAUNCH_LOCK_NAME, buildlog / index.LOCK_NAME):
                 if path.parent.is_dir():
                     _ = locks.enter_context(writer_lock(path))
-        count("AWS launch log", migrate_log(aws / "cloud-gate-launches.jsonl", MODE_FIELD | STEP_FIELDS, dry_run=dry_run))
-        count("AWS cost ledger", migrate_document(aws / "cost-ledger.json", ledger_modes, dry_run=dry_run))
+            remove_stale_stages(aws, (AWS_COST_LEDGER,))
+            remove_stale_stages(aws, (AWS_LAUNCH_LOG,), logs=True)
+            remove_stale_stages(admission, (*ADMISSION_SNAPSHOTS, *ADMISSION_SIDECARS))
+            remove_stale_stages(admission, ADMISSION_JOURNALS, logs=True)
+            remove_stale_stages(pending_steps, ("*.json",))
+            remove_stale_stages(buildlog, (MONTH_LOG,), logs=True)
+        count("AWS launch log", migrate_log(aws / AWS_LAUNCH_LOG, MODE_FIELD | STEP_FIELDS, dry_run=dry_run))
+        count("AWS cost ledger", migrate_document(aws / AWS_COST_LEDGER, ledger_modes, dry_run=dry_run))
         count("AWS charge files", 0)
-        count("Admission progress profiles", migrate_profiles(admission, host, profile_keys, dry_run=dry_run))
-        snapshots = [admission / name for name in ("state.json", "view.json", "queue.json", "queue_priority.json")]
-        sidecars = sorted(path for pattern in ("*.reservation", "*.waiting", "*.token-wait")
-                          for path in admission.glob(pattern))
+        profiles, unidentified = migrate_profiles(admission, host, profile_keys, dry_run=dry_run)
+        count("Admission progress profiles", profiles)
+        snapshots = [admission / name for name in ADMISSION_SNAPSHOTS]
+        sidecars = sorted(path for pattern in ADMISSION_SIDECARS for path in admission.glob(pattern))
         count("Admission snapshots and sidecars", sum(
             bool(migrate_document(path, step_fields, dry_run=dry_run)) for path in (*snapshots, *sidecars)))
-        journals = [admission / name for name in ("anon_peaks.jsonl", "queue_times.jsonl", "mac_grants.jsonl")]
+        journals = [admission / name for name in ADMISSION_JOURNALS]
         count("Admission journals", sum(migrate_log(path, STEP_FIELDS, dry_run=dry_run) for path in journals))
-        pending = sorted((buildlog / "pending-steps").glob("*.json"))
+        pending = sorted(pending_steps.glob("*.json"))
         count("Pending buildlog steps", sum(bool(migrate_document(path, step_fields, dry_run=dry_run))
                                            for path in pending))
         count("Retained gate fixture folders", migrate_gate_folders(root, gate_parents, dry_run=dry_run))
         count("Buildlog call and step history", sum(migrate_log(path, STEP_FIELDS, dry_run=dry_run)
                                                     for path in month_log_candidates(buildlog)))
-    return counts
+    return unidentified
 
 
 def main() -> int:
@@ -463,12 +520,15 @@ def main() -> int:
         def report(name: str, count: int) -> None:
             print(f"{name}: {action} {count} records", flush=True)
 
-        _ = migrate(root, dry_run=dry_run, host=cast(str, args.host),
-                    gate_parents=[path.expanduser().absolute() for path in cast(list[Path], args.gate_parent)],
-                    profile_keys=read_profile_keys(key_file) if key_file is not None else (), report=report)
+        hashes = migrate(root, dry_run=dry_run, host=cast(str, args.host),
+                         gate_parents=[path.expanduser().absolute() for path in cast(list[Path], args.gate_parent)],
+                         profile_keys=read_profile_keys(key_file) if key_file is not None else (), report=report)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         print(f"Gate word migration refused: {error}", file=sys.stderr)
         return 1
+    print(f"Unidentified profile hashes: {len(hashes)}")
+    for profile_hash in hashes:
+        print(profile_hash)
     return 0
 
 

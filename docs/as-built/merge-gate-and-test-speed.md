@@ -1680,7 +1680,7 @@ The AWS charge files have no run word field.
 The AWS prices page reads the `runs` URL parameter and uses its default scope for unknown values.
 
 1. Block new builds and gates on natedev and the Mac.
-2. Let active builds, AWS workers, and all buildlog writers finish.
+2. Let active builds, AWS workers, and buildlog writers finish.
 3. Pause `buildlog sync` on both hosts. Let active transfers finish.
 4. On natedev, stop `build-admission.socket` and `build-admission.service`.
 5. Stop the natedev user units `aws-target.service`, `buildlog.timer`, and `buildlog.service`.
@@ -1689,7 +1689,7 @@ The AWS prices page reads the `runs` URL parameter and uses its default scope fo
 8. Install the new readers and writers on both hosts.
 9. Resume `buildlog sync` on both hosts, restart the units, and release the build hold.
 
-Keep manual recorders and buildlog maintenance commands idle until the migration ends.
+Drain the buildlog writers for this deploy because the installed writers still use the old append code.
 Use `--dry-run` to preview any root, including a state copy.
 Name any custom gate fixture parents with `--gate-parent PATH`.
 
@@ -1697,9 +1697,10 @@ The migration gets affected-test profile keys from saved reservations or peak hi
 If both sources are absent, pass the original key tuples in a JSON list with `--profile-keys PATH`.
 Each tuple has the host, repository identity, old step, shape, test scope, package, sorted filters, and requested width.
 Use the repository name if the reservation has no repository identity. Use `"unknown"` if it has no requested width.
-An old profile directory stores only a SHA-256 hash. Keep the profile if its original key is unavailable.
+The migration lists unidentified hashes and keeps their records. The queue relearns an old profile under its current key.
 
 Run the command again if deployment stops during the migration.
+The migration removes its stale `.*.gate-word-migration.tmp` files before it rewrites the stores.
 Rebuild the indexes if any attempt changed history.
 The fixture parent in each test run is `gate-tests`.
 Nightly notices use the `gate-nightly:`, `gate-nightly-unassigned:`, and `gate-nightly-not-run:` keys.
