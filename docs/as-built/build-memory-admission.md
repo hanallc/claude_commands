@@ -1873,6 +1873,7 @@ After a local step starts, the run keeps its natedev slot until the outer Verify
 The run keeps the slot between steps and during later Mac or AWS steps.
 Later local steps of the run reuse the slot.
 A child Verify uses a live ancestor Verify's slot for the same repository.
+A `doc` step takes the slot like each other step. In a step list, it uses its list's slot.
 The service verifies each process in that chain by PID, start time, and parent PID.
 A run that never receives a local grant takes no natedev slot.
 The exempt unit takes no natedev slot.
