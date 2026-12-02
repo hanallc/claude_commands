@@ -58,11 +58,11 @@ from scripts.message import send_budget, send_result, session_send
 from scripts.message.session_send import session_send_argv
 from scripts.lib import file_lock, process_group
 from scripts.lib.file_lock import PROC_LOCKS as PROC_LOCKS
-from scripts.lib import build_copies, build_folders, conf, removal_guard
+from scripts.lib import build_folders, conf, finished_output, removal_guard
 from scripts.lib.display_text import display_field
 from scripts.lib.free_space import free_bytes as free_bytes
 from scripts.lib.cancellation import CANCELLATION_SIGNALS
-from scripts.lib.build_copies import (
+from scripts.lib.finished_output import (
     BuildHoldTarget as BuildHoldTarget, ConfirmedDeletion as ConfirmedDeletion,
     DELETED_SUFFIX as DELETED_SUFFIX, DOC_DIR as DOC_DIR, DOC_LOCK_NAME as DOC_LOCK_NAME,
     FINGERPRINT_DIR as FINGERPRINT_DIR,
@@ -1034,14 +1034,16 @@ def _build_trees(root: str, depth: int, *,
     lint_settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT,
     profile_markers: tuple[str, ...] = (FINGERPRINT_DIR,),
 ) -> list[str]:
-    return build_copies.find_build_trees(root, depth, lint_settings=lint_settings, profile_markers=profile_markers,
-                                        check_cancelled=check_mac_floor_reader)
+    return finished_output.find_build_trees(
+        root, depth, lint_settings=lint_settings, profile_markers=profile_markers,
+        check_cancelled=check_mac_floor_reader,
+    )
 
 
 def is_cargo_target(directory: str, *,
     lint_settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT,
 ) -> bool:
-    return build_copies.is_cargo_target(directory, lint_settings=lint_settings, check_cancelled=check_mac_floor_reader)
+    return finished_output.is_cargo_target(directory, lint_settings=lint_settings, check_cancelled=check_mac_floor_reader)
 
 
 @dataclass(frozen=True)
@@ -1200,7 +1202,7 @@ class FloorHolder:
 
 
 def process_uses(targets: Sequence[str], proc: str = PROC_DIR) -> dict[str, TargetUse]:
-    return build_copies.process_uses(targets, proc, read_start=proc_table_start)
+    return finished_output.process_uses(targets, proc, read_start=proc_table_start)
 
 
 def process_use(target: str, owners: TargetOwnerIndex, proc: str = PROC_DIR) -> dict[str, TargetUse]:
@@ -2020,7 +2022,7 @@ def reclaim(group: FloorTake, scan: Scan, remaining: dict[InodeKey, int],
 
 def form_folder_use(path: Path, guard: removal_guard.RemovalGuard,
                     uses: Mapping[str, TargetUse] | None = None) -> str:
-    return build_copies.form_folder_use(
+    return finished_output.form_folder_use(
         path, guard, uses, platform=sys.platform, check_hold=lambda target: bool(build_hold_targets([target], {})),
         read_linux_uses=process_uses, read_mac_use=mac_build_process_use,
     )
@@ -2063,13 +2065,12 @@ def assess_form_folders(guard: removal_guard.RemovalGuard, plan: removal_guard.R
                 if inner.is_dir(follow_symlinks=False):
                     collect(Path(inner.path))
     for _, path in sorted(candidates):
-        build_copies.assess_whole_folder(guard, path, plan, "idle build folder",
-                                         check_use=form_folder_use)
+        finished_output.assess_whole_folder(guard, path, plan, "idle build folder", check_use=form_folder_use)
 
 
 def remove_listed_output(row: removal_guard.ListedEntry, guard: removal_guard.RemovalGuard,
                          ) -> removal_guard.Removed | removal_guard.Kept:
-    return build_copies.remove_listed_output(
+    return finished_output.remove_listed_output(
         row, guard, check_use=form_folder_use,
         record_delete=lambda path: record_target_deletes([path], known_targets=[path]),
     )
@@ -2736,7 +2737,7 @@ def record_target_deletes(paths: Sequence[str], *, known_targets: Sequence[str] 
         target = enclosing_cargo_target(path, lint_settings=lint_settings)
         if isinstance(target, EnclosingCargoTarget):
             roots.add(target.folder)
-    build_copies.record_deleted_targets(roots)
+    finished_output.record_deleted_targets(roots)
 
 
 def floor_record_or_new(previous: NoFloorRecord | FloorRecord, free: int) -> FloorRecord:
@@ -3543,10 +3544,10 @@ def build_hold_targets(targets: Sequence[str], known_trees: dict[str, list[str]]
     lint_settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT,
     proc: str = PROC_DIR,
 ) -> dict[str, BuildHoldTarget]:
-    return build_copies.build_hold_targets(targets, known_trees, lint_settings=lint_settings, proc=proc,
-                                         mapped_workspaces=hold_workspaces,
-                                         read_trees=lambda root, depth, settings: _build_trees(
-                                             root, depth, lint_settings=settings))
+    return finished_output.build_hold_targets(
+        targets, known_trees, lint_settings=lint_settings, proc=proc, mapped_workspaces=hold_workspaces,
+        read_trees=lambda root, depth, settings: _build_trees(root, depth, lint_settings=settings),
+    )
 
 
 def hold_workspaces(target: Path) -> tuple[Path, ...]:
@@ -5601,8 +5602,8 @@ def sweep_unused_folders(dry_run: bool, *, now: float, lint_settings: conf.Confi
     settings = conf.read_or_repository("build_folders")
     cutoff = now - settings.whole("folders.unused_days") * 86400
     plan = removal_guard.ListMode.PRINT_ONLY if dry_run else removal_guard.RemovalList(removal_guard.Tool.BUILD)
-    finished = (build_copies.finished_build_folders(root, plan, cutoff) if removal_guard.is_real_directory(root)
-                else build_copies.FinishedBuildFolders())
+    finished = (finished_output.finished_build_folders(root, plan, cutoff) if removal_guard.is_real_directory(root)
+                else finished_output.FinishedBuildFolders())
     worktree_rows = finished_worktree_rows(plan)
     if not isinstance(plan, removal_guard.RemovalList):
         return 0
@@ -5617,7 +5618,7 @@ def sweep_unused_folders(dry_run: bool, *, now: float, lint_settings: conf.Confi
     for row in worktree_rows:
         status |= remove_finished_worktree(row)
     for copy in finished.numbered_copies:
-        status |= build_copies.remove_finished_numbered_copy(copy, cutoff=cutoff)
+        status |= finished_output.remove_finished_numbered_copy(copy, cutoff=cutoff)
     return status
 
 

@@ -32,7 +32,7 @@ import sys
 import tempfile
 import time
 from types import MappingProxyType
-from typing import TYPE_CHECKING, NoReturn, TextIO, cast, override
+from typing import TYPE_CHECKING, NoReturn, Protocol, TextIO, cast, override
 from urllib.parse import unquote, urlsplit
 
 
@@ -65,6 +65,7 @@ from scripts.lib.process_failure import failure_detail
 from scripts.lib.atomic_file import write_text_atomic
 if TYPE_CHECKING:
     from scripts.build_queue import admission_wire, first_step, placement
+    from scripts.lib import removal_guard
     from scripts.lint import tmp_sweep
     from scripts.mac_test import floor_claims
     from scripts.production import staff
@@ -2075,9 +2076,13 @@ def record_unit_lock_removal(path: Path, caller: str) -> None:
         raise CopyError(f"{path}: kept: could not sync the build log record: {error}") from error
 
 
+class _FinishedOutputRemoval(Protocol):
+    def remove_finished_output(self, path: Path) -> removal_guard.Removed | removal_guard.Kept: ...
+
+
 def remove_numbered_copy(path: Path) -> None:
     """Remove an owned copy, leftover folder pair or test run folder."""
-    from scripts.lib import build_copies
+    from scripts.lib import build_copies, removal_guard
 
     pair = build_folders.leftover_pair(path)
     if isinstance(pair, build_folders.BuildUnitParent) and not os.path.lexists(path):
@@ -2107,7 +2112,24 @@ def remove_numbered_copy(path: Path) -> None:
     if not caller_copy_owner().may_remove(fields):
         raise CopyError(f"{path}: the copy belongs to unit {fields.get('unit')!r}, not to the caller")
     try:
-        removed = build_copies.remove_numbered_copy(path) if pair is None else build_copies.remove_leftover(pair)
+        if pair is None:
+            removed = build_copies.remove_numbered_copy(path)
+        elif isinstance(pair, build_folders.NamedFolderPair) and os.path.lexists(pair.path):
+            # The Hana guest runs numbered copies without the host's finished output remover.
+            module_name = "scripts.lib.finished_output"
+            try:
+                remover = cast(_FinishedOutputRemoval, cast(object, import_module(module_name)))
+            except ModuleNotFoundError as error:
+                if error.name != module_name:
+                    raise
+                raise build_copies.BuildFolderInUse("the folder exists; the finished output remover is unavailable") from error
+            result = remover.remove_finished_output(pair.path)
+            if isinstance(result, removal_guard.Kept):
+                raise build_copies.BuildFolderInUse(result.reason)
+            description = "finished worktree output"
+            removed = build_copies.CopyRemoval(f"{description}. {result.detail}" if result.detail else description)
+        else:
+            removed = build_copies.remove_leftover(pair)
     except (build_copies.BuildFolderInUse, build_copies.CopyGitFailure, OSError, ValueError,
             subprocess.SubprocessError) as error:
         raise CopyError(f"{path}: kept: {error}") from error

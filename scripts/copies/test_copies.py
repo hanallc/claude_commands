@@ -31,7 +31,7 @@ from scripts.lib.git_test_support import NO_DETACHED_MAINTENANCE
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.copies.test_remote_copies import expected_remote_lease_columns
 from scripts.accounts import accounts
-from scripts.lib import build_copies, build_folders, conf, copy_record, nix_env, process_start, scratch, session_call, session_folder
+from scripts.lib import build_folders, conf, copy_record, nix_env, process_start, scratch, session_call, session_folder
 from scripts.lib.build_copies_test_support import private_copy_config
 from scripts.lib.fork_test_support import ForkChild, ForkChildren
 from scripts.lint import folder_audit, tmp_sweep
@@ -42,7 +42,7 @@ from scripts.lib.cargo_output_test_support import fake_cargo_output_roots
 from scripts.lib.cargo_output import CargoOutputRoots
 from scripts.message import sessions
 from scripts.production.cli_fixture import ImmutableGitSeed, invoke_cli
-from scripts.lib import process_supervisor, removal_guard
+from scripts.lib import finished_output, process_supervisor, removal_guard
 from scripts.production import nightly_run, staff
 from scripts.production.staff_test_support import isolated_staff_file, fixture_member, fixture_worker
 from scripts.worktree import worktrees
@@ -190,13 +190,13 @@ class CopyRemoverTests(unittest.TestCase):
 
     def test_remove_copy_keeps_finished_output_with_process_use(self) -> None:
         path, _ = self.finished_output()
-        use = build_copies.TargetUse(123, "works in the output folder")
-        original = build_copies.form_folder_use
+        use = finished_output.TargetUse(123, "works in the output folder")
+        original = finished_output.form_folder_use
 
         def used(folder: Path, guard: removal_guard.RemovalGuard) -> str:
             return original(folder, guard, {str(path): use}, read_mac_use=lambda _: use)
 
-        with mock.patch.object(build_copies, "form_folder_use", used):
+        with mock.patch.object(finished_output, "form_folder_use", used):
             status, _, errors = self.remove_as(path, "queue")
         self.assertNotEqual(status, 0)
         self.assertIn("pid 123 works in the output folder", errors)

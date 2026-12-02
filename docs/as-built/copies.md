@@ -173,6 +173,7 @@ It also checks those parents after it removes an ended gate test run or its rema
 The command accepts an empty build unit folder at `/build/<repo>/<unit>`.
 It holds the unit allocation lock during removal.
 The command removes finished worktree output at `/build/<repo>/<unit>/<short>` even in report mode.
+The command and the sweep share their output checks in `scripts/lib/finished_output.py`.
 The worktree must be absent and the output must pass the sweep's lease, process use, and removal guard checks.
 The command checks again while it holds the worktree move lock, the output claim, and the output lease.
 The command records the output removal in the build log.
