@@ -330,7 +330,7 @@ SECTIONS: tuple[Section, ...] = (
               switch=Switch.LOCKED, locked="AWS Budgets sends this email, not our code."),
         Alert(23, "Hana AWS budget", "Hana GPU spend reaches the budget",
               (Setting("hana_aws", "daily_budget_usd", Unit.USD, after="/day"),), "builds", _fixed("Once per day"),
-              "Day end", f"scripts/aws_target/hana_spend.py, {LEDGER}"),
+              "Day end", LEDGER),
         Alert(24, "Billed hours gap", "Billed Spot hours differ from the ledger",
               (Setting("aws_target", "billed_hours_gap_max_ratio", Unit.RATIO),), "bob", _fixed("Once per day"), "—",
               "scripts/aws_target/aws_target.py"),
