@@ -944,9 +944,13 @@ if(example.filterOn){
   function done(){if(test()){clearTimeout(timeout);observer.disconnect();resolve();}}
   observer.observe(document.body,{subtree:true,childList:true,attributes:true});done();
  });
- let release,rejectFirst,reads=0;
+ let release,rejectFirst,reads=0,studioResponse;
  const fetchPage=window.fetch;
  window.fetch=(path,options)=>{
+  if(path===location.pathname) return fetchPage(path,options).then(response=>{
+   studioResponse=response.status;
+   return response;
+  });
   if(!new URL(path,location.href).searchParams.has('detail')) return fetchPage(path,options);
   reads++;
   if(reads===1) return new Promise(resolve=>{
@@ -974,8 +978,17 @@ if(example.filterOn){
  words.focus();words.value='My unsent draft.';words.dispatchEvent(new Event('input',{bubbles:true}));
  const original=detail().firstElementChild;
  const before=document.querySelector('[data-list]');
- dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
- await wait(()=>!before.isConnected);
+ const status=document.querySelector('[data-page-status]');
+ await wait(()=>!status.querySelector('[data-status-trip]').hidden);
+ const now=Date.now,late=now()+(JSON.parse(status.dataset.statusOptions).ageLimit+2)*1000;
+ Date.now=()=>late;
+ try{
+  dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
+  check(status.dataset.state==='Late','The status shows that a new answer is due.');
+  await wait(()=>studioResponse!==undefined && status.dataset.state==='Live');
+ }finally{Date.now=now;}
+ check(studioResponse===304 && before===document.querySelector('[data-list]'),
+  'A 304 response keeps the list node.');
  check(detail().firstElementChild===original && words.value==='My unsent draft.' && reads===2,
   'An unchanged refresh keeps the detail node and its draft without a new read.');
  detail().querySelector('[data-linked-items] a').click();
@@ -993,7 +1006,8 @@ if(example.filterOn){
   field.value='A second draft.';field.dispatchEvent(new Event('input',{bubbles:true}));
   dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
   await wait(()=>body.textContent.includes('The card has a new next step.'));
-  return item===row(2) && reads===5 && body.querySelector('textarea[name="words"]').value==='A second draft.';
+  return studioResponse===200 && item===row(2) && reads===5 &&
+   body.querySelector('textarea[name="words"]').value==='A second draft.';
  };
  return errors;
 })()""".replace("TARGET", json.dumps(f"{MORTY.id}/{target.id}"))
