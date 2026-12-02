@@ -64,6 +64,14 @@ class ProcFdGuardTests(unittest.TestCase):
                 self.assert_refused(f"cat {path}", "cat", path)
         self.assertEqual(self.run_hook("ls -l //proc//123//fd//"), "")
 
+    def test_refuses_reads_with_dot_directory_components(self) -> None:
+        for path in ("/proc/./123/fd/4", "/proc/123/./fd/4", "/proc/123/task/../fd/4",
+                     "//proc//123//task//..//fd//4", "/proc/123/fd/4/../../data"):
+            with self.subTest(path=path):
+                self.assert_refused(f"cat {path}", "cat", path)
+        self.assert_refused("ls < /proc/./123/fd/4", "ls", "/proc/./123/fd/4")
+        self.assertEqual(self.run_hook("cat /proc/123/./fdinfo/4"), "")
+
     def test_refuses_head(self) -> None:
         self.assert_refused("head -c 10 /proc/*/fd/7", "head", "/proc/*/fd/7")
 
@@ -83,7 +91,7 @@ class ProcFdGuardTests(unittest.TestCase):
         self.assert_refused(r"find /proc/*/fd -exec cat {} \;", "find", "/proc/*/fd")
 
     def test_refuses_find_reading_starting_points_from_an_fd(self) -> None:
-        self.assert_refused("find / -files0-from /proc/123/fd/4", "find", "/proc/123/fd/4")
+        self.assert_refused("find -files0-from /proc/123/fd/4", "find", "/proc/123/fd/4")
         self.assert_refused("true; find -files0-from /proc/123/fd/4", "find", "/proc/123/fd/4")
         self.assertEqual(self.run_hook("find -files0-from paths -lname /proc/123/fd/4"), "")
 
@@ -111,11 +119,28 @@ class ProcFdGuardTests(unittest.TestCase):
                 self.assert_refused(f"true; {prefix} cat /proc/123/fd/4", "cat", "/proc/123/fd/4")
         self.assert_refused("'time' ls /proc/123/fd/4", "time", "/proc/123/fd/4")
 
+    def test_checks_the_program_after_end_of_prefix_options(self) -> None:
+        for before in ("", "true; "):
+            with self.subTest(before=before):
+                self.assertEqual(self.run_hook(f"{before}time -p -- stat /proc/123/fd/4"), "")
+                self.assertEqual(self.run_hook(f"{before}! time -- env -- ls /proc/123/fd/4"), "")
+                self.assert_refused(f"{before}time -p -- cat /proc/123/fd/4", "cat", "/proc/123/fd/4")
+        self.assert_refused("time -p '--' stat /proc/123/fd/4", "--", "/proc/123/fd/4")
+        self.assert_refused("true; time -p '--' stat /proc/123/fd/4", "--", "/proc/123/fd/4")
+
     def test_checks_the_program_after_env_clears_the_environment(self) -> None:
         for option in ("-", "-i", "--ignore-environment"):
             with self.subTest(option=option):
                 self.assertEqual(self.run_hook(f"env {option} ls -l /proc/123/fd"), "")
                 self.assert_refused(f"env {option} cat /proc/123/fd/4", "cat", "/proc/123/fd/4")
+
+    def test_checks_the_words_from_env_split_string(self) -> None:
+        for option in ("-S ", "-S", "-iS ", "--split-string ", "--split-string="):
+            with self.subTest(option=option):
+                self.assert_refused(f"env {option}'cat /proc/123/fd/4'", "cat", "/proc/123/fd/4")
+                self.assertEqual(self.run_hook(f"env {option}'ls -l' /proc/123/fd/4"), "")
+        self.assert_refused("true; env -S 'VAR=value cat' /proc/123/fd/4", "cat", "/proc/123/fd/4")
+        self.assertEqual(self.run_hook("true; env -S '-- ls -l' /proc/123/fd/4"), "")
 
     def test_allows_fdinfo(self) -> None:
         self.assertEqual(self.run_hook("cat /proc/1/fdinfo/4"), "")

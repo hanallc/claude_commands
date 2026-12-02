@@ -11,6 +11,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from itertools import pairwise
 import json
+import posixpath
 import re
 import shlex
 import sys
@@ -25,7 +26,8 @@ PID = re.compile(r"[0-9]+")
 PARAMETER = re.compile(r"\$(?:\{[^/]+\}|[A-Za-z_][A-Za-z_0-9]*|[0-9?@*#!$-])")
 ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z_0-9]*=")
 RAW_WORD = re.compile(r"""[^\s"'`();<>|&]+""")
-BASH_PREFIXES = re.compile(r"^(?:[ \t]*(?:time(?:[ \t]+-p)?|!)(?=[ \t]|$))+")
+BASH_PREFIXES = re.compile(r"^(?:[ \t]*(?:time(?:[ \t]+-p)?|!)(?=[ \t]|$))+(?:[ \t]+--(?=[ \t]|$))?")
+ENV_SPLIT_OPTION = re.compile(r"(?:-[iv]*S(?P<short>.+)?|--split-string(?:=(?P<long>.*))?)", re.DOTALL)
 SHELL_SYNTAX = frozenset(";|&()<>\n$`#")
 SAFE_PROGRAMS = frozenset({"ls", "readlink", "realpath", "stat"})
 UNSAFE_FIND_ACTIONS = frozenset({"-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprintf", "-fls"})
@@ -34,7 +36,7 @@ KNOWN_READERS = frozenset({
     "od", "xxd", "hexdump", "dd", "sed", "awk", "tac", "wc", "file", "cp", "python",
 })
 WRAPPER_VALUE_OPTIONS: dict[str, frozenset[str]] = {
-    "env": frozenset({"-u", "--unset", "-C", "--chdir", "-S", "--split-string", "--argv0"}),
+    "env": frozenset({"-u", "--unset", "-C", "--chdir", "--argv0"}),
     "sudo": frozenset({"-u", "--user", "-g", "--group", "-C", "--close-from", "-D", "--chdir", "-R",
                        "--chroot", "-p", "--prompt", "-r", "--role", "-t", "--type", "-h", "--host",
                        "-T", "--command-timeout", "-U", "--other-user"}),
@@ -71,16 +73,20 @@ def bash_command(raw: str) -> str | None:
 
 
 def is_proc_fd(word: str) -> bool:
-    match = PROC_FD.fullmatch(word)
-    if match is None:
+    if not word.startswith("/"):
         return False
-    process = match[1]
-    return (PID.fullmatch(process) is not None or PARAMETER.fullmatch(process) is not None
-            or process == "$(...)" or any(symbol in process for symbol in "*?["))
+    # Keep the original spelling because an FD link can change how Linux resolves '..'.
+    for path in (posixpath.normpath(word), word):
+        if (match := PROC_FD.fullmatch(path)) is not None:
+            process = match[1]
+            if (PID.fullmatch(process) is not None or PARAMETER.fullmatch(process) is not None
+                    or process == "$(...)" or any(symbol in process for symbol in "*?[")):
+                return True
+    return False
 
 
-def wrapper_end(words: list[str], index: int, wrapper: str) -> int:
-    """Find the first operand after the wrapper options."""
+def wrapper_operands(words: list[str], index: int, wrapper: str) -> tuple[list[str], int]:
+    """Expand split strings and find the first operand after the wrapper options."""
     value_options = WRAPPER_VALUE_OPTIONS[wrapper]
     while index < len(words) and words[index].startswith("-"):
         option = words[index]
@@ -89,9 +95,19 @@ def wrapper_end(words: list[str], index: int, wrapper: str) -> int:
         index += 1
         if option == "--":
             break
+        if wrapper == "env" and (split := ENV_SPLIT_OPTION.fullmatch(option)) is not None:
+            value = split["short"] if split["short"] is not None else split["long"]
+            if value is None:
+                if index == len(words):
+                    break
+                value = words[index]
+                index += 1
+            words = shlex.split(value) + words[index:]
+            index = 0
+            continue
         if option in value_options:
             index += 1
-    return index + (wrapper == "timeout")
+    return words, index + (wrapper == "timeout")
 
 
 def command_words(words: list[str]) -> list[str]:
@@ -105,7 +121,7 @@ def command_words(words: list[str]) -> list[str]:
         program = word.rsplit("/", 1)[-1]
         if program not in WRAPPER_VALUE_OPTIONS:
             return words[index:]
-        index = wrapper_end(words, index + 1, program)
+        words, index = wrapper_operands(words, index + 1, program)
     return []
 
 
@@ -159,12 +175,12 @@ def word_reads(word: shell.Word) -> Iterator[ProcFdRead]:
                 yield from word_reads(element)
 
 
-def program_reads(program: shell.Program) -> Iterator[ProcFdRead]:
+def program_reads(program: shell.Program, *, after_prefix: bool = False) -> Iterator[ProcFdRead]:
     for command in program.commands:
         if isinstance(command, shell.Compound):
             for header in command.headers:
                 yield from word_reads(header)
-            yield from program_reads(command.body)
+            yield from program_reads(command.body, after_prefix=command.kind == "prefix")
             continue
         for word in command.words:
             yield from word_reads(word)
@@ -174,7 +190,10 @@ def program_reads(program: shell.Program) -> Iterator[ProcFdRead]:
                 for expansion in redirect.document.expansions:
                     yield from program_reads(expansion)
         redirects = tuple((redirect.operator, word_text(redirect.target)) for redirect in command.redirects)
-        yield from read_in_command([word_text(word) for word in command.words], redirects)
+        words = command.words
+        if after_prefix and words and words[0].keyword("--"):
+            words = words[1:]
+        yield from read_in_command([word_text(word) for word in words], redirects)
 
 
 def raw_reads(command: str) -> Iterator[ProcFdRead]:
