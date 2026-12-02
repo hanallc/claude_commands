@@ -19,7 +19,7 @@ import subprocess
 import sys
 import tempfile
 from types import MappingProxyType
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Literal, cast
 from uuid import uuid4
 
 from scripts.buildlog.store import host_name
@@ -340,6 +340,10 @@ class BuildFolderInUse(RuntimeError):
     """The folder is busy or the claim cannot verify that it is free."""
 
 
+class CopyNoLongerExpired(BuildFolderInUse):
+    """The copy no longer meets the expiry cutoff."""
+
+
 class BuildFolderReviewOnly(BuildFolderInUse):
     """The inventory can list this folder, but the claim cannot admit it."""
 
@@ -563,10 +567,18 @@ def _finish_saved_removal(path: Path) -> CopyRelease:
     if not isinstance(record, build_folders.NumberedCopyRemovalPending):
         return KeptCopy(path, f"{path}: the copy records remain without a saved removal")
     root = build_folders.build_root()
-    with build_folders.build_folder_claim_lock(path, root, exclusive=True, create=False):
-        _remove_worktree_entry(record.copy)
-        if not build_folders.remove_build_folder(path, wait=False):
-            return KeptCopy(path, "the guarded removal kept the copy records")
+    try:
+        with build_folders.build_folder_claim_lock(path, root, exclusive=True):
+            with build_folders.folder_removal_lease(path, root=root, wait=False) as lease:
+                if isinstance(lease, build_folders.RefusedRemovalLease):
+                    return KeptCopy(path, f"{path}: the copy lock or keep file prevents removal")
+                if os.path.lexists(path) or build_folders.numbered_copy_record(path) != record:
+                    return KeptCopy(path, f"{path}: the saved removal changed")
+                _remove_worktree_entry(record.copy)
+            if not build_folders.remove_build_folder(path, wait=False):
+                return KeptCopy(path, "the guarded removal kept the copy records")
+    except build_folders.BuildFolderClaimHeld as error:
+        return KeptCopy(path, str(error))
     return ReleasedCopy(path, 0)
 
 
@@ -580,6 +592,22 @@ def _remove_worktree_entry(copy: build_folders.NumberedCopySource) -> None:
     if (entry.parent != copy.common_directory / "worktrees"
             or build_folders.CopyDirectoryIdentity.from_stat(info) != copy.git_identity):
         raise BuildFolderInUse(f"{entry}: the Git worktree entry changed")
+    pointer = entry / "gitdir"
+    try:
+        try:
+            descriptor = os.open(pointer, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except FileNotFoundError:
+            # An earlier removal can delete the pointer before it deletes the entry.
+            pass
+        else:
+            with os.fdopen(descriptor, encoding="utf-8") as stream:
+                if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                    raise ValueError("expected a regular file")
+                target = stream.read().strip()
+            if not target or (entry / target).resolve() != copy.path / ".git":
+                raise ValueError("the file names a different checkout")
+    except (OSError, ValueError, RuntimeError) as error:
+        raise BuildFolderInUse(f"{pointer}: cannot verify the Git back-pointer: {error}") from error
     shutil.rmtree(entry)
 
 
@@ -603,22 +631,36 @@ def _removed_with_pruning(description: str, parent: build_folders.GateTestRunsPa
     return CopyRemoval(description)
 
 
-def remove_numbered_copy(path: Path) -> CopyRemoval:
-    """Remove a free numbered copy and its Git worktree entry, or the pair that a removed copy left.
+def remove_numbered_copy(path: Path, *, unused_before: float | Literal["any age"] = "any age") -> CopyRemoval:
+    """Remove a free numbered copy or finish the cleanup of an absent copy.
 
     Return what was removed. Raise BuildFolderInUse when the copy is busy, kept, borrowed or cannot be verified.
+    If the caller gives a cutoff, verify the age of an idle copy while holding the claim.
+    Raise CopyGitFailure if Git pruning fails after removal.
+    git worktree prune drops only entries whose checkout folder is gone.
     """
     parent = build_folders.gate_test_runs_parent(path, build_folders.build_root().resolve())
     if not os.path.lexists(path):
+        if isinstance(build_folders.numbered_copy_record(path), build_folders.NumberedCopyRemovalPending):
+            result = _finish_saved_removal(path)
+            if isinstance(result, KeptCopy):
+                raise BuildFolderInUse(result.reason)
+            return _removed_with_pruning("saved removal of a removed copy", parent)
         if build_folders.remove_copy_pair(path):
             return _removed_with_pruning("lock and lease pair of a removed copy", parent)
         raise BuildFolderInUse(f"{path}: the copy folder is gone, but its lock is held or its removal is pending")
     with claim_unused_build_folder(path):
+        if (unused_before != "any age"
+                and not isinstance(build_folders.numbered_copy_record(path), build_folders.NumberedCopyRemovalPending)
+                and not build_folders.expired_folder(path, cutoff=unused_before)):
+            raise CopyNoLongerExpired("the numbered copy no longer meets the expiry cutoff")
         copy = _copy_source(path)
         if not build_folders.remove_build_folder(path, wait=False):
             raise BuildFolderInUse(f"{path}: the guarded removal kept the copy")
     try:
         _ = _git(copy.source, "worktree", "prune")
+    except OSError as error:
+        raise CopyGitFailure(f"git worktree prune in {copy.source}: {error}") from error
     finally:
         removal = _removed_with_pruning("numbered copy", parent)
     return removal
