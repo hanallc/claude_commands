@@ -2024,6 +2024,8 @@ select.select([], [], [], 2)
 """)
         marker = self.root / "transfer"
         environment = {**self.environment, "TRANSFER_MARKER": str(marker)}
+        folder = offload.HeldOffloadFolder(self.root / "build/hana/mac")
+        self.addCleanup(offload.offload_fixed_folder.reset, offload.offload_fixed_folder.set(folder))
         with mock.patch.dict(os.environ, environment, clear=True):
             config = eligibility.read_config(self.config_path)
             request = offload.OffloadRequest(
@@ -2035,6 +2037,7 @@ select.select([], [], [], 2)
                 with self.subTest(operation=operation):
                     marker.unlink(missing_ok=True)
                     controller = offload.ProcessController()
+                    controller.claim_identity = claim_state.ClaimIdentity("claim", "episode", "attempt")
                     if operation in ("scripts", "stamp"):
                         self.check_stalled_script_transfer(controller, config, stamp=operation == "stamp")
                     elif operation == "mirror":

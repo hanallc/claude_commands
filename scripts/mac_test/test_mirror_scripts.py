@@ -89,13 +89,16 @@ class MirrorScriptTests(unittest.TestCase):
         return arguments[-1]
 
     def test_mac_control_scripts_do_not_match_mirror_selectors(self) -> None:
+        shared_scripts = (self.host_probe_script(), mac_test.mac_activity_script())
+        all_mirrors = command_pattern(offload.ALL_MIRRORS)
         for repository in self.repositories:
             path = f"{self.root.relative}/{repository.name}"
-            for script in (self.host_probe_script(), mac_test.mac_activity_script(),
-                           offload.leftover_check_script(repository, observe=True, mirror_root=self.root)):
+            observe = offload.leftover_check_script(repository, observe=True, mirror_root=self.root)
+            for script in (*shared_scripts, observe):
                 with self.subTest(repository=repository.name, script=script):
                     self.assertNotIn(path, script)
                     self.assertNotRegex(script, command_pattern(repository))
+                    self.assertNotRegex(script, all_mirrors)
 
     def test_fixed_mac_control_scripts_do_not_match_mirror_selectors(self) -> None:
         folder = offload.HeldOffloadFolder(Path("/private/verify builds + output/hana/mac"))

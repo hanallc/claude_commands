@@ -12,6 +12,7 @@ from pathlib import Path
 import select
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -35,7 +36,7 @@ from scripts.production.staff_test_support import fixture_member, isolated_staff
 from scripts.production.hand_made_mac import START, MacLines, MacTransport, MacCheckoutUse
 from scripts.production.hand_made_route import (PROGRAM_VARIABLES, Line, Machine, MachineFailed, MachineRun, Placed,
                                                 Program)
-from scripts.production.test_hand_made import SCRIPT, YES, AttemptCase, local_grant, remote
+from scripts.production.test_hand_made import SCRIPT, YES, AttemptCase, FakeLine, local_grant, remote
 
 SESSION_VARIABLES = ("UNIT_RUN_DIR", "PLAN_DELEGATE_BOARD_DIR", "UNIT_SESSION_DIR", "PLAN_DELEGATE_SESSION_DIR")
 NATEDEV_RAN = b"hand made ran\n"
@@ -697,6 +698,37 @@ class CopiedCheckoutTests(unittest.TestCase):
                       hand_made_mac.copied_checkout(repo, assignment)):
                     pass
                 copy.assert_not_called()
+
+    def test_interrupt_during_source_transfer_stops_rsync_before_the_mac_command(self) -> None:
+        repo = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        placed = replace(remote(), assignment=self.fixture_holder(repo, repo / "build/repo/mac"))
+        program = Program(("pwd",), repo, None, ())
+
+        def interrupt(*, timeout: float | None = None) -> tuple[bytes, bytes]:
+            self.assertIsNone(timeout)
+            signal.raise_signal(signal.SIGINT)
+            self.fail("The transfer continued after SIGINT.")
+
+        with subprocess.Popen([sys.executable, "-c", "import signal; signal.pause()"],
+                              start_new_session=True) as child:
+            try:
+                with (mock.patch.object(offload, "ignored_paths", return_value=()),
+                      mock.patch.object(child, "communicate", side_effect=interrupt),
+                      mock.patch.object(subprocess, "Popen", return_value=child) as spawn,
+                      mock.patch.object(hand_made_mac, "check_block"),
+                      mock.patch.object(hand_made_mac, "mac_work") as mac_command):
+                    with self.assertRaises(KeyboardInterrupt):
+                        with hand_made_mac.mac_route(FakeLine(repo), placed, program):
+                            self.fail("The Mac command started.")
+                    self.assertEqual(child.returncode, -signal.SIGKILL)
+                    mac_command.assert_not_called()
+                    spawn.assert_called_once()
+                    self.assertTrue(cast(bool, spawn.call_args.kwargs["start_new_session"]))
+                    arguments = cast(list[str], spawn.call_args.args[0])
+                    self.assertEqual(arguments[0], "rsync")
+                    self.assertFalse(any(word.startswith("--timeout=") for word in arguments), arguments)
+            finally:
+                child.kill()
 
 
 @final

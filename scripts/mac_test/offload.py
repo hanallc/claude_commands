@@ -1415,6 +1415,11 @@ class FloorLockMode(Enum):
     RETURN_SHORT = "return short"
 
 
+class RsyncStallLimit(Enum):
+    CONFIGURED = "configured"
+    UNLIMITED = "unlimited"
+
+
 def run_probe_ssh(arguments: Sequence[str], timeout: float, environment: Mapping[str, str] | None = None,
                   *, errors: str = "strict") -> subprocess.CompletedProcess[str]:
     """Use the background controller when a worker owns this SSH command."""
@@ -1435,10 +1440,12 @@ class ProcessController:
     """Starts one child at a time and exposes it to signal cleanup."""
 
     def __init__(self, *, floor_lock_mode: FloorLockMode = FloorLockMode.WAIT,
-                 launch_gate: CaptureLaunchGate | None = None) -> None:
+                 launch_gate: CaptureLaunchGate | None = None,
+                 rsync_stall_limit: RsyncStallLimit = RsyncStallLimit.CONFIGURED) -> None:
         self.active: ActiveProcess = IDLE_PROCESS
         self.fixed_clearance: FixedOffloadClearance = FixedOffloadClearance.PENDING
         self.floor_lock_mode: FloorLockMode = floor_lock_mode
+        self.rsync_stall_limit: RsyncStallLimit = rsync_stall_limit
         self._capture_lock: Lock = Lock()
         self._capture_closed: bool = False
         self._launch_gate: CaptureLaunchGate | None = launch_gate
@@ -1605,10 +1612,11 @@ class ProcessController:
         errors: str = "strict",
     ) -> CapturedCommandResult:
         if arguments[0] == "rsync":
-            # A copy that moves no data for the stall limit fails; a slow copy that still moves data goes on.
-            stall_seconds = conf.read("build_targets").whole(STALL_TIMEOUT_KEY)
-            arguments = [*arguments[:2], "--stats", *arguments[2:-2],
-                         f"--timeout={stall_seconds}", *arguments[-2:]]
+            stall_option: tuple[str, ...] = ()
+            if self.rsync_stall_limit is RsyncStallLimit.CONFIGURED:
+                stall_seconds = conf.read("build_targets").whole(STALL_TIMEOUT_KEY)
+                stall_option = (f"--timeout={stall_seconds}",)
+            arguments = [*arguments[:2], "--stats", *arguments[2:-2], *stall_option, *arguments[-2:]]
         if isinstance(deadline, ClaimReleaseDeadline) and deadline.remaining() <= 0:
             return COMMAND_TIMED_OUT
         background = _CAPTURE_OWNER.get()

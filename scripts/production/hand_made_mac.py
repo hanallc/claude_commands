@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import signal
 import subprocess
 import time
 
@@ -95,7 +96,7 @@ def copied_checkout(repo: Path, assignment: PlacementAssignment) -> Generator[Ma
         raise MachineFailed("the checkout has no Mac claim identity")
     repository = eligibility.KnownRepository(saved.mirror_name, saved.key)
     target = assignment.destination.target
-    controller = offload.ProcessController()
+    controller = offload.ProcessController(rsync_stall_limit=offload.RsyncStallLimit.UNLIMITED)
     with ExitStack() as lease:
         try:
             config = eligibility.read_config(eligibility.configured_ssh_target(target).settings)
@@ -124,12 +125,17 @@ def copied_checkout(repo: Path, assignment: PlacementAssignment) -> Generator[Ma
             confirm_stop()
             if not isinstance(offload.probe_mac(controller, config, repository, target, claim.slot), offload.ProbeSnapshot):
                 raise MachineFailed("the Mac checkout probe failed")
-            if not offload.copy_tree(controller, config, request, repository):
-                raise MachineFailed(controller.copy_failure_detail or "the Mac source copy failed")
+            with offload.interrupt_handlers(controller), controller.own_captures():
+                if not offload.copy_tree(controller, config, request, repository):
+                    raise MachineFailed(controller.copy_failure_detail or "the Mac source copy failed")
             copies.precheck_copy_owner(request.owner)
             identity = controller.claim_identity
             assert isinstance(identity, claim_state.ClaimIdentity)
             fence = offload.dispatch_fence_setup(identity, target, controller.claim_scope_key)
+        except offload.OffloadInterrupted as interrupted:
+            if interrupted.signal_number == signal.SIGINT:
+                raise KeyboardInterrupt from None
+            raise SystemExit(128 + interrupted.signal_number) from None
         except (copies.CopyError, OSError, ValueError, subprocess.SubprocessError) as error:
             raise MachineFailed(f"the Mac checkout is unavailable: {error}") from error
 
