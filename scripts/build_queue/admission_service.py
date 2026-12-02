@@ -17,7 +17,7 @@ import json
 from dataclasses import dataclass, field, fields, is_dataclass, replace
 from datetime import UTC, datetime
 from enum import Enum, auto
-from functools import cache, partial
+from functools import cache, cached_property, partial
 from importlib import import_module
 import math
 import os
@@ -1859,6 +1859,16 @@ class _MacHostExcluded:
 type _MacStepPolicy = eligibility.KnownRepository | target_config.ExcludedTarget | placement.HostEvidenceUnavailable
 
 
+def _read_mac_mirror_root_eligibility() -> placement.AllowedHost | placement.TemporaryExclusion:
+    from scripts.mac_test import offload
+
+    try:
+        _ = offload.mac_mirror_root()
+    except conf.Unusable as error:
+        return placement.TemporaryExclusion(str(error))
+    return placement.AllowedHost()
+
+
 @dataclass(frozen=True)
 class _MacHostReading:
     observed_at: float
@@ -1867,6 +1877,10 @@ class _MacHostReading:
     claims: tuple[HeldClaim, ...]
     probed_claims: dict[Path, HeldClaim]
     probe: offload.MacHostProbeSnapshot | _MacHostExcluded
+
+    @cached_property
+    def mirror_root_eligibility(self) -> placement.AllowedHost | placement.TemporaryExclusion:
+        return _read_mac_mirror_root_eligibility()
 
 
 @dataclass(frozen=True)
@@ -6247,10 +6261,8 @@ class AdmissionServer:
             eligibility = (placement.TemporaryExclusion(answer.reason)
                 if isinstance(answer, target_config.ExcludedTarget) else placement.AllowedHost())
             if destination.provider == "mac" and isinstance(eligibility, placement.AllowedHost):
-                try:
-                    _ = offload.mac_mirror_root()
-                except conf.Unusable as error:
-                    eligibility = placement.TemporaryExclusion(str(error))
+                eligibility = (shared.mirror_root_eligibility if isinstance(shared, _MacHostReading)
+                               else _read_mac_mirror_root_eligibility())
         paths = claim_state.state_paths(destination.target)
         if isinstance(shared, _MacHostReading):
             held = shared.claims

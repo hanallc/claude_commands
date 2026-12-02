@@ -5227,50 +5227,50 @@ with mock.patch.object(subprocess, "run", side_effect=private_transport), \
             self.assertEqual(evidence.eligibility, ALLOWED_HOST)
             self.assertEqual(warnings.getvalue().count("max_steps='2'"), 1)
 
-    def test_mac_probe_allows_a_step_without_an_old_mirror(self) -> None:
+    def probe_mac_steps(self, mirror_root: str, packages: tuple[str, ...] = ("hana",)
+                        ) -> tuple[list[placement.FreshHostEvidence], str]:
         with PlacementFixture() as fixture:
             settings, request, destination = self.target_settings_fixture(fixture, platform="macos")
             _ = write_config_fixture(settings, "linux_only.hana=\n")
-            _ = write_config_fixture(fixture.root / "mac_test.conf", "mirror_root=~/fixture-mirrors\n")
+            _ = write_config_fixture(fixture.root / "mac_test.conf", f"mirror_root={mirror_root}\n")
             reply = offload.CommandOutput(0, "free_gib=1000\nhost=fixture\nrc=0\n", "")
 
             server = fixture.server
-            key = server.host_evidence_key(request, destination)
-            server.host_requests[key] = request
-            worker = ManualEvidenceWorker(key, fixture.read_host_evidence, fixture.clock, server.reading_events, 1)
+            keys: list[placement.HostEvidenceKey] = []
+            for package in packages:
+                step = replace(request, constraints=replace(request.constraints, package=package))
+                key = server.host_evidence_key(step, destination)
+                server.host_requests[key] = step
+                keys.append(key)
+            worker = ManualEvidenceWorker(keys[0], fixture.read_host_evidence, fixture.clock, server.reading_events, 1)
+            readings: list[placement.FreshHostEvidence] = []
             try:
+                for key in keys[1:]:
+                    worker.request(key)
                 with mock.patch.object(offload.ProcessController, "capture", return_value=reply) as capture:
                     worker.probe_mac_cycle()
+                for key in keys:
                     evidence = worker.evidence(key)
+                    assert isinstance(evidence, placement.FreshHostEvidence), evidence
+                    readings.append(evidence)
             finally:
                 worker.close()
-            assert isinstance(evidence, placement.FreshHostEvidence), evidence
-            self.assertEqual(evidence.eligibility, ALLOWED_HOST)
             capture.assert_called_once()
-            script = cast(list[str], capture.call_args.args[0])[-1]
-            self.assertNotIn("mirror_setup", script)
-            self.assertNotIn("fixture-mirrors", script)
+            return readings, cast(list[str], capture.call_args.args[0])[-1]
+
+    def test_mac_probe_allows_a_step_without_an_old_mirror(self) -> None:
+        (evidence,), script = self.probe_mac_steps("~/fixture-mirrors")
+        self.assertEqual(evidence.eligibility, ALLOWED_HOST)
+        self.assertNotIn("mirror_setup", script)
+        self.assertNotIn("fixture-mirrors", script)
 
     def test_mac_probe_excludes_a_step_with_an_unusable_mirror_root(self) -> None:
-        with PlacementFixture() as fixture:
-            settings, request, destination = self.target_settings_fixture(fixture, platform="macos")
-            _ = write_config_fixture(settings, "linux_only.hana=\n")
-            _ = write_config_fixture(fixture.root / "mac_test.conf", "mirror_root=/invalid\n")
-            reply = offload.CommandOutput(0, "free_gib=1000\nhost=fixture\nrc=0\n", "")
-
-            server = fixture.server
-            key = server.host_evidence_key(request, destination)
-            server.host_requests[key] = request
-            worker = ManualEvidenceWorker(key, fixture.read_host_evidence, fixture.clock, server.reading_events, 1)
-            try:
-                with mock.patch.object(offload.ProcessController, "capture", return_value=reply):
-                    worker.probe_mac_cycle()
-                    evidence = worker.evidence(key)
-            finally:
-                worker.close()
-            assert isinstance(evidence, placement.FreshHostEvidence), evidence
+        with mock.patch.object(offload, "mac_mirror_root", wraps=offload.mac_mirror_root) as read_root:
+            readings, _ = self.probe_mac_steps("/invalid", ("hana", "second", "third"))
+        for evidence in readings:
             assert isinstance(evidence.eligibility, placement.TemporaryExclusion), evidence.eligibility
             self.assertIn("mirror_root", evidence.eligibility.reason)
+        read_root.assert_called_once_with()
 
     def test_edit_during_read_uses_the_stamp_of_the_read_contents(self) -> None:
         with PlacementFixture() as fixture, conf.report_key_changes(), redirect_stderr(io.StringIO()) as warnings:
