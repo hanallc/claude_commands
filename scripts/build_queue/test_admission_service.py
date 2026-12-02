@@ -2729,11 +2729,14 @@ class LandingWaitTests(unittest.TestCase):
             with self.subTest(landing=True, aws_slots_full=full):
                 self.check_local_landing_placement(aws_slots_full=full)
         with self.subTest(landing=True, aws_slot_fills_in_pass=True):
-            self.check_local_landing_placement(aws_slots_full=True, fills_in_pass="placement")
+            self.check_local_landing_placement(aws_slots_full=True, cloud_change="placement")
         with self.subTest(landing=True, aws_evidence_needed=True):
-            self.check_local_landing_placement(aws_slots_full=True, fills_in_pass="placement_without_evidence")
+            self.check_local_landing_placement(aws_slots_full=True, cloud_change="placement_without_evidence")
         with self.subTest(landing=True, direct_cloud_grant=True):
-            self.check_local_landing_placement(aws_slots_full=True, fills_in_pass="direct")
+            self.check_local_landing_placement(aws_slots_full=True, cloud_change="direct")
+
+    def test_expired_cloud_reservation_leaves_aws_open_to_a_landing_test(self) -> None:
+        self.check_local_landing_placement(aws_slots_full=True, cloud_change="expired")
 
     def check_ordinary_aws_placement(self) -> None:
         with PlacementFixture() as fixture:
@@ -2757,7 +2760,8 @@ class LandingWaitTests(unittest.TestCase):
                 self.assertEqual(reply.assignment.destination, aws.destination)
 
     def check_local_landing_placement(self, *, aws_slots_full: bool,
-                                      fills_in_pass: Literal["placement", "placement_without_evidence", "direct", "none"] = "none"
+                                      cloud_change: Literal["placement", "placement_without_evidence", "direct",
+                                                            "expired", "none"] = "none"
                                       ) -> None:
         with (PlacementFixture() as fixture, mock.patch.dict(os.environ, {
                 "BUILD_TARGETS_STATE_DIR": str(fixture.root / "queue-target-state")}),
@@ -2771,8 +2775,9 @@ class LandingWaitTests(unittest.TestCase):
             _ = fixture.occupy_host()
             blocker_episode = ""
             first_cloud: wire.Admitted | None = None
+            expired_cloud: wire.AdmitRequest | None = None
             next_cloud_episode = ""
-            if fills_in_pass in ("placement", "placement_without_evidence"):
+            if cloud_change in ("placement", "placement_without_evidence"):
                 blocker = aws_gate_request(fixture)
                 blocker_episode = blocker.episode
                 _ = read_aws_gate_evidence(fixture, blocker)
@@ -2781,7 +2786,9 @@ class LandingWaitTests(unittest.TestCase):
             elif aws_slots_full:
                 blocker = replace(self.gate_request(fixture), place=wire.CloudPlace("aws"))
                 first_cloud = only_admitted(fixture.server.handle_request(blocker))
-                if fills_in_pass == "direct":
+                if cloud_change == "expired":
+                    expired_cloud = blocker
+                if cloud_change == "direct":
                     next_cloud = replace(self.gate_request(fixture), place=wire.CloudPlace("aws"))
                     next_cloud_episode = next_cloud.episode
                     self.assertIsInstance(fixture.server.handle_request(next_cloud)[0], wire.Wait)
@@ -2793,11 +2800,12 @@ class LandingWaitTests(unittest.TestCase):
             assert isinstance(request.profile, records.StepProfile)
             aws, = request.constraints.candidates
             local = local_candidate(fixture)
+            candidates = (aws, local) if expired_cloud is not None else (local, aws)
             request = replace(request, route=ANY_ELIGIBLE_TARGET,
                 identity=replace(request.identity, step="gate", job=self.ALL_TESTS),
                 profile=replace(request.profile, repo="claude_commands", step="gate"),
-                constraints=replace(request.constraints, candidates=(local, aws)))
-            if fills_in_pass != "placement_without_evidence":
+                constraints=replace(request.constraints, candidates=candidates))
+            if cloud_change != "placement_without_evidence":
                 evidence_request = replace(request, constraints=replace(request.constraints, candidates=(aws,)))
                 _ = read_aws_gate_evidence(fixture, evidence_request)
             land = wire.Owner(request.owner.pid, request.owner.start_time)
@@ -2805,20 +2813,27 @@ class LandingWaitTests(unittest.TestCase):
                 self.assertNotIn(blocker_episode, fixture.server.current_assignments)
             fixture.free(60 * GIB)
             fixture.allow_next_start()
-            if fills_in_pass == "direct":
+            if cloud_change == "direct":
                 assert first_cloud is not None
                 fixture.release(first_cloud)
             else:
                 spending.return_value = placement.AllowedHost()
+            if expired_cloud is not None:
+                fixture.proc.kill(expired_cloud.owner)
             with (mock.patch.object(service, "landing_test", return_value=service.LandingTest(land)),
                   mock.patch.object(land_runs, "natemerge_land",
                                     return_value=build_hold.ProcessIdentity(land.pid, land.start_time))):
                 reply, = fixture.server.handle_request(request)
+            if expired_cloud is not None:
+                self.assertNotIn(expired_cloud.episode, fixture.caller_reservations())
+                assert isinstance(reply, wire.Assignment), reply
+                self.assertEqual(reply.assignment.destination, aws.destination)
+                return
             self.assertIsInstance(reply, wire.LocalPlacementGranted, reply)
             self.assertNotIn(ordinary.episode, fixture.caller_reservations())
             if blocker_episode:
                 self.assertIn(blocker_episode, fixture.server.current_assignments)
-            if fills_in_pass == "direct":
+            if cloud_change == "direct":
                 self.assertIn(next_cloud_episode, fixture.caller_reservations())
 
     def test_route_refresh_keeps_the_same_wait_and_does_not_recheck_an_assigned_gate(self) -> None:
@@ -7693,6 +7708,28 @@ class PlacementRestartTests(unittest.TestCase):
 
 
 class CloudAdmissionTests(unittest.TestCase):
+    def test_direct_and_scaler_requests_share_cloud_slots_in_arrival_order(self) -> None:
+        for scaler_first in (True, False):
+            with self.subTest(scaler_first=scaler_first), PlacementFixture() as fixture, mock.patch.dict(
+                    os.environ, {"BUILD_TARGETS_STATE_DIR": str(fixture.root / "queue-target-state")}):
+                fixture.configure(cloud_gate_slots=1)
+                blocker = only_admitted(fixture.server.handle_request(self.cloud_request(fixture)))
+                scaler = aws_gate_request(fixture)
+                fixture.clock.advance(0.25)
+                direct = self.cloud_request(fixture)
+                if not scaler_first:
+                    scaler = replace(scaler, since=direct.since + 0.25)
+                    fixture.clock.advance(0.25)
+                _ = read_aws_gate_evidence(fixture, scaler)
+                self.assertIsInstance(fixture.server.handle_request(scaler)[0], wire.PlacementWait)
+                self.assertIsInstance(fixture.server.handle_request(direct)[0], wire.Wait)
+                fixture.release(blocker)
+                with mock.patch.object(service.AdmissionServer, "_aws_gate_spending",
+                                       return_value=placement.AllowedHost()):
+                    _ = fixture.run_pass()
+                self.assertEqual(scaler.episode in fixture.server.current_assignments, scaler_first)
+                self.assertEqual(direct.episode in fixture.server.reservations, not scaler_first)
+
     def test_aws_grant_requires_a_registered_enabled_scaler_with_slots_and_daily_room(self) -> None:
         from scripts.aws_target import ledger
         from scripts.build_queue.placement_test_support import PlacementFixture, aws_gate_request, read_aws_gate_evidence

@@ -8,6 +8,7 @@ import os
 import sys
 import unittest
 from contextlib import ExitStack, contextmanager
+from collections import deque
 from collections.abc import Generator
 from dataclasses import replace
 from pathlib import Path
@@ -237,8 +238,8 @@ class LandingMergeOrderTests(unittest.TestCase):
         self.fixture.free(60 * GIB)
 
         def place_continuations(inputs: records.QueueInputs, _ordered: list[tuple[Path, records.RankedWaiter]],
-                                _policy: records.AdmissionPolicy, _remote_start_hold_seconds: int,
-                                _keys: service.PlacementEvidenceKeys
+                                _configuration: gate.UsableAdmissionConfiguration,
+                                _keys: service.PlacementEvidenceKeys, _cloud_grants: deque[service.CloudGrantCandidate]
                                 ) -> tuple[records.QueueInputs, set[str]]:
             return replace(inputs, cargo_folders=folders), set()
 

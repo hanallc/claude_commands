@@ -1329,6 +1329,12 @@ CloudQueueOrder = tuple[int, float, int, str]
 
 
 @dataclass(frozen=True)
+class CloudGrantCandidate:
+    order: CloudQueueOrder
+    members: list[WaitingAdmission]
+
+
+@dataclass(frozen=True)
 class PendingVerifyGrants:
     """The reservations can still return the slot before execution."""
     reservations: frozenset[str]
@@ -4598,7 +4604,6 @@ class AdmissionServer:
         memories: list[tuple[records.Reservation, records.StepMemory]] = []
         for episode, record in list(self.reservations.items()):
             if isinstance(record.place, wire.CloudPlace):
-                _ = self._end_if_finished(episode, record)
                 continue
             if isinstance(record.finalization, dict) or not isinstance(record.ending, NotEnding):
                 with retry_cleanup(Path(record.path)):
@@ -5059,6 +5064,9 @@ class AdmissionServer:
                                      self.clock.monotonic() + config.source_check_seconds)
         policy = config.policy
         self.last_diagnostics = config.diagnostics
+        for episode, record in tuple(self.reservations.items()):
+            if isinstance(record.place, wire.CloudPlace):
+                _ = self._end_if_finished(episode, record)
         evidence_keys: PlacementEvidenceKeys = {}
         self._settle_attempt_reports(evidence_keys)
         remote_start_hold_seconds = self.configuration.remote_start_hold_seconds
@@ -5076,14 +5084,14 @@ class AdmissionServer:
         verify_slots = self._verify_slot_requests(inputs, policy.repository_runs)
         inputs = replace(inputs, verify_slot_requests={owner: slot.run_key for owner, slot in verify_slots.items()})
         cloud_waiters, cloud_groups = self._cloud_waiters()
-        cloud_started = self._cloud_pass(inputs, self.configuration, cloud_waiters, cloud_groups)
+        cloud_grants = self._cloud_grant_candidates(cloud_waiters, cloud_groups, self.configuration.cloud_gate_slots)
+        inputs, deferred = self._placement_pass(inputs, captured.queue_order, self.configuration,
+                                                evidence_keys, cloud_grants)
+        cloud_started = any(waiting.request.episode in self.reservations for _, waiting in cloud_waiters)
         self.last_cloud_waiters = tuple(waiting for _, waiting in cloud_waiters
                                         if self.waiters.get(waiting.request.episode) is waiting)
-        # The placement pass rebuilds the local order from the queue order, so remove held waiters again.
-        if self.configuration.hold_for_landing_test and self.host == "natedev":
-            inputs = self._hold_for_landing_test(inputs)
-        inputs, deferred = self._placement_pass(inputs, captured.queue_order, policy, remote_start_hold_seconds,
-                                                evidence_keys)
+        self._publish_cloud_waits(inputs.now, self.configuration, self.last_cloud_waiters)
+        # The placement pass rebuilds the local order from the queue order. Remove held waiters again.
         inputs, returned = with_guest_claim_returns(without_owners(inputs, held_owners),
                                                     captured.queue_order, deferred, policy)
         local = self._landing_order(inputs, policy)
@@ -5297,45 +5305,44 @@ class AdmissionServer:
         return (not isinstance(self.configuration, gate.UsableAdmissionConfiguration)
                 or self._cloud_slots_used() >= self.configuration.cloud_gate_slots)
 
-    def _cloud_pass(self, inputs: records.QueueInputs, configuration: gate.UsableAdmissionConfiguration,
-                    waiting_cloud: list[tuple[CloudQueueOrder, WaitingAdmission]],
-                    group_orders: Mapping[str, CloudQueueOrder]) -> bool:
-        if not waiting_cloud and not self.pending_cloud_groups:
-            return False
-        config = configuration.config
-        slots = configuration.cloud_gate_slots
+    def _cloud_grant_candidates(self, waiting_cloud: list[tuple[CloudQueueOrder, WaitingAdmission]],
+                                group_orders: Mapping[str, CloudQueueOrder], slots: int
+                                ) -> deque[CloudGrantCandidate]:
+        """Keep direct cloud order and offer each complete group once."""
         groups = self._cloud_groups((waiting for _, waiting in waiting_cloud), slots)
         disconnected = min((group_orders[key] for key in self.pending_cloud_groups if key not in groups), default=None)
-        used = self._cloud_slots_used()
-        started = False
-        blocked = False
-        position = 0
+        grants: deque[CloudGrantCandidate] = deque()
         for order, waiting in waiting_cloud:
             request = waiting.request
             if self.waiters.get(request.episode) is not waiting:
                 continue
+            if disconnected is not None and order >= disconnected:
+                break
             assert isinstance(request, wire.AdmitRequest) and isinstance(request.place, wire.CloudPlace)
             group = request.place.group
-            members = groups[group.key] if isinstance(group, status_wire.CloudGroup) else [waiting]
-            size = group.size if isinstance(group, status_wire.CloudGroup) else 1
-            if not blocked:
-                if (disconnected is None or order < disconnected) and len(members) == size and used + size <= slots:
-                    self._admit(members, config, configuration.peak_history_share_percent,
-                                cargo_folder=placement.NoCargoFolder(), verify_slots={})
-                    used += size
-                    started = True
+            if isinstance(group, status_wire.CloudGroup):
+                members = groups.pop(group.key, None)
+                if members is None:
                     continue
-                blocked = True
-            position += 1
-            reason = wire.CloudSlotWait(used, slots)
+                if len(members) != group.size:
+                    break
+            else:
+                members = [waiting]
+            grants.append(CloudGrantCandidate(order, members))
+        return grants
+
+    def _publish_cloud_waits(self, now: float, configuration: gate.UsableAdmissionConfiguration,
+                             waiting_cloud: Iterable[WaitingAdmission]) -> None:
+        config = configuration.config
+        reason = wire.CloudSlotWait(self._cloud_slots_used(), configuration.cloud_gate_slots)
+        for position, waiting in enumerate(waiting_cloud, 1):
             snapshot = AdmissionWaitSnapshot(records.AdmissionDecision("hold", 0, 0, 0, 0),
                 replace(waiting.request.profile.peak, bytes=0), (), 0,
                 waiting.request.profile.repo, waiting.request.profile.step, config.policy, config.diagnostics)
             reply = wire.Wait(reason, position, "", reason.text, snapshot)
-            if waiting.last_reply != reply or inputs.now - waiting.last_sent >= config.wait_reply_seconds:
+            if waiting.last_reply != reply or now - waiting.last_sent >= config.wait_reply_seconds:
                 self._deliver(waiting, reply)
-                waiting.last_reply, waiting.last_sent = reply, inputs.now
-        return started
+                waiting.last_reply, waiting.last_sent = reply, now
 
     def _cloud_reading(self, reading: records.QueueRead, configuration: gate.UsableAdmissionConfiguration,
                        waiting_cloud: Iterable[WaitingAdmission]
@@ -8017,16 +8024,41 @@ done
         return without_owners(replace(inputs, ordered=preview_ordered), deferred_local), deferred_local
 
     def _placement_pass(self, inputs: records.QueueInputs, ordered: list[tuple[Path, records.RankedWaiter]],
-                        policy: records.AdmissionPolicy,
-                        remote_start_hold_seconds: int, keys: PlacementEvidenceKeys
+                        configuration: gate.UsableAdmissionConfiguration, keys: PlacementEvidenceKeys,
+                        cloud_grants: deque[CloudGrantCandidate]
                         ) -> tuple[records.QueueInputs, set[str]]:
-        """Keep pending remote starts in the local order until their holds end."""
-        if not any(self._placement_waiting(request) for request in self.placement_requests.values()):
-            self.placement_holds = {}
-            self.placement_hold_answers = {}
-            return inputs, set()
+        """Settle remote grants before the final local plan. Keep pending remote starts until their holds end."""
+        policy = configuration.config.policy
+        hold_for_landing = self.host == "natedev" and configuration.hold_for_landing_test
+
+        def grant_cloud_before(placement_order: CloudQueueOrder | None = None) -> bool:
+            """Grant older direct requests. Report when they fill the last slot."""
+            if not cloud_grants:
+                return False
+            used = self._cloud_slots_used()
+            slots = configuration.cloud_gate_slots
+            if used >= slots:
+                return False
+            while cloud_grants:
+                grant = cloud_grants[0]
+                if (placement_order is not None and grant.order > placement_order
+                        or used + len(grant.members) > slots):
+                    break
+                _ = cloud_grants.popleft()
+                self._admit(grant.members, configuration.config, configuration.peak_history_share_percent,
+                            cargo_folder=placement.NoCargoFolder(), verify_slots={})
+                used += len(grant.members)
+            return used == slots
+
         owners = {records.waiter_owner(self._placement_row(request)): request
                   for request in self.placement_requests.values() if self._placement_waiting(request)}
+        if not owners:
+            _ = grant_cloud_before()
+            self.placement_holds = {}
+            self.placement_hold_answers = {}
+            return self._hold_for_landing_test(inputs) if hold_for_landing else inputs, set()
+        if hold_for_landing:
+            inputs = self._hold_for_landing_test(inputs)
         queued = [request for _, row in ordered if (request := owners.get(records.waiter_owner(row))) is not None]
         shared_free_at = self._newer_remote_free_readings(queued)
         local_occupied = inputs.occupied_cargo_folders
@@ -8064,11 +8096,27 @@ done
         taken: list[placement.PlacementDestination] = []
         holds: dict[tuple[str, placement.PlacementDestination], float] = {}
         answers: dict[tuple[str, placement.PlacementDestination], float] = {}
+
+        def refresh_local_preview() -> None:
+            nonlocal inputs, choices, preview
+            if hold_for_landing:
+                inputs = self._hold_for_landing_test(replace(inputs,
+                    pending_remote_starts=frozenset(pending_remote_starts), cargo_folders=cargo_folders,
+                    slots=tuple(self.slots.values())))
+            choices = {owner: self._placement_choices(request) for owner, request in owners.items()
+                       if owner not in removed}
+            preview = preview_local(without_owners(inputs, removed), choices)
+
         for _, row in ordered:
             owner = records.waiter_owner(row)
             request = owners.get(owner)
             if request is None:
                 continue
+            if any(candidate.destination.provider == "scaler" for candidate in choices[owner]):
+                rank, queued_at, _, _ = gate.waiter_order(row)
+                cloud_order: CloudQueueOrder = (rank, queued_at, 1, "")
+                if grant_cloud_before(cloud_order):
+                    refresh_local_preview()
             prerequisite = self.prerequisites.get(request.episode)
             initial_readiness_unchecked = (isinstance(prerequisite, placement.TokenRequired)
                 and isinstance(prerequisite.readiness, placement.TokenReadinessUnchecked))
@@ -8152,7 +8200,7 @@ done
                             if item.destination == destination else item
                             for item in self.placement_eligibility[request.episode])
                         continue
-                    assignment = self._new_assignment(request, destination, remote_start_hold_seconds)
+                    assignment = self._new_assignment(request, destination, configuration.remote_start_hold_seconds)
                 taken.append(destination)
                 if isinstance(request.purpose, placement.SpeculativeCopy):
                     held_copy_destinations.append(candidate.destination)
@@ -8168,15 +8216,8 @@ done
                     if isinstance(request.purpose, placement.NormalStep):
                         self._release_unclaimed_remote_slots(request)
                     removed.add(owner)
-                if (destination.provider == "scaler" and self.host == "natedev"
-                        and isinstance(self.configuration, gate.UsableAdmissionConfiguration)
-                        and self.configuration.hold_for_landing_test and self._cloud_slots_full()):
-                    inputs = self._hold_for_landing_test(replace(inputs,
-                        pending_remote_starts=frozenset(pending_remote_starts), cargo_folders=cargo_folders,
-                        slots=tuple(self.slots.values())))
-                    choices = {owner: self._placement_choices(request) for owner, request in owners.items()
-                               if owner not in removed}
-                    preview = preview_local(without_owners(inputs, removed), choices)
+                if destination.provider == "scaler" and self._cloud_slots_full():
+                    refresh_local_preview()
                 break
             else:
                 for mac_busy_hold in waiting_for_mac_busy:
@@ -8187,6 +8228,8 @@ done
                     # A hold lasts until the next probe of the older request; it never starts again on the same reading.
                     if start is not None and hold.observed_at < start:
                         holds[(hold.episode, hold.destination)] = start
+        if grant_cloud_before():
+            refresh_local_preview()
         self.placement_holds = holds
         self.placement_hold_answers = answers
         local_order = (preview.inputs.waiter_orders.keys() | pending_remote_starts) - removed
