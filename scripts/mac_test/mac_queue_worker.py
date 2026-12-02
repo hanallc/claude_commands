@@ -119,7 +119,7 @@ def hold_offload_folder(machine: str, repository_request: str, unit: str, state:
         if sys.stdin.read(1) != "\n":
             return 1
         with retire_fixed_offload_fence(fence):
-            check_fixed_folder_clearance(checkout, target)
+            check_fixed_folder_clearance(checkout)
             marker.unlink()
             sync_folder(marker.parent)
             record.unlink()

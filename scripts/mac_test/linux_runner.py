@@ -22,6 +22,7 @@ from pathlib import Path
 import shlex
 import shutil
 import subprocess
+import sys
 import termios
 import time
 from typing import TYPE_CHECKING, NotRequired, TypedDict, cast
@@ -467,9 +468,13 @@ def print_slot_processes(mirror: Path, *, require_boot_identity: bool = False, i
         if include_open_files:
             check_open_checkout_files(mirror, PROC_ROOT)
         pids = slot_processes(mirror, PROC_ROOT, require_boot_identity=require_boot_identity)
-    except SlotProcessesUnresolved:
+    except SlotProcessesUnresolved as error:
+        if include_open_files:
+            print(error, file=sys.stderr)
         return SLOT_PROCESSES_UNRESOLVED
-    except (OSError, ValueError):
+    except (OSError, ValueError) as error:
+        if include_open_files:
+            print(error, file=sys.stderr)
         return 1
     if pids:
         print(*pids, sep='\n')
@@ -513,12 +518,18 @@ def slot_run(mirror: Path, *, require_boot_identity: bool = False) -> Generator[
                 marker.unlink(missing_ok=True)
 
 
-def mirror_selector_script(mirror: str, *, require_boot_identity: bool = False, include_open_files: bool = False) -> str:
+def slot_selector_program(*, require_boot_identity: bool, include_open_files: bool) -> str:
+    return (
+        "import sys; from pathlib import Path; "
+        "from scripts.mac_test.linux_runner import print_slot_processes; "
+        f"sys.exit(print_slot_processes(Path(sys.argv[1]), require_boot_identity={require_boot_identity!r}, "
+        f"include_open_files={include_open_files!r}))"
+    )
+
+
+def mirror_selector_script(mirror: str, *, require_boot_identity: bool = False) -> str:
     """Select the runner and its children even outside the slot directory."""
-    code = ("import sys; from pathlib import Path; "
-            + "from scripts.mac_test.linux_runner import print_slot_processes; "
-            + f"sys.exit(print_slot_processes(Path(sys.argv[1]), require_boot_identity={require_boot_identity!r}"
-            + (", include_open_files=True" if include_open_files else "") + "))")
+    code = slot_selector_program(require_boot_identity=require_boot_identity, include_open_files=False)
     path = shlex.quote(mirror) if Path(mirror).is_absolute() else '"$HOME"/' + shlex.quote(mirror)
     return ('select_leftovers() {\n'
             + f'    "$HOME/.claude/scripts/lib/py" -c {shlex.quote(code)} {path}\n'

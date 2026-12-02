@@ -27,6 +27,7 @@ import shutil
 import signal
 import subprocess
 import sys
+from sys import platform as HOST_PLATFORM
 import tempfile
 from threading import Event, Lock
 import time
@@ -754,8 +755,8 @@ def clear_folder(base):
         command = [
             str(pathlib.Path.home() / ".claude/scripts/lib/py"), "-c",
             "import sys; from pathlib import Path; from scripts.mac_test.offload import SavedOffloadFolder, clear_fixed_folder_record; "
-            "clear_fixed_folder_record(SavedOffloadFolder(Path(sys.argv[1])), sys.argv[2], fence_checked=True)",
-            str(record), sys.argv[6],
+            "clear_fixed_folder_record(SavedOffloadFolder(Path(sys.argv[1])), fence_checked=True)",
+            str(record),
         ]
         try:
             subprocess.run(command, check=True, timeout=remaining())
@@ -798,7 +799,7 @@ with lock:
         arguments = ["python3", "-c", program, encoded, key]
         if leftover_observation is not None:
             script, timeout, machine_id = leftover_observation
-            arguments.extend((script.encode().hex(), str(timeout), machine_id, target))
+            arguments.extend((script.encode().hex(), str(timeout), machine_id))
         return shlex.join(arguments)
     acquire = '''import time
 deadline = time.monotonic() + float(sys.argv[3])
@@ -3435,22 +3436,24 @@ def extended_regex_literal(text: str) -> str:
 
 
 def mirror_selector_script(scope: MirrorScope, target: str = "mac", slot: int = 1, *,
-                           mirror_root: MacMirrorRoot | None = None,
-                           saved_checkout: RecordedOffloadCheckout | NoFixedOffloadFolder = NO_FIXED_OFFLOAD_FOLDER,
-                           include_open_files: bool = False) -> str:
+                           mirror_root: MacMirrorRoot | None = None) -> str:
     """Define select_leftovers for the user's processes that use the checkout.
 
     Restrict each repository to its mirror. Use brackets around the first character to exclude the pattern assignment.
     """
-    fixed = saved_checkout if isinstance(saved_checkout, RecordedOffloadCheckout) else offload_fixed_folder.get()
+    fixed = offload_fixed_folder.get()
     if not target_config.uses_legacy_mac_layout(eligibility.configured_ssh_target(target or "mac").platform):
         if not isinstance(scope, KnownRepository):
             raise ValueError("Linux cleanup requires a repository and slot")
         from scripts.mac_test import linux_runner
         folder = (Path(remote_mirror(scope, target, slot)) if isinstance(fixed, NoFixedOffloadFolder)
                   else fixed.path)
-        return linux_runner.mirror_selector_script(str(folder), require_boot_identity=folder.is_absolute(),
-                                                  include_open_files=include_open_files)
+        return linux_runner.mirror_selector_script(str(folder), require_boot_identity=folder.is_absolute())
+    return mac_mirror_selector_script(scope, fixed, mirror_root=mirror_root, include_open_files=False)
+
+
+def mac_mirror_selector_script(scope: MirrorScope, fixed: HeldOffloadFolder | RecordedOffloadCheckout | NoFixedOffloadFolder, *,
+                               mirror_root: MacMirrorRoot | None = None, include_open_files: bool) -> str:
     if not isinstance(fixed, NoFixedOffloadFolder):
         mirror = "[/]" + extended_regex_literal(str(fixed.path)[1:])
         command_pattern = f"{mirror}([/'\"[:space:]]|$)"
@@ -3469,6 +3472,12 @@ def mirror_selector_script(scope: MirrorScope, target: str = "mac", slot: int = 
         f"mirror_command_pattern={shlex.quote(command_pattern)}\n"
         + f"mirror_file_pattern={shlex.quote(file_pattern)}\n"
         + r'''select_leftovers() {
+    for tool in pgrep lsof id awk; do
+        if ! command -v "$tool" >/dev/null; then
+            printf 'the checkout scan requires %s\n' "$tool" >&2
+            return 1
+        fi
+    done
     if command_pids=$(pgrep -u "$(id -u)" -f "$mirror_command_pattern"); then
         :
     else
@@ -3526,10 +3535,27 @@ def capture_fixed_folder_scan(command: list[str]) -> CommandOutput:
         return CommandOutput(scan.wait(0), output.decode(errors="replace"), errors.decode(errors="replace"))
 
 
-def check_fixed_folder_clearance(checkout: Path, target: str) -> None:
+def fixed_folder_selector_script(checkout: Path, *, include_open_files: bool) -> str:
+    """Use the platform of the host that runs the scan."""
+    match HOST_PLATFORM:
+        case "darwin":
+            return mac_mirror_selector_script(KnownRepository(checkout.parent.name), RecordedOffloadCheckout(checkout),
+                                              include_open_files=include_open_files)
+        case "linux":
+            from scripts.mac_test import linux_runner
+
+            source = str(Path(linux_runner.__file__).resolve().parents[2])
+            program = f"import sys; sys.path.insert(0, {source!r}); " + linux_runner.slot_selector_program(
+                require_boot_identity=True, include_open_files=include_open_files)
+            command = shlex.join([sys.executable, "-I", "-B", "-c", program, str(checkout)])
+            return f"select_leftovers() {{\n    {command}\n}}\n"
+        case platform:
+            raise BlockingIOError(f"{checkout}: the clearance scan does not support {platform}")
+
+
+def check_fixed_folder_clearance(checkout: Path) -> None:
     """Check open files while the caller holds the folder and fence locks."""
-    selector = mirror_selector_script(KnownRepository(checkout.parent.name), target,
-                                      saved_checkout=RecordedOffloadCheckout(checkout), include_open_files=True)
+    selector = fixed_folder_selector_script(checkout, include_open_files=True)
     command = ["sh", "-c", selector + "\n" + SELECT_LEFTOVERS + COUNT_LEFTOVERS]
     try:
         result = capture_fixed_folder_scan(command)
@@ -3540,7 +3566,7 @@ def check_fixed_folder_clearance(checkout: Path, target: str) -> None:
         raise BlockingIOError(f"{checkout}: {detail}")
 
 
-def clear_fixed_folder_record(record: SavedOffloadFolder, target: str = "mac", *, fence_checked: bool = False) -> None:
+def clear_fixed_folder_record(record: SavedOffloadFolder, *, fence_checked: bool = False) -> None:
     """Clear the keep file for a saved attempt after confirmed clearance."""
     try:
         folder = read_fixed_folder_record(record)
@@ -3549,7 +3575,7 @@ def clear_fixed_folder_record(record: SavedOffloadFolder, target: str = "mac", *
     with build_folders.fixed_folder_cleanup_lease(folder.path, record.path) as lease:
         with nullcontext() if fence_checked else retire_fixed_offload_fence(record.path.with_suffix(".lock")):
             if isinstance(lease, build_folders.HeldFixedFolderCleanup):
-                check_fixed_folder_clearance(folder.path, target)
+                check_fixed_folder_clearance(folder.path)
                 lease.clear_keep()
             record.path.unlink(missing_ok=True)
 
@@ -3565,8 +3591,8 @@ class ReclaimIdleFixedFolder:
     checkout: Path
 
 
-def recover_fixed_offload_folder(record: SavedOffloadFolder, repository: MirrorScope, target: str, slot: int,
-                                 checks: str, *, recovery: SavedFolderRecovery | ReclaimIdleFixedFolder) -> int:
+def recover_fixed_offload_folder(record: SavedOffloadFolder, checks: str, *,
+                                 recovery: SavedFolderRecovery | ReclaimIdleFixedFolder) -> int:
     """Select, stop, and clear work only while the saved attempt owns the folder."""
     try:
         folder = read_fixed_folder_record(record)
@@ -3586,8 +3612,7 @@ def recover_fixed_offload_folder(record: SavedOffloadFolder, repository: MirrorS
             _ = locks.enter_context(retire_fixed_offload_fence(fence))
         output = "leftovers=0\nrc=0\n"
         if isinstance(lease, build_folders.HeldFixedFolderCleanup):
-            selector = mirror_selector_script(repository, target, slot, saved_checkout=folder,
-                                              include_open_files=isinstance(recovery, ReclaimIdleFixedFolder))
+            selector = fixed_folder_selector_script(folder.path, include_open_files=isinstance(recovery, ReclaimIdleFixedFolder))
             command = ["sh", "-c", selector + "\n" + checks]
             if isinstance(recovery, ReclaimIdleFixedFolder):
                 try:
@@ -3611,7 +3636,7 @@ def recover_fixed_offload_folder(record: SavedOffloadFolder, repository: MirrorS
                 _ = locks.enter_context(retire_fixed_offload_fence(fence))
             if isinstance(lease, build_folders.HeldFixedFolderCleanup):
                 if recovery is SavedFolderRecovery.CLEAR:
-                    check_fixed_folder_clearance(folder.path, target)
+                    check_fixed_folder_clearance(folder.path)
                 lease.clear_keep()
             record.path.unlink(missing_ok=True)
         if isinstance(recovery, SavedFolderRecovery):
@@ -3635,8 +3660,7 @@ def recover_idle_fixed_offload_folder(checkout: Path, target: str) -> bool:
     if (record.parent.parent != root or record.suffix != ".folder" or not record.is_file()
             or record.resolve() != record):
         return False
-    return recover_fixed_offload_folder(SavedOffloadFolder(record), KnownRepository(checkout.parent.name), target, 1,
-                                        SELECT_LEFTOVERS + COUNT_LEFTOVERS,
+    return recover_fixed_offload_folder(SavedOffloadFolder(record), SELECT_LEFTOVERS + COUNT_LEFTOVERS,
                                         recovery=ReclaimIdleFixedFolder(checkout)) == 0
 
 
@@ -3677,19 +3701,17 @@ except OSError as error:
         program = """import sys
 from pathlib import Path
 from scripts.mac_test import offload
-record, repo, target, slot, checks, recovery = sys.argv[1:]
-repository = offload.KnownRepository(repo) if repo else offload.ALL_MIRRORS
+record, checks, recovery = sys.argv[1:]
 try:
     status = offload.recover_fixed_offload_folder(offload.SavedOffloadFolder(Path(record)),
-        repository, target, int(slot), checks, recovery=offload.SavedFolderRecovery(recovery))
+        checks, recovery=offload.SavedFolderRecovery(recovery))
 except (OSError, ValueError) as error:
     sys.exit(str(error))
 sys.exit(status)
 """
         path = remote_home_path(str(saved_folder.path))
-        name = repository.name if isinstance(repository, KnownRepository) else ""
         recovery = SavedFolderRecovery.OBSERVE if observe else SavedFolderRecovery.CLEAR
-        arguments = shlex.join([name, target, str(slot), checks, recovery.value])
+        arguments = shlex.join([checks, recovery.value])
         script = (f"if [ -e {path} ] || [ -L {path} ]; then\n"
                   + f'    "$HOME/.claude/scripts/lib/py" -c {shlex.quote(program)} {path} {arguments} || exit $?\n'
                   + "else\n" + script + "fi\n")
