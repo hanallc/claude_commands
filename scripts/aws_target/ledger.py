@@ -1031,6 +1031,10 @@ class SpendingInputsChanged(LedgerUnavailable):
     """A cost file changed while the spending check read it, so a new read gives the answer."""
 
 
+class _GateLaunchJournalGrew(SpendingInputsChanged):
+    """The launch journal grew during the ranking read."""
+
+
 class LedgerLockBusy(LedgerUnavailable):
     """The cost ledger lock remained busy until the deadline."""
 
@@ -3964,6 +3968,17 @@ class GateSpendingReader:
         saved = self._read_launch_history()
         return saved.value if isinstance(saved, _SpendingFileRead) else _EMPTY_GATE_HISTORY
 
+    def read_ranking_launch_history(self, expires: int, clock: Callable[[], float]) -> GateLaunchHistory:
+        """Read the journal again after growth until the gate request expires."""
+        while True:
+            try:
+                saved = self._read_launch_history(for_ranking=True)
+            except _GateLaunchJournalGrew:
+                if clock() >= expires:
+                    raise
+            else:
+                return saved.value if isinstance(saved, _SpendingFileRead) else _EMPTY_GATE_HISTORY
+
     def startup_launches(self, since: float, through: float) -> Iterator[tuple[float, Mapping[str, object]]]:
         """Read startup samples in newest-first journal order."""
         try:
@@ -3979,7 +3994,7 @@ class GateSpendingReader:
             yield from reversed(saved.value.window(since, through))
 
     def _read_launch_history(
-        self, *, keep_snapshot_on_append: bool = False,
+        self, *, keep_snapshot_on_append: bool = False, for_ranking: bool = False,
     ) -> _SpendingFileRead[GateLaunchHistory] | _SpendingFileMissing:
         path = self._book.launch_history_path.absolute()
         versions = _gate_launch_cache.versions
@@ -4001,10 +4016,20 @@ class GateSpendingReader:
                     _ = stream.seek(0)
             content = stream.read()
             after = _SpendingFileVersion.from_stat(os.fstat(stream.fileno()))
+            changed = f'{path.name} changed during the spending check'
+            if for_ranking:
+                current_path = _spending_file_version(path)
+                if current_path != after:
+                    if isinstance(current_path, _SpendingFileMissing) or not current_path.grew_from(after):
+                        raise SpendingInputsChanged(changed)
+                    after = current_path
             if len(content) != version.size - start or after != version:
-                if keep_snapshot_on_append and saved is not None and start > 0 and after.grew_from(version):
-                    return saved.history
-                raise SpendingInputsChanged(f'{path.name} changed during the spending check')
+                if after.grew_from(version):
+                    if keep_snapshot_on_append and saved is not None and start > 0:
+                        return saved.history
+                    if for_ranking:
+                        raise _GateLaunchJournalGrew(changed)
+                raise SpendingInputsChanged(changed)
         current = _SpendingFileRead(version, prior.with_appended_rows(tuple(_ordinary_launch_rows(content.decode()))))
         if saved is None and len(versions) == 4:
             del versions[next(iter(versions))]
