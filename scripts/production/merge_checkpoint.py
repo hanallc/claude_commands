@@ -775,6 +775,15 @@ def _unit_paths(request: MergeRequest, paths: tuple[str, ...]) -> tuple[str, ...
     return tuple(path for path in paths if path in own)
 
 
+def _plan_folder(plan: Path) -> Path:
+    """The folder of the unit's plans. The as-built step can point the plan at an as-built doc; the plans
+    then live beside that as-built folder: docs/plans for docs/as-built, docs/<crate> for docs/<crate>/as-built."""
+    folder = plan.parent
+    if folder.name != "as-built":
+        return folder
+    return Path("docs/plans") if folder.parent == Path("docs") else folder.parent
+
+
 def checkpoint_plan(request: MergeRequest) -> Path:
     """Use a closing item's subject slug or retain the configured plan."""
     plan = request.unit.plan
@@ -786,9 +795,10 @@ def checkpoint_plan(request: MergeRequest) -> Path:
     pattern = (r"shrink\(([^()/\\]+)\): phase \S+ — .+" if isinstance(request.kind, ShrinkCommit)
                else r"docs\(([^()/\\]+)\): as-built")
     match = re.fullmatch(pattern, subject)
-    if match and (isinstance(request.kind, AsBuiltCommit) or not isinstance(plan, Path)):
-        return Path("docs/plans") / (match[1] + ".md")
-    return configured_path.with_name(match[1] + ".md") if match else configured_path
+    if not match:
+        return configured_path
+    folder = _plan_folder(plan) if isinstance(plan, Path) else Path("docs/plans")
+    return folder / (match[1] + ".md")
 
 
 def _shrink_leaves_main_unchanged(request: MergeRequest) -> bool:
