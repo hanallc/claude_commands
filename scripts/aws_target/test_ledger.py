@@ -20,7 +20,7 @@ from unittest import mock
 import unittest
 from zoneinfo import ZoneInfo
 
-from scripts.aws_target import aws_trial, config, key_refusal, ledger, run_cost, spend
+from scripts.aws_target import aws_trial, config, key_refusal, ledger, remote, run_cost, spend
 from scripts.aws_target.daily_limit import COUNTED_IN_DAILY_LIMIT, DailyLimitScope, OutsideDailyLimit
 from scripts.aws_target.ledger_test_support import (
     AwsSettingsFixture, CostFixture, charge_readings, git_only, instant, override_fixture_settings,
@@ -2250,16 +2250,97 @@ class LedgerTests(CostFixture):
         self.assertEqual(notice.call_args.args[1], f'aws-cost-read-overdue:{self.start}')
 
     def test_overdue_watch_reads_cost_history_without_decoding_other_ledger_rows(self) -> None:
+        self.replace('cost_explorer_interval_seconds', '60')
+        failed = self.start + 50
         with self.book.transaction() as state:
             state.charge_refresh_at = self.start
+            state.charge_read_failures.extend((
+                ledger.ChargeReadFailure(failed, '", "decision": ' + 'é' * 4500, Decimal('.01')),
+                ledger.ChargeReadFailure(self.start - 1, 'Earlier failure', Decimal(0)),
+            ))
+            state.cost_explorer_reads = [self.start, failed]
+            state.observations.append(ledger.InstanceObservation(self.start, 'stopped', 'x' * (2 * 1024 * 1024)))
             state.hana_compute.append(ledger.HanaComputeExposure(
                 self.start, self.start + 30, 1, Decimal(2), ledger.HanaExposureClosed(self.start + 30),
                 region='us-east-2'))
 
-        with (mock.patch('scripts.aws_target.ledger._decode', side_effect=AssertionError('Full ledger decode')),
-              mock.patch('scripts.aws_target.remote.read_hana_start_journal', side_effect=AssertionError('Hana journal')),
-              mock.patch.object(subprocess, 'run', side_effect=AssertionError('Notice before due'))):
-            self.assertFalse(self.book.check_cost_read_overdue(self.settings, self.start + 1))
+        class MeasuredLedger(io.BytesIO):
+            bytes_read: int = 0
+
+            @override
+            def read(self, size: int | None = -1, /) -> bytes:
+                data = super().read(size)
+                self.bytes_read += len(data)
+                return data
+
+            @override
+            def read1(self, size: int | None = -1, /) -> bytes:
+                return self.read(size)
+
+        saved = self.book.path.read_bytes()
+        compact = json.dumps(json.loads(saved), ensure_ascii=False, separators=(',', ':')).encode() + b'\n'
+        open_path = cast(Callable[..., object], Path.open)
+        for document in (saved, compact):
+            with self.subTest(size=len(document)):
+                stream = MeasuredLedger(document)
+
+                def open_measured(path: Path, *args: object, **kwargs: object) -> object:
+                    if path == self.book.path:
+                        self.assertEqual(args, ('rb',))
+                        return stream
+                    return open_path(path, *args, **kwargs)
+
+                with (mock.patch.object(Path, 'open', autospec=True, side_effect=open_measured),
+                      mock.patch.object(ledger, '_decode', side_effect=AssertionError('Full ledger decode')),
+                      mock.patch.object(remote, 'read_hana_start_journal', side_effect=AssertionError('Hana journal')),
+                      mock.patch.object(send, 'STATE', self.root / 'message'),
+                      mock.patch.object(ledger, '_send_cost_notice', return_value=True) as notice):
+                    self.assertTrue(self.book.check_cost_read_overdue(self.settings, failed + 600))
+                self.assertLess(stream.bytes_read, 64 * 1024)
+                notice.assert_called_once()
+                self.assertEqual(notice.call_args.args[1], f'aws-cost-read-overdue:{failed}')
+
+    def test_overdue_watch_and_full_ledger_reject_the_same_cost_rows(self) -> None:
+        with self.book.transaction() as state:
+            state.charge_refresh_at = self.start
+        saved = ledger.mapping(cast(object, json.loads(self.book.path.read_bytes())))
+        failed = {'at': self.start + 1, 'query_usd': '.01', 'reason': 'Fixture failure'}
+        invalid_rows = ({'at': False}, {'reason': ''}, {'query_usd': 'invalid'}, {'query_usd': '-1'})
+        invalid_fields: list[dict[str, object]] = [
+            {'charge_read_failures': [{**failed, **invalid}, failed]} for invalid in invalid_rows]
+        invalid_fields.extend(({'charge_refresh_at': False}, {'cost_explorer_reads': [True]}))
+        for changes in invalid_fields:
+            with self.subTest(changes=changes), mock.patch.object(ledger, '_send_cost_notice') as notice:
+                _ = self.book.path.write_text(json.dumps({**saved, **changes}, sort_keys=True) + '\n')
+                with self.assertRaises(ledger.LedgerUnavailable) as full:
+                    _ = self.book.read_snapshot()
+                with self.assertRaises(ledger.LedgerUnavailable) as watch:
+                    _ = self.book.check_cost_read_overdue(self.settings, self.start + 600)
+                self.assertEqual(str(watch.exception), str(full.exception))
+                notice.assert_not_called()
+
+    def test_overdue_watch_releases_the_refresh_lock_before_reading_receipts_and_sending(self) -> None:
+        self.replace('cost_explorer_interval_seconds', '60')
+        with self.book.transaction() as state:
+            state.charge_refresh_at = self.start
+
+        def check_refresh_lock() -> None:
+            with (self.state / 'cost-refresh.lock').open('a') as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+        def read_receipt(_key: str) -> bool:
+            check_refresh_lock()
+            return False
+
+        def send_notice(_settings: config.SpendingSettings, _key: str, _text: str) -> bool:
+            check_refresh_lock()
+            return True
+
+        with (mock.patch.object(send, 'once_accepted', side_effect=read_receipt) as receipt,
+              mock.patch.object(ledger, '_send_cost_notice', side_effect=send_notice) as notice):
+            self.assertTrue(self.book.check_cost_read_overdue(self.settings, self.start + 600))
+        receipt.assert_called_once_with(f'aws-cost-read-overdue:{self.start}')
+        notice.assert_called_once()
 
     def test_overdue_watch_keeps_an_accepted_key_until_the_next_account_refresh(self) -> None:
         self.costs({'cost_explorer_interval_seconds': '60', 'paid_calls.cost_explorer.daily_limit': '3'})
@@ -2272,6 +2353,8 @@ class LedgerTests(CostFixture):
             key = argv[argv.index('--key') + 1]
             keys.append(key)
             send.record_once(key)
+            if len(keys) == 1:
+                return subprocess.CompletedProcess(argv, 1, 'QUEUED: fixture', '')
             return subprocess.CompletedProcess(argv, 0, 'KEPT: fixture', '')
 
         with (mock.patch.object(send, 'STATE', self.root / 'message'),

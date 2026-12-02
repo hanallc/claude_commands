@@ -11,6 +11,7 @@ from decimal import Decimal
 from enum import Enum
 import fcntl
 from hashlib import sha256
+from io import TextIOWrapper
 import json
 from math import ceil, inf, isfinite, isnan
 import os
@@ -22,7 +23,7 @@ from threading import local
 import time
 from types import MappingProxyType
 from uuid import uuid4
-from typing import Literal, cast, override
+from typing import Literal, TextIO, cast, override
 from zoneinfo import ZoneInfo
 
 from scripts.aws_target.daily_limit import (COUNTED_IN_DAILY_LIMIT, OUTSIDE_DAILY_LIMIT, CountedInDailyLimit, DailyLimitScope,
@@ -1147,6 +1148,13 @@ def _cost_explorer_read_times(row: dict[str, object]) -> list[int]:
     return cast(list[int], reads)
 
 
+def _cost_read_failures(row: dict[str, object]) -> list[ChargeReadFailure]:
+    if 'charge_read_failures' not in row:
+        return []
+    return [ChargeReadFailure(instant(item, 'at'), text(item, 'reason'), money(text(item, 'query_usd')))
+            for item in rows(row, 'charge_read_failures')]
+
+
 @dataclass(frozen=True)
 class _CostReadHistory:
     latest_success: int = 0
@@ -1158,9 +1166,57 @@ class _CostReadHistory:
         if row.get('version') not in (1, LEDGER_VERSION):
             raise LedgerUnavailable('unsupported ledger version')
         success = instant(row, 'charge_refresh_at') if 'charge_refresh_at' in row else 0
-        failures = rows(row, 'charge_read_failures') if 'charge_read_failures' in row else ()
-        return cls(success, max((instant(item, 'at') for item in failures), default=0),
+        return cls(success, max((failure.at for failure in _cost_read_failures(row)), default=0),
                    tuple(_cost_explorer_read_times(row)))
+
+
+_COST_READ_FIELDS = frozenset(('charge_read_failures', 'charge_refresh_at', 'cost_explorer_reads', 'version'))
+_COST_READ_CHUNK = 4096
+
+
+def _cost_read_prefix(stream: TextIO) -> dict[str, object]:
+    """Read the cost fields at the start of the sorted ledger object."""
+    decoder = json.JSONDecoder()
+    rest = stream.read(_COST_READ_CHUNK).lstrip()
+    if not rest.startswith('{'):
+        raise LedgerUnavailable('expected a ledger object')
+    rest = rest[1:].lstrip()
+    fields: dict[str, object] = {}
+    if rest.startswith('}'):
+        return fields
+    read_size = _COST_READ_CHUNK
+    while True:
+        try:
+            key, end = cast(tuple[object, int], decoder.raw_decode(rest))
+            if not isinstance(key, str):
+                raise LedgerUnavailable('expected a ledger field name')
+            colon = rest[end:].lstrip()
+            if not colon:
+                raise json.JSONDecodeError('Incomplete ledger field', rest, end)
+            if not colon.startswith(':'):
+                raise LedgerUnavailable('expected a ledger field value')
+            if key > 'cost_explorer_reads' and key != 'version':
+                return fields
+            source = colon[1:].lstrip()
+            value, end = cast(tuple[object, int], decoder.raw_decode(source))
+            separator = source[end:].lstrip()
+            if not separator:
+                raise json.JSONDecodeError('Incomplete ledger field', source, end)
+        except json.JSONDecodeError:
+            chunk = stream.read(read_size)
+            if not chunk:
+                raise
+            rest = (rest + chunk).lstrip()
+            read_size *= 2
+            continue
+        if not separator.startswith((',', '}')):
+            raise LedgerUnavailable('expected a ledger field separator')
+        if key in _COST_READ_FIELDS:
+            fields[key] = value
+        if separator.startswith('}'):
+            return fields
+        rest = separator[1:].lstrip()
+        read_size = _COST_READ_CHUNK
 
 
 @dataclass
@@ -1316,9 +1372,7 @@ def _decode(row: dict[str, object], *, reuse: _LedgerRows | None = None) -> Ledg
             GateQuotaRefusal(SpotQuotaPool(text(item, 'region'), SpotQuotaClass(text(item, 'quota_class'))),
                             instant(item, 'live_vcpus_at_refusal'), instant(item, 'at'))
             for item in rows(row, 'gate_quota_refusals') if 'at' in item]
-    if 'charge_read_failures' in row:
-        evidence.charge_read_failures = [ChargeReadFailure(instant(item, 'at'), text(item, 'reason'), money(text(item, 'query_usd')))
-                                         for item in rows(row, 'charge_read_failures')]
+    evidence.charge_read_failures = _cost_read_failures(row)
     evidence.cost_explorer_reads = _cost_explorer_read_times(row)
     for inventory in evidence.inventories:
         names = [resource.name for resource in inventory.resources]
@@ -1974,7 +2028,9 @@ def _send_cost_notice(settings: SpendingSettings, key: str, message: str) -> boo
             capture_output=True, text=True, timeout=settings.notification_timeout_s, check=False)
     except (OSError, subprocess.SubprocessError):
         return False
-    return send_result.delivered_or_kept(result.returncode, result.stdout, accept_skipped=True)
+    outcome = send_result.send_outcome(result.returncode, result.stdout)
+    return isinstance(outcome, send_result.ConfirmedSendOutcome) and outcome.header.outcome in (
+        'sent', 'kept', 'skipped', 'queued')
 
 
 SPEND_GROUPS = ('gate compute at 32 CPU', 'compute at 16 CPU', 'storage', 'public IPv4', 'data transfer', 'other',
@@ -2835,7 +2891,19 @@ class CostLedger:
 
     def _read_cost_history(self) -> _CostReadHistory:
         try:
-            return _CostReadHistory.decode(mapping(cast(object, json.loads(self.path.read_text()))))
+            with self.path.open('rb') as source:
+                size = source.seek(0, os.SEEK_END)
+                # The writer saves version as the last field.
+                _ = source.seek(max(0, size - 128))
+                tail = source.read(128)
+                _ = source.seek(0)
+                with TextIOWrapper(source, encoding='utf-8') as stream:
+                    fields = _cost_read_prefix(stream)
+            if 'version' not in fields:
+                version = re.search(rb',\s*"version"\s*:\s*([^{}]+)}\s*\Z', tail)
+                if version is not None:
+                    fields['version'] = cast(object, json.loads(version[1]))
+            return _CostReadHistory.decode(fields)
         except FileNotFoundError:
             return _CostReadHistory()
         except (OSError, ValueError, KeyError, TypeError, ArithmeticError) as error:
@@ -2860,10 +2928,7 @@ class CostLedger:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 return False
-            return self._check_cost_read_overdue(settings_path, hana_settings, now)
-
-    def _check_cost_read_overdue(self, settings_path: Path, hana_settings: conf.ConfigRead, now: int) -> bool:
-        history = self._read_cost_history()
+            history = self._read_cost_history()
         last_read = max(history.latest_success, history.latest_failure)
         if not last_read:
             return False
