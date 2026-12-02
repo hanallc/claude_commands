@@ -1329,6 +1329,12 @@ CLOUD_REQUEST_ROW = "cloud-request:"
 CLOUD_GROUP_ROW = "cloud-group:"
 
 
+def _cloud_wait_id(episode: str, place: wire.CloudPlace) -> str:
+    if isinstance(place.group, status_wire.CloudGroup):
+        return CLOUD_GROUP_ROW + place.group.key
+    return CLOUD_REQUEST_ROW + episode
+
+
 @dataclass(frozen=True)
 class PendingVerifyGrants:
     """The reservations can still return the slot before execution."""
@@ -3629,8 +3635,8 @@ class AdmissionServer:
         for waiting in self.waiters.values():
             if isinstance(waiting.request, wire.AdmitRequest) and isinstance(waiting.request.place, wire.CloudPlace):
                 if isinstance(waiting.request.place.group, status_wire.NoCloudGroup):
-                    row = gate.rank_waiter({**waiting.row, "move_id": CLOUD_REQUEST_ROW + waiting.request.episode},
-                                           records.NormalOrder())
+                    row_id = _cloud_wait_id(waiting.request.episode, waiting.request.place)
+                    row = gate.rank_waiter({**waiting.row, "move_id": row_id}, records.NormalOrder())
                     rows.append((self.state_dir / records.waiter_owner(row), row))
                 continue
             row = gate.rank_waiter(waiting.row, records.NormalOrder())
@@ -3686,7 +3692,11 @@ class AdmissionServer:
     def _waiter_order(self, row: records.RankedWaiter) -> tuple[int, float, tuple[int, str], float, int, float, int]:
         priority, order_since, since, pid = gate.waiter_order(row)
         row_id = row.get("move_id", "")
-        group_order = (0, row_id) if row_id.startswith(CLOUD_GROUP_ROW) else (1, "")
+        group_order = (1, "")
+        if row_id.startswith(CLOUD_GROUP_ROW):
+            pending = self.pending_cloud_groups[row_id.removeprefix(CLOUD_GROUP_ROW)]
+            order_since, tie, key = status_wire.cloud_queue_time(wire.CloudPlace(pending.target, pending.group), since)
+            group_order = (tie, key)
         place = self._waiter_run_place(row)
         if place is not None and order_since == place.since:
             # Keep the run rank. Sort its steps by arrival time.
@@ -5172,7 +5182,7 @@ class AdmissionServer:
             if admitted in positions and before in positions:
                 full_order.insert(positions[before], full_order.pop(positions[admitted]))
         visible_order = self._visible_queue_order(full_order)
-        published = self._project_replies(full_order)
+        published = self._project_replies(full_order, after_admission=True)
         assert isinstance(published, PublishedReplies)
         waiting_steps = published.view.reading.view.waiting
         positions = published.wait_positions
@@ -5382,6 +5392,31 @@ class AdmissionServer:
         return wire.CloudQueueRead(reading.view, reading.explanation, reading.ordered, reading.diagnostics,
             tuple(rows), slots, cloud_gate_stale_pushes=configuration.cloud_gate_stale_pushes, cloud_slots_used=used)
 
+    def _with_cloud_wait_order(self, reading: records.QueueRead,
+                               full_order: list[tuple[Path, records.RankedWaiter]]) -> records.QueueRead:
+        """Publish the order of visible waits, including the members of each cloud group."""
+        if not isinstance(reading, wire.CloudQueueRead):
+            return reading
+        owners = {cloud.owner for cloud in reading.cloud if isinstance(cloud.wait, wire.CloudSlotWait)
+                  and isinstance(cloud.wait.state, status_wire.WaitingForCloudSlot)}
+        if not owners:
+            return reading
+        cloud_waits: dict[str, list[records.Waiter]] = {}
+        for waiting in self.last_cloud_waiters:
+            request = waiting.request
+            assert isinstance(request, wire.AdmitRequest) and isinstance(request.place, wire.CloudPlace)
+            if request.owner in owners and self.waiters.get(request.episode) is waiting:
+                cloud_waits.setdefault(_cloud_wait_id(request.episode, request.place), []).append(waiting.row)
+        local = {row.get("move_id", ""): row for _, row in reading.ordered}
+        ordered: list[records.RankedWaiter] = []
+        for _, row in full_order:
+            row_id = row.get("move_id", "")
+            if row_id in local:
+                ordered.append(local[row_id])
+            else:
+                ordered.extend(gate.rank_waiter(member, row["order"]) for member in cloud_waits.get(row_id, ()))
+        return replace(reading, explanation=replace(reading.explanation, ordered=tuple(ordered)))
+
     def _placement_wait_reading(self, reading: records.QueueRead) -> records.QueueRead:
         candidates = dict(reading.explanation.decided_from.placement_candidates)
         if not candidates:
@@ -5544,7 +5579,8 @@ class AdmissionServer:
             reservations.append(row)
         return records.LocalAdmissionOccupancy(tuple(reservations), self._verify_run_owners())
 
-    def _project_replies(self, full_order: list[tuple[Path, records.RankedWaiter]]) -> PublishedReplies | NoPass:
+    def _project_replies(self, full_order: list[tuple[Path, records.RankedWaiter]], *,
+                         after_admission: bool = False) -> PublishedReplies | NoPass:
         if (not isinstance(self.configuration, gate.UsableAdmissionConfiguration)
                 or not isinstance(self.last_inputs, records.QueueInputs)
                 or not isinstance(self.last_policy, records.AdmissionPolicy)
@@ -5612,6 +5648,12 @@ class AdmissionServer:
         reading = replace(self._cloud_reading(reading, self.configuration, remaining_cloud),
                           held_places=numbered_kept(self.held_places, move_line))
         explain = wire.ExplainReply(reading.explanation, self.last_diagnostics)
+        if after_admission:
+            reading = self._with_cloud_wait_order(reading, full_order)
+        elif isinstance(reading, wire.CloudQueueRead) and isinstance(self.published, PublishedReplies):
+            # A status update keeps the last published cloud order.
+            last_order = self.published.view.reading.explanation.ordered
+            reading = replace(reading, explanation=replace(reading.explanation, ordered=last_order))
         occupancy = self._local_occupancy(self.last_inputs)
         view = wire.ViewReply(replace(reading, explanation=replace(reading.explanation, local_occupancy=occupancy)))
         view_bytes = wire.encode_reply(view).encode()
@@ -9761,6 +9803,7 @@ done
         waiting = tuple(step for _, step in pairs)
         reading = replace(reading, ordered=ordered, view=replace(reading.view, waiting=waiting, move_line=line))
         reading = replace(reading, held_places=numbered_kept(reading.held_places, line))
+        reading = self._with_cloud_wait_order(reading, self._full_queue_order(self._ranked_waiters()))
         wait_positions = {records.waiter_owner(row): position for position, (_, row) in enumerate(ordered, 1)
                           if records.waiter_owner(row) in published.wait_positions}
         view = wire.ViewReply(reading)
