@@ -2532,6 +2532,26 @@ def _guest_start_observed(saved: records.SavedPlacementAssignment) -> bool:
     return saved.guest_execution_observed or isinstance(saved.confirmed_guest_start, records.ConfirmedGuestStart)
 
 
+def _ssh_attempt_proved_no_start(saved: records.SavedPlacementAssignment) -> bool:
+    destination = saved.assignment.destination
+    report = saved.terminal_report
+    if (destination.provider != "ssh" or _guest_start_observed(saved)
+            or not isinstance(report, placement.TerminalAttemptReport)):
+        return False
+    if isinstance(report.outcome, BeforeLaunchRefusal):
+        return True
+    if (not is_mac_linux_guest(destination) or not isinstance(saved.state, placement.ClosedAssignment)
+            or not isinstance(report.outcome, placement.AttemptDeclined)
+            or not isinstance(report.path, placement.DispatchPathSettled)
+            or not isinstance(saved.provider, placement.ProviderClaimReference)):
+        return False
+    # The journal keeps the claim's proof after settlement closes the assignment.
+    try:
+        return _guest_no_start_proven(saved.provider)
+    except OSError:
+        return False
+
+
 def _guest_retry_released(saved: records.SavedPlacementAssignment) -> bool:
     report = saved.terminal_report
     return (is_mac_linux_guest(saved.assignment.destination)
@@ -5464,11 +5484,7 @@ class AdmissionServer:
             and saved.assignment.since == admission.queue_waiter["since"]
             and saved.assignment.destination.provider != "local"
             and isinstance(saved.permission, placement.PermissionConsumed))
-        return bool(attempts) and all(
-            saved.assignment.destination.provider == "ssh" and not _guest_start_observed(saved)
-            and isinstance(report := saved.terminal_report, placement.TerminalAttemptReport)
-            and isinstance(report.outcome, BeforeLaunchRefusal)
-            for saved in attempts)
+        return bool(attempts) and all(_ssh_attempt_proved_no_start(saved) for saved in attempts)
 
     def _save_gate_rank(self, admission: ReservationRecord, move_id: str) -> None:
         run = admission.run
