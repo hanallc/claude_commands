@@ -1410,6 +1410,15 @@ print(observed.row.id)
         self.assertIs(states.state(old), UnitState.RUN_FINISHED)
         self.assertIs(states.state(current), UnitState.RUN_FINISHED)
 
+    def test_a_run_of_a_retired_unit_does_not_stop_the_other_states(self) -> None:
+        tree = self.root / "trunk"
+        _ = self.record("live", tree, 1.0, "run_finished")
+        retired = {"owner_staff_id": "da82452f-3640-4dec-b6c5-0c783d77e79f", "event_type": "run_started", "run_started_at": 2.0}
+        _ = (self.root / "history/runs/retired.jsonl").write_text(json.dumps(retired) + "\n", encoding="utf-8")
+        states = unit_lookup.read_run_states()
+        self.assertEqual(set(states.records), {str(tree.resolve())})
+        self.assertIs(states.state(tree), UnitState.RUN_FINISHED)
+
     def test_run_records_that_cannot_be_read_are_an_error_not_a_state(self) -> None:
         (self.root / "history/runs/unreadable.jsonl").mkdir(parents=True)
         with self.assertRaises(OSError):

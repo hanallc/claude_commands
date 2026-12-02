@@ -18,6 +18,7 @@ from typing import Literal, cast, override
 from unittest.mock import patch
 
 from scripts.lib import berth_board
+from scripts.lib.git_test_support import NO_DETACHED_MAINTENANCE
 from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE_SECONDS, config_environment
 from scripts.mac_test import eligibility, fix_return, offload
 from scripts.mac_test.offload_test_commands import write_shell
@@ -46,7 +47,7 @@ exec "$FIX_TEST_RSYNC" "${words[@]}"
 def git_environment() -> dict[str, str]:
     environment = {name: value for name, value in os.environ.items()
                    if not name.startswith("GIT_") and name != "BASH_ENV"}
-    return {**environment, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+    return {**environment, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1", **NO_DETACHED_MAINTENANCE}
 
 
 def git(root: Path, *words: str) -> None:

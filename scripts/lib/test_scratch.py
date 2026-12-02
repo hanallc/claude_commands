@@ -2,6 +2,7 @@
 """Tests for scratch.py: folders that belong to a task and go when it ends."""
 from __future__ import annotations
 
+from scripts.lib.git_test_support import NO_DETACHED_MAINTENANCE
 from scripts.lib.process_supervisor import launch as launch_process
 
 import errno
@@ -70,6 +71,7 @@ class ScratchTests(unittest.TestCase):
         self.enterContext(mock.patch.dict(os.environ, {
             **environment,
             **fixture,
+            **NO_DETACHED_MAINTENANCE,
             "HOME": str(self.base),
             copy_record.ROOT_ENV: str(self.base / "scratch"),
             scratch.HOLDS_ENV: str(self.base / "holds.json"), copy_record.COPIES_ENV: str(self.base / "copies"),

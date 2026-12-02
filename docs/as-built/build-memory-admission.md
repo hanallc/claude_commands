@@ -94,7 +94,7 @@ Requests and cleanup continue when this logging setting is unusable.
 
 ### Build filesystem space
 
-The natedev service reads `free_floor_gib` from the `[disk]` section of `build_admission.conf` each pass.
+The natedev service reads `free_floor_gib` from the `disk` group of `build_admission.conf` each pass.
 The service measures available space at the build root (`build_folders.conf` `roots.build`, `/build` on natedev) once per pass.
 If space is below the floor or the reading fails, new local steps wait in order.
 Running steps continue.
@@ -571,7 +571,7 @@ That extra requires sufficient room and clear readable pressure.
 The gap deadline or the run's process end releases an unused slot.
 A closed connection ends its wait and releases its claim.
 
-Every pass reads one `MemoryConfig` from `[memory]` in `config/build_admission.conf`.
+Every pass reads one `MemoryConfig` from the `memory` group in `config/build_admission.conf`.
 `read_admission_configuration()` returns `UsableAdmissionConfiguration` or `UnusableAdmissionConfiguration`.
 `read_memory_config()` resolves each key through `ConfigRead.origin()` once.
 It collects recovery diagnostics and emits them only after a successful read.
@@ -1221,7 +1221,7 @@ The wire decoder reads older `ShapeP90` tags as `ShapeRankedPeak` with share 10.
 Other shares use the `ShapeRankedPeak` tag and retain their recorded share.
 A config change introduces those shares after deployment of the new service.
 The newest failed-build floor can raise that base.
-Each new estimate reads `[memory]` in `config/build_admission.conf` through `memory_config()`.
+Each new estimate reads the `memory` group in `config/build_admission.conf` through `memory_config()`.
 A dev build uses `ceil(base × dev_size_factor + margin_bytes)`.
 `dev_size_factor` is 1.1. `dev_size_margin_gib` is 1.1 GiB, rounded upward to bytes.
 The Phase 39 replay uses the original 126-build cohort and the 64 measured builds from the latest three days.

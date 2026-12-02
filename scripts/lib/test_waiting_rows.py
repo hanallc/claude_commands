@@ -19,6 +19,7 @@ from unittest import mock
 
 from scripts.lib import conf, conf_reads, live_settings, main_publish, main_sync, waiting_rows
 from scripts.lib.atomic_file import write_text_atomic
+from scripts.lib.git_test_support import NO_DETACHED_MAINTENANCE
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.test_main_publish import pending_rows
 from scripts.lint.memory_test_support import write_config_fixture
@@ -45,6 +46,7 @@ class WaitingRowsTests(unittest.TestCase):
                            GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_SYSTEM=os.devnull,
                            GIT_TERMINAL_PROMPT="0", GIT_AUTHOR_NAME="Rows Test", GIT_AUTHOR_EMAIL="rows@example.invalid",
                            GIT_COMMITTER_NAME="Rows Test", GIT_COMMITTER_EMAIL="rows@example.invalid")
+        environment.update(NO_DETACHED_MAINTENANCE)
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, environment, clear=True)))
         _ = os.environ.pop("MODELS_CONFIG_FILE", None)
         self.enterContext(isolated_staff_file(self.root / "staff.json", {}))

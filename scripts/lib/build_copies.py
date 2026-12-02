@@ -540,6 +540,23 @@ def claim_unused_build_folder(path: Path) -> Generator[None]:
         yield
 
 
+def remove_numbered_copy(path: Path) -> str:
+    """Remove a free numbered copy and its Git worktree entry, or the pair that a removed copy left.
+
+    Return what was removed. Raise BuildFolderInUse when the copy is busy, kept, borrowed or cannot be verified.
+    """
+    if not os.path.lexists(path):
+        if build_folders.remove_copy_pair(path):
+            return "lock and lease pair of a removed copy"
+        raise BuildFolderInUse(f"{path}: the copy folder is gone, but its lock is held or its removal is pending")
+    with claim_unused_build_folder(path):
+        copy = _copy_source(path)
+        if not build_folders.remove_build_folder(path, wait=False):
+            raise BuildFolderInUse(f"{path}: the guarded removal kept the copy")
+    _ = _git(copy.source, "worktree", "prune")
+    return "numbered copy"
+
+
 def _inventory_entry(path: Path, root: Path, borrowers: BorrowerIndex) -> UnusedBuildFolder | None:
     try:
         review_only = False

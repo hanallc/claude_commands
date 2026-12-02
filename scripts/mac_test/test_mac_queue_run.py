@@ -28,6 +28,7 @@ from scripts.lib.build_copies_test_support import (FixedRegistrationKillPoint, f
                                                    kill_fixed_registration, private_copy_config)
 from scripts.lib.checkout_test_support import write_stdlib_tool
 from scripts.lib.git_test_support import commit_repository
+from scripts.lib.in_process_test_support import call_main
 from scripts.lib.process_group import send_process_group, signal_descendant
 from scripts.lib.python_startup.sitecustomize import startup_pythonpath
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -202,40 +203,8 @@ with os.fdopen(os.dup(int(sys.argv[sys.argv.index("--caller-fd") + 1])), "rb") a
 
 
 def run_in_process(command: list[str], environment: dict[str, str]) -> subprocess.CompletedProcess[str]:
-    """Run the queue command in this process; the results match a child run of the same command.
-
-    Descriptors 1 and 2 go to private files for the run, so the output of each child process is kept too.
-    """
-    with ExitStack() as stack:
-        files = [stack.enter_context(tempfile.TemporaryFile()) for _ in range(2)]
-        streams = [stack.enter_context(open(file.fileno(), "w", encoding="utf-8", buffering=1, closefd=False))
-                   for file in files]
-        _ = sys.stdout.flush()
-        _ = sys.stderr.flush()
-        saved = [os.dup(1), os.dup(2)]
-        try:
-            _ = os.dup2(files[0].fileno(), 1)
-            _ = os.dup2(files[1].fileno(), 2)
-            with (mock.patch.dict(os.environ, environment, clear=True), redirect_stdout(streams[0]),
-                  redirect_stderr(streams[1])):
-                try:
-                    status = mac_queue_run.main(command[3:])
-                except SystemExit as error:
-                    if isinstance(error.code, str):
-                        print(error.code, file=sys.stderr)
-                    status = error.code if isinstance(error.code, int) else 1 if error.code is not None else 0
-                streams[0].flush()
-                streams[1].flush()
-        finally:
-            _ = os.dup2(saved[0], 1)
-            _ = os.dup2(saved[1], 2)
-            os.close(saved[0])
-            os.close(saved[1])
-        output: list[str] = []
-        for file in files:
-            _ = file.seek(0)
-            output.append(file.read().decode())
-    return subprocess.CompletedProcess(command, status, output[0], output[1])
+    """Run the `python -m scripts.mac_test.mac_queue_run` command in this process, with the result of a child run."""
+    return call_main(mac_queue_run.main, [mac_queue_run.__file__, *command[3:]], env=environment)
 
 
 def end_queue_fixture(process: ManagedProcess[str] | ManagedProcess[bytes] | subprocess.Popen[str] | subprocess.Popen[bytes],

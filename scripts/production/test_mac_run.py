@@ -30,7 +30,8 @@ from scripts.lib.py_floor_test_support import seed_interpreter_cache
 from scripts.lib.python_startup.sitecustomize import DATACLASS_CODE_ROOT_ENV
 from scripts.lib.shell_test_support import fixture_zsh_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
-from scripts.mac_test import claim_state, mac_queue_run, mac_queue_worker
+from scripts.lib.in_process_test_support import call_main
+from scripts.mac_test import claim_state, mac_queue_run, mac_queue_worker, mac_test
 
 
 # Script completion deadlines only bound hangs; startup can be slow under load.
@@ -418,6 +419,10 @@ class MacRunTests(unittest.TestCase):
         path.chmod(0o755)
 
     def state_command(self, *arguments: str) -> subprocess.CompletedProcess[str]:
+        """Run mac_test.py in the test process; test_blocked_mac_exits_nine_without_starting_build keeps the real start."""
+        return call_main(mac_test.main, [MAC_TEST, *arguments], env=self.environment, cwd=self.root)
+
+    def started_state_command(self, *arguments: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
             [str(SCRIPT.parents[1] / "lib/py"), str(MAC_TEST), *arguments],
             cwd=self.root,
@@ -512,7 +517,7 @@ class MacRunTests(unittest.TestCase):
         self.assert_no_build_started()
 
     def test_blocked_mac_exits_nine_without_starting_build(self) -> None:
-        blocked = self.state_command(
+        blocked = self.started_state_command(
             "block", "--holder", "demo", "--for", "video capture"
         )
         self.assertEqual(blocked.returncode, 0, blocked.stdout + blocked.stderr)
