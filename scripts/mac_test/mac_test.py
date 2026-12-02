@@ -667,9 +667,11 @@ def scaler_settings(target: str) -> Path | NotScaler:
 
 
 def settings_switch_off(settings: Path, switch: str) -> OffOnPurpose | MachineInUse:
-    """A missing key reads the committed file, as the router does. A bad value counts as in use."""
+    """Read the live or committed switch without warnings and count only `off` as off on purpose."""
     try:
-        if not conf.read(settings).value(switch, conf.on_off, recover_invalid=False):
+        with conf.diagnostics(report=False):
+            enabled = conf.read(settings).value(switch, conf.on_off, recover_invalid=False)
+        if not enabled:
             return OffOnPurpose(f"{switch}=off")
     except ConfigError:
         pass
