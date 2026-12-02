@@ -1,9 +1,10 @@
 """Exercise the watcher's scope with actual Git trees and Cargo workspace inputs."""
 from __future__ import annotations
 
-import os
 import json
+import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import sys
@@ -15,9 +16,9 @@ from scripts.direct import tree_watch
 from scripts.lib.cargo_output import CargoOutputRoots, CargoOutputUnavailable
 
 from scripts.direct.tree_watch_test_support import (
+    WATCH_DEADLINE,
     EventWatcher,
     TreeWatchFixture,
-    WATCH_DEADLINE,
     write_workspace as write_workspace,
 )
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -66,9 +67,11 @@ class TreeWatchTests(TreeWatchFixture):
     def test_lint_versions_reuse_the_call_reading_and_keep_failed_reads_disabled(self) -> None:
         saved = self.root / "lint-versions"
         formatter = self.root / "rustfmt-version"
+        mend = b"cargo-mend 0.23.0-dev\ngit_hash: fixture\nbuild_id: first\nbuild_sysroot: fixture\n"
         with mock.patch.dict(os.environ, {"VERIFY_LINT_VERSIONS_FILE": str(saved),
                                          "VERIFY_LINT_RUSTFMT_VERSION_FILE": str(formatter)}):
-            with mock.patch.object(subprocess, "check_output", return_value=b"tool version\n") as probe:
+            with mock.patch.object(subprocess, "check_output",
+                                   side_effect=[mend, b"tool version\n", b"tool version\n", b"tool version\n"]) as probe:
                 first = tree_watch.lint_tool_versions()
                 self.assertEqual(tree_watch.lint_tool_versions(), first)
                 self.assertEqual(probe.call_count, 4)
@@ -77,9 +80,23 @@ class TreeWatchTests(TreeWatchFixture):
             with mock.patch.object(subprocess, "check_output", side_effect=OSError("tool missing")) as probe:
                 with self.assertRaises(OSError):
                     _ = tree_watch.lint_tool_versions()
+                self.assertEqual(saved.read_bytes(), b"")
                 with self.assertRaises(ValueError):
                     _ = tree_watch.lint_tool_versions()
                 probe.assert_called_once()
+
+    def test_mend_build_info_requires_a_git_hash_and_build_id(self) -> None:
+        header = b"cargo-mend 0.23.0-dev\n"
+        git_hash, build_id = b"git_hash: fixture\n", b"build_id: first\n"
+        with mock.patch.object(subprocess, "check_output", return_value=header + git_hash + build_id) as probe:
+            self.assertEqual(tree_watch.cargo_mend_build_info(), (header + git_hash + build_id).strip())
+            for fields in (git_hash, build_id, git_hash + b"build_id: unknown\n",
+                           b"git_hash: unknown\n" + build_id, git_hash + b"build_id: \n",
+                           b"git_hash: \n" + build_id):
+                with self.subTest(fields=fields):
+                    probe.return_value = header + fields
+                    with self.assertRaises(ValueError):
+                        _ = tree_watch.cargo_mend_build_info()
 
     def test_lint_keys_without_result_caching_do_not_probe_versions(self) -> None:
         import json
@@ -134,7 +151,7 @@ class TreeWatchTests(TreeWatchFixture):
                     source.chmod(0o755)
                 else:
                     _ = source.write_text(source.read_text() + "// staged input\n")
-                    _ = subprocess.run(["git", "add", "sample/src/lib.rs"], cwd=self.root,
+                    _ = subprocess.run(["git", "add", "sample/src/lib.rs"], env=self.environment, cwd=self.root,
                                        check=True, capture_output=True, timeout=TEST_HANG_GUARD_SECS)
                 self.assert_fires(process, fired, before)
 
@@ -147,12 +164,15 @@ class TreeWatchTests(TreeWatchFixture):
 
     def test_parent_exit_stops_watcher_without_firing(self) -> None:
         parent = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"],
-                                  stdin=subprocess.PIPE)
+                                  env=self.environment, stdin=subprocess.PIPE)
         try:
             watcher, fired, _ = self.start_watcher(parent.pid, real_process=True)
             parent.terminate()
             _ = parent.communicate(timeout=TEST_HANG_GUARD_SECS)
-            output, errors = watcher.communicate(timeout=WATCH_DEADLINE)
+            try:
+                output, errors = watcher.communicate(timeout=WATCH_DEADLINE)
+            except subprocess.TimeoutExpired:
+                self.fail("The watcher did not exit after its parent exited.")
             self.assertEqual(watcher.returncode, 3, output + errors)
             self.assertFalse(fired.exists())
         finally:
@@ -166,12 +186,14 @@ class TreeWatchTests(TreeWatchFixture):
         fault = self.root / "git-read-fault"
         observed = self.root / "git-read-failed"
         wrapper = self.root / "tools/git"
-        _ = wrapper.write_text(f"#!{sys.executable}\n" +
-            "import os, sys\nfrom pathlib import Path\n" +
-            f"fault = Path({str(fault)!r})\nobserved = Path({str(observed)!r})\n" +
-            "if 'ls-tree' in sys.argv and fault.exists():\n" +
-            "    observed.touch()\n    raise SystemExit(128)\n" +
-            f"os.execv({git!r}, [{git!r}, *sys.argv[1:]])\n")
+        # A shell wrapper avoids one Python start for each Git call.
+        _ = wrapper.write_text("#!/bin/sh\n" +
+            f"if [ -e {shlex.quote(str(fault))} ]; then\n" +
+            "  for argument in \"$@\"; do\n" +
+            "    if [ \"$argument\" = ls-tree ]; then\n" +
+            f"      : > {shlex.quote(str(observed))}\n      exit 128\n" +
+            "    fi\n  done\nfi\n" +
+            f"exec {shlex.quote(git)} \"$@\"\n")
         wrapper.chmod(0o755)
         # Workspace mode used to turn a failed ls-tree into an empty key.
         process, fired, before = self.start_watcher(os.getpid(), "--workspace")
@@ -187,7 +209,10 @@ class TreeWatchTests(TreeWatchFixture):
         fault.unlink()
         assert isinstance(process, EventWatcher)
         process.advance()
-        output, errors = process.communicate(timeout=WATCH_DEADLINE)
+        try:
+            output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
+        except subprocess.TimeoutExpired:
+            self.fail("The watcher did not finish after Git could read the changed snapshot.")
         self.assertEqual(process.returncode, 0, output + errors)
         self.assertNotEqual(fired.read_text().strip(), before)
         self.assertEqual(fired.read_text().strip(), self.key("--workspace"))

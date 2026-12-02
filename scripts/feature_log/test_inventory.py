@@ -19,6 +19,7 @@ from unittest.mock import patch
 
 from scripts.feature_log.feature_log import state_dir
 from scripts.feature_log import inventory
+from scripts.production import session_staff
 from scripts.feature_log.inventory import (
     AfterRef,
     BackfillSourceRecord,
@@ -332,6 +333,22 @@ class InventoryTests(unittest.TestCase):
         for detail in details:
             self.assertIn(detail, result.stderr)
         self.assertEqual(self.ledger_path().read_bytes(), original)
+
+    def test_hana_source_uses_the_staff_checkout_and_its_branch(self) -> None:
+        checkout = self.root / "moved-hana"
+        _ = self.repo.git("worktree", "add", "-b", "hana-merge", str(checkout))
+        doc = checkout / "hana-production.md"
+        _ = doc.write_text("# Hana production\n")
+        source = inventory.SOURCES["hana"]
+        assert isinstance(source, inventory.HanaShowrunnerSources)
+        with patch.object(session_staff, "local_showrunner_document", return_value=doc) as locate:
+            configuration = source.resolve()
+        locate.assert_called_once_with("hana")
+        self.assertEqual(configuration.sources, (
+            DocumentSource(str(checkout), "hana-merge"),
+            HistorySource(str(self.repo.path), "main", EntireHistory(), ("merge",)),
+            HistorySource(str(checkout), "hana-merge", AfterRef("origin/main"), ("merge",)),
+        ))
 
     def test_collect_records_every_kind_with_exact_source_identity(self) -> None:
         _ = self.collect()

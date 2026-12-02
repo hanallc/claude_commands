@@ -14,8 +14,7 @@ from unittest import mock
 
 
 from scripts.production import staff
-from scripts.production.staff_test_support import StaffTestCase
-from scripts.production.rename_test_support import stop_at_staff_write
+from scripts.production.staff_test_support import StaffTestCase, stop_at_staff_write
 from scripts.production import showrunner_parent
 from scripts.production import showrunners
 from scripts.production import showrunner_tree
@@ -39,7 +38,7 @@ class ShowrunnerParentTests(StaffTestCase):
         child, parent = self.members()
         script = Path(showrunners.__file__)
         _ = self.script(script, "attach", "tools", "umbrella")
-        self.assertEqual(staff.snapshot().by_id(child.id), staff.StaffRow(child.id, "showrunner", "tools", staff.ReportsTo(parent.id), current_session=child.id, doc=child.doc))
+        self.assertEqual(staff.snapshot().by_id(child.id), staff.StaffRow(child.id, "showrunner", "tools", staff.ReportsTo(parent.id), current_session=child.id, doc=child.doc, showrunner_log=child.showrunner_log))
         source = Path(os.environ["SHOWRUNNER_STATE_DIR"]) / child.id / "parent"
         self.assertFalse(source.exists())
         _ = self.script(script, "detach", "tools")
@@ -63,7 +62,7 @@ class ShowrunnerParentTests(StaffTestCase):
                     self.assertIn("done", finished.getvalue())
                     notices.assert_not_called()
                     self.assertEqual(self.source_files(), expected)
-                    self.assertEqual(staff.snapshot().by_id(child.id), staff.StaffRow(child.id, "showrunner", "tools", staff.ReportsTo(parent.id), current_session=child.id, doc=child.doc))
+                    self.assertEqual(staff.snapshot().by_id(child.id), staff.StaffRow(child.id, "showrunner", "tools", staff.ReportsTo(parent.id), current_session=child.id, doc=child.doc, showrunner_log=child.showrunner_log))
 
     def test_detach_rerun(self) -> None:
         child, parent = self.members()
@@ -129,7 +128,7 @@ class ShowrunnerParentTests(StaffTestCase):
                 self.assertEqual(set(cast(dict[str, str], notices.call_args.args[0])), {"tools", "umbrella"})
                 self.assertFalse(pending.exists())
                 self.assertEqual(staff.snapshot().by_id(child.id),
-                                 staff.StaffRow(child.id, "showrunner", "tools", staff.ReportsTo(parent.id) if action == "attach" else staff.StaffRoot(), current_session=child.id, doc=child.doc))
+                                 staff.StaffRow(child.id, "showrunner", "tools", staff.ReportsTo(parent.id) if action == "attach" else staff.StaffRoot(), current_session=child.id, doc=child.doc, showrunner_log=child.showrunner_log))
 
     def test_wrap_capture_keeps_staff_edges_without_parent_files(self) -> None:
         child_row, parent_row = self.members()

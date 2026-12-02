@@ -9,7 +9,7 @@ import os
 import shutil
 import unittest
 from pathlib import Path
-from typing import final
+from typing import cast, final
 from unittest import mock
 
 
@@ -80,7 +80,7 @@ class MergeCheckpointTests(MergeCheckpointFixture):
                     ancestry_calls = [call for call in calls.call_args_list if call.args[1] == "merge-base"]
                     self.assertLessEqual(len(ancestry_calls), 6)
 
-    def test_a_repair_merge_keeps_the_phase_review_row_and_logs_both_merges(self) -> None:
+    def test_a_repair_merge_adds_its_own_review_row_and_logs_both_merges(self) -> None:
         self.env["MERGE_CHECKPOINT_REVIEW_REGIME"] = str(Path(__file__).with_name("review_regime.py"))
         ledger = Path(self.env["HOME"]) / ".claude/data/review_regime.jsonl"
         code = self.checkpoint()
@@ -90,15 +90,15 @@ class MergeCheckpointTests(MergeCheckpointFixture):
         first_row = ledger.read_bytes()
         self.assertEqual(len(first_row.splitlines()), 1)
         first_merge = self.git("rev-parse", "HEAD")
-        first_merged_at = self.git("show", "-s", "--format=%cI", first_merge)
 
         repair = self.checkpoint(content="alpha repaired\n", subject="repair alpha phase two")
         second = self.run_checkpoint(repair)
         self.assertEqual(second.process.returncode, 0, second.process.stderr + second.process.stdout)
-        self.assertIn("record: ok — kept alpha phase 2 of docs/plans/alpha.md: "
-                      + f"a row exists from the merge at {first_merged_at}; nothing added; "
-                      + "review ledger and production log updated\n", second.process.stdout)
-        self.assertEqual(ledger.read_bytes(), first_row)
+        self.assertIn("record: ok — review ledger and production log updated\n", second.process.stdout)
+        both_rows = ledger.read_bytes()
+        self.assertTrue(both_rows.startswith(first_row))
+        self.assertEqual([cast(dict[str, object], json.loads(line))["checkpoint"] for line in both_rows.splitlines()],
+                         [code, repair])
         repair_merge = self.git("rev-parse", "HEAD")
         self.assertNotEqual(repair_merge, first_merge)
         lines = self.log.read_text().splitlines()
@@ -110,7 +110,7 @@ class MergeCheckpointTests(MergeCheckpointFixture):
         self.assertEqual(repeated.process.returncode, 0, repeated.process.stderr + repeated.process.stdout)
         self.assertIn("record: ok — checkpoint already recorded\n", repeated.process.stdout)
         self.assertEqual(self.log.read_text().splitlines(), lines)
-        self.assertEqual(ledger.read_bytes(), first_row)
+        self.assertEqual(ledger.read_bytes(), both_rows)
 
     def test_shrink_merges_only_plan_and_next_items_after_code_checkpoint(self) -> None:
         for configured_plan, closing_kind in (("docs/plans/alpha.md", "shrink"),
@@ -147,6 +147,27 @@ class MergeCheckpointTests(MergeCheckpointFixture):
                 self.assertIn("scope: ok —", result.process.stdout)
                 self.assertEqual(len(self.events("review_regime.py")), 1)
                 self.assertIn("docs/plans/alpha-next.md", self.git("ls-tree", "-r", "--name-only", "HEAD"))
+
+    def test_as_built_of_a_crate_plan_scopes_the_plan_in_its_crate_folder(self) -> None:
+        for configured_plan in ("docs/cargo-tile/other.md", "docs/cargo-tile/as-built/other.md"):
+            with self.subTest(configured_plan=configured_plan):
+                shutil.rmtree(self.root)
+                _ = shutil.copytree(self.fixture_snapshot, self.root)
+                self.bind_fixture(self.root)
+                _ = self.checkpoint("docs/cargo-tile/alpha.md", "plan before closing\n")
+                first = self.run_checkpoint(self.checkpoint())
+                self.assertEqual(first.process.returncode, 0, first.process.stderr + first.process.stdout)
+                _ = self.git("rm", "-q", "docs/cargo-tile/alpha.md", cwd=self.unit)
+                self.write(self.unit, "docs/cargo-tile/as-built/alpha.md", "as built\n")
+                _ = self.git("add", "docs/cargo-tile/as-built/alpha.md", cwd=self.unit)
+                _ = self.git("commit", "-m", "docs(alpha): as-built", cwd=self.unit)
+                sha = self.git("rev-parse", "HEAD", cwd=self.unit)
+                _ = self.git("push", "origin", "alpha-branch", cwd=self.unit)
+                config = self.unit / ".unit.toml"
+                _ = config.write_text(config.read_text().replace("docs/plans/alpha.md", configured_plan))
+                result = self.run_checkpoint(sha, "--as-built", review=False)
+                self.assertEqual(result.process.returncode, 0, result.process.stderr + result.process.stdout)
+                self.assertIn("scope: ok — 2 changed paths", result.process.stdout)
 
     def test_shrink_after_criss_cross_merge_scopes_only_its_doc(self) -> None:
         code = self.checkpoint()

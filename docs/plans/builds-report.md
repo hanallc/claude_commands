@@ -603,7 +603,7 @@ A step row has the Cargo output pair from its record, or `unknown` in both folde
 #### As-built
 
 `buildlog vault` syncs the Mac's `~/rust/hanadocs` with GitHub each hour, from natedev. A stop files one question on natedev's open-questions list and sends no phone push (user, 2026-11-05).
-- natedev pushes its `refs/remotes/origin/main` to the Mac. The Mac script (`REMOTE_PULL`) stops with `branch` off main, and stops with the conflict outcome on an open merge (`MERGE_HEAD`: the unmerged files, else the files that differ from HEAD; no abort, add or commit; the user chose this check, 2026-11-05). It then runs `git add -A`, commits once (`vault: Mac edits`) and runs `git merge --no-edit --no-overwrite-ignore refs/remotes/origin/main`. A conflict prints the `--diff-filter=U` files and runs `git merge --abort`. The commit and the merge retry a busy `index.lock` (`vault.lock_retries`, `vault.lock_retry_delay_s`). The `VAULT_OUTCOME=` marker gives the outcome, because Mac login can hide the exit status.
+- natedev pushes its `refs/remotes/origin/main` to the Mac. The Mac script (`REMOTE_PULL`) stops with `branch` off main, and stops with the conflict outcome on an open merge (`MERGE_HEAD`: the unmerged files, else the files that differ from HEAD; no abort, add or commit; the user chose this check, 2026-11-05). It then runs `git add -A`, commits once (`vault: Mac edits`) and runs `git merge --ff --no-edit --no-overwrite-ignore refs/remotes/origin/main` (`--ff` overrides the machines' `merge.ff=only`, so diverged branches get a merge commit). A conflict prints the `--diff-filter=U` files and runs `git merge --abort`. The commit and the merge retry a busy `index.lock` (`vault.lock_retries`, `vault.lock_retry_delay_s`). The `VAULT_OUTCOME=` marker gives the outcome, because Mac login can hide the exit status.
 - natedev fetches the Mac's main into `refs/remotes/mac/main`, then `origin main` after `ci.warm()`. It pushes a fast-forward, or a `git merge-tree --write-tree` plus `git commit-tree` merge made in the object store, to GitHub `main`. A natedev merge-tree conflict, cold credentials and a rejected push (`git push --porcelain`) are deferrals: one printed line, exit 0. The next hour's Mac merge files the conflict question.
 - `mac_git` alone applies the Mac ssh options. A nonzero exit 255, or connection text on a nonzero exit, is `MacUnreachable`; a timeout is too.
 - `PullOutcome = Pulled | Current | DeferredSync | PullStop`; `PullStop = VaultConflict | NotOnMain | MacUnreachable | VaultLocked | VaultCommandFailed`; `StopCause` is the `Literal` of `conflict`, `not_on_main`, `mac_unreachable`, `vault_locked`, `command_failed`.
@@ -884,11 +884,12 @@ The build log index uses WAL mode, so a spilled update takes no exclusive lock a
 - The hourly vault sync fetches `refs/heads/main:refs/remotes/mac/main`. With the global `fetch.prune true`, the full source name keeps the ref on each run.
 - A vault stop question passes `--production` with the name from `config/build_targets.conf` key `vault.question_production` (`natedev`), read at use.
 - Replies, printed text, stored state and the question text are unchanged.
+- List 1035: the stop question and the stop message go to the root showrunner whose production document is in the repository of this code. The sync reads it from staff at each use, so a rename does not stop the question. No root, or more than one, stops the job with exit 1 and names the count. The key `vault.question_production` stays in config, unread, until a later change deletes it.
 
 **Files:**
-- `scripts/buildlog/vault_pull.py` — the fetch refspec; the production name from config.
-- `scripts/buildlog/test_vault_pull.py` — two syncs in a row with `fetch.prune true`, with and without a new Mac commit; the registration reads the config value at use.
-- `config/build_targets.conf` — `vault.question_production=natedev`.
+- `scripts/buildlog/vault_pull.py` — the fetch refspec; the receiver from staff (List 1035).
+- `scripts/buildlog/test_vault_pull.py` — two syncs in a row with `fetch.prune true`, with and without a new Mac commit; the registration reads the owner at use; the root showrunner rule.
+- `config/build_targets.conf` — `vault.question_production=natedev`, unread since List 1035.
 
 **Gotchas:**
 - A URL fetch into a fixed remote-tracking ref with a short source name (`main:refs/remotes/mac/main`) lets prune delete that ref on each second fetch. When the source moved, that fetch fails with `cannot lock ref`.
@@ -1203,6 +1204,7 @@ From builds (not the user), 2026-11-12 23:00 EST, relaying two user items on C15
 #### As-built
 
 - `config/memory_feed.conf` holds eight colors as six hex digits: `remote_memory_light`/`_dark` and `machine_{natedev,mac,aws}_light`/`_dark`. `memory_feed.FeedConfiguration.colors` reads them once and checks each value; `memory.json` carries them as `colors` (`PageColors`, by theme).
+- The user, 2026-11-30 (List 893): the page draws `remote_memory` bars at 35% opacity (`color-mix` in the page CSS), so text that a bar meets stays clear. Local bars stay solid.
 - `memory_live.html` draws a Mac or AWS used bar in the remote color, colors the Machine text by machine, and shows a Done column after Stage in the Running and Waiting tables (`—` without a percent). The "N% done" text under the bar is gone, and the Mac note is the last tooltip line, on one line.
 - `scope_activity.py` adds `WaitingServiceJob` and `UnmatchedServiceJob`; `ServiceJobState` is the closed union. `memory_admit.service_job_state` matches each `Runner.Worker` process tree against reservation pids (Running), then waiter pid and start time (Waiting), else Unmatched. `memory_admit.py` and `admission_service.py` both classify through it; `admission_records.py` and `queue_evidence.py` read every state.
 - `build_ci_row` sets `admitted` only for `RunningServiceJob`, so a hana CI row shows in Running only for a matched reservation. A waiting job stays in the Waiting table. CI amounts, `duplicate_use`, the taken total and the cap do not change.
@@ -1361,7 +1363,7 @@ From the user (via builds), 2026-11-13, with screenshots /tmp/claude/scratch/use
 
 #### As-built
 
-- New `owned.*` keys in `config/build_steps.conf`: `owned.default={unit} {step}`, `owned.showrunner-default=showrunner {step}` and `owned.ci-default=CI {step}`. `StepNames.for_owner` reads them through the one phase 70 naming path. An unknown owner keeps its current name.
+- New `owned.*` keys in `config/build_steps.conf`: `owned.default={unit} {step}`, `owned.showrunner-default=showrunner {step}` and `owned.ci-default=CI {step}`. `StepNames.for_owner` reads them through the one phase 70 naming path. An unknown owner keeps its current name. Later removed: ownersay dropped the template reader, and ownedkeys deleted the `[owned]` keys.
 - Every Running and Queued row on natedev, the Mac and AWS uses these names. The small text is the showrunner name, or the CI label for a CI row.
 - A CI row's Unit cell reads "CI" (director decision). A missing CI field (runner, job) is left out, so a live Mac CI row reads "hana CI": the Mac script cannot read the runner environment (director decision).
 - Every tooltip, swap tooltips included, names the showrunner and the unit, or CI. The custom and native tooltips share one owner field list.
@@ -1392,9 +1394,9 @@ From the user (via builds), 2026-11-13, with user shot /tmp/claude/scratch/user-
 
 #### As-built
 
-- `target_availability.py` reads `targets.target_snapshots()` once for each page reading. `availability_rows` gives one row for each Mac block ("Blocked") and each natedev hold ("Held"), with holder, unit, showrunner, reason, since and until. An unreachable or unreadable target gives an "Unavailable" row. A free or busy target has no row.
+- `target_availability.py` reads `targets.target_snapshots()` once for each page reading. `availability_rows` gives one row for each Mac block ("Blocked") and each natedev hold ("Held"), with holder, unit, showrunner, reason, since and until. An unreachable or unreadable target gives an "Unavailable" row. Each kept claim of a blocked, free or running target gives a "Kept" row: `Leftover files of the Mac run "<what>" hold one <repository> place on the Mac. The next <repository> run there removes them, or they go after <claim_idle_minutes> minutes with no run on the Mac.` (List 439), its holder session when known, and its start time, with the date for a start before today. The minutes come from the target's settings; a Linux target, whose claims the watcher does not release, has no time clause. A blocked target shows its kept claims after its "Blocked" row. A free or running target with no kept claim has no row.
 - The "Target availability" card on the Builds page shows these rows. A narrow view puts the reason, owner, since and until in that order.
-- `MacRoutes.line` gives the "Mac: ..." tooltip line for natedev rows and waiters: kind not offloaded, natedev only, excluded (policy), blocked, busy, unreachable, state unreadable, or no recorded block or claim. It reads `build_targets.step_policy` once for each (folder, package, kind) in a reading. Backoff and unreadable state are not policy; the state line names them.
+- `MacRoutes.line` gives the "Mac: ..." tooltip line for natedev rows and waiters: kind not offloaded, natedev only, excluded (policy), blocked, busy, unreachable, state unreadable, or no recorded block or claim. A guest claim is not in the Mac state, so the busy note of a running or free Mac state lists each claim that holds work in the claim folder (`working_claims`), mirror and guest. `MacRoutes.holds` then gives `busy with mac-linux <step>` for the guest claim's repository, as `repository_jobs` does for a running Mac. It reads `build_targets.step_policy` once for each (folder, package, kind) in a reading. Backoff and unreadable state are not policy; the state line names them.
 - Cost: `step_policy` runs local git reads, 5–25 ms for each repository in each 3 s reading. Accepted, because a cache across readings would hide a config change.
 - `ssh_target_snapshot` puts a block before a failed probe, running jobs and backoff. `read_backoff(strict=True)` returns `UnreadableBackoff`; the non-strict read does not change.
 - The idle alert says "MAC BLOCKED by ...". When the card shows the block, the page omits the block sentence from the alert (`BlockText.OMITTED`); admission diagnostics stay.
@@ -1696,7 +1698,7 @@ Files: a new `scripts/disks/` folder (report owns it) and `config/disks.conf`. T
 #### Phase 95 — Measure and data file
 
 1. `config/disks.conf` keys: `drives.<machine>` (the mount points, natedev `/build` and `/`), `cache_seconds=600`, `slider.default_gib=10`, `slider.min_gib=1`, `measure.keep_bytes` (the smallest folder the data keeps, below the slider minimum), `measure.memory_max=2G`, `measure.timeout_seconds`.
-2. `scripts/disks/measure.py` measures the drives at the same time. Each drive runs `dust -x -D -j -P -o b -z <keep_bytes - 1> --config scripts/disks/dust.toml` under `systemd-run --user --scope -p MemoryMax=<memory_max>` and `nice -n 19` (sdlc-phases phase 44 replaced one `du` for each drive, one drive after the other).
+2. `scripts/disks/measure.py` measures the drives at the same time. Each drive runs `du -x -B1 -t <keep_bytes> -0` under `systemd-run --user --scope -p MemoryMax=<memory_max>` and `nice -n 19`. (sdlc-phases phase 44 used dust; List 914 went back to du, because dust holds every file in memory and the 2G cap killed its walk of `/`.)
 3. A file lock lets only one measure run. A second request while one runs does nothing.
 4. The result is a tree for each drive: path, size and children. The size of a folder's "Other" is its size minus its named children, so each level adds up to its parent.
 5. A chain of single large children collapses into one row, such as `/home/natepiano`.
@@ -1706,13 +1708,14 @@ Files: a new `scripts/disks/` folder (report owns it) and `config/disks.conf`. T
 
 ##### Phase 95 as-built
 
-- `config/disks.conf`: `output_folder` (`ysbjmg` under the review root), `drives` with the host key `drives.natedev=/build /`, `cache_seconds`, `slider.default_gib`, `slider.min_gib`, `measure.keep_bytes` (256 MiB), `measure.memory_max`, `measure.max_depth` and `measure.max_lines` (dust's depth and line limits), `measure.timeout_seconds`.
+- `config/disks.conf`: `output_folder` (`ysbjmg` under the review root), `drives` with the host key `drives.natedev=/build /`, `cache_seconds`, `slider.default_gib`, `slider.min_gib`, `measure.keep_bytes` (256 MiB), `measure.memory_max`, `measure.max_depth` (du's depth limit) and `measure.max_lines` (the number of largest folders that the data keeps), `measure.timeout_seconds`.
 - `scripts/disks/measure.py`:
-  - `dust_command` runs `systemd-run --user --scope --quiet -p MemoryMax=<max> -- nice -n 19 dust -x -D -j -P -o b -z <keep_bytes - 1> -d <measure.max_depth> -n <measure.max_lines> --config <scripts/disks/dust.toml> <mount>`. dust keeps a folder only above `-z`, so `keep_bytes - 1` keeps a folder of exactly `keep_bytes`. The empty `scripts/disks/dust.toml` stops dust from reading a personal config. dust counts a hard link once. A folder it cannot read leaves out its size, and the walk still counts as a measure. `parse_dust` reads its JSON into the sizes that `folder_tree` takes. `ionice` is gone: natedev's IO scheduler is `none`, so it had no effect.
+  - `walk_command` runs `systemd-run --user --scope --quiet -p MemoryMax=<max> -- nice -n 19 du -x -B1 -t <keep_bytes> -d <measure.max_depth> -0 <mount>`. du lists each folder of at least `keep_bytes` in bytes of disk use, one NUL-ended `<bytes>\t<path>` entry each. du holds only the folders on its current path, so its memory does not grow with the number of files. du counts a hard link once. A folder it cannot read leaves out its size and gives exit 1 (`UNREADABLE_FOLDERS_EXIT`); with output, the walk still counts as a measure. `parse_du` reads the entries and keeps the `measure.max_lines` largest folders, for `folder_tree`. `ionice` is gone: natedev's IO scheduler is `none`, so it had no effect.
+  - List 914: dust held one node with its full path for each file of `/` (19.8 M files), so its walk needed more than 5.5 GiB. The 2G cap pushed the rest to swap, and with full swap the kernel memory cgroup killed dust (`dust exited -9`). A test compares the du and dust walks of one fixture tree: the sizes and the tree are the same.
   - `folder_tree`: each folder hangs from its nearest listed ancestor, largest first. `other` is the size less the listed children. `collapse` joins a folder with its only child while the folder's own files are below `keep_bytes`, as `home/natepiano`. The drive root never joins.
   - `drive_floors`: the home disk floor from `disk.read_floor`, and the other floors from `sweep.filesystem_floors`, matched by device.
-  - `measure` takes `disks.lock` without a wait; a busy lock exits 3. It walks the drives at the same time, one thread for each drive, and keeps the config order. A timeout, a start failure (dust not on PATH) or a failed dust gives the drive an `error`, and the other drive still runs. `disks.json` holds `measured_at`, `keep_bytes` and the drives, with total, used, free, floor and tree.
-- Tests: `scripts/disks/test_measure.py` (the tree, Other, the collapse, the root, the command, a measure, both drives at once, the timeout, a start failure, a failed dust, the lock).
+  - `measure` takes `disks.lock` without a wait; a busy lock exits 3. It walks the drives at the same time, one thread for each drive, and keeps the config order. A timeout, a start failure (du not on PATH) or a failed du (`du exited N: <last stderr line>`) gives the drive an `error`, and the other drive still runs. `disks.json` holds `measured_at`, `keep_bytes` and the drives, with total, used, free, floor and tree.
+- Tests: `scripts/disks/test_measure.py` (the tree, Other, the collapse, the root, the line limit, the command, the du and dust comparison, a measure, both drives at once, the timeout, a start failure, a failed walk, the lock).
 - First real measure on natedev: 261 seconds for `/build` and `/`.
 
 #### Phase 96 — Drive cards: slider and walk
@@ -1747,7 +1750,7 @@ Files: a new `scripts/disks/` folder (report owns it) and `config/disks.conf`. T
 
 - `scripts/disks/disks.html`:
   - The page shows the old data at once. It posts to `measure` beside it when `disks.json` is missing or older than `cache_seconds`.
-  - The answer `current` reads the data again. Any other answer shows "Measuring…" and reads the data again every `page.poll_seconds` until `measured_at` changes.
+  - The answer `current` reads the data again. Any other answer shows "Measuring…" and reads the data again every `page.poll_seconds` until the data's `generation` reaches the measure's target. (Phase 45 of `docs/plans/sdlc-phases.md` changed the end test from a `measured_at` change and added the refresh button.)
   - After the wait limit (`measure.timeout_seconds` for each drive), the line adds "The measure did not finish."
   - With no data, the line reads "Measuring the drives. The first measure takes some minutes."
   - With current data, the line adds "The page measures again when you open it and the sizes are more than N minutes old."
@@ -1797,9 +1800,9 @@ Files: a new `scripts/disks/` folder (report owns it) and `config/disks.conf`. T
 Builds asked for verify's folder layout phase 4 (10c25b033) in this branch before it merges, so the card reads verify's own readers.
 
 - `scripts/disks/sessions.py`:
-  - `session_report` reads the root from `session_folder.session_root`. Until that folder exists, it returns nothing and the page shows no card.
-  - `read_sessions` lists each folder under the root, largest first. Dot folders, links and files are not sessions.
-  - Size: `measure.tree_size` of the folder at `measure.drive_path`. On natedev `/session` is a mount of `/build/session`, so the size comes from the build drive's tree.
+  - The Disks refresh reads the root from `session_folder.session_root`. Until that folder exists, it sends no report and the page shows no card.
+  - `session_folder.session_folders` reads the folders once; `read_sessions` lists them largest first, and the staff name registry uses the same read. Dot folders, links and files are not sessions.
+  - Size: `measure.tree_size` of the folder at `measure.drive_path`. On natedev `/session` is a bind of `/home/natepiano/session`, so the size comes from the system disk tree.
   - Held folders: each `scratch.holds()` path inside the folder, by its path in the folder. A hold that ended with unsaved work shows "(unsaved work)".
   - State: `session_records.session_liveness` of the session id in `.session.json`: running, ended, or unknown ("—").
   - No code deletes a session folder yet, so the card shows no delete time (condition 5). The held folders go when their task ends (`scratch.end`); the task name is the tooltip of each held folder.
@@ -1815,7 +1818,7 @@ Name each action only from the data the page has. Drop the h/day sum plots, or m
 
 #### Phase 100 — Top costs as sentences, sum plots under Details
 
-The Builds page no longer shows the Build history plots, details and moments (buildsteady, C1780); Top 3 costs remains. The as-built notes below describe the code from before that change.
+The Builds page no longer shows the Build history plots, details and moments (buildsteady, C1780); Top 3 costs remains. Top 3 costs, Swap and memory pressure, and Leftover processes now open from icon buttons in the page heading, each in a dialog (item 222). The as-built notes below describe the code from before those changes.
 
 ##### Phase 100 as-built
 
@@ -1915,7 +1918,7 @@ As built:
 - `memory_feed.step_key` gives each running and waiting row a stable `key`: machine, kind, pid, start time, group and the CI cgroup. The page uses it in `data-tip`, `data-run` and every `row:`/`wait:` reader. A gone step hides its tooltip.
 - Before each render the page saves an anchor that is in view: the tooltip row, else the focused row, else the first keyed row or section. After the render it scrolls by the anchor's move. `overflow-anchor` is off. The focus, the open `details` and the tooltip stay.
 - The Build history head, plots, details and moments are gone. The feed no longer builds chart data; `charts.chart_data` and its chart-only helpers are deleted. The card keeps Top 3 costs. The recording code is unchanged.
-- The queue admits one step at a time, so only the step it admits next shows Free, Kept, Given back and Short by. The feed marks that step `first_in_line` from the admission head, so a token waiter ahead of it in the list does not take its rows. Every other step shows only Needs. From the user on the Images page: "anything that can't run next doesn't need to show what it goes first to - we can remove Free, goes first to and short by from any item that is after the first in line".
+- A waiting step's tooltip keeps one memory line, Needs. It has no Queue cap group and no Free, Held elsewhere, Released or Short by lines. The memory chart and the wait bars show these amounts. The user, 11-30 on the image: "keep one lien item - the needs ## GiB - this way it can be a reminder to look for more information". From the user (List 880): "the Queue cap section and the Needs / Short by can come out of the tool tip in the waiting items because these are adequately represetned on the rest of the page now." The feed still marks the next step `first_in_line` from the admission head; the status line uses it.
 - Tests: `memory_page_proof.mjs` steady block (old page: the viewed row moved 352 px and the tooltip showed another step; new page: 0 px) and an out-of-view focus check (a rule that took the focused row out of view moved the viewed rows 528 px; new page: 0 px); `test_memory_feed` (stable and unique keys, two CI rows with empty cgroups); `test_memory_hover` (keys, room rows on the first step only).
 
 #### disksmemo — rows start closed and stay as the viewer left them; the filter names top folders only
@@ -1956,7 +1959,7 @@ As built:
 
 - `build_steps.command_job` finds the script after a python or shell interpreter, then reads its arguments. `merge_gate.py` gives integrate, test all, test modules, test nightly or promote; `--tests-only` tests every module. `targeted_test.py` gives test affected, test all with `--full` or test modules with `--module`. `verify.sh [--session-dir <dir>] <step>` gives that step. `--promote` gives integrate. Any other command is `OtherCommand`.
 - `config/build_steps.conf` holds the step names, the `[about]` sentences and the `[changes]` text. `StepNames.about` and `StepNames.changes` fill them. An unknown unit gives no sentence.
-- The feed reads `/proc/<pid>/cmdline` for a merge-gate or targeted-test row (`memory_feed.step_job`). The result is a job or a named state: not a gate step, pid not recorded, command unreadable, or another command. The row name and the tooltip title use the job step; the row carries `about` and `changes`. The queue is unchanged.
+- The feed reads `/proc/<pid>/cmdline` for a gate or test-affected row (`memory_feed.step_job`). The result is a job or a named state: not a gate step, pid not recorded, command unreadable, or another command. The row name and the tooltip title use the job step; the row carries `about` and `changes`. The queue is unchanged.
 - The tooltip shows the description as a caption under the title, then a Changes row, then the rows it showed before.
 - Slot lease: `copies.standing` takes a `step` key. It writes `work=<step>` and `purpose=<shown step name>`. `copies.run` passes the job of its command, else the program name. Every other caller names its work: `merge_gate.py --nightly` test-nightly, `bump_gate.py` integrate, `fast_track.py` promote and fast-track, `ci_points` ci, `waiting.scratch_test` test, `rust_release` toolchain-trial, the style checks style, lint or test, and `copies.py hold` hold. Only test fixtures use the default step run. `gate_purpose` and the base commit subject are gone.
 - Disks Used by: `slots.slot_use` names the staff id from the staff record and builds "`<unit>` `<step>`" with the same owner template as the Builds page, then shows the showrunner.
@@ -1971,7 +1974,7 @@ As built:
 
 - Shared code: `memory_live.html` marks its tooltip rules and its tooltip code with `shared:step-tip:start` and `shared:step-tip:end`. The code part holds `field`, `tooltipRows`, `tooltipHtml`, a new `tipRowsHtml`, a new `placeTipAt` and a new `hoverTips`, which holds the hover and click handlers. The Builds page now calls `hoverTips`; `showTip`, `hideTip` and `placeTip` stay as names.
 - `disks_page.shared_step_tip` reads both marked parts from the Builds page source at publish. The Disks page puts the rules in its style and the code in one function, so the names of the two pages do not collide.
-- Shared data: each Builds row in a slot carries `slot_folder` and `slot_machine` beside `slot` (`memory_feed.build_slot`). The Disks settings carry `builds_data`, the link from the Disks folder to the Builds `memory.json`. The page reads it at start and at each poll interval while it shows.
+- Shared data: each Builds row in a slot carries `slot_folder` and `slot_machine` (`memory_feed.build_slot`). The Disks settings carry `builds_data`, the link from the Disks folder to the Builds `memory.json`. The page reads it at start and at each poll interval while it shows.
 - `scripts/build_queue/memory_files.py` holds the Builds page source, its data file name and its output folder. The Disks publisher reads them without the 0.4 s import of `memory_feed`.
 - A held slot that a Builds step runs in shows that step's tooltip, the same HTML as on the Builds page. The Builds data must be newer than `page.builds_max_age_seconds` (30). Any other slot shows its name and state, repository, size, last use, its user and showrunner, and the nightly sweep note. A repository band shows its slot count, size, slots in use and limit.
 - The Slots and Sessions titles carry an info mark and a definition tooltip. The slot definition takes the sweep age from `slots.unused_days`; the slot report now carries `machine` and `unused_days`.
@@ -2026,7 +2029,7 @@ As built:
 - `memory_feed.token_pool` runs `stevie -a -t -j` (floor MiB, free, total) from the `stevie_program` path in `config/memory_feed.conf`; the feed service PATH does not hold the system programs folder. The pool is paused while the admission's MemAvailable is under the floor.
 - The memory bar legend starts collapsed; the page refresh keeps it open once the user opens it. It has no "How free is worked out" section: the Free tooltip explains free. The missing-readings fault shows under the RAM-disagree line.
 - Space toggles a pause on the Builds page. A paused page reads no data and does not reload; a "Paused" badge shows at the top, and tooltips still open. The console sends a space press outside a control to the open page as `console-space`, so the pause works before a click in the frame.
-- A queued step's tooltip shows Free as the page's Free row. When the step's own admission room differs, a "− Kept for other steps" or "+ Given back by other steps" line shows the difference, and Short by uses the step's room. A step that left to wait for the Cargo token says "Waits for: Cargo token".
+- A step that left to wait for the Cargo token says "Waits for: Cargo token".
 - The Running header shows "Tokens: N total, M free", or "Tokens: unavailable". Its hover says what a token is, that hana CI has its own pool, and the memory floor.
 - In the memory pause, a token wait stage reads "waiting for jobserver tokens (memory under 12 GiB)". A remote row keeps the plain stage.
 - The Running table has a Tokens column after Slot. Each `token_dump_seconds` (config, 10 s), the feed reads the newest steve dump from the journal, then runs `systemctl --no-ask-password reload steve` for the next one. Each holder pid counts for its nearest ancestor that is a local, non-CI run pid. A dump counts only when its holder lines add up to the taken tokens; an incomplete dump gives way to the one before it. The next request time starts after the request, so slow reads never shorten the interval.
@@ -2042,7 +2045,86 @@ As built:
 
 - `placeMemoryBars` draws each local bar (build tools, CI, used, reserved, Free) with `capBox`. It cuts the bar at the cap line. A cut bar gets the `over-cap` class: square right corners and a 3px cap-colored end. Mac and cloud rows keep their own scale.
 - With a cap, a wait bar ends at the room end or the cap line, whichever is first. A need larger than the cap stops at the cap line.
-- When build reserves do not fit under the cap (`build_missing_bytes` > 0), the Running header reads "X of Y GiB taken · Z GiB over cap" in the cap color. The feed's taken is cap minus free, so the page adds the uncovered reserve: X counts each full build reserve, so X − Y = Z. The user asked on 2026-11-16 how "28.0 of 28.0 GiB taken" could be 1 GiB over the cap; now it reads "29.0 of 28.0".
-- The header tooltip reads Builds + Build reserved (full) = Taken, then "That is Z GiB over the Y GiB queue cap, so nothing is free."
+- When build reserves do not fit under the cap (`build_missing_bytes` > 0), the taken bar under the Memory bar shows "X taken" and "Z over cap" (List 891, below). The feed's taken is cap minus free, so the page adds the uncovered reserve: X counts each full build reserve, so X − Y = Z. The user asked on 2026-11-16 how "28.0 of 28.0 GiB taken" could be 1 GiB over the cap; now it reads 29.0 taken over a 28.0 GiB cap.
+- The taken bar tooltip reads Builds + Build reserved (full) = Taken, then "That is Z GiB over the Y GiB queue cap, so nothing is free."
 - The Queue cap legend stays as it is: the feed defines the cap as Builds + covered Build reserved + Free, so its rows always add to the total. The Shortfall row already names the uncovered reserve.
-- Tests: `memory_page_proof.mjs` adds two readings. In the first, build tools grow past the cap and one wait needs cap + 10 GiB; the proof checks that no local bar ends past the cap line and the cut bar's cap-colored end. The legend sum check skips this reading, because live data cannot produce it. In the second, the running build reserves all of free plus 1 GiB; the proof checks the header text and color, that every number in the header and tooltip adds up within 0.1 GiB, and that the base reading names no over-cap amount.
+- Tests: `memory_page_proof.mjs` adds two readings. In the first, build tools grow past the cap and one wait needs cap + 10 GiB; the proof checks that no local bar ends past the cap line and the cut bar's cap-colored end. The legend sum check skips this reading, because live data cannot produce it. In the second, the running build reserves all of free plus 1 GiB; the proof checks the taken bar numbers and color, that every number on the bar and in its tooltip adds up within 0.1 GiB, and that the base reading shows no over-cap part.
+
+### Tipfix — Step tooltip labels never break inside a word · status: done
+
+From nate (Review 11-28 12:10 and 11-29 13:46 EST): "this tooltip is impossibly vertical" and "still seeing these impossible tooltips". The step tooltip labels broke inside words ("Sho/wru/nne/r"), and the tooltip was about 2000 px tall.
+
+As built:
+
+- Cause: the Folder value had a min-content floor of 331 px in a 384 px tooltip. `overflow-wrap: anywhere` on the labels let the label column shrink to 28.7 px.
+- Labels and titles wrap only at spaces in the shared tooltip rules (Builds and Disks pages). Labels use `overflow-wrap: break-word`, so a word breaks only when it cannot fit alone.
+- On a viewport 900 px or wider, a step tooltip with a Folder or program memory charts is up to 36rem wide. Each label and the title use one line: 576 x 784 px at 1440 px. At 390 px the tooltip is 374 x 861 px.
+- A tooltip that scrolls as a whole keeps its full card height, so its lower charts are not clipped.
+- Tests: `memory_page_proof.mjs --running-tip` checks no split words, values inside their columns, one line per label at 1440 px, the charts at the right edge, and a 1440 x 720 window where the tooltip scrolls with no clipped card. `write_page_proof_fixture` also writes `program_memory.json` for the proof.
+- This phase moves the two List 599 commits (44afcc70ee, 355087649f) off the joint tip, without the Build limits table (List 603).
+
+### L913 — A row with no memory sample shows its Stage word · status: in progress
+
+From bob (11-30, List 913): a Mac, guest or AWS row with no memory sample showed `Used unavailable`.
+
+As built:
+
+- bob's ruling (11-30): a row with no memory sample shows its true run state in the page's current words; with no known state, the memory column is empty. No row cell says unavailable.
+- `unsampledState(row)` in `memory_live.html` gives the memory column text for every row with no sample. It is the row's Stage word, such as `testing` or `building`, or nothing when the Stage is `—`.
+- The row tooltip title shows the run state and duration, such as `running 10s`, in place of `unavailable`.
+- The Mac reading row with no reading yet keeps its tooltip status `Mac reading is old · age unavailable`. bob, 11-30 19:37 EST: nate approved images without a new text, so the old text stays.
+- Tests: `memory_page_proof.mjs` checks the local row with no Stage (empty), the Mac `testing` and `building` rows, the guest `testing` row, the AWS `testing` row, an AWS row with no progress (empty), and no `unavailable` text in the Running table. `test_memory_hover.py` checks the tooltip titles and the Mac reading row.
+
+### L919 — The Moved column is removed · status: in progress
+
+From nate (11-30, I239): "you can remove the moved column - i don't find it useful or necessary at this point".
+
+As built:
+
+- The Running and Waiting tables on the Builds page have no Moved column. The bump mark, its tooltip, its key line and the `--bump` colors are removed.
+- The feed rows carry no `last_move`. `LastMove`, `MoveFields` and `move_fields` are removed from `memory_feed.py`.
+- The service still saves applied moves. The queue order and the bump notices use them.
+- Tests: the Moved asserts in `test_memory_hover.py`, `test_memory_feed.py` and `memory_page_proof.mjs` are absence asserts. A row with a saved move shows no Moved cell, no bump mark and no move time.
+
+### i221 — An AWS run tooltip shows the time on each machine · status: done
+
+From the user, 2026-11-30 (List 875), via builds: when AWS takes back a spot machine, the run tooltip says so and shows the time on each machine.
+
+- `remote_use` reads `lost_boxes` (attempt, launch, end, AWS end, kept modules) from the run record (aws-l875) and gives the page one `LostMachine` per lost machine.
+- The run tooltip shows one `Machine N` line per machine with its run time, the wait for a new machine and the total. The tooltip lines do not wrap.
+- The `Targets` line (was `Named targets`) shows the Machine column icons.
+- Tests: `test_remote_use`, `test_cloud_gate.CloudRouteTests`, `test_memory_feed` and `test_memory_hover` check the record, the rows and the tooltip text.
+
+### i226 — The taken bar shows taken memory against the cap line · status: done
+
+From nate (List 891, Images 11-30 15:16 EST): "how does this represent a scenario like i just saw where we have taken 20 GiB of a 13.7 GiB cap - how is that overflow figure calculated - graphically with the callout bars to show that it exceeds the cap line". He approved mockup c19107de9beb at 15:22 EST.
+
+As built:
+
+- A taken bar sits under the Memory bar, above the queue cap brace. Its width is taken memory on the Memory bar scale. Taken is Builds plus the full build reserve.
+- The part inside the cap is a light cap-colored fill with the label "X taken".
+- When taken passes the cap, the part past the cap is a hatched cap-colored callout with the label "Z over cap". Z is the uncovered build reserve, so X − cap = Z.
+- A dashed cap line runs from the bar to the cap brace end. The bar and the cap line hide when the reading has no cap.
+- A label that does not fit its part moves to the right of the part.
+- The Memory head no longer shows "Queue cap N GiB", and the Running head no longer shows "X of Y GiB taken". The cap shows once, on the cap brace.
+- The tooltip key is `taken`; its rows are the same as before.
+- Tests: `test_memory_hover` (the taken bar elements are present and the old head texts are absent; the bar numbers and the over-cap class match the tooltip in the seeded readings), `memory_page_proof.mjs` (the over-cap part starts at the cap line and is in the cap color, the bar passes the cap line only when over the cap, no cap brace or cap line without a cap).
+
+### L898 — A run that only tests shows no Changes line · status: in progress
+
+From nate (List 898, producer bob), via builds 12-01 09:40 EST: "what i want is for this to not include the changes no branch if there are no changes and it is just testing / if a run - such as a merge - does change a branch then you can include this row".
+
+- `StepNames.changes` returns empty text for a job with no `changes.<step>` key. The key `changes.default=no branch` is removed from `config/build_steps.conf`.
+- The row tooltip shows the Changes line only when the text is not empty. A gate job keeps its Work line, because each gate job still carries a `changes` value.
+- integrate and promote keep their branch line.
+- Tests: `test_memory_feed` (test-only jobs have empty changes text), `test_memory_hover` (a test-only gate row shows Work and no Changes line; an integrate row shows its branch). `builds_page_real_rows.json` has the empty text.
+
+### L1076 — Kill moves to the end of the row and its tip names the pid · status: done
+
+From nate (List 1076, producer bob), via builds 12-01 EST: "the kill button should go to the end - the pid should be removed - if you hover on the kill button it should show the pid along with the kill this run and … copy icon next to it". nate approved mockup 886599bd85e6 at 12:55 EST, with the Waiting table addition.
+
+- The Pid column is removed from both tables. A `kill` column is the last column, after the row action.
+- The Kill cell keeps `data-kill-ref` and the "Kill is not available for this run yet" title. It carries `data-pid` when the run has a recorded pid.
+- Hover or focus on Kill shows the `#kill-tip` tooltip: "Kill this run", then "PID <pid>" and a copy button. The copy button writes the pid to the clipboard and shows "PID copied".
+- Addition: a waiting row tooltip shows a PID line when the waiter has a recorded pid.
+- Tests: `test_memory_hover` (column order, the kill cell pid, the waiting PID line), `memory_page_proof.mjs` (headers without Pid, the Kill tip text, the action column before Kill).

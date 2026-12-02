@@ -22,7 +22,7 @@ from typing import TYPE_CHECKING
 ROOT = Path(__file__).resolve().parents[2]
 from scripts.lib import process_group
 from scripts.maintenance.schedule import ScheduleBusy, locked_history, schedule_directory
-from scripts.maintenance.settings import Part, Schedule, settings
+from scripts.maintenance.settings import InvalidPartSchedule, Part, Schedule, settings
 
 
 class Outcome(str, Enum):
@@ -41,10 +41,23 @@ class PartResult:
     output: str = ""
 
 
+def _record_stop(part: Part, cadence: Schedule, deadline: float, started: float, work: str) -> None:
+    """Name the limit that bounded the part: its own limit, or the job limit when that ends first."""
+    from scripts.lib import limit_stops
+
+    if cadence.timeout_seconds <= deadline - started:
+        limit_stops.record(limit_stops.ConfigLimit("agent_notes", f"parts.{part.value}.timeout_seconds"),
+                           cadence.timeout_seconds, work)
+    else:
+        limit_stops.record(limit_stops.ConfigLimit("agent_notes", "job.timeout_seconds"),
+                           settings().job.timeout_seconds, work)
+
+
 def run_part(part: Part, cadence: Schedule, deadline: float) -> PartResult:
     started = time.monotonic()
     remaining = min(cadence.timeout_seconds, deadline - started)
     if remaining <= 0:
+        _record_stop(part, cadence, deadline, started, f"agent-notes part {part.value} not started")
         return PartResult(part, Outcome.TIMED_OUT, 0, 124)
     command = [str(ROOT / "scripts/lib/py"), str(Path(__file__).resolve()), "--part", part.value]
     try:
@@ -58,6 +71,7 @@ def run_part(part: Part, cadence: Schedule, deadline: float) -> PartResult:
                 except ProcessLookupError:
                     pass
                 output, _ = child.communicate()
+                _record_stop(part, cadence, deadline, started, f"agent-notes part {part.value} ended")
                 return PartResult(part, Outcome.TIMED_OUT, time.monotonic() - started, 124, output)
             return PartResult(part, Outcome.SUCCESS if child.returncode == 0 else Outcome.FAILED,
                               time.monotonic() - started, child.returncode, output)
@@ -71,29 +85,37 @@ def run_job() -> list[PartResult]:
         if isinstance(history, ScheduleBusy):
             return [PartResult(part, Outcome.NOT_DUE, 0, 0, "another pass is running") for part in Part]
         deadline = time.monotonic() + config.job.timeout_seconds
-        due = {part for part in Part if history.is_due(part.value, config.parts[part].interval_seconds, time.time())}
+        now = time.time()
+        due: dict[Part, Schedule] = {}
         results: dict[Part, PartResult] = {}
+        for part, cadence in config.parts.items():
+            if isinstance(cadence, InvalidPartSchedule):
+                results[part] = PartResult(part, Outcome.FAILED, 0, 1, cadence.reason)
+            elif history.is_due(part.value, cadence.interval_seconds, now):
+                due[part] = cadence
 
         def record(result: PartResult) -> None:
             results[result.part] = result
             if result.outcome is Outcome.SUCCESS:
                 history.record(result.part.value, time.time())
 
-        # Quota and the pacer read completed notes; the vault follows all writers.
+        # Quota and the pacer read completed notes. The vault parts follow the writers.
+        vault_parts = (Part.VAULT, Part.VAULT_SAVE)
         with ThreadPoolExecutor(max_workers=len(Part)) as pool:
-            tasks = {part: pool.submit(run_part, part, config.parts[part], deadline)
-                     for part in Part if part in due and part not in (Part.QUOTA, Part.PACER, Part.VAULT)}
+            tasks = {part: pool.submit(run_part, part, cadence, deadline)
+                     for part, cadence in due.items() if part not in (Part.QUOTA, Part.PACER, *vault_parts)}
             def after_notes(part: Part) -> PartResult:
                 if Part.NOTES in tasks:
                     _ = tasks[Part.NOTES].result()
-                return run_part(part, config.parts[part], deadline)
+                return run_part(part, due[part], deadline)
             for part in (Part.QUOTA, Part.PACER):
                 if part in due:
                     tasks[part] = pool.submit(after_notes, part)
             for task in as_completed(tasks.values()):
                 record(task.result())
-        if Part.VAULT in due:
-            record(run_part(Part.VAULT, config.parts[Part.VAULT], deadline))
+        for part in vault_parts:
+            if part in due:
+                record(run_part(part, due[part], deadline))
         return [results.get(part, PartResult(part, Outcome.NOT_DUE, 0, 0)) for part in Part]
 
 
@@ -103,7 +125,10 @@ def run_now(part: Part) -> PartResult:
     with locked_history(schedule_directory("job"), wait=True) as history:
         if isinstance(history, ScheduleBusy):
             return PartResult(part, Outcome.NOT_DUE, 0, 0, "another pass is running")
-        result = run_part(part, config.parts[part], time.monotonic() + config.job.timeout_seconds)
+        cadence = config.parts[part]
+        if isinstance(cadence, InvalidPartSchedule):
+            return PartResult(part, Outcome.FAILED, 0, 1, cadence.reason)
+        result = run_part(part, cadence, time.monotonic() + config.job.timeout_seconds)
         if result.outcome is Outcome.SUCCESS:
             history.record(part.value, time.time())
         return result
@@ -127,6 +152,23 @@ def _perform(part: Part) -> int:
         if part is Part.NOTES:
             for line in agent_notes.update(include_warnings=False):
                 print(line)
+            from scripts.accounts import account_faults, accounts, role_activity
+            # The notes are written. Any other error fails this part with its traceback, so a defect shows.
+            now = datetime.now(timezone.utc)
+            try:
+                reading = accounts.read_status(source=accounts.StoredUsageOnly())
+                role_activity.sample(reading, now)
+            except (OSError, ValueError) as error:
+                print(f"role activity: {' '.join(str(error).split())}")
+            else:
+                from scripts.agents import remote
+                # The List lives on natedev, so only natedev files fault bugs.
+                if remote.this_machine() == "natedev":
+                    try:
+                        for line in account_faults.run(reading.notes, reading.hand_steps, now, reading.zone):
+                            print(line)
+                    except (OSError, ValueError) as error:
+                        print(f"account faults: {' '.join(str(error).split())}")
         elif part is Part.QUOTA:
             from scripts.accounts import accounts
             from scripts.lib import live_settings, mac_wake
@@ -141,9 +183,13 @@ def _perform(part: Part) -> int:
             reports = saved.reports if isinstance(saved, usage_store.RecentTimerUsage) else []
             observed = saved.observed_at if isinstance(saved, usage_store.RecentTimerUsage) else now
             readings = quota_alert.codex_alert_pass(workers, reports, observed)
-            for line in [*agent_notes.watch_usage(reports, selection, workers, readings),
+            from scripts.agents import stop_resume
+            # An automatic move from this part runs in its own systemd unit, so the part time limit never ends it.
+            with stop_resume.detached_moves():
+                lines = [*agent_notes.watch_usage(reports, selection, workers, readings),
                          *quota_alert.alert(list(note_file.read_notes()), selection=selection, codex_readings=readings),
-                         *live_settings.publish_waiting(), *mac_wake.start()]:
+                         *live_settings.publish_waiting(), *mac_wake.start()]
+            for line in lines:
                 print(line)
         else:
             agent_notes.mark_tier(codex_pacer.tick(list(note_file.read_notes())))
@@ -175,6 +221,13 @@ def _perform(part: Part) -> int:
     elif part is Part.PRUNE:
         from scripts.production.prune_phase_notes import main
         return main()
+    elif part is Part.FOLDER_SIZE:
+        from scripts.maintenance import folder_size
+        folder_size.run()
+    elif part is Part.VAULT_SAVE:
+        from scripts.maintenance.vault_save import main
+
+        return main([])
     else:
         from scripts.maintenance import vault_commit
         vault = Path.home() / "rust/hanadocs"

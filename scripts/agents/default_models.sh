@@ -4,7 +4,6 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 source "$SCRIPT_DIR/models_config.sh"
-# Every edit below publishes through models_registry_store; no separate writer.
 
 # Unique skill names (the functions in [assignments]), sorted.
 list_skills() {
@@ -86,11 +85,12 @@ Examples:
   default_models.sh $ex_fn fast   # codex speed tier for one function
   default_models.sh $ex_row inherit   # the row follows its function's tier
 
-Functions/subtasks come from [assignments] and [<function>.<family>] in
-config/models.conf; model words from [<family>.families], slugs and efforts
-from [<family>.agents]. Codex words take the newest visible cached version
-with a known effort row; unresolved words show their reason in function status.
-Claude words stay CLI aliases that Claude resolves at launch.
+Functions come from [assignments] in config/models.conf.
+CLI subtasks come from config/cli.conf. Other subtasks come from [<function>.<family>].
+[<family>.families] lists model words. [<family>.agents] lists slugs and efforts.
+Codex words select the newest visible cached version with an effort row.
+Function status gives the reason when a word cannot resolve.
+Claude resolves its model words at launch.
 EOF
 }
 
@@ -146,7 +146,11 @@ set_tier() {
     fi
     fn="${scope%%.*}"
     [[ "$scope" == *.* ]] && subtask="${scope#*.}"
-    if [[ "$tier" != "inherit" ]]; then
+    if [[ "$fn" == cli && "$tier" != inherit ]]; then
+        echo "# set cli service tier=$tier for ${subtask:-all CLI tasks} — $(tier_liveness "$fn" "$subtask")"
+    elif [[ "$fn" == cli && -n "$subtask" ]]; then
+        echo "# cleared $scope's tier — it follows $(codex_config_note)"
+    elif [[ "$tier" != "inherit" ]]; then
         echo "# set [$fn.options] codex_service_tier${subtask:+.$subtask}=$tier — $(tier_liveness "$fn" "$subtask")"
     elif [[ -z "$subtask" ]]; then
         echo "# cleared $fn's codex tier — its codex rows follow $(codex_config_note)"
@@ -212,10 +216,12 @@ elif [[ "$#" -eq 2 ]]; then
     elif [[ "$1" == *.* ]]; then
         agents_set_row "$1" "$2"
         fn="${1%%.*}"
+        row="[$fn.$AGENT_ROW_FAMILY] $1"
+        [[ "$fn" != cli ]] || row="cli.${1#*.}.$AGENT_ROW_FAMILY.model"
         if [[ "$AGENT_ROW_ACTIVE" == "yes" ]]; then
-            echo "# updated [$fn.$AGENT_ROW_FAMILY] $1 — live"
+            echo "# updated $row — live"
         else
-            echo "# updated [$fn.$AGENT_ROW_FAMILY] $1 — dormant:" \
+            echo "# updated $row — dormant:" \
                 "$1 runs on $AGENT_ROW_ACTIVE_FAMILY. Make it live with:" \
                 "default_models.sh $fn $AGENT_ROW_FAMILY"
         fi

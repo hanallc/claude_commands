@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone, tzinfo
 import io
 import json
@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Self, TypedDict, cast, override
 
 from scripts.build_hold.owning_session import NoOwningSession
 from scripts.lib import process_start as process_identity
+from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE
 from scripts.production import staff
 from scripts.production.staff_test_support import fixture_member, isolated_staff_file
 
@@ -69,6 +70,23 @@ class HoldNotification(TypedDict):
     text: str
 
 
+class TargetWatcherTests(unittest.TestCase):
+    def test_watchers_forward_the_private_configuration_folder(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        paths = mac_test.StatePaths(root / "state", "linux", registry_selected=True)
+        environment = {"CONF_DIR": str(root / "config"), "HOME": str(root), "PATH": os.defpath}
+        with (mock.patch.dict(os.environ, environment, clear=True),
+              mock.patch.object(mac_test, "lock_if_available", return_value=nullcontext(True)),
+              mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as run):
+            mac_test.start_watcher(paths)
+            mac_test.start_claim_watcher(paths)
+        self.assertEqual(run.call_count, 2)
+        for call in run.call_args_list:
+            command = cast(list[str], call.args[0])
+            self.assertIn(f"CONF_DIR={environment['CONF_DIR']}", command)
+            self.assertEqual(command[-2:], ["--target", "linux"])
+
+
 class IsolatedTargetState(unittest.TestCase):
     """Use temporary records and synchronous command boundaries."""
 
@@ -95,12 +113,11 @@ class IsolatedTargetState(unittest.TestCase):
             lines.extend((f"kind.{name}=ssh", f"platform.{name}={platform}",
                           f"settings.{name}={settings.name}"))
         lines.extend(("kind.natedev=local", "platform.natedev=linux"))
-        _ = self.config.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        _ = self.config.write_text("\n".join(lines) + "\n" + UNREACHABLE_WAIT_FIXTURE, encoding="utf-8")
         _ = write_config_fixture(self.root / "mac_test.conf", "ci_repo=", template="mac_test")
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
             **config_environment(self.root),
             "HOME": str(self.root),
-            "BUILD_TARGETS_CONFIG": str(self.config),
             "MAC_TEST_CONFIG": str(self.root / "mac.conf"),
             "MAC_TEST_STATE_DIR": str(self.mac_state),
             "BUILD_HOLD_DIR": str(self.root / "holders"),
@@ -231,9 +248,10 @@ class TargetStateTests(IsolatedTargetState):
         _ = write_config_fixture(legacy, "offload=on\nci_repo=", template="mac_test")
         settings = self.root / "mac.conf"
         _ = settings.write_text(settings.read_text().replace("offload=on", "offload=off"), encoding="utf-8")
+        arguments = ["free-now", "--repo-root", str(self.root)]
         with mock.patch.dict(os.environ, {"MAC_TEST_CONFIG": str(legacy)}):
-            selected = self.invoke_mac(["free-now", "--target", "mac"])
-            default = self.invoke_mac(["free-now"])
+            selected = self.invoke_mac([*arguments, "--target", "mac"])
+            default = self.invoke_mac(arguments)
         self.assertEqual((selected.returncode, selected.stdout.strip()), (1, "off"))
         self.assertEqual((default.returncode, default.stdout.strip()), (0, "free"))
 
@@ -384,6 +402,16 @@ class TargetStateTests(IsolatedTargetState):
         for name, active in zip(TARGET_NAMES, (False, True, True), strict=True):
             self.assertEqual(isinstance(eligibility.read_backoff(NOW.timestamp() + 15, name), eligibility.ActiveBackoff), active)
         self.assertEqual(self.snapshot(), before)
+
+    def test_mac_linux_backoff_uses_the_state_path_without_a_registry_entry(self) -> None:
+        target = eligibility.MAC_LINUX_TARGET
+        self.assertNotIn(target, self.config.read_text())
+        now = NOW.timestamp()
+        directory = self.directory(target)
+        with mock.patch.dict(os.environ, {"BUILD_TARGETS_STATE_DIR": str(directory.parent)}):
+            offload.write_backoff(now + 30, target, strict=True)
+            self.assertEqual(float((directory / "unreachable_until").read_text()), now + 30)
+            self.assertIs(eligibility.read_backoff(now, target), eligibility.ACTIVE_BACKOFF)
 
     def test_free_now_uses_only_the_selected_targets_backoff(self) -> None:
         offload.write_backoff(NOW.timestamp() + 30, "linux")

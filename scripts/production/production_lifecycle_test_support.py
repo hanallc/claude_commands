@@ -14,6 +14,7 @@ import tempfile
 import shutil
 import unittest
 from pathlib import Path
+from collections.abc import Callable
 from typing import ClassVar, cast, override
 from unittest import mock
 
@@ -24,9 +25,24 @@ from scripts.production import unit_lookup
 from scripts.production import session_records_test_support
 from scripts.production import tidy_wrapped
 from scripts.production.cli_fixture import invoke_cli
+from scripts.direct import phase_table
+from scripts.lib.process_failure import failure_detail
 
 
 SCRIPT = Path(__file__).with_name("production_lifecycle.py")
+
+
+def phase_table_in_process(command: Callable[..., str]) -> Callable[..., str]:
+    """Run the phase table archive as its CLI does, without a new interpreter for each wrap."""
+    def run(step: str, cwd: Path, *args: str) -> str:
+        if args[1:2] != (str(production_lifecycle.PHASE_TABLE),):
+            return command(step, cwd, *args)
+        result = invoke_cli(phase_table, phase_table.main, list(args[2:]), dict(os.environ), cwd)
+        if result.returncode:
+            raise production_lifecycle.LifecycleStop(
+                step, "failed", f"{' '.join(args)}: {failure_detail(result)}")
+        return result.stdout.strip()
+    return run
 # Only an interpreter can run the showrunners.py stub, so it stays Python and records any call.
 INTERPRETER_STUB = '''import os
 import sys
@@ -59,6 +75,8 @@ cargo-berth)
         exit 4
     fi
     exit 0 ;;
+zsh)
+    if [ "$1" = "$HOME/.claude/scripts/message/notifier.sh" ]; then exec "$@"; fi ;;
 notifier.sh)
     if [ "$1" = remove ]; then rm -rf "$state/notifier/$2"; fi
     exit 0 ;;
@@ -75,7 +93,7 @@ with open(os.environ["TEST_SENT"], "a") as handle:
 
 from scripts.production.staff_test_support import fixture_member, StaffTestCase
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
-from scripts.lib.git_test_support import write_fixture_git_config
+from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lint.memory_test_support import config_environment
 
 class LifecycleFixture(unittest.TestCase):
@@ -174,8 +192,8 @@ class LifecycleFixture(unittest.TestCase):
                          ".claude/scripts/production/showrunners.py",
                          ".claude/scripts/lib/py"):
             self.stub(self.home / relative)
-        self.env = {**os.environ, "HOME": str(self.home), "LIFECYCLE_TEST_STATE": str(self.state),
-                    "GIT_CONFIG_GLOBAL": str(write_fixture_git_config(self.root.parent)), "GIT_CONFIG_NOSYSTEM": "1",
+        self.env = {**fixture_git_environment(self.root.parent), "HOME": str(self.home),
+                    "LIFECYCLE_TEST_STATE": str(self.state), "GIT_CONFIG_SYSTEM": os.devnull,
                     "PATH": str(bin_path) + os.pathsep + os.environ.get("PATH", ""),
                     "CLAUDE_CODE_SESSION_ID": "test-showrunner",
                     "SHOWRUNNER_SESSION": "environment-showrunner",
@@ -227,8 +245,6 @@ class LifecycleFixture(unittest.TestCase):
             f"> **Status: PRODUCTION — {status}.** Example production.",
             "", "## Production Context", "",
             "- **Merge branch:** `production`",
-            f"- **Showrunner checkout:** `{self.checkout}`",
-            "- **Log:** `production.log`",
             "- **User zone:** America/Los_Angeles",
             "- **Updates:** every 15 minutes",
             "- **Push:** git",
@@ -250,7 +266,7 @@ class LifecycleFixture(unittest.TestCase):
         _ = self.git("worktree", "add", "-b", "alpha-branch", str(self.alpha), "production")
         _ = self.git("worktree", "add", "-b", "beta-branch", str(self.beta), "production")
         _ = self.git("push", "origin", "alpha-branch", "beta-branch")
-        with mock.patch.dict(os.environ, self.env):
+        with mock.patch.dict(os.environ, self.env, clear=True):
             for name, worktree in (("alpha", self.alpha), ("beta", self.beta)):
                 _ = unit_config.write(worktree, unit_config.UnitConfig(
                     unit_config.PlanFile(Path(f"docs/plans/{name}.md")), unit_config.NoAppPort(), ()))
@@ -277,7 +293,7 @@ class LifecycleFixture(unittest.TestCase):
 
     def park_fixture_unit(self, name: str, worktree: Path, branch: str) -> None:
         row = next(row for row in staff.find(kind="unit") if row.name == name)
-        with mock.patch.dict(os.environ, self.env):
+        with mock.patch.dict(os.environ, self.env, clear=True):
             _ = unit_config.park(row.id, worktree, unit_config.RetiredSession("2026-10-31", row.id))
             _ = staff.set_worktree(row.id, staff.RemovedWorktree(remote.local_machine(), worktree, staff.ParkedBranch(branch)),
                                    expected=row.worktree)
@@ -285,7 +301,8 @@ class LifecycleFixture(unittest.TestCase):
     def run_lifecycle(self, action: str, *extra: str) -> subprocess.CompletedProcess[str]:
         # Restore import-time state just as a fresh CLI would compute it.
         with mock.patch.object(tidy_wrapped, "STATE_DIR", self.state / "showrunner"), \
-             mock.patch.object(tidy_wrapped, "NOTIFIER_STATE_DIR", self.state / "notifier"):
+             mock.patch.object(tidy_wrapped, "NOTIFIER_STATE_DIR", self.state / "notifier"), \
+             mock.patch.object(production_lifecycle, "command", phase_table_in_process(production_lifecycle.command)):
             return invoke_cli(production_lifecycle, production_lifecycle.main,
                               [action, "--production", "example", *extra],
                               self.env, self.checkout, production_state=True)
@@ -334,9 +351,14 @@ class LifecycleFixture(unittest.TestCase):
     def owner_id(self, production_name: str = "example") -> staff.StaffId:
         return next(row.id for row in staff.find(kind="showrunner") if row.name == production_name)
 
+    def showrunner_doc(self, production_name: str) -> Path:
+        return self.root / f"{production_name}-checkout" / f"{production_name}-production.md"
+
     def showrunner(self, production_name: str, *, live: bool = False) -> None:
         """Publish the private owner and its update timer."""
-        doc = self.root / f"{production_name}-production.md"
+        doc = self.showrunner_doc(production_name)
+        doc.parent.mkdir(exist_ok=True)
+        _ = self.git("init", "-qb", "main", cwd=doc.parent)
         self.write(doc, f"# {production_name}\n")
         owners = [row for row in staff.find(kind="showrunner") if row.name == production_name]
         owner = (staff.set_doc(owners[0].id, staff.LiveDoc(remote.local_machine(), doc)) if owners

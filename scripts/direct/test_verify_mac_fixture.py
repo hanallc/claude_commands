@@ -1,6 +1,8 @@
 """Real verify.sh Mac fixture with disposable tools."""
 from __future__ import annotations
 
+from scripts.lib.process_supervisor import launch as launch_process
+
 import unittest
 import json
 import os
@@ -13,6 +15,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import cast, final
 from unittest import mock
+from scripts.lib.helper_tree_test_support import verify_test_environment
 from scripts.build_hold import build_hold
 from scripts.direct.verify_mac_offload_test_support import TARGETS_WRAPPER
 from scripts.direct.verify_mac_offload_test_support import VerifyMacOffloadFixture, VERIFY as VERIFY, stub_build_tool_path as stub_build_tool_path, processes_carrying
@@ -21,6 +24,27 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS, FixtureHang
 
 @final
 class VerifyMacFixtureTests(VerifyMacOffloadFixture):
+    def test_condition_can_become_true_between_its_check_and_process_exit(self) -> None:
+        with subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read(1)"],
+                              env=verify_test_environment(),
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              text=True) as process:
+            first = True
+
+            def ended() -> bool:
+                nonlocal first
+                if first:
+                    first = False
+                    assert process.stdin is not None
+                    _ = process.stdin.write("x")
+                    process.stdin.flush()
+                    _ = process.wait(timeout=1)
+                    return False
+                return process.poll() is not None
+
+            self.wait_until(ended, "the child exit", (process,))
+            self.assertEqual(process.returncode, 0)
+
     def test_targets_wrapper_interrupted_publication_keeps_complete_state(self) -> None:
         arguments = ["--leave-hook", "hook with spaces \N{SNOWMAN}"]
         publications = (
@@ -98,7 +122,7 @@ class VerifyMacFixtureTests(VerifyMacOffloadFixture):
     def test_exceptional_verify_exit_stops_its_processes_before_the_next_case(self) -> None:
         for failure in (subprocess.TimeoutExpired("verify", 0), FixtureHang("the fixture stopped")):
             with self.subTest(failure=type(failure).__name__):
-                process = subprocess.Popen([sys.executable, "-c", """
+                process = self.enterContext(launch_process([sys.executable, "-c", """
 import subprocess
 from pathlib import Path
 import os
@@ -107,7 +131,7 @@ child = subprocess.Popen(["sleep", "300"])
 print("ready", flush=True)
 wait_for_file(Path(os.environ["TEST_RUNNER_STATE"]) / "exception-release")
 """], cwd=VERIFY.parents[2], env=self.environment, stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE, text=True, start_new_session=True)
+                    stderr=subprocess.PIPE, text=True))
                 assert process.stdout is not None
                 self.assertEqual(process.stdout.readline(), "ready\n")
                 communicate = process.communicate

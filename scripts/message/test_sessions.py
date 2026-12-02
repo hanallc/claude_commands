@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import socket
@@ -12,7 +13,8 @@ import time
 import unittest
 from pathlib import Path
 from dataclasses import replace
-from collections.abc import Iterator
+from collections.abc import Callable, Generator, Iterator
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from typing import cast, override
 from unittest import mock
 
@@ -24,14 +26,29 @@ from scripts.message import sessions, session_records
 from scripts.message import process_identity
 from scripts.message.relay_identity import SavedRelaySender, read_relay_sender, relay_session_name
 from scripts.message.relay_test_support import write_relay_record
-from scripts.message.recipient_test_support import staff_child_command
+from scripts.message.recipient_test_support import run_staff_children, staff_child_command
 from scripts.production import staff
+from scripts.production.staff_test_support import StaffTestCase, fixture_member, fixture_runtime_id
 
 
 SCRIPT = Path(__file__).with_name("sessions.py")
 STAT_WITH_TRUNCATED_PROCESS_NAME = b"4242 (with ) spaces \xc3) " + b" ".join(
     [b"S", *[b"0"] * 18, b"8675309", b"unused"]
 )
+
+
+@contextmanager
+def patch_registry_read(record: Path, read_record: Callable[[], str]) -> Generator[None]:
+    """Replace reads of one registry record."""
+    original = Path.read_text
+
+    def read(path: Path, encoding: str | None = None, errors: str | None = None) -> str:
+        if path == record:
+            return read_record()
+        return original(path, encoding=encoding, errors=errors)
+
+    with mock.patch.object(Path, "read_text", read):
+        yield
 
 
 class SessionLookupTests(ShutdownTestCase):
@@ -87,6 +104,12 @@ class SessionLookupTests(ShutdownTestCase):
             capture_output=True, text=True, check=False,
         )
 
+    def run_clis(self, *calls: tuple[str, ...]) -> list[subprocess.CompletedProcess[str]]:
+        """Run each sessions.py call as run_cli does, from one interpreter start."""
+        return run_staff_children(SCRIPT, list(self.members.values()), calls,
+                                  {**os.environ, "NOTIFIER_SESSIONS_DIR": str(self.sessions)},
+                                  preload=("scripts.message.send",))
+
     def test_transcript_lookup_keeps_account_paths_and_newest_mtime(self) -> None:
         projects = self.root / ".claude/projects"
         older = projects / "older/saved.jsonl"
@@ -116,13 +139,15 @@ class SessionLookupTests(ShutdownTestCase):
         self.assertEqual(observed.pids, (os.getpid(), os.getpid()))
         self.assertEqual(absent, sessions.SessionProcesses(()))
 
-    def test_unreadable_record_does_not_change_a_session_answer(self) -> None:
+    def test_unreadable_record_keeps_a_positive_match_but_cannot_prove_absence(self) -> None:
         self.record("live.json", session_id="attached")
-        _ = (self.sessions / "broken.json").write_text("{broken")
+        path = self.sessions / "broken.json"
+        _ = path.write_text("{broken")
+        unknown = sessions.SessionLivenessUnknown(f"session registry unreadable: {path}")
         with mock.patch.dict(os.environ, {"NOTIFIER_SESSIONS_DIR": str(self.sessions)}):
-            self.assertEqual(sessions.session_processes("attached"), sessions.SessionProcesses((os.getpid(),)))
+            self.assertEqual(sessions.session_processes("attached"), unknown)
             self.assertEqual(sessions.session_liveness("attached"), sessions.LiveSessionProcess(os.getpid()))
-            self.assertEqual(sessions.session_liveness("absent"), sessions.SessionNotLive())
+            self.assertEqual(sessions.session_liveness("absent"), unknown)
 
     def test_remote_control_reads_present_missing_empty_and_unreadable_fields(self) -> None:
         self.record(f"{os.getpid()}.json")
@@ -147,13 +172,16 @@ class SessionLookupTests(ShutdownTestCase):
 
     def test_live_name_session_id_and_pid_lookup(self) -> None:
         self.record("one.json", name="showrunner", session_id="sid-123")
-        self.assertEqual(self.run_cli("socket", "showrunner").stdout.strip(), str(self.socket_path))
-        self.assertEqual(self.run_cli("socket", "session:sid-123").stdout.strip(), str(self.socket_path))
+        socket_name, socket_id, address_name, address_id, id_name, id_pid = self.run_clis(
+            ("socket", "showrunner"), ("socket", "session:sid-123"), ("address", "showrunner"),
+            ("address", "session:sid-123"), ("id", "showrunner"), ("id", str(os.getpid())))
+        self.assertEqual(socket_name.stdout.strip(), str(self.socket_path))
+        self.assertEqual(socket_id.stdout.strip(), str(self.socket_path))
         # The address is what `SendMessage` takes: this machine's session, by its socket.
-        self.assertEqual(self.run_cli("address", "showrunner").stdout, f"uds:{self.socket_path}\n")
-        self.assertEqual(self.run_cli("address", "session:sid-123").stdout, f"uds:{self.socket_path}\n")
-        self.assertEqual(self.run_cli("id", "showrunner").stdout.strip(), "sid-123")
-        self.assertEqual(self.run_cli("id", str(os.getpid())).stdout.strip(), "sid-123")
+        self.assertEqual(address_name.stdout, f"uds:{self.socket_path}\n")
+        self.assertEqual(address_id.stdout, f"uds:{self.socket_path}\n")
+        self.assertEqual(id_name.stdout.strip(), "sid-123")
+        self.assertEqual(id_pid.stdout.strip(), "sid-123")
         data = cast(dict[str, object], json.loads((self.sessions / "one.json").read_text()))
         data["name"] = "registry label"
         data["formerNames"] = ["former label"]
@@ -163,15 +191,18 @@ class SessionLookupTests(ShutdownTestCase):
                                                current_session=staff.StaffId("sid-123"))}
         with mock.patch.dict(os.environ, {"NOTIFIER_SESSIONS_DIR": str(self.sessions)}):
             live = sessions.live_sessions()
-        for target, expected in (("showrunner", "sid-123"), ("showrunner-unit", "sid-123"),
-                                 ("registry label", ""), ("former label", ""), ("unknown-recipient", ""),
-                                 ("session:sid-123", "sid-123"), (f"uds:{self.socket_path}", "sid-123")):
+        targets = (("showrunner", "sid-123"), ("showrunner-unit", "sid-123"), ("registry label", ""),
+                   ("former label", ""), ("unknown-recipient", ""), ("session:sid-123", "sid-123"),
+                   (f"uds:{self.socket_path}", "sid-123"))
+        commands = (("socket", str(self.socket_path)), ("address", f"uds:{self.socket_path}"), ("id", "sid-123"))
+        calls = [(command, target) for target, _ in targets for command, _ in commands]
+        results = dict(zip(calls, self.run_clis(*calls), strict=True))
+        for target, expected in targets:
             with self.subTest(target=target):
                 found = sessions.addressed(target, live)
                 self.assertEqual(found["sessionId"] if found is not None else "", expected)
-                for command, value in (("socket", str(self.socket_path)), ("address", f"uds:{self.socket_path}"),
-                                       ("id", "sid-123")):
-                    result = self.run_cli(command, target)
+                for command, value in commands:
+                    result = results[command, target]
                     self.assertEqual((result.returncode, result.stdout), (0, value + "\n") if expected else (1, ""))
                     self.assertEqual(result.stderr, "" if expected else f"sessions: no live session for {target!r}\n")
 
@@ -209,12 +240,14 @@ class SessionLookupTests(ShutdownTestCase):
         record["name"] = relay_session_name("natedev")
         record["formerNames"] = ["natedev"]
         _ = path.write_text(json.dumps(record))
-        for name in ("natedev", "session:sid-real"):
+        names = ("natedev", "session:sid-real")
+        *addresses, by_id, by_new_name = self.run_clis(*(("address", name) for name in names), ("id", "natedev"),
+                                                      ("address", record["name"]))
+        for name, result in zip(names, addresses, strict=True):
             with self.subTest(name=name):
-                result = self.run_cli("address", name)
                 self.assertEqual((result.returncode, result.stdout), (0, f"uds:{self.socket_path}\n"))
-        self.assertEqual(self.run_cli("id", "natedev").stdout, "sid-real\n")
-        self.assertEqual(self.run_cli("address", record["name"]).returncode, 1)
+        self.assertEqual(by_id.stdout, "sid-real\n")
+        self.assertEqual(by_new_name.returncode, 1)
         with mock.patch.dict(os.environ, {"NOTIFIER_SESSIONS_DIR": str(self.sessions)}):
             live = sessions.live_sessions()
         self.assertEqual(sessions.addressed("natedev", live), record)
@@ -283,8 +316,7 @@ class SessionLookupTests(ShutdownTestCase):
     def test_dead_pid_and_missing_socket_return_absent(self) -> None:
         self.record("dead.json", pid=2**29 + os.getpid())
         self.record("missing-socket.json", socket_path=self.root / "absent.sock")
-        for args in (("socket", "agent"), ("address", "agent"), ("id", "agent")):
-            result = self.run_cli(*args)
+        for result in self.run_clis(("socket", "agent"), ("address", "agent"), ("id", "agent")):
             self.assertEqual(
                 (result.returncode, result.stdout, result.stderr), (1, "", "sessions: no live session for 'agent'\n")
             )
@@ -441,21 +473,16 @@ class SessionLookupTests(ShutdownTestCase):
     def test_missing_registry_returns_unknown(self) -> None:
         self.sessions.rmdir()
         result = self.run_cli("socket", "session:missing")
-        self.assertEqual((result.returncode, result.stdout), (3, ""))
-        self.assertEqual(len(result.stderr.splitlines()), 1)
+        self.assertEqual((result.returncode, result.stdout, result.stderr),
+                         (3, "", "sessions: one or more registry files could not be read\n"))
 
     def test_registry_that_cannot_be_listed_returns_unknown(self) -> None:
-        self.sessions.chmod(0)
-        self.addCleanup(self.sessions.chmod, 0o700)
-        try:
-            _ = list(self.sessions.iterdir())
-        except PermissionError:
-            pass
-        else:
-            self.skipTest("current user can list a mode-zero directory")
-        result = self.run_cli("socket", "session:missing")
-        self.assertEqual((result.returncode, result.stdout), (3, ""))
-        self.assertEqual(len(result.stderr.splitlines()), 1)
+        with (mock.patch.dict(os.environ, {"NOTIFIER_SESSIONS_DIR": str(self.sessions)}),
+              mock.patch.object(Path, "iterdir", side_effect=PermissionError(self.sessions)),
+              redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors):
+            code = sessions.main([str(SCRIPT), "socket", "session:missing"])
+        self.assertEqual((code, output.getvalue()), (3, ""))
+        self.assertEqual(errors.getvalue(), "sessions: one or more registry files could not be read\n")
 
     def test_corrupt_registry_record_returns_unknown(self) -> None:
         _ = (self.sessions / "broken.json").write_text("{")
@@ -470,8 +497,8 @@ class SessionLookupTests(ShutdownTestCase):
         self.assertEqual((result.returncode, result.stdout.strip()), (0, str(self.socket_path)))
 
     def test_usage_errors(self) -> None:
-        for args in ((), ("socket",), ("address",), ("id",), ("unknown", "agent")):
-            self.assertEqual(self.run_cli(*args).returncode, 2)
+        for result in self.run_clis((), ("socket",), ("address",), ("id",), ("unknown", "agent")):
+            self.assertEqual(result.returncode, 2)
 
     def test_registry_read_reports_directory_failure_instead_of_empty_success(self) -> None:
         original = Path.iterdir
@@ -489,14 +516,14 @@ class SessionLookupTests(ShutdownTestCase):
 
     def test_registry_file_removed_after_listing_is_absent_not_unreadable(self) -> None:
         self.record("vanished.json")
-        original = Path.read_text
-        def read(path: Path) -> str:
-            if path == self.sessions / "vanished.json":
-                path.unlink(missing_ok=True)
-                raise FileNotFoundError(path)
-            return original(path)
+        path = self.sessions / "vanished.json"
+
+        def vanish() -> str:
+            path.unlink(missing_ok=True)
+            raise FileNotFoundError(path)
+
         with (mock.patch.dict(os.environ, {"NOTIFIER_SESSIONS_DIR": str(self.sessions)}),
-              mock.patch.object(Path, "read_text", read)):
+              patch_registry_read(path, vanish)):
             registry = sessions.read_registry()
             self.assertEqual(registry, sessions.RegistryRead((), ()))
             self.record("vanished.json")
@@ -509,7 +536,8 @@ class SessionLookupTests(ShutdownTestCase):
         path = self.sessions / "rewriting.json"
         valid = path.read_text()
         for direct in (True, False):
-            with self.subTest(direct=direct), mock.patch.object(Path, "read_text", side_effect=["{", valid]) as read:
+            read = mock.Mock(side_effect=["{", valid])
+            with self.subTest(direct=direct), patch_registry_read(path, read):
                 with mock.patch.dict(os.environ, {"NOTIFIER_SESSIONS_DIR": str(self.sessions)}):
                     if direct:
                         result = sessions.read_session(path)
@@ -522,9 +550,10 @@ class SessionLookupTests(ShutdownTestCase):
 
     def test_persistently_unreadable_registry_read_uses_the_configured_rereads(self) -> None:
         policy = sessions.retry_policy()
-        with mock.patch.object(Path, "read_text", side_effect=PermissionError("denied")) as read, \
-             mock.patch.object(time, "sleep") as sleep:
-            self.assertEqual(sessions.read_session(self.sessions / "bad.json"), sessions.UnreadableSessionRecord.FOUND)
+        path = self.sessions / "bad.json"
+        read = mock.Mock(side_effect=PermissionError("denied"))
+        with patch_registry_read(path, read), mock.patch.object(time, "sleep") as sleep:
+            self.assertEqual(sessions.read_session(path), sessions.UnreadableSessionRecord.FOUND)
         self.assertEqual(read.call_count, policy.registry_reads)
         self.assertEqual(sleep.call_args_list, [mock.call(policy.registry_delay_seconds)] * (policy.registry_reads - 1))
 
@@ -535,13 +564,16 @@ class SessionLookupTests(ShutdownTestCase):
             for error, expected in ((ProcessLookupError(), ()), (PermissionError(), (path,)), (None, (path,))):
                 with self.subTest(error=error), mock.patch.object(os, "kill", side_effect=error):
                     self.assertEqual(sessions.read_registry().unreadable, expected)
-                    self.assertEqual(sessions.session_liveness("stopped"), sessions.SessionNotLive())
+                    liveness = (sessions.SessionLivenessUnknown(f"session registry unreadable: {path}")
+                                if expected else sessions.SessionNotLive())
+                    self.assertEqual(sessions.session_liveness("stopped"), liveness)
 
     def test_record_removed_between_unreadable_read_and_reread_is_dropped(self) -> None:
         path = self.sessions / "4242.json"
         _ = path.write_text("{")
+        read = mock.Mock(side_effect=["{", FileNotFoundError(path)])
         with (mock.patch.dict(os.environ, {"NOTIFIER_SESSIONS_DIR": str(self.sessions)}),
-              mock.patch.object(Path, "read_text", side_effect=["{", FileNotFoundError(path)])):
+              patch_registry_read(path, read)):
             self.assertEqual(sessions.read_registry(), sessions.RegistryRead((), ()))
 
     def test_registry_read_keeps_good_records_and_names_each_bad_record(self) -> None:
@@ -559,6 +591,20 @@ class SessionLookupTests(ShutdownTestCase):
             self.assertEqual(read.entries[0].details.get("cwd"), "/kept-folder")
             self.assertEqual(read.entries[0].details.get("status"), "idle")
             self.assertEqual([item["name"] for item in sessions.live_sessions()], ["kept"])
+
+
+class StaffMemberTargetTests(StaffTestCase):
+    def test_member_target_uses_the_replacement_session_after_a_staff_rename(self) -> None:
+        runner = fixture_member("showrunner", name="runner")
+        unit = fixture_member("unit", name="director", parent=runner.id)
+        target = "session:" + unit.id
+        self.assertEqual(sessions.member_target(target), "session:" + unit.current_session)
+
+        _ = staff.rename(unit.id, "renamed-director")
+        replacement = staff.native_id(fixture_runtime_id("replacement-director"))
+        _ = staff.update_current_session(unit.current_session, replacement)
+
+        self.assertEqual(sessions.member_target(target), "session:" + replacement)
 
 
 class ProcessStartTests(ShutdownTestCase):

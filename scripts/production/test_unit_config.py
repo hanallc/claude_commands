@@ -18,6 +18,7 @@ from scripts.lib import atomic_file, conf, git_exclude
 from scripts.lib.checkout_test_support import write_python_tool
 from scripts.lib.git_exclude import ExcludeRefused
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import staff, unit_config as config
 from scripts.production.staff_test_support import StaffTestCase, fixture_member
 from scripts.agents import remote
@@ -28,6 +29,16 @@ from scripts.production.unit_config_format_test_support import (
 
 
 class UnitPortSelectionTests(StaffTestCase):
+    def test_default_port_refuses_a_reversed_range(self) -> None:
+        atomic_file.write_text_atomic(self.root / "Cargo.toml", '[package]\nname = "hana"\n')
+        settings = self.root / "production.conf"
+        _ = write_config_fixture(settings, "unit_port_first=15789\nunit_port_last=15720\n")
+        settings_read = conf.read(settings)
+        with patch.object(conf, "read", return_value=settings_read):
+            with self.assertRaises(config.ConfigRefused) as refused:
+                _ = config.default_port(self.root, config.NoAppPort())
+        self.assertEqual(str(refused.exception), "unit_port_first (15789) must be at most unit_port_last (15720)")
+
     def test_port_range_excludes_recorded_reserved_and_bound_ports(self) -> None:
         atomic_file.write_text_atomic(self.root / "Cargo.toml", '[package]\nname = "hana"\n')
         peer = self.root / "peer"
@@ -40,9 +51,9 @@ class UnitPortSelectionTests(StaffTestCase):
                 held.bind(("127.0.0.1", 0))
                 number = cast(tuple[str, int], held.getsockname())[1]
                 settings = self.root / "production.conf"
-                atomic_file.write_text_atomic(settings, f"# whole: 1..\nunit_port_first={number}\n# whole: 1..\nunit_port_last={number}\n"
-                    + f"# whole: 1..\nmac_run_port={number if cause == 'mac' else 1}\n"
-                    + f"# whole: 1..\nsmoke_port={number if cause == 'smoke' else 2}\n")
+                _ = write_config_fixture(settings, f"unit_port_first={number}\nunit_port_last={number}\n"
+                    + f"mac_run_port={number if cause == 'mac' else 1}\n"
+                    + f"smoke_port={number if cause == 'smoke' else 2}\n")
                 atomic_file.write_text_atomic(peer / ".unit.toml", 'plan = "plan.md"\nresponsibilities = []\n'
                     + (f"port = {number}\n" if cause == "recorded" else ""))
                 if cause not in ("bound", "full"):
@@ -653,7 +664,7 @@ os.execv(""" + repr(binary) + """, [""" + repr(binary) + """, *sys.argv[1:]])
         with self.assertRaises(config.ConfigRefused):
             _ = config.read(self.worktree)
 
-    def test_park_restore_and_discard_keep_retirement_facts_until_the_last_step(self) -> None:
+    def test_park_and_discard_keep_retirement_facts_until_the_last_step(self) -> None:
         for staff_file, directory in (("", self.home / ".local/state/staff/units"),
                                       (str(self.root / "private/staff.json"), self.root / "private/units")):
             with self.subTest(staff_file=staff_file), patch.dict(os.environ, {"STAFF_FILE": staff_file}):
@@ -671,16 +682,10 @@ os.execv(""" + repr(binary) + """, [""" + repr(binary) + """, *sys.argv[1:]])
         self.assertEqual(config.place(self.unit, self.worktree), config.Both(self.source, self.parked, True))
         self.source.unlink()
         self.assertEqual(config.place(self.unit, self.worktree), config.Parked(self.parked))
-        parked = self.parked.read_bytes(), self.parked.stat().st_mtime_ns
-        config.restore(self.unit, self.worktree)
-        self.assertEqual(config.read(self.worktree), self.config())
-        self.assertEqual((self.parked.read_bytes(), self.parked.stat().st_mtime_ns), parked)
-        self.assertNotIn("retired", tomllib.loads(self.source.read_text()))
         config.discard_parked(self.unit)
         self.assertFalse(self.parked.exists())
         before = self.file_versions()
         config.discard_parked(self.unit)
-        config.restore(self.unit, self.worktree)
         self.assertEqual(self.file_versions(), before)
 
     def test_legacy_retirement_folder_is_ignored_and_not_written(self) -> None:
@@ -705,51 +710,37 @@ os.execv(""" + repr(binary) + """, [""" + repr(binary) + """, *sys.argv[1:]])
             _ = config.park(self.unit, self.worktree, replace(self.retirement(), session_id="another-session"))
         self.assertEqual(self.file_versions(), before)
 
-    def test_missing_copies_refuse_park_and_restore_without_creating_evidence(self) -> None:
-        for operation in (lambda: config.park(self.unit, self.worktree, self.retirement()),
-                          lambda: config.restore(self.unit, self.worktree)):
-            with self.assertRaises(config.ConfigRefused):
-                _ = operation()
-            self.assertFalse(self.source.exists())
-            self.assertFalse(self.parked.exists())
+    def test_missing_copies_refuse_park_without_creating_evidence(self) -> None:
+        with self.assertRaises(config.ConfigRefused):
+            _ = config.park(self.unit, self.worktree, self.retirement())
+        self.assertFalse(self.source.exists())
+        self.assertFalse(self.parked.exists())
 
-    def test_malformed_parked_evidence_is_never_overwritten_or_used_for_restore(self) -> None:
+    def test_malformed_parked_evidence_is_never_overwritten(self) -> None:
         self.park_config()
         _ = self.parked.write_text('[retired]\ndate="unfinished"\n')
         before = self.file_versions()
-        for operation in (lambda: config.park(self.unit, self.worktree, self.retirement()),
-                          lambda: config.restore(self.unit, self.worktree)):
-            with self.assertRaises(config.ConfigRefused) as caught:
-                _ = operation()
-            self.assertIn(str(self.parked), str(caught.exception))
-            self.assertEqual(self.file_versions(), before)
+        with self.assertRaises(config.ConfigRefused) as caught:
+            _ = config.park(self.unit, self.worktree, self.retirement())
+        self.assertIn(str(self.parked), str(caught.exception))
+        self.assertEqual(self.file_versions(), before)
 
-    def test_publication_is_read_back_before_park_or_restore_reports_success(self) -> None:
+    def test_park_checks_the_published_configuration_before_success(self) -> None:
         _ = config.write(self.worktree, self.config())
         real_replace = os.replace
-        for destination in (self.parked, self.source):
-            with self.subTest(destination=destination):
-                if destination == self.source:
-                    self.parked.unlink(missing_ok=True)
-                    _ = config.park(self.unit, self.worktree, self.retirement())
-                    self.source.unlink()
 
-                def corrupt_publication(temporary: Path, path: Path) -> None:
-                    if path == destination:
-                        _ = temporary.write_text(temporary.read_text().replace("8123", "8126"))
-                    real_replace(temporary, path)
+        def corrupt_publication(temporary: Path, path: Path) -> None:
+            if path == self.parked:
+                _ = temporary.write_text(temporary.read_text().replace("8123", "8126"))
+            real_replace(temporary, path)
 
-                with patch.object(atomic_file, "os", SimpleNamespace(**vars(os))) as file_os, patch.object(file_os, "replace", side_effect=corrupt_publication):
-                    with self.assertRaises(config.ConfigRefused) as caught:
-                        if destination == self.parked:
-                            _ = config.park(self.unit, self.worktree, self.retirement())
-                        else:
-                            config.restore(self.unit, self.worktree)
-                self.assertIn(str(destination), str(caught.exception))
-                retained = self.source if destination == self.parked else self.parked
-                self.assertEqual(tomllib.loads(retained.read_text())["port"], 8123)
+        with patch.object(atomic_file, "os", SimpleNamespace(**vars(os))) as file_os, patch.object(file_os, "replace", side_effect=corrupt_publication):
+            with self.assertRaises(config.ConfigRefused) as caught:
+                _ = config.park(self.unit, self.worktree, self.retirement())
+        self.assertIn(str(self.parked), str(caught.exception))
+        self.assertEqual(tomllib.loads(self.source.read_text())["port"], 8123)
 
-    def test_different_copies_refuse_both_operations_and_name_paths_and_first_key(self) -> None:
+    def test_different_copies_refuse_park_and_name_paths_and_first_key(self) -> None:
         self.park_config()
         for key, different in (
             ("plan", replace(self.config(), plan=config.StandbyPlan(), port=config.NoAppPort())),
@@ -759,16 +750,14 @@ os.execv(""" + repr(binary) + """, [""" + repr(binary) + """, *sys.argv[1:]])
             _ = config.write(self.worktree, different)
             self.assertEqual(config.place(self.unit, self.worktree), config.Both(self.source, self.parked, False))
             before = self.file_versions()
-            for operation in (lambda: config.park(self.unit, self.worktree, self.retirement()),
-                              lambda: config.restore(self.unit, self.worktree)):
-                with self.subTest(key=key), self.assertRaises(config.ConfigRefused) as caught:
-                    _ = operation()
-                message = str(caught.exception)
-                self.assertIn(str(self.source), message)
-                self.assertIn(str(self.parked), message)
-                self.assertIn(key, message)
-                self.assertEqual(len(message.splitlines()), 1)
-                self.assertEqual(self.file_versions(), before)
+            with self.subTest(key=key), self.assertRaises(config.ConfigRefused) as caught:
+                _ = config.park(self.unit, self.worktree, self.retirement())
+            message = str(caught.exception)
+            self.assertIn(str(self.source), message)
+            self.assertIn(str(self.parked), message)
+            self.assertIn(key, message)
+            self.assertEqual(len(message.splitlines()), 1)
+            self.assertEqual(self.file_versions(), before)
 
     def test_different_retirement_facts_refuse_without_replacing_the_saved_session(self) -> None:
         self.park_config()
@@ -777,11 +766,10 @@ os.execv(""" + repr(binary) + """, [""" + repr(binary) + """, *sys.argv[1:]])
             _ = config.park(self.unit, self.worktree, replace(self.retirement(), session_id="other-session"))
         self.assertEqual(self.file_versions(), before)
 
-    def test_matching_copies_make_park_and_restore_reruns_noops(self) -> None:
+    def test_matching_copies_make_park_reruns_noops(self) -> None:
         self.park_config()
         before = self.file_versions()
         _ = config.park(self.unit, self.worktree, self.retirement())
-        config.restore(self.unit, self.worktree)
         self.assertEqual(self.file_versions(), before)
 
     def test_park_interrupted_before_or_after_publication_recovers_without_removing_the_source(self) -> None:
@@ -813,32 +801,6 @@ os.execv(""" + repr(binary) + """, [""" + repr(binary) + """, *sys.argv[1:]])
                 self.assertEqual(self.file_versions(), complete)
                 self.assertEqual(list(self.parked.parent.glob(f".{self.parked.name}.*")), [])
 
-    def test_restore_interrupted_before_or_after_publication_keeps_the_parked_facts_and_recovers(self) -> None:
-        self.park_config()
-        saved = self.parked.read_bytes(), self.parked.stat().st_mtime_ns
-        real_replace = os.replace
-        for published in (False, True):
-            with self.subTest(published=published):
-                self.source.unlink(missing_ok=True)
-
-                def interrupt(temporary: Path, destination: Path) -> None:
-                    if destination == self.source:
-                        if published:
-                            real_replace(temporary, destination)
-                        raise OSError("stopped at worktree publication")
-                    real_replace(temporary, destination)
-
-                with patch.object(atomic_file, "os", SimpleNamespace(**vars(os))) as file_os, patch.object(file_os, "replace", side_effect=interrupt):
-                    with self.assertRaisesRegex(OSError, "stopped at worktree publication"):
-                        config.restore(self.unit, self.worktree)
-                self.assertEqual((self.parked.read_bytes(), self.parked.stat().st_mtime_ns), saved)
-                self.assertEqual(self.source.exists(), published)
-                if published:
-                    self.assertEqual(config.read(self.worktree), self.config())
-                config.restore(self.unit, self.worktree)
-                complete = self.file_versions()
-                config.restore(self.unit, self.worktree)
-                self.assertEqual(self.file_versions(), complete)
 
     def test_discard_interrupted_before_unlink_preserves_facts_and_retry_removes_only_parked_file(self) -> None:
         self.park_config()
@@ -861,7 +823,7 @@ os.execv(""" + repr(binary) + """, [""" + repr(binary) + """, *sys.argv[1:]])
         config.discard_parked(self.unit)
         self.assertEqual(self.file_versions(), complete)
 
-    def test_discard_interrupted_after_unlink_leaves_restored_config_and_safe_rerun(self) -> None:
+    def test_discard_interrupted_after_unlink_leaves_live_config_and_safe_rerun(self) -> None:
         self.park_config()
         source = self.source.read_bytes(), self.source.stat().st_mtime_ns
         with patch.object(atomic_file, "sync_folder", side_effect=OSError("stopped after parked unlink")):
@@ -869,7 +831,6 @@ os.execv(""" + repr(binary) + """, [""" + repr(binary) + """, *sys.argv[1:]])
                 config.discard_parked(self.unit)
         self.assertFalse(self.parked.exists())
         config.discard_parked(self.unit)
-        config.restore(self.unit, self.worktree)
         self.assertEqual((self.source.read_bytes(), self.source.stat().st_mtime_ns), source)
 
     def test_interrupted_replacement_keeps_the_old_whole_config_until_retry(self) -> None:
@@ -891,7 +852,7 @@ os.execv(""" + repr(binary) + """, [""" + repr(binary) + """, *sys.argv[1:]])
         self.assertEqual(config.read(self.worktree), self.config())
         self.assertFalse(dead.exists())
 
-    def test_tracked_or_unignored_worktree_file_cannot_be_overwritten_by_write_or_restore(self) -> None:
+    def test_tracked_or_unignored_worktree_file_cannot_be_overwritten(self) -> None:
         self.park_config()
         for tracked in (False, True):
             with self.subTest(tracked=tracked):
@@ -900,18 +861,6 @@ os.execv(""" + repr(binary) + """, [""" + repr(binary) + """, *sys.argv[1:]])
                 else:
                     _ = (self.worktree / ".gitignore").write_text("!/.unit.toml\n")
                 before = self.file_versions()
-                for operation in (lambda: config.write(self.worktree, self.config()),
-                                  lambda: config.restore(self.unit, self.worktree)):
-                    with self.assertRaises((ExcludeRefused, config.ConfigRefused)):
-                        _ = operation()
-                    self.assertEqual(self.file_versions(), before)
-
-    def test_restore_refuses_unsafe_git_rules_before_publishing_a_missing_worktree_copy(self) -> None:
-        self.park_config()
-        self.source.unlink()
-        _ = (self.worktree / ".gitignore").write_text("!/.unit.toml\n")
-        saved = self.parked.read_bytes()
-        with self.assertRaises((ExcludeRefused, config.ConfigRefused)):
-            config.restore(self.unit, self.worktree)
-        self.assertFalse(self.source.exists())
-        self.assertEqual(self.parked.read_bytes(), saved)
+                with self.assertRaises((ExcludeRefused, config.ConfigRefused)):
+                    _ = config.write(self.worktree, self.config())
+                self.assertEqual(self.file_versions(), before)

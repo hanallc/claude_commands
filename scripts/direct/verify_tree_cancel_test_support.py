@@ -1,13 +1,16 @@
 """Private workspace seeds and real process trees for verify cancellation tests."""
 from __future__ import annotations
 
+from scripts.lib.process_supervisor import ManagedProcess, launch as launch_process
+
+from scripts.lib.helper_tree_test_support import verify_test_environment
 from scripts.build_queue.admission_test_support import (
     AdmissionFixture, caller_admission, caller_provider_controls, private_provider_evidence,
 )
 from scripts.build_queue import placement
 from scripts.mac_test import claim_state
 from scripts.direct.verify_mac_offload_test_support import ASSIGNED_RUNNER_SETUP
-from scripts.lint.memory_test_support import write_config_fixture
+from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE, write_config_fixture
 
 import json
 import os
@@ -22,6 +25,7 @@ from typing import cast, override
 
 from scripts.agents.detached_runs import RunRecord
 from scripts.direct.test_tree_watch import write_workspace
+from scripts.direct.verify_lint_scope_test_support import CARGO_MEND_DISPATCH_SOURCE, write_fixture_cargo_mend
 from scripts.direct.verify_token_ownership_test_support import VerifyTokenOwnershipFixture
 from scripts.direct.verify_token_wait_test_support import VERIFY
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -44,8 +48,11 @@ import subprocess
 import sys
 import signal
 from pathlib import Path
+''' + CARGO_MEND_DISPATCH_SOURCE + r'''
 
 args = sys.argv[1:]
+if args == ["mend", "--build-info"]:
+    exec_fixture_cargo_mend(args[-1])
 root = Path(os.environ["TEST_CONTROL"])
 if "--version" in args:
     print("cargo fixture 1.0")
@@ -117,7 +124,7 @@ def cancel(signum, _frame):
     child.wait(timeout=int(os.environ["TEST_HANG_GUARD_SECS"]))
     if "--assignment-file" in arguments:
         fixture_outcome = placement.AttemptCancelled("the source tree changed")
-        fixture_evidence = placement.ExecutionEvidenceUnavailable("the private child has ended", time.time())
+        fixture_evidence = execution_identity.ExecutionEvidenceUnavailable("the private child has ended", time.time())
         fixture_cleanup_confirmed = True
     (root / "mac-cancelled").write_text(str(signum))
     raise SystemExit(128 + signum)
@@ -155,6 +162,7 @@ class VerifyTreeCancelFixture(VerifyTokenOwnershipFixture):
         (stubs / "git").unlink()
         (stubs / "git").symlink_to(git)
         self.write_tool(stubs / "cargo", CARGO)
+        write_fixture_cargo_mend(stubs / "cargo-mend")
         self.write_shell_tool(stubs / "taplo", 'if [ "$1" = --version ]; then printf "taplo fixture 1.0\\n"; fi\n')
         self.write_shell_tool(stubs / "rustc", "printf 'rustc fixture\\n'\n")
         # Keep real heartbeat/board sleeps; only controlled memory transitions
@@ -195,7 +203,7 @@ class VerifyTreeCancelFixture(VerifyTokenOwnershipFixture):
         self.admission.server.host_probe = provider
         _ = caller_provider_controls(self, self.admission)
 
-    def release_lint_rewrites(self, process: subprocess.Popen[str]) -> None:
+    def release_lint_rewrites(self, process: ManagedProcess[str]) -> None:
         # Formatting runs before clippy fix, then runs again without rewriting.
         for stage in ("mend", "fmt", "fix"):
             self.wait_for_running(self.control / (stage + ".rewritten"), process)
@@ -215,13 +223,13 @@ class VerifyTreeCancelFixture(VerifyTokenOwnershipFixture):
         _ = path.write_text("#!/bin/sh\n" + code)
         path.chmod(0o755)
 
-    def start_verify(self, command: str, **extra: str) -> subprocess.Popen[str]:
+    def start_verify(self, command: str, **extra: str) -> ManagedProcess[str]:
         return self._start_verify(command, False, extra)
 
-    def start_supervised_verify(self, command: str, **extra: str) -> subprocess.Popen[str]:
+    def start_supervised_verify(self, command: str, **extra: str) -> ManagedProcess[str]:
         return self._start_verify(command, True, extra)
 
-    def _start_verify(self, command: str, supervised: bool, extra: dict[str, str]) -> subprocess.Popen[str]:
+    def _start_verify(self, command: str, supervised: bool, extra: dict[str, str]) -> ManagedProcess[str]:
         arguments = ["bash", str(VERIFY), command, "sample"]
         if supervised:
             record_path = self.control / "lint-run.json"
@@ -250,16 +258,15 @@ with (patch.object(detached_runs, "deliver", return_value="private fixture"),
     raise SystemExit(detached_runs.main(["supervise", sys.argv[1]]))
 """
             arguments = [str(Path(__file__).resolve().parents[2] / "scripts/lib/py"), "-c", supervisor, str(record_path)]
-        process = subprocess.Popen(arguments,
+        process = self.enterContext(launch_process(arguments,
                                    cwd=self.workspace, env={**self.environment, **extra},
-                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                                   start_new_session=True)
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True))
         self.started_groups.add(process.pid)
         self.addCleanup(self.finish_process, process)
         return process
 
     @override
-    def wait_for_running(self, path: Path, process: subprocess.Popen[str] | subprocess.Popen[bytes]) -> None:
+    def wait_for_running(self, path: Path, process: ManagedProcess[str] | ManagedProcess[bytes]) -> None:
         try:
             super().wait_for_running(path, process)
         except (AssertionError, TimeoutError):
@@ -268,7 +275,7 @@ with (patch.object(detached_runs, "deliver", return_value="private fixture"),
                 self.fail(f"verify exited before {path.name}: {output!r} {errors!r}")
             raise
 
-    def finish_process(self, process: subprocess.Popen[str]) -> None:
+    def finish_process(self, process: ManagedProcess[str]) -> None:
         if process.poll() is None:
             self.end_group(process.pid)
         _ = process.communicate(timeout=TEST_HANG_GUARD_SECS)
@@ -298,6 +305,7 @@ with (patch.object(detached_runs, "deliver", return_value="private fixture"),
         self.assertEqual(list((self.root / "verify-steps").glob("*.json")), [], "cancel kept its active step")
         pid = int((self.control / "descendant.pid").read_text())
         state = subprocess.run(["ps", "-p", str(pid), "-o", "stat="],
+                               env=verify_test_environment(),
                                capture_output=True, text=True, check=False, timeout=TEST_HANG_GUARD_SECS).stdout.strip()
         self.assertTrue(not state or state.startswith("Z"), f"cargo descendant {pid} survived: {state}")
 
@@ -306,7 +314,7 @@ with (patch.object(detached_runs, "deliver", return_value="private fixture"),
             self.assertEqual(list((self.board / "verify_cache").glob(suffix)), [],
                              "cancelled run recorded a cache verdict")
 
-    def assert_cancelled(self, process: subprocess.Popen[str], command: str) -> re.Match[str]:
+    def assert_cancelled(self, process: ManagedProcess[str], command: str) -> re.Match[str]:
         output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
         self.assertEqual(process.returncode, 77, output + errors)
         matches = cancellation_lines(output + errors, command)
@@ -331,7 +339,8 @@ with (patch.object(detached_runs, "deliver", return_value="private fixture"),
         targets = self.root / "build_targets.conf"
         order = "natedev,mac" if local_first else "mac,natedev"
         _ = targets.write_text(f"targets={order}\nkind.mac=ssh\nplatform.mac=macos\n"
-                               + f"settings.mac={settings.name}\nkind.natedev=local\nplatform.natedev=linux\n")
+                               + f"settings.mac={settings.name}\nkind.natedev=local\nplatform.natedev=linux\n"
+                               + UNREACHABLE_WAIT_FIXTURE)
         state = self.root / "mac-state"
         self.environment.update({"MAC_TEST_STATE_DIR": str(state), "CONF_DIR": str(settings.parent),
             "TEST_REAL_RECORD": str(VERIFY.parent.parent / "buildlog/record.py"),

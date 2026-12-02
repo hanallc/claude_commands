@@ -11,7 +11,7 @@ import tempfile
 import unittest
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import cast, override
+from typing import IO, cast, override
 from unittest import mock
 
 from scripts.buildlog import store
@@ -27,6 +27,18 @@ class StoreTests(unittest.TestCase):
     def setUp(self) -> None:
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())) / "buildlog"
 
+    def test_error_log_escapes_a_filename_that_its_encoding_cannot_write(self) -> None:
+        open_file = Path.open
+
+        def open_ascii(path: Path, mode: str, *, errors: str | None = None) -> IO[str]:
+            self.assertEqual(mode, "a")
+            return open_file(path, "a", encoding="ascii", errors=errors)
+
+        with mock.patch.dict(os.environ, {"BUILDLOG_DIR": str(self.root)}), \
+                mock.patch.object(Path, "open", autospec=True, side_effect=open_ascii):
+            store.note_error("Could not write café.log")
+        self.assertIn(r"Could not write caf\xe9.log", (self.root / store.ERRORS_NAME).read_text(encoding="ascii"))
+
     def test_locked_rows_read_whole_objects_from_the_offset_and_ignore_an_absent_file(self) -> None:
         path = self.root / "history.jsonl"
         self.assertEqual(list(store.locked_rows(path)), [])
@@ -40,6 +52,23 @@ class StoreTests(unittest.TestCase):
                                 (path.stat().st_size, [])):
             with self.subTest(start=start):
                 self.assertEqual(list(store.locked_rows(path, start)), expected)
+
+    def test_streamed_rows_read_whole_objects_skip_rows_that_cannot_match_and_ignore_an_absent_file(self) -> None:
+        path = self.root / "history.jsonl"
+        self.assertEqual(list(store.streamed_rows(path)), [])
+        path.parent.mkdir(parents=True)
+        _ = path.write_bytes(b'{"id":"first"}\nbroken\nnull\n[]\n{"id":"\xff"}\n{"id":"last"}\n{"id":"unfinished"}')
+        self.assertEqual(list(store.streamed_rows(path)), [{"id": "first"}, {"id": "last"}])
+        self.assertEqual(list(store.streamed_rows(path, lambda line: b"last" in line)), [{"id": "last"}])
+
+    def test_streamed_rows_stop_at_the_row_end_captured_before_the_read(self) -> None:
+        path = self.root / "history.jsonl"
+        path.parent.mkdir(parents=True)
+        _ = path.write_bytes(b'{"id":"first"}\n{"id":"second"}\n')
+        rows = store.streamed_rows(path)
+        self.assertEqual(next(rows), {"id": "first"})
+        store.append_line(path, {"id": "appended"})
+        self.assertEqual(list(rows), [{"id": "second"}])
 
     def test_rows_in_order_start_at_the_first_reached_row_and_skip_rows_that_cannot_match(self) -> None:
         path = self.root / "history.jsonl"

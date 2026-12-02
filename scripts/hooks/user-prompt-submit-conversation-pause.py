@@ -10,28 +10,22 @@ except FileNotFoundError:
 import hashlib
 import json
 import os
-import signal
 import subprocess
 import sys
 from pathlib import Path
-from types import FrameType
-from typing import TYPE_CHECKING, NoReturn, TypedDict, cast
+from typing import TYPE_CHECKING, TypedDict, cast
+
+from scripts.hooks.hook_budget import print_hook_error, run_hook_with_budget
 
 if TYPE_CHECKING:
     from scripts.production import staff
-
-
-HOOK_BUDGET_SECONDS = 5
-
-
-class HookBudgetSpent(Exception):
-    pass
 
 
 class PromptPayload(TypedDict, total=False):
     session_id: str
     prompt: str
     agent_id: str
+    transcript_path: str
 
 
 def _record_typed_prompt() -> None:
@@ -39,8 +33,6 @@ def _record_typed_prompt() -> None:
         from scripts.message import escalate
 
         escalate.typed()
-    except HookBudgetSpent:
-        raise
     except Exception as error:
         lines = str(error).splitlines()
         detail = lines[0] if lines else ""
@@ -48,6 +40,31 @@ def _record_typed_prompt() -> None:
             f"conversation-pause: typed stamp: {type(error).__name__}: {detail}",
             file=sys.stderr,
         )
+
+
+def _record_in_ledger(session_id: str, prompt: str, transcript: str) -> None:
+    """Append the typed prompt to the chained prompt record, then start the daily check and the one import.
+
+    Only a prompt to the session transcript in an account folder is recorded, so a hook call
+    from a test fixture never writes the live record.
+    """
+    try:
+        from datetime import UTC, datetime
+
+        from scripts.lib import prompt_ledger, transcripts
+
+        source = Path(transcript).resolve() if transcript else None
+        if source is None or source.stem != session_id or not transcripts.in_account_projects(source):
+            return
+        prompt_ledger.append(session_id, prompt, datetime.now(UTC))
+        prompt_ledger.start_daily_check()
+        from scripts.production import prompt_record
+
+        prompt_record.start_import_if_new()
+    except Exception as error:
+        lines = str(error).splitlines()
+        detail = lines[0] if lines else ""
+        print(f"conversation-pause: prompt record: {type(error).__name__}: {detail}", file=sys.stderr)
 
 
 def _record_activity(session_id: str, source: str, prompt: str, record: staff.StaffSnapshot) -> None:
@@ -64,15 +81,34 @@ def _record_activity(session_id: str, source: str, prompt: str, record: staff.St
         _ = subprocess.Popen([*command, "active", "--source", source, "--session-id", session_id,
                               "--pane-id", os.environ.get("HERDR_PANE_ID", ""), "--prompt-hash", digest], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                              stderr=subprocess.DEVNULL, start_new_session=True)
-    except HookBudgetSpent:
-        raise
     except Exception as error:
         lines = str(error).splitlines()
         detail = lines[0] if lines else ""
         print(f"conversation-pause: auto silence: {type(error).__name__}: {detail}", file=sys.stderr)
 
 
-def main() -> None:
+def _idle_update_context(session_id: str, typed: bool, now: int, record: staff.StaffSnapshot) -> str:
+    """Record nate's typed time, or return the idle update context for any other prompt."""
+    try:
+        from scripts.hooks import conversation_pause, idle_update
+
+        if not idle_update.has_role(record):
+            return ""
+        if typed:
+            idle_update.typed(session_id, now)
+            idle_update.sweep(now, idle_update.limits())
+            return ""
+        if conversation_pause.director_turn(session_id, record=record) is conversation_pause.DirectorTurn.HOLD:
+            return ""
+        return idle_update.context(session_id, now, idle_update.limits())
+    except Exception as error:
+        lines = str(error).splitlines()
+        detail = lines[0] if lines else ""
+        print(f"conversation-pause: idle update: {type(error).__name__}: {detail}", file=sys.stderr)
+        return ""
+
+
+def main(*, budgeted: bool = False) -> None:
     payload = cast(PromptPayload, json.loads(sys.stdin.read()))
     try:
         from scripts.hooks.compaction_marker import clear
@@ -87,21 +123,18 @@ def main() -> None:
         return
     prompt = payload.get("prompt", "")
 
-    budget = int(os.environ.get("CONVERSATION_PAUSE_HOOK_BUDGET", HOOK_BUDGET_SECONDS))
-
-    def budget_spent(_signal_number: int, _frame: FrameType | None) -> NoReturn:
-        raise HookBudgetSpent(f"gave up after {budget} seconds")
-
-    _ = signal.signal(signal.SIGALRM, budget_spent)
-    _ = signal.alarm(budget)
-    try:
-        from scripts.hooks import conversation_pause
+    def process_prompt() -> None:
+        from scripts.hooks import conversation_pause, goal_card
 
         source = conversation_pause.prompt_source(
             prompt,
             conversation_pause.scheduled_senders,
             lambda: conversation_pause.read_scheduled_prompts(session_id),
         )
+        typed = source is conversation_pause.PromptSource.TYPED
+        if typed:
+            _record_in_ledger(session_id, prompt, payload.get("transcript_path", ""))
+        now = conversation_pause.now_epoch()
         if source is conversation_pause.PromptSource.SCHEDULED:
             conversation_pause.consume_scheduled_prompt(session_id, prompt)
         # Read the staff pointer so long waits retain the current run.
@@ -113,8 +146,25 @@ def main() -> None:
             from scripts.direct.progress_history import finish_turn_wait
 
             finish_turn_wait(run, session_id, source=source.name, prompt=prompt)
-        if source is conversation_pause.PromptSource.TYPED:
+        from scripts.message import review_hold
+        from scripts.production import staff
+
+        try:
+            review_hold.sweep_legacy_reviews(staff.local_snapshot)
+        except (OSError, ValueError, staff.StaffRefused) as error:
+            print(f"saved review messages: {error}", file=sys.stderr)
+        if typed:
             _record_typed_prompt()
+            from scripts.hooks import review_hold_delivery
+
+            try:
+                review_hold_delivery.migrate_legacy_review(record, session_id)
+                key = review_hold_delivery.key_in(record, session_id)
+                if isinstance(key, review_hold.BatchRecipientKey):
+                    review_hold.record_user_prompt(key, now)
+            except (OSError, ValueError, KeyError, TypeError) as error:
+                print(f"producer batch: {error}", file=sys.stderr)
+
         activity_source = {conversation_pause.PromptSource.TYPED: "UserTypedPrompt",
                            conversation_pause.PromptSource.PEER: "PeerPrompt",
                            conversation_pause.PromptSource.SCHEDULED: "ScriptPrompt",
@@ -122,28 +172,39 @@ def main() -> None:
         if not prompt.strip():
             activity_source = "UnknownPrompt"
         _record_activity(session_id, activity_source, prompt, record)
-        reply = conversation_pause.message_arrived(
-            session_id, source, prompt, conversation_pause.now_epoch(), record=record)
-        if reply is conversation_pause.NoReply.NOTHING:
-            return
-        result: dict[str, object] = {
-            "hookSpecificOutput": {
-                "hookEventName": "UserPromptSubmit",
-                "additionalContext": reply.context,
-            },
-        }
-        if isinstance(reply, conversation_pause.ShownToUser):
-            result["systemMessage"] = reply.system_message
-        print(json.dumps(result))
-    finally:
-        _ = signal.alarm(0)
+        goal_context = goal_card.context(record, is_typed=lambda: typed)
+        idle_context = _idle_update_context(session_id, typed, now, record)
+        reply = conversation_pause.message_arrived(session_id, source, prompt, now, record=record)
+        mac_context = ""
+        if typed and "/Users/" in prompt:
+            try:
+                from scripts.hooks import mac_files
+
+                mac_context = mac_files.context(prompt)
+            except (OSError, ValueError, KeyError):
+                pass
+        pause_context = "" if reply is conversation_pause.NoReply.NOTHING else reply.context
+        context = "\n\n".join(filter(None, (goal_context, pause_context, mac_context, idle_context)))
+        if context:
+            result: dict[str, object] = {
+                "hookSpecificOutput": {
+                    "hookEventName": "UserPromptSubmit",
+                    "additionalContext": context,
+                },
+            }
+            if isinstance(reply, conversation_pause.ShownToUser):
+                result["systemMessage"] = reply.system_message
+            print(json.dumps(result), flush=True)
+
+    if budgeted:
+        run_hook_with_budget(process_prompt)
+    else:
+        process_prompt()
 
 
 if __name__ == "__main__":
     try:
-        main()
+        main(budgeted=True)
     except Exception as error:
-        lines = str(error).splitlines()
-        detail = lines[0] if lines else ""
-        print(f"conversation-pause: {type(error).__name__}: {detail}", file=sys.stderr)
+        print_hook_error(error)
     raise SystemExit(0)

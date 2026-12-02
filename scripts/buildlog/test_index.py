@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import ast
+import fcntl
 import json
 import os
 import sqlite3
@@ -11,7 +13,8 @@ import sys
 import tempfile
 import time
 import unittest
-from contextlib import closing
+from collections.abc import Generator
+from contextlib import closing, contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import cast, override
@@ -26,7 +29,8 @@ from scripts.buildlog import record as recorder
 from scripts.buildlog import step_outputs
 from scripts.lib import test_hang_guard
 from scripts.lib import conf
-from scripts.lint.memory_test_support import write_config_fixture
+from scripts.test_times import gate_record
+from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.lint import sweep
 from scripts.test_times.gate_record_test_support import gate_run
 from scripts.buildlog.record import TARGET_DIR_UNSET
@@ -164,7 +168,7 @@ def ci_run(run_id: int, attempt: int, jobs: list[Record]) -> Record:
     return {
         "kind": "ci_run",
         "v": 1,
-        "repo": "natepiano/hana",
+        "repo": "hanallc/hana",
         "run_id": run_id,
         "attempt": attempt,
         "workflow": "CI",
@@ -176,7 +180,7 @@ def ci_run(run_id: int, attempt: int, jobs: list[Record]) -> Record:
         "created_at": "2026-10-02T12:00:00Z",
         "started_at": "2026-10-02T12:00:00Z",
         "updated_at": "2026-10-02T12:10:00Z",
-        "url": f"https://github.com/natepiano/hana/actions/runs/{run_id}",
+        "url": f"https://github.com/hanallc/hana/actions/runs/{run_id}",
         "jobs": jobs,
     }
 
@@ -185,6 +189,7 @@ def point_root_at(test: unittest.TestCase, root: Path) -> None:
     """Override the suite's temporary log root for this test only."""
     previous = os.environ.get("BUILDLOG_DIR")
     os.environ["BUILDLOG_DIR"] = str(root)
+    _ = cast(object, test.enterContext(mock.patch.dict(os.environ, config_environment(root.parent / "config"))))
     _ = cast(object, test.enterContext(mock.patch.dict(os.environ, {name: str(root / name) for name in COORDINATION_VARIABLES})))
 
     def restore() -> None:
@@ -207,7 +212,7 @@ def table_rows(table: str, where: str = "", *parameters: object) -> list[Record]
         records = cast(list[sqlite3.Row],
                        connection.execute(f"SELECT * FROM {table} {where} ORDER BY 1", parameters).fetchall())
         return [{name: cast(object, row[name]) for name in row.keys()
-                 if not (table == "gate_modules" and name in {"config_reads", "folder_scans", "content_reads"} and row[name] is None)}
+                 if not (table == "gate_modules" and name in {"config_reads", "folder_scans_set", "content_reads_set"} and row[name] is None)}
                 for row in records]
 
 
@@ -235,14 +240,21 @@ from scripts.buildlog import store
 
 for module in json.loads(sys.argv[1]):
     importlib.import_module(module)
+# A preload must not set the log, so each fork still proves its own module sets it.
+loaded = sorted(name for name in sys.modules if name.startswith("scripts.buildlog.test_"))
+if loaded or "BUILDLOG_DIR" in os.environ:
+    raise SystemExit(f"a preload set the log: {loaded}")
 
 results = []
-for module in sys.argv[2:]:
+for module in sys.argv[3:]:
     with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as errors:
         pid = os.fork()
         if pid == 0:
             os.dup2(output.fileno(), 1)
             os.dup2(errors.fileno(), 2)
+            # Share compiled imports. Each child still executes its module in isolation.
+            sys.pycache_prefix = sys.argv[2]
+            sys.dont_write_bytecode = False
             try:
                 importlib.import_module(module)
                 print(store.root(), flush=True)
@@ -264,18 +276,45 @@ print(json.dumps(results))
             and not module.name.endswith("_test_support.py")
             and module.name != "__init__.py"
         )
-        parent = subprocess.run(
-            [str(CLI.parents[1] / "lib/py"), "-c", bootstrap, json.dumps(production_modules),
-             *("scripts.buildlog." + module.stem for module in modules)],
-            cwd=Path(__file__).resolve().parents[2], env=environment,
-            capture_output=True, text=True, check=True,
-        )
+        with tempfile.TemporaryDirectory(prefix="buildlog-isolation-bytecode-") as bytecode:
+            parent = subprocess.run(
+                [str(CLI.parents[1] / "lib/py"), "-c", bootstrap,
+                 json.dumps([*production_modules, *shared_support_modules(modules)]), bytecode,
+                 *("scripts.buildlog." + module.stem for module in modules)],
+                cwd=Path(__file__).resolve().parents[2], env=environment,
+                capture_output=True, text=True, check=True,
+            )
         results = cast(list[tuple[int, str, str]], json.loads(parent.stdout))
         for module, (status, output, errors) in zip(modules, results, strict=True):
             with self.subTest(module=module.name):
                 result = subprocess.CompletedProcess([module.name], status, output, errors)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertNotEqual(Path(result.stdout.strip()), real_root, module.name)
+
+
+def shared_support_modules(modules: list[Path]) -> list[str]:
+    """Return top-level imports that load no buildlog test module.
+
+    The isolation test imports them once before its forks, so each fork imports only its own module.
+    """
+    names: set[str] = set()
+    for module in modules:
+        for node in ast.parse(module.read_text()).body:
+            if isinstance(node, ast.Import):
+                names.update(alias.name for alias in node.names)
+            elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
+                names.add(node.module)
+                names.update(f"{node.module}.{alias.name}" for alias in node.names)
+    checkout = Path(__file__).resolve().parents[2]
+    shared: list[str] = []
+    for name in sorted(names):
+        path = checkout / (name.replace(".", "/") + ".py")
+        if not name.startswith("scripts.") or path.name.startswith("test_") or not path.is_file():
+            continue
+        source = path.read_text()
+        if "scripts.buildlog.test_" not in source and "from scripts.buildlog import test_" not in source:
+            shared.append(name)
+    return shared
 
 
 def encode(record: Record) -> bytes:
@@ -309,6 +348,7 @@ class IndexTests(unittest.TestCase):
         old_columns = [column for column in columns if column[0] != "vcpus"]
         with mock.patch.dict(index.TABLES, {"gate_runs": (old_columns, key, description)}), \
                 mock.patch.object(index, "SCHEMA_VERSION", index.SCHEMA_VERSION - 1), \
+                mock.patch.object(index, "GATE_HISTORY_INDEXES", ()), \
                 mock.patch.object(index, "GATE_RUN_COLUMNS", old_columns):
             self.assertEqual(index.update(), 2)
             old_path = index.index_path()
@@ -327,20 +367,68 @@ class IndexTests(unittest.TestCase):
                                    {**template, "module": "test_read.py", "config_reads": ["z", "a", "z"],
                                     "folder_scans": ["scripts/", "docs", "scripts/"],
                                     "content_reads": ["scripts/z.py", "scripts/a.py", "scripts/z.py"]}]}
-        self.write(self.host_file, run)
+        self.write(self.host_file, run, {**run, "id": "config-reads-again"})
         _ = index.update()
         self.assertIn("config_reads", [row[1] for row in self.rows("PRAGMA table_info(gate_modules)")])
-        self.assertEqual(self.rows("SELECT module, config_reads FROM gate_modules ORDER BY module"),
+        # Two runs with the same lists keep each distinct list once: [], the folders and the file reads.
+        self.assertEqual(self.rows("SELECT count(*) FROM gate_read_sets"), [(3,)])
+        self.assertEqual(self.rows("SELECT run_id, module, folder_scans, content_reads FROM gate_module_reads "
+                                   + "WHERE run_id = 'config-reads-again' ORDER BY module"),
+                         [("config-reads-again", module, folders, contents) for _, module, folders, contents in
+                          self.rows("SELECT run_id, module, folder_scans, content_reads FROM gate_module_reads "
+                                    + "WHERE run_id = 'config-reads' ORDER BY module")])
+        self.assertEqual(self.rows("SELECT module, config_reads FROM gate_module_reads WHERE run_id = 'config-reads' ORDER BY module"),
                          [("test_empty.py", "[]"), ("test_missing.py", None), ("test_read.py", '["a", "z"]')])
-        self.assertEqual(self.rows("SELECT module, folder_scans FROM gate_modules ORDER BY module"),
+        self.assertEqual(self.rows("SELECT module, folder_scans FROM gate_module_reads WHERE run_id = 'config-reads' ORDER BY module"),
                          [("test_empty.py", "[]"), ("test_missing.py", None),
                           ("test_read.py", '["docs", "scripts/"]')])
-        self.assertEqual(self.rows("SELECT module, content_reads FROM gate_modules ORDER BY module"),
+        self.assertEqual(self.rows("SELECT module, content_reads FROM gate_module_reads WHERE run_id = 'config-reads' ORDER BY module"),
                          [("test_empty.py", "[]"), ("test_missing.py", None),
                           ("test_read.py", '["scripts/a.py", "scripts/z.py"]')])
 
+    def test_a_row_with_kept_read_sets_indexes_the_same_reads_as_a_row_with_lists(self) -> None:
+        template = gate_run()["modules"][0]
+        listed: Record = {**gate_run(), "kind": "gate_run", "v": 1, "id": "listed", "host": "natedev",
+                          "modules": [{**template, "module": "test_empty.py", "folder_scans": [], "content_reads": []},
+                                      {**template, "module": "test_missing.py"},
+                                      {**template, "module": "test_read.py", "folder_scans": ["scripts/", "docs", "scripts/"],
+                                       "content_reads": ["scripts/z.py", "scripts/a.py", "scripts/z.py"]}]}
+        kept = gate_record.row_with_kept_read_sets({**listed, "id": "kept"}, self.host_file.parent)
+        again = gate_record.row_with_kept_read_sets({**listed, "id": "again"}, self.host_file.parent)
+        modules = cast(list[dict[str, object]], kept["modules"])
+        self.assertFalse(any("folder_scans" in module or "content_reads" in module for module in modules))
+        self.assertNotIn("folder_scans_set", modules[1])
+        # The same set is one file: [] and the two lists of test_read.py.
+        sets = self.host_file.parent / gate_record.READ_SETS_FOLDER
+        self.assertEqual(sorted(path.name for path in sets.rglob("*.json")),
+                         sorted({str(module[name]) + ".json" for module in modules
+                                 for name in ("folder_scans_set", "content_reads_set") if name in module}))
+        self.assertEqual(len(list(sets.rglob("*.json"))), 3)
+        self.write(self.host_file, listed, kept, again)
+        _ = index.update()
+        reads = "SELECT module, folder_scans, content_reads FROM gate_module_reads WHERE run_id = ? ORDER BY module"
+        self.assertEqual(self.rows(reads, "kept"), self.rows(reads, "listed"))
+        self.assertEqual(self.rows(reads, "again"), self.rows(reads, "listed"))
+        self.assertEqual(self.rows("SELECT count(*) FROM gate_read_sets"), [(3,)])
+
+    def test_a_missing_or_changed_read_set_file_is_no_record(self) -> None:
+        template = gate_run()["modules"][0]
+        run: Record = {**gate_run(), "kind": "gate_run", "v": 1, "id": "kept", "host": "natedev",
+                       "modules": [{**template, "module": "test_gone.py", "content_reads": ["scripts/gone.py"]},
+                                   {**template, "module": "test_changed.py", "content_reads": ["scripts/changed.py"]},
+                                   {**template, "module": "test_named.py", "content_reads_set": "not a digest"}]}
+        kept = gate_record.row_with_kept_read_sets(run, self.host_file.parent)
+        gone, changed, _named = (str(module.get("content_reads_set"))
+                                 for module in cast(list[dict[str, object]], kept["modules"]))
+        gate_record.read_set_path(self.host_file.parent, gone).unlink()
+        _ = gate_record.read_set_path(self.host_file.parent, changed).write_text('["scripts/other.py"]')
+        self.write(self.host_file, kept)
+        _ = index.update()
+        self.assertEqual(self.rows("SELECT module, content_reads FROM gate_module_reads ORDER BY module"),
+                         [("test_changed.py", None), ("test_gone.py", None), ("test_named.py", None)])
+
     def test_update_enables_the_configured_spill_threshold(self) -> None:
-        spill_pages = conf.read("buildlog").whole("INDEX_SPILL_PAGES")
+        spill_pages = conf.read("buildlog").whole("index_spill_pages")
         with closing(index.open_for_update(index.index_path())) as writer:
             self.assertEqual(writer.execute("PRAGMA cache_spill").fetchone(), (spill_pages,))
 
@@ -388,6 +476,102 @@ class IndexTests(unittest.TestCase):
             _ = index.update()
         self.assertEqual(self.rows("SELECT value FROM meta WHERE key='updated_at'"), [("200.0",)])
         self.assertEqual(self.ids(), ["new", "retained"])
+
+    def test_a_waiting_update_reads_nothing_after_an_update_that_started_later(self) -> None:
+        self.write(self.host_file)
+        self.assertEqual(index.update(), 0)
+        self.write(self.host_file, step("first"))
+        real_lock = index.update_lock_in
+
+        @contextmanager
+        def lock_after_another_update(root: Path) -> Generator[None]:
+            # Another caller takes the lock after this caller's request and completes an update.
+            with mock.patch.object(index, "update_lock_in", real_lock):
+                self.assertEqual(index.update(), 1)
+            with real_lock(root):
+                yield
+
+        with mock.patch.object(index, "update_lock_in", lock_after_another_update):
+            self.assertEqual(index.update(), 0)
+        self.assertEqual(self.ids(), ["first"])
+        self.assertEqual(index.read_started_path_in(self.root).read_text(encoding="utf-8").split(),
+                         [index.index_path_in(self.root).name, "2", "2"])
+
+    def test_update_adds_gate_history_indexes_to_the_existing_file(self) -> None:
+        self.write(self.host_file, step("retained"))
+        with mock.patch.object(index, "GATE_HISTORY_INDEXES", ()):
+            self.assertEqual(index.update(), 1)
+        path = index.index_path_in(self.root)
+        inode = path.stat().st_ino
+        marks = self.rows("SELECT path, offset, marks FROM files")
+        self.assertEqual(self.rows("SELECT name FROM sqlite_master WHERE name LIKE 'gate_%_passing_history'"), [])
+
+        self.assertEqual(index.update(), 0)
+
+        self.assertEqual(index.index_path_in(self.root), path)
+        self.assertEqual(path.stat().st_ino, inode)
+        self.assertEqual(self.rows("SELECT path, offset, marks FROM files"), marks)
+        self.assertEqual(self.ids(), ["retained"])
+        self.assertCountEqual(self.rows("SELECT name FROM sqlite_master WHERE name LIKE 'gate_%_passing_history'"),
+                              [("gate_modules_passing_history",), ("gate_runs_passing_history",)])
+
+    def test_a_shared_refresh_from_an_old_updater_installs_gate_history_indexes(self) -> None:
+        self.write(self.host_file, step("first"))
+        with mock.patch.object(index, "GATE_HISTORY_INDEXES", ()):
+            self.assertEqual(index.update(), 1)
+        path = index.index_path_in(self.root)
+        inode = path.stat().st_ino
+        real_lock = index.update_lock_in
+
+        @contextmanager
+        def lock_after_old_update(root: Path) -> Generator[None]:
+            self.write(self.host_file, step("first"), step("second"))
+            with (mock.patch.object(index, "update_lock_in", real_lock),
+                  mock.patch.object(index, "GATE_HISTORY_INDEXES", ())):
+                self.assertEqual(index.update(), 1)
+            with (real_lock(root),
+                  mock.patch.object(index, "open_for_update", side_effect=AssertionError("Shared refresh reads no logs"))):
+                yield
+
+        with mock.patch.object(index, "update_lock_in", lock_after_old_update):
+            self.assertEqual(index.update(), 0)
+
+        self.assertEqual(path.stat().st_ino, inode)
+        self.assertEqual(self.ids(), ["first", "second"])
+        self.assertEqual(index.read_counts_in(self.root), index.ReadCounts(path.name, 2, 2))
+        self.assertCountEqual(self.rows("SELECT name FROM sqlite_master WHERE name LIKE 'gate_%_passing_history'"),
+                              [("gate_modules_passing_history",), ("gate_runs_passing_history",)])
+
+    def test_a_waiting_update_reads_lines_written_after_an_earlier_update_started(self) -> None:
+        self.write(self.host_file, step("first"))
+        _ = index.update()
+        name = index.index_path_in(self.root).name
+        # Another update started its reads before this caller's request and still holds the lock.
+        index.record_read_counts(self.root, index.ReadCounts(name, 2, 1))
+        real_lock = index.update_lock_in
+
+        @contextmanager
+        def lock_after_an_earlier_update(root: Path) -> Generator[None]:
+            # A line comes after the reads of that update, and then that update completes.
+            self.write(self.host_file, step("first"), step("second"))
+            index.record_read_counts(root, index.ReadCounts(name, 2, 2))
+            with real_lock(root):
+                yield
+
+        with mock.patch.object(index, "update_lock_in", lock_after_an_earlier_update):
+            _ = index.update()
+        self.assertEqual(self.ids(), ["first", "second"])
+        self.assertEqual(index.read_started_path_in(self.root).read_text(encoding="utf-8").split(), [name, "3", "3"])
+
+    def test_an_update_after_a_completed_update_repairs_the_update_time_with_an_earlier_clock(self) -> None:
+        self.write(self.host_file, step("first"))
+        _ = index.update()
+        with closing(sqlite3.connect(index.index_path_in(self.root))) as writer, writer:
+            writer.execute("UPDATE meta SET value='invalid' WHERE key='updated_at'").close()
+        # The clock reads earlier than the completed update. The update reads again and repairs the time.
+        with mock.patch.object(time, "time", return_value=5.0):
+            _ = index.update()
+        self.assertEqual(self.rows("SELECT value FROM meta WHERE key='updated_at'"), [("5.0",)])
 
     def test_reader_keeps_complete_rows_during_an_uncommitted_refresh(self) -> None:
         self.write(self.host_file, step("retained"))
@@ -465,7 +649,7 @@ class IndexTests(unittest.TestCase):
 
     def test_cleanup_reads_the_unused_schema_age_from_config_at_use(self) -> None:
         config = configure_cleanup(self, self.root)
-        _ = write_config_fixture(config / "buildlog.conf", "INDEX_UNUSED_DAYS=30")
+        _ = write_config_fixture(config / "buildlog.conf", "index_unused_days=30")
         self.write(self.host_file, step("retained"))
         self.assertEqual(index.update(), 1)
         active_path = index.index_path()
@@ -486,7 +670,7 @@ class IndexTests(unittest.TestCase):
             os.utime(path, (accessed, modified))
         self.assertEqual(index.update(), 0)
         self.assertTrue(old_path.is_file())
-        _ = write_config_fixture(config / "buildlog.conf", "INDEX_UNUSED_DAYS=1")
+        _ = write_config_fixture(config / "buildlog.conf", "index_unused_days=1")
         os.utime(active_path, (old, old))
         self.assertEqual(index.update(), 0)
         self.assertFalse(old_path.exists())
@@ -497,7 +681,7 @@ class IndexTests(unittest.TestCase):
         self.assertEqual(index.update(), 0)
         self.assertFalse(recent_path.exists())
         self.assertEqual(self.ids(), ["retained"])
-        _ = write_config_fixture(config / "buildlog.conf", "INDEX_UNUSED_DAYS=0")
+        _ = write_config_fixture(config / "buildlog.conf", "index_unused_days=0")
         self.assertEqual(index.update(), 0)
         self.assertTrue(active_path.is_file())
 
@@ -516,12 +700,12 @@ class IndexTests(unittest.TestCase):
 
     def test_update_finishes_interrupted_index_cleanup_and_removes_orphan_sidecars(self) -> None:
         config = configure_cleanup(self, self.root)
-        _ = write_config_fixture(config / "buildlog.conf", "INDEX_UNUSED_DAYS=1")
+        _ = write_config_fixture(config / "buildlog.conf", "index_unused_days=1")
         self.write(self.host_file, step("retained"))
         self.assertEqual(index.update(), 1)
         old = time.time() - 2 * 86400
         unlink = Path.unlink
-        for name in ("index.sqlite", "index-" + "a" * 64 + ".sqlite"):
+        for name in ("index.sqlite", "index-" + "a" * 64 + ".sqlite", "index-" + "c" * 64 + ".sqlite.building"):
             with self.subTest(name=name):
                 obsolete = self.root / name
                 paths = [obsolete, *(obsolete.with_name(name + suffix) for suffix in SQLITE_SIDECARS)]
@@ -551,6 +735,52 @@ class IndexTests(unittest.TestCase):
         self.assertFalse(orphan.exists())
         self.assertEqual(self.ids(), ["retained"])
 
+    def staging_paths(self) -> tuple[Path, Path, list[Path]]:
+        current = index.index_path()
+        staging = current.with_name(current.name + index.STAGING_SUFFIX)
+        left = [current.with_name(current.name + index.BUILD_LOCK_SUFFIX), staging,
+                *(staging.with_name(staging.name + suffix) for suffix in SQLITE_SIDECARS)]
+        return current, staging, left
+
+    def test_a_missing_index_builds_in_staging_without_the_update_lock(self) -> None:
+        self.write(self.host_file, step("first"), step("second"))
+        current, staging, left = self.staging_paths()
+        seen: list[tuple[bool, bool, bool]] = []
+        read_file = index.read_file
+
+        def observed(connection: sqlite3.Connection, path: Path, src: str, known: tuple[int, str] | None,
+                     touched_calls: set[str]) -> int:
+            descriptor = os.open(self.root / index.LOCK_NAME, os.O_RDWR | os.O_CREAT, 0o644)
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                lock_free = True
+            except BlockingIOError:
+                lock_free = False
+            finally:
+                os.close(descriptor)
+            seen.append((current.exists(), staging.exists(), lock_free))
+            return read_file(connection, path, src, known, touched_calls)
+
+        with mock.patch.object(index, "read_file", observed):
+            self.assertEqual(index.update(), 2)
+        # The build reads with the update lock free and no file at the index name; the update then reads the rest.
+        self.assertEqual(seen, [(False, True, True), (True, False, False)])
+        self.assertEqual(self.ids(), ["first", "second"])
+        for path in left:
+            self.assertFalse(path.exists(), path.name)
+
+    def test_a_failed_build_leaves_no_index_and_no_staging_file(self) -> None:
+        self.write(self.host_file, step("first"))
+        current, _, left = self.staging_paths()
+        with mock.patch.object(index, "read_file", side_effect=RuntimeError("read stopped")), \
+                self.assertRaisesRegex(RuntimeError, "read stopped"):
+            _ = index.update()
+        self.assertFalse(current.exists())
+        for path in left[1:]:
+            self.assertFalse(path.exists(), path.name)
+        self.assertEqual(index.update(), 1)
+        self.assertEqual(self.ids(), ["first"])
+
     def test_reindex_removes_current_index_sidecars_before_rebuilding(self) -> None:
         _ = configure_cleanup(self, self.root)
         self.write(self.host_file, step("retained"))
@@ -579,7 +809,7 @@ class IndexTests(unittest.TestCase):
         now = time.time()
         for minutes, age, touches in ((120, 61, False), (60, 59, False), (60, 61, True)):
             with self.subTest(minutes=minutes, age=age):
-                _ = write_config_fixture(config / "buildlog.conf", f"INDEX_TOUCH_MINUTES={minutes}")
+                _ = write_config_fixture(config / "buildlog.conf", f"index_touch_minutes={minutes}")
                 stamp = now - age * 60
                 os.utime(current, (stamp, stamp))
                 self.assertEqual(index.update(), 0)
@@ -690,7 +920,7 @@ class IndexTests(unittest.TestCase):
 
     def test_mac_nextest_rows_use_the_call_repository_from_local_steps_or_ssh_attempts(self) -> None:
         config = configure_cleanup(self, self.root)
-        _ = write_config_fixture(config / "test_times.conf", "NEXTEST_SLOW_TEST_S=1.0")
+        _ = write_config_fixture(config / "test_times.conf", "nextest_slow_test_s=1.0")
         identity = "https://github.com/example/hana"
         facts = parse.log_facts("nextest", "        PASS [ 2.000s] hana tests::slow\n")
         mac_file = self.root / "Mac" / "2026-10.jsonl"
@@ -822,12 +1052,71 @@ class IndexTests(unittest.TestCase):
             (1.25, {"tests::above_higher_boundary", "tests::failed", "tests::retried", "tests::reported_slow"}),
         ):
             with self.subTest(threshold=threshold):
-                _ = write_config_fixture(config / "test_times.conf", f"NEXTEST_SLOW_TEST_S={threshold}")
-                tests = parse.test_results(lines)[0]
+                _ = write_config_fixture(config / "test_times.conf", f"nextest_slow_test_s={threshold}")
+                tests = parse.test_results(lines).timing_rows
                 self.assertEqual({test["test"] for test in tests}, expected)
                 self.write(self.host_file, step("threshold", step="nextest", tests=tests))
                 _ = index.update()
                 self.assertEqual({row[0] for row in self.rows("SELECT test FROM tests")}, expected)
+
+    def test_fast_passes_get_a_gpu_class_only_with_proof(self) -> None:
+        config = configure_cleanup(self, self.root)
+        _ = write_config_fixture(config / "test_times.conf", "nextest_slow_test_s=1.0")
+        _ = write_config_fixture(config / "buildlog.conf", "index_spill_pages=65536\nindex_touch_minutes=60")
+        passed = "PASS [ 0.010s] hana tests::fast\n"
+        summary = "Summary [ 0.010s] 1 test run: 1 passed, 0 skipped\n"
+        partial = "Summary [ 0.020s] 2 tests run: 2 passed, 0 skipped\n"
+        retry = "TRY 1 FAIL [ 0.008s] (───) hana tests::fast\n"
+        captured = parse.log_facts("nextest", """\
+PASS [ 0.010s] hana tests::fast
+  stdout ───
+PASS [ 0.001s] hana tests::printed
+Summary [ 0.011s] 2 tests run: 2 passed, 0 skipped
+  ──────────
+PASS [ 0.010s] hana tests::gpu
+Summary [ 0.020s] 2 tests run: 2 passed, 1 skipped
+""")
+        self.assertEqual(captured["tests_skipped"], 1)
+        malformed: dict[str, object] = {
+            "string-names": {"by_binary": {"hana": "x"}, "complete": True},
+            "nested-names": {"by_binary": {"hana": [["tests::fast"]]}, "complete": True},
+            "array-by-binary": {"by_binary": ["tests::fast"], "complete": True},
+            "numeric-complete": {"by_binary": {"hana": ["tests::fast"]}, "complete": 1},
+        }
+        self.write(self.host_file,
+                   step("complete", step="nextest", **parse.log_facts("nextest", passed + summary)),
+                   step("hidden", step="nextest", **parse.log_facts("nextest", summary)),
+                   step("duplicate", step="nextest", **parse.log_facts("nextest", passed + passed + summary)),
+                   step("failed", step="nextest", status=101, **parse.log_facts("nextest", passed + summary)),
+                   step("partial", step="nextest", **parse.log_facts("nextest", passed + partial)),
+                   step("retry", step="nextest", **parse.log_facts("nextest", retry + summary)),
+                   step("missing-proof", step="nextest", **parse.log_facts(
+                       "nextest", passed + "PASS [ 0.010s] hana tests::other\n" + partial)),
+                   step("captured-output", step="nextest", **captured),
+                   step("legacy", step="nextest", tests_run=1,
+                        tests=[{"binary": "hana", "test": "tests::fast", "status": "passed"}]),
+                   *(step(name, step="nextest", tests_run=1, observed_tests=observed)
+                     for name, observed in malformed.items()))
+        _ = index.update()
+        self.assertEqual(self.rows("SELECT step_id FROM tests ORDER BY step_id"), [("legacy",), ("retry",)])
+        classes = index.NextestGpuClass
+        with closing(index.read_only()) as database:
+            proof = {("hana", "tests::fast"): classes.NO_GPU}
+            for verdict in (classes.NO_GPU, classes.GPU):
+                proof["hana", "tests::fast"] = verdict
+                self.assertEqual(index.nextest_gpu_class(database, "complete", proof), verdict)
+                for step_id in ("legacy", "hidden", "duplicate", "failed", "partial", "retry"):
+                    with self.subTest(step_id=step_id, verdict=verdict):
+                        self.assertEqual(index.nextest_gpu_class(database, step_id, proof), classes.UNKNOWN)
+            proof["hana", "tests::fast"] = classes.NO_GPU
+            self.assertEqual(index.nextest_gpu_class(database, "missing-proof", proof), classes.UNKNOWN)
+            proof["hana", "tests::printed"] = classes.NO_GPU
+            proof["hana", "tests::gpu"] = classes.GPU
+            self.assertEqual(index.nextest_gpu_class(database, "captured-output", proof), classes.UNKNOWN)
+            proof["hana", "x"] = classes.NO_GPU
+            for step_id in malformed:
+                with self.subTest(step_id=step_id):
+                    self.assertEqual(index.nextest_gpu_class(database, step_id, proof), classes.UNKNOWN)
 
     def cargo_build_rows(self, *commands: list[str]) -> list[tuple[object, ...]]:
         self.write(self.host_file, *(step(f"build-{number:03}", argv=argv) for number, argv in enumerate(commands)))

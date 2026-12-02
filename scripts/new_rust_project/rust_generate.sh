@@ -211,7 +211,7 @@ PY
   # plain `cargo build` never runs (e.g. cargo_common_metadata, doc_markdown).
   # clippy compiles as well, so this also serves as the build check.
   echo "=== Checking $NAME (clippy) ==="
-  ( cd "$ROOT" && cargo clippy -p "$NAME" )
+  ( cd "$ROOT" && BUILD_QUEUE_LOCAL_REASON="the new project check lints the generated crate" cargo clippy -p "$NAME" )
 
   echo "=== Formatting ==="
   ( cd "$ROOT" && cargo +nightly fmt -p "$NAME" )

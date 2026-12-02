@@ -1,4 +1,5 @@
 from __future__ import annotations
+from scripts.lint.memory_test_support import write_config_fixture
 
 import json
 import os
@@ -13,7 +14,7 @@ from pathlib import Path
 from typing import cast, final, override
 from scripts.lib.py_floor_test_support import interpreter_cache_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
-from scripts.lib.checkout_test_support import copy_runtime
+from scripts.lib.checkout_test_support import copy_startup
 
 KEYS = Path(__file__).with_name("settings_local_keys.sh")
 BASH = shutil.which("bash") or "/bin/bash"
@@ -95,32 +96,29 @@ class SettingsFilterTests(unittest.TestCase):
             (self.root / folder).mkdir(parents=True)
         for source in KEYS.parent.glob("*.sh"):
             _ = shutil.copy2(source, self.root / "scripts/settings" / source.name)
-        for name in ("conf.sh", "conf_record.sh", "conf.py", "conf_reads.py", "atomic_file.py", "py"):
+        copy_startup(self.root)
+        for name in ("conf.sh", "conf_record.sh", "conf.py", "conf_reads.py", "conf_fixture.py", "atomic_file.py"):
             _ = shutil.copy2(KEYS.parents[1] / "lib" / name, self.root / "scripts/lib" / name)
-        for name in ("settings", "send", "postmaster", "codex_daemon"):
-            source = KEYS.parents[2] / "config" / f"{name}.conf"
-            _ = shutil.copy2(source, self.root / "config" / source.name)
+        for name in ("send", "postmaster", "codex_daemon"):
+            _ = write_config_fixture(self.root / "config" / f"{name}.conf")
+        _ = write_config_fixture(self.root / "config/settings.conf", "local_key_notice_to=fixture-owner\n")
         _ = shutil.copy2(KEYS.with_name("local_key_notices.py"), self.root / "scripts/settings/local_key_notices.py")
         for name in ("send_result.py", "send_budget.py", "session_send.py"):
             _ = shutil.copy2(KEYS.parents[1] / "message" / name, self.root / "scripts/message" / name)
-        _ = (self.root / "scripts/message/send.py").write_text('''import json, sys, runpy
+        _ = (self.root / "scripts/message/send.py").write_text('''import json, sys
 from pathlib import Path
-if __name__ != "__main__":
-    protocol = runpy.run_path(REAL_SENDER)
-    delivery_timeout = protocol["delivery_timeout"]
-else:
-    root = Path(__file__).resolve().parents[2]
-    with (root / "sent.jsonl").open("a") as output:
-        output.write(json.dumps(sys.argv[1:]) + "\\n")
-    if (root / "fail-send").exists():
-        print("FAILED: fixture")
-        raise SystemExit(3)
-    if (root / "queue-send").exists():
-        print("QUEUED: fixture")
-        raise SystemExit(1)
-    print("SENT: fixture")
-'''.replace("REAL_SENDER", repr(str(KEYS.parents[1] / "message/send.py"))))
-        copy_runtime(self.root, configuration=False)
+
+root = Path(__file__).resolve().parents[2]
+with (root / "sent.jsonl").open("a") as output:
+    output.write(json.dumps(sys.argv[1:]) + "\\n")
+if (root / "fail-send").exists():
+    print("FAILED: fixture")
+    raise SystemExit(3)
+if (root / "queue-send").exists():
+    print("QUEUED: fixture")
+    raise SystemExit(1)
+print("SENT: fixture")
+''')
         self.write_settings({"shared": 1})
         _ = (self.root / ".gitattributes").write_text("settings.json filter=claude-settings\n")
         _ = self.git("init", "-qb", "baseline")
@@ -259,6 +257,58 @@ else:
         clean = self.run_command(BASH, "scripts/settings/clean_settings_json.sh", contents=self.settings.read_text())
         self.assertEqual(json.loads(clean.stdout), {"shared": 1, "newSetting": "edited"})
 
+    def test_merge_abort_preserves_local_settings(self) -> None:
+        conflict = self.root / "conflict.txt"
+        _ = conflict.write_text("base\n")
+        _ = self.git("add", "-f", "conflict.txt")
+        _ = self.git("commit", "-qm", "Add the conflict file")
+        _ = self.git("checkout", "-qb", "incoming")
+        incoming = {"cleanupPeriodDays": 3650, "shared": 1}
+        blob = self.git("hash-object", "-w", "--stdin", contents=json.dumps(incoming, indent=2) + "\n").strip()
+        _ = self.git("update-index", "--cacheinfo", f"100644,{blob},settings.json")
+        self.write_settings(incoming)
+        _ = conflict.write_text("incoming\n")
+        _ = self.git("add", "conflict.txt")
+        _ = self.git("commit", "-qm", "Add a shared key and edit the conflict file")
+        _ = self.git("checkout", "-q", "baseline")
+        _ = conflict.write_text("baseline\n")
+        _ = self.git("commit", "-qam", "Edit the conflict file on the baseline branch")
+        local = {"worktreeOnly": "saved", "voice": {"enabled": True}}
+        self.write_settings({"shared": 1, **local})
+        _ = self.refresh()
+        self.assertEqual(self.read_json(self.sidecar), local)
+
+        merge = self.run_command("git", "merge", "--no-edit", "incoming", check=False)
+        self.assertEqual(merge.returncode, 1, merge.stdout + merge.stderr)
+        self.assertEqual(self.git("diff", "--name-only", "--diff-filter=U"), "conflict.txt\n")
+        self.assertEqual(self.read_json(self.settings), {**local, **incoming})
+        self.assertEqual(self.git("show", ":settings.json"), json.dumps(incoming, indent=2) + "\n")
+        self.assertEqual(self.git("show", "HEAD:settings.json"), json.dumps({"shared": 1}, indent=2) + "\n")
+        self.assertEqual(self.git("hash-object", "--path=settings.json", "settings.json").strip(), blob)
+
+        abort = self.run_command("git", "merge", "--abort", check=False)
+        self.assertEqual(abort.returncode, 0, abort.stdout + abort.stderr)
+        restored = cast(dict[str, object], self.read_json(self.settings))
+        self.assertEqual({key: restored.get(key) for key in ("shared", *local)}, {"shared": 1, **local})
+        self.assertEqual(self.git("status", "--porcelain", "--untracked-files=no"), "")
+
+    def test_clean_keeps_keys_from_each_index_stage(self) -> None:
+        staged = {"stagedKey": "shared", "voice": {"enabled": False}, "hooks": NATEDEV["hooks"]}
+        local = {"worktreeOnly": "saved", "voice": {"enabled": True}}
+        blob = self.git("hash-object", "-w", "--stdin", contents=json.dumps(staged)).strip()
+        for stage in (0, 1, 2, 3):
+            with self.subTest(stage=stage):
+                _ = self.git("rm", "--cached", "-f", "settings.json")
+                _ = self.git("update-index", "--index-info", contents=f"100644 {blob} {stage}\tsettings.json\n")
+                self.write_settings({"shared": 1, **staged, **local})
+                cleaned = self.run_command(BASH, "scripts/settings/clean_settings_json.sh",
+                                           contents=self.settings.read_text())
+                self.assertEqual(json.loads(cleaned.stdout), {
+                    "shared": 1, "stagedKey": "shared",
+                    "hooks": {"SessionStart": [{"matcher": "startup", "hooks": [
+                        {"type": "command", "command": "shared.py"}]}]},
+                })
+
     def test_shared_edits_stay_tracked_while_listed_keys_stay_local(self) -> None:
         self.write_settings({"shared": 2, "theme": "dark", "voice": {"enabled": True}})
         _ = self.refresh()
@@ -284,23 +334,29 @@ else:
     def test_clean_without_committed_settings_keeps_live_order(self) -> None:
         revision = self.git("rev-parse", "HEAD").strip()
         live = {"second": {"b": 2, "a": 1}, "first": [2, 1], "voice": {"enabled": True}}
-        for missing in ("HEAD", "settings.json"):
+        for missing in ("HEAD", "settings.json", "index"):
             with self.subTest(missing=missing):
                 self.write_settings({"shared": 1})
                 _ = self.git("update-ref", "HEAD", revision)
                 _ = self.git("read-tree", revision)
                 if missing == "HEAD":
                     _ = self.git("update-ref", "-d", "HEAD")
-                else:
+                elif missing == "settings.json":
                     _ = self.git("rm", "--cached", "-f", "settings.json")
                     _ = self.git("commit", "-qm", "Remove the settings blob")
+                else:
+                    _ = self.git("rm", "--cached", "-f", "settings.json")
                 self.write_settings(live)
                 before = self.settings.read_bytes()
                 cleaned = self.run_command(BASH, "scripts/settings/clean_settings_json.sh", contents=self.settings.read_text())
-                self.assertEqual(cleaned.stdout, json.dumps({"second": live["second"], "first": live["first"]}, indent=2) + "\n")
+                if missing == "index":
+                    self.assertEqual(cleaned.stdout, "{}\n")
+                else:
+                    self.assertEqual(cleaned.stdout, json.dumps({"second": live["second"], "first": live["first"]}, indent=2) + "\n")
                 self.assertEqual(cleaned.stderr, "")
                 self.assertEqual(self.settings.read_bytes(), before)
-                self.assertEqual(self.read_json(self.sidecar), {"voice": {"enabled": True}})
+                expected_local = live if missing == "index" else {"voice": {"enabled": True}}
+                self.assertEqual(self.read_json(self.sidecar), expected_local)
 
     def test_clean_uses_live_order_when_the_head_read_fails(self) -> None:
         shims = self.root / "shims"
@@ -325,7 +381,7 @@ else:
         _ = self.refresh()
         _ = self.refresh()
         self.assertEqual(len(self.sends()), 1)
-        self.assertEqual(self.sends()[0][1], "natedev")
+        self.assertEqual(self.sends()[0][1], "fixture-owner")
         _ = (self.root / "config/settings.conf").write_text("local_key_notice_to=fixture-destination\n")
         self.write_settings({"shared": 1, "theme": "dark"})
         _ = self.refresh()

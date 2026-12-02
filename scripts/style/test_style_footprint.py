@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from typing import final, override
@@ -39,7 +40,9 @@ class StyleFootprintTests(unittest.TestCase):
         cls.template_repo = Path(cls.enterClassContext(tempfile.TemporaryDirectory(prefix="style-footprint-template-")))
         fixture = cls(methodName="runTest")
         fixture.repo = cls.template_repo
-        _ = fixture.git("init", "-q", "--initial-branch=main")
+        _ = fixture.git("init", "-q", "--initial-branch=main", "--template=")
+        (fixture.repo / ".git/info").mkdir(exist_ok=True)
+        _ = fixture.git("config", "maintenance.auto", "false")
         _ = fixture.git("config", "user.name", "Footprint tests")
         _ = fixture.git("config", "user.email", "footprint@example.invalid")
         _ = fixture.git("config", "commit.gpgsign", "false")
@@ -64,7 +67,14 @@ class StyleFootprintTests(unittest.TestCase):
     def commit(self) -> str:
         _ = self.git("add", "--all")
         _ = self.git("commit", "--allow-empty", "-qm", "Fixture change")
-        return self.git("rev-parse", "HEAD")
+        return self.loose_head()
+
+    def loose_head(self) -> str:
+        """Read the commit that HEAD names from the loose ref file a fixture commit writes."""
+        head = (self.repo / ".git/HEAD").read_text().strip()
+        if not head.startswith("ref: "):
+            return head
+        return (self.repo / ".git" / head.removeprefix("ref: ")).read_text().strip()
 
     def cli(self, *arguments: str) -> subprocess.CompletedProcess[str]:
         output, errors = io.StringIO(), io.StringIO()
@@ -1925,7 +1935,11 @@ class StyleFootprintTests(unittest.TestCase):
         base = self.commit()
         for path, text in after.items():
             self.write(path, text)
-        head = self.commit()
+        if after.keys() <= before.keys():
+            _ = self.git("commit", "--all", "--allow-empty", "-qm", "Fixture change")
+            head = self.loose_head()
+        else:
+            head = self.commit()
         changes = style_footprint.changes_between(self.repo, base, head)
         return style_footprint.prove_item_moves(changes, style_footprint.RevisionTree(self.repo, base))
 
@@ -1934,6 +1948,20 @@ class StyleFootprintTests(unittest.TestCase):
         self.assertIsInstance(result, style_footprint.NoItemMoves, result)
         assert isinstance(result, style_footprint.NoItemMoves)
         self.assertIn(reason, result.reason)
+
+    def test_revision_texts_leave_missing_names_with_spaces_to_git_show(self) -> None:
+        self.write("src/lib.rs", "pub fn kept() {}\n")
+        head = self.commit()
+        # A missing name prints `<name> missing`; these names make that header three words long.
+        missing = [f"{head}:a b", f"{head}:src blob", f"{head}:src 12"]
+        for name in missing:
+            with self.subTest(name=name), self.assertRaises(style_footprint.CheckCouldNotRun):
+                _ = style_footprint.revision_texts(self.repo, [f"{head}:src/lib.rs", name])
+        with mock.patch.object(style_footprint, "git", return_value="shown\n") as shown:
+            texts = style_footprint.revision_texts(self.repo, [*missing, f"{head}:src/lib.rs", f"{head}:src"])
+        self.assertEqual(texts[f"{head}:src/lib.rs"], "pub fn kept() {}\n")
+        self.assertEqual([texts[name] for name in (*missing, f"{head}:src")], ["shown\n"] * 4)
+        self.assertEqual([call.args[2] for call in shown.call_args_list], [*missing, f"{head}:src"])
 
     def test_whole_sibling_test_file_moves_require_normal_review(self) -> None:
         source = "// Keep the fixture comment.\nuse super::*;\nconst LIMIT: usize = 3;\n"

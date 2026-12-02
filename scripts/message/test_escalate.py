@@ -1,6 +1,7 @@
 """Tests for held news: when it is sent to the user, when typing in a terminal stops it, and that it is sent once."""
 from __future__ import annotations
 
+import io
 import os
 import base64
 import json
@@ -8,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stderr
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import cast, override
@@ -354,7 +356,7 @@ class EscalateTests(unittest.TestCase):
         delivered = self.run_script("due")
         self.assertEqual((delivered.returncode, delivered.stdout), (0, "choice: sent to the user\n"))
         self.assertIn("--text-id decision.choices", self.log())
-        self.assertIn("--question " + str(question), self.log())
+        self.assertIn("--push-reference " + json.dumps(held.reference), self.log())
         self.assertIn("--value choices=" + values["choices"], self.log())
 
     def question_file(self, status: str = "open", since: str = "opening") -> Path:
@@ -397,6 +399,20 @@ class EscalateTests(unittest.TestCase):
         self.assertEqual(admitted[0].reference,
             push_reference.QuestionReference(kind="question", path=str(path), since="opening"))
         self.assertEqual(admitted[0].text_id, "decision.choices")
+
+    def test_unreadable_question_hold_delivers_without_warning(self) -> None:
+        path = self.question_file()
+        with (patch.object(escalate, "STATE", self.root / "state"), patch.object(escalate, "schedule"),
+              patch.object(escalate, "workers_home", return_value=self.root / "workers"),
+              patch.object(escalate, "codex_account", return_value=UnknownCodexAccount(self.root, "offline")),
+              redirect_stderr(io.StringIO()) as errors):
+            self.assertTrue(escalate.hold("choice", self.decision_push(), 0, question=str(path)))
+            path.unlink()
+            done = subprocess.CompletedProcess(["send.py"], 0, "SENT: to the user\n", "")
+            with patch.object(subprocess, "run", return_value=done) as run:
+                self.assertEqual(escalate.due(10**12), [escalate.Settled("choice: sent to the user", False)])
+            run.assert_called_once()
+        self.assertEqual(errors.getvalue(), "")
 
     def test_question_hold_closes_once_when_the_question_closes_or_reopens(self) -> None:
         for status, since, reason in (("closed", "opening", "question closed"),

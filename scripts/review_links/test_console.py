@@ -2,23 +2,38 @@
 from __future__ import annotations
 
 from html.parser import HTMLParser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from contextlib import redirect_stderr
+from dataclasses import replace
+from io import StringIO
+import threading
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import tempfile
 from types import SimpleNamespace
 import unittest
-from typing import cast, override
+from typing import Literal, cast, override
 from unittest.mock import patch
+from urllib.parse import urlencode
 
-from scripts.aws_target import aws_page
+from scripts.console_text.test_support import accepting_console_text
+from scripts.agents.remote import local_machine
+from scripts.aws_target import aws_page, machines_page
 from scripts.build_queue import memory_feed
 from scripts.disks import disks_page
 from scripts.lib import conf
-from scripts.production import investigation, staff
+from scripts.lint.memory_test_support import copy_config_file_fixture, write_config_fixture
+from scripts.production import investigation, producer_map, staff
 from scripts.production.change_routing import UnavailableProduction
-from scripts.review_links import change_browser, change_page, console, investigations_page, review_link
+from scripts.review_links import (
+    change_browser, change_page, console, for_you, investigations_page, page_frame, record_table, review_link,
+    review_submissions, serve,
+)
+from scripts.review_links.browser_test_support import firefox_probe_results, firefox_until_complete
+from scripts.review_links.test_page_frame import window_probe_results
 
 
 class ConsoleMarkup(HTMLParser):
@@ -42,20 +57,222 @@ class ConsoleTests(unittest.TestCase):
 
     @override
     def setUp(self) -> None:
+        self.enterContext(accepting_console_text())
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="console-test-")))
         self.configuration = self.root / "config"
         self.configuration.mkdir()
         for stem in ("console", "review_links", "change_review"):
-            _ = shutil.copyfile(Path(__file__).resolve().parents[2] / f"config/{stem}.conf",
-                                self.configuration / f"{stem}.conf")
+            _ = copy_config_file_fixture(Path(__file__).resolve().parents[2] / f"config/{stem}.conf",
+                                         self.configuration / f"{stem}.conf")
+        _ = write_config_fixture(self.configuration / "console.conf",
+            "page.accounts.label=Accounts\npage.accounts.title=Accounts\npage.accounts.icon=users\n"
+            + "page.accounts.url=python:scripts.review_links.accounts_page:page_url\n"
+            + "page.aws.label=AWS\npage.aws.title=AWS\npage.aws.icon=cloud\n"
+            + "page.aws.url=python:scripts.aws_target.aws_page:page_url\n"
+            + "page.builds.icon=hammer\npage.builds.label=Builds\npage.builds.title=Builds\n"
+            + "page.builds.url=python:scripts.build_queue.memory_feed:page_url\n"
+            + "page.disks.label=Disks\npage.disks.title=Disks\npage.disks.icon=hard-drive\n"
+            + "page.disks.url=python:scripts.disks.disks_page:page_url\n"
+            + "page.images.label=Images\npage.images.title=Images\npage.images.icon=image\n"
+            + "page.images.url=python:scripts.review_links.images:page_url\n"
+            + "page.studio.label=Studio\npage.studio.icon=clapperboard\npage.studio.title=The Studio\n"
+            + "page.studio.url=python:scripts.review_links.studio_page:page_url\n"
+            + "page.review.label=Review\npage.review.icon=inbox\npage.review.title=Review\n"
+            + "page.review.url=python:scripts.review_links.review_page:page_url\n"
+            + "rebuilds.url=python:scripts.review_links.change_page:rebuilds_url\n")
+        configuration = self.configuration / "console.conf"
+        _ = configuration.write_text(re.sub(r"^page\.list\.(label|icon|title|url|items)=.*\n", "", configuration.read_text(), flags=re.M))
         _ = cast(object, self.enterContext(patch.dict(os.environ, {
             "CONF_DIR": str(self.configuration), "REVIEW_LINKS_ROOT": str(self.root / "snapshots"),
             "REVIEW_LINKS_HOST": "127.0.0.1", "STAFF_FILE": str(self.root / "staff.json"),
             "SHOWRUNNER_STATE_DIR": str(self.root / "state")})))
 
+    def test_aws_machines_stays_next_to_aws_when_the_page_is_unavailable(self) -> None:
+        self.assertIn("server", console.ICON_NAMES)
+        self.assertTrue((page_frame.ICONS / "server.svg").is_file())
+        self.assertIn('class="lucide lucide-server"', console.icon_svg("server"))
+        with patch.object(machines_page, "output_folder", return_value=self.root / "snapshots/aws"):
+            pages = console.read_pages()
+        aws = next(index for index, page in enumerate(pages) if page.identity == "aws")
+        self.assertEqual(pages[aws + 1].identity, "aws_machines")
+        self.assertIsInstance(pages[aws + 1].destination, console.UnavailablePage)
+        source = console.render(pages, console.UnavailablePage()).decode()
+        self.assertIn('data-page="aws_machines" data-url="" data-title="AWS Machines" aria-label="AWS Machines — Not available"', source)
+
+    def test_new_item_tooltip_names_the_owner_in_the_dialog_route_for_each_page(self) -> None:
+        production = self.root / "production.md"
+        _ = production.write_text("# Production\n> **Status: PRODUCTION — running.**\n")
+        showrunner = staff.StaffRow(staff.StaffId("showrunner-staff"), "showrunner", "natedev", staff.STAFF_ROOT,
+                                    current_session=staff.StaffId("showrunner-session"),
+                                    doc=staff.LiveDoc(local_machine(), production))
+        producer = staff.StaffRow(staff.StaffId("producer-staff"), "producer", "morty", staff.STAFF_ROOT,
+                                  current_session=staff.StaffId("producer-session"))
+        owners = {
+            page: producer if page in ("list", "studio") else staff.StaffRow(
+                staff.StaffId(page + "-staff"), "unit", page, staff.ReportsTo(showrunner.id),
+                current_session=staff.StaffId(page + "-session"), unit_type=staff.UnitDetails("direct"))
+            for page in sorted(page_frame.OWNER_PAGES)
+        }
+        owners["accounts"] = replace(owners["accounts"], parent=staff.ReportsTo(staff.StaffId("missing-parent")))
+        members = staff.StaffSnapshot((showrunner, producer, *(row for row in owners.values() if row != producer)))
+        _ = write_config_fixture(self.configuration / "console.conf", "".join(
+            f"page.{page}.owner={row.id}\n" for page, row in owners.items()) + "owner.default=missing-owner\n")
+        _ = (self.configuration / f"{producer_map.STEM}.conf").write_text(
+            f"{showrunner.id}={producer.id}\n{owners['accounts'].id}={producer.id}\n")
+        settings = conf.read_or_repository("console")
+        self.assertIsInstance(review_submissions.page_owners("accounts", settings, members).route,
+                              review_submissions.PageOwnerUnavailable)
+        document = change_page.document("<h1>Fixture page</h1>")
+        unavailable = console.UnavailablePage()
+        pages = tuple(console.ConsolePage(page, page, "inbox", page, unavailable)
+                      for page in owners if page != "rebuilds")
+        with patch.object(staff, "local_snapshot", return_value=members):
+            shell = console.render(pages, unavailable).decode()
+            for page, owner in owners.items():
+                for surface, route_page in (("unavailable", page), ("document", "list" if page == "studio" else page)):
+                    with self.subTest(page=page, surface=surface):
+                        routing = review_submissions.new_item_routing(route_page, settings, members)
+                        self.assertEqual(routing["page_assignee"], "" if route_page in ("list", "studio") else owner.id)
+                        assignee = next((choice["name"] for choice in routing["assignees"]
+                                         if choice["id"] == routing["page_assignee"]), "")
+                        if surface == "document":
+                            markup = serve.owned_document(document, route_page).decode()
+                            control = markup.partition(f'data-page-owner="{route_page}"')[2].partition("</div>")[0]
+                        else:
+                            control = shell.partition(f'data-unavailable-owner="{page}"')[2].partition("</div>")[0]
+                        label_name = owner.name if route_page == "studio" else assignee
+                        label = f"New item for {label_name}" if label_name else "New item"
+                        self.assertIn(f'aria-label="{label}" title="{label}"', control)
+
+        without_producer = replace(members, rows=(showrunner, owners["accounts"]))
+        accounts_pages = tuple(page for page in pages if page.identity == "accounts")
+        with patch.object(staff, "local_snapshot", return_value=without_producer):
+            surfaces = {
+                "unavailable": console.render(accounts_pages, unavailable),
+                "document": serve.owned_document(document, "accounts"),
+            }
+        for surface, markup in surfaces.items():
+            with self.subTest(page="accounts", surface=surface, producer="unavailable"):
+                self.assertIn(b'data-page-owner="accounts"', markup)
+                self.assertNotIn(b'data-owner-new aria-label=', markup)
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the owner dialog.")
+    def test_unavailable_aws_machines_opens_new_item_for_aws(self) -> None:
+        production = self.root / "builds.md"
+        _ = production.write_text("# Builds\n> **Status: PRODUCTION — running.**\n")
+        builds = staff.StaffRow(staff.StaffId("builds-staff"), "showrunner", "builds", staff.STAFF_ROOT,
+                                current_session=staff.StaffId("builds-session"),
+                                doc=staff.LiveDoc(local_machine(), production))
+        production = self.root / "sdlc.md"
+        _ = production.write_text("# SDLC\n> **Status: PRODUCTION — running.**\n")
+        sdlc = staff.StaffRow(staff.StaffId("sdlc-staff"), "showrunner", "sdlc", staff.STAFF_ROOT,
+                              current_session=staff.StaffId("sdlc-session"),
+                              doc=staff.LiveDoc(local_machine(), production))
+        morty = staff.StaffRow(staff.StaffId("morty-staff"), "producer", "morty", staff.STAFF_ROOT,
+                               current_session=staff.StaffId("morty-session"))
+        dwight = staff.StaffRow(staff.StaffId("dwight-staff"), "producer", "dwight", staff.STAFF_ROOT,
+                                current_session=staff.StaffId("dwight-session"))
+        aws = staff.StaffRow(staff.StaffId("aws-staff"), "unit", "aws", staff.ReportsTo(builds.id),
+                             current_session=staff.StaffId("aws-session"),
+                             unit_type=staff.UnitDetails("direct"))
+        _ = write_config_fixture(self.configuration / "console.conf",
+                                 f"page.aws_machines.owner={aws.id}\npage.studio.owner={morty.id}\n")
+        _ = (self.configuration / f"{producer_map.STEM}.conf").write_text(f"{builds.id}={morty.id}\n")
+        pages = (console.ConsolePage("aws_machines", "AWS Machines", "server", "AWS Machines", console.UnavailablePage()),
+                 console.ConsolePage("studio", "Studio", "clapperboard", "The Studio", console.UnavailablePage()))
+        members = staff.StaffSnapshot((aws, builds, sdlc, morty, dwight))
+        with patch.object(staff, "local_snapshot", return_value=members):
+            source = console.render(pages, console.UnavailablePage())
+        settings = conf.read_or_repository("console")
+        options: dict[str, object] = {}
+        for page in pages:
+            options[page.identity] = {"token": "fixture",
+                                      **review_submissions.new_item_routing(page.identity, settings, members)}
+        probe = b"""<script>
+(async()=>{
+ const failures=[], check=(ok,message)=>{if(!ok) failures.push(message);};
+ const realFetch=window.fetch.bind(window), requests=[], captures=[];
+ const pageOptions=__PAGE_OPTIONS__;
+ window.fetch=async (input, options)=>{
+  const route=new URL(input, location.href);
+  if(route.pathname==='/console/review/new-item' && route.search) {
+   check(options?.headers?.['X-New-Item-Route']==='producer', 'The dialog requests producer routing.');
+   requests.push(route.search);
+   return Response.json(pageOptions[route.searchParams.get('page')]);
+  }
+  if(route.pathname==='/console/review/new-item' && options?.method==='POST') {
+   captures.push(options.body);
+  }
+  return Response.json({}, {status:400});
+ };
+ try {
+  const pane=document.querySelector('#page-unavailable');
+  const control=pane.querySelector('[data-page-owner="aws_machines"]');
+  const button=control.querySelector('[data-owner-new]');
+  check(!pane.hidden && pane.textContent.includes('Not available'), 'The unavailable notice is visible.');
+  check(control.getClientRects().length && control.querySelector('.page-owner-name').textContent==='aws',
+        'The unavailable page shows its configured owner.');
+  check(button.getAttribute('aria-label')==='New item for aws', 'The button names the page owner.');
+  const dialog=document.querySelector('#review-new-item'), recipients=dialog.querySelector('[data-recipients]');
+  const loaded=()=>new Promise(resolve=>{
+   const observer=new MutationObserver(()=>{if(recipients.firstChild){observer.disconnect();resolve();}});
+   observer.observe(recipients,{childList:true});
+  });
+  const awsOptions=loaded();
+  button.click();
+  check(dialog.open, 'The owner button opens the shared dialog.');
+  await awsOptions;
+  check(requests.join()==='?page=aws_machines' && recipients.querySelector('input:checked')?.value==='morty-staff',
+        'The dialog selects the producer for AWS Machines.');
+  check(dialog.querySelector('[data-route-assignee]').textContent==='aws',
+        'The dialog preselects the owner named in the tooltip.');
+  const choices=()=>[...recipients.querySelectorAll('[data-button-face]')].map(chip=>chip.textContent).sort().join();
+  check(choices()==='dwight,morty', 'The dialog offers both producers.');
+  const screenshot=dialog.querySelector('[name=include_page]');
+  check(!screenshot.getClientRects().length && !screenshot.checked,
+        'The unavailable page offers no screenshot.');
+  check(dialog.querySelector('[data-capture-slot]').hidden && captures.length===0,
+        'The unavailable page starts no capture.');
+  recipients.querySelector('input[value=dwight-staff]').closest('label').click();
+  check(recipients.querySelector('input:checked')?.value==='dwight-staff',
+        'A producer chip changes the selected recipient.');
+  dialog.querySelector('[data-close]').click();
+  document.querySelector('[data-page=studio]').click();
+  const listOwner=pane.querySelector('[data-page-owner=studio]');
+  check(!control.getClientRects().length && listOwner.getClientRects().length,
+        'The owner changes with the selected unavailable page.');
+  const listButton=listOwner.querySelector('[data-owner-new]');
+  check(listButton.title==='New item for morty', 'The Studio tooltip names its owner.');
+  const listOptions=loaded();
+  listButton.click();
+  await listOptions;
+  check(requests.join()==='?page=aws_machines,?page=studio' &&
+        recipients.querySelector('input:checked')?.value==='morty-staff',
+        'The Studio dialog selects its producer.');
+  check(dialog.querySelector('[data-route-assignee]').textContent==='morty assigns it',
+        'The Studio dialog lets the producer assign the item.');
+  check(choices()==='dwight,morty', 'The Studio dialog offers both producers.');
+ } catch(error) {failures.push(String(error));}
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();</script>""".replace(b"__PAGE_OPTIONS__", json.dumps(options).encode())
+        self.assertEqual(firefox_probe_results(source.replace(b"</body>", probe + b"</body>")), [[]])
+        _ = write_config_fixture(self.configuration / "review_links.conf",
+                                 "# whole: 1..4\nnew_item.max_images=0\n")
+        errors = StringIO()
+        with patch.object(staff, "local_snapshot", return_value=members), redirect_stderr(errors):
+            unavailable = console.render(pages, console.UnavailablePage())
+        self.assertIn(b"<title>Hana console</title>", unavailable)
+        self.assertNotIn(b'class="unavailable-owners"', unavailable)
+        self.assertNotIn(b'id="review-new-item"', unavailable)
+        self.assertIn("new_item.max_images", errors.getvalue())
+
     def test_publication_reuses_the_changes_link_and_inlines_only_local_icons(self) -> None:
+        output = self.root / "snapshots/aws"
+        output.mkdir(parents=True)
+        _ = (output / machines_page.PAGE_NAME).write_text("<title>AWS Machines</title>", encoding="utf-8")
         with (patch.object(memory_feed, "page_url", return_value="/builds/memory_live.html", create=True),
               patch.object(aws_page, "page_url", return_value="/aws/aws_prices.html"),
+              patch.object(machines_page, "output_folder", return_value=output),
               patch.object(disks_page, "page_url", return_value="/disks/disks.html")):
             source = console.render(console.read_pages(), console.read_rebuilds()).decode()
         self.assertEqual(change_page.console_url(), f"http://127.0.0.1:{conf.read('review_links').whole('server_port')}/console/")
@@ -63,37 +280,40 @@ class ConsoleTests(unittest.TestCase):
         self.assertTrue((folder / change_page.BROWSER_MANIFEST).is_file())
         markup = ConsoleMarkup()
         markup.feed(source)
-        self.assertEqual(markup.pages, ["accounts", "aws", "builds", "disks", "images", "list", "review"])
+        self.assertEqual(markup.pages, ["accounts", "aws", "aws_machines", "builds", "disks", "images", "studio",
+                                        "review", "placement_disk", "settings"])
         self.assertEqual(markup.sources, [])
-        # Each page has its own icon and a hidden new mark; the menu button has one more mark.
-        self.assertEqual(source.count('aria-hidden="true" focusable="false"'), 19)
-        self.assertEqual(source.count('class="lucide lucide-sparkle"'), 8)
-        self.assertEqual(source.count('<span class="new-mark" hidden>'), 7)
+        # Settings has an icon. Each other page has an icon and a new mark.
+        self.assertEqual(source.count('aria-hidden="true" focusable="false"'), 28)
+        self.assertEqual(source.count('class="lucide lucide-sparkle"'), 10)
+        self.assertEqual(source.count('<span class="new-mark" hidden>'), 9)
         self.assertIn('<span class="new-mark" id="menu-new" hidden>', source)
         self.assertIn('data-news="/console/news"', source)
         self.assertIn("showNews();\n    loadNews();\n    if (navigate && phone.matches) collapse(true);", source)
         self.assertIn("const value = fresh.has(entry.dataset.page) && !entry.hasAttribute('aria-current');", source)
-        self.assertIn("function refresh() { loadRebuilds(); loadNews(); }", source)
+        self.assertIn("function refresh() { loadRebuilds(); loadNews(); actions.refresh(); }", source)
         base = f"/{change_page.CONSOLE_FOLDER}"
         changes = f"{base}/review.html"
         self.assertIn(f'data-url="{changes}" data-title="Review"', source)
         self.assertNotIn('data-page="questions"', source)
         self.assertNotIn('data-page="investigations"', source)
-        self.assertIn('data-url="/console/list.html" data-title="The List"', source)
+        self.assertIn('data-url="/console/studio.html" data-title="The Studio"', source)
         self.assertIn('data-page="review"', source)
         self.assertIn(f'data-url="{base}/{change_page.REBUILDS_NAME}" data-title="Rebuilds needed" hidden>', source)
         retry = conf.read("review_links").number("frame_retry_seconds")
         self.assertIn(f'data-frame-retry-seconds="{retry}"', source)
         self.assertIn("try { loaded = frame.contentWindow.location.origin === location.origin; } catch (_) {}", source)
-        self.assertIn("setTimeout(() => { frame.src = place; }, Number(shell.dataset.frameRetrySeconds) * 1000);", source)
         self.assertIn('<a class="rebuild-link" id="rebuild-link" href="?page=rebuilds" data-page="rebuilds"', source)
         self.assertIn("const pages = [...entries, rebuildLink];", source)
         self.assertIn("if (shown) shown.replaceWith(shown.ownerDocument.importNode(parsed, true));", source)
-        self.assertIn("open: current === rebuildLink ? '' : current.dataset.page", source)
+        self.assertIn("const opened = current === rebuildLink || !document.hasFocus() ? '' : current.dataset.page;", source)
+        self.assertIn("body: new URLSearchParams({open: opened})", source)
         self.assertNotIn("<iframe", source)
         self.assertIn(".frame-area iframe[hidden]{display:block!important;visibility:hidden;pointer-events:none}", source)
+
         self.assertIn("const placeKey = identity => 'at.' + identity;", source)
-        self.assertIn("target.pathname === new URL(base, location.href).pathname", source)
+        self.assertIn("const path = new URL(base, location.href).pathname;", source)
+        self.assertIn("target.origin === location.origin && (target.pathname === path || target.pathname === oldPath)", source)
         self.assertIn("event.data !== 'console-place'", source)
         self.assertIn("if (opened) frame.contentWindow.postMessage('console-shown', location.origin);", source)
         self.assertIn("frame.contentWindow.postMessage('console-space', location.origin);", source)
@@ -103,6 +323,7 @@ class ConsoleTests(unittest.TestCase):
         self.assertIn('class="lucide lucide-refresh-cw"', source)
         self.assertIn("/builds/memory_live.html", source)
         self.assertIn("/aws/aws_prices.html", source)
+        self.assertIn('data-url="/aws/machines.html" data-title="AWS Machines"', source)
         self.assertIn('class="lucide lucide-cloud"', source)
         self.assertNotIn("Workspace", source)
         self.assertNotIn("sidebar-footer", source)
@@ -114,9 +335,122 @@ class ConsoleTests(unittest.TestCase):
         self.assertIn('aria-label="Open navigation"', source)
         self.assertIn('class="lucide lucide-menu"', source)
         self.assertIn('.sidebar .brand,.collapsed .sidebar{display:none}', source)
+        self.assertEqual(source.count(f'@media {console.PHONE_QUERY}'), 2)
+        self.assertIn(f"matchMedia('{console.PHONE_QUERY}')", source)
         self.assertNotIn('page-header', source)
         self.assertIn('.workspace{flex:1;width:100%}', source)
         self.assertIn("mobileToggle.setAttribute('aria-expanded', String(!value))", source)
+
+    def test_repository_config_names_staff_for_every_console_page(self) -> None:
+        path = Path(__file__).resolve().parents[2] / "config" / "console.conf"
+        settings = conf.read(path).values()
+        pages = {key.split(".")[1] for key in settings if key.startswith("page.") and key.endswith(".url")}
+        self.assertEqual(pages | {"list", "rebuilds", "settings"}, page_frame.OWNER_PAGES)
+        for page in page_frame.OWNER_PAGES:
+            with self.subTest(page=page):
+                self.assertRegex(settings[f"page.{page}.owner"], r"^[a-f0-9-]{36}$")
+        self.assertEqual(settings["owner.default"], settings["page.review.owner"])
+
+    def test_repository_config_puts_the_placement_disk_tab_last_with_the_torus_icon(self) -> None:
+        path = Path(__file__).resolve().parents[2] / "config" / "console.conf"
+        settings = conf.read(path).values()
+        pages = [key.split(".")[1] for key in settings if key.startswith("page.") and key.endswith(".url")]
+        self.assertEqual(pages[-1], "placement_disk")
+        self.assertEqual(settings["page.placement_disk.icon"], "torus")
+        self.assertIn("torus", console.ICON_NAMES)
+        self.assertTrue((page_frame.ICONS / "torus.svg").is_file())
+        self.assertIn('class="lucide lucide-torus"', console.icon_svg("torus"))
+
+    def test_repository_config_puts_the_studio_in_the_list_menu_position(self) -> None:
+        path = Path(__file__).resolve().parents[2] / "config" / "console.conf"
+        settings = conf.read(path).values()
+        pages = [key.split(".")[1] for key in settings if key.startswith("page.") and key.endswith(".url")]
+        self.assertEqual(pages[pages.index("images") + 1], "studio")
+        self.assertNotIn("list", pages)
+        self.assertNotIn("page.list.items", settings)
+        self.assertEqual(settings["page.studio.items"], "python:scripts.review_links.list_page:waiting_updates")
+        self.assertEqual((settings["page.studio.label"], settings["page.studio.title"]), ("Studio", "The Studio"))
+        self.assertEqual(settings["page.studio.url"], "python:scripts.review_links.studio_page:page_url")
+        self.assertEqual(settings["page.studio.owner"], settings["page.list.owner"])
+        self.assertNotIn("status.studio.age_limit_seconds", settings)
+        self.assertIn(settings["page.studio.icon"], console.ICON_NAMES)
+        self.assertTrue((page_frame.ICONS / "clapperboard.svg").is_file())
+        self.assertIn('class="lucide lucide-clapperboard"', console.icon_svg("clapperboard"))
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for this browser test.")
+    def test_retired_list_bookmark_uses_the_list_place_before_the_studio_place(self) -> None:
+        studio = console.ConsolePage("studio", "Studio", "clapperboard", "The Studio",
+                                    console.AvailablePage("/console/studio.html"))
+        review = console.ConsolePage("review", "Review", "inbox", "Review",
+                                    console.AvailablePage("/console/review.html"))
+        source = console.render((studio, review), console.UnavailablePage())
+        studio_home = "/console/studio.html"
+        studio_place = studio_home + "#show=working&q=new&item=L35"
+        list_suffix = "?unread=1#show=parked&q=old&item=L20"
+        probe = b"""<script>
+const failures=[];
+const address=new URL(location.href).searchParams;
+const frame=document.querySelector('iframe[title="The Studio"]');
+const expected=EXPECTED_PLACE;
+if(address.get('page')!=='studio' || address.has('at.list') || address.get('at.studio')!==expected)
+ failures.push('The address has the expected Studio place.');
+if(frame?.getAttribute('src')!==expected)
+ failures.push('The Studio frame opens at the expected place.');
+void fetch('/results',{method:'POST',body:JSON.stringify(failures)});
+</script>"""
+        cases = (
+            ("/console/list.html" + list_suffix, studio_place, studio_home + list_suffix),
+            ("", studio_place, studio_place),
+            ("/console/review.html#item=C1", studio_place, studio_place),
+            ("/console/review.html", "https://elsewhere.invalid/console/studio.html", studio_home),
+        )
+        for list_bookmark, studio_bookmark, expected in cases:
+            with self.subTest(list_bookmark=list_bookmark, studio_bookmark=studio_bookmark):
+                query = urlencode({"page": "list", "at.list": list_bookmark, "at.studio": studio_bookmark})
+                script = probe.replace(b"EXPECTED_PLACE", json.dumps(expected).encode())
+                page = source.replace(b"</body>", script + b"</body>")
+                self.assertEqual(window_probe_results({
+                    "/console/": page, studio_home: b"<title>Studio fixture</title>",
+                }, "/console/?" + query, "firefox"), [[]])
+
+        with self.subTest(open_studio=True):
+            probe = b"""<script>
+addEventListener('load', async () => {
+ const failures=[];
+ const studio=document.querySelector('iframe[data-console-page="studio"]');
+ const studioDocument=studio.contentDocument;
+ const words=studioDocument.querySelector('textarea');
+ const draft='Keep these unsent Tell words.';
+ words.value=draft;
+ const place=studio.contentWindow.location.hash;
+ const reviewTab=document.querySelector('[data-page="review"]');
+ reviewTab.click();
+ const review=document.querySelector('iframe[data-console-page="review"]');
+ await new Promise(resolve=>review.addEventListener('load',resolve,{once:true}));
+ for(const link of review.contentDocument.querySelectorAll('a')){
+  reviewTab.click();
+  link.click();
+  if(studio.hidden || new URL(location.href).searchParams.get('page')!=='studio')
+   failures.push(link.textContent+' must show the Studio.');
+  if(studio.contentDocument!==studioDocument || studio.contentWindow.location.hash!==place ||
+     studio.contentDocument.querySelector('textarea')?.value!==draft)
+   failures.push(link.textContent+' must keep the open Studio place and Tell draft.');
+ }
+ void fetch('/results',{method:'POST',body:JSON.stringify(failures)});
+},{once:true});
+</script>"""
+            page = source.replace(b"</body>", probe + b"</body>")
+            review_links = (
+                b'<a target="_top" href="/console/?page=list">List link without a place</a>'
+                b'<a target="_top" href="/console/?page=list&amp;at.list=%2Fconsole%2Freview.html'
+                b'&amp;at.studio=%2Fconsole%2Fchanges.html">List link with invalid places</a>'
+            )
+            query = urlencode({"page": "studio", "at.studio": studio_place})
+            self.assertEqual(window_probe_results({
+                "/console/": page,
+                studio_home: b'<textarea name="words" aria-label="Tell draft"></textarea>',
+                "/console/review.html": review_links,
+            }, "/console/?" + query, "firefox"), [[]])
 
     def test_builds_url_resolves_from_its_public_function(self) -> None:
         folder = self.root / "snapshots/builds"
@@ -125,7 +459,7 @@ class ConsoleTests(unittest.TestCase):
         _ = page.write_text("<!doctype html><title>Builds</title><h1>Builds</h1>")
         _ = (self.configuration / "memory_feed.conf").write_text(f"output_folder={folder}\n")
         pages = console.read_pages()
-        self.assertEqual(pages[2].destination, console.AvailablePage("/builds/memory_live.html"))
+        self.assertEqual(pages[3].destination, console.AvailablePage("/builds/memory_live.html"))
         self.assertIn('data-url="/builds/memory_live.html" data-title="Builds"', console.render(pages, console.UnavailablePage()).decode())
         self.assertEqual(page.read_text(), "<!doctype html><title>Builds</title><h1>Builds</h1>")
 
@@ -135,13 +469,16 @@ class ConsoleTests(unittest.TestCase):
         _ = (self.configuration / "console.conf").write_text("\n\n".join(reversed(blocks)))
         with patch.object(memory_feed, "page_url", side_effect=FileNotFoundError("fixture page absent"), create=True):
             pages = console.read_pages()
-        self.assertEqual([page.identity for page in pages], ["review", "list", "images", "disks", "builds", "aws", "accounts"])
-        self.assertIsInstance(pages[2].destination, console.AvailablePage)
-        self.assertIsInstance(pages[4].destination, console.UnavailablePage)
+        self.assertEqual([page.identity for page in pages], ["placement_disk", "review", "studio", "images", "disks",
+                                                             "builds", "aws_machines", "aws", "accounts"])
+        self.assertIsInstance(pages[3].destination, console.AvailablePage)
+        self.assertIsInstance(pages[5].destination, console.UnavailablePage)
         markup = ConsoleMarkup()
         source = console.render(pages, console.UnavailablePage()).decode()
+        self.assertEqual(source.count(page_frame.BUTTON_STATES), 1)
         markup.feed(source)
-        self.assertEqual(markup.pages, ["review", "list", "images", "disks", "builds", "aws", "accounts"])
+        self.assertEqual(markup.pages, ["placement_disk", "review", "studio", "images", "disks", "builds", "aws_machines",
+                                        "aws", "accounts", "settings"])
         self.assertIn('data-page="rebuilds"\ndata-url="" data-title', source)
         self.assertIn('aria-label="Builds — Not available"', source)
         self.assertNotIn("fixture page absent", source)
@@ -153,17 +490,19 @@ class ConsoleTests(unittest.TestCase):
             "python:scripts.build_queue.memory_feed:fixture_page_url_absent")
         _ = configuration.write_text(source)
         pages = console.read_pages()
-        self.assertEqual([page.identity for page in pages], ["accounts", "aws", "builds", "disks", "images", "list", "review"])
-        self.assertIsInstance(pages[2].destination, console.UnavailablePage)
-        self.assertIsInstance(pages[-1].destination, console.AvailablePage)
+        self.assertEqual([page.identity for page in pages], ["accounts", "aws", "aws_machines", "builds", "disks", "images", "studio", "review", "placement_disk"])
+        self.assertIsInstance(pages[3].destination, console.UnavailablePage)
+        self.assertIsInstance(pages[-2].destination, console.AvailablePage)
         self.assertIn('aria-label="Builds — Not available"', console.render(pages, console.read_rebuilds()).decode())
 
     def test_url_functions_cannot_put_an_external_page_in_the_frame(self) -> None:
+        port = 8123
+        _ = write_config_fixture(self.configuration / "review_links.conf", f"server_port={port}\n")
         for path in ("https://example.invalid/page", "//example.invalid/page", "/../outside", "/%2e%2e/outside",
-                     "http://127.0.0.1:1/page", "https://127.0.0.1:8765/page"):
+                     "http://127.0.0.1:1/page", f"https://127.0.0.1:{port}/page"):
             with self.subTest(path=path), patch.object(memory_feed, "page_url", return_value=path, create=True):
                 pages = console.read_pages()
-                self.assertIsInstance(pages[2].destination, console.UnavailablePage)
+                self.assertIsInstance(pages[3].destination, console.UnavailablePage)
 
     def news_pages(self, changes: set[str], questions: set[str]) -> tuple[console.ConsolePage, ...]:
         return (console.ConsolePage("changes", "Changes", "list-checks", "Changes", console.AvailablePage("/console/review.html"),
@@ -177,7 +516,7 @@ class ConsoleTests(unittest.TestCase):
         root = self.root / "snapshots"
         owner = staff.StaffId("orphan-owner")
         self.assertEqual(console.news(root, pages, "changes"), ())
-        item = investigation.file(owner, "Find the cause", "Why?")
+        item = investigation.file(owner, "Find the cause", "Why?", waiting_why='The owner must complete the investigation.')
         self.assertEqual(console.news(root, pages, "changes"), ())
         ready = investigation.answer(owner, item.id, "Found it.")
         self.assertEqual(investigations_page.waiting_investigations(console.NewsRequest(root)),
@@ -227,6 +566,342 @@ class ConsoleTests(unittest.TestCase):
         self.assertEqual(read.call_count, 1)
         seen = cast(dict[str, list[str]], json.loads((self.root / "snapshots" / change_page.CONSOLE_FOLDER / console.SEEN_NAME).read_text()))
         self.assertEqual((seen["changes"], seen["questions"]), (["a/C1"], ["question/q1"]))
+
+
+class ForYouNotifierTests(unittest.TestCase):
+    'Use fixture snapshots for the notifier and browser controls.'
+
+    @staticmethod
+    def action(key: str = "action/fixture", status: Literal["open", "done", "withdrawn", "unknown"] = "open") -> for_you.ForYouRow:
+        return for_you.ForYouRow(key, "action", "Restore GitHub access", "github-warmup", "natedev",
+                                 "/fixture", "sdlc", "Login needs your browser.", "Release check", "",
+                                 status, "manual", "")
+
+    def test_notifier_counts_each_open_row_and_limits_the_panel_to_two_entries(self) -> None:
+        rows = (self.action(), replace(self.action("rebuild/mac"), kind="rebuild", machine="mac"),
+                self.action("action/third"), replace(self.action("action/done"), status="done"))
+        with patch.object(for_you, "read", return_value=for_you.ForYouSnapshot(rows, ())):
+            result = console.for_you_payload()
+        self.assertTrue(result["available"])
+        assert result["available"] is True
+        self.assertEqual(result["count"], 3)
+        self.assertEqual(len(result["entries"]), 2)
+        self.assertEqual(result["entries"][1]["machine"], "mac")
+        self.assertEqual(result["entries"][0]["href"],
+                         "?page=review&at.review=%2Fconsole%2Freview.html%3Ftype%3Dfor-you%26show%3Dopen%26item%3Daction%252Ffixture")
+
+    def test_zero_and_unavailable_counts_have_distinct_answers(self) -> None:
+        for failures, available in (((), True), ((for_you.UnavailableSource("fixture", "Read failed."),), False)):
+            with self.subTest(available=available), patch.object(for_you, "read", return_value=for_you.ForYouSnapshot((), failures)):
+                answer = console.for_you_payload()
+                self.assertEqual(answer["available"], available)
+                expected: console.ForYouPayload = ({"available": True, "count": 0, "entries": []} if available
+                                                  else {"available": False, "unavailable": ["fixture"]})
+                self.assertEqual(answer, expected)
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for notifier controls.")
+    def test_notifier_controls_on_desktop_and_phone(self) -> None:
+        for width in (1400, 390, 681, 700, 715, 716):
+            with self.subTest(width=width):
+                assert_notifier_browser(self, width)
+
+
+def assert_notifier_browser(case: unittest.TestCase, width: int) -> None:
+    'Exercise the real shell with controlled reads, timers, and clipboard writes.'
+    settings = Path(__file__).resolve().parents[2] / "config"
+    pages = (console.ConsolePage("studio", "Studio", "clapperboard", "The Studio", console.AvailablePage("/page")),
+             console.ConsolePage("review", "Review", "inbox", "Review", console.AvailablePage("/console/review.html")),
+             console.ConsolePage("accounts", "Accounts", "users", "Accounts", console.AvailablePage("/accounts")))
+    with patch.dict(os.environ, {"CONF_DIR": str(settings)}):
+        source = console.render(pages, console.UnavailablePage()).decode()
+    setup = r'''<script>
+const nativeFetch=window.fetch.bind(window),timers=new Map();
+let mode='failed',reads=0,visibility='visible',copied='',finishRead;
+let accountsQuota={level:'urgent',name:'Urgent: 4% left'};
+Object.defineProperty(document,'visibilityState',{get:()=>visibility});
+window.setInterval=(run,ms)=>{const id=timers.size+1;timers.set(id,{run,ms});return id;};
+window.clearInterval=id=>timers.delete(id);
+const entries=[{key:'rebuild/natedev',kind:'rebuild',title:'Apply the new console settings',command:'rebuild',
+ machine:'natedev',requested_by:'',href:'?page=review&at.review=%2Fconsole%2Freview.html%3Ftype%3Dfor-you%26show%3Dopen%26item%3Drebuild%252Fnatedev'},
+ {key:'action/demo',kind:'action',title:'Restore GitHub access',command:'github-warmup',machine:'mac',requested_by:'sdlc',href:'?page=review&at.review=%2Fconsole%2Freview.html%3Ftype%3Dfor-you%26show%3Dopen%26item%3Daction%252Fdemo'}];
+Object.defineProperty(navigator,'clipboard',{value:{writeText:async text=>{copied=text;}}});
+window.fetch=async(url,options)=>{
+ if(String(url).includes('for-you.json')){reads++;if(mode==='failed') throw Error('Read failed.');
+  const unavailable=mode==='unavailable' || mode==='http-unavailable';
+  const payload=unavailable ? {available:false} : {available:true,count:mode==='zero'?0:2,entries:mode==='zero'?[]:entries};
+  payload.accounts_quota=accountsQuota;
+  const status=mode==='http-unavailable' ? 503 : 200;
+  const answer={status,ok:status===200,json:async()=>payload};
+  if(mode==='delayed') return new Promise(resolve=>{finishRead=()=>resolve(answer);});
+  return answer;}
+ if(options?.method==='POST') return new Response('{"new":[]}');
+ return nativeFetch(url,options);
+};
+</script>'''
+    probe = r'''<script>
+(async()=>{
+const failures=[],check=(ok,label)=>{if(!ok) failures.push(label);};
+const flush=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+try{
+ await flush();
+ const trigger=[...document.querySelectorAll('[data-for-you-toggle]')].find(node=>node.getBoundingClientRect().width);
+ const panel=document.querySelector('#action-popover'),shell=document.querySelector('.shell');
+ check(Boolean(trigger),'a visible notifier exists');
+ if(!trigger) throw Error('Missing notifier.');
+ check(trigger.dataset.state==='unavailable' && trigger.textContent.includes('?'),'the first failed read shows unavailable');
+ mode='good';trigger.click();await flush();
+ check(!panel.hidden && trigger.getAttribute('aria-expanded')==='true','the button opens the panel');
+ check(trigger.textContent.includes('2') && panel.querySelectorAll('article').length===2,'the count and two entries appear');
+ check(panel.textContent.includes('natedev') && panel.textContent.includes('mac'),'the entries name each machine');
+ check([...panel.querySelectorAll('[data-entry-machine]')].map(n=>n.textContent).join('|')==='natedev|mac · sdlc',
+  'a machine line shows no dot before an empty requester');
+ check(panel.getBoundingClientRect().right<=innerWidth && panel.getBoundingClientRect().left>=0,'the panel fits the viewport');
+ const copy=panel.querySelector('[data-copy-code]');copy.focus();copy.click();await flush();
+ check(copied==='rebuild' && !copy.querySelector('[data-copied-icon]').hasAttribute('hidden'),'Copy writes the command and shows a check');
+ const code=panel.querySelector('code'),selection=getSelection(),range=document.createRange();
+ range.selectNodeContents(code);selection.removeAllRanges();selection.addRange(range);
+ mode='good';dispatchEvent(new Event('focus'));await flush();
+ check(document.activeElement===copy && selection.toString()==='rebuild','refresh keeps focus and command selection');
+ entries[0].command='rebuild --new';dispatchEvent(new Event('focus'));await flush();
+ check(document.activeElement===copy && selection.toString()==='rebuild' && code.textContent==='rebuild','changed entries wait for the focused selection');
+ selection.removeAllRanges();trigger.focus();await flush();
+ check(panel.querySelector('code').textContent==='rebuild --new','released commands receive the pending refresh');
+ const note=panel.querySelector('[data-for-you-summary]');
+ const crossCode=panel.querySelector('code');
+ selection.setBaseAndExtent(note.firstChild,0,crossCode.firstChild,crossCode.textContent.length);
+ const selected=selection.toString();
+ entries[0].command='rebuild --later';dispatchEvent(new Event('focus'));await flush();
+ check(selected.includes('rebuild --new') && selection.toString()===selected &&
+  panel.querySelector('code')===crossCode,'a selection from the panel note into a command survives refresh');
+ selection.removeAllRanges();await flush();
+ check(panel.querySelector('code').textContent==='rebuild --later','releasing a cross-entry selection applies the update');
+ const heading=panel.querySelector('[data-panel-count]');
+ for(const result of ['zero','unavailable','http-unavailable']){
+  mode='good';dispatchEvent(new Event('focus'));await flush();
+  const start=heading.firstChild,end=panel.querySelector('code').firstChild;
+  selection.setBaseAndExtent(start,0,end,end.length);
+  const text=selection.toString(), count=result==='zero'?'0':'?';
+  mode=result;dispatchEvent(new Event('focus'));await flush();
+  check(trigger.querySelector('b').textContent===count,result+' updates the badge during selection');
+  check(text.startsWith('2') && text.endsWith('rebuild --later') && selection.toString()===text &&
+   selection.anchorNode===start && selection.focusNode===end,result+' preserves the panel count and command selection');
+  selection.removeAllRanges();await flush();
+  check(heading.textContent===count && panel.querySelectorAll('article').length===0 &&
+   panel.querySelector('.panel-note:not([hidden])').textContent===(result==='zero'?'No actions required.':'The action count is unavailable.'),
+   result+' updates the panel after selection ends');
+ }
+ mode='good';dispatchEvent(new Event('focus'));await flush();
+ mode='failed';dispatchEvent(new Event('focus'));await flush();
+ check(trigger.dataset.state==='stale' && trigger.textContent.includes('2'),'a failed read keeps the last count and marks it stale');
+ if(innerWidth<=680){
+  const toggle=document.querySelector('#mobile-nav-toggle');
+  const initial=shell.classList.contains('collapsed');
+  for(const collapsed of [true,false]){
+   if(shell.classList.contains('collapsed')!==collapsed) toggle.click();
+   const badge=trigger.querySelector('b');
+   check(badge.getBoundingClientRect().width>0 && getComputedStyle(badge).outlineStyle==='dotted',
+    'the phone badge shows stale with '+(collapsed?'closed':'open')+' navigation');
+  }
+  if(shell.classList.contains('collapsed')!==initial) toggle.click();
+ }
+ mode='unavailable';dispatchEvent(new Event('focus'));await flush();
+ check(trigger.dataset.state==='unavailable' && trigger.querySelector('b').textContent==='?' &&
+  panel.querySelectorAll('article').length===0,'an unavailable count clears the previous number and entries');
+ visibility='hidden';document.dispatchEvent(new Event('visibilitychange'));const before=reads;
+ for(const timer of timers.values()) timer.run();await flush();
+ check(reads===before && timers.size===0,'hidden pages stop timed reads');
+ mode='good';visibility='visible';document.dispatchEvent(new Event('visibilitychange'));await flush();
+ check(reads>before && timers.size>0,'visibility resumes reads and the timer');
+ const completed=reads;dispatchEvent(new MessageEvent('message',{origin:location.origin,source:document.querySelector('iframe').contentWindow,data:'for-you-completed'}));await flush();
+ check(reads>completed,'completion refreshes actions');
+ const frame=document.querySelector('iframe');
+ const queued=reads;mode='delayed';dispatchEvent(new Event('focus'));
+ check(reads===queued+1 && typeof finishRead==='function','the fixture starts one blocked read');
+ const completion={origin:location.origin,source:frame.contentWindow,data:'for-you-completed'};
+ dispatchEvent(new MessageEvent('message',completion));
+ dispatchEvent(new MessageEvent('message',completion));
+ check(reads===queued+1,'completion does not start a concurrent read');
+ mode='zero';finishRead();await flush();
+ check(reads===queued+2 && trigger.dataset.state==='quiet','completion queues one read after a read in progress');
+ mode='good';dispatchEvent(new Event('focus'));await flush();
+ const collapsed=shell.classList.contains('collapsed');
+ const escapeInFrame=()=>new frame.contentWindow.KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true});
+ const frameSearch=frame.contentDocument.querySelector('[data-filter-words]');
+ frameSearch.value='auto';
+ frameSearch.focus();
+ frameSearch.dispatchEvent(escapeInFrame());
+ check(!panel.hidden && frameSearch.value==='' && frame.contentDocument.activeElement===frameSearch,
+  'Escape clears the List filter and keeps For you open.');
+ const frameButton=frame.contentDocument.querySelector('button');
+ frameButton.focus();
+ check(document.activeElement===frame && frame.contentDocument.activeElement===frameButton,'focus enters the page frame');
+ frameButton.dispatchEvent(new frame.contentWindow.KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
+ await flush();
+ check(panel.hidden && document.activeElement===trigger,'Escape in the page frame closes the panel and restores focus');
+ check(shell.classList.contains('collapsed')===collapsed,'frame Escape preserves sidebar state');
+ if(panel.hidden) trigger.click();
+ trigger.focus();
+ trigger.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
+ check(panel.hidden && document.activeElement===trigger,'Escape in the shell closes the panel and restores focus');
+ check(shell.classList.contains('collapsed')===collapsed,'shell Escape preserves sidebar state');
+ await flush();
+ mode='zero';trigger.click();await flush();
+ check(trigger.dataset.state==='quiet' && trigger.textContent.includes('0'),'zero uses a quiet visible notifier');
+ check(panel.textContent.includes('No actions required.'),'the empty panel names the zero state');
+ mode='http-unavailable';dispatchEvent(new Event('focus'));await flush();
+ check(trigger.dataset.state==='unavailable' && trigger.querySelector('b').textContent==='?',
+  'an explicit HTTP 503 replaces a known zero');
+ mode='zero';dispatchEvent(new Event('focus'));await flush();
+ mode='unavailable';dispatchEvent(new Event('focus'));await flush();
+ check(trigger.dataset.state==='unavailable' && trigger.querySelector('b').textContent==='?',
+  'an unavailable count replaces a known zero');
+ mode='good';dispatchEvent(new Event('focus'));await flush();
+ const link=panel.querySelector('[data-for-you-card]');
+ check(new URL(link.href).searchParams.get('at.studio')==='/page?filter=mine','the card href keeps the saved List location');
+ link.click();
+ const reviewFrame=document.querySelector('[data-console-page=review]');
+ await new Promise(resolve=>reviewFrame.addEventListener('load',resolve,{once:true}));
+ const url=new URL(location.href),place=new URL(url.searchParams.get('at.review'),location.origin);
+ check(url.searchParams.get('page')==='review' && place.searchParams.get('type')==='for-you' &&
+ place.searchParams.get('item')==='rebuild/natedev','a card opens Review with the reserved parameters and key');
+ check(panel.hidden,'a card closes the panel');
+ check(url.searchParams.get('at.studio')==='/page?filter=mine' && url.searchParams.get('extra')==='kept',
+  'opening a card preserves unrelated console parameters');
+ const original=reviewFrame.contentDocument;
+ trigger.click();await flush();
+ const reloaded=new Promise(resolve=>reviewFrame.addEventListener('load',resolve,{once:true}));
+ panel.querySelector('footer a').click();
+ await reloaded;
+ const footerURL=new URL(location.href),footerPlace=new URL(footerURL.searchParams.get('at.review'),location.origin);
+ const child=new URL(reviewFrame.contentWindow.location.href);
+ check(reviewFrame.contentDocument!==original && child.search===footerPlace.search,
+  'The footer reloads the fixture at the recorded query.');
+ check(footerURL.searchParams.get('at.studio')==='/page?filter=mine' && footerURL.searchParams.get('extra')==='kept' &&
+  footerPlace.searchParams.get('type')==='for-you' && !footerPlace.searchParams.has('item'),
+  'opening the footer preserves unrelated parameters and clears the card key');
+ if(innerWidth>680){document.getElementById('nav-toggle').click();await flush();
+  check(trigger.getBoundingClientRect().width>0 && trigger.querySelector('b').getBoundingClientRect().width>0,'collapsed navigation keeps the icon and badge');
+  trigger.click();await flush();
+  const bounds=panel.getBoundingClientRect();
+  check(bounds.width>0 && bounds.left>=0 && bounds.right<=innerWidth,'the panel fits beside collapsed navigation');}
+ if(innerWidth===1400){
+  const badge=document.querySelector('[data-page=accounts] #nav-quota');
+  check(!badge.hidden && badge.getBoundingClientRect().width>0 && badge.getAttribute('aria-label')==='Urgent: 4% left',
+   'the collapsed Accounts entry shows the urgent icon and its accessible name');
+  if(shell.classList.contains('collapsed')) document.getElementById('nav-toggle').click();
+  accountsQuota={level:'warning',name:'Warning: 9% left'};
+  dispatchEvent(new Event('focus'));await flush();
+  check(badge.getBoundingClientRect().width>0 && badge.querySelector('.lucide-triangle-alert')
+   && !badge.querySelector('.lucide-octagon-alert'),'the next count read changes the open entry to warning');
+  accountsQuota={level:'none',name:''};
+  dispatchEvent(new Event('focus'));await flush();
+  check(badge.hidden,'the next count read removes the last alert');
+  const fixture=document.createElement('iframe');
+  fixture.style.cssText='position:fixed;left:0;top:0;width:716px;height:800px;border:0';
+  const bookmark='/console/?page=investigations&at.investigations='+
+   encodeURIComponent('/console/investigations.html?show=all&sort=Age&dir=asc'+
+    '#state=open&showrunner=builds&q=shard&sort=Owner&dir=desc');
+  fixture.src=bookmark;
+  await new Promise(resolve=>{fixture.addEventListener('load',resolve,{once:true});document.body.append(fixture);});
+  const layout=fixture.contentDocument;
+  const opened=new URL(fixture.contentWindow.location.href);
+  const reviewFrame=layout.querySelector('iframe[title="Review"]');
+  const filters=new URLSearchParams(new URL(reviewFrame.src).hash.slice(1));
+  check(opened.searchParams.get('page')==='review' && filters.get('type')==='investigations' &&
+   filters.get('show')==='all' && filters.get('source-owner')==='builds' && filters.get('q')==='shard',
+   'the legacy Console bookmark opens the combined filter and preserves its filters');
+  check(filters.get('sort')==='Owner' && filters.get('dir')==='desc',
+   'The legacy tab uses the sort and direction from the fragment.');
+  const sidebar=layout.querySelector('.shell'),toggle=layout.querySelector('#nav-toggle');
+  const box=layout.querySelector('#action-popover');
+  const button=layout.querySelector('.for-you-slot button');
+  button.click();
+  for(const collapsed of [false,true]){
+   if(sidebar.classList.contains('collapsed')!==collapsed) toggle.click();
+   for(let width=681;width<=716;width++){
+    fixture.style.width=width+'px';
+    const bounds=box.getBoundingClientRect();
+    check(bounds.width>0 && bounds.left>=0 && bounds.right<=width,
+     'the panel fits at '+width+' px with '+(collapsed?'collapsed':'expanded')+' navigation');
+   }
+  }
+  fixture.style.width='390px';
+  await flush();
+  const mobile=layout.querySelector('.mobile-header [data-for-you-toggle]');
+  layout.dispatchEvent(new fixture.contentWindow.KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
+  check(box.hidden && layout.activeElement===mobile,'Escape restores focus to the visible button after resizing');
+  fixture.remove();
+
+  const listLoaded=()=>new Promise(resolve=>frame.addEventListener('load',resolve,{once:true}));
+  const loaded=listLoaded();
+  frame.src='/page?filter=mine&restart=1#q=auto';
+  await loaded;
+  const list=frame.contentWindow;
+  const cleared=new Promise(resolve=>list.addEventListener('hashchange',resolve,{once:true}));
+  list.location.hash='q=';
+  await cleared;
+  const saved=new URL(location.href).searchParams.get('at.studio');
+  check(saved==='/page?filter=mine&restart=1#q=','The console saves the cleared List address.');
+  const failedLoad=listLoaded();
+  frame.src='data:text/html,Unavailable';
+  await failedLoad;
+  await listLoaded();
+  check(list.location.pathname+list.location.search+list.location.hash===saved,
+   'The frame retry opens the last saved List address with the words cleared.');
+ }
+}catch(error){failures.push(String(error));}
+await nativeFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();</script>'''
+    layout = source.replace('</head>', setup + '</head>')
+    page = layout.replace('</body>', probe + '<img hidden src="/complete"></body>').encode()
+    list_fixture = (
+        '<!doctype html><title>List fixture</title><button>Fixture control</button>'
+        + record_table.words_box('list-search', 'Filter by words')
+        + '<script>' + record_table.SCRIPT
+        + "filterControl.bind(document.querySelector('[data-filter-words]'),()=>{});</script>"
+    ).encode()
+    results: list[list[str]] = []
+    complete = threading.Event()
+
+    class Probe(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/html')
+            self.end_headers()
+            if self.path == '/complete':
+                _ = complete.wait(35)
+            elif self.path.startswith('/console/?page=investigations'):
+                _ = self.wfile.write(layout.encode())
+            elif self.path.startswith('/?'):
+                _ = self.wfile.write(page)
+            elif self.path.startswith('/page?'):
+                _ = self.wfile.write(list_fixture)
+            else:
+                _ = self.wfile.write(b'<!doctype html><title>Fixture</title><button>Fixture control</button>')
+
+        def do_POST(self) -> None:
+            results.append(cast(list[str], json.loads(self.rfile.read(int(self.headers['Content-Length'])))))
+            self.send_response(204)
+            self.end_headers()
+            complete.set()
+
+        @override
+        def log_message(self, format: str, *args: object) -> None:
+            pass
+
+    with ThreadingHTTPServer(('127.0.0.1', 0), Probe) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            # Keep the shared Firefox tab open until the probe posts its results.
+            shown = firefox_until_complete(
+                f'http://127.0.0.1:{server.server_port}/?page=studio&at.studio=%2Fpage%3Ffilter%3Dmine&extra=kept',
+                complete, window_size=(width, 800), dark=True, timeout=40)
+            case.assertTrue(shown, 'Firefox did not post the probe result.')
+        finally:
+            server.shutdown()
+            thread.join(5)
+    case.assertEqual(results, [[]])
 
 
 if __name__ == "__main__":

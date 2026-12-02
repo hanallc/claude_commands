@@ -14,6 +14,7 @@ import sys
 import tempfile
 import time
 import unittest
+from collections.abc import Callable, Sequence
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import FrozenInstanceError
 from datetime import datetime, timedelta, timezone, tzinfo
@@ -25,7 +26,7 @@ from unittest import mock
 from scripts.build_hold.owning_session import NoOwningSession, OwningSession
 from scripts.build_hold import build_hold
 from scripts.build_hold import owning_session as session_owner
-from scripts.build_hold import hold_enforcer
+from scripts.build_hold import hold_enforcer, override_guard
 from scripts.production import staff
 from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, isolated_staff_file
 
@@ -37,6 +38,7 @@ from scripts.direct import step_record
 from scripts.build_queue import admission_protocol, admission_service
 from scripts.build_queue.admission_test_support import only_admitted
 from scripts.lib import test_hang_guard
+from scripts.message.send_result import SEND_ABSENT_EXIT, SEND_CLOSED_EXIT
 from scripts.production.cli_fixture import process_boundary
 
 
@@ -461,7 +463,8 @@ class TargetCommandTests(PrivateReleaseBroadcastTest):
         config = self.scratch / "configuration"
         config.mkdir()
         path = config / "build_targets.conf"
-        _ = path.write_text("targets=natedev\nkind.natedev=local\nplatform.natedev=linux\ndefault_target=natedev\n")
+        _ = path.write_text("targets=natedev\nkind.natedev=local\nplatform.natedev=linux\ndefault_target=natedev\n"
+                            + "# whole: 1..2147483647\nstall_timeout_seconds=120\n")
         with mock.patch.dict(os.environ, {"CONF_DIR": str(config)}):
             self.assertEqual(target_config.command_target_name(None), "natedev")
             _ = path.write_text(path.read_text().replace("default_target=natedev", "default_target=all"))
@@ -561,6 +564,20 @@ class CommandTests(PrivateReleaseBroadcastTest):
         rows = recorded_hold_events(self.scratch / "buildlog", 2)
         self.assertEqual([(row["event"], row["hold_key"], row["holder"]) for row in rows],
                          [("began", "fixed-id-1", "old-name"), ("ended", "fixed-id-1", "new-name")])
+
+    def test_an_end_check_releases_a_hold_only_at_its_end_time(self) -> None:
+        folder = self.scratch / "holders"
+        self.session("id-1", "timed")
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        end = now + timedelta(hours=1)
+        _ = build_hold.start_hold(folder, build_hold.holder_of("timed"), "timed checks",
+                                  build_hold.DatedReleaseEta(end), now)
+        key = build_hold.held_key(folder, "timed")
+        self.assertEqual(build_hold.release_cycle(folder, key, ended_by=end - timedelta(seconds=1)),
+                         build_hold.HOLD_CONTINUES)
+        self.assertTrue(build_hold.holder_path(folder, key).is_file())
+        self.assertTrue(build_hold.release_cycle(folder, key, ended_by=end).startswith("released"))
+        self.assertFalse(build_hold.holder_path(folder, key).exists())
 
     def test_a_hold_is_kept_by_session_id_so_a_rename_between_hold_and_release_loses_nothing(self) -> None:
         folder = self.scratch / "holders"
@@ -678,6 +695,25 @@ class CommandTests(PrivateReleaseBroadcastTest):
         self.assertFalse((release / "current").exists())
         self.assertIn(f"set aside as {copies[0]}", result.stdout)
         self.assertFalse((self.scratch / "holders" / "first").exists())
+
+        held = self.run_cli(self.scratch / "holders", "clear", "--holder", "first", "--for", "first test")
+        self.assertEqual(held.returncode, 0, held.stderr)
+        path = release / (release / "current").read_text().strip() / "cycle.json"
+        missing = self.scratch / "outside-release" / "missing-cycle.json"
+        path.unlink()
+        path.symlink_to(missing)
+        result = self.run_cli(self.scratch / "holders", "release", "--holder", "first")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        copies = list(path.parent.glob("cycle.json.damaged-*"))
+        self.assertEqual(len(copies), 1)
+        self.assertTrue(copies[0].is_symlink())
+        self.assertEqual(copies[0].readlink(), missing)
+        self.assertFalse(path.is_symlink())
+        self.assertFalse((release / "current").exists())
+        self.assertIn(f"set aside as {copies[0]}", result.stdout)
+        self.assertIn("released, builds may resume.", result.stdout)
+        self.assertFalse((self.scratch / "holders" / "first").exists())
+        self.assertFalse(missing.exists())
 
     def test_partial_release_sets_aside_damaged_record_and_names_remaining_holder(self) -> None:
         for kind in ("cycle", "current"):
@@ -866,7 +902,7 @@ class CommandTests(PrivateReleaseBroadcastTest):
         self.assertEqual(received.returncode, 10, received.stderr)
         self.assertIn("natedev is held by holder", received.stdout)
         cycle = build_hold.read_cycle()
-        assert cycle is not None
+        assert not isinstance(cycle, build_hold.NoCycle)
         self.assertEqual([entry["session_id"] for entry in cycle["entries"]], ["received-session"])
         self.assertEqual(cycle["entries"][0]["delivery"], "NotAttempted")
 
@@ -888,7 +924,7 @@ class CommandTests(PrivateReleaseBroadcastTest):
             own = attempt("sole holder")
             self.assertEqual(own.returncode, 0, own.stderr)
             cycle = build_hold.read_cycle()
-            assert cycle is not None
+            assert not isinstance(cycle, build_hold.NoCycle)
             self.assertEqual(cycle["recipients"], {})
             other = self.run_cli(folder, "clear", "--holder", "other", "--for", "other test")
             self.assertEqual(other.returncode, 0, other.stderr)
@@ -1107,6 +1143,57 @@ class ReleaseDeliveryTests(IsolatedBuildHoldTest):
             self.assertEqual(build_hold.send_release(entry, "/test/socket", build_hold.RELEASE_NOTICE),
                              build_hold.ReleaseSendFailed("send unavailable"))
 
+        member = fixture_member("showrunner", name="codex fixture")
+        for index, recipient in enumerate((f"codex:{member.current_session}", "claude-worker")):
+            for code, delivery in ((0, "Delivered"), (1, "QueuedUnconfirmed"), (2, "DeliveryFailed"), (3, "DeliveryFailed")):
+                with self.subTest(recipient=recipient, code=code), mock.patch.dict(os.environ, {
+                    "BUILD_HOLD_RELEASE_DIR": str(self.scratch / f"release-{index}-{code}"),
+                }):
+                    folder = self.scratch / "holders"
+                    _ = build_hold.start_hold(folder, build_hold.HolderIdentity("holder", "holder"),
+                                              "worker tests", build_hold.NoReleaseEta(), datetime.now(timezone.utc))
+                    self.assertIn("registered", build_hold.register_wait(recipient, "worker"))
+                    status = invoke_hold(["status"], dict(os.environ))
+                    self.assertEqual(status.returncode, 0, status.stderr)
+                    self.assertIn(f"worker [{recipient}]: NotAttempted", status.stdout)
+                    with mock.patch.object(build_hold, "socket_for", return_value=build_hold.RecipientLive("/worker/socket")) as lookup, \
+                         mock.patch.object(build_hold, "send_release_broadcast"), \
+                         mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(
+                             [], code, "", "recipient refused")) as send, redirect_stderr(io.StringIO()) as errors:
+                        _ = build_hold.release_cycle(folder, "holder")
+                        cycle = build_hold.read_cycle()
+                        assert not isinstance(cycle, build_hold.NoCycle)
+                        entry, = build_hold.release_entries(cycle, cycle["recipients"])
+                        self.assertEqual((entry["session_id"], entry["delivery"]), (recipient, delivery))
+                        send.assert_called_once()
+                        arguments = cast(list[str], send.call_args.args[0])
+                        self.assertEqual(Path(arguments[1]).name, "send.py")
+                        self.assertEqual(arguments[arguments.index("--to") + 1],
+                                         recipient if recipient.startswith("codex:") else "uds:/worker/socket")
+                        self.assertEqual("--skip-closed" in arguments, recipient.startswith("codex:"))
+                        self.assertEqual(arguments[arguments.index("--text") + 1],
+                                         f"{build_hold.release_notice(cycle['holders'])} Session {recipient}.")
+                    if recipient.startswith("codex:"):
+                        lookup.assert_not_called()
+                        if code > 1:
+                            self.assertIn("recipient refused", errors.getvalue())
+                    else:
+                        lookup.assert_called_once_with(recipient)
+                    with build_hold.release_lock() as held:
+                        record, = build_hold.recorded_releases(held)
+                    pending = code > 1
+                    self.assertEqual(record.state, "pending" if pending else "completed")
+                    notices = record.intent["notices"]
+                    assert notices["kind"] == "cycle"
+                    self.assertEqual(notices["recipients"], {recipient: "worker"})
+                    if pending:
+                        with (mock.patch.object(build_hold, "socket_for", return_value=build_hold.RecipientLive("/worker/socket")),
+                              mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", ""))):
+                            _ = build_hold.release_cycle(folder, "holder", resume=True)
+                        with build_hold.release_lock() as held:
+                            record, = build_hold.recorded_releases(held)
+                        self.assertEqual(record.state, "completed")
+
         for record in ("current-cycle", "old-cycle", "multiple-holders", "recovered-cycle", "broadcast", "same-minute"):
             with self.subTest(record=record), mock.patch.dict(os.environ, {"USER_ZONE": "America/New_York", "TZ": "UTC"}):
                 texts: list[str] = []
@@ -1121,7 +1208,7 @@ class ReleaseDeliveryTests(IsolatedBuildHoldTest):
                                               build_hold.NoReleaseEta(), started)
                     build_hold.record_recipients([("waiting session", "session-a")])
                     cycle = build_hold.read_cycle()
-                    assert cycle is not None
+                    assert not isinstance(cycle, build_hold.NoCycle)
                     if record == "old-cycle":
                         for holder in cycle["holders"].values():
                             _ = holder.pop("purpose", None)
@@ -1170,11 +1257,80 @@ class ReleaseDeliveryTests(IsolatedBuildHoldTest):
 
 
 class AtomicWriteTests(IsolatedBuildHoldTest):
+    def test_release_recovery_requires_validated_holder_and_release_directories(self) -> None:
+        for operation in ("cycle", "migration", "completion", "damage"):
+            for access in ("private", "shared", "shared holders", "shared releases", "changed holders"):
+                with self.subTest(operation=operation, access=access), tempfile.TemporaryDirectory() as temporary:
+                    root = Path(temporary)
+                    home = root / "home"
+                    shared = home / ".local/state"
+                    holders = (shared / "build-hold" if access in ("shared", "shared holders")
+                               else root / "holders")
+                    releases = (shared / "build-hold-release" if access in ("shared", "shared releases")
+                                else root / "release")
+                    holders.mkdir(parents=True)
+                    releases.mkdir(parents=True)
+                    damaged = releases / "current"
+                    _ = damaged.write_bytes(b"damaged cycle\n")
+                    intent: build_hold.ReleaseIntent = {
+                        "holder_key": "holder", "holder_name": "holder",
+                        "holder_since": "2026-10-30T10:00:00+00:00", "holder_directory": str(holders),
+                        "released_at": "2026-10-30T11:00:00+00:00", "notices": {"kind": "broadcast"},
+                    }
+                    record_path = releases / ("completed-release.json" if operation == "migration"
+                                              else "pending-release.json")
+                    _ = record_path.write_text(json.dumps(intent))
+
+                    def recover(held: build_hold.ReleaseLockHeld) -> None:
+                        if operation == "cycle":
+                            result = build_hold.read_cycle_for_change(held)
+                            assert isinstance(result, build_hold.DamagedRecordSetAside)
+                            self.assertEqual(result.path.read_bytes(), b"damaged cycle\n")
+                            self.assertIsInstance(build_hold.read_cycle(), build_hold.NoCycle)
+                            self.assertIsInstance(build_hold.cycle_path(), build_hold.NoCycle)
+                        elif operation == "migration":
+                            migrated = build_hold.release_records_for_change(held)
+                            completed, = [record for record in migrated.records if record.state == "completed"]
+                            self.assertEqual(completed.intent, intent)
+                            self.assertNotEqual(completed.path, record_path)
+                        elif operation == "completion":
+                            build_hold.complete_release_record(held, build_hold.RecordedRelease(record_path, intent, "pending"))
+                            completed, = build_hold.recorded_releases(held)
+                            self.assertEqual((completed.state, completed.intent), ("completed", intent))
+                        else:
+                            result = build_hold.set_aside_damaged_record(held, damaged)
+                            self.assertEqual(result.path.read_bytes(), b"damaged cycle\n")
+
+                    def files() -> dict[Path, bytes]:
+                        return {path.relative_to(root): path.read_bytes() for path in root.rglob("*") if path.is_file()}
+
+                    with mock.patch.object(override_guard, "user_home", return_value=home), \
+                         mock.patch.dict(os.environ, {"BUILD_HOLD_DIR": str(holders),
+                                                      "BUILD_HOLD_RELEASE_DIR": str(releases)}), \
+                         redirect_stdout(io.StringIO()):
+                        if access == "private":
+                            with build_hold.release_lock() as held:
+                                recover(held)
+                        elif access == "changed holders":
+                            with build_hold.release_lock() as held:
+                                before = files()
+                                with mock.patch.dict(os.environ, {"BUILD_HOLD_DIR": str(shared / "build-hold")}), \
+                                     self.assertRaises(override_guard.SharedStateWriteRefused):
+                                    recover(held)
+                                self.assertEqual(files(), before)
+                        else:
+                            before = files()
+                            with self.assertRaises(override_guard.SharedStateWriteRefused) as raised:
+                                with build_hold.release_lock() as held:
+                                    recover(held)
+                            self.assertIn(str(home / ".claude/scripts/build_hold/build_hold.py"), str(raised.exception))
+                            self.assertEqual(files(), before)
+
     now: datetime = datetime(2026, 10, 28, tzinfo=timezone.utc)
 
     def record_path(self) -> Path:
         cycle = build_hold.read_cycle()
-        assert cycle is not None
+        assert not isinstance(cycle, build_hold.NoCycle)
         return self.scratch / "release" / cycle["id"] / "cycle.json"
 
     def test_cycle_record_is_whole_at_the_moment_it_is_renamed(self) -> None:
@@ -1201,6 +1357,23 @@ class AtomicWriteTests(IsolatedBuildHoldTest):
                     build_hold.save_cycle(cycle)
                 self.assertEqual(seen, [path.with_suffix(".tmp")])
                 self.assertEqual(path.read_bytes(), whole)
+
+        cycle = build_hold.open_cycle(self.now)
+        path = self.record_path()
+        before = path.read_bytes()
+        home = self.scratch / "guard-home"
+        shared = home / ".local/state/buildlog/marker"
+        shared.parent.mkdir(parents=True)
+        _ = shared.write_bytes(b"shared cycle bytes\n")
+        temporary = path.with_suffix(".tmp")
+        temporary.symlink_to(shared)
+        with mock.patch.object(override_guard, "user_home", return_value=home), \
+             self.assertRaises(override_guard.SharedStateWriteRefused) as raised:
+            build_hold.save_cycle(cycle)
+        self.assertIn("build_hold/build_hold.py", str(raised.exception))
+        self.assertEqual(shared.read_bytes(), b"shared cycle bytes\n")
+        self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(temporary.readlink(), shared)
 
 
     def test_current_is_whole_at_the_moment_it_is_renamed(self) -> None:
@@ -1260,6 +1433,23 @@ class AtomicWriteTests(IsolatedBuildHoldTest):
                     _ = build_hold.write_hold(folder, build_hold.HolderIdentity("holder", "holder"), "new purpose", build_hold.NoReleaseEta(), self.now)
                 self.assertEqual(seen, [folder.parent / f"{folder.name}.{path.name}.tmp"])
                 self.assertEqual(build_hold.read_holder(path).purpose, "new purpose")
+
+        path = build_hold.holder_path(folder, "holder")
+        before = path.read_bytes()
+        home = self.scratch / "guard-home"
+        shared = home / ".local/state/buildlog/marker"
+        shared.parent.mkdir(parents=True)
+        _ = shared.write_bytes(b"shared holder bytes\n")
+        temporary = folder.parent / f"{folder.name}.{path.name}.tmp"
+        temporary.symlink_to(shared)
+        with mock.patch.object(override_guard, "user_home", return_value=home), \
+             self.assertRaises(override_guard.SharedStateWriteRefused) as raised:
+            _ = build_hold.write_hold(folder, build_hold.HolderIdentity("holder", "holder"),
+                                      "refused purpose", build_hold.NoReleaseEta(), self.now)
+        self.assertIn("build_hold/build_hold.py", str(raised.exception))
+        self.assertEqual(shared.read_bytes(), b"shared holder bytes\n")
+        self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(temporary.readlink(), shared)
 
 
 class HoldRecordingTests(PrivateReleaseBroadcastTest):
@@ -1324,30 +1514,30 @@ class HoldRecordingTests(PrivateReleaseBroadcastTest):
         release.mkdir()
         _ = (release / "current").write_text("damaged")
         with mock.patch.object(build_hold, "read_cycle", side_effect=AssertionError("no files need no cycle")):
-            self.assertEqual(build_hold.natedev_holds(self.scratch / "holders"), build_hold.NatedevHolds(()))
+            self.assertEqual(build_hold.home_holds(self.scratch / "holders"), build_hold.HomeHolds(()))
 
     def test_holder_file_without_a_cycle_is_in_force(self) -> None:
         folder = self.scratch / "holders"
         folder.mkdir()
         _ = write_holder(folder, "session-id", "2026-10-12T10:00:00+00:00", "render checks")
-        result = build_hold.natedev_holds(folder)
+        result = build_hold.home_holds(folder)
         self.assertEqual([holder.key for holder in result.in_force], ["session-id"])
 
     def test_released_at_with_matching_since_does_not_end_a_present_hold(self) -> None:
         folder = self.begin()
         cycle = build_hold.read_cycle()
-        assert cycle is not None
+        assert not isinstance(cycle, build_hold.NoCycle)
         cycle["holders"]["session-id"]["released_at"] = datetime.now(timezone.utc).isoformat()
         build_hold.save_cycle(cycle)
         with mock.patch.object(build_hold, "read_holders", wraps=build_hold.read_holders) as read:
-            result = build_hold.natedev_holds(folder)
+            result = build_hold.home_holds(folder)
         self.assertEqual(read.call_count, 1)
         self.assertEqual([holder.key for holder in result.in_force], ["session-id"])
 
     def test_present_holder_and_damaged_cycle_stay_in_force(self) -> None:
         folder = self.begin()
         _ = (self.scratch / "release" / "current").write_text("damaged")
-        self.assertEqual([holder.key for holder in build_hold.natedev_holds(folder).in_force], ["session-id"])
+        self.assertEqual([holder.key for holder in build_hold.home_holds(folder).in_force], ["session-id"])
 
     def test_repeated_hold_and_renamed_release_keep_one_begin_and_the_file_key(self) -> None:
         folder = self.begin("unsafe name", "old name")
@@ -1373,7 +1563,7 @@ class HoldRecordingTests(PrivateReleaseBroadcastTest):
         _ = build_hold.release_cycle(folder, "session-id")
         self.assertFalse((folder / "session-id").exists())
         cycle = build_hold.read_cycle()
-        assert cycle is not None
+        assert not isinstance(cycle, build_hold.NoCycle)
         cycle["release_started_at"] = (datetime.now(timezone.utc) - timedelta(minutes=2)).isoformat()
         build_hold.save_cycle(cycle)
         _ = build_hold.release_cycle(folder, "other")
@@ -1442,6 +1632,329 @@ class ImmediateReleaseTests(PrivateReleaseBroadcastTest):
         result = self.stop_release_after_unlink(name)
         self.assertEqual(result.returncode, 1, result.stderr)
 
+    def stopped_runs(self, worker: staff.StaffRow, count: int) -> list[build_hold.ReleaseEntry]:
+        return [{"session_id": f"codex:{worker.current_session}", "name": worker.name, "delivery": "NotAttempted",
+                 "run": {"id": f"{worker.name}-{index}", "label": "python3.13 unittest",
+                         "staff_id": str(worker.id), "director_dir": ""}}
+                for index in range(count)]
+
+    def release_runs(self, runs: list[build_hold.ReleaseEntry], sent: list[tuple[str, str]],
+                     closed: Sequence[str] = ()) -> str:
+        cycle = build_hold.open_cycle(datetime.fromisoformat("2026-11-22T10:00:00+00:00"))
+        cycle["holders"] = {"holder": {"since": "2026-11-22T10:00:00+00:00", "released_at": "2026-11-22T10:05:00+00:00"}}
+        cycle["release_started_at"] = "2026-11-22T10:05:00+00:00"
+        cycle["entries"] = runs
+        build_hold.save_cycle(cycle)
+        with mock.patch.object(build_hold, "send_release_to", side_effect=self.recorder(sent, closed)):
+            return build_hold.notify_released_cycle(cycle)
+
+    def recorder(self, sent: list[tuple[str, str]], closed: Sequence[str] = (),
+                 ) -> Callable[[Sequence[build_hold.ReleaseEntry], str, str], build_hold.ReleaseNoticeResult]:
+        """Record each send attempt. An address in closed answers that its worker is closed."""
+        def send(_entries: Sequence[build_hold.ReleaseEntry], to: str, notice: str) -> build_hold.ReleaseNoticeResult:
+            sent.append((to, notice))
+            return build_hold.ReleaseWorkerClosed() if to in closed else build_hold.ReleaseDelivered()
+        return send
+
+    def run_deliveries(self) -> list[str]:
+        return [entry["delivery"] for entry in self.cycle()["entries"] if "run" in entry]
+
+    def pending_runs(self, runs: list[build_hold.ReleaseEntry]) -> None:
+        pending = build_hold.release_directory() / "pending-release.json"
+        intent = build_hold.read_release_intent(pending)
+        assert not isinstance(intent, build_hold.NoReleaseIntent)
+        notices = intent["notices"]
+        assert notices["kind"] == "cycle"
+        notices["runs"] = runs
+        _ = pending.write_text(json.dumps(intent))
+
+    def resume(self, sent: list[tuple[str, str]]) -> None:
+        with mock.patch.object(build_hold, "send_release_to", side_effect=self.recorder(sent)):
+            result = invoke_hold(["release", "--holder", "holder"], dict(os.environ))
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "released, builds may resume.\n", ""))
+
+    def test_release_sends_one_notice_for_many_stopped_runs_of_one_session(self) -> None:
+        director = fixture_member("showrunner", name="director")
+        worker = fixture_member("worker", name="phases", parent=director.id)
+        sent: list[tuple[str, str]] = []
+        self.assertEqual(self.release_runs(self.stopped_runs(worker, 50), sent), "")
+        (to, notice), = sent
+        self.assertEqual(to, f"codex:{worker.current_session}")
+        self.assertIn("Restart the 50 stopped runs for phases: python3.13 unittest (Run IDs phases-0, phases-1, ", notice)
+        for index in range(50):
+            self.assertIn(f"phases-{index}", notice)
+        self.assertEqual(self.run_deliveries(), ["Delivered"] * 50)
+
+    def test_release_sends_one_notice_for_the_stopped_runs_of_each_session(self) -> None:
+        director = fixture_member("showrunner", name="director")
+        first = fixture_member("worker", name="first", parent=director.id)
+        second = fixture_member("worker", name="second", parent=director.id)
+        sent: list[tuple[str, str]] = []
+        runs = [entry for pair in zip(self.stopped_runs(first, 3), self.stopped_runs(second, 3), strict=True)
+                for entry in pair]
+        _ = self.release_runs(runs, sent)
+        self.assertEqual([to for to, _ in sent], [f"codex:{first.current_session}", f"codex:{second.current_session}"])
+        self.assertIn("for first: python3.13 unittest (Run IDs first-0, first-1, first-2).", sent[0][1])
+        self.assertIn("for second: python3.13 unittest (Run IDs second-0, second-1, second-2).", sent[1][1])
+        self.assertEqual(self.run_deliveries(), ["Delivered"] * 6)
+
+    def test_closed_workers_runs_fall_back_to_their_director_in_one_notice(self) -> None:
+        director = fixture_member("showrunner", name="director")
+        workers = [fixture_member("worker", name=f"closed-{index}", parent=director.id) for index in range(3)]
+        closed = [f"codex:{worker.current_session}" for worker in workers]
+        sent: list[tuple[str, str]] = []
+        _ = self.release_runs([entry for worker in workers for entry in self.stopped_runs(worker, 2)], sent, closed)
+        self.assertEqual([to for to, _ in sent], [*(f"codex:{worker.current_session}" for worker in workers),
+                                                  str(director.id)])
+        self.assertIn(
+            " Restart the 6 stopped runs. For closed-0: python3.13 unittest (Run IDs closed-0-0, closed-0-1)."
+            + " For closed-1: python3.13 unittest (Run IDs closed-1-0, closed-1-1)."
+            + " For closed-2: python3.13 unittest (Run IDs closed-2-0, closed-2-1).", sent[-1][1])
+        self.assertEqual(self.run_deliveries(), ["Delivered"] * 6)
+
+    def test_release_splits_a_long_run_list_into_notices_that_fit_one_argument(self) -> None:
+        director = fixture_member("showrunner", name="director")
+        worker = fixture_member("worker", name="phases", parent=director.id)
+        sent: list[tuple[str, str]] = []
+        with mock.patch.object(build_hold, "RELEASE_NOTICE_RUN_LIMIT", 4):
+            _ = self.release_runs(self.stopped_runs(worker, 10), sent)
+        self.assertEqual([to for to, _ in sent], [f"codex:{worker.current_session}"] * 3)
+        self.assertIn("Restart the 4 stopped runs for phases: python3.13 unittest (Run IDs phases-0, phases-1, "
+                      + "phases-2, phases-3).", sent[0][1])
+        self.assertIn("Restart the 2 stopped runs for phases: python3.13 unittest (Run IDs phases-8, phases-9).",
+                      sent[2][1])
+        self.assertEqual(self.run_deliveries(), ["Delivered"] * 10)
+
+    def test_release_names_each_session_of_a_notice_once(self) -> None:
+        runs = [build_hold.new_entry(session, "worker") for session in ("codex:a", "codex:b", "codex:a")]
+        delivered = subprocess.CompletedProcess[str]([], 0, "", "")
+        with mock.patch.object(subprocess, "run", return_value=delivered) as send:
+            _ = build_hold.send_release_to([runs[0]], "codex:a", "released.")
+            _ = build_hold.send_release_to(runs, "codex:a", "released.")
+        texts = [args[args.index("--text") + 1] for args in (cast(list[str], call.args[0]) for call in send.call_args_list)]
+        self.assertEqual(texts, ["released. Session codex:a.", "released. Sessions codex:a, codex:b."])
+
+    def test_resumed_release_sends_one_notice_per_recipient_for_pending_runs(self) -> None:
+        director = fixture_member("showrunner", name="director")
+        phases = fixture_member("worker", name="phases", parent=director.id)
+        queue = fixture_member("worker", name="queue", parent=director.id)
+        self.leave_release_pending("holder", [(phases.name, f"codex:{phases.current_session}"),
+                                              (queue.name, f"codex:{queue.current_session}")])
+        self.pending_runs([*self.stopped_runs(phases, 300), *self.stopped_runs(queue, 7)])
+        sent: list[tuple[str, str]] = []
+        self.resume(sent)
+        self.assertEqual([to for to, _ in sent], [f"codex:{phases.current_session}", f"codex:{queue.current_session}"])
+        self.assertIn("Restart the 300 stopped runs for phases:", sent[0][1])
+        self.assertIn("phases-299", sent[0][1])
+        self.assertIn("Restart the 7 stopped runs for queue:", sent[1][1])
+        self.assertEqual(self.run_deliveries(), ["Delivered"] * 307)
+
+    def test_resumed_release_names_only_the_runs_not_yet_delivered(self) -> None:
+        director = fixture_member("showrunner", name="director")
+        phases = fixture_member("worker", name="phases", parent=director.id)
+        self.leave_release_pending("holder", [(phases.name, f"codex:{phases.current_session}")])
+        runs = self.stopped_runs(phases, 3)
+        self.pending_runs(runs)
+        cycle = self.cycle()
+        cycle["entries"].append({**runs[0], "delivery": "Delivered"})
+        build_hold.save_cycle(cycle)
+        sent: list[tuple[str, str]] = []
+        self.resume(sent)
+        (_, notice), = sent
+        self.assertIn("Restart the 2 stopped runs for phases: python3.13 unittest (Run IDs phases-1, phases-2).", notice)
+        self.assertNotIn("phases-0", notice)
+        self.assertEqual(self.run_deliveries(), ["Delivered"] * 3)
+
+    def test_release_finishes_another_holders_pending_runs_with_one_notice_each(self) -> None:
+        # One release finishes every pending record, as the fps release did for the builds record.
+        director = fixture_member("showrunner", name="director")
+        phases = fixture_member("worker", name="phases", parent=director.id)
+        self.leave_release_pending("builds", [(phases.name, f"codex:{phases.current_session}")])
+        runs = self.stopped_runs(phases, 5)
+        self.pending_runs(runs)
+        cycle = self.cycle()
+        cycle["entries"].extend({**entry, "delivery": "Delivered"} for entry in runs[:2])
+        build_hold.save_cycle(cycle)
+        self.leave_release_pending("fps", [("fps waiter", "codex:fps-waiter")])
+        sent: list[tuple[str, str]] = []
+        with mock.patch.object(build_hold, "send_release_to", side_effect=self.recorder(sent)):
+            result = invoke_hold(["release", "--holder", "fps"], dict(os.environ))
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertEqual(sorted(to for to, _ in sent), sorted(["codex:fps-waiter", f"codex:{phases.current_session}"]))
+        notice, = [notice for to, notice in sent if to != "codex:fps-waiter"]
+        self.assertIn("Restart the 3 stopped runs for phases: python3.13 unittest "
+                      + "(Run IDs phases-2, phases-3, phases-4).", notice)
+        self.assertNotIn("phases-0", notice)
+        self.assertNotIn("phases-1", notice)
+        with build_hold.release_lock() as held:
+            self.assertFalse(any(record.state == "pending" for record in build_hold.recorded_releases(held)))
+
+    def test_status_names_each_recipient_session_once_with_its_staff_name_and_run_count(self) -> None:
+        director = fixture_member("showrunner", name="director")
+        phases = fixture_member("worker", name="phases", parent=director.id)
+        address = f"codex:{phases.current_session}"
+        # A real cycle records a Claude recipient under its session ID.
+        self.leave_release_pending("builds", [(address, address), ("twin", "one"), ("twin", "two")])
+        runs: list[build_hold.ReleaseEntry] = [{**entry, "name": address} for entry in self.stopped_runs(phases, 4)]
+        twins: list[build_hold.ReleaseEntry] = [{"session_id": session, "name": "twin", "delivery": "NotAttempted",
+                                                 "run": {"id": f"{session}-run", "label": "cargo test",
+                                                         "staff_id": "", "director_dir": ""}}
+                                                for session in ("one", "two")]
+        self.pending_runs([*runs, *twins])
+        cycle = self.cycle()
+        cycle["entries"].append({**runs[0], "delivery": "Delivered"})
+        build_hold.save_cycle(cycle)
+        result = invoke_hold(["status"], dict(os.environ))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        line, = [line for line in result.stdout.splitlines() if line.startswith("release pending:")]
+        self.assertIn(" - unsent: phases (3 stopped runs), twin (1 stopped run), twin (1 stopped run);", line)
+
+    def test_gone_claude_session_run_with_no_route_is_not_reached_and_not_pending(self) -> None:
+        self.leave_release_pending("builds", [("gone session", "gone")])
+        self.pending_runs([{"session_id": "gone", "name": "gone session", "delivery": "NotAttempted",
+                            "run": {"id": f"run-{index}", "label": "python3.13 unittest", "staff_id": "",
+                                    "director_dir": ""}} for index in range(3)])
+        with (mock.patch.object(build_hold, "socket_for", return_value=build_hold.RecipientGone()) as lookup,
+              mock.patch.object(build_hold, "send_release_to") as send):
+            result = invoke_hold(["release", "--holder", "builds"], dict(os.environ))
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (
+            0, "released, builds may resume. Not reached, tell them yourself: gone session (session gone)\n", ""))
+        lookup.assert_called_once_with("gone")
+        send.assert_not_called()
+        self.assertEqual(self.run_deliveries(), ["RecipientGone"] * 3)
+        with build_hold.release_lock() as held:
+            self.assertFalse(any(record.state == "pending" for record in build_hold.recorded_releases(held)))
+
+    def test_closed_codex_result_stays_pending_until_the_worker_can_receive_it(self) -> None:
+        parent = fixture_member("showrunner", name="runner")
+        unit = fixture_member("unit", name="unit", parent=parent.id)
+        worker = fixture_member("worker", name="worker", parent=unit.id)
+        address = f"codex:{worker.current_session}"
+        self.leave_release_pending("holder", [("worker", address)])
+        closed = subprocess.CompletedProcess([], SEND_CLOSED_EXIT, f"CLOSED: {address} has a closed worker pane\n", "")
+        delivered = subprocess.CompletedProcess([], 0, "SENT: delivered\n", "")
+        with mock.patch.object(subprocess, "run", side_effect=[closed, delivered]) as send_release:
+            result = invoke_hold(["release", "--holder", "holder"], dict(os.environ))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertNotIn("Not reached", result.stdout)
+            self.assertIn("Release notices still pending for worker.", result.stdout)
+            self.assertEqual(result.stderr, "")
+            send_release.assert_called_once()
+            self.assertIn("--skip-closed", cast(list[str], send_release.call_args.args[0]))
+            entry, = self.cycle()["entries"]
+            self.assertEqual(entry, {"session_id": address, "name": "worker", "delivery": "WorkerClosed"})
+
+            resumed = invoke_hold(["release", "--holder", "holder", "--resume"], dict(os.environ))
+            self.assertEqual((resumed.returncode, resumed.stdout, resumed.stderr),
+                             (0, "released, builds may resume.\n", ""))
+        self.assertEqual(send_release.call_count, 2)
+        self.assertEqual(send_release.call_args_list[0], send_release.call_args_list[1])
+
+    def test_release_skips_absent_claude_lookup_and_retries_absent_codex_sends(self) -> None:
+        config = self.scratch / "release-config"
+        config.mkdir()
+        _ = (config / "build_targets.conf").write_text(
+            "targets=natedev\nkind.natedev=local\nplatform.natedev=linux\ndefault_target=natedev\n"
+            + "# whole: 1..2147483647\nstall_timeout_seconds=120\n")
+        self.enterContext(mock.patch.dict(os.environ, {"CONF_DIR": str(config)}))
+        member = fixture_member("showrunner", name="staffed")
+        codex_member = fixture_member("showrunner", name="staffed Codex")
+        codex_address = f"codex:{codex_member.current_session}"
+        self.leave_release_pending("holder", [
+            ("absent Claude", "absent"), ("absent Codex", "codex:absent"),
+            (member.name, member.current_session), ("live Claude", "live"), ("live Codex", "codex:live"),
+            (codex_member.name, codex_address),
+        ])
+        absent = subprocess.CompletedProcess([], SEND_ABSENT_EXIT, "ABSENT: no live Codex session\n", "")
+        delivered = subprocess.CompletedProcess([], 0, "", "")
+        with (mock.patch.object(staff, "initial_snapshot", wraps=staff.initial_snapshot) as staff_read,
+              mock.patch.object(build_hold, "socket_for", side_effect=[
+                  build_hold.RecipientGone(), build_hold.RecipientGone(), build_hold.RecipientLive("/socket"),
+              ]),
+              mock.patch.object(subprocess, "run", side_effect=[absent, delivered, delivered, absent]) as send):
+            result = invoke_hold(["release", "--holder", "holder"], dict(os.environ))
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr, "")
+        self.assertEqual(result.stdout.splitlines(), [
+            "released, builds may resume. Not reached, tell them yourself: staffed (session gone)."
+            + " Release notices still pending for absent Codex, staffed Codex.",
+        ])
+        staff_read.assert_called_once()
+        addresses = [cast(list[str], attempt.args[0]) for attempt in send.call_args_list]
+        self.assertEqual([args[args.index("--to") + 1] for args in addresses],
+                         ["codex:absent", "uds:/socket", "codex:live", codex_address])
+        cycle = self.cycle()
+        self.assertEqual({entry["session_id"]: entry["delivery"] for entry in cycle["entries"]}, {
+            "absent": "RecipientGone", "codex:absent": "RecipientGone", member.current_session: "RecipientGone",
+            "live": "Delivered", "codex:live": "Delivered", codex_address: "RecipientGone",
+        })
+        self.assertEqual(cycle["recipients"], {
+            member.current_session: member.name, "live": "live Claude", "codex:live": "live Codex",
+            "codex:absent": "absent Codex", codex_address: codex_member.name,
+        })
+        with (mock.patch.object(build_hold, "socket_for") as lookup,
+              mock.patch.object(subprocess, "run", return_value=delivered) as send):
+            resumed = invoke_hold(["release", "--holder", "holder", "--resume"], dict(os.environ))
+        self.assertEqual(resumed.returncode, 0, resumed.stderr)
+        self.assertNotIn("Release notices still pending", resumed.stdout)
+        lookup.assert_not_called()
+        addresses = [cast(list[str], attempt.args[0]) for attempt in send.call_args_list]
+        self.assertEqual([args[args.index("--to") + 1] for args in addresses], ["codex:absent", codex_address])
+        again = invoke_hold(["release", "--holder", "holder"], dict(os.environ))
+        self.assertEqual(again.stdout.splitlines(), ["hold is already released."])
+
+    def test_quiet_skip_survives_a_stop_before_the_release_receipt(self) -> None:
+        self.leave_release_pending("holder", [("absent", "gone")])
+        with (mock.patch.object(build_hold, "socket_for", return_value=build_hold.RecipientGone()) as lookup,
+              mock.patch.object(build_hold, "complete_release_record", side_effect=OSError("stopped before receipt"))):
+            stopped = invoke_hold(["release", "--holder", "holder"], dict(os.environ))
+        self.assertEqual(stopped.returncode, 1)
+        lookup.assert_called_once_with("gone")
+
+        main_outcomes = frozenset({
+            "NotAttempted", "Delivered", "QueuedUnconfirmed", "RecipientGone", "WorkerClosed", "DeliveryFailed",
+        })
+        with (mock.patch.object(build_hold, "DELIVERY_OUTCOMES", main_outcomes),
+              mock.patch.object(build_hold, "socket_for") as lookup):
+            pending = self.cycle()
+            resumed = invoke_hold(["release", "--holder", "holder"], dict(os.environ))
+            completed = self.cycle()
+        self.assertEqual((resumed.returncode, resumed.stdout, resumed.stderr),
+                         (0, "released, builds may resume.\n", ""))
+        lookup.assert_not_called()
+        self.assertEqual(pending["recipients"], {})
+        self.assertEqual(completed, pending)
+        self.assertEqual(completed["entries"], [
+            {"session_id": "gone", "name": "absent", "delivery": "RecipientGone"},
+        ])
+
+    def test_release_recovery_uses_first_entries_for_restore_and_skip(self) -> None:
+        self.leave_release_pending("holder", [("live", "one"), ("gone", "two"), ("skipped", "three")])
+        cycle = self.cycle()
+        cycle["recipients"] = {}
+        cycle["entries"] = [
+            build_hold.new_entry("one", "live"),
+            {"session_id": "one", "name": "live", "delivery": "RecipientGone"},
+            build_hold.new_entry("two", "gone"),
+            {"session_id": "two", "name": "gone", "delivery": "RecipientGone"},
+            {"session_id": "three", "name": "skipped", "delivery": "RecipientGone"},
+            build_hold.new_entry("three", "skipped"),
+        ]
+        build_hold.save_cycle(cycle)
+
+        with (mock.patch.object(build_hold, "socket_for", side_effect=[
+                  build_hold.RecipientLive("/socket"), build_hold.RecipientGone(),
+              ]) as lookup,
+              mock.patch.object(build_hold, "send_release", return_value=build_hold.ReleaseDelivered()) as send):
+            resumed = invoke_hold(["release", "--resume"], dict(os.environ))
+
+        self.assertEqual((resumed.returncode, resumed.stdout, resumed.stderr),
+                         (0, "released, builds may resume.\n", ""))
+        self.assertEqual(lookup.call_args_list, [mock.call("one"), mock.call("two")])
+        send.assert_called_once()
+        self.assertEqual(self.cycle()["recipients"], {"one": "live"})
+
     def test_status_names_unsent_release_after_last_holder_is_gone(self) -> None:
         self.leave_release_pending("holder", [("waiting", "one"), ("already told", "two")])
         cycle = self.cycle()
@@ -1482,7 +1995,8 @@ class ImmediateReleaseTests(PrivateReleaseBroadcastTest):
         self.assertEqual(result.returncode, 0, result.stderr)
         pending, = [line for line in result.stdout.splitlines() if line.startswith("release pending:")]
         self.assertTrue(pending.endswith(
-            " - unsent: missing entry, not attempted, failed; run /build:hold release to finish it"), pending)
+            " - unsent: missing entry, not attempted, failed; queued: queued; run /build:hold release to finish it"),
+            pending)
 
     def test_status_names_current_and_retained_releases_beside_a_live_holder(self) -> None:
         self.leave_release_pending("earlier", [("earlier waiter", "one")])
@@ -1536,7 +2050,8 @@ class ImmediateReleaseTests(PrivateReleaseBroadcastTest):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assert_pending_damage_set_aside(path, content, result.stdout)
         self.assertEqual([call.args[0]["session_id"] for call in send.call_args_list], ["two"])
-        self.assertFalse(any(record.state == "pending" for record in build_hold.recorded_releases()))
+        with build_hold.release_lock() as held:
+            self.assertFalse(any(record.state == "pending" for record in build_hold.recorded_releases(held)))
 
     def test_release_recovers_recipient_notices_from_a_damaged_referenced_cycle(self) -> None:
         self.leave_release_pending("holder", [("waiting", "one")])
@@ -1557,7 +2072,8 @@ class ImmediateReleaseTests(PrivateReleaseBroadcastTest):
             again = invoke_hold(["release", "--resume"], dict(os.environ))
             self.assertEqual(again.returncode, 0, again.stderr)
             self.assertEqual(send.call_count, 1)
-        self.assertFalse(any(record.state == "pending" for record in build_hold.recorded_releases()))
+        with build_hold.release_lock() as held:
+            self.assertFalse(any(record.state == "pending" for record in build_hold.recorded_releases(held)))
 
     def test_release_rerun_after_set_aside_finishes_remaining_notices(self) -> None:
         self.leave_release_pending("earlier", [("earlier waiter", "one")])
@@ -1651,7 +2167,8 @@ class ImmediateReleaseTests(PrivateReleaseBroadcastTest):
         self.begin("finished")
         finished = invoke_hold(["release", "--holder", "finished"], dict(os.environ))
         self.assertEqual(finished.returncode, 0, finished.stderr)
-        receipt, = build_hold.recorded_releases()
+        with build_hold.release_lock() as held:
+            receipt, = build_hold.recorded_releases(held)
         self.leave_release_pending("pending", [("waiting", "one")])
         release = build_hold.release_directory()
         for path in (release / "completed-release.json", release / "releases/legacy/completed-release.json"):
@@ -1693,7 +2210,8 @@ class ImmediateReleaseTests(PrivateReleaseBroadcastTest):
         _ = (build_hold.release_directory() / "pending-release.json").rename(relocated)
 
         with mock.patch.object(build_hold, "pending_release_paths", return_value=[relocated], create=True):
-            records = build_hold.recorded_releases()
+            with build_hold.release_lock() as held:
+                records = build_hold.recorded_releases(held)
             self.assertEqual([(record.path, record.state, record.intent["holder_name"]) for record in records],
                              [(relocated, "pending", "holder")])
             result = invoke_hold(["status"], dict(os.environ))
@@ -1710,7 +2228,8 @@ class ImmediateReleaseTests(PrivateReleaseBroadcastTest):
                     self.begin(name)
                     result = invoke_hold(["release", "--holder", name], dict(os.environ))
                     self.assertEqual(result.returncode, 0, result.stderr)
-                    records = build_hold.recorded_releases()
+                    with build_hold.release_lock() as held:
+                        records = build_hold.recorded_releases(held)
                     completed = [record for record in records if record.state == "completed"]
                     receipt, = [record for record in completed if record.intent["holder_key"] == name]
                     if name in receipt_paths:
@@ -1726,7 +2245,8 @@ class ImmediateReleaseTests(PrivateReleaseBroadcastTest):
         self.begin()
         result = invoke_hold(["release", "--holder", "holder"], dict(os.environ))
         self.assertEqual(result.returncode, 0, result.stderr)
-        receipt, = build_hold.recorded_releases()
+        with build_hold.release_lock() as held:
+            receipt, = build_hold.recorded_releases(held)
         latest = datetime.fromisoformat(receipt.intent["released_at"]) + timedelta(seconds=2)
         for index in (2, 1):
             path = build_hold.release_directory() / "releases" / f"old-{index}" / "completed-release.json"
@@ -1735,7 +2255,8 @@ class ImmediateReleaseTests(PrivateReleaseBroadcastTest):
                 **receipt.intent, "released_at": (latest - timedelta(seconds=2 - index)).isoformat(),
             }
             _ = path.write_text(json.dumps(intent))
-        records = build_hold.recorded_releases()
+        with build_hold.release_lock() as held:
+            records = build_hold.recorded_releases(held)
         self.assertEqual(len(records), 1)
         self.assertEqual(records[0].intent["released_at"], latest.isoformat())
         self.assertEqual(len(list(build_hold.release_directory().rglob("completed-release.json"))), 1)
@@ -1750,7 +2271,8 @@ class ImmediateReleaseTests(PrivateReleaseBroadcastTest):
             result = invoke_hold(["release", "--holder", "holder"], dict(os.environ))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertCountEqual([call.args[0]["session_id"] for call in send.call_args_list], ["one", "two"])
-        records = build_hold.recorded_releases()
+        with build_hold.release_lock() as held:
+            records = build_hold.recorded_releases(held)
         self.assertEqual(len(records), 1)
         self.assertEqual(records[0].intent["notices"],
                          {"kind": "cycle", "cycle_id": newest_cycle, "recipients": {"two": "later waiter"}})
@@ -1767,7 +2289,8 @@ class ImmediateReleaseTests(PrivateReleaseBroadcastTest):
                     self.assertEqual(result.returncode, 1)
                     self.assertIn("second", result.stderr)
                     self.assertIn("broadcast unavailable", result.stderr)
-                    records = build_hold.recorded_releases()
+                    with build_hold.release_lock() as held:
+                        records = build_hold.recorded_releases(held)
                     self.assertEqual([(record.intent["holder_key"], record.state) for record in records],
                                      [("second", "pending"), ("first", "completed")])
             self.assertEqual(broadcast.call_count, 2)
@@ -1775,7 +2298,8 @@ class ImmediateReleaseTests(PrivateReleaseBroadcastTest):
             self.assertEqual([call.args[0]["session_id"] for call in send.call_args_list], ["one"])
 
     def test_completed_release_rerun_reports_unreached_drained_notices(self) -> None:
-        self.leave_release_pending("first", [("waiting", "one")])
+        member = fixture_member("showrunner", name="waiting")
+        self.leave_release_pending("first", [(member.name, member.current_session)])
         self.begin("second")
         with mock.patch.object(build_hold, "socket_for", side_effect=OSError("stopped before send")):
             stopped = invoke_hold(["release", "--holder", "second"], dict(os.environ))
@@ -1785,7 +2309,8 @@ class ImmediateReleaseTests(PrivateReleaseBroadcastTest):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(result.stdout.startswith("hold is already released."))
         self.assertIn("Not reached, tell them yourself: waiting (session gone)", result.stdout)
-        self.assertFalse(any(record.state == "pending" for record in build_hold.recorded_releases()))
+        with build_hold.release_lock() as held:
+            self.assertFalse(any(record.state == "pending" for record in build_hold.recorded_releases(held)))
         again = invoke_hold(["release", "--holder", "second"], dict(os.environ))
         self.assertEqual(again.returncode, 0, again.stderr)
         self.assertEqual(again.stdout.splitlines(), ["hold is already released."])
@@ -2003,7 +2528,8 @@ class ImmediateReleaseTests(PrivateReleaseBroadcastTest):
         cycle["release_started_at"] = self.now.isoformat()
         build_hold.save_cycle(cycle)
         config = self.scratch / "build_targets.conf"
-        _ = config.write_text("targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n")
+        _ = config.write_text("targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n"
+                              + "# whole: 1..2147483647\nstall_timeout_seconds=120\n")
         events: list[str] = []
 
         def remove_on_wait(_seconds: float) -> None:
@@ -2070,7 +2596,7 @@ class ImmediateReleaseTests(PrivateReleaseBroadcastTest):
         self.assertEqual(self.cycle()["release_started_at"], "")
         self.assertEqual(self.cycle()["holders"]["holder"]["released_at"], "")
         self.assertIn("wait for release", build_hold.register_wait("waiter"))
-        holder, = build_hold.natedev_holds(self.scratch / "holders").in_force
+        holder, = build_hold.home_holds(self.scratch / "holders").in_force
         self.assertEqual(holder.keep, (build_hold.ProcessIdentity(10, "100"), build_hold.ProcessIdentity(20, "200")))
         proc = self.scratch / "proc"
         (proc / "10").mkdir(parents=True)
@@ -2087,7 +2613,7 @@ class ImmediateReleaseTests(PrivateReleaseBroadcastTest):
 
     def cycle(self) -> build_hold.HoldCycle:
         cycle = build_hold.read_cycle()
-        assert cycle is not None
+        assert not isinstance(cycle, build_hold.NoCycle)
         return cycle
 
     def test_release_never_waits_on_an_idle_waiter(self) -> None:
@@ -2135,20 +2661,40 @@ class ImmediateReleaseTests(PrivateReleaseBroadcastTest):
         self.assertEqual(sent, ["one", "two"])
         self.assertEqual([row["event"] for row in recorded_hold_events(self.scratch / "buildlog", 2)], ["began", "ended"])
 
-    def test_failed_queued_and_gone_notices_are_named_and_not_retried(self) -> None:
+    def test_resume_retries_failed_and_lookup_notices_but_never_a_queued_one(self) -> None:
         self.begin()
-        build_hold.record_recipients([("failed", "a"), ("queued", "b"), ("gone", "c"), ("lookup", "d")])
+        member = fixture_member("showrunner", name="gone")
+        build_hold.record_recipients([
+            ("failed", "a"), ("queued", "b"), (member.name, member.current_session), ("lookup", "d"), ("sent", "e"),
+        ])
+        folder = self.scratch / "holders"
         with mock.patch.object(build_hold, "socket_for", side_effect=[
             build_hold.RecipientLive("/a"), build_hold.RecipientLive("/b"), build_hold.RecipientGone(),
-            build_hold.RecipientLookupFailed("unreadable registry"),
+            build_hold.RecipientLookupFailed("unreadable registry"), build_hold.RecipientLive("/e"),
         ]) as lookup, mock.patch.object(build_hold, "send_release", side_effect=[
-            build_hold.ReleaseSendFailed("refused"), build_hold.ReleaseQueued(),
+            build_hold.ReleaseSendFailed("refused"), build_hold.ReleaseQueued(), build_hold.ReleaseDelivered(),
         ]) as send:
-            result = build_hold.release_cycle(self.scratch / "holders", "holder")
+            result = build_hold.release_cycle(folder, "holder")
             self.assertEqual(build_hold.notify_release(self.cycle()), result.removeprefix("released, builds may resume."))
-        self.assertEqual(lookup.call_count, 4)
-        self.assertEqual(send.call_count, 2)
-        self.assertIn("Not reached, tell them yourself: failed (send failed), queued (queued, delivery unconfirmed), gone (session gone), lookup (send failed)", result)
+        self.assertEqual(lookup.call_count, 5)
+        self.assertEqual(send.call_count, 3)
+        self.assertIn("Not reached, tell them yourself: gone (session gone)", result)
+        # A queued notice arrives when its session returns, so a release never queues a second copy.
+        self.assertIn("Release notices still pending for failed, lookup.", result)
+        with build_hold.release_lock() as held:
+            record, = build_hold.recorded_releases(held)
+        self.assertEqual(record.state, "pending")
+
+        with (mock.patch.object(build_hold, "socket_for", return_value=build_hold.RecipientLive("/socket")) as lookup,
+              mock.patch.object(build_hold, "send_release", return_value=build_hold.ReleaseDelivered()) as send):
+            resumed = build_hold.release_cycle(folder, "holder", resume=True)
+            self.assertNotIn("Release notices still pending", resumed)
+            self.assertEqual(build_hold.release_cycle(folder, "holder", resume=True), "hold is already released.")
+        self.assertEqual(lookup.call_args_list, [mock.call("a"), mock.call("d")])
+        self.assertEqual([attempt.args[0]["session_id"] for attempt in send.call_args_list], ["a", "d"])
+        with build_hold.release_lock() as held:
+            record, = build_hold.recorded_releases(held)
+        self.assertEqual(record.state, "completed")
 
     def test_another_in_force_holder_keeps_hold_until_its_release(self) -> None:
         self.begin()
@@ -2230,13 +2776,21 @@ class BuildAuditTests(IsolatedBuildHoldTest):
         return directory
 
     def admission(self, pid: int, start: str) -> None:
-        fixture = self.admission_fixture
-        with fixture.loop_turn():
-            owner = fixture.fixture_owner(pid, start)
-            _ = only_admitted(fixture.server.handle_request(fixture.request(owner=owner)))
+        """Admit a build as the service did before the hold started: a natedev hold holds a new local waiter."""
+        held = {path: path.read_bytes() for path in self.holders.iterdir()}
+        for path in held:
+            path.unlink()
+        try:
+            fixture = self.admission_fixture
+            with fixture.loop_turn():
+                owner = fixture.fixture_owner(pid, start)
+                _ = only_admitted(fixture.server.handle_request(fixture.request(owner=owner)))
+        finally:
+            for path, data in held.items():
+                _ = path.write_bytes(data)
 
     def builds(self) -> tuple[build_hold.AuditedBuild, ...]:
-        return build_hold.audit_builds(self.proc, build_hold.natedev_holds(self.holders).in_force)
+        return build_hold.audit_builds(self.proc, build_hold.home_holds(self.holders).in_force)
 
     def rows(self) -> list[dict[str, object]]:
         self.reap_recorders()
@@ -2251,7 +2805,7 @@ class BuildAuditTests(IsolatedBuildHoldTest):
 
     def enforce_builds(self) -> tuple[list[tuple[int, int]], tuple[hold_enforcer.BuildDecision, ...]]:
         table = hold_enforcer.read_processes(self.proc, os.getuid(), self.scratch / "cgroup")
-        holders = build_hold.natedev_holds(self.holders).in_force
+        holders = build_hold.home_holds(self.holders).in_force
         decisions = hold_enforcer.decide_builds(table, holders, os.getuid(), 999, self.claimed)
         signals: list[tuple[int, int]] = []
         stopper = hold_enforcer.StopBuildsAndTests(
@@ -2274,7 +2828,7 @@ class BuildAuditTests(IsolatedBuildHoldTest):
         self.assertEqual([row["pid"] for row in self.rows()], [30])
 
     def test_merge_gate_stops_the_job_root_and_descendants_without_stopping_the_gate(self) -> None:
-        self.gate_job(("python3", "/scripts/production/merge_gate.py", "--tests-only"))
+        self.gate_job(("python3", "/scripts/production/gate.py", "--tests-only"))
         self.assert_gate_job_stopped()
 
     def test_verify_stops_the_job_root_and_descendants_without_stopping_the_gate(self) -> None:
@@ -2294,7 +2848,7 @@ class BuildAuditTests(IsolatedBuildHoldTest):
         self.assertEqual([row["pid"] for row in self.rows()], [30])
 
     def test_two_build_processes_in_one_gate_job_produce_one_stop(self) -> None:
-        self.gate_job(("python3", "/scripts/production/merge_gate.py", "--tests-only"))
+        self.gate_job(("python3", "/scripts/production/gate.py", "--tests-only"))
         _ = self.process(50, "cargo", parent=20, argv=("cargo", "check"))
         signals, decisions = self.enforce_builds()
         self.assertEqual(signals[0], (20, signal.SIGTERM))
@@ -2324,7 +2878,7 @@ class BuildAuditTests(IsolatedBuildHoldTest):
                     self.assertEqual([ancestor.identity.pid for ancestor in
                                       build_hold.audit_ancestors(table[20], table)], [10])
                     self.assertNotIn("BUILDLOG_CALL_ID", table[20].environment)
-                    holders = build_hold.natedev_holds(self.holders).in_force
+                    holders = build_hold.home_holds(self.holders).in_force
                     before = hold_enforcer.decide_builds(table, holders, os.getuid(), 999, self.claimed)
                     self.assertEqual([decision.process.identity.pid for decision in before], [10, 20])
                     for decision in before:
@@ -2335,7 +2889,7 @@ class BuildAuditTests(IsolatedBuildHoldTest):
                         "app test", build_hold.NoReleaseEta(), datetime.now(timezone.utc),
                         (build_hold.ProcessIdentity(kept_pid, str(kept_pid * 10)),),
                     )
-                    holders = build_hold.natedev_holds(self.holders).in_force
+                    holders = build_hold.home_holds(self.holders).in_force
                     kept = hold_enforcer.decide_builds(table, holders, os.getuid(), 999, self.claimed)
                     self.assertEqual([decision.process.identity.pid for decision in kept], [10, 20])
                     for decision in kept:
@@ -2529,7 +3083,7 @@ class BuildAuditTests(IsolatedBuildHoldTest):
             self.assertEqual(build_hold.main(["clear", "--holder", "holder", "--for", "app test",
                                              "--release-eta", "23:59", "--zone", "Etc/GMT+12",
                                              "--proc-root", str(self.proc), "--keep", "999"]), 1)
-        holder, = build_hold.natedev_holds(self.holders).in_force
+        holder, = build_hold.home_holds(self.holders).in_force
         self.assertEqual(holder.keep, (build_hold.ProcessIdentity(10, "100"), build_hold.ProcessIdentity(20, "200")))
         self.assertIn("kept: other, pid 10", output.getvalue())
         self.assertIn("--keep 20", output.getvalue())

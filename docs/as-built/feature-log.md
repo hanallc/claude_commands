@@ -29,17 +29,19 @@ Every call is `~/.claude/scripts/lib/py ~/.claude/scripts/feature_log/feature_lo
 
 ### Projects and crates
 
-`PROJECTS: dict[str, ProjectSpec]` with `ProjectSpec(repo: str, crates: frozenset[str], published: frozenset[str], checkouts: tuple[Path, ...])` is the one table of valid projects, crates, published crates and local checkouts.
+`PROJECTS` stores a `ProjectSpec` for each project with its repository, crates, published crates and local checkouts.
 
 | Project | Repo | Crates | Published | Checkouts |
 | --- | --- | --- | --- | --- |
-| `hana` | `natepiano/hana` | 27 package names from `~/rust/hana` and `~/rust/hana_catalyst` | `hana_clerestory`, `hana_kana`, `hana_lagrange`, `hana_liminal`, `hana_rigging`, `hana_rubric` | `~/rust/hana`, `~/rust/hana_catalyst` |
-| `natedev` | `natepiano/nixos` | none | none | `/etc/nixos` |
+| `hana` | `hanallc/hana` | 27 package names | `hana_clerestory`, `hana_kana`, `hana_lagrange`, `hana_liminal`, `hana_rigging`, `hana_rubric` | The Hana main checkout and the Hana showrunner folder from staff |
+| `natedev` | `hanallc/nixos` | none | none | `/etc/nixos` |
 | `cargo-liner` | `natepiano/cargo-liner` | `cargo-berth`, `cargo-berth-test-support`, `cargo-handler`, `cargo-mend`, `cargo-port`, `cargo-tile`, `tui_pane` | `cargo-mend`, `cargo-port`, `cargo-tile`, `tui_pane` | `~/rust/cargo-liner` |
 | `bevy_brp` | `natepiano/bevy_brp` | `bevy_brp_extras`, `bevy_brp_mcp`, `bevy_brp_mcp_macros`, `bevy_brp_test_apps`, `test-app-a`, `test-app-b` | `bevy_brp_extras`, `bevy_brp_mcp`, `bevy_brp_mcp_macros` | `~/rust/bevy_brp` |
 | `obsidian_knife` | `natepiano/obsidian_knife` | `obsidian_knife` | none | `~/rust/obsidian_knife` |
 | `nateroids` | `natepiano/nateroids` | `nateroids` | none | `~/rust/nateroids` |
-| `claude` | `natepiano/claude_commands` | none | none | `~/.claude` |
+| `claude` | `hanallc/claude_commands` | none | none | `~/.claude` |
+
+A former `natepiano` repository slug in `ProjectSpec.former_repos` still maps to its project.
 
 The folder is the repository boundary; `crate` narrows ownership. A project with no crates (natedev, claude) takes none. `published` holds crates confirmed on crates.io on 2026-10-10. A crate that may publish but has not (`cargo-berth`, `cargo-handler`, `obsidian_knife`, `nateroids`) is not in it. A first publication or a new workspace member is an edit to `PROJECTS`. `checkouts` lists the project's local clones on natedev, in lookup order; a new note reads its default completed date from them (see Note format). Every write runs on natedev, a forwarded one included, so only natedev's paths count.
 
@@ -67,7 +69,7 @@ crate:
 date_created: "[[2026-10-10]]"
 date_modified: "[[2026-10-10]]"
 kind: feature
-link: https://github.com/natepiano/hana/commit/afb0f5e992069a3e2d948bfff093292eff8f41a4
+link: https://github.com/hanallc/hana/commit/afb0f5e992069a3e2d948bfff093292eff8f41a4
 production: hana
 project: "[[hana]]"
 release: []
@@ -99,7 +101,7 @@ unit:
 | `crate` | sorted package names; `[]` only for natedev and claude, at least one elsewhere | `--crate` |
 | `date_created`, `date_modified` | date links | `today()`; `date_modified` moves on every rewrite |
 | `kind` | `feature`, `fix`, `change`, `perf`, `deprecation`, `removal`, `security` | `--kind` |
-| `link` | `https://github.com/<repo>/commit/<40-hex, lowercase>` | `--link`, a 40-hex sha or that URL |
+| `link` | `https://github.com/<repo>/commit/<40-hex, lowercase>` | Pass a bare SHA or a full URL to `--link`. A bare SHA uses the current repository slug. A full URL keeps its current or former slug. Links with the same SHA under a repository's former and current owners identify the same commit. |
 | `production` | string; optional; the production whose change review accepted the note | `--production` |
 | `project` | `"[[<project>]]"` | `--project` |
 | `release` | sorted `crate@Unreleased` or `crate@version`; the crate is in `crate` and published; no crate has both `@Unreleased` and a version | default, or `--release` |
@@ -303,7 +305,7 @@ Both review functions return the output lines and raise `FeatureLogError` on a r
 
 | Project | Step | Runs when | Outcome |
 | --- | --- | --- | --- |
-| hana | `<ChangeReviewFeatureLog/>`, then `<CloseChangeReview/>` | `merge_checkpoint.py` accepts a merge in `~/rust/hana` or `~/rust/hana_catalyst`; later, the user's change-review verdict | `propose` at merge; `add`/`supersede --review` when the verdict begins `works` or `fine` after optional `okay`/`ok` and a row id (`c17`), ignoring case and later words; `drop` on any other start |
+| hana | `<ChangeReviewFeatureLog/>`, then `<CloseChangeReview/>` | `merge_checkpoint.py` accepts a merge for Hana. The user then gives a change review verdict. | `propose` at merge. Use `add` or `supersede --review` for `works` or `fine` after an optional `okay` or `ok` and a row ID. Use `drop` for other verdicts. |
 | claude | the same two steps | `merge_checkpoint.py` accepts a merge in a `~/.claude` worktree (build-followups); later, the user's change-review verdict | the same, with rows qualified by the production's list: `propose --review build-followups/C<n> --project claude`, then `add --review build-followups/C<n>` or `drop --review build-followups/C<n> --verdict …` |
 | cargo-liner, bevy_brp, obsidian_knife, nateroids | `<FeatureLogCloseOut/>` in `/validate_and_push` | the commit is on the default branch and all watched CI is green; also after `push_pr_branch_and_merge.sh` | `add`, `supersede`, or `none — <reason>` in the summary's `Feature log:` line |
 | natedev | `/etc/nixos/README.md` step 6 | `rebuild` succeeded and the activated revision (last line of `~/.local/state/rebuild/generations.log`, without `-dirty`) is on `origin/main` | `add --project natedev`, `supersede`, or `feature log: none — <reason>` |
@@ -311,7 +313,7 @@ Both review functions return the output lines and raise `FeatureLogError` on a r
 - An entry exists for a result when a user or operator can state what is now possible, now works, changed, went away or became noticeably faster. Refactor, test, build, CI and docs-only work gets none; it may be evidence for an entry.
 - Before writing, the agent reads `live` for affected entries. Still true: leave it. Stale wording or scope: `amend`. Replaced: `supersede --old`.
 - Hana: each distinct result gets one `A<n>` or `C<n>` row under `## To review` in `~/rust/hanadocs/change-review/change-review - hana.md` and one `propose --review <row>` with `--project hana`, every owning crate, the merge sha as `--link`, `--evidence "Showrunner merge <merge-sha>, from checkpoint <checkpoint-sha>."`, `--production`, every `--unit`, and one `--old` per replaced entry. Internal-only work logs `feature log: none — <reason>` in the production log. A script failure leaves the row open.
-- claude: the same, with no `--crate`, the merge sha as `--link` (a `natepiano/claude_commands` commit), and each row qualified by its list, `<list>/C<n>`.
+- For `claude`, use the Hana procedure and omit `--crate`. Pass the `hanallc/claude_commands` merge SHA to `--link`. Use `<list>/C<n>` to identify each row.
 - `<FeatureLogCloseOut/>` starts with `project-of .` and prints nothing for `hana`, `natedev`, `claude` or `none`.
 
 ### `inventory.py` and the frozen ledgers
@@ -351,7 +353,11 @@ class BackfillSourceRecord(TypedDict):
 | `merge` | `git log --first-parent --merges` | sha |
 | `commit` | `git log --no-merges` | sha |
 
-Hana reads documents at `~/rust/hana_catalyst` `init/catalyst`, every merge of `~/rust/hana` `main`, and the `init/catalyst` merges after `origin/main`. natedev's tag sits in the `commits` pool. Changelog globs match component by component (`crates/*/CHANGELOG.md` for cargo-liner; three named files for bevy_brp). A file record's date is the last commit touching the file at the tip. A merge or commit sha seen in two sources keeps its first record; any other duplicate id refuses `collect`.
+The Hana staff document identifies the showrunner folder. Git in that folder supplies its current branch and the repository's main checkout.
+Hana reads documents and merges after `origin/main` from the showrunner branch. It reads all merges on `main` from the main checkout.
+natedev's tag belongs to the `commits` pool. Changelog globs match one path component at a time.
+A file record uses the date of the last commit that changed the file at the tip.
+If two sources contain a merge or commit SHA, `collect` keeps its first record. Other duplicate IDs cause a refusal.
 
 | Verb | Behavior |
 | --- | --- |
@@ -366,7 +372,7 @@ Exits: `0` success; `1` from `status` while any selected record is undisposed; `
 
 Rules the backfill followed, which bind any correction:
 
-- The frozen ref decides which records exist. The audit ref, the tip of the accepted branch (hana: `hana_catalyst` `init/catalyst`; the others `main`), decides what is true now.
+- The frozen ref decides which records exist. The tip of the accepted branch supplies the current evidence. For Hana, Git in the showrunner folder supplies the branch. Other projects use `main`.
 - `represented`: the record has its own note. `combined`: another note covers it. `internal`: no user-visible result. `not-current`: the behavior is gone at the audit ref. `unresolved`: the sources cannot support a true summary, date and check.
 - A note's link is the accepting commit: the earliest first-parent commit on the accepted line that descends from the introducing commit, or that commit itself when it is on the line. A link is valid only when `git rev-list --first-parent <audit ref>` contains it. The script checks only the repo and the 40-hex form.
 - A historical `crate@version` is set only when exactly one existing changelog bullet maps to the note. No old changelog is rewritten.
@@ -375,7 +381,16 @@ Rules the backfill followed, which bind any correction:
 
 ### Tests
 
-`~/.claude/scripts/lib/py -m unittest discover -s scripts/feature_log -p 'test_*.py'`. `test_feature_log.py` pins the two example notes byte for byte, every refusal leaving vault and events unchanged with no temp file, repeats, an interrupted supersede, splits, amend corrections and retries, the pending mark and its refusals, the pending-or-released rule in `add`, `supersede`, `amend` and `check`, the commit-date default (zone conversion, an explicit date that runs no git, the second checkout, a refusal with no writes for each new-note writer, `supersede`, and `propose` through landing), exact event keys, proposals, list-qualified review rows for claude beside a bare hana row of the same number, the digest cursor and lock, every changelog kind, the headings a comparison covers, release stamping, and forwarding through injected callables. `temporary_checkout` builds temp git repositories with fixed committer dates, `GIT_CONFIG_GLOBAL` and `GIT_CONFIG_SYSTEM` set to `/dev/null`; `setUp` points every project's `checkouts` at one shared temp checkout. `test_inventory.py` pins each record kind, an excluded range, non-ASCII paths, a repeat `collect` leaving the ledger byte-identical, claims, path prefixes, `mark` refusals, `status` exits, and that no command changes a repository.
+Run the Feature Log suite through the queue from the repository root.
+
+```sh
+~/.claude/scripts/lib/py ~/.claude/scripts/copies/copies.py run \
+  --repo "$PWD" --commit HEAD --apply-uncommitted "$PWD" -- \
+  scripts/lib/py scripts/production/gate.py --tests-only \
+  --module feature_log/test_feature_log.py --module feature_log/test_inventory.py
+```
+
+`test_feature_log.py` pins the two example notes byte for byte, every refusal leaving vault and events unchanged with no temp file, repeats, an interrupted supersede, splits, amend corrections and retries, the pending mark and its refusals, the pending-or-released rule in `add`, `supersede`, `amend` and `check`, the commit-date default (zone conversion, an explicit date that runs no git, the second checkout, a refusal with no writes for each new-note writer, `supersede`, and `propose` through landing), exact event keys, proposals, list-qualified review rows for claude beside a bare hana row of the same number, the digest cursor and lock, every changelog kind, the headings a comparison covers, release stamping, and forwarding through injected callables. `temporary_checkout` builds temp git repositories with fixed committer dates, `GIT_CONFIG_GLOBAL` and `GIT_CONFIG_SYSTEM` set to `/dev/null`; `setUp` points every project's `checkouts` at one shared temp checkout. `test_inventory.py` pins each record kind, an excluded range, non-ASCII paths, a repeat `collect` leaving the ledger byte-identical, claims, path prefixes, `mark` refusals, `status` exits, and that no command changes a repository.
 
 ## Invariants
 
@@ -481,7 +496,7 @@ Ruled out:
 - A recovery journal or operation id for the note-without-event gap: a repeat that appends the missing event is simpler.
 - `file.inFolder("feature-log/<project>")` filters in the project Bases: the link filter follows the issue Bases and matches unresolved project links.
 - A separate verification pass per backfill batch: `next --path` lets two writers claim disjoint prefixes, and the audit against the current surface covers both.
-- Exempting a date-only correction from the duplicate-link refusal: such a correction passes `--separate-result` again.
+- An exemption from the duplicate check for date-only corrections. Use `--separate-result` when another live note in the project identifies the same commit.
 - A separate nateroids note for inspector-first Escape: "trigger game and camera commands through brp" already describes it.
 - Storing the rendered section with the saved titles and refusing drift before the stamp: an amend a minute after stamping drifts the same way, so the check protects nothing lasting.
 - Recording the comparison boundary in the saved contents to date a later supersede: both rules print the same sections, and the note never gets a version under either.

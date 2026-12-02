@@ -180,7 +180,8 @@ BUILD_OK=false
 
 for WAIT in "${BACKOFF[@]}"; do
   echo "    Attempting cargo check (backoff: ${WAIT}s)..."
-  if cargo check 2>/dev/null; then
+  # The check asks whether crates.io indexed the new versions; it runs where the release runs.
+  if BUILD_QUEUE_LOCAL_REASON="the release dependency check waits on crates.io" cargo check 2>/dev/null; then
     BUILD_OK=true
     break
   fi

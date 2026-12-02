@@ -4,16 +4,25 @@ from __future__ import annotations
 
 from scripts.agents import remote
 
+import hashlib
 import json
 import os
+import subprocess
 import unittest
+from collections.abc import Callable
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone, tzinfo
 from pathlib import Path
-from typing import cast
+from typing import ClassVar, cast, override
 from unittest import mock
 
+from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import proposal_issue, proposals_folder, staff
+from scripts.message import send
+from scripts.notify import push_reference, question_pushes, silence
+from scripts.review_links import change_browser, new_item_dialog, reply_proofs, reply_tokens
 from scripts.production.issues import Issue, frontmatter
+from scripts.production.production_doc import read_production
 from scripts.production.cli_fixture import invoke_cli
 from scripts.production.staff_test_support import fixture_member
 from scripts.production.update_registration_test_support import RegistrationFixture, QuestionRegistration, registration, review
@@ -22,6 +31,301 @@ from scripts.production.update_registration_test_support import setUpModule as s
 
 
 class RegistrationTests(RegistrationFixture):
+    seed_admission: ClassVar[bool] = False
+
+    @override
+    def setUp(self) -> None:
+        super().setUp()
+        config = self.root / "title-config"
+        config.mkdir()
+        _ = (config / "production.conf").write_text("# whole: 20..\nquestion_title_max_chars=100\n")
+        _ = write_config_fixture(config / "notify.conf")
+        self.env["CONF_DIR"] = str(config)
+        self.env["REVIEW_LINKS_ROOT"] = str(self.root / "review-links")
+        self.env["XDG_STATE_HOME"] = str(self.root / "key-state")
+        _ = self.enterContext(mock.patch.object(reply_tokens, "platform", "linux"))
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
+            "CONF_DIR": str(config), "REVIEW_LINKS_ROOT": self.env["REVIEW_LINKS_ROOT"],
+            "XDG_STATE_HOME": self.env["XDG_STATE_HOME"]})))
+
+    def isolate_pushes(self) -> None:
+        _ = write_config_fixture(Path(self.env["CONF_DIR"]) / "send.conf")
+        self.env["NOTIFY_STATE_DIR"] = str(self.root / "notify")
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"NOTIFY_STATE_DIR": self.env["NOTIFY_STATE_DIR"]})))
+        _ = self.enterContext(mock.patch.object(send, "STATE", self.root / "message"))
+
+    def bind_push(self, record: registration.QuestionRecord) -> question_pushes.Binding:
+        reference = push_reference.admission_reference("decision.choices", str(record.path))
+        assert reference["kind"] == "question"
+        with silence.locked():
+            return question_pushes.bind_locked(push_reference.PushIdentity("Override sender", "custom key", reference), emergency=True)
+
+    def test_question_push_retirement_follows_terminal_writes(self) -> None:
+        self.isolate_pushes()
+        identities = registration.QuestionStaff.read()
+        scope = registration.question_scope(self.owner_id, identities.record)
+        for route in ("answer", "feedback", "cli", "accepted reply", "unbound"):
+            with self.subTest(route=route), mock.patch.object(send, "cancel_user_push", return_value=(0, "cancelled")) as cancel:
+                title = "Choose the layout " + route
+                if route == "accepted reply":
+                    token = reply_tokens.RawReplyToken("r" + "b" * 42)
+                    request = f"r1-{'b' * 32}-question-{self.owner_id}"
+                    details = new_item_dialog.ReviewSubmission(
+                        request, "a" * 64, new_item_dialog.NoEvidence(), (),
+                        reply_proof=reply_tokens.LegacyReplyProof(reply_tokens.digest(token)))
+                    parts = registration.QuestionParts(ask=title, context="", items=[], recommend="", choices=[])
+                    record = registration.ask(scope, title, parts, "", registration.Ranking(), identities=identities,
+                        outgoing=registration.QuestionFromReview(title, "The owner answers.", details, lambda _id, _path: None))
+                else:
+                    _ = self.run_ask(title, "Which layout should we use?")
+                    record = registration.read_question_record(self.question_record_path(title), self.owner_id)
+                binding = None if route == "unbound" else self.bind_push(record)
+                if route == "accepted reply":
+                    registration.record_followup_reply(record.item, "Use the desktop layout.", record.owner)
+                    registration.write_question_record(record)
+                    cancel.assert_not_called()
+                    done = self.run_command("answer", "--key", registration.open_item_key(record))
+                    self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+                elif route == "cli":
+                    for _attempt in range(2):
+                        done = self.run_command("answer", "--item", title)
+                        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+                else:
+                    selected = change_browser.WaitingQuestion(change_browser.question_key(record), "example", record,
+                                                               self.doc, record.owner, record.asker)
+                    change_browser.save_question_record(scope, selected, "feedback" if route == "feedback" else "answer",
+                        "Use the desktop layout.", change_browser.SelectedQuestionSave(), before_write=lambda: None)
+                self.assertEqual(push_reference.read_question(record.path).status, "closed")
+                question_pushes.answer_saved(record.path)
+                if binding is None:
+                    cancel.assert_not_called()
+                else:
+                    cancel.assert_called_once_with(binding.identity)
+                    self.assertFalse(question_pushes.binding_path(binding.identity.sender, binding.identity.key).exists())
+
+    def test_failed_question_push_retirement_keeps_the_saved_answer_and_retries(self) -> None:
+        self.isolate_pushes()
+        title = "Choose the layout"
+        _ = self.run_ask(title, "Which layout should we use?")
+        path = self.question_record_path(title)
+        record = registration.read_question_record(path, self.owner_id)
+        binding = self.bind_push(record)
+        with mock.patch.object(send, "cancel_user_push", side_effect=[(3, "fixture cancellation failed"), (0, "cancelled")]) as cancel:
+            with (mock.patch.object(registration, "write_text_atomic", side_effect=OSError("write refused")),
+                  self.assertRaises(OSError)):
+                registration.write_question_record(replace(record, status="closed"))
+            cancel.assert_not_called()
+            self.assertEqual(push_reference.read_question(path).status, "open")
+            done = self.run_command("answer", "--item", title)
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+            self.assertEqual(push_reference.read_question(path).status, "closed")
+            self.assertIsNotNone(question_pushes.read_binding(question_pushes.binding_path(binding.identity.sender, binding.identity.key)))
+            self.assertIn("Answer saved. Push retirement pending", (self.state / "notifier/notifier.log").read_text())
+            self.assertEqual(question_pushes.drain(), 0)
+            self.assertEqual(question_pushes.drain(), 0)
+        self.assertEqual(cancel.call_count, 2)
+
+    def test_question_push_survives_rollback_after_the_notifier_reads(self) -> None:
+        self.isolate_pushes()
+        title = "Choose the layout"
+        _ = self.run_ask(title, "Which layout should we use?")
+        path = self.question_record_path(title)
+        record = registration.read_question_record(path, self.owner_id)
+        binding = self.bind_push(record)
+        binding_file = question_pushes.binding_path(binding.identity.sender, binding.identity.key)
+        identities = registration.QuestionStaff.read()
+        scope = registration.question_scope(self.owner_id, identities.record)
+
+        def refuse_list_write() -> None:
+            self.assertIn("\nstatus: closed\n", path.read_text())
+            self.assertEqual(question_pushes.drain(), 0)
+            raise OSError("list write refused")
+
+        with mock.patch.object(send, "cancel_user_push", return_value=(0, "cancelled")) as cancel:
+            with self.assertRaisesRegex(OSError, "list write refused"):
+                registration.store_questions(scope, [], identities, write_list=refuse_list_write)
+            self.assertEqual(push_reference.read_question(path).status, "open")
+            self.assertEqual(question_pushes.read_binding(binding_file), binding)
+            cancel.assert_not_called()
+            registration.store_questions(scope, [], identities)
+            cancel.assert_called_once_with(binding.identity)
+            self.assertEqual(push_reference.read_question(path).status, "closed")
+            self.assertFalse(binding_file.exists())
+
+    def test_f079_new_question_keeps_the_answer_at_a_late_collision(self) -> None:
+        identities = registration.QuestionStaff.read()
+        scope = registration.question_scope(self.owner_id, identities.record)
+        token = reply_tokens.RawReplyToken("r" + "b" * 42)
+        proof = reply_tokens.LegacyReplyProof(reply_tokens.digest(token))
+
+        def file(title: str, before_write: Callable[[str, Path], None]) -> registration.QuestionRecord:
+            nonce = hashlib.sha256(title.encode()).hexdigest()[:32]
+            request = f"r1-{nonce}-question-{self.owner_id}"
+            details = new_item_dialog.ReviewSubmission(request, "a" * 64, new_item_dialog.NoEvidence(), (),
+                                                       reply_proof=proof)
+            parts = registration.QuestionParts(ask=title, context="", items=[], recommend="", choices=[])
+            return registration.ask(
+                scope, title, parts, "", registration.Ranking(), identities=identities,
+                outgoing=registration.QuestionFromReview(title, "The owner answers.", details, before_write))
+
+        answered = file("First question", lambda _identity, _path: None)
+        answered.item["followups"] = [{"followup": "First question", "reply": "The peer answered."}]
+        registration.write_question_record(answered)
+        original = answered.path.read_bytes()
+        occupied: list[Path] = []
+
+        def sync_answer(_identity: str, path: Path) -> None:
+            if not occupied:
+                occupied.append(path)
+                _ = answered.path.rename(path)
+
+        saved = file("Second question", sync_answer)
+        collision, = occupied
+        self.assertTrue(collision.read_bytes() == original)
+        self.assertEqual(saved.path, collision.with_stem(collision.stem + "-2"))
+        self.assertEqual(saved.item.get("review_id"), "Q2")
+        note = saved.path.read_text(encoding="utf-8")
+        self.assertFalse(token in note)
+        self.assertFalse(proof.sha256 in note)
+        self.assertFalse(any(field in note for field in reply_proofs.SUBMISSION_FIELDS))
+        details = new_item_dialog.read_submission(saved.item.get("review_submission"))
+        identity = reply_proofs.SubmissionIdentity("Q2", details.request_id)
+        self.assertTrue(reply_proofs.read(identity).reply == proof)
+
+    def test_f072_question_numbering_scans_the_former_folder(self) -> None:
+        identities = registration.QuestionStaff.read()
+        scope = registration.question_scope(self.owner_id, identities.record)
+
+        def file(title: str, request_id: str) -> registration.QuestionRecord:
+            details = new_item_dialog.ReviewSubmission(request_id, "a" * 64, new_item_dialog.NoEvidence(), ())
+            parts = registration.QuestionParts(ask=title, context="", items=[], recommend="", choices=[])
+            _ = registration.ask(scope, title, parts, "", registration.Ranking(), identities=identities,
+                                 outgoing=registration.QuestionFromReview(title, "The owner answers.", details, lambda _id, _path: None))
+            record = registration.question_records(scope, identities)
+            return next(item for item in record if item.item["text"] == title)
+
+        first = file("First question", "first-request")
+        synced = replace(first, path=first.path.with_name("question-synced.md"),
+                         item={**first.item, "text": "Synced question", "review_id": "Q2"})
+        _ = synced.path.write_text(first.path.read_text().replace('"Q1"', '"Q2"').replace("First question", "Synced question"))
+        current = self.root / "new-questions"
+        document = self.doc.read_text().replace(str(self.root / "issues"), str(current))
+        _ = self.doc.write_text(document)
+        second = file("Next question", "next-request")
+        self.assertEqual((second.path.parent, second.item.get("review_id")), (current, "Q3"))
+        self.assertIn('"Q2"', synced.path.read_text())
+
+    def test_ask_checks_both_titles_before_review_and_reads_the_current_limit(self) -> None:
+        config = Path(self.env["CONF_DIR"]) / "production.conf"
+        for limit in (40, 48):
+            _ = config.write_text(f"# whole: 20..\nquestion_title_max_chars={limit}\n")
+            for option in ("--text", "--ask"):
+                with self.subTest(limit=limit, option=option), mock.patch.object(review, "review_question") as reviewer:
+                    titles = {"--text": "Choose the layout", "--ask": "Keep the layout?"}
+                    titles[option] = "x" * (limit + 1)
+                    result = self.run_command("ask", "--text", titles["--text"], "--ask", titles["--ask"])
+                    self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                    for words in (option, str(limit), str(limit + 1), "--context", "--item"):
+                        self.assertIn(words, result.stdout)
+                    reviewer.assert_not_called()
+                    self.assertEqual(self.open_rows(), [])
+            title = "t" * limit
+            with mock.patch.object(review, "review_question", return_value=review.QuestionAccepted(title)):
+                result = self.run_command("ask", "--text", title, "--ask", title)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn(title, [row["text"] for row in self.open_rows()])
+            result = self.run_command("answer", "--item", title)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_replacement_refuses_new_and_changed_invalid_titles_before_review(self) -> None:
+        with mock.patch.object(review, "review_question", return_value=review.QuestionAccepted("Keep the layout?")):
+            _ = self.run_ask("Choose the layout", "Keep the layout?")
+        before = self.question_record_path("Choose the layout").read_bytes()
+        for title in ("x" * 101, "Choose the layout\nFull context", "Choose the layout\rFull context"):
+            for entry in (title, {"text": title, "question": "Keep the layout?"}):
+                with self.subTest(entry=entry), mock.patch.object(review, "review_question") as reviewer:
+                    state = self.question_state([entry])
+                    result = self.run_command("questions", "--state", str(state))
+                    self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                    self.assertIn("--context and --item", result.stdout)
+                    reviewer.assert_not_called()
+                    self.assertEqual(self.question_record_path("Choose the layout").read_bytes(), before)
+                    self.assertEqual([row["text"] for row in self.open_rows()], ["Choose the layout"])
+
+    def test_replacement_names_legacy_invalid_titles_and_keeps_their_records(self) -> None:
+        for title in ("x" * 101, "Choose the layout\nFull context"):
+            with self.subTest(title=title):
+                with mock.patch.object(review, "review_question", return_value=review.QuestionAccepted("Keep the layout?")):
+                    _ = self.run_ask("Choose the layout", "Keep the layout?")
+                path = self.question_record_path("Choose the layout")
+                raw = path.read_text()
+                registration_line = next(line for line in raw.splitlines() if line.startswith("registration: "))
+                item = cast(registration.OutstandingItem, json.loads(registration_line.removeprefix("registration: ")))
+                item["text"] = title
+                _ = path.write_text(raw.replace(registration_line, "registration: " + json.dumps(item))
+                                    .replace("# Choose the layout\n", "# " + title + "\n"))
+                before = path.read_bytes()
+                state = self.question_state([{"text": title}])
+                with mock.patch.object(review, "review_question") as reviewer:
+                    result = self.run_command("questions", "--state", str(state))
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("questions: reword", result.stdout)
+                self.assertIn(title, result.stdout)
+                reviewer.assert_not_called()
+                self.assertEqual(path.read_bytes(), before)
+                result = self.run_command("answer", "--item", title)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_record_writer_refuses_changed_title_and_ask_without_changing_the_file(self) -> None:
+        with mock.patch.object(review, "review_question", return_value=review.QuestionAccepted("Keep the layout?")):
+            _ = self.run_ask("Choose the layout", "Keep the layout?")
+        path = self.question_record_path("Choose the layout")
+        with mock.patch.dict(os.environ, self.env):
+            identities = registration.QuestionStaff.read()
+            record = registration.question_records(read_production("example"), identities)[0]
+        before = path.read_bytes()
+        for field in ("text", "ask"):
+            with self.subTest(field=field):
+                item = record.item.copy()
+                if field == "text":
+                    item["text"] = "x" * 101
+                else:
+                    assert "parts" in item
+                    item["parts"] = {**item["parts"], "ask": "x" * 101}
+                changed = registration.QuestionRecord(path, record.owner, record.asker, item, "open")
+                with self.assertRaisesRegex(registration.RegistrationFailure, "limit is 100"):
+                    registration.write_question_record(changed)
+                self.assertEqual(path.read_bytes(), before)
+
+    def test_record_writer_keeps_a_legacy_title_but_refuses_a_changed_long_ask(self) -> None:
+        with mock.patch.object(review, "review_question", return_value=review.QuestionAccepted("Keep the layout?")):
+            _ = self.run_ask("Choose the layout", "Keep the layout?")
+        path = self.question_record_path("Choose the layout")
+        original = path.read_text()
+        line = next(line for line in original.splitlines() if line.startswith("registration: "))
+        item = cast(registration.OutstandingItem, json.loads(line.removeprefix("registration: ")))
+        title = "A legacy title " + "x" * 100
+        item["text"] = title
+        assert "parts" in item
+        item["parts"]["ask"] = title
+        _ = path.write_text(original.replace(line, "registration: " + json.dumps(item)))
+        with mock.patch.dict(os.environ, self.env):
+            identities = registration.QuestionStaff.read()
+            record = registration.question_records(read_production("example"), identities)[0]
+        before = path.read_bytes(), path.stat().st_mtime_ns
+        registration.write_question_record(record)
+        self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns), before)
+        record.item["parts"] = {**item["parts"], "ask": title + " changed"}
+        with self.assertRaisesRegex(registration.RegistrationFailure, "ask: .*limit is 100"):
+            registration.write_question_record(record)
+        self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns), before)
+        record.item["parts"] = {**item["parts"], "ask": "Keep the layout?"}
+        registration.write_question_record(record)
+        saved = cast(registration.OutstandingItem, json.loads(frontmatter(path)["registration"][0]))
+        self.assertEqual(saved["text"], title)
+        assert "parts" in saved
+        self.assertEqual(saved["parts"]["ask"], "Keep the layout?")
+
     def test_closed_review_questions_keep_answer_words_after_replay_history_expires(self) -> None:
         _ = self.run_ask('Choose the layout','Which layout should we use?')
         path = self.question_record_path('Choose the layout')
@@ -57,7 +361,8 @@ class RegistrationTests(RegistrationFixture):
         self.assertEqual({frontmatter(path)["asked_by"][0] for path in questions}, {owner_id, unit_id})
         before = {path: (path.read_bytes(), path.stat().st_mtime_ns) for path in [proposal, *questions]}
         _ = staff.rename(owner_id, "renamed-owner")
-        _ = staff.rename(unit_id, "renamed-unit")
+        new_unit_name = "renamed"
+        _ = staff.rename(unit_id, new_unit_name)
         for transferred in (False, True):
             with self.subTest(transferred=transferred):
                 if transferred:
@@ -66,10 +371,10 @@ class RegistrationTests(RegistrationFixture):
                                  [] if transferred else [proposal])
                 self.assertEqual([issue.path for issue in proposals_folder.open_proposals(destination_doc)],
                                  [proposal] if transferred else [])
-                self.assertEqual(proposal_issue.proposal_unit(Issue(proposal, frontmatter(proposal))), "renamed-unit")
+                self.assertEqual(proposal_issue.proposal_unit(Issue(proposal, frontmatter(proposal))), new_unit_name)
                 listed = self.run_command("questions-table")
                 self.assertEqual(listed.returncode, 0, listed.stdout + listed.stderr)
-                for text in ("Choose the layout", "Choose the colors", "renamed-unit", "renamed-owner"):
+                for text in ("Choose the layout", "Choose the colors", new_unit_name, "renamed-owner"):
                     self.assertIn(text, listed.stdout)
                 self.assertNotIn("A separate proposal", listed.stdout)
                 other = invoke_cli(registration, registration.main,
@@ -92,20 +397,23 @@ class RegistrationTests(RegistrationFixture):
               mock.patch.object(review, "review_question", return_value=review.QuestionAccepted("Keep this layout?"))):
             _ = self.run_ask(title, "Keep this layout?")
             path = self.question_record_path(title)
-            first_since = self.open_rows()[0]["since"]
+            original = self.open_rows()[0]
             answered = self.run_command("answer", "--item", title)
             self.assertEqual(answered.returncode, 0, answered.stdout + answered.stderr)
             self.assertIn("status: closed", path.read_text().splitlines())
             moment = first + timedelta(minutes=minutes)
             _ = self.run_ask(title, "Keep this layout?")
-        self.assertEqual(self.question_record_path(title), path)
-        return first_since, self.open_rows()[0]["since"]
+        reopened = self.open_rows()[0]
+        self.assertNotEqual(self.question_record_path(title), path)
+        self.assertEqual((original["review_id"], reopened["review_id"]), ("Q1", "Q2"))
+        self.assertIn("status: closed", path.read_text().splitlines())
+        return original["since"], reopened["since"]
 
     def test_reopening_a_question_in_a_later_minute_changes_since(self) -> None:
         first, reopened = self.check_question_reopening(1)
         self.assertNotEqual(reopened, first)
 
-    def test_same_minute_reopening_keeps_since_as_a_documented_limit(self) -> None:
+    def test_same_minute_reopening_gets_a_new_id_with_the_same_timestamp(self) -> None:
         first, reopened = self.check_question_reopening(0)
         self.assertEqual(reopened, first)
 
@@ -124,6 +432,7 @@ class RegistrationTests(RegistrationFixture):
         owner_id = self.fixture_staff_id()
         asker_id = self.fixture_staff_id("alpha")
         _ = staff.set_doc(owner_id, staff.LiveDoc(remote.local_machine(), owner / relative))
+        self.capture_fixture_admission()
         self.checkout = unit
         self.doc = unit / relative
         with mock.patch.object(review, "review_question", return_value=review.QuestionAccepted("Keep this layout?")):
@@ -197,6 +506,7 @@ class RegistrationTests(RegistrationFixture):
         _ = self.git("worktree", "add", "-b", "owner-copy", str(owner))
         _ = self.git("worktree", "add", "-b", "unit-copy", str(unit))
         _ = staff.set_doc(owner_id, staff.LiveDoc(remote.local_machine(), owner / relative))
+        self.capture_fixture_admission()
         asker = staff.by_id(asker_id)
         assert asker is not None
         _ = staff.set_worktree(asker_id, staff.PresentWorktree(remote.local_machine(), unit), expected=asker.worktree)
@@ -291,6 +601,56 @@ class RegistrationTests(RegistrationFixture):
         self.assertEqual(listed_after_answer.returncode, 0, listed_after_answer.stdout + listed_after_answer.stderr)
         self.assertEqual(listed_after_answer.stdout.strip(), "no open questions")
 
+    def test_producer_closes_its_own_questions_without_a_production(self) -> None:
+        producer = fixture_member("producer", name="dwight")
+        environment = {**self.env, "CLAUDE_CODE_SESSION_ID": producer.current_session, "CODEX_THREAD_ID": ""}
+        showrunner = staff.snapshot().by_id(self.owner_id)
+        assert showrunner is not None
+        showrunner_environment = {**environment, "CLAUDE_CODE_SESSION_ID": showrunner.current_session}
+        folder = self.state / "showrunner" / producer.id / "questions"
+
+        def run(*arguments: str, env: dict[str, str] = environment) -> subprocess.CompletedProcess[str]:
+            return invoke_cli(registration, registration.main, list(arguments), env, self.checkout, production_state=True)
+
+        for action, title in (("answer", "Choose the layout"), ("withdraw", "Choose the colors")):
+            with self.subTest(action=action):
+                question = title + "?"
+                with mock.patch.object(review, "review_question", return_value=review.QuestionAccepted(question)):
+                    filed = run("ask", "--ask", question, "--text", title)
+                self.assertEqual(filed.returncode, 0, filed.stdout + filed.stderr)
+                listed = run("questions-table")
+                self.assertEqual(listed.returncode, 0, listed.stdout + listed.stderr)
+                self.assertIn(title, listed.stdout)
+
+                refused = run(action, "--item", title, env=showrunner_environment)
+                self.assertEqual(refused.returncode, 2, refused.stdout + refused.stderr)
+                self.assertIn("the following arguments are required: --production", refused.stderr)
+
+                closed = run(action, "--item", title)
+                self.assertEqual(closed.returncode, 0, closed.stdout + closed.stderr)
+                self.assertIn(f"{action}: ok — dwight: {title}", closed.stdout)
+                listed_after_close = run("questions-table")
+                self.assertEqual(listed_after_close.returncode, 0, listed_after_close.stdout + listed_after_close.stderr)
+                self.assertNotIn(title, listed_after_close.stdout)
+                records = registration.question_records_for_document(producer, registration.QuestionStaff.read())
+                record, = (record for record in records if record.item["text"] == title)
+                self.assertEqual(record.path.parent, folder)
+                self.assertEqual(record.status, "closed")
+
+    def test_ask_refuses_to_replace_an_open_legacy_question_from_the_same_asker(self) -> None:
+        title = "Choose the layout"
+        legacy = self.outstanding()
+        original = {"since": "2026-10-06T08:00", "text": title,
+                    "question": "Keep this layout?", "asked_by": "alpha"}
+        _ = legacy.write_text(json.dumps([original]) + "\n")
+
+        with mock.patch.object(review, "review_question", return_value=review.QuestionAccepted("Use the new layout?")):
+            result = self.run_command("ask", "--text", title, "--ask", "Use the new layout?", "--unit", "alpha")
+
+        self.assertEqual(json.loads(legacy.read_text()), [original])
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn(f"{title}: a legacy question from this asker is already open", result.stdout)
+
     def test_question_migration_without_a_proposals_line_preserves_records_on_a_rerun(self) -> None:
         _ = self.doc.write_text("\n".join(line for line in self.doc.read_text().splitlines()
                                          if not line.startswith("- **Proposals:**")) + "\n")
@@ -345,8 +705,7 @@ class RegistrationTests(RegistrationFixture):
                     self.assertEqual(path.read_bytes(), before)
                     self.assertEqual([item.text for item in self.read_items(path)], ["Reminder", "unit question?"])
                     if action == "ask":
-                        entries = [cast(dict[str, object], json.loads(line)) for line in history.read_text().splitlines()]
-                        self.assertEqual(sum(item["text"] == "new question?" for item in entries), 1)
+                        self.assertFalse(history.exists())
                     retried = self.run_command(*command)
                 self.assertEqual(retried.returncode, 0, retried.stdout + retried.stderr)
                 saved = self.open_rows()
@@ -497,7 +856,7 @@ class RegistrationTests(RegistrationFixture):
         self.assertIn("questions: failed", result.stdout)
         self.assertEqual(outstanding.read_bytes(), before)
 
-    def test_a_stored_item_with_plumbing_is_named_and_a_new_one_is_refused(self) -> None:
+    def test_title_words_do_not_block_questions_or_the_model_review(self) -> None:
         outstanding = self.outstanding()
         _ = outstanding.write_text('[{"since":"2026-10-01T08:00","text":"free the cargo-berth on the Mac"}]\n',
                                    encoding="utf-8")
@@ -506,17 +865,41 @@ class RegistrationTests(RegistrationFixture):
                              encoding="utf-8")
         kept = self.run_command("questions", "--state", str(state))
         self.assertEqual(kept.returncode, 0, kept.stdout + kept.stderr)
-        self.assertIn("questions: reword — free the cargo-berth on the Mac: 'berth' is the production's own plumbing",
-                      kept.stdout)
+        self.assertNotIn("questions: reword", kept.stdout)
         entries = cast(list[dict[str, str]], json.loads(outstanding.read_text(encoding="utf-8")))
         self.assertEqual([entry["text"] for entry in entries], ["free the cargo-berth on the Mac", "review colors"])
-        before = outstanding.read_bytes()
         _ = state.write_text(json.dumps({"open_for_user": ["review colors", "release the writers"]}), encoding="utf-8")
-        refused = self.run_command("questions", "--state", str(state))
-        self.assertEqual(refused.returncode, 2, refused.stdout + refused.stderr)
-        self.assertIn("questions: failed — release the writers: 'writers' is the production's own plumbing",
-                      refused.stdout)
-        self.assertEqual(outstanding.read_bytes(), before)
+        replaced = self.run_command("questions", "--state", str(state))
+        self.assertEqual(replaced.returncode, 0, replaced.stdout + replaced.stderr)
+        entries = cast(list[dict[str, str]], json.loads(outstanding.read_text(encoding="utf-8")))
+        self.assertEqual([entry["text"] for entry in entries], ["review colors", "release the writers"])
+
+        title = "Do writers see the new button?"
+        with mock.patch.object(review, "review_question", return_value=review.QuestionAccepted(title)) as reviewer:
+            filed = self.run_command("ask", "--ask", title)
+        self.assertEqual(filed.returncode, 0, filed.stdout + filed.stderr)
+        reviewer.assert_called_once_with(review.QuestionKey(self.fixture_owner_name(), title), title,
+                                         console_kind="question")
+
+    def test_questions_uses_the_console_check_before_filing_a_new_question(self) -> None:
+        title = "Keep the layout?"
+        body = "Read ../notes/proof. Keep the layout?"
+        state = self.question_state([{"text": title, "question": body}])
+        with mock.patch.object(review, "review_question") as reader:
+            result = self.run_command("questions", "--state", str(state))
+            self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+            self.assertIn("omit-file-path: ../notes/proof", result.stdout)
+            reader.assert_not_called()
+        self.assertEqual(self.open_rows(), [])
+
+        body = "The labels stay visible. Keep the layout?"
+        state = self.question_state([{"text": title, "question": body}])
+        draft = f"## {title}\n\n{body}"
+        with mock.patch.object(review, "review_question", return_value=review.QuestionAccepted(draft)) as reader:
+            result = self.run_command("questions", "--state", str(state))
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        reader.assert_called_once_with(review.QuestionKey(self.fixture_owner_name(), title), draft, console_kind="question")
+        self.assertEqual(self.open_rows()[0]["question"], body)
 
     def test_questions_store_what_waits_on_the_user_and_print_one_line(self) -> None:
         outstanding = self.outstanding()

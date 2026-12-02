@@ -43,7 +43,7 @@ class LedgerReading:
 def ledger_reading(repo: Path, root: Path, source: style_config.ReaderSource) -> LedgerReading:
     """Read the same inventory and searches through the selected implementation."""
     settings = root / "style_reader.conf"
-    _ = settings.write_text(f"# one of: python, rust\nreader={source.value}\n")
+    _ = settings.write_text(f"# one of: python, rust\nreader={source.value}\nmembership=python\n")
     read_tip = cast(Callable[[Path, str], style_ledger.RepositoryTip], vars(style_ledger)["_tip"])
     tip = read_tip(repo, "HEAD")
     cached_tip = style_ledger.GitReadCache(repo).tip(tip.commit)
@@ -76,7 +76,7 @@ def refill_readings(settings: Path) -> dict[str, str]:
         _ = cast(object, fixture.enterContext(mock.patch.object(style_config, "refill_reader", CONFIGURED_READER)))
         _ = cast(object, fixture.enterContext(mock.patch.dict(os.environ)))
         _ = os.environ.pop("STYLE_TEST_READER_SOURCE", None)
-        _ = settings.write_text("reader=python\n")
+        _ = settings.write_text("reader=python\nmembership=python\n")
         ledger, rule, finding = fixture.site_fixture(
             source="//! Work.\r\nfn work() {\r\n    let old = 791;\r\n    work();\r\n}\r\n", line=3, keep_ticket_open=True)
         changes: tuple[tuple[style_ledger.FindingKind, str, str], ...] = (
@@ -108,7 +108,7 @@ def refill_readings(settings: Path) -> dict[str, str]:
         ledger.close()
         readings: dict[str, str] = {}
         for source in style_config.ReaderSource:
-            _ = settings.write_text(f"reader={source.value}\n")
+            _ = settings.write_text(f"reader={source.value}\nmembership=python\n")
             copy = fixture.root / f"refill-{source.value}.sqlite"
             with closing(sqlite3.connect(database)) as original, closing(sqlite3.connect(copy)) as target:
                 original.backup(target)

@@ -5,17 +5,23 @@ from __future__ import annotations
 import re
 import os
 from dataclasses import dataclass
-from datetime import datetime
-from functools import cache
+from datetime import datetime, timedelta
+from functools import lru_cache
 from pathlib import Path
 from typing import Literal, Protocol
 
 from scripts.lib import conf
+from scripts.lib.conf import ConfigurationStamp, UnstampedConfiguration
 
 AGENTS_DIR = Path.home() / "rust" / "hanadocs" / "agents"
 _INITIAL_AGENTS_DIR = AGENTS_DIR
 FIELD = re.compile(r"^([A-Za-z_][\w-]*):[ \t]*(.*?)[ \t]*$")
 ACCOUNT_STEM = re.compile(r"(claude|codex) ?([1-9][0-9]*)")
+
+
+def observation_max_age() -> timedelta:
+    """Read the maximum age for observations in shared notes."""
+    return timedelta(hours=conf.read("accounts").whole("note_observation_max_age_hours"))
 
 
 @dataclass(frozen=True)
@@ -48,8 +54,14 @@ def note_name(label: str) -> str:
     return f"{parsed.tool}{parsed.number}.md"
 
 
-@cache
 def _configured_notes_dir() -> Path:
+    source = conf.path("accounts")
+    return _notes_dir_at(source, conf.file_stamp(source))
+
+
+# The path and its stamp are the cache key, so a long-lived process (verify_helper.py) sees an edit.
+@lru_cache(maxsize=1)
+def _notes_dir_at(_source: Path, _stamp: ConfigurationStamp | UnstampedConfiguration) -> Path:
     return Path(conf.read("accounts").text("notes_directory")).expanduser()
 
 

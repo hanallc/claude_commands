@@ -309,7 +309,8 @@ def longest_first(worktrees: Iterable[UnitWorktree]) -> tuple[UnitWorktree, ...]
     return tuple(sorted(worktrees, key=lambda row: len(row.worktree.parts), reverse=True))
 
 
-def unit_worktrees(production_docs: Path, *, resolver: session_staff.RowResolver | None = None) -> tuple[UnitWorktree, ...]:
+def unit_worktrees(production_docs: outcomes.ProductionScope, *,
+                   resolver: session_staff.RowResolver | None = None) -> tuple[UnitWorktree, ...]:
     resolver = resolver if resolver is not None else session_staff.RowResolver(staff.snapshot())
     return longest_first(row for owner in outcomes.production_owners(production_docs, resolver.record)
                          for row in document_units(owner, resolver=resolver))
@@ -875,7 +876,7 @@ class DefaultGrouping:
 class ReportArguments(argparse.Namespace):
     metric: str
     db: Path
-    production_docs: Path
+    production_docs: outcomes.ProductionScope
     by: str | DefaultGrouping
     since: str
     until: str

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from scripts.lib.helper_tree_test_support import VERIFY_HELPERS, copy_helpers, verify_test_environment
+
 from scripts.lib.berth_test_support import write_unconfigured_berth
 from scripts.lib.checkout_test_support import write_python_tool, write_stdlib_tool
 
@@ -13,6 +15,7 @@ from scripts.lint.memory_test_support import config_environment, write_config_fi
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -59,15 +62,58 @@ class CargoWorkspaceMetadata(TypedDict):
     packages: list[CargoPackageMetadata]
 
 
+def write_fixture_cargo_mend(path: Path, build_id: str = "fixture") -> None:
+    """Install a shell fixture with a stable version and a selectable build ID."""
+    _ = path.write_text(f'''#!/bin/sh
+printf '%s\\n' "${{TEST_VERSION_MEND-cargo-mend 0.23.0-dev}}"
+for last; do :; done
+if [ "${{last-}}" = --build-info ]; then
+    printf '%s\\n' 'git_hash: fixture' {shlex.quote("build_id: " + build_id)} 'build_sysroot: fixture'
+fi
+''', encoding="utf-8")
+    path.chmod(0o755)
+
+
+# The lint tool version reads are most of the Cargo calls, so a shell front answers them.
+# Each other call goes to the Python stub beside it, with the same arguments.
+CARGO_VERSION_FRONT = '''#!/bin/sh
+case $#:${1-}:${2-}:${3-} in
+    2:mend:--version:|2:mend:--build-info:) tool=MEND ;;
+    3:+nightly:fmt:--version)
+        tool=RUSTFMT
+        printf '%s\\n' '{"args": ["+nightly", "fmt", "--version"]}' >> "${TEST_CARGO_EVENTS:?}" ;;
+    2:clippy:--version:) tool=CLIPPY ;;
+    *) exec "${0%/*}/cargo-stub" "$@" ;;
+esac
+if [ "${TEST_VERSION_EVENTS+set}" ]; then
+    printf '%s\\n' "$tool" >> "$TEST_VERSION_EVENTS"
+fi
+case $tool in
+    MEND) exec "${0%/*}/cargo-mend" "$2" ;;
+    RUSTFMT) printf '%s\\n' "${TEST_VERSION_RUSTFMT-RUSTFMT fixture}" ;;
+    CLIPPY) printf '%s\\n' "${TEST_VERSION_CLIPPY-CLIPPY fixture}" ;;
+esac
+'''
+
+
+CARGO_MEND_DISPATCH_SOURCE = '''
+def exec_fixture_cargo_mend(flag: str) -> None:
+    mend = str(Path(__file__).with_name("cargo-mend"))
+    os.execv(mend, [mend, flag])
+'''
+
+
 CARGO_STUB = r'''
 import json
 import os
 from pathlib import Path
 import sys
+''' + CARGO_MEND_DISPATCH_SOURCE + r'''
 
 arguments = sys.argv[1:]
 version_tools = {
     ("mend", "--version"): "MEND",
+    ("mend", "--build-info"): "MEND",
     ("+nightly", "fmt", "--version"): "RUSTFMT",
     ("clippy", "--version"): "CLIPPY",
 }
@@ -80,6 +126,8 @@ if version_tool:
     if "TEST_VERSION_EVENTS" in os.environ:
         with Path(os.environ["TEST_VERSION_EVENTS"]).open("a", encoding="utf-8") as output:
             output.write(version_tool + "\n")
+    if version_tool == "MEND":
+        exec_fixture_cargo_mend(arguments[-1])
     print(os.environ.get("TEST_VERSION_" + version_tool, version_tool + " fixture"))
     raise SystemExit(0)
 if arguments[:1] == ["metadata"]:
@@ -221,16 +269,16 @@ class VerifyLintScopeFixture(unittest.TestCase):
 
     def build_fixture(self) -> None:
         home = self.root / "home"
-        claude = home / ".claude"
-        claude.mkdir(parents=True)
-        (claude / "scripts").symlink_to(SCRIPTS, target_is_directory=True)
+        _ = copy_helpers(home, *VERIFY_HELPERS)
         bin_directory = self.root / "bin"
         bin_directory.mkdir()
         self.events = self.root / "cargo-events.jsonl"
         self.taplo_events = self.root / "taplo-events.jsonl"
         self.config = self.root / "lint.conf"
         self.write_config(clippy="on")
-        write_stdlib_tool(bin_directory / "cargo", CARGO_STUB)
+        write_stdlib_tool(bin_directory / "cargo-stub", CARGO_STUB)
+        self.write_shell(bin_directory / "cargo", CARGO_VERSION_FRONT.removeprefix("#!/bin/sh\n"))
+        write_fixture_cargo_mend(bin_directory / "cargo-mend")
         write_stdlib_tool(bin_directory / "taplo", TAPLO_STUB)
         self.write_shell(bin_directory / "git", GIT_STUB)
         self.write_shell(bin_directory / "rustc", 'printf "rustc fixture\\n"\n')
@@ -289,11 +337,7 @@ if __name__ == "__main__":
                 ],
             }],
         }
-        self.environment = {
-            name: value for name, value in os.environ.items()
-            if not name.startswith(("BUILD", "UNIT_", "LINT_", "MAC_TEST_",
-                                    "CARGO_", "RUST", "NEXTEST_", "CLAUDE_CODE_", "CODEX_"))
-        }
+        self.environment = verify_test_environment()
         self.environment.update({
             # The fixture supplies its complete toolchain; Nix discovery is unrelated
             # to lint scope, formatting, fix convergence or cache assertions.
@@ -325,7 +369,7 @@ if __name__ == "__main__":
             "BUILD_HOLD_DIR": str(self.root / "build-hold"),
             "BUILD_TARGETS_SCRIPT": str(targets),
             "LINT_CONFIG_READER": str(SCRIPTS / "lint" / "lint_config.sh"),
-            "LINT_CONFIG_FILE": str(self.config), **config_environment(self.root),
+            **config_environment(self.root),
         })
 
     def write_executable(self, path: Path, source: str) -> None:

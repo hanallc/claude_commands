@@ -15,7 +15,8 @@ from scripts.direct import step_record
 
 
 class StepRecordCliTests(unittest.TestCase):
-    def invoke(self, root: Path, arguments: list[str], *, lightweight: bool = True) -> subprocess.CompletedProcess[str]:
+    def invoke(self, root: Path, arguments: list[str], *, lightweight: bool = True,
+               stdin: str | None = None) -> subprocess.CompletedProcess[str]:
         source = '''import sys
 from pathlib import Path
 sys.platform = "linux"
@@ -34,7 +35,7 @@ else:
         return subprocess.run([sys.executable, "-S", "-c", source, str(Path(step_record.__file__)), *arguments],
             env={**os.environ, "VERIFY_STEPS_DIR": str(root / "steps"), "VERIFY_PROC_ROOT": str(root / "proc"),
                  "BUILDLOG_DIR": str(root / "logs")},
-            capture_output=True, text=True, timeout=5, check=False)
+            input=stdin, capture_output=True, text=True, timeout=5, check=False)
 
     def fixture(self, root: Path) -> Path:
         process = root / "proc/42"
@@ -103,3 +104,15 @@ else:
                 self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
                 self.assertIn("step refused", result.stderr)
                 self.assertEqual(path.read_bytes(), before)
+
+    def test_an_empty_disk_exclusion_list_clears_the_recorded_exclusion(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = self.fixture(root)
+            for targets, expected in (("mac", ["mac"]), ("", [])):
+                with self.subTest(targets=targets):
+                    result = self.invoke(root, ["disk-exclusions", "--call-id", "call", "--targets", targets],
+                                         stdin=path.read_text())
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    row = cast(dict[str, object], json.loads(path.read_text()))
+                    self.assertEqual(row["mac_disk_exclusions"], expected)

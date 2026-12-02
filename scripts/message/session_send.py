@@ -21,9 +21,13 @@ def send_argv(*arguments: str, send_script: Path | UseConfiguredValue = UseConfi
 def session_send_argv(to: str, *,
     sender: str = "disk_floor",
     lint_settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT,
+    once_key: str = "",
 ) -> list[str]:
     """Build the session message command. Read the message text from stdin."""
     if isinstance(lint_settings, UseConfiguredValue):
         lint_settings = conf.read("lint")
-    return send_argv("--to", to, "--from", sender,
-                     "--timeout", f"{lint_settings.number("sweep_sender_timeout_seconds"):g}")
+    command = send_argv("--to", to, "--from", sender,
+                        "--timeout", f"{lint_settings.number("sweep_sender_timeout_seconds"):g}")
+    if once_key:
+        command.extend(("--key", once_key, "--once-per-key"))
+    return command

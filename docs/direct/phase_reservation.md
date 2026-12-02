@@ -58,8 +58,16 @@ The kept board answer and baselines stay unchanged.
 The repair log and board post name the released reservation and its board status.
 The reset writes the new state only after the log append and board post succeed.
 If either fails, the record stays unchanged and repair prints no `claim` command.
+`repair --to <reservation>` replaces the record with that active reservation of the same coordination run.
+Its scopes must cover the phase's files list.
+When `--repo` names the reservation's worktree and not the phase worktree, the phase moves to that worktree.
+That worktree must be a model worktree of the unit, and the phase baseline must be a commit in it.
+The worktree change is written just before the record.
 Repair prints the phase's `claim` command and returns 0 when the board post succeeds.
-The director then runs that command to acquire a new reservation.
+Run that command with `--repo` set to a model worktree.
+Each checkout, including the unit's home, must have a completed worktree record.
+The main checkout must list it on the branch in the record and share its Git common directory.
+Its model path must name the unit that owns the run.
 Pending release, a release marker, or any other board status prevents this reset.
 An unreadable board for either the recorded reservation or a mapped reservation also prevents this reset.
 Never supply reservation or run ids by hand.

@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from scripts.lib.process_group import open_descendant_pidfd
+from scripts.lib.process_supervisor import launch as launch_process
+
 from scripts.lib.process_group import send_process_group
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
@@ -134,9 +137,8 @@ class ReviewLauncherPassTests(support.ReviewLauncherFixture):
                             "TEST_EARLY_READY": str(ready), "STUB_REVIEW_FINISH_FILE": str(finish)})
         command = ["bash", "-c", 'export TEST_REVIEW_LAUNCHER_PID=$$; exec "$@"', "review-under-test",
                    *self.review_command(session, "adversary", str(ready))]
-        process = subprocess.Popen(command,
-                                   env=environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                                   start_new_session=True)
+        process = self.enterContext(launch_process(command,
+                                   env=environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True))
         try:
             wait_until(entered.exists, session, timeout=TEST_HANG_GUARD_SECS, processes=(process,))
             self.assertEqual(heartbeat_arguments.read_text().splitlines(), ["1"])
@@ -160,10 +162,10 @@ class ReviewLauncherPassTests(support.ReviewLauncherFixture):
                 + 'Path(os.environ["TEST_CLAUDE_CHILD_PID"]).write_text(str(os.getpid())); signal.pause()\'\n'
             )
         with (session / "cancellation-output").open("w") as output:
-            process = subprocess.Popen(self.review_command(session, "", ""), env=environment,
-                                       stdout=output, stderr=output, text=True, start_new_session=True)
+            process = self.enterContext(launch_process(self.review_command(session, "", ""), env=environment,
+                                       stdout=output, stderr=output, text=True))
             try:
-                descriptor = os.pidfd_open(wait_for_pid(child_ready, processes=(process,)))
+                descriptor = open_descendant_pidfd(wait_for_pid(child_ready, processes=(process,)))
                 try:
                     send_process_group(process.pid, signal.SIGTERM)
                     _ = process.wait(timeout=TEST_HANG_GUARD_SECS)
@@ -173,10 +175,11 @@ class ReviewLauncherPassTests(support.ReviewLauncherFixture):
                         signal.pidfd_send_signal(descriptor, signal.SIGKILL)
                     os.close(descriptor)
             finally:
-                try:
-                    send_process_group(process.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+                if process.poll() is None:
+                    try:
+                        send_process_group(process.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
                 _ = process.wait(timeout=TEST_HANG_GUARD_SECS)
 
     def test_early_launcher_timeout_reaps_its_group_before_fixture_cleanup(self) -> None:
@@ -186,8 +189,8 @@ class ReviewLauncherPassTests(support.ReviewLauncherFixture):
                       "p = Path(sys.argv[1]); staged = p.with_name(p.name + '.tmp'); "
                       "staged.write_text(str(os.getpid())); os.replace(staged, p); signal.pause()")
         program = f"import subprocess, sys; child = subprocess.Popen([sys.executable, '-c', {child_code!r}, {str(child_ready)!r}]); child.wait()"
-        process = subprocess.Popen([sys.executable, "-c", program], stdout=subprocess.PIPE,
-                                   stderr=subprocess.PIPE, text=True, start_new_session=True)
+        process = self.enterContext(launch_process([sys.executable, "-c", program], stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE, text=True))
         ready, finish = self.root / "early-ready", self.root / "early-finish"
         try:
             descriptor = os.pidfd_open(wait_for_pid(child_ready, processes=(process,)))
@@ -236,13 +239,21 @@ class ReviewLauncherPassTests(support.ReviewLauncherFixture):
 
     def test_a_reviewer_records_its_pass_once_the_sentinel_appears(self) -> None:
         session_dir = self.start_implementation("delivered")
+        self.recorder("arm-review", "--session-dir", str(session_dir), "--activity", "Read the partial diff")
+        armed, = [event for event in self.events("delivered") if event["event_type"] == "early_review_armed"]
+        pass_id = str(armed["pass_instance_id"])
         self.recorder("finish-pass", "--session-dir", str(session_dir), "--status", "completed")
         ready = session_dir / "final_diff_1.ready"
         _ = (session_dir / "final_diff_1.diff").write_text("diff\n", encoding="utf-8")
         _ = ready.write_text("", encoding="utf-8")
 
-        result = self.run_review(session_dir, ready)
+        command = self.review_command(session_dir, "", str(ready))
+        command[2:2] = ["--early-review-pass-id", pass_id]
+        result = subprocess.run(command, env=self.environment(), capture_output=True, text=True,
+                                timeout=TEST_HANG_GUARD_SECS)
         self.assertEqual(result.returncode, 0, result.stderr + (session_dir / "review_agent_1.log").read_text())
+        disarmed, = [event for event in self.events("delivered") if event["event_type"] == "early_review_disarmed"]
+        self.assertEqual(disarmed["pass_instance_id"], pass_id)
 
         kinds = [
             (event["event_type"], event.get("pass_kind"))

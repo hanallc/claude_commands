@@ -1,5 +1,8 @@
 """Test investigation cards with private staff records and state folders."""
 from __future__ import annotations
+from scripts.lib.socket_test_support import browser_socket_environment
+from scripts.console_text.test_support import accepting_console_text
+from scripts.lint.memory_test_support import write_config_fixture
 
 import io
 import json
@@ -7,15 +10,17 @@ import os
 from contextlib import redirect_stderr
 from pathlib import Path
 import shutil
+import subprocess
 import tempfile
 import unittest
 from typing import cast, override
 from unittest.mock import patch
 from urllib.parse import urlencode
 
-from scripts.review_links.test_page_frame import assert_status_states
+from scripts.review_links.browser_test_support import assert_status_states, newer_script_reload_results
+from scripts.review_links.test_staff_names import without_role_colors
 from scripts.production import investigation, staff
-from scripts.review_links import console, investigations_page
+from scripts.review_links import console, investigations_page, page_frame
 
 RUNNER = staff.StaffRow(staff.StaffId("a0882376-677b-4da5-adbb-f11db9146021"), "showrunner", "Alpha", staff.StaffRoot(),
                         current_session=staff.StaffId("a0882376-677b-4da5-adbb-f11db9146021"))
@@ -27,13 +32,23 @@ ORPHAN = staff.StaffId("f5636030-6745-4ff4-aeda-4c2773d18da8")
 class InvestigationsPageTests(unittest.TestCase):
     root: Path = Path()
 
+    def test_staff_sources_have_separate_role_colors_and_missing_sources_stay_plain(self) -> None:
+        _ = self.file(UNIT.id, "Known source", "2026-11-16T12:00:00+00:00")
+        _ = self.file(ORPHAN, "Missing source", "2026-11-16T12:01:00+00:00")
+        body = investigations_page.render(self.root / "reviews").decode()
+        self.assertRegex(body, r'data-color-text="role.showrunner"[^>]*>Alpha</span>')
+        self.assertRegex(body, r'data-color-text="role.unit-director"[^>]*>Builder</span>')
+        self.assertIn('<dd>' + ORPHAN + '</dd>', body)
+
     @override
     def setUp(self) -> None:
+        self.enterContext(accepting_console_text())
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="investigations-page-test-")))
         config = self.root / "config"
         config.mkdir()
-        for name in ("review_links", "console", "change_review"):
-            _ = shutil.copyfile(Path(__file__).resolve().parents[2] / f"config/{name}.conf", config / f"{name}.conf")
+        for name in ("console", "change_review"):
+            _ = write_config_fixture(config / f"{name}.conf")
+        _ = write_config_fixture(config / "review_links.conf", "page_refresh_seconds=15\n")
         _ = cast(object, self.enterContext(patch.dict(os.environ, {
             "CONF_DIR": str(config), "SHOWRUNNER_STATE_DIR": str(self.root / "state"),
             "STAFF_FILE": str(self.root / "staff.json"), "USER_ZONE": "America/New_York",
@@ -42,7 +57,7 @@ class InvestigationsPageTests(unittest.TestCase):
 
     def file(self, owner: staff.StaffId, title: str, moment: str) -> investigation.Investigation:
         with patch.object(investigation, "_now", return_value=moment):
-            return investigation.file(owner, title, "Read the report.\n\n1. Check the first result.\n2. Check the second result.")
+            return investigation.file(owner, title, "Read the report.\n\n1. Check the first result.\n2. Check the second result.", waiting_why='The owner must complete the investigation.')
 
     def test_review_question_returns_the_answer_and_feedback_keeps_each_exchange(self) -> None:
         for legacy in (False, True):
@@ -84,11 +99,12 @@ class InvestigationsPageTests(unittest.TestCase):
         read = self.file(ORPHAN, "Read answer", "2026-11-16T12:00:00+00:00")
         _ = investigation.answer(ORPHAN, read.id, "An answer.")
         _ = investigation.mark_read(ORPHAN, read.id)
-        body = investigations_page.render(self.root / "reviews").decode()
+        body = without_role_colors(investigations_page.render(self.root / "reviews").decode())
         self.assertIn('</h1><p class="page-status"', body)
         self.assertLess(body.index('data-page-status '), body.index('<div data-investigations'))
         self.assertEqual(body.count("<article "), 3)
         self.assertEqual(body.count(">Mark read</button>"), 1)
+        self.assertEqual(body.count(page_frame.BUTTON_STATES), 1)
         for part in ('Find the cause &lt;now&gt;', '<h3>Answer</h3>', '<ol>', 'Waiting for an answer',
                      '<dt>source:</dt><dd>Alpha · Builder</dd>', '<dt>date:</dt><dd>2026-11-16</dd>',
                      '<dt>time:</dt><dd>08:05</dd>', f'<dt>source:</dt><dd>{ORPHAN}</dd>'):
@@ -111,6 +127,78 @@ class InvestigationsPageTests(unittest.TestCase):
         _ = investigation.mark_read(ORPHAN, read.id)
         body = investigations_page.render(self.root / "reviews").decode()
         assert_status_states(self, body, 15)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_mark_read_shows_only_a_failure(self) -> None:
+        ready = self.file(UNIT.id, "Check the result", "2026-11-16T13:05:00+00:00")
+        _ = investigation.answer(UNIT.id, ready.id, "The result is ready.")
+        page = investigations_page.render(self.root / "reviews").decode()
+        setup = '''<script>
+let refused=true;
+window.fetch=async(_path,options)=>{
+ if(options?.method!=='POST') return new Promise(()=>{});
+ return {ok:!refused,json:async()=>({reason:'The answer changed.'})};
+};
+</script>'''
+        probe = '''<script>
+(async()=>{
+ const card=document.querySelector('article'),form=card.querySelector('form');
+ const status=form.querySelector('[data-save-status]');
+ const button=form.querySelector('button');
+ const flush=()=>new Promise(resolve=>setTimeout(resolve,0));
+ form.requestSubmit(button);
+ await flush();
+ const failure=card.dataset.state==='answer ready' && !card.hidden && !button.disabled &&
+  !status.hidden && status.textContent==='Not saved: The answer changed.';
+ refused=false;
+ form.requestSubmit(button);
+ await flush();
+ const success=card.dataset.state==='read' && card.hidden && !form.isConnected &&
+  status.hidden && !status.textContent && !document.querySelector('[data-empty]').hidden;
+ const result=document.createElement('p');result.id='probe-result';
+ result.textContent=failure && success ? 'PASS' : 'FAIL';document.body.append(result);
+})();
+</script>'''
+        fixture = self.root / "mark-read.html"
+        _ = fixture.write_text(page.replace('<head>', '<head>' + setup, 1).replace('</body>', probe + '</body>'))
+        with browser_socket_environment() as browser_env:
+            result = subprocess.run(['google-chrome', '--headless', '--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage',
+                '--user-data-dir=' + str(self.root / 'chrome'), '--virtual-time-budget=1000',
+                '--dump-dom', fixture.as_uri()], capture_output=True, text=True, timeout=20, env=browser_env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('<p id="probe-result">PASS</p>', result.stdout)
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
+    def test_an_open_page_reloads_for_a_newer_script_after_a_visible_edit_or_save_ends(self) -> None:
+        _ = write_config_fixture(self.root / "config" / "review_links.conf",
+                                 "page_refresh_seconds=15\npage_request_timeout_seconds=5\n")
+        for hour in range(10, 15):
+            _ = self.file(UNIT.id, f"Find cause {hour}", f"2026-11-16T{hour}:00:00+00:00")
+        ready = self.file(UNIT.id, "Find the ready cause", "2026-11-16T15:00:00+00:00")
+        _ = investigation.answer(UNIT.id, ready.id, "The cause is known.")
+        body = investigations_page.render(self.root / "reviews").decode()
+        self.assertEqual(body.count(f'data-script-version="{investigations_page.SCRIPT_VERSION}"'), 1)
+        newer = "(url,options)=>options?.cache==='no-store' ? Promise.resolve({ok:true,text:async()=>NEWER_PAGE}) : undefined"
+        newer = newer.replace("NEWER_PAGE", json.dumps(body.replace(investigations_page.SCRIPT_VERSION, "newer-script"))
+                              .replace("</", "<\\/"))
+        # The page has no text field of its own, so the probe adds one, as on Accounts.
+        place = ("location.hash='owner=&show=all';await new Promise(resolve=>setTimeout(resolve,50));"
+                 + "document.querySelector('[data-cards]').before(document.createElement('textarea'));"
+                 + "scrollTo({top:120,behavior:'instant'});")
+        placed = "document.querySelector('#investigation-show').value==='all'"
+        draft = "type(document.querySelector('textarea'),'typed words');"
+        with self.subTest(hold="a visible draft"):
+            self.assertEqual(newer_script_reload_results(
+                body, newer=newer, place=place, placed=placed, start=draft,
+                end="type(document.querySelector('textarea'),'');"), [[]])
+        with self.subTest(hold="none, for a hidden draft"):
+            self.assertEqual(newer_script_reload_results(
+                body, newer=newer, place=place, placed=placed, holds=False,
+                start=draft + "document.querySelector('textarea').hidden=true;"), [[]])
+        with self.subTest(hold="a Mark read save that never answers"):
+            self.assertEqual(newer_script_reload_results(
+                body, newer=newer, place=place, placed=placed, saves=True,
+                start="document.querySelector('[data-read-form]').requestSubmit();"), [[]])
 
     def test_order_uses_answer_time_then_filed_time_then_read_time(self) -> None:
         items: list[investigation.Investigation] = []

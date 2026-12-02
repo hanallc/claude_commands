@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+from scripts.lib.process_supervisor import ManagedProcess, launch as launch_process
+
 import argparse
 from datetime import datetime, timezone
 from dataclasses import replace
@@ -16,12 +18,14 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
 from collections.abc import Callable
 from typing import TypedDict, cast, final, override
 
+from scripts.build_queue import execution_identity
 from scripts.lib import process_start as process_identity
 
 
@@ -30,12 +34,12 @@ from scripts.direct import step_record
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.lib import test_hang_guard
 from scripts.build_queue.admission_test_support import caller_admission, private_provider_evidence
-from scripts.build_queue import placement, admission_protocol as wire
+from scripts.build_queue import admission_service, placement, admission_protocol as wire
 from scripts.build_hold.owning_session import NoOwningSession
-from scripts.build_queue.test_placement import placement_request
+from scripts.build_queue.placement_test_support import placement_request
 from scripts.mac_test import claim_state, mac_test
 from scripts.direct.verify_mac_offload_test_support import ASSIGNED_RUNNER_SETUP
-from scripts.lib.process_group import send_process_group
+from scripts.lib.python_startup.sitecustomize import startup_environment
 
 
 SCRIPT = Path(__file__).with_name("copy_watch.py")
@@ -97,8 +101,8 @@ with log.open("a") as output:
 # runner-events.jsonl and takes the next word of TEST_COPY_MODES (the last one
 # repeats): failed, passed, lost, declined:<reason>, gave_way (exit 143 with no
 # result), hold (wait for SIGTERM, then exit 143 after writing runner-stopped)
-# or wait_failed (fail once `release-runner` exists). A `+busy` suffix first
-# writes TEST_BUSY_CLAIM as a live claim, so no further copy can start.
+# wait_failed (fail when `release-runner` exists), or wait_declined (decline after the release pipe sends a byte).
+# A `+busy` suffix installs TEST_BUSY_CLAIM before the result and prevents another copy.
 RUNNER_STUB = r'''
 import os
 import signal
@@ -120,7 +124,7 @@ attempt = len(events.read_text().splitlines())
 modes = os.environ["TEST_COPY_MODES"].split(",")
 mode = modes[min(attempt, len(modes)) - 1]
 fixture_cleanup_confirmed = True
-fixture_evidence = placement.ExecutionEvidenceUnavailable("the private copy has ended", time.time())
+fixture_evidence = execution_identity.ExecutionEvidenceUnavailable("the private copy has ended", time.time())
 fixture_outcome = placement.AttemptDeclined("busy")
 if mode.endswith("+busy"):
     mode = mode.removesuffix("+busy")
@@ -148,6 +152,10 @@ if mode == "wait_failed":
     while not (root / "release-runner").exists():
         time.sleep(0.01)
     mode = "failed"
+if mode == "wait_declined":
+    with (root / "decline-release").open("rb", buffering=0) as release:
+        assert release.read(1) == b"x"
+    mode = "declined:no_tests"
 if mode == "failed":
     write("failed")
     raise SystemExit(42)
@@ -277,6 +285,14 @@ class StepProgressTests(unittest.TestCase):
 
 
 class CopyResultTests(unittest.TestCase):
+    def test_only_the_exact_mac_history_refusal_ends_the_copy(self) -> None:
+        for reason, status in (("busy", 1), ("busy", 11), ("busy", 15), ("history_key_unavailable", 1)):
+            with self.subTest(reason=reason, status=status):
+                words = copy_watch.MacWords("prelaunch_failed", reason, "0")
+                self.assertEqual(copy_watch.copy_result(words, status), copy_watch.CopyEnded("lost", final=False))
+        words = copy_watch.MacWords("prelaunch_failed", "history_key_unavailable", "0")
+        self.assertEqual(copy_watch.copy_result(words, 15), copy_watch.CopyEnded("declined", final=True))
+
     def test_each_runner_ending_maps_to_one_outcome(self) -> None:
         words = copy_watch.MacWords
         failed, passed = words("failed", "", "1.0"), words("passed", "", "1.0")
@@ -331,6 +347,15 @@ class StopTests(unittest.TestCase):
 
 
 class StoppedCopyReleaseTests(unittest.TestCase):
+    @staticmethod
+    def reap_copy_process(process: subprocess.Popen[bytes]) -> None:
+        try:
+            process.kill()
+            _ = process.wait(timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
+        finally:
+            if process.stdin is not None:
+                process.stdin.close()
+
     def test_a_stopped_copy_releases_its_kept_claim_and_settles_its_assignment(self) -> None:
         from scripts.build_queue import admission_client
 
@@ -350,13 +375,17 @@ class StoppedCopyReleaseTests(unittest.TestCase):
             repository = eligibility.KnownRepository("repo")
             destination = placement.PlacementDestination("mac", "mac", "mac", claim_state.RepositoryScope("repo"))
             assignment = placement.PlacementAssignment("v-call-copy-1", "attempt-1", destination,
-                placement.SourceKeyKnown("source"), placement.SubmittingOwner("natedev", os.getpid(), "start"),
+                execution_identity.SourceKeyKnown("source"), placement.SubmittingOwner("natedev", os.getpid(), "start"),
                 NoOwningSession(), 1.0)
             assignment_file = root / "copy.assignment.json"
             admission_client.write_assignment(assignment_file, wire.Assignment(assignment))
             for name, (released, reports) in cases.items():
                 with self.subTest(name):
-                    process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+                    # The pipe closes if the test process exits.
+                    process = subprocess.Popen(
+                        [sys.executable, "-c", "import sys; sys.stdin.buffer.read(1)"], stdin=subprocess.PIPE,
+                    )
+                    self.addCleanup(self.reap_copy_process, process)
                     copy = copy_watch.RunningCopy(process, root / "copy.result", time.monotonic(), assignment_file)
                     with mock.patch.object(mac_test, "release_exact_claims", return_value=released) as release, \
                          mock.patch.object(admission_client, "report_execution") as report, \
@@ -367,7 +396,7 @@ class StoppedCopyReleaseTests(unittest.TestCase):
                                                           release.call_args.args)
                     self.assertEqual((paths.directory, pid, settings), (Path(directory), process.pid, str(request.settings)))
                     self.assertEqual(identity, claim_state.ClaimIdentity(
-                        placement.assigned_claim_id("v-call-copy-1", "attempt-1"), "v-call-copy-1", "attempt-1"))
+                        execution_identity.assigned_claim_id("v-call-copy-1", "attempt-1"), "v-call-copy-1", "attempt-1"))
                     self.assertEqual(release.call_args.kwargs, {"remote_work": mac_test.EndStoppedWork(repository)})
                     self.assertEqual(report.call_count, reports)
                     if reports:
@@ -389,8 +418,7 @@ class CopyWatchProcessTests(unittest.TestCase):
         self.result = Path()
         self.runner = Path()
         self.environment: dict[str, str] = {}
-        self.step: subprocess.Popen[bytes] | None = None
-        self.watcher: subprocess.Popen[str] | None = None
+        self.watcher: ManagedProcess[str] | None = None
 
     @override
     def setUp(self) -> None:
@@ -400,6 +428,10 @@ class CopyWatchProcessTests(unittest.TestCase):
         _ = subprocess.run(["git", "init", "-q", str(self.repository)], check=True, capture_output=True)
         _ = (self.repository / "Cargo.toml").write_text('[package]\nname="sample"\nversion="0.1.0"\n')
         _ = subprocess.run(["git", "-C", str(self.repository), "add", "Cargo.toml"], check=True, capture_output=True)
+        # A Mac claim needs a history key; a repository without an origin takes it from its root commit.
+        _ = subprocess.run(["git", "-C", str(self.repository), "-c", "user.name=fixture",
+                            "-c", "user.email=fixture@example.invalid", "commit", "-q", "--no-gpg-sign", "-m", "root"],
+                           check=True, capture_output=True)
         self.state = self.root / "state"
         self.info = self.root / "step-info"
         self.result = self.root / "watch-result"
@@ -415,7 +447,8 @@ class CopyWatchProcessTests(unittest.TestCase):
             "worktree": str(self.repository),
             "since": datetime.now(timezone.utc).isoformat(),
         }
-        self.environment = {
+        # The startup hook gives the watcher, step and runner starts the dataclass code cache, as scripts/lib/py does.
+        self.environment = startup_environment({
             **os.environ,
             "TEST_ROOT": str(self.root),
             "MAC_TEST_STATE_DIR": str(self.state),
@@ -426,7 +459,7 @@ class CopyWatchProcessTests(unittest.TestCase):
             "TEST_HANG_GUARD_SECS": str(test_hang_guard.TEST_HANG_GUARD_SECS),
             "BUILDLOG_DIR": str(self.root / "buildlog"),
             "TEST_REAL_RECORD": str(SCRIPT.parents[1] / "buildlog/record.py"),
-        }
+        })
         admission = caller_admission(self, self.root, self.environment)
         admission.configure(waiting_pass_seconds=0.05)
 
@@ -436,32 +469,27 @@ class CopyWatchProcessTests(unittest.TestCase):
             return private_provider_evidence(admission, key, paths, allowed)
 
         admission.server.host_probe = provider
-        self.step = None
         self.watcher = None
 
-    @override
-    def tearDown(self) -> None:
-        _ = (self.root / "release-runner").write_text("go\n")
-        for process in (self.watcher, self.step):
-            if process is not None and process.poll() is None:
-                if os.getpgid(process.pid) == process.pid:
-                    send_process_group(process.pid, signal.SIGKILL)
-                else:
-                    process.kill()
-                _ = process.communicate(timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
-
-    def start_step(self) -> subprocess.Popen[bytes]:
+    def start_step(self) -> ManagedProcess[bytes]:
         log = self.root / "step.log"
-        self.step = subprocess.Popen([sys.executable, str(self.root / "step.py"), str(self.root), str(log)],
-                                     env=self.environment, start_new_session=True)
-        _ = self.info.write_text(f"pgid={self.step.pid}\nlog={log}\n")
-        return self.step
+        step = self.enterContext(launch_process(
+            [sys.executable, str(self.root / "step.py"), str(self.root), str(log)], env=self.environment,
+        ))
+        _ = self.info.write_text(f"pgid={step.pid}\nlog={log}\n")
+        return step
 
     def start_watcher(self, modes: str, *, filter_run: bool = False, call_started: str = "1000.5") -> None:
         arguments = self.watcher_arguments(filter_run=filter_run, call_started=call_started)
-        self.watcher = subprocess.Popen(arguments, env={**self.environment, "TEST_COPY_MODES": modes},
-                                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                                        start_new_session=True)
+        # Read the guardian's PID in the child before it executes the watcher.
+        self.watcher = self.enterContext(launch_process([
+            sys.executable, "-c",
+            "import os, sys\n"
+            + "python, script, *args = sys.argv[1:]\n"
+            + "os.execv(python, [python, script, '--parent-pid', str(os.getppid()), *args])\n",
+            *arguments,
+        ], env={**self.environment, "TEST_COPY_MODES": modes},
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True))
 
     def watcher_arguments(self, *, filter_run: bool = False, call_started: str = "1000.5") -> list[str]:
         arguments = [
@@ -469,7 +497,6 @@ class CopyWatchProcessTests(unittest.TestCase):
             "--info", str(self.info), "--result", str(self.result), "--runner", str(self.runner),
             "--settings", str(self.root / "mac_test.conf"), "--repo-root", str(self.repository),
             "--package", "sample", "--call-id", "v-call", "--call-started", call_started,
-            "--parent-pid", str(os.getpid()),
         ]
         if filter_run:
             arguments.append("--filter-run")
@@ -623,11 +650,29 @@ class CopyWatchProcessTests(unittest.TestCase):
         self.assertEqual((values["copy"], values["copy_count"]), ("gave_way", "1"))
 
     def test_a_final_decline_ends_copies_and_a_busy_decline_does_not(self) -> None:
+        release = self.root / "decline-release"
+        os.mkfifo(release)
+        admission = caller_admission(self, self.root, self.environment)
+        handle = admission.server.handle_request
+        candidate_ended = threading.Event()
+
+        def observe(request: wire.Request,
+                    connection: admission_service.Connection | admission_service.NoConnection = admission_service.NO_CONNECTION
+                    ) -> list[wire.Reply]:
+            replies = handle(request, connection)
+            if (isinstance(request, wire.CancelPlacement) and request.episode.startswith("v-call-copy-")
+                    and request.reason == "copy candidate ended" and replies == [wire.Ok()]):
+                candidate_ended.set()
+            return replies
+
         _ = self.start_step()
-        self.start_watcher("declined:no_tests")
-        self.compile_and_wait_for_copies(1)
-        time.sleep(SETTLE_S)
-        self.assertFalse(self.candidate_active())
+        with mock.patch.object(admission.server, "handle_request", side_effect=observe):
+            self.start_watcher("wait_declined")
+            self.compile_and_wait_for_copies(1)
+            with release.open("rb+", buffering=0) as pipe:
+                self.assertEqual(pipe.write(b"x"), 1)
+                self.assertTrue(candidate_ended.wait(COPY_FIXTURE_WAIT_SECONDS), "the copy candidate did not end")
+        self.wait_until(lambda: not self.candidate_active(), "candidacy to end")
         values = self.finish_watcher(terminate=True)
         self.assertEqual(len(self.runner_events()), 1)
         self.assertEqual((values["copy"], values["copy_count"]), ("declined", "1"))
@@ -685,7 +730,11 @@ class CopyWatchProcessTests(unittest.TestCase):
                 admission = caller_admission(self, self.root, self.environment)
                 with admission.loop_turn():
                     newer = placement_request(admission)
-                    destination = placement.PlacementDestination("mac", "mac", "mac", claim_state.RepositoryScope("repo"))
+                    # The newer copy competes only for the exact destination of the call, repository key included.
+                    mirror = claim_state.mac_repository_identity(str(self.repository))
+                    assert isinstance(mirror, claim_state.ResolvedMacMirror)
+                    scope = claim_state.RepositoryScope(mirror.mirror_name, mirror.key)
+                    destination = placement.PlacementDestination("mac", "mac", "mac", scope)
                     newer = replace(newer, episode=f"v-newer-{poll_s}", purpose=placement.SpeculativeCopy("newer-parent", 2000.0),
                         constraints=replace(newer.constraints, candidates=(placement.PlacementCandidate(destination),)))
                     _ = admission.server.handle_request(newer)
@@ -700,8 +749,7 @@ class CopyWatchProcessTests(unittest.TestCase):
                 self.wait_until((self.root / "runner-ready").exists, "the copy to run")
                 values = self.finish_watcher(terminate=True)
                 self.assertEqual(values["copy"], "natedev_won")
-                send_process_group(step.pid, signal.SIGKILL)
-                _ = step.communicate(timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
+                step.close()
 
     def test_a_running_copy_blocks_copies_of_other_calls(self) -> None:
         # A copy claim holds the Mac against other copies: free-now --copy says busy.
@@ -747,14 +795,14 @@ class CopyWatchProcessTests(unittest.TestCase):
         if before_start:
             self.result.parent.rmdir()
         # The watcher and its runner inherit this parent's output pipe.
-        # EOF proves both processes closed the pipe. Cleanup owns only this new process group.
+        # EOF shows that both processes closed the pipe.
         # The delayed wrapper starts the watcher after its parent exits.
-        parent: subprocess.Popen[str] = subprocess.Popen([
+        with launch_process([
             sys.executable, "-c",
             "import os, signal\n"
             + 'signal.alarm(int(os.environ["TEST_HANG_GUARD_SECS"]))\n'
             + "import subprocess, sys\n"
-            + "sys.argv[sys.argv.index('--parent-pid') + 1] = str(os.getpid())\n"
+            + "sys.argv[3:3] = ['--parent-pid', str(os.getpid())]\n"
             + ("child = subprocess.Popen([sys.executable, '-c', "
                + repr("import os, signal\n"
                       + 'signal.alarm(int(os.environ["TEST_HANG_GUARD_SECS"]))\n'
@@ -768,8 +816,7 @@ class CopyWatchProcessTests(unittest.TestCase):
             + ("" if before_start else "signal.pause()\n"),
             *self.watcher_arguments(),
         ], env={**self.environment, "TEST_COPY_MODES": "hold"},
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True)
-        try:
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) as parent:
             assert parent.stdout is not None
             watcher_pid = int(cast(str, parent.stdout.readline()))
             if not before_start:
@@ -789,12 +836,6 @@ class CopyWatchProcessTests(unittest.TestCase):
             self.assertFalse(self.candidate_active(), f"watcher {watcher_pid} left its candidate")
             if running_copy:
                 self.assertTrue((self.root / "runner-stopped").exists())
-        finally:
-            try:
-                send_process_group(parent.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            _ = parent.communicate(timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
 
     def test_parent_killed_ends_the_watcher_at_once(self) -> None:
         self.assert_parent_loss_stops_watcher(running_copy=False)
@@ -807,8 +848,6 @@ class CopyWatchProcessTests(unittest.TestCase):
 
     def test_missing_parent_pid_is_an_argument_error(self) -> None:
         arguments = self.watcher_arguments()
-        index = arguments.index("--parent-pid")
-        del arguments[index:index + 2]
         errors = io.StringIO()
         with mock.patch("sys.stderr", errors), self.assertRaises(SystemExit) as failure:
             _ = copy_watch.parser().parse_args(arguments[2:])

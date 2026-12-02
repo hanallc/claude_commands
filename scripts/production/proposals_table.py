@@ -43,7 +43,6 @@ from scripts.production.issues import ALL_FIELDS, Issue
 from scripts.production.proposal_issue import AwaitingApproval, InProgress, ProposalProgress, proposal_progress, staff_name
 from scripts.production.proposals_folder import ledger, owners, proposal_issues, proposer, scope_docs
 
-from scripts.direct import phase_table
 from scripts.direct import plan_history
 
 from scripts.lib import unit_runs
@@ -408,6 +407,8 @@ def next_proposal(doc: Path) -> str:
 
 
 def main(arguments: list[str]) -> int:
+    from scripts.direct import phase_table
+
     one = "--next" in arguments
     match [argument for argument in arguments if argument != "--next"]:
         case ["--production", name]:

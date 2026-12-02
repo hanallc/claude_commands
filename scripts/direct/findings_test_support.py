@@ -16,6 +16,7 @@ from unittest.mock import patch
 
 from scripts.production.cli_fixture import invoke_cli, process_boundary_for_case
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.lint.memory_test_support import write_config_fixture
 
 # Only the fsync test calls a function directly; never initialize it from live config.
 with patch.dict(os.environ, {"CONF_DIR": str(Path(Path(__file__).resolve().parents[2] / "config/direct.conf").parent)}):
@@ -38,10 +39,19 @@ def invoke_findings(arguments: list[str], environment: dict[str, str], cwd: Path
     return invoke_cli(module, main, arguments, environment, cwd)
 
 
-# findings.py has no compiled limits, so every run needs a complete config.
-# These are the machine's shipped values; a test that cares about one limit
-# overrides just that key on top of them.
-STANDARD_CONFIG = (SCRIPT.parents[2] / "config/direct.conf").read_text(encoding="utf-8")
+def standard_configuration() -> str:
+    """Copy the config and set the limits that these ledger tests assert."""
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "direct.conf"
+        _ = write_config_fixture(path,
+            "min_repair_budget=3\nrepair_rounds_per_finding=0.5\nrunaway_rounds=5\n"
+            + "max_fix_attempts=2\nmax_reopens=2\nstalled_rounds=2\n"
+            + "max_consecutive_same_kind_passes=3\nmax_review_cancellations=1\n"
+            + "routing_from_round=4\nastra_after_failed_fixes=2\n")
+        return path.read_text(encoding="utf-8")
+
+
+STANDARD_CONFIG = standard_configuration()
 
 
 class FindingsLedgerFixture(unittest.TestCase):
@@ -130,7 +140,7 @@ class FindingsLedgerFixture(unittest.TestCase):
         """Stand in for progress_history.py: the ledger reads phase identity from it."""
         state = {
             "history_file": str(self.history_file),
-            "phase": {"instance_id": instance_id, "id": phase_id, "title": phase_id},
+            "open_phases": [{"instance_id": instance_id, "id": phase_id, "title": phase_id, "status": "active"}],
         }
         _ = (self.session_dir / "progress_history_state.json").write_text(
             json.dumps(state), encoding="utf-8"
@@ -234,9 +244,10 @@ class FindingsLedgerFixture(unittest.TestCase):
         """Phase 15 started first and stays open while Phase 16 is the newest."""
         state = {
             "history_file": str(self.history_file),
-            "phase": {"instance_id": "phase-sixteen", "id": "16", "title": "16", "status": "active"},
-            "open_phases": [{"instance_id": "phase-fifteen", "id": "15", "title": "15",
-                             "status": "active"}],
+            "open_phases": [
+                {"instance_id": "phase-fifteen", "id": "15", "title": "15", "status": "active"},
+                {"instance_id": "phase-sixteen", "id": "16", "title": "16", "status": "active"},
+            ],
         }
         _ = (self.session_dir / "progress_history_state.json").write_text(
             json.dumps(state), encoding="utf-8"

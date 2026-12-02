@@ -17,6 +17,7 @@ from typing import Literal, TextIO, cast, override
 from unittest.mock import patch
 
 from scripts.accounts.home_test_support import scratch_account_home
+from scripts.accounts.move_test_support import write_claude_move_credentials
 from scripts.accounts import accounts, moves, pane_moves, role_map, worker_names
 from scripts.herdr import herdr, worker_panes
 from scripts.lib.atomic_file import write_text_atomic
@@ -123,7 +124,7 @@ class MoveJournalTests(unittest.TestCase):
             tool="claude" if tool == "claude" else "codex", subject=subject, move_id="transition-1")
 
     def requested(self) -> moves.RequestedMove:
-        return {**self.common(), "kind": "requested", "from": "codex1", "to": "codex2",
+        return {**self.common(), "kind": "requested", "scope": "group", "from": "codex1", "to": "codex2",
             "why": "quota refusal", "window": "unknown", "cause": "refusal"}
 
     def test_replay_evidence_excludes_failed_requests_and_includes_scheduled_claude_routes(self) -> None:
@@ -239,7 +240,7 @@ class MoveJournalTests(unittest.TestCase):
         self.assertEqual(route["why"], "refusal")
 
     def test_every_transition_kind_round_trips_without_losing_its_semantics(self) -> None:
-        entries: list[moves.MoveEntry] = [
+        entries: list[moves.MoveWriteEntry] = [
             self.requested(),
             moves.ConfirmedMove(**self.common(), kind="confirmed", home="/temporary/codex2", worker="worker-a"),
             moves.ConfirmedMove(**self.common(tool="claude", subject="conversation: unit"),
@@ -353,8 +354,8 @@ class MoveJournalTests(unittest.TestCase):
         notes.mkdir(parents=True)
         _ = (notes / "claude2.md").write_text("---\nlogin: source@example.invalid\n---\n")
         _ = (notes / "claude3.md").write_text("---\nlogin: later@example.invalid\n---\n")
-        configuration = self.home / ".claude/config/accounts.json"
-        configuration.parent.mkdir(parents=True)
+        configuration = worker_names.migrated_accounts_state(self.home).file
+        configuration.parent.mkdir(parents=True, exist_ok=True)
         _ = configuration.write_text(json.dumps({"home_cutovers": [{"at": "2026-10-14T00:00:00Z",
             "label": "claude3", "login": "later@example.invalid"}]}))
         record = self.home / ".local/state/shutdown/session.json"
@@ -393,7 +394,7 @@ class MoveJournalTests(unittest.TestCase):
         self.assertEqual(roles.read_bytes(), role_bytes)
 
     def test_codex_home_cutover_resolves_only_earlier_moves_and_never_uses_claude_evidence(self) -> None:
-        configuration = self.home / ".claude/config/accounts.json"
+        configuration = worker_names.legacy_accounts_state(self.home).file
         configuration.parent.mkdir(parents=True)
         evidence = {"home_cutovers": [
             {"at": "2026-10-12T00:00:00Z", "label": "claude4", "login": "claude@example.invalid"},
@@ -429,6 +430,10 @@ class MoveJournalTests(unittest.TestCase):
             self.assertEqual(unresolved.home, home)
         self.assertEqual(path.read_text(), original)
         self.assertEqual(configuration.read_bytes(), config_before)
+        migrated = worker_names.migrate_accounts_state()
+        self.assertEqual(moves.read_journal(), loaded)
+        self.assertEqual(migrated.file.read_bytes(), config_before)
+        self.assertFalse(configuration.exists())
 
     def test_codex_home_spelling_without_a_cutover_remains_unresolved_despite_todays_login(self) -> None:
         path = moves.store_file()
@@ -720,6 +725,7 @@ class WorkerGroupPendingTests(StaffTestCase):
         _ = self.enterContext(patch.object(role_map, "is_role_map_host", return_value=True))
         _ = (home / ".claude.json").write_text(json.dumps({"oauthAccount": {"emailAddress": "fixture@example.invalid"}}))
         create_claude_account("claude1", "claude@example.invalid")
+        write_claude_move_credentials(accounts.account_dir("claude1"))
         notes = note_file.notes_dir()
         _ = (notes / note_file.note_name("codex1")).write_text("---\nlogin: codex@example.invalid\n---\n")
         binary = self.root / "bin"

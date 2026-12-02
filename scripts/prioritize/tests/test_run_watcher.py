@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from scripts.lib.process_supervisor import launch as launch_process
+
 import signal
 import subprocess
 import sys
@@ -137,9 +139,20 @@ raise SystemExit(2)
     def last_status(self) -> Path:
         return self.state / "last-status"
 
-    def wait_for_runner_lock(self) -> None:
+    def wait_for_runner_lock(self, owner: subprocess.Popen[bytes]) -> None:
+        # A status probe takes the lock for a moment. An owner whose one attempt meets a probe exits busy,
+        # so wait for the owner line that runner_lock writes after its flock: a read takes no lock.
         deadline = time.monotonic() + TEST_HANG_GUARD_SECS
         while time.monotonic() < deadline:
+            if (returncode := owner.poll()) is not None:
+                raise AssertionError(f"runner lock owner exited {returncode} before it held the test lock")
+            try:
+                owner_line = self.runner_lock_path.read_text(encoding="ascii")
+            except FileNotFoundError:
+                owner_line = ""
+            if not owner_line.startswith("pid="):
+                time.sleep(0.01)
+                continue
             result = subprocess.run(
                 [
                     str(PY_SHIM),
@@ -184,11 +197,14 @@ class RunWatcherTests(ScriptRepositoryTestCase):
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
-        self.fixture.wait_for_runner_lock()
+        self.fixture.wait_for_runner_lock(owner)
         return owner
 
     def test_busy_one_shot_returns_retryable_status(self) -> None:
-        owner = self._start_lock_owner(["sleep", "0.5"])
+        # The owner holds the lock until the release file exists, so a slow watcher start still meets it.
+        owner = self._start_lock_owner(
+            [sys.executable, str(self.fixture.failing_owner), str(self.fixture.owner_release)]
+        )
         try:
             result = subprocess.run(
                 ["bash", str(self.fixture.watcher)],
@@ -199,7 +215,7 @@ class RunWatcherTests(ScriptRepositoryTestCase):
             self.assertEqual(result.returncode, BUSY_EXIT)
             self.assertTrue((self.fixture.state / "pending").exists())
         finally:
-            owner.terminate()
+            _ = self.fixture.owner_release.write_text("release\n", encoding="utf-8")
             _ = owner.wait(timeout=TEST_HANG_GUARD_SECS)
 
     def test_daemon_retries_after_busy_owner_fails(self) -> None:
@@ -210,12 +226,11 @@ class RunWatcherTests(ScriptRepositoryTestCase):
                 str(self.fixture.owner_release),
             ]
         )
-        daemon = subprocess.Popen(
+        daemon = self.enterContext(launch_process(
             ["bash", str(self.fixture.watcher), "--daemon"],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
-            start_new_session=True,
-        )
+        ))
         try:
             deadline = time.monotonic() + TEST_HANG_GUARD_SECS
             log = ""
@@ -292,12 +307,11 @@ raise SystemExit(0)
             encoding="utf-8",
         )
 
-        daemon = subprocess.Popen(
+        daemon = self.enterContext(launch_process(
             ["bash", str(self.fixture.watcher), "--daemon"],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
-            start_new_session=True,
-        )
+        ))
         try:
             deadline = time.monotonic() + TEST_HANG_GUARD_SECS
             log = ""
@@ -562,12 +576,11 @@ raise SystemExit(0)
             encoding="utf-8",
         )
 
-        daemon = subprocess.Popen(
+        daemon = self.enterContext(launch_process(
             ["bash", str(self.fixture.watcher), "--daemon"],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
-            start_new_session=True,
-        )
+        ))
         try:
             deadline = time.monotonic() + TEST_HANG_GUARD_SECS
             log = ""

@@ -6,12 +6,51 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Literal, TypeVar, cast
 from collections.abc import Callable
-import os
 import json
 from zoneinfo import ZoneInfo
 
 from scripts.lib import conf
+from scripts.build_queue.placement import CLOUD_GATE_OFF_REASON
 from scripts.build_targets import target_config
+
+
+@dataclass(frozen=True)
+class AwsOn:
+    """A named machine has enabled=on."""
+
+
+@dataclass(frozen=True)
+class AwsOff:
+    """Each named machine has enabled=off."""
+
+
+@dataclass(frozen=True)
+class AwsSwitchUnusable:
+    """No named machine is on, and the enabled value of one is not usable, which counts as off."""
+    reason: str
+
+
+type AwsSwitch = AwsOn | AwsOff | AwsSwitchUnusable
+
+
+def aws_switch(*machines: conf.ConfigRead) -> AwsSwitch:
+    """Answer whether this process may call AWS for any machine whose settings it names.
+
+    The enabled key of cloud_gate.conf switches the cloud gate box, and that of hana_aws.conf switches the Hana box.
+    An invalid live value counts as off, and a missing key or a missing live file takes the committed value."""
+    unusable: list[str] = []
+    for settings in machines:
+        try:
+            if settings.value('enabled', conf.on_off, recover_invalid=False):
+                return AwsOn()
+        except conf.Unusable as error:
+            unusable.append(str(error))
+    return AwsSwitchUnusable('; '.join(unusable)) if unusable else AwsOff()
+
+
+def cloud_gate_off_reason(switch: AwsOff | AwsSwitchUnusable) -> str:
+    """Name why the cloud gate routes make no AWS call."""
+    return switch.reason if isinstance(switch, AwsSwitchUnusable) else CLOUD_GATE_OFF_REASON
 
 
 def gate_regions(home: str, configuration: conf.ConfigRead | None = None) -> tuple[str, ...]:
@@ -37,8 +76,7 @@ def gate_deployment(path: Path, home: str) -> dict[str, object]:
 
 def account_settings_path() -> Path:
     """Use the installed account settings regardless of the checkout's CONF_DIR."""
-    override = os.environ.get('AWS_TARGET_CONFIG')
-    return Path(override).expanduser() if override else Path.home() / '.claude/config/aws_target.conf'
+    return Path.home() / '.claude/config/aws_target.conf'
 
 
 @dataclass(frozen=True)
@@ -63,7 +101,6 @@ class SpendingConfigurationUnavailable(ValueError):
 class SpendingSettings:
     daily_limit_usd: Decimal
     monthly_limit_usd: Decimal
-    limit_reserve_usd: Decimal
     fallback_usd_per_hour: Decimal
     fixed_usd_per_month: Decimal
     fixed_components: tuple[tuple[str, Decimal], ...]
@@ -74,6 +111,9 @@ class SpendingSettings:
     cost_explorer_interval_seconds: int
     cost_explorer_read_usd: Decimal
     cost_explorer_lookback_days: int
+    cost_explorer_watch_days: int
+    cost_explorer_unchanged_reads: int
+    cost_explorer_change_recipient: str
     notification_recipient: str
     notification_timeout_s: int
     notification_retry_s: int
@@ -83,6 +123,7 @@ class SpendingSettings:
     box_minimum_seconds: int
     instance_type: str
     spot_max_usd_per_hour: Decimal
+    cost_explorer_daily_limit: int
 
 
 def money(value: str) -> Decimal:
@@ -128,7 +169,6 @@ def read_settings(path: Path | conf.ConfigRead) -> SpendingSettings:
 
     daily = amount("daily_limit_usd")
     monthly = amount("monthly_limit_usd")
-    reserve = amount("limit_reserve_usd")
     fallback = amount("fallback_usd_per_hour")
     fixed = amount("fixed_usd_per_month")
     components = tuple((key, amount(key)) for key in (
@@ -157,13 +197,27 @@ def read_settings(path: Path | conf.ConfigRead) -> SpendingSettings:
         zone = ZoneInfo(live_text("accounting_zone"))
     except (ValueError, KeyError) as error:
         raise SpendingConfigurationUnavailable(f"accounting_zone: {error}", tuple(limits)) from error
-    return SpendingSettings(daily, monthly, reserve, fallback, max(fixed, sum((cost for _, cost in components), Decimal(0))),
+    try:
+        unchanged_reads = _live(settings, 'cost_explorer_unchanged_reads', conf.positive_whole)
+        daily_reads = _live(settings, 'paid_calls.cost_explorer.daily_limit', conf.positive_whole)
+    except ValueError as error:
+        raise SpendingConfigurationUnavailable(str(error), tuple(limits)) from error
+    lookback_days = seconds('cost_explorer_lookback_days')
+    watch_days = seconds('cost_explorer_watch_days')
+    if watch_days < lookback_days:
+        raise SpendingConfigurationUnavailable(
+            'cost_explorer_watch_days must be at least cost_explorer_lookback_days', tuple(limits))
+    cost_explorer_change_recipient = live_text('cost_explorer_change_recipient').strip()
+    if not cost_explorer_change_recipient or cost_explorer_change_recipient.casefold() == 'user':
+        raise SpendingConfigurationUnavailable('cost_explorer_change_recipient must name a session', tuple(limits))
+    return SpendingSettings(daily, monthly, fallback, max(fixed, sum((cost for _, cost in components), Decimal(0))),
                             components, zone, seconds("price_refresh_seconds"), seconds("price_max_age_seconds"),
                             seconds("observation_max_age_seconds"), seconds("cost_explorer_interval_seconds"),
-                            explorer, seconds("cost_explorer_lookback_days"), live_text("notification_recipient"), seconds("notification_timeout_s"),
+                            explorer, lookback_days, watch_days, unchanged_reads, cost_explorer_change_recipient,
+                            live_text("notification_recipient"), seconds("notification_timeout_s"),
                             seconds("notification_retry_s"), live_text("cost_explorer_tag_key"),
                             live_text("cost_explorer_tag_value"), tuple(limits), seconds('box_minimum_seconds'),
-                            live_text('instance_type'), spot_bid)
+                            live_text('instance_type'), spot_bid, daily_reads)
 
 
 def deployment_record(directory: Path | None = None) -> dict[str, object]:

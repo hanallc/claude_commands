@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from scripts.lib.process_supervisor import ManagedProcess, launch as launch_process
+
 import json
 import os
 from pathlib import Path
@@ -19,6 +21,7 @@ from unittest.mock import patch
 # Hang guards allow for load 136 on natedev (2026-10-29).
 
 from scripts.lib.process_group import send_process_group
+from scripts.lib.sigint_test_support import with_default_sigint
 from scripts.agents.test_support import ShutdownTestCase
 from scripts.lib import relaunch
 from scripts.lib.state_home_test_support import isolate_state_home
@@ -26,6 +29,8 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production import staff, worker
 from scripts.production.staff_test_support import StaffTestCase, fixture_member, fixture_runtime_id
 from scripts.lib.resume_message import AccountMove, ResumeWorkers, resume_message
+from scripts.herdr.missing_binary import MISSING_HERDR_BIN
+from scripts.worktree import worktree_records
 
 SUPERVISOR = Path(__file__).with_name("relaunch.py")
 
@@ -110,26 +115,27 @@ class RelaunchTests(ShutdownTestCase):
         self.state = self.root / "state"
         (self.state / "relaunch").mkdir(parents=True)
 
-    def start(self, child: str) -> subprocess.Popen[str]:
-        process = subprocess.Popen(
-            [sys.executable, str(SUPERVISOR), "run", "--", sys.executable, "-c", child],
+    def start(self, child: str) -> ManagedProcess[str]:
+        process = self.enterContext(launch_process(
+            with_default_sigint([sys.executable, str(SUPERVISOR), "run", "--", sys.executable, "-c", child]),
             cwd=self.root, env={"PATH": os.defpath, "HOME": str(self.root),
                 "SHUTDOWN_STATE_DIR": str(self.state), "REMOVE_ON_RELAUNCH": "old"},
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            text=True, start_new_session=True,
-        )
+            text=True,
+        ))
         self.addCleanup(self.reap, process)
         return process
 
-    def reap(self, process: subprocess.Popen[str]) -> None:
+    def reap(self, process: ManagedProcess[str]) -> None:
         try:
             send_process_group(process.pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
         _ = process.communicate(timeout=TEST_HANG_GUARD_SECS)
 
-    def wait_for_file(self, path: Path, process: subprocess.Popen[str]) -> None:
-        deadline = time.monotonic() + TEST_HANG_GUARD_SECS
+    def wait_for_file(self, path: Path, process: ManagedProcess[str], *, deadline: float | None = None) -> None:
+        if deadline is None:
+            deadline = time.monotonic() + TEST_HANG_GUARD_SECS
         while not path.exists():
             self.assertIsNone(process.poll(), "supervisor exited before its child became ready")
             if time.monotonic() >= deadline:
@@ -139,17 +145,25 @@ class RelaunchTests(ShutdownTestCase):
     def waiting_child(self) -> str:
         return (
             "import os,time; from pathlib import Path; "
+            "Path('child-pid').write_text(str(os.getpid())); "
             "Path('ready.tmp').write_text(str(os.getppid())); os.replace('ready.tmp', 'ready'); "
             "\nwhile not Path('release').exists(): time.sleep(.01)\n"
+            "Path('released').touch()\n"
             "raise SystemExit(7)"
         )
 
-    def request(self, pid: int) -> Path:
+    def request(self, pid: int, *, previous_child: int | None = None) -> Path:
         destination = self.root / "next cwd"
         destination.mkdir(exist_ok=True)
         output = self.root / "observation.json"
+        check_reaped = "" if previous_child is None else (
+            f"try:\n os.getpgid({previous_child})\n"
+            "except ProcessLookupError:\n pass\n"
+            "else:\n raise AssertionError('the original child still exists')\n"
+        )
         child = (
-            "import json,os; from pathlib import Path; "
+            "import json,os; from pathlib import Path\n"
+            f"{check_reaped}"
             f"Path({str(output)!r}).write_text(json.dumps({{'parent':os.getppid(),"
             "'process_group':os.getpgrp(),"
             "'cwd':os.getcwd(),'marker':os.environ.get('RELAUNCH_MARKER',''),"
@@ -162,8 +176,9 @@ class RelaunchTests(ShutdownTestCase):
             "note": "restarting fixture on its target account"}), encoding="utf-8")
         return request
 
-    def assert_relaunched(self, process: subprocess.Popen[str], request: Path) -> None:
-        stdout, stderr = process.communicate(timeout=TEST_HANG_GUARD_SECS)
+    def assert_relaunched(self, process: ManagedProcess[str], request: Path, *, deadline: float | None = None) -> None:
+        timeout = TEST_HANG_GUARD_SECS if deadline is None else max(0, deadline - time.monotonic())
+        stdout, stderr = process.communicate(timeout=timeout)
         self.assertEqual(process.returncode, 11, stderr)
         observed = cast(RelaunchObservation, json.loads((self.root / "observation.json").read_text()))
         self.assertEqual(observed["parent"], process.pid)
@@ -264,8 +279,11 @@ class RelaunchTests(ShutdownTestCase):
         program.parent.mkdir(parents=True)
         _ = program.write_text("#!/bin/sh\nexit 99\n")
         program.chmod(0o700)
+        session_root = self.root / "session"
+        session_root.mkdir(exist_ok=True)
         with (patch.dict(os.environ, {"HOME": str(self.root),
-                  "SHUTDOWN_STATE_DIR": str(self.state), "PRESERVED_MARKER": "keep"}, clear=True),
+                  "SHUTDOWN_STATE_DIR": str(self.state), "PRESERVED_MARKER": "keep",
+                  "SESSION_TEMP_ROOT": str(session_root)}, clear=True),
               patch.object(subprocess, "Popen", return_value=FinishedChild()) as launch):
             self.assertEqual(relaunch.run(["claude", "--resume", "conversation-id"]), 23)
             self.assertNotIn("RELAUNCH_SUPERVISED", os.environ)
@@ -274,6 +292,10 @@ class RelaunchTests(ShutdownTestCase):
         environment = cast(dict[str, str], launch.call_args.kwargs["env"])
         self.assertEqual(environment["RELAUNCH_SUPERVISED"], "1")
         self.assertEqual(environment["PRESERVED_MARKER"], "keep")
+        folder = session_root / Path.cwd().name
+        self.assertEqual(environment["TMPDIR"], str(folder))
+        self.assertEqual(environment["CLAUDE_SESSION_FOLDER"], folder.name)
+        self.assertEqual(os.readlink(session_root / ".id" / "conversation-id"), folder.name)
 
     def test_agent_launch_inside_a_staff_operation_removes_its_descriptor(self) -> None:
         from scripts.production import staff
@@ -305,7 +327,7 @@ class RelaunchTests(ShutdownTestCase):
             fixture_session(director.current_session, staff.ClaudeBackend())
             workers = [fixture_worker(name, director.id) for name in ("impl", "review")]
             entry = pane_record.launch("w1:p2", director.current_session, str(self.root), {}, ["claude"])
-            from scripts.agents.test_pane_restore import FakeClient
+            from scripts.agents.test_pane_record_recovery import FakeClient
             from scripts.herdr import herdr
 
             client = FakeClient([{"pane_id": "w1:p2", "label": director.name, "workspace_id": "w1"}])
@@ -338,7 +360,7 @@ class RelaunchTests(ShutdownTestCase):
             + "{k:v for k,v in os.environ.items() if k.startswith('SHOWRUNNER_') or k in ('STAFF_ID','CLAUDE_CODE_SESSION_ID')}}))\n")
         program.chmod(0o700)
         environment = {"HOME": str(self.root), "PATH": os.defpath, "HERDR_ENV": "1",
-            "HERDR_SESSION": "agents", "HERDR_PANE_ID": "w1:p2", "HERDR_BIN": "/nonexistent/herdr",
+            "HERDR_SESSION": "agents", "HERDR_PANE_ID": "w1:p2", "HERDR_BIN": MISSING_HERDR_BIN,
             "HERDR_PANE_RECORD_DIR": str(self.root / "panes"), "SHUTDOWN_STATE_DIR": str(self.state)}
         native = {"CLAUDE_CODE_SESSION_ID": "2d058b83-b9da-46fd-9e87-877cd3f50a52"}
         marks = {"SHOWRUNNER_UNIT": "demo", "SHOWRUNNER_UNIT_ID": "alpha", **native}
@@ -438,6 +460,30 @@ class RelaunchTests(ShutdownTestCase):
         _ = (self.root / "release").touch()
         self.assert_relaunched(process, request)
 
+    def test_staged_request_relaunches_in_the_worktrees_new_folder(self) -> None:
+        process = self.start(self.waiting_child())
+        self.wait_for_file(self.root / "ready", process)
+        request = self.request(process.pid)
+        old = self.root / "next cwd"
+        new = self.root / "moved cwd"
+        identity = worktree_records.FolderIdentity.read(old)
+        _ = old.rename(new)
+        move = worktree_records.WorktreeMove(old, new, "fixture", "unit", "edit",
+                                             worktree_records.MoveOutput.LIVE_UNIT)
+        journal = worktree_records.MoveJournal(move, identity, identity, "", Path(".git"), (),
+                                               worktree_records.MoveStage.FINISHED)
+        state = self.root / ".local/state/worktrees"
+        with patch.dict(os.environ, {"WORKTREES_STATE_DIR": str(state)}):
+            worktree_records.write_move(journal)
+        self.assertFalse(os.path.lexists(old))
+        _ = (self.root / "release").touch()
+        _, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
+        self.assertEqual(process.returncode, 11, errors)
+        observed = cast(RelaunchObservation, json.loads((self.root / "observation.json").read_text()))
+        self.assertEqual(observed["cwd"], str(new))
+        self.assertFalse(request.exists())
+        self.assertFalse(os.path.lexists(old))
+
     def test_hold_keeps_supervisor_alive_until_a_late_request_arrives(self) -> None:
         process = self.start(self.waiting_child())
         self.wait_for_file(self.root / "ready", process)
@@ -468,53 +514,60 @@ class RelaunchTests(ShutdownTestCase):
         self.assertIn("no restart came; this window is free\n", stdout)
         self.assertFalse(hold.exists())
 
-    def test_terminal_interrupts_do_not_kill_the_supervisor(self) -> None:
-        for terminal_signal in (signal.SIGINT, signal.SIGQUIT, signal.SIGTSTP):
-            with self.subTest(signal=terminal_signal):
-                (self.root / "ready").unlink(missing_ok=True)
-                (self.root / "release").unlink(missing_ok=True)
-                process = self.start(self.waiting_child())
-                self.wait_for_file(self.root / "ready", process)
-                os.kill(process.pid, terminal_signal)
-                request = self.request(process.pid)
-                (self.root / "release").touch()
-                self.assert_relaunched(process, request)
+    def test_supervisor_interrupt_allows_a_restart_after_the_child_exits(self) -> None:
+        process = self.start(self.waiting_child())
+        self.wait_for_file(self.root / "ready", process)
+        previous_child = int((self.root / "child-pid").read_text())
+        request = self.request(process.pid, previous_child=previous_child)
+        os.kill(process.pid, signal.SIGINT)
+        assert process.stdout is not None
+        with selectors.DefaultSelector() as selector:
+            _ = selector.register(process.stdout, selectors.EVENT_READ)
+            self.assertFalse(selector.select(timeout=1), "restart began before the child was released")
+        self.assertTrue(request.exists())
+        (self.root / "release").touch()
+        self.assert_relaunched(process, request)
+        self.assertTrue((self.root / "released").exists())
 
-    def test_termination_and_hangup_are_forwarded_to_the_child(self) -> None:
-        for forwarded in (signal.SIGTERM, signal.SIGHUP):
-            with self.subTest(signal=forwarded):
-                (self.root / "ready").unlink(missing_ok=True)
-                received = self.root / "received"
-                received.unlink(missing_ok=True)
-                child = (
-                    "import signal,time; from pathlib import Path\n"
-                    "def received(number,frame):\n"
-                    " Path('received').write_text(str(number)); raise SystemExit(19)\n"
-                    "signal.signal(signal.SIGTERM,received); signal.signal(signal.SIGHUP,received)\n"
-                    "Path('ready').touch()\nwhile True: time.sleep(.01)\n"
-                )
-                process = self.start(child)
-                self.wait_for_file(self.root / "ready", process)
-                os.kill(process.pid, forwarded)
-                _, stderr = process.communicate(timeout=TEST_HANG_GUARD_SECS)
-                self.assertEqual(process.returncode, 19, stderr)
-                self.assertEqual(received.read_text(), str(forwarded))
+    def test_group_hangup_ends_the_supervisor_and_child(self) -> None:
+        process = self.start(self.waiting_child())
+        self.wait_for_file(self.root / "ready", process)
+        request = self.request(process.pid)
+        send_process_group(process.pid, signal.SIGHUP)
+        # The child keeps both output pipes open until it exits.
+        _, stderr = process.communicate(timeout=TEST_HANG_GUARD_SECS)
+        self.assertEqual(process.returncode, -signal.SIGHUP, stderr)
+        self.assertFalse((self.root / "released").exists())
+        self.assertTrue(request.exists())
+
+    def test_supervisor_pid_term_leaves_the_child_running(self) -> None:
+        process = self.start(self.waiting_child())
+        self.wait_for_file(self.root / "ready", process)
+        request = self.request(process.pid)
+        os.kill(process.pid, signal.SIGTERM)
+        self.assertEqual(process.wait(timeout=TEST_HANG_GUARD_SECS), -signal.SIGTERM)
+        (self.root / "release").touch()
+        _, stderr = process.communicate(timeout=TEST_HANG_GUARD_SECS)
+        self.assertTrue((self.root / "released").exists(), stderr)
+        self.assertTrue(request.exists())
 
     def test_terminal_group_interrupt_reaches_child_and_supervisor_can_relaunch(self) -> None:
         child = (
             "import os,signal,time; from pathlib import Path\n"
-            "def interrupted(number,frame):\n"
-            " Path('interrupted').write_text(str(number)); raise SystemExit(17)\n"
-            "signal.signal(signal.SIGINT,interrupted)\n"
-            "Path('ready.tmp').write_text(str(os.getpgrp())); os.replace('ready.tmp', 'ready')\n"
-            "while True: time.sleep(.01)\n"
+            "try:\n"
+            " Path('ready.tmp').write_text(str(os.getpgrp())); os.replace('ready.tmp', 'ready')\n"
+            " while True: time.sleep(.01)\n"
+            "except KeyboardInterrupt:\n"
+            " Path('interrupted').write_text(str(signal.SIGINT)); raise SystemExit(17)\n"
         )
+        # Leave time for cleanup before the 60-second watchdog stops the test.
+        deadline = time.monotonic() + 30
         process = self.start(child)
-        self.wait_for_file(self.root / "ready", process)
+        self.wait_for_file(self.root / "ready", process, deadline=deadline)
         self.assertEqual(int((self.root / "ready").read_text()), process.pid)
         request = self.request(process.pid)
         send_process_group(process.pid, signal.SIGINT)
-        self.assert_relaunched(process, request)
+        self.assert_relaunched(process, request, deadline=deadline)
         self.assertEqual((self.root / "interrupted").read_text(), str(signal.SIGINT))
 
     def test_resume_message_keeps_busy_and_idle_claude_children(self) -> None:

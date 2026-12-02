@@ -10,6 +10,8 @@ import subprocess
 from typing import override
 from unittest import mock
 
+from scripts.lib.helper_tree_test_support import copy_helpers
+
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.herdr import herdr_types
 from scripts.production import staff, unit_config, unit_command
@@ -17,6 +19,7 @@ from scripts.agents import remote
 from scripts.herdr import herdr
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production.staff_test_support import CHECKOUT, StaffTestCase, fixture_runtime_id
+from scripts.herdr.missing_binary import MISSING_HERDR_BIN
 
 
 @dataclass
@@ -71,7 +74,7 @@ class UnitCommandTests(StaffTestCase):
     @override
     def setUp(self) -> None:
         super().setUp()
-        self.enterContext(mock.patch.dict(os.environ, {"HERDR_BIN": "/nonexistent/herdr"}))
+        self.enterContext(mock.patch.dict(os.environ, {"HERDR_BIN": MISSING_HERDR_BIN}))
         _ = self.enterContext(mock.patch.object(remote, "local_machine", return_value="natedev"))
         self.client = CommandHerdr()
         _ = self.enterContext(mock.patch.object(herdr, "Herdr", return_value=self.client))
@@ -403,9 +406,7 @@ class UnitCommandTests(StaffTestCase):
             "unavailable: duplicate live panes: first (herdr:agents:w1:p1), second (herdr:agents:w1:p2)"))
 
     def test_the_executable_entry_forwards_the_id_and_failure_status(self) -> None:
-        shim = Path.home() / ".claude/scripts/lib/py"
-        shim.parent.mkdir(parents=True, exist_ok=True)
-        shim.symlink_to(CHECKOUT / "scripts/lib/py")
+        _ = copy_helpers(Path.home())
         completed = subprocess.run(
             [str(CHECKOUT / "scripts/production/unit"), "missing-entry-id"],
             capture_output=True, text=True, check=False, timeout=TEST_HANG_GUARD_SECS)

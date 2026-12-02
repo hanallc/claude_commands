@@ -7,6 +7,7 @@ import json
 import math
 import tempfile
 import unittest
+from collections.abc import Iterator
 from contextlib import redirect_stderr
 from pathlib import Path
 from typing import override
@@ -23,6 +24,7 @@ from scripts.herdr import herdr  # noqa: E402
 from scripts.message import sessions  # noqa: E402
 from scripts.hooks import herdr_tab_title  # noqa: E402
 from scripts.hooks.herdr_tab_title import StopPayload  # noqa: E402
+from scripts.herdr.missing_binary import MISSING_HERDR_BIN
 
 REAL_RETITLE = herdr.Herdr.retitle
 REAL_PANES = herdr.Herdr.panes
@@ -47,7 +49,7 @@ class HerdrTabTitleTests(unittest.TestCase):
         self.enterContext(patch.dict("os.environ", {
             "HOME": str(root / "home"),
             "NOTIFIER_SESSIONS_DIR": str(self.records), "NOTIFIER_STATE_DIR": str(root / "notifier"),
-            "HERDR_BIN": "/nonexistent/herdr",
+            "HERDR_BIN": MISSING_HERDR_BIN,
             "XDG_CONFIG_HOME": str(root / "config"), "XDG_STATE_HOME": str(root / "state"),
             "SHOWRUNNER_" + "UNIT": "", "SHOWRUNNER_" + "UNIT_ID": ""}))
         _ = fixture_member("showrunner", name="fixture-owner")
@@ -193,6 +195,22 @@ class HerdrTabTitleTests(unittest.TestCase):
         self.assertEqual(self.retitled, [("w3:p7", "showrunner-fixer")])
         self.assertEqual(errors.getvalue(), "")
         self.assertEqual((self.staff_file.read_bytes(), self.staff_file.stat().st_mtime_ns), before)
+
+    def test_denied_registry_reports_an_unknown_title_and_leaves_the_pane_unchanged(self) -> None:
+        iterdir = Path.iterdir
+
+        def list_folder(path: Path) -> Iterator[Path]:
+            if path == self.records:
+                raise PermissionError(path)
+            return iterdir(path)
+
+        with (patch.object(Path, "iterdir", new=list_folder), redirect_stderr(io.StringIO()) as errors):
+            self.assertFalse(herdr_tab_title.sync({"session_id": "session-a"},
+                {"HERDR_PANE_ID": "w3:p7", "HERDR_SESSION": "agents"}))
+            with self.assertRaisesRegex(OSError, "session registry unreadable"):
+                _ = herdr_tab_title.current_name("session-a")
+        self.assertEqual(self.retitled, [])
+        self.assertEqual(errors.getvalue(), "herdr title: session registry unreadable for session-a.\n")
 
     def test_delayed_clear_reports_a_missing_row_until_the_native_handoff_finishes(self) -> None:
         unit = self.renamed_unit()

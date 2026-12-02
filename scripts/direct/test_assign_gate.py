@@ -1,16 +1,18 @@
 """Check launch refusal before backend access and verify the actual parent route."""
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import os
 import subprocess
+from typing import cast
 import unittest
 from unittest.mock import patch
 
 from scripts.agents import codex_test_support as codex_fixture
 from scripts.direct import assign_gate
 from scripts.direct.assign_launcher_test_support import ASSIGN, AssignLauncherFixture
-from scripts.production import staff
+from scripts.production import staff, test_holds
 from scripts.production.staff_test_support import fixture_worker
 from scripts.whoami import quota_state
 
@@ -95,15 +97,27 @@ class AssignmentFormsTests(AssignLauncherFixture):
         self.assertEqual(self.native.fixture.world.launches, [])
 
     def test_no_worker_mode_refuses_before_any_run_state(self) -> None:
+        hold_state = self.session_dir.parent / "hold-state"
+        _ = cast(object, self.enterContext(patch.dict(os.environ, {"XDG_STATE_HOME": str(hold_state)})))
         state = self.session_dir / "progress_history_state.json"
         before = state.read_text()
-        with patch.object(quota_state, "no_worker_mode", return_value=True):
-            result = self.launch("implement")
-        self.assertEqual((result.returncode, result.stdout, result.stderr),
-                         (2, "", f"assign.sh: {quota_state.NO_WORKER_START}\n"))
-        self.assertEqual(self.native.fixture.world.launches, [])
-        self.assertEqual(self.turn_starts, 0)
-        self.assertEqual(state.read_text(), before)
+        until = datetime.now(timezone.utc).replace(microsecond=0) + timedelta(hours=1)
+        hold_reason = f'a hold of nate is in force until {until.isoformat()}: "{test_holds.WORKER_HOLD_QUOTE}"; no worker starts'
+        for no_worker_mode, reason in ((True, quota_state.NO_WORKER_START), (False, hold_reason)):
+            with (self.subTest(reason=reason),
+                  patch.object(quota_state, "no_worker_mode", return_value=no_worker_mode)):
+                if not no_worker_mode:
+                    added = test_holds.add_fixture_hold("workers", self.prompt, until)
+                    self.assertEqual(added.returncode, 0, added.stdout + added.stderr)
+                result = self.launch("implement")
+                self.assertEqual((result.returncode, result.stdout, result.stderr), (2, "", f"assign.sh: {reason}\n"))
+                self.assertEqual(self.native.fixture.world.launches, [])
+                self.assertEqual(self.turn_starts, 0)
+                self.assertEqual(state.read_text(), before)
+
+        (hold_state / "holds.json").unlink()
+        _ = self.successful("implement")
+        self.assertEqual(self.turn_starts, 1)
 
 
 if __name__ == '__main__':

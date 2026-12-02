@@ -5,6 +5,11 @@ from dataclasses import dataclass
 from pathlib import Path
 import subprocess
 
+from scripts.lib import conf
+
+
+PROC_DIR = Path("/proc")
+
 
 @dataclass(frozen=True)
 class ProcessCommandText:
@@ -12,12 +17,34 @@ class ProcessCommandText:
     text: str
 
 
-def process_args(pid: int) -> list[str] | ProcessCommandText:
-    """Read the process arguments or the complete ps command text."""
+@dataclass(frozen=True)
+class ProcessArgumentsUnavailable:
+    """The process arguments are unavailable."""
+
+
+@dataclass(frozen=True)
+class ProcessAbsent:
+    """The process check found no process."""
+
+
+def process_args(pid: int) -> list[str] | ProcessCommandText | ProcessArgumentsUnavailable | ProcessAbsent:
+    """Read the process arguments or report absence or failure."""
     if Path("/proc/self").exists():
-        return _proc_args(Path(f"/proc/{pid}"))
-    shown = subprocess.run(["ps", "-p", str(pid), "-o", "args="], capture_output=True, text=True, check=False)
-    return ProcessCommandText(shown.stdout.strip())
+        process = Path(f"/proc/{pid}")
+        parts = _proc_args(process)
+        return parts if any(parts) else _empty_arguments(process)
+    timeout = conf.read("detached_runs").whole("process_check_seconds")
+    try:
+        shown = subprocess.run(["ps", "-p", str(pid), "-o", "args="],
+                               capture_output=True, text=True, check=False, timeout=timeout)
+    except (OSError, UnicodeError, subprocess.SubprocessError):
+        return ProcessArgumentsUnavailable()
+    command = shown.stdout.strip()
+    if shown.returncode == 1 and not command and not shown.stderr.strip():
+        return ProcessAbsent()
+    if shown.returncode or not command or (command.startswith("(") and command.endswith(")")):
+        return ProcessArgumentsUnavailable()
+    return ProcessCommandText(command)
 
 
 def _proc_args(process: Path) -> list[str]:
@@ -27,11 +54,33 @@ def _proc_args(process: Path) -> list[str]:
         return []
 
 
-def runs_command(pid: int, command: Sequence[str]) -> bool:
-    """Match the program name and its arguments against the current process command."""
+_KERNEL_THREAD_FLAG = 0x00200000  # PF_KTHREAD in include/linux/sched.h
+
+
+def _empty_arguments(process: Path) -> ProcessArgumentsUnavailable | ProcessAbsent:
+    """Keep a live user process with empty arguments possibly live.
+
+    The kernel shows empty arguments while an exec is in progress, and Popen returns before the exec ends.
+    A kernel thread has empty arguments for its whole life, so it is never the recorded process.
+    """
+    try:
+        fields = (process / "stat").read_text(errors="replace").rpartition(")")[2].split()
+    except OSError:
+        return ProcessAbsent()
+    # After the command name: field 3 is the state and field 9 is the flags.
+    if len(fields) < 7 or fields[0] in ("Z", "X") or not fields[6].isdecimal() or int(fields[6]) & _KERNEL_THREAD_FLAG:
+        return ProcessAbsent()
+    return ProcessArgumentsUnavailable()
+
+
+def _command_match(pid: int, command: Sequence[str]) -> bool | ProcessArgumentsUnavailable:
     if pid <= 0 or not command:
         return False
     observed = process_args(pid)
+    if isinstance(observed, ProcessAbsent):
+        return False
+    if isinstance(observed, ProcessArgumentsUnavailable):
+        return observed
     separator = " " if isinstance(observed, ProcessCommandText) else "\0"
     parts = observed.text.split(" ") if isinstance(observed, ProcessCommandText) else observed
 
@@ -49,17 +98,29 @@ def runs_command(pid: int, command: Sequence[str]) -> bool:
                for index, part in enumerate(parts) if part)
 
 
+def _possibly_live(match: bool | ProcessArgumentsUnavailable) -> bool:
+    return match is not False
+
+
+def runs_command(pid: int, command: Sequence[str]) -> bool:
+    """Keep the command live when its arguments are unavailable."""
+    return _possibly_live(_command_match(pid, command))
+
+
 @dataclass(frozen=True)
 class ProcessTableUnavailable:
     """This machine has no /proc process table."""
 
 
-def supervisor_records() -> dict[Path, frozenset[int]] | ProcessTableUnavailable:
-    """Map each record that a live supervisor names to the supervisor process IDs."""
-    if not Path("/proc/self").exists():
+def supervisor_records(processes: Path = PROC_DIR) -> dict[Path, frozenset[int]] | ProcessTableUnavailable:
+    """Map each record that a live supervisor names to the supervisor process IDs.
+
+    A test passes a folder of links to its own processes, so the scan reads no other process.
+    """
+    if not (PROC_DIR / "self").exists():
         return ProcessTableUnavailable()
     found: dict[Path, set[int]] = {}
-    for process in Path("/proc").iterdir():
+    for process in processes.iterdir():
         if not process.name.isdecimal():
             continue
         parts = _proc_args(process)
@@ -70,6 +131,11 @@ def supervisor_records() -> dict[Path, frozenset[int]] | ProcessTableUnavailable
     return {path: frozenset(pids) for path, pids in found.items()}
 
 
+def supervisor_match(pid: int, record_path: Path) -> bool | ProcessArgumentsUnavailable:
+    """Match the supervisor and its record when the process arguments are available."""
+    return _command_match(pid, ["detached_runs.py", "supervise", str(record_path.resolve())])
+
+
 def supervises(pid: int, record_path: Path) -> bool:
-    """Match the supervisor command and its record to exclude reused process IDs."""
-    return runs_command(pid, ["detached_runs.py", "supervise", str(record_path.resolve())])
+    """Keep the supervisor live when its arguments are unavailable."""
+    return _possibly_live(supervisor_match(pid, record_path))

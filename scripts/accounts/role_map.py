@@ -11,11 +11,12 @@ import socket
 import subprocess
 import sys
 import tempfile
-from collections.abc import Callable, Generator
-from contextlib import contextmanager, nullcontext
+from collections.abc import Callable, Generator, Mapping
+from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
+from enum import Enum
 from functools import wraps
 from pathlib import Path
 from typing import Literal, NotRequired, ParamSpec, TypeVar, TypedDict, cast
@@ -23,9 +24,12 @@ from typing import Literal, NotRequired, ParamSpec, TypeVar, TypedDict, cast
 from scripts.accounts import worker_names
 from scripts.lib import conf
 from scripts.lib.user_zone import user_zone
+from scripts.whoami.note_file import NumberedAccountLabel, parse_account_label
 
 ROLE_MAP_HOST = "natedev"
-Role = Literal["showrunners", "units", "workers"]
+ClaudeGroup = Literal["units", "showrunners", "producers"]
+CLAUDE_GROUPS: tuple[ClaudeGroup, ...] = ("units", "showrunners", "producers")
+Role = ClaudeGroup | Literal["workers"]
 
 
 @dataclass(frozen=True)
@@ -48,6 +52,8 @@ class StoredGroupSelection(TypedDict):
     window: Literal["weekly", "five_hour", "unknown"]
     reset: NotRequired[str]
     why: NotRequired[str]
+    at: NotRequired[str]
+    source_account: NotRequired[str]
 
 
 def selection_reason(selection: StoredGroupSelection) -> TransitionReason:
@@ -59,6 +65,12 @@ def selection_reason(selection: StoredGroupSelection) -> TransitionReason:
 class StoredGroupSelections(TypedDict, total=False):
     units: str | StoredGroupSelection
     showrunners: str | StoredGroupSelection
+    producers: str | StoredGroupSelection
+
+
+def effective_claude_group(groups: Mapping[str, object], group: ClaudeGroup) -> ClaudeGroup:
+    """Use the showrunners account until producers have their own selection."""
+    return "showrunners" if group == "producers" and "producers" not in groups else group
 
 
 @dataclass(frozen=True)
@@ -153,6 +165,10 @@ class RoleMapUnavailable(ValueError):
     """Neither the authority nor a valid saved map can be read."""
 
 
+class RoleMapAnomaly(ValueError):
+    """The role map contains recoverable invalid data."""
+
+
 class RoleAccountUnavailable(ValueError):
     """A role has no account that can launch on this machine."""
 
@@ -195,6 +211,7 @@ class RoleHistoryEntry(TypedDict):
     cause: NotRequired[Literal["by hand", "refusal", "auto", "credits off"]]
     window: NotRequired[Literal["weekly", "five_hour", "unknown"]]
     reset: NotRequired[str]
+    source_account: NotRequired[str]
 
 
 def _change_document(change: RoleMapChange | WorkersClaudeRouteChange) -> RoleChangeDocument | dict[str, str]:
@@ -221,9 +238,15 @@ class MapReadRefused:
     reason: str
 
 
+@dataclass(frozen=True)
+class NoLocalAccountsState:
+    """The command has no cached read of the local account file."""
+
+
 @dataclass
 class CommandRoleMap:
     value: RoleMap | MapNotRead | MapReadRefused
+    local_state: worker_names.AccountsState | NoLocalAccountsState = NoLocalAccountsState()
 
 
 @dataclass(frozen=True)
@@ -287,6 +310,11 @@ def role_map_cache_file() -> Path:
     return groups_file().with_name("role_map_cache.json")
 
 
+def completion_plan_file() -> Path:
+    """The groups that the natedev refusal pass permits other machines to complete."""
+    return groups_file().with_name("completion_plan.json")
+
+
 @dataclass(frozen=True)
 class LoginHome:
     path: Path
@@ -322,12 +350,45 @@ class RemoteCommandRefused(OSError):
     """The host ran the command and supplied its refusal for the caller to report."""
 
 
-def ssh_role_map(arguments: tuple[str, ...], *, machine: str = ROLE_MAP_HOST) -> str:
-    """Only transport boundary; callers never invoke remote account launches."""
-    account_config = conf.read('accounts')
+@dataclass(frozen=True)
+class RequestChannelLease:
+    """Keep the SSH input open until the command exits or reaches this limit."""
+
+    seconds: float
+
+
+class NoRequestChannelLease(Enum):
+    INHERIT_STDIN = "use the caller's stdin"
+
+
+class _StdinOverride(TypedDict, total=False):
+    stdin: int
+
+
+def ssh_role_map(arguments: tuple[str, ...], *, machine: str = ROLE_MAP_HOST,
+                 lease: RequestChannelLease | NoRequestChannelLease = NoRequestChannelLease.INHERIT_STDIN) -> str:
+    """Run an Accounts command on the other machine."""
+    configured = timeout = float(conf.read("accounts").whole("role_map_timeout_seconds"))
     command = "~/.claude/scripts/lib/py ~/.claude/scripts/accounts/accounts.py " + shlex.join(arguments)
-    result = subprocess.run(("ssh", "-o", "BatchMode=yes",
-                             machine, command), capture_output=True, text=True, timeout=account_config.whole("role_map_timeout_seconds"))
+    ssh = ("ssh", "-o", "BatchMode=yes")
+    stdin: _StdinOverride = {}
+    with ExitStack() as channel:
+        if isinstance(lease, RequestChannelLease):
+            receive, send = os.pipe()
+            _ = channel.callback(os.close, receive)
+            _ = channel.callback(os.close, send)
+            stdin["stdin"] = receive
+            ssh = (*ssh, "-T", "-S", "none")
+            timeout = min(timeout, lease.seconds)
+        # run kills and reaps SSH on timeout before the caller can release its claims.
+        try:
+            result = subprocess.run((*ssh, machine, command), capture_output=True, text=True, timeout=timeout, **stdin)
+        except subprocess.TimeoutExpired:
+            if timeout == configured:
+                from scripts.lib import limit_stops
+                limit_stops.record(limit_stops.ConfigLimit("accounts", "role_map_timeout_seconds"), configured,
+                                   f"accounts {arguments[0] if arguments else 'command'} on {machine}")
+            raise
     if result.returncode:
         message = next((line.strip() for line in reversed(result.stderr.splitlines()) if line.strip()),
                        "remote role map command failed")
@@ -344,9 +405,20 @@ def _object(path: Path) -> dict[str, object]:
     return cast(dict[str, object], value)
 
 
-def _groups(raw: dict[str, object]) -> StoredGroupSelections:
+def _report_anomaly(message: str) -> None:
+    print(f"accounts: anomaly: {message}", file=sys.stderr)
+
+
+def _refuse_anomaly(message: str) -> None:
+    raise RoleMapAnomaly(message)
+
+
+def _groups(
+    raw: dict[str, object],
+    report_anomaly: Callable[[str], None] = _report_anomaly,
+) -> StoredGroupSelections:
     groups = StoredGroupSelections()
-    for group in ("units", "showrunners"):
+    for group in CLAUDE_GROUPS:
         if group not in raw:
             continue
         value = raw[group]
@@ -363,32 +435,37 @@ def _groups(raw: dict[str, object]) -> StoredGroupSelections:
         if (not isinstance(fields.get("move_id"), str) or not fields["move_id"]
                 or fields.get("cause") not in ("by hand", "refusal", "auto")
                 or fields.get("window") not in ("weekly", "five_hour", "unknown")):
-            print(f"accounts: anomaly: invalid {group} transition metadata", file=sys.stderr)
+            report_anomaly(f"invalid {group} transition metadata")
             groups[group] = cast(str, fields["label"])
             continue
         selected = StoredGroupSelection(label=cast(str, fields["label"]), move_id=cast(str, fields["move_id"]),
             cause=cast(Literal["by hand", "refusal", "auto"], fields["cause"]),
             window=cast(Literal["weekly", "five_hour", "unknown"], fields["window"]))
-        if "reset" in fields:
+        for key in ("reset", "at"):
+            if key not in fields:
+                continue
             try:
-                reset = fields["reset"]
-                if not isinstance(reset, str) or datetime.fromisoformat(reset).tzinfo is None:
+                stamp = fields[key]
+                if not isinstance(stamp, str) or datetime.fromisoformat(stamp).tzinfo is None:
                     raise ValueError
             except ValueError:
-                print(f"accounts: anomaly: invalid {group} reset", file=sys.stderr)
+                report_anomaly(f"invalid {group} {key}")
             else:
-                selected["reset"] = reset
+                selected[key] = stamp
         if "why" in fields:
             why = fields["why"]
             if isinstance(why, str):
                 selected["why"] = why
             else:
-                print(f"accounts: anomaly: invalid {group} reason", file=sys.stderr)
+                report_anomaly(f"invalid {group} reason")
+        source = _numbered_source(fields.get("source_account"), group)
+        if isinstance(source, NumberedAccountLabel):
+            selected["source_account"] = source.label
         groups[group] = selected
     return groups
 
 
-def decode_role_map(text: str) -> RoleMap:
+def _decode_role_map(text: str, report_anomaly: Callable[[str], None]) -> RoleMap:
     value = cast(object, json.loads(text))
     if not isinstance(value, dict):
         raise ValueError("role map must contain an object")
@@ -399,8 +476,19 @@ def decode_role_map(text: str) -> RoleMap:
     upcoming = fields.get("upcoming_moves", [])
     if not isinstance(upcoming, list) or not all(isinstance(line, str) for line in cast(list[object], upcoming)):
         raise ValueError("invalid upcoming moves")
-    return RoleMap(_groups(cast(dict[str, object], groups)), workers, _workers_claude_account(fields),
+    return RoleMap(_groups(cast(dict[str, object], groups), report_anomaly),
+                   workers, _workers_claude_account(fields),
                    upcoming_moves=tuple(cast(list[str], upcoming)))
+
+
+def decode_role_map(text: str) -> RoleMap:
+    """Decode the role map and report recoverable anomalies."""
+    return _decode_role_map(text, _report_anomaly)
+
+
+def decode_role_map_strict(text: str) -> RoleMap:
+    """Refuse a supplied role map if it contains an anomaly."""
+    return _decode_role_map(text, _refuse_anomaly)
 
 
 def _map_document(value: RoleMap) -> RoleMapDocument:
@@ -423,7 +511,7 @@ def _local_role_map() -> RoleMap:
     except FileNotFoundError:
         groups = StoredGroupSelections()
     try:
-        values = worker_names.configuration(_object(worker_names.accounts_config_file()))
+        values = worker_names.configuration(worker_names.read_accounts_document())
     except FileNotFoundError:
         values = {}
     workers = values.get("workers", "")
@@ -455,16 +543,22 @@ def _cached_role_map() -> tuple[RoleMap, datetime]:
     return decode_role_map(json.dumps(saved["map"])), stamp
 
 
-def read_role_map() -> RoleMap:
-    scope = _command_map.get()
-    if isinstance(scope, CommandRoleMap) and isinstance(scope.value, RoleMap):
-        return scope.value
-    if isinstance(scope, CommandRoleMap) and isinstance(scope.value, MapReadRefused):
-        raise RoleMapUnavailable(scope.value.reason)
+def read_role_map(*, fresh: bool = False) -> RoleMap:
+    scope = MapNotRead() if fresh else _command_map.get()
+    local_state: worker_names.AccountsState | NoLocalAccountsState = NoLocalAccountsState()
     try:
+        if isinstance(scope, CommandRoleMap):
+            if not isinstance(scope.local_state, NoLocalAccountsState) and scope.local_state != worker_names.accounts_state():
+                scope.value = MapNotRead()
+            if isinstance(scope.value, RoleMap):
+                return scope.value
+            if isinstance(scope.value, MapReadRefused):
+                raise RoleMapUnavailable(scope.value.reason)
         if is_role_map_host():
+            if isinstance(scope, CommandRoleMap):
+                local_state = worker_names.accounts_state()
             result = _local_role_map()
-        elif isinstance(_role_map_source.get(), StoredRoleMap):
+        elif not fresh and isinstance(_role_map_source.get(), StoredRoleMap):
             result, stamp = _cached_role_map()
             result = replace(result, provenance=ExplicitStoredRoleMap(stamp))
             _map_observer.get()(result.provenance)
@@ -481,12 +575,16 @@ def read_role_map() -> RoleMap:
                 saved_map = CachedRoleMap(at=datetime.now(timezone.utc).isoformat(),
                     map=_map_document(result))
                 _atomic_write(role_map_cache_file(), json.dumps(saved_map) + "\n")
+    except RoleMapUnavailable:
+        raise
     except (OSError, ValueError, KeyError) as error:
         reason = f"accounts: cannot read role map from {ROLE_MAP_HOST}; no usable map"
         if isinstance(scope, CommandRoleMap):
+            scope.local_state = local_state
             scope.value = MapReadRefused(reason)
         raise RoleMapUnavailable(reason) from error
     if isinstance(scope, CommandRoleMap):
+        scope.local_state = local_state
         scope.value = result
     return result
 
@@ -535,7 +633,7 @@ def decode_role_map_change(text: str) -> RoleMapChange | WorkersClaudeRouteChang
             raise ValueError("Claude workers route needs an end time")
         return WorkersClaudeRouteChange(NamedWorkersClaudeAccount(cast(str, label), datetime.fromisoformat(cast(str, until))) if label
             else DEFAULT_WORKERS_CLAUDE_ACCOUNT, cast(str, why), cast(str, at))
-    if role not in ("units", "showrunners", "workers") or not all(isinstance(item, str) for item in (label, why, at)):
+    if role not in ("units", "showrunners", "producers", "workers") or not all(isinstance(item, str) for item in (label, why, at)):
         raise ValueError("invalid role change")
     move_id, reset = fields.get("move_id", ""), fields.get("reset", "")
     cause, window = fields.get("cause", "by hand"), fields.get("window", "unknown")
@@ -565,7 +663,62 @@ def _groups_lock() -> Generator[None]:
             fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
-def _role_history_entry(change: RoleMapChange) -> RoleHistoryEntry:
+@dataclass(frozen=True)
+class UnrecordedSelectionSource:
+    """No numbered source account is available for the selection."""
+
+
+SelectionSource = NumberedAccountLabel | UnrecordedSelectionSource
+LegacyGroupSourceResolver = Callable[[ClaudeGroup, str], SelectionSource]
+
+
+def _no_legacy_group_source(_group: ClaudeGroup, _label: str) -> UnrecordedSelectionSource:
+    return UnrecordedSelectionSource()
+
+
+def _numbered_source(value: object, role: Role) -> SelectionSource:
+    if isinstance(value, str):
+        source = parse_account_label(value)
+        if isinstance(source, NumberedAccountLabel) and source.tool == ("codex" if role == "workers" else "claude"):
+            return source
+    return UnrecordedSelectionSource()
+
+
+def _selected_source(
+    values: Mapping[str, object], role: Role, resolve_legacy_group_source: LegacyGroupSourceResolver,
+) -> SelectionSource:
+    key = role if role == "workers" else effective_claude_group(values, role)
+    previous = values.get(key)
+    if isinstance(previous, dict):
+        previous = cast(dict[str, object], previous).get("label")
+    if key != "workers" and isinstance(previous, str) and previous in ("default", "~/.claude"):
+        return resolve_legacy_group_source(key, previous)
+    return _numbered_source(previous, role)
+
+
+def named_move_source(role: Role, cause: str, reason: str) -> SelectionSource:
+    """Read the source account named in a move reason."""
+    if cause == "refusal":
+        label, separator, _ = reason.partition(" refused: ")
+    elif cause == "auto":
+        label, separator, _ = reason.partition(" at ")
+    else:
+        return UnrecordedSelectionSource()
+    return _numbered_source(label, role) if separator else UnrecordedSelectionSource()
+
+
+def _stored_group_selection(change: RoleMapChange, source: SelectionSource) -> StoredGroupSelection:
+    assert change.cause != "credits off"
+    selection = StoredGroupSelection(label=change.label, move_id=change.move_id,
+        cause=change.cause, window=change.window, why=change.why, at=change.at)
+    if change.reset:
+        selection["reset"] = change.reset
+    if isinstance(source, NumberedAccountLabel):
+        selection["source_account"] = source.label
+    return selection
+
+
+def _role_history_entry(change: RoleMapChange, source: SelectionSource) -> RoleHistoryEntry:
     row = RoleHistoryEntry(at=change.at, label=change.label, why=change.why)
     if change.role == "workers":
         row["role"] = "workers"
@@ -578,6 +731,8 @@ def _role_history_entry(change: RoleMapChange) -> RoleHistoryEntry:
     row["window"] = change.window
     if change.reset:
         row["reset"] = change.reset
+    if isinstance(source, NumberedAccountLabel):
+        row["source_account"] = source.label
     return row
 
 
@@ -588,37 +743,39 @@ def _recover_locked_role_history(history: Path) -> None:
             _ = worker_names.migrate_locked_journal(source, history)
 
 
-def write_role_map(change: RoleMapChange | WorkersClaudeRouteChange) -> None:
+def write_role_map(
+    change: RoleMapChange | WorkersClaudeRouteChange, *,
+    resolve_legacy_group_source: LegacyGroupSourceResolver = _no_legacy_group_source,
+) -> None:
     change = decode_role_map_change(json.dumps(_change_document(change)))
     if isinstance(change, WorkersClaudeRouteChange):
         _write_workers_claude_route(change)
         return
+    source = named_move_source(change.role, change.cause, change.why)
     if not is_role_map_host():
         try:
             _ = ssh_role_map(("role-map-write", json.dumps(_change_document(change), sort_keys=True)))
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             raise RoleMapWriteRefused(f"accounts: {ROLE_MAP_HOST} refused {change.role} → {change.label}") from error
     else:
-        path = worker_names.accounts_config_file() if change.role == "workers" else groups_file()
         history = groups_file().with_name("roles.jsonl")
         try:
-            with _groups_lock(), worker_names.roles_lock():
+            with _groups_lock(), worker_names.roles_lock() as state:
+                path = state.file if change.role == "workers" else groups_file()
                 try:
-                    previous = path.read_text(encoding="utf-8") if path.exists() else ""
+                    previous = path.read_text(encoding="utf-8") if path.exists() else None
                     values = _object(path) if previous else {}
                     _recover_locked_role_history(history)
                     size = history.stat().st_size if history.exists() else -1
                     if change.role == "workers":
                         values = worker_names.configuration(values)
+                    if isinstance(source, UnrecordedSelectionSource):
+                        source = _selected_source(values, change.role, resolve_legacy_group_source)
+                    if change.role == "workers":
                         values["workers"] = change.label
                     else:
-                        assert change.cause != "credits off"
-                        selection = StoredGroupSelection(label=change.label, move_id=change.move_id,
-                            cause=change.cause, window=change.window, why=change.why)
-                        if change.reset:
-                            selection["reset"] = change.reset
-                        values[change.role] = selection
-                    row = _role_history_entry(change)
+                        values[change.role] = _stored_group_selection(change, source)
+                    row = _role_history_entry(change, source)
                     try:
                         _atomic_write(path, json.dumps(values, sort_keys=True) + "\n")
                         history.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -627,7 +784,7 @@ def write_role_map(change: RoleMapChange | WorkersClaudeRouteChange) -> None:
                             fcntl.flock(output.fileno(), fcntl.LOCK_EX)
                             append_journal_line(output.fileno(), json.dumps(row, sort_keys=True), valid_row=lambda _row: True)
                     except OSError:
-                        if previous:
+                        if previous is not None:
                             _atomic_write(path, previous)
                         else:
                             path.unlink(missing_ok=True)
@@ -648,12 +805,7 @@ def write_role_map(change: RoleMapChange | WorkersClaudeRouteChange) -> None:
         if change.role == "workers":
             workers = change.label
         else:
-            assert change.cause != "credits off"
-            selected = StoredGroupSelection(label=change.label, move_id=change.move_id,
-                cause=change.cause, window=change.window, why=change.why)
-            if change.reset:
-                selected["reset"] = change.reset
-            groups[change.role] = selected
+            groups[change.role] = _stored_group_selection(change, source)
         scope.value = RoleMap(groups, workers, scope.value.workers_claude)
 
 
@@ -663,14 +815,17 @@ def _write_workers_claude_route(change: WorkersClaudeRouteChange) -> None:
         if not is_role_map_host():
             _ = ssh_role_map(("role-map-write", json.dumps(_change_document(change), sort_keys=True)))
         else:
-            with _groups_lock(), worker_names.roles_lock():
-                path = worker_names.accounts_config_file()
-                values = worker_names.configuration(_object(path)) if path.exists() else {}
+            with _groups_lock(), worker_names.roles_lock() as state:
+                path = state.file
+                stored = _object(path) if path.exists() else {}
+                values = worker_names.configuration(stored)
                 if isinstance(change.account, NamedWorkersClaudeAccount):
                     values["workers_claude"] = {"label": change.account.label, "until": change.account.until.isoformat()}
                 else:
                     _ = values.pop("workers_claude", None)
-                _atomic_write(path, json.dumps(values, sort_keys=True) + "\n")
+                # A refusal can ask for the route it already has; the file then keeps its bytes and time.
+                if values != stored:
+                    _atomic_write(path, json.dumps(values, sort_keys=True) + "\n")
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         raise RoleMapWriteRefused(f"accounts: could not write Claude workers route on {ROLE_MAP_HOST}") from error
     scope = _command_map.get()
@@ -683,8 +838,8 @@ def append_journal_line(descriptor: int, document: str, *, valid_row: Callable[[
     flags = fcntl.fcntl(descriptor, fcntl.F_GETFL)
     _ = fcntl.fcntl(descriptor, fcntl.F_SETFL, flags | os.O_APPEND)
     data = (document + "\n").encode("utf-8")
-    # Remove an interrupted final append before adding a new independent row.
     size = os.lseek(descriptor, 0, os.SEEK_END)
+    torn = b""
     if size:
         tail = os.pread(descriptor, size, 0)
         if not tail.endswith(b"\n"):
@@ -693,9 +848,22 @@ def append_journal_line(descriptor: int, document: str, *, valid_row: Callable[[
                 if not valid_row(cast(object, json.loads(final))):
                     raise ValueError("invalid journal row")
             except (ValueError, UnicodeError):
-                os.ftruncate(descriptor, size - len(final))
+                torn = final
             else:
-                _ = os.write(descriptor, b"\n")
+                data = b"\n" + data
+    start = size - len(torn)
+    if torn:
+        os.ftruncate(descriptor, start)
+    try:
+        _write_journal_bytes(descriptor, data)
+    except OSError:
+        os.ftruncate(descriptor, start)
+        if torn:
+            _write_journal_bytes(descriptor, torn)
+        raise
+
+
+def _write_journal_bytes(descriptor: int, data: bytes) -> None:
     while data:
         count = os.write(descriptor, data)
         if count <= 0:
@@ -746,7 +914,7 @@ def _read_recorded_auto_moves(path: Path) -> RecordedAutoMoves | UnreadableAutoM
                 continue
             fields = cast(dict[str, object], raw)
             why = fields.get("why")
-            if (fields.get("cause") == "auto" and fields.get("group") in ("units", "showrunners")
+            if (fields.get("cause") == "auto" and fields.get("group") in CLAUDE_GROUPS
                     and isinstance(why, str) and why.startswith("auto: ")):
                 consumed.add(why.removeprefix("auto: "))
     except ValueError as error:
@@ -758,7 +926,7 @@ def _read_recorded_auto_moves(path: Path) -> RecordedAutoMoves | UnreadableAutoM
 @dataclass(frozen=True)
 class AutoMoveTarget:
     entry_id: str
-    group: Literal["units", "showrunners"]
+    group: ClaudeGroup
     label: str
 
 
@@ -780,15 +948,19 @@ def repair_selected_auto_moves(entries: tuple[AutoMoveTarget, ...], now: datetim
             consumed = set(recorded.entry_ids)
             missing: list[RoleHistoryEntry] = []
             for entry in entries:
-                selected = selections.get("units") if entry.group == "units" else selections.get("showrunners")
+                if entry.group == "producers":
+                    selected = selections.get("producers")
+                else:
+                    selected = selections.get("units") if entry.group == "units" else selections.get("showrunners")
                 if (selected is None or isinstance(selected, str) or selected["cause"] != "auto"
                         or selected.get("why") != "auto: " + entry.entry_id
                         or selected["label"] != entry.label):
                     continue
                 if entry.entry_id not in consumed:
-                    missing.append(_role_history_entry(RoleMapChange(entry.group, selected["label"],
-                        "auto: " + entry.entry_id, now.isoformat(), selected["move_id"], "auto",
-                        selected["window"], selected.get("reset", ""))))
+                    change = RoleMapChange(entry.group, selected["label"], "auto: " + entry.entry_id,
+                        selected.get("at", now.isoformat()), selected["move_id"], "auto",
+                        selected["window"], selected.get("reset", ""))
+                    missing.append(_role_history_entry(change, _numbered_source(selected.get("source_account"), entry.group)))
                 consumed.add(entry.entry_id)
             if missing and not dry_run:
                 descriptor = os.open(history, os.O_RDWR | os.O_APPEND | os.O_CREAT, 0o600)

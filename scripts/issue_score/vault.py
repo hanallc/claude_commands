@@ -13,6 +13,7 @@ from urllib.parse import unquote, urlsplit
 from scripts.feature_log import feature_log
 from scripts.lib import conf
 from scripts.lib.conf import UseConfiguredValue
+from scripts.production.production_doc import Refusal
 
 from scripts.issue_score.questions import body_character_limit, GOAL_LABELS, IssueState, PROJECT_ABOUT, StyleState
 
@@ -257,9 +258,20 @@ def _finding_count(document: VaultDocument) -> int:
 
 
 def project_rule_roots(project: str) -> tuple[Path, ...]:
-    """Reuse the feature log's repository and member-crate checkout registry."""
-    return tuple(root for name, spec in feature_log.PROJECTS.items()
-                 if project == name or project in spec.crates for root in spec.checkouts)
+    """Reuse the feature log's repository and member-crate checkout registry.
+
+    A showrunner checkout that this machine cannot read is left out, the same as a missing folder.
+    """
+    roots: list[Path] = []
+    for name, spec in feature_log.PROJECTS.items():
+        if project != name and project not in spec.crates:
+            continue
+        for source in spec.checkouts:
+            try:
+                roots.append(feature_log.checkout_folder(source))
+            except (OSError, Refusal):
+                continue
+    return tuple(roots)
 
 
 def _rule_summary(reference: str, rules_dirs: tuple[Path, ...]) -> RuleSummary | MissingStyleRule:

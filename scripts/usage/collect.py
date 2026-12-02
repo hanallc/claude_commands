@@ -26,7 +26,10 @@ from datetime import datetime, timezone
 from enum import Enum
 from fnmatch import fnmatchcase
 from pathlib import Path
-from typing import Literal, cast, override
+from typing import TYPE_CHECKING, Literal, cast, override
+
+if TYPE_CHECKING:
+    from scripts.usage.outcomes import ProductionScope
 
 from scripts.lib import unit_runs
 from scripts.lib.transcripts import open_transcript, uncompressed_path
@@ -1630,10 +1633,11 @@ class CommandLine(argparse.Namespace):
     baseline_readings: Path
     account_roles: Path
     claude_repo: Path
-    production_docs: Path
+    production_docs: ProductionScope
     durability: LedgerDurability
 
-    def __init__(self, readings: Path, baseline_readings: Path, account_roles: Path, claude_repo: Path, production_docs: Path) -> None:
+    def __init__(self, readings: Path, baseline_readings: Path, account_roles: Path, claude_repo: Path,
+                 production_docs: ProductionScope) -> None:
         super().__init__()
         self.db = store_path()
         self.machine = "natedev"
@@ -1659,7 +1663,9 @@ def watch_waste(args: CommandLine) -> None:
     `waste_watch: <reason>` stderr line in place of the watch's own stderr.
     """
     script = os.environ.get("USAGE_WASTE_WATCH_SCRIPT") or str(Path(__file__).with_name("waste_watch.py"))
-    command = [str(Path(__file__).resolve().parents[1] / "lib/py"), script, "--db", str(args.db), "--production-docs", str(args.production_docs)]
+    command = [str(Path(__file__).resolve().parents[1] / "lib/py"), script, "--db", str(args.db)]
+    if isinstance(args.production_docs, Path):
+        command.extend(("--production-docs", str(args.production_docs)))
     try:
         result = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, text=True,
                                 timeout=WASTE_WATCH_TIMEOUT_SECONDS, check=False)

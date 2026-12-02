@@ -3,25 +3,22 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from dataclasses import replace
-import io
 import json
 import os
-import subprocess
-from contextlib import redirect_stdout
 from pathlib import Path
+from uuid import UUID
 from unittest.mock import patch
 
-from scripts.production.add_unit_test_support import AddUnitTestCase, configure_test_zone
+from scripts.production.add_unit_test_support import AddUnitTestCase, configure_test_zone, fixture_claude_pane_launch
 from scripts.production import add_unit
 from scripts.herdr import herdr
 from scripts.production import unit_lookup
 from scripts.message import sessions
-from scripts.agents import shutdown
-from scripts.production import unit_lookup as script_unit_lookup
-from scripts.lib import atomic_file
+from scripts.lib import atomic_file, build_folders
 from scripts.production.production_doc import Refusal, read_production
 from scripts.production import staff, unit_config
 from scripts.production.staff_test_support import unit_membership
+from scripts.worktree import worktree_records, worktrees
 
 
 def setUpModule() -> None:
@@ -30,11 +27,11 @@ def setUpModule() -> None:
 
 class AddUnitRerunTests(AddUnitTestCase):
     def dead_pending_resume(self) -> tuple[add_unit.RequestedUnitLaunch, Path]:
-        worktree = self.root / "project-alpha"
+        worktree = self.unit_tree("alpha")
         owner = self.prepare_restored_worktree("alpha", worktree)
         request = add_unit.RequestedUnitLaunch(
             production=read_production(self.production_name), requested_name="alpha", unit="alpha",
-            branch="build-followups-alpha", worktree=worktree,
+            branch="alpha-worktree", worktree=worktree,
             plan=add_unit.PlanGiven(Path("docs/plans/given.md")),
             port=add_unit.OmittedCell(),
             session=add_unit.ResumedSession(owner.current_session, worktree), timeout=5,
@@ -48,21 +45,6 @@ class AddUnitRerunTests(AddUnitTestCase):
             "launched_at": datetime.now(timezone.utc).isoformat(),
         }) + "\n")
         return request, pending
-
-    def test_resume_check_keeps_dead_pending_opening_without_a_recorded_model(self) -> None:
-        request, pending = self.dead_pending_resume()
-        assert isinstance(request.session, add_unit.ResumedSession)
-        before = pending.read_bytes(), pending.stat().st_mtime_ns
-        state = self.staff.staff_file.read_bytes(), self.repository_state()
-        with (patch.object(sessions, "session_liveness", return_value=sessions.SessionNotLive()),
-              patch.object(unit_lookup, "labeled_session", return_value=None)):
-            checked = self.cli("alpha", "--plan", "docs/plans/given.md", "--resume",
-                               request.session.session_id, "--cwd", str(request.worktree), "--check")
-        self.assertEqual(checked.returncode, 0, checked.stdout + checked.stderr)
-        self.assertTrue(pending.exists(), "--check removed the dead pending opening")
-        self.assertEqual((pending.read_bytes(), pending.stat().st_mtime_ns), before)
-        self.assertEqual((self.staff.staff_file.read_bytes(), self.repository_state()), state)
-        self.assertFalse(any(command[2:4] == ["agent", "start"] for command in self.herdr_calls()))
 
     def test_dead_pending_resume_does_not_bypass_the_recorded_worktree(self) -> None:
         request, pending = self.dead_pending_resume()
@@ -80,7 +62,7 @@ class AddUnitRerunTests(AddUnitTestCase):
         with (patch.object(sessions, "session_liveness", return_value=sessions.SessionNotLive()),
               patch.object(unit_lookup, "labeled_session", return_value=None)):
             checked = self.cli("alpha", "--plan", "docs/plans/given.md", "--resume",
-                               request.session.session_id, "--cwd", str(wrong), "--check")
+                               request.session.session_id, "--cwd", str(wrong))
         self.assertEqual(checked.returncode, 2, checked.stdout + checked.stderr)
         self.assertIn("its staff row names", checked.stderr)
         self.assertEqual(pending.read_bytes(), before)
@@ -127,7 +109,7 @@ class AddUnitRerunTests(AddUnitTestCase):
         with patch.object(add_unit, "commit_unit", side_effect=interrupted):
             stopped = self.cli("alpha", "--brief", "Keep the committed brief in the unit worktree.")
         self.assertEqual(stopped.returncode, 1, stopped.stdout + stopped.stderr)
-        worktree = self.root / "project-alpha"
+        worktree = self.unit_tree("alpha")
         config = unit_config.read(worktree)
         assert isinstance(config, unit_config.UnitConfig)
         assert isinstance(config.plan, unit_config.PlanFile)
@@ -139,12 +121,77 @@ class AddUnitRerunTests(AddUnitTestCase):
         row = next(row for row in staff.find(kind="unit") if row.name == "alpha")
         before = (self.staff.staff_file.read_bytes(), self.doc.read_bytes(), (worktree / ".unit.toml").read_bytes(),
                   self.git("-C", str(worktree), "rev-parse", "HEAD"))
-        starts = sum(command[2:4] == ["agent", "start"] for command in self.herdr_calls())
+        starts = sum(fixture_claude_pane_launch(command) for command in self.herdr_calls())
         _ = self.successful("alpha", "--brief", "Keep the committed brief in the unit worktree.")
         self.assertEqual((self.staff.staff_file.read_bytes(), self.doc.read_bytes(), (worktree / ".unit.toml").read_bytes(),
                           self.git("-C", str(worktree), "rev-parse", "HEAD")), before)
         self.assertEqual(staff.by_id(row.id), row)
-        self.assertEqual(sum(command[2:4] == ["agent", "start"] for command in self.herdr_calls()), starts)
+        self.assertEqual(sum(fixture_claude_pane_launch(command) for command in self.herdr_calls()), starts)
+
+    def test_retry_finishes_a_registered_unit_checkout(self) -> None:
+        arguments = ("alpha", "--plan", "docs/plans/given.md")
+        with patch.object(worktrees, "ensure_target_link", side_effect=OSError("output setup stopped")):
+            stopped = self.cli(*arguments)
+        self.assertEqual(stopped.returncode, 1, stopped.stdout + stopped.stderr)
+        self.assertIn("output setup stopped", stopped.stderr)
+        tree = self.unit_tree("alpha")
+        inode = tree.stat().st_ino
+        with patch.dict(os.environ, self.env):
+            record_path = worktree_records.record_file(tree)
+            pending = worktree_records.read_record(record_path)
+        self.assertIs(pending.stage, worktree_records.MakeStage.MAKING)
+        self.assertFalse((tree / "target").is_symlink())
+
+        _ = self.successful(*arguments)
+
+        self.assertEqual(worktree_records.read_record(record_path), replace(pending, stage=worktree_records.MakeStage.DONE))
+        self.assertEqual(tree.stat().st_ino, inode)
+        self.assertIsInstance(pending.layout, worktree_records.RecordedWorktreeOutput)
+        assert isinstance(pending.layout, worktree_records.RecordedWorktreeOutput)
+        self.assertEqual((tree / "target").readlink(), pending.layout.output)
+
+    def test_retry_finishes_an_empty_pending_unit_checkout(self) -> None:
+        tree = self.unit_tree("alpha")
+        arguments = ("alpha", "--plan", "docs/plans/given.md")
+
+        def stop_before_git(request: build_folders.LinkedEditableRepository) -> None:
+            self.assertEqual(request.path, tree)
+            tree.mkdir(parents=True)
+            raise OSError("checkout stopped before Git")
+
+        with patch.object(build_folders, "create_build_folder", side_effect=stop_before_git):
+            stopped = self.cli(*arguments)
+        self.assertEqual(stopped.returncode, 1, stopped.stderr)
+        self.assertIn("checkout stopped before Git", stopped.stderr)
+        inode = tree.stat().st_ino
+        with patch.dict(os.environ, self.env):
+            record_path = worktree_records.record_file(tree)
+        self.assertIs(worktree_records.read_record(record_path).stage, worktree_records.MakeStage.MAKING)
+        self.assertEqual(list(tree.iterdir()), [])
+
+        _ = self.successful(*arguments)
+
+        self.assertEqual(tree.stat().st_ino, inode)
+        self.assertIs(worktree_records.read_record(record_path).stage, worktree_records.MakeStage.DONE)
+        self.assertIn("/unit:direct", self.opening_prompt())
+
+    def test_launch_refreshes_the_record_of_an_existing_unit_checkout(self) -> None:
+        tree = self.unit_tree("alpha")
+        branch = "alpha-worktree"
+        _ = self.git("worktree", "add", "-b", branch, str(tree), "build-followups")
+        base = self.git("rev-parse", branch)
+        legacy = worktrees.new_record(tree, branch, self.checkout, base, "old-owner", "")
+        with patch.dict(os.environ, self.env):
+            worktrees.write_record(legacy)
+            record_path = worktree_records.record_file(tree)
+            expected = worktrees.output_record("origin", "alpha", "worktree")
+
+        _ = self.successful("alpha", "--plan", "docs/plans/given.md")
+
+        self.assertEqual(worktree_records.read_record(record_path),
+                         replace(legacy, owner="alpha", merge_branch="build-followups", layout=expected))
+        self.assertEqual((tree / "target").readlink(), expected.output)
+        self.assertIn("/unit:direct", self.opening_prompt())
 
     def test_retry_after_config_publication_reuses_the_row_file_and_launch(self) -> None:
         publish = unit_config.write
@@ -159,9 +206,9 @@ class AddUnitRerunTests(AddUnitTestCase):
             stopped = self.cli(*arguments)
         self.assertEqual(stopped.returncode, 1, stopped.stdout + stopped.stderr)
         self.assertEqual(staff.find(kind="unit"), [])
-        path = self.root / "project-alpha/.unit.toml"
+        path = self.unit_tree("alpha") / ".unit.toml"
         before = path.read_bytes(), path.stat().st_mtime_ns
-        self.assertFalse(any(command[2:4] == ["agent", "start"] for command in self.herdr_calls()))
+        self.assertFalse(any(fixture_claude_pane_launch(command) for command in self.herdr_calls()))
         submitted: list[str] = []
 
         def submit(client: herdr.Herdr, pane: str, opening: herdr.OpeningPrompt,
@@ -186,40 +233,7 @@ class AddUnitRerunTests(AddUnitTestCase):
         self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns), before)
         self.assertEqual(staff.by_id(row.id), row)
         self.assertEqual([command for command in self.herdr_calls()[len(calls):]
-                          if command[2:4] in (["agent", "start"], ["pane", "close"], ["tab", "create"])], [])
-
-    def test_retired_resume_finishes_the_live_sessions_pending_opening(self) -> None:
-        prior = self.root / "prior-session"
-        prior.mkdir()
-        arguments = ("alpha", "--plan", "docs/plans/given.md", "--resume", "62ccbd64-f22e-5647-b20e-7899aa39d766", "--cwd", str(prior))
-        with (patch.object(sessions, "session_liveness", return_value=sessions.SessionNotLive()),
-              patch.object(add_unit, "launched_unit", return_value=add_unit.NoLabeledSession()),
-              patch.object(herdr.Herdr, "submit_opening_prompt", side_effect=RuntimeError("stopped before prompt"))):
-            stopped = self.cli(*arguments)
-        self.assertEqual(stopped.returncode, 1, stopped.stderr)
-        marked = unit_lookup.LabeledSession("alpha", unit_lookup.LiveClaude("alpha", "62ccbd64-f22e-5647-b20e-7899aa39d766", "/fixture", 1234),
-                                       herdr.HerdrPlace("agents", "w1:p1"), identity=unit_lookup.LiveSession(unit_membership("build-followups", "alpha").current_session))
-        unit = shutdown.RetiredUnitRecovery(read_production(self.production_name), "alpha", self.root / "project-alpha",
-            "alpha", unit_config.PlanFile(Path("docs/plans/given.md")), "62ccbd64-f22e-5647-b20e-7899aa39d766")
-        before = sum(row[2:4] == ["agent", "start"] for row in self.herdr_calls())
-        output = io.StringIO()
-
-        def run_resume(argv: list[str]) -> subprocess.CompletedProcess[str]:
-            return self.cli(*argv[4:])
-
-        with (patch.object(sessions, "session_liveness", return_value=sessions.LiveSessionProcess(1234)),
-              patch.object(unit_lookup, "labeled_session", return_value=marked),
-              patch.object(script_unit_lookup, "labeled_session", return_value=marked),
-              patch.object(add_unit, "launched_unit", return_value=add_unit.LabeledSessionFound(marked)),
-              patch.object(add_unit, "wait_for_remote_control", return_value=marked),
-              patch.object(shutdown, "retirement_run", side_effect=run_resume),
-              redirect_stdout(output)):
-            shutdown.recovery_launch(unit)
-        self.assertIn("alpha started:", output.getvalue())
-        self.assertIn("resumed: session 62ccbd64-f22e-5647-b20e-7899aa39d766", output.getvalue())
-        self.assertIn("Run /unit:direct", self.opening_prompt())
-        self.assertEqual(sum(row[2:4] == ["agent", "start"] for row in self.herdr_calls()), before)
-        self.assertFalse((self.checkout / ".git/add-unit-openings/alpha.json").exists())
+                          if fixture_claude_pane_launch(command) or command[2:4] in (["pane", "close"], ["tab", "create"])], [])
 
     def test_live_resumed_session_finishes_its_pending_opening_without_second_start(self) -> None:
         prior = self.root / "prior-session"
@@ -233,14 +247,14 @@ class AddUnitRerunTests(AddUnitTestCase):
         self.assertEqual(stopped.returncode, 1, stopped.stderr)
         marked = unit_lookup.LabeledSession("alpha", unit_lookup.LiveClaude("alpha", "62ccbd64-f22e-5647-b20e-7899aa39d766", "/fixture", 1234),
                                        herdr.HerdrPlace("agents", "w1:p1"), identity=unit_lookup.LiveSession(unit_membership("build-followups", "alpha").current_session))
-        before = sum(row[2:4] == ["agent", "start"] for row in self.herdr_calls())
+        before = sum(fixture_claude_pane_launch(row) for row in self.herdr_calls())
         with (patch.object(sessions, "session_liveness", return_value=sessions.LiveSessionProcess(1234)),
               patch.object(add_unit, "launched_unit", return_value=add_unit.LabeledSessionFound(marked)),
               patch.object(add_unit, "wait_for_remote_control", return_value=marked)):
             finished = self.successful(*arguments)
         self.assertIn("alpha started:", finished.stdout)
         self.assertIn("Run /unit:direct", self.opening_prompt())
-        self.assertEqual(sum(row[2:4] == ["agent", "start"] for row in self.herdr_calls()), before)
+        self.assertEqual(sum(fixture_claude_pane_launch(row) for row in self.herdr_calls()), before)
         self.assertFalse((self.checkout / ".git/add-unit-openings/alpha.json").exists())
 
     def test_closed_pending_session_does_not_block_a_different_marked_session(self) -> None:
@@ -257,7 +271,7 @@ class AddUnitRerunTests(AddUnitTestCase):
             finished = self.successful("alpha", "--plan", "docs/plans/given.md")
         self.assertIn("alpha started:", finished.stdout)
         self.assertFalse((self.checkout / ".git/add-unit-openings/alpha.json").exists())
-        self.assertFalse(any(row[2:4] in (["agent", "start"], ["agent", "prompt"])
+        self.assertFalse(any(fixture_claude_pane_launch(row) or row[2:4] == ["agent", "prompt"]
                              for row in self.herdr_calls()[before:]))
 
     def test_other_live_pending_session_is_refused_and_keeps_its_record(self) -> None:
@@ -280,7 +294,10 @@ class AddUnitRerunTests(AddUnitTestCase):
             stopped = self.cli("alpha", "--plan", "docs/plans/given.md")
         self.assertEqual(stopped.returncode, 1, stopped.stderr)
         session_id = self.env["FAKE_CLAUDE_SESSION_ID"]
-        self.assertNotIn("--session-id", self.agent_arguments())
+        arguments = self.agent_arguments()
+        self.assertEqual(arguments[0], "--session-id")
+        self.assertEqual(UUID(arguments[1]).version, 4)
+        self.assertEqual(arguments.count("--session-id"), 1)
         marked = unit_lookup.LabeledSession("alpha", unit_lookup.LiveClaude("alpha", session_id, "/fixture", 1234),
                                        herdr.HerdrPlace("agents", "w1:p1"), identity=unit_lookup.LiveSession(unit_membership("build-followups", "alpha").current_session))
         with (patch.object(add_unit, "launched_unit", return_value=add_unit.LabeledSessionFound(marked)),
@@ -321,10 +338,13 @@ class AddUnitRerunTests(AddUnitTestCase):
             stopped = self.cli("alpha", "--plan", "docs/plans/given.md")
         self.assertEqual(stopped.returncode, 1, stopped.stderr)
         session_id = self.env["FAKE_CLAUDE_SESSION_ID"]
-        self.assertNotIn("--session-id", self.agent_arguments())
+        arguments = self.agent_arguments()
+        self.assertEqual(arguments[0], "--session-id")
+        self.assertEqual(UUID(arguments[1]).version, 4)
+        self.assertEqual(arguments.count("--session-id"), 1)
         marked = unit_lookup.LabeledSession("alpha", unit_lookup.LiveClaude("alpha", session_id, "/fixture", 1234),
                                        herdr.HerdrPlace("agents", "w1:p1"), identity=unit_lookup.LiveSession(unit_membership("build-followups", "alpha").current_session))
-        before = sum(row[2:4] == ["agent", "start"] for row in self.herdr_calls())
+        before = sum(fixture_claude_pane_launch(row) for row in self.herdr_calls())
         submitted: list[herdr.OpeningPrompt] = []
 
         def submit_prompt(_client: herdr.Herdr, _pane: str, opening: herdr.OpeningPrompt,
@@ -340,6 +360,6 @@ class AddUnitRerunTests(AddUnitTestCase):
         self.assertIn("alpha started:", finished.stdout)
         self.assertEqual(len(submitted), 1)
         self.assertEqual(submitted[0].text, "/unit:direct docs/plans/given.md")
-        self.assertEqual(sum(row[2:4] == ["agent", "start"] for row in self.herdr_calls()), before)
+        self.assertEqual(sum(fixture_claude_pane_launch(row) for row in self.herdr_calls()), before)
         pending = self.checkout / ".git/add-unit-openings/alpha.json"
         self.assertFalse(pending.exists())

@@ -87,6 +87,8 @@ def default_port(worktree: Path, selected: AppPort | NoAppPort) -> AppPort | NoA
         return selected
     settings = conf.read("production")
     first, last = settings.whole("unit_port_first"), settings.whole("unit_port_last")
+    if first > last:
+        raise ConfigRefused(f"unit_port_first ({first}) must be at most unit_port_last ({last})")
     reserved = {settings.whole("mac_run_port"), settings.whole("smoke_port")}
     for row in staff.snapshot().rows:
         if row.kind != "unit":
@@ -108,33 +110,18 @@ def default_port(worktree: Path, selected: AppPort | NoAppPort) -> AppPort | NoA
     raise ConfigRefused(f"port default is unavailable; no free port in {first}..{last}")
 
 
-def default_plan(worktree: Path, document: Path, unit: str = "") -> PlanFile | StandbyPlan | PermanentPlan:
+def default_plan(worktree: Path, document: Path) -> PlanFile | StandbyPlan | PermanentPlan:
     """Read a saved configuration or the owner's existing plan record."""
     from scripts.production.production_doc import cell_value, optional_field, FieldPresent
 
     saved = read(worktree, cleanup=False)
     if isinstance(saved, UnitConfig):
         return saved.plan
-    lines = document.read_text().splitlines()
-    if unit:
-        headers: list[str] = []
-        for line in lines:
-            if not line.startswith("|"):
-                headers = []
-                continue
-            cells = [cell_value(cell.strip()) for cell in line.strip("|").split("|")]
-            if "Unit" in cells and "Plan" in cells:
-                headers = cells
-            elif headers and len(cells) == len(headers) and cells[headers.index("Unit")] == unit:
-                value = cells[headers.index("Plan")]
-                if value and value not in ("—", "-"):
-                    return StandbyPlan() if value == "standby" else PermanentPlan() if value == "permanent" else PlanFile(Path(value))
-    else:
-        field = optional_field(lines, "Plan")
-        if isinstance(field, FieldPresent):
-            return PlanFile(Path(cell_value(field.text)))
-        if document.is_relative_to(worktree):
-            return PlanFile(document.relative_to(worktree))
+    field = optional_field(document.read_text().splitlines(), "Plan")
+    if isinstance(field, FieldPresent):
+        return PlanFile(Path(cell_value(field.text)))
+    if document.is_relative_to(worktree):
+        return PlanFile(document.relative_to(worktree))
     raise ConfigRefused(f"plan default is missing; looked in {worktree / '.unit.toml'} and {document}")
 
 
@@ -574,23 +561,8 @@ def park(unit: StaffId, worktree: Path, retired: RetiredSession) -> Published | 
         return write_parked(unit, desired)
 
 
-def restore(unit: StaffId, worktree: Path) -> None:
-    """Restore the live configuration and keep retirement facts until launch succeeds."""
-    with writer_lock():
-        live_path, saved_path = worktree / ".unit.toml", parked_path(unit)
-        saved, live = _read_file(saved_path), _read_file(live_path)
-        if isinstance(saved, ConfigMissing):
-            if isinstance(live, UnitConfig):
-                git_exclude.require_untracked_ignored(worktree, ".unit.toml")
-                return
-            raise ConfigRefused(saved.reason)
-        if isinstance(live, UnitConfig):
-            _check_pair(live_path, saved_path, live, saved)
-        _ = write(worktree, replace(saved, retired=NoRetiredSession()))
-
-
 def discard_parked(unit: StaffId) -> None:
-    """Remove the retained facts only after the caller has proved the resumed launch."""
+    """Remove the parked configuration after unit removal."""
     with writer_lock():
         path = parked_path(unit)
         if path.exists():

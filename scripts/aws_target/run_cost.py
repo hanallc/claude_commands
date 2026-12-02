@@ -1,25 +1,74 @@
 """Measure finished cloud gate runs and their billed cost by machine type and kind."""
 from __future__ import annotations
 
-from collections import defaultdict
-from collections.abc import Collection, Sequence
-from dataclasses import dataclass
-from datetime import UTC, datetime
+from collections import Counter, defaultdict
+from collections.abc import Iterable, Iterator, Mapping, Sequence
+from copy import deepcopy
+from dataclasses import dataclass, field
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from enum import Enum
 import json
-import re
+from pathlib import Path
 from statistics import median
-from typing import cast
+import sys
+from threading import local
+from typing import Final, cast
 
-from scripts.aws_target import ledger
+from scripts.aws_target import config, hana_spend, ledger
+from scripts.aws_target.ledger import gate_vcpus as gate_vcpus
 from scripts.aws_target.measurement import number
 from scripts.lib import conf
+from scripts.lib.build_steps import read_step_names
 
-KINDS = (('merge-gate', 'merge gates'), ('targeted-test', 'targeted tests'))
-EVERY_KIND = tuple(mode for mode, _label in KINDS)
+KINDS = ('gate', 'test-affected')
+_MODE_ALIASES = {'merge-gate': 'gate', 'targeted-test': 'test-affected'}
 # The mode of a launch request written before launch rows recorded a mode.
 NO_MODE = ''
+_NO_RESERVED_HOURS = Decimal(0)
+
+
+def _run_kind(mode: str) -> str:
+    return _MODE_ALIASES.get(mode, mode)
+
+
+@dataclass(frozen=True)
+class GateLaunchVariant:
+    region: str
+    instance_type: str
+    subnet_id: str
+    zone: str
+
+
+@dataclass(frozen=True)
+class DeployedGateVariants:
+    variants: tuple[GateLaunchVariant, ...]
+    unsupported_types: tuple[str, ...]
+
+
+def deployed_gate_variants(deployment: dict[str, object], types: tuple[str, ...]) -> DeployedGateVariants:
+    """List each configured type that the stack allows in each deployed subnet."""
+    allowed = cast(list[str], deployment['instance_types']) if 'instance_types' in deployment else types
+    unsupported = tuple(size for size in types if size not in allowed)
+    sizes = tuple(size for size in types if size in allowed)
+    if not sizes:
+        return DeployedGateVariants((), unsupported)
+    variants = tuple(
+        GateLaunchVariant(ledger.text(regional, 'region'), size, ledger.text(subnet, 'id'), ledger.text(subnet, 'zone'))
+        for regional in ledger.rows(deployment, 'regions') for size in sizes for subnet in ledger.rows(regional, 'subnets')
+    )
+    return DeployedGateVariants(variants, unsupported)
+
+
+def read_deployed_gate_variants(directory: Path, types: tuple[str, ...], home: str) -> tuple[GateLaunchVariant, ...]:
+    """Read the local deployment. Return no variants if the deployment is unavailable."""
+    try:
+        deployment = ledger.mapping(cast(object, json.loads((directory / 'gate-deployment.json').read_text())))
+        if 'regions' not in deployment:
+            deployment = {**deployment, 'regions': [{**deployment, 'region': deployment.get('region', home)}]}
+        return deployed_gate_variants(deployment, types).variants
+    except (OSError, ValueError, TypeError):
+        return ()
 
 
 @dataclass(frozen=True)
@@ -33,14 +82,20 @@ class RunScope:
     modes: tuple[str, ...]
 
 
-SCOPES = (RunScope('merge-gate', 'Merge gates', 'merge gate', ('merge-gate',)),
-          RunScope('targeted-test', 'Targeted runs', 'targeted test', ('targeted-test',)),
-          RunScope('both', 'Both', 'run', EVERY_KIND))
+def scopes() -> tuple[RunScope, ...]:
+    gate = read_step_names().shown('gate')
+    return (RunScope('gate', gate.capitalize() + 's', gate, ('gate',)),
+            RunScope('test-affected', 'Targeted runs', 'targeted test', ('test-affected',)),
+            RunScope('both', 'Both', 'run', KINDS))
 
 # AWS had no Spot box for this type and zone at this price.
 ZONE_REFUSALS = frozenset({'InsufficientInstanceCapacity', 'InsufficientSpotCapacity', 'SpotMaxPriceTooLow'})
 # The region has no Spot quota room.
 QUOTA_REFUSALS = frozenset({'MaxSpotInstanceCountExceeded', 'VcpuLimitExceeded'})
+
+
+# The launch row result of a box that reached its life with no final result.
+EXPIRED_RESULT: Final = 'expired'
 
 
 @dataclass(frozen=True)
@@ -56,6 +111,18 @@ class FinishedGateRun:
 
 
 @dataclass(frozen=True)
+class NoBoxTimeMeasurement:
+    """The run evidence has no box time for this choice."""
+
+
+@dataclass(frozen=True)
+class ExpiredGateRun:
+    """A run that reached expiry without a final result."""
+    ended_at: Decimal
+    box_s: Decimal | NoBoxTimeMeasurement
+
+
+@dataclass(frozen=True)
 class GateRuns:
     runs: list[FinishedGateRun]
     omitted: int
@@ -64,59 +131,80 @@ class GateRuns:
 
 def gate_runs(book: ledger.CostLedger, start: datetime, end: datetime, home: str) -> GateRuns:
     """Each finished run in [start, end) with its launch, and the fallbacks in the same window."""
-    return runs_from_rows(book.launches(), start, end, home)
+    return read_gate_run_history(book, start, end, home).report
 
 
-def runs_from_rows(rows: Sequence[dict[str, object]], start: datetime, end: datetime, home: str) -> GateRuns:
-    launched = {str(row.get('attempt', '')): row for row in rows if row.get('result') == 'launched' and 'mode' in row}
-    runs: list[FinishedGateRun] = []
-    fallbacks: list[tuple[datetime, dict[str, object]]] = []
-    omitted = 0
-    for row in rows:
-        at = datetime.fromtimestamp(float(str(row['time'])), UTC)
-        if not start <= at < end:
-            continue
-        if row.get('result') == 'fallback':
-            fallbacks.append((at, row))
-        if 'mode' not in row:
-            omitted += 1
-        elif row.get('result') == 'finished':
-            launch = launched.get(str(row.get('attempt', '')))
-            size, mode = row.get('instance_type'), row.get('mode')
-            # Placement reads this too, so a row it cannot use is counted, not raised.
-            if launch is None or not isinstance(size, str) or not size or not isinstance(mode, str):
-                omitted += 1
-                continue
-            region = str(row.get('region') or launch.get('region') or home)
-            runs.append(FinishedGateRun(size, region, mode, at.date().isoformat(), number(row['gate_s']),
-                                        number(row['time']) - number(launch['time'])))
-    return GateRuns(runs, omitted, fallbacks)
-
-
+DayKey = tuple[str, str, str]
 BilledKey = tuple[str, str, str, str]
+BillSettlementPolicy = config.SpendingSettings | config.MeasurementUnavailable
 
 
-def billed_readings(book: ledger.CostLedger, start: datetime, end: datetime) -> list[ledger.ChargeRead]:
-    """The bill reads of the UTC days in [start, end) that have a bill."""
-    return [reading for reading in book.read_bills()
-            if start.date().isoformat() <= reading.day < end.date().isoformat() and ledger.is_billed_day(reading)]
+class UseAccountBillSettlementPolicy(Enum):
+    CURRENT = 'current'
 
 
-def spot_bills(book: ledger.CostLedger, start: datetime, end: datetime) -> dict[tuple[str, str, str], tuple[Decimal, Decimal]]:
+def read_bill_settlement_policy(configuration: conf.ConfigRead) -> BillSettlementPolicy:
+    """Read the policy from the caller's configuration."""
+    try:
+        return config.read_settings(configuration)
+    except (OSError, ValueError, ArithmeticError) as error:
+        print(f'AWS bill settlement unavailable: {error}', file=sys.stderr)
+        return config.MeasurementUnavailable(str(error))
+
+
+def read_account_bill_settlement_policy() -> BillSettlementPolicy:
+    return read_bill_settlement_policy(conf.read(config.account_settings_path()))
+
+
+def billed_readings(book: ledger.CostLedger, start: datetime, end: datetime, *, now: int,
+                    settlement: BillSettlementPolicy,
+                    invalid_files: ledger.InvalidChargeFilePolicy) -> list[ledger.ChargeRead]:
+    """Read the settled UTC bills in [start, end)."""
+    if isinstance(settlement, config.MeasurementUnavailable):
+        return []
+    first, last = start.date().isoformat(), end.date().isoformat()
+    readings = book.read_settled_bills(settlement, now, invalid_files=invalid_files)
+    return [reading for reading in readings if first <= reading.day < last]
+
+
+def spot_bills(book: ledger.CostLedger, start: datetime, end: datetime, *, now: int,
+               settlement: BillSettlementPolicy,
+               invalid_files: ledger.InvalidChargeFilePolicy) -> dict[DayKey, tuple[Decimal, Decimal]]:
     """The billed Spot USD and box hours for each type, region and day in [start, end)."""
-    return bills_from_readings(billed_readings(book, start, end))
+    return bills_from_readings(billed_readings(book, start, end, now=now, settlement=settlement,
+                                             invalid_files=invalid_files))
+
+
+def _spot_usage_key(usage_type: str) -> tuple[str, str] | None:
+    size = usage_type.partition('SpotUsage:')[2]
+    region = ledger.usage_region(usage_type, 'SpotUsage:')
+    return (size, region) if size and region is not None else None
 
 
 def bills_from_readings(readings: Sequence[ledger.ChargeRead]) -> dict[tuple[str, str, str], tuple[Decimal, Decimal]]:
     bills: dict[tuple[str, str, str], tuple[Decimal, Decimal]] = {}
     for reading in readings:
         for usage in reading.usage_types:
-            size = usage.usage_type.partition('SpotUsage:')[2]
-            region = ledger.usage_region(usage.usage_type, 'SpotUsage:')
-            if size and region is not None:
+            key = _spot_usage_key(usage.usage_type)
+            if key is not None:
+                size, region = key
                 usd, hours = bills.get((size, region, reading.day), (Decimal(0), Decimal(0)))
                 bills[size, region, reading.day] = usd + usage.usd, hours + usage.quantity
     return bills
+
+
+def hana_billed_hours(directory: Path, day: date) -> Decimal | None:
+    """Read Hana's billed Spot hours for a UTC day, or return None when the bill is unavailable."""
+    path = directory / 'charges' / (day.isoformat() + '.json')
+    try:
+        bill = ledger.read_strict_charge(path)
+        if not ledger.matches_utc_charge_day(path.name, bill, day):
+            return None
+    except (OSError, ValueError, ArithmeticError):
+        return None
+    settings = hana_spend.read_settings(conf.read_or_repository('hana_aws'))
+    keys = {(size, settings.region) for size in (settings.instance_type, *settings.fallback_instance_types)}
+    return sum((row.quantity for row in bill.usage_types if _spot_usage_key(row.usage_type) in keys), Decimal('0.0'))
 
 
 def paid_per_hour(bills: dict[tuple[str, str, str], tuple[Decimal, Decimal]]) -> dict[tuple[str, str], Decimal]:
@@ -130,15 +218,19 @@ def paid_per_hour(bills: dict[tuple[str, str, str], tuple[Decimal, Decimal]]) ->
 
 def billed_allocations(bills: dict[tuple[str, str, str], tuple[Decimal, Decimal]],
                        runs: list[FinishedGateRun]) -> dict[BilledKey, Decimal]:
-    """Split each billed day's Spot cost of a type in a region between its run kinds by box time."""
+    """Split each daily Spot bill for a type and region by box time across all modes."""
     groups: dict[BilledKey, Decimal] = defaultdict(Decimal)
     for run in runs:
         groups[run.instance_type, run.region, run.day, run.mode] += run.box_s
+    totals: dict[DayKey, Decimal] = defaultdict(Decimal)
+    for (size, region, at, _mode), seconds in groups.items():
+        totals[size, region, at] += seconds
     allocations: dict[BilledKey, Decimal] = {}
     for (size, region, at, mode), seconds in groups.items():
-        if (size, region, at) in bills:
-            total = sum((groups.get((size, region, at, kind), Decimal(0)) for kind, _label in KINDS), Decimal(0))
-            allocations[size, region, at, mode] = bills[size, region, at][0] * seconds / total
+        day_key = (size, region, at)
+        total = totals[day_key]
+        if total != 0 and day_key in bills:
+            allocations[size, region, at, mode] = bills[day_key][0] * seconds / total
     return allocations
 
 
@@ -151,42 +243,59 @@ def billed_cost_per_run(runs: list[FinishedGateRun], allocations: dict[BilledKey
     return sum((allocations[key] for key in groups), Decimal(0)) / len(runs)
 
 
-DayKey = tuple[str, str, str]
+@dataclass(frozen=True)
+class SpotHoursScope:
+    """The checked machine types and the types eligible for Hana hours in each region."""
+    sizes: tuple[str, ...]
+    hana_sizes_by_region: Mapping[str, tuple[str, ...]]
 
 
 @dataclass(frozen=True)
 class HoursCheck:
-    """Billed Spot hours against the recorded box hours of one type and region, on the days with a bill."""
+    """Compare billed Spot hours with recorded and reserved hours on billed days."""
     # None when no day has a bill read; box_hours then counts every day.
     billed_hours: Decimal | None
     box_hours: Decimal
-    # abs(billed - box) / box; None without a bill or without box hours.
+    # Distance from the range, divided by the bound on that side.
     hours_gap_ratio: Decimal | None
-    # The ratio is above the limit, or AWS billed hours with no recorded box.
     hours_gap_over: bool
+    hana_reserved_hours: Decimal = _NO_RESERVED_HOURS
 
 
-def hours_check(billed: Decimal | None, box: Decimal, max_ratio: Decimal) -> HoursCheck:
+def hours_check(billed: Decimal | None, box: Decimal, max_ratio: Decimal, *,
+                hana_reserved_hours: Decimal = _NO_RESERVED_HOURS) -> HoursCheck:
+    if hana_reserved_hours > 0 and billed is not None and billed >= box:
+        high = box + hana_reserved_hours
+        ratio = max(billed - high, Decimal(0)) / high
+        return HoursCheck(billed, box, ratio, billed > high * (1 + max_ratio), hana_reserved_hours)
     ratio = abs(billed - box) / box if billed is not None and box > 0 else None
     over = billed is not None and (ratio > max_ratio if ratio is not None else billed > 0)
-    return HoursCheck(billed, box, ratio, over)
+    return HoursCheck(billed, box, ratio, over, hana_reserved_hours)
+
+
+def _utc_day_hours(left: int, right: int, start: datetime, end: datetime) -> Iterator[tuple[str, Decimal]]:
+    left = max(left, int(start.timestamp() // 86400) * 86400)
+    right = min(right, int(end.timestamp() // 86400) * 86400)
+    while left < right:
+        stop = min(right, (left // 86400 + 1) * 86400)
+        yield datetime.fromtimestamp(left, UTC).date().isoformat(), Decimal(stop - left) / 3600
+        left = stop
 
 
 def box_hours(book: ledger.CostLedger, start: datetime, end: datetime, home: str, builder: str) -> dict[DayKey, Decimal]:
+    return _box_hours(book.read_snapshot(), start, end, home, builder)
+
+
+def _box_hours(snapshot: ledger.LedgerEvidence, start: datetime, end: datetime, home: str,
+               builder: str) -> dict[DayKey, Decimal]:
     """The recorded box hours of each type, region and UTC day in [start, end).
 
     A gate counts from its reservation to its confirmed end; open and absent gates do not count.
     The builder box of type builder in the home region counts from each running observation to the next other state."""
-    first, last = start.date().isoformat(), end.date().isoformat()
     hours: dict[DayKey, Decimal] = defaultdict(Decimal)
     def add(size: str, region: str, left: int, right: int) -> None:
-        while left < right:
-            day = datetime.fromtimestamp(left, UTC).date()
-            stop = min(right, int(datetime(day.year, day.month, day.day, tzinfo=UTC).timestamp()) + 86400)
-            if first <= day.isoformat() < last:
-                hours[size, region, day.isoformat()] += Decimal(stop - left) / 3600
-            left = stop
-    snapshot = book.read_snapshot()
+        for day, duration in _utc_day_hours(left, right, start, end):
+            hours[size, region, day] += duration
     for reservation in snapshot.gate_reservations:
         if isinstance(reservation.state, ledger.GateTerminated) and reservation.instance_type:
             add(reservation.instance_type, reservation.region or home, reservation.at, reservation.state.at)
@@ -204,33 +313,52 @@ def box_hours(book: ledger.CostLedger, start: datetime, end: datetime, home: str
 
 
 def day_hours_checks(book: ledger.CostLedger, start: datetime, end: datetime, home: str, builder: str,
-                     sizes: Collection[str], max_ratio: Decimal) -> dict[DayKey, HoursCheck]:
-    """The hours check of each type in sizes, region and UTC day in [start, end).
+                     scope: SpotHoursScope, max_ratio: Decimal, *,
+                     settlement: BillSettlementPolicy) -> dict[DayKey, HoursCheck]:
+    """Check each type in scope by region and UTC day in the window.
 
-    A day with a bill read and no Spot hours for the type bills 0 hours; a day without a read has no bill."""
-    readings = billed_readings(book, start, end)
+    A bill without Spot usage for a type counts as zero hours."""
+    now = int(end.timestamp())
+    readings = billed_readings(book, start, end, now=now, settlement=settlement,
+                               invalid_files=ledger.InvalidChargeFilePolicy.SKIP)
     read_days = {reading.day for reading in readings}
     bills = bills_from_readings(readings)
-    boxes = box_hours(book, start, end, home, builder)
-    keys = {key for key in boxes.keys() | bills.keys() if key[0] in sizes}
+    snapshot = book.read_snapshot()
+    boxes = _box_hours(snapshot, start, end, home, builder)
+    reserved_by_region: dict[tuple[str, str], Decimal] = defaultdict(Decimal)
+    seen_generations: set[int] = set()
+    for exposure in snapshot.hana_compute:
+        if exposure.generation in seen_generations or not ledger.hana_compute_counts(snapshot, exposure):
+            continue
+        seen_generations.add(exposure.generation)
+        if exposure.region not in scope.hana_sizes_by_region:
+            continue
+        stop = min(exposure.state.at, now) if isinstance(exposure.state, ledger.HanaExposureClosed) else now
+        for day, duration in _utc_day_hours(exposure.at, stop, start, end):
+            reserved_by_region[exposure.region, day] += duration
+    reserved = {(size, region, day): duration for (region, day), duration in reserved_by_region.items()
+                for size in scope.hana_sizes_by_region[region]}
+    keys = {key for key in boxes.keys() | bills.keys() | reserved.keys() if key[0] in scope.sizes}
     return {key: hours_check(bills[key][1] if key in bills else Decimal(0) if key[2] in read_days else None,
-                             boxes.get(key, Decimal(0)), max_ratio) for key in keys}
+                             boxes.get(key, Decimal(0)), max_ratio,
+                             hana_reserved_hours=reserved.get(key, _NO_RESERVED_HOURS)) for key in keys}
 
 
 def hours_checks(book: ledger.CostLedger, start: datetime, end: datetime, home: str, builder: str,
-                 sizes: Collection[str], max_ratio: Decimal) -> dict[tuple[str, str], HoursCheck]:
+                 scope: SpotHoursScope, max_ratio: Decimal, *,
+                 settlement: BillSettlementPolicy) -> dict[tuple[str, str], HoursCheck]:
     """The hours check of each type in sizes and region, summed over the days in [start, end) with a bill."""
     billed: dict[tuple[str, str], list[HoursCheck]] = defaultdict(list)
     unbilled: dict[tuple[str, str], list[HoursCheck]] = defaultdict(list)
-    for (size, region, _day), check in day_hours_checks(book, start, end, home, builder, sizes, max_ratio).items():
+    daily = day_hours_checks(book, start, end, home, builder, scope, max_ratio, settlement=settlement)
+    for (size, region, _day), check in daily.items():
         (unbilled if check.billed_hours is None else billed)[size, region].append(check)
     checks: dict[tuple[str, str], HoursCheck] = {}
     for key in billed.keys() | unbilled.keys():
-        if key in billed:
-            checks[key] = hours_check(sum((day.billed_hours or Decimal(0) for day in billed[key]), Decimal(0)),
-                                      sum((day.box_hours for day in billed[key]), Decimal(0)), max_ratio)
-        else:
-            checks[key] = HoursCheck(None, sum((day.box_hours for day in unbilled[key]), Decimal(0)), None, False)
+        days = billed[key] if key in billed else unbilled[key]
+        billed_hours = sum((day.billed_hours or Decimal(0) for day in days), Decimal(0)) if key in billed else None
+        checks[key] = hours_check(billed_hours, sum((day.box_hours for day in days), Decimal(0)), max_ratio,
+                                 hana_reserved_hours=sum((day.hana_reserved_hours for day in days), Decimal(0)))
     return checks
 
 
@@ -239,14 +367,6 @@ def median_run_time(seconds: list[Decimal]) -> str:
         return '—'
     minutes, remainder = divmod(int(median(seconds)), 60)
     return f'{minutes}m {remainder}s'
-
-
-def gate_vcpus(instance_type: str) -> int:
-    """Return the vCPU count that the type's size names, or zero for an unknown size."""
-    size = re.fullmatch(r'[^.]+\.(large|([1-9][0-9]*)?xlarge)', instance_type)
-    if not size:
-        return 0
-    return 2 if size[1] == 'large' else 4 * int(size[2] or '1')
 
 
 class BoxTimeSource(Enum):
@@ -267,26 +387,34 @@ class RunEvidence:
     launched: dict[tuple[str, str, str], int]
     # Median seconds from a refused launch request to the next request of the same attempt.
     refusal_wait_s: Decimal
+    # The latest outcome for this type, region, and mode was an expiry.
+    latest_expiries: dict[tuple[str, str, str], ExpiredGateRun] = field(default_factory=dict)
 
     def box_seconds(self, size: str, region: str, modes: tuple[str, ...]) -> tuple[list[Decimal], BoxTimeSource]:
         """Own region box times, else the type's times in all regions, else times of types with its vCPU count."""
-        own = [time for mode in modes for time in self.by_region.get((size, region, mode), [])]
+        kinds = dict.fromkeys(map(_run_kind, modes))
+        own = [time for kind in kinds for time in self.by_region.get((size, region, kind), [])]
         if own:
             return own, BoxTimeSource.OWN
-        typed = [time for mode in modes for time in self.by_type.get((size, mode), [])]
+        typed = [time for kind in kinds for time in self.by_type.get((size, kind), [])]
         if typed:
             return typed, BoxTimeSource.OTHER_REGIONS
         # A type without runs is priced by the runs of a type with the same vCPU count, not by the median of all types.
         vcpus = gate_vcpus(size)
         return [time for (other, mode), times in self.by_type.items()
-                if vcpus and mode in modes and gate_vcpus(other) == vcpus for time in times], BoxTimeSource.SAME_VCPUS
+                if vcpus and mode in kinds and gate_vcpus(other) == vcpus for time in times], BoxTimeSource.SAME_VCPUS
+
+    def median_box_seconds(self, size: str, region: str, modes: tuple[str, ...]) -> Decimal | NoBoxTimeMeasurement:
+        seconds, _source = self.box_seconds(size, region, modes)
+        return median(seconds) if seconds else NoBoxTimeMeasurement()
 
     def refusals_per_launch(self, size: str, region: str, modes: tuple[str, ...]) -> tuple[Decimal | None, int, int]:
         """Refused requests for each launched box, with the counts it comes from.
 
         Requests without a mode count only when the modes cover every kind.
         """
-        counted = (*modes, NO_MODE) if set(EVERY_KIND) <= set(modes) else modes
+        kinds = tuple(dict.fromkeys(map(_run_kind, modes)))
+        counted = (*kinds, NO_MODE) if set(KINDS) <= set(kinds) else kinds
         refused = sum(self.refused.get((size, region, mode), 0) for mode in counted)
         launched = sum(self.launched.get((size, region, mode), 0) for mode in counted)
         if not refused + launched:
@@ -299,12 +427,260 @@ class RunEvidence:
 
         A region without its own runs borrows the other regions' box time and adds unmeasured_extra_s for its transfers."""
         seconds, source = self.box_seconds(size, region, modes)
-        seconds = seconds or [time for mode in modes for time in self.by_mode.get(mode, [])]
+        seconds = seconds or [time for kind in dict.fromkeys(map(_run_kind, modes)) for time in self.by_mode.get(kind, [])]
         box = ((Decimal(median(seconds)) if seconds else default_seconds)
                + (Decimal(0) if source is BoxTimeSource.OWN else unmeasured_extra_s))
         # Capacity refusals do not depend on the run kind, so every request counts.
-        refusals = self.refusals_per_launch(size, region, EVERY_KIND)[0] or Decimal(0)
+        refusals = self.refusals_per_launch(size, region, KINDS)[0] or Decimal(0)
         return price * box / 3600 + refusals * self.refusal_wait_s * wait_usd_per_minute / 60
+
+
+@dataclass(frozen=True)
+class GateRunEstimate:
+    instance_type: str
+    spot_usd_per_hour: Decimal
+    median_minutes: Decimal | NoBoxTimeMeasurement
+    usd_per_run: Decimal
+
+
+@dataclass(frozen=True)
+class NoPricedGateVariant:
+    """The snapshot has no current price for this vCPU count in the region."""
+
+
+@dataclass(frozen=True)
+class GateTimeComparison:
+    region: str
+    small: GateRunEstimate | NoPricedGateVariant
+    large: GateRunEstimate | NoPricedGateVariant
+
+
+class BreakEvenCondition(Enum):
+    ALWAYS = 'always'
+    NEVER = 'never'
+    NO_MEASUREMENT = 'no measurement'
+    NO_CURRENT_PRICE = 'no current price'
+
+
+@dataclass(frozen=True)
+class BreakEvenRate:
+    usd_per_minute: Decimal
+    faster_32_vcpu: bool
+
+
+def gate_break_even(
+    small: GateRunEstimate | NoPricedGateVariant,
+    large: GateRunEstimate | NoPricedGateVariant,
+) -> BreakEvenRate | BreakEvenCondition:
+    """Find the time price at which the two estimates have the same total cost."""
+    if isinstance(small, NoPricedGateVariant) or isinstance(large, NoPricedGateVariant):
+        return BreakEvenCondition.NO_CURRENT_PRICE
+    if isinstance(small.median_minutes, NoBoxTimeMeasurement) or isinstance(large.median_minutes, NoBoxTimeMeasurement):
+        return BreakEvenCondition.NO_MEASUREMENT
+    minutes_saved = small.median_minutes - large.median_minutes
+    extra_usd = large.usd_per_run - small.usd_per_run
+    if minutes_saved >= 0 and extra_usd <= 0:
+        return BreakEvenCondition.ALWAYS
+    if minutes_saved <= 0 and extra_usd > 0:
+        return BreakEvenCondition.NEVER
+    return BreakEvenRate((extra_usd / minutes_saved).copy_abs(), minutes_saved > 0)
+
+
+@dataclass(frozen=True)
+class GateRunPricing:
+    """The policy and run evidence that rank priced gate variants."""
+    evidence: RunEvidence
+    home: str
+    modes: tuple[str, ...]
+    # A type with no box time gets this many seconds at default_vcpus, and half of it at twice the vCPUs.
+    default_seconds: Decimal
+    default_vcpus: int
+    remote_transfer_usd: Decimal
+    region_transfer_usd: dict[str, Decimal]
+    wait_usd_per_minute: Decimal
+    region_extra_seconds: dict[str, Decimal]
+    unmeasured_extra_seconds: dict[str, Decimal]
+
+    @classmethod
+    def from_config(cls, values: conf.ConfigRead, evidence: RunEvidence, home: str,
+                    modes: tuple[str, ...]) -> GateRunPricing:
+        return cls(evidence, home, modes,
+                   Decimal(values.whole('lifetime_minutes') * 60),
+                   min((vcpus for name in values.words('instance_types') if (vcpus := gate_vcpus(name))), default=0),
+                   conf.decimal(values.text('remote_region_transfer_usd')),
+                   region_numbers(values, 'region_transfer_usd'),
+                   conf.decimal(values.text('gate_wait_usd_per_minute')),
+                   region_numbers(values, 'region_extra_gate_seconds'),
+                   region_numbers(values, 'unmeasured_region_extra_seconds'))
+
+    def default_box_seconds(self, size: str) -> Decimal:
+        vcpus = gate_vcpus(size)
+        return self.default_seconds * self.default_vcpus / vcpus if vcpus and self.default_vcpus else self.default_seconds
+
+    def expected_usd(self, price: Decimal, size: str, region: str) -> Decimal:
+        box_and_refusals = self.evidence.expected_usd(
+            price, size, region, self.modes, self.wait_usd_per_minute, self.default_box_seconds(size),
+            unmeasured_extra_s=self.unmeasured_extra_seconds.get(region, Decimal(0)),
+        )
+        transfer = self.region_transfer_usd.get(region, self.remote_transfer_usd) if region != self.home else Decimal(0)
+        wait = self.region_extra_seconds.get(region, Decimal(0)) * self.wait_usd_per_minute / 60
+        return box_and_refusals + transfer + wait
+
+    def estimate(self, price: Decimal, size: str, region: str) -> GateRunEstimate:
+        seconds = self.evidence.median_box_seconds(size, region, self.modes)
+        minutes = seconds / 60 if isinstance(seconds, Decimal) else seconds
+        return GateRunEstimate(size, price, minutes, self.expected_usd(price, size, region))
+
+
+def current_zone_prices(directory: Path, now: float, max_age: int) -> dict[tuple[str, str, str], Decimal]:
+    """Use the latest current Spot price for each region, type, and zone."""
+    try:
+        return {(row.region, row.instance_type, row.zone): row.usd_per_hour
+                for row in sorted(ledger.read_spot_prices(directory), key=lambda row: row.read_at)
+                if 0 <= now - row.read_at <= max_age}
+    except (OSError, ValueError, KeyError, TypeError, ArithmeticError):
+        return {}
+
+
+@dataclass(frozen=True)
+class PlacementRunHistory:
+    """Zone cooldowns and run evidence for placement."""
+    cooling_zones: frozenset[tuple[str, str, str]]
+    run_history: GateRunHistory
+
+
+@dataclass(frozen=True)
+class _RunHistoryRead:
+    """One run history and the journal version and outcome rows that it read."""
+    journal: ledger.GateLaunchHistory
+    span: tuple[int, int]
+    home: str
+    history: GateRunHistory
+
+
+class _RunHistoryCache(local):
+    """Keep the last run history of each thread.
+
+    An AWS availability reading repeats each second, and the history changes only when a row enters or leaves the window.
+    """
+
+    def __init__(self) -> None:
+        self.last: _RunHistoryRead | None = None
+
+
+_run_history_cache = _RunHistoryCache()
+
+
+def finished_runs_by_type(history: GateRunHistory, mode: str) -> Counter[str]:
+    """Count the finished runs of each instance type for the run kind of mode."""
+    kind = _run_kind(mode)
+    return Counter(run.instance_type for run in history.report.runs if run.mode == kind)
+
+
+def read_placement_run_history(source: Path | ledger.GateLaunchHistory, now: float, values: conf.ConfigRead,
+                               policy: conf.ConfigRead, home: str) -> PlacementRunHistory:
+    """Select recent rows and match their outcomes to launches from any time."""
+    cooldown_start = now - values.whole('capacity_cooldown_seconds')
+    end = datetime.fromtimestamp(now, UTC)
+    start = end - timedelta(days=policy.whole('run_cost_days'))
+    journal = ledger.GateSpendingReader(source).read_launch_history() if isinstance(source, Path) else source
+    rows = journal.window(min(cooldown_start, start.timestamp()), max(now, end.timestamp()))
+    span = journal.span(start.timestamp(), end.timestamp())
+    saved = _run_history_cache.last
+    if saved is not None and saved.journal is journal and saved.span == span and saved.home == home:
+        history = saved.history
+    else:
+        history = _gate_history(rows, journal.launches, start, end, home)
+        _run_history_cache.last = _RunHistoryRead(journal, span, home, history)
+    zones = frozenset(
+        (str(row.get('region', '')), str(row.get('instance_type', '')), str(row.get('availability_zone', '')))
+        for at, row in rows if cooldown_start <= at <= now
+        and row.get('result') == 'refused' and row.get('error_code') in ZONE_REFUSALS
+    )
+    return PlacementRunHistory(zones, history)
+
+
+def deployed_gate_prices(
+    variants: Sequence[GateLaunchVariant], zone_prices: Mapping[tuple[str, str, str], Decimal],
+) -> dict[GateLaunchVariant, Decimal]:
+    """Match each deployed variant to its zone price."""
+    return {variant: zone_prices[key] for variant in variants
+            if (key := (variant.region, variant.instance_type, variant.zone)) in zone_prices}
+
+
+@dataclass(frozen=True)
+class GatePricingInputs:
+    """The shared deployment, prices, and run history for the AWS page."""
+    deployed: tuple[GateLaunchVariant, ...]
+    prices: dict[GateLaunchVariant, Decimal]
+    history: GateRunHistory
+    launch_records: tuple[Mapping[str, object], ...]
+
+
+def read_gate_pricing_inputs(directory: Path, now: int, values: conf.ConfigRead,
+                             policy: conf.ConfigRead) -> GatePricingInputs:
+    home = policy.text('region')
+    deployed = read_deployed_gate_variants(directory, values.words('instance_types'), home)
+    zone_prices = current_zone_prices(directory, now, policy.whole('price_max_age_seconds')) if deployed else {}
+    journal = ledger.GateSpendingReader(directory).read_launch_history()
+    placement = read_placement_run_history(journal, now, values, policy, home)
+    return GatePricingInputs(deployed, deployed_gate_prices(deployed, zone_prices), placement.run_history, journal.records)
+
+
+@dataclass(frozen=True)
+class GateVariantEligibility:
+    variants: tuple[GateLaunchVariant, ...]
+    slow_box_seconds: dict[tuple[str, str], Decimal]
+    expired_types: frozenset[tuple[str, str]]
+
+
+def slow_gate_types(
+    deployed: Sequence[GateLaunchVariant], evidence: RunEvidence, modes: tuple[str, ...], max_gate_minutes: int,
+) -> dict[tuple[str, str], Decimal]:
+    """Return median box times above the limit for each deployed type and region."""
+    sizes = dict.fromkeys((variant.instance_type, variant.region) for variant in deployed)
+    return {(size, region): seconds for size, region in sizes
+            if isinstance(seconds := evidence.median_box_seconds(size, region, modes), Decimal)
+            and seconds > max_gate_minutes * 60}
+
+
+def gate_variant_eligibility(
+    deployed: Sequence[GateLaunchVariant], evidence: RunEvidence, mode: str, *, max_gate_minutes: int,
+) -> GateVariantEligibility:
+    """Exclude recent expiries and median box times above the limit."""
+    kind = _run_kind(mode)
+    expired = frozenset((variant.instance_type, variant.region) for variant in deployed
+                        if (variant.instance_type, variant.region, kind) in evidence.latest_expiries)
+    candidates = tuple(variant for variant in deployed if (variant.instance_type, variant.region) not in expired)
+    slow = slow_gate_types(candidates, evidence, (kind,), max_gate_minutes)
+    variants = tuple(variant for variant in candidates if (variant.instance_type, variant.region) not in slow)
+    return GateVariantEligibility(variants, slow, expired)
+
+
+def gate_comparisons(directory: Path, now: int, values: conf.ConfigRead,
+                     policy: conf.ConfigRead, *, gate_pricing: GatePricingInputs | None = None,
+                     ) -> tuple[GateTimeComparison, ...]:
+    """Compare the lowest costs for 16-vCPU and 32-vCPU gates in each region."""
+    regions = tuple(dict.fromkeys(values.words('regions')))
+    home = policy.text('region')
+    missing = NoPricedGateVariant()
+    inputs = gate_pricing if gate_pricing is not None else read_gate_pricing_inputs(directory, now, values, policy)
+    if not inputs.prices:
+        return tuple(GateTimeComparison(region, missing, missing) for region in regions)
+    modes = ('gate',)
+    evidence = inputs.history.evidence
+    slow = slow_gate_types(inputs.deployed, evidence, modes, values.whole('max_gate_minutes'))
+    pricing = GateRunPricing.from_config(values, evidence, home, modes)
+    estimates: dict[tuple[str, int], list[GateRunEstimate]] = defaultdict(list)
+    for variant, price in inputs.prices.items():
+        vcpus = gate_vcpus(variant.instance_type)
+        if (vcpus in (16, 32) and variant.region in regions
+                and (variant.instance_type, variant.region) not in slow):
+            estimates[variant.region, vcpus].append(pricing.estimate(price, variant.instance_type, variant.region))
+    return tuple(GateTimeComparison(
+        region, min(estimates[region, 16], key=lambda row: row.usd_per_run, default=missing),
+        min(estimates[region, 32], key=lambda row: row.usd_per_run, default=missing),
+    ) for region in regions)
 
 
 def region_numbers(values: conf.ConfigRead, key: str) -> dict[str, Decimal]:
@@ -316,32 +692,97 @@ def region_numbers(values: conf.ConfigRead, key: str) -> dict[str, Decimal]:
     return numbers
 
 
-def run_evidence(rows: Sequence[dict[str, object]], start: datetime, end: datetime, home: str) -> RunEvidence:
+@dataclass(frozen=True)
+class GateRunHistory:
+    """Finished runs for billing and run evidence for the same outcome window."""
+    report: GateRuns
+    evidence: RunEvidence
+
+
+def read_gate_run_history(book: ledger.CostLedger, start: datetime, end: datetime, home: str) -> GateRunHistory:
+    """Read the indexed outcomes and their launches."""
+    journal = ledger.GateSpendingReader(book.directory).read_launch_history()
+    return _gate_history(journal.window(start.timestamp(), end.timestamp()), journal.launches, start, end, home)
+
+
+def run_evidence(rows: Sequence[Mapping[str, object]], start: datetime, end: datetime, home: str) -> RunEvidence:
+    return _gate_history_from_rows(rows, start, end, home).evidence
+
+
+def _gate_history_from_rows(rows: Sequence[Mapping[str, object]], start: datetime, end: datetime,
+                            home: str) -> GateRunHistory:
+    launches = {str(row.get('attempt', '')): row for row in rows if row.get('result') == 'launched'}
+    return _gate_history(((float(str(row['time'])), row) for row in rows), launches, start, end, home)
+
+
+def _gate_history(rows: Iterable[tuple[float, Mapping[str, object]]],
+                  launch_rows: Mapping[str, Mapping[str, object]],
+                  start: datetime, end: datetime, home: str) -> GateRunHistory:
+    """Select outcomes in [start, end) and pair them with launches from any time."""
+    runs: list[FinishedGateRun] = []
+    fallbacks: list[tuple[datetime, dict[str, object]]] = []
+    omitted = 0
     by_region: dict[tuple[str, str, str], list[Decimal]] = defaultdict(list)
     by_type: dict[tuple[str, str], list[Decimal]] = defaultdict(list)
     by_mode: dict[str, list[Decimal]] = defaultdict(list)
-    for run in runs_from_rows(rows, start, end, home).runs:
-        by_region[run.instance_type, run.region, run.mode].append(run.box_s)
-        by_type[run.instance_type, run.mode].append(run.box_s)
-        by_mode[run.mode].append(run.box_s)
     refused: dict[tuple[str, str, str], int] = defaultdict(int)
     launched: dict[tuple[str, str, str], int] = defaultdict(int)
     attempts: dict[str, list[tuple[Decimal, str]]] = defaultdict(list)
-    low, high = Decimal(str(start.timestamp())), Decimal(str(end.timestamp()))
-    for row in rows:
-        at = number(row['time'])
-        if not low <= at < high:
+    last_finished: dict[tuple[str, str, str], Decimal] = {}
+    last_expired: dict[tuple[str, str, str], ExpiredGateRun] = {}
+    low, high = start.timestamp(), end.timestamp()
+    for seconds, row in rows:
+        if not low <= seconds < high:
             continue
+        at = number(row['time'])
         result = row.get('result')
-        attempts[str(row.get('attempt', ''))].append((at, str(result)))
-        key = str(row.get('instance_type', '')), str(row.get('region') or home), str(row.get('mode', NO_MODE))
+        attempt = str(row.get('attempt', ''))
+        attempts[attempt].append((at, str(result)))
+        size = row.get('instance_type', '')
+        recorded_mode = row.get('mode', NO_MODE)
+        mode = _run_kind(str(recorded_mode))
+        key = str(size), str(row.get('region') or home), mode
+        if 'mode' not in row:
+            omitted += 1
         if result == 'launched':
             launched[key] += 1
+        elif result == 'fallback':
+            fallback = deepcopy(dict(row))
+            if 'mode' in row and isinstance(recorded_mode, str):
+                fallback['mode'] = mode
+            fallbacks.append((datetime.fromtimestamp(seconds, UTC), fallback))
+        elif result in ('finished', EXPIRED_RESULT):
+            launch = launch_rows.get(attempt)
+            launch_region = launch.get('region') if launch is not None else ''
+            region = str(row.get('region') or launch_region or home)
+            outcome_key = str(size), region, mode
+            box = at - number(launch['time']) if launch is not None else NoBoxTimeMeasurement()
+            if result == 'finished':
+                last_finished[outcome_key] = max(at, last_finished.get(outcome_key, at))
+                if 'mode' not in row:
+                    continue
+                if (launch is None or 'mode' not in launch or not isinstance(box, Decimal)
+                        or not isinstance(size, str) or not size or not isinstance(recorded_mode, str)):
+                    omitted += 1
+                    continue
+                day = datetime.fromtimestamp(seconds, UTC).date().isoformat()
+                runs.append(FinishedGateRun(size, region, mode, day, number(row['gate_s']), box))
+            else:
+                expiry = ExpiredGateRun(at, box)
+                if outcome_key not in last_expired or last_expired[outcome_key].ended_at < at:
+                    last_expired[outcome_key] = expiry
+            if isinstance(box, Decimal):
+                by_region[outcome_key].append(box)
+                by_type[str(size), mode].append(box)
+                by_mode[mode].append(box)
         elif result == 'refused' and row.get('error_code') in ZONE_REFUSALS | QUOTA_REFUSALS:
             refused[key] += 1
     waits: list[Decimal] = []
     for events in attempts.values():
         ordered = sorted(events)
         waits.extend(after[0] - before[0] for before, after in zip(ordered, ordered[1:]) if before[1] == 'refused')
-    return RunEvidence(dict(by_region), dict(by_type), dict(by_mode), dict(refused), dict(launched),
-                       Decimal(median(waits)) if waits else Decimal(0))
+    latest_expiries = {key: expiry for key, expiry in last_expired.items()
+                       if last_finished.get(key, expiry.ended_at) <= expiry.ended_at}
+    evidence = RunEvidence(dict(by_region), dict(by_type), dict(by_mode), dict(refused), dict(launched),
+                           Decimal(median(waits)) if waits else Decimal(0), latest_expiries)
+    return GateRunHistory(GateRuns(runs, omitted, fallbacks), evidence)
