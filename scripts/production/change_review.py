@@ -16,6 +16,7 @@ Run backfill-production [--list PATH] [--write] to resolve empty cells from reco
 Run backfill-items [--list PATH] [--repo PATH] [--dry-run] to report proposed List links.
 Run backfill-items --write [--owner LIST=NAME] [--matches TSV] to link each row to its List item, mark a closed row with no item "before the List", and give an open row a new item.
 Run backfill-items --trial DIR --slices N to map each row to a List item or a new item without a write.
+Run producer-move --from ID --to SHOWRUNNER to preview Producer changes. Add --write to save them.
 List writes hold the directory lock. Normal writes update metadata and commit only the list.
 """
 from __future__ import annotations
@@ -3202,6 +3203,50 @@ def review_rows(path: Path) -> list[dict[str, str]]:
     return [*snapshot.pending, *snapshot.reviewed]
 
 
+def move_producer(previous: staff.StaffId, owner: staff.StaffId, *, write: bool) -> list[str]:
+    """Move matching Producer cells in every change-review list."""
+    folder = lists_directory().resolve()
+    if not folder.exists():
+        return []
+    report: list[str] = []
+    updates: dict[Path, list[str]] = {}
+    with _list_directory_lock(folder) if write else nullcontext():
+        paths = {review_list_source(path) for path in folder.iterdir() if path.match(PREFIX + "*.md")}
+        for path in sorted(paths):
+            if path.parent != folder:
+                raise ChangeReviewError(f"{path}: the review list is outside {folder}")
+            lines = path.read_bytes().decode("utf-8").splitlines(keepends=True)
+            for section in (SECTION, REVIEWED):
+                if not any(line.strip() == section for line in lines):
+                    continue
+                columns, first, end = _table(path, lines, section)
+                if PRODUCER not in columns:
+                    continue
+                producer = columns.index(PRODUCER) + 1
+                title = columns.index("Change") + 1
+                for index in range(first, end):
+                    cells = _BOUNDARY.split(lines[index])
+                    if len(cells) != len(columns) + 2:
+                        raise ChangeReviewError(f"{path}: {cells[1].strip()} has the wrong number of cells")
+                    if cells[producer].strip() != previous:
+                        continue
+                    words = " ".join(_plain(cells[title]).split())[:80]
+                    report.append(f"{path.name}  {cells[1].strip()}  {words}  {previous} -> {owner}")
+                    cells[producer] = cells[producer].replace(previous, owner, 1)
+                    lines[index] = "|".join(cells)
+                    updates[path] = lines
+        if write:
+            published: list[Path] = []
+            try:
+                for path, lines in updates.items():
+                    write_bytes_atomic(path, "".join(lines).encode("utf-8"))
+                    published.append(path)
+            finally:
+                if published:
+                    _commit(published, f"move Producer {previous} to {owner}")
+    return report
+
+
 def _review_table(path: Path, lines: list[str], section: str, *,
                   skipped_row: Callable[[str, ChangeReviewError], None] | None = None) -> list[dict[str, str]]:
     """Decode one review table and refuse rows with missing or extra cells."""
@@ -4450,6 +4495,7 @@ ACTION_OPTIONS: dict[str, tuple[str, ...]] = {
             "request_id"),
     "batch": ("file",),
     "join-lists": ("from_name", "to_name", "dry_run"),
+    "producer-move": ("from_name", "to_name", "write"),
     "edit": ("list", "production", "row", "change", "check", "see", "image", "output"),
     "show": ("list", "production", "row"),
     "mark-important": ("list", "production", "row"),
@@ -4506,6 +4552,21 @@ def _run(options: CommandLine) -> int:
                 print(line)
         case "join-lists":
             for line in join_lists(options.from_name, options.to_name, dry_run=options.dry_run):
+                print(line)
+        case "producer-move":
+            try:
+                previous = staff.native_id(_words("from", options.from_name))
+            except staff.StaffRefused as error:
+                raise ChangeReviewError(str(error)) from error
+            target = _words("to", options.to_name)
+            record = staff.authority_snapshot()
+            if previous in record.rows_by_id:
+                raise ChangeReviewError(f"{previous}: --from needs a removed staff id.")
+            owners = [row for row in staff.active(record, "showrunner") if target in (row.id, row.name)
+                      and not isinstance(row.exited, staff.Exited) and row.id not in record.pending_retire]
+            if len(owners) != 1:
+                raise ChangeReviewError(f"{target}: --to needs a live showrunner.")
+            for line in move_producer(previous, owners[0].id, write=options.write):
                 print(line)
         case "edit":
             target = _row_option(options)
@@ -4624,7 +4685,8 @@ def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     _ = parser.add_argument("action", choices=("check", "list-ready", "live", "add", "edit", "show", "verdict", "withdraw", "reopen", "correct-withdraw-who",
                                                    "mark-important", "set-kind", "list-path", "showrunner",
-                                                   "backfill-production", "backfill-items", "image", "batch", "join-lists"))
+                                                   "backfill-production", "backfill-items", "image", "batch", "join-lists",
+                                                   "producer-move"))
     _ = parser.add_argument("--repo", default=".")
     for name in ("checkpoint", "previous", "merge-branch", "list", "merged", "step", "change", "check", "see",
                  "row", "verdict", "reason", "at", "who", "validation", "production", "urgency", "due", "after", "kind", "image", "output", "file"):
