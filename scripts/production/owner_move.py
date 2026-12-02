@@ -161,6 +161,8 @@ def dry_run(items: Sequence[the_list.ListItem], members: staff.StaffSnapshot, fo
 
 WRITE_SOURCE = "owner move (List 1103)"
 _ITEM_ID = re.compile(r"L[1-9]\d*")
+# The states that a list row can move to Queued. Each other state stays as it is.
+_QUEUE_FROM = frozenset({the_list.ItemState.NEW, the_list.ItemState.WORKING})
 
 
 class OwnerMoveRefused(ValueError):
@@ -169,48 +171,57 @@ class OwnerMoveRefused(ValueError):
 
 @dataclass(frozen=True)
 class ListRow:
-    """One row of a corrected list: the item, its owner and its state."""
+    """One row of a corrected list: the item, its owner and its state, and a note when the live state changed."""
 
     item_id: str
     owner: staff.StaffRow
     state: the_list.ItemState
+    kept: str = ""
 
 
-def read_rows(text: str) -> tuple[tuple[str, str, str], ...]:
-    """Read the Item, Owner and State cells of each item row of one list."""
-    rows: list[tuple[str, str, str]] = []
+def read_rows(text: str) -> tuple[tuple[str, str, str, str], ...]:
+    """Read the Item, Owner, State and Now cells of each item row of one list."""
+    rows: list[tuple[str, str, str, str]] = []
     for line in text.splitlines():
         cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
-        if len(cells) >= 3 and _ITEM_ID.fullmatch(cells[0]) is not None:
-            rows.append((cells[0], cells[1], cells[2]))
+        if len(cells) >= 4 and _ITEM_ID.fullmatch(cells[0]) is not None:
+            rows.append((cells[0], cells[1], cells[2], cells[3]))
     return tuple(rows)
 
 
-def _list_row(item: the_list.ListItem, owner_name: str, state_name: str, members: staff.StaffSnapshot) -> ListRow | str:
+def _list_row(item: the_list.ListItem, owner_name: str, state_name: str, dry_run_state: str,
+              members: staff.StaffSnapshot) -> ListRow | str:
+    """Check one row. A state that changed after the dry run stays as it is now; the row then sets only the owner."""
     found = producer_map.find_member(owner_name, members, _LIST_OWNER_KINDS)
     if isinstance(found, producer_map.UnknownMember):
         return f"{item.id}: {found.reason(_LIST_OWNER_KINDS)}"
+    if item.state.value not in (dry_run_state, state_name):
+        return ListRow(item.id, found, item.state,
+                       f"{item.id}: {dry_run_state} at the dry run, {item.state.value} now: state kept")
     try:
         state = the_list.ItemState(state_name)
     except ValueError:
         return f"{item.id}: '{state_name}' is not a state"
-    if state is not item.state and not (item.state is the_list.ItemState.NEW and state is the_list.ItemState.QUEUED):
+    if state is not item.state and not (item.state in _QUEUE_FROM and state is the_list.ItemState.QUEUED):
         return f"{item.id}: {item.state.value} cannot become {state.value} in the move"
     return ListRow(item.id, found, state)
 
 
 def write(keeper: staff.StaffId, folder: Path, members: staff.StaffSnapshot) -> str:
-    """Apply the corrected lists. Check every row first; one bad row refuses the write. A rerun changes nothing."""
+    """Apply the corrected lists. Check every row first; one bad row refuses the write. A rerun changes nothing.
+
+    A state that changed after the dry run stays as it is; the result names each such row.
+    """
     rows: list[ListRow] = []
     faults: list[str] = []
     for path in sorted(folder.glob("*.md")):
         if path.name == PRODUCERS_FILE:
             continue
-        for identity, owner_name, state_name in read_rows(path.read_text(encoding="utf-8")):
+        for identity, owner_name, state_name, dry_run_state in read_rows(path.read_text(encoding="utf-8")):
             item = the_list.load(keeper, identity)
             if item.state is the_list.ItemState.CLOSED:
                 continue
-            row = _list_row(item, owner_name, state_name, members)
+            row = _list_row(item, owner_name, state_name, dry_run_state, members)
             if isinstance(row, str):
                 faults.append(f"{path.name}: {row}")
             else:
@@ -223,10 +234,12 @@ def write(keeper: staff.StaffId, folder: Path, members: staff.StaffSnapshot) -> 
         if item.owner != row.owner.id:
             item = the_list.update(keeper, row.item_id, {"owner": row.owner.id}, source=WRITE_SOURCE)
             owners += 1
-        if row.state is the_list.ItemState.QUEUED and item.state is the_list.ItemState.NEW:
+        if row.state is the_list.ItemState.QUEUED and item.state in _QUEUE_FROM:
             _ = the_list.queue_item(keeper, row.item_id, top=False, source=WRITE_SOURCE)
             queued += 1
-    return f"{len(rows)} rows read, {owners} owners changed, {queued} items queued\n"
+    kept = [row.kept for row in rows if row.kept]
+    return (f"{len(rows)} rows read, {owners} owners changed, {queued} items queued, {len(kept)} states kept\n"
+            + "".join(f"{line}\n" for line in kept))
 
 
 class Arguments(argparse.Namespace):

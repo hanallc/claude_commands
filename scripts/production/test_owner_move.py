@@ -94,24 +94,35 @@ class OwnerMoveTests(unittest.TestCase):
         self.assertEqual((Path(os.environ["SHOWRUNNER_STATE_DIR"]) / MORTY.id / "list" / f"{item.id}.md").read_text(),
                          before)
 
-    def corrected(self, *rows: tuple[the_list.ListItem, str, str]) -> None:
+    def corrected(self, *rows: tuple[the_list.ListItem, str, str], dry_run: dict[str, str] | None = None) -> None:
+        """Write a corrected list. The Now cell is the state at the dry run: the item state unless dry_run names it."""
+        now = dry_run or {}
         self.folder.mkdir(parents=True, exist_ok=True)
         _ = (self.folder / "show.md").write_text("| Item | Owner | State | Now | Title | Note |\n| --- | --- | --- | --- | --- | --- |\n"
-            + "".join(f"| {item.id} | {owner} | {state} | {item.state.value} | {item.title} |  |\n"
+            + "".join(f"| {item.id} | {owner} | {state} | {now.get(item.id, item.state.value)} | {item.title} |  |\n"
                       for item, owner, state in rows))
 
     def test_the_write_applies_the_corrected_list_in_item_order_and_a_rerun_changes_nothing(self) -> None:
         first, second, kept = self.add("First"), self.add("Second"), self.add("Kept")
         working = self.add("Working", state=the_list.ItemState.WORKING)
+        back = self.add("Back to the queue", state=the_list.ItemState.WORKING)
+        later = self.add("Delivered after the dry run", state=the_list.ItemState.DELIVERED)
         self.corrected((second, "show/example", "Queued"), (first, "show/example", "Queued"), (kept, "show", "New"),
-                       (working, "dwight", "Working"))
-        self.assertEqual(owner_move.write(MORTY.id, self.folder, MEMBERS), "4 rows read, 3 owners changed, 2 items queued\n")
-        saved = {item.id: the_list.load(MORTY.id, item.id) for item in (first, second, kept, working)}
+                       (working, "dwight", "Working"), (back, "show/example", "Queued"), (later, "show/example", "Working"),
+                       dry_run={later.id: "Working"})
+        kept_line = f"{later.id}: Working at the dry run, Delivered now: state kept\n"
+        self.assertEqual(owner_move.write(MORTY.id, self.folder, MEMBERS),
+                         "6 rows read, 5 owners changed, 3 items queued, 1 states kept\n" + kept_line)
+        saved = {item.id: the_list.load(MORTY.id, item.id) for item in (first, second, kept, working, back, later)}
         self.assertEqual({identity: (item.owner, item.state) for identity, item in saved.items()}, {
             first.id: (OWNER.id, the_list.ItemState.QUEUED), second.id: (OWNER.id, the_list.ItemState.QUEUED),
-            kept.id: (RUNNER.id, the_list.ItemState.NEW), working.id: (OTHER.id, the_list.ItemState.WORKING)})
-        self.assertEqual(queue_order.read(OWNER.id), (first.id, second.id))
-        self.assertEqual(owner_move.write(MORTY.id, self.folder, MEMBERS), "4 rows read, 0 owners changed, 0 items queued\n")
+            kept.id: (RUNNER.id, the_list.ItemState.NEW), working.id: (OTHER.id, the_list.ItemState.WORKING),
+            back.id: (OWNER.id, the_list.ItemState.QUEUED), later.id: (OWNER.id, the_list.ItemState.DELIVERED)})
+        self.assertEqual(queue_order.read(OWNER.id), (first.id, second.id, back.id))
+        # The write changes no producer field: morty changes each one on a producer's word.
+        self.assertEqual({item.producer for item in saved.values()}, {first.producer})
+        self.assertEqual(owner_move.write(MORTY.id, self.folder, MEMBERS),
+                         "6 rows read, 0 owners changed, 0 items queued, 1 states kept\n" + kept_line)
         self.assertEqual([len(the_list.load(MORTY.id, identity).log) for identity in saved],
                          [len(item.log) for item in saved.values()])
 
