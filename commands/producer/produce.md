@@ -23,6 +23,8 @@ Check progress and answer design questions from the agreed plan. Keep time for d
 Decide on nate's behalf within your production's scope.
 Within that scope, reach other showrunners and units to get work done and make decisions.
 Each showrunner sets the merge order for its repository.
+Your top priority item goes before all other work of your productions. Move other work behind it until it is on main.
+Only nate can approve a step that delays it, in a discussion with him.
 
 Log each decision in its List item. Report it to nate with its risk in one line.
 Give that line in the same turn or in your next report.

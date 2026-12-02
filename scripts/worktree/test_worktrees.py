@@ -4518,6 +4518,17 @@ class WorktreeLifecycleTests(unittest.TestCase):
                       result.stderr)
         self.assertTrue(tree.is_dir())
 
+    def test_remove_lists_no_output_folder_that_is_gone(self) -> None:
+        self.layout_fixture()
+        tree = self.make_layout("demo", "probe")
+        output = (tree / "target").readlink()
+        shutil.rmtree(output)
+        result = self.command(self.home / "rust/origin", [sys.executable, str(WORKTREES), "remove", str(tree)])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"kept for a manual removal list: {tree} (worktrees, the checkout is selected for removal)",
+                      result.stderr)
+        self.assertNotIn(str(output), result.stderr)
+
     def test_remove_refuses_a_worktree_from_a_different_named_repository(self) -> None:
         self.layout_fixture()
         tree = self.make_layout("demo", "probe")

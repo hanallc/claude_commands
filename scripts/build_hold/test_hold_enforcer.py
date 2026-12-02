@@ -1966,7 +1966,7 @@ class HoldEnforcerTests(unittest.TestCase):
         self.assertEqual(decisions[21].process.cwd, "/build/claude/verify/1/target/test-runs/g-abcdefgh/m0001/tmp456")
         self.assertEqual(decisions[40].owner, OwningSession("detached-session"))
 
-    def test_waiting_merge_gate_and_verify_survive_while_their_build_children_stop(self) -> None:
+    def test_waiting_gate_and_verify_survive_while_their_build_children_stop(self) -> None:
         _ = self.process(30, "python3", argv=("python3", "gate.py", "--checkout", "/tree", "--tests-only"), session="gate")
         _ = self.process(20, "python3", parent=30, start=11_001, argv=("python3", "-m", "unittest", "suite"))
         _ = self.process(10, "rustc", parent=20, start=11_002)
@@ -1986,7 +1986,7 @@ class HoldEnforcerTests(unittest.TestCase):
         self.assertEqual({row["pid"] for row in self.rows()}, {20, 21, 41})
         self.assertTrue(all(row["action"] == "stopped" for row in self.rows()))
 
-    def test_merge_gate_entry_points_wait_but_mentions_do_not_protect_tests(self) -> None:
+    def test_gate_entry_points_wait_but_mentions_do_not_protect_tests(self) -> None:
         for name in ("cloud_gate.py", "gate_box.py"):
             with self.subTest(name=name):
                 _ = self.process(30, "python3", argv=("python3", f"/tree/{name}"), session="other")

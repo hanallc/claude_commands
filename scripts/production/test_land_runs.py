@@ -15,8 +15,6 @@ from unittest.mock import patch
 
 from scripts.lib.process_start import Started, process_start
 from scripts.production import checkpoint_gate, land_runs, merge_checkpoint, gate
-from scripts.production.gate_rename_deploy import deploy_gate_rename
-from scripts.production.gate_rename_deploy.rename_step_names import Direction
 
 
 class LandRunTests(unittest.TestCase):
@@ -27,48 +25,15 @@ class LandRunTests(unittest.TestCase):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(patch.dict(os.environ, {"GATE_STATE_DIR": str(self.root)}))
 
-    def test_default_state_requires_the_folder_move(self) -> None:
-        for label, old_exists, new_exists, explicit in (
-            ("move required", True, False, False),
-            ("explicit state", True, False, True),
-            ("neither folder", False, False, False),
-            ("new folder", True, True, False),
-        ):
+    def test_state_folder_is_the_selected_one_or_the_default(self) -> None:
+        for label, explicit in (("explicit state", True), ("default state", False)):
             with self.subTest(state=label), patch.dict(os.environ, {"HOME": str(self.root / label)}):
                 _ = os.environ.pop("GATE_STATE_DIR", None)
-                old = Path.home() / ".local/state/merge-gate"
-                new = Path.home() / ".local/state/gate"
-                if old_exists:
-                    old.mkdir(parents=True)
-                if new_exists:
-                    new.mkdir(parents=True)
                 if explicit:
                     os.environ["GATE_STATE_DIR"] = str(self.root / "selected")
                     self.assertEqual(land_runs.state_dir(), self.root / "selected")
-                elif old_exists and not new_exists:
-                    with self.assertRaises(land_runs.GateStateMoveRequired) as refused:
-                        _ = land_runs.state_dir()
-                    self.assertIn("bash ~/.claude/scripts/production/gate_rename_deploy/deploy_gate_rename.sh",
-                                  str(refused.exception))
-                    self.assertIn("/build:hold drain natedev", str(refused.exception))
-                    self.assertFalse(new.exists())
                 else:
-                    self.assertEqual(land_runs.state_dir(), new)
-
-    def test_deploy_checks_the_shared_state_default_in_the_installed_tree(self) -> None:
-        source = Path(__file__).resolve().parents[2]
-        names = ("scripts/production/land_runs.py", "scripts/production/gate.py",
-                 "scripts/production/gate_routes.py", "scripts/lib/gate_state_paths.py")
-        for name in names:
-            destination = self.root / name
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            _ = destination.write_bytes((source / name).read_bytes())
-
-        deploy_gate_rename.require_installed_code(self.root, Direction.FORWARD)
-        paths = self.root / "scripts/lib/gate_state_paths.py"
-        _ = paths.write_text('DEFAULT_GATE_STATE_DIR = "~/wrong"\n')
-        with self.assertRaises(deploy_gate_rename.DeploymentFailed):
-            deploy_gate_rename.require_installed_code(self.root, Direction.FORWARD)
+                    self.assertEqual(land_runs.state_dir(), Path.home() / ".local/state/gate")
 
     def test_a_land_is_running_only_while_its_process_holds_the_record(self) -> None:
         self.assertEqual(gate.gate_state_dir(), self.root)
