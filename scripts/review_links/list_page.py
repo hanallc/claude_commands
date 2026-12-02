@@ -4145,6 +4145,7 @@ TOP_ITEM_BAND_TEMPLATE = top_band("none", '<div class="list-top-what">'
     + '<div class="list-top-meta"><small></small></div>')
 
 
+@record_store.shared_record_folders()
 def render(root: Path, *, include_counts: bool = True, defer_counts: bool = False,
            status: change_page.DeliveryStatus | Literal["standalone"] = "standalone",
            review_records: ReviewRecords | LinkedReviewRead = LinkedReviewRead.FROM_DISK, query: str = "",

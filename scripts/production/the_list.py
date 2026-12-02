@@ -1377,7 +1377,7 @@ def folder(keeper: staff.StaffId) -> Path:
 
 
 def list_folder_identity(keeper: staff.StaffId) -> Path:
-    return folder(keeper).resolve()
+    return record_store.folder_identity(folder(keeper))
 
 
 def destination_key(destination: investigation.ListDestination) -> tuple[Path, int]:
