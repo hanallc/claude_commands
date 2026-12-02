@@ -433,13 +433,17 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
 
         worker = cloud_gate.GateWorker(AwsCli('build-scaler', 'fixture-region', 1, execute=transport),
             self.book, self.settings, self.folder / 'reservation.cgroup', clock=lambda: self.now, pause=self.advance)
-        self.assertEqual(worker.execute(self.folder, self.request, self.deployment),
-                         {'status': 'fallback', 'reason': 'daily_limit'})
+        with mock.patch.object(self.book, 'start_limit_notice_delivery') as dispatch:
+            self.assertEqual(worker.execute(self.folder, self.request, self.deployment),
+                             {'status': 'fallback', 'reason': 'daily_limit'})
+        dispatch.assert_called_once()
         self.assertTrue(any('put-object' in command for command in self.fake.commands))
         self.assertEqual(self.fake.launches, [])
         self.assertNotIn('arguments', cloud_gate.read(self.folder / 'launch.json'))
         booking, = self.book.gate_claim_reservations(attempt)
         self.assertIsInstance(booking.state, ledger.GateAbsent)
+        self.assertEqual(self.limit_notices, [])
+        self.book.deliver_limit_notices(self.settings, self.now)
         self.assertEqual([notice.event_id for notice in self.limit_notices], ['daily:2026-01-15'])
 
     def test_confirmed_scaler_decline_closes_the_booking_without_a_terminal_report(self) -> None:

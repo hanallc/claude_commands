@@ -204,7 +204,10 @@ _placement_preview = _PlacementPreview()
 def preview_placement_start(book: ledger.CostLedger, account: Path, configuration: conf.ConfigRead, lifecycle: Path
                             ) -> StartAffordable | PermitRefused:
     """Project eligibility for a stopped Hana box."""
-    return _placement_preview.read(book, account, configuration, lifecycle)
+    result = _placement_preview.read(book, account, configuration, lifecycle)
+    if isinstance(result, PermitRefused) and result.reason in _LIMIT_REFUSALS:
+        book.start_limit_notice_delivery(account, time.time())
+    return result
 
 
 class HanaSpending[Settings: StartPermitSettings]:
@@ -218,9 +221,9 @@ class HanaSpending[Settings: StartPermitSettings]:
         self.notify: Callable[[ledger.LimitEvent], bool] | None = notify
 
     def _notified[Result](self, now: int, result: Result) -> Result:
-        """Send the limit notice of a budget refusal after the ledger lock is released."""
+        """Start delivery after the ledger lock releases."""
         if isinstance(result, PermitRefused) and result.reason in _LIMIT_REFUSALS:
-            self.book.deliver_limit_notices(self.account_settings, now, self.notify)
+            self.book.start_limit_notice_delivery(self.account_settings, now, self.notify, daemon=False)
         return result
 
     def _check(self, state: ledger.LedgerEvidence, now: int, *, placement_preview: bool = False
@@ -298,12 +301,12 @@ class HanaSpending[Settings: StartPermitSettings]:
         return self._reserve_compute(now, expires, expected_generation=0)
 
     def preview_start(self, now: int, expires: int) -> StartAffordable | PermitRefused:
-        """Check the same projected exposure without changing account evidence."""
+        """Check projected exposure and save any limit notice."""
         if not self.settings.enabled:
             return PermitRefused('Hana is disabled')
         if type(now) is not int or type(expires) is not int or now < 0 or not 0 < expires - now <= self.settings.permit_max_seconds:
             return PermitRefused('The permit deadline is outside its renewal window')
-        with self.book.locked_snapshot() as state:
+        with self.book.limit_notice_preview() as state:
             fence = state.hana_lifecycle_fence
             if isinstance(fence, ledger.HanaLifecycleFence) and now < fence.at:
                 return PermitRefused('The permit time precedes the current lifecycle fence')
@@ -311,13 +314,7 @@ class HanaSpending[Settings: StartPermitSettings]:
                 return PermitRefused('Confirm the previous stop before another start')
             candidate, _proposed = self._project_compute(state, now, expires)
             decision = self._check(candidate, now, placement_preview=True)
-            notices = tuple(event for event in candidate.events if event.delivery is ledger.DeliveryState.PENDING)
-        if not isinstance(decision, PermitRefused):
-            return StartAffordable(expires)
-        # The projection is not saved, so its limit notice is saved and sent after the lock is released.
-        if decision.reason in _LIMIT_REFUSALS:
-            self.book.publish_limit_events(self.account_settings, now, notices, self.notify)
-        return decision
+            return decision if isinstance(decision, PermitRefused) else StartAffordable(expires)
 
     def _project_compute(self, state: ledger.LedgerEvidence, now: int, expires: int
                          ) -> tuple[ledger.LedgerEvidence, ledger.HanaComputeExposure]:

@@ -1,14 +1,18 @@
 """Check Hana permits against shared account exposure with private files."""
 from __future__ import annotations
 
+from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stderr
 from dataclasses import replace
 from datetime import UTC, datetime
 from decimal import Decimal
+import fcntl
 import io
 import json
+from pathlib import Path
 import subprocess
+from threading import Event, Lock, Thread
 import time
 from typing import cast, override
 from unittest import mock
@@ -21,6 +25,7 @@ from scripts.aws_target.ledger_test_support import (
     CostFixture, git_only, install_hana_spending_settings, instant, override_fixture_settings, text_setting,
 )
 from scripts.lib import conf
+from scripts.lib.atomic_file import write_text_atomic
 
 
 class HanaSpendTests(CostFixture):
@@ -87,9 +92,13 @@ class HanaSpendTests(CostFixture):
     def test_hana_budget_refusal_sends_one_limit_notice_each_day(self) -> None:
         self.controller.settings = replace(self.workload, daily_budget_usd=self.workload.storage_usd_per_month / 60)
         day = datetime.fromtimestamp(self.start, UTC).date().isoformat()
-        for _attempt in range(2):
-            self.assertEqual(self.issue(self.start), hana_spend.PermitRefused('hana_daily_budget_usd'))
+        with mock.patch.object(self.book, 'start_limit_notice_delivery') as dispatch:
+            for _attempt in range(2):
+                self.assertEqual(self.issue(self.start), hana_spend.PermitRefused('hana_daily_budget_usd'))
+        self.assertEqual(dispatch.call_count, 2)
         self.assertEqual([event.event_id for event in self.book.read_snapshot().events], [f'daily Hana:{day}'])
+        self.assertEqual(self.limit_notices, [])
+        self.book.deliver_limit_notices(self.settings, self.start)
         self.assertEqual([(notice.event_id, notice.period) for notice in self.limit_notices],
                          [(f'daily Hana:{day}', ledger.HANA_DAILY_PERIOD)])
 
@@ -100,22 +109,76 @@ class HanaSpendTests(CostFixture):
         override_fixture_settings(workload, '# whole: 1..5\npreview_max_age_s=2')
         original = self.book.read_snapshot()
         reply = subprocess.CompletedProcess[str]([], 0, 'SENT: fixture recipient\n', '')
+        preview_lock = Lock()
+        sending, release = Event(), Event()
+        senders: list[Thread] = []
+        sent: list[Sequence[str]] = []
+        preview_lock_at_save: list[bool] = []
+        locks_at_send: list[tuple[bool, bool]] = []
+
+        def ledger_locked() -> bool:
+            with (self.state / 'cost-ledger.lock').open('a') as lock:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    return True
+                return False
+
+        def save_notice(path: Path, text: str) -> None:
+            if path == self.book.path and not preview_lock_at_save:
+                preview_lock_at_save.append(preview_lock.locked() and ledger_locked())
+            write_text_atomic(path, text)
+
+        def sender(*, target: Callable[[Path, float, Callable[[ledger.LimitEvent], bool]], None],
+                   args: tuple[Path, float, Callable[[ledger.LimitEvent], bool]], name: str, daemon: bool) -> Thread:
+            worker = Thread(target=target, args=args, name=name, daemon=daemon)
+            senders.append(worker)
+            return worker
+
+        def send(argv: Sequence[str], **options: object) -> subprocess.CompletedProcess[str]:
+            if argv[0] == 'git':
+                return git_only(argv, **options)
+            sent.append(argv)
+            locks_at_send.append((preview_lock.locked(), ledger_locked()))
+            sending.set()
+            if not release.wait(timeout=10):
+                raise TimeoutError('The test did not release the sender')
+            return reply
+
+        def probe() -> hana_spend.StartAffordable | hana_spend.PermitRefused:
+            return hana_spend.preview_placement_start(
+                self.book, self.settings, conf.read(workload), self.state / 'hana-lifecycle.json')
+
         with (mock.patch.object(time, 'time', return_value=self.start),
+              mock.patch('scripts.aws_target.hana_spend._placement_preview.lock', preview_lock),
+              mock.patch.object(ledger, 'write_text_atomic', side_effect=save_notice),
+              mock.patch.object(ledger, 'Thread', side_effect=sender),
               mock.patch.object(ledger, 'send_limit_event', side_effect=send_limit_event),
               mock.patch.object(ledger, 'record_limit_alert') as active,
               mock.patch.object(switch, 'allowed', return_value=True) as allowed,
-              mock.patch.object(subprocess, 'run', return_value=reply) as sender):
-            for _attempt in range(2):
-                result = hana_spend.preview_placement_start(
-                    self.book, self.settings, conf.read(workload), self.state / 'hana-lifecycle.json')
-                self.assertEqual(result, hana_spend.PermitRefused('hana_daily_budget_usd'))
+              mock.patch.object(subprocess, 'run', side_effect=send),
+              ThreadPoolExecutor(max_workers=1) as probes):
+            try:
+                first = probes.submit(probe)
+                self.assertTrue(sending.wait(timeout=5))
+                refusal = hana_spend.PermitRefused('hana_daily_budget_usd')
+                self.assertEqual(first.result(timeout=2), refusal)
+                self.assertEqual(probes.submit(probe).result(timeout=2), refusal)
+                event, = self.book.read_snapshot().events
+                self.assertIs(event.delivery, ledger.DeliveryState.PENDING)
+            finally:
+                release.set()
+                for worker in senders:
+                    worker.join(timeout=5)
+                    self.assertFalse(worker.is_alive())
         saved = self.book.read_snapshot()
         self.assertEqual(replace(saved, events=original.events), original)
         event, = saved.events
         self.assertEqual(event.event_id, 'daily Hana:2026-01-15')
+        self.assertEqual(preview_lock_at_save, [True])
+        self.assertEqual(locks_at_send, [(False, False)])
         allowed.assert_called_once_with(23)
-        sender.assert_called_once()
-        argv = cast(list[str], sender.call_args.args[0])
+        argv, = sent
         self.assertEqual(argv[argv.index('--key') + 1], 'aws-limit:daily Hana:2026-01-15')
         active.assert_called_once()
         self.assertEqual(event.limit_usd, budget)
@@ -132,8 +195,12 @@ class HanaSpendTests(CostFixture):
         spending = hana_spend.HanaSpending(self.book, self.settings, self.workload)
         self.assertEqual(spending.preview_start(self.start, self.start + 1800), hana_spend.PermitRefused('daily_limit'))
         day = datetime.fromtimestamp(self.start, UTC).date().isoformat()
-        self.assertEqual([notice.event_id for notice in self.limit_notices], [f'daily:{day}'])
-        self.assertEqual(self.issue(self.start), hana_spend.PermitRefused('daily_limit'))
+        self.assertEqual([event.event_id for event in self.book.read_snapshot().events], [f'daily:{day}'])
+        self.assertEqual(self.limit_notices, [])
+        with mock.patch.object(self.book, 'start_limit_notice_delivery') as dispatch:
+            self.assertEqual(self.issue(self.start), hana_spend.PermitRefused('daily_limit'))
+        dispatch.assert_called_once_with(self.settings, self.start, None, daemon=False)
+        self.book.deliver_limit_notices(self.settings, self.start)
         self.assertEqual([notice.event_id for notice in self.limit_notices], [f'daily:{day}'])
         self.assertEqual(self.book.read_snapshot().hana_compute, [])
         self.assertEqual(config.read_settings(self.settings).daily_limit_usd, account.daily_limit_usd)

@@ -24,22 +24,29 @@ Each notice names the day or month that reached the limit.
 The notice shows the estimate and the limit with two decimal places.
 The ledger saves the full precision of the estimate.
 Placement refusals, gate booking refusals, launch rechecks, and Hana start refusals use the same account limit notices.
-The ledger saves one notice for each limit and period. The sender runs after the ledger lock releases.
+The ledger saves one notice for each limit and period under the ledger lock.
+The spending decision returns without waiting for the background sender.
+The sender runs after the ledger lock releases.
 The gate placement child saves the notice and returns the refusal.
-The parent sends the notice after the child answers and the parent cancels the deadline.
+The parent publishes the spending answer before it starts a background sender.
+Placement and reload can finish while the sender runs.
 The account refresh retries pending notices.
 After the sender releases the delivery lock, it checks for notices that arrived during delivery.
-It takes the delivery lock again if it finds a new notice.
+It makes this check even if a delivery confirmation fails to save.
 The Hana placement preview and start check share one budget notice per day.
+The Hana preview saves the notice under the preview lock.
+It starts the background sender after it releases the preview lock.
 Alerts row 23 controls delivery to builds.
 The Hana notice reads "The daily Hana limit for <day> applies."
 The guard retries a failed notice after its saved retry deadline if the accounting period is still open.
 The guard rounds the saved retry deadline up to a whole second for older readers.
 The guard attempts the first send even after the accounting period ends.
+An ended period cannot replace an active alert.
 The guard marks a failed notice as expired when its accounting period ends.
 The ledger records an expired notice as `"delivery": "delivered"` with `"expired": true`.
 Older readers treat the record as delivered.
-A retry after a recipient change can send the same notice to both recipients. A duplicate notice is safer than a lost notice.
+The sender uses `--once-per-key` with the saved notice identity.
+The guard treats a queued notice as delivered when the sender confirms durable acceptance.
 
 Floors from Eastern accounting days before the UTC change can overstate the November 2026 month count by at most USD 1.99.
 These floors leave the month window on December 1, 2026.

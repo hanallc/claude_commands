@@ -20,7 +20,7 @@ from unittest import mock
 import unittest
 from zoneinfo import ZoneInfo
 
-from scripts.alerts import active
+from scripts.alerts import active, switch
 from scripts.aws_target import aws_trial, config, ledger, run_cost, spend
 from scripts.aws_target.daily_limit import COUNTED_IN_DAILY_LIMIT, DailyLimitScope, OutsideDailyLimit
 from scripts.aws_target.ledger import send_limit_event
@@ -789,14 +789,20 @@ class LedgerTests(CostFixture):
         self.inventory(self.start)
         self.observe(self.start, 'stopped')
         self.costs({'daily_limit_usd': '1'})
-        for attempt in ('first', 'second'):
-            request = ledger.GateReservation(attempt, self.start, self.start + 3600, Decimal(2), Decimal(0),
-                                             region='us-east-2')
-            self.assertEqual(self.book.gate_booking_refusal(self.book.read_snapshot(), self.settings, request), 'daily_limit')
-            self.assertEqual(self.book.reserve_gate(self.settings, request), ledger.GateCapReached('daily_limit'))
+        with mock.patch.object(self.book, 'start_limit_notice_delivery') as dispatch:
+            for attempt in ('first', 'second'):
+                request = ledger.GateReservation(attempt, self.start, self.start + 3600, Decimal(2), Decimal(0),
+                                                 region='us-east-2')
+                self.assertEqual(self.book.gate_booking_refusal(self.book.read_snapshot(), self.settings, request),
+                                 'daily_limit')
+                self.assertEqual(self.book.reserve_gate(self.settings, request), ledger.GateCapReached('daily_limit'))
+        self.assertEqual(dispatch.call_count, 4)
         events = self.book.read_snapshot().events
         self.assertEqual([event.event_id for event in events], ['daily:2026-01-15'])
-        self.assertEqual(events[0].delivery, ledger.DeliveryState.DELIVERED)
+        self.assertIs(events[0].delivery, ledger.DeliveryState.PENDING)
+        self.assertEqual(self.limit_notices, [])
+        self.book.deliver_limit_notices(self.settings, self.start)
+        self.assertIs(self.book.read_snapshot().events[0].delivery, ledger.DeliveryState.DELIVERED)
         self.assertEqual([notice.event_id for notice in self.limit_notices], ['daily:2026-01-15'])
 
     def test_repeated_observations_and_restart_charge_each_running_second_once(self) -> None:
@@ -2369,7 +2375,7 @@ class LedgerTests(CostFixture):
                              (month_ends - 0.25, [expired_daily, monthly]),
                              (month_ends, [expired_daily, expired_monthly])):
             with self.subTest(at=at):
-                _ = ledger.spending_guard(self.settings, self.state, clock=lambda: at, notify=notify)
+                _ = self.book.guard(self.settings, "admission", at, notify, clock=lambda: at)
                 self.assertEqual(self.book.read_snapshot().events, expected)
         notify.assert_not_called()
         for saved in self.saved_events():
@@ -2501,12 +2507,14 @@ class LedgerTests(CostFixture):
             return True
 
         other = ledger.CostLedger(self.state)
+        self.assertTrue(self.book.save_limit_events(events[:1]))
         with ThreadPoolExecutor(max_workers=1) as executor:
-            first = executor.submit(self.book.publish_limit_events, self.settings, self.start, events[:1], blocked_notice)
+            first = executor.submit(self.book.deliver_limit_notices, self.settings, self.start, blocked_notice)
             try:
                 for index, event in enumerate(events[1:]):
                     self.assertTrue(entered[index].wait(timeout=5), f'The sender did not reach notice {index + 1}')
-                    other.publish_limit_events(self.settings, self.start, (event,))
+                    self.assertTrue(other.save_limit_events((event,)))
+                    other.deliver_limit_notices(self.settings, self.start)
                     saved = self.book.read_snapshot().events
                     self.assertEqual(saved[-1], event)
                     self.assertEqual(self.limit_notices, [])
@@ -2567,6 +2575,39 @@ class LedgerTests(CostFixture):
         self.assertIsInstance(self.guard(now + 59), ledger.SpendingRefused)
         self.assertEqual(len(self.notices), 1)
 
+    def test_failed_delivery_state_write_does_not_strand_a_new_notice(self) -> None:
+        settings = config.read_settings(self.settings)
+        first = ledger.LimitEvent("daily:2026-01-15", self.start, "daily", Decimal(20), Decimal(10),
+                                  settings.notification_recipient, settings.notification_timeout_s)
+        second = replace(first, event_id="monthly:2026-01", period="monthly")
+        other = ledger.CostLedger(self.state)
+        attempted: list[str] = []
+
+        def send(event: ledger.LimitEvent) -> bool:
+            attempted.append(event.event_id)
+            if event.event_id == first.event_id:
+                _ = other.save_limit_events((second,))
+                other.deliver_limit_notices(self.settings, self.start)
+            return True
+
+        def fail_first_confirmation(path: Path, text: str) -> None:
+            document = ledger.mapping(cast(object, json.loads(text)))
+            if any(event["event_id"] == first.event_id and event["delivery"] == "delivered"
+                   for event in ledger.rows(document, "events")):
+                raise OSError("The first confirmation write failed")
+            write_text_atomic(path, text)
+
+        with mock.patch.object(ledger, "write_text_atomic", side_effect=fail_first_confirmation):
+            self.assertTrue(self.book.save_limit_events((first,)))
+            self.book.deliver_limit_notices(self.settings, self.start, send)
+
+        self.assertEqual(self.limit_notices, [])
+        self.assertEqual(attempted, [first.event_id, second.event_id])
+        saved_first, saved_second = self.book.read_snapshot().events
+        self.assertIs(saved_first.delivery, ledger.DeliveryState.PENDING)
+        self.assertIsInstance(saved_first.owner, ledger.DeliveryOwner)
+        self.assertIs(saved_second.delivery, ledger.DeliveryState.DELIVERED)
+
     def test_message_key_prevents_duplicate_delivery_after_a_failed_confirmation_and_restart(self) -> None:
         self.replace('fallback_usd_per_hour', '1.00085190546553130761990698')
         now = self.reach_limit()
@@ -2575,7 +2616,7 @@ class LedgerTests(CostFixture):
         received: list[str] = []
         attempts: list[str] = []
         replies: list[str] = []
-        sent: dict[tuple[str, str, str], int] = {}
+        sent: set[str] = set()
 
         def message(arguments: Sequence[str], **options: object) -> subprocess.CompletedProcess[str]:
             if arguments[0] == "git":
@@ -2584,19 +2625,16 @@ class LedgerTests(CostFixture):
             self.assertIn("--key", arguments)
             key = arguments[arguments.index("--key") + 1]
             self.assertTrue(key)
-            recipient = arguments[arguments.index("--to") + 1]
-            sender = arguments[arguments.index("--from") + 1]
             notice = arguments[arguments.index("--text") + 1]
             self.assertTrue(notice.endswith("Estimate $20.02. Limit $20.00."), notice)
-            identity = recipient, sender, key
-            repeat_minutes = (Decimal(arguments[arguments.index("--repeat-minutes") + 1])
-                              if "--repeat-minutes" in arguments else Decimal(0))
+            self.assertIn("--once-per-key", arguments)
+            self.assertNotIn("--repeat-minutes", arguments)
             attempts.append(key)
-            if identity in sent and Decimal(clock[0] - sent[identity]) < repeat_minutes * 60:
-                reply = "SKIPPED: inside the repeat window\n"
+            if key in sent:
+                reply = "SKIPPED: the earlier copy has durable acceptance\n"
             else:
                 received.append(key)
-                sent[identity] = clock[0]
+                sent.add(key)
                 reply = "SENT: fixture recipient\n"
             replies.append(reply)
             return subprocess.CompletedProcess(list(arguments), 0, reply, "")
@@ -2628,7 +2666,60 @@ class LedgerTests(CostFixture):
                                   ledger.SpendingRefused)
         self.assertEqual(len(received), 1)
         self.assertEqual(attempts, [f"aws-limit:{event_id}", f"aws-limit:{event_id}"])
-        self.assertEqual(replies, ["SENT: fixture recipient\n", "SKIPPED: inside the repeat window\n"])
+        self.assertEqual(replies, ["SENT: fixture recipient\n", "SKIPPED: the earlier copy has durable acceptance\n"])
+
+    def test_limit_notice_accepts_only_a_durable_queue_receipt(self) -> None:
+        event = ledger.LimitEvent("daily:2026-01-15", self.start, "daily",
+                                  Decimal(20), Decimal(10), "builds", 10)
+        cases = ((1, "QUEUED: mailbox unavailable", False),
+                 (0, "QUEUED: durable acceptance. mailbox unavailable", False),
+                 (1, "QUEUED: durable acceptance. mailbox unavailable", True))
+        for code, output, delivered in cases:
+            with (self.subTest(code=code, output=output),
+                  mock.patch.object(switch, "allowed", return_value=True),
+                  mock.patch.object(ledger, "record_limit_alert") as record,
+                  mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(
+                      [], code, output + "\n", "")) as send):
+                self.assertIs(send_limit_event(event), delivered)
+                send.assert_called_once()
+                argv = cast(list[str], send.call_args.args[0])
+                self.assertEqual(argv[argv.index("--key") + 1], "aws-limit:daily:2026-01-15")
+                self.assertIn("--once-per-key", argv)
+                self.assertNotIn("--repeat-minutes", argv)
+                self.assertEqual(record.call_count, int(delivered))
+
+    def test_late_daily_notice_preserves_the_active_monthly_alert(self) -> None:
+        midnight = self.start + 86400
+        now = [midnight - 1]
+        monthly = ledger.LimitEvent("monthly:2026-01", now[0], "monthly", Decimal(30), Decimal(20), "builds", 10)
+        daily = replace(monthly, event_id="daily:2026-01-15", period="daily")
+        sent: list[str] = []
+
+        def send(arguments: Sequence[str], **options: object) -> subprocess.CompletedProcess[str]:
+            if arguments[0] == "git":
+                return git_only(arguments, **options)
+            key = arguments[arguments.index("--key") + 1]
+            sent.append(key)
+            if key == f"aws-limit:{daily.event_id}":
+                now[0] = midnight
+            return subprocess.CompletedProcess(list(arguments), 0, "SENT: fixture recipient\n", "")
+
+        with (mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(self.root / "alert-state")}),
+              mock.patch.object(time, "time", side_effect=lambda: now[0]),
+              mock.patch.object(switch, "allowed", return_value=True),
+              mock.patch.object(subprocess, "run", side_effect=send)):
+            self.assertTrue(self.book.save_limit_events((monthly,)))
+            self.book.deliver_limit_notices(self.settings, now[0], send_limit_event)
+            monthly_alert = active.active(now[0])[21]
+            self.assertIn("monthly limit", monthly_alert.happened)
+            self.assertTrue(self.book.save_limit_events((daily,)))
+            self.book.deliver_limit_notices(self.settings, now[0], send_limit_event)
+            self.assertEqual(now[0], midnight)
+            self.assertEqual(active.active(now[0]), {21: monthly_alert})
+
+        self.assertEqual(sent, [f"aws-limit:{monthly.event_id}", f"aws-limit:{daily.event_id}"])
+        self.assertEqual([event.delivery for event in self.book.read_snapshot().events],
+                         [ledger.DeliveryState.DELIVERED, ledger.DeliveryState.DELIVERED])
 
     def test_hana_limit_notice_uses_its_alert_switch(self) -> None:
         event = ledger.LimitEvent("daily Hana:2026-01-15", self.start, "daily Hana",
@@ -2642,6 +2733,7 @@ class LedgerTests(CostFixture):
             return subprocess.CompletedProcess(list(arguments), 0, "SENT: fixture recipient\n", "")
 
         with (mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(self.root / "alert-state")}),
+              mock.patch.object(time, "time", return_value=self.start),
               mock.patch.object(subprocess, "run", side_effect=message)):
             for off, sends in ((21, 1), (23, 0)):
                 with self.subTest(off=off):
@@ -2676,13 +2768,13 @@ class LedgerTests(CostFixture):
         def current_time() -> float:
             return float(clock[0])
 
-        self.assertIsInstance(ledger.spending_guard(
-            self.settings, self.state, clock=current_time, notify=slow_first_notice), ledger.SpendingRefused)
+        self.assertIsInstance(self.book.guard(self.settings, "admission", current_time(), slow_first_notice,
+                                              clock=current_time), ledger.SpendingRefused)
         self.assertEqual(len(attempts), 2)
         first, second = attempts
         self.assertNotEqual(first.event_id, second.event_id)
-        self.assertIsInstance(ledger.spending_guard(
-            self.settings, self.state, clock=current_time, notify=slow_first_notice), ledger.SpendingRefused)
+        self.assertIsInstance(self.book.guard(self.settings, "admission", current_time(), slow_first_notice,
+                                              clock=current_time), ledger.SpendingRefused)
         self.assertEqual(len(attempts), 2)
         self.assertEqual(first.retry_after, now + settings.notification_retry_s + 1)
         self.assertEqual(second.retry_after, now + 2 * settings.notification_retry_s + 2)
@@ -2693,6 +2785,37 @@ class LedgerTests(CostFixture):
         self.assertEqual(saved["retry_after"], second.retry_after)
         self.assertEqual(saved["recipient"], settings.notification_recipient)
         self.assertEqual(saved["timeout_s"], settings.notification_timeout_s)
+
+    def test_spending_guard_returns_while_the_notice_sender_is_blocked(self) -> None:
+        now = self.reach_limit()
+        sending, release, finished = Event(), Event(), Event()
+
+        def send(event: ledger.LimitEvent) -> bool:
+            self.notices.append(event)
+            sending.set()
+            return release.wait(timeout=10)
+
+        deliver = ledger.CostLedger.deliver_limit_notices
+
+        def track_delivery(book: ledger.CostLedger, settings: Path, at: float,
+                           notify: Callable[[ledger.LimitEvent], bool]) -> None:
+            try:
+                deliver(book, settings, at, notify)
+            finally:
+                finished.set()
+
+        with (mock.patch.object(ledger.CostLedger, "deliver_limit_notices", autospec=True, side_effect=track_delivery),
+              ThreadPoolExecutor(max_workers=1) as decisions):
+            try:
+                answer = decisions.submit(ledger.spending_guard, self.settings, self.state, clock=lambda: now, notify=send)
+                self.assertTrue(sending.wait(timeout=5))
+                self.assertIsInstance(answer.result(timeout=2), ledger.SpendingRefused)
+                self.assertIs(self.book.read_snapshot().events[0].delivery, ledger.DeliveryState.PENDING)
+            finally:
+                release.set()
+            self.assertTrue(finished.wait(timeout=5))
+        self.assertEqual(len(self.notices), 1)
+        self.assertIs(self.book.read_snapshot().events[0].delivery, ledger.DeliveryState.DELIVERED)
 
     def test_legacy_unknown_observations_do_not_block_later_confirmed_charging(self) -> None:
         self.running(self.start)

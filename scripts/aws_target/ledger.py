@@ -18,7 +18,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
-from threading import local
+from threading import Thread, local
 import time
 from types import MappingProxyType
 from uuid import uuid4
@@ -2645,8 +2645,6 @@ def _limit_alert_number(event: LimitEvent) -> int:
 
 def send_limit_event(event: LimitEvent) -> bool:
     """Use the existing message interface after persisting the event identity."""
-    # Keep the key active across every date that the message interface can represent.
-    repeat_minutes = (datetime.max - datetime.min) // timedelta(minutes=1) + 1
     _, _, period_key = event.event_id.partition(":")
     notice = (f"The AWS spending guard refused new work. The {event.period} limit for {period_key} applies. "
               + f"Drain the target. Estimate ${event.estimate_usd:.2f}. Limit ${event.limit_usd:.2f}.")
@@ -2654,9 +2652,13 @@ def send_limit_event(event: LimitEvent) -> bool:
         record_limit_alert(event, notice)
         return True
     result = subprocess.run(session_send.send_argv("--to", event.recipient, "--from", "aws-spending-guard",
-                             "--key", f"aws-limit:{event.event_id}", "--repeat-minutes", str(repeat_minutes), "--text",
+                             "--key", f"aws-limit:{event.event_id}", "--once-per-key", "--text",
                              notice), capture_output=True, text=True, timeout=event.timeout_s, check=False)
     delivered = send_result.delivered_or_kept(result.returncode, result.stdout, accept_skipped=True)
+    if not delivered:
+        outcome = send_result.send_outcome(result.returncode, result.stdout)
+        delivered = (isinstance(outcome, send_result.ConfirmedSendOutcome) and outcome.header.outcome == "queued"
+                     and outcome.header.detail.startswith("durable acceptance. "))
     if delivered:
         record_limit_alert(event, notice)
     return delivered
@@ -2681,11 +2683,14 @@ def record_limit_alert(event: LimitEvent, notice: str) -> None:
             raise ValueError("machines.conf has no Linux workstation")
         action = ("Hana refuses new work." if event.period == HANA_DAILY_PERIOD
                   else f"New AWS work drains to {linux_alias}. Runs on AWS finish.")
+        until = limit_period_end(event, zone)
+        if time.time() >= until:
+            return
         active.record(_limit_alert_number(event), active.ActiveAlert(
             happened=f"AWS spend reached the {event.period} limit: ${event.estimate_usd:.2f} of ${event.limit_usd:.2f}.",
             since=event.at, action=action, notice=notice,
             sent_to=event.recipient, clears=f"The {event.period} period ends, or nate raises the limit.",
-            until=limit_period_end(event, zone)))
+            until=until))
     except (OSError, ValueError, conf.Unusable) as error:
         print(f"ledger: cannot record the Alerts page state: {error}", file=sys.stderr)
 
@@ -3036,10 +3041,10 @@ class CostLedger:
     def reserve_gate(self, settings_path: Path, request: GateReservation,
                      notify: Callable[[LimitEvent], bool] | None = None
                      ) -> GateReserved | GateCapReached | GateAttemptEnded:
-        """Reserve gate costs under the shared Rust accounting lock. A limit refusal sends the limit notice."""
+        """Reserve gate costs under the shared Rust accounting lock."""
         result = self._reserve_gate_locked(settings_path, request)
         if isinstance(result, GateCapReached) and result.reason in LIMIT_REASONS:
-            self.deliver_limit_notices(settings_path, request.at, notify)
+            self.start_limit_notice_delivery(settings_path, request.at, notify, daemon=False)
         return result
 
     def _reserve_gate_locked(self, settings_path: Path, request: GateReservation
@@ -3079,7 +3084,7 @@ class CostLedger:
         settings = read_settings(settings_path)
         breach = self._book_gate(snapshot, settings, request)
         if isinstance(breach, LimitBreach) and self.save_limit_breach(snapshot, settings, request.at, breach):
-            self.deliver_limit_notices(settings_path, request.at)
+            self.start_limit_notice_delivery(settings_path, request.at)
         return breach_reason(breach)
 
     def _book_gate(self, state: LedgerEvidence, settings: SpendingSettings, request: GateReservation
@@ -3102,14 +3107,21 @@ class CostLedger:
             costs = _charges(prior, settings, now, current_window=True, require_fresh=False)
             breach = self.reservation_breach(state, settings, now, costs, daily_limit=booking.daily_limit)
         if isinstance(breach, LimitBreach) and self.save_limit_breach(state, settings, now, breach):
-            self.deliver_limit_notices(settings_path, now)
+            self.start_limit_notice_delivery(settings_path, now, daemon=False)
         return breach_reason(breach)
 
     @contextmanager
-    def locked_snapshot(self) -> Generator[LedgerEvidence]:
-        """Read account evidence under its lock without saving it."""
+    def limit_notice_preview(self) -> Generator[LedgerEvidence]:
+        """Project spending under the ledger lock and save any new notices."""
         with self._locked() as state:
-            yield state
+            events = list(state.events)
+            yield replace(state, events=events)
+            if events != state.events:
+                state.events = events
+                try:
+                    self._save(state)
+                except (OSError, ValueError, ArithmeticError) as error:
+                    print(f"AWS limit notice could not be saved: {error}", file=sys.stderr)
 
     @contextmanager
     def transaction(self) -> Generator[LedgerEvidence]:
@@ -3607,15 +3619,10 @@ class CostLedger:
             return False
         event = LimitEvent(event_id, now, breach.period, breach.count, breach.limit,
                            settings.notification_recipient, settings.notification_timeout_s)
-        return self._save_limit_events((event,))
+        return self.save_limit_events((event,))
 
-    def publish_limit_events(self, settings_path: Path, now: int, events: Sequence[LimitEvent],
-                             notify: Callable[[LimitEvent], bool] | None = None) -> None:
-        """Save the new notices of a projection that holds no lock, then send the pending ones."""
-        if self._save_limit_events(events):
-            self.deliver_limit_notices(settings_path, now, notify)
-
-    def _save_limit_events(self, events: Sequence[LimitEvent]) -> bool:
+    def save_limit_events(self, events: Sequence[LimitEvent]) -> bool:
+        """Save notices under the ledger lock and report if any are pending."""
         if not events:
             return False
         try:
@@ -3643,6 +3650,16 @@ class CostLedger:
         except (OSError, ValueError, ArithmeticError) as error:
             print(f"AWS limit notice remains pending: {error}", file=sys.stderr)
 
+    def start_limit_notice_delivery(self, settings_path: Path, now: float,
+                                    notify: Callable[[LimitEvent], bool] | None = None, *,
+                                    daemon: bool = True) -> None:
+        """Start a background sender for the saved limit notices."""
+        try:
+            Thread(target=self.deliver_limit_notices, args=(settings_path, now, notify or send_limit_event),
+                   name="aws-limit-notices", daemon=daemon).start()
+        except RuntimeError as error:
+            print(f"AWS limit notice remains pending: {error}", file=sys.stderr)
+
     def _deliver_pending(self, settings_path: Path, clock: Callable[[], float],
                          notify: Callable[[LimitEvent], bool]) -> None:
         attempted: set[str] = set()
@@ -3659,7 +3676,10 @@ class CostLedger:
                     return
                 for event_id in pending:
                     attempted.add(event_id)
-                    self._deliver_notice(event_id, settings_path, clock, notify)
+                    try:
+                        self._deliver_notice(event_id, settings_path, clock, notify)
+                    except (OSError, ValueError, ArithmeticError) as error:
+                        print(f"AWS limit notice {event_id} remains pending: {error}", file=sys.stderr)
             # A caller that saved a notice during delivery may have found the lock busy.
             pending = pending_ids()
 
@@ -3702,7 +3722,7 @@ class CostLedger:
 
     def guard(self, settings_path: Path, purpose: SpendingPurpose, now: float,
               notify: Callable[[LimitEvent], bool] = send_limit_event, *,
-              clock: Callable[[], float] = time.monotonic) -> SpendingDecision:
+              clock: Callable[[], float] = time.monotonic, background: bool = False) -> SpendingDecision:
         clock_started = clock()
         decision_at = int(now)
 
@@ -3719,8 +3739,14 @@ class CostLedger:
                     self._save_estimate(state, evidence.costs)
                 else:
                     self._save(state)
+                pending = any(event.delivery is DeliveryState.PENDING for event in state.events)
         except (OSError, ValueError, ArithmeticError) as error:
             return SpendingUnavailable(decision_at, str(error), evidence)
+        if not pending:
+            return decision
+        if background:
+            self.start_limit_notice_delivery(settings_path, delivery_time(), notify, daemon=False)
+            return decision
         try:
             self._deliver_pending(settings_path, delivery_time, notify)
         except (OSError, ValueError, ArithmeticError) as error:
@@ -4147,7 +4173,7 @@ class GateSpendingReader:
 def spending_guard(settings_path: Path, directory: Path, purpose: SpendingPurpose = "admission", *,
                    clock: Callable[[], float] = time.time,
                    notify: Callable[[LimitEvent], bool] = send_limit_event) -> SpendingDecision:
-    return CostLedger(directory).guard(settings_path, purpose, clock(), notify, clock=clock)
+    return CostLedger(directory).guard(settings_path, purpose, clock(), notify, clock=clock, background=True)
 
 
 @dataclass(frozen=True)
