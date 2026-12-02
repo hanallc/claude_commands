@@ -963,6 +963,10 @@ An answer to a valid Change row skips a malformed row in the same list and keeps
 Review skips unreadable records and offers **Retry**.
 Each source failure logs once and uses the existing Review save path to file a Bug for morty.
 Every reader names a record by its file and row, so one failure files one Bug.
+The Bug title is "Review could not load a file", not "Review save failed".
+A Git history fault names its repository, so the documents in that repository file one Bug (List 1133).
+Each document still shows its own notice.
+The history read skips a ref to a missing object, as after a Git cleanup, and reads the other refs.
 If the Bug filer cannot read a file in its own store, it logs that error once and still files the Bug.
 That case can file a duplicate Bug.
 Mockups and Branches show readable records and name the unavailable source beside **Retry**.

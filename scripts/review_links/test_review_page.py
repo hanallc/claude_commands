@@ -53,7 +53,7 @@ from scripts.production import change_review, change_routing, footer_counts, inv
 from scripts.review_links import answer_sources, change_browser, change_page, console, for_you, page_frame, record_table, review_items, review_page
 from scripts.review_links import image_store, page_version, question_path, question_record, reply_proofs, review_link
 from scripts.review_links import decision_items, list_page, send_hold, test_change_page
-from scripts.review_links import efficiency_reviews, new_item_dialog, reply_tokens, review_actions, review_events, review_later, review_submissions
+from scripts.review_links import efficiency_reviews, new_item_dialog, reply_tokens, review_actions, review_events, review_later, review_save_bug, review_submissions
 from scripts.review_links.browser_test_support import (
     FIREFOX_TEST_PREFS, UNDO_ACTION_SCRIPT, assert_status_states, firefox_probe_results, newer_script_reload_results,
     shared_firefox,
@@ -7689,12 +7689,27 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
         # The unreadable row filed one Review source Bug, which the same move puts on the List (L592).
         extra, = (found for found in moved if found != destination)
         rows = the_list.records(keeper.id)
-        self.assertEqual([found.title for found in rows if found.number == extra.number], ["Review save failed"])
+        self.assertEqual([found.title for found in rows if found.number == extra.number], [review_submissions.REVIEW_LOAD_BUG_TITLE])
         self.assertEqual([found for found in rows if found.number != extra.number], [row])
         closed = investigation.load(native.owner, native.id)
         self.assertIs(closed.list_move, investigation.NoListMove.ABSENT)
         self.assertIs(closed.state, investigation.InvestigationState.READ)
         self.assertEqual([event.words for event in closed.log if review_items.list_move_event(event)], ["moved to List item 1"])
+
+    def test_one_git_history_fault_files_one_review_source_bug(self) -> None:
+        keeper = fixture_member("producer", name="morty")
+        repository = self.root / "repository"
+        sources = review_items.ReviewSourceStamps(review_save_bug.file_source_failure)
+        detail = "fatal: bad object refs/heads/gone"
+        with self.assertLogs(review_items.__name__, level="WARNING"):
+            for name in ("one", "two", "three"):
+                doc = repository / f"{name}.md"
+                sources.skipped(doc, f"docs/{name}", record_store.GitHistoryUnreadable(doc, repository, detail))
+        # List 1133: each document keeps its notice, and the repository fault files one Bug with its own title.
+        self.assertEqual(len(sources.notices), 3)
+        bug, = investigation.records(keeper.id)
+        self.assertEqual(bug.title, review_submissions.REVIEW_LOAD_BUG_TITLE)
+        self.assertIn(f"Could not read the Git history in {repository}: {detail}", bug.question)
 
     def test_pending_bug_move_keeps_the_card_and_hides_receipted_reply_copies(self) -> None:
         from scripts.review_links import answer_sources

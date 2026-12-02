@@ -418,21 +418,40 @@ def _read_folder_history(doc: Path, *, review_scan: bool, history_scope: History
     return _read_folder_log(doc.parent, doc.name, doc, review_scan=review_scan, history_scope=history_scope)
 
 
+class GitHistoryUnreadable(OSError):
+    """Git cannot read the history of a document. The fault belongs to the repository, not the document."""
+    def __init__(self, doc: Path, repository: Path, detail: str) -> None:
+        super().__init__(f"Cannot read folder history for {doc}: {detail}")
+        self.repository: Path = repository
+        self.detail: str = detail
+
+
+_BAD_REF = re.compile(r"^fatal: bad object (refs/\S+)$", re.MULTILINE)
+
+
 def _read_folder_log(repository: Path, relative: str, doc: Path, *, review_scan: bool,
                      history_scope: HistoryScope) -> tuple[Path, ...] | None:
     git_options = ["--no-replace-objects"] if history_scope is HistoryScope.CHECKOUT else []
-    revision = ["--ignore-missing", "HEAD"] if history_scope is HistoryScope.CHECKOUT else ["--all"]
+    excluded: list[str] = []
     with review_scan_input(repository, enabled=review_scan):
-        try:
-            result = subprocess.run(["git", "-C", str(repository), "--literal-pathspecs",
-                                     *git_options, "log", *revision, "--follow", "--format=", "--no-ext-diff",
-                                     "--no-textconv", "-p", "--", relative], capture_output=True, text=True, timeout=5)
-        except (OSError, subprocess.TimeoutExpired) as error:
-            raise OSError(f"Cannot read folder history for {doc}: {error}") from error
-        if result.returncode != 0:
+        while True:
+            revision = (["--ignore-missing", "HEAD"] if history_scope is HistoryScope.CHECKOUT
+                        else [*(f"--exclude={ref}" for ref in excluded), "--all"])
+            try:
+                result = subprocess.run(["git", "-C", str(repository), "--literal-pathspecs",
+                                         *git_options, "log", *revision, "--follow", "--format=", "--no-ext-diff",
+                                         "--no-textconv", "-p", "--", relative], capture_output=True, text=True, timeout=5)
+            except (OSError, subprocess.TimeoutExpired) as error:
+                raise GitHistoryUnreadable(doc, repository, str(error)) from error
+            if result.returncode == 0:
+                break
             if "not a git repository" in result.stderr:
                 return None
-            raise OSError(f"Cannot read folder history for {doc}: {result.stderr.strip()}")
+            # A ref to a missing object, as in a Git cleanup, has no history to read, so the read skips it.
+            bad = _BAD_REF.search(result.stderr)
+            if history_scope is HistoryScope.CHECKOUT or bad is None or bad[1] in excluded:
+                raise GitHistoryUnreadable(doc, repository, result.stderr.strip())
+            excluded.append(bad[1])
     prefix = f"- **{PROPOSALS_FIELD}:**"
     folders: list[Path] = []
     with review_scan_input(doc, enabled=review_scan):

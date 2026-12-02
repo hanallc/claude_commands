@@ -173,6 +173,24 @@ class NumberedRecordsTests(unittest.TestCase):
             self.assertEqual(tuple(record_store.historical_issue_folders(doc)), (folder,))
             git.assert_called_once()
 
+    def test_history_skips_refs_to_missing_objects(self) -> None:
+        doc = self.git_history_fixture()
+        folder = doc.parent / "proposals"
+        commit = self.commit_folder(doc, folder)
+        # A Git cleanup can leave a ref whose object is gone for a moment.
+        for name in ("aws-unit-gone", "aws-unit-also-gone"):
+            _ = (doc.parent / ".git/refs/heads" / name).write_text("1" * 40 + "\n")
+        self.assertEqual(tuple(record_store.historical_issue_folders(doc)), (folder,))
+        _ = (doc.parent / ".git/refs/heads/aws-unit-good").write_text(commit + "\n")
+        self.assertEqual(tuple(record_store.historical_issue_folders(doc)), (folder,))
+        # Another Git fault names the repository and is not a fault of the document.
+        failed = subprocess.CompletedProcess(["git"], 128, stdout="", stderr="fatal: bad object HEAD")
+        with patch.object(subprocess, "run", return_value=failed), \
+                self.assertRaises(record_store.GitHistoryUnreadable) as raised:
+            _ = tuple(record_store.historical_issue_folders(doc.parent / "other.md"))
+        self.assertEqual((raised.exception.repository, raised.exception.detail),
+                         (doc.parent, "fatal: bad object HEAD"))
+
     def test_producer_question_folders_do_not_read_the_producer_directory(self) -> None:
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {"SHOWRUNNER_STATE_DIR": directory}):
             root = Path(directory)

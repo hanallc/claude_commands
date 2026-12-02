@@ -63,6 +63,7 @@ LEGACY_DRAFT_BINDING = re.compile(r"(r2-[0-9a-f]{32})-.+")
 BROWSER_DRAFT_BINDING = re.compile(r"(r6-[0-9a-f]{32})-.+")
 PAGE_SCREENSHOT = ImageReference("000000000000", "image.png")
 REVIEW_SAVE_BUG_TITLE = "Review save failed"
+REVIEW_LOAD_BUG_TITLE = "Review could not load a file"
 
 
 def is_draft_id(value: object) -> bool:
@@ -81,11 +82,12 @@ class ReviewSaveFailure:
     reason: str
     words: str
     attempt: str
+    title: str = REVIEW_SAVE_BUG_TITLE
 
     @property
     def cause(self) -> str:
         reason = json.dumps(self.reason, ensure_ascii=False)
-        return f"{REVIEW_SAVE_BUG_TITLE}\n\nPage: {self.page}\nRefusal: {reason}\n"
+        return f"{self.title}\n\nPage: {self.page}\nRefusal: {reason}\n"
 
     def record_words(self) -> str:
         return f"{self.cause}Card: {self.card}\n\nYour words\n\n{self.words}"
@@ -110,11 +112,11 @@ def file_review_save_bug(failure: ReviewSaveFailure, owner: staff.StaffId,
     with investigation.recipient_locks(owner):
         for path in investigation.review_record_paths(owner, strict=True):
             header = record_store.read_header(path, keys=frozenset(('kind', 'title')), strict=True)
-            if header.get('kind') != ['bug'] or header.get('title') != [REVIEW_SAVE_BUG_TITLE]:
+            if header.get('kind') != ['bug'] or header.get('title') != [failure.title]:
                 continue
             record = investigation.read_review_record(path)
             if (not isinstance(record.submission, ReviewSubmission)
-                    or not record.question.startswith(f"{REVIEW_SAVE_BUG_TITLE}\n\nPage: ")):
+                    or not record.question.startswith(f"{failure.title}\n\nPage: ")):
                 continue
             if record.submission.request_id == request_id or any(
                     event.words.startswith(attempt_log) for event in record.log):
