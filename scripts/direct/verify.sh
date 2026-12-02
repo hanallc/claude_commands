@@ -2497,6 +2497,8 @@ VERDICT_KEY=""
 VERDICT_TREE_KEY=""
 CLIPPY_FIX_LIMIT_REACHED=0
 LINT_FIX_INCOMPLETE=0
+# The machine where a held clippy failed; only a pass there clears the failure.
+LINT_HELD_CLIPPY_TARGET=""
 LINT_USED_REMOTE_MEND=0
 PLACEMENT_FAILED=0
 RUN_STARTED=0
@@ -5253,6 +5255,23 @@ lint_fix_tree_key() {
     (cd "$LINT_COPY_TREE" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum) 2>/dev/null || true
 }
 
+# Each machine compiles only its own cfg code, so a clippy failure is cleared
+# only by a pass on the machine that found it.
+invoke_judging_clippy() {
+    local LOCAL_ONLY=${LOCAL_ONLY:-0} LOCAL_REASON=${LOCAL_REASON:-} STEP_FORCE_MAC=${STEP_FORCE_MAC:-0} status=0
+    case "$LINT_HELD_CLIPPY_TARGET" in
+        natedev) LOCAL_ONLY=1 LOCAL_REASON='clippy failed on natedev before the lint repair' STEP_FORCE_MAC=0 ;;
+        mac) STEP_FORCE_MAC=1 ;;
+    esac
+    invoke_clippy "$@" || status=$?
+    if (( status == 0 )) && [[ -n "$LINT_HELD_CLIPPY_TARGET" && "${BUILDLOG_TARGET:-}" != "$LINT_HELD_CLIPPY_TARGET" ]]; then
+        printf 'verify.sh: clippy failed on %s, but the next clippy ran on %s; the lint fails.\n' \
+            "$LINT_HELD_CLIPPY_TARGET" "${BUILDLOG_TARGET:-an unknown machine}" >&2
+        return 1
+    fi
+    return "$status"
+}
+
 run_lint_judgment() {
     if lint_config_enabled clippy; then
         [[ -n "$PKG" ]] || echo 'style-lint: clippy start'
@@ -5263,7 +5282,7 @@ run_lint_judgment() {
         clippy_status=0
         # Use the existing tee to record diagnostics.
         # Keep wait and cancellation messages visible.
-        if invoke_clippy --workspace --all-targets --all-features --keep-going; then
+        if invoke_judging_clippy --workspace --all-targets --all-features --keep-going; then
             :
         else
             clippy_status=$?
@@ -5301,7 +5320,7 @@ run_lint_judgment() {
             lint_copy_return || exit 1
             start_tree_watch
             clippy_status=0
-            invoke_clippy --workspace --all-targets --all-features --keep-going || clippy_status=$?
+            invoke_judging_clippy --workspace --all-targets --all-features --keep-going || clippy_status=$?
             finish_tree_watch
         fi
         (( clippy_status == 0 )) || exit "$clippy_status"
@@ -5373,8 +5392,10 @@ run_lint_held_sequence() {
     fi
     if lint_config_enabled clippy; then
         start_tree_watch
-        if ! invoke_clippy --workspace --all-targets --all-features; then
+        if ! invoke_judging_clippy --workspace --all-targets --all-features; then
             if (( lint_status == 0 )); then LINT_HELD_CLIPPY_FAILED=1; fi
+            # Keep the first failure's machine, also when mend already failed.
+            [[ -n "$LINT_HELD_CLIPPY_TARGET" ]] || LINT_HELD_CLIPPY_TARGET=${BUILDLOG_TARGET:-unknown}
             lint_status=1
         fi
         finish_tree_watch
