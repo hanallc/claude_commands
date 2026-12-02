@@ -896,7 +896,7 @@ def _locked_request(address: SubmissionAddress, members: staff.StaffSnapshot | N
             # A draft gets a native location in pending.json before the write.
             find_native = not draft_fingerprint or isinstance(hint, NativeSubmissionDestination)
             if find_native:
-                native = locate_native_submission(target, hint, search_stores=False)
+                native = locate_native_submission(target, hint, members=current, search_stores=False)
             if isinstance(native, NoNativeSubmission):
                 if for_send and recipient is None:
                     current = staff.snapshot()
@@ -1123,7 +1123,8 @@ def _located(address: SubmissionAddress, path: Path, owner: staff.StaffId, ident
 
 
 def _read_native_submission(address: SubmissionAddress, path: Path,
-                            owner: staff.StaffId) -> LocatedSubmission | NoNativeSubmission:
+                            owner: staff.StaffId, members: staff.StaffSnapshot | None = None
+                            ) -> LocatedSubmission | NoNativeSubmission:
     try:
         _ = path.stat()
         match address.kind:
@@ -1134,7 +1135,8 @@ def _read_native_submission(address: SubmissionAddress, path: Path,
                     return _located(address, path, owner, item.get("review_id", ""), records[0])
             case SubmissionKind.PROPOSAL:
                 issue = Issue(path, record_store.read_header(path, strict=True))
-                if proposal_issue.proposal_owner(issue, issue.value("proposed_by")) == owner and "proposal" in issue.fields.get("tags", []):
+                if ("proposal" in issue.fields.get("tags", [])
+                        and proposal_issue.proposal_owner(issue, members=members) == owner):
                     return _located(address, path, owner, issue.value("proposal_id"), issue)
             case SubmissionKind.INVESTIGATION | SubmissionKind.BUG:
                 report = investigation.read_review_record(path)
@@ -1149,13 +1151,13 @@ def _read_native_submission(address: SubmissionAddress, path: Path,
 
 
 def _search_owner_store(address: SubmissionAddress, owner: staff.StaffId, folders: tuple[Path, ...],
-                        document: Path | None) -> LocatedSubmission | NoNativeSubmission:
+                        document: Path | None, members: staff.StaffSnapshot) -> LocatedSubmission | NoNativeSubmission:
     lookup = ByRequestId(address.request_id)
     match address.kind:
         case SubmissionKind.PROPOSAL:
-            issue = proposal_issue.find_review_proposal(folders, owner, lookup, document=document)
+            issue = proposal_issue.find_review_proposal(folders, owner, lookup, document=document, members=members)
             if issue is not None:
-                return _read_native_submission(address, issue.path, owner)
+                return _read_native_submission(address, issue.path, owner, members)
         case SubmissionKind.QUESTION:
             record = update_registration.find_review_question_in_folder(
                 update_registration.QuestionFolder(record_store.default_question_folder(owner), owner), lookup,
@@ -1177,7 +1179,7 @@ def _search_native_stores(address: SubmissionAddress, owner: staff.StaffId, path
     folders = tuple(dict.fromkeys(path.parent for path in paths))
     for candidate in dict.fromkeys((owner, address.recipient_id)):
         found = _search_owner_store(address, candidate, folders if candidate == owner else (),
-                                    record_store.local_document(members.by_id(candidate)))
+                                    record_store.local_document(members.by_id(candidate)), members)
         if isinstance(found, LocatedSubmission):
             return found
     original = members.by_id(address.recipient_id)
@@ -1195,7 +1197,7 @@ def _search_native_stores(address: SubmissionAddress, owner: staff.StaffId, path
     for candidate in dict.fromkeys((*chain, *registered)):
         if candidate in (owner, address.recipient_id):
             continue
-        found = _search_owner_store(address, candidate, (), record_store.local_document(members.by_id(candidate)))
+        found = _search_owner_store(address, candidate, (), record_store.local_document(members.by_id(candidate)), members)
         if isinstance(found, LocatedSubmission):
             return found
     return NoNativeSubmission()
@@ -1210,7 +1212,7 @@ def locate_native_submission(address: SubmissionAddress, hint: RequestFile,
     unreadable: OSError | None = None
     for path in paths:
         try:
-            located = _read_native_submission(address, path, owner)
+            located = _read_native_submission(address, path, owner, members)
         except OSError as error:
             unreadable = error
             continue
@@ -2649,7 +2651,7 @@ def _submit(request: NewItemRequest, *, members: staff.StaffSnapshot | None, lim
                     with investigation.recipient_locks(receipt.owner) if location_changed else nullcontext():
                         # Check the receipt and record again under the transfer lock.
                         if location_changed:
-                            found = (locate_native_submission(address, destination, search_stores=False)
+                            found = (locate_native_submission(address, destination, members=members, search_stores=False)
                                      if _request_hint(address, receipt_only=True) == receipt else NoNativeSubmission())
                         if isinstance(found, LocatedSubmission) and found.destination == destination:
                             _check_same_request(receipt, request, payload_hash)
@@ -2782,7 +2784,7 @@ def _submit(request: NewItemRequest, *, members: staff.StaffSnapshot | None, lim
                     raise
                 if destinations:
                     saved = destinations[0]
-                    found = _read_native_submission(address, saved.path, saved.owner)
+                    found = _read_native_submission(address, saved.path, saved.owner, current)
                     if isinstance(found, LocatedSubmission):
                         _check_same_request(found.destination, request, payload_hash, draft=legacy_draft)
                         filed = replace(found.destination, browser_token_digest=saved.browser_token_digest)
