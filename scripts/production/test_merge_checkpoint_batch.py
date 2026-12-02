@@ -18,7 +18,7 @@ from scripts.aws_target.daily_limit import OUTSIDE_DAILY_LIMIT_FLAG, OutsideDail
 from scripts.buildlog import record as build_record
 from scripts.production import checkpoint_gate, land_runs, merge_checkpoint, staff
 from scripts.production.staff_test_support import recorded_showrunner, unit_membership
-from scripts.lib import atomic_file, code_pin
+from scripts.lib import atomic_file, code_pin, git_files
 from scripts.lib.checkout_test_support import write_stdlib_tool
 from scripts.lib.fsync_test_support import fsync_skipped
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -1495,6 +1495,12 @@ raise SystemExit(1)
                         self.assertIn(f"dropped\t{alpha}", recorded)
                     if stop == "after survivor gate":
                         self.assertIn(f"green\t{untested}", record.read_text().splitlines())
+                        checkout = git_files.at(self.checkout)
+                        for protected_tip in (alpha, beta, untested):
+                            self.assertEqual(merge_checkpoint.saved_batch_use(checkout, protected_tip),
+                                             merge_checkpoint.SavedBatchUsesTip(record))
+                        self.assertIsInstance(merge_checkpoint.saved_batch_use(checkout, start),
+                                              merge_checkpoint.NoSavedBatchUse)
                     else:
                         self.assertNotIn("\ngreen\t", record.read_text())
                     self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), start)

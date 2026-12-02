@@ -661,9 +661,10 @@ class AwsGatePlacementTests(unittest.TestCase):
             fixture.clock.advance(3)
             self.assertEqual(fixture.server.host_evidence(key), evidence)
 
-    def assigned_gate(self, fixture: PlacementFixture) -> tuple[wire.PlacementRequest, placement.PlacementAssignment,
-                                                                gate_dispatch.GateDispatchBinding]:
+    def assigned_gate(self, fixture: PlacementFixture, arguments: tuple[str, ...] = ("--tests-only",)
+                      ) -> tuple[wire.PlacementRequest, placement.PlacementAssignment, gate_dispatch.GateDispatchBinding]:
         request = aws_gate_request(fixture)
+        request = replace(request, constraints=replace(request.constraints, command=("scripts/production/gate.py", *arguments)))
         evidence = read_aws_gate_evidence(fixture, request)
         self.assertEqual(evidence.eligibility, ALLOWED_HOST)
         assignment = assignment_for(fixture, request)
@@ -673,6 +674,343 @@ class AwsGatePlacementTests(unittest.TestCase):
         self.assertEqual(binding.journal.parent, fixture.server.state_dir)
         self.assertEqual(binding.directory, fixture.root / "queue-target-state" / "aws")
         return request, assignment, binding
+
+    def test_old_and_unknown_worker_run_words_get_no_retry(self) -> None:
+        for word, arguments, named in (
+            ("targeted-test", ("--affected",), False),
+            ("merge-gate", ("--tests-only", "--module", "fixture/test_ok.py"), True),
+            ("merge-gate", ("--tests-only",), False),
+            ("unknown-word", ("--affected",), False),
+        ):
+            with (self.subTest(word=word, arguments=arguments), PlacementFixture() as fixture,
+                  mock.patch.dict(os.environ, {"BUILD_TARGETS_STATE_DIR": str(fixture.root / "queue-target-state")})):
+                request, assignment, binding = self.assigned_gate(fixture, arguments)
+                holder = coordinator_holder(assignment)
+                journal = gate_dispatch.GateDispatchJournal(binding.journal)
+                journal.begin(binding, holder)
+                authorized, = fixture.server.handle_request(wire.ConsumePermission("consume", assignment, binding.claim, holder))
+                self.assertEqual(authorized, wire.FirstAuthorization(assignment, binding.claim))
+                folder = fixture.root / "worker"
+                folder.mkdir()
+                journal.register(binding.claim, holder, folder)
+                cloud_gate.save(folder / "request.json", {"mode": word, "named_modules": named,
+                    "attempt": folder.name, "placement_claim": binding.claim.claim_id})
+                cloud_gate.save(folder / "deployment.json", {})
+                worker = mock.Mock(side_effect=AssertionError("The worker must make no AWS call"))
+                self.assertEqual(cloud_gate.execute_gate_worker(folder, worker), 0)
+                worker.assert_not_called()
+                reason = f"The tested commit sends the run word '{word}', which main does not read. Merge main first."
+                reply = cloud_gate.read(folder / "outcome.json")
+                self.assertEqual(reply["reason"], reason)
+                self.assertFalse((folder / "launch.json").exists())
+                # The old caller treats every noncomplete worker reply as a decline.
+                old_reason = f"AWS gate took no run. {reason}"
+                report = wire.ExecutionReport("report", assignment, binding.claim,
+                    execution_identity.ExecutionNotStarted(), placement.PrelaunchRefused(old_reason),
+                    placement.DispatchPathSettled())
+                with (mock.patch.object(gate_dispatch.GateDispatchJournal, "settle",
+                                        return_value=placement.DispatchPathPending("cleanup is pending")),
+                      mock.patch.object(service.HostEvidenceWorker, "dispatch_pending", return_value=True)):
+                    pending, = fixture.server.handle_request(report)
+                    assert isinstance(pending, wire.DispatchStatus), pending
+                    self.assertEqual(pending.retry, placement.DoNotRetry(reason))
+                ended, = fixture.server.handle_request(replace(report, request_id="report after cleanup"))
+                assert isinstance(ended, wire.DispatchStatus), ended
+                self.assertEqual(ended.state, placement.ClosedAssignment("cancelled"))
+                self.assertEqual(ended.retry, placement.DoNotRetry(reason))
+                claim, = fixture.server.handle_request(wire.ClaimFailure("retry", assignment, old_reason, binding.claim))
+                assert isinstance(claim, wire.DispatchStatus), claim
+                self.assertEqual(claim.retry, placement.DoNotRetry(reason))
+                replay, = fixture.server.handle_request(request)
+                assert isinstance(replay, wire.DispatchStatus), replay
+                self.assertEqual((replay.assignment, replay.retry), (assignment, placement.DoNotRetry(reason)))
+                self.assertNotIn(request.episode, fixture.server.current_assignments)
+
+    def test_aws_worker_refusal_reaches_the_caller_while_the_ledger_is_unavailable(self) -> None:
+        with (PlacementFixture() as fixture,
+              mock.patch.dict(os.environ, {"BUILD_TARGETS_STATE_DIR": str(fixture.root / "queue-target-state")}),
+              mock.patch.object(service.HostEvidenceWorker, "dispatch_pending", return_value=True)):
+            request, assignment, binding = self.assigned_gate(fixture, ("--affected",))
+            holder = coordinator_holder(assignment)
+            journal = gate_dispatch.GateDispatchJournal(binding.journal)
+            journal.begin(binding, holder)
+            authorized, = fixture.server.handle_request(wire.ConsumePermission("consume", assignment, binding.claim, holder))
+            self.assertEqual(authorized, wire.FirstAuthorization(assignment, binding.claim))
+            folder = fixture.root / "worker"
+            folder.mkdir()
+            journal.register(binding.claim, holder, folder)
+            reason = "The tested commit sends the run word 'targeted-test', which main does not read. Merge main first."
+            cloud_gate.save(folder / "outcome.json", {"status": gate_dispatch.RUN_WORD_REFUSED, "reason": reason})
+            _ = aws_ledger.CostLedger(binding.directory).path.write_text("Invalid ledger\n")
+            report = wire.ExecutionReport("report", assignment, binding.claim,
+                execution_identity.ExecutionEvidenceUnavailable("AWS gate dispatch", fixture.clock.now()),
+                placement.AttemptDeclined(reason), placement.DispatchPathPending("ledger unavailable"))
+            _ = fixture.server.handle_request(report)
+            self.assertIsInstance(fixture.server.handle_request(wire.SettlementRequest(assignment))[0], wire.Ok)
+            for attempt in ("place again", "replay"):
+                with self.subTest(attempt=attempt):
+                    reply, = fixture.server.handle_request(request)
+                    assert isinstance(reply, wire.DispatchStatus), reply
+                    self.assertEqual((reply.assignment, reply.state, reply.reason, reply.retry),
+                        (assignment, placement.CurrentAssignment(), reason, placement.DoNotRetry(reason)))
+                    self.assertIsInstance(reply.permission, placement.PermissionConsumed)
+                    _ = fixture.server.handle_request(wire.CancelPlacement("cancel", request.episode, request.owner,
+                        "the caller left before first-step admission"))
+            self.assertIn(assignment.episode, fixture.server.current_assignments)
+            self.assertEqual(journal.read().state, "prelaunch")
+
+    def test_aws_settlement_reads_a_worker_refusal_saved_after_its_first_journal_read(self) -> None:
+        with (PlacementFixture() as fixture,
+              mock.patch.dict(os.environ, {"BUILD_TARGETS_STATE_DIR": str(fixture.root / "queue-target-state")})):
+            request, assignment, binding = self.assigned_gate(fixture, ("--affected",))
+            holder = coordinator_holder(assignment)
+            journal = gate_dispatch.GateDispatchJournal(binding.journal)
+            journal.begin(binding, holder)
+            authorized, = fixture.server.handle_request(wire.ConsumePermission("consume", assignment, binding.claim, holder))
+            self.assertEqual(authorized, wire.FirstAuthorization(assignment, binding.claim))
+            folder = fixture.root / "worker"
+            folder.mkdir()
+            reason = "The tested commit sends the run word 'targeted-test', which main does not read. Merge main first."
+            settle = gate_dispatch.GateDispatchJournal.settle
+
+            def settle_after_refusal(journal: gate_dispatch.GateDispatchJournal, claim: placement.ProviderClaimReference,
+                                     holder: placement.ClaimHolderIdentity
+                                     ) -> gate_dispatch.GateDispatchSettlement | placement.DispatchPathPending:
+                journal.register(claim, holder, folder)
+                cloud_gate.save(folder / "outcome.json", {"status": gate_dispatch.RUN_WORD_REFUSED, "reason": reason})
+                return settle(journal, claim, holder)
+
+            report = wire.ExecutionReport("decline", assignment, binding.claim,
+                execution_identity.ExecutionEvidenceUnavailable("AWS gate dispatch", fixture.clock.now()),
+                placement.AttemptDeclined("The worker reply is unavailable"),
+                placement.DispatchPathPending("launch settlement is pending"))
+            with mock.patch.object(gate_dispatch.GateDispatchJournal, "settle", settle_after_refusal):
+                reply, = fixture.server.handle_request(report)
+            assert isinstance(reply, wire.DispatchStatus), reply
+            self.assertEqual((reply.state, reply.retry),
+                             (placement.ClosedAssignment("cancelled"), placement.DoNotRetry(reason)))
+            self.assertEqual(journal.read().state, "no launch")
+            replay, = fixture.server.handle_request(request)
+            assert isinstance(replay, wire.DispatchStatus), replay
+            self.assertEqual((replay.assignment, replay.reason, replay.retry),
+                             (assignment, reason, placement.DoNotRetry(reason)))
+
+    def test_aws_candidate_refusal_survives_pending_settlement(self) -> None:
+        with (PlacementFixture() as fixture,
+              mock.patch.dict(os.environ, {"BUILD_TARGETS_STATE_DIR": str(fixture.root / "queue-target-state")})):
+            request, assignment, binding = self.assigned_gate(fixture)
+            holder = coordinator_holder(assignment)
+            journal = gate_dispatch.GateDispatchJournal(binding.journal)
+            journal.begin(binding, holder)
+            authorized, = fixture.server.handle_request(wire.ConsumePermission("consume", assignment, binding.claim, holder))
+            self.assertEqual(authorized, wire.FirstAuthorization(assignment, binding.claim))
+            reason = cloud_gate.old_candidate_reason(SuiteMode.GATE)
+            path = placement.DispatchPathPending("launch settlement is pending")
+            dispatch = cloud_gate.AssignedCloudGate(binding, holder, cloud_gate.CloudRunWordRefused(reason))
+
+            def report_execution(report: wire.ExecutionReport) -> wire.DispatchStatus:
+                decoded = wire.parse_request(wire.encode_request(report).encode())
+                assert isinstance(decoded, wire.ExecutionReport), decoded
+                self.assertTrue(decoded.aws_run_word_refused)
+                reply, = fixture.server.handle_request(decoded)
+                assert isinstance(reply, wire.DispatchStatus), reply
+                return reply
+
+            with (mock.patch.object(gate_dispatch.GateDispatchJournal, "settle", return_value=path),
+                  mock.patch.object(service.HostEvidenceWorker, "dispatch_pending", return_value=True),
+                  mock.patch.object(client, "report_execution", side_effect=report_execution)):
+                self.assertEqual(cloud_gate.report_assigned_gate(assignment, dispatch), path)
+                pending, = fixture.server.handle_request(request)
+                assert isinstance(pending, wire.DispatchStatus), pending
+                self.assertEqual((pending.state, pending.reason, pending.retry),
+                    (placement.CurrentAssignment(), reason, placement.DoNotRetry(reason)))
+                self.assertIn(assignment.episode, fixture.server.current_assignments)
+            _ = fixture.run_pass()
+            reply, = fixture.server.handle_request(request)
+            assert isinstance(reply, wire.DispatchStatus), reply
+            self.assertEqual((reply.state, reply.reason, reply.retry),
+                (placement.ClosedAssignment("cancelled"), reason, placement.DoNotRetry(reason)))
+            self.assertEqual(journal.read().state, "no launch")
+            self.assertNotIn(assignment.episode, fixture.server.current_assignments)
+
+    def test_aws_settlement_request_saves_the_worker_refusal_before_restart(self) -> None:
+        with (PlacementFixture() as fixture,
+              mock.patch.dict(os.environ, {"BUILD_TARGETS_STATE_DIR": str(fixture.root / "queue-target-state")})):
+            request, assignment, binding = self.assigned_gate(fixture, ("--affected",))
+            holder = coordinator_holder(assignment)
+            journal = gate_dispatch.GateDispatchJournal(binding.journal)
+            journal.begin(binding, holder)
+            authorized, = fixture.server.handle_request(wire.ConsumePermission("consume", assignment, binding.claim, holder))
+            self.assertEqual(authorized, wire.FirstAuthorization(assignment, binding.claim))
+            folder = fixture.root / "worker"
+            folder.mkdir()
+            journal.register(binding.claim, holder, folder)
+            path = folder / "outcome.json"
+            cloud_gate.save(path, {})
+            reason = (f"The AWS worker result at {path} is unreadable: status: expected nonempty text. "
+                      "The queue gives no replacement.")
+            pending = placement.DispatchPathPending("launch settlement is pending")
+            with (mock.patch.object(gate_dispatch.GateDispatchJournal, "settle", return_value=pending),
+                  mock.patch.object(service.HostEvidenceWorker, "dispatch_pending", return_value=True)):
+                self.assertEqual(fixture.server.handle_request(wire.SettlementRequest(assignment)), [wire.Ok()])
+                key = execution_identity.attempt_key(assignment.episode, assignment.attempt)
+                saved = service.read_state(fixture.state_dir).assignments[key]
+                self.assertEqual((saved.aws_refusal, saved.state, saved.retry),
+                    ("worker", placement.CurrentAssignment(), placement.DoNotRetry(reason)))
+
+            cloud_gate.save(path, {"status": "fallback", "reason": "The worker declined"})
+            fixture.restart()
+            reply, = fixture.server.handle_request(request)
+            assert isinstance(reply, wire.DispatchStatus), reply
+            self.assertEqual((reply.assignment, reply.state, reply.reason, reply.retry),
+                (assignment, placement.ClosedAssignment("cancelled"), reason, placement.DoNotRetry(reason)))
+            self.assertEqual(journal.read().state, "no launch")
+            self.assertNotIn(assignment.episode, fixture.server.current_assignments)
+
+    def test_aws_cancel_with_the_default_retry_reason_uses_normal_settlement(self) -> None:
+        with (PlacementFixture() as fixture,
+              mock.patch.dict(os.environ, {"BUILD_TARGETS_STATE_DIR": str(fixture.root / "queue-target-state")})):
+            request, assignment, binding = self.assigned_gate(fixture)
+            holder = coordinator_holder(assignment)
+            journal = gate_dispatch.GateDispatchJournal(binding.journal)
+            journal.begin(binding, holder)
+            authorized, = fixture.server.handle_request(wire.ConsumePermission("consume", assignment, binding.claim, holder))
+            self.assertEqual(authorized, wire.FirstAuthorization(assignment, binding.claim))
+            folder = fixture.root / "worker"
+            folder.mkdir()
+            journal.register(binding.claim, holder, folder)
+            cancel = wire.CancelPlacement("cancel", request.episode, request.owner, "attempt is not settled")
+            pending = placement.DispatchPathPending("launch settlement is pending")
+            with (mock.patch.object(gate_dispatch.GateDispatchJournal, "settle", return_value=pending),
+                  mock.patch.object(service.HostEvidenceWorker, "dispatch_pending", return_value=True)):
+                reply, = fixture.server.handle_request(cancel)
+                assert isinstance(reply, wire.DispatchStatus), reply
+                self.assertEqual(reply.state, placement.CurrentAssignment())
+                waiting, = fixture.server.handle_request(request)
+                self.assertIsInstance(waiting, wire.PlacementWait)
+
+            replay, = fixture.server.handle_request(request)
+            assert isinstance(replay, wire.DispatchStatus), replay
+            self.assertEqual((replay.assignment, replay.state, replay.reason, replay.retry),
+                (assignment, placement.ClosedAssignment("cancelled"), "no launch", placement.DoNotRetry("no launch")))
+            self.assertNotIn(assignment.episode, fixture.server.current_assignments)
+
+    def test_aws_gate_gives_a_final_refusal_for_an_unreadable_worker_result(self) -> None:
+        for result, error in (("missing", ""), ("read error", "Is a directory"),
+                ("invalid JSON", "Expecting property name"), ("missing status", "status: expected nonempty text"),
+                ("missing refusal reason", "reason: expected nonempty text")):
+            with (self.subTest(result=result), PlacementFixture() as fixture,
+                  mock.patch.dict(os.environ, {"BUILD_TARGETS_STATE_DIR": str(fixture.root / "queue-target-state")})):
+                request, assignment, binding = self.assigned_gate(fixture, ("--affected",))
+                holder = coordinator_holder(assignment)
+                journal = gate_dispatch.GateDispatchJournal(binding.journal)
+                journal.begin(binding, holder)
+                authorized, = fixture.server.handle_request(wire.ConsumePermission("consume", assignment, binding.claim, holder))
+                self.assertEqual(authorized, wire.FirstAuthorization(assignment, binding.claim))
+                folder = fixture.root / "worker"
+                folder.mkdir()
+                journal.register(binding.claim, holder, folder)
+                path = folder / "outcome.json"
+                if result == "read error":
+                    path.mkdir()
+                elif result == "invalid JSON":
+                    _ = path.write_text("{")
+                elif result == "missing status":
+                    cloud_gate.save(path, {})
+                elif result == "missing refusal reason":
+                    cloud_gate.save(path, {"status": gate_dispatch.RUN_WORD_REFUSED})
+
+                old_reason = "AWS gate took no run. The scaler service has no final result"
+                report = wire.ExecutionReport("legacy report", assignment, binding.claim,
+                    execution_identity.ExecutionNotStarted(), placement.PrelaunchRefused(old_reason),
+                    placement.DispatchPathSettled())
+                reply, = fixture.server.handle_request(report)
+                assert isinstance(reply, wire.DispatchStatus), reply
+                self.assertEqual(journal.read().state, "no launch")
+                if result == "missing":
+                    self.assertEqual(reply.state, placement.ClosedAssignment(old_reason))
+                    self.assertIsInstance(reply.retry, placement.RetryAt)
+                    continue
+
+                self.assertEqual(reply.state, placement.ClosedAssignment("cancelled"))
+                assert isinstance(reply.retry, placement.DoNotRetry), reply
+                reason = reply.retry.reason
+                self.assertTrue(reason.startswith(f"The AWS worker result at {path} is unreadable: "), reason)
+                self.assertIn(error, reason)
+                self.assertTrue(reason.endswith(". The queue gives no replacement."), reason)
+                self.assertNotIn(request.episode, fixture.server.current_assignments)
+                if result == "read error":
+                    path.rmdir()
+                cloud_gate.save(path, {"status": "fallback", "reason": old_reason})
+                claim, = fixture.server.handle_request(wire.ClaimFailure("retry", assignment, old_reason, binding.claim))
+                assert isinstance(claim, wire.DispatchStatus), claim
+                self.assertEqual(claim.retry, placement.DoNotRetry(reason))
+                replay, = fixture.server.handle_request(request)
+                assert isinstance(replay, wire.DispatchStatus), replay
+                self.assertEqual((replay.assignment, replay.state, replay.reason, replay.retry),
+                    (assignment, placement.ClosedAssignment("cancelled"), reason, placement.DoNotRetry(reason)))
+
+    def test_aws_gate_releases_the_claim_for_an_unreadable_result_when_the_launch_ends(self) -> None:
+        for launch_ended in (True, False):
+            with (self.subTest(launch_ended=launch_ended), PlacementFixture() as fixture,
+                  mock.patch.dict(os.environ, {"BUILD_TARGETS_STATE_DIR": str(fixture.root / "queue-target-state")}),
+                  mock.patch.object(service.HostEvidenceWorker, "dispatch_pending", return_value=True)):
+                request, assignment, _ = self.assigned_gate(fixture)
+                binding, folder = scaler_launch(fixture, request, assignment)
+                journal = gate_dispatch.GateDispatchJournal(binding.journal)
+                authorized, = fixture.server.handle_request(consume_permission("launch", assignment, binding.claim))
+                self.assertEqual(authorized, wire.FirstAuthorization(assignment, binding.claim))
+                path = folder / "outcome.json"
+                cloud_gate.save(path, {})
+                reason = (f"The AWS worker result at {path} is unreadable: status: expected nonempty text. "
+                          "The queue gives no replacement.")
+                book = aws_ledger.CostLedger(binding.directory)
+                termination = aws_ledger.GateTerminated(int(fixture.clock.now()), "i-fixture")
+                if launch_ended:
+                    book.resolve_gate(folder.name, termination)
+                    outcome = placement.AttemptCancelled("The caller has no verdict")
+                    dispatch_path = placement.DispatchPathSettled()
+                else:
+                    outcome = placement.AttemptDeclined("The caller has no verdict")
+                    dispatch_path = placement.DispatchPathPending("The launch is still open")
+                report = wire.ExecutionReport("legacy report", assignment, binding.claim,
+                    execution_identity.ExecutionEvidenceUnavailable("AWS gate dispatch", fixture.clock.now()),
+                    outcome, dispatch_path)
+                _ = fixture.server.handle_request(report)
+                if not launch_ended:
+                    pending, = fixture.server.handle_request(request)
+                    assert isinstance(pending, wire.DispatchStatus), pending
+                    self.assertEqual((pending.state, pending.reason, pending.retry),
+                        (placement.CurrentAssignment(), reason, placement.DoNotRetry(reason)))
+                    self.assertIn(assignment.episode, fixture.server.current_assignments)
+                    cloud_gate.save(path, {"status": "fallback", "reason": "The worker declined"})
+                    book.resolve_gate(folder.name, termination)
+
+                replay, = fixture.server.handle_request(request)
+                assert isinstance(replay, wire.DispatchStatus), replay
+                self.assertEqual((replay.assignment, replay.state, replay.reason, replay.retry),
+                    (assignment, placement.ClosedAssignment("cancelled"), reason, placement.DoNotRetry(reason)))
+                self.assertEqual(journal.read().state, "launch ended")
+                self.assertNotIn(assignment.episode, fixture.server.current_assignments)
+
+    def test_cancelled_aws_gate_without_a_launch_keeps_the_final_reason(self) -> None:
+        with (PlacementFixture() as fixture,
+              mock.patch.dict(os.environ, {"BUILD_TARGETS_STATE_DIR": str(fixture.root / "queue-target-state")})):
+            request, assignment, binding = self.assigned_gate(fixture)
+            holder = coordinator_holder(assignment)
+            journal = gate_dispatch.GateDispatchJournal(binding.journal)
+            journal.begin(binding, holder)
+            authorized, = fixture.server.handle_request(wire.ConsumePermission("consume", assignment, binding.claim, holder))
+            self.assertEqual(authorized, wire.FirstAuthorization(assignment, binding.claim))
+            reason = cloud_gate.old_candidate_reason(SuiteMode.GATE)
+            ended, = fixture.server.handle_request(wire.ExecutionReport("report", assignment, binding.claim,
+                execution_identity.ExecutionNotStarted(), placement.AttemptCancelled(reason), placement.DispatchPathSettled()))
+            assert isinstance(ended, wire.DispatchStatus), ended
+            self.assertEqual(ended.state, placement.ClosedAssignment("cancelled"))
+            self.assertEqual(ended.retry, placement.DoNotRetry(reason))
+            replay, = fixture.server.handle_request(request)
+            assert isinstance(replay, wire.DispatchStatus), replay
+            self.assertEqual((replay.assignment, replay.retry), (assignment, placement.DoNotRetry(reason)))
 
     def test_consumed_aws_gate_shows_its_module_counter_in_the_queue_view(self) -> None:
         with PlacementFixture() as fixture:
@@ -1979,6 +2317,7 @@ class PlacementTests(unittest.TestCase):
                 with (mock.patch.object(mac_linux, "new_run_settings", return_value=mac_linux.GuestSettings(
                           ("fixture-mac", "fixture-guest"), "fixture", 1, 60, 5, connect_attempt_limit=3)),
                       mock.patch.object(mac_linux, "candidate_source", return_value=source),
+                      mock.patch.object(cloud_gate, "accepts_suite_mode", return_value=True),
                       mock.patch.object(mac_linux, "read_guest_checkout", return_value=checkout),
                       mock.patch.object(mac_linux, "mac_linux_reservation", return_value=nullcontext(claim)),
                       mock.patch.object(mac_linux, "consume_launch_permission", return_value=granted.claim),
@@ -3669,6 +4008,7 @@ class PlacementTests(unittest.TestCase):
             with (mock.patch.dict(os.environ, {"BUILD_TARGETS_STATE_DIR": str(gate_state)}),
                   mock.patch.object(mac_linux, "new_run_settings", return_value=settings),
                   mock.patch.object(mac_linux, "candidate_source", return_value=source),
+                  mock.patch.object(cloud_gate, "accepts_suite_mode", return_value=True),
                   mock.patch.object(mac_linux, "read_guest_checkout", return_value=checkout),
                   mock.patch.object(mac_linux, "mac_linux_reservation", return_value=nullcontext(guest_claim)),
                   mock.patch.object(mac_linux, "transfer_source",

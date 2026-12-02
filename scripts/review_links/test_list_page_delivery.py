@@ -875,7 +875,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
 
     def test_mark_read_on_a_waiting_item_with_an_open_question_sends_no_message(self) -> None:
         root = self.root / "reviews"
-        item = self.add("Answer the waiting question", the_list.ItemState.NEEDS_ME)
+        item = self.add("Answer the waiting question", marks=frozenset({the_list.ItemMark.NEEDS_ME}))
         with (patch.object(change_page, "send_question", return_value=question_outcome()),
               patch.object(staff, "caller_identity", return_value=MORTY.current_session), redirect_stdout(io.StringIO())):
             list_page.deliver(list_page.submit(root, urlencode(self.fields(item, "question", words="Did it pass?"))))
@@ -885,7 +885,8 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
             list_page.deliver(delivery)
             send.assert_not_called()
         assert state is not None
-        self.assertEqual((state["item_state"], state["open_question"]), ("Needs me", "true"))
+        self.assertEqual((state["item_state"], json.loads(state.get("item_marks", "[]")), state["open_question"]),
+                         ("Working", ["Needs me"], "true"))
         self.assertIsInstance(delivery, change_page.NoMessageDelivery)
 
     def test_remove_closes_before_delivery_and_repeated_requests_do_nothing(self) -> None:
@@ -1477,7 +1478,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_not_fixed_moves_the_repaired_row_to_working(self) -> None:
         item = self.file_repaired_report("The menu hides two choices")
-        _ = self.add("Another item needs attention", the_list.ItemState.NEEDS_ME)
+        _ = self.add("Another item needs attention", marks=frozenset({the_list.ItemMark.NEEDS_ME}))
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=2\n")
         root = self.root / "reviews"
         row = f'document.querySelector(\'[data-number="{item.number}"]\')'
@@ -2453,8 +2454,8 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                 for transport, alert_ok in ((None, True), ("pending", True), ("uncertain", True),
                                             ("offline", True), ("offline", False), ("uncertain", False)):
                     with self.subTest(action=action, box=box, transport=transport, alert_ok=alert_ok):
-                        state = the_list.ItemState.NEEDS_ME if action == "read" else the_list.ItemState.WORKING
-                        item = self.add("Check the existing notice", state)
+                        marks = frozenset({the_list.ItemMark.NEEDS_ME}) if action == "read" else the_list.NO_ITEM_MARKS
+                        item = self.add("Check the existing notice", marks=marks)
                         item = the_list.update(MORTY.id, item.id, {"producer": DWIGHT.id}, source="morty")
                         if action == "unpark":
                             item = the_list.park(MORTY.id, item.id, NOW + timedelta(days=1), source="morty")

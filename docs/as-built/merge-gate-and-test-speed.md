@@ -561,6 +561,15 @@ Run this command from the `claude_commands` worktree root.
 `SuiteMode.TARGETED` enables selection and takes the `test-affected` admission step.
 `SuiteMode.GATE` runs all modules and takes the `gate` step.
 Both modes accept `--full` because existing repository callers use it.
+AWS and Mac Linux requests send the mode value, `gate` or `test-affected`.
+The live AWS worker checks the mode before any AWS call, including for named modules.
+The worker refuses any value that `SuiteMode` does not accept and tells the caller to merge main first.
+Before a launch, `cloud_gate.accepts_suite_mode` reads the candidate's `SuiteMode` source.
+A candidate without the value gets a final refusal from `cloud_gate.old_candidate_reason`, which ends "Merge main first."
+The queue treats both AWS refusals as final and gives the caller no replacement assignment.
+The caller receives the refusal while the queue retains the AWS claim for any pending cleanup.
+The worker prints the refusal to the caller's log before the controller stops.
+If the queue cannot read a worker result or parse it as JSON, it ends the run with the error.
 
 The queue model reads `config/build_steps.conf` once through `read_step_names()`.
 Its `StepNames` value supplies names without file reads during rendering.
@@ -857,10 +866,12 @@ The Mac Linux guest runs the type check itself when it has `basedpyright` and `u
 On AWS, only a types-only request names `type_dirs` and `type_checker`, which is natedev's `basedpyright --version` as a pip requirement.
 The box installs that version with `uv pip install --no-deps` into `type-checker` under the gate state folder and logs the install seconds.
 The wheel's own `node` cannot start on the NixOS box, so a launcher in that folder runs basedpyright with the box `node`.
+The launcher gives `node` the `type_checker_heap_mib` heap limit from `gate.conf`.
 A box with no `node` or `sh` installs nothing.
 The AWS result check accepts one type check job only when the request names `type_dirs`.
 Other AWS gate runs check types on natedev, as before.
-When a target returns no type check (no tools, a failed install, or an unread natedev version), natedev runs it after the target's result.
+When an AWS box returns no type check (no tools, a failed install, or an unread natedev version), natedev runs it after the box result.
+The Mac Linux guest refuses the run when it cannot install the type checker, for example when `type_checker_heap_mib` is not usable.
 A green run sends `nightly.result`, with the tests shown as `not part of this check`.
 A red run uses the nightly red path: each author unit gets its type diagnostics, and the production owner gets the notice.
 The notice says that the run checks types only. A types-only red does not write or remove the full-required marker.

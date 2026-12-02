@@ -37,6 +37,7 @@ import uuid
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Callable, Literal, Protocol, cast, override
 
+from scripts.alerts import switch
 from scripts.aws_target.daily_limit import COUNTED_IN_DAILY_LIMIT, DailyLimitScope, command_daily_limit
 from scripts.aws_target.gate_pin import NO_PIN, GatePin, command_pin
 from scripts.build_queue import execution_identity
@@ -497,6 +498,12 @@ def run_admission_sender(command: list[str], *, message: str, timeout: float) ->
     return subprocess.CompletedProcess(command, result.status, result.stdout, result.stderr)
 
 
+# The Queue reading, Placement recovery and Source refusal rows on the Alerts page (scripts/alerts/registry.py).
+READING_ALERT = 55
+PLACEMENT_ALERT = 58
+SOURCE_ALERT = 59
+
+
 def send_admission_alert(recipient: str, message: str, *, once_key: str = "") -> bool:
     """Send an alert outside the admission pass."""
     from scripts.message import send_budget, send_result
@@ -517,7 +524,10 @@ def send_admission_alert(recipient: str, message: str, *, once_key: str = "") ->
 
 def deliver_reading_alert(sender: AdmissionAlertSend, claimed: outage_alerts.AlertClaim,
                           hold: UnreadableReadingHold, elapsed: float) -> None:
-    """Send the claimed alert outside the admission pass."""
+    """Send the claimed alert outside the admission pass. A switched-off alert counts as delivered."""
+    if not switch.allowed(READING_ALERT):
+        outage_alerts.delivered(claimed)
+        return
     message = (f"Build admission: {hold.path} is unreadable.\nReason: {hold.reason}\n"
                f"This reading has held build starts for {elapsed:g} seconds.\n"
                "Restore the reading on natedev. Admission holds starts until the reading works.")
@@ -535,7 +545,9 @@ def deliver_reading_alert(sender: AdmissionAlertSend, claimed: outage_alerts.Ale
 
 def deliver_source_refusal(alert: SourceAlert, *, send: Callable[[str, str], bool],
                            now: Callable[[], float] = time.time) -> bool:
-    """Claim and send the source alert."""
+    """Claim and send the source alert. A switched-off alert counts as delivered."""
+    if not switch.allowed(SOURCE_ALERT):
+        return True
     try:
         claimed = outage_alerts.claim(alert.key)
         if isinstance(claimed, outage_alerts.AlertClaim):
@@ -3176,6 +3188,8 @@ class AdmissionServer:
             steps.append(f"{key!r} (ledger-wide cleanup, queue unit: run {shlex.join(command)})")
         message = "memory admission: placement settlement requires manual recovery. " + ", ".join(steps)
         print(message, file=sys.stderr, flush=True)
+        if not switch.allowed(PLACEMENT_ALERT):
+            return
         try:
             thread = threading.Thread(target=self.settlement_alert_send.send, args=("builds", message),
                                       name="admission-settlement-alert", daemon=True)
@@ -6163,7 +6177,7 @@ class AdmissionServer:
                 eligibility = placement.FixedExclusion(str(error))
             observed_at = self.clock.now()
             if isinstance(eligibility, placement.AllowedHost):
-                mode = SuiteMode.TARGETED if SuiteMode.step(key.step) == SuiteMode.TARGETED.value else SuiteMode.GATE
+                mode = SuiteMode.TARGETED if key.step == SuiteMode.TARGETED.value else SuiteMode.GATE
                 reading = self._scaler_reading(destination.target, mode, command_daily_limit(key.command), command_pin(key.command))
                 eligibility, observed_at = reading.eligibility, reading.started_at
             return placement.FreshHostEvidence(key, observed_at, key.configuration_generation, eligibility)
@@ -7326,6 +7340,11 @@ done
                 mac_disk_exclusions=disk_exclusions, retry_notices=retry_notices)
         saved = self.assignments.get(self.current_assignments.get(request.episode, ""))
         if saved is not None:
+            report = saved.terminal_report
+            if (saved.aws_refusal != "none"
+                    and isinstance(report, placement.TerminalAttemptReport)
+                    and isinstance(report.outcome, placement.AttemptCancelled)):
+                return self._placement_status(saved.assignment, report.outcome.reason, check_lifetime=False)
             state = self._assignment_state(saved, keys)
             if isinstance(state, placement.ClosedAssignment) and saved.assignment.destination.provider == "local":
                 return self._placement_status(saved.assignment, state.reason)
@@ -8135,8 +8154,31 @@ done
         except (OSError, ValueError):
             return False
         settlement = journal.settle(binding.claim, holder)
+        if not isinstance(settlement, placement.DispatchPathPending):
+            # Settlement fences the workers. Read the final list of worker folders.
+            try:
+                record = journal.read()
+            except (OSError, ValueError):
+                return False
+            if (record.binding, record.holder, record.state) != (binding, holder, settlement):
+                return False
+        refusal = gate_dispatch.NoWorkerRunWordRefusal()
+        if (saved.aws_refusal != "none" and isinstance(report, placement.TerminalAttemptReport)
+                and isinstance(report.outcome, placement.AttemptCancelled)):
+            refusal = report.outcome
+        elif record.folders and (isinstance(report, placement.NoTerminalReport)
+                                 or not isinstance(report.outcome, placement.AttemptCompleted)):
+            refusal = gate_dispatch.worker_run_word_refusal(record.folders[-1])
+        key = execution_identity.attempt_key(assignment.episode, assignment.attempt)
+        if isinstance(refusal, placement.AttemptCancelled) and saved.aws_refusal == "none":
+            # The final refusal takes precedence over a caller's retryable decline.
+            report = (replace(report, outcome=refusal) if isinstance(report, placement.TerminalAttemptReport)
+                      else placement.TerminalAttemptReport(refusal,
+                          placement.DispatchPathPending("launch settlement is pending"), self.clock.now()))
+            saved = replace(saved, terminal_report=report, retry=placement.DoNotRetry(refusal.reason),
+                            aws_refusal="worker")
+            self.assignments[key] = saved
         if isinstance(settlement, placement.DispatchPathPending):
-            key = execution_identity.attempt_key(assignment.episode, assignment.attempt)
             settled_holder = holder
 
             def read_dispatch() -> placement.DispatchPathState:
@@ -8154,8 +8196,10 @@ done
             return False
         path = placement.DispatchPathSettled()
         if (isinstance(report, placement.TerminalAttemptReport)
-                and (isinstance(report.outcome, placement.AttemptCompleted)
-                     or settlement == "no launch" and isinstance(report.outcome, placement.PrelaunchRefused))):
+                and (isinstance(refusal, placement.AttemptCancelled) or isinstance(report.outcome, placement.AttemptCompleted)
+                     or settlement == "no launch" and isinstance(report.outcome, placement.PrelaunchRefused)
+                     or settlement == "no launch" and isinstance(report.outcome, placement.AttemptCancelled)
+                     and isinstance(report.path, placement.DispatchPathSettled))):
             terminal = replace(report, path=path)
         elif (settlement == "no launch" and isinstance(report, placement.TerminalAttemptReport)
                 and isinstance(report.outcome, placement.AttemptDeclined)):
@@ -8192,8 +8236,8 @@ done
             return wire.Refused("the attempt is not current")
         outcome = SCALER_SETTLEMENT_REQUESTED if scaler else GUEST_SETTLEMENT_REQUESTED
         saved = self._record_settlement_request(key, saved, outcome, guest_requested_by_coordinator=not scaler)
-        if scaler:
-            _ = self._settle_aws_dispatch(saved)
+        if scaler and not self._settle_aws_dispatch(saved):
+            self.persist()
         self._schedule_pass()
         return wire.Ok()
 
@@ -8448,8 +8492,8 @@ done
                 if isinstance(connection, Connection):
                     self._record_caller_version(request, connection, persist_change=False)
                 saved = self.assignments.get(self.current_assignments.get(request.episode, ""))
-                if saved is not None and (isinstance(saved.permission, placement.PermissionAvailable)
-                        or saved.assignment.destination.provider == "local"):
+                if saved is not None and (saved.assignment.destination.provider == "local"
+                        or isinstance(saved.permission, placement.PermissionAvailable) and saved.aws_refusal == "none"):
                     if saved.assignment.destination.provider == "local" and request.episode in self.reservations:
                         try:
                             self._end(request.episode, LocalGrantReturned())
@@ -8674,11 +8718,17 @@ done
                                    and previous.outcome == GUEST_SETTLEMENT_REQUESTED else self.clock.now())
                     terminal = placement.TerminalAttemptReport(outcome, path, received_at)
                     retry = saved.retry
+                    aws_refusal = saved.aws_refusal
                     if isinstance(outcome, execution_identity.HanaCommandAdmissionRefused):
                         retry = placement.DoNotRetry(outcome.reason)
+                    elif (assignment.destination.provider == "scaler" and isinstance(outcome, placement.AttemptCancelled)
+                          and request.aws_run_word_refused):
+                        retry = placement.DoNotRetry(outcome.reason)
+                        aws_refusal = "caller"
                     elif isinstance(outcome, placement.PrelaunchRefused) and not isinstance(retry, placement.RetryAt):
                         retry = placement.retry_decision(assignment.destination, outcome.reason, terminal.received_at)
-                    self.assignments[key] = replace(saved, terminal_report=terminal, provider=request.claim, retry=retry)
+                    self.assignments[key] = replace(saved, terminal_report=terminal, provider=request.claim,
+                                                    retry=retry, aws_refusal=aws_refusal)
                 elif previous.outcome == outcome:
                     terminal = (replace(previous, path=path)
                         if isinstance(path, placement.DispatchPathSettled) else previous)

@@ -12,7 +12,7 @@ import tempfile
 from collections.abc import Generator
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from enum import StrEnum
 from importlib import import_module
 from pathlib import Path
@@ -635,10 +635,15 @@ def format_next_move_threshold(percent: float, measure: QuotaMeasure) -> str:
 RESET_TIME_FORMAT = "%a %m-%d %H:%M %Z"
 
 
+def reset_minute(at: datetime) -> datetime:
+    """Round a weekly reset time to the nearest minute, so each place shows the same time for one reset."""
+    return (at + timedelta(seconds=30)).replace(second=0, microsecond=0)
+
+
 def format_next_move_trigger(entry: ClaudeGroupMove) -> str:
     """Name the condition that makes the entry due."""
     if isinstance(entry.at_reset, TargetReset):
-        return f"{entry.to} reset {entry.at_reset.at.astimezone(user_zone.user_zone()):{RESET_TIME_FORMAT}}"
+        return f"{entry.to} reset {reset_minute(entry.at_reset.at).astimezone(user_zone.user_zone()):{RESET_TIME_FORMAT}}"
     return format_next_move_threshold(entry.at_percent, entry.measure)
 
 

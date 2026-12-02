@@ -66,6 +66,10 @@ class CloudDeclined:
     reason: str
 
 
+class CloudRunWordRefused(CloudDeclined):
+    """The request and the tested commit cannot use the same run word."""
+
+
 @dataclass(frozen=True)
 class CloudRunIncomplete:
     reason: str = 'The AWS gate ended without a verdict'
@@ -1036,7 +1040,7 @@ class GateWorker:
         error_code = launch_error_code(reason)
         now = self.clock()
         row: dict[str, object] = {'time': now, 'attempt': request['attempt'], 'instance_type': size,
-            'vcpus': self.size_vcpus, 'result': result, 'mode': gate.SuiteMode.step(str(request['mode'])), 'region': self.box_region,
+            'vcpus': self.size_vcpus, 'result': result, 'mode': str(request['mode']), 'region': self.box_region,
             **saved_pin(request).fields()}
         if result != 'finished' and self.price_read_evidence:
             row['spot_price_reads'] = self.price_read_evidence
@@ -1204,6 +1208,7 @@ class GateWorker:
 
     def launch(self, folder: Path, request: dict[str, object], deployment: dict[str, object]) -> str | CloudDeclined:
         attempt = ledger.text(request, 'attempt')
+        mode = ledger.text(request, 'mode')
         self.book.require_gate_launchable(attempt)
         path = folder / 'launch.json'
         resuming = path.exists()
@@ -1241,7 +1246,7 @@ class GateWorker:
             else:
                 readings = self.live_spot_prices(variants)
                 live_prices = [price for reading in readings if reading.used for price in reading.prices]
-                variants = self.rank_variants(variants, gate.SuiteMode.step(ledger.text(request, 'mode')), live_prices,
+                variants = self.rank_variants(variants, mode, live_prices,
                                               outside_daily_limit=OUTSIDE_DAILY_LIMIT in request,
                                               request_expiry=expires)
                 if not variants:
@@ -1278,7 +1283,7 @@ class GateWorker:
                 return gate_record.NoGateTimeLimit('paired trial')
             if request.get('named_modules') is True:
                 return gate_record.NoGateTimeLimit('named modules')
-            targeted = gate.SuiteMode(str(request['mode'])) is gate.SuiteMode.TARGETED and not request.get('full', False)
+            targeted = mode == gate.SuiteMode.TARGETED.value and not request.get('full', False)
             return gate.read_time_limit(vcpus, cast(list[str], request['modules']), vcpus, targeted)
 
         skipped_for_time = False
@@ -1762,7 +1767,7 @@ def time_limit_result(request: dict[str, object], text: str, elapsed: float,
     now = time.time()
     record = gate_box.completion_record(run, ledger.text(request, 'attempt'), ledger.text(request, 'commit'),
                                         ledger.text(request, 'tree'), store.host_name(), now - elapsed, now,
-                                        gate.SuiteMode.step(ledger.text(request, 'mode')))
+                                        ledger.text(request, 'mode'))
     record['vcpus'] = vcpus
     record['max_jobs'] = vcpus
     return {'attempt': request['attempt'], 'commit': request['commit'], 'tree': request['tree'],
@@ -1859,8 +1864,6 @@ def import_record(folder: Path, row: dict[str, object]) -> None:
         offset = handle.tell()
         if not _import_already_appended(marker, handle, destination, record_id):
             save(marker, {'id': record_id, 'destination': str(destination), 'offset': offset})
-            # An older box names the step merge-gate or targeted-test.
-            record = {**record, 'step': gate.SuiteMode.step(ledger.text(record, 'step'))}
             run = gate_box.decode_run(row['gate'])
             gate_record.keep_failure_logs(record_id, store.CLOUD_GATE_PLACE, at,
                 cast(list[gate_record.ModuleRun], record['modules']), gate_box.execution_records(run))
@@ -2126,7 +2129,7 @@ def prepare_request(repo: Path, folder: Path, mode: gate.SuiteMode, limit: float
     folder.mkdir(parents=True, exist_ok=True)
     request: dict[str, object] = {'attempt': folder.name, 'commit': commit, 'head': head, 'tree': tree, 'dirty_paths': sorted(dirty), 'origin': origin,
         'origin_main': origin_main, 'clone_url': settings().text('clone_url'),
-        'mode': mode.wire, 'modules': modules, 'source_key': '',
+        'mode': mode.value, 'modules': modules, 'source_key': '',
         'expires': int(time.time()) + settings().whole('lifetime_minutes') * 60,
         'module_time_limit_s': min(limit, settings().number('module_time_limit_s'))}
     if type_dirs and (checker := gate.type_checker_requirement()):
@@ -2352,7 +2355,7 @@ def prepare(repo: Path, folder: Path, mode: gate.SuiteMode, limit: float, *,
 def accepts_suite_mode(repo: Path, commit: str, mode: gate.SuiteMode) -> bool:
     """Read the tested enum without executing code from the tested commit.
 
-    The commit must read the wire value that prepare sends, as a member value or in its _missing_ mapping.
+    The commit must have the value that prepare sends as a SuiteMode member value.
     """
     for path in ('scripts/production/gate_routes.py', 'scripts/production/gate.py'):
         source = subprocess.run(['git', 'show', f'{commit}:{path}'], cwd=repo,
@@ -2366,11 +2369,13 @@ def accepts_suite_mode(repo: Path, commit: str, mode: gate.SuiteMode) -> bool:
         for definition in module.body:
             if isinstance(definition, ast.ClassDef) and definition.name == 'SuiteMode':
                 return any(isinstance(row, (ast.Assign, ast.AnnAssign)) and isinstance(row.value, ast.Constant)
-                           and row.value.value == mode.wire
-                           or isinstance(row, ast.FunctionDef) and row.name == '_missing_'
-                           and any(isinstance(node, ast.Constant) and node.value == mode.wire for node in ast.walk(row))
-                           for row in definition.body)
+                           and row.value.value == mode.value for row in definition.body)
     return False
+
+
+def old_candidate_reason(mode: gate.SuiteMode) -> str:
+    """Tell the owner of a commit without the current SuiteMode values to merge main."""
+    return f'The tested commit does not read SuiteMode value {mode.value!r}. Merge main first.'
 
 
 def run_user_service(command: Sequence[str]) -> int:
@@ -2400,7 +2405,7 @@ def run(repo: Path, *, mode: gate.SuiteMode, full: bool, module_time_limit_s: fl
         outcome = CloudDeclined(str(error))
     if isinstance(outcome, CloudDeclined):
         if attempt.interruptions:
-            outcome = CloudDeclined(f'Spot interruption on {attempt.interruptions} attempts; ' + outcome.reason)
+            outcome = replace(outcome, reason=f'Spot interruption on {attempt.interruptions} attempts; ' + outcome.reason)
         try:
             append_launch(attempt.directory, {'time': time.time(), 'attempt': attempt.identifier,
                 'instance_type': '', 'vcpus': 0, 'result': 'fallback', 'mode': attempt.mode.value, 'region': '',
@@ -2492,7 +2497,7 @@ def run_cloud(repo: Path, *, mode: gate.SuiteMode, full: bool, module_time_limit
         tree, _dirty = working_tree(repo)
         require_selected_tree(repo, tree, selected)
         identity: dict[str, object] = {'tree': tree, 'commit': gate.checked_git(repo, 'rev-parse', 'HEAD'),
-                                      'mode': mode.wire, 'full': full, 'module_time_limit_s': module_time_limit_s,
+                                      'mode': mode.value, 'full': full, 'module_time_limit_s': module_time_limit_s,
                                       'modules': list(selected.paths) if isinstance(selected, gate.TreeSelection) else 'all',
                                       'selection_tree': selected.tree if isinstance(selected, gate.TreeSelection) else 'all'}
         if isinstance(dispatch, AssignedCloudGate):
@@ -2500,8 +2505,6 @@ def run_cloud(repo: Path, *, mode: gate.SuiteMode, full: bool, module_time_limit
                 return CloudDeclined('The previous AWS dispatch for this gate remains current')
             current = root / f'{dispatch.binding.claim.claim_id}.json'
         previous = read(current) if current.exists() else {}
-        if previous.get('mode') == mode.value:
-            previous['mode'] = mode.wire
         same_request = all(previous.get(key) == value for key, value in identity.items())
         book = ledger.CostLedger(directory)
         folder = root / ledger.text(previous, 'attempt') if same_request else root / uuid4().hex
@@ -2617,10 +2620,10 @@ def run_cloud(repo: Path, *, mode: gate.SuiteMode, full: bool, module_time_limit
                         raise GateRefused('The checkout changed between cloud attempts')
                     if not accepts_suite_mode(repo, ledger.text(request, 'commit'), mode):
                         reservation.status = 0
-                        return CloudDeclined(f'The tested commit does not read SuiteMode value {mode.wire!r}')
+                        return CloudRunWordRefused(old_candidate_reason(mode))
                     if _saved_gate_job(request) != attempt.gate_job:
                         request['gate_job'] = state['gate_job']
-                    request['mode'] = mode.wire
+                    request['mode'] = mode.value
                     request['full'] = full
                     if isinstance(command_job, StepJob) and command_job.step == 'test-modules':
                         request['named_modules'] = True
@@ -2792,6 +2795,8 @@ def run_service(repo: Path, folder: Path, request: dict[str, object], command: S
     if not result.exists():
         return CloudDeclined(NO_SCALER_RESULT)
     outcome = read(result)
+    if outcome.get('status') == gate_dispatch.RUN_WORD_REFUSED:
+        return CloudRunWordRefused(ledger.text(outcome, 'reason'))
     if outcome.get('status') != 'complete':
         return CloudDeclined(ledger.text(outcome, 'reason'))
     try:
@@ -2881,6 +2886,14 @@ def execute_gate_worker(folder: Path, worker: Callable[[], GateWorker]) -> int:
     if (folder / 'outcome.json').exists() and read(folder / 'outcome.json').get('status') != 'pending':
         return 0
     request = read(folder / 'request.json')
+    word = request.get('mode', '')
+    try:
+        _ = gate.SuiteMode(word)
+    except ValueError:
+        reason = f"The tested commit sends the run word '{word}', which main does not read. Merge main first."
+        save(folder / 'outcome.json', {'status': gate_dispatch.RUN_WORD_REFUSED, 'reason': reason})
+        print(reason, file=sys.stderr, flush=True)
+        return 0
     outcome: dict[str, object]
     if (request.get('source_form') == gate_source.SOURCE_FORM and not (folder / 'launch.json').exists()
             and not (folder / gate_source.SOURCE_ARCHIVE).is_file()):
@@ -2966,6 +2979,8 @@ def route(repo: Path, *, mode: gate.SuiteMode, full: bool, module_time_limit_s: 
     if isinstance(outcome, CloudCompleted):
         return outcome.run
     if settlement == 'no launch':
+        if isinstance(outcome, CloudRunWordRefused):
+            raise GateRefused(outcome.reason)
         raise gate.AwsGateTookNoRun(f'AWS gate took no run. {outcome.reason}')
     raise gate.AwsGateLaunchPending(f'The AWS gate result is unknown. {outcome.reason}')
 
@@ -2981,6 +2996,8 @@ def report_assigned_gate(assignment: placement.PlacementAssignment, dispatch: As
                 else execution_identity.ExecutionEvidenceUnavailable('AWS gate dispatch', time.time()))
     if isinstance(outcome, CloudCompleted):
         disposition = placement.AttemptCompleted(int(not outcome.run.passed))
+    elif isinstance(outcome, CloudRunWordRefused):
+        disposition = placement.AttemptCancelled(outcome.reason)
     elif settled == 'no launch':
         disposition = placement.PrelaunchRefused(f'AWS gate took no run. {outcome.reason}')
     elif isinstance(settled, placement.DispatchPathPending):
@@ -2989,7 +3006,8 @@ def report_assigned_gate(assignment: placement.PlacementAssignment, dispatch: As
         disposition = placement.AttemptCancelled(outcome.reason)
     try:
         _ = admission_client.report_execution(wire.ExecutionReport(
-            admission_client.request_id(), assignment, claim, evidence, disposition, path))
+            admission_client.request_id(), assignment, claim, evidence, disposition, path,
+            aws_run_word_refused=isinstance(outcome, CloudRunWordRefused)))
     except (OSError, wire.AdmissionUnavailable) as error:
         print(f'Cannot report the AWS gate result to the queue. {error}', file=sys.stderr, flush=True)
     return settled

@@ -53,6 +53,7 @@ from pathlib import Path
 from types import FrameType
 from typing import TYPE_CHECKING, Literal, NoReturn, Protocol, TypeGuard, cast, overload, override
 
+from scripts.alerts import switch
 from scripts.message import send_budget, send_result, session_send
 from scripts.message.session_send import session_send_argv
 from scripts.lib import file_lock, process_group
@@ -922,15 +923,26 @@ class FloorMachine(Enum):
     MAC = "Mac"
 
 
+# The sweep rows on the Alerts page (scripts/alerts/registry.py).
+DISK_FLOOR_ALERT = 10
+LOCK_ALERT = 11
+FLOOR_HOLDER_ALERT = 49
+OUT_OF_REACH_ALERT = 50
+WALK_ALERT = 51
+SWEEP_FAILURE_ALERT = 52
+
+
 class FloorChannelOutcome(Enum):
     NOT_ATTEMPTED = "not_attempted"
     DELIVERED = "delivered"
     QUEUED = "queued"
     FAILED = "failed"
+    # The Alerts page switched the alert off; it counts as accepted, so no retry follows.
+    SWITCHED_OFF = "switched_off"
 
     @property
     def accepted(self) -> bool:
-        return self in (FloorChannelOutcome.DELIVERED, FloorChannelOutcome.QUEUED)
+        return self in (FloorChannelOutcome.DELIVERED, FloorChannelOutcome.QUEUED, FloorChannelOutcome.SWITCHED_OFF)
 
 
 @dataclass(frozen=True)
@@ -1568,7 +1580,8 @@ def alert_floor_lock(path: str, free: int, floor: int, *,
             message = (f"natedev has {gib(free)} free, under the {gib(floor)} floor. "
                        f"The disk floor sweep cannot run: pid {candidate.pid} ({candidate.command}) "
                        f"has held floor.lock since {when(candidate.started_at)}.")
-            delivery = send_floor_alert(message, lint_settings=lint_settings)
+            delivery = (send_floor_alert(message, lint_settings=lint_settings) if switch.allowed(LOCK_ALERT)
+                        else FloorChannelOutcome.SWITCHED_OFF)
             if delivery.accepted:
                 state = candidate.receipt
         if state != current.lock_alert:
@@ -3656,7 +3669,7 @@ def finish_disk_walk_request(now: float, *, lint_settings: conf.ConfigRead) -> N
             f"Folder walk for the {request['alert_at']} fall:",
             *disk_measurement_lines(measurement, 0, 0, now, False, width, lint_settings=lint_settings),
         ]), lint_settings=lint_settings)
-        if send_floor_alert(message, lint_settings=lint_settings).accepted:
+        if not switch.allowed(WALK_ALERT) or send_floor_alert(message, lint_settings=lint_settings).accepted:
             (store.root() / store.DISK_WALK_REQUEST_NAME).unlink()
 
 
@@ -5482,11 +5495,15 @@ def notify_floor_problem(outcome: FloorOutcome | tmp_sweep.SweepAssessment, *, l
                 repeat = (CrossingSendKey(f"natedev:{crossing.identity}", lint_settings.number("sweep_crossing_repeat_minutes"))
                           if identity_saved else CrossingSendKey(UNSAVED_CROSSING_KEY,
                                                                  lint_settings.number("sweep_alert_interval_seconds") / 60))
-            delivery = send_floor_alert(message, repeat=repeat, lint_settings=lint_settings)
+            allowed = switch.allowed(SWEEP_FAILURE_ALERT if pending_failure else DISK_FLOOR_ALERT)
+            delivery = (send_floor_alert(message, repeat=repeat, lint_settings=lint_settings) if allowed
+                        else FloorChannelOutcome.SWITCHED_OFF)
             save_delivery(FloorAlertDelivery(delivery, FloorChannelOutcome.NOT_ATTEMPTED))
         if phone_pending and identity_saved and isinstance(crossing, OpenPhoneCrossing):
             phone = fit_disk_floor_push(free, phone_floor, choices, lint_settings=lint_settings, machine=machine)
-            if not isinstance(phone, NoPhoneAlert):
+            if not switch.allowed(DISK_FLOOR_ALERT):
+                save_delivery(FloorAlertDelivery(FloorChannelOutcome.NOT_ATTEMPTED, FloorChannelOutcome.SWITCHED_OFF))
+            elif not isinstance(phone, NoPhoneAlert):
                 result = send_phone_push(phone,
                                         repeat=CrossingSendKey(f"phone:{crossing.identity}",
                                                                lint_settings.number("sweep_crossing_repeat_minutes")),
@@ -5802,13 +5819,15 @@ def _hold_floor_pass(floor: int, dry_run: bool, *,
                         holders.extend(FloorHolder(root, 0, None, f"{use.holder} holds natedev builds", None)
                                        for root, protection in busy.items()
                                        if isinstance(use := direct_use(protection), BuildHoldTarget))
-                        told = send_floor_holder_messages(holders, after_free, floor, 0, lint_settings=lint_settings)
+                        told = (send_floor_holder_messages(holders, after_free, floor, 0, lint_settings=lint_settings)
+                                if switch.allowed(FLOOR_HOLDER_ALERT) else frozenset[str]())
                         measurement = (read_disk_measurement() if not isinstance(filesystem, FilesystemFloor)
                                        or filesystem.root_device else UnavailableDiskMeasurement("missing"))
                         message = floor_out_of_reach_text(now, 0, after_free, floor, holders, told,
                                                           ci_bytes, measurement, failures, protected=protected,
                                                           lint_settings=lint_settings)
-                        delivered = send_floor_alert(message, lint_settings=lint_settings)
+                        delivered = (send_floor_alert(message, lint_settings=lint_settings)
+                                     if switch.allowed(OUT_OF_REACH_ALERT) else FloorChannelOutcome.SWITCHED_OFF)
                         if delivered.accepted or told:
                             push_history = DeliveredAlert(time.time())
                     write_floor_record(record_path, replace(
@@ -5934,7 +5953,7 @@ def parse_sweep_removals(rows: Iterable[dict[str, object]]) -> list[SweepRemoval
 
 
 def record_sweep_removal(target: str,
-                         cause: Literal["budget take", "floor take", "abandoned session", "finished worktree"],
+                         cause: Literal["budget take", "floor take", "abandoned session", "finished worktree", "copy release"],
                          bytes_freed: int, extent: Literal["whole", "partial"], at: float) -> bool:
     """One build-log row per target take, including when stdout is discarded."""
     from scripts.buildlog import record
@@ -6277,12 +6296,27 @@ def worktree_removed(form: build_folders.WorktreeOutput) -> bool:
             and not os.path.lexists(repository / form.unit / form.short_name))
 
 
+@dataclass(frozen=True)
+class FinishedNumberedCopy:
+    """A numbered copy selected for the guarded removal check."""
+
+    path: Path
+
+
+@dataclass(frozen=True)
+class FinishedBuildFolders:
+    worktree_outputs: tuple[Path, ...] = ()
+    numbered_copies: tuple[FinishedNumberedCopy, ...] = ()
+
+
 def finished_build_folders(root: Path, plan: removal_guard.RemovalList | removal_guard.ListMode,
-                           cutoff: float) -> list[Path]:
+                           cutoff: float) -> FinishedBuildFolders:
     """List saved copy removals and expired folders for review, and assess finished worktree output."""
+    copy_paths: set[Path] = set()
     for record in build_folders.numbered_copy_records():
         if isinstance(record, build_folders.NumberedCopyRemovalPending):
             path = record.copy.path
+            copy_paths.add(path)
             print(f"kept for a manual removal list: {path} (sweep, saved numbered copy removal)")
             if isinstance(plan, removal_guard.RemovalList):
                 _ = plan.add_manual(removal_guard.Tool.BUILD, path, root, 0, "saved numbered copy removal")
@@ -6293,6 +6327,8 @@ def finished_build_folders(root: Path, plan: removal_guard.RemovalList | removal
             continue
         if isinstance(form, build_folders.CiOutput) or not build_folders.expired_folder(path, cutoff=cutoff):
             continue
+        if isinstance(form, build_folders.BuildCopy):
+            copy_paths.add(path)
         print(f"kept for a manual removal list: {path} (sweep, expired build folder)")
         if isinstance(plan, removal_guard.RemovalList):
             _ = plan.add_manual(removal_guard.Tool.BUILD, path, root, 0, "expired build folder")
@@ -6305,33 +6341,59 @@ def finished_build_folders(root: Path, plan: removal_guard.RemovalList | removal
             uses = process_uses([str(path) for path in finished])
             for path in finished:
                 assess_whole_folder(guard, path, plan, FINISHED_REASON, uses)
-    return finished
+    return FinishedBuildFolders(tuple(finished), tuple(FinishedNumberedCopy(path) for path in sorted(copy_paths)))
+
+
+def remove_finished_numbered_copy(row: FinishedNumberedCopy, *, cutoff: float) -> int:
+    """Use the numbered copy claim to check a listed copy again before removal."""
+    from scripts.lib import build_copies
+
+    path = str(row.path)
+    status = 0
+    try:
+        size = directory_blocks(path)
+        try:
+            _ = build_copies.remove_numbered_copy(row.path, unused_before=cutoff)
+        except build_copies.CopyGitFailure as error:
+            print(f"kept Git entry for {path!r}: {removal_guard.single_line(error)}")
+            status = 1
+    except build_copies.CopyNoLongerExpired as error:
+        print(f"kept {path!r}: {error}")
+        return 0
+    except (build_copies.BuildFolderInUse, OSError, subprocess.SubprocessError) as error:
+        print(f"kept {path!r}: {removal_guard.single_line(error)}")
+        return 1
+    print(f"removed numbered copy {path!r}")
+    return status if record_sweep_removal(path, "copy release", size, "whole", time.time()) else 1
 
 
 def sweep_unused_folders(dry_run: bool, *, now: float, lint_settings: conf.ConfigRead) -> int:
     """List expired build folders, finished worktree output and finished worktrees for review.
 
     Output is finished at once when its worktree is removed. Other folders expire by their use stamp.
-    With removal.mode=remove, it also removes the free finished output and the finished worktrees.
+    With removal.mode=remove, remove free finished output, finished worktrees, and idle numbered copies.
     """
     _ = lint_settings
     root = build_folders.build_root()
     settings = conf.read_or_repository("build_folders")
     cutoff = now - settings.whole("folders.unused_days") * 86400
     plan = removal_guard.ListMode.PRINT_ONLY if dry_run else removal_guard.RemovalList(removal_guard.Tool.BUILD)
-    finished = finished_build_folders(root, plan, cutoff) if removal_guard.is_real_directory(root) else []
+    finished = finished_build_folders(root, plan, cutoff) if removal_guard.is_real_directory(root) else FinishedBuildFolders()
     worktree_rows = finished_worktree_rows(plan)
     if not isinstance(plan, removal_guard.RemovalList):
         return 0
     listing = plan.publish()
     print(f"removal list: {listing}")
-    if not (finished or worktree_rows) or settings.text("removal.mode") != "remove":
+    if not (finished.worktree_outputs or finished.numbered_copies or worktree_rows) or settings.text("removal.mode") != "remove":
         return 0
     # The published list is the record of each removal, and it exists before the first removal.
-    status = removal_guard.remove_list(listing, hashlib.sha256(listing.read_bytes()).hexdigest()) if finished else 0
+    status = (removal_guard.remove_list(listing, hashlib.sha256(listing.read_bytes()).hexdigest())
+              if finished.worktree_outputs else 0)
     # A removed worktree makes its build output finished; the next sweep removes that output.
     for row in worktree_rows:
         status |= remove_finished_worktree(row)
+    for copy in finished.numbered_copies:
+        status |= remove_finished_numbered_copy(copy, cutoff=cutoff)
     return status
 
 

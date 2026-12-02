@@ -20,6 +20,7 @@ import re
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -38,8 +39,8 @@ from scripts.aws_target.daily_limit import (OUTSIDE_DAILY_LIMIT_FLAG, CountedInD
                                            daily_limit_scope)
 from scripts.buildlog import record as build_record, store as build_store
 from scripts.copies import copies
-from scripts.lib import build_folders, cancellation, code_pin, git_merge_tree, merged_branch
-from scripts.lib.atomic_file import prepared_replacement, sync_folder, write_text_atomic
+from scripts.lib import build_folders, cancellation, code_pin, git_files, git_merge_tree, merged_branch
+from scripts.lib.atomic_file import is_staging_file_name, prepared_replacement, sync_folder, write_text_atomic
 from scripts.production import behavior_check, change_review, checkpoint_gate, land_runs, production_log, promotion
 from scripts.production.gate_modules import GateRefused
 from scripts.worktree import worktree_records, worktrees
@@ -2507,6 +2508,29 @@ class MergedBatchItem(NamedTuple):
     own_paths: tuple[str, ...]
 
 
+class LegacyBatchMerge(NamedTuple):
+    """An older batch record has no in-flight field."""
+
+    targets: tuple[str, ...]
+
+
+class InFlightBatchMerge(NamedTuple):
+    target: str
+
+
+class PendingGateBatch(NamedTuple):
+    dropped_commit: DroppedBatchCheckpoint | NoBatchDrop
+
+
+class GreenGateBatch(NamedTuple):
+    dropped_commit: DroppedBatchCheckpoint | NoBatchDrop
+    tip: str
+
+
+class InvalidBatchMerge(NamedTuple):
+    """The saved batch has an invalid merge state."""
+
+
 @dataclass
 class BatchResumeRecord:
     path: Path
@@ -3084,54 +3108,243 @@ def resolve_batch_checkpoints(requests: tuple[MergeRequest, ...]) -> tuple[Merge
     return tuple(resolved[index] for index in range(len(requests)))
 
 
+def batch_resume_path(production: ProductionDocument) -> Path:
+    """Locate the resume record from the showrunner checkout."""
+    filename = f"checkpoint-batches/{production.merge_branch}"
+    return checkpoint_record_path(production, filename, "batch")
+
+
+def batch_merge_state(suffix: str) -> (
+        LegacyBatchMerge | InFlightBatchMerge | PendingGateBatch | GreenGateBatch | InvalidBatchMerge):
+    saved_drop = rf"(?:dropped\t({MERGE_TARGET_ID.pattern})\n(?:drop-detail\t([^\n]+)\n)?)?"
+    saved_green = rf"(?:green\t({MERGE_TARGET_ID.pattern})\n)?"
+    if state := re.fullmatch(rf"in-flight\t-\n{saved_drop}{saved_green}", suffix):
+        dropped, drop_detail, green = state.groups()
+        drop = DroppedBatchCheckpoint(dropped, drop_detail or "") if dropped else NO_BATCH_DROP
+        return GreenGateBatch(drop, green) if green else PendingGateBatch(drop)
+    target = suffix.removeprefix("in-flight\t").removesuffix("\n")
+    if suffix == f"in-flight\t{target}\n" and MERGE_TARGET_ID.fullmatch(target):
+        return InFlightBatchMerge(target)
+    legacy_rows = [line.partition("\t") for line in suffix.splitlines()]
+    if all(name == "main" and MERGE_TARGET_ID.fullmatch(commit) for name, _, commit in legacy_rows):
+        return LegacyBatchMerge(tuple(commit for _, _, commit in legacy_rows))
+    return InvalidBatchMerge()
+
+
+class SavedBatchRows(NamedTuple):
+    text: str
+    commits: frozenset[str]
+    suffix: str
+
+
+def saved_batch_rows(data: str) -> SavedBatchRows:
+    """Keep the exact argument lines and the commit IDs they name."""
+    lines = data.splitlines(keepends=True)
+    commits: set[str] = set()
+    merge_start = len(lines)
+    for index, line in enumerate(lines):
+        commit, separator, arguments = line.partition("\t")
+        if not MERGE_TARGET_ID.fullmatch(commit):
+            merge_start = index
+            break
+        if not separator or not line.endswith("\n") or not arguments.strip():
+            raise ValueError("invalid batch checkpoint row")
+        commits.add(commit)
+    return SavedBatchRows("".join(lines[:merge_start]), frozenset(commits), "".join(lines[merge_start:]))
+
+
+def _batch_resume_commits(data: bytes) -> frozenset[str]:
+    """Read the commit IDs in a saved batch."""
+    rows = saved_batch_rows(data.decode("utf-8"))
+    if not rows.commits:
+        raise ValueError("the batch resume record has no checkpoints")
+
+    state = batch_merge_state(rows.suffix)
+    if isinstance(state, InvalidBatchMerge):
+        raise ValueError("invalid batch merge state")
+    if isinstance(state, InFlightBatchMerge):
+        return rows.commits | {state.target}
+    if isinstance(state, LegacyBatchMerge):
+        return rows.commits.union(state.targets)
+    drop = state.dropped_commit
+    if isinstance(drop, DroppedBatchCheckpoint) and (drop.commit not in rows.commits or len(rows.commits) < 2):
+        raise ValueError("the batch record names an invalid dropped checkpoint")
+    if isinstance(state, GreenGateBatch):
+        return rows.commits | {state.tip}
+    return rows.commits
+
+
+BATCH_RESUME_MAX_BYTES = 8 * 1024 * 1024
+
+
+class SavedBatchUsesTip(NamedTuple):
+    path: Path
+
+
+class NoSavedBatchUse(NamedTuple):
+    pass
+
+
+class _MissingBatchFolder(NamedTuple):
+    pass
+
+
+class UnreadableBatchRecord(Exception):
+    """A record or folder could not be checked for use of the tip."""
+
+
+@contextmanager
+def _batch_inspection(path: Path) -> Generator[None]:
+    try:
+        yield
+    except (OSError, ValueError, RecursionError) as error:
+        raise UnreadableBatchRecord(f"cannot read the batch resume record ({path}): {error}") from error
+
+
+@contextmanager
+def _open_batch_entry(path: Path, inspected: os.stat_result, *, parent: int | None = None) -> Generator[int]:
+    name = path if parent is None else path.name
+    with _batch_inspection(path):
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        if stat.S_ISDIR(inspected.st_mode):
+            flags |= os.O_DIRECTORY
+        elif not stat.S_ISREG(inspected.st_mode):
+            raise ValueError("expected a folder or a regular file")
+        descriptor = os.open(name, flags, dir_fd=parent)
+        try:
+            opened = os.fstat(descriptor)
+            if (stat.S_IFMT(opened.st_mode) != stat.S_IFMT(inspected.st_mode)
+                    or not os.path.samestat(inspected, opened)):
+                raise ValueError("the entry changed before open")
+            yield descriptor
+            present = os.stat(name, dir_fd=parent, follow_symlinks=False)
+            if not os.path.samestat(inspected, present):
+                raise ValueError("the entry changed during inspection")
+        finally:
+            os.close(descriptor)
+
+
+@contextmanager
+def _optional_batch_folder(path: Path, parent: int) -> Generator[int | _MissingBatchFolder]:
+    with _batch_inspection(path):
+        try:
+            status = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
+        except FileNotFoundError:
+            yield _MissingBatchFolder()
+            return
+        if not stat.S_ISDIR(status.st_mode):
+            raise ValueError("expected a folder")
+        with _open_batch_entry(path, status, parent=parent) as folder:
+            yield folder
+
+
+def _find_batch_record(path: Path, folder: int, commit: str) -> SavedBatchUsesTip | NoSavedBatchUse:
+    for name in os.listdir(folder):
+        child = path / name
+        with _batch_inspection(child):
+            status = os.stat(name, dir_fd=folder, follow_symlinks=False)
+        if stat.S_ISREG(status.st_mode) and is_staging_file_name(name):
+            continue
+        with _open_batch_entry(child, status, parent=folder) as descriptor:
+            if stat.S_ISDIR(status.st_mode):
+                use = _find_batch_record(child, descriptor, commit)
+                if isinstance(use, SavedBatchUsesTip):
+                    return use
+            else:
+                with os.fdopen(descriptor, "rb", closefd=False) as source:
+                    data = source.read(BATCH_RESUME_MAX_BYTES + 1)
+                if len(data) > BATCH_RESUME_MAX_BYTES:
+                    raise ValueError("the batch record is too large")
+                if commit in _batch_resume_commits(data):
+                    return SavedBatchUsesTip(child)
+    return NoSavedBatchUse()
+
+
+def _batch_use_in_git_directory(path: Path, directory: int, commit: str) -> SavedBatchUsesTip | NoSavedBatchUse:
+    records = path / "checkpoint-batches"
+    with _optional_batch_folder(records, directory) as folder:
+        if isinstance(folder, _MissingBatchFolder):
+            return NoSavedBatchUse()
+        return _find_batch_record(records, folder, commit)
+
+
+def _batch_use_in_linked_worktrees(path: Path, common: int, commit: str) -> SavedBatchUsesTip | NoSavedBatchUse:
+    with _optional_batch_folder(path, common) as worktrees_folder:
+        if isinstance(worktrees_folder, _MissingBatchFolder):
+            return NoSavedBatchUse()
+        for name in os.listdir(worktrees_folder):
+            child = path / name
+            with _batch_inspection(child):
+                status = os.stat(name, dir_fd=worktrees_folder, follow_symlinks=False)
+                if not stat.S_ISDIR(status.st_mode):
+                    raise ValueError("expected a linked worktree Git directory")
+            with _open_batch_entry(child, status, parent=worktrees_folder) as directory:
+                use = _batch_use_in_git_directory(child, directory, commit)
+                if isinstance(use, SavedBatchUsesTip):
+                    return use
+    return NoSavedBatchUse()
+
+
+def saved_batch_use(checkout: git_files.Checkout, commit: str) -> SavedBatchUsesTip | NoSavedBatchUse:
+    """Check saved batches in this clone for use of the commit."""
+    common = checkout.common_dir
+    linked = common / "worktrees"
+    with _open_batch_entry(common, checkout.common_dir_status) as directory:
+        use = _batch_use_in_git_directory(common, directory, commit)
+        if isinstance(use, SavedBatchUsesTip):
+            return use
+        use = _batch_use_in_linked_worktrees(linked, directory, commit)
+        if isinstance(use, SavedBatchUsesTip):
+            return use
+    if checkout.git_dir == common or checkout.git_dir.parent == linked:
+        return NoSavedBatchUse()
+    with _open_batch_entry(checkout.git_dir, checkout.git_dir_status) as directory:
+        return _batch_use_in_git_directory(checkout.git_dir, directory, commit)
+
+
 @contextmanager
 def batch_resume_record(production: GateProduction, requests: tuple[MergeRequest, ...],
                         published: str) -> Generator[BatchResumeRecord]:
     """Use an exact green batch or start a new one from the showrunner tip."""
     checkout = production.checkout
-    filename = f"checkpoint-batches/{production.merge_branch}"
-    path = checkpoint_record_path(production, filename, "batch")
-    checkpoints = requests
-    record = BatchResumeRecord(path, checkpoints, ())
+    path = batch_resume_path(production)
+    record = BatchResumeRecord(path, requests, ())
     rows = record.checkpoint_rows()
     try:
         saved = path.read_text(encoding="utf-8")
     except (FileNotFoundError, UnicodeError):
         saved = ""
-    saved_rows = "".join(line for line in saved.splitlines(keepends=True)
-                         if MERGE_TARGET_ID.fullmatch(line.split("\t", 1)[0]))
-    if saved_rows and saved_rows != rows:
+    saved_rows = saved_batch_rows(saved)
+    if saved_rows.text and saved_rows.text != rows:
         raise Refusal("the queued batch arguments or checkpoint commits changed; resend the original batch")
-    matching_rows = saved_rows == rows
+    matching_rows = saved_rows.text == rows
     if matching_rows:
-        suffix = saved[len(rows):]
-        saved_drop = rf"(?:dropped\t({MERGE_TARGET_ID.pattern})\n(?:drop-detail\t([^\n]+)\n)?)?"
-        saved_green = rf"(?:green\t({MERGE_TARGET_ID.pattern})\n)?"
-        state = re.fullmatch(rf"in-flight\t-\n{saved_drop}{saved_green}", suffix)
-        if state:
-            dropped, drop_detail, green = state.groups()
-            if dropped:
-                if dropped not in {item.commit for item in checkpoints} or len(checkpoints) < 2:
+        state = batch_merge_state(saved_rows.suffix)
+        if isinstance(state, (PendingGateBatch, GreenGateBatch)):
+            dropped = state.dropped_commit
+            if isinstance(dropped, DroppedBatchCheckpoint):
+                if dropped.commit not in saved_rows.commits or len(requests) < 2:
                     raise Refusal("the batch record names an invalid dropped checkpoint")
-                record.dropped_commit = DroppedBatchCheckpoint(dropped, drop_detail or "")
+                record.dropped_commit = dropped
                 record.resuming = True
-            if green and gate_has_green_tip(production, green) and batch_ancestor(checkout, published, green):
+            if (isinstance(state, GreenGateBatch) and gate_has_green_tip(production, state.tip)
+                    and batch_ancestor(checkout, published, state.tip)):
                 sources = unpushed_checkpoint_sources(production, published)
                 record.unpublished_checkpoints = tuple(item for item in record.active_checkpoints()
                                                        if item.commit in sources)
                 if record.unpublished_checkpoints:
-                    record.green_tip = green
+                    record.green_tip = state.tip
                     record.resuming = True
-                    checkpoint_gate.report("batch", "resume", f"a test run ended green on {green}; publishing that commit")
+                    checkpoint_gate.report("batch", "resume", f"a test run ended green on {state.tip}; publishing that commit")
     if not record.green_tip:
-        if matching_rows or not {item.commit for item in checkpoints}.isdisjoint(
+        if matching_rows or not {item.commit for item in requests}.isdisjoint(
                 unpushed_checkpoint_sources(production, published)):
             head = good(git(checkout, "rev-parse", "HEAD"), "batch")
             checkpoint_gate.report("batch", "restart", f"no test run ended green on {head}; "
                                    + f"merge and test again from {production.start_tip}")
         single_green_path(production).unlink(missing_ok=True)
         start_gate_checkout(production, published)
-        for request in checkpoints:
+        for request in requests:
             require_merge_test_programs(request.merge_tests, checkout)
         path.parent.mkdir(parents=True, exist_ok=True)
         record.store_pending()

@@ -3335,7 +3335,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertEqual(self.book.read_snapshot().gate_reservations[0].instance_type, 'm7a.4xlarge')
 
     def test_targeted_run_records_mode_and_gate_job_in_every_event(self) -> None:
-        self.request['mode'] = gate.SuiteMode.TARGETED.wire
+        self.request['mode'] = gate.SuiteMode.TARGETED.value
         job_record = {'kind': 'StepJob', 'step': 'test-affected', 'unit': '', 'branch': '', 'modules': 0}
         self.request['gate_job'] = job_record
         cloud_gate.save(self.folder / 'request.json', self.request)
@@ -4097,9 +4097,8 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                 run = gate.GateRun((passed,), 3, 2, executions=(failed, passed) if retried else (passed,))
                 result = self.result()
                 result['gate'] = gate_box.encode_run(run)
-                # An older box names the step merge-gate; the store keeps the new name.
                 result['record'] = gate_box.completion_record(run, 'attempt', 'commit', 'tree', 'fixture-guest',
-                                                             self.now, self.now + 3, 'merge-gate')
+                                                             self.now, self.now + 3, 'gate')
                 _ = destination.write_text('{"interrupted":')
                 cloud_gate.save(self.folder / cloud_gate.RESULT_FILE, result)
                 with (mock.patch.dict(os.environ, {'BUILDLOG_DIR': str(buildlog)}),
@@ -4804,6 +4803,26 @@ wait_for_watchdog()
 
 
 class GateDispatchJournalTests(unittest.TestCase):
+    def test_worker_logs_the_run_word_refusal_before_a_controller_stop_error(self) -> None:
+        with TemporaryDirectory() as directory, redirect_stderr(StringIO()) as errors:
+            folder = Path(directory)
+            request: dict[str, object] = {'mode': 'targeted-test'}
+            cloud_gate.save(folder / 'request.json', request)
+            worker = mock.Mock(side_effect=AssertionError('The worker must make no AWS call'))
+            stop_error = 'The fixture controller did not stop'
+
+            def service(_command: Sequence[str]) -> int:
+                self.assertEqual(cloud_gate.execute_gate_worker(folder, worker), 0)
+                raise process_stop.GateControllerStopFailed(stop_error)
+
+            with self.assertRaisesRegex(GateRefused, cloud_gate.NO_SCALER_RESULT):
+                _ = cloud_gate.run_service(folder, folder, request, ('fixture-service',), service, ledger.CostLedger(folder))
+            reason = "The tested commit sends the run word 'targeted-test', which main does not read. Merge main first."
+            self.assertEqual(errors.getvalue().splitlines(), [reason, stop_error])
+            self.assertEqual(cloud_gate.read(folder / 'outcome.json'),
+                             {'status': gate_dispatch.RUN_WORD_REFUSED, 'reason': reason})
+            worker.assert_not_called()
+
     def test_assigned_route_preserves_a_verdict_with_open_settlement(self) -> None:
         assignment = aws_gate_assignment().assignment
         claim = placement.assigned_claim_reference(assignment)
@@ -5359,7 +5378,7 @@ class CloudRouteTests(CloudGateHangGuard, CostFixture):
             'expires': str(int(time.time()) + 1200),
             'commit': commit, 'tree': tree, 'origin': str(self.repo),
             'expires': int(time.time()) + 600,
-            'mode': gate.SuiteMode.TARGETED.wire, 'module_time_limit_s': 10,
+            'mode': gate.SuiteMode.TARGETED.value, 'module_time_limit_s': 10,
             'log': str(box / 'uploaded.log'), 'result': str(result_file),
         })
         guest = box / 'guest.py'
@@ -5667,37 +5686,11 @@ print('200', end='')
         self.assertIsInstance(run(begin('after-cleanup'), reconcile), cloud_gate.CloudDeclined)
         self.assertEqual(calls, ['cleanup', 'second cleanup', 'cleanup', 'worker'])
 
-    def test_old_checkout_modes_reach_the_box(self) -> None:
-        runner = self.repo / 'scripts/production/gate.py'
-        source = runner.read_text()
-        _ = runner.write_text(source.replace('"gate"', '"merge-gate"').replace('"test-affected"', '"targeted-test"'))
-        _ = gate.checked_git(self.repo, 'add', '.')
-        _ = gate.checked_git(self.repo, 'commit', '-qm', 'Use the previous suite mode values')
-        head = gate.checked_git(self.repo, 'rev-parse', 'HEAD')
-        _ = runner.write_text(source.replace('"merge-gate"', '"other-merge"').replace('"targeted-test"', '"other-targeted"'))
-        _ = gate.checked_git(self.repo, 'commit', '-qam', 'Read only the new suite mode values')
-        new_only = gate.checked_git(self.repo, 'rev-parse', 'HEAD')
-        mapping = '{"merge-gate": cls.GATE, "targeted-test": cls.TARGETED}'
-        self.assertIn(mapping, source)
-        _ = runner.write_text(source.replace(mapping, '{}'))
-        _ = gate.checked_git(self.repo, 'commit', '-qam', 'Write the old values without reading them')
-        writes_only = gate.checked_git(self.repo, 'rev-parse', 'HEAD')
-        for mode in gate.SuiteMode:
-            with self.subTest(mode=mode):
-                self.assertTrue(cloud_gate.accepts_suite_mode(self.repo, head, mode))
-                self.assertFalse(cloud_gate.accepts_suite_mode(self.repo, new_only, mode))
-                self.assertFalse(cloud_gate.accepts_suite_mode(self.repo, writes_only, mode))
-                self.assertIs(gate.SuiteMode(mode.wire), mode)
-                self.assertEqual(gate.SuiteMode.step(mode.wire), mode.value)
-                self.assertEqual(gate.SuiteMode.step(mode.value), mode.value)
-        self.assertEqual(gate.SuiteMode.step('gpu-size-trial'), 'gpu-size-trial')
-
     def test_unknown_checkout_modes_do_not_start_the_cloud_service(self) -> None:
         cloud_gate.save(self.state / 'gate-deployment.json', {'image': 'fixture-image', 'template': 'fixture-template'})
         runner = self.repo / 'scripts/production/gate.py'
         source = runner.read_text()
-        _ = runner.write_text(source.replace('"gate"', '"other-gate"').replace('"test-affected"', '"other-affected"')
-                              .replace('"merge-gate"', '"other-merge"').replace('"targeted-test"', '"other-targeted"'))
+        _ = runner.write_text(source.replace('"gate"', '"other-gate"').replace('"test-affected"', '"other-affected"'))
         _ = gate.checked_git(self.repo, 'add', '.')
         _ = gate.checked_git(self.repo, 'commit', '-qm', 'Use suite mode values this code does not read')
         for mode in gate.SuiteMode:
@@ -5706,8 +5699,8 @@ print('200', end='')
                 service = mock.Mock(side_effect=AssertionError('No cloud service may start'))
                 before = len(self.fallback_rows())
                 outcome = cloud_gate.run(self.repo, full=True, mode=mode, module_time_limit_s=1800, service=service)
-                reason = f'The tested commit does not read SuiteMode value {mode.wire!r}'
-                self.assertEqual(outcome, cloud_gate.CloudDeclined(reason))
+                reason = cloud_gate.old_candidate_reason(mode)
+                self.assertEqual(outcome, cloud_gate.CloudRunWordRefused(reason))
                 service.assert_not_called()
                 rows = self.fallback_rows()
                 self.assertEqual(len(rows), before + 1)
@@ -5721,7 +5714,7 @@ print('200', end='')
         with (mock.patch.object(cloud_gate, 'accepts_suite_mode', return_value=False),
               mock.patch.object(gate_source, 'archive', wraps=gate_source.archive) as archive):
             result = cloud_gate.run(self.repo, full=True, mode=gate.SuiteMode.GATE, module_time_limit_s=1800, service=service)
-        self.assertIsInstance(result, cloud_gate.CloudDeclined)
+        self.assertIsInstance(result, cloud_gate.CloudRunWordRefused)
         archive.assert_not_called()
         service.assert_not_called()
 
@@ -6774,7 +6767,7 @@ print('200', end='')
         root = Path(gate.checked_git(self.repo, 'rev-parse', '--path-format=absolute', '--git-path', 'cloud-gates'))
         folder = root / 'legacy-attempt'
         request = cloud_gate.prepare(self.repo, folder, mode, 1800)
-        self.assertEqual(request['mode'], 'merge-gate')
+        self.assertEqual(request['mode'], mode.value)
         cloud_gate.save(folder / 'request.json', {**request, 'mode': mode.value})
         cloud_gate.save(root / 'current.json', {'attempt': folder.name, 'tree': request['tree'], 'commit': request['head'],
             'mode': mode.value, 'full': False, 'module_time_limit_s': 1800, 'modules': 'all', 'selection_tree': 'all'})
@@ -6796,7 +6789,7 @@ print('200', end='')
         def service(command: Sequence[str]) -> int:
             self.assertEqual(Path(command[command.index('--worker') + 1]), folder)
             worker_request = cloud_gate.read(folder / 'request.json')
-            self.assertEqual(worker_request['mode'], 'merge-gate')
+            self.assertEqual(worker_request['mode'], mode.value)
             self.assertNotIn('gate_job', worker_request)
             if fake.has_result:
                 sidecar = Path(command[command.index('--sidecar') + 1])
@@ -7762,8 +7755,7 @@ print('200', end='')
         cloud_gate.save(self.state / 'gate-deployment.json', {'image': 'fixture-image', 'template': 'fixture-template'})
         runner = self.repo / 'scripts/production/gate.py'
         source = runner.read_text()
-        _ = runner.write_text(source.replace('"gate"', '"other-gate"').replace('"test-affected"', '"other-affected"')
-                              .replace('"merge-gate"', '"other-merge"').replace('"targeted-test"', '"other-targeted"'))
+        _ = runner.write_text(source.replace('"gate"', '"other-gate"').replace('"test-affected"', '"other-affected"'))
         _ = gate.checked_git(self.repo, 'add', '.')
         _ = gate.checked_git(self.repo, 'commit', '-qm', 'Use suite mode values this code does not read')
         for mode in gate.SuiteMode:
@@ -7779,9 +7771,10 @@ print('200', end='')
                   mock.patch.object(admission_client, 'report_execution') as report,
                   mock.patch.object(gate, 'run_suites') as local, redirect_stdout(StringIO())):
                 before = len(self.fallback_rows())
-                reason = f'The tested commit does not read SuiteMode value {mode.wire!r}'
-                with self.assertRaisesRegex(GateRefused, reason):
+                reason = cloud_gate.old_candidate_reason(mode)
+                with self.assertRaisesRegex(GateRefused, reason) as refused:
                     _ = gate.run_gate_suites(self.repo, full=True, mode=mode, target=target)
+                self.assertNotIsInstance(refused.exception, gate.AwsGateTookNoRun)
                 local.assert_not_called()
                 service.assert_not_called()
                 report.assert_called_once()
@@ -7789,7 +7782,7 @@ print('200', end='')
                 self.assertEqual(sent.claim, claim)
                 self.assertIsInstance(sent.path, placement.DispatchPathSettled)
                 self.assertIsInstance(sent.evidence, execution_identity.ExecutionNotStarted)
-                self.assertEqual(sent.outcome, placement.PrelaunchRefused(f'AWS gate took no run. {reason}'))
+                self.assertEqual(sent.outcome, placement.AttemptCancelled(reason))
                 journal = gate_dispatch.GateDispatchJournal(binding.journal).read()
                 self.assertEqual(journal.state, 'no launch')
                 self.assertEqual(journal.folders, ())
