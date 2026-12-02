@@ -53,6 +53,7 @@ from scripts.production import change_review, change_routing, footer_counts, inv
 from scripts.review_links import answer_sources, change_browser, change_page, console, for_you, page_frame, record_table, review_items, review_page
 from scripts.review_links import image_store, page_version, question_path, question_record, reply_proofs, review_link
 from scripts.review_links import decision_items, list_page, send_hold, test_change_page
+from scripts.review_links import studio_cache
 from scripts.review_links import efficiency_reviews, new_item_dialog, reply_tokens, review_actions, review_events, review_later, review_save_bug, review_submissions
 from scripts.review_links.browser_test_support import (
     FIREFOX_TEST_PREFS, UNDO_ACTION_SCRIPT, assert_status_states, firefox_probe_results, newer_script_reload_results,
@@ -324,6 +325,20 @@ def _traced_saves(page: str) -> str:
             raise AssertionError(f'The save stage anchor is not unique in the page: {anchor}')
         page = page.replace(anchor, marked)
     return page
+
+
+class ReviewWatchFixtureCache(review_page.ReviewSnapshotCache):
+    def check_once(self) -> None:
+        remaining = iter((True, False))
+
+        def wait(_interval: float) -> bool:
+            if not next(remaining):
+                self._stop.set()
+            return False
+
+        with patch.object(self._wake, 'wait', side_effect=wait):
+            self._update()
+        self._stop.clear()
 
 
 class ReviewPageTests(unittest.TestCase):
@@ -3477,6 +3492,153 @@ function installCardTransport(view){
         self.assertIs(fresh.members, members)
         self.assertNotEqual(fresh.version, previous.version)
         self.assertIn('A newly filed question?', fresh.render().decode())
+
+    def test_snapshot_checks_missing_children_when_their_folder_appears(self) -> None:
+        folder = self.fixture.temporary / 'missing'
+        child = folder / 'question.md'
+        second = folder / 'other.md'
+        checked: list[Path] = []
+        stamp = record_store.file_stamp
+        failed = False
+
+        def observe(path: Path) -> record_store.FileStamp:
+            checked.append(path)
+            if failed and path == folder:
+                raise PermissionError('The ancestor cannot be stamped.')
+            return stamp(path)
+
+        base = review_page.build_snapshot(self.root)
+
+        def build(_root: Path) -> review_page.ReviewSnapshot:
+            return replace(base, source_stamps={path: stamp(path) for path in (child, folder, second)})
+
+        with patch.object(review_page, 'build_snapshot', side_effect=build) as rebuild:
+            cache = ReviewWatchFixtureCache(self.root, start_worker=False)
+            first = cache.get()
+            with patch.object(record_store, 'file_stamp', side_effect=observe):
+                cache.check_once()
+                self.assertEqual(checked, [folder])
+                self.assertIs(cache.get(), first)
+                checked.clear()
+                failed = True
+                cache.check_once()
+                self.assertCountEqual(checked, (child, folder, second))
+                self.assertIs(cache.get(), first)
+                failed = False
+                folder.mkdir()
+                _ = child.write_text('A new source.\n')
+                checked.clear()
+                cache.check_once()
+            self.assertCountEqual(checked, (child, folder, second))
+            self.assertEqual(cache.get().source_stamps[child], stamp(child))
+            self.assertEqual(rebuild.call_count, 2)
+
+    def test_snapshot_checks_a_change_list_and_settings_in_the_next_pass(self) -> None:
+        cache = ReviewWatchFixtureCache(self.root, start_worker=False)
+        first = cache.get()
+        key = 'page-owner/C1'
+        path = self.fixture.review_list
+        title = 'Changed between watch passes'
+        original = path.read_text()
+        self.assertIn(first.records[key].title, original)
+        _ = path.write_text(original.replace(first.records[key].title, title, 1))
+        cache.check_once()
+        self.assertEqual(cache.get().records[key].title, title)
+
+        settings = conf.path('review_links')
+        _ = write_config_fixture(settings, f'review_words_rows={first.words_rows + 1}\n')
+        cache.check_once()
+        self.assertEqual(cache.get().words_rows, first.words_rows + 1)
+
+    def test_inotify_list_write_publishes_the_review_snapshot_within_one_second(self) -> None:
+        reader = studio_cache.SourceWatcher.open()
+        if not isinstance(reader, studio_cache.SourceWatcher):
+            self.skipTest('inotify is unavailable.')
+        self.addCleanup(reader.close)
+        keeper = self.prepare_list_handoff('C1', 'C2')
+        path = self.file_list_handoff(keeper)
+        watch = reader.subscribe()
+        waiting, published = threading.Event(), threading.Event()
+        cache = review_page.ReviewSnapshotCache(
+            self.root, start_worker=False, interval=30, watch=watch, on_review_version=published.set)
+        self.addCleanup(cache.close)
+        first = cache.get()
+        self.assertNotIn('page-owner/C1', {entry['key'] for entry in first.entries})
+        pause = watch.pause
+
+        def wait_for_write(fallback: float) -> None:
+            waiting.set()
+            pause(fallback)
+
+        with patch.object(watch, 'pause', side_effect=wait_for_write):
+            cache.start()
+            self.assertTrue(waiting.wait(TEST_HANG_GUARD_SECS))
+            atomic_file.write_bytes_atomic(path, path.read_bytes().replace(b'page-owner/C1', b'page-owner/C2'))
+            self.assertTrue(published.wait(1), 'The List write did not wake the Review worker.')
+        visible = {entry['key'] for entry in cache.get().entries}
+        self.assertIn('page-owner/C1', visible)
+        self.assertNotIn('page-owner/C2', visible)
+
+    def test_review_retries_one_failed_build_without_a_second_request(self) -> None:
+        reader = studio_cache.SourceWatcher.open()
+        if not isinstance(reader, studio_cache.SourceWatcher):
+            self.skipTest('inotify is unavailable.')
+        self.addCleanup(reader.close)
+        watch = reader.subscribe()
+        waiting, published = threading.Event(), threading.Event()
+        cache = review_page.ReviewSnapshotCache(self.root, start_worker=False, watch=watch,
+                                                on_review_version=published.set)
+        first = cache.get()
+        fresh = replace(first, version='recovered')
+        pause = watch.pause
+
+        def wait_for_request(fallback: float, limit: float = studio_cache.SOURCE_SAFETY_SECONDS) -> None:
+            waiting.set()
+            pause(fallback, limit)
+
+        _ = self.enterContext(patch.object(watch, 'pause', side_effect=wait_for_request))
+        rebuild = self.enterContext(patch.object(cache, '_rebuild', side_effect=[OSError('Transient error.'), fresh]))
+        self.addCleanup(cache.close)
+        with self.assertLogs(review_page.__name__, level='WARNING') as warnings:
+            cache.start()
+            self.assertTrue(waiting.wait(TEST_HANG_GUARD_SECS))
+            self.assertTrue(watch.armed.is_set())
+            cache.invalidate()
+            self.assertTrue(published.wait(2), 'Review did not retry on the half-second timer.')
+        self.assertEqual(rebuild.call_count, 2)
+        self.assertIn('Transient error.', warnings.output[0])
+        self.assertIs(cache.get(), fresh)
+
+    def test_review_retries_a_requested_full_build_when_only_list_handoffs_change(self) -> None:
+        keeper = self.prepare_list_handoff('C1', 'C2')
+        path = self.file_list_handoff(keeper)
+        published = threading.Event()
+        cache = review_page.ReviewSnapshotCache(self.root, start_worker=False, interval=0.02,
+                                                on_review_version=published.set)
+        first = cache.get()
+        self.assertNotIn('page-owner/C1', {entry['key'] for entry in first.entries})
+        full_build = review_page.build_snapshot
+        attempts = 0
+
+        def fail_after_list_write(root: Path) -> review_page.ReviewSnapshot:
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                atomic_file.write_bytes_atomic(path, path.read_bytes().replace(b'page-owner/C1', b'page-owner/C2'))
+                raise OSError('Transient full build error.')
+            return full_build(root)
+
+        full = self.enterContext(patch.object(review_page, 'build_snapshot', side_effect=fail_after_list_write))
+        handoffs = self.enterContext(patch.object(review_page, 'refresh_list_handoffs',
+                                                  wraps=review_page.refresh_list_handoffs))
+        self.addCleanup(cache.close)
+        with self.assertLogs(review_page.__name__, level='WARNING'):
+            cache.start()
+            cache.invalidate()
+            self.assertTrue(published.wait(TEST_HANG_GUARD_SECS))
+        self.assertEqual(full.call_count, 2)
+        handoffs.assert_not_called()
+        self.assertIn('page-owner/C1', {entry['key'] for entry in cache.get().entries})
 
     def test_snapshot_detects_a_store_change_without_a_request(self) -> None:
         shared_state = self.fixture.temporary / 'shared-state'

@@ -1221,8 +1221,15 @@ Efficiencies use a lime zap icon.
 The HTTP server retains one `ReviewSnapshot` with the records, index and shell.
 The worker records file timestamps and timestamps for directories it scans before each read.
 Files such as the console's news record do not trigger a build when they share a source's parent directory.
-The background worker checks source timestamps every half second.
-Each input of a build has a timestamp, so the worker has no timed full check.
+On Linux, one inotify reader watches directories for both the Review and Studio workers.
+A source event wakes its worker to check stamps. A queue overflow wakes both workers.
+The reader watches each symbolic link on a source path, including paths to missing targets.
+Both workers check stamps every 30 seconds when all their directory watches work.
+When a watch is unavailable, Review checks stamps every half second.
+The Review worker also retries a failed build on the half-second timer.
+An explicit request for a full build stays pending until the worker publishes the full snapshot.
+One missing ancestor confirms that its missing descendants still have no stamp.
+If the ancestor appears or its check fails, the worker checks those descendants in the same pass.
 The inputs include each change image folder, the reply proof folder, the configuration files and each document's `.git` entry.
 A moved timestamp starts a build only when a read can change (List 1104).
 A moved folder with the same entry names and inodes reads the same, so the worker keeps the snapshot with the new timestamp.
@@ -1952,12 +1959,20 @@ The page has no age limit for a read.
 A background worker keeps the start query (no filters) and each query read in the last `studio_cache_warm_minutes` warm:
 - At live console start, it renders the start query before the first read. A fixture server renders only the queries it reads.
 - A pass with no query reads no settings.
+- Each pass checks the stamp of `review_links.conf` and reuses the parsed settings while the stamp matches.
+- Kept queries share input checks and file stamps within one pass. A render clears the shared checks.
+- The Studio worker reuses the last local staff read while the staff file stamp matches.
 - When the server closes, the worker stops. The close waits up to 5 seconds for a render in progress, so no render reads after the server closes.
 - After a write, it renders the query again before the next read.
+- The shared inotify reader wakes the Studio worker for a source event.
+- The Studio worker checks stamps as soon as its watch registration changes.
+- A change to the published Review version also wakes the Studio worker.
+- When a watch is unavailable, Studio checks its sources every second.
 - At `studio_cache_clock_seconds` of page age, it renders the query again, so time text such as an overdue ETA stays that new.
   A read during this render gets the kept page.
   The same render bounds a path that the render only tests for existence, which gets no stamp.
 The worker drops a query after its warm time, so the next read of that query renders.
+A clock or warm deadline can wake the worker while its file watches are quiet.
 A failed render keeps no page, and the next read tries again.
 A failed start render tries again at the clock age.
 The live console writes one journal line for each render (List 1104).

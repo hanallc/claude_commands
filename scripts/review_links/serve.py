@@ -4945,6 +4945,14 @@ class StaffSnapshotAttempt:
     result: staff.StaffSnapshot | staff.ReadStaffAuthority
 
 
+@dataclass(frozen=True)
+class StudioWatchStaff:
+    """Keep the local staff read from the last Studio watch pass."""
+    path: Path
+    stamp: record_store.FileStamp
+    members: staff.StaffSnapshot
+
+
 class ReviewLinksServer(ThreadingHTTPServer):
     def __init__(self, address: tuple[str, int], root: Path, *, mode: ServerMode = ServerMode.LIVE,
                  initialize_review: bool = False) -> None:
@@ -4968,12 +4976,14 @@ class ReviewLinksServer(ThreadingHTTPServer):
         self.branch_deletions_lock: threading.Lock = threading.Lock()
         self._staff_snapshot_lock: threading.Lock = threading.Lock()
         self._staff_snapshot: StaffSnapshotAttempt | StaffSnapshotUnloaded = StaffSnapshotUnloaded()
+        self._studio_watch_staff: StudioWatchStaff | StaffSnapshotUnloaded = StaffSnapshotUnloaded()
         if mode is ServerMode.LIVE:
             try:
                 tidy_wrapped.recover_review_moves(self.root)
             except (OSError, ValueError) as error:
                 print(f"review-links move recovery: {error}", file=sys.stderr)
         self.accounts_cache: AccountsPageCache = AccountsPageCache()
+        self.source_watcher: studio_cache.SourceWatcher | studio_cache.StampPolling = studio_cache.StampPolling.ACTIVE
         self.review_cache: review_page.ReviewSnapshotCache = ConsoleReviewSnapshotCache(
             self.root, start_worker=False, initialize_on_start=initialize_review and mode is ServerMode.LIVE,
             staff_scope=self.staff_read_scope, report=journal_line if initialize_review and mode is ServerMode.LIVE
@@ -4981,6 +4991,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
         self.list_review_cache: list_page.LinkedReviewCache = list_page.LinkedReviewCache()
         self.studio_cache: studio_cache.StudioPageCache = studio_cache.StudioPageCache(
             self.studio_build, self.studio_inputs, warm_start=initialize_review and mode is ServerMode.LIVE,
+            warm_inputs=self.studio_watch_inputs,
             report=journal_line if initialize_review and mode is ServerMode.LIVE else None)
         self.new_item_token: str = secrets.token_urlsafe()
         self.kill_actions: kill_action.KillActions = kill_action.KillActions(
@@ -5035,6 +5046,16 @@ class ReviewLinksServer(ThreadingHTTPServer):
                 recover("List feedback", partial(recover_list, self.store_folder, send_notice=self.deliver_list_notice))
                 recover("Scheduled notice", partial(new_item.recover_scheduled_notices, self.root))
         threading.Thread(target=recover_pending, daemon=True).start()
+        if initialize_review:
+            self.source_watcher = studio_cache.SourceWatcher.open()
+            if isinstance(self.source_watcher, studio_cache.SourceWatcher):
+                self.review_cache.watch = self.source_watcher.subscribe()
+                self.studio_cache.watch = self.source_watcher.subscribe()
+                self.review_cache.on_review_version = self.studio_cache.wake_worker
+                self.studio_cache.input_paths = (
+                    conf.path("review_links"), conf.path("user_zone"), self.store_folder / settings_page.THEME_FILE,
+                    *((staff.record_path(),) if staff.is_owner() else ()),
+                )
         self.review_cache.start()
         self.studio_cache.start()
         try:
@@ -5252,8 +5273,27 @@ class ReviewLinksServer(ThreadingHTTPServer):
 
     def studio_inputs(self) -> studio_cache.StudioInputs:
         with self.staff_read_scope():
-            return studio_cache.StudioInputs(staff.snapshot(), user_zone(), self.list_review_version(),
-                                             settings_page.theme(self.store_folder))
+            return self.studio_inputs_for(staff.snapshot())
+
+    def studio_inputs_for(self, members: staff.StaffSnapshot) -> studio_cache.StudioInputs:
+        return studio_cache.StudioInputs(members, user_zone(), self.list_review_version(),
+                                         settings_page.theme(self.store_folder))
+
+    def studio_watch_inputs(self) -> studio_cache.StudioInputs:
+        """Check the local staff stamp before reading staff for the Studio worker."""
+        if not staff.is_owner():
+            return self.studio_inputs()
+        path = staff.record_path()
+        try:
+            stamp = record_store.file_stamp(path)
+        except OSError:
+            return self.studio_inputs()
+        if stamp == record_store.MISSING_STAMP:
+            return self.studio_inputs()
+        kept = self._studio_watch_staff
+        if not isinstance(kept, StudioWatchStaff) or (path, stamp) != (kept.path, kept.stamp):
+            kept = self._studio_watch_staff = StudioWatchStaff(path, stamp, staff.snapshot())
+        return self.studio_inputs_for(kept.members)
 
     def list_review_version(self) -> str:
         """Name the Review records that a Studio render reads; empty while it reads them from disk."""
@@ -5446,6 +5486,8 @@ class ReviewLinksServer(ThreadingHTTPServer):
     def server_close(self) -> None:
         self.review_cache.close()
         self.studio_cache.close()
+        if isinstance(self.source_watcher, studio_cache.SourceWatcher):
+            self.source_watcher.close()
         super().server_close()
 
     @contextmanager

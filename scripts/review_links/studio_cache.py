@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import gzip
 import html
 import json
@@ -9,17 +10,20 @@ import logging
 import math
 import os
 import re
+import select
+import stat
+import struct
 import sys
 import threading
 import time
-from collections.abc import Callable, Generator, Mapping
+from collections.abc import Callable, Generator, Iterable, Mapping
 from concurrent.futures import Future
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from enum import Enum, auto
-from functools import cached_property
+from functools import cache, cached_property, lru_cache
 from pathlib import Path
-from typing import NotRequired, TypedDict
+from typing import NotRequired, TypedDict, cast, final
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
@@ -29,6 +33,342 @@ from scripts.production.staff import StaffSnapshot
 from scripts.review_links import settings_page, studio_page
 
 type ReadStamps = dict[Path, record_store.FileStamp]
+
+SOURCE_SAFETY_SECONDS = 30.0
+_ENTRY_CHANGE = 0x000000C0 | 0x00000300  # Move, create and delete.
+_FILE_CHANGE = 0x00000002 | 0x00000004 | 0x00000008  # Write, attributes and close after a write.
+_DIRECTORY_LOST = 0x00000400 | 0x00000800 | 0x00002000  # Delete, move and unmount.
+_QUEUE_OVERFLOW = 0x00004000
+_ONLY_DIRECTORY = 0x01000000
+_ADD_EVENTS = 0x20000000  # Paths to the same inode share their events.
+_DIRECTORY_EVENTS = _ENTRY_CHANGE | _DIRECTORY_LOST | _ONLY_DIRECTORY
+_EVENT_HEADER = struct.Struct("=iIII")
+_SCAN_LINKS_AFTER = 16
+_MAX_LINK_SCAN_ENTRIES = 4096
+
+
+class StampPolling(Enum):
+    """Check sources on the original timer when there is no inotify reader."""
+    ACTIVE = auto()
+
+
+@dataclass
+class DirectoryInterest:
+    files: set[str] = field(default_factory=set)
+    anchors: set[str] = field(default_factory=set)
+    entries: bool = False
+
+    def covers(self, other: DirectoryInterest) -> bool:
+        return self.files >= other.files and self.anchors >= other.anchors and (self.entries or not other.entries)
+
+
+def source_directories(stamps: Mapping[Path, record_store.FileStamp],
+                       inputs: Iterable[Path]) -> dict[Path, DirectoryInterest]:
+    """Find directories that can report changes to the current sources."""
+    directories: dict[str, DirectoryInterest] = {}
+    active_links: set[str] = set()
+
+    @cache
+    def follow_directory(path: str) -> str | None:
+        folder: str
+        name: str
+        folder, name = os.path.split(path)
+        if path == folder:
+            target = path
+        elif (parent := follow_directory(folder)) is not None:
+            directories[parent].anchors.add(name)
+            target = os.path.dirname(parent) if name == ".." else os.path.join(parent, name)
+        else:
+            return None
+        if target in directories:
+            return target
+        try:
+            mode = os.lstat(target).st_mode
+            if stat.S_ISLNK(mode):
+                if target in active_links:
+                    return None
+                active_links.add(target)
+                try:
+                    link = Path(target)
+                    return follow_directory(str(link.parent / link.readlink()))
+                finally:
+                    active_links.remove(target)
+            if stat.S_ISDIR(mode):
+                directories[target] = DirectoryInterest()
+                return target
+        except (OSError, RuntimeError, ValueError):
+            pass
+        return None
+
+    @cache
+    def child_links(parent: str) -> set[str] | None:
+        try:
+            with os.scandir(parent) as entries:
+                links: set[str] = set()
+                for index, entry in enumerate(entries):
+                    if index == _MAX_LINK_SCAN_ENTRIES:
+                        return None
+                    if entry.is_symlink():
+                        links.add(entry.name)
+                return links
+        except OSError:
+            return None
+
+    def follow_file(path: str, *, may_appear: bool) -> None:
+        followed_links: set[str] = set()
+        folder: str
+        name: str
+        try:
+            folder, name = os.path.split(path)
+            while (parent := follow_directory(folder)) is not None:
+                interest = directories[parent]
+                interest.files.add(name)
+                links = child_links(parent) if len(interest.files) > _SCAN_LINKS_AFTER else None
+                linked = os.path.islink(path) if links is None else name in links
+                if linked or may_appear:
+                    interest.anchors.add(name)
+                if not linked:
+                    return
+                target = os.path.join(parent, name)
+                if target in followed_links:
+                    return
+                followed_links.add(target)
+                path = str(Path(parent) / Path(target).readlink())
+                folder, name = os.path.split(path)
+        except (OSError, RuntimeError, ValueError):
+            # The safety poll checks paths that the watch cannot reach.
+            pass
+
+    for path, stamp in stamps.items():
+        absolute = str(path.absolute())
+        if stat.S_ISDIR(stamp[0]):
+            if (directory := follow_directory(absolute)) is not None:
+                directories[directory].entries = True
+        else:
+            follow_file(absolute, may_appear=stamp == record_store.MISSING_STAMP)
+    for path in inputs:
+        follow_file(os.fspath(path.absolute()), may_appear=True)
+    child_links.cache_clear()
+    follow_directory.cache_clear()
+    return {Path(path): interest for path, interest in directories.items()}
+
+
+@dataclass(eq=False)
+class SourceWatch:
+    """Wake one cache to check the sources it uses."""
+    reader: SourceWatcher
+    ready: threading.Event = field(default_factory=threading.Event, init=False)
+    rearm: threading.Event = field(default_factory=threading.Event, init=False)
+    armed: threading.Event = field(default_factory=threading.Event, init=False)
+    _refresh_at: float = field(default=0, init=False)
+
+    def needs_rearm(self) -> bool:
+        return self.reader.available and (self.rearm.is_set() or time.monotonic() >= self._refresh_at)
+
+    def follow(self, stamps: Mapping[Path, record_store.FileStamp], inputs: Iterable[Path] = ()) -> bool:
+        self.rearm.clear()
+        if not self.reader.available:
+            return False
+        input_paths = tuple(inputs)
+        directories = source_directories(stamps, input_paths)
+        changed = self.reader.follow(self, directories)
+        if changed:
+            # A dangling link can appear before registration without changing the source stamp.
+            missing = {path: stamp for path, stamp in stamps.items() if stamp == record_store.MISSING_STAMP}
+            for path, interest in source_directories(missing, input_paths).items():
+                if path not in directories or not directories[path].covers(interest):
+                    _ = self.reader.follow(self, source_directories(stamps, input_paths))
+                    self.rearm.set()
+                    self.notify()
+                    break
+        self._refresh_at = time.monotonic() + SOURCE_SAFETY_SECONDS
+        return changed
+
+    def notify(self) -> None:
+        self.ready.set()
+
+    def pause(self, fallback: float, limit: float = SOURCE_SAFETY_SECONDS) -> None:
+        seconds = min(limit, SOURCE_SAFETY_SECONDS if self.reader.available and self.armed.is_set() else fallback)
+        _ = self.ready.wait(seconds)
+        self.ready.clear()
+
+
+@final
+class SourceWatcher:
+    """Use one Linux inotify descriptor for the Review and Studio watches."""
+    def __init__(self) -> None:
+        if sys.platform != "linux":
+            raise OSError("inotify requires Linux")
+        libc = ctypes.CDLL(None, use_errno=True)
+        init = cast(Callable[[int], int], libc.inotify_init1)
+        self._add = cast(Callable[[int, bytes, int], int], libc.inotify_add_watch)
+        self._remove = cast(Callable[[int, int], int], libc.inotify_rm_watch)
+        self._fd = init(os.O_CLOEXEC | os.O_NONBLOCK)
+        if self._fd < 0:
+            raise OSError(ctypes.get_errno(), "Cannot open inotify")
+        try:
+            self._stop_read, self._stop_write = os.pipe2(os.O_CLOEXEC)
+        except OSError:
+            os.close(self._fd)
+            raise
+        self._lock = threading.Lock()
+        self._sources: dict[SourceWatch, dict[Path, DirectoryInterest]] = {}
+        self._descriptors: dict[Path, int] = {}
+        self._directories: dict[int, list[tuple[SourceWatch, DirectoryInterest]]] = {}
+        self._file_descriptors: set[int] = set()
+        self._closed = threading.Event()
+        self._failed = threading.Event()
+        self._reader = threading.Thread(target=self._read, name="console-source-watch", daemon=True)
+        try:
+            self._reader.start()
+        except RuntimeError:
+            self.close()
+            raise
+
+    @classmethod
+    def open(cls) -> SourceWatcher | StampPolling:
+        try:
+            return cls()
+        except (OSError, AttributeError, RuntimeError):
+            return StampPolling.ACTIVE
+
+    @property
+    def available(self) -> bool:
+        return not (self._closed.is_set() or self._failed.is_set())
+
+    def subscribe(self) -> SourceWatch:
+        watch = SourceWatch(self)
+        with self._lock:
+            self._sources[watch] = {}
+        return watch
+
+    def follow(self, watch: SourceWatch, sources: dict[Path, DirectoryInterest]) -> bool:
+        with self._lock:
+            if not self.available:
+                return False
+            changed = self._sources[watch] != sources
+            self._sources[watch] = sources
+            by_path: dict[Path, int] = {}
+            by_descriptor: dict[int, list[tuple[SourceWatch, DirectoryInterest]]] = {}
+            file_descriptors: set[int] = set()
+            mask_replacements: dict[int, bytes] = {}
+            file_events = {path for directories in self._sources.values() for path, interest in directories.items()
+                           if interest.files or interest.entries}
+            for listener, directories in self._sources.items():
+                complete = bool(directories)
+                descriptors_changed = False
+                for path, interest in directories.items():
+                    if path not in by_path:
+                        encoded = os.fsencode(path)
+                        needs_file_events = path in file_events
+                        events = _DIRECTORY_EVENTS | _ADD_EVENTS | (_FILE_CHANGE if needs_file_events else 0)
+                        descriptor = self._add(self._fd, encoded, events)
+                        by_path[path] = descriptor
+                        if descriptor >= 0:
+                            if needs_file_events:
+                                file_descriptors.add(descriptor)
+                            elif descriptor in self._file_descriptors:
+                                mask_replacements[descriptor] = encoded
+                    descriptor = by_path[path]
+                    descriptors_changed |= descriptor != self._descriptors.get(path)
+                    if descriptor >= 0:
+                        by_descriptor.setdefault(descriptor, []).append((listener, interest))
+                    else:
+                        complete = False
+                if complete:
+                    listener.armed.set()
+                else:
+                    listener.armed.clear()
+                if listener is watch:
+                    changed |= descriptors_changed
+                elif descriptors_changed:
+                    listener.notify()
+            for descriptor in mask_replacements.keys() - file_descriptors:
+                actual = self._add(self._fd, mask_replacements[descriptor], _DIRECTORY_EVENTS)
+                if actual != descriptor:
+                    # The path moved during registration. Check stamps and register again.
+                    file_descriptors.add(descriptor)
+                    if actual >= 0 and actual not in by_descriptor:
+                        _ = self._remove(self._fd, actual)
+                    for listener in self._sources:
+                        listener.rearm.set()
+                        listener.notify()
+                    changed = True
+            for descriptor in self._directories.keys() - by_descriptor.keys():
+                _ = self._remove(self._fd, descriptor)
+            self._descriptors = by_path
+            self._directories = by_descriptor
+            self._file_descriptors = file_descriptors
+            return changed
+
+    def dispatch(self, data: bytes) -> None:
+        """Notify the caches that must check stamps after an inotify event."""
+        offset = 0
+        with self._lock:
+            while offset < len(data):
+                descriptor, mask, _, length = cast(tuple[int, int, int, int], _EVENT_HEADER.unpack_from(data, offset))
+                offset += _EVENT_HEADER.size
+                start = offset
+                offset += length
+                if mask & _QUEUE_OVERFLOW:
+                    for watch in self._sources:
+                        watch.rearm.set()
+                        watch.notify()
+                    continue
+                interested = self._directories.get(descriptor)
+                if not interested:
+                    continue
+                name = os.fsdecode(data[start:offset].partition(b"\0")[0]) if length else ""
+                for watch, interest in interested:
+                    rearm = bool(mask & _DIRECTORY_LOST or mask & _ENTRY_CHANGE and name in interest.anchors)
+                    if rearm:
+                        watch.rearm.set()
+                    if rearm or name in interest.files or (interest.entries and (not name or mask & _ENTRY_CHANGE)):
+                        watch.notify()
+
+    def _read(self) -> None:
+        poll = select.poll()
+        poll.register(self._fd, select.POLLIN)
+        poll.register(self._stop_read, select.POLLIN)
+        try:
+            while not self._closed.is_set():
+                for fd, events in poll.poll():
+                    if fd == self._stop_read:
+                        return
+                    if not events & select.POLLIN:
+                        raise OSError("inotify is unavailable")
+                    try:
+                        data = os.read(self._fd, 65536)
+                    except BlockingIOError:
+                        continue
+                    if not data:
+                        raise OSError("The inotify descriptor closed")
+                    self.dispatch(data)
+        except OSError as error:
+            self._failed.set()
+            logging.getLogger(__name__).warning("Source watch: %s", error)
+            with self._lock:
+                for watch in self._sources:
+                    watch.notify()
+
+    def close(self) -> None:
+        if self._closed.is_set():
+            return
+        self._closed.set()
+        if self._reader.ident is not None:
+            _ = os.write(self._stop_write, b"\0")
+            self._reader.join()
+        with self._lock:
+            os.close(self._fd)
+            os.close(self._stop_read)
+            os.close(self._stop_write)
+            for watch in self._sources:
+                watch.notify()
+            self._sources.clear()
+            self._descriptors.clear()
+            self._directories.clear()
+            self._file_descriptors.clear()
+
 
 # Python raises these audit events before it opens a file or lists a folder.
 _READ_EVENTS = frozenset(("open", "os.listdir", "os.scandir"))
@@ -187,6 +527,9 @@ class StudioPage:
     render_seconds: float
     previous: PreviousStudioRender | NoPreviousStudioRender
 
+    def matches(self, inputs: StudioInputs, stamp: Callable[[Path], record_store.FileStamp]) -> bool:
+        return self.inputs.same(inputs) and all(stamp(path) == saved for path, saved in self.stamps.items())
+
     @cached_property
     def delta(self) -> StudioDelta | NoPreviousStudioRender | NoStudioDelta:
         """Keep the prepared change from the preceding render."""
@@ -215,17 +558,49 @@ class _QuerySlot:
     rendering: Future[StudioPage] | None = None
 
 
+@dataclass
+class StudioPassSources:
+    """Share source checks between kept queries until the worker starts a render."""
+    read_inputs: Callable[[], StudioInputs]
+    stamps: ReadStamps = field(default_factory=dict, init=False)
+
+    @cached_property
+    def inputs(self) -> StudioInputs:
+        return self.read_inputs()
+
+    def stamp(self, path: Path) -> record_store.FileStamp:
+        if path not in self.stamps:
+            self.stamps[path] = record_store.file_stamp(path)
+        return self.stamps[path]
+
+
 # The query of the Studio page that opens without filters.
 START_QUERY = ""
 
 
+@lru_cache(maxsize=1)
+def _read_watch_settings(_path: Path, _stamp: conf.ConfigurationStamp, _repository_allowed: bool) -> conf.ConfigRead:
+    return conf.read("review_links", load=conf.read_bytes)
+
+
+def _watch_settings() -> conf.ConfigRead:
+    path = conf.path("review_links")
+    stamp = conf.file_stamp(path)
+    if isinstance(stamp, conf.UnstampedConfiguration):
+        return conf.read("review_links")
+    settings = _read_watch_settings(path, stamp, "CONF_DIR" not in os.environ)
+    if settings.stamp != stamp:
+        _read_watch_settings.cache_clear()
+    return settings
+
+
 def clock_seconds() -> float:
     """A kept page is rendered again in the background after this age, so its clock text stays this new."""
-    return conf.read("review_links").number("studio_cache_clock_seconds")
+    return _watch_settings().number("studio_cache_clock_seconds")
 
 
 def warm_minutes() -> float:
-    return conf.read("review_links").number("studio_cache_warm_minutes")
+    return _watch_settings().number("studio_cache_warm_minutes")
 
 
 @dataclass
@@ -236,6 +611,9 @@ class StudioPageCache:
     interval: float = 1.0
     # The live console renders the start query when it starts; a fixture server renders only the queries it reads.
     warm_start: bool = True
+    warm_inputs: Callable[[], StudioInputs] | None = field(default=None, kw_only=True)
+    watch: SourceWatch | StampPolling = field(default=StampPolling.ACTIVE, kw_only=True)
+    input_paths: tuple[Path, ...] = field(default=(), kw_only=True)
     # The live console writes one line for each render: its count, query, seconds, CPU seconds and cause (List 1104).
     report: Callable[[str], None] | None = field(default=None, kw_only=True)
     _renders: int = field(default=0, init=False)
@@ -244,6 +622,7 @@ class StudioPageCache:
     _stop: threading.Event = field(default_factory=threading.Event, init=False)
     _thread: threading.Thread = field(init=False)
     _start_tried: float = field(default=-math.inf, init=False)
+    _next_warm: float = field(default=math.inf, init=False)
 
     def __post_init__(self) -> None:
         self._thread = threading.Thread(target=self._warm, name='studio-page', daemon=True)
@@ -255,6 +634,7 @@ class StudioPageCache:
     def close(self) -> None:
         """Stop the worker and wait for a render in progress, so that no render reads after the server closes."""
         self._stop.set()
+        self.wake_worker()
         if self._thread.ident is not None:
             self._thread.join(5)
 
@@ -266,8 +646,7 @@ class StudioPageCache:
 
     def current(self, page: StudioPage) -> bool:
         """A page is current while its inputs and the stamps of the files it read stay the same."""
-        return page.inputs.same(self.inputs()) and all(
-            record_store.file_stamp(path) == stamp for path, stamp in page.stamps.items())
+        return page.matches(self.inputs(), record_store.file_stamp)
 
     def _page(self, query: str, cause: str) -> StudioPage:
         """Serve a current page, wait for a render in progress, or render. Each page is checked once.
@@ -338,31 +717,55 @@ class StudioPageCache:
         with self._lock:
             slot.rendering = None
             slot.page = page
+        if threading.current_thread() is not self._thread:
+            self.wake_worker()
         owned.set_result(page)
         return page
+
+    def wake_worker(self) -> None:
+        if isinstance(self.watch, SourceWatch):
+            self.watch.notify()
 
     def _warm(self) -> None:
         """Render the start query, then render each recently read query again after a write or at its clock age."""
         last_failure = ''
         first = self.warm_start
-        while not self._stop.is_set() and (first or not self._stop.wait(self.interval)):
+        watched: tuple[StudioPage, ...] = ()
+        while not self._stop.is_set():
+            registered = False
+            if isinstance(self.watch, SourceWatch):
+                with self._lock:
+                    kept = tuple(slot.page for slot in self._slots.values() if slot.page is not None)
+                changed = len(kept) != len(watched) or any(page is not old for page, old in zip(kept, watched))
+                if changed or self.watch.needs_rearm():
+                    registered = self.watch.follow(
+                        {path: stamp for page in kept for path, stamp in page.stamps.items()}, self.input_paths)
+                    watched = kept
+                if not first and not registered:
+                    self.watch.pause(self.interval, max(0, self._next_warm - time.monotonic()))
+            elif not first:
+                _ = self._stop.wait(self.interval)
+            if self._stop.is_set():
+                return
             try:
                 if first:
                     first = False
                     with self._lock:
                         _ = self._slots.setdefault(START_QUERY, _QuerySlot(time.monotonic()))
-                self._warm_once()
+                self._warm_once(check_clock=not registered)
                 last_failure = ''
             except Exception as error:
+                self._next_warm = max(self._next_warm, time.monotonic() + self.interval)
                 failure = ' '.join(str(error).splitlines())
                 if failure != last_failure:
                     logging.getLogger(__name__).warning('Studio page render: %s', failure)
                     last_failure = failure
 
-    def _warm_once(self) -> None:
+    def _warm_once(self, *, check_clock: bool = True) -> None:
         with self._lock:
             # A pass with no query reads no settings.
             if not self._slots:
+                self._next_warm = math.inf
                 return
         window, clock = warm_minutes() * 60, clock_seconds()
         now = time.monotonic()
@@ -374,16 +777,44 @@ class StudioPageCache:
             # A read query without a page failed its last read, and its next read tries again.
             pages = [(query, slot.page) for query, slot in self._slots.items()
                      if slot.rendering is None and (slot.page is not None or query == START_QUERY)]
-        for query, page in pages:
-            if self._stop.is_set():
-                return
-            if page is None:
-                # A failed start render tries again at the clock age, not on each pass.
-                if time.monotonic() - self._start_tried >= clock:
-                    self._start_tried = time.monotonic()
-                    _ = self._page(query, "start")
-            elif not self.current(page):
-                _ = self._page(query, "change")
-            # Start early enough that the new page is ready when the kept page reaches its clock age.
-            elif time.monotonic() - page.rendered_at + page.render_seconds + self.interval > clock:
-                self._render_again(query, page)
+        try:
+            read_inputs = self.warm_inputs or self.inputs
+            sources = StudioPassSources(read_inputs)
+            for query, page in pages:
+                if self._stop.is_set():
+                    return
+                if page is None:
+                    # A failed start render tries again at the clock age, not on each pass.
+                    if time.monotonic() - self._start_tried >= clock:
+                        self._start_tried = time.monotonic()
+                        _ = self._page(query, "start")
+                        sources = StudioPassSources(read_inputs)
+                elif not (page.matches(read_inputs(), record_store.file_stamp) if len(pages) == 1
+                          else page.matches(sources.inputs, sources.stamp)):
+                    _ = self._page(query, "change")
+                    sources = StudioPassSources(read_inputs)
+                # Start early enough for the new page to be ready at its clock age.
+                elif check_clock and time.monotonic() > self.clock_deadline(page, clock):
+                    self._render_again(query, page)
+                    sources = StudioPassSources(read_inputs)
+        finally:
+            if isinstance(self.watch, SourceWatch):
+                self.schedule_warm(window, clock)
+
+    def clock_deadline(self, page: StudioPage, clock: float) -> float:
+        return page.rendered_at + clock - page.render_seconds - self.interval
+
+    def schedule_warm(self, window: float, clock: float) -> None:
+        """Keep the render and retirement deadlines while the file watches are quiet."""
+        deadline = math.inf
+        with self._lock:
+            for query, slot in self._slots.items():
+                if slot.rendering is not None:
+                    continue
+                if query != START_QUERY:
+                    deadline = min(deadline, slot.read_at + window)
+                if slot.page is not None:
+                    deadline = min(deadline, self.clock_deadline(slot.page, clock))
+                elif query == START_QUERY:
+                    deadline = min(deadline, self._start_tried + clock)
+        self._next_warm = max(time.monotonic() + self.interval, deadline)

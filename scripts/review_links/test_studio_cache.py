@@ -3,17 +3,22 @@ from __future__ import annotations
 
 from collections.abc import Generator
 from contextlib import contextmanager
+import ctypes
 import os
 import re
+import struct
 from pathlib import Path
 import tempfile
 import threading
+import time
 import unittest
 from typing import cast
-from unittest.mock import patch
+from unittest.mock import call, patch
 from zoneinfo import ZoneInfo
 
-from scripts.production import staff
+from scripts.lib import conf
+from scripts.lint.memory_test_support import write_config_fixture
+from scripts.production import record_store, staff
 from scripts.review_links import settings_page, studio_cache
 
 ZONE = ZoneInfo("America/New_York")
@@ -71,6 +76,11 @@ def periods(clock: float, warm_minutes: float = 60.0) -> Generator[None]:
         yield
 
 
+class StudioWatchFixtureCache(studio_cache.StudioPageCache):
+    def check_once(self) -> None:
+        self._warm_once()
+
+
 class Fixture:
     """One List file, its renderer, the other inputs and a cache that reads them."""
 
@@ -79,7 +89,7 @@ class Fixture:
         _ = self.record.write_text("first", encoding="utf-8")
         self.renderer: Renderer = Renderer(self.record)
         self.inputs: Inputs = Inputs()
-        self.cache: studio_cache.StudioPageCache = studio_cache.StudioPageCache(
+        self.cache: StudioWatchFixtureCache = StudioWatchFixtureCache(
             self.renderer.build, self.inputs.read, interval=interval, warm_start=warm_start)
 
 
@@ -108,6 +118,40 @@ class StudioPageCacheTests(unittest.TestCase):
             self.assertEqual(case.cache.read("show=answered").body, b"show=answered:first:2")
             self.assertEqual(case.cache.read("").body, b":first:1")
 
+    def test_one_warm_pass_shares_source_checks_and_the_next_sees_a_write(self) -> None:
+        case = self.fixture()
+        with periods(60):
+            first = case.cache.read("")
+            other = case.cache.read("show=answered")
+            with patch.object(record_store, "file_stamp", wraps=record_store.file_stamp) as stamp:
+                case.cache.check_once()
+                stamp.assert_called_once_with(case.record)
+            self.assertEqual(case.renderer.renders, 2)
+            write(case.record, "second")
+            case.cache.check_once()
+            self.assertEqual(case.renderer.renders, 4)
+            self.assertNotEqual(case.cache.read("").etag, first.etag)
+            self.assertNotEqual(case.cache.read("show=answered").etag, other.etag)
+
+    def test_warm_pass_reuses_settings_until_the_next_config_write(self) -> None:
+        case = self.fixture()
+        with patch.dict(os.environ, {"CONF_DIR": str(case.record.parent / "config")}):
+            settings = conf.path("review_links")
+            _ = write_config_fixture(settings, "studio_cache_clock_seconds=3600\n")
+            first = case.cache.read("")
+            with patch.object(conf, "read", wraps=conf.read) as read:
+                case.cache.check_once()
+                case.cache.check_once()
+                read.assert_called_once()
+                self.assertEqual(case.renderer.renders, 1)
+                edited = settings.read_text().replace("studio_cache_clock_seconds=3600", "studio_cache_clock_seconds=5")
+                write(settings, edited)
+                with patch.object(time, "monotonic", return_value=first.rendered_at + 10):
+                    case.cache.check_once()
+                self.assertEqual(read.call_count, 2)
+            self.assertEqual(case.renderer.renders, 2)
+            self.assertNotEqual(case.cache.read("").etag, first.etag)
+
     def test_a_list_write_makes_the_next_read_render_again(self) -> None:
         case = self.fixture()
         with periods(60):
@@ -120,6 +164,363 @@ class StudioPageCacheTests(unittest.TestCase):
         self.assertIs(first.delta, first.previous)
         self.assertEqual(page.previous, studio_cache.PreviousStudioRender(first.etag, first.body))
         self.assertIs(page.delta, studio_cache.NoStudioDelta.ROWS_UNAVAILABLE)
+
+    def test_source_watch_reuses_resolved_parents(self) -> None:
+        case = self.fixture()
+        root = case.record.parent.resolve()
+        actual = root / "actual"
+        nested = actual / "nested"
+        nested.mkdir(parents=True)
+        link = root / "link"
+        link.symlink_to(actual, target_is_directory=True)
+        source = link / "nested" / "item.md"
+        other = source.with_name("other.md")
+        checked: list[Path] = []
+        readlink = Path.readlink
+
+        def record_readlink(path: Path) -> Path:
+            checked.append(path)
+            return readlink(path)
+
+        with patch.object(Path, "readlink", record_readlink):
+            directories = studio_cache.source_directories(
+                {path: record_store.MISSING_STAMP for path in (source, other)}, ())
+
+        direct = studio_cache.source_directories(
+            {nested / path.name: record_store.MISSING_STAMP for path in (source, other)}, ())
+        self.assertNotIn(link.name, direct[root].anchors)
+        direct[root].anchors.add(link.name)
+        self.assertEqual(directories, direct)
+        self.assertEqual(directories[nested].files, {source.name, other.name})
+        self.assertEqual([path for path in checked if path.is_relative_to(root)], [link])
+
+    def test_source_watch_follows_the_parent_of_a_missing_link_target(self) -> None:
+        root = self.fixture().record.parent.resolve()
+        actual = root / "actual"
+        actual.mkdir()
+        link = root / "link"
+        link.symlink_to(actual / "missing" / "nested", target_is_directory=True)
+        source = link / "item.md"
+
+        directories = studio_cache.source_directories({source: record_store.MISSING_STAMP}, ())
+
+        self.assertIn(link.name, directories[root].anchors)
+        self.assertIn("missing", directories[actual].anchors)
+
+    def test_source_watch_follows_a_file_link_in_a_scanned_folder(self) -> None:
+        case = self.fixture()
+        root = case.record.parent.resolve()
+        nested = root / "nested"
+        nested.mkdir()
+        target = nested / "item.md"
+        _ = target.write_text("linked source")
+        link = root / "link.md"
+        link.symlink_to(target)
+        stamps = {root / f"item-{index}.md": record_store.MISSING_STAMP for index in range(20)}
+        stamps[link] = record_store.file_stamp(link)
+
+        with patch.object(os.path, "islink", wraps=os.path.islink) as check:
+            directories = studio_cache.source_directories(stamps, ())
+
+        self.assertNotIn(call(str(link)), check.call_args_list)
+        self.assertIn(link.name, directories[root].anchors)
+        self.assertIn(target.name, directories[nested].files)
+
+    def test_source_watch_follows_a_dangling_link_created_before_registration(self) -> None:
+        case = self.fixture()
+        reader = studio_cache.SourceWatcher.open()
+        if not isinstance(reader, studio_cache.SourceWatcher):
+            self.skipTest("inotify is unavailable.")
+        self.addCleanup(reader.close)
+        watch = reader.subscribe()
+        root = case.record.parent.resolve()
+        sources = root / "sources"
+        targets = root / "targets"
+        sources.mkdir()
+        targets.mkdir()
+        link = sources / "link.md"
+        target = targets / "target.md"
+        stamps = {sources / f"item-{index}.md": record_store.MISSING_STAMP for index in range(20)}
+        stamps[link] = record_store.MISSING_STAMP
+        add = reader._add  # pyright: ignore[reportPrivateUsage]
+
+        def register(fd: int, path: bytes, events: int) -> int:
+            if path == os.fsencode(sources) and not link.is_symlink():
+                link.symlink_to(target)
+            return add(fd, path, events)
+
+        with patch.object(reader, "_add", side_effect=register):
+            self.assertTrue(watch.follow(stamps))
+
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(record_store.file_stamp(link), record_store.MISSING_STAMP)
+        watch.ready.clear()
+        write(target, "new source")
+        self.assertTrue(watch.ready.wait(1), "Creating the link target did not wake the source watch.")
+
+    def test_partial_watch_registration_keeps_studio_stamp_polling(self) -> None:
+        case = self.fixture()
+        reader = studio_cache.SourceWatcher.open()
+        if not isinstance(reader, studio_cache.SourceWatcher):
+            self.skipTest("inotify is unavailable.")
+        self.addCleanup(reader.close)
+        watch = reader.subscribe()
+        blocked = os.fsencode(case.record.parent.resolve())
+
+        def register(_fd: int, path: bytes, _mask: int) -> int:
+            return -1 if path == blocked else 1
+
+        _ = self.enterContext(patch.object(reader, "_add", side_effect=register))
+        cache = studio_cache.StudioPageCache(case.renderer.build, case.inputs.read, watch=watch, interval=0.05,
+                                            warm_start=False)
+        self.addCleanup(cache.close)
+        waiting = threading.Event()
+        pause = watch.pause
+
+        def wait_for_write(fallback: float, limit: float) -> None:
+            waiting.set()
+            pause(fallback, limit)
+
+        _ = self.enterContext(periods(120))
+        _ = self.enterContext(patch.object(watch, "pause", side_effect=wait_for_write))
+        _ = cache.read("")
+        case.renderer.rendered.clear()
+        watch.ready.clear()
+        cache.start()
+        self.assertTrue(waiting.wait(5))
+        write(case.record, "second")
+        self.assertTrue(case.renderer.rendered.wait(2), "Studio did not check the file on the fallback timer.")
+        self.assertFalse(watch.armed.is_set())
+
+    def test_source_watch_requests_file_events_when_any_subscriber_needs_them(self) -> None:
+        case = self.fixture()
+        reader = studio_cache.SourceWatcher.open()
+        if not isinstance(reader, studio_cache.SourceWatcher):
+            self.skipTest("inotify is unavailable.")
+        self.addCleanup(reader.close)
+        ancestor, file_watch = reader.subscribe(), reader.subscribe()
+        root = case.record.parent.resolve()
+        nested = root / "nested"
+        nested.mkdir()
+        masks: dict[bytes, int] = {}
+        file_changes = 0x00000002 | 0x00000004 | 0x00000008
+
+        def register(_fd: int, path: bytes, events: int) -> int:
+            masks[path] = events
+            return 1
+
+        with patch.object(reader, "_add", side_effect=register):
+            _ = ancestor.follow({}, (nested / "item.md",))
+            self.assertFalse(masks[os.fsencode(root)] & file_changes)
+            self.assertEqual(masks[os.fsencode(nested)] & file_changes, file_changes)
+            _ = file_watch.follow({}, (case.record,))
+            self.assertEqual(masks[os.fsencode(root)] & file_changes, file_changes)
+
+    def test_source_watch_drops_file_events_after_the_last_file_subscriber(self) -> None:
+        case = self.fixture()
+        reader = studio_cache.SourceWatcher.open()
+        if not isinstance(reader, studio_cache.SourceWatcher):
+            self.skipTest("inotify is unavailable.")
+        self.addCleanup(reader.close)
+        ancestor, file_watch, other_file_watch = (reader.subscribe() for _ in range(3))
+        root = case.record.parent.resolve()
+        nested = root / "nested"
+        nested.mkdir()
+        fdinfo = Path(f"/proc/self/fdinfo/{reader._fd}")  # pyright: ignore[reportPrivateUsage]
+        if not fdinfo.is_file():
+            self.skipTest("The kernel watch masks are unavailable.")
+        file_changes = 0x00000002 | 0x00000004 | 0x00000008
+
+        def root_mask() -> int:
+            inode = root.stat().st_ino
+            for line in fdinfo.read_text().splitlines():
+                if line.startswith("inotify "):
+                    fields = dict(word.split(":", 1) for word in line.split()[1:])
+                    if int(fields["ino"], 16) == inode:
+                        return int(fields["mask"], 16)
+            self.fail("The root directory needs an ancestor watch.")
+
+        _ = ancestor.follow({}, (nested / "item.md",))
+        _ = file_watch.follow({}, (case.record,))
+        _ = other_file_watch.follow({}, (root / "other.md",))
+        self.assertEqual(root_mask() & file_changes, file_changes)
+        _ = file_watch.follow({})
+        self.assertEqual(root_mask() & file_changes, file_changes)
+        _ = other_file_watch.follow({})
+        self.assertFalse(root_mask() & file_changes)
+
+    def test_studio_checks_stamps_after_a_watch_descriptor_changes(self) -> None:
+        case = self.fixture()
+        reader = studio_cache.SourceWatcher.open()
+        if not isinstance(reader, studio_cache.SourceWatcher):
+            self.skipTest("inotify is unavailable.")
+        self.addCleanup(reader.close)
+        watch = reader.subscribe()
+        directory = os.fsencode(case.record.parent.resolve())
+        replace_watch = False
+        changed = threading.Event()
+        pause = watch.pause
+
+        def register(_fd: int, path: bytes, _mask: int) -> int:
+            if path != directory:
+                return 1
+            if not replace_watch:
+                return 2
+            if not changed.is_set():
+                write(case.record, "second")
+                changed.set()
+            return 3
+
+        def request_rearm(fallback: float, limit: float) -> None:
+            nonlocal replace_watch
+            if not replace_watch:
+                replace_watch = True
+                watch.rearm.set()
+                return
+            pause(fallback, limit)
+
+        _ = self.enterContext(periods(120))
+        _ = self.enterContext(patch.object(reader, "_add", side_effect=register))
+        _ = self.enterContext(patch.object(watch, "pause", side_effect=request_rearm))
+        cache = studio_cache.StudioPageCache(case.renderer.build, case.inputs.read, watch=watch, warm_start=False)
+        self.addCleanup(cache.close)
+        _ = cache.read("")
+        case.renderer.rendered.clear()
+        watch.ready.clear()
+        cache.start()
+        self.assertTrue(changed.wait(5))
+        self.assertTrue(case.renderer.rendered.wait(2), "Studio waited after the descriptor changed.")
+
+    def test_inotify_wakes_studio_when_a_missing_source_folder_appears(self) -> None:
+        case = self.fixture()
+        reader = studio_cache.SourceWatcher.open()
+        if not isinstance(reader, studio_cache.SourceWatcher):
+            self.skipTest("inotify is unavailable.")
+        self.addCleanup(reader.close)
+        watch = reader.subscribe()
+        path = case.record.parent / "new" / "item.md"
+        outputs: list[str] = []
+        waiting, updated = threading.Event(), threading.Event()
+
+        def build(_query: str) -> bytes:
+            try:
+                value = path.read_text()
+            except FileNotFoundError:
+                value = "missing"
+            outputs.append(value)
+            if value == "new source":
+                updated.set()
+            return value.encode()
+
+        cache = studio_cache.StudioPageCache(build, case.inputs.read, watch=watch)
+        self.addCleanup(cache.close)
+        pause = watch.pause
+
+        def wait_for_write(fallback: float, limit: float) -> None:
+            waiting.set()
+            pause(fallback, limit)
+
+        with periods(120), patch.object(watch, "pause", side_effect=wait_for_write):
+            cache.start()
+            self.assertTrue(waiting.wait(5))
+            self.assertEqual(outputs, ["missing"])
+            path.parent.mkdir()
+            write(path, "new source")
+            self.assertTrue(updated.wait(1), "The new folder did not wake the Studio worker.")
+            cache.close()
+        self.assertEqual(outputs[-1], "new source")
+
+    def test_inotify_wakes_studio_when_an_intermediate_link_is_retargeted(self) -> None:
+        case = self.fixture()
+        reader = studio_cache.SourceWatcher.open()
+        if not isinstance(reader, studio_cache.SourceWatcher):
+            self.skipTest("inotify is unavailable.")
+        self.addCleanup(reader.close)
+        watch = reader.subscribe()
+        root = case.record.parent
+        route = root / "route"
+        route.mkdir()
+        (root / "old").mkdir()
+        intermediate = route / "current"
+        intermediate.symlink_to("../old", target_is_directory=True)
+        nested = root / "new" / "nested"
+        nested.mkdir(parents=True)
+        _ = (nested / "item.md").write_text("new source")
+        alias = root / "alias"
+        alias.symlink_to("route/current/nested", target_is_directory=True)
+        waiting, updated = threading.Event(), threading.Event()
+
+        def build(_query: str) -> bytes:
+            try:
+                value = (alias / "item.md").read_bytes()
+            except FileNotFoundError:
+                return b"missing"
+            updated.set()
+            return value
+
+        cache = studio_cache.StudioPageCache(build, case.inputs.read, watch=watch, warm_start=False)
+        self.addCleanup(cache.close)
+        pause = watch.pause
+
+        def wait_for_retarget(fallback: float, limit: float) -> None:
+            waiting.set()
+            pause(fallback, limit)
+
+        with periods(120), patch.object(watch, "pause", side_effect=wait_for_retarget):
+            self.assertEqual(cache.read("").body, b"missing")
+            cache.start()
+            self.assertTrue(waiting.wait(5))
+            self.assertTrue(watch.armed.is_set())
+            replacement = route / "replacement"
+            replacement.symlink_to("../new", target_is_directory=True)
+            _ = replacement.replace(intermediate)
+            self.assertTrue(updated.wait(2), "Retargeting the intermediate link did not wake Studio.")
+            cache.close()
+        self.assertEqual(cache.read("").body, b"new source")
+
+    def test_inotify_overflow_wakes_both_source_subscribers(self) -> None:
+        case = self.fixture()
+        reader = studio_cache.SourceWatcher.open()
+        if not isinstance(reader, studio_cache.SourceWatcher):
+            self.skipTest("inotify is unavailable.")
+        self.addCleanup(reader.close)
+        review, studio = reader.subscribe(), reader.subscribe()
+        cache = studio_cache.StudioPageCache(case.renderer.build, case.inputs.read, watch=studio, warm_start=False)
+        self.addCleanup(cache.close)
+        waiting = threading.Event()
+        pause = studio.pause
+
+        def wait_until_overflow(fallback: float, limit: float) -> None:
+            waiting.set()
+            pause(fallback, limit)
+
+        with periods(120), patch.object(studio, "pause", side_effect=wait_until_overflow):
+            _ = cache.read("")
+            case.renderer.rendered.clear()
+            studio.ready.clear()
+            cache.start()
+            self.assertTrue(waiting.wait(5))
+            case.inputs.reviews = "version after lost notifications"
+            # The kernel sends IN_Q_OVERFLOW with no watch descriptor or name.
+            reader.dispatch(struct.pack("=iIII", -1, 0x00004000, 0, 0))
+            self.assertTrue(review.ready.is_set())
+            self.assertTrue(review.rearm.is_set())
+            self.assertTrue(case.renderer.rendered.wait(1), "Overflow did not make Studio check its inputs.")
+            cache.close()
+        self.assertEqual(case.renderer.renders, 2)
+
+    def test_without_inotify_studio_checks_a_write_on_its_original_poll(self) -> None:
+        case = self.fixture(warm_start=False)
+        with patch.object(ctypes, "CDLL", side_effect=OSError("inotify failed")):
+            self.assertIs(studio_cache.SourceWatcher.open(), studio_cache.StampPolling.ACTIVE)
+        with periods(120):
+            self.assertEqual(case.cache.read("").body, b":first:1")
+            case.renderer.rendered.clear()
+            case.cache.start()
+            write(case.record, "second")
+            self.assertTrue(case.renderer.rendered.wait(2))
+            self.assertEqual(case.renderer.renders, 2)
+            case.cache.close()
 
     def test_a_new_file_in_a_read_folder_makes_the_next_read_render_again(self) -> None:
         case = self.fixture()

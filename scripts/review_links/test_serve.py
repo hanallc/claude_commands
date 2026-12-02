@@ -695,6 +695,17 @@ class ReviewLinksServerTests(unittest.TestCase):
         _ = fields.pop("assignment")
         return json.dumps(fields, ensure_ascii=False, separators=(",", ":")).encode()
 
+    def test_studio_watch_reuses_local_staff_until_the_file_changes(self) -> None:
+        path = staff.record_path()
+        watched = self.server.studio_watch_inputs()
+        self.assertIs(self.server.studio_watch_inputs().members, watched.members)
+
+        producer = fixture_member("producer", name="watch-producer")
+        _ = path.write_text(replace(watched.members, rows=(producer,)).encode())
+        changed = self.server.studio_watch_inputs().members
+        self.assertEqual(changed.rows, (producer,))
+        self.assertIs(self.server.studio_watch_inputs().members, changed)
+
     def test_remote_staff_reads_reuse_the_snapshot_until_it_expires(self) -> None:
         case = self.review_fixture(changes=1)
         change = next(item for item in review_items.read(case.root) if item.type == review_items.ReviewType.CHANGE)
