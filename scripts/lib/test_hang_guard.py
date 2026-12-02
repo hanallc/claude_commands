@@ -136,7 +136,8 @@ def _tree_depths(processes: dict[int, ProcessStat], root: int) -> dict[int, int]
     return tree
 
 
-def _process_tree(name: str) -> str:
+def process_tree(name: str) -> str:
+    """Return process details for the test tree and the groups its descendants lead."""
     proc = PROC_ROOT
     if not (proc / "uptime").is_file():
         return f"{name}: no /proc on this machine, so no process tree"
@@ -179,7 +180,7 @@ def _process_tree(name: str) -> str:
 
 def write_process_tree(name: str) -> None:
     """Write process details for the test tree and the groups its descendants lead."""
-    print(_process_tree(name), file=sys.stderr, flush=True)
+    print(process_tree(name), file=sys.stderr, flush=True)
 
 
 class FixtureHang(BaseException):
@@ -230,16 +231,18 @@ class LauncherHangGuard:
             failure = FixtureHang(f"{self.name}: synchronous fixture hang guard expired{site}")
             # The traceback reports the diagnostic. The handler does not write to stderr.
             try:
-                failure.add_note(_process_tree(self.name))
+                failure.add_note(process_tree(self.name))
             finally:
                 raise failure from None
 
         handler = signal.signal(signal.SIGALRM, expired)
-        previous = signal.setitimer(signal.ITIMER_REAL, self.remaining())
         try:
-            yield
+            previous = signal.setitimer(signal.ITIMER_REAL, self.remaining())
+            try:
+                yield
+            finally:
+                _ = signal.setitimer(signal.ITIMER_REAL, *previous)
         finally:
-            _ = signal.setitimer(signal.ITIMER_REAL, *previous)
             _ = signal.signal(signal.SIGALRM, handler)
 
     def callback[**P, T](self, callback: Callable[P, T]) -> Callable[P, T]:

@@ -5,7 +5,8 @@ from __future__ import annotations
 from scripts.build_queue import execution_identity
 from scripts.lib.checkout_test_support import copy_runtime, write_python_tool
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
+from contextlib import contextmanager
 from datetime import datetime, timezone
 import faulthandler
 import json
@@ -15,6 +16,7 @@ import select
 import shlex
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -52,6 +54,8 @@ STATE_SCRIPT = Path(__file__).with_name("mac_test.py")
 FILTER = "package(hana) & (test(a) | test(b))"
 
 WORKING_TREE_SOURCE = offload.RepositoryWorkingTree()
+
+OFFLOAD_CLEANUP_SECS = 5
 
 
 def hold_fixture_offload_folder(case: unittest.TestCase, path: Path) -> None:
@@ -303,8 +307,12 @@ def main() -> int:
             record["remote_host"] = "previous-mac"
         path.write_text(json.dumps(record), encoding="utf-8")
         (root / "claim-started").write_text("started\n", encoding="utf-8")
+        deadline = time.monotonic() + float(os.environ["TEST_HANG_GUARD_SECS"])
         while not (root / "finish-claim").exists():
-            time.sleep(0.01)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return 124
+            time.sleep(min(0.01, remaining))
         print(*reply, sep="\n", flush=True)
         if cleanup_pending:
             print("leftovers: " + record["remote_host"], flush=True)
@@ -336,7 +344,55 @@ def forked_cli(main: Callable[[], int], arguments: list[str], environment: Mappi
                        timeout=timeout, combined_output=combined_output, fork_guard=admission.loop_turn())
 
 
-class OffloadCommandFixture(unittest.TestCase):
+class OffloadHangBudgetFixture(unittest.TestCase):
+    _hang_guard: test_hang_guard.LauncherHangGuard | None = None
+
+    @override
+    def setUp(self) -> None:
+        self._hang_guard = test_hang_guard.LauncherHangGuard(self.id())
+
+    @property
+    def hang_guard(self) -> test_hang_guard.LauncherHangGuard:
+        guard = self._hang_guard
+        assert guard is not None
+        return guard
+
+    def hang_diagnostic(self, waiting_for: str) -> str:
+        return f"timed out waiting for {waiting_for}\n{test_hang_guard.process_tree(self.id())}"
+
+    @contextmanager
+    def hang_timeout(self, waiting_for: str) -> Generator[float]:
+        try:
+            yield self.hang_guard.remaining()
+        except (TimeoutError, subprocess.TimeoutExpired):
+            self.fail(self.hang_diagnostic(waiting_for))
+        except test_hang_guard.FixtureHang as error:
+            self.fail(f"timed out waiting for {waiting_for}\n{error}")
+
+    def command_output(self, process: ManagedProcess[str] | subprocess.Popen[str],
+                       waiting_for: str) -> tuple[str, str]:
+        with self.hang_timeout(waiting_for) as remaining:
+            return process.communicate(timeout=remaining)
+
+    def stop_process(self, process: ManagedProcess[str] | subprocess.Popen[str], *gates: Path) -> None:
+        failure = sys.exception()
+        try:
+            if failure is None and process.poll() is not None:
+                return
+            try:
+                for gate in gates:
+                    _ = gate.write_text("continue\n", encoding="utf-8")
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                _ = process.communicate(timeout=OFFLOAD_CLEANUP_SECS)
+        except Exception as error:
+            if failure is None:
+                raise
+            failure.add_note(f"Process cleanup failed: {error}")
+
+
+class OffloadCommandFixture(OffloadHangBudgetFixture):
     tools_root: ClassVar[Path | None] = None
 
     @classmethod
@@ -388,6 +444,7 @@ class OffloadCommandFixture(unittest.TestCase):
 
     @override
     def setUp(self) -> None:
+        super().setUp()
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.repository = self.root / "hana"
         self.unknown_directory = self.root / "not-a-repository"
@@ -493,6 +550,7 @@ class OffloadCommandFixture(unittest.TestCase):
             "MAC_TEST_CONFIG": str(self.config_path),
             "MAC_TEST_STUB_DIR": str(self.stub_directory),
             "MAC_TEST_REAL_STATE": str(STATE_SCRIPT),
+            "TEST_HANG_GUARD_SECS": str(test_hang_guard.TEST_HANG_GUARD_SECS),
             "BUILD_HOLD_DIR": str(self.root / "holders"),
             "BUILDLOG_DIR": str(self.root / "buildlog"),
             "NOTIFIER_SESSIONS_DIR": str(self.root / "sessions"),
@@ -618,7 +676,7 @@ class OffloadCommandFixture(unittest.TestCase):
         *nextest_arguments: str,
         repository: Path | None = None,
         filter_run: bool = False,
-        timeout: float = test_hang_guard.TEST_HANG_GUARD_SECS,
+        timeout: float | None = None,
         subprocess_cli: bool = False,
         settings: Path | eligibility.DefaultMacSettings = eligibility.DEFAULT_MAC_SETTINGS,
         last_decline: str = "",
@@ -663,15 +721,18 @@ class OffloadCommandFixture(unittest.TestCase):
         arguments.extend(["--result", str(self.result_path), *runner_options, *assignment_options, "--"])
         arguments.extend(nextest_arguments)
         main = assigned_adapter_main if assigned_adapter else offload.main
-        if subprocess_cli:
-            return forked_cli(main, arguments[2:], self.environment, self.root,
-                              combined_output=not separate_stderr, timeout=timeout,
-                              admission=caller_admission(self, self.root, self.environment))
-        result = invoke_cli(offload, main, arguments[2:], self.environment, self.root,
-                            combined_output=not separate_stderr,
-                            environment_lock=caller_admission(self, self.root, self.environment).loop_access)
-        self.end_fixture_placements()
-        return result
+        with self.hang_timeout("the offload command") as remaining:
+            if subprocess_cli:
+                return forked_cli(main, arguments[2:], self.environment, self.root,
+                                  combined_output=not separate_stderr,
+                                  timeout=remaining if timeout is None else min(timeout, remaining),
+                                  admission=caller_admission(self, self.root, self.environment))
+            with self.hang_guard.protect():
+                result = invoke_cli(offload, main, arguments[2:], self.environment, self.root,
+                                    combined_output=not separate_stderr,
+                                    environment_lock=caller_admission(self, self.root, self.environment).loop_access)
+            self.end_fixture_placements()
+            return result
 
     def process_command(self, *arguments: str, separate_stderr: bool = False,
                         last_decline: str = "", assigned_adapter: bool = False,
@@ -736,11 +797,12 @@ raise SystemExit(offload.main())
             exec(compile(program, "<string>", "exec"), {"__name__": "__main__"})
             return 0
 
-        return forked_cli(clocked, ["run", "--repo-root", str(self.repository), "--package", "hana",
-                                    "--call-id", "call-17", "--result", str(self.result_path), "--"],
-                          self.environment, Path(__file__).resolve().parents[2],
-                          combined_output=not separate_stderr, timeout=test_hang_guard.TEST_HANG_GUARD_SECS,
-                          admission=caller_admission(self, self.root, self.environment))
+        with self.hang_timeout("the offload command with a cleanup clock") as remaining:
+            return forked_cli(clocked, ["run", "--repo-root", str(self.repository), "--package", "hana",
+                                        "--call-id", "call-17", "--result", str(self.result_path), "--"],
+                              self.environment, Path(__file__).resolve().parents[2],
+                              combined_output=not separate_stderr, timeout=remaining,
+                              admission=caller_admission(self, self.root, self.environment))
 
     def start_command(
         self,
@@ -790,6 +852,9 @@ raise SystemExit(offload.main())
             text=True,
         ))
 
+    def stop_command(self, process: ManagedProcess[str], *gates: Path) -> None:
+        self.stop_process(process, self.stub_directory / "finish-claim", *gates)
+
     def claim_stub_runner(self) -> Path:
         tools = self.private_tools()
         checkout = tools / "claim-runner"
@@ -803,15 +868,16 @@ raise SystemExit(offload.main())
         return checkout / "scripts/mac_test/offload.py"
 
     def state_command(self, *arguments: str) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(
-            [str(SCRIPT.resolve().parents[1] / "lib/py"), str(STATE_SCRIPT), *arguments],
-            cwd=self.root,
-            env=self.environment,
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=test_hang_guard.TEST_HANG_GUARD_SECS,
-        )
+        with self.hang_timeout(f"the Mac state command {shlex.join(arguments)}") as remaining:
+            return subprocess.run(
+                [str(SCRIPT.resolve().parents[1] / "lib/py"), str(STATE_SCRIPT), *arguments],
+                cwd=self.root,
+                env=self.environment,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=remaining,
+            )
 
     def events(self) -> list[CommandEvent]:
         path = self.stub_directory / "events.jsonl"
@@ -1004,12 +1070,11 @@ raise SystemExit(offload.main())
                 self.assertIn("connection refused by host", output)
 
     def wait_for_path(self, path: Path) -> None:
-        deadline = time.monotonic() + test_hang_guard.TEST_HANG_GUARD_SECS
-        while time.monotonic() < deadline:
-            if path.exists():
-                return
-            time.sleep(0.01)
-        self.fail(f"timed out waiting for {path}")
+        while True:
+            with self.hang_timeout(str(path)) as remaining:
+                if path.exists():
+                    return
+                time.sleep(min(0.01, remaining))
 
     def read_until_output(
         self, process: ManagedProcess[str], expected: str
@@ -1019,14 +1084,12 @@ raise SystemExit(offload.main())
             self.fail("runner output is unavailable")
         received = b""
         expected_bytes = expected.encode()
-        deadline = time.monotonic() + test_hang_guard.TEST_HANG_GUARD_SECS
+        waiting_for = f"output {expected!r} from runner {process.pid}"
         while expected_bytes not in received:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                self.fail(f"timed out waiting for output {expected!r}")
-            readable, _, _ = select.select([output], [], [], remaining)
+            with self.hang_timeout(waiting_for) as remaining:
+                readable, _, _ = select.select([output], [], [], remaining)
             if not readable:
-                self.fail(f"timed out waiting for output {expected!r}")
+                self.fail(self.hang_diagnostic(waiting_for))
             chunk = os.read(output.fileno(), 4096)
             if not chunk:
                 self.fail(f"runner ended before output {expected!r}")
@@ -1044,11 +1107,9 @@ raise SystemExit(offload.main())
             first = self.start_command(script=runner, extra={"MAC_TEST_TAKEOVER_FIRST": "1"},
                                        direct_placement=True)
             try:
-                _ = first.communicate(timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
+                _ = self.command_output(first, "the first claim command to exit")
             finally:
-                if first.poll() is None:
-                    first.kill()
-                    _ = first.communicate(timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
+                self.stop_command(first)
         process = self.start_command(
             script=runner,
             extra={"MAC_TEST_HELD_TAKEOVER": "1" if takeover else "0",
@@ -1064,12 +1125,9 @@ raise SystemExit(offload.main())
                 process.send_signal(signal_number)
             self.wait_for_ignored_signals(process)
             _ = (self.stub_directory / "finish-claim").write_text("continue\n")
-            output, _ = process.communicate(timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
+            output, _ = self.command_output(process, "the interrupted claim command to exit")
         finally:
-            _ = (self.stub_directory / "finish-claim").write_text("continue\n")
-            if process.poll() is None:
-                process.kill()
-                _ = process.communicate(timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
+            self.stop_command(process)
         self.assertEqual(process.returncode, 128 + signal_number, output)
         self.assertFalse(self.result_path.exists())
         self.assertFalse((self.state_directory / "unreachable_until").exists())
@@ -1077,19 +1135,19 @@ raise SystemExit(offload.main())
 
     def wait_for_ignored_signals(self, process: ManagedProcess[str]) -> None:
         expected = sum(1 << (number - 1) for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP))
-        deadline = time.monotonic() + test_hang_guard.TEST_HANG_GUARD_SECS
-        while time.monotonic() < deadline:
-            if process.poll() is not None:
-                return
-            try:
-                status = Path(f"/proc/{process.pid}/status").read_text()
-            except FileNotFoundError:
-                continue
-            masks = [line.split()[1] for line in status.splitlines() if line.startswith("SigIgn:")]
-            if masks and int(masks[0], 16) & expected == expected:
-                return
-            time.sleep(0.01)
-        self.fail("runner did not handle the claim signal")
+        waiting_for = f"runner {process.pid} to handle the claim signal"
+        while True:
+            with self.hang_timeout(waiting_for) as remaining:
+                if process.poll() is not None:
+                    return
+                try:
+                    status = Path(f"/proc/{process.pid}/status").read_text()
+                except FileNotFoundError:
+                    continue
+                masks = [line.split()[1] for line in status.splitlines() if line.startswith("SigIgn:")]
+                if masks and int(masks[0], 16) & expected == expected:
+                    return
+                time.sleep(min(0.01, remaining))
 
     def assert_fresh_claim_signal_releases_without_ssh(self, outcome: str) -> None:
         self.set_leftover_answer(outcome)
@@ -1198,15 +1256,13 @@ raise SystemExit(offload.main())
             self.wait_for_path(self.stub_directory / "copy-started")
             change()
             _ = (self.stub_directory / "continue-copy").write_text("continue\n")
-            output, _ = process.communicate(timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
+            output, _ = self.command_output(process, "the command to exit after the copy")
             self.assertEqual(process.returncode, 75 if source_changed else 0, output)
             self.assert_wire("declined" if source_changed else "passed", "source_changed" if source_changed else "")
             if source_changed:
                 self.assertFalse(any("mirror-use" in event["args"][-1] for event in self.events_for("ssh")))
         finally:
-            if process.poll() is None:
-                process.kill()
-                _ = process.communicate(timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
+            self.stop_command(process, self.stub_directory / "continue-copy")
 
     def sent_command_words(self) -> list[str]:
         self.assertEqual(len(self.events_for("rsync")), 1)

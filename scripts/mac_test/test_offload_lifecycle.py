@@ -15,12 +15,14 @@ import sys
 import subprocess
 import tempfile
 import threading
+from time import monotonic
+from typing import override
 import unittest
 from unittest import mock
 from collections.abc import Sequence
 from scripts.copies import copies
 from scripts.mac_test import offload, mac_test, claim_state
-from scripts.mac_test.offload_test_support import OffloadCommandFixture
+from scripts.mac_test.offload_test_support import OFFLOAD_CLEANUP_SECS, OffloadCommandFixture, OffloadHangBudgetFixture
 from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE, config_environment, write_config_fixture
 # The fixture loads offload's sibling script paths before the tree-key import.
 from scripts.buildlog import treekey
@@ -28,7 +30,7 @@ from scripts.lib import test_hang_guard
 from scripts.lib import process_start as process_identity
 
 
-class PendingDispatchTests(unittest.TestCase):
+class PendingDispatchTests(OffloadHangBudgetFixture):
     def test_a_mirror_build_child_inherits_the_start_fence(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -42,9 +44,9 @@ class PendingDispatchTests(unittest.TestCase):
             mirror = copies.RemoteMirror("verify", copies.SelectedRepository("hana"), "private-host",
                                         str(root / "mirrors/hana"), "fixture-session")
             fence = root / offload.start_fence_relative(identity, "mac").with_suffix(".lock")
-            prepared = subprocess.run(["bash", "-c", offload.prepare_start_fence_command(identity, "mac")],
-                cwd=root, env=environment, capture_output=True, text=True, check=False,
-                timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
+            with self.hang_timeout("the start fence to open") as remaining:
+                prepared = subprocess.run(["bash", "-c", offload.prepare_start_fence_command(identity, "mac")],
+                    cwd=root, env=environment, capture_output=True, text=True, check=False, timeout=remaining)
             self.assertEqual(prepared.returncode, 0, prepared.stderr)
 
             release = root / "release"
@@ -110,8 +112,9 @@ elif "--no-run" not in sys.argv:
             launch = offload.fenced_start_command(identity, "mac", copies.remote_use_command(mirror, invocation))
             key = offload.pending_start_key(identity)
             try:
-                completed = subprocess.run(["bash", "-c", launch], cwd=root, env=environment,
-                    capture_output=True, text=True, check=False, timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
+                with self.hang_timeout("the fenced build to exit") as remaining:
+                    completed = subprocess.run(["bash", "-c", launch], cwd=root, env=environment,
+                        capture_output=True, text=True, check=False, timeout=remaining)
                 self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
                 self.assertEqual(completed.stdout.splitlines()[-2:], ["mac_exit=0", f"dispatch_start_pending={key}"],
                                  completed.stdout + completed.stderr)
@@ -122,12 +125,16 @@ elif "--no-run" not in sys.argv:
 
             child_errors = finished.with_suffix(".errors")
             self.assertTrue(child_errors.is_file(), "Cargo did not start the child")
-            self.assertTrue(select.select([finished_fd], [], [], test_hang_guard.TEST_HANG_GUARD_SECS)[0],
-                            child_errors.read_text())
+            waiting_for = "the fence child to finish"
+            with self.hang_timeout(waiting_for) as remaining:
+                readable = select.select([finished_fd], [], [], remaining)[0]
+            self.assertTrue(readable, child_errors.read_text() + "\n" + self.hang_diagnostic(waiting_for)
+                            if not readable else "")
             self.assertEqual(os.read(finished_fd, 1), b"x")
             settle = offload.start_fence_command(identity, "mac", settle=True)
-            settled = subprocess.run(["bash", "-c", settle], cwd=root, env=environment,
-                capture_output=True, text=True, check=False, timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
+            with self.hang_timeout("the start fence to settle") as remaining:
+                settled = subprocess.run(["bash", "-c", settle], cwd=root, env=environment,
+                    capture_output=True, text=True, check=False, timeout=remaining)
             self.assertEqual(settled.returncode, 0, settled.stderr)
             self.assertEqual(settled.stdout, f"dispatch_start_settled={key}\n")
             self.assertFalse(fence.exists())
@@ -196,7 +203,10 @@ elif "--no-run" not in sys.argv:
                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
                 worker.start()
                 try:
-                    self.assertTrue(select.select([ready_fd], [], [], test_hang_guard.TEST_HANG_GUARD_SECS)[0])
+                    waiting_for = f"the {operation} child to report readiness"
+                    with self.hang_timeout(waiting_for) as remaining:
+                        readable = select.select([ready_fd], [], [], remaining)[0]
+                    self.assertTrue(readable, self.hang_diagnostic(waiting_for) if not readable else "")
                     self.assertEqual(os.read(ready_fd, 5), b"ready")
                     before = paths.run.read_bytes()
                     with mock.patch.dict(os.environ, {"CONF_DIR": str(root), "MAC_TEST_STATE_DIR": str(paths.directory)}), \
@@ -216,14 +226,17 @@ elif "--no-run" not in sys.argv:
                         else:
                             self.assertIsInstance(controller.pending, offload.PendingStartOperation)
                             _ = os.write(finish_fd, b"x")
-                        worker.join(timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
-                        self.assertFalse(worker.is_alive())
+                        waiting_for = f"the {operation} thread to exit"
+                        with self.hang_timeout(waiting_for) as remaining:
+                            worker.join(timeout=remaining)
+                        alive = worker.is_alive()
+                        self.assertFalse(alive, self.hang_diagnostic(waiting_for) if alive else "")
                         self.assertEqual(failures, [])
                         if remote is not None:
                             self.assertIsInstance(controller.pending, offload.PendingStartOperation)
                             self.assertIsInstance(offload.release_claim(controller), offload.ClaimReleaseUnconfirmed)
                             _ = os.write(finish_fd, b"x")
-                            output, errors = remote.communicate(timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
+                            output, errors = self.command_output(remote, "the delayed start to exit")
                             self.assertEqual(remote.returncode, 0, errors)
                             self.assertEqual(output, "delayed-start\n")
                             self.assertEqual(paths.run.read_bytes(), before)
@@ -236,9 +249,9 @@ elif "--no-run" not in sys.argv:
                 finally:
                     _ = os.write(finish_fd, b"x")
                     controller.stop()
-                    worker.join(timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
+                    worker.join(timeout=OFFLOAD_CLEANUP_SECS)
                     if remote is not None:
-                        _ = remote.communicate(timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
+                        self.stop_process(remote)
 
         for target, active_start in (("mac", False), ("mac", True), ("linux", False), ("linux", True)):
             with self.subTest(target=target, active_start=active_start), tempfile.TemporaryDirectory() as directory:
@@ -269,9 +282,7 @@ elif "--no-run" not in sys.argv:
                         self.assertEqual(active.returncode, 0, errors)
                         self.assertEqual(output, "completed\n")
                     finally:
-                        if active.poll() is None:
-                            active.kill()
-                            _ = active.communicate(timeout=5)
+                        self.stop_process(active)
                 settled = subprocess.run(["bash", "-c", settle], cwd=root, env=environment,
                     capture_output=True, text=True, check=False, timeout=5)
                 self.assertEqual(settled.returncode, 0, settled.stderr)
@@ -417,23 +428,36 @@ elif "--no-run" not in sys.argv:
                 self.assertTrue(other_fence.exists())
 
 
+class OffloadHangBudgetTests(OffloadCommandFixture):
+    @override
+    def setUp(self) -> None:
+        _ = self.enterContext(mock.patch.object(test_hang_guard, "TEST_HANG_GUARD_SECS", 2))
+        super().setUp()
+
+    def test_missing_paths_share_one_hang_budget(self) -> None:
+        started = monotonic()
+        for name in ("first-marker", "second-marker", "third-marker"):
+            with self.assertRaisesRegex(AssertionError, name):
+                self.wait_for_path(self.stub_directory / name)
+        self.assertLess(monotonic() - started, 4)
+
+
 class OffloadCommandTests(OffloadCommandFixture):
     def test_source_changed_after_assignment_never_receives_remote_execution_authority(self) -> None:
         _ = self.commit_sent_tree()
         source = self.repository / "source.txt"
         _ = source.write_text("assigned content\n")
-        _ = subprocess.run(["git", "-C", str(self.repository), "add", "source.txt"],
-            check=True, capture_output=True, timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
+        with self.hang_timeout("git add source.txt") as remaining:
+            _ = subprocess.run(["git", "-C", str(self.repository), "add", "source.txt"],
+                check=True, capture_output=True, timeout=remaining)
         process = self.start_command(script=self.claim_stub_runner())
         try:
             self.wait_for_path(self.stub_directory / "claim-started")
             _ = source.write_text("changed after assignment\n")
             _ = (self.stub_directory / "finish-claim").write_text("continue\n")
-            output, _ = process.communicate(timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
+            output, _ = self.command_output(process, "the command to reject the changed source")
         finally:
-            if process.poll() is None:
-                process.kill()
-                _ = process.communicate(timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
+            self.stop_command(process)
         self.assertEqual(process.returncode, 75, output)
         self.assert_wire("declined", "source_changed")
         self.assertFalse(any("mirror-use" in event["args"][-1] for event in self.events_for("ssh")))
@@ -454,11 +478,9 @@ class OffloadCommandTests(OffloadCommandFixture):
             self.assertEqual([event["command"] for event in self.events()], ["ssh", "rsync"])
             self.assert_claimed_commands()
             _ = (self.stub_directory / "continue-copy").write_text("continue\n")
-            text, _ = process.communicate(timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
+            text, _ = self.command_output(process, "the command to exit after the copy")
         finally:
-            if process.poll() is None:
-                process.kill()
-                _ = process.communicate(timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
+            self.stop_command(process, self.stub_directory / "continue-copy")
         self.assertEqual(process.returncode, 0, text)
         self.assertEqual(text.count("mac_test: running on the Mac (macOS, host Mac); tree copied in "), 1)
         self.assert_wire("passed", "")
@@ -567,11 +589,9 @@ class OffloadCommandTests(OffloadCommandFixture):
             _ = (self.stub_directory / "continue-run").write_text(
                 "continue\n", encoding="utf-8"
             )
-            remaining_output, _ = process.communicate(timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
-        except BaseException:
-            process.send_signal(signal.SIGTERM)
-            _ = process.communicate(timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
-            raise
+            remaining_output, _ = self.command_output(process, "the remote output stream to close")
+        finally:
+            self.stop_command(process, self.stub_directory / "continue-run")
         output = output_before_gate + remaining_output
         self.assertEqual(process.returncode, 0, output)
         self.assertIn("streamed now\n", output_before_gate)
@@ -588,11 +608,9 @@ class OffloadCommandTests(OffloadCommandFixture):
                 try:
                     _ = self.read_until_output(process, "fixture acknowledgement\n")
                     process.send_signal(signal.SIGTERM)
-                    output, _ = process.communicate(timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
+                    output, _ = self.command_output(process, "the interrupted command to check for leftovers")
                 finally:
-                    if process.poll() is None:
-                        process.kill()
-                        _ = process.communicate(timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
+                    self.stop_command(process, self.stub_directory / "finish-run")
                 self.assertEqual(process.returncode, 128 + signal.SIGTERM, output)
                 self.assert_leftover_diagnostic(output, outcome)
                 self.assert_claim_is_kept()
@@ -611,11 +629,9 @@ class OffloadCommandTests(OffloadCommandFixture):
                 try:
                     self.wait_for_path(self.stub_directory / f"{stage}-started")
                     process.send_signal(signal.SIGTERM)
-                    output, _ = process.communicate(timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
+                    output, _ = self.command_output(process, f"the command interrupted during {stage} to exit")
                 finally:
-                    if process.poll() is None:
-                        process.kill()
-                        _ = process.communicate(timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
+                    self.stop_command(process, self.stub_directory / f"continue-{stage}")
                 self.assertEqual(process.returncode, 128 + signal.SIGTERM, output)
                 self.assertFalse(self.claim_file.exists())
                 self.assertEqual(self.leftover_events(), [])
@@ -632,11 +648,9 @@ class OffloadCommandTests(OffloadCommandFixture):
                 try:
                     _ = self.read_until_output(process, "fixture acknowledgement\n")
                     process.send_signal(signal_number)
-                    output, _ = process.communicate(timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
-                except BaseException:
-                    process.kill()
-                    _ = process.communicate(timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
-                    raise
+                    output, _ = self.command_output(process, "the interrupted command to clean up the remote run")
+                finally:
+                    self.stop_command(process, self.stub_directory / "finish-run")
                 self.assertEqual(process.returncode, 128 + signal_number, output)
                 self.assertTrue(
                     (self.stub_directory / "cleanup-called").exists()
@@ -683,14 +697,9 @@ class OffloadCommandTests(OffloadCommandFixture):
             _ = (self.stub_directory / "continue-cleanup").write_text(
                 "continue\n", encoding="utf-8"
             )
-            output, _ = process.communicate(timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
-        except BaseException:
-            process.kill()
-            _ = (self.stub_directory / "continue-cleanup").write_text(
-                "continue\n", encoding="utf-8"
-            )
-            _ = process.communicate(timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
-            raise
+            output, _ = self.command_output(process, "the command to exit after the second signal")
+        finally:
+            self.stop_command(process, self.stub_directory / "finish-run", self.stub_directory / "continue-cleanup")
 
         self.assertEqual(process.returncode, 128 + signal.SIGTERM, output)
         self.assertTrue((self.stub_directory / "cleanup-called").exists())
@@ -732,12 +741,9 @@ class OffloadCommandTests(OffloadCommandFixture):
         try:
             self.wait_for_path(marker)
             process.send_signal(signal.SIGINT)
-            output, _ = process.communicate(timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
-        except BaseException:
-            process.kill()
-            _ = gate.write_text("continue\n", encoding="utf-8")
-            _ = process.communicate(timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
-            raise
+            output, _ = self.command_output(process, "the command to exit after SIGINT")
+        finally:
+            self.stop_command(process, gate)
 
         self.assertEqual(process.returncode, -signal.SIGINT, output)
         self.assertFalse(self.claim_file.exists())
