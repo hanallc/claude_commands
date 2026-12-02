@@ -20,8 +20,10 @@ from unittest import mock
 import unittest
 from zoneinfo import ZoneInfo
 
+from scripts.alerts import active
 from scripts.aws_target import aws_trial, config, ledger, run_cost, spend
 from scripts.aws_target.daily_limit import COUNTED_IN_DAILY_LIMIT, DailyLimitScope, OutsideDailyLimit
+from scripts.aws_target.ledger import send_limit_event
 from scripts.aws_target.ledger_test_support import (
     AwsSettingsFixture, CostFixture, charge_readings, git_only, instant,
 )
@@ -790,6 +792,7 @@ class LedgerTests(CostFixture):
         for attempt in ('first', 'second'):
             request = ledger.GateReservation(attempt, self.start, self.start + 3600, Decimal(2), Decimal(0),
                                              region='us-east-2')
+            self.assertEqual(self.book.gate_booking_refusal(self.book.read_snapshot(), self.settings, request), 'daily_limit')
             self.assertEqual(self.book.reserve_gate(self.settings, request), ledger.GateCapReached('daily_limit'))
         events = self.book.read_snapshot().events
         self.assertEqual([event.event_id for event in events], ['daily:2026-01-15'])
@@ -2505,6 +2508,7 @@ class LedgerTests(CostFixture):
         self.assertEqual(len(self.notices), 1)
 
     def test_message_key_prevents_duplicate_delivery_after_a_failed_confirmation_and_restart(self) -> None:
+        self.replace('fallback_usd_per_hour', '1.00085190546553130761990698')
         now = self.reach_limit()
         retry_s = config.read_settings(self.settings).notification_retry_s
         clock = [now]
@@ -2522,6 +2526,8 @@ class LedgerTests(CostFixture):
             self.assertTrue(key)
             recipient = arguments[arguments.index("--to") + 1]
             sender = arguments[arguments.index("--from") + 1]
+            notice = arguments[arguments.index("--text") + 1]
+            self.assertTrue(notice.endswith("Estimate $20.02. Limit $20.00."), notice)
             identity = recipient, sender, key
             repeat_minutes = (Decimal(arguments[arguments.index("--repeat-minutes") + 1])
                               if "--repeat-minutes" in arguments else Decimal(0))
@@ -2542,11 +2548,14 @@ class LedgerTests(CostFixture):
                 raise OSError("The confirmation write failed")
             write_text_atomic(path, text)
 
-        with mock.patch.object(subprocess, "run", side_effect=message):
+        with (mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(self.root / "alert-state")}),
+              mock.patch.object(subprocess, "run", side_effect=message)):
             with mock.patch.object(ledger, "write_text_atomic", side_effect=fail_confirmation):
                 self.assertIsInstance(self.book.guard(self.settings, "admission", now,
                                                      clock=lambda: float(clock[0])), ledger.SpendingRefused)
             event_id = self.saved_events()[0]["event_id"]
+            self.assertEqual(Decimal(str(self.saved_events()[0]["estimate_usd"])),
+                             Decimal("20.01703810931062615239813960"))
             self.assertEqual(self.saved_events()[0]["delivery"], "pending")
             self.book = ledger.CostLedger(self.state)
             clock[0] += retry_s + 1
@@ -2560,6 +2569,33 @@ class LedgerTests(CostFixture):
         self.assertEqual(len(received), 1)
         self.assertEqual(attempts, [f"aws-limit:{event_id}", f"aws-limit:{event_id}"])
         self.assertEqual(replies, ["SENT: fixture recipient\n", "SKIPPED: inside the repeat window\n"])
+
+    def test_hana_limit_notice_uses_its_alert_switch(self) -> None:
+        event = ledger.LimitEvent("daily Hana:2026-01-15", self.start, "daily Hana",
+                                  Decimal("3.456"), Decimal(3), "builds", 10)
+        calls: list[Sequence[str]] = []
+
+        def message(arguments: Sequence[str], **options: object) -> subprocess.CompletedProcess[str]:
+            if arguments[0] == "git":
+                return git_only(arguments, **options)
+            calls.append(arguments)
+            return subprocess.CompletedProcess(list(arguments), 0, "SENT: fixture recipient\n", "")
+
+        with (mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(self.root / "alert-state")}),
+              mock.patch.object(subprocess, "run", side_effect=message)):
+            for off, sends in ((21, 1), (23, 0)):
+                with self.subTest(off=off):
+                    calls.clear()
+                    write_text_atomic(conf.path("alerts"), f"off={off}\n")
+                    self.assertTrue(send_limit_event(event))
+                    self.assertEqual(len(calls), sends)
+                    alert, = active.active(self.start).items()
+                    self.assertEqual(alert[0], 23)
+                    self.assertEqual(alert[1].sent_to, "builds")
+                    self.assertEqual(alert[1].until, self.start + 86400)
+                    if calls:
+                        arguments, = calls
+                        self.assertEqual(arguments[arguments.index("--key") + 1], "aws-limit:daily Hana:2026-01-15")
 
     def test_each_pending_notice_uses_its_own_attempt_time_and_settings(self) -> None:
         self.replace("monthly_limit_usd", "20")

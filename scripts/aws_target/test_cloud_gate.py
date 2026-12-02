@@ -440,6 +440,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertNotIn('arguments', cloud_gate.read(self.folder / 'launch.json'))
         booking, = self.book.gate_claim_reservations(attempt)
         self.assertIsInstance(booking.state, ledger.GateAbsent)
+        self.assertEqual([notice.event_id for notice in self.limit_notices], ['daily:2026-01-15'])
 
     def test_confirmed_scaler_decline_closes_the_booking_without_a_terminal_report(self) -> None:
         assignment = aws_gate_assignment().assignment
@@ -674,6 +675,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
             cloud_gate.save(quotas, {'regions': [row]})
             numeric_settings(self.settings, {'daily_limit_usd': '0.01'})
             self.assertIn('daily_limit', self.unavailable_reason())
+            self.assertEqual([notice.event_id for notice in self.limit_notices], ['daily:2026-01-15'])
             outside = OutsideDailyLimit('run the ten box trials')
             self.assertIsInstance(cloud_gate.availability(daily_limit=outside), cloud_gate.Available)
             numeric_settings(self.settings, {'daily_limit_usd': '100', 'monthly_limit_usd': '0.01'})
@@ -681,6 +683,12 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
             outside_monthly = cloud_gate.availability(daily_limit=outside)
             assert isinstance(outside_monthly, cloud_gate.Unavailable)
             self.assertIn('monthly_limit', outside_monthly.reason)
+            events = self.book.read_snapshot().events
+            self.assertEqual([(event.event_id, event.delivery) for event in events], [
+                ('daily:2026-01-15', ledger.DeliveryState.DELIVERED),
+                ('monthly:2026-01', ledger.DeliveryState.DELIVERED),
+            ])
+            self.assertEqual([notice.event_id for notice in self.limit_notices], ['daily:2026-01-15', 'monthly:2026-01'])
             numeric_settings(self.settings, {'monthly_limit_usd': '500'})
             with self.book.transaction() as state:
                 state.observations.clear()

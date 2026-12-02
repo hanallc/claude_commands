@@ -2634,8 +2634,13 @@ def _accrued_days(cost: Decimal, accrual: _GuardAccrual, estimates: CostEstimate
     return tuple(days)
 
 
-# The Spending limit row on the Alerts page (scripts/alerts/registry.py).
+# Spending limit rows on the Alerts page.
 SPENDING_ALERT = 21
+HANA_SPENDING_ALERT = 23
+
+
+def _limit_alert_number(event: LimitEvent) -> int:
+    return HANA_SPENDING_ALERT if event.period == HANA_DAILY_PERIOD else SPENDING_ALERT
 
 
 def send_limit_event(event: LimitEvent) -> bool:
@@ -2644,8 +2649,8 @@ def send_limit_event(event: LimitEvent) -> bool:
     repeat_minutes = (datetime.max - datetime.min) // timedelta(minutes=1) + 1
     _, _, period_key = event.event_id.partition(":")
     notice = (f"The AWS spending guard refused new work. The {event.period} limit for {period_key} applies. "
-              + f"Drain the target. Estimate ${event.estimate_usd}. Limit ${event.limit_usd}.")
-    if not switch.allowed(SPENDING_ALERT):
+              + f"Drain the target. Estimate ${event.estimate_usd:.2f}. Limit ${event.limit_usd:.2f}.")
+    if not switch.allowed(_limit_alert_number(event)):
         record_limit_alert(event, notice)
         return True
     result = subprocess.run(session_send.send_argv("--to", event.recipient, "--from", "aws-spending-guard",
@@ -2660,7 +2665,7 @@ def send_limit_event(event: LimitEvent) -> bool:
 def limit_period_end(event: LimitEvent, zone: ZoneInfo) -> int:
     """The end of the day or month that the limit event names, in the accounting zone."""
     period, _, key = event.event_id.partition(":")
-    if period == "daily":
+    if period in ("daily", HANA_DAILY_PERIOD):
         return period_bounds(date.fromisoformat(key), zone)[1]
     year, month = (int(part) for part in key.split("-"))
     return int(datetime(year + month // 12, month % 12 + 1, 1, tzinfo=zone).timestamp())
@@ -2674,9 +2679,11 @@ def record_limit_alert(event: LimitEvent, notice: str) -> None:
                             if workstation.platform == "linux"), None)
         if linux_alias is None:
             raise ValueError("machines.conf has no Linux workstation")
-        active.record(SPENDING_ALERT, active.ActiveAlert(
-            happened=f"AWS spend reached the {event.period} limit: ${event.estimate_usd} of ${event.limit_usd}.",
-            since=event.at, action=f"New AWS work drains to {linux_alias}. Runs on AWS finish.", notice=notice,
+        action = ("Hana refuses new work." if event.period == HANA_DAILY_PERIOD
+                  else f"New AWS work drains to {linux_alias}. Runs on AWS finish.")
+        active.record(_limit_alert_number(event), active.ActiveAlert(
+            happened=f"AWS spend reached the {event.period} limit: ${event.estimate_usd:.2f} of ${event.limit_usd:.2f}.",
+            since=event.at, action=action, notice=notice,
             sent_to=event.recipient, clears=f"The {event.period} period ends, or nate raises the limit.",
             until=limit_period_end(event, zone)))
     except (OSError, ValueError, conf.Unusable) as error:
@@ -3068,8 +3075,12 @@ class CostLedger:
             return GateReserved(state.gate_reservations[-1])
 
     def gate_booking_refusal(self, snapshot: LedgerEvidence, settings_path: Path, request: GateReservation) -> str:
-        """Project the booking against local account evidence without changing the ledger."""
-        return breach_reason(self._book_gate(snapshot, read_settings(settings_path), request))
+        """Project the booking and report a limit refusal."""
+        settings = read_settings(settings_path)
+        breach = self._book_gate(snapshot, settings, request)
+        if isinstance(breach, LimitBreach):
+            self.publish_limit_breach(snapshot, settings_path, settings, request.at, breach)
+        return breach_reason(breach)
 
     def _book_gate(self, state: LedgerEvidence, settings: SpendingSettings, request: GateReservation
                    ) -> LimitBreach | WithinLimits:
@@ -3089,7 +3100,10 @@ class CostLedger:
             settings = read_settings(settings_path)
             prior = replace(state, gate_reservations=[row for row in state.gate_reservations if row is not booking])
             costs = _charges(prior, settings, now, current_window=True, require_fresh=False)
-            return self.reservation_cap(state, settings, now, costs, daily_limit=booking.daily_limit)
+            breach = self.reservation_breach(state, settings, now, costs, daily_limit=booking.daily_limit)
+        if isinstance(breach, LimitBreach):
+            self.publish_limit_breach(state, settings_path, settings, now, breach)
+        return breach_reason(breach)
 
     @contextmanager
     def locked_snapshot(self) -> Generator[LedgerEvidence]:
@@ -3127,17 +3141,15 @@ class CostLedger:
         policy, costs = decision.evidence.policy, decision.evidence.costs
         if isinstance(policy, SpendingPolicyUnavailable) or isinstance(costs, CostEvidenceUnavailable):
             return SpendingUnavailable(now, 'Spending evidence is unavailable', decision.evidence)
-        reason = self.reservation_cap(state, policy, now, costs)
-        return SpendingRefused(now, reason, decision.evidence) if reason else decision
+        breach = self.reservation_breach(state, policy, now, costs)
+        if isinstance(breach, LimitBreach):
+            record_limit_event(state, policy, breach.period, breach.key, breach.count, breach.limit, now)
+            return SpendingRefused(now, breach.reason, decision.evidence)
+        return decision
 
     def placement_spending_preview(self, state: LedgerEvidence, settings_path: Path, now: int) -> SpendingDecision:
         """Project spending for placement with one read of the pricing inputs."""
         return self._decide(state, settings_path, 'start', now, placement_preview=True)
-
-    def reservation_cap(self, state: LedgerEvidence, settings: SpendingSettings, now: int, costs: CostEstimate, *,
-                        daily_limit: DailyLimitScope = COUNTED_IN_DAILY_LIMIT) -> str:
-        """Refresh prices and apply the account bill cap to the proposed reservations."""
-        return breach_reason(self.reservation_breach(state, settings, now, costs, daily_limit=daily_limit))
 
     def reservation_breach(self, state: LedgerEvidence, settings: SpendingSettings, now: int, costs: CostEstimate, *,
                            daily_limit: DailyLimitScope = COUNTED_IN_DAILY_LIMIT) -> LimitBreach | WithinLimits:
@@ -3146,14 +3158,6 @@ class CostLedger:
         complete_days = self.read_complete_day_amounts(settings, now)
         return self.priced_reservation_breach(state, settings, now, _fixed_reserve(state, settings, costs, readings, now),
                                               readings, complete_days, daily_limit=daily_limit)
-
-    @staticmethod
-    def priced_reservation_cap(state: LedgerEvidence, settings: SpendingSettings, now: int,
-                               fixed: tuple[Decimal, Decimal], readings: Sequence[ChargeRead],
-                               complete_days: Sequence[CompleteDayAmount], memory: _GatePricing | None = None, *,
-                               daily_limit: DailyLimitScope = COUNTED_IN_DAILY_LIMIT) -> str:
-        return breach_reason(CostLedger.priced_reservation_breach(state, settings, now, fixed, readings, complete_days, memory,
-                                                                  daily_limit=daily_limit))
 
     @staticmethod
     def priced_reservation_breach(state: LedgerEvidence, settings: SpendingSettings, now: int,
@@ -3579,13 +3583,45 @@ class CostLedger:
                 reason = reason or f"{period}_limit"
                 record_limit_event(state, settings, period, key, amount.limit_count, limit, now)
             if not reason and placement_preview:
-                reason = self.priced_reservation_cap(state, settings, now, _fixed_reserve(state, settings, costs, readings, now),
-                                readings, complete_days)
+                breach = self.priced_reservation_breach(
+                    state, settings, now, _fixed_reserve(state, settings, costs, readings, now), readings, complete_days)
+                if isinstance(breach, LimitBreach):
+                    reason = breach.reason
+                    record_limit_event(state, settings, breach.period, breach.key, breach.count, breach.limit, now)
             return SpendingRefused(now, reason, evidence) if reason else SpendingAllowed(now, evidence)
         except SpendingConfigurationUnavailable as error:
             return SpendingUnavailable(now, str(error), GuardEvidence(purpose, error.limits, evidence.costs))
         except (OSError, ValueError, ArithmeticError) as error:
             return SpendingUnavailable(now, str(error), evidence)
+
+    def publish_limit_breach(self, snapshot: LedgerEvidence, settings_path: Path, settings: SpendingSettings,
+                             now: int, breach: LimitBreach) -> None:
+        """Publish a notice for a booking that reached a spending limit."""
+        event_id = f"{breach.period}:{breach.key}"
+        if any(event.event_id == event_id and event.delivery is not DeliveryState.PENDING for event in snapshot.events):
+            return
+        event = LimitEvent(event_id, now, breach.period, breach.count, breach.limit,
+                           settings.notification_recipient, settings.notification_timeout_s)
+        self.publish_limit_events(settings_path, now, (event,))
+
+    def publish_limit_events(self, settings_path: Path, now: int, events: Sequence[LimitEvent],
+                             notify: Callable[[LimitEvent], bool] | None = None) -> None:
+        """Save the new notices of a projection that holds no lock, then send the pending ones."""
+        if not events:
+            return
+        try:
+            with self._locked() as state:
+                by_id = {event.event_id: event for event in state.events}
+                added = [event for event in events if event.event_id not in by_id]
+                if added:
+                    state.events.extend(added)
+                    self._save(state)
+                pending = bool(added) or any(by_id[event.event_id].delivery is DeliveryState.PENDING for event in events)
+        except (OSError, ValueError, ArithmeticError) as error:
+            print(f"AWS limit notice could not be saved: {error}", file=sys.stderr)
+            return
+        if pending:
+            self.deliver_limit_notices(settings_path, now, notify)
 
     def deliver_limit_notices(self, settings_path: Path, now: float,
                               notify: Callable[[LimitEvent], bool] | None = None) -> None:
@@ -4075,12 +4111,13 @@ class GateSpendingReader:
         self._book.price_gates(state, readings, now, launch_index=index, memory=pricing)
         complete = tuple(CompleteDayAmount(row.latest.period_start, row.latest.period_end, row.latest.actual_usd)
                          for row in _bill_day_reads(histories, now) if _bill_is_complete(row, settings, now))
-        reason = self._book.priced_reservation_cap(state, settings, now, fixed, readings, complete, pricing,
-                                                   daily_limit=request.daily_limit)
+        breach = self._book.priced_reservation_breach(state, settings, now, fixed, readings, complete, pricing,
+                                                     daily_limit=request.daily_limit)
         self._require_current_inputs(snapshot)
-        if reason:
+        if isinstance(breach, LimitBreach):
             _ = state.gate_reservations.pop()
-        return reason
+            self._book.publish_limit_breach(state, settings_path, settings, now, breach)
+        return breach_reason(breach)
 
     def _require_current_inputs(self, snapshot: GateSpendingSnapshot) -> None:
         launches = snapshot.launches

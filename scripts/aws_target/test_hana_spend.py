@@ -95,7 +95,12 @@ class HanaSpendTests(CostFixture):
         gate = ledger.GateReservation('private-gate', self.start, self.start + 3600,
             account.daily_limit_usd - storage / 2, Decimal(0), instance_type=account.instance_type, region=self.workload.region)
         self.assertIsInstance(self.book.reserve_gate(self.settings, gate), ledger.GateReserved)
+        spending = hana_spend.HanaSpending(self.book, self.settings, self.workload)
+        self.assertEqual(spending.preview_start(self.start, self.start + 1800), hana_spend.PermitRefused('daily_limit'))
+        day = datetime.fromtimestamp(self.start, UTC).date().isoformat()
+        self.assertEqual([notice.event_id for notice in self.limit_notices], [f'daily:{day}'])
         self.assertEqual(self.issue(self.start), hana_spend.PermitRefused('daily_limit'))
+        self.assertEqual([notice.event_id for notice in self.limit_notices], [f'daily:{day}'])
         self.assertEqual(self.book.read_snapshot().hana_compute, [])
         self.assertEqual(config.read_settings(self.settings).daily_limit_usd, account.daily_limit_usd)
 

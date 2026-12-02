@@ -312,7 +312,13 @@ class HanaSpending[Settings: StartPermitSettings]:
                 return PermitRefused('Confirm the previous stop before another start')
             candidate, _proposed = self._project_compute(state, now, expires)
             decision = self._check(candidate, now, placement_preview=True)
-            return decision if isinstance(decision, PermitRefused) else StartAffordable(expires)
+            notices = tuple(event for event in candidate.events if event.delivery is ledger.DeliveryState.PENDING)
+        if not isinstance(decision, PermitRefused):
+            return StartAffordable(expires)
+        # The projection is not saved, so its limit notice is saved and sent after the lock is released.
+        if decision.reason in _LIMIT_REFUSALS:
+            self.book.publish_limit_events(self.account_settings, now, notices, self.notify)
+        return decision
 
     def _project_compute(self, state: ledger.LedgerEvidence, now: int, expires: int
                          ) -> tuple[ledger.LedgerEvidence, ledger.HanaComputeExposure]:
