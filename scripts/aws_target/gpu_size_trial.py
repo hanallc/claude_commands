@@ -1339,7 +1339,14 @@ def stop_assigned_gpu_service(trial: str) -> int:
         command.append('--no-block')
     elif assigned_gpu_cleanup_confirmed(trial):
         return 0
-    return cloud_gate.run_user_service([*command, 'stop', gpu_service_name(trial)])
+    unit = gpu_service_name(trial)
+    stopped = subprocess.run([*command, 'stop', unit], stderr=subprocess.PIPE, text=True, check=False,
+                             env={**process_stop.user_systemd_environment(), 'SYSTEMD_COLORS': '0'})
+    if stopped.returncode and stopped.stderr.strip() == f'Failed to stop {unit}: Unit {unit} not loaded.':
+        return 0
+    if stopped.stderr:
+        _ = sys.stderr.write(stopped.stderr)
+    return stopped.returncode
 
 
 def start_service(folder: Path, directory: Path, settings_path: Path,

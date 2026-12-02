@@ -534,12 +534,26 @@ elif name == 'cargo':
         with (mock.patch.dict(os.environ),
               mock.patch.object(trial, 'assigned_gpu_cleanup_pending', return_value=True),
               mock.patch.object(trial, 'assigned_gpu_cleanup_confirmed', return_value=False),
-              mock.patch.object(subprocess, 'call', return_value=7) as stop):
+              mock.patch.object(subprocess, 'run', return_value=subprocess.CompletedProcess([], 7, stderr='')) as stop):
             _ = os.environ.pop('XDG_RUNTIME_DIR', None)
             self.assertEqual(trial.stop_assigned_gpu_service(trial_id), 7)
         environment = cast(dict[str, str], stop.call_args.kwargs.get('env', {}))
         self.assertEqual(environment.get('XDG_RUNTIME_DIR'), f'/run/user/{os.getuid()}')
-        stop.assert_called_once_with(['systemctl', '--user', 'stop', trial.gpu_service_name(trial_id)], env=mock.ANY)
+        stop.assert_called_once_with(['systemctl', '--user', 'stop', trial.gpu_service_name(trial_id)],
+                                     stderr=subprocess.PIPE, text=True, check=False, env=mock.ANY)
+
+    def test_assigned_gpu_stop_ignores_only_the_absent_unit_error(self) -> None:
+        trial_id = 'a' * 32
+        unit = trial.gpu_service_name(trial_id)
+        absent = f'Failed to stop {unit}: Unit {unit} not loaded.\n'
+        denied = f'Failed to stop {unit}: Access denied\n'
+        for diagnostic, status, shown in ((absent, 0, ''), (denied, 5, denied), (absent + denied, 5, absent + denied)):
+            with (self.subTest(diagnostic=diagnostic),
+                  mock.patch.object(trial, 'assigned_gpu_cleanup_pending', return_value=False),
+                  mock.patch.object(subprocess, 'run', return_value=subprocess.CompletedProcess([], 5, stderr=diagnostic)),
+                  redirect_stderr(StringIO()) as errors):
+                self.assertEqual(trial.stop_assigned_gpu_service(trial_id), status)
+                self.assertEqual(errors.getvalue(), shown)
 
     def test_nextest_worker_exit_without_manifest_keeps_the_exit_reason(self) -> None:
         install_gpu_route_fixture(self.root / 'targets', {'gpu_instance_types': ['g4dn.2xlarge', 'g6.2xlarge']})
@@ -3089,14 +3103,15 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
 
         args = ['--worker', str(self.folder), '--directory', str(self.state), '--settings', str(self.settings), '--assigned']
         with (mock.patch.object(cloud_gate, 'GateWorker', return_value=self.worker.gates),
-              mock.patch.object(cloud_gate, 'run_user_service', return_value=0) as stop,
+              mock.patch.object(subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, stderr='')) as stop,
               mock.patch.object(trial, 'gate_deployment', return_value=self.deployment),
               mock.patch.object(self.worker.gates, 'pause', side_effect=cancel) as pause,
               redirect_stdout(StringIO()), redirect_stderr(StringIO()) as errors):
             self.assertEqual(trial.online_main(args), 1)
         self.assertIn('The Hana GPU service has no live claim', errors.getvalue())
         pause.assert_called_once()
-        stop.assert_called_once_with(['systemctl', '--user', '--no-block', 'stop', trial.gpu_service_name(claim)])
+        stop.assert_called_once_with(['systemctl', '--user', '--no-block', 'stop', trial.gpu_service_name(claim)],
+                                     stderr=subprocess.PIPE, text=True, check=False, env=mock.ANY)
         self.assertEqual(self.fake.events, [])
         self.assertEqual([row.attempt for row in self.book.read_snapshot().gate_reservations], [earlier.attempt])
 
@@ -3104,9 +3119,10 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
         claim = 'a' * 32
         paths = claim_state.state_paths('hana-gpu')
         self.assertFalse(paths.run.exists())
-        with mock.patch.object(cloud_gate, 'run_user_service', return_value=7) as stop:
+        with mock.patch.object(subprocess, 'run', return_value=subprocess.CompletedProcess([], 7, stderr='')) as stop:
             self.assertEqual(trial.stop_assigned_gpu_service(claim), 7)
-        stop.assert_called_once_with(['systemctl', '--user', '--no-block', 'stop', trial.gpu_service_name(claim)])
+        stop.assert_called_once_with(['systemctl', '--user', '--no-block', 'stop', trial.gpu_service_name(claim)],
+                                     stderr=subprocess.PIPE, text=True, check=False, env=mock.ANY)
 
     def test_assigned_hana_caller_reports_the_saved_booking_refusal(self) -> None:
         _ = self.prepare_assigned_trial()
@@ -3410,14 +3426,14 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
         cleanup, = [word.removeprefix('--property=ExecStopPost=') for word in command
                     if word.startswith('--property=ExecStopPost=')]
 
-        def stop(arguments: Sequence[str], **_options: object) -> int:
+        def stop(arguments: Sequence[str], **_options: object) -> subprocess.CompletedProcess[str]:
             self.assertEqual(list(arguments), ['systemctl', '--user', 'stop', trial.gpu_service_name(claim)])
             self.fake.unconfirmed = False
-            return trial.online_main(shlex.split(cleanup)[3:])
+            return subprocess.CompletedProcess(arguments, trial.online_main(shlex.split(cleanup)[3:]), stderr='')
 
         with (mock.patch.object(trial, 'assigned_gpu_cleanup_pending', return_value=True),
                 mock.patch.object(trial, 'AwsCli', return_value=self.worker.gates.api),
-                mock.patch.object(subprocess, 'call', new=stop)):
+                mock.patch.object(subprocess, 'run', new=stop)):
             self.assertEqual(trial.stop_assigned_gpu_service(claim), 0)
         self.assertTrue(all(state == 'terminated' for state in self.fake.instances.values()))
         self.assertEqual(trial.read_json(trial.cleanup_receipt(self.folder)), {'trial': claim})
