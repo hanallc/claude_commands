@@ -292,6 +292,10 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
         "Reply tokens use a fixed 32-byte key.",
     ),
     InternalLiteral(
+        "scripts/review_links/studio_cache.py", "MAX_QUERY_SLOTS",
+        "Keep a fixed number of Studio query pages (morty, List 713: a fixed number in code).",
+    ),
+    InternalLiteral(
         "scripts/review_links/studio_page.py", "MAX_AVATAR_BYTES",
         "Cap a Studio avatar upload at a fixed size.",
     ),

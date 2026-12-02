@@ -1308,6 +1308,19 @@ def _refuse_image_problem(change: PublicationChange, reason: str) -> None:
     raise ChangeReviewError(f"{change.checkpoint[:SHORT]}: {reason}")
 
 
+def _retired_unit_parent(producer: staff.StaffId, record: staff.StaffSnapshot) -> str | None:
+    """Return None without retirement evidence. Return an empty string if the evidence has no parent."""
+    member = record.rows_by_id.get(producer)
+    if member is not None and member.kind == "unit" and isinstance(member.worktree, staff.RemovedWorktree):
+        return str(member.parent.id) if isinstance(member.parent, staff.ReportsTo) else ""
+    receipt = record.retirement_cleanup.get(producer)
+    if isinstance(receipt, staff.RetiredUnitCopyCleanup):
+        return str(receipt.parent)
+    if isinstance(receipt, staff.RetirementCheckoutClaim):
+        return ""
+    return None
+
+
 def append_rows(path: Path, changes: Sequence[Visible | PublicationChange], day: date, merged: str, production: Path,
                 rank: str = "", owners: Sequence[Path] = (),
                 producers: Sequence[staff.StaffId | UnknownProducer] = (), *,
@@ -1332,10 +1345,18 @@ def append_rows(path: Path, changes: Sequence[Visible | PublicationChange], day:
     row_producers = [change.producer if isinstance(change, PublicationChange)
                      else producers[index] if producers else UnknownProducer() for index, change in enumerate(changes)]
 
-    identities = [str(unit_lookup.doc_owner(owner, record).id)
-                  if isinstance(change, PublicationChange)
-                  else str(producer) if isinstance(producer, str) else row_production(owner, record)
-                  for change, owner, producer in zip(changes, row_owners, row_producers)]
+    identities: list[str] = []
+    producer_cells: list[str] = []
+    for change, owner, producer in zip(changes, row_owners, row_producers):
+        retired_parent = _retired_unit_parent(producer, record) if isinstance(producer, str) else None
+        if isinstance(change, PublicationChange):
+            identity = str(unit_lookup.doc_owner(owner, record).id)
+        elif isinstance(producer, str) and retired_parent is None:
+            identity = str(producer)
+        else:
+            identity = retired_parent or row_production(owner, record)
+        identities.append(identity)
+        producer_cells.append(identity if retired_parent is not None else str(producer) if isinstance(producer, str) else "")
     unregistered: set[str] = set()
     pending_rows: list[str] = []
 
@@ -1401,7 +1422,7 @@ def append_rows(path: Path, changes: Sequence[Visible | PublicationChange], day:
         rows = [_row(path, columns, {**dict.fromkeys(columns, ""),
                                      "#": f"C{number + offset}", "Change": _cell(items[index].change), "Merged": when,
                                      "On the Mac build": NOT_YET, CHECK: _cell(items[index].how()), URGENCY: _cell(rank),
-                                     KIND: "", PRODUCER: str(row_producers[index]) if isinstance(row_producers[index], str) else "",
+                                     KIND: "", PRODUCER: producer_cells[index],
                                      PRODUCTION: _cell(identities[index]),
                                      IMAGE: row_images[index], ADD_REQUEST: request_id})
                 for offset, index in enumerate(selected)]

@@ -576,9 +576,18 @@ class AwsServiceFailure(AwsUnavailable):
         self.first_attempt = first_attempt
 
 
+def cleanup_service_error_code(error: AwsUnavailable) -> str:
+    return error.code if isinstance(error, AwsServiceFailure) else aws_error_code(error)
+
+
 def instance_not_found(error: AwsUnavailable) -> bool:
-    code = error.code if isinstance(error, AwsServiceFailure) else aws_error_code(error) or str(error).partition(':')[0]
+    code = cleanup_service_error_code(error) or str(error).partition(':')[0]
     return code == 'InvalidInstanceID.NotFound'
+
+
+def cleanup_error_message(operation: str, error: Exception) -> str:
+    code = cleanup_service_error_code(error) if isinstance(error, AwsUnavailable) else ''
+    return f'paired cleanup: {operation}: {code or type(error).__name__}'
 
 
 def cleanup_folder(folder: Path, worker: GateWorker) -> bool:
@@ -690,7 +699,7 @@ def cleanup_attempts(attempts: Sequence[GateCleanupAttempt], worker: GateWorker)
                     worker.book.resolve_gate(reservation.attempt, ledger.GateAbsent(int(worker.clock())),
                                              expected_owner=reservation.owner)
         except (OSError, ValueError, KeyError, TypeError, AwsUnavailable, subprocess.SubprocessError) as error:
-            print('gate cleanup: ' + str(error), file=sys.stderr)
+            print(cleanup_error_message('describe-instances', error), file=sys.stderr)
             complete = False
     confirmed = worker.confirm_terminations(boxes, deadline)
     for item in attempts:
@@ -888,46 +897,52 @@ class GateWorker:
         requested = False
         confirmed = False
         state: ledger.InstanceState = 'unknown'
+        operation = 'terminate-instances'
+        failure: AwsUnavailable | OSError | subprocess.SubprocessError | None = None
         try:
-            while self.clock() < deadline:
-                try:
-                    if not requested:
-                        timeout = self.cleanup_timeout('terminate-instances', deadline)
+            try:
+                while self.clock() < deadline:
+                    try:
+                        if not requested:
+                            timeout = self.cleanup_timeout('terminate-instances', deadline)
+                            if timeout == 'deadline reached':
+                                break
+                            _ = self.regional_api(self.box_region).call('terminate-instances', '--instance-ids',
+                                                                      instance, timeout_s=timeout)
+                            requested = True
+                        operation = 'describe-instances'
+                        api = self.regional_api(self.box_region)
+                        timeout = self.cleanup_timeout('describe-instances', deadline)
                         if timeout == 'deadline reached':
                             break
-                        _ = self.regional_api(self.box_region).call('terminate-instances', '--instance-ids',
-                                                                  instance, timeout_s=timeout)
-                        requested = True
-                    api = self.regional_api(self.box_region)
-                    timeout = self.cleanup_timeout('describe-instances', deadline)
-                    if timeout == 'deadline reached':
+                        state = api.observe(instance, int(self.clock()), timeout_s=timeout).state
+                        if state == 'terminated':
+                            confirmed = True
+                            break
+                    except AwsUnavailable as error:
+                        if instance_not_found(error):
+                            confirmed = True
+                            break
+                        if not aws_down(str(error)):
+                            raise
+                        print(cleanup_error_message(operation, error), file=sys.stderr, flush=True)
+                    if deadline - self.clock() < poll_seconds:
                         break
-                    state = api.observe(instance, int(self.clock()), timeout_s=timeout).state
-                    if state == 'terminated':
-                        confirmed = True
-                        break
-                except AwsUnavailable as error:
-                    if instance_not_found(error):
-                        confirmed = True
-                        break
-                    if not aws_down(str(error)):
-                        raise
-                    print(f'Cloud gate termination waits on {self.box_region}: {error}', flush=True)
-                if deadline - self.clock() < poll_seconds:
-                    break
-                self.pause(poll_seconds)
+                    self.pause(poll_seconds)
+            except (AwsUnavailable, OSError, subprocess.SubprocessError) as error:
+                failure = error
             if not confirmed:
-                raise AwsUnavailable('Termination is unconfirmed; the expiry function still owns cleanup')
-        except (AwsUnavailable, OSError, subprocess.SubprocessError):
-            with suppress(ledger.LedgerUnavailable):
-                confirmed = any(
-                    row.attempt == attempt and row.region == targets.region
-                    and isinstance(row.state, ledger.GateTerminated) and row.state.confirms(targets.instances)
-                    for row in self.book.read_snapshot().gate_reservations
-                )
-            if not confirmed:
-                raise
-            return
+                with suppress(ledger.LedgerUnavailable):
+                    confirmed = any(
+                        row.attempt == attempt and row.region == targets.region
+                        and isinstance(row.state, ledger.GateTerminated) and row.state.confirms(targets.instances)
+                        for row in self.book.read_snapshot().gate_reservations
+                    )
+                if confirmed:
+                    return
+                if failure is not None:
+                    raise AwsUnavailable(cleanup_error_message(operation, failure)) from None
+                raise AwsUnavailable('Termination is unconfirmed; the expiry function still owns cleanup') from None
         finally:
             if not confirmed:
                 self.report_unconfirmed_termination(self.box_region, {state})
@@ -971,17 +986,14 @@ class GateWorker:
                     if state == 'terminated':
                         ended.add(instance)
             return ended
-        except AwsUnavailable as error:
-            if instance_not_found(error):
+        except (AwsUnavailable, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+            if isinstance(error, AwsUnavailable) and instance_not_found(error):
                 if len(instances) == 1:
                     return set(instances)
                 # A batch refusal does not identify the absent instances.
                 return {ended for instance in instances for ended in self.confirmed_ends(
                     region, operation, (instance,), deadline, last_states=last_states)}
-            kind = aws_error_code(error) or type(error).__name__
-            print(f'paired cleanup: {operation}: {kind}', file=sys.stderr)
-        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
-            print(f'paired cleanup: {operation}: {type(error).__name__}', file=sys.stderr)
+            print(cleanup_error_message(operation, error), file=sys.stderr)
         return set()
 
     def record_ends(self, boxes: Sequence[GateTermination], region: str, ended: set[str]) -> GateTerminationProgress:
