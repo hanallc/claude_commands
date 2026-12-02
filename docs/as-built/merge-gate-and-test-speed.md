@@ -1073,7 +1073,7 @@ The admission, scheduling caches, and rerun rules below apply to `SharedMachine`
   Suite verdicts and `GateRun` use the final status.
   Suite wall times and total time include reruns.
 - **Runner governor** (`RecordedJobPeaks`, `SampledRSSAdmission`).
-  `run_suites` reads `merge_gate_governor_gib` when the gate starts; the initial value is 4 GiB.
+  `run_suites` reads `gate_memory_limit_gib` when the gate starts; the initial value is 4 GiB.
   The governor samples resident and swapped memory from `/proc` at intervals of at least 0.25 seconds.
   It measures the full job tree and each job's tree separately.
   Each job reserves its last recorded peak multiplied by `MEMORY_PEAK_MARGIN` (1.2), using records loaded before this run.
@@ -1543,7 +1543,7 @@ The status line reads assignments from staff rows instead of these environment n
 | Item | Value |
 |---|---|
 | Queue reservation | `program_first_peak_gib.gate=4`, with the progress window after admission |
-| Runner governor | `merge_gate_governor_gib=4`, read when the gate starts |
+| Runner governor | `gate_memory_limit_gib=4`, read when the gate starts |
 | Recorded job reservation | Last sampled peak × 1.2 (`MEMORY_PEAK_MARGIN`) |
 | Unrecorded module reservation | Largest recorded module peak × 1.2, or 640 MiB without module records |
 | Unrecorded types reservation | 3072 MiB |

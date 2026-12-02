@@ -55,7 +55,7 @@ class MergeGateRerunsTests(GateSuitesFixture):
             '        import subprocess\n'
             + '        subprocess.run(["cargo", "--version"], check=False)\n'
             + '        if (state / "sample-module-memory").exists():', 1))
-        self.configure_gate("merge_gate_governor_gib=4")
+        self.configure_gate("gate_memory_limit_gib=4")
         self.record_module_peaks({"hooks/test_first.py": 48.0})
         output = io.StringIO()
         with mock.patch.dict(os.environ, self.environment), \
@@ -85,7 +85,7 @@ class MergeGateRerunsTests(GateSuitesFixture):
         for mode in gate.SuiteMode:
             with self.subTest(mode=mode):
                 self.restore_fixture(("lib", "hooks"))
-                self.configure_gate("merge_gate_governor_gib=4")
+                self.configure_gate("gate_memory_limit_gib=4")
                 output = io.StringIO()
                 with mock.patch.dict(os.environ, self.environment), \
                         self.sampling_module_memory({"hooks/test_first.py": (5120.0, 64.0)}), redirect_stdout(output):
@@ -114,7 +114,7 @@ class MergeGateRerunsTests(GateSuitesFixture):
         for reruns, samples, passed in cases:
             with self.subTest(reruns=reruns):
                 self.restore_fixture(("hooks",))
-                self.configure_gate("merge_gate_governor_gib=4")
+                self.configure_gate("gate_memory_limit_gib=4")
                 _ = write_config_fixture(Path(self.environment["CONF_DIR"]) / "gate.conf",
                                          f"memory_stop_reruns={reruns}\nrerun.max_failed_modules=0\n")
                 self.record_module_peaks({"hooks/test_first.py": 48.0})
@@ -146,7 +146,7 @@ class MergeGateRerunsTests(GateSuitesFixture):
             self.write(self.state / ("red-" + suite), "red")
         self.write(self.checkout / "scripts/lib/test_third.py",
                    (self.checkout / "scripts/lib/test_first.py").read_text())
-        self.configure_gate("merge_gate_governor_gib=4")
+        self.configure_gate("gate_memory_limit_gib=4")
         output = io.StringIO()
         with mock.patch.dict(os.environ, self.environment), \
                 self.sampling_module_memory({"hooks/test_first.py": (5120.0, 32.0)}), redirect_stdout(output):
@@ -162,7 +162,7 @@ class MergeGateRerunsTests(GateSuitesFixture):
         for samples, passed in (((5120.0, 32.0), True), ((5120.0, 5120.0), False)):
             with self.subTest(passed=passed):
                 self.restore_fixture(("hooks",))
-                self.configure_gate("merge_gate_governor_gib=4")
+                self.configure_gate("gate_memory_limit_gib=4")
                 self.write(self.state / "send-fails", "fail")
                 output = io.StringIO()
                 with mock.patch.dict(os.environ, self.environment), \

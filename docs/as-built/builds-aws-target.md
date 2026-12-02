@@ -1167,7 +1167,8 @@ An unbilled day is idle only if every run exposure that starts before its end ha
 An expired permit or reservation still counts until the ledger confirms closure.
 The page, spending guard, and admission use the usual prices and bill carry on run days.
 After the latest bill, an unbilled idle day carries retained resource costs and unknown usage types.
-It skips usage linked to runs and uses the usual accounting for Cost Explorer fees.
+An idle day skips usage linked to runs.
+The carry excludes Cost Explorer request rows. The ledger counts each day's Cost Explorer reads.
 The page, spending guard, and admission use the same idle-day rule.
 The guard keeps any higher established charges.
 The ledger and hours table exclude a closed Hana exposure only when its START record has a valid `start_refusal_code`.
@@ -1191,7 +1192,8 @@ The adjustment preserves query fees and any open gate allowances or reservations
 
 Each scheduled Cost Explorer read requests the last `cost_explorer_watch_days=45` completed UTC days.
 The watch must cover at least `cost_explorer_lookback_days=7`.
-The reader makes one scheduled query each day.
+The reader makes one scheduled query each day. Only the hourly account refresh reads; a gate start and a trial reconcile the saved bills and make no paid read.
+A failed read keeps the last good bill, and the next hourly refresh reads again.
 It saves the lookback days before it saves the older days.
 It logs a save error for an older day and continues with the other days.
 The query groups costs and quantities by usage type.
@@ -1577,7 +1579,7 @@ Placement skips a type and region when the median box time, including boot, exce
 The user, 2026-11-14: a slow type costs more gate time than its lower price saves.
 The median uses the type's runs in that region, or its runs in all regions when the region has none.
 Placement can try a type without run history.
-A type with fewer than `min_runs_per_type=5` finished runs of the run kind in `run_cost_days` ranks first, after capacity.
+A type with fewer than `min_runs_per_instance_type=5` finished runs of the run kind in `run_cost_days` ranks first, after capacity.
 Among those types, price decides; a run outside the daily limit keeps the price order.
 nate, 2026-12-01 (List 1062): each size gets run evidence while the day's spend is under the limit.
 A box that expires without a final result writes an `expired` launch history row.
@@ -1673,6 +1675,14 @@ The reader decodes the full journal if the file did not grow, the file identity 
 Resumed launches keep that list and their offset-based ClientToken values.
 Older files with only `variant` retain configured order.
 Refusal handling, regional cost bookings, and the $35 daily and $400 monthly limits remain unchanged.
+
+Run `deploy.py cloudtrail-export --dry-run` first in a terminal.
+The dry run checks the encrypted administrator file and the terminal.
+It prints the regions, the 90-day window, the output path, and the AWS commands without credentials.
+Run `deploy.py cloudtrail-export` to read the event history with one passphrase prompt.
+The command reads the ordered union of `cloud_gate.conf` regions and the `aws_target.conf` region.
+It saves sorted counts by region, username, event source, and event name in `cloudtrail/summary.tsv` under the AWS target state directory.
+A failed regional read preserves the previous summary.
 
 The prices command prints regional Spot prices without resource identities.
 It reads gate regions, then `spot_candidate_regions`, without duplicates.

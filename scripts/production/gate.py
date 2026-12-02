@@ -527,10 +527,10 @@ def _shared_cpu_pool() -> Generator[SharedCPUPool | NoSharedCPU]:
         os.close(descriptor)
 
 
-def merge_gate_governor_gib() -> float:
-    """Read one memory setting when the gate uses it."""
+def gate_memory_limit_gib() -> float:
+    """Read the memory limit of one test run, in GiB, when the gate uses it."""
     try:
-        value = conf.read("build_admission").number("merge_gate_governor_gib")
+        value = conf.read("build_admission").number("gate_memory_limit_gib")
     except conf.Unusable as error:
         raise GateRefused(str(error)) from error
     return value
@@ -1619,7 +1619,7 @@ raise SystemExit(99)
     # A module can run gate code, so it gets none of the caller's gate targets or placement.
     inherited = {name: value for name, value in environment.items() if name not in copies.CALLER_ROUTE_VARIABLES}
     return {**inherited, **owner, "TMPDIR": str(root), "PYTHONDONTWRITEBYTECODE": "1",
-            "MERGE_GATE_MODULE_DIR": str(root),
+            build_folders.GATE_MODULE_FOLDER_ENV: str(root),
             "CARGO_TARGET_DIR": cargo, "CARGO_BUILD_BUILD_DIR": cargo,
             "HERDR_BIN": MISSING_HERDR_BIN,
             "STAFF_FILE": str(root / "staff.json"),
@@ -2254,7 +2254,7 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
         raise GateRefused(str(error)) from error
     if shared:
         recover_gate_runs(repo)
-    governor_gib = merge_gate_governor_gib() if shared else 0.0
+    governor_gib = gate_memory_limit_gib() if shared else 0.0
     box_memory_stop = (machine.module_memory_stop if isinstance(machine, WholeMachine)
                        else NoBoxModuleMemoryStop.DISABLED)
     if isinstance(box_memory_stop, BoxModuleMemoryStop):

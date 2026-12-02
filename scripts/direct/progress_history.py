@@ -822,14 +822,28 @@ class ActiveDispatchUnavailable:
     reason: str
 
 
-def active_dispatch(worker_id: staff.StaffId, run: Path) -> ActiveDispatch | NoActiveDispatch | ActiveDispatchUnavailable:
-    """Read the active pass through the worker's fixed staff id."""
+class StaffAtCall(Enum):
+    READ = "read the staff record when the call runs"
+
+
+def _run_state(run: Path) -> dict[str, object]:
+    return worker_lifecycle.read_json_object(pass_recorder.state_path(run))
+
+
+def active_dispatch(worker_id: staff.StaffId, run: Path, *,
+                    record: staff.StaffSnapshot | StaffAtCall = StaffAtCall.READ,
+                    read: Callable[[Path], dict[str, object]] = _run_state,
+                    ) -> ActiveDispatch | NoActiveDispatch | ActiveDispatchUnavailable:
+    """Read the active pass through the worker's fixed staff id.
+
+    `read` returns the state of a run. A caller that checks many workers passes one staff record and one shared read.
+    """
     try:
-        record = staff.snapshot()
+        record = staff.snapshot() if isinstance(record, StaffAtCall) else record
         row = record.by_id(worker_id)
         if row is None or row.kind != "worker":
             return ActiveDispatchUnavailable(f"worker {worker_id}: staff row is unavailable")
-        state = worker_lifecycle.read_json_object(pass_recorder.state_path(run))
+        state = read(run)
         owner = unit_runs.run_owner(state, record)
         if not isinstance(owner, staff.StaffRow) or row.parent != staff.ReportsTo(owner.id):
             return NoActiveDispatch()

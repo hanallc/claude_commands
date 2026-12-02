@@ -330,8 +330,8 @@ class PageRequest:
 
     request: str
     action: Literal["tell", "remove", "park", "unpark", "read", "question", "scheduled-assignee", "action-words",
-                    "unlink-item", "undo-unlink-item", "link-order", "link-item", "edit-title", "edit-description",
-                    ReportVerdict.WORKS, ReportVerdict.NOT_FIXED]
+                    "unlink-item", "undo-unlink-item", "link-order", "link-item", "start-delay", "edit-title",
+                    "edit-description", ReportVerdict.WORKS, ReportVerdict.NOT_FIXED]
     words: str
     form_words: str = ""
     parked_until: Parking = NoTimestamp.UNSET
@@ -1020,6 +1020,8 @@ class ListItem:
     description: str = ""
     # List 1103: the tip branch of a Working item; items in one tip share it.
     work_group: str = ""
+    # List 1126: an item with After links starts this many hours after the items before it are complete; 0 is at once.
+    start_delay_hours: int = 0
 
     @property
     def question_kind(self) -> QuestionItemKind | NoQuestionItem:
@@ -1199,6 +1201,7 @@ class ItemFieldChanges(TypedDict, total=False):
     needs_me_sentence: str
     description: str
     work_group: str
+    start_delay_hours: int
 
 
 class ItemChanges(ItemFieldChanges, total=False):
@@ -1377,7 +1380,7 @@ def folder(keeper: staff.StaffId) -> Path:
 
 
 def list_folder_identity(keeper: staff.StaffId) -> Path:
-    return folder(keeper).resolve()
+    return record_store.folder_identity(folder(keeper))
 
 
 def destination_key(destination: investigation.ListDestination) -> tuple[Path, int]:
@@ -2075,6 +2078,7 @@ def _validate(item: ListItem) -> None:
         _line(item.needs_me_sentence, "Needs me sentence")
     if item.work_group:
         _line(item.work_group, "work group")
+    _ = _start_delay(item.start_delay_hours)
     if (item.state is ItemState.ANSWERED and item.native_question is NoQuestionItem.ORDINARY
             and item.keyless_question_kind is NoQuestionItem.ORDINARY):
         raise ListError("Only a question can be Answered.")
@@ -2339,6 +2343,8 @@ def _read_log_fields(raw: object, number: int, read_schedule: Callable[[object],
             related = _related(value)
             _validate_related(related, number)
             values[field] = related
+        elif field == "start_delay_hours":
+            values[field] = _start_delay(value)
         else:
             text = _field_text(value, field)
             match field:
@@ -2865,7 +2871,8 @@ def _decode_item(store: record_store.NumberedRecords, fields: dict[str, str], bo
                     exchanges, origin, _read_legacy_reply_marks(fields.get("legacy_read_replies", "[]")), tags=tags,
                     item_type=_read_item_type(fields["item_type"]) if "item_type" in fields else NoItemType.ABSENT,
                     needs_me_sentence=fields.get("needs_me_sentence", ""), description=fields.get("description", ""),
-                    work_group=fields.get("work_group", ""))
+                    work_group=fields.get("work_group", ""),
+                    start_delay_hours=_start_delay(int(fields.get("start_delay_hours", "0"))))
 
 
 def _checked_item(identity: str, item: ListItem) -> ListItem:
@@ -2960,6 +2967,8 @@ def _save(store: record_store.NumberedRecords, item: ListItem, *, previous_produ
         fields["item_type"] = item.item_type.value
     if item.work_group:
         fields["work_group"] = item.work_group
+    if item.start_delay_hours:
+        fields["start_delay_hours"] = str(item.start_delay_hours)
     if item.needs_me_sentence and item.state is ItemState.NEEDS_ME:
         # An item that leaves Needs me drops its sentence, so a later move needs a new one.
         fields["needs_me_sentence"] = item.needs_me_sentence
@@ -6016,8 +6025,49 @@ def _done_before(keeper: staff.StaffId, number: int) -> bool:
         return False
 
 
+def _start_delay(value: object) -> int:
+    """Read a start delay in whole hours. A Custom wait has no upper limit."""
+    if type(value) is not int or value < 0:
+        raise ListError("the start delay must be a whole number of hours, 0 or more")
+    return value
+
+
+def follow_start(item: ListItem, moment: datetime) -> ListItem:
+    """Start a follower whose items before are done (List 1126).
+
+    With no start delay it is Working at once. With a delay it is Scheduled to start that many hours later.
+    A parked item or an item with a series keeps the start at once, because a schedule cannot replace either.
+    """
+    if (not item.start_delay_hours or item.parked_until is not NoTimestamp.UNSET
+            or item.schedule is not NoSchedule.UNSET):
+        return replace(item, state=ItemState.WORKING)
+    run = ScheduledRun(moment + timedelta(hours=item.start_delay_hours), item.next_step.strip() or item.title)
+    return replace(item, state=ItemState.SCHEDULED, schedule=run)
+
+
+def follow_scheduled(item: ListItem) -> ScheduledRun | None:
+    """Give the run that the After clock set, while the item is still Scheduled by it.
+
+    The clock moved the state when the last state change came from the List or from a link edit.
+    """
+    if item.state is not ItemState.SCHEDULED or not isinstance(item.schedule, ScheduledRun):
+        return None
+    moved = next((change for change in reversed(item.log)
+                  if isinstance(change.what, FieldChange) and "state" in change.what.fields), None)
+    if moved is None or not isinstance(moved.what, FieldChange):
+        return None
+    return item.schedule if moved.source == FOLLOW_SOURCE or "blocked_by" in moved.what.fields else None
+
+
+def _start_event(changed: ListItem) -> ListEvent:
+    fields: LogFields = {"state": changed.state}
+    if changed.state is ItemState.SCHEDULED:
+        fields["schedule"] = changed.schedule
+    return FieldChange("Updated", fields)
+
+
 def _start_followers(keeper: staff.StaffId, done: ListItem) -> None:
-    """Move each Blocked item that follows only done items to Working. The After index names the followers."""
+    """Start each Blocked item that follows only done items. The After index names the followers."""
     for number, befores in after_links(keeper).items():
         if done.number not in befores:
             continue
@@ -6027,15 +6077,14 @@ def _start_followers(keeper: staff.StaffId, done: ListItem) -> None:
             continue
         if (follower.state is ItemState.BLOCKED and len(befores) == len(follower.blocked_by)
                 and all(_done_before(keeper, before) for before in befores)):
-            started = _change(keeper, follower.id, _start_follower,
-                              FieldChange("Updated", {"state": ItemState.WORKING}), FOLLOW_SOURCE)
+            started = _change(keeper, follower.id, _start_follower, _start_event, FOLLOW_SOURCE)
             if (isinstance(started, SavedEdit) and started.before.state is ItemState.BLOCKED
-                    and started.item.state is ItemState.WORKING):
+                    and started.item.state is not ItemState.BLOCKED):
                 _notify_started_follower(keeper, started.item, befores)
 
 
-def _start_follower(item: ListItem, _moment: datetime) -> ListItem:
-    return replace(item, state=ItemState.WORKING) if item.state is ItemState.BLOCKED else item
+def _start_follower(item: ListItem, moment: datetime) -> ListItem:
+    return follow_start(item, moment) if item.state is ItemState.BLOCKED else item
 
 
 def _notify_started_follower(keeper: staff.StaffId, item: ListItem, befores: Iterable[int]) -> None:
@@ -6054,8 +6103,11 @@ def _notify_started_follower(keeper: staff.StaffId, item: ListItem, befores: Ite
         if owner is None:
             raise ListError("the owner has no staff row")
         done = ", ".join(before_text(number) for number in sorted(befores))
+        run = follow_scheduled(item)
+        when = ("The item is Working now." if run is None
+                else f"The item starts at {shown_time(run.start, labeled=True)}.")
         _send_assignment_notice(owner, f"Item {item.number} can start: {item.title}\n"
-                                + f"The items before it are done: {done}. The item is Working now.")
+                                + f"The items before it are done: {done}. {when}")
     except (ListError, OSError, ValueError, staff.StaffRefused, subprocess.SubprocessError) as error:
         details = " ".join(str(error).splitlines())
         print(f"the_list: {item.id} started. The notice to its owner {item.owner} failed. {details}", file=sys.stderr)
@@ -6218,7 +6270,9 @@ def _drop_after(keeper: staff.StaffId, item: ListItem, number: int) -> ListItem:
     held = item.state is ItemState.BLOCKED and not _done_before(keeper, number)
     befores = tuple(link.number for link in blocked if link.condition == AFTER_CONDITION)
     starts = held and len(befores) == len(blocked) and all(_done_before(keeper, link) for link in befores)
-    return replace(item, blocked_by=blocked, state=ItemState.WORKING if starts else item.state)
+    # The start delay belongs to the After links: it goes with the last one.
+    item = replace(item, blocked_by=blocked, start_delay_hours=item.start_delay_hours if befores else 0)
+    return follow_start(item, now()) if starts else item
 
 
 def _link_edit(edit: Callable[[ListItem], ListItem]) -> tuple[Callable[[ListItem, datetime], ListItem],
@@ -6236,6 +6290,10 @@ def _link_edit(edit: Callable[[ListItem], ListItem]) -> tuple[Callable[[ListItem
             fields["blocked_by"] = changed.blocked_by
         if seen and changed.state is not seen[-1].state:
             fields["state"] = changed.state
+        if seen and changed.schedule != seen[-1].schedule:
+            fields["schedule"] = changed.schedule
+        if seen and changed.start_delay_hours != seen[-1].start_delay_hours:
+            fields["start_delay_hours"] = changed.start_delay_hours
         return FieldChange("Updated", fields)
 
     return change, event
@@ -6262,6 +6320,45 @@ def save_link_order(keeper: staff.StaffId, identity: str, request: PageRequest) 
 
     change, event = _link_edit(edit)
     return _change(keeper, identity, change, event, PAGE_SOURCE, page_action=request).item
+
+
+def save_start_delay(keeper: staff.StaffId, identity: str, request: PageRequest) -> ListItem:
+    """List 1126: set how many hours after the items before it are complete the item starts; 0 is at once.
+
+    The words are the shown delay and the new delay. A clock that runs moves its start by the change.
+    """
+    values = cast(object, json.loads(request.words))
+    hours = cast(list[object], values) if isinstance(values, list) else []
+    if len(hours) != 2 or any(type(value) is not int or value < 0 for value in hours):
+        raise ListError("Use the wait shown on this page.")
+    shown, wait = (cast(int, value) for value in hours)
+
+    def edit(item: ListItem, moment: datetime) -> ListItem:
+        if not after_numbers(item):
+            raise ListError("Link an item with Order After first.")
+        if item.start_delay_hours != shown:
+            raise ListError("The wait changed. Open the item again.")
+        changed = replace(item, start_delay_hours=wait)
+        if (run := follow_scheduled(item)) is not None:
+            try:
+                start = max(run.start + timedelta(hours=wait - shown), moment)
+            except OverflowError:
+                raise ListError("That wait is too long.") from None
+            changed = replace(changed, schedule=replace(run, start=start))
+        else:
+            try:
+                _ = moment + timedelta(hours=wait)
+            except OverflowError:
+                raise ListError("That wait is too long.") from None
+        return changed
+
+    def event(changed: ListItem) -> ListEvent:
+        fields: LogFields = {"start_delay_hours": changed.start_delay_hours}
+        if follow_scheduled(changed) is not None:
+            fields["schedule"] = changed.schedule
+        return FieldChange("Updated", fields)
+
+    return _change(keeper, identity, edit, event, PAGE_SOURCE, page_action=request).item
 
 
 def save_related_item_action(keeper: staff.StaffId, identity: str, request: PageRequest) -> ListItem:
@@ -7584,7 +7681,8 @@ def _read_page_activity(fields: dict[str, object], source: str, *, receipt: bool
         if action == ReportVerdict.NOT_FIXED and request.startswith('change-verdict:list-') and not (words or form_words):
             return PageRequest(request, ReportVerdict.NOT_FIXED, '')
         if action not in ("read", "remove", "park", "unpark", "question", "works", "unlink-item",
-                          "undo-unlink-item", "link-order", "link-item", "edit-title", "edit-description"):
+                          "undo-unlink-item", "link-order", "link-item", "start-delay", "edit-title",
+                          "edit-description"):
             raise ListError("invalid List request receipt")
         if action not in ("read", ReportVerdict.WORKS) and not words.strip():
             raise ListError("invalid List request receipt")
