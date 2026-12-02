@@ -73,7 +73,7 @@ from scripts.production import (
 )
 from scripts.production.issues import Issue
 from scripts.production.production_doc import read_new_production
-from scripts.production.staff_test_support import fixture_member
+from scripts.production.staff_test_support import fixture_member, production_staff_record
 from scripts.review_links import test_change_page, version_notice
 from scripts.review_links import (
     console_tune, go_check, go_ledger, new_item_dialog, page_frame, page_question, question_record, record_table,
@@ -538,6 +538,7 @@ class ReviewLinksServerTests(unittest.TestCase):
 
     @override
     def setUp(self) -> None:
+        self.addCleanup(change_routing.set_unrouted_alert_policy, change_routing.unrouted_alert_policy)
         temporary = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="review-server-test-")))
         self.root = temporary / "root"
         self.root.mkdir()
@@ -8938,6 +8939,7 @@ addEventListener('DOMContentLoaded', async () => {
         bind = serve.ReviewLinksServer.server_bind
 
         def check_bind(server: serve.ReviewLinksServer) -> None:
+            self.assertIs(change_routing.unrouted_alert_policy, change_routing.UnroutedAlertPolicy.LOG_ONLY)
             authority.assert_not_called()
             bind(server)
 
@@ -14595,6 +14597,76 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual(chips["show", "parked"], ("false", "3"))
         self.assertEqual(chips["show", "new"], ("false", "2"))
 
+    def unrouted_change_fixture(self) -> test_review_page.ReviewPageTests:
+        case = self.review_fixture(changes=1)
+        listing = case.fixture.review_list
+        original = listing.read_text(encoding='utf-8')
+        replaced = original.replace(case.fixture.unit.id, 'unrouted-fixture-owner')
+        self.assertNotEqual(original, replaced)
+        _ = listing.write_text(replaced, encoding='utf-8')
+        return case
+
+    def test_change_page_logs_unrouted_rows_without_sending_an_alert(self) -> None:
+        change_routing.set_unrouted_alert_policy(change_routing.UnroutedAlertPolicy.LOG_ONLY)
+        case = self.unrouted_change_fixture()
+        listing = case.fixture.review_list
+        folder = case.root / 'z12345'
+        folder.mkdir()
+        manifest: change_page.PageManifest = {"review_list": str(listing), "production": str(case.fixture.production),
+                                              "rows": ["C1"], "token": "test-token"}
+        _ = (folder / change_page.MANIFEST).write_text(json.dumps(manifest), encoding='utf-8')
+        with (production_staff_record(), patch.object(self.server, 'root', case.root),
+              patch.object(self.server, 'delivery_status', case.status),
+              patch.object(change_routing, 'configured_lists_directory', return_value=listing.parent),
+              patch.object(unrouted_alert, 'notify') as notify, redirect_stderr(StringIO()) as errors):
+            response = self.request('/z12345/changes.html')
+            self.assertEqual(response.status, 200, response.body)
+            self.assertIn(b'unrouted/C1', response.body)
+            self.assertIn('no staff record for unrouted-fixture-owner (change page-owner/C1)', errors.getvalue())
+            notify.assert_not_called()
+
+    def test_review_build_logs_unrouted_rows_without_sending_an_alert(self) -> None:
+        change_routing.set_unrouted_alert_policy(change_routing.UnroutedAlertPolicy.LOG_ONLY)
+        case = self.unrouted_change_fixture()
+        listing = case.fixture.review_list
+        with (production_staff_record(),
+              patch.object(change_routing, 'configured_lists_directory', return_value=listing.parent),
+              patch.object(unrouted_alert, 'notify') as notify, redirect_stderr(StringIO()) as errors):
+            snapshot = review_page.build_snapshot(case.root)
+            self.assertIn('page-owner/C1', snapshot.records)
+            self.assertIn('no staff record for unrouted-fixture-owner (change page-owner/C1)', errors.getvalue())
+            notify.assert_not_called()
+
+    def test_studio_detail_logs_unrouted_rows_without_sending_an_alert(self) -> None:
+        change_routing.set_unrouted_alert_policy(change_routing.UnroutedAlertPolicy.LOG_ONLY)
+        case = self.unrouted_change_fixture()
+        listing = case.fixture.review_list
+        keeper = self.configure_list_keeper().id
+        item = the_list.add(keeper, 'Read the unrouted change', owner=the_list.UnassignedOwner.NATE,
+                            source='nate', changes={})
+        item = the_list.link(keeper, item.id, ('page-owner/C1',), source='nate')
+        with (production_staff_record(), patch.object(self.server, 'root', case.root),
+              patch.object(self.server, 'delivery_status', case.status),
+              patch.object(self.server, 'list_review_records', return_value={}),
+              patch.object(change_routing, 'configured_lists_directory', return_value=listing.parent),
+              patch.object(unrouted_alert, 'notify') as notify, redirect_stderr(StringIO()) as errors):
+            detail = self.studio_detail(keeper, item)
+            self.assertIn(b'>unrouted/C1</a>', detail.body)
+            self.assertIn('no staff record for unrouted-fixture-owner (change page-owner/C1)', errors.getvalue())
+            notify.assert_not_called()
+
+    def test_cli_default_sends_one_unrouted_row_alert(self) -> None:
+        case = self.unrouted_change_fixture()
+        listing = case.fixture.review_list
+        with (production_staff_record(),
+              patch.object(change_routing, 'configured_lists_directory', return_value=listing.parent),
+              patch.object(unrouted_alert, 'notify') as notify):
+            queue = change_review.change_queue(listing, change_review.WholeReviewList.ALL_ROWS)
+            self.assertEqual([entry.item['#'] for entry in queue.entries], ['unrouted/C1'])
+            notify.assert_called_once()
+            self.assertEqual(notify.call_args.args[1], 'page-owner')
+            self.assertEqual(notify.call_args.args[2]['#'], 'C1')
+
     def test_list_reads_a_change_missing_from_a_partial_review_snapshot(self) -> None:
         case = self.review_fixture(changes=1)
         change = next(item for item in review_items.read(case.root) if item.type == review_items.ReviewType.CHANGE)
@@ -18363,6 +18435,7 @@ class ServerAddressHealthTests(unittest.TestCase):
 
     @override
     def setUp(self) -> None:
+        self.addCleanup(change_routing.set_unrouted_alert_policy, change_routing.unrouted_alert_policy)
         root = self.enterContext(tempfile.TemporaryDirectory(prefix="review-address-test-"))
         folder = Path(root)
         configuration = folder / "config"
