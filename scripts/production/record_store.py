@@ -492,7 +492,9 @@ def _document_rename_paths(document: Path, owner: staff.StaffId, sources: list[P
             return ()
         history = document_history_file(checkout, owner)
     if sources is not None:
-        sources.append(history)
+        dot_git = checkout.toplevel / ".git"
+        # Only the kind of a .git entry is read. A .git folder changes often, so its parent shows a swap.
+        sources.extend((checkout.toplevel if dot_git.is_dir() else dot_git, history))
     with review_scan_input(history, enabled=review_scan):
         return former_live_documents(history)
 
@@ -1416,17 +1418,20 @@ class NumberedRecords:
         return self.error_type(f"{identity}: invalid {self.noun}: {error}")
 
     def read(self, identity: str, *, sources: list[Path] | None = None, path: Path | None = None) -> RecordText:
+        return self.parse_text(identity, self.text(identity, sources=sources, path=path))
+
+    def text(self, identity: str, *, sources: list[Path] | None = None, path: Path | None = None) -> str:
+        """Read the saved text of one record."""
         path = self.path(identity) if path is None else path
         if sources is not None:
             sources.append(path)
         try:
             with path.open(encoding="utf-8", newline="") as stream:
-                text = stream.read()
+                return stream.read()
         except FileNotFoundError:
             raise self.error_type(f"{identity}: no {self.noun} for owner {self.owner}") from None
         except UnicodeDecodeError as error:
             raise self.invalid(identity, error) from None
-        return self.parse_text(identity, text)
 
     def parse_text(self, identity: str, text: str) -> RecordText:
         try:

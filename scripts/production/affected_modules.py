@@ -8,7 +8,7 @@ from collections import defaultdict
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from enum import Enum
 import fcntl
 from functools import cache, partial
@@ -157,6 +157,55 @@ class UnresolvedRepositoryScan(RepositoryScan):
     """A scan that uses the repository root because its path is unknown."""
 
 
+def record_hours(newest: datetime) -> int:
+    """Give the whole hours since the newest full run with read records."""
+    return int((datetime.now(UTC) - newest) / timedelta(hours=1))
+
+
+@dataclass(frozen=True)
+class RecordsFresh:
+    """The newest full run is within the age limit; its reads replace unresolved folder scans."""
+
+    newest: datetime
+    limit_hours: int
+
+    def age_hours(self) -> int:
+        return record_hours(self.newest)
+
+
+@dataclass(frozen=True)
+class RecordsTooOld:
+    """The newest full run is past the age limit; a tree with an unresolved folder scan runs the full suite."""
+
+    newest: datetime
+    limit_hours: int
+
+    def age_hours(self) -> int:
+        return record_hours(self.newest)
+
+    def reason(self) -> str:
+        return f"read records are {self.age_hours()} h old; limit {self.limit_hours} h"
+
+
+@dataclass(frozen=True)
+class NoFullRunRecord:
+    """No full run has read records; a tree with an unresolved folder scan runs the full suite."""
+
+    limit_hours: int
+
+    def reason(self) -> str:
+        return "no full run has read records"
+
+
+@dataclass(frozen=True)
+class RecordAgeNotRead:
+    """The selection read no record age: no change, or a replay that supplies its own reads."""
+
+
+RECORD_AGE_NOT_READ: Final = RecordAgeNotRead()
+type RecordAge = RecordsFresh | RecordsTooOld | NoFullRunRecord | RecordAgeNotRead
+
+
 @dataclass(frozen=True)
 class AffectedSelection:
     base: CertifiedBase
@@ -164,6 +213,7 @@ class AffectedSelection:
     modules: tuple[Path, ...]
     run: SelectionRun | SelectionNotRun = field(default_factory=SelectionNotRun, compare=False)
     evidence: tuple[ModuleSelectionEvidence, ...] = field(default=(), compare=False)
+    records: RecordAge = field(default=RECORD_AGE_NOT_READ, compare=False)
 
 
 @dataclass(frozen=True)
@@ -1023,13 +1073,43 @@ MODULE_HISTORY_SQL = (
 )
 
 
-def latest_module_reads() -> dict[str, ModuleReadRecord]:
-    """Read each field from its newest eligible full gate."""
+NEWEST_FULL_RUN_SQL = (
+    "SELECT MAX(epoch_microseconds(started_at)) FROM gate_runs AS eligible "
+    + "WHERE selection = 'full' AND aborted = 0 AND host IS NOT ? AND EXISTS (SELECT 1 FROM gate_modules AS recorded "
+    + "WHERE recorded.run_id = eligible.id AND recorded.content_reads_set IS NOT NULL)"
+)
+
+
+def record_age(connection: sqlite3.Connection, limit_hours: int, now: datetime
+               ) -> RecordsFresh | RecordsTooOld | NoFullRunRecord:
+    """Judge the newest full gate with file reads against affected.record_max_age_hours."""
+    from scripts.buildlog.index import epoch_microseconds
+
+    connection.create_function("epoch_microseconds", 1, epoch_microseconds, deterministic=True)
+    row = cast(tuple[int | None], connection.execute(NEWEST_FULL_RUN_SQL, (MAC_LINUX_TARGET,)).fetchone())
+    if row[0] is None:
+        return NoFullRunRecord(limit_hours)
+    newest = datetime(1970, 1, 1, tzinfo=UTC) + timedelta(microseconds=row[0])
+    if now - newest > timedelta(hours=limit_hours):
+        return RecordsTooOld(newest, limit_hours)
+    return RecordsFresh(newest, limit_hours)
+
+
+@dataclass(frozen=True)
+class LatestReads:
+    """The newest full-run read records and the age of the newest file-read record."""
+
+    reads: dict[str, ModuleReadRecord]
+    records: RecordsFresh | RecordsTooOld | NoFullRunRecord
+
+
+def latest_module_reads(limit_hours: int, now: datetime) -> LatestReads:
+    """Read each field from its newest eligible full gate, with one index read."""
     from scripts.buildlog import index
 
     _ = index.update()
     with closing(index.read_only()) as connection:
-        return full_run_reads(connection)
+        return LatestReads(full_run_reads(connection), record_age(connection, limit_hours, now))
 
 
 @dataclass(frozen=True)
@@ -1304,7 +1384,7 @@ class AffectedEvidence:
             named: set[str] = set()
             if names_path(tokens, source, self.named, self.folder_names, named):
                 self.include_named(evidence, EvidenceKind.NAMED_PATH, source, named)
-        if self.scan_matches(path, sources, evidence):
+        if self.scan_matches(path, sources, reads, evidence):
             return True
         return self.read_matches(path, sources, reads, evidence)
 
@@ -1314,7 +1394,8 @@ class AffectedEvidence:
             for changed in self.script_origins.get(target, {target}):
                 evidence.append(SelectionMatch(kind, changed, source, target if changed != target else ""))
 
-    def scan_matches(self, path: str, sources: set[str], evidence: SelectionEvidence) -> bool:
+    def scan_matches(self, path: str, sources: set[str], reads: ModuleReadRecord,
+                     evidence: SelectionEvidence) -> bool:
         if path in self.declarations:
             for root in self.declarations[path]:
                 for target in self.changed:
@@ -1323,8 +1404,11 @@ class AffectedEvidence:
                             return True
                         evidence.append(SelectionMatch(EvidenceKind.SCAN_ROOT, target, path, root))
             return False
+        recorded = self.reads_replace_unresolved_scans(reads)
         for source in sources:
             for scan in self.graph.repository_scans.get(source, frozenset()):
+                if recorded and isinstance(scan, UnresolvedRepositoryScan):
+                    continue
                 for target in repository_scan_matches(scan, self.changed):
                     if evidence is SKIP_EVIDENCE:
                         return True
@@ -1333,6 +1417,11 @@ class AffectedEvidence:
                     detail = posixpath.join(scan.directory, "**" if scan.recursive else "", scan.pattern)
                     evidence.append(SelectionMatch(kind, target, source, detail))
         return False
+
+    def reads_replace_unresolved_scans(self, reads: ModuleReadRecord) -> bool:
+        """A record of the file and folder reads of a module replaces its unresolved folder scans."""
+        return (isinstance(reads.content_reads, RecordedContentReads)
+                and isinstance(reads.folder_scans, RecordedFolderScans))
 
     def read_matches(self, path: str, sources: set[str], reads: ModuleReadRecord,
                      evidence: SelectionEvidence) -> bool:
@@ -1441,8 +1530,14 @@ def select_affected(repo: Path, base: CertifiedBase | NoCertifiedBase,
             with run.graph_build():
                 graph = build_graph(repo, paths, blobs, dirty, cached.facts, worktree=True, run=run, processes=processes)
             config_paths = {path for path in changed if path.startswith("config/") and path.endswith(".conf")}
-            recorded = (input_mode.reads if isinstance(input_mode, SelectionReplay) else latest_module_reads()
-                        ) if changed else {}
+            recorded: Mapping[str, ModuleReadRecord] = {}
+            records: RecordAge = RECORD_AGE_NOT_READ
+            if changed and isinstance(input_mode, SelectionReplay):
+                recorded = input_mode.reads
+            elif changed:
+                latest = latest_module_reads(settings.value("affected.record_max_age_hours", conf.positive_whole),
+                                             datetime.now(UTC))
+                recorded, records = latest.reads, latest.records
             has_folder_records = any(isinstance(reads.folder_scans, RecordedFolderScans) for reads in recorded.values())
             has_content_records = any(isinstance(reads.content_reads, RecordedContentReads) for reads in recorded.values())
             content_changes = {path for path in changed if not path.startswith("config/")}
@@ -1464,6 +1559,9 @@ def select_affected(repo: Path, base: CertifiedBase | NoCertifiedBase,
                     old_graph = build_graph(repo, base_paths, base_blobs, set(), cached.facts,
                                                 worktree=False, run=run, processes=processes).imports
             cached.retain(source_blobs(paths | dirty, blobs) | source_blobs(base_paths, base_blobs))
+        if isinstance(records, (RecordsTooOld, NoFullRunRecord)) and any(
+                isinstance(scan, UnresolvedRepositoryScan) for scans in graph.repository_scans.values() for scan in scans):
+            return FullSuite(records.reason(), run)
         siblings: dict[str, dict[str, re.Pattern[str]]] = defaultdict(dict)
         for source in python:
             if not is_test_module(source):
@@ -1503,7 +1601,7 @@ def select_affected(repo: Path, base: CertifiedBase | NoCertifiedBase,
                 selected.append(module)
                 if matches is not SKIP_EVIDENCE:
                     explanations.append(ModuleSelectionEvidence(module, tuple(sorted(set(matches)))))
-        return AffectedSelection(base, tuple(sorted(changed)), tuple(selected), run, tuple(explanations))
+        return AffectedSelection(base, tuple(sorted(changed)), tuple(selected), run, tuple(explanations), records)
     except (GraphError, OSError, ValueError, SyntaxError, sqlite3.Error) as error:
         return FullSuite(f"graph error: {error}", run)
     finally:

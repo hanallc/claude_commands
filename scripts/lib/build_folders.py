@@ -589,17 +589,36 @@ def use_build_root(root: Path) -> Generator[None]:
         _selected_build_root.reset(token)
 
 
-def build_root(*, settings: ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT) -> Path:
-    """Return the configured root for the local build folders."""
+def _configured_build_root(settings: ConfigRead | UseConfiguredValue) -> tuple[Path, str | None]:
+    """Return the build root and its configured text; a root that use_build_root selected has no text."""
     if isinstance(settings, UseConfiguredValue):
         root = _selected_build_root.get()
         if isinstance(root, Path):
-            return root
+            return root, None
         settings = _settings()
     configured = settings.text("roots.build")
-    root = Path(configured).expanduser()
-    _refuse_live_root_in_test(root, configured)
+    return Path(configured).expanduser(), configured
+
+
+def build_root(*, settings: ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT) -> Path:
+    """Return the configured root for the local build folders."""
+    root, configured = _configured_build_root(settings)
+    if configured is not None:
+        _refuse_live_root_in_test(root, configured)
     return root
+
+
+def _root_for_paths(*paths: Path) -> Path:
+    """Return the resolved build root to test whether the paths are in it.
+
+    A path outside the root does not use the root, so only a path in the root gets the fixture check.
+    A test socket folder under roots.system is outside the root (List 431 base red on natedev).
+    """
+    root, configured = _configured_build_root(UseConfiguredValue.CURRENT)
+    resolved = root.resolve()
+    if configured is not None and any(_claim_locations(path, resolved) or path.resolve() == resolved for path in paths):
+        _refuse_live_root_in_test(root, configured)
+    return resolved
 
 
 def repo_word(repository: Path) -> str:
@@ -741,7 +760,7 @@ def _claim_locations(path: Path, root: Path) -> set[Path]:
 @contextmanager
 def build_folder_use(*paths: Path) -> Generator[tuple[int, ...]]:
     """Take shared claim locks for numbered copies and temporary folders that contain the paths."""
-    root = build_root().resolve()
+    root = _root_for_paths(*paths)
     folders: set[Path] = set()
     for path in paths:
         for location in _claim_locations(path, root):
@@ -778,7 +797,7 @@ def _shared_claims(folders: set[Path], root: Path) -> Generator[tuple[int, ...]]
 @contextmanager
 def build_folder_creation(path: Path, *, publish_lease: bool = False) -> Generator[tuple[int, ...]]:
     """Take shared claim locks before creating a build folder or any parent."""
-    root = build_root().resolve()
+    root = _root_for_paths(path)
     locations = _claim_locations(path, root)
     folders = {folder for location in locations for folder in (location, *location.parents)
                if folder.is_relative_to(root) and folder != root}
@@ -1364,7 +1383,7 @@ def _linux_mount_points() -> tuple[Path, ...]:
 def may_remove_build_path(path: Path) -> bool:
     """Keep the build root and repository folders owned by another user."""
     physical = path.resolve()
-    root = build_root().resolve()
+    root = _root_for_paths(physical)
     if (path_within(root, physical) or physical == Path("/build")
             or path_within(physical, root / _UNIT_LOCKS) or path_within(physical, root / _CLAIM_LOCKS)):
         return False
@@ -1434,7 +1453,7 @@ def is_temporary_build_folder(path: Path, *, require_lease: bool = True,
 def _temporary_claim_location(path: Path, root: Path | None = None) -> Path | None:
     if is_temporary_build_folder(path):
         canonical = path.parent.resolve() / path.name
-        root = build_root().resolve() if root is None else root
+        root = _root_for_paths(canonical) if root is None else root
         if root in (canonical.parent, canonical.parent.parent):
             return canonical
     return None
@@ -2174,6 +2193,43 @@ def recheck_kept_copy(copy: KeptCopy, scan: CheckoutProcessScan) -> KeptCopyChec
         return CheckFailed(str(error))
 
 
+def removed_copy_pair(path: Path) -> bool:
+    """Check that a numbered copy folder is gone, that no removal is pending, and that no process holds its lock.
+
+    A removal of the folder by hand, or the end of a process that was killed, leaves the lock and lease pair.
+    That copy uses no Git objects, so it is not a borrower. A maker holds the lock while it creates the copy.
+    A pending removal keeps its record, because its Git directory can remain.
+    """
+    try:
+        with build_folder_lock.folder_parent(path, build_root(), create=False) as directory:
+            if _folder_exists(path, directory) or _read_folder_lease(path, directory).get("removing") is True:
+                return False
+            try:
+                descriptor = build_folder_lock.open_lock(path, directory, create=False)
+            except FileNotFoundError:
+                return not _folder_exists(path, directory)
+            try:
+                return (_take_lock(descriptor, fcntl.LOCK_EX, wait=False)
+                        and build_folder_lock.lock_current(path, directory, descriptor)
+                        and not _folder_exists(path, directory))
+            finally:
+                os.close(descriptor)
+    except (OSError, ValueError):
+        return False
+
+
+def remove_copy_pair(path: Path) -> bool:
+    """Remove the lock and lease pair of a numbered copy whose folder is gone, under its free lock.
+
+    The removal keeps a folder that a maker created after the check. Return True when the pair is gone.
+    """
+    _ = _record_numbered_copy_path(path)
+    if not removed_copy_pair(path):
+        return False
+    _ = _remove_build_folder(path, wait=False, prepare=lambda: False)
+    return not os.path.lexists(path) and not os.path.lexists(lease_path(path))
+
+
 def numbered_copy_records() -> Iterator[NumberedSourceEvidence]:
     """List numbered copy records, including interrupted removals and unreadable entries."""
     for unit in copy_unit_folders(build_root()):
@@ -2187,6 +2243,8 @@ def numbered_copy_records() -> Iterator[NumberedSourceEvidence]:
             continue
         for number in sorted(numbers):
             path = unit / str(number)
+            if not numbers[number] and removed_copy_pair(path):
+                continue
             record = numbered_copy_record(path)
             if not isinstance(record, NoNumberedCopySource):
                 yield record
@@ -3294,6 +3352,35 @@ def remove_folder(path: Path) -> None:
         raise PermissionError(f"{path}: {removal.value}")
 
 
+def _form_children(parent: Path) -> Iterator[Path]:
+    """List real child directories without following links."""
+    with os.scandir(parent) as entries:
+        for entry in entries:
+            if entry.is_dir(follow_symlinks=False):
+                yield Path(entry.path)
+
+
+def form_folders(root: Path, protected: Container[str]) -> Iterator[tuple[Path, FolderForm]]:
+    """List each folder with a form under the repository folders of the build root.
+
+    Skip the root exceptions, the protected names, old-* folders and links. Report an unverified path.
+    """
+    for repo in sorted(_form_children(root)):
+        if repo.name in BUILD_ROOT_EXCEPTIONS or repo.name in protected or repo.name.startswith("old-"):
+            continue
+        yield from _form_paths(repo)
+
+
+def _form_paths(repo: Path) -> Iterator[tuple[Path, FolderForm]]:
+    for entry in _form_children(repo):
+        for path in (entry,) if entry.name == "main" else _form_children(entry):
+            form = parse_form(path)
+            if isinstance(form, (WorktreeOutput, BuildCopy, MainOutput, CiOutput)):
+                yield path, form
+            elif isinstance(form, UnverifiedFolderPath):
+                print(f"build folders: {path}: {form.error}", file=sys.stderr)
+
+
 def expired_folder(path: Path, *, cutoff: float) -> bool:
     """Check an old use stamp while the folder is free."""
     form = parse_form(path)
@@ -3399,7 +3486,7 @@ def _finish_temporary(path: Path, directory: int, allocated: os.stat_result, *,
     if callable(keep_on_exit) and keep_on_exit():
         return
     with ExitStack() as claim:
-        root = build_root().resolve()
+        root = _root_for_paths(path)
         canonical = _temporary_claim_location(path, root)
         if canonical is not None:
             try:

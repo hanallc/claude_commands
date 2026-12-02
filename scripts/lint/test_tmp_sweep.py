@@ -27,6 +27,7 @@ from functools import cached_property
 from typing import AnyStr, TextIO, cast, override
 from unittest import mock
 
+from scripts.lib.git_test_support import NO_DETACHED_MAINTENANCE
 from scripts.lint import tmp_sweep
 from scripts.mac_test import nextest_log
 from scripts.direct import recorder_state
@@ -59,7 +60,7 @@ def setUpModule() -> None:
 
 def clean_git_environment() -> dict[str, str]:
     environment = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
-    return environment | {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+    return environment | {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1", **NO_DETACHED_MAINTENANCE}
 
 
 def write(path: Path, text: str = "x" * 4096) -> Path:
