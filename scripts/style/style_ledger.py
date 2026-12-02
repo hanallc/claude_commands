@@ -39,6 +39,7 @@ from scripts.production.issues import Issue, frontmatter
 from scripts.lib import build_folders, conf
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.git_blob import git_blob_id
+from scripts.lib.user_zone import user_zone
 from scripts.production import staff, session_staff
 
 from scripts.style.git_process import (CheckCouldNotRun as CheckCouldNotRun, GitReadFailed as GitReadFailed,
@@ -9346,7 +9347,7 @@ class Ledger:
                 with (self.database.parent / MEMBERSHIP_DIFFERENCES).open("a", encoding="utf-8") as log:
                     _ = log.write(f"tip {tip.commit}\n" + "".join(f"  {line}\n" for line in differences))
         python_seconds = time.monotonic() - started
-        stamp = datetime.now().astimezone().isoformat(timespec="seconds")
+        stamp = datetime.now(user_zone()).isoformat(timespec="seconds")
         line = (f"{stamp} tip {tip.commit[:10]} {python_part} {python_seconds:.2f} s "
                 + f"rust {len(listed)} sites {rust_seconds:.2f} s {outcome}\n")
         with (self.database.parent / MEMBERSHIP_COMPARE).open("a", encoding="utf-8") as log:
