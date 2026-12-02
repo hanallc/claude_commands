@@ -46,7 +46,8 @@ from scripts.astra import astra_roles
 from scripts.buildlog import treekey
 from scripts.build_hold import build_hold, hold_enforcer, shared_state_defaults
 from scripts.direct import progress_history, recorder_state
-from scripts.lib import atomic_file, conf, process_group, process_start, process_stop, transcripts, unit_runs
+from scripts.lib import (atomic_file, conf, process_group, process_start, process_stop, session_call, transcripts,
+                         unit_runs)
 from scripts.lib.unit_runs_test_support import start_new_command
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.conf_fixture import write_session_retries_fixture
@@ -785,6 +786,44 @@ class DetachedRunsTests(unittest.TestCase):
                     self.assertEqual(output.getvalue(), "")
                     self.assertIn(f"{original}: a matching run has no owner staff ID", errors.getvalue())
                     self.assertEqual(original.read_bytes(), legacy_before)
+
+    def test_a_director_without_a_run_folder_starts_in_its_run_or_its_staff_folder(self) -> None:
+        # List 1079: a unit director's copies.py and verify.sh calls detach and name no run folder.
+        director = detached_runs.DirectorCaller(self.unit.name, self.unit.id)
+
+        def started_folder() -> Path:
+            with (patch.object(detached_runs, "caller_from_environment", return_value=director),
+                  self.supervisor_spawns() as spawn, contextlib.redirect_stdout(io.StringIO())):
+                self.assertEqual(detached_runs.main(["start", "--", "director-check"]), 0)
+            path = Path(cast(list[str], spawn.call_args.args[0])[-1])
+            self.assertEqual(worker_lifecycle.read_json_object(path)["staff_id"], self.unit.id)
+            path.unlink()
+            return path.parent.parent
+
+        with self.subTest(folder="no open run"):
+            self.assertEqual(started_folder(), unit_runs.staff_run_folder(self.unit.id).resolve())
+        with self.subTest(folder="open run"):
+            _ = staff.set_run(self.unit.id, staff.OpenRun(self.session))
+            self.assertEqual(started_folder(), self.session.resolve())
+
+    def test_a_claude_call_that_its_session_did_not_type_runs_attached(self) -> None:
+        # List 1079: a program that runs verify.sh needs its result, so only a typed Claude call detaches.
+        director = detached_runs.DirectorCaller(self.unit.name, self.unit.id)
+        start = ["start", "--session-call", "4242", "--", "typed-check"]
+        for codex, typed, expected in (("", False, detached_runs.NOT_A_DETACHED_WORKER), ("", True, 0),
+                                       (THREAD_ONE, False, 0)):
+            with (self.subTest(codex=bool(codex), typed=typed), patch.dict(os.environ, {"CODEX_THREAD_ID": codex}),
+                  patch.object(session_call, "typed_by_session", return_value=typed) as check,
+                  patch.object(detached_runs, "caller_from_environment", return_value=director),
+                  self.supervisor_spawns() as spawn, contextlib.redirect_stdout(io.StringIO())):
+                self.assertEqual(detached_runs.main(start), expected)
+                self.assertEqual(spawn.call_count, int(expected == 0))
+                if codex:
+                    check.assert_not_called()
+                else:
+                    check.assert_called_once_with(4242)
+            for path in unit_runs.staff_run_folder(self.unit.id).glob(f"{detached_runs.DETACHED_RUNS_DIR}/*.json"):
+                path.unlink()
 
     def test_start_reports_the_run_when_prune_fails(self) -> None:
         self.assert_start_reports_the_run_when_prune_fails(PermissionError("fixture cannot delete a run log"))
@@ -4393,8 +4432,12 @@ class PaneRunDeliveryTests(unittest.TestCase):
               patch.object(treekey, "tree_key", return_value="private-tree"),
               patch.object(subprocess, "Popen", return_value=SimpleNamespace(pid=0)) as spawn,
               contextlib.redirect_stdout(io.StringIO()) as output):
-            self.assertEqual(detached_runs.main(["start", "--", "private-land"]), detached_runs.NOT_A_DETACHED_WORKER)
-            spawn.assert_not_called()
+            # List 1079: a director that names no run folder starts in its open run or its staff folder.
+            self.assertEqual(detached_runs.main(["start", "--", "private-land"]), 0, output.getvalue())
+            spawn.assert_called_once()
+            started, = (detached_runs.director_run_folder(director.id) / detached_runs.DETACHED_RUNS_DIR).glob("*.json")
+            self.assertEqual(cast(detached_runs.RunRecord, json.loads(started.read_text()))["staff_id"], director.id)
+            started.unlink()
             for session in (self.run_dir, no_recorder):
                 with self.subTest(session=session):
                     spawn.reset_mock()

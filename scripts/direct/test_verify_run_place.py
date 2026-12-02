@@ -351,6 +351,28 @@ with Path(os.environ["DETACHED_INPUT"]).open("r") as input_stream:
             self.assertEqual(fixture.queue_pids(), [second.owner.pid, peer.owner.pid])
             _ = os.write(input_fd, b"continue\n")
 
+    def test_a_claude_call_detaches_with_its_pid_and_runs_attached_on_exit_3(self) -> None:
+        # List 1079: a Claude session's verify.sh call detaches too; detached_runs.py checks that the session typed it.
+        for status in (0, 3):
+            with self.subTest(status=status), AdmissionFixture() as fixture:
+                script = self.script(fixture)
+                launcher = script.with_name("detach.py")
+                called = fixture.root / "detach-arguments"
+                _ = launcher.write_text("import json, sys\nfrom pathlib import Path\n"
+                                        + f"_ = Path({str(called)!r}).write_text(json.dumps(sys.argv[1:]))\n"
+                                        + f"raise SystemExit({status})\n")
+                process = self.start(script, "typed", CLAUDE_CODE_SESSION_ID="claude-session",
+                                     VERIFY_DETACHED_RUNS_SCRIPT=str(launcher))
+                if status == 3:
+                    self.assertEqual(self.probe(process)["pid"], process.pid)
+                    self.proceed(process)
+                output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
+                self.assertEqual(process.returncode, 0, output + errors)
+                arguments = cast(list[str], json.loads(called.read_text()))
+                self.assertEqual(arguments[:3], ["start", "--session-call", str(process.pid)])
+                if status == 0:
+                    self.assertNotIn('"pid"', output, "a detached call also ran attached")
+
     def test_attached_build_stays_in_the_foreground_under_a_codex_worker(self) -> None:
         with AdmissionFixture() as fixture:
             script = self.script(fixture)
