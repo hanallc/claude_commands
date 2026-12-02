@@ -4496,7 +4496,7 @@ Checkpoint 2cfdd87f1. Changed `scripts/message/test_notifier.py` (launcher stubs
 - `gate.py` run as a script puts itself in `sys.modules["scripts.production.gate"]` before its imports, so `cloud_gate` keeps the targeted selection (review F001).
 - `SuiteMode.GATE` and `SuiteMode.TARGETED`; `MERGE_GATE` and `TARGETED_TEST` stay as Enum aliases for callers outside `scripts/production` until chunk 6. Stored values unchanged until chunk 4.
 - The two support files and 14 test modules moved to gate names; `test_targeted_test.py` is `test_gate_targeted.py`.
-- The five matchers know `gate.py` by its exact base name; `ADMISSION_CODE_PATHS` gained `production/gate.py`, so the admission code version changes at merge. `checkpoint_gate.runs_merge_gate` accepts both names.
+- The five matchers know `gate.py` by its exact base name; `ADMISSION_CODE_PATHS` gained `production/gate.py`, so the admission code version changes at merge. `checkpoint_gate.runs_gate` accepts both names.
 - `config/fast_track.conf` `refused_paths` lists `gate.py` beside `merge_gate.py` (/tune on main 935154e9c). The sensitive-path test requires the `refused path:` text (review F002).
 - Config keys, helper and test method names that hold `merge_gate` are chunk 3 work. Checkpoint 0e19e746f; main merged at 935154e9c.
 

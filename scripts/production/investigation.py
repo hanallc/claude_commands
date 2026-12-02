@@ -54,6 +54,7 @@ class InvestigationPurpose(StrEnum):
     BUG_REPORT = "bug report"
     MOVING_LEGACY_BUG = "moving legacy bug"
     ENHANCEMENT = "enhancement"
+    TASK = "task"
 
 
 _filing_purpose: ContextVar[InvestigationPurpose] = ContextVar(

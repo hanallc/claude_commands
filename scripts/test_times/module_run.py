@@ -1215,15 +1215,23 @@ def run_module(config_log: Path | NoConfigReadLog, run_root: Path, violation_log
 
 @contextmanager
 def private_run_roots(owner: RunnerFolderOwner) -> Generator[Path]:
-    """Keep imported run roots and child processes under one private folder."""
-    names = ("SCRATCH_ROOT", "ASTRA_REVIEW_DIR")
+    """Keep imported run roots and child processes under one private folder, and stop detached Git maintenance.
+
+    A commit starts detached maintenance, which writes in .git/objects after the commit returns.
+    A fixture folder removal at that time fails. This command-line config stays in force when a test
+    sets GIT_CONFIG_GLOBAL; a test that drops the GIT_ variables adds git_test_support.NO_DETACHED_MAINTENANCE.
+    """
+    count = int(os.environ.get("GIT_CONFIG_COUNT", "0"))
+    git_config = {"GIT_CONFIG_COUNT": str(count + 1), f"GIT_CONFIG_KEY_{count}": "maintenance.auto",
+                  f"GIT_CONFIG_VALUE_{count}": "false"}
+    names = ("SCRATCH_ROOT", "ASTRA_REVIEW_DIR", *git_config)
     previous = {name: os.environ[name] for name in names if name in os.environ}
     with ExitStack() as cleanup:
         root = cleanup.enter_context(runner_folder(owner, "test-run-roots"))
         if isinstance(owner, GateModuleLease):
             _ = cleanup.enter_context(runner_folder(owner, "config-reads"))
         try:
-            os.environ.update(SCRATCH_ROOT=str(root / "scratch"), ASTRA_REVIEW_DIR=str(root / "astra"))
+            os.environ.update(git_config, SCRATCH_ROOT=str(root / "scratch"), ASTRA_REVIEW_DIR=str(root / "astra"))
             yield root
         finally:
             for name in names:
@@ -1240,14 +1248,16 @@ def start_collection() -> None:
     gc.enable()
 
 
-def run_with_descendant_cleanup(owner: RunnerFolderOwner, cleanup: ExitStack) -> None:
+def run_with_descendant_cleanup(
+        owner: RunnerFolderOwner, cleanup: ExitStack,
+        run: Callable[[RunnerFolderOwner, Path], None] = main) -> None:
     """Use kernel events while the supervisor reaps every adopted descendant."""
     global startup_cpu_s
     from scripts.lib.descendants import adopt_descendants
 
     if not adopt_descendants():
         start_collection()
-        main(owner, cleanup.enter_context(private_run_roots(owner)))
+        run(owner, cleanup.enter_context(private_run_roots(owner)))
         return
     parent = gate_parent(consume=True)
     libc = ctypes.CDLL(None, use_errno=True)
@@ -1285,7 +1295,7 @@ def run_with_descendant_cleanup(owner: RunnerFolderOwner, cleanup: ExitStack) ->
         startup_cpu_s = usage.ru_utime + usage.ru_stime
         _ = signal.signal(signal.SIGCHLD, previous_sigchld)
         _ = signal.pthread_sigmask(signal.SIG_SETMASK, blocked)
-        main(owner, run_root)
+        run(owner, run_root)
         return
     status = 0
     received = 0
