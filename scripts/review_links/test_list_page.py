@@ -5629,7 +5629,7 @@ document.body.append(result);
             expected = list_page.render_item_detail(root, entry, status=status,
                                                     review_records=list_page.LinkedReviewRead.FROM_DISK)
             with patch.object(list_page, 'read_linked_reviews', wraps=list_page.read_linked_reviews) as read:
-                actual = list_page.render_item_detail(root, entry, status=status, review_records=snapshot.records)
+                actual = list_page.render_item_detail(root, entry, status=status, review_records=snapshot.records.copy())
         self.assertIn(b'Reviews done', expected)
         self.assertEqual(actual, expected)
         read.assert_not_called()
