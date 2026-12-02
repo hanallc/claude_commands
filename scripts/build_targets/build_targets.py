@@ -34,7 +34,7 @@ from scripts.build_hold.owning_session import NoOwningSession, OwningSession
 from scripts.build_hold import override_guard
 from scripts.mac_test import claim_state
 from scripts.build_targets.execution_transport import HanaControlTransport, HanaGpuNextestTransport, SshCommandTransport
-from scripts.lib import conf
+from scripts.lib import cancellation, conf
 from scripts.lib.display_text import display_field
 from scripts.build_queue.placement import (
     MAC_RUN_KINDS, CommandKind, ConfiguredProviderSettings, ExplicitProviderSettings, ProviderSettings,
@@ -1784,7 +1784,7 @@ def command_wait_local(call_id: str, *, pid: int = 0, leave_hook: str = "", call
     notifications = ExitStack()
 
     def interrupted(signum: int, _frame: object) -> None:
-        raise SystemExit(128 + signum)
+        cancellation.stop(SystemExit(128 + signum))
 
     try:
         for signum in (signal.SIGINT, signal.SIGTERM):
@@ -1887,8 +1887,10 @@ def command_interrupt_local(call_id: str, signal_name: str) -> int:
             return 0
         os.kill(pid, signal.SIGINT if signal_name == "INT" else signal.SIGTERM)
         deadline = time.monotonic() + 2
-        while path.exists() and time.monotonic() < deadline:
-            time.sleep(0.01)
+        with cancellation.deferred_stops():
+            while path.exists() and time.monotonic() < deadline:
+                cancellation.check()
+                time.sleep(0.01)
         return 0
     except (FileNotFoundError, ProcessLookupError):
         return 0

@@ -98,6 +98,8 @@ A running build finishes in its copy and reports its result.
 Numbered copies retain their paths.
 A stopped session stays stopped.
 A retry reports stopped rows and keeps them stopped.
+A director that was not running gets one `was already stopped` line with its `agents restart --only` command.
+Idle workers get one count line: `<n> idle workers not running; a dispatch resumes them`.
 Git command limits come from `config/production.conf` at use.
 A finished rerun prints one `unchanged` line.
 

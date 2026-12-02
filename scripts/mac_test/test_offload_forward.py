@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import replace
 import json
 import os
@@ -412,22 +413,53 @@ sys.exit(sweep.sweep_workspace(sys.argv[1], config, False, recent_minutes,
         now = 1_800_000_000.0
         cutoff = now - days * 24 * 60 * 60
         old = cutoff - 1
-        for name, modified in (("old-call", old), ("old-call.partial", old), ("cutoff-call", cutoff)):
-            folder = fetched / name
-            folder.mkdir(parents=True)
-            _ = (folder / "keep").write_text(name)
-            os.utime(folder, (modified, modified))
+        cutoff_folder = fetched / "cutoff-call"
+        cutoff_folder.mkdir(parents=True)
+        _ = (cutoff_folder / "keep").write_text("cutoff-call")
+        os.utime(cutoff_folder, (cutoff, cutoff))
         self.configure_fetch(fetch_answer="fetch=missing\nrc=0")
-        with mock.patch.object(offload, "time", mock.Mock(wraps=time, time=lambda: now)):
-            answer = self.command(
-                "--workspace", runner_options=("--fetch", "target/shots"), call_id="call-forward",
-                separate_stderr=True, assigned_adapter=True,
-            )
-        self.assertEqual(answer.returncode, 0, answer.stdout + answer.stderr)
-        self.assert_fetch_wire("missing")
-        self.assertFalse((fetched / "old-call").exists())
-        self.assertFalse((fetched / "old-call.partial").exists())
-        self.assertEqual((fetched / "cutoff-call/keep").read_text(), "cutoff-call")
+        expired = fetched / "old-call"
+        rmdir = os.rmdir
+
+        def rmdir_with_sigterm(
+            path: str | bytes | os.PathLike[str] | os.PathLike[bytes], *, dir_fd: int | None = None,
+        ) -> None:
+            if os.fsdecode(path) == str(expired):
+                signal.raise_signal(signal.SIGTERM)
+            rmdir(path, dir_fd=dir_fd)
+
+        cases = (
+            (False, ("old-call", "old-call.partial")),
+            (True, ("old-call",)),
+        )
+        for stop_during_prune, expired_names in cases:
+            with self.subTest(stop_during_prune=stop_during_prune):
+                for name in expired_names:
+                    folder = fetched / name
+                    folder.mkdir()
+                    _ = (folder / "keep").write_text(name)
+                    os.utime(folder, (old, old))
+                signal_at_rmdir = (
+                    mock.patch.object(os, "rmdir", rmdir_with_sigterm) if stop_during_prune else nullcontext()
+                )
+                expected_stop = self.assertRaises(offload.OffloadInterrupted)
+                stop_check = expected_stop if stop_during_prune else nullcontext()
+                with (
+                    signal_at_rmdir,
+                    mock.patch.object(offload, "time", mock.Mock(wraps=time, time=lambda: now)),
+                    stop_check,
+                ):
+                    answer = self.command(
+                        "--workspace", runner_options=("--fetch", "target/shots"), call_id="call-forward",
+                        separate_stderr=True, assigned_adapter=True,
+                    )
+                    self.assertEqual(answer.returncode, 0, answer.stdout + answer.stderr)
+                    self.assert_fetch_wire("missing")
+                if stop_during_prune:
+                    self.assertEqual(expected_stop.exception.signal_number, signal.SIGTERM)
+                for name in expired_names:
+                    self.assertFalse((fetched / name).exists(), f"The expired entry {name} remains.")
+                self.assertEqual((cutoff_folder / "keep").read_text(), "cutoff-call")
 
     def test_signal_during_pull_removes_partial_and_checks_leftovers_before_release(self) -> None:
         self.configure_fetch(hold_pull=True)

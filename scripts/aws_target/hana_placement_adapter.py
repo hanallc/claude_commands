@@ -804,6 +804,7 @@ def run_gpu_assignment(assignment: placement.PlacementAssignment, repo: Path, pa
         result = HanaStepRefused(str(error))
     service_started = False
     settled = not claimed
+    cleanup_confirmed = False
     if claimed:
         # Keep the assignment pending if the exact claim cannot be read or released.
         service_started = True
@@ -811,8 +812,9 @@ def run_gpu_assignment(assignment: placement.PlacementAssignment, repo: Path, pa
             with claim_state.locked(paths.lock):
                 current = claim_state.read_run(path)
                 service_started = current != record
-                if current == record or (current == dict(record, cleanup_pending=True)
-                        and gpu_size_trial.assigned_gpu_cleanup_confirmed(claim_id)):
+                cleanup_confirmed = (current == dict(record, cleanup_pending=True)
+                                     and gpu_size_trial.assigned_gpu_cleanup_confirmed(claim_id))
+                if current == record or cleanup_confirmed:
                     path.unlink()
                     settled = True
         except (OSError, claim_state.StateReadError):
@@ -847,8 +849,10 @@ def run_gpu_assignment(assignment: placement.PlacementAssignment, repo: Path, pa
         print(result.stderr, end='', file=sys.stderr, flush=True)
         word = 'passed' if result.exit_code == 0 else 'failed'
         write_text_atomic(result_file, f'outcome={word}\nseconds={time.monotonic() - started:.3f}\n')
+        evidence_message = ('The GPU box has terminated' if cleanup_confirmed else
+                            'The GPU command ended; the end of the machine is not yet confirmed')
         report = wire.ExecutionReport(admission_client.request_id(), assignment, reference,
-            execution_identity.ExecutionEvidenceUnavailable('The GPU box has terminated', time.time()),
+            execution_identity.ExecutionEvidenceUnavailable(evidence_message, time.time()),
             placement.AttemptCompleted(result.exit_code), dispatch)
         status = result.exit_code
     try:
