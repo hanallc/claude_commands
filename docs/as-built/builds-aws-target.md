@@ -1443,9 +1443,12 @@ Each tile puts the UTC day or month at the upper right.
 The day total includes spend inside and outside the daily limit, including booked machine time.
 Yesterday uses the AWS bill so far when available and the ledger estimate when a bill is absent.
 The month tile sums both amounts for all days of the UTC month and shows the total run count.
-Each tile with runs shows the total divided by its run count.
+The run count includes each launch attempt once.
+Each tile with runs divides the unrounded total by its run count.
 The Today chart uses accrued charges inside the daily limit, and the month chart includes all accrued charges.
+Both charts include Cost Explorer fees.
 The charts show the limit and extend a line fitted to the saved spend points.
+A forecast at or above the limit says "over the limit".
 The payload keeps the earlier breakdown, note, and forecast for pages that are already open.
 The buildlog report and the AWS page share `spend.read_spend` and `spend.month_spend`.
 Read spend on the AWS page. The `/aws_spend` command was removed on 2026-11-16.

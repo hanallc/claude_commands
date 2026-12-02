@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from bisect import bisect_left, bisect_right
+from collections import Counter
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from copy import deepcopy
@@ -3028,13 +3029,17 @@ class CostLedger:
         estimate_days = self.unsettled_bill_days(settings, now)
         days = _spend_parts(state, settings, readings, now,
                             gate_spend_days(state, settings, readings, now, estimate_days=estimate_days), estimate_days)
-        launches = journal.records
-        logged_attempts = journal.launches
-        return tuple(replace(day, runs=sum(row.get('result') == 'launched'
-            and datetime.fromtimestamp(float(str(row['time'])), ZoneInfo('UTC')).date().isoformat() == day.day
-            for row in launches) + sum(r.attempt not in logged_attempts and isinstance(r.state, (GateRunning, GateTerminated))
-                and datetime.fromtimestamp(r.at, ZoneInfo('UTC')).date().isoformat() == day.day
-                for r in state.gate_reservations)) for day in days)
+        utc = ZoneInfo('UTC')
+        runs = Counter(journal.index.counts)
+        if '' in journal.index.rows:
+            anonymous = (row for row in journal.records
+                         if row.get('result') == 'launched' and not str(row.get('attempt', '')))
+            # The index already counts the first launch without an attempt ID.
+            _ = next(anonymous)
+            runs.update(datetime.fromtimestamp(float(str(row['time'])), utc).date().isoformat() for row in anonymous)
+        runs.update(datetime.fromtimestamp(row.at, utc).date().isoformat() for row in state.gate_reservations
+                    if row.attempt not in journal.index.rows and isinstance(row.state, (GateRunning, GateTerminated)))
+        return tuple(replace(day, runs=runs[day.day]) for day in days)
 
     def accrued_cost(self, settings_path: Path, now: int, *,
                      window: Literal['day', 'month']) -> AccruedCost:

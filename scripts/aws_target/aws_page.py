@@ -521,9 +521,10 @@ def spend_chart(points: list[tuple[float, float]], end_hour: int, limit: Decimal
     hours, amounts = zip(*points, strict=True)
     fit = linear_regression(hours, amounts)
     forecast = fit.intercept + fit.slope * end_hour
-    words = ' inside the limit' if daily and forecast <= limit else ''
-    over = ', over the limit' if forecast > limit else ''
-    return {'points': points, 'end_hour': end_hour, 'limit': float(limit),
+    limit_usd = float(limit)
+    words = ' inside the limit' if daily and forecast < limit_usd else ''
+    over = ', over the limit' if forecast >= limit_usd else ''
+    return {'points': points, 'end_hour': end_hour, 'limit': limit_usd,
             'trend_start': fit.intercept, 'trend_end': forecast,
             'forecast': f'Forecast ${forecast:.2f}{words} at {end_label}{over}'}
 
@@ -537,7 +538,7 @@ def spend_data(spend: aws_spend.Spend | aws_config.MeasurementUnavailable, now: 
     tiles = [day_tile('Today', today.isoformat(), spend),
              day_tile('Yesterday', (today - timedelta(days=1)).isoformat(), spend, past=True, limit_changes=limit_changes)]
     today_charges = tuple(charge for day in spend.days if day.day == today.isoformat()
-                          for charge in day.intervals if charge.kind != 'explorer')
+                          for charge in day.intervals)
     daily_points = hourly_spend_points(tuple(charge for charge in today_charges
                                             if charge.source not in spend.outside_daily_limit_sources), now)
     if daily_points:
@@ -566,7 +567,7 @@ def spend_data(spend: aws_spend.Spend | aws_config.MeasurementUnavailable, now: 
             points.extend(((day_of_month - 1) * 24 + hour, float(accrued) + amount)
                           for hour, amount in hourly_spend_points(today_charges, now) if hour > 0)
             break
-        accrued += day.usd
+        accrued += day.usd + day.query_usd
         points.append((float(day_of_month * 24), float(accrued)))
     if len(points) > 1:
         last_day = today.replace(day=calendar.monthrange(today.year, today.month)[1])

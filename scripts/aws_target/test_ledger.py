@@ -1451,16 +1451,23 @@ class LedgerTests(CostFixture):
                 ('running', self.start + 60, {'kind': 'running', 'instance_id': 'i-running'}),
                 ('unknown', self.start, {'kind': 'terminated', 'at': self.start + 10, 'instance_id': 'i-unknown'}))]
         _ = self.book.path.write_text(json.dumps(document))
-        _ = (self.state / 'cloud-gate-launches.jsonl').write_text(''.join(json.dumps(
-            {'attempt': attempt, 'time': start, 'instance_type': size, 'result': 'launched'}) + '\n'
-            for attempt, start, size in (('short', self.start, 'm7a.8xlarge'),
-                ('running', self.start + 60, 'm7a.4xlarge'), ('unknown', self.start, 'm7a.16xlarge'))))
-        days = {row.day: row for row in self.book.spend_days(config.read_settings(self.settings), now)}
-        self.assertEqual(days['2026-01-14'].usd, Decimal(1))
-        self.assertEqual(days['2026-01-14'].source, 'AWS bill')
-        self.assertEqual(days['2026-01-15'].usd, Decimal('.430'))
-        self.assertEqual(days['2026-01-15'].source, 'estimated from the newest bill')
-        self.assertEqual(days['2026-01-15'].runs, 3)
+        launches = (('short', self.start, 'm7a.8xlarge'), ('running', self.start + 60, 'm7a.4xlarge'),
+                    ('unknown', self.start, 'm7a.16xlarge'))
+        journal = self.state / 'cloud-gate-launches.jsonl'
+        recovered = (('billed', self.start - 86400, 'm7a.8xlarge'), ('billed', self.start, 'm7a.8xlarge'),
+                     ('short', self.start + 1, 'm7a.8xlarge'))
+        anonymous = (('', self.start, 'm7a.8xlarge'), ('', self.start + 1, 'm7a.8xlarge'))
+        # Leave the original journal for the cap checks below.
+        for label, extra, today_runs in (('anonymous', anonymous, 5), ('recovered', recovered, 3), ('original', (), 3)):
+            with self.subTest(journal=label):
+                _ = journal.write_text(''.join(json.dumps(
+                    {'attempt': attempt, 'time': start, 'instance_type': size, 'result': 'launched'}) + '\n'
+                    for attempt, start, size in (*launches, *extra)))
+                days = {row.day: row for row in self.book.spend_days(config.read_settings(self.settings), now)}
+                self.assertEqual((days['2026-01-14'].usd, days['2026-01-14'].source, days['2026-01-14'].runs),
+                                 (Decimal(1), 'AWS bill', 1))
+                self.assertEqual((days['2026-01-15'].usd, days['2026-01-15'].source, days['2026-01-15'].runs),
+                                 (Decimal('.430'), 'estimated from the newest bill', today_runs))
         request = ledger.GateReservation('next', now, now + 60, Decimal('.9'), Decimal('.02'), instance_type='m7a.8xlarge')
         # The passing daily cap includes both open allowances.
         for daily, monthly, reason in (('.445', '400', 'daily_limit'), ('.50', '6.745', 'monthly_limit')):

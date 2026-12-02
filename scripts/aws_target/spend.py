@@ -55,7 +55,7 @@ class CardSpend:
 
     @property
     def total_usd(self) -> Decimal:
-        return self.inside_usd + self.outside.quantize(Decimal('0.01'))
+        return self.used + self.fixed + self.booked + self.outside
 
     def __add__(self, other: CardSpend) -> CardSpend:
         return CardSpend(self.used + other.used, self.fixed + other.fixed, self.hana_storage + other.hana_storage,
