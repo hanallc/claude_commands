@@ -41,6 +41,7 @@ from scripts.agents import worker_lifecycle
 from scripts.lib import (
     build_folders, cancellation, conf, copy_record, file_lock, git_files, process_start,
 )
+from scripts.lib.boot_identity import boot_identity
 from scripts.lib.command_locks import COMMAND_LOCKS as COMMAND_LOCKS
 from scripts.lib.copy_record import (
     AllRepositories as AllRepositories,
@@ -1210,7 +1211,8 @@ def _copy_preparation() -> Generator[None]:
 @contextmanager
 def worktree_objects(tree: Path, worktree: Path) -> Generator[None]:
     """Write working file objects into the copy while it borrows the source objects."""
-    with _build_folder_use(tree), _git_source_use(worktree):
+    with (_build_folder_use(tree), build_folders.linked_source_locks(worktree) as descriptors,
+          _command_locks(descriptors)):
         objects = tree / ".git/objects"
         source_objects = git(worktree, "rev-parse", "--path-format=absolute", "--git-path", "objects").decode().strip()
         alternates = objects / "info/alternates"
@@ -2281,8 +2283,21 @@ def remote_lease_path(mirror: RemoteFolderRegistration) -> Path:
     return remote_registry() / (remote_key(mirror.host, mirror.path) + ".lease")
 
 
-def _list_holder_name(mirror: RemoteFolderRegistration, pid: int, staff_names: ListStaffNames) -> MirrorHolderName:
-    """Read the recorded pid and session together before resolving the live holder's name."""
+def remote_holder_process_fields(pid: int) -> dict[str, str]:
+    """Read the process identity fields required to name a lease holder."""
+    start = process_start.process_start(pid)
+    if not isinstance(start, process_start.Started):
+        return {}
+    if sys.platform == "darwin":
+        return {"holder_start": start.start}
+    try:
+        return {"holder_start": start.start, "holder_boot_id": boot_identity()}
+    except (OSError, ValueError):
+        return {}
+
+
+def registered_lease_session(mirror: RemoteFolderRegistration, pid: int) -> str | HolderNotRecorded:
+    """Read the session if the registration matches the live process."""
     try:
         raw = cast(object, json.loads(remote_record_path(mirror).read_text(encoding="utf-8")))
     except (OSError, ValueError):
@@ -2291,8 +2306,19 @@ def _list_holder_name(mirror: RemoteFolderRegistration, pid: int, staff_names: L
         return HolderNotRecorded()
     fields = cast(dict[str, object], raw)
     session = fields.get("session")
-    if fields.get("holder_pid") != pid or not isinstance(session, str):
+    recorded_pid = fields.get("holder_pid")
+    if type(recorded_pid) is not int or recorded_pid != pid or not isinstance(session, str):
         return HolderNotRecorded()
+    process_fields = remote_holder_process_fields(pid)
+    if not process_fields or any(fields.get(key) != value for key, value in process_fields.items()):
+        return HolderNotRecorded()
+    return session
+
+
+def _list_holder_name(mirror: RemoteFolderRegistration, pid: int, staff_names: ListStaffNames) -> MirrorHolderName:
+    session = registered_lease_session(mirror, pid)
+    if isinstance(session, HolderNotRecorded):
+        return session
     names = staff_names.read()
     if isinstance(names, UnavailableStaffNames):
         return HolderNameUnavailable()
@@ -2343,20 +2369,27 @@ def held_remote_mirrors() -> tuple[floor_claims.HeldMirror, ...]:
         pids = file_lock.held_flock_pids([device for _, device in devices])
     except OSError:
         return ()
-    return tuple(floor_claims.HeldMirror(floor_claims.MirrorIdentity(mirror.host, mirror.path), mirror.session)
-                 for mirror, device in devices if device in pids)
+    held: list[floor_claims.HeldMirror] = []
+    for mirror, device in devices:
+        if (pid := pids.get(device)) is not None:
+            session = registered_lease_session(mirror, pid)
+            held.append(floor_claims.HeldMirror(floor_claims.MirrorIdentity(mirror.host, mirror.path),
+                                               session if isinstance(session, str) else ""))
+    return tuple(held)
 
 
 def record_remote_holder(mirror: RemoteFolderRegistration) -> None:
     """Publish ownership while the caller holds the folder lease."""
     _ = checked_owner(mirror.owner)
     _ = repository_scope(mirror.repository)
+    pid = os.getpid()
     fields: dict[str, object] = {
         "kind": "remote-fixed-folder" if isinstance(mirror, RemoteFixedFolder) else "remote-mirror",
         "owner": mirror.owner, "repo": mirror.repository.name,
         "host": mirror.host, "path": mirror.path, "session": mirror.session,
-        "holder_pid": os.getpid(), "last_use": time.time(),
+        "holder_pid": pid, "last_use": time.time(),
     }
+    fields.update(remote_holder_process_fields(pid))
     if isinstance(mirror, RemoteMirror) and mirror.task:
         fields["task"] = mirror.task
     registry = remote_registry()
@@ -2798,11 +2831,14 @@ def remote_copies_command(action: str, mirror: RemoteFolderRegistration, *tail: 
 
 
 def remote_rsync(source: Path, mirror: RemoteFolderRegistration, excludes: Path, options: list[str],
-                 *, receiver_setup: str = "", protect_fixed_recovery: bool = False) -> list[str]:
+                 *, receiver_setup: str = "", protect_fixed_recovery: bool = False,
+                 refusal_key: str = "") -> list[str]:
     """Refresh a leased mirror through the remote copy owner."""
     from scripts.mac_test import floor_claims
 
     receiver = remote_copies_command("mirror-receive", mirror, "--", "rsync")
+    if refusal_key:
+        receiver = floor_claims.mirror_refusal_command(receiver, refusal_key)
     if receiver_setup:
         receiver = receiver_setup + "exec " + receiver
     # Keep the existing command order while metadata removal keeps the record last.
@@ -2911,6 +2947,27 @@ def _mirror_path_in_use(root: str, processes: MirrorProcessScan) -> bool:
                and (path == root or path.startswith(descendant_prefix)) for path, pid, how in processes.uses.paths)
 
 
+class MirrorClaimRefused(CopyError):
+    """A mirror guard refused before the payload started."""
+
+    def __init__(self, tree: Path, session: str = "", *, what: str = "", check: str = "",
+                 repository_claim: bool = False) -> None:
+        from scripts.mac_test import floor_claims
+
+        session = floor_claims.claim_display_field(session)
+        what = floor_claims.claim_display_field(what)
+        self.holder_fields: dict[str, str] = {"session": session}
+        if session and repository_claim:
+            self.holder_fields["what"] = what
+            holder = f"session {session} ({what})"
+        elif check:
+            self.holder_fields["check"] = check
+            holder = f"session {session or 'unreadable'} ({check})"
+        else:
+            holder = f"session {session}" if session else "a live claim"
+        super().__init__(f"{tree}: busy; held by {holder}")
+
+
 @contextmanager
 def local_mirror_lease(tree: Path, session: str, *, create: bool = True,
                        create_tree: bool = True) -> Generator[None]:
@@ -2948,10 +3005,10 @@ def local_mirror_lease(tree: Path, session: str, *, create: bool = True,
             busy = True
         if busy:
             try:
-                held = (tree / floor_claims.MIRROR_SESSION).read_text().strip() or "unreadable"
-            except OSError:
-                held = "unreadable"
-            raise CopyError(f"{tree}: busy; held by session {held} ({check})")
+                held = (tree / floor_claims.MIRROR_SESSION).read_text()
+            except (OSError, UnicodeError):
+                held = ""
+            raise MirrorClaimRefused(tree, held, check=check)
         if create and create_tree:
             tree.mkdir(parents=True, exist_ok=True)
             write_text_atomic(tree / floor_claims.MIRROR_SESSION, session + "\n")
@@ -3027,10 +3084,10 @@ def _hold_checked_mirror_lease(tree: Path, parent: build_folders.AuthorizedRemov
             if _checked_mirror_in_use(tree, parent):
                 raise BlockingIOError
         except (BlockingIOError, FileNotFoundError) as error:
-            session = "unreadable"
-            with suppress(OSError), parent.open_child(tree.name, parent.check_entry(tree.name)) as child:
-                session = child.read_file(floor_claims.MIRROR_SESSION).strip() or session
-            raise CopyError(f"{tree}: busy; held by session {session} ({check})") from error
+            session = ""
+            with suppress(OSError, UnicodeError), parent.open_child(tree.name, parent.check_entry(tree.name)) as child:
+                session = child.read_file(floor_claims.MIRROR_SESSION)
+            raise MirrorClaimRefused(tree, session, check=check) from error
         try:
             with _command_locks((*claims, outside.fileno(), sibling.fileno())):
                 yield
@@ -3261,6 +3318,32 @@ def _read_checked_mirror_record(parent: build_folders.AuthorizedRemovalParent, n
     return cast(dict[str, object], json.loads(parent.read_file(name)))
 
 
+def _require_unclaimed_mirror(tree: Path, canonical: Path, current: Path, raw: dict[str, object],
+                              claims: floor_claims.ClaimSnapshot, exemption: floor_claims.MirrorIdentity) -> None:
+    """Use the record from the held directory to identify any claim holder."""
+    from scripts.mac_test import floor_claims
+
+    repository = raw.get("repo")
+    if "*" in claims.repositories or not isinstance(repository, str):
+        raise MirrorClaimRefused(tree)
+    for held in claims.mirrors:
+        if held.identity == exemption or held.identity.host != exemption.host:
+            continue
+        remote = floor_claims.mirror_local_path(held.identity.path)
+        try:
+            matches = tree.is_relative_to(remote) or current.is_relative_to(remote.resolve())
+        except (OSError, RuntimeError) as error:
+            raise MirrorClaimRefused(tree) from error
+        if matches:
+            raise MirrorClaimRefused(tree, held.session)
+    if repository in claims.repositories:
+        holder = claims.repository_holders.get(repository)
+        if holder is None:
+            check = "mirror root changed" if canonical != current else ""
+            raise MirrorClaimRefused(tree, check=check)
+        raise MirrorClaimRefused(tree, holder.session, what=holder.what, repository_claim=True)
+
+
 @contextmanager
 def mirror_metadata_locks(tree: Path, *, parent: build_folders.AuthorizedRemovalParent | None = None
                           ) -> Generator[floor_claims.ClaimSnapshot]:
@@ -3449,8 +3532,8 @@ def remove_leased_mirror(tree: Path, args: CopyArguments) -> int:
                     except FileNotFoundError:
                         raw = _read_checked_mirror_record(parent, authority.name)
                     current = git_files.directory_path(child.directory)
-            if claims.holds_checked_mirror(tree, current, raw, exemption=floor_claims.MirrorIdentity(args.host, args.path)):
-                raise CopyError(f"{tree}: busy; held by session {args.session}")
+            _require_unclaimed_mirror(tree, parent.canonical(tree), current, raw, claims,
+                                      floor_claims.MirrorIdentity(args.host, args.path))
             marker_owner = raw.get("owner")
             if (not isinstance(marker_owner, str) or copy_owner(marker_owner) != copy_owner(args.owner)
                     or raw.get("repo") != args.repository):
@@ -4149,6 +4232,7 @@ def _receive_mirror(tree: Path, args: CopyArguments, command: list[str]) -> int:
         if isinstance(floor, int) and floor not in descriptors:
             descriptors = (*descriptors, floor)
         environment = {**os.environ, floor_claims.MIRROR_LEASE_FDS: ",".join(map(str, descriptors))}
+        _ = environment.pop(floor_claims.MIRROR_REFUSAL_KEY, None)
         if is_rsync_receiver(command):
             return run_mirror_receiver(checked_rsync_receiver(command, tree, checkout),
                                        (*descriptors, checkout.directory), environment)
@@ -4174,6 +4258,7 @@ def mirror_run(args: CopyArguments) -> int:
         if isinstance(floor, int) and floor not in descriptors:
             descriptors = (*descriptors, floor)
         environment = {**os.environ, floor_claims.MIRROR_LEASE_FDS: ",".join(map(str, descriptors))}
+        _ = environment.pop(floor_claims.MIRROR_REFUSAL_KEY, None)
         return subprocess.run(command, pass_fds=descriptors, env=environment).returncode
 
 
@@ -4454,6 +4539,15 @@ def main(argv: list[str] | None = None) -> int:
     except RunTerminated:
         print("copies: stopped by TERM; the run left the queue and freed its copy", file=sys.stderr)
         return TERMINATED_EXIT
+    except MirrorClaimRefused as error:
+        from scripts.mac_test import floor_claims
+
+        print(f"copies: {error}", file=sys.stderr)
+        key = os.environ.get(floor_claims.MIRROR_REFUSAL_KEY, "")
+        if re.fullmatch(r"[0-9a-f]{32}", key):
+            print(f"{floor_claims.MIRROR_REFUSAL_RESULT}{key} {json.dumps(error.holder_fields)}",
+                  file=sys.stderr, flush=True)
+        return error.exit_code
     except _reported_errors() as error:
         from scripts.build_queue import first_step
 

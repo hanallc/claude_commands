@@ -1225,7 +1225,7 @@ def pending_removal(path: Path, *,
             if mark.exists() if parent is None else parent.contains(mark.name):
                 return copy_record.UnreadableRecord(f"{path}: previous copy needs Cargo recovery before path reuse")
             try:
-                finish_removal(path, source_replaced=True)
+                finish_removal(path, source_replaced=True, scratch_settings=scratch_settings)
             except (OSError, ScratchError) as error:
                 return copy_record.UnreadableRecord(str(error))
         else:
@@ -1427,11 +1427,17 @@ def registered_copy_paths() -> Iterator[Path]:
     yield from sorted(paths)
 
 
-def numbered_source_lifetime(path: Path) -> Live | Ended | Unknown:
+def _ignore_missing_alternates(_paths: Iterable[Path]) -> None:
+    """Discard alternate paths after the current check."""
+
+
+def numbered_source_lifetime(
+    path: Path, *, remember_missing_alternates: Callable[[Iterable[Path]], None] = _ignore_missing_alternates,
+) -> Live | Ended | Unknown:
     """Check whether removing this folder would remove a numbered copy's Git source."""
     deadline = time.monotonic() + build_folders.repository_git_timeout()
     index = BorrowerIndex(tuple(_numbered_borrowers({}, deadline)), "")
-    return index.lifetime(path, object_roots=(path,))
+    return index.lifetime(path, object_roots=(path,), remember_missing_alternates=remember_missing_alternates)
 
 
 def _borrower_git_paths(path: Path, registry: Path, on_link: Callable[[Path], None]) -> tuple[Path, Path] | None:
@@ -1483,11 +1489,26 @@ class _Borrower:
     git_links: frozenset[Path] = frozenset()
     numbered: bool = False
     git_directory: Path | None = None
+    missing_alternates: frozenset[Path] = frozenset()
+
+
+@dataclass(frozen=True)
+class _BorrowedObjectGraph:
+    stores: frozenset[Path]
+    files: frozenset[Path]
+    unreadable: str
+    missing_alternates: frozenset[Path]
+
+    @classmethod
+    def read(cls, objects: Path, cache: dict[Path, git_files.AlternateEvidence], deadline: float) -> _BorrowedObjectGraph:
+        missing: set[Path] = set()
+        stores, files, unreadable = git_files.object_stores(objects, cache, deadline, on_missing_alternate=missing.add)
+        return cls(frozenset(stores), frozenset(files), unreadable, frozenset(missing))
 
 
 def _numbered_borrowers(cache: dict[Path, git_files.AlternateEvidence], deadline: float) -> Iterator[_Borrower]:
     """Read the Git paths and object stores that numbered copies use."""
-    graphs: dict[Path, tuple[set[Path], set[Path], str]] = {}
+    graphs: dict[Path, _BorrowedObjectGraph] = {}
     for record in build_folders.numbered_copy_records():
         if isinstance(record, build_folders.UnreadableNumberedCopySource):
             # Another removal can delete the folder during this scan; its lease still names its Git folders.
@@ -1505,8 +1526,8 @@ def _numbered_borrowers(cache: dict[Path, git_files.AlternateEvidence], deadline
         objects = common / "objects"
         graph = graphs.get(objects)
         if graph is None:
-            graph = graphs[objects] = git_files.object_stores(objects, cache, deadline)
-        alternates, files, unreadable = graph
+            graph = graphs[objects] = _BorrowedObjectGraph.read(objects, cache, deadline)
+        unreadable = graph.unreadable
         links: set[Path] = set()
         try:
             _ = git_files.at(source, on_link=links.add)
@@ -1515,8 +1536,19 @@ def _numbered_borrowers(cache: dict[Path, git_files.AlternateEvidence], deadline
         except (OSError, ValueError, RuntimeError) as error:
             unreadable = unreadable or str(error)
         reason = f"{path}: cannot check numbered copy source: {unreadable}" if unreadable else ""
-        yield _Borrower(path, frozenset(stores | alternates), frozenset(files), reason,
-                        git_links=frozenset(links), numbered=True)
+        yield _Borrower(path, graph.stores | stores, graph.files, reason,
+                        git_links=frozenset(links), numbered=True, missing_alternates=graph.missing_alternates)
+
+
+def _missing_alternate_change(paths: Collection[Path]) -> str:
+    """Give the reason to keep a folder if a known absence can no longer be verified."""
+    for path in sorted(paths):
+        try:
+            if not git_files.alternate_is_missing(path):
+                return f"{path}: a missing Git alternate appeared after the scan"
+        except (git_files.UnreadableGitFiles, OSError) as error:
+            return f"{path}: cannot verify that the Git alternate is still missing: {error}"
+    return ""
 
 
 @dataclass(frozen=True)
@@ -1526,34 +1558,40 @@ class BorrowerIndex:
     borrowers: tuple[_Borrower, ...]
     unreadable: str
 
-    def lifetime(self, path: Path, *, object_roots: tuple[Path, ...] = ()) -> Live | Ended | Unknown:
+    def lifetime(
+        self, path: Path, *, object_roots: tuple[Path, ...] = (),
+        remember_missing_alternates: Callable[[Iterable[Path]], None] = _ignore_missing_alternates,
+    ) -> Live | Ended | Unknown:
         """Check whether the scan found a reference to the folder's Git objects."""
         with _open_review_folder(path) as tree:
             root = path.resolve() if tree is None else tree.path
         roots = tuple(root if folder == path else folder.resolve() for folder in object_roots) or (root,)
-        exact = (root / ".git/objects", root / "objects")
         unreadable = self.unreadable
         unreadable_numbered = ""
+        missing_alternates: set[Path] = set()
         for borrower in self.borrowers:
             if any(borrower.path.is_relative_to(folder) for folder in roots):
                 continue
             if any(link.is_relative_to(folder) for link in borrower.git_links for folder in roots):
                 return Live(f"borrowed: {borrower.path} still uses a Git directory link in {path}")
-            matches = (any(store.is_relative_to(folder) for store in borrower.stores for folder in roots)
-                       if object_roots else any(store in borrower.stores for store in exact))
-            if matches:
+            if any(store.is_relative_to(folder) for store in borrower.stores for folder in roots):
                 reason = "its Git source" if borrower.numbered else "its git objects"
                 return Live(f"borrowed: {borrower.path} still uses {reason}")
             if borrower.git_directory is not None and any(borrower.git_directory.is_relative_to(folder) for folder in roots):
                 return Live(f"borrowed: {borrower.path} still uses a Git directory in {path}")
             if any(file.is_relative_to(folder) for file in borrower.files for folder in roots):
                 return Live(f"borrowed: {borrower.path} still uses an alternates file in {path}")
+            missing_alternates.update(borrower.missing_alternates)
             if borrower.numbered:
                 unreadable_numbered = unreadable_numbered or borrower.unreadable
             else:
                 unreadable = unreadable or borrower.unreadable
         if unreadable_numbered:
             return Unknown(unreadable_numbered)
+        changed = _missing_alternate_change(missing_alternates)
+        if changed:
+            return Unknown(changed)
+        remember_missing_alternates(missing_alternates)
         if unreadable:
             try:
                 if tree is None and not _borrowable_objects(roots, check_descendants=bool(object_roots)):
@@ -1594,8 +1632,9 @@ def borrower_index(*, scratch_settings: conf.ConfigRead,
     def inspect(child: Path) -> _Borrower:
         unreadable = ""
         stores: set[Path] = set()
-        files: set[Path] = set()
+        files: frozenset[Path] = frozenset()
         links: set[Path] = set()
+        missing_alternates: frozenset[Path] = frozenset()
         git_directory: Path | None = None
         try:
             try:
@@ -1623,14 +1662,17 @@ def borrower_index(*, scratch_settings: conf.ConfigRead,
             if git_paths is not None:
                 git_directory, objects = git_paths
                 if git_directory != objects.parent or not _removed_default_store(child, objects):
-                    alternates, files, reason = git_files.object_stores(objects, cache, deadline)
-                    stores.update(alternates)
-                    if reason:
-                        unreadable = unreadable or f"{child}: {reason}"
+                    graph = _BorrowedObjectGraph.read(objects, cache, deadline)
+                    stores.update(graph.stores)
+                    files = graph.files
+                    missing_alternates = graph.missing_alternates
+                    if graph.unreadable:
+                        unreadable = unreadable or f"{child}: {graph.unreadable}"
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
             unreadable = unreadable or f"{child}: {error}"
-        return _Borrower(child, frozenset(stores), frozenset(files), unreadable,
-                         git_links=frozenset(links), git_directory=git_directory)
+        return _Borrower(child, frozenset(stores), files, unreadable,
+                         git_links=frozenset(links), git_directory=git_directory,
+                         missing_alternates=missing_alternates)
 
     unreadable = ""
     try:
@@ -1663,13 +1705,15 @@ def build_folder_has_borrowers(path: Path) -> bool:
 
 def borrow_lifetime(path: Path, *, scratch_settings: conf.ConfigRead,
                     intent: RemovalIntentAccess = RemovalIntentAccess.RECOVER,
-                    object_roots: tuple[Path, ...] = ()) -> Live | Ended | Unknown:
+                    object_roots: tuple[Path, ...] = (),
+                    remember_missing_alternates: Callable[[Iterable[Path]], None] = _ignore_missing_alternates,
+) -> Live | Ended | Unknown:
     """Check for references to the Git objects that the removal would delete."""
     with _open_review_folder(path) as tree:
         root = path.resolve() if tree is None else tree.path
     roots = tuple(root if folder == path else folder.resolve() for folder in object_roots) or (root,)
     index = borrower_index(scratch_settings=scratch_settings, intent=intent, exclude=roots)
-    return index.lifetime(path, object_roots=object_roots)
+    return index.lifetime(path, object_roots=object_roots, remember_missing_alternates=remember_missing_alternates)
 
 
 @dataclass(frozen=True)
@@ -1680,19 +1724,23 @@ class DescendantLocksHeld:
 
 
 def lock_descendant_clones(path: Path, locks: ExitStack, scope: BusyMarkScope, *, create: bool,
-                           scratch_settings: conf.ConfigRead) -> DescendantLocksHeld | KeptFolder:
+                           scratch_settings: conf.ConfigRead,
+                           remember_missing_alternates: Callable[[Iterable[Path]], None] = _ignore_missing_alternates,
+) -> DescendantLocksHeld | KeptFolder:
     """Hold descendant busy marks and check each clone for borrowers."""
     try:
         with _open_review_folder(path) as tree:
             return _lock_descendant_clones(path, locks, scope, create=create, scratch_settings=scratch_settings,
-                                           tree=tree)
+                                           tree=tree, remember_missing_alternates=remember_missing_alternates)
     except OSError as error:
         return KeptFolder(path, f"cannot check descendant clones: {error}")
 
 
 def _lock_descendant_clones(path: Path, locks: ExitStack, scope: BusyMarkScope, *, create: bool,
                             scratch_settings: conf.ConfigRead,
-                            tree: build_folders.AuthorizedRemovalParent | None) -> DescendantLocksHeld | KeptFolder:
+                            tree: build_folders.AuthorizedRemovalParent | None,
+                            remember_missing_alternates: Callable[[Iterable[Path]], None],
+) -> DescendantLocksHeld | KeptFolder:
     def unreadable(error: OSError) -> None:
         raise error
 
@@ -1723,7 +1771,8 @@ def _lock_descendant_clones(path: Path, locks: ExitStack, scope: BusyMarkScope, 
         return KeptFolder(path, f"cannot check descendant clones: {error}")
 
     for child in clones:
-        state = borrow_lifetime(child, scratch_settings=scratch_settings)
+        state = borrow_lifetime(child, scratch_settings=scratch_settings,
+                                remember_missing_alternates=remember_missing_alternates)
         if not isinstance(state, Ended):
             return KeptFolder(path, f"{child}: {state.why if isinstance(state, Live) else state.reason}")
     return DescendantLocksHeld(tuple(clones))
@@ -1732,6 +1781,7 @@ def _lock_descendant_clones(path: Path, locks: ExitStack, scope: BusyMarkScope, 
 def record_lifetime(path: Path, now: float, ending_task: str = "", *,
     scratch_settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT,
     intent: RemovalIntentAccess = RemovalIntentAccess.RECOVER,
+    remember_missing_alternates: Callable[[Iterable[Path]], None] = _ignore_missing_alternates,
 ) -> Live | Ended | Unknown:
     """Read end evidence while the caller holds any required removal lock."""
     if isinstance(scratch_settings, UseConfiguredValue):
@@ -1744,7 +1794,8 @@ def record_lifetime(path: Path, now: float, ending_task: str = "", *,
         return Unknown(record.reason)
     if isinstance(record, copy_record.NotRegistered):
         return Unknown(f"repair record {path / copy_record.RECORD}: copy is not registered")
-    protection = borrow_lifetime(path, scratch_settings=scratch_settings, intent=intent)
+    protection = borrow_lifetime(path, scratch_settings=scratch_settings, intent=intent,
+                                 remember_missing_alternates=remember_missing_alternates)
     if isinstance(removal, copy_record.Registered):
         return Ended(f"deletion intent for task {removal.task}") if isinstance(protection, Ended) else protection
     if record.task.startswith("phase:"):
@@ -2663,7 +2714,43 @@ def record_registration_removed(path: Path, parent: build_folders.AuthorizedRemo
     }) + "\n")
 
 
-def finish_removal(path: Path, *, cargo_cleaned: bool = False, source_replaced: bool = False) -> None:
+def require_unused_removal_stage(path: Path, tree: build_folders.CheckedRemovalTree,
+                                 scratch_settings: conf.ConfigRead, *,
+                                 known_missing: Iterable[Path] = (),
+                                 other_sources: tuple[Path, ...] = ()) -> None:
+    """Check for borrowers before deleting a staged tree."""
+    source = tree.authority.canonical(path)
+    staged = git_files.directory_path(tree.authority.directory) / tree.path.name
+    roots = (source, staged, *other_sources)
+    borrowers = borrower_index(scratch_settings=scratch_settings, exclude=roots, include_numbered=True)
+    missing_alternates = set(known_missing)
+    state = borrowers.lifetime(staged, object_roots=roots, remember_missing_alternates=missing_alternates.update)
+    if not isinstance(state, Ended):
+        raise ScratchError(state.why if isinstance(state, Live) else state.reason)
+    reason = git_files.missing_alternate_removal_problem(missing_alternates, *roots)
+    if reason:
+        raise ScratchError(reason)
+
+
+def recover_removal_stage(path: Path, stage: build_folders.StagedRemoval,
+                          scratch_settings: conf.ConfigRead, parent: build_folders.AuthorizedRemovalParent, *,
+                          prepare_staged: Callable[[], None] | None = None) -> bool:
+    """Check for borrowers with the source, stage and child leases held."""
+    with removal_lock(path, parent=parent) as idle:
+        if not idle:
+            return False
+        def delete(tree: build_folders.CheckedRemovalTree) -> None:
+            require_unused_removal_stage(path, tree, scratch_settings)
+            if prepare_staged is not None:
+                prepare_staged()
+            tree.remove(repair_access=True)
+
+        return stage.recover(path, parent=parent, delete=delete)
+
+
+def finish_removal(path: Path, *, cargo_cleaned: bool = False, source_replaced: bool = False,
+                   scratch_settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT,
+                   prepare_staged: Callable[[], None] | None = None) -> None:
     """Finish staged source, Git and Cargo cleanup before clearing the intent."""
     task_mark, cargo_mark = removal_mark(path), cargo_removal_mark(path)
     held = _held_removal_parent(path)
@@ -2678,9 +2765,13 @@ def finish_removal(path: Path, *, cargo_cleaned: bool = False, source_replaced: 
                 stage = build_folders.StagedRemoval.read(pending.fields)
             except ValueError as error:
                 raise ScratchError(f"{path}: {error}") from error
-            if stage is not None and not stage.recover(path, parent=parent):
-                raise ScratchError(f"{path}: the staged source could not be removed")
             registration = WorktreeRemoval.read(pending.fields)
+            if stage is not None:
+                if isinstance(scratch_settings, UseConfiguredValue):
+                    scratch_settings = conf.read("scratch")
+                prepare = prepare_staged if registration is None else None
+                if not recover_removal_stage(path, stage, scratch_settings, parent, prepare_staged=prepare):
+                    raise ScratchError(f"{path}: the staged source could not be removed")
             if registration is not None and pending.fields.get("registration_removed") != registration.fields():
                 finish_worktree_removal(path, registration, parent, source_replaced=source_replaced)
                 record_registration_removed(path, parent, pending.fields, registration)
@@ -2819,7 +2910,7 @@ def remove_folder(path: Path, request: TaskRemoval | SelectedCopyRemoval | Folde
                 if isinstance(request, SelectedCopyRemoval):
                     request.validate()
                 if not dry_run and source_deletion is not SourceDeletion.CRATE_WORKSPACE_ONLY:
-                    finish_removal(path)
+                    finish_removal(path, scratch_settings=scratch_settings, prepare_staged=prepare_staged)
                 return RemovedCopy()
             if isinstance(request, FinishAbsentRemoval):
                 return KeptFolder(path, "source exists again")
@@ -2827,10 +2918,12 @@ def remove_folder(path: Path, request: TaskRemoval | SelectedCopyRemoval | Folde
                 request.validate()
             if held is not None:
                 scope = held.marks
+            missing_alternates: set[Path] = set()
             descendant_checkouts: tuple[Path, ...] = ()
             if directory_source:
                 checked = lock_descendant_clones(path, descendants, scope, create=not dry_run,
-                                                 scratch_settings=scratch_settings)
+                                                 scratch_settings=scratch_settings,
+                                                 remember_missing_alternates=missing_alternates.update)
                 if isinstance(checked, KeptFolder):
                     return checked
                 descendant_checkouts = checked.checkouts
@@ -2847,7 +2940,7 @@ def remove_folder(path: Path, request: TaskRemoval | SelectedCopyRemoval | Folde
                 objects = (path / "objects").is_dir() if tree is None else tree.contains("objects")
             if (isinstance(git, (GitDirectory, git_files.MissingReferencedGitDirectory))
                     or descendant_checkouts or objects):
-                protection = numbered_source_lifetime(path)
+                protection = numbered_source_lifetime(path, remember_missing_alternates=missing_alternates.update)
                 if not isinstance(protection, Ended):
                     return KeptFolder(path, protection.why if isinstance(protection, Live) else protection.reason)
             empty_run_worktree = source_deletion is SourceDeletion.RUN and empty_lost_worktree(path, git)
@@ -2879,7 +2972,8 @@ def remove_folder(path: Path, request: TaskRemoval | SelectedCopyRemoval | Folde
             check = RemovalWorkCheck.STANDARD
             if (isinstance(task_request, TaskRemoval) and isinstance(record, copy_record.Registered) and copy
                     or isinstance(task_request, ExpiredFolderRemoval) and legacy):
-                state = record_lifetime(path, task_request.now, scratch_settings=scratch_settings)
+                state = record_lifetime(path, task_request.now, scratch_settings=scratch_settings,
+                                        remember_missing_alternates=missing_alternates.update)
                 if isinstance(state, LandedRemoteCheckNeeded) and isinstance(publication, RemovalAdvertisements):
                     check = RemovalWorkCheck.LANDED
                 elif not isinstance(state, Ended):
@@ -2994,12 +3088,20 @@ def remove_folder(path: Path, request: TaskRemoval | SelectedCopyRemoval | Folde
                 stage = build_folders.StagedRemoval.from_tree(staged)
                 staged.write_intent(removal_mark(path).name, {**fields, **stage.fields()})
 
+            alternate_change = ""
+            original_source = parent.canonical(path)
+
             def delete(staged: build_folders.CheckedRemovalTree) -> None:
+                nonlocal alternate_change
                 if prepare_staged is not None:
                     prepare_staged()
                 if registration is not None:
                     saved, entry = registration
                     saved.check_held(entry)
+                alternate_change = git_files.missing_alternate_removal_problem(
+                    missing_alternates, original_source, staged.authority.canonical(staged.path))
+                if alternate_change:
+                    return
                 if source_deletion in (SourceDeletion.SWEEP, SourceDeletion.RUN):
                     staged.remove(repair_access=True)
                 else:
@@ -3020,7 +3122,7 @@ def remove_folder(path: Path, request: TaskRemoval | SelectedCopyRemoval | Folde
             try:
                 if not held.lease.remove_tree(path, expected, wait=False, repair_access=True,
                                               delete=delete, before_stage=record_stage):
-                    return KeptFolder(path, BUSY_REASON)
+                    return KeptFolder(path, alternate_change or BUSY_REASON)
             except WorktreeRegistrationMoved as error:
                 return KeptFolder(path, str(error))
             finish_removal(path, cargo_cleaned=True)

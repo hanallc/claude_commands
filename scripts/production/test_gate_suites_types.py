@@ -91,7 +91,7 @@ class MergeGateTypesTests(GateSuitesFixture):
         arguments = notice.call_args
         assert arguments is not None
         tree = self.git(self.checkout, "rev-parse", "HEAD^{tree}")
-        self.assertEqual(arguments.args[:2], ("fixture-showrunner", f"merge-gate-nightly:{tree}"))
+        self.assertEqual(arguments.args[:2], ("fixture-showrunner", f"gate-nightly:{tree}"))
         message = cast(str, arguments.args[2])
         self.assertIn(failing_file, message)
         self.assertNotIn("full-required marker exists", message)
@@ -429,7 +429,7 @@ class MergeGateTypesTests(GateSuitesFixture):
         arguments = notice.call_args
         assert arguments is not None
         tree = self.git(self.checkout, "rev-parse", "HEAD^{tree}")
-        self.assertEqual(arguments.args[:2], ("fixture-showrunner", f"merge-gate-nightly:{tree}"))
+        self.assertEqual(arguments.args[:2], ("fixture-showrunner", f"gate-nightly:{tree}"))
         message = cast(str, arguments.args[2])
         self.assertIn(failing_file, message)
         self.assertIn("This run checks types only. A type failure does not require full test runs.", message)
@@ -635,7 +635,7 @@ class NightlyPushTests(unittest.TestCase):
                             herdr_upkeep.upkeep()
                         sent.assert_not_called()
                         self.assertEqual(notice.call_count, 2)
-                        self.assertEqual(notice.call_args.args[1], f"merge-gate-nightly-unassigned:{record_path.stem}")
+                        self.assertEqual(notice.call_args.args[1], f"gate-nightly-unassigned:{record_path.stem}")
                     if route == "assignment race":
                         def racing_check(command: list[str], **options: object) -> subprocess.CompletedProcess[str]:
                             del options
@@ -731,7 +731,7 @@ class NightlyPushTests(unittest.TestCase):
                 self.assertEqual(alerts.call_count, expected, f"minute {minutes}")
             owner, key, text = cast(tuple[str, str, str], alerts.call_args.args)
             self.assertEqual(owner, "sdlc")
-            self.assertEqual(key, f"merge-gate-nightly-unassigned:{record_path.stem}")
+            self.assertEqual(key, f"gate-nightly-unassigned:{record_path.stem}")
             self.assertIn(f"nightly-assigned --result {record_path.stem} --unit UNIT", text)
             self.assertIn("production/test_staff.py", text)
             alerts.return_value = "could not tell sdlc: offline"
@@ -919,7 +919,7 @@ class NightlyPushTests(unittest.TestCase):
                 sent.assert_called_once()
                 self.assert_not_run_push(cast(list[str], sent.call_args.args[0]), reason)
                 notice.assert_called_once_with(
-                    "sdlc", "merge-gate-nightly-not-run:main",
+                    "sdlc", "gate-nightly-not-run:main",
                     f"The test nightly job gave no result on main. {reason}. Log: journalctl --user -u claude-nightly.service.")
                 self.assertIn("Nightly notice: told sdlc", output.getvalue())
 
@@ -1033,7 +1033,7 @@ class NightlyPushTests(unittest.TestCase):
                 self.assertIs(caught.exception, failure)
                 reason = "fixture placement failed" if isinstance(failure, RuntimeError) else "interrupted by SIGINT"
                 self.assert_not_run_push(cast(list[str], sent.call_args.args[0]), reason)
-                notice.assert_called_once_with("sdlc", "merge-gate-nightly-not-run:main",
+                notice.assert_called_once_with("sdlc", "gate-nightly-not-run:main",
                                                f"The test nightly job gave no result on main. {reason}. Log: journalctl --user -u claude-nightly.service.")
 
     def test_types_only_run_of_another_branch_sends_no_push_and_tells_the_owner(self) -> None:
@@ -1046,7 +1046,7 @@ class NightlyPushTests(unittest.TestCase):
                 if isinstance(run, Exception):
                     with self.assertRaises(RuntimeError):
                         _ = gate.type_check(args, self.root, lambda: "natedev")
-                    notice.assert_called_once_with("sdlc", "merge-gate-nightly-not-run:testcut-p17",
+                    notice.assert_called_once_with("sdlc", "gate-nightly-not-run:testcut-p17",
                                                    "The test nightly job gave no result on testcut-p17. fixture failure. "
                                                    + "Log: journalctl --user -u claude-nightly.service.")
                 else:
@@ -1067,7 +1067,7 @@ class NightlyPushTests(unittest.TestCase):
         self.assertIs(caught.exception, failure)
         reason = "The placement owner's command does not match this gate job"
         self.assert_not_run_push(cast(list[str], sent.call_args.args[0]), reason)
-        notice.assert_called_once_with("sdlc", "merge-gate-nightly-not-run:main",
+        notice.assert_called_once_with("sdlc", "gate-nightly-not-run:main",
                                        f"The test nightly job gave no result on main. {reason}. Log: journalctl --user -u claude-nightly.service.")
 
     def test_types_only_placement_retry_sends_no_notice(self) -> None:

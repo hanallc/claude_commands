@@ -309,7 +309,7 @@ class FinishedNumberedCopyTests(unittest.TestCase):
         free = self.idle_copy(2)
         claim = build_copies.claim_unused_build_folder
 
-        def claim_copy(path: Path) -> AbstractContextManager[None]:
+        def claim_copy(path: Path) -> AbstractContextManager[build_copies.ClaimedBuildFolder]:
             if path == busy:
                 raise build_copies.BuildFolderInUse("copy started after listing")
             return claim(path)
@@ -330,7 +330,7 @@ class FinishedNumberedCopyTests(unittest.TestCase):
         path = self.idle_copy(1)
         claim = build_copies.claim_unused_build_folder
 
-        def claim_after_use(candidate: Path) -> AbstractContextManager[None]:
+        def claim_after_use(candidate: Path) -> AbstractContextManager[build_copies.ClaimedBuildFolder]:
             os.utime(candidate / build_folders.COPY_USE_STAMP, (self.now, self.now))
             return claim(candidate)
 
@@ -343,27 +343,29 @@ class FinishedNumberedCopyTests(unittest.TestCase):
         self.assertTrue(path.is_dir())
         self.assertNotIn('"copy release"', self.records())
 
-    def test_remove_mode_records_a_copy_when_git_prune_fails(self) -> None:
-        failures = (build_copies.CopyGitFailure("git worktree prune timed out"), FileNotFoundError("git is missing"))
-        for number, failure in enumerate(failures, 1):
-            with self.subTest(failure=type(failure).__name__):
-                path = self.idle_copy(number)
-                record = build_folders.numbered_copy_record(path)
-                assert isinstance(record, build_folders.NumberedCopySource)
+    def assert_registration_cleanup_failure_records_copy(self, failure: Exception) -> None:
+        path = self.idle_copy(1)
+        record = build_folders.numbered_copy_record(path)
+        assert isinstance(record, build_folders.NumberedCopySource)
 
-                with mock.patch.object(build_copies, "_git", side_effect=failure) as git:
-                    status, printed = self.run_sweep("remove")
-                git.assert_called_once_with(mock.ANY, "--git-dir", mock.ANY, "worktree", "prune",
-                                            pass_fds=mock.ANY, env=mock.ANY)
-                self.assertEqual(status, 1, printed)
-                self.assertIn(f"removed numbered copy {str(path)!r}\n", printed)
-                kept, = (line for line in printed.splitlines() if line.startswith(f"kept Git entry for {str(path)!r}: "))
-                self.assertIn(str(failure), kept)
-                self.assertFalse(path.exists())
-                self.assertTrue(record.git_directory.is_dir())
-                records = self.records()
-                self.assertIn('"copy release"', records)
-                self.assertIn(str(path), records)
+        with mock.patch.object(build_copies, "_remove_worktree_entry", side_effect=failure) as cleanup:
+            status, printed = self.run_sweep("remove")
+        cleanup.assert_called_once_with(record, mock.ANY, mock.ANY, frozenset())
+        self.assertEqual(status, 1, printed)
+        self.assertFalse(path.exists())
+        self.assertTrue(record.git_directory.is_dir())
+        self.assertIsInstance(build_folders.numbered_copy_record(path), build_folders.NumberedCopyRemovalPending)
+        records = self.records()
+        self.assertIn('"copy release"', records)
+        self.assertIn(str(path), records)
+        self.assertNotIn(f"removed numbered copy {str(path)!r}\n", printed)
+        self.assertIn(f"kept Git entry for {str(path)!r}: {failure}\n", printed)
+
+    def test_remove_mode_records_a_copy_when_git_registration_cleanup_fails(self) -> None:
+        self.assert_registration_cleanup_failure_records_copy(build_copies.CopyGitFailure("Git cleanup failed"))
+
+    def test_remove_mode_records_a_copy_when_git_registration_file_is_missing(self) -> None:
+        self.assert_registration_cleanup_failure_records_copy(FileNotFoundError("Git entry file is missing"))
 
     def test_remove_mode_keeps_a_copy_when_folder_removal_fails(self) -> None:
         path = self.idle_copy(1)

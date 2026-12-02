@@ -70,12 +70,12 @@ def removal_mark(path: Path) -> Path:
     return path.parent / f"{REMOVAL_RECORD_PREFIX}{path.name}{REMOVAL_RECORD_SUFFIX}"
 
 
-def open_busy_mark(mark: Path, *, create: bool, exclusive: bool = False) -> int:
+def open_busy_mark(mark: Path, *, create: bool, exclusive: bool = False, dir_fd: int | None = None) -> int:
     """Return a descriptor for a regular busy mark. The caller closes it."""
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
     if create:
         flags |= os.O_CREAT | (os.O_EXCL if exclusive else 0)
-    descriptor = os.open(mark, flags, 0o600)
+    descriptor = os.open(mark, flags, 0o600) if dir_fd is None else os.open(mark, flags, 0o600, dir_fd=dir_fd)
     try:
         if not stat.S_ISREG(os.fstat(descriptor).st_mode):
             raise OSError(errno.EINVAL, "busy mark must be a regular file", str(mark))
@@ -135,7 +135,8 @@ class _SourceObjectCache(dict[Path, git_files.AlternateEvidence]):
         return super().get(key, default)
 
 
-def _hold_git_source_claims(source: Path, stack: ExitStack) -> tuple[set[int], tuple[Path, ...]]:
+def _hold_git_source_claims(source: Path, stack: ExitStack, *,
+                            hold_git_directory: Callable[[Path], None] | None = None) -> set[int]:
     descriptors = set(stack.enter_context(build_folder_use(source)))
     root = build_root().resolve()
     checked: set[Path] = set()
@@ -152,12 +153,32 @@ def _hold_git_source_claims(source: Path, stack: ExitStack) -> tuple[set[int], t
         try:
             checkout = git_files.locate(source, on_link=hold)
         except git_files.NotACheckout:
-            return descriptors, ()
+            return descriptors
         folders = checkout.common_dir, checkout.git_dir
     descriptors.update(stack.enter_context(build_folder_use(*folders)))
     cache = _SourceObjectCache()
+    if hold_git_directory is not None:
+        for folder in folders:
+            hold_git_directory(folder)
+
+    checked_object_paths: set[Path] = set()
+
+    def hold_object_marks(path: Path, hold_mark: Callable[[Path], None]) -> None:
+        resolved = path.resolve()
+        require_no_removal_mark(resolved)
+        _reject_staged_allocation(resolved)
+        for folder in (resolved, *resolved.parents):
+            if folder in checked_object_paths:
+                break
+            if (folder.parent.name == "worktrees" and (folder.parent.parent / "HEAD").is_file()
+                    or (folder / "HEAD").is_file() and ((folder / "objects").is_dir()
+                                                       or (folder / "commondir").is_file())):
+                hold_mark(folder)
+            checked_object_paths.add(folder)
 
     def hold_object_path(path: Path) -> None:
+        if hold_git_directory is not None:
+            hold_object_marks(path, hold_git_directory)
         # The scan caches each store after it reads the alternates file.
         if cache:
             try:
@@ -173,14 +194,14 @@ def _hold_git_source_claims(source: Path, stack: ExitStack) -> tuple[set[int], t
         time.monotonic() + repository_git_timeout(), hold=hold_object_path)
     if unreadable:
         raise OSError(errno.EIO, f"cannot verify Git object storage: {unreadable}", str(source))
-    return descriptors, folders
+    return descriptors
 
 
 @contextmanager
 def git_source_claims(source: Path) -> Generator[tuple[int, ...]]:
     """Hold the build folders that a Git source uses."""
     with ExitStack() as stack:
-        descriptors, _ = _hold_git_source_claims(source.expanduser().absolute(), stack)
+        descriptors = _hold_git_source_claims(source.expanduser().absolute(), stack)
         yield tuple(sorted(descriptors))
 
 
@@ -198,24 +219,41 @@ def checkout_snapshot_lock(git_dir: Path, *, moving: bool = False, wait: bool = 
 
 
 @contextmanager
+def git_directory_lock(folder: Path, *, exclusive: bool,
+                       checked: AuthorizedRemovalParent | None = None) -> Generator[int]:
+    """Hold the busy mark in this Git directory."""
+    mark = folder / BUSY
+    descriptor = (open_busy_mark(mark, create=True) if checked is None else
+                  open_busy_mark(Path(BUSY), create=True, dir_fd=checked.directory))
+    try:
+        mode = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
+        fcntl.flock(descriptor, mode | fcntl.LOCK_NB)
+        status = mark.lstat() if checked is None else checked.check_entry(BUSY)
+        if not os.path.samestat(os.fstat(descriptor), status):
+            raise BlockingIOError(errno.EWOULDBLOCK, "source busy mark changed", str(mark))
+        yield descriptor
+    finally:
+        os.close(descriptor)
+
+
+@contextmanager
 def linked_source_locks(source: Path) -> Generator[tuple[int, ...]]:
     """Hold the Git source while Git creates a worktree or shared clone."""
     source = source.expanduser().absolute()
     require_no_removal_mark(source.resolve())
+    _reject_staged_allocation(source.resolve())
     with ExitStack() as stack:
-        descriptors, folders = _hold_git_source_claims(source, stack)
-        for folder in dict.fromkeys(folders):
-            mark = folder / BUSY
-            descriptor = open_busy_mark(mark, create=True)
-            _ = stack.callback(os.close, descriptor)
-            fcntl.flock(descriptor, fcntl.LOCK_SH | fcntl.LOCK_NB)
-            descriptors.add(descriptor)
-            require_no_removal_mark(folder)
-            locked, present = os.fstat(descriptor), mark.lstat()
-            if (locked.st_dev, locked.st_ino) != (present.st_dev, present.st_ino):
-                raise BlockingIOError(errno.EWOULDBLOCK, "source busy mark changed", str(mark))
+        marks: dict[Path, int] = {}
+
+        def hold(folder: Path) -> None:
+            if folder not in marks:
+                _reject_staged_allocation(folder)
+                marks[folder] = stack.enter_context(git_directory_lock(folder, exclusive=False))
+                require_no_removal_mark(folder)
+
+        descriptors = _hold_git_source_claims(source, stack, hold_git_directory=hold)
         require_no_removal_mark(source.resolve())
-        yield tuple(sorted(descriptors))
+        yield tuple(sorted(descriptors.union(marks.values())))
 
 
 class FolderPrefixes(Mapping[str, str]):
@@ -2113,9 +2151,9 @@ class FixedFolderRemovalLayout:
         return cls(directory / source.name, rules)
 
     @classmethod
-    def checked(cls, source: Path, parent: AuthorizedRemovalParent) -> FixedFolderRemovalLayout:
+    def checked(cls, source: Path, parent: AuthorizedRemovalParent) -> CheckedFolderRemovalLayout:
         rules = replace(FixedFolderRemovalRules.read(), build=parent.build_root)
-        return cls(parent.canonical(source), rules)
+        return CheckedFolderRemovalLayout(parent.canonical(source), rules, parent)
 
     def check_leases(self, folder: Path, parent: int, entries: Iterable[str], *, original: Path) -> None:
         for name in entries:
@@ -2131,6 +2169,13 @@ class FixedFolderRemovalLayout:
             raise FixedBuildFolderRemovalRefused(self.source)
         if legacy_stage and _HIDDEN_REMOVAL.fullmatch(tree.name) is not None:
             self.check_leases(tree.parent, parent, os.listdir(parent), original=self.source.parent)
+
+
+@dataclass(frozen=True)
+class CheckedFolderRemovalLayout(FixedFolderRemovalLayout):
+    """Use the held parent for mount and lease checks during the scan."""
+
+    authority: AuthorizedRemovalParent
 
 
 def require_no_fixed_build_folders(path: Path, *, include_root: bool = True, dir_fd: int | None = None,
@@ -2265,6 +2310,7 @@ class NumberedCopyRemovalPending:
 
     copy: NumberedCopySource
     registration: NumberedRegistrationRemoval | SavedRegistrationRemoval = NumberedRegistrationRemoval.UNSTAGED
+    checkout_stage: StagedRemoval | None = None
 
 
 @dataclass(frozen=True)
@@ -2472,7 +2518,8 @@ def _validate_numbered_copy_record(path: Path, form: BuildCopy, directory: int,
             raise ValueError("copy Git directory is outside the source repository")
         record = NumberedCopySource(path, source, commit, identity, git_directory,
                                     _recorded_directory(fields, "git"), common, common_identity)
-        return NumberedCopyRemovalPending(record, _numbered_registration_removal(record, fields))
+        stage = StagedRemoval.read(fields)
+        return NumberedCopyRemovalPending(record, _numbered_registration_removal(record, fields), stage)
     current = (os.stat(path.name, dir_fd=directory, follow_symlinks=False) if parent is None
                else parent.check_entry(path.name))
     if identity != CopyDirectoryIdentity.from_stat(current):
@@ -2719,7 +2766,8 @@ def record_numbered_copy_source(path: Path, source: Path, commit: str) -> None:
         fields.update(commit=commit, ready=True)
         _publish_lease(path, directory, fields)
 
-def mark_numbered_copy_removal(copy: NumberedCopySource, *, parent: AuthorizedRemovalParent | None = None) -> None:
+def mark_numbered_copy_removal(copy: NumberedCopySource, *, parent: AuthorizedRemovalParent | None = None,
+                               stage: StagedRemoval | None = None) -> None:
     """Record removal intent while the remover holds the numbered copy lock."""
     path = copy.path
     form = _record_numbered_copy_path(path)
@@ -2730,10 +2778,17 @@ def mark_numbered_copy_removal(copy: NumberedCopySource, *, parent: AuthorizedRe
         _check_removal_sidecars(path, parent)
         directory = parent.directory
         _current_copy_lock(path, directory)
-        if _numbered_copy_record(path, form, directory, parent=parent) != copy:
+        current = _numbered_copy_record(path, form, directory, parent=parent)
+        if isinstance(current, NumberedCopyRemovalPending) and stage is not None:
+            current = current.copy
+        if current != copy:
             raise ValueError(f"{path}: the numbered copy source changed")
         fields = _read_folder_lease(path, directory, authorized=parent)
         _copy_identity_fields(fields, copy)
+        if stage is not None:
+            if (stage.device, stage.inode) != (copy.checkout_identity.device, copy.checkout_identity.inode):
+                raise ValueError(f"{path}: the numbered copy stage identity changed")
+            fields.update(stage.fields())
         fields["removing"] = True
         _publish_lease(path, directory, fields)
 
@@ -4140,8 +4195,9 @@ class StagedRemoval:
     def fields(self) -> dict[str, object]:
         return {"removal_stage": self.name, "copy_device": self.device, "copy_inode": self.inode}
 
-    def recover(self, source: Path, *, parent: AuthorizedRemovalParent | None = None) -> bool:
-        return recover_staged_folder(source, self.name, self.device, self.inode, parent=parent)
+    def recover(self, source: Path, *, parent: AuthorizedRemovalParent | None = None,
+                delete: RemovalTreeAction | None = None) -> bool:
+        return recover_staged_folder(source, self.name, self.device, self.inode, parent=parent, delete=delete)
 
 
 def _staging_identity(info: os.stat_result) -> dict[str, object]:
@@ -4165,7 +4221,7 @@ def _remove_folder(path: Path, parent: AuthorizedRemovalParent, allocated: os.st
         try:
             layout = FixedFolderRemovalLayout.checked(path, parent)
             refusal = hold_child_leases_at(path, directory, leases, layout, wait=wait, held=held,
-                                           repair_access=repair_access, review_root=review_root, authorized=parent)
+                                           repair_access=repair_access, review_root=review_root)
             current = parent.check_entry(path.name)
             _check_removal_sidecars(hidden, parent)
         except (OSError, ValueError):
@@ -4198,7 +4254,7 @@ def _remove_folder(path: Path, parent: AuthorizedRemovalParent, allocated: os.st
                     return False
                 refusal = hold_child_leases_at(
                     hidden, directory, leases, layout, wait=False, held=held, repair_access=repair_access,
-                    review_root=review_root, authorized=parent, legacy_stage=False)
+                    review_root=review_root, legacy_stage=False)
             except (OSError, ValueError):
                 return False
             if isinstance(refusal, RefusedRemovalLease) or parent.protects(renamed):
@@ -4553,9 +4609,10 @@ def hold_child_leases(path: Path, stack: ExitStack, *, rules: FixedFolderRemoval
                       inspect: Callable[[Path, set[str], set[str]], None] | None = None) -> RefusedRemovalLease | None:
     """Check child leases and inspect a folder before a claim."""
     if authorized is not None:
-        layout = FixedFolderRemovalLayout(authorized.canonical(path), replace(rules, build=authorized.build_root))
+        layout = CheckedFolderRemovalLayout(authorized.canonical(path), replace(rules, build=authorized.build_root),
+                                            authorized)
         return hold_child_leases_at(path, authorized.directory, stack, layout,
-                                    wait=wait, check_owners=check_owners, authorized=authorized,
+                                    wait=wait, check_owners=check_owners,
                                     review_root=path.absolute() if review_temporary else None, inspect=inspect)
     parent = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
@@ -4571,10 +4628,10 @@ def hold_child_leases_at(path: Path, parent: int, stack: ExitStack, layout: Fixe
                         probe_fds: list[int] | None = None, held: set[tuple[int, int]] | None = None,
                         repair_access: bool = False, review_root: Path | None = None,
                         inspect: Callable[[Path, set[str], set[str]], None] | None = None,
-                        legacy_stage: bool = True,
-                        authorized: AuthorizedRemovalParent | None = None) -> RefusedRemovalLease | None:
+                        legacy_stage: bool = True) -> RefusedRemovalLease | None:
     """Hold child leases through the open parent. Skip inodes already held."""
     scan_root = path
+    authorized = layout.authority if isinstance(layout, CheckedFolderRemovalLayout) else None
     layout.check_root(path, parent, legacy_stage=legacy_stage)
 
     def visit(path: Path, parent: int, original: Path, *, check_form: bool) -> RefusedRemovalLease | None:
@@ -4755,7 +4812,7 @@ def folder_removal_lease(path: Path, *, children: bool = False, wait: bool = Tru
                               if authorized is None else FixedFolderRemovalLayout.checked(folder, authorized))
                     with suppress(FileNotFoundError):
                         refusal = hold_child_leases_at(folder, directory, stack, layout, wait=wait,
-                                                       probe_fds=child_locks, authorized=authorized)
+                                                       probe_fds=child_locks)
                         lease = refusal if refusal is not None else replace(lease, child_locks=tuple(child_locks))
                     if probe_fds is not None:
                         probe_fds.extend(child_locks)
@@ -5754,23 +5811,25 @@ def _finish_temporary(path: Path, parent: AuthorizedRemovalParent, allocated: os
 
 
 def recover_staged_folder(source: Path, name: str, device: int, inode: int, *,
-                          parent: AuthorizedRemovalParent | None = None) -> bool:
+                          parent: AuthorizedRemovalParent | None = None,
+                          delete: RemovalTreeAction | None = None) -> bool:
     """Resolve the staging folder recorded in the source removal intent."""
     if _HIDDEN_REMOVAL.fullmatch(name) is None or name == source.name:
         return False
     path = source.with_name(name)
     if parent is not None:
-        return _recover_staged_folder(path, parent, wait=False, identity=(device, inode), source=source)
+        return _recover_staged_folder(path, parent, wait=False, identity=(device, inode), source=source, delete=delete)
     with ExitStack() as parents:
         try:
             parent = parents.enter_context(authorized_removal_parent(path))
         except (FileNotFoundError, RemovalTreeChanged, NotADirectoryError):
             return False
-        return _recover_staged_folder(path, parent, wait=False, identity=(device, inode), source=source)
+        return _recover_staged_folder(path, parent, wait=False, identity=(device, inode), source=source, delete=delete)
 
 
 def _recover_staged_folder(path: Path, parent: AuthorizedRemovalParent, *, wait: bool,
-                           identity: tuple[int, int] | None = None, source: Path | None = None) -> bool:
+                           identity: tuple[int, int] | None = None, source: Path | None = None,
+                           delete: RemovalTreeAction | None = None) -> bool:
     """Hold the staging lock through deletion of the matching folder."""
     parent = parent.for_target(path)
     directory = parent.directory
@@ -5804,7 +5863,7 @@ def _recover_staged_folder(path: Path, parent: AuthorizedRemovalParent, *, wait:
                     return False
                 layout = FixedFolderRemovalLayout.checked(source or path, parent)
                 refusal = hold_child_leases_at(path, directory, leases, layout, wait=wait, repair_access=True,
-                                               legacy_stage=source is None, authorized=parent)
+                                               legacy_stage=source is None)
                 if isinstance(refusal, RefusedRemovalLease):
                     return False
         except (OSError, ValueError):
@@ -5812,7 +5871,11 @@ def _recover_staged_folder(path: Path, parent: AuthorizedRemovalParent, *, wait:
         if original is not None:
             try:
                 source_record = source if source is not None else UnrecordedRemovalSource()
-                CheckedRemovalTree(path, parent, original, source=source_record).remove(repair_access=True)
+                tree = CheckedRemovalTree(path, parent, original, source=source_record)
+                if delete is None:
+                    tree.remove(repair_access=True)
+                else:
+                    delete(tree)
             except (FixedBuildFolderRemovalRefused, RemovalTreeChanged, ValueError):
                 return False
         if (_folder_exists(path, directory)

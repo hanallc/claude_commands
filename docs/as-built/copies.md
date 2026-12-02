@@ -149,6 +149,15 @@ It also checks numbered copy source records before it removes a Git source.
 It skips an unregistered folder if the folder's parent is directly under the copies root and contains `.git`.
 This exception applies only if the folder contains none of `.git`, `HEAD`, `objects`, or `commondir`.
 The check inspects these entries without following symbolic links.
+An object store anywhere inside the source keeps the source, even if the store is absent.
+Before deleting a staged source, removal checks each alternate that the scan found absent.
+Each path must still be absent and outside the original source.
+Each existing ancestor must be a real folder.
+If a path fails a check, removal restores the source.
+A retry takes the source, stage and child locks before it scans for borrowers and checks missing alternates.
+If a borrower uses the source, the retry leaves the stage and removal record in place.
+Style lint holds the Git registration until it deletes the linked checkout.
+The stage keeps an incomplete checkout recoverable if Git registration cleanup fails.
 
 `copies.py list` reads numbered copy leases and remote mirror rows.
 It checks the numbered copy lock before it looks for a holder.
@@ -168,8 +177,9 @@ Each completed release writes a `sweep_trim` row with the `copy release` cause a
 A showrunner can also remove a copy whose unit name no active staff row holds, an empty unit name included (List 969).
 When removed staff rows name that unit, only the showrunner that the unit reported to can remove the copy.
 It removes the copy and its Git worktree entry under the claim lock, and it refuses a busy, kept, borrowed or unverified copy.
-It reads the Git link files and runs Git prune through the held directories.
-When the copy folder is gone, it removes only the lock and lease pair, under the free lock.
+It reads the Git link files through the held directories and removes only this copy's Git worktree entry.
+When a saved removal exists, it checks the Git worktree entry and its borrowers before it clears the copy lease.
+When the copy folder is gone without a saved removal, it removes the lock and lease pair under the free lock.
 Before each sidecar unlink, it checks that the requested path still names the held parent.
 The command also accepts a direct test run at `/build/<repo>/<unit>/<short>/test-runs/<name>` or its remaining lock and lease pair.
 It removes the direct test run only when the lease proves that the owner process has ended.
