@@ -4489,41 +4489,54 @@ the_list.fire_scheduled(timedelta(minutes=2))
         _ = path.write_text(path.read_text().replace("\n---\n", f"\nquestions: {field}\n---\n", 1))
 
     def test_close_archives_open_questions_without_requesting_an_answer(self) -> None:
-        item = self.add()
-        status = change_page.DeliveryStatus(self.root / "reviews")
-        request = the_list.PageRequest("ask", "question", "Which check passed?")
-        sent = the_list.ask_question(MORTY.id, item.id, request, status)
-        self.assertEqual(self.command("answer", item.id, "--question", "Q1", "--text", "The page check."),
-                         (0, f"answered {item.id} Q1\n", ""))
-        pending = the_list.PageRequest("next", "question", "Which file changed?")
-        claimed = the_list.ask_question(MORTY.id, item.id, pending, status)
-        asked = the_list.load(MORTY.id, item.id)
-        closed = the_list.close(MORTY.id, item.id, "The report is retired.", source="nate")
-        self.assertEqual(the_list.load(MORTY.id, item.id), closed)
-        self.assertEqual(closed.questions, asked.questions[:1])
-        self.assertEqual(closed.log[-2].what, the_list.QuestionClosed(asked.questions[1]))
-        self.assertEqual(the_list.close(MORTY.id, item.id, closed.closing_words, source="nate"), closed)
-        self.assertEqual(self.command("answer", item.id, "--question", "Q2", "--text", "The report."),
-                         (1, "", "the_list: Unknown question id.\n"))
-        self.assertIsInstance(the_list.ask_question(MORTY.id, item.id, pending, status),
-                              change_page.NoMessageDelivery)
-        with self.assertRaisesRegex(question_record.AnswerRefused, "This item is Closed"):
-            _ = the_list.ask_question(MORTY.id, item.id, replace(pending, request="unsaved"), status)
-        assert isinstance(sent, change_page.MessageDelivery) and isinstance(claimed, change_page.PageQuestionSend)
-        with patch.object(change_page, "send_question") as send:
-            list_page.deliver(list_page.ListQuestionDelivery(sent, status))
-            change_page.deliver(claimed, status)
-            path = status.path(claimed.page, claimed.row)
-            closed_attempt = change_page.read_question_attempt(path)
-            self.assertIs(closed_attempt.state, delivery_state.QuestionSendState.UNKNOWN)
-            self.assertIsInstance(closed_attempt.owner, delivery_state.NoQuestionSendOwner)
-            self.assertEqual(closed_attempt.error, "")
-            change_page.recover_page_question(status, path, closed_attempt)
-            send.assert_not_called()
-        _ = the_list.reopen(MORTY.id, item.id, source="nate")
-        _ = the_list.ask_question(MORTY.id, item.id, replace(pending, request="new"), status)
-        self.assertEqual([question.question_id for question in the_list.load(MORTY.id, item.id).questions],
-                         ["Q1", "Q3"])
+        for works in (False, True):
+            with self.subTest(works=works):
+                changes: the_list.ItemChanges = {"item_type": the_list.ItemType.BUG} if works else {}
+                item = self.add(changes=changes)
+                status = change_page.DeliveryStatus(self.root / "reviews")
+                request = the_list.PageRequest("ask", "question", "Which check passed?")
+                sent = the_list.ask_question(MORTY.id, item.id, request, status)
+                self.assertEqual(self.command("answer", item.id, "--question", "Q1", "--text", "The page check."),
+                                 (0, f"answered {item.id} Q1\n", ""))
+                pending = the_list.PageRequest("next", "question", "Which file changed?")
+                claimed = the_list.ask_question(MORTY.id, item.id, pending, status)
+                asked = the_list.load(MORTY.id, item.id)
+                if works:
+                    closed = the_list.check_report(MORTY.id, item.id, the_list.ReportVerdict.WORKS, "",
+                                                   request="works", revision=asked.repair_revision)
+                else:
+                    closed = the_list.close(MORTY.id, item.id, "The report is retired.", source="nate")
+                self.assertIs(closed.state, the_list.ItemState.CLOSED)
+                self.assertEqual(the_list.load(MORTY.id, item.id), closed)
+                self.assertEqual(closed.questions, asked.questions[:1])
+                archived = the_list.QuestionClosed(asked.questions[1])
+                if works:
+                    self.assertEqual([entry.what for entry in closed.log[len(asked.log):]
+                                      if isinstance(entry.what, the_list.QuestionClosed)], [archived])
+                else:
+                    self.assertEqual(closed.log[-2].what, archived)
+                    self.assertEqual(the_list.close(MORTY.id, item.id, closed.closing_words, source="nate"), closed)
+                self.assertEqual(self.command("answer", item.id, "--question", "Q2", "--text", "The report."),
+                                 (1, "", "the_list: Unknown question id.\n"))
+                self.assertIsInstance(the_list.ask_question(MORTY.id, item.id, pending, status),
+                                      change_page.NoMessageDelivery)
+                with self.assertRaisesRegex(question_record.AnswerRefused, "This item is Closed"):
+                    _ = the_list.ask_question(MORTY.id, item.id, replace(pending, request="unsaved"), status)
+                assert isinstance(sent, change_page.MessageDelivery) and isinstance(claimed, change_page.PageQuestionSend)
+                with patch.object(change_page, "send_question") as send:
+                    list_page.deliver(list_page.ListQuestionDelivery(sent, status))
+                    change_page.deliver(claimed, status)
+                    path = status.path(claimed.page, claimed.row)
+                    closed_attempt = change_page.read_question_attempt(path)
+                    self.assertIs(closed_attempt.state, delivery_state.QuestionSendState.UNKNOWN)
+                    self.assertIsInstance(closed_attempt.owner, delivery_state.NoQuestionSendOwner)
+                    self.assertEqual(closed_attempt.error, "")
+                    change_page.recover_page_question(status, path, closed_attempt)
+                    send.assert_not_called()
+                _ = the_list.reopen(MORTY.id, item.id, source="nate")
+                _ = the_list.ask_question(MORTY.id, item.id, replace(pending, request="new"), status)
+                self.assertEqual([question.question_id for question in the_list.load(MORTY.id, item.id).questions],
+                                 ["Q1", "Q3"])
 
     def test_close_stops_question_retries_and_keeps_confirmed_acceptance(self) -> None:
         status = change_page.DeliveryStatus(self.root / "reviews")
