@@ -579,6 +579,8 @@ class ConversationPauseTests(ConversationPauseFixture):
         first = self.run_prompt(prompt)
         self.assertEqual((first.returncode, first.stdout, first.stderr), (0, "", ""))
         self.assertFalse((self.escalate_root / "typed").exists())
+        # Each detached call appends when it runs; wait for the first before the second hook starts.
+        self.assertEqual([call[2] for call in self.activity_calls(1)], ["ScriptPrompt"])
         second = self.run_prompt(prompt)
         self.assertEqual((second.returncode, second.stderr), (0, ""))
         self.assertTrue((self.escalate_root / "typed").exists())
