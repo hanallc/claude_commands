@@ -8,7 +8,7 @@ except FileNotFoundError:
     pass
 
 from array import array
-from collections.abc import Generator, Mapping
+from collections.abc import Generator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from enum import Enum
@@ -312,18 +312,24 @@ class ProcessIdentity:
     state: str
 
 
-def process_identity(pid: int, proc_root: Path) -> ProcessIdentity:
-    fields = process_stat.process_fields(pid, proc_root)
-    status = (proc_root / str(pid) / 'status').read_text()
+def process_real_uid(process: Path) -> int:
+    status = (process / 'status').read_text()
     uid = re.search(r'^Uid:\s+(\d+)\b', status, re.MULTILINE)
     if uid is None:
         raise ValueError('process real UID is unavailable')
-    return ProcessIdentity(int(uid[1]), int(fields[1]), int(fields[2]), int(fields[19]), fields[0])
+    return int(uid[1])
+
+
+def read_process_identity(pid: int, proc_root: Path, uid: int) -> ProcessIdentity:
+    fields = process_stat.process_fields(pid, proc_root)
+    return ProcessIdentity(uid, int(fields[1]), int(fields[2]), int(fields[19]), fields[0])
 
 
 def select_slot_processes(mirror: Path, proc_root: Path = PROC_ROOT, *,
-                          require_boot_identity: bool = False) -> SlotProcessSelection:
+                          require_boot_identity: bool = False,
+                          include_open_files: bool = False) -> SlotProcessSelection:
     """Read each ownership source independently before deciding uncertainty."""
+    identities = check_open_checkout_files(mirror, proc_root) if include_open_files else {}
     lease = read_slot_run(mirror / '.linux-run.json')
     if not isinstance(lease, UnmarkedSlot):
         current_boot = boot_identity(proc_root) if 'boot_id' in lease or require_boot_identity else ''
@@ -335,16 +341,18 @@ def select_slot_processes(mirror: Path, proc_root: Path = PROC_ROOT, *,
     root = mirror.resolve()
     own_pid = os.getpid()
     own_uid = os.getuid()
-    identities: dict[int, ProcessIdentity] = {}
-    for process in proc_root.glob('[0-9]*'):
-        pid = int(process.name)
-        try:
-            identities[pid] = process_identity(pid, proc_root)
-        except (FileNotFoundError, ProcessLookupError):
-            continue
-        except PermissionError:
-            if not isinstance(lease, UnmarkedSlot):
-                uncertain.add(pid)
+    if not include_open_files:
+        for process in proc_root.iterdir():
+            if not process.name.isdecimal():
+                continue
+            pid = int(process.name)
+            try:
+                identities[pid] = read_process_identity(pid, proc_root, process_real_uid(process))
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+            except PermissionError:
+                if not isinstance(lease, UnmarkedSlot):
+                    uncertain.add(pid)
     # The checking process and its ancestors cannot be leftovers of a lost run.
     checking_chain: set[int] = set()
     ancestor = own_pid
@@ -401,7 +409,7 @@ def select_slot_processes(mirror: Path, proc_root: Path = PROC_ROOT, *,
         except (PermissionError, FileNotFoundError, ProcessLookupError):
             denied = True
         if denied and pid not in selected and not isinstance(lease, UnmarkedSlot):
-            # Confirm that missing evidence does not belong to an exited process.
+            # Check if the process ended before the read.
             try:
                 if process_stat.process_fields(pid, proc_root)[0] in ('Z', 'X'):
                     continue
@@ -422,9 +430,11 @@ def select_slot_processes(mirror: Path, proc_root: Path = PROC_ROOT, *,
 
 
 def slot_processes(mirror: Path, proc_root: Path = PROC_ROOT, *,
-                   require_boot_identity: bool = False) -> tuple[int, ...]:
+                   require_boot_identity: bool = False,
+                   include_open_files: bool = False) -> tuple[int, ...]:
     """Return only confirmed processes, or refuse uncertain cleanup."""
-    selection = select_slot_processes(mirror, proc_root, require_boot_identity=require_boot_identity)
+    selection = select_slot_processes(mirror, proc_root, require_boot_identity=require_boot_identity,
+                                      include_open_files=include_open_files)
     if selection.unresolved:
         raise SlotProcessesUnresolved('slot process ownership remains unresolved')
     if not selection.pids:
@@ -432,47 +442,65 @@ def slot_processes(mirror: Path, proc_root: Path = PROC_ROOT, *,
     return selection.pids
 
 
-def check_open_checkout_files(checkout: Path, proc_root: Path) -> None:
-    """Refuse clearance if a process has an open checkout file or its inventory is incomplete."""
+def check_process_open_files(descriptors: Sequence[Path], checkout: Path) -> None:
+    for fd in descriptors:
+        try:
+            target = Path(os.readlink(fd).removesuffix(' (deleted)'))
+        except FileNotFoundError:
+            continue
+        if target.is_absolute() and target.is_relative_to(checkout):
+            raise SlotProcessesUnresolved('a process has a checkout file open')
+
+
+def check_open_checkout_files(checkout: Path, proc_root: Path) -> dict[int, ProcessIdentity]:
+    """Check open files and return the identities of readable live processes."""
     root = checkout.resolve()
-    own_uid = os.getuid()
+    identities: dict[int, ProcessIdentity] = {}
+    skipped = 0
     for process in proc_root.iterdir():
         if not process.name.isdecimal():
             continue
         try:
-            identity = process_identity(int(process.name), proc_root)
-            if identity.real_uid != own_uid or identity.state in ('Z', 'X'):
+            try:
+                descriptors = tuple((process / 'fd').iterdir())
+                uid = process_real_uid(process)
+            except PermissionError:
+                skipped += 1
                 continue
-            for fd in (process / 'fd').iterdir():
-                try:
-                    target = Path(os.readlink(fd).removesuffix(' (deleted)'))
-                except (FileNotFoundError, ProcessLookupError):
-                    try:
-                        _ = fd.lstat()
-                    except (FileNotFoundError, ProcessLookupError):
-                        continue
-                    raise SlotProcessesUnresolved(f'process {process.name} has an unreadable file descriptor') from None
-                if target.is_absolute() and target.is_relative_to(root):
-                    raise SlotProcessesUnresolved('a process has a checkout file open')
-        except (FileNotFoundError, ProcessLookupError) as error:
+            pid = int(process.name)
+            identity = read_process_identity(pid, proc_root, uid)
+            if identity.state in ('Z', 'X'):
+                continue
+            try:
+                check_process_open_files(descriptors, root)
+            except PermissionError:
+                skipped += 1
+                continue
+        except ProcessLookupError:
+            skipped += 1
+            continue
+        except FileNotFoundError as error:
             try:
                 _ = process.stat()
             except (FileNotFoundError, ProcessLookupError):
+                skipped += 1
                 continue
             raise SlotProcessesUnresolved(f'process {process.name} has an incomplete file inventory') from error
+        identities[pid] = identity
+    print(f'Linux clearance scan skipped {skipped} processes', file=sys.stderr)
+    return identities
 
 
 def print_slot_processes(mirror: Path, *, require_boot_identity: bool = False, include_open_files: bool = False) -> int:
-    """Refuse an uncertain external selection without a traceback or kill list."""
+    """Report the result of the external selection."""
     try:
-        if include_open_files:
-            check_open_checkout_files(mirror, PROC_ROOT)
-        pids = slot_processes(mirror, PROC_ROOT, require_boot_identity=require_boot_identity)
+        pids = slot_processes(mirror, PROC_ROOT, require_boot_identity=require_boot_identity,
+                              include_open_files=include_open_files)
     except SlotProcessesUnresolved as error:
         if include_open_files:
             print(error, file=sys.stderr)
         return SLOT_PROCESSES_UNRESOLVED
-    except (OSError, ValueError) as error:
+    except (OSError, ValueError, IndexError) as error:
         if include_open_files:
             print(error, file=sys.stderr)
         return 1

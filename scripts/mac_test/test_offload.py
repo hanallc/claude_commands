@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 
-from collections.abc import Callable, Generator, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from datetime import datetime, timedelta, timezone
+import errno
 import fcntl
 import json
 import os
@@ -35,7 +36,7 @@ from scripts.lint.memory_test_support import (UNREACHABLE_WAIT_FIXTURE, UNREACHA
                                               write_config_fixture,
                                               write_config_fault, commit_config_fixture)
 
-from scripts.mac_test import (claim_state, eligibility, fix_return, floor_claims, mac_queue_run, mac_queue_worker,
+from scripts.mac_test import (claim_state, eligibility, fix_return, floor_claims, linux_runner, mac_queue_run, mac_queue_worker,
                                mac_test, nextest_log, offload)
 from scripts.build_queue import admission_client, admission_protocol as wire, placement, queue_snapshot
 from scripts.build_queue.admission_test_support import AdmissionFixture, caller_admission
@@ -1455,6 +1456,76 @@ class FixedFolderRouteTests(unittest.TestCase):
         self.assertFalse(marker.exists())
         self.assertEqual(warm.read_text(), "build output")
 
+    def test_linux_clearance_checks_readable_processes(self) -> None:
+        self.checkout.mkdir(parents=True)
+        proc = self.root / "proc"
+        process = proc / "200"
+        descriptors = process / "fd"
+        descriptors.mkdir(parents=True)
+        boot = proc / "sys/kernel/random/boot_id"
+        boot.parent.mkdir(parents=True)
+        _ = boot.write_text("fixture-boot\n")
+        marker = self.checkout / ".linux-run.json"
+        fd = descriptors / "4"
+        fd.symlink_to(self.checkout / "output")
+        owner = os.getuid()
+        read_text = Path.read_text
+        read_dir = Path.iterdir
+        read_link = os.readlink
+        for uid, unreadable, error_code, expected, detail in (
+            (owner, "fd", errno.EACCES, 0, "Linux clearance scan skipped 1 processes"),
+            (owner + 1, "fd", errno.EPERM, 0, "Linux clearance scan skipped 1 processes"),
+            (owner, "status", errno.EPERM, 0, "Linux clearance scan skipped 1 processes"),
+            (owner + 1, "status", errno.EACCES, 0, "Linux clearance scan skipped 1 processes"),
+            (owner, "fd", errno.ESRCH, 0, "Linux clearance scan skipped 1 processes"),
+            (owner, "fd", errno.ENOENT, 0, "Linux clearance scan skipped 1 processes"),
+            (owner, "link", errno.ENOENT, 0, "Linux clearance scan skipped 0 processes"),
+            (owner + 1, "", 0, linux_runner.SLOT_PROCESSES_UNRESOLVED, "a process has a checkout file open"),
+            (owner, "fd", errno.EIO, 1, os.strerror(errno.EIO)),
+            (owner, "proc", errno.EACCES, 1, os.strerror(errno.EACCES)),
+        ):
+            with self.subTest(uid=uid, unreadable=unreadable, error_code=error_code):
+                fields = ["S", "1", "200", *(["0"] * 16), "230"]
+                _ = (process / "stat").write_text("200 (fixture) " + " ".join(fields) + "\n")
+                _ = marker.write_text(json.dumps({"pid": 100, "process_group": 100, "start_time": 189,
+                                                  "token": "old", "boot_id": "fixture-boot"}))
+                _ = (process / "status").write_text(f"Uid:\t{uid}\t{uid}\t{uid}\t{uid}\n")
+                _ = (process / "cmdline").write_bytes(b"fixture\0")
+                _ = (process / "environ").write_bytes(b"")
+                cwd = process / "cwd"
+                if not cwd.is_symlink():
+                    cwd.symlink_to(self.root)
+
+                def read(path: Path) -> str:
+                    if unreadable == "status" and path == process / "status":
+                        raise OSError(error_code, os.strerror(error_code), path)
+                    return read_text(path)
+
+                def iterdir(path: Path) -> Iterator[Path]:
+                    if (unreadable == "fd" and path == descriptors) or (unreadable == "proc" and path == proc):
+                        if error_code == errno.ENOENT:
+                            shutil.rmtree(process)
+                        raise OSError(error_code, os.strerror(error_code), path)
+                    return read_dir(path)
+
+                def readlink(path: Path) -> str:
+                    if unreadable == "link" and path == fd:
+                        raise OSError(error_code, os.strerror(error_code), path)
+                    return read_link(path)
+
+                with (mock.patch.object(Path, "read_text", read),
+                      mock.patch.object(Path, "iterdir", iterdir),
+                      mock.patch.object(os, "readlink", readlink),
+                      mock.patch.object(linux_runner, "PROC_ROOT", proc),
+                      redirect_stderr(io.StringIO()) as diagnostics):
+                    self.assertEqual(linux_runner.print_slot_processes(
+                        self.checkout, include_open_files=True), expected, diagnostics.getvalue())
+                self.assertIn(detail, diagnostics.getvalue())
+                self.assertEqual(marker.exists(), expected != 0)
+                if not process.exists():
+                    descriptors.mkdir(parents=True)
+                    fd.symlink_to(self.checkout / "output")
+
     def test_stale_fixed_folder_keeps_a_checkout_with_an_open_file(self) -> None:
         _ = self.enterContext(mock.patch.object(offload, "HOST_PLATFORM", "darwin"))
         write_mac_target_registry(self.root, "mac_test.conf")
@@ -2314,6 +2385,7 @@ exec(compile(program, "<fixture fence>", "exec"))
         self.assertFalse(build_folders.copy_keep_file(checkout).exists())
 
     def test_fixed_mac_offload_reuses_the_target_after_the_holder_dies(self) -> None:
+        self.environment["CLAUDE_SESSION_NAME"] = "fixture offload recovery"
         _ = write_config_fixture(self.root / "build_folders.conf", "forms.build.mac=per-repository\n")
         fixed = self.build_root / "hana/mac/target"
         fixed.mkdir(parents=True)
@@ -2334,7 +2406,7 @@ exec(compile(program, "<fixture fence>", "exec"))
         interrupted = self.process_command()
         self.assertEqual(interrupted.returncode, os.EX_TEMPFAIL, interrupted.stdout)
         self.assertEqual(self.events_for("rsync"), [])
-        self.assertTrue(marker.is_file())
+        self.assertTrue(marker.is_file(), interrupted.stdout + interrupted.stderr)
         claim = claim_state.read_run(self.claim_file)
         assert not isinstance(claim, claim_state.NoRun)
         self.assertTrue(claim_state.claim_owner_ended(claim))
@@ -2925,6 +2997,7 @@ select.select([], [], [], 2)
         self.assertEqual(self.events(), [])
 
     def test_copy_failure_releases_claim(self) -> None:
+        self.environment["CLAUDE_SESSION_NAME"] = "fixture offload copy"
         self.config["mirror_busy_backoff_s"] = "120"
         self.sync_config()
         self.fixture["rsync_status"] = 23

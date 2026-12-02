@@ -350,7 +350,7 @@ class LinuxProcessTests(unittest.TestCase):
         self.assertTrue(marker.is_file())
         handle.unlink()
         handle.symlink_to(self.mirror.with_name("10") / "artifact")
-        linux_runner.check_open_checkout_files(self.mirror, self.proc)
+        _ = linux_runner.check_open_checkout_files(self.mirror, self.proc)
         with mock.patch.object(linux_runner, "PROC_ROOT", self.proc):
             self.assertEqual(linux_runner.print_slot_processes(self.mirror, include_open_files=True), 0)
         self.assertFalse(marker.exists())
@@ -402,9 +402,11 @@ class LinuxProcessTests(unittest.TestCase):
             return fields(pid, self.proc)
 
         def private_processes(mirror: Path, proc_root: Path = linux_runner.PROC_ROOT, *,
-                              require_boot_identity: bool = False) -> tuple[int, ...]:
+                              require_boot_identity: bool = False,
+                              include_open_files: bool = False) -> tuple[int, ...]:
             _ = proc_root
-            return processes(mirror, self.proc, require_boot_identity=require_boot_identity)
+            return processes(mirror, self.proc, require_boot_identity=require_boot_identity,
+                             include_open_files=include_open_files)
 
         _ = self.enterContext(mock.patch.object(process_stat, "process_fields", side_effect=private_fields))
         _ = self.enterContext(mock.patch.object(linux_runner, "slot_processes", side_effect=private_processes))

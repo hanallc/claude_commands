@@ -14,6 +14,7 @@ import socket
 import os
 import runpy
 import select
+import shlex
 import signal
 import subprocess
 import sys
@@ -3272,13 +3273,15 @@ fi
 
         def shell(arguments: list[str], **options: object) -> subprocess.CompletedProcess[str]:
             self.assertEqual((arguments[0], arguments[-2]), ("ssh", "claim-mac"))
-            if "dispatch_mac_id=" not in arguments[-1]:
-                return self.run_private_shell(arguments[-1], self.root)
-            _, script, limit, _, target = arguments[-1].rsplit(" ", 4)
-            self.assertEqual(target, "mac")
-            self.assertNotIn("kill ", bytes.fromhex(script).decode())
-            self.assertEqual(float(limit), options["timeout"])
-            return self.run_private_shell(arguments[-1], self.root)
+            command = arguments[-1]
+            if "dispatch_mac_id=" in command:
+                _, _, _, fence, _, script, limit, machine = shlex.split(command)
+                self.assertTrue(Path(bytes.fromhex(fence).decode()).is_relative_to(
+                    Path(".local/state/mac-test/dispatch-fences")))
+                self.assertEqual(machine, self.machine_id)
+                self.assertNotIn("kill ", bytes.fromhex(script).decode())
+                self.assertEqual(float(limit), options["timeout"])
+            return self.run_private_shell(command, self.root)
 
         with mock.patch.object(copies, "remote_registry", return_value=self.root / "mirror-registry"), \
              mock.patch.dict(os.environ, {"PATH": f"{self.root}:{os.environ['PATH']}"}), \

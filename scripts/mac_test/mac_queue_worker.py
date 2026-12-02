@@ -119,7 +119,11 @@ def hold_offload_folder(machine: str, repository_request: str, unit: str, state:
         if sys.stdin.read(1) != "\n":
             return 1
         with retire_fixed_offload_fence(fence):
-            check_fixed_folder_clearance(checkout)
+            try:
+                check_fixed_folder_clearance(checkout)
+            except BlockingIOError as error:
+                print(f"mac queue: {error}", file=sys.stderr, flush=True)
+                raise
             marker.unlink()
             sync_folder(marker.parent)
             record.unlink()

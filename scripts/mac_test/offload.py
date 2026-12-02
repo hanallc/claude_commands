@@ -3532,7 +3532,17 @@ def capture_fixed_folder_scan(command: list[str]) -> CommandOutput:
     with process_supervisor.launch(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=False,
                                   pass_fds=build_folders.held_build_folder_descriptors()) as scan:
         output, errors = scan.communicate(timeout=timeout)
-        return CommandOutput(scan.wait(0), output.decode(errors="replace"), errors.decode(errors="replace"))
+        status = scan.wait(0)
+    diagnostics = errors.decode(errors="replace")
+    if HOST_PLATFORM == "linux":
+        remaining: list[str] = []
+        for line in diagnostics.splitlines(keepends=True):
+            if re.fullmatch(r"Linux clearance scan skipped [0-9]+ processes\n", line):
+                print(line, end="", file=sys.stderr, flush=True)
+            else:
+                remaining.append(line)
+        diagnostics = "".join(remaining)
+    return CommandOutput(status, output.decode(errors="replace"), diagnostics)
 
 
 def fixed_folder_selector_script(checkout: Path, *, include_open_files: bool) -> str:
@@ -3612,7 +3622,8 @@ def recover_fixed_offload_folder(record: SavedOffloadFolder, checks: str, *,
             _ = locks.enter_context(retire_fixed_offload_fence(fence))
         output = "leftovers=0\nrc=0\n"
         if isinstance(lease, build_folders.HeldFixedFolderCleanup):
-            selector = fixed_folder_selector_script(folder.path, include_open_files=isinstance(recovery, ReclaimIdleFixedFolder))
+            selector = fixed_folder_selector_script(
+                folder.path, include_open_files=isinstance(recovery, ReclaimIdleFixedFolder))
             command = ["sh", "-c", selector + "\n" + checks]
             if isinstance(recovery, ReclaimIdleFixedFolder):
                 try:
