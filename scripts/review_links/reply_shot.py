@@ -2,7 +2,7 @@
 
 Usage: reply_shot.py <markdown file> <columns> <png>
 A resumed transcript holds the reply, so no model call happens.
-The shot ends at the first blank band below the reply, so the Images page shows text at a readable size.
+The shot ends at the first blank band below the reply, so the Mockups page shows text at a readable size.
 """
 from __future__ import annotations
 

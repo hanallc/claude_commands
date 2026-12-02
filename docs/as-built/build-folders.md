@@ -274,6 +274,11 @@ The kernel lock determines when the copy is free.
 The owner passes the lock descriptor to children.
 The last holder releases the lock when it closes the descriptor.
 
+A copy folder can be gone while its lock and lease files stay, for example after a hand removal or a killed maker.
+That pair uses no Git objects, so the borrower scan skips it when its lock is free and the lease marks no removal.
+A pair whose lock is held stays an unreadable record, because a maker can be creating the copy.
+A lease marked `removing` stays a pending removal record, because its Git directory can remain.
+
 The Nix environment check uses the lease to verify the numbered copy's `.envrc` against the recorded commit in a trusted source. Style lint passes its copy lease to the verifier. Legacy temporary cleanup excludes these folders and their lock and lease files.
 
 The Hana AWS guest fetches verified bundles into its main checkout at `~/rust/hana`.
@@ -282,6 +287,36 @@ Each copy keeps its Cargo output under `target`.
 The guest keeps the shell cache under `~/build/hana/main/shells` and holds the main output lock during use.
 
 `lint/sweep.py --unused-folders` uses each folder's `.lint-sweep-used` stamp. The cutoff is two days. The sweep checks the stamp again under the folder lock. It keeps unstamped folders, folders in use, and CI folders. It lists eligible folders and keeps unit and repository parents. The nightly gate invokes the sweep.
+The sweep lists folders with `build_folders.form_folders`. It skips links, root exceptions, protected names and `old-*` folders.
+The sweep lists worktree output `<build root>/<repo>/<unit>/<short name>` at once, with no cutoff, when `~/worktrees/<repo>` exists and `~/worktrees/<repo>/<unit>/<short name>` does not.
+A worktree that exists keeps its output, because the next phase of the unit builds there.
+A finished folder goes through the same guarded check as `sweep.py --target-dir`: `sweep.assess_whole_folder`.
+The removal guard must accept the path. The sweep takes the folder locks without a wait and keeps the folder in these cases:
+
+1. The folder or a child holds a build folder lease.
+2. A process holds a Cargo lock of a build tree in the folder. `/proc/locks` hides a holder in another process namespace, so the sweep tries each lock.
+3. A process runs from, works in or maps a file in the folder. One `/proc` scan serves all finished folders.
+4. A build hold, a Mac claim or a live temporary entry uses the folder.
+
+Without `--dry-run`, the sweep writes each free finished folder to a removal list with the reason `finished build folder` and a fingerprint.
+`removal.mode` in `config/build_folders.conf` sets what happens next. The default `report` removes nothing.
+With `remove`, the sweep applies the published list through `removal_guard.remove_list`. The published list is the record, and it exists before the first removal.
+Each removal checks the guard, the locks and the use again, and keeps a folder used after the assessment. The build log records each removal with the cause `finished worktree`.
+`scripts/lint/test_sweep_finished.py` proves both modes in bubblewrap with private `/build` and home folders.
+
+The same sweep lists finished worktrees. It applies the rule of `make_worktree.sh`,
+`finished_worktrees.finished_unit_worktrees`, to each staff unit folder `~/worktrees/<repo>/<unit>`.
+A worktree is finished when all of these are true:
+
+1. It is not a unit home in staff, and it belongs to the unit.
+2. HEAD is on `origin/main`, and the worktree is clean, untracked files included.
+3. No process has its working folder in it.
+4. The sweep only: a commit was made in it. Its HEAD reflog has a commit, cherry-pick, revert, rebase pick or merge commit.
+   This keeps a worktree that a unit made for its next work, also after a fast-forward to main.
+
+Report mode lists each finished worktree with the reason `finished worktree` and removes nothing.
+Remove mode checks each one again and runs `git worktree remove`, which refuses a changed worktree. It keeps the branch.
+The build log records each removal with the cause `finished worktree`. The next sweep then finds the worktree's build output finished.
 
 Use `build_copies.unused_build_folders` to list free numbered copies.
 The inventory also lists gone unit folders when all their numbered copies are free and the unit folder holds no other file.
@@ -393,6 +428,7 @@ A test run keeps its run folder in the process as well as in `DEVTOOLS_TEST_RUN_
 When `CONF_DIR` names a fixture, `build_root()` refuses a root that holds the run folder and keeps the repository value of `roots.build`.
 That root is the live build root (List 431). A private fixture root that holds a run folder stays usable.
 The refusal is `LiveBuildRootInTest`. Give the fixture a private build root.
+A claim or removal check of a path outside the root does not use the root, so it gets no refusal. A test socket folder under `roots.system` is such a path (List 431 base red on natedev).
 The AWS gate box runs its suites under `roots.gate` (`/dev/shm`), because its root disk makes the suites wait (bob, List 542 choice c).
 The gate keeps the folders and recovery records of earlier runs.
 The next process’s first socket allocation sweeps unlocked entries in `test-sockets` (`scripts/lib/socket_test_support.py`, `socket_parent`).

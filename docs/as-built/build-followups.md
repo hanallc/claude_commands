@@ -175,7 +175,7 @@ The snapshot stamps `measured_at` after the walk and the root filesystem usage r
 
 `filesystem.filesystem_usage(path)` is a frozen `FilesystemUsage(used, free, total, device, device_name)` from `os.statvfs` and `os.stat`: used is `(f_blocks - f_bfree) * f_frsize`, free is `f_bavail * f_frsize`, the numbers `df -B1 /` prints as Used and Avail; total is `f_blocks * f_frsize`, and the device is the path's `st_dev` as `major:minor` with its block name. `disk.py` and `sample.py` both import it from `filesystem.py`, which imports neither `sweep` nor `record`.
 
-`read_floor() -> int | None` reads lint.conf (`LINT_CONFIG_FILE`, else `~/.claude/config/lint.conf`) through `scripts/lib/conf.py`, and takes `sweep_free_floor_gib.<host>`, else `sweep_free_floor_gib`, through `sweep.floor_bytes`, with the host from `socket.gethostname()` as the sweep reads it.
+`read_floor() -> int | None` reads lint.conf (`conf.path("lint")`, so `CONF_DIR` selects a test folder) through `scripts/lib/conf.py`, and takes `sweep_free_floor_gib.<host>`, else `sweep_free_floor_gib`, through `sweep.floor_bytes`, with the host from `socket.gethostname()` as the sweep reads it.
 
 **Rendering.** `disk_section()` takes no connection and no day. `disk.read_snapshot()` returns the parsed `disk.json`, or None when it is missing or not JSON; None leaves the section out (the Mac, or before the job's first run). Otherwise:
 
@@ -261,7 +261,19 @@ The free label is `free` alone when the floor is None. `sync_time` adds the date
   )
   ```
 - In a worktree, `./scripts/buildlog/buildlog` execs the live `~/.claude` CLI; render the worktree's report with `scripts/lib/py scripts/buildlog/cli.py report <day>`.
-- `test_report.py` has no `sys.path` setup and runs only under `~/.claude/scripts/lib/py -m unittest discover -s scripts/buildlog -p 'test_*.py'`.
+- Run the Buildlog suite through the queue from the repository root.
+
+  ```sh
+  (
+    set --
+    for file in scripts/buildlog/test_*.py; do
+      set -- "$@" --module "${file#scripts/}"
+    done
+    ~/.claude/scripts/lib/py ~/.claude/scripts/copies/copies.py run \
+      --repo "$PWD" --commit HEAD --apply-uncommitted "$PWD" -- \
+      scripts/lib/py scripts/production/gate.py --tests-only "$@"
+  )
+  ```
 - `disk.py` imports `scripts.lint.sweep` by package name and changes no `sys.path`.
 - `basedpyright scripts/buildlog` exits 0 when clean. Its summary reads `0 errors, 0 warnings, 0 notes`.
 
