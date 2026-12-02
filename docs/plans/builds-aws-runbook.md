@@ -47,6 +47,18 @@ It preserves the scaler profile and unrelated profiles.
 Enter retains a stored value during replacement.
 A process without a terminal cannot decrypt through this helper.
 
+To export CloudTrail event history, run the dry run first at your terminal.
+
+```sh
+python3 scripts/aws_target/deploy.py cloudtrail-export --dry-run
+python3 scripts/aws_target/deploy.py cloudtrail-export
+```
+
+The dry run checks the encrypted file and the terminal without an AWS call or a passphrase prompt.
+The export prompts once and reads the last 90 days in the configured gate regions and the account region.
+The command writes `cloudtrail/summary.tsv` under the AWS target state directory.
+The file contains counts by region, username, event source, and event name.
+
 Deployment uses the encrypted administrator key for resource changes and quota requests.
 Gate services use the private scaler profile from `credentials_profile` in `aws_target.conf`.
 `credential_file` in `cloud_gate.conf` supplies the default private file path.

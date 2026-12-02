@@ -1648,6 +1648,37 @@ process.stdout.write($("leftover-rows").innerHTML);
             (row,) = (cast(memory_feed.RunRow, row) for row in page["walk"] if row.get("guest_unconfirmed"))
             self.assertEqual(row.get("kill_ref"), expected)
 
+    def test_a_natedev_test_run_row_gets_kill_through_its_copies_run(self) -> None:
+        # List 1010 row c: a test run on natedev stops through its copies.py run, as a guest test run does.
+        reservation = memory_tests.ProgressKeepAsideTests.reservation("gate")
+        memory = admission_records.MeasuredMemory(2 * admission_records.GIB,
+                                                  anonymous=admission_records.AnonymousRunUse(admission_records.GIB))
+        inputs = memory_tests.ProgressKeepAsideTests.inputs((reservation,), (memory,))
+        inputs = replace(inputs, running=(replace(inputs.running[0], session_id="gate-session",
+            job=StepJob("test-affected"), owner_run=LiveBuildRun(4242, "77", 0.0)),))
+        reading = gate.queue_read_from(inputs, admission_policy_fixture())
+        run = kill_action.GateRunCandidate(4242, "77", "gate-session", "test affected")
+
+        def target(candidate: kill_action.GateRunCandidate, *_: object) -> kill_action.GateKillTarget:
+            self.assertEqual(candidate, run)
+            return kill_action.GateKillTarget(candidate, kill_action.GateChild(4243, "78"), staff.StaffId("phases-id"),
+                                              "phases, a unit director", "phases", "unit director")
+
+        def no_route(*_: object) -> kill_action.NoStopRoute:
+            return kill_action.NoStopRoute()
+
+        routes: tuple[tuple[str, Callable[..., object], str | None], ...] = (
+            ("natedev", target, run.reference), ("natedev", no_route, None), ("mac", target, None))
+        for machine, route, expected in routes:
+            with (self.subTest(machine=machine, expected=expected),
+                  mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(reading)),
+                  mock.patch.object(memory_feed, "host_name", return_value=machine),
+                  mock.patch.object(gate, "process_table", return_value={}),
+                  mock.patch.object(kill_action, "gate_target", side_effect=route)):
+                page = memory_feed.reading()
+            row, = [row for row in page["walk"] if not row.get("between_steps")]
+            self.assertEqual(row.get("kill_ref"), expected)
+
     def test_guest_gate_progress_comes_from_the_placement_sidecar(self) -> None:
         from scripts.build_queue.placement_test_support import (
             PlacementFixture, assignment_for, consume_guest_permission, guest_gate, mac_linux_and_natedev_request,
@@ -2199,8 +2230,9 @@ process.stdout.write($("leftover-rows").innerHTML);
         self.assertEqual(counts, {"guest": 1, "waiting": 0, "host": 0, "mac": 1})
         # The Machine cell shows the bright guest icon and the confirmation status.
         self.assertIn('class="machine machine-icon run" data-machine="mac-linux"', table)
-        self.assertIn('<use href="#machine-linux"></use></svg>'
-                      + '<svg class="machine-badge" aria-hidden="true"><use href="#machine-apple"></use></svg>'
+        # nate, 12-01 (List 1038): mac-linux shows a big Apple with a small Linux badge.
+        self.assertIn('<use href="#machine-apple"></use></svg>'
+                      + '<svg class="machine-badge" aria-hidden="true"><use href="#machine-linux"></use></svg>'
                       + '</span> starting</td>', table)
         text = "\n".join(tips["walk"][page["walk"].index(guest)])
         self.assertIn("Runs on  mac-linux", text)

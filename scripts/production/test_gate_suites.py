@@ -933,7 +933,7 @@ class MergeGateSuitesTests(GateSuitesFixture):
               mock.patch.object(gate, "typecheck_python", return_value=Path(sys.executable)),
               contextlib.ExitStack() as blocked, contextlib.redirect_stdout(output)):
             for name in ("BuildHoldWait", "gate_reservation", "queue_place", "shared_cpu_pool",
-                         "suite_scope_prefix", "merge_gate_governor_gib", "SampledRSSAdmission",
+                         "suite_scope_prefix", "gate_memory_limit_gib", "SampledRSSAdmission",
                          "PassedTreeLedger", "clean_test_tree", "process_memory_mib"):
                 _ = blocked.enter_context(mock.patch.object(gate, name, side_effect=AssertionError(name)))
             run = gate.run_suites(self.checkout, type_dirs=("scripts",), max_running_jobs=1,

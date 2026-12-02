@@ -963,6 +963,10 @@ An answer to a valid Change row skips a malformed row in the same list and keeps
 Review skips unreadable records and offers **Retry**.
 Each source failure logs once and uses the existing Review save path to file a Bug for morty.
 Every reader names a record by its file and row, so one failure files one Bug.
+The Bug title is "Review could not load a file", not "Review save failed".
+A Git history fault names its repository, so the documents in that repository file one Bug (List 1133).
+Each document still shows its own notice.
+The history read skips a ref to a missing object, as after a Git cleanup, and reads the other refs.
 If the Bug filer cannot read a file in its own store, it logs that error once and still files the Bug.
 That case can file a duplicate Bug.
 Mockups and Branches show readable records and name the unavailable source beside **Retry**.
@@ -1208,6 +1212,9 @@ The delivery message includes the cleanup result and warnings.
 A message uses retained fields if a staff read fails after a verdict.
 The server retries a delivery claim that fails before sending.
 A rebuild that started before the save must retry.
+The live console writes one journal line for each worker rebuild (List 1104).
+The line gives the rebuild count, the seconds, the CPU seconds of the rebuild thread and the cause.
+The cause is `asked`, or the count of moved sources and the first moved path.
 
 The browser filters, sorts and counts the index without a request.
 It mounts at most ninety viewport and margin summaries, plus one distant row with focus.
@@ -1528,7 +1535,9 @@ The console lists it as **Accounts**, with the Lucide `users` icon.
 The page has no Problems part. **Steps for you**, after the Accounts table, lists only `StatusReading.hand_steps`.
 These are the steps that only nate does: a login, a sign-in, a home or an account note. With none, the part is not on the page.
 Other status notes are faults; `scripts/accounts/account_faults.py` files them as List bugs for brain.
-The **Moves** card precedes the Accounts table only while a move is in progress.
+The **Moves** card precedes the Accounts table while a move, by hand or automatic, is in progress (List 1061).
+It keeps each move for `accounts_moves_shown_after_end_minutes` after its last result, 10 at the start; 0 shows only running moves.
+An ended move shows **ended** and the end time in place of the time left. The key is in `config/review_links.conf`.
 The heading has a **Moves** button with the Lucide `arrow-right-left` icon, after the owner name and before New item, as on the Builds page.
 The button opens the **Moves** dialog with the **Earlier moves** table, or "No earlier moves." when no batch has ended.
 An **Active faults** button with the Lucide `bug` icon follows Moves.
@@ -1539,10 +1548,14 @@ A page refresh replaces the Moves history and the faults body apart from the vie
 The card and the dialog read batch progress from `~/.local/state/accounts/move-progress/`.
 A progress record stores the initiator, cause, target, start time, and member order.
 Each member result keeps the requested account. An unknown account shows as moving in the Now line.
-The Now line shows which members move now.
+A move stops all its members before it starts any of them.
+The writer marks each member **stopped** when its stop ends, and **moved** when it is live on the target (List 1078).
+The bar shows moved, stopped and stopping members; the count line adds "N stopped" while members wait to start.
+One Now line names the members that stop; a second names the stopped members that start on the target.
+While a move runs, the page reads every `accounts_move_refresh_seconds`, 2 at the start, in `config/review_links.conf`.
 The Next line names the next unit and gives the number of other units that wait.
 It estimates the time left after the first result.
-**All N units** shows the state of each member.
+**All N <group>** (for example **All 5 producers**) shows the state of each member.
 A refusal without named members omits the unit list, count, and progress bar.
 It distinguishes members already on the target from moved members.
 It shows that a member stopped only when the result confirms the stop.
@@ -1579,11 +1592,12 @@ The browser accepts a retry only when the HTTP response succeeds and its state i
 A malformed retry or any other response uses the third message.
 A second retry starts another hand move.
 A hand move to the account the member already uses reports "already on" and stops no process.
-The server keeps the last good page, its completion time, its render times, and its usage store revision under one lock.
+The server keeps the last good page, its completion time, its render times, and its data revision under one lock.
 The first request waits for a render in a child process (`accounts_page.py`).
-The server records the usage store file metadata before it starts each render.
+The server records the data revision before it starts each render.
+The revision is the usage store file metadata plus the name, change time and size of each move progress record.
 File absence is a revision.
-A request returns the kept page at once if its revision matches the store and its age is at most `page_refresh_seconds`.
+A request returns the kept page at once if its revision matches the data and its age is at most `page_refresh_seconds`.
 It starts a background render if no render is in progress.
 A request for an older page can share an active render if its revision still matches the store when the render ends.
 A request for a changed store uses the first render that starts after it reads the store revision.
@@ -1681,6 +1695,7 @@ A failed save restores the prior color and shows `<name>: <reason>` in the statu
 
 The `next` column follows the role color swatch.
 A selected Claude group shows its first target in bold text with the target account color.
+A reset entry adds a muted **at reset** after the target. Its hover text gives the reset time in the user's zone.
 The same control serves units, showrunners, and producers.
 An empty group shows gray `none`.
 Its arrow button opens the move menu with a click, Enter, or Space.
@@ -1704,28 +1719,47 @@ Other lines show a gray Lucide minus icon; the total cell stays empty.
 An unavailable queue shows gray `unavailable`; selected Claude groups retain their buttons.
 The page uses the first queued entry for each group from the status read.
 The arrow opens the **Next move of <group>** dialog.
-The radio group lists the other Claude accounts in board order.
-Each account shows its weekly percent left when known.
-The first queued entry supplies the target, percent, and quota measure.
+The **Move to** radio group lists the other Claude accounts in board order.
+Each account shows its weekly percent left in an **all models** column and a **Fable** column.
+An unknown Fable percent shows `—`.
+The **When** radio group has three choices:
+1. **now**;
+2. **when <target> resets**, with the reset time in the user's zone;
+3. **<source> has N % left of** all models or Fable.
+The first queued entry supplies the target and its percent and measure, or its reset time.
+A saved reset entry shows the reset choice checked with the saved time, until that time passes.
+Otherwise the reset choice shows the target's next weekly reset from the status read.
+A target with no future reset turns off the reset choice and shows **<target> has no known reset time.** below it.
+A typed percent, or a click on the percent or its measure, checks the percent choice.
+**No next move** turns off the When choices.
 An empty group uses `next_move_percent` from `config/accounts.conf` and the **all models** measure.
 An unreadable queue shows **The next moves cannot be read now.**
-The dialog disables **Save** and **Move now** in that case.
+The dialog disables **Save** and the choices in that case.
 Editing a field changes only the form.
 Tab stays inside the dialog. Cancel and Escape discard edits and return focus to the arrow.
 The page pauses refresh while the dialog is open.
-**Save** sets the first entry to the selected target, percent, and measure.
+The note above the buttons names only what Save does with the selected choices, and changes with them:
+1. **Save moves the <group> to <target> now.**
+2. **Save moves the <group> to <target> when <target> resets.**
+3. **Save moves the <group> to <target> when <source> has N% left of all models** (or **Fable**).
+4. With **No next move**: **Save removes the next move.**
+**Save** with the percent choice sets the first entry to the selected target, percent, and measure.
 The dialog checks the percent range from 0 to 100.
 An invalid percent keeps the dialog open and shows **The settings were not saved. Try again.**
+**Save** with the reset choice sets the first entry to move to the target when its weekly quota resets.
+A reset time that has passed gets **The reset time has passed. Reload the page.**
 **Save** with **No next move** removes the first entry and keeps later entries.
-**Move now** starts the CLI hand move in a detached process with the selected account as its target.
+**Save** with **now** starts the CLI hand move in a detached process with the selected account as its target.
 The POST returns when the launcher accepts the request.
 The detached command claims the move before it changes the selected account.
-The Moves card shows the console origin and reports a refusal if another move holds the claim.
-The click leaves the next-move log unchanged. **No next move** disables the button.
+The Moves card shows the console origin and reports a refusal if another move is active.
+When a short task such as the quota check holds the claim, the card shows **Now: Waits for the quota check to end.** until the move starts.
+The **now** choice leaves the next-move log unchanged.
 A failure shows a short message in the dialog and keeps the edits.
 Success closes the dialog and refreshes the board.
-Save sends `group`, `to`, `percent`, and `measure`. Clear sends `group` and `clear`.
-Move now sends `group` and `move_now` and requires the console origin.
+The percent choice sends `group`, `to`, `percent`, and `measure`.
+The reset choice sends `group`, `to`, and `reset`, an ISO 8601 time. Clear sends `group` and `clear`.
+The **now** choice sends `group` and `move_now` and requires the console origin.
 The POST logs the exact cause of a dialog action failure. The dialog uses its own messages.
 
 The Roles table columns are role, swatch, **busy, last 24 h**, account, next, busy, idle and total.
@@ -1737,6 +1771,9 @@ The table sorts each role as a group.
 The busy, idle and total columns sort by the sum across all accounts for the role.
 The other columns sort by the first row.
 The summary row includes counts from all accounts.
+When workers have no capacity (`quota_state.no_worker_mode()`), the workers row shows 0 busy, 0 idle and 0 total (List 1057).
+Its account cell shows `no capacity`, its next cell shows `—`, and it has no account rows below it.
+The summary row then leaves out the workers counts, so leftover Codex processes are not counted.
 An unassigned role with one observed account keeps its count tooltip.
 The busy line column has no sort control.
 The first row of each role draws its busy history from `role_activity.read()` as an inline SVG line in the role color.
@@ -1826,6 +1863,7 @@ The page has no age limit for a read.
 A background worker keeps the start query (no filters) and each query read in the last `studio_cache_warm_minutes` warm:
 - At live console start, it renders the start query before the first read. A fixture server renders only the queries it reads.
 - A pass with no query reads no settings.
+- When the server closes, the worker stops. The close waits up to 5 seconds for a render in progress, so no render reads after the server closes.
 - After a write, it renders the query again before the next read.
 - At `studio_cache_clock_seconds` of page age, it renders the query again, so time text such as an overdue ETA stays that new.
   A read during this render gets the kept page.
@@ -1833,9 +1871,13 @@ A background worker keeps the start query (no filters) and each query read in th
 The worker drops a query after its warm time, so the next read of that query renders.
 A failed render keeps no page, and the next read tries again.
 A failed start render tries again at the clock age.
+The live console writes one journal line for each render (List 1104).
+The line gives the render count, the query, the seconds, the CPU seconds and the cause: `read`, `start`, `change` or `clock`.
 Each process keeps the List items it decodes (`the_list.load`), by path.
 A read opens each file again and decodes it only when its text or the user zone changed.
 An item with a legacy repeat takes its run allowance from the settings, so it is not kept.
+One render reads the state root and finds each List folder and its link target once (`record_store.shared_record_folders`).
+A staff move shows on the next render.
 The List fixture server renders on each request.
 The page uses the shared status line in `page_frame.py`.
 The page owner button opens the shared New item dialog.
@@ -1905,6 +1947,8 @@ A Needs me row shows **You:** and the item's Needs me sentence below its state, 
 The sentence is the record field `needs_me_sentence`: one line that says the one thing nate does.
 The open item shows the same **You:** sentence as its first section, in a box with the Needs me color (`list_page.needs_me_html`).
 A Blocked row shows **Waits for item N** below its state, in the Blocked color; more items show as **items N and M**.
+With a start delay the line is **Starts 2 days after item N is complete** (List 1126).
+A row that the After clock scheduled shows **Starts** and its time, then **2 days after item N** (`list_page.delay_note_html`).
 A Closed row shows — as its next step.
 The ETA cell shows the date on one line and the time under it (List 1088).
 On desktop, each ETA line shows an ellipsis if the text is too long.
@@ -1915,6 +1959,7 @@ The ETA, next check, and parking time use the local date and time in the form No
 The Park picker uses this date form for the selected time.
 Active parking hides the next check.
 A Closed item shows no next check.
+An open Closed item has no action buttons. In their place, it says who closed it and when, for example "This item is closed. nate closed it on Dec 1 at 07:13 EST." (List 1149).
 When parking ends, the row shows the current check.
 The server puts parked items after other items in the default order.
 Within each group, the List uses `the_list.order`.
@@ -2421,6 +2466,9 @@ When the last item before it is done, the List moves a Blocked item to Working, 
 Related, or Unlink of an After link, moves a Blocked item to Working when nothing else holds it.
 An After link that makes a circle is refused: "Item N already comes after this item. An After link cannot make a circle."
 A Blocked item shows **Waits for item N** under its state, in the row and in Linked items.
+An item with After links has one more line above the Link row: a clock icon, **When item N is complete, start this item**,
+and a select (List 1126). The choices are At once, 1 hour later, 1 day later, 2 days later, 1 week later and Custom.
+Custom shows a number and a unit (hours, days, weeks) before **later**. A change saves at once (`start-delay` action).
 An item with After links shows **Sequence** above Linked items, with the step of the item and the step count.
 Each item is in the latest step that is before all of the items that come after it.
 A step with two or more items shows **In parallel**. A note says the next item starts when all items before it are Delivered.
@@ -3005,6 +3053,39 @@ The New item button and the List store use `page.list.owner`.
 Saved New item requests with either page name use the same List filing path.
 `page.studio.owner` sets the owner when the console shows the Studio as unavailable.
 The Studio uses the List status age limit and has no `status.studio` key.
+
+#### Org chart view
+
+The Studio has two views: **List** and **Org chart** (List 1103). The switch sits at the right end of the Live status row (morty, Dec 1), so the frozen top stays short. On a phone, it has its own row under the status.
+The browser keeps the view and the open person in `localStorage` (`studio-view`, `studio-org-person`).
+In the Org chart view, the page hides the List filters and rows. A List refresh keeps the switch and the chart.
+`org_chart.py` builds the chart. The browser reads it from `/console/studio.html?org-chart=1&person=<staff id>`.
+It reads the chart again at each Studio refresh, but not while a drag or a save is in progress.
+
+- Each active producer has a column with its picture and the count of its own queue.
+- Columns go in the order of the producer tabs of the List view (`list_page.staff_order`): by the shown name.
+- `producer_map.producer_for` gives the producer of each showrunner and unit. The page adds no map row.
+- A showrunner shows under its own producer. It also shows under the producer of each of its shown units, with only the units of that producer.
+- A unit shows only when it owns an open item. A unit with no active showrunner stands at the showrunner level.
+- A member with no producer shows in one last column, **No producer**. The column shows only when it has a member.
+- The count of a person is the count of its queue: Working, Queued and New. People go by count, then by name.
+
+A click on a person opens its queue under the chart. A second click or the fold button closes it.
+The queue reads `the_list.owner_queue` in the Phase 1 format (`the_list.queue_json`).
+It has three parts in this order: Working, Queued and New. An empty part does not show.
+- Each row shows the item number, the producer, the top priority flag, the type icon (`the_list.item_type`), the title and pills for the state mark, New answer and Parked.
+- A blue bar runs along the left side of the whole open queue.
+- A Working row shows its ETA. Needs me, Blocked and Paused items show under Working with their state as the mark.
+- A Queued row shows a grip and its place. Drag the grip, or press Arrow Up or Arrow Down on it, to move the row.
+- A New row has three buttons: **Bottom of queue**, **Top of queue** and **Start now**.
+- The item number switches to the List view and opens the item.
+
+Each action posts the signed List action body with one of the actions `queue-bottom`, `queue-top`, `queue-move` and `queue-start`.
+`queue-move` puts the item before the item named in the words, or at the end when the words are empty.
+**Start now** is one click (morty, Dec 1). An item with no date ETA starts with the ETA **No time yet**.
+Start now sends the owner the words `Studio: nate started item N from your queue.`
+When the item has no time, the words also ask the owner to set an ETA with `the_list.py update`.
+A failed save shows its reason in the queue head and reads the queue again.
 
 #### Question and answer inventory
 
@@ -4346,6 +4427,8 @@ The scripts read `config/review_links.conf` through `scripts/lib/conf.py` when e
 `snapshot_sweep_seconds` and `tailscale_check_seconds` control the server checks.
 `snapshot_allocation_tries` limits folder allocation attempts.
 `delivery_tries` and `delivery_pause_seconds` control message attempts.
+When the last try leaves recipients, `review_links/delivery_stops.py` writes one line to the shared limit record (`limit_stops.py --since` shows it, List 1124).
+It names the send and counts the recipients not reached.
 `feedback_rows` sets the textarea height from 1 to 20 rows and starts at 5.
 `undo_seconds` sets how long a send waits for Undo, from 0 to 60 seconds, and starts at 10. Zero turns Undo off. Each send reads it.
 `undo_seconds_slider_min` and `undo_seconds_slider_max` set the Settings slider range, from 1 to 60 seconds; they start at 1 and 10.

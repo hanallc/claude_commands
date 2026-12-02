@@ -4122,6 +4122,9 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             if (isinstance(stop_candidate, kill_action.KillCandidate)
                     and (reference := running_kill_reference(stop_candidate, running[0]))):
                 walk[-1]["kill_ref"] = reference
+            # A test run on natedev stops through its copies.py run, as on AWS (List 1010 row c).
+            elif reference := gate_kill_reference(running[0]):
+                walk[-1]["kill_ref"] = reference
         elif (isinstance(held := held_slots.get(hold.memory.owner), admission_records.BetweenStepsSlot)
               and isinstance(held.identity, admission_records.EndedStepFacts)
               and isinstance(held.identity.staff_id, str)

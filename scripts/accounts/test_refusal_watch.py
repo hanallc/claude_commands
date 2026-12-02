@@ -503,6 +503,21 @@ class RefusalWatchTests(unittest.TestCase):
         self.assertEqual(accounts.login_renewal_attempts()["claude2"].result,
                          accounts.LoginRenewalFailed("probe exited with status 7"))
 
+    def test_a_probe_refused_by_the_credit_check_does_not_ask_for_a_login(self) -> None:
+        _ = self.groups()
+        self.next_entries(self.low_rule())
+        self.reading("main@example.invalid", 80, at=NOW - timedelta(hours=3, minutes=55))
+        self.expired_login()
+        detail = ("accounts: claude2 has credit use off and no weekly usage left. "
+                  "Weekly usage resets at 2026-10-24 12:54 -0400.")
+        with patch.object(accounts, "renew_login", return_value=accounts.LoginProbeRefused(detail)) as probe:
+            lines = refusal_watch.run(NOW)
+        probe.assert_called_once_with("claude2", account_config=ANY)
+        self.assertIn(f"claude2 login probe refused: {detail}", lines)
+        self.assertIn("units 1 → claude2 due, claude2 has no fresh reading since 04:05", lines)
+        self.assertNotIn("by hand", "\n".join(lines))
+        self.assertEqual(accounts.login_renewal_attempts()["claude2"].result, accounts.LoginProbeRefused(detail))
+
     def test_expired_login_dry_run_and_fresh_account_do_not_probe(self) -> None:
         self.expired_login()
         before = self.snapshot()
@@ -2876,6 +2891,27 @@ class RefusalWatchTests(unittest.TestCase):
         _ = self.cli()
         self.assertEqual(len(self.moves.calls), 1)
 
+    def test_reset_entry_waits_for_the_reset_and_moves_once_the_target_has_room(self) -> None:
+        path = self.groups()
+        _ = self.owner("unit", host="unit")
+        reset = NOW + timedelta(hours=1)
+        entry = next_moves.ClaudeGroupMove("units-reset", "units", 0, 0, "claude2", NOW,
+                                         at_reset=next_moves.TargetReset(reset))
+        self.next_entries(entry)
+        target_login = "main@example.invalid"
+        self.reading(target_login, 0, reset=reset)
+        for minutes, left in ((30, 100.0), (90, 0.0), (120, 100.0)):
+            at = NOW + timedelta(minutes=minutes)
+            WatchTime.at = at
+            # Room before the reset does not move; after it, an empty target blocks until it has room.
+            self.reading(target_login, left, at=at, reset=NOW + timedelta(days=7))
+            _ = refusal_watch.run(at)
+            if minutes < 120:
+                self.assertEqual((self.moves.calls, next_moves.read_next_moves()), ([], (entry,)), minutes)
+        self.assertEqual(self.moves.calls, [MoveCall("unit", "claude2", "claude2 reset")])
+        self.assertEqual(stored_group_labels(path)["units"], "claude2")
+        self.assertEqual(next_moves.read_next_moves(), ())
+
     def test_automatic_producer_move_uses_the_inherited_source_and_saves_its_own_selection(self) -> None:
         path = self.groups(showrunners="claude1")
         owner = self.owner("producer")
@@ -3424,6 +3460,30 @@ class RefusalWatchTests(unittest.TestCase):
         self.assertEqual({command.why for command in self.moves.calls}, {"claude1 at 1%", "claude3 at 1%"})
         self.assertEqual(self.notifications, [])
 
+    def test_next_pass_moves_a_member_that_another_task_held_during_an_automatic_move(self) -> None:
+        path = self.groups()
+        _ = self.owner("unit", host="unit")
+        _ = self.owner("held", host="unit")
+        self.reading(SOURCE_LOGIN, 1)
+        self.reading(TARGET_LOGIN, 50)
+        self.next_entries(self.low_rule())
+        member = self.membership().by_current_session("held")
+        assert member is not None
+        self.moves.failures["held"] = "Another task held its row. Try again when it ends."
+        with staff.slot_operation(member.id, member.name):
+            _ = self.cli()
+            self.assertEqual(stored_group_labels(path)["units"], "claude2")
+            self.assertEqual(sorted((call.session_id, call.target) for call in self.moves.calls),
+                             [("held", "claude2"), ("unit", "claude2")])
+            # The next pass skips the member while the other task still holds its row.
+            _ = refusal_watch.run(NOW + timedelta(minutes=1))
+            self.assertEqual(len(self.moves.calls), 2)
+        del self.moves.failures["held"]
+        _ = refusal_watch.run(NOW + timedelta(minutes=2))
+        self.assertEqual([(call.session_id, call.target) for call in self.moves.calls[2:]], [("held", "claude2")])
+        _ = refusal_watch.run(NOW + timedelta(minutes=3))
+        self.assertEqual(len(self.moves.calls), 3)
+
     def test_automatic_move_commits_while_the_refusal_watch_lock_is_held(self) -> None:
         _ = self.groups()
         self.next_entries(self.low_rule())
@@ -3839,6 +3899,53 @@ class RefusalWatchTests(unittest.TestCase):
             self.assertFalse(accounts.roles_history_file().exists())
             _ = accounts.set_group_account("units", "claude2", why="forwarded move")
         self.assertEqual(stored_group_labels(path)["units"], "claude2")
+
+    def test_forwarded_move_by_hand_waits_for_the_quota_check_and_refuses_for_a_move(self) -> None:
+        path = self.groups()
+        _ = write_config_fixture(conf.path("accounts"), "role_map_busy_retry_seconds=0.1\n")
+        refusals: list[str] = []
+        held = [accounts.claim_group_selection("units", moves.GroupLockHolder.QUOTA_CHECK)]
+
+        def transport(arguments: tuple[str, ...]) -> str:
+            if held:
+                self.assertEqual(moves.read_move_progress(), ())
+                with held.pop():
+                    return self.forwarded(arguments, refusals)
+            waiting, = moves.read_move_progress()
+            row, = waiting.members
+            self.assertIsInstance(row.state, moves.MemberWaiting)
+            self.assertEqual(cast(moves.MemberWaiting, row.state).holder, "the quota check")
+            return self.forwarded(arguments, refusals)
+
+        with (patch.object(role_map, "is_role_map_host", return_value=False),
+              patch.object(role_map, "ssh_role_map", side_effect=transport)):
+            _ = accounts.set_group_account("units", "claude2", why="forwarded move",
+                                           hand_wait=moves.HandMoveWait("units", "claude2", moves.MoveInitiator.HAND))
+        self.assertEqual(refusals, [moves.QUOTA_CHECK_HOLDS_REASON])
+        self.assertEqual(moves.read_move_progress(), ())
+        self.assertEqual(stored_group_labels(path)["units"], "claude2")
+
+        def move_holds(arguments: tuple[str, ...]) -> str:
+            return self.forwarded(arguments, refusals)
+
+        with (patch.object(role_map, "is_role_map_host", return_value=False),
+              patch.object(role_map, "ssh_role_map", side_effect=move_holds),
+              accounts.claim_group_selection("units"), self.assertRaises(accounts.GroupMoveBusy)):
+            _ = accounts.set_group_account("units", "claude3", why="forwarded move",
+                                           hand_wait=moves.HandMoveWait("units", "claude3", moves.MoveInitiator.HAND))
+        self.assertEqual(refusals, [moves.QUOTA_CHECK_HOLDS_REASON, moves.GROUP_MOVE_BUSY_REASON])
+        self.assertEqual(moves.read_move_progress(), ())
+        self.assertEqual(stored_group_labels(path)["units"], "claude2")
+
+    def forwarded(self, arguments: tuple[str, ...], refusals: list[str]) -> str:
+        """Run the forwarded command as the role map host; keep and raise its refusal as ssh does."""
+        with (patch.object(role_map, "is_role_map_host", return_value=True),
+              redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as error):
+            code = accounts.main(list(arguments))
+        if code:
+            refusals.append(error.getvalue().strip())
+            raise role_map.RemoteCommandRefused(refusals[-1])
+        return output.getvalue()
 
     def test_a_due_queue_head_waits_for_a_hand_group_move(self) -> None:
         path = self.groups()

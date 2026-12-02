@@ -6575,7 +6575,7 @@ class QueueExplanationTests(MemoryQueueFixture):
                          gate.PassedRows(0, 0, 0, 0, 0, 2))
 
         path, preparation = inputs.ordered[1]
-        urgent: admission_records.Waiter = {**preparation, "need": 70 * GIB, "step": "build", "held_place": "hana-gpu"}
+        urgent: admission_records.Waiter = {**preparation, "need": 70 * GIB, "step": "build", "gpu_claim": "hana-gpu"}
         inputs = replace(inputs, ordered=[inputs.ordered[0], (path, urgent), inputs.ordered[2]])
         started = gate.admission_pass(inputs, inputs.now, admission_policy_fixture())
         head, prep, following = started.rows
@@ -6585,8 +6585,8 @@ class QueueExplanationTests(MemoryQueueFixture):
         self.assertEqual(following.decision.order_hold, result.rows[2].decision.order_hold)
         self.assertEqual(following.decision.room.room, result.rows[2].decision.room.room - urgent["need"])
 
-    def test_disk_holds_a_held_place_step_without_making_it_an_order_hold(self) -> None:
-        _ = self.waiting(300, 4 * GIB, 20, step="build", held_place="hana-gpu", build_history_current=False)
+    def test_disk_holds_a_gpu_claim_step_without_making_it_an_order_hold(self) -> None:
+        _ = self.waiting(300, 4 * GIB, 20, step="build", gpu_claim="hana-gpu", build_history_current=False)
         _ = self.waiting(400, 2 * GIB, 5)
         disk = admission_records.BuildSpaceLow(10, 20)
         inputs = replace(self.snapshot_inputs(), build_space=disk)

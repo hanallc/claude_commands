@@ -32,7 +32,7 @@ from scripts.aws_target.ledger_test_support import (
     CostFixture, install_aws_fixture_settings, override_fixture_settings,
 )
 from scripts.build_hold import build_hold
-from scripts.build_queue import admission_records, admission_wire, execution_identity, placement, step_estimator
+from scripts.build_queue import admission_records, admission_wire, placement, step_estimator
 from scripts.build_queue.admission_client import AdmissionHoldCheck
 from scripts.build_queue.queue_place import RepositoryProgramRow
 from scripts.buildlog import repository
@@ -41,7 +41,6 @@ from scripts.lib import conf
 from scripts.lib.shell_test_support import shell_functions
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import admission_configuration_fixture, config_environment, write_config_fixture
-from scripts.mac_test import claim_state
 from scripts.production import gate
 from scripts.production.gate_modules import GateRefused
 
@@ -758,68 +757,24 @@ elif name == 'cargo':
         hold = gate.BuildHoldWait()
         configuration = admission_configuration_fixture()
         first = configuration.program_first_peaks['test-affected']
-        claim = placement.ProviderClaimReference('ssh', 'hana-gpu', claim_state.RepositoryScope('hana'), 'claim-a', 'episode-a', 'attempt')
-        for held_place in (claim, placement.NoProviderClaim()):
-            with (self.subTest(held_place=held_place),
-                  mock.patch.object(step_estimator, 'memory_config', return_value=configuration),
-                  mock.patch.object(repository, 'repo_name', return_value='hana') as name,
-                  mock.patch.object(trial, 'queue_place') as place):
-                with trial.preparation_place(self.root, source, hold, held_place=held_place):
-                    pass
-                name.assert_called_once_with(str(self.root))
-                place.assert_called_once_with('build', source,
-                    sizing=admission_records.HistoryPeakSizing(first, admission_records.FirstProgramPeak(first), 0.0),
-                    row=RepositoryProgramRow('hana'), before_check=AdmissionHoldCheck(hold.wait_until_free, hold.admits),
-                    trace_sampling=admission_wire.ProcessTreeTraceSampling(), held_place=held_place)
+        with (mock.patch.object(step_estimator, 'memory_config', return_value=configuration),
+              mock.patch.object(repository, 'repo_name', return_value='hana') as name,
+              mock.patch.object(trial, 'queue_place') as place):
+            with trial.preparation_place(self.root, source, hold):
+                pass
+        name.assert_called_once_with(str(self.root))
+        place.assert_called_once_with('build', source,
+            sizing=admission_records.HistoryPeakSizing(first, admission_records.FirstProgramPeak(first), 0.0),
+            row=RepositoryProgramRow('hana'), before_check=AdmissionHoldCheck(hold.wait_until_free, hold.admits),
+            trace_sampling=admission_wire.ProcessTreeTraceSampling())
 
     def test_preparation_place_refuses_a_source_without_a_repository_name(self) -> None:
         with (mock.patch.object(repository, 'repo_name', return_value=None),
               mock.patch.object(trial, 'queue_place') as place):
             with self.assertRaisesRegex(GateRefused, 'Cannot read the repository name'):
-                with trial.preparation_place(self.root, trial.trial_root() / 'trial/source', gate.BuildHoldWait(),
-                                             held_place=placement.NoProviderClaim()):
+                with trial.preparation_place(self.root, trial.trial_root() / 'trial/source', gate.BuildHoldWait()):
                     self.fail('the preparation took a place without a repository name')
         place.assert_not_called()
-
-    def test_preparation_receives_the_held_provider_claim(self) -> None:
-        class PreparationReached(Exception):
-            pass
-
-        # The standalone launch checks the Hana GPU setup before its preparation.
-        install_gpu_route_fixture(self.root / 'targets', {'gpu_instance_types': ['g4dn.2xlarge', 'g6.2xlarge']})
-        override_fixture_settings(conf.path('cloud_gate'),
-            'hana_gpu_instance_types=g6.2xlarge\nhana_gpu_spot_max_usd_per_hour={"g6.2xlarge":0.8}')
-        scope = claim_state.RepositoryScope('hana', 'https://github.com/hanallc/hana')
-        episode, attempt = 'episode', 'attempt'
-        claim_id = execution_identity.assigned_claim_id(episode, attempt)
-        reference = placement.ProviderClaimReference('ssh', 'hana-gpu', scope, claim_id, episode, attempt)
-        launch = trial.AssignedHanaGpuLaunch(reference, lambda: self.fail('The GPU service started during preparation'))
-        self.assertEqual(launch.trial, reference.claim_id)
-        request = trial.HanaGpuRequest(('--test', 'fixture'), ('g6.2xlarge',))
-        folder = trial.trial_root() / 'comparison'
-        cases = (
-            ('size comparison', lambda: trial.prepare(self.root, 'HEAD', folder), placement.NoProviderClaim()),
-            ('assigned nextest', lambda: trial.run_nextest(self.root, 'HEAD', request, launch=launch), reference),
-            ('standalone nextest', lambda: trial.run_nextest(self.root, 'HEAD', request), placement.NoProviderClaim()),
-        )
-
-        with (mock.patch.object(trial, 'checked', return_value='a' * 40),
-              mock.patch.object(trial, 'export_source', return_value=self.root),
-              mock.patch.object(trial, 'preflight', return_value={}),
-              mock.patch.object(gate.BuildHoldWait, 'wait_until_free')):
-            for name, run, expected in cases:
-                with (self.subTest(name=name),
-                      mock.patch.object(trial, 'preparation_place', create=True,
-                                        side_effect=PreparationReached) as preparation):
-                    with self.assertRaises(PreparationReached):
-                        _ = run()
-                    preparation.assert_called_once()
-                    assert preparation.call_args is not None
-                    held_place = cast(object, preparation.call_args.kwargs['held_place'])
-                    if isinstance(expected, placement.ProviderClaimReference):
-                        self.assertIs(held_place, expected)
-                    else:
-                        self.assertEqual(held_place, expected)
 
     def test_prepare_stops_before_build_when_hold_refuses(self) -> None:
         outside = self.root / 'outside'
@@ -1595,10 +1550,7 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
         self.fake.manifest['sha256'] = {name: checksum for name, checksum in
             trial.mapping(self.fake.manifest['sha256']).items() if name not in
             ('hana-tests.tar.zst', 'gpu_trial_wrapper.py', 'inventory.json')}
-        def prepared(repo: Path, commit: str, folder: Path, request: trial.HanaGpuRequest, *,
-                     held_place: placement.ProviderClaimReference | placement.NoProviderClaim) -> None:
-            # A hand command holds no place on another target, so its preparation waits in the line.
-            self.assertEqual(held_place, placement.NoProviderClaim())
+        def prepared(repo: Path, commit: str, folder: Path, request: trial.HanaGpuRequest) -> None:
             self.fake.manifest['trial'] = folder.name
             self.assertEqual(repo, self.root)
             self.assertEqual(commit, 'a' * 40)
@@ -1713,6 +1665,34 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
         self.assertNotIn('subnet-fixture', (folder / 'online.json').read_text())
         booking, = self.book.read_snapshot().gate_reservations
         self.assertIsInstance(booking.state, ledger.GateLaunchPending)
+
+    def test_nextest_allows_open_cpu_gate_and_refuses_open_gpu_trial(self) -> None:
+        size = 'g6.2xlarge'
+        self.fake.live_prices = {(self.fake.region, size): Decimal('.44')}
+        now = int(self.fake.now)
+        cpu_gate = ledger.GateReservation('earlier-attempt', now, now + 600, Decimal('.2'), Decimal(0),
+                                          region=self.fake.region, instance_type='c7a.4xlarge')
+        gpu_trial = replace(cpu_gate, instance_type=size, mode='gpu-size-trial',
+                            trial=ledger.GateTrialBudget('earlier-trial', Decimal('6')))
+        cases = (
+            ('open CPU gate', cpu_gate, 0, (size,)),
+            ('open GPU trial', gpu_trial, trial.NEXTEST_INFRASTRUCTURE_EXIT, ()),
+        )
+        for name, reservation, expected_code, expected_launches in cases:
+            with self.subTest(booking=name):
+                book = ledger.CostLedger(self.state / reservation.instance_type)
+                book.record_inventory(ledger.ResourceInventory(reservation.at - 1, (), 'fixture', builder_removed=True))
+                self.assertIsInstance(book.reserve_gate(self.settings, reservation), ledger.GateReserved)
+                launch_start = len(self.fake.launches)
+                with (mock.patch.object(self, 'book', book), mock.patch.object(self.worker.gates, 'book', book)):
+                    code, _, errors = self.nextest_cli((size,), ('--test', 'shader_variants'))
+                self.assertEqual(code, expected_code, errors)
+                launches = tuple(row['InstanceType'] for row in self.fake.launches[launch_start:])
+                self.assertEqual(launches, expected_launches)
+                if expected_code == trial.NEXTEST_INFRASTRUCTURE_EXIT:
+                    self.assertIn('An earlier GPU trial booking remains open.', errors)
+                earlier = next(row for row in book.read_snapshot().gate_reservations if row.attempt == reservation.attempt)
+                self.assertTrue(ledger.gate_is_open(earlier))
 
     def test_nextest_retry_checks_bookings_from_previous_trial_ids(self) -> None:
         size = 'g6.2xlarge'

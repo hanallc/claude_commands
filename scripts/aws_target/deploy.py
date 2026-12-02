@@ -8,12 +8,14 @@ except FileNotFoundError:
 
 import argparse
 import base64
+from collections import Counter
 from configparser import ConfigParser
+import csv
 from io import StringIO
 from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal, ROUND_CEILING
 from enum import StrEnum
 from hashlib import sha256
@@ -22,6 +24,7 @@ import math
 import os
 from pathlib import Path
 import re
+import shlex
 import stat
 from statistics import median
 import subprocess
@@ -29,16 +32,16 @@ import sys
 import tempfile
 import threading
 import time
-from typing import ClassVar, cast, final
+from typing import ClassVar, TypedDict, cast, final
 from uuid import uuid4
 
 
 from scripts.aws_target.controller_lock import HanaCommandAccess, account_stack_lock, hana_command_lock
 from scripts.aws_target import admin_secrets, aws_test_identity, box, gate_probe, gate_source, hana_box, hana_image, hana_replacement, hana_replacement_record, hana_spend, ledger, plan_identity, plan_run, quota_requests, remote, retained, spot_end, teardown
-from scripts.aws_target.aws_cli import aws_error_code
+from scripts.aws_target.aws_cli import aws_error_code, command_arguments
 from scripts.aws_target.aws_target import AwsCli, AwsExecutor, AwsUnavailable, execute_command, fetch_account_charges, fetch_spot_prices, spot_quota, largest_gate_vcpus as largest_gate_vcpus, snapshot as read_price_snapshot
 from scripts.aws_target.hana_provider import AwsHanaProvider
-from scripts.aws_target.config import AwsOn, BudgetNotificationAddress, DeploymentSettings, aws_switch, money, read_budget_notification_address, deployment_record, gate_deployment, gate_regions, read_deployment_settings, read_settings
+from scripts.aws_target.config import AwsOn, BudgetNotificationAddress, DeploymentSettings, aws_switch, money, positive_seconds, read_budget_notification_address, deployment_record, gate_deployment, gate_regions, read_deployment_settings, read_settings
 from scripts.lib import conf, process_stop
 from scripts.build_targets import target_config
 from scripts.lib.atomic_file import write_bytes_atomic, write_text_atomic
@@ -46,6 +49,8 @@ from scripts.lib.file_lock import LockResult
 
 TEMPLATE = Path(__file__).resolve().parents[2] / 'docs/plans/builds-aws/cloudformation.json'
 HANA_TEMPLATE = TEMPLATE.with_name('hana-cloudformation.json')
+# AWS CloudTrail retains 90 days of event history.
+CLOUDTRAIL_HISTORY_DAYS = 90
 QUOTA_PLAN_AUTH_FAILURES = frozenset(('InvalidClientTokenId', 'UnrecognizedClientException',
                                       'AuthFailure', 'SignatureDoesNotMatch'))
 PROBE_DENIED_CODES = frozenset(('AccessDenied', 'AccessDeniedException', 'UnauthorizedOperation',
@@ -64,6 +69,42 @@ HANA_CREATE_REFUSALS = frozenset((
     'VolumeLimitExceeded', 'VolumeTypeNotAvailableInZone', 'UnknownVolumeType',
     'UnsupportedOperation', 'TagPolicyViolation',
 ))
+
+
+class CloudTrailLookupEvent(TypedDict, total=False):
+    EventSource: object
+    EventName: object
+    Username: object
+
+
+def _cloudtrail_region_counts(api: AwsCli, arguments: Sequence[str]) -> Counter[tuple[str, str, str]]:
+    counts: Counter[tuple[str, str, str]] = Counter()
+    seen_tokens: set[str] = set()
+    token = ''
+    pages = 0
+    while True:
+        cursor = ('--next-token', token) if token else ()
+        reply = api.call('lookup-events', *arguments, *cursor, service='cloudtrail')
+        pages += 1
+        for row in ledger.rows(reply, 'Events'):
+            event = cast(CloudTrailLookupEvent, cast(object, row))
+            username = event.get('Username')
+            source = event.get('EventSource')
+            name = event.get('EventName')
+            if (username is not None and not isinstance(username, str)
+                    or not isinstance(source, str) or not source
+                    or not isinstance(name, str) or not name):
+                raise AwsUnavailable('lookup-events: invalid event fields')
+            counts[username or '', source, name] += 1
+        next_token = reply.get('NextToken')
+        if next_token is None or next_token == '':
+            break
+        if not isinstance(next_token, str) or next_token in seen_tokens:
+            raise AwsUnavailable('lookup-events: invalid page token')
+        seen_tokens.add(next_token)
+        token = next_token
+    print(f'{api.region} pages={pages} events={counts.total()}', flush=True)
+    return counts
 
 
 def _operation_failure(operation: str, error: Exception) -> str:
@@ -2657,6 +2698,56 @@ class Deployment:
                 digests.save()
         return result
 
+    def cloudtrail_export(self, *, dry_run: bool) -> None:
+        account = conf.read(self.settings_path)
+        home = account.text('region')
+        regions = tuple(dict.fromkeys((*conf.read_or_repository('cloud_gate').words('regions'), home)))
+        end = datetime.fromtimestamp(self.clock(), UTC)
+        start = end - timedelta(days=CLOUDTRAIL_HISTORY_DAYS)
+        start_time, end_time = start.isoformat(timespec='seconds'), end.isoformat(timespec='seconds')
+        summary = self.directory / 'cloudtrail' / 'summary.tsv'
+        query = ('{Events: Events[].{EventSource: EventSource, EventName: EventName, Username: Username},'
+                 + ' NextToken: NextToken}')
+        arguments = ('--start-time', start_time, '--end-time', end_time, '--max-results', '50', '--no-paginate',
+                     '--query', query)
+        if dry_run:
+            path = admin_secrets.secret_path(self.settings_path)
+            try:
+                mode = path.stat().st_mode
+                if not stat.S_ISREG(mode) or stat.S_IMODE(mode) != 0o600:
+                    raise OSError
+            except OSError:
+                raise admin_secrets.SecretsRefused(
+                    f'admin_secret_file: {path}: require an encrypted file, mode 0600; run deploy.py secrets') from None
+            os.close(admin_secrets.terminal())
+            print(f'Regions: {", ".join(regions)}')
+            print(f'UTC window: {start_time} to {end_time}')
+            print(f'Summary path: {summary}')
+            for region in regions:
+                print(shlex.join(command_arguments(
+                    ('aws', '--region', region, 'cloudtrail', 'lookup-events', *arguments, '--output', 'json'))))
+            return
+
+        timeout = account.value('deployment_timeout_s', positive_seconds, recover_invalid=False)
+        api = AwsCli(account.text('deployment_profile'), home, timeout, self.admin.executor(self.execute))
+        regional_counts: dict[str, Counter[tuple[str, str, str]]] = {}
+        for region in regions:
+            try:
+                regional_counts[region] = _cloudtrail_region_counts(api.in_region(region), arguments)
+            except (OSError, ValueError, AwsUnavailable, subprocess.SubprocessError) as error:
+                raise DeploymentRefused(f'{region}: {error}') from error
+        content = StringIO()
+        writer = csv.writer(content, delimiter='\t', lineterminator='\n')
+        writer.writerows([('region', 'username', 'event source', 'event name', 'count')])
+        distinct: set[tuple[str, str, str]] = set()
+        for region, counts in sorted(regional_counts.items()):
+            distinct.update(counts)
+            writer.writerows((region, *event, count) for event, count in sorted(counts.items()))
+        summary.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        summary.parent.chmod(0o700)
+        write_bytes_atomic(summary, content.getvalue().encode(), mode=0o600)
+        print(f'{summary}: {len(distinct)} distinct (username, source, name) rows')
+
     def prices(self) -> None:
         """Print regional Spot prices without resource identities."""
         settings = read_deployment_settings(self.settings_path)
@@ -3420,6 +3511,7 @@ class DeploymentArguments(argparse.Namespace):
         self.approve_destroy: bool = False
         self.approve_release: bool = False
         self.plan: bool = False
+        self.dry_run: bool = False
         self.check: bool = False
         self.trial_action: str | None = None
         self.trial_folder: Path = Path()
@@ -3458,7 +3550,7 @@ def main() -> int:
         with step('aws-trial', 'running the trial', settings_path):
             return aws_trial.main(sys.argv[2:], settings_path, target_config.ssh_target_state_directory('aws'))
     parser = argparse.ArgumentParser(description=__doc__, epilog=aws_test_identity.CONSOLE_SETUP)
-    _ = parser.add_argument('command', choices=('gpu-size-trial', 'secrets', 'up', 'down', 'remove-images', 'prices', 'quota-request', 'quota-status', 'probe-status', 'prepare', 'hana-setup', 'hana-image', 'hana-release-unknown-stop', 'apply', 'plan-identity', 'test-identity'),
+    _ = parser.add_argument('command', choices=('gpu-size-trial', 'secrets', 'up', 'down', 'remove-images', 'prices', 'quota-request', 'quota-status', 'probe-status', 'prepare', 'hana-setup', 'hana-image', 'hana-release-unknown-stop', 'apply', 'plan-identity', 'test-identity', 'cloudtrail-export'),
                             help='Use quota-status to read Spot quotas with the plan key. Use quota-request to request increases with the admin key.')
     _ = parser.add_argument('trial_action', nargs='?', choices=('run',))
     _ = parser.add_argument('--trial-folder', type=Path)
@@ -3472,7 +3564,10 @@ def main() -> int:
     _ = parser.add_argument('--approve-release', action='store_true', help='Save an approved release of a Hana unknown stop.')
     _ = parser.add_argument('--plan', action='store_true', help='Check setup with the AWS plan identity.')
     _ = parser.add_argument('--check', action='store_true', help='Verify the saved plan or test identity without a prompt.')
+    _ = parser.add_argument('--dry-run', action='store_true', help='Print the CloudTrail export plan without making AWS calls.')
     args = parser.parse_args(namespace=DeploymentArguments())
+    if args.dry_run and args.command != 'cloudtrail-export':
+        parser.error('Use --dry-run with cloudtrail-export.')
     if args.command == 'test-identity':
         if args.plan:
             parser.error('Use test-identity without --plan.')
@@ -3513,6 +3608,9 @@ def main() -> int:
             except plan_identity.PlanIdentityRefused as error:
                 print('quota-status: ' + plan_run.safe_reason(error), file=sys.stderr)
                 return 1
+        if args.command == 'cloudtrail-export':
+            deploy.cloudtrail_export(dry_run=args.dry_run)
+            return 0
         os.environ['AWS_SHARED_CREDENTIALS_FILE'] = str(admin_secrets.credentials_file())
         if args.command == 'gpu-size-trial':
             if args.trial_action != 'run' or args.trial_folder == Path():

@@ -2253,6 +2253,11 @@ sys.exit(1)
 
     @unittest.skipUnless(process_stop.supported(), "pidfd stop needs Linux")
     def test_slice_stop_waits_for_nested_step_scopes(self) -> None:
+        from scripts.lib import limit_stops
+
+        # The Builds TERM grace ran out: one limit stop line names the slice.
+        grace_stop = [call(limit_stops.ConfigLimit("shutdown", "stop_grace_seconds"), 2.0,
+                           "run slice builds-detached-r1.slice still ran after SIGTERM")]
         for outcome in ("TERM", "KILL", "scan error", "resume", "EPERM", "still populated",
                         "natural", "cleanup interrupted", "unreadable", "missing", "replaced",
                         "Builds KILL", "gate at Builds freeze", "gate before Builds KILL",
@@ -2413,6 +2418,7 @@ sys.exit(1)
                       patch.object(process_stop, "CGROUP_ROOT", cgroups),
                       patch.object(process_stop, "release_slice"),
                       patch.object(detached_runs, "_scope_stop_graces", return_value=(2.0, 3.0)),
+                      patch.object(limit_stops, "record") as limit_stop,
                       patch.object(time, "monotonic", side_effect=lambda: now),
                       patch.object(process_stop, "_wait_slice_event", side_effect=advance),
                       patch.object(os, "pidfd_open", side_effect=open_pidfd),
@@ -2433,6 +2439,7 @@ sys.exit(1)
                             _ = detached_runs.stop_command(path, "fixture stop", stop_notice_id="notice")
                         self.assertEqual(send_term.call_args_list,
                                          [call(ANY, signal.SIGTERM), call(ANY, signal.SIGKILL)])
+                        self.assertEqual(limit_stop.call_args_list, grace_stop)
                         self.assertEqual(kill.read_text(), "0\n")
                         self.assertIn("703\n", (step / "cgroup.procs").read_text())
                         self.assertEqual(freezer.read_text(), "0\n")
@@ -2444,6 +2451,7 @@ sys.exit(1)
                             self.assertTrue(detached_runs.stop_command(path, "fixture stop", stop_notice_id="notice"))
                             self.assertEqual(send_term.call_args_list,
                                              [call(ANY, signal.SIGTERM), call(ANY, signal.SIGKILL)])
+                            self.assertEqual(limit_stop.call_args_list, grace_stop)
                             self.assertEqual(kill.read_text(), "0\n")
                             self.assertTrue(process_stop.slice_has_ended(published))
                         elif outcome == "gate at Builds freeze":
@@ -2455,6 +2463,8 @@ sys.exit(1)
                             with self.assertRaises(detached_runs.BuildsSliceStopRefused):
                                 _ = detached_runs.stop_command(path, "fixture stop", stop_notice_id="notice")
                             send_term.assert_called_once_with(ANY, signal.SIGTERM)
+                            # The TERM grace ran out before the freeze check refused the KILL.
+                            limit_stop.assert_called_once()
                         else:
                             self.assertEqual(detached_runs.reap_orphans(str(self.session)), [])
                             send_term.assert_not_called()

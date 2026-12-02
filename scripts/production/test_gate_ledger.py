@@ -147,7 +147,7 @@ def pin_ledger_settings(directory: Path, root: Path) -> None:
     _ = (directory / "build_admission.conf").write_text(
         ADMISSION_CONFIG_FIXTURE.read_text() + """
 # range: 0.125..64
-merge_gate_governor_gib=4
+gate_memory_limit_gib=4
 # whole: 0..50
 peak_history_share_percent=10
 # range: 0..

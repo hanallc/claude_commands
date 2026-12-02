@@ -36,7 +36,7 @@ from scripts.build_queue.test_memory_feed import captured_reading, reservation_r
 from scripts.buildlog import store
 from scripts.direct import progress_history
 from scripts.herdr import turn_end, worker_panes
-from scripts.lib import atomic_file, boot_identity, process_group, process_start, process_stop, scratch
+from scripts.lib import atomic_file, boot_identity, conf, limit_stops, process_group, process_start, process_stop, scratch
 from scripts.lib.build_steps import CommandUnreadable, live_process_arguments, read_step_names
 from scripts.lib.fork_test_support import forked_main
 from scripts.lib.process_supervisor import ManagedProcess, launch
@@ -246,7 +246,15 @@ class KillActionTests(unittest.TestCase):
     def install_outside_stop_graces(self) -> None:
         _ = write_config_fixture(self.root / "shutdown.conf", "stop_grace_seconds=1\nkill_grace_seconds=1")
         _ = write_config_fixture(self.root / "user_zone.conf")
-        _ = cast(object, self.enterContext(patch.dict(os.environ, {"CONF_DIR": str(self.root)})))
+        # A limit stop line goes to the fixture state folder, never to the live record.
+        _ = cast(object, self.enterContext(patch.dict(os.environ, {"CONF_DIR": str(self.root),
+                                                                   "XDG_STATE_HOME": str(self.root / "state")})))
+
+    def grace_stops(self) -> list[str]:
+        """The work text of each limit stop line in the fixture record."""
+        path = limit_stops.record_path()
+        lines = path.read_text().splitlines() if path.exists() else []
+        return [cast(dict[str, str], json.loads(line))["work"] for line in lines]
 
     def outside_stop_fixture(self) -> Path:
         self.install_outside_stop_graces()
@@ -386,6 +394,9 @@ class KillActionTests(unittest.TestCase):
         run = kill_action.OutsideKillCandidate(810, "200", "test.py")
         root = {810: memory_admit.ProcessIdentity(1, "200")}
         empty: dict[int, memory_admit.ProcessIdentity] = {}
+        # Process 811 outlives the TERM grace: one limit stop line names the command.
+        grace_stop = (limit_stops.ConfigLimit("shutdown", "stop_grace_seconds"),
+                      float(conf.read("shutdown").text("stop_grace_seconds")), "test.py command (pid 810) still ran after SIGTERM")
         for gate_pid, already_stopped in ((None, False), (810, False), (811, False), (810, True)):
             with self.subTest(gate_pid=gate_pid, already_stopped=already_stopped):
                 for pid in (810, 811):
@@ -418,19 +429,23 @@ class KillActionTests(unittest.TestCase):
                       patch.object(kill_action, "pidfd_live", side_effect=pidfd_live),
                       patch.object(kill_action, "outside_process_stopped", side_effect=paused.__contains__),
                       patch.object(signal, "pidfd_send_signal", side_effect=send) as sent,
+                      patch.object(limit_stops, "record") as limit_stop,
                       patch.object(time, "monotonic", side_effect=count())):
                     result = kill_action.stop_outside_tree(run)
                 term = [call(810, signal.SIGSTOP), call(810, signal.SIGTERM), call(810, signal.SIGCONT)]
                 if gate_pid == 810:
                     self.assertIsInstance(result, kill_action.OutsideIdentityUnconfirmed)
                     self.assertEqual(sent.call_args_list, [call(810, signal.SIGSTOP), call(810, signal.SIGCONT)])
+                    limit_stop.assert_not_called()
                 elif gate_pid == 811:
                     self.assertIsInstance(result, kill_action.OutsideIdentityUnconfirmed)
                     self.assertEqual(sent.call_args_list, [*term, call(811, signal.SIGSTOP), call(811, signal.SIGCONT)])
+                    limit_stop.assert_called_once_with(*grace_stop)
                 else:
                     self.assertEqual(result, kill_action.OutsideTreeEmpty())
                     self.assertEqual(sent.call_args_list, [*term, call(811, signal.SIGSTOP),
                                                            call(811, signal.SIGKILL), call(811, signal.SIGCONT)])
+                    limit_stop.assert_called_once_with(*grace_stop)
                 self.assertEqual(paused, {812} if already_stopped else set())
 
     def test_outside_pause_recovery_resumes_only_saved_process_lifetimes(self) -> None:
@@ -674,6 +689,7 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
             self.assertNotIsInstance(process_start.process_start(child), process_start.Started)
             self.assertEqual(result["stop"], kill_action.StopState.STOPPED)
             self.assertEqual(len(notices), 1)
+            self.assertEqual(self.grace_stops(), [f"test.py command (pid {process.pid}) still ran after SIGTERM"])
 
     @unittest.skipUnless(process_stop.supported(), "The test needs Linux pidfds")
     def test_outside_tree_reports_a_process_that_stays(self) -> None:
@@ -701,6 +717,7 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
             self.assertEqual(result["stop"], kill_action.StopState.UNCONFIRMED)
             self.assertEqual(result.get("reason"), f"Still running after Kill: pid {process.pid}")
             self.assertEqual(notices, [])
+            self.assertEqual(self.grace_stops(), [f"test.py command (pid {process.pid}) still ran after SIGTERM"])
 
     def test_saved_kill_numbers_advance_per_row_and_read_old_results_as_zero(self) -> None:
         run = kill_action.OutsideKillCandidate(17, "123", "test.py")

@@ -6,15 +6,16 @@ that disagree with the producer map. It changes no record. Each holder corrects 
 from __future__ import annotations
 
 import argparse
+import json
 import re
 import sys
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import cast
+from typing import TypedDict, cast
 
 from scripts.lib import conf
-from scripts.production import investigation, producer_map, record_store, staff, the_list
+from scripts.production import investigation, producer_map, queue_order, record_store, staff, the_list
 
 # The kinds that the unit field can name. A unit of the item's own holder wins over a unit of the same name elsewhere.
 _OWNER_KINDS: tuple[staff.Kind, ...] = ("unit", "showrunner")
@@ -207,9 +208,72 @@ def _list_row(item: the_list.ListItem, owner_name: str, state_name: str, dry_run
     return ListRow(item.id, found, state)
 
 
-def write(keeper: staff.StaffId, folder: Path, members: staff.StaffSnapshot) -> str:
+class SavedRow(TypedDict):
+    id: str
+    owner: str
+    state: str
+    work_group: str
+
+
+class Backup(TypedDict):
+    keeper: str
+    rows: list[SavedRow]
+    queues: dict[str, list[str]]
+
+
+def save_backup(keeper: staff.StaffId, rows: Sequence[ListRow], backup: Path) -> None:
+    """Save the owner, state and work group of each row, and the queue order of each owner the write can change.
+
+    The file is new: the write never replaces an older backup.
+    """
+    items = [the_list.load(keeper, row.item_id) for row in rows]
+    owners = {str(item.owner) for item in items} | {str(row.owner.id) for row in rows}
+    saved: Backup = {
+        "keeper": keeper,
+        "rows": [{"id": item.id, "owner": str(item.owner), "state": item.state.value, "work_group": item.work_group}
+                 for item in items],
+        "queues": {owner: list(queue_order.read(staff.StaffId(owner)))
+                   for owner in sorted(owners) if owner not in the_list.UnassignedOwner}}
+    backup.parent.mkdir(parents=True, exist_ok=True)
+    with backup.open("x", encoding="utf-8") as created:
+        _ = created.write(json.dumps(saved, indent=1) + "\n")
+
+
+def restore(backup: Path) -> str:
+    """Put back the owner, state, work group and queue order that the backup saved.
+
+    Only a Queued state goes back, because the write changes no other state; the result names each other row.
+    """
+    saved = cast(Backup, json.loads(backup.read_text(encoding="utf-8")))
+    keeper = staff.StaffId(saved["keeper"])
+    owners = states = 0
+    kept: list[str] = []
+    for row in saved["rows"]:
+        item = the_list.load(keeper, row["id"])
+        changes: the_list.ItemChanges = {}
+        if str(item.owner) != row["owner"]:
+            changes["owner"] = staff.StaffId(row["owner"])
+            owners += 1
+        if item.state.value != row["state"]:
+            if item.state is the_list.ItemState.QUEUED:
+                changes["state"] = the_list.ItemState(row["state"])
+                changes["work_group"] = row["work_group"]
+                states += 1
+            else:
+                kept.append(f"{item.id}: {row['state']} at the backup, {item.state.value} now: state kept")
+        if changes:
+            _ = the_list.update(keeper, item.id, changes, source=WRITE_SOURCE)
+    for owner, order in saved["queues"].items():
+        with queue_order.locked(staff.StaffId(owner)):
+            queue_order.write(staff.StaffId(owner), tuple(order))
+    return (f"{len(saved['rows'])} rows read, {owners} owners put back, {states} states put back, "
+            + f"{len(saved['queues'])} queues put back, {len(kept)} states kept\n" + "".join(f"{line}\n" for line in kept))
+
+
+def write(keeper: staff.StaffId, folder: Path, members: staff.StaffSnapshot, backup: Path) -> str:
     """Apply the corrected lists. Check every row first; one bad row refuses the write. A rerun changes nothing.
 
+    Before the first change, the write saves the backup; `restore` puts it back.
     A state that changed after the dry run stays as it is; the result names each such row.
     """
     rows: list[ListRow] = []
@@ -228,6 +292,10 @@ def write(keeper: staff.StaffId, folder: Path, members: staff.StaffSnapshot) -> 
                 rows.append(row)
     if faults:
         raise OwnerMoveRefused("The write changed no record.\n" + "\n".join(faults))
+    try:
+        save_backup(keeper, rows, backup)
+    except FileExistsError:
+        raise OwnerMoveRefused(f"The write changed no record.\n{backup} exists. Name a new backup file.") from None
     owners = queued = 0
     for row in sorted(rows, key=lambda entry: int(entry.item_id[1:])):
         item = the_list.load(keeper, row.item_id)
@@ -245,14 +313,23 @@ def write(keeper: staff.StaffId, folder: Path, members: staff.StaffSnapshot) -> 
 class Arguments(argparse.Namespace):
     out: Path | None = None
     write: Path | None = None
+    restore: Path | None = None
+    backup: Path | None = None
 
 
 def main(arguments: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="List 1103 owner move: write the lists, or apply corrected lists.")
     mode = parser.add_mutually_exclusive_group(required=True)
     _ = mode.add_argument("--out", type=Path, help="dry run: the folder for the lists; change no record")
-    _ = mode.add_argument("--write", type=Path, help="the folder of corrected lists to apply")
+    _ = mode.add_argument("--write", type=Path, help="the folder of corrected lists to apply; needs --backup")
+    _ = mode.add_argument("--restore", type=Path, help="a backup file of a write: put its rows and queues back")
+    _ = parser.add_argument("--backup", type=Path, help="with --write: a new file for the old owners, states and queues")
     args = parser.parse_args(arguments, namespace=Arguments())
+    if (args.write is None) != (args.backup is None):
+        parser.error("--backup goes with --write, and --write needs --backup")
+    if args.restore is not None:
+        print(restore(args.restore), end="")
+        return 0
     members = staff.snapshot()
     if args.write is not None:
         keeper = record_store.list_keeper(conf.read_or_repository("console"), members)
@@ -260,7 +337,7 @@ def main(arguments: list[str] | None = None) -> int:
             print("owner_move: the List keeper is unavailable.", file=sys.stderr)
             return 1
         try:
-            print(write(keeper.id, args.write, members), end="")
+            print(write(keeper.id, args.write, members, cast(Path, args.backup)), end="")
         except OwnerMoveRefused as error:
             print(f"owner_move: {error}", file=sys.stderr)
             return 1

@@ -328,7 +328,7 @@ class GuestTests(unittest.TestCase):
                   mock.patch.object(gate, 'gate_reservation', side_effect=AssertionError('admission')),
                   mock.patch.object(gate, 'shared_cpu_pool', side_effect=AssertionError('CPU pool')),
                   mock.patch.object(gate, 'suite_scope_prefix', side_effect=AssertionError('scope')),
-                  mock.patch.object(gate, 'merge_gate_governor_gib', side_effect=AssertionError('governor')),
+                  mock.patch.object(gate, 'gate_memory_limit_gib', side_effect=AssertionError('memory limit')),
                   mock.patch.object(gate, 'gate_state_dir', side_effect=AssertionError('test ledger')),
                   mock.patch.object(gate, 'typecheck_python', side_effect=AssertionError('type preparation during tests-only trial'))):
                 previous = Path.cwd()
@@ -339,7 +339,7 @@ class GuestTests(unittest.TestCase):
             payload = ledger.mapping(cast(object, json.loads(uploads[links['result']])))
             self.assertEqual(payload['verdict'], 'fail', payload.get('error'))
             discover.assert_called_once_with(repo)
-            self.assertNotIn('governor_gib', payload)
+            self.assertNotIn('memory_limit_gib', payload)
             self.assertEqual(ledger.mapping(payload['tools'])['python_sqlite'], sqlite3.sqlite_version)
             self.assertEqual(payload['module_time_limit_s'], module_limit_s)
             self.assertEqual(payload['memory_peak_bytes'], 800000 * 1024)
@@ -1427,10 +1427,9 @@ printf '%s\\n' "$TRIAL_SERVICE_STATE"
                     raise BrokenPipeError('The caller closed stderr')
                 return write_error(message)
 
-            def reserve_then_check_caller(worker: cloud_gate.GateWorker, requests: Sequence[dict[str, object]],
-                                          record_query: Callable[[Decimal], None], *,
+            def reserve_then_check_caller(worker: cloud_gate.GateWorker, requests: Sequence[dict[str, object]], *,
                                           check_workers: Callable[[], None]) -> None:
-                reserve(worker, requests, record_query, check_workers=check_workers)
+                reserve(worker, requests, check_workers=check_workers)
                 if caller_exit == 'after_reserve':
                     stop_caller()
 
@@ -1499,7 +1498,7 @@ printf '%s\\n' "$TRIAL_SERVICE_STATE"
                 if folder.name == 'second':
                     pipe_closed.set()
 
-        def charges(_record_query: Callable[[Decimal], None]) -> None:
+        def charges() -> None:
             cost_check.set()
             self.assertTrue(pipe_closed.wait(TEST_HANG_GUARD_SECS))
 

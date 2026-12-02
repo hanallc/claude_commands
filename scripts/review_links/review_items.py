@@ -87,6 +87,10 @@ class ReviewSourceStamps(record_store.DerivedSources):
         self.notices[path, entry] = utf8_display(f'Could not load {label}.')
         reason = utf8_display(f'Could not load {label}: {error}')
         log_source_failure(state_root(), reason)
+        if isinstance(error, record_store.GitHistoryUnreadable):
+            # One Git fault reaches each document in the repository, so the report names the repository once.
+            label = str(error.repository)
+            reason = utf8_display(f'Could not read the Git history in {label}: {error.detail}')
         if self.failure_filer is None:
             return
         try:

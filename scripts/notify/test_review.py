@@ -417,6 +417,28 @@ class LocalReviewTests(unittest.TestCase):
         assert isinstance(answer, review.StructuredAnswer)
         self.assertEqual(record["reply"], answer.value)
 
+    def test_console_question_accepts_a_quote_that_joins_lines_from_several_parts(self) -> None:
+        title = "Add a Rust version check to Hana CI?"
+        draft = (f"{title}\n\nCI builds with the newest Rust.\n\nRecommended: Yes.\n\n"
+                 + "Choices:\n- Yes, add the check\n- No, keep CI as it is")
+        joined = f"{title}; - Yes, add the check"
+        for quote, absent in ((joined, False), (f"{title}\n- No, keep CI as it is", False),
+                              (f"{title}; - Maybe later", True)):
+            with self.subTest(quote=quote):
+                key = review.QuestionKey("demo", quote)
+                failure = review.RuleFailureRecord(rule="console-standard-3", quote=quote)
+
+                def judge(*_args: object, prompt: str, failure: review.RuleFailureRecord = failure,
+                          **_options: object) -> review.StructuredCall:
+                    return question_batch(question_request(prompt), failures=[failure])
+
+                with mock.patch.object(review, "structured_call", side_effect=judge):
+                    result = review.review_question(key, draft, runner=FakeReviewer(verdict(self.draft)),
+                                                    console_kind="question")
+                reason = f'The reviewer gave a quote that does not match the draft: console-standard-3: "{quote}" (draft)'
+                self.assertEqual(result, review.QuestionReviewFailed(draft, (reason,)) if absent else
+                                 review.QuestionReviewFailed(draft, (), (review.RuleFailure("console-standard-3", quote),)))
+
     def test_console_rewrite_without_failed_rules_holds_the_draft(self) -> None:
         key = review.QuestionKey("demo", "Open the page")
         draft = review.Draft("demo", "0", "", NoActionRequired(), "Open the page.", False)

@@ -208,13 +208,13 @@ def module_summary(module: str, rounds: int, runs: Sequence[dict[str, object]]) 
 
 
 def reserve_trial(worker: cloud_gate.GateWorker, requests: Sequence[dict[str, object]],
-                  record_query: Callable[[Decimal], None] = lambda _fee: None, *,
+                  *,
                   check_workers: Callable[[], None] = lambda: None) -> None:
     """Reserve every box before the coordinator permits any launch."""
     check_workers()
     worker.reconcile()
     check_workers()
-    worker.charges(record_query)
+    worker.charges()
     check_workers()
     fallback = Decimal(str(cloud_gate.settings().number('spot_max_usd_per_hour')))
     readings = worker.book.read_bills()
@@ -383,12 +383,8 @@ def coordinate_trial(folder: Path, directory: Path, settings_path: Path, *,
     launched_count = 0
     abort_sent = False
     failed = False
-    fee_path = folder / 'query-cost.json'
+    # A trial makes no Cost Explorer read now; an older trial keeps the fee it saved.
     query_fee = trial_query_cost(folder)
-    def record_query(fee: Decimal) -> None:
-        nonlocal query_fee
-        query_fee += fee
-        cloud_gate.save(fee_path, {'usd': str(query_fee)})
 
     def check_workers() -> None:
         # A worker sends no more messages after it reports ready.
@@ -474,7 +470,7 @@ def coordinate_trial(folder: Path, directory: Path, settings_path: Path, *,
                 request['expires'] = expires
                 cloud_gate.save(folder / ledger.text(request, 'attempt') / 'request.json', request)
             check_caller(trial_caller)
-            reserve_trial(worker, pending, record_query, check_workers=check_workers)
+            reserve_trial(worker, pending, check_workers=check_workers)
         check_workers()
         try:
             for _process, connection in children:

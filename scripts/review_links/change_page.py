@@ -58,8 +58,8 @@ from scripts.lib.user_zone import user_zone
 from scripts.production.production_doc import Refusal as Refusal, read_production
 from scripts.feature_log import feature_log
 from scripts.review_links.question_path import AnswerTime, NO_ANSWER_TIME, answer_log_id
-from scripts.review_links import (console_theme, image_store, new_item_dialog, page_frame, question_record, review_events,
-                                  reply_tokens, review_link, staff_names)
+from scripts.review_links import (console_theme, delivery_stops, image_store, new_item_dialog, page_frame,
+                                  question_record, review_events, reply_tokens, review_link, staff_names)
 from scripts.review_links.question_record import AnswerRefused as AnswerRefused
 from scripts.review_links.review_items import (
     CompletedFeedback as CompletedFeedback, OpenFeedback as OpenFeedback, ReviewItem, NO_SAVED_CHANGE_ANSWERER,
@@ -1090,6 +1090,8 @@ def run_question_delivery[Recipient, Result](
                 break
     except Exception as error:
         return QuestionRun(results, error, attempts)
+    if remaining:
+        delivery_stops.record(tries, "Review question delivery", len(remaining))
     return QuestionRun(results, None, attempts)
 
 
@@ -3103,6 +3105,8 @@ def send_with_retries(sender: str, recipients: tuple[staff.StaffId, ...], messag
         remaining = tuple(failure.recipient for failure in failures if isinstance(failure.recipient, str))
         if remaining and attempt + 1 < tries:
             time.sleep(pause)
+    if remaining:
+        delivery_stops.record(tries, f"Review delivery {key}", len(remaining))
     return failures
 
 

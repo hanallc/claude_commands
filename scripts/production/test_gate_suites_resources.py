@@ -62,7 +62,7 @@ from scripts.message.process_test_support import OwnedTestProcesses
 class MergeGateResourcesTests(GateSuitesFixture):
     @gate_suites("lib", "hooks")
     def test_memory_limit_stops_only_the_over_limit_module_beside_others(self) -> None:
-        self.configure_gate("merge_gate_governor_gib=2")
+        self.configure_gate("gate_memory_limit_gib=2")
         self.record_module_peaks({
             "lib/test_first.py": 100.0, "lib/test_second.py": 100.0, "hooks/test_first.py": 100.0,
         })
@@ -107,7 +107,7 @@ class MergeGateResourcesTests(GateSuitesFixture):
                     + f'            os._exit({exit_status})\n'
                     + '        signal.signal(signal.SIGTERM, exit_zero)\n'
                     + '        if (state / "sample-module-memory").exists():', 1))
-                self.configure_gate("merge_gate_governor_gib=4")
+                self.configure_gate("gate_memory_limit_gib=4")
                 output = io.StringIO()
                 with mock.patch.dict(os.environ, self.environment), \
                         self.sampling_module_memory({"hooks/test_first.py": (5120.0,)}), redirect_stdout(output):
@@ -453,7 +453,7 @@ class MergeGateResourcesTests(GateSuitesFixture):
     def test_governor_admits_two_overlapping_module_processes(self) -> None:
         self.record_module_peaks({"lib/test_first.py": 48.0, "lib/test_second.py": 48.0})
         self.write(self.state / "barrier", "two")
-        self.configure_gate("merge_gate_governor_gib=0.26171875")
+        self.configure_gate("gate_memory_limit_gib=0.26171875")
         result = self.run_gate("--tests-only", ignored_signals=True)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         active: set[int] = set()
@@ -527,7 +527,7 @@ class MergeGateResourcesTests(GateSuitesFixture):
     @gate_suites("lib")
     def test_small_governor_starts_one_module_and_serializes_the_rest(self) -> None:
         # Each unrecorded job reserves 640 MiB. The governor must still start one job.
-        self.configure_gate("merge_gate_governor_gib=0.125")
+        self.configure_gate("gate_memory_limit_gib=0.125")
         result = self.run_gate("--tests-only")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         events = self.module_events()
@@ -538,10 +538,10 @@ class MergeGateResourcesTests(GateSuitesFixture):
         self.assertIn("memory governor 0.125 GiB", result.stdout)
 
     def test_nonpositive_governor_refuses_without_running_modules(self) -> None:
-        self.configure_gate("merge_gate_governor_gib=0")
+        self.configure_gate("gate_memory_limit_gib=0")
         result = self.run_gate("--tests-only")
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("merge_gate_governor_gib", result.stdout + result.stderr)
+        self.assertIn("gate_memory_limit_gib", result.stdout + result.stderr)
         self.assertEqual(self.module_events(), [])
 
     def test_a_module_still_running_at_the_time_limit_is_killed_and_the_gate_is_red(self) -> None:

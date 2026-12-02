@@ -212,15 +212,26 @@ class QuotaAlertTests(support.SeededQuotaReminderFixture):
             self.assertEqual([request.protection.sessions for request in requests], [expected, expected])
             self.assertEqual([request.weekly_zero.login for request in requests], [owner.login, owner.login])
 
-    def test_mac_stop_holds_selection_claims_and_retries_after_no_reply(self) -> None:
+    def test_mac_stop_claims_only_the_groups_on_the_empty_account_and_retries_after_no_reply(self) -> None:
         note, owner, selection = self.claude_zero_fixture("none")
+        _ = accounts.set_group_account("units", owner.label, why="fixture", now=self.now)
+        create_claude_account("claude2", "other@example.invalid")
+        _ = accounts.set_group_account("showrunners", "claude2", why="fixture", now=self.now)
         requests: list[str] = []
-        local_stop = mock.Mock(return_value=codex_hard_stop.HardStopReport((), ()))
 
         def assert_claims() -> None:
-            for group in accounts.CLAUDE_GROUPS:
-                with self.assertRaises(accounts.GroupMoveBusy), accounts.claim_group_selection(group):
-                    self.fail("The selection claim was released before the Mac stop.")
+            with self.assertRaises(accounts.GroupMoveBusy), accounts.claim_group_selection("units"):
+                self.fail("The units claim was released before the Mac stop.")
+            self.assertEqual(moves.group_lock_holder("units"), "the quota check")
+            for group in ("showrunners", "producers"):
+                with accounts.claim_group_selection(group):
+                    pass
+
+        def stop_live(_home: agent_accounts.ClaudeConfigHome, *_args: object, **_options: object) -> codex_hard_stop.HardStopReport:
+            assert_claims()
+            return codex_hard_stop.HardStopReport((), ())
+
+        local_stop = mock.Mock(side_effect=stop_live)
 
         def mac(arguments: tuple[str, ...], *, machine: str, lease: role_map.RequestChannelLease) -> str:
             self.assertEqual(machine, "mac")

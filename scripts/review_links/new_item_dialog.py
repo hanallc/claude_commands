@@ -1574,7 +1574,7 @@ function bindDraft(dialog, fresh = false) {
  const fields = [...form.querySelectorAll('fieldset'), changeAssignee, words, includePage, closeButton,
                  dialog.querySelector('[data-cancel]')];
  let launcher, opening, token, recipients, images = [], sending = false;
- let draftId, keepDraft = false, ownerPage = '', launcherPage = '';
+ let draftId, keepDraft = false, ownerPage = '', launcherPage = '', rowRecipientPage = '';
  const isListPage = (page = ownerPage) => page === 'studio' || page === 'list';
  // Null means the user must choose again. An empty string means the page has no default.
  let selectedRecipient = '';
@@ -1947,7 +1947,7 @@ function bindDraft(dialog, fresh = false) {
   return data;
  }
 
- async function loadOptions(signal, page = ownerPage) {
+ async function loadOptions(signal, page = rowRecipientPage || ownerPage) {
   const path = page ? endpoint + '?' + new URLSearchParams({page}) : endpoint;
   const response = await fetch(path, {cache: 'no-store', signal, headers: {'X-New-Item-Route': 'producer'}});
   const data = await responseData(response, 'Could not load recipients.');
@@ -1970,7 +1970,7 @@ function bindDraft(dialog, fresh = false) {
   }
  }
 
- function setOptions(data, newDraft = false, recipientName = '') {
+ function setOptions(data, newDraft = false) {
   token = data.token;
   sendNotice.textContent = data.send_disabled || '';
   sendNotice.hidden = !data.send_disabled;
@@ -1981,9 +1981,9 @@ function bindDraft(dialog, fresh = false) {
   const pageRole = assignees?.find(choice => choice.id === data.page_assignee);
   pageAssignee = pageRole?.id || '';
   pageOwner = data.page_owner || '';
-  ownerReasonText.textContent = data.page_owner_reason || '';
+  ownerReasonText.textContent = (rowRecipientPage ? data.row_recipient_reason : data.page_owner_reason) || '';
   if (newDraft) {
-   selectedRecipient = ownerPage ? pageOwner : recipients.find(recipient => recipient.name === recipientName)?.id || '';
+   selectedRecipient = pageOwner;
    selectedAssignee = pageAssignee || null;
   }
   if (assignees && selectedAssignee !== null && !assignees.some(choice => choice.id === selectedAssignee))
@@ -2718,7 +2718,7 @@ function bindDraft(dialog, fresh = false) {
   updateSend();
  }
 
- async function open(trigger, page, key, {kind = 'bug', recipientName = '',
+ async function open(trigger, page, key, {kind = 'bug', recipientPage = '',
                                         capture = {kind: 'none'}, shownTip = null} = {}) {
   if (dialog.open) {
    (savedItem ? done : words).focus({preventScroll: true});
@@ -2736,6 +2736,7 @@ function bindDraft(dialog, fresh = false) {
   if (!keepDraft || !submittedDraft) pageContext = ownerPage ? collectPageContext() : null;
   launcher = trigger;
   launcherPage = page;
+  rowRecipientPage = recipientPage;
   token = '';
   if (!draftId && !keepDraft) {
    const stored = isListPage() ? storedListDraft() : storedReportDraft(source);
@@ -2764,7 +2765,7 @@ function bindDraft(dialog, fresh = false) {
     nativeListEdit = undefined;
    }
   }
-  await openDraftForm({focus: keepDraft ? words : heading, newDraft, recipientName, resetScroll: true, initialKind});
+  await openDraftForm({focus: keepDraft ? words : heading, newDraft, resetScroll: true, initialKind});
  }
 
  function canCapturePage() {
@@ -2772,7 +2773,7 @@ function bindDraft(dialog, fresh = false) {
     isListPage() && ['list', 'studio'].includes(launcherPage));
  }
 
- async function openDraftForm({focus, newDraft = false, recipientName = '', resetScroll = false, initialKind = 'bug'}) {
+ async function openDraftForm({focus, newDraft = false, resetScroll = false, initialKind = 'bug'}) {
   token = '';
   sendNotice.hidden = true;
   sendNotice.textContent = '';
@@ -2824,7 +2825,7 @@ function bindDraft(dialog, fresh = false) {
    if (restored) showSubmittedDraft(restored);
    const data = await loadOptions(signal);
    if (signal.aborted) return;
-   setOptions(data, newDraft && !restored, recipientName);
+   setOptions(data, newDraft && !restored);
    if (focus === send && document.activeElement === initialFocus) send.focus({preventScroll: true});
    if (pageCapture.status === 'preparing') await pageCapture.ready;
    if (signal.aborted) return;
@@ -3104,8 +3105,8 @@ function bindDraft(dialog, fresh = false) {
   return draft.dialog;
  }
  window.reviewNewItem = {
-  open: ({trigger, kind = 'question', recipientName, evidence: capture, tipPreview: shownTip}) =>
-   openDraft(trigger, '', 'step:' + capture.step_id, {kind, recipientName, capture, shownTip}),
+  open: ({trigger, kind = 'question', recipientPage, evidence: capture, tipPreview: shownTip}) =>
+   openDraft(trigger, '', 'step:' + capture.step_id, {kind, recipientPage, capture, shownTip}),
   evidenceLimits: Object.freeze(limits.buildEvidence)
  };
  document.addEventListener('click', event => {

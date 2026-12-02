@@ -400,9 +400,7 @@ def _stop_observed(parent: staff.StaffRow, state: worker_panes.WorkerPane,
         if isinstance(state, worker_panes.ClosedWorker):
             if isinstance(pass_runs, WorkerRunsUnread):
                 return WorkerNotStopped(state.row.name, pass_runs.reason)
-            runs = pass_runs.of(state.row)
-            if all(isinstance(progress_history.active_dispatch(state.row.id, run), progress_history.NoActiveDispatch)
-                   for run in runs):
+            if all(isinstance(dispatch, progress_history.NoActiveDispatch) for dispatch in pass_runs.dispatches(state.row)):
                 return StopSkipped.NO_OPEN_WORK
         if not sweep.active():
             return StopSkipped.MODE_ENDED

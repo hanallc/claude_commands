@@ -18,7 +18,7 @@ from typing import Literal
 
 from scripts.build_queue import admission_protocol as wire, admission_records
 from scripts.build_queue.kill_action import NoStopRoute
-from scripts.lib import conf, process_start
+from scripts.lib import conf, limit_stops, process_start
 
 PROC = Path("/proc")
 
@@ -112,10 +112,16 @@ def send_waiting_stop(caller: WaitingCaller) -> Sent | WaitEnded | NoStopRoute:
 
 def waiting_stop_state(caller: WaitingCaller, sent: Sent,
                        now: float | None = None) -> WaitEnded | Stopping | CallerSurvived:
-    """Read the state after a TERM. It never waits; the grace is shutdown.conf stop_grace_seconds."""
+    """Read the state after a TERM. It never waits; the grace is shutdown.conf stop_grace_seconds.
+
+    CallerSurvived ends the stop, so it writes one limit stop line for each stop.
+    """
     if caller_ended(caller):
         return WaitEnded()
     seconds = (time.time() if now is None else now) - sent.at
-    if seconds >= conf.read("shutdown").whole("stop_grace_seconds"):
+    grace = conf.read("shutdown").whole("stop_grace_seconds")
+    if seconds >= grace:
+        limit_stops.record(limit_stops.ConfigLimit("shutdown", "stop_grace_seconds"), grace,
+                           f"waiting {caller.kind} caller (pid {caller.pid}) still ran after SIGTERM")
         return CallerSurvived(seconds)
     return Stopping()

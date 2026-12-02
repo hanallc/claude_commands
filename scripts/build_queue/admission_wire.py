@@ -252,9 +252,6 @@ class AdmitRequest(CallerCode):
     # The session that owns the run; a natedev hold of this session does not hold the step.
     session: OwningSession | NoOwningSession | SessionNotSent = field(default=SessionNotSent(), kw_only=True)
     trace_sampling: TraceSampling = field(default=ScopeTraceSampling(), kw_only=True)
-    # The place the run already holds on another target; a live one lets the step skip the natedev line (List 1142).
-    held_place: placement.ProviderClaimReference | placement.NoProviderClaim = field(
-        default_factory=lambda: placement.NoProviderClaim(), kw_only=True)
     # A memory stop killed the first attempt of this step: the retry takes no slot loan (List 888).
     memory_kill_retry: bool = field(default=False, kw_only=True)
 
@@ -915,9 +912,6 @@ def _write_wire_record(value: object) -> object:
     if (record.get("kind") in ("AdmitRequest", "LocalAdmissionContext")
             and record.get("trace_sampling") == {"kind": "ScopeTraceSampling"}):
         del record["trace_sampling"]
-    # An older reader has no held place; a step that holds none leaves it out (List 1142).
-    if record.get("kind") == "AdmitRequest" and record.get("held_place") == {"kind": "NoProviderClaim"}:
-        del record["held_place"]
     # An older reader has no retry mark; a first attempt leaves it out (List 888).
     if record.get("kind") in ("AdmitRequest", "LocalAdmissionContext") and record.get("memory_kill_retry") is False:
         del record["memory_kill_retry"]
