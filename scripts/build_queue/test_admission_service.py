@@ -11124,8 +11124,12 @@ class ServiceTests(unittest.TestCase):
             release = wire.ReleaseRequest("release-before-intent", granted.reservation, 3)
             # The window: the service holds the ending in memory only, after the release arrives and
             # before the finalization intent save. A stop there saves no ending and sends no reply.
-            with mock.patch.object(service.StateIntents, "save", side_effect=InjectedCrash("before the intent save")):
-                with self.assertRaises(InjectedCrash):
+            # A stop runs no handler, so the fault is a BaseException that the release error path does not catch.
+            class StopBeforeIntent(BaseException):
+                pass
+
+            with mock.patch.object(service.StateIntents, "save", side_effect=StopBeforeIntent("before the intent save")):
+                with self.assertRaises(StopBeforeIntent):
                     _ = fixture.server.handle_request(release)
             saved = wire.parse_record(fixture.state_text(), service.ServiceState).reservations[request.episode]
             self.assertIsInstance(saved.ending, service.NotEnding)

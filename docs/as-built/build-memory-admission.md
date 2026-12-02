@@ -842,6 +842,7 @@ The finalizer matches `reservation_id` to prevent a duplicate history row after 
 A release writes `state.json` two times. The intent save also writes the ending, which `_end` holds in memory until then.
 `clear` changes memory only. The last save of `_end` writes the removal and the reply entry together.
 A stop before the intent save leaves no ending: a live caller repeats its release, and a gone caller's step ends as `owner_gone`.
+A release that fails with an error before the intent save writes its ending, so a restart finishes the step.
 The finalizer records completed measurements for history. A first-step handoff records none: its peak is the preparation, not the step. Release creates the run slot without changing the accepted need.
 
 At the first start without `state.json`, the service imports the old admission files through their existing readers.
