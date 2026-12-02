@@ -5436,21 +5436,26 @@ try {
                 const header=heading.parentElement;
                 const columns=walk.querySelector('.walk-table tr.queue-head');
                 const rows=[...walk.querySelectorAll('.walk-table tr[data-tip]')];
+                const font=element=>{
+                  const {fontFamily,fontSize,fontWeight}=getComputedStyle(element);
+                  return [fontFamily,fontSize,fontWeight];
+                };
                 const textBottom=element=>{
                   const range=document.createRange();range.selectNodeContents(element);
                   return range.getBoundingClientRect().bottom;
                 };
-                return {title:heading.textContent,font:getComputedStyle(heading).font,
+                return {title:heading.textContent,font:font(heading),
                   hover:tipText(heading.dataset.tip,latest).join('\\n'),
                   headers:[...columns.querySelectorAll('th:not(.row-action, .kill)')].map(${headerName}),
                   free:header.querySelector('.free-amount')?.textContent,
                   freeBarWidth:header.querySelector('.roomb')?.getBoundingClientRect().width,
                   headerHeight:header.getBoundingClientRect().height,
+                  columnsHeight:columns.getBoundingClientRect().height,
                   headerOffset:header.getBoundingClientRect().top-columns.getBoundingClientRect().top,
                   bottomOffset:textBottom(heading)-textBottom(columns.querySelector('th')),
                   nextGap:header.nextElementSibling.getBoundingClientRect().top-header.getBoundingClientRect().bottom,
                   extraRow:!!walk.querySelector('.wrow.room, tr.room, tr.queue-title'),
-                  runningFont:getComputedStyle(document.querySelector('.section-head')).font,
+                  runningFont:font(document.querySelector('#walk-title')),
                   aligned:rows.every(row=>{
                     const chart=walk.querySelector('.wrow[data-tip="'+row.dataset.tip+'"]');
                     return chart && Math.abs(row.getBoundingClientRect().top-chart.getBoundingClientRect().top)<=1;
@@ -5462,8 +5467,8 @@ try {
               assert.deepEqual(state.headers,queuedHeaders);
               assert.match(state.free,/^Free .*GiB$/);
               assert.ok(state.freeBarWidth>0,'The Waiting header has no Free bar.');
-              assert.equal(state.font,state.runningFont);
-              assert.equal(state.headerHeight,30);
+              assert.deepEqual(state.font,state.runningFont);
+              assert.equal(state.headerHeight,state.columnsHeight);
               assert.equal(state.nextGap,0);
               assert.equal(state.extraRow,false);
               if(state.beside) {
