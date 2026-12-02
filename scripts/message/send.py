@@ -4987,6 +4987,15 @@ def _relay_sender_row(stamp: SenderStamp, membership: staff.StaffSnapshot | None
     return member
 
 
+def _staff_relay_fallback() -> accounts.ClaudeLaunchAccount | accounts.LegacyHomeLaunch:
+    from scripts.accounts import accounts
+
+    selected = accounts.account_for_unscoped_launch(os.environ)
+    if isinstance(selected, accounts.LegacyHomeLaunch):
+        accounts.check_claude_launch_credit(accounts.main_config_dir(), datetime.now(timezone.utc))
+    return selected
+
+
 def _relay_account(message: Message) -> accounts.ClaudeLaunchAccount | accounts.LegacyHomeLaunch:
     from scripts.accounts import accounts, role_map
 
@@ -4998,15 +5007,19 @@ def _relay_account(message: Message) -> accounts.ClaudeLaunchAccount | accounts.
     if not isinstance(reading.provenance, role_map.CurrentRoleMap):
         raise accounts.AccountsError("accounts: the current role map is unavailable")
     with role_map.supplied_role_map(reading):
-        if member.kind in ("unit", "showrunner"):
-            return accounts.account_for_group_launch(member.kind, resume=False)
-        if member.kind == "producer":
-            selected = accounts.role_account("producer")
-        else:
+        if member.kind == "worker":
             route = reading.workers_claude
             if not isinstance(route, role_map.NamedWorkersClaudeAccount) or datetime.now(timezone.utc) >= route.until:
-                return accounts.account_for_group_launch("showrunner", resume=False)
+                return _staff_relay_fallback()
             selected = accounts.claude_workers_account(route.label)
+        else:
+            group: role_map.ClaudeGroup = ("units" if member.kind == "unit"
+                                         else "producers" if member.kind == "producer" else "showrunners")
+            if role_map.effective_claude_group(reading.groups, group) not in reading.groups:
+                return _staff_relay_fallback()
+            if member.kind in ("unit", "showrunner"):
+                return accounts.account_for_group_launch(member.kind, resume=False)
+            selected = accounts.role_account("producer")
         _ = accounts.prepare_claude_launch(selected.label, resume=False)
         return selected
 

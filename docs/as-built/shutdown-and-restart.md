@@ -1191,6 +1191,7 @@ The supervisor waits for delivery before it marks the run finished.
 The result goes to the worker's fixed staff row and its current conversation.
 A stopped worker's result goes to its parent. A stopped parent's result waits in its queue.
 The relay uses the sender's saved staff ID to read its current account, even after a restart.
+If the role has no account selection, the relay uses the caller account path.
 An account refusal uses the result retry and alert path.
 A failed alert send waits for `result_push_retry_seconds` before it tries to claim the transport again.
 If another caller records a failure during that pause, the next attempt requires a new pause.

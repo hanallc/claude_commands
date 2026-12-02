@@ -87,6 +87,7 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.message.repeat_guard_test_support import install_guard_test_budget, run_guard_in_process
 from scripts.accounts.home_test_support import scratch_accounts_config
 from scripts.production.staff_test_support import fixture_member, fixture_worker, fixture_runtime_id, fixture_session
+from scripts.whoami import usage_store
 
 
 RELAY = send.relay
@@ -946,8 +947,9 @@ send._bound_relay(message, 2, [], {}, attempt)
             session_root = home / "session"
             session_root.mkdir()
             with mock.patch.dict(os.environ, {"HOME": str(home), "AGENT_NOTES_DIR": str(notes),
-                                             "SESSION_TEMP_ROOT": str(session_root),
+                                             "SESSION_TEMP_ROOT": str(session_root), "USER_ZONE": "UTC",
                                              "PATH": str(binaries) + os.pathsep + os.environ["PATH"]}, clear=True):
+                _ = write_config_fixture(home / ".claude/config/accounts.conf", "claude_credit_accounts=none")
                 _ = (home / ".claude.json").write_text("{}")
                 for label in ("claude1", "claude2", "claude3"):
                     _ = (notes / f"{label}.md").write_text(f"---\nlogin: {label}@example.invalid\n---\n")
@@ -962,23 +964,51 @@ send._bound_relay(message, 2, [], {}, attempt)
                     }}}))
                 groups = accounts.groups_file()
                 groups.parent.mkdir(parents=True, exist_ok=True)
-                _ = groups.write_text(json.dumps({"showrunners": "claude3", "units": "claude2", "producers": "claude2"}))
+                selections = {"showrunners": "claude3", "units": "claude2", "producers": "claude2"}
                 worker_routes = accounts.accounts_config_file()
                 worker_routes.parent.mkdir(parents=True, exist_ok=True)
-                _ = worker_routes.write_text(json.dumps({"workers_claude": {
-                    "label": "claude2", "until": (datetime.now(timezone.utc) + timedelta(days=1)).isoformat(),
-                }}))
-                cases: tuple[tuple[str, staff.Kind, str], ...] = (
-                    ("claude1", "session", "claude1"), ("", "session", "claude3"),
-                    ("claude1", "unit", "claude2"), ("claude1", "showrunner", "claude3"),
-                    ("claude1", "producer", "claude2"), ("claude1", "worker", "claude2"),
+                now = datetime.now(timezone.utc)
+                reset = now + timedelta(days=1)
+                worker_route = {"label": "claude2", "until": reset.isoformat()}
+                exhausted_home = send.RefusedRelayRequest(
+                    "refused", "accounts: claude1 has credit use off and no weekly usage left. "
+                    + f"Weekly usage resets at {reset:%Y-%m-%d %H:%M %z}.")
+                cases: tuple[tuple[str, staff.Kind, str | send.RefusedRelayRequest,
+                                   tuple[role_map.ClaudeGroup, ...], bool], ...] = (
+                    ("claude1", "session", "claude1", (), True),
+                    ("", "session", "claude3", (), True),
+                    ("claude1", "unit", "claude2", (), True),
+                    ("claude1", "showrunner", "claude3", (), True),
+                    ("claude1", "producer", "claude2", (), True),
+                    ("claude1", "worker", "claude2", (), True),
+                    ("claude1", "unit", "claude1", ("units",), True),
+                    ("claude1", "showrunner", "claude1", ("showrunners",), True),
+                    ("claude1", "producer", "claude3", ("producers",), True),
+                    ("claude1", "producer", "claude1", ("producers", "showrunners"), True),
+                    ("claude1", "worker", "claude1", (), False),
+                    ("", "worker", "claude3", (), False),
+                    ("claude1", "worker", "claude1", ("showrunners",), False),
+                    ("", "unit", exhausted_home, ("units",), True),
                 )
-                for caller, kind, expected in cases:
-                    with self.subTest(caller=caller, kind=kind):
+                for caller, kind, expected, omitted_groups, claude_worker_route_active in cases:
+                    with self.subTest(caller=caller, kind=kind, omitted_groups=omitted_groups,
+                                      claude_worker_route_active=claude_worker_route_active):
+                        _ = groups.write_text(json.dumps({group: label for group, label in selections.items()
+                                                          if group not in omitted_groups}))
+                        routes: dict[str, object] = {"workers": "codex1"}
+                        if claude_worker_route_active:
+                            routes["workers_claude"] = worker_route
+                        _ = worker_routes.write_text(json.dumps(routes))
                         if caller:
                             os.environ["CLAUDE_CONFIG_DIR"] = str(accounts.account_dir(caller))
                         else:
                             _ = os.environ.pop("CLAUDE_CONFIG_DIR", None)
+                        if isinstance(expected, send.RefusedRelayRequest):
+                            login = "claude1@example.invalid"
+                            write_text_atomic(home / ".claude.json", json.dumps({"oauthAccount": {"emailAddress": login}}))
+                            with usage_store.read_lock():
+                                usage_store.write({login: usage_store.StoredUsage(weekly=usage_store.StoredWindow(
+                                    left=0, at=now.isoformat(), resets=reset.isoformat()))})
                         os.environ["CLAUDE_CODE_SESSION_ID"] = "caller-session"
                         identity = staff.StaffId("caller-session")
                         member = staff.StaffRow(identity, kind, "fixture", staff.StaffRoot(), current_session=identity)
@@ -989,7 +1019,12 @@ send._bound_relay(message, 2, [], {}, attempt)
                               mock.patch.object(send, "STATE", home / "message-state"),
                               mock.patch.object(send, "run", return_value=(0, "", "")) as launch):
                             message = fixture_bound_message("uds:/unused", "test", "hello", "body")
-                            _ = send.relay(replace(message, stamp=send.ClaudeSender(identity)), 10)
+                            result = send.relay(replace(message, stamp=send.ClaudeSender(identity)), 10)
+                        if isinstance(expected, send.RefusedRelayRequest):
+                            self.assertIsInstance(result, send.RefusedRelayRequest)
+                            self.assertEqual(result, expected)
+                            launch.assert_not_called()
+                            continue
                         environment = cast(dict[str, str], launch.call_args.args[3])
                         self.assertEqual(environment["CLAUDE_CONFIG_DIR"], str(accounts.account_dir(expected)))
                         self.assertEqual(environment["CLAUDE_CODE_REMOTE_MEMORY_DIR"], str(home / ".claude"))
@@ -4657,7 +4692,7 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
                     _ = fixture.enter_context(mock.patch.object(send, "claude_binary", return_value="/fixture/claude"))
                     _ = fixture.enter_context(mock.patch.object(send, "_bound_relay",
                         side_effect=AssertionError("A refused account must not start a relay")))
-                    expected = send.RefusedRelayRequest("refused", "accounts: units: not configured — accounts.py move units <claudeN>")
+                    expected = send.RefusedRelayRequest("refused", "accounts: caller has no numbered Claude account")
                 with mock.patch.object(send, "relay", side_effect=REAL_RELAY if reason == "account" else (result, self.outcome)) as relay:
                     first = send.send(options)
                     self.assertIsInstance(first, send.RefusedRelayRequest)
@@ -9712,11 +9747,20 @@ class AccountDaemonRoutingTests(unittest.TestCase):
         _ = write_registry(self.root / ".claude/config/models.conf")
         _ = (self.root / ".claude.json").write_text(json.dumps({
             "oauthAccount": {"emailAddress": "sender@example.invalid"}}))
+        _ = write_config_fixture(self.root / "config/accounts.conf")
+        label = "claude2"
+        login = f"{label}@example.invalid"
+        write_text_atomic(self.root / "agents" / f"{label}.md", f"---\nlogin: {login}\n---\n")
+        self.assertEqual(accounts.setup(label), [])
+        claude_home = accounts.account_dir(label)
+        write_text_atomic(claude_home / ".claude.json", json.dumps({"oauthAccount": {"emailAddress": login}}))
+        write_text_atomic(accounts.groups_file(), json.dumps({"units": label}))
         executable = self.root / ".local/bin/claude"
         executable.parent.mkdir(parents=True)
         _ = executable.write_text(python_tool_source(
-            "import json, socket, sys\n"
+            "import json, os, socket, sys\n"
             + "from scripts.message.test_send import INIT, OK, STAND_IN, answer, call, guarded_payload, relay_wire, stream\n"
+            + f"assert os.environ.get('CLAUDE_CONFIG_DIR') == {str(claude_home)!r}\n"
             + "prompt = sys.stdin.read()\n"
             + "target = json.loads(next(line[6:] for line in prompt.splitlines() if line.startswith('- to: ')))\n"
             + "summary = json.loads(next(line[11:] for line in prompt.splitlines() if line.startswith('- summary: ')))\n"
