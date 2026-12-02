@@ -459,7 +459,10 @@ class FailedFirstStepTests(unittest.TestCase):
             place_rules(fixture)
             run = fixture.run_owner()
             wait_in_line(fixture, unit_request(fixture, run))
-            _ = failed_run(fixture)
+            # List 590: the failing run replaces the waiting run, so it does not wait behind it.
+            failing = fixture.run_owner()
+            _ = first_step(fixture, replacing(unit_request(fixture, failing), run), 1)
+            fixture.end_run(failing)
             fixture.server.persist()
             path = fixture.state_dir / "state.json"
             saved = cast(dict[str, object], json.loads(path.read_text()))

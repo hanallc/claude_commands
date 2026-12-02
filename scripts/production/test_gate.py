@@ -515,7 +515,8 @@ class DirectGatePlacementTests(unittest.TestCase):
                     @contextmanager
                     def admit(_command: Sequence[str], checkout: Path, *,
                               targets: placement.GateTargets,
-                              place_unnamed_gate: bool = True) -> Generator[first_step.FirstStepAdmission]:
+                              place_unnamed_gate: bool = True,
+                              **_options: object) -> Generator[first_step.FirstStepAdmission]:
                         self.assertEqual(checkout, source)
                         self.assertEqual(targets.names, ("mac-linux",))
                         self.assertTrue(place_unnamed_gate)

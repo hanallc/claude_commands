@@ -4437,8 +4437,12 @@ class PaneRunDeliveryTests(unittest.TestCase):
               patch.object(treekey, "tree_key", return_value="private-tree"),
               patch.object(subprocess, "Popen", return_value=SimpleNamespace(pid=0)) as spawn,
               contextlib.redirect_stdout(io.StringIO()) as output):
-            self.assertEqual(detached_runs.main(["start", "--", "private-land"]), detached_runs.NOT_A_DETACHED_WORKER)
-            spawn.assert_not_called()
+            # List 1079: a director that names no run folder starts in its open run or its staff folder.
+            self.assertEqual(detached_runs.main(["start", "--", "private-land"]), 0, output.getvalue())
+            spawn.assert_called_once()
+            started, = (detached_runs.director_run_folder(director.id) / detached_runs.DETACHED_RUNS_DIR).glob("*.json")
+            self.assertEqual(cast(detached_runs.RunRecord, json.loads(started.read_text()))["staff_id"], director.id)
+            started.unlink()
             for session in (self.run_dir, no_recorder):
                 with self.subTest(session=session):
                     spawn.reset_mock()

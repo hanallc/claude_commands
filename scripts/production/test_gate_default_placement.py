@@ -460,7 +460,7 @@ class GateDefaultPlacementTests(unittest.TestCase):
                 "targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n"
                 + "# whole: 1..2147483647\nstall_timeout_seconds=120\n")
 
-            def place(request: wire.PlacementRequest, _reason: str) -> wire.Assignment:
+            def place(request: wire.PlacementRequest, _reason: str, **_options: object) -> wire.Assignment:
                 destination, = (item.destination for item in request.constraints.candidates)
                 self.assertEqual(destination.target, "natedev")
                 self.assertEqual(destination.provider, "local")
@@ -894,7 +894,7 @@ class GateDefaultPlacementTests(unittest.TestCase):
                 'targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n'
                 + "# whole: 1..2147483647\nstall_timeout_seconds=120\n")
 
-            def place(request: wire.PlacementRequest, _reason: str) -> wire.Assignment:
+            def place(request: wire.PlacementRequest, _reason: str, **_options: object) -> wire.Assignment:
                 destination, = (item.destination for item in request.constraints.candidates)
                 return wire.Assignment(placement.PlacementAssignment(request.episode, 'attempt', destination,
                     request.constraints.source_key, request.owner, request.constraints.session, request.since))

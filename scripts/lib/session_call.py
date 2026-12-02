@@ -10,8 +10,6 @@ from scripts.lib import conf
 # Only these programs stand between a Claude session and a call that the session typed.
 SESSION_SHELL_PROGRAMS = frozenset({"sh", "bash", "zsh", "dash"})
 SESSION_PROGRAM = "claude"
-# A deeper process chain is not a typed call.
-MAX_ANCESTORS = 64
 PROC_DIR = Path("/proc")
 
 
@@ -29,7 +27,10 @@ def typed_by_session(pid: int) -> bool:
     A call that another program makes, such as a Python gate that runs verify.sh, is not typed.
     """
     current = pid
-    for _ in range(MAX_ANCESTORS):
+    seen: set[int] = set()
+    # The walk ends at the first process seen twice, so a parent chain that changes during the read cannot loop.
+    while current not in seen:
+        seen.add(current)
         process = parent_process(current)
         if process is None:
             return False
