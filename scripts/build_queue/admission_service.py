@@ -2719,7 +2719,11 @@ class RegisteredServiceWrites:
 
 
 class StateIntents:
-    """Persist finalization before history; remove the entry only after history."""
+    """Persist finalization before history; remove the entry only after history.
+
+    clear changes memory only. The caller's next save writes the removal; a stop before it
+    finishes the entry again from its saved intent.
+    """
     def __init__(self, reservations: dict[str, ReservationRecord],
                  advance_generation: Callable[[], None], episode: str,
                  persist: Callable[[], None], fault: Callable[[str], None],
@@ -2777,7 +2781,6 @@ class StateIntents:
         del self.reservations[self.episode]
         if self.retire_verify_grant is not None:
             self.retire_verify_grant(record.reservation_id)
-        self.persist()
 
 
 @dataclass(frozen=True)
@@ -5453,7 +5456,8 @@ class AdmissionServer:
             self._finish_verify_grant(record.reservation_id, started=True)
         record = replace(record, ending=ending)
         self.reservations[episode] = record
-        self.persist()
+        # The finalization intent save also writes this ending. A stop before that save leaves no ending:
+        # a live caller repeats its release, and a gone caller's step ends as owner_gone.
         row = reservation_row(record)
         if isinstance(ending, (OwnerExited, NotEnding, LocalGrantReturned)):
             lifetime = self._lifetime(record)
@@ -10067,6 +10071,7 @@ def export_priority(directory: Path) -> None:
                 datetime.now(UTC), status, intents=StateIntents(state.reservations,
                     advance_generation, episode, persist, _no_fault, state.places, writes),
                 end_kind=end_kind)
+            persist()
         except Exception as error:
             raise ValueError(f"cannot finalize reservation {record.reservation_id}: {error}; service state kept") from error
     path = gate.queue_priority_path(directory)
