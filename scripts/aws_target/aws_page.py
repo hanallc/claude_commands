@@ -484,7 +484,7 @@ def spend_data(spend: aws_spend.Spend | aws_config.MeasurementUnavailable, now: 
                            + 'The monthly limit counts both amounts.', words))
     sample = 'the last day with a bill' if month.billed_days == 1 else f'the last {month.billed_days} days with a bill'
     forecast = (f'Month forecast: ${month.forecast:.2f} at ${month.pace:.2f} a day, the average of {sample}. '
-                f'32-CPU gate compute is {month.gate_share:.0%} of {sample}.')
+                f'32-CPU gate compute is {month.gate_share:.0%} of the spend on {sample}.')
     return {'unavailable': '', 'tiles': tiles, 'forecast': forecast}
 
 

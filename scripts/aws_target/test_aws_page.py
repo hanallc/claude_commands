@@ -319,9 +319,26 @@ class AwsPageSpendCardTests(unittest.TestCase):
             return ledger.DailySpend(name, 'AWS bill', (ledger.SpendGroupCost('compute', Decimal(usd)),), 1,
                                      outside_daily_limit=ledger.OutsideDailyLimitSpend(1, Decimal(outside)),
                                      parts=ledger.SpendParts(Decimal(machine)))
-        days = (day('2026-12-02', '3', '2', '1'), day('2026-12-01', '2', '1.5'), day('2026-11-30', '9', '8'))
-        card = aws_spend.month_card(days, datetime(2026, 12, 2, tzinfo=UTC).date())
-        self.assertEqual(card, aws_spend.CardSpend(Decimal('2.5'), Decimal('1.5'), Decimal(0), Decimal(0), Decimal(1)))
+        today = datetime(2026, 12, 2, tzinfo=UTC).date()
+        current = day('2026-12-02', '3', '2', '1')
+        past = day('2026-12-01', '2', '1.5')
+        previous_month = day('2026-11-30', '9', '8')
+        current_with_read = replace(current, source='estimate',
+                                    bill_so_far=ledger.BillSoFar(Decimal(10), Decimal(2)),
+                                    parts=replace(current.parts, booked_outside=Decimal('.30')))
+        past_with_read = replace(past, source='estimate', bill_so_far=ledger.BillSoFar(Decimal('4.006'), Decimal('1.5')))
+        for case, days, past_total, today_total, expected_parts in (
+            ('settled bills', (current, past, previous_month), '2', '3', ('2.5', '1.5', '0', '0', '1')),
+            ('unsettled reads', (current_with_read, previous_month, past_with_read),
+             '4.01', '3.30', ('2.50', '3.51', '0', '0', '1.30')),
+        ):
+            with self.subTest(case=case):
+                card = aws_spend.month_card(days, today)
+                self.assertEqual(card, aws_spend.CardSpend(*map(Decimal, expected_parts)))
+                shown = aws_spend.month_days(days, today)
+                self.assertEqual([(row.day, row.card.total()) for row in shown],
+                                 [('2026-12-01', Decimal(past_total)), ('2026-12-02', Decimal(today_total))])
+                self.assertEqual(card.total(), sum((row.card.total() for row in shown), Decimal(0)))
 
     def test_forecast_uses_the_newest_past_days_with_a_bill(self) -> None:
         def day(name: str, source: str, usd: str, compute: str = '0') -> ledger.DailySpend:
@@ -355,7 +372,7 @@ class AwsPageSpendCardTests(unittest.TestCase):
             with self.subTest(case=case):
                 data = aws_page.spend_data(aws_spend.Spend(days, Decimal(20), Decimal(400)), instant, 2)
                 self.assertEqual(data['forecast'], f'Month forecast: ${forecast} at ${pace} a day, the average of the {sample}. '
-                                 + f'32-CPU gate compute is {share} of the {sample}.')
+                                 + f'32-CPU gate compute is {share} of the spend on the {sample}.')
 
 
 class AwsPageSettledAmountsTests(ledger_test_support.CostFixture):
@@ -374,7 +391,7 @@ class AwsPageSettledAmountsTests(ledger_test_support.CostFixture):
         for settled, prior_storage, machine, api, storage, day_totals, month_total, amounts in (
             (False, '17.55', '14.27', '30.84', '.30', ('$0.30', '$45.41'), '$45.71', ('45.71', '45.41', '1407.71')),
             (True, '17.55', '14.27', '30.84', '.30', ('$0.30', '$45.41'), '$45.71', ('45.71', '45.41', '1407.71')),
-            (False, '.006', '.008', '0', '.006', ('$0.01', '$0.02'), '$0.03', ('.020', '.014', '.434')),
+            (False, '.006', '.008', '0', '.006', ('$0.01', '$0.02'), '$0.03', ('.03', '.02', '.62')),
         ):
             with self.subTest(settled=settled, storage=storage):
                 november_bill = ledger.ChargeRead(
@@ -411,6 +428,8 @@ class AwsPageSettledAmountsTests(ledger_test_support.CostFixture):
                 with self.subTest(check='month forecast'):
                     self.assertEqual((month.to_date, month.pace, month.forecast),
                                      tuple(map(Decimal, amounts)))
+                    self.assertEqual(month.to_date, month.card.total())
+                    self.assertGreaterEqual(month.forecast, month.to_date)
 
     def test_malformed_charge_file_keeps_the_page_and_valid_billed_hours(self) -> None:
         self.replace('cost_explorer_interval_seconds', '1')

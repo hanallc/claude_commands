@@ -785,7 +785,7 @@ region_transfer_usd={"us-west-1":0.00015}
         self.assertEqual(data['tiles'][2]['note'], 'UTC 2026-01, of the $400.00 monthly limit. The monthly limit counts both amounts.')
         # The page and the buildlog report share one month calculation.
         self.assertEqual(data['forecast'], 'Month forecast: $57.00 at $3.00 a day, the average of the last 2 days with a bill. '
-                         + '32-CPU gate compute is 67% of the last 2 days with a bill.')
+                         + '32-CPU gate compute is 67% of the spend on the last 2 days with a bill.')
         no_bill = aws_page.spend_data(spend.Spend(read.days[:1], Decimal(35), Decimal(400)), now, 2)
         self.assertEqual([tile['usd'] for tile in no_bill['tiles']], ['$2.00', '—', '—'])
         self.assertEqual(no_bill['forecast'], '')

@@ -2378,7 +2378,8 @@ def spend_analysis(spends: Sequence[ledger.DailySpend], monthly_limit: Decimal, 
     if month is None:
         return []
     return [f'**Month to date (UTC {today:%Y-%m}): ${month.to_date:.2f} of the ${monthly_limit:.2f} monthly limit. '
-            + f'Month forecast: ${month.forecast:.2f} at ${month.pace:.2f} a day, the average of the last {month.billed_days} billed days.**',
+            + f'Month forecast: ${month.forecast:.2f} at ${month.pace:.2f} a day, the average of the last '
+            + ('day' if month.billed_days == 1 else f'{month.billed_days} days') + ' with a bill.**',
             '', f'32-CPU gate compute is {month.gate_share:.0%} of the spend on those days.', '']
 
 
