@@ -1872,9 +1872,12 @@ class ProcessController:
                     continue
                 if channel is not None and line == held_status_line:
                     continue
-                if channel is None and line.startswith("mac_exit="):
-                    marker = line.removesuffix("\n")
-                verdict = (parse_mac_verdict(marker) if channel is None else keyed_mac_verdict(line, channel))
+                if channel is None:
+                    # Only a valid legacy exit status can end at EOF.
+                    legacy_status = line.removesuffix("\n") if line.startswith("mac_exit=") else marker
+                    verdict = parse_mac_verdict(legacy_status)
+                else:
+                    verdict = keyed_mac_verdict(line, channel)
                 invalid_legacy_status = (channel is None and isinstance(verdict, MissingMacStatus)
                                          and re.fullmatch(r"mac_exit=[0-9]+", marker) is not None)
                 if (isinstance(verdict, MalformedMacVerdict)

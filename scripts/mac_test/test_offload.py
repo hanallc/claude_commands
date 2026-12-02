@@ -550,9 +550,13 @@ class RunnerCompletionTests(unittest.TestCase):
             (b"Timeout, server fixture-mac not responding.\n", b"",
              offload.MissingMacStatus("runner exited with status 255 without a final status")),
             (b"", b"", offload.MissingMacStatus("runner exited with status 255 without a final status")),
+            (b"mac_exit=", b"client_loop: send disconnect: Broken pipe\n",
+             offload.MacSshDisconnected(1600.0, 650.0, False)),
         ):
             with (self.subTest(stdout=stdout, stderr=stderr), fixture_ssh_process(stdout, stderr, 255) as process,
-                  mock.patch.object(subprocess, "Popen", return_value=process), redirect_stdout(io.StringIO())):
+                  mock.patch.object(subprocess, "Popen", return_value=process),
+                  mock.patch.object(time, "time", return_value=1600.0),
+                  mock.patch.object(time, "monotonic", return_value=650.0), redirect_stdout(io.StringIO())):
                 self.assertEqual(offload.ProcessController().stream_mac_run(["ssh", "fixture-mac", "run"]), expected)
 
     def test_native_runner_log_does_not_supply_an_attempt_verdict(self) -> None:
