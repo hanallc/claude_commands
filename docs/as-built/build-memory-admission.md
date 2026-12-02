@@ -3102,11 +3102,11 @@ Without history, they use `program_first_peak_gib.gate` from `config/build_admis
 Matching progress profiles still determine the running need.
 
 The GPU trial preparation is a `build` row of its repository, such as `hana`.
-A step skips the natedev line only when its run goes to a different target (List 1142 part c).
-The preparation of a run that holds a live `hana-gpu` assignment sends that claim in `held_place`.
-On each pass, the service checks the claim against its saved assignment.
-The assignment must be current and consumed, and the step's own process must hold the claim.
-Only then does the waiter row get `held_place: "hana-gpu"`; the mark ends when the assignment closes.
+A step skips the natedev line only when its own process holds a live Hana GPU claim (List 1142 part c).
+The request carries no field for this; the service finds the claim by itself on each pass.
+It looks for a saved `ssh` assignment that is current and consumed, with a `HanaGpuNextestTransport` target.
+The assignment's holder must be the step's own process on this host.
+Only then does the waiter row get `gpu_claim: "hana-gpu"`; the mark ends when the assignment closes.
 Such a step skips head order, memory room, pressure, start spacing, the run limit, GPU slots and folder waits.
 It still waits during a `/build:hold` drain or a disk hold, and it holds back no row.
 When it starts, its need reduces the room for rows behind it.

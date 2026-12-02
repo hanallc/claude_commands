@@ -8503,9 +8503,8 @@ class RoomAndSlotTests(unittest.TestCase):
             self.assertIn(head.episode, fixture.server.reservations)
             self.assertNotIn(younger.episode, fixture.server.reservations)
 
-    def held_gpu_place(self, fixture: AdmissionFixture, step: wire.AdmitRequest,
-                       state: placement.AssignmentState) -> tuple[placement.ProviderClaimReference, str]:
-        """Save the hana-gpu assignment that the step's own process holds, and return its claim and key."""
+    def held_gpu_claim(self, fixture: AdmissionFixture, step: wire.AdmitRequest, state: placement.AssignmentState) -> str:
+        """Save the hana-gpu assignment that the step's own process holds, and return its key."""
         from scripts.build_queue.placement_test_support import placement_request
 
         request = placement_request(fixture)
@@ -8518,7 +8517,7 @@ class RoomAndSlotTests(unittest.TestCase):
         holder = placement.ClaimHolderIdentity(fixture.server.host, step.owner.pid, step.owner.start_time)
         fixture.server.assignments[key] = records.SavedPlacementAssignment(assignment, state,
             placement.PermissionConsumed(fixture.clock.now()), claim, holder)
-        return claim, key
+        return key
 
     def head_waiting_for_room(self, fixture: AdmissionFixture) -> wire.AdmitRequest:
         active = fixture.request(need=6 * GIB, owner=fixture.proc.spawn(used=0))
@@ -8532,12 +8531,12 @@ class RoomAndSlotTests(unittest.TestCase):
         self.assertIsInstance(waiting.reason.cause, records.NeedsMemory)
         return head
 
-    def test_a_step_with_a_live_held_place_is_running_while_the_head_waits_for_room(self) -> None:
+    def test_a_step_whose_process_holds_a_live_gpu_claim_is_running_while_the_head_waits_for_room(self) -> None:
         with AdmissionFixture() as fixture:
             head = self.head_waiting_for_room(fixture)
             prep = fixture.request(need=9 * GIB, step="build")
-            claim, _ = self.held_gpu_place(fixture, prep, placement.CurrentAssignment())
-            grant = only_admitted(fixture.server.handle_request(replace(prep, held_place=claim)))
+            _ = self.held_gpu_claim(fixture, prep, placement.CurrentAssignment())
+            grant = only_admitted(fixture.server.handle_request(prep))
             self.assertEqual(grant.need, 9 * GIB)
 
             _ = fixture.run_pass()
@@ -8547,22 +8546,32 @@ class RoomAndSlotTests(unittest.TestCase):
             running, = (row for row in reply.reading.view.running if row.pid == prep.owner.pid)
             self.assertEqual(running.step, "build")
 
-    def test_a_step_whose_held_place_closed_waits_in_the_line(self) -> None:
+    def test_a_step_whose_gpu_claim_closed_waits_in_the_line(self) -> None:
         with AdmissionFixture() as fixture:
             head = self.head_waiting_for_room(fixture)
             prep = fixture.request(need=9 * GIB, step="build")
-            claim, key = self.held_gpu_place(fixture, prep, placement.ClosedAssignment("fixture ended"))
-            waiting, = fixture.server.handle_request(replace(prep, held_place=claim))
+            key = self.held_gpu_claim(fixture, prep, placement.ClosedAssignment("fixture ended"))
+            waiting, = fixture.server.handle_request(prep)
             assert isinstance(waiting, wire.Wait)
-            self.assertNotIn("held_place", fixture.server.waiters[prep.episode].row)
+            self.assertNotIn("gpu_claim", fixture.server.waiters[prep.episode].row)
             self.assertNotIn(prep.episode, fixture.server.reservations)
 
-            # Each pass checks the place again: a current assignment lets the step skip the line.
+            # Each pass checks the claim again: a current assignment lets the step skip the line.
             saved = fixture.server.assignments[key]
             fixture.server.assignments[key] = replace(saved, state=placement.CurrentAssignment())
             _ = fixture.run_pass()
             self.assertIn(prep.episode, fixture.server.reservations)
             self.assertIn(head.episode, fixture.server.waiters)
+
+    def test_a_step_of_another_process_waits_in_the_line_while_a_gpu_claim_is_live(self) -> None:
+        with AdmissionFixture() as fixture:
+            _ = self.head_waiting_for_room(fixture)
+            holder = fixture.request(need=GIB, owner=fixture.proc.spawn(used=0), step="build")
+            _ = self.held_gpu_claim(fixture, holder, placement.CurrentAssignment())
+            other = fixture.request(need=9 * GIB, step="build")
+            waiting, = fixture.server.handle_request(other)
+            assert isinstance(waiting, wire.Wait)
+            self.assertNotIn("gpu_claim", fixture.server.waiters[other.episode].row)
 
     def test_idle_services_do_not_block_the_alone_start(self) -> None:
         with AdmissionFixture() as fixture:
@@ -13930,16 +13939,6 @@ assert not hasattr(place, 'repository')
                 with self.subTest(identity=identity):
                     message = replace(request, run=identity)
                     self.assertEqual(wire.parse_request(wire.encode_request(message)), message)
-            from scripts.mac_test.claim_state import RepositoryScope
-
-            claim = placement.ProviderClaimReference("ssh", "hana-gpu", RepositoryScope("hana"), "claim-a", "episode-a", "attempt")
-            for held_place in (claim, placement.NoProviderClaim()):
-                with self.subTest(held_place=held_place):
-                    message = replace(request, held_place=held_place)
-                    encoded = wire.encode_request(message)
-                    data = cast(dict[str, dict[str, object]], json.loads(encoded))["data"]
-                    self.assertEqual("held_place" in data, isinstance(held_place, placement.ProviderClaimReference))
-                    self.assertEqual(wire.parse_request(encoded), message)
             _ = fixture.server.handle_request(request)
             state = service.read_state(fixture.state_dir)
             self.assertEqual(list(state.run_places.values()), [run_place_of(run, request)])

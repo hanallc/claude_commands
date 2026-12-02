@@ -37,7 +37,7 @@ from scripts.aws_target.daily_limit import (COUNTED_IN_DAILY_LIMIT, OUTSIDE_DAIL
                                            daily_limit_scope)
 from scripts.aws_target.hana_placement import HanaStepRefused, gpu_setup, read_execution_transport
 from scripts.aws_target.gate_pin import REGION_FLAG, REGION_PIN, UNPINNED, PinValue, Pinned, saved_pin
-from scripts.build_queue import admission_records, admission_wire, placement, step_estimator
+from scripts.build_queue import admission_records, admission_wire, step_estimator
 from scripts.build_queue.admission_client import AdmissionHoldCheck
 from scripts.build_queue.queue_place import QueuePlace, QueuePlaceRefused, RepositoryProgramRow, queue_place
 from scripts.build_targets import target_config
@@ -676,15 +676,14 @@ def remove_run_inputs(folder: Path, at: float, identity: ValidatedManifestIdenti
 
 def prepare(repo: Path, commit: str, folder: Path) -> None:
     with new_trial(folder):
-        prepare_locked(repo, commit, folder, held_place=placement.NoProviderClaim())
+        prepare_locked(repo, commit, folder)
 
 
 @contextmanager
-def preparation_place(repo: Path, source: Path, hold: gate.BuildHoldWait, *,
-                      held_place: placement.ProviderClaimReference | placement.NoProviderClaim) -> Generator[QueuePlace]:
+def preparation_place(repo: Path, source: Path, hold: gate.BuildHoldWait) -> Generator[QueuePlace]:
     """Hold the natedev place of the preparation: a build row of the trial repository, sized from earlier trials.
 
-    A run that holds a live place on another target passes it in `held_place`, so the step skips the natedev line.
+    When this process holds a live Hana GPU claim, the queue service starts the step at once.
     """
     name = repository.repo_name(str(repo))
     if name is None:
@@ -698,16 +697,14 @@ def preparation_place(repo: Path, source: Path, hold: gate.BuildHoldWait, *,
     try:
         with queue_place('build', source, sizing=sizing, row=RepositoryProgramRow(name),
                          before_check=AdmissionHoldCheck(hold.wait_until_free, hold.admits),
-                         trace_sampling=admission_wire.ProcessTreeTraceSampling(),
-                         held_place=held_place) as place:
+                         trace_sampling=admission_wire.ProcessTreeTraceSampling()) as place:
             yield place
     except QueuePlaceRefused as error:
         raise GateRefused(str(error)) from error
 
 
 def prepare_locked(repo: Path, commit: str, folder: Path,
-                   mode: GpuSizeComparison | HanaGpuRequest = GPU_SIZE_COMPARISON, *,
-                   held_place: placement.ProviderClaimReference | placement.NoProviderClaim) -> None:
+                   mode: GpuSizeComparison | HanaGpuRequest = GPU_SIZE_COMPARISON) -> None:
     """Check external tools, then admit the local preparation worker."""
     folder = host_trial_folder(folder)
     log = folder / 'prepare.log'
@@ -730,7 +727,7 @@ def prepare_locked(repo: Path, commit: str, folder: Path,
         write_json(folder / 'request.json', request)
         hold = gate.BuildHoldWait()
         hold.wait_until_free()
-        with preparation_place(repo, source, hold, held_place=held_place) as place:
+        with preparation_place(repo, source, hold) as place:
             hold.wait_until_free()
             command = [sys.executable, '-m', 'scripts.aws_target.gpu_size_trial', '--prepare-worker', str(folder)]
             with log.open('wb') as output:
@@ -2212,12 +2209,8 @@ def online_main(arguments: Sequence[str]) -> int:
 
 @dataclass(frozen=True)
 class AssignedHanaGpuLaunch:
-    held_place: placement.ProviderClaimReference
+    trial: str
     before_service: Callable[[], None]
-
-    @property
-    def trial(self) -> str:
-        return self.held_place.claim_id
 
 
 @dataclass(frozen=True)
@@ -2247,8 +2240,7 @@ def run_nextest(repo: Path, commit: str, request: HanaGpuRequest, *,
     folder = trial_root() / (launch.trial if isinstance(launch, AssignedHanaGpuLaunch) else uuid4().hex)
     with new_trial(folder, prune_previous=False):
         with redirect_stdout(sys.stderr):
-            held_place = launch.held_place if isinstance(launch, AssignedHanaGpuLaunch) else placement.NoProviderClaim()
-            prepare_locked(repo, commit, folder, request, held_place=held_place)
+            prepare_locked(repo, commit, folder, request)
 
         def remove_unstarted_inputs() -> None:
             if (folder / 'online.json').exists():
