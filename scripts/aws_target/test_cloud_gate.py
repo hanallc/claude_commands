@@ -2501,6 +2501,36 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertNotIn('i-private', errors.getvalue())
         self.assertNotIn('arn:aws:', errors.getvalue())
 
+    def test_termination_timeout_traceback_omits_the_s3_refusal(self) -> None:
+        private_detail = 'arn:aws:s3:::fixture-private-bucket'
+        read = cloud_gate.read
+        self.fake.state = 'shutting-down'
+        self.fake.confirm_termination = False
+
+        def transport(arguments: Sequence[str], **options: object) -> subprocess.CompletedProcess[str]:
+            if 'list-objects-v2' in arguments:
+                return subprocess.CompletedProcess(arguments, 255, '',
+                    'An error occurred (AccessDenied) when calling the ListObjectsV2 operation: ' + private_detail)
+            return self.fake(arguments, **options)
+
+        def read_launch(path: Path) -> dict[str, object]:
+            if path == self.folder / 'launch.json' and self.fake.terminated:
+                raise OSError('The launch record is unavailable')
+            return read(path)
+
+        worker = cloud_gate.GateWorker(AwsCli('fixture', 'fixture-region', 1, execute=transport),
+            self.book, self.settings, self.folder / 'sidecar', clock=lambda: self.now, pause=self.advance)
+        with mock.patch.object(cloud_gate, 'read', side_effect=read_launch), redirect_stderr(StringIO()) as errors:
+            try:
+                _ = worker.execute(self.folder, self.request, self.deployment)
+            except OSError as error:
+                traceback.print_exception(error, file=errors)
+            else:
+                self.fail('The fallback must fail when it reads the launch record')
+        self.assertIn('The launch record is unavailable', errors.getvalue())
+        self.assertIn('Termination is unconfirmed; the expiry function still owns cleanup', errors.getvalue())
+        self.assertNotIn(private_detail, errors.getvalue())
+
     def test_unreachable_region_moves_the_launch_to_the_next_region(self) -> None:
         self.deployment['regions'] = [{**ledger.rows(self.deployment, 'regions')[0], 'region': region}
                                       for region in ('us-east-2', 'us-west-2')]

@@ -942,7 +942,7 @@ class GateWorker:
                     return
                 if failure is not None:
                     raise AwsUnavailable(cleanup_error_message(operation, failure)) from None
-                raise AwsUnavailable('Termination is unconfirmed; the expiry function still owns cleanup')
+                raise AwsUnavailable('Termination is unconfirmed; the expiry function still owns cleanup') from None
         finally:
             if not confirmed:
                 self.report_unconfirmed_termination(self.box_region, {state})
