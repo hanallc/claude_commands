@@ -221,6 +221,7 @@ The home stack supplies the bucket, role, instance profile, and home launch reso
 Each additional region has a separate gate stack and expiry function.
 A regional stack holds only the security group, the launch template and the expiry function.
 The home stack's two scaler policies cover every gate region, so regional stacks create no IAM policy.
+`GateScalerPolicy` allows `ec2:GetConsoleOutput` only on instances tagged with this gate deployment and `Workload=cloud-claude-gate`.
 The scaler user then holds 2 gate policies and keeps a free slot for the budget block policy.
 AWS attaches at most 10 managed policies to one IAM user.
 When a regional stack fails, `up` prints the failed resource events of that run.

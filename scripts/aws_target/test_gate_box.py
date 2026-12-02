@@ -1192,6 +1192,9 @@ class GateResourcesTests(unittest.TestCase):
         terminate = by_action[str(['ec2:TerminateInstances'])]
         self.assertEqual(ledger.mapping(ledger.mapping(terminate['Condition'])['StringEquals']), {
             'ec2:ResourceTag/GateDeployment': {'Ref': 'DeploymentId'}, 'ec2:ResourceTag/Workload': 'cloud-claude-gate'})
+        console = by_action[str(['ec2:GetConsoleOutput'])]
+        self.assertEqual(console['Resource'], terminate['Resource'])
+        self.assertEqual(console['Condition'], terminate['Condition'])
         role = by_action[str(['iam:PassRole'])]
         self.assertEqual(role['Resource'], {'Fn::GetAtt': ['GateRole', 'Arn']})
         self.assertEqual(role['Condition'], {'StringEquals': {'iam:PassedToService': 'ec2.amazonaws.com'}})
