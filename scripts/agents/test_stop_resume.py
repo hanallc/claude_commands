@@ -58,6 +58,7 @@ from scripts.lib.resume_message import ClaudeChildResume
 from scripts.production.staff_test_support import StaffTestCase, fixture_member, fixture_worker, fixture_runtime_id, isolated_staff_file
 from scripts.usage import agents_log
 from scripts.herdr import herdr, pane_launch
+from scripts.worktree import worktree_links
 from scripts.herdr.test_herdr import codex_foreground_cases
 from scripts.agents import pane_record, shutdown
 from scripts.message import codex_daemon, session_records, sessions
@@ -5428,7 +5429,7 @@ class StopResumeTests(unittest.TestCase):
         self.detach.assert_called()
 
     def test_resume_prepares_the_transcript_cursor_before_launch(self) -> None:
-        path = Path(str(cast(staff.SessionHome, pane_launch.config_home(self.entry)).path)) / "projects" / "fixture" / f"{self.entry['session_id']}.jsonl"
+        path = Path(str(cast(staff.SessionHome, pane_launch.config_home(self.entry)).path)) / "projects" / worktree_links.project_folder(Path(self.entry["cwd"])) / f"{self.entry['session_id']}.jsonl"
         path.parent.mkdir(parents=True, exist_ok=True)
         _ = path.write_text('{"type":"assistant","message":{"content":"old context"}}\n')
         before = path.stat().st_size
@@ -5658,7 +5659,7 @@ class StopResumeTests(unittest.TestCase):
         self.assertEqual(command[command.index("resume") + 1], str(new / "crates"))
 
     def test_saved_launch_resume_moves_the_conversation_to_the_moved_folder_project(self) -> None:
-        from scripts.worktree import worktree_links, worktrees
+        from scripts.worktree import worktrees
 
         old = self.root / "old checkout"
         new = self.root / "new checkout"
