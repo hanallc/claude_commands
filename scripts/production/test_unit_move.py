@@ -2494,11 +2494,14 @@ class FolderMoveReviewTests(FolderRenameFixture):
                     self.assertEqual(staff.by_id(worker.id), worker)
                     self.assertEqual((backend.starts, backend.stops), ([], []))
                     self.assertFalse(backend.live)
-                    for row in (self.owner, worker):
-                        command = f"agents restart --only {row.id}"
-                        lines = [line for line in (result.stdout + result.stderr).splitlines() if command in line]
-                        self.assertEqual(len(lines), 1, result.stdout + result.stderr)
-                        self.assertIn("info", lines[0].lower())
+                    # sdlc 2026-12-02: the rename stops nothing; an idle worker needs a dispatch, not a restart.
+                    output = (result.stdout + result.stderr).splitlines()
+                    director = [line for line in output if f"agents restart --only {self.owner.id}" in line]
+                    self.assertEqual(len(director), 1, result.stdout + result.stderr)
+                    self.assertRegex(director[0], f"^info: .+: was already stopped; agents restart --only {self.owner.id}$")
+                    self.assertEqual([line for line in output if worker.id in line], [])
+                    self.assertEqual([line for line in output if "idle worker" in line],
+                                     ["info: 1 idle worker not running; a dispatch resumes them"])
                     before = file_versions(self.root)
                     rerun = rename_command()
                     self.assertEqual(rerun.returncode, 0, rerun.stderr)

@@ -429,6 +429,8 @@ An early exit or failed resume uses the existing showrunner failure report.
 Retirement, checkout moves, running-session attach, and nix-shell healing use this API.
 Retirement reads process facts on the worktree host.
 Active retirement saves the pane address and terminal ID in a cleanup journal before it removes the staff rows.
+Before active unit retirement removes the staff rows, it moves the unit's List items in every state to its showrunner.
+The move keeps each item in its List and adds one `agents retire` log entry.
 A retry uses the journal to finish checkout and pane cleanup.
 Cleanup excludes the proved idle shell from the process check.
 It closes the idle pane as the last step on the pane's machine.
