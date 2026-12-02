@@ -16,7 +16,6 @@ import subprocess
 import sys
 import tempfile
 import time
-from types import FrameType
 import unittest
 from contextlib import ExitStack, closing, contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import fields, replace
@@ -51,7 +50,7 @@ else:
     from scripts.buildlog import health as buildlog_health
     from scripts.buildlog import record as buildlog_record
     from scripts.buildlog import store as buildlog_store
-from scripts.lib import build_folders, conf, conf_reads, free_space, session_folder
+from scripts.lib import build_folders, conf, conf_reads, free_space, process_group, session_folder
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.build_copies_test_support import FixedRegistrationKillPoint, fixed_registration_snapshot, kill_fixed_registration
 from scripts.lib.checkout_test_support import copy_runtime, write_stdlib_tool
@@ -303,64 +302,30 @@ def fixture_ssh_process(stdout: bytes, stderr: bytes, status: int) -> Generator[
 
 
 class RunnerCompletionTests(unittest.TestCase):
-    def test_capture_stops_the_child_when_sigint_arrives_before_registration(self) -> None:
-        controller = offload.ProcessController()
+    def test_capture_stops_the_child_on_an_exception_before_registration(self) -> None:
         command = [sys.executable, "-c", "import signal; signal.pause()"]
-        with START_SUBPROCESS(command, start_new_session=True) as child:
-            def interrupt_launch(*_args: object, **_options: object) -> subprocess.Popen[bytes]:
-                self.assertIs(controller.active, offload.IDLE_PROCESS)
-                signal.raise_signal(signal.SIGINT)
-                return child
-
-            try:
-                with (mock.patch.object(subprocess, "Popen", side_effect=interrupt_launch),
-                      offload.interrupt_handlers(controller), controller.own_captures()):
-                    with self.assertRaises(offload.OffloadInterrupted) as stopped:
-                        _ = controller.capture(command)
-                self.assertEqual(stopped.exception.signal_number, signal.SIGINT)
-                self.assertEqual(child.returncode, -signal.SIGKILL)
-                self.assertIs(controller.active, offload.IDLE_PROCESS)
-            finally:
-                child.kill()
-
-    def check_capture_signal_replay(self, *, handlers_raise: bool) -> None:
-        controller = offload.ProcessController()
-        signals = (signal.SIGINT, signal.SIGTERM)
-        received: list[int] = []
-        reaped = mock.Mock(return_value=-signal.SIGKILL)
-        child = mock.Mock(returncode=-signal.SIGKILL, wait=reaped,
-                          communicate=mock.Mock(return_value=(b"", b"")))
-
-        def handle(number: int, _frame: FrameType | None) -> None:
-            reaped.assert_called_once_with()
-            received.append(number)
-            if handlers_raise:
-                raise RuntimeError(signal.Signals(number).name)
-
-        def interrupt_launch(*_args: object, **_options: object) -> mock.Mock:
-            for number in signals:
-                signal.raise_signal(number)
-            return child
-
-        for number in signals:
-            self.addCleanup(signal.signal, number, signal.signal(number, handle))
-        with (mock.patch.object(subprocess, "Popen", side_effect=interrupt_launch),
-              mock.patch.object(offload.RunningProcessGroup, "kill") as kill,
-              controller.own_captures()):
-            if handlers_raise:
-                with self.assertRaisesRegex(RuntimeError, "^SIGINT$"):
-                    _ = controller.capture(["fixture"])
-            else:
-                self.assertEqual(controller.capture(["fixture"]), offload.CommandOutput(-signal.SIGKILL, "", ""))
-            kill.assert_called_once_with()
-        self.assertEqual(received, list(signals))
-        self.assertIs(controller.active, offload.IDLE_PROCESS)
-
-    def test_two_capture_launch_signals_stop_the_child_once_and_reach_handlers_in_order(self) -> None:
-        self.check_capture_signal_replay(handlers_raise=False)
-
-    def test_raising_capture_launch_handler_keeps_the_child_stopped_and_replays_later_signals(self) -> None:
-        self.check_capture_signal_replay(handlers_raise=True)
+        for group, registration in ((False, "RunningProcess"), (True, "RunningProcessGroup")):
+            with (self.subTest(group=group), START_SUBPROCESS(command, start_new_session=group) as child,
+                  ExitStack() as launch):
+                controller = offload.ProcessController()
+                if group:
+                    _ = launch.enter_context(controller.own_captures())
+                try:
+                    with (mock.patch.object(subprocess, "Popen", return_value=child),
+                          mock.patch.object(offload, registration, side_effect=KeyboardInterrupt) as register,
+                          mock.patch.object(process_group, "send_process_group",
+                                            wraps=process_group.send_process_group) as kill_group):
+                        with self.assertRaises(KeyboardInterrupt):
+                            _ = controller.capture(command)
+                        register.assert_called_once_with(child)
+                        self.assertEqual(child.returncode, -signal.SIGKILL)
+                        if group:
+                            kill_group.assert_called_once_with(child.pid, signal.SIGKILL)
+                        else:
+                            kill_group.assert_not_called()
+                        self.assertIs(controller.active, offload.IDLE_PROCESS)
+                finally:
+                    child.kill()
 
     def test_missing_stdout_preserves_the_published_result(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

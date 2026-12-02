@@ -28,7 +28,7 @@ import signal
 import subprocess
 import sys
 import tempfile
-from threading import Event, Lock, current_thread, main_thread
+from threading import Event, Lock
 import time
 import traceback
 import uuid
@@ -53,7 +53,7 @@ else:
             return cast(object, getattr(import_module("scripts.build_queue.placement"), name))
 
     placement = _DeferredPlacement()
-from scripts.lib import cancellation, process_group
+from scripts.lib import process_group
 from scripts.lib import process_start as process_identity
 from scripts.mac_test.abandoned_sessions import removal_script
 from scripts.mac_test import fix_return
@@ -1436,49 +1436,6 @@ def run_probe_ssh(arguments: Sequence[str], timeout: float, environment: Mapping
     return subprocess.CompletedProcess(arguments, reply.status, reply.stdout, reply.stderr)
 
 
-@contextmanager
-def defer_capture_interrupts(owner: ProcessController) -> Generator[None]:
-    """Delay signal handlers until launch registers the child."""
-    if current_thread() is not main_thread():
-        yield
-        return
-
-    handlers = {number: handler for number in cancellation.CANCELLATION_SIGNALS
-                if (handler := signal.getsignal(number)) not in (None, signal.SIG_IGN)}
-    pending: list[tuple[signal.Signals, FrameType | None]] = []
-
-    def defer(number: int, frame: FrameType | None) -> None:
-        pending.append((signal.Signals(number), frame))
-
-    try:
-        for number in handlers:
-            _ = signal.signal(number, defer)
-        yield
-    finally:
-        first_error: BaseException | None = None
-        try:
-            with cancellation.defer_cleanup_signals():
-                try:
-                    if pending:
-                        owner.stop()
-                finally:
-                    for number, handler in handlers.items():
-                        _ = signal.signal(number, handler)
-                for number, frame in pending:
-                    handler = handlers[number]
-                    try:
-                        if callable(handler):
-                            handler(number, frame)
-                        else:
-                            signal.raise_signal(number)
-                    except BaseException as error:
-                        if first_error is None:
-                            first_error = error
-        finally:
-            if first_error is not None:
-                raise first_error
-
-
 class ProcessController:
     """Starts one child at a time and exposes it to signal cleanup."""
 
@@ -1654,6 +1611,7 @@ class ProcessController:
         environment: Mapping[str, str] | None = None,
         errors: str = "strict",
     ) -> CapturedCommandResult:
+        """A signal inside subprocess.Popen, before it returns, can leave the child running."""
         if arguments[0] == "rsync":
             stall_option: tuple[str, ...] = ()
             if self.rsync_stall_limit is RsyncStallLimit.CONFIGURED:
@@ -1665,25 +1623,35 @@ class ProcessController:
         background = _CAPTURE_OWNER.get()
         owner = background if background is not None else self
         group = background is not None or isinstance(deadline, ClaimReleaseDeadline)
-        # Release the launch locks before the deferred handlers run.
-        with ExitStack() as launch:
-            with owner._capture_lock, owner._launch_gate.starting() if owner._launch_gate is not None else nullcontext():
-                if owner._capture_closed:
-                    raise CaptureStopped
-                launch.enter_context(defer_capture_interrupts(owner))
-                try:
-                    process = subprocess.Popen(
-                        arguments,
-                        stdin=stdin,
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.PIPE,
-                        start_new_session=group,
-                        env=environment,
-                    )
-                except OSError:
-                    return COMMAND_COULD_NOT_START
+        with owner._capture_lock, owner._launch_gate.starting() if owner._launch_gate is not None else nullcontext():
+            if owner._capture_closed:
+                raise CaptureStopped
+            process: subprocess.Popen[bytes] | None = None
+            try:
+                process = subprocess.Popen(
+                    arguments,
+                    stdin=stdin,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    start_new_session=group,
+                    env=environment,
+                )
                 active = RunningProcessGroup(process) if group else RunningProcess(process)
                 owner.active = active
+            except BaseException as error:
+                if process is None:
+                    if isinstance(error, OSError):
+                        return COMMAND_COULD_NOT_START
+                    raise
+                if process.returncode is None:
+                    with suppress(ProcessLookupError):
+                        if group:
+                            process_group.send_process_group(process.pid, signal.SIGKILL)
+                        else:
+                            process.kill()
+                    _ = process.wait()
+                owner.active = IDLE_PROCESS
+                raise
         try:
             try:
                 timeout = (deadline.remaining() if isinstance(deadline, ClaimReleaseDeadline)
