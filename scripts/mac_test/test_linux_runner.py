@@ -337,6 +337,21 @@ class LinuxProcessTests(unittest.TestCase):
         _ = path.write_text(json.dumps(lease))
         return path
 
+    def test_stale_scan_refuses_an_open_file_without_cwd_or_token(self) -> None:
+        self.process(200, cwd=self.root)
+        marker = self.marker()
+        descriptors = self.proc / "200/fd"
+        descriptors.mkdir()
+        handle = descriptors / "4"
+        handle.symlink_to(self.mirror / "artifact (deleted)")
+        with mock.patch.object(linux_runner, "PROC_ROOT", self.proc):
+            self.assertEqual(linux_runner.print_slot_processes(self.mirror, include_open_files=True),
+                             linux_runner.SLOT_PROCESSES_UNRESOLVED)
+        self.assertTrue(marker.is_file())
+        handle.unlink()
+        handle.symlink_to(self.mirror.with_name("10") / "artifact")
+        linux_runner.check_open_checkout_files(self.mirror, self.proc)
+
     def deny_reads(self, *, environ: tuple[int, ...] = (), cwd: tuple[int, ...] = (),
                    cmdline: tuple[int, ...] = ()) -> None:
         read_bytes = Path.read_bytes

@@ -29,6 +29,7 @@ from scripts.lib import process_start as process_identity
 from scripts.build_hold import build_hold, override_guard
 from scripts.build_hold import owning_session as session_owner
 from scripts.mac_test import eligibility, claim_state, mac_test, offload
+from scripts.mac_test.mirror_root import MacMirrorRoot
 from scripts.build_queue import placement
 from scripts.direct.step_selection import Pinned, ROUTED, TargetSelection
 from scripts.build_targets import targets, target_config
@@ -42,6 +43,7 @@ from scripts.build_targets.test_targets import END, NOW, SINCE, IsolatedTargetTe
 from scripts.lint.memory_test_support import (UNREACHABLE_WAIT_FIXTURE, UNREACHABLE_WAIT_FIXTURE_SECONDS, config_environment,
                                               write_config_fixture)
 from scripts.lib import test_hang_guard
+from scripts.copies import copies
 
 FIXTURE_STATUS = "\n".join((
     "mac: free",
@@ -74,6 +76,63 @@ def setUpModule() -> None:
 
 
 class FolderInvocationTests(NotificationGuardedTestCase):
+    def test_probe_recovery_copies_under_the_fixed_mac_holder(self) -> None:
+        args = build_targets.CliArguments()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            args.target, args.repo_root, args.kind = "mac", str(root), "check"
+            args.recovery_fd = os.open(os.devnull, os.O_RDONLY)
+            target = target_config.SshTarget("mac", "macos", root / "mac_test.conf")
+            connection = eligibility.SshConnectionSettings("fixture-mac", 1, 1, UNREACHABLE_WAIT_FIXTURE_SECONDS)
+            config = eligibility.OffloadConfig(True, connection, 1, 1, 1, "1", {})
+            resolved = claim_state.ResolvedMacMirror("key", "hana", "hana.json", "hana", str(root))
+            saved = resolved.claim_repository(history_key=claim_state.KnownMacHistoryKey("https://fixture.invalid/hana"))
+            events: list[str] = []
+
+            def claim(controller: offload.ProcessController, *_args: object, **_kwargs: object) -> offload.FreshMacClaim:
+                controller.mac_repository = saved
+                events.append("claim")
+                return offload.FreshMacClaim()
+
+            @contextmanager
+            def hold(controller: offload.ProcessController, *_args: object) -> Generator[None]:
+                events.append("hold")
+                yield
+                self.assertEqual(controller.fixed_clearance, offload.FixedOffloadClearance.PERMITTED)
+                events.append("clear")
+
+            def scripts(*_args: object) -> bool:
+                events.append("scripts")
+                return True
+
+            def source(*_args: object) -> offload.CopiedTree:
+                events.append("source")
+                return offload.CopiedTree(offload.KnownTreeKey("fixture"))
+
+            def probe(*_args: object) -> offload.ProbeSnapshot:
+                events.append("probe")
+                return offload.ProbeSnapshot(10, "fixture-mac")
+
+            def release(*_args: object, **_kwargs: object) -> offload.ClaimReleaseConfirmed:
+                events.append("release")
+                return offload.ClaimReleaseConfirmed()
+
+            with (mock.patch.object(target_config, "configured_ssh_target", return_value=target),
+                  mock.patch.object(build_targets, "ssh_target_config", return_value=config),
+                  mock.patch.object(claim_state, "mac_repository_identity", return_value=resolved),
+                  mock.patch.object(claim_state.ResolvedMacMirror, "claim_repository", return_value=saved),
+                  mock.patch.object(mac_test, "free_now", return_value="bad"),
+                  mock.patch.object(copies, "remote_lease", return_value=nullcontext()),
+                  mock.patch.object(offload, "mac_mirror_root", return_value=MacMirrorRoot("mirrors")),
+                  mock.patch.object(offload, "claim_for_run", side_effect=claim),
+                  mock.patch.object(offload, "remote_fixed_folder", side_effect=hold),
+                  mock.patch.object(offload, "copy_tracked_scripts", side_effect=scripts),
+                  mock.patch.object(offload, "copy_tree_with_key", side_effect=source),
+                  mock.patch.object(offload, "probe_mac", side_effect=probe),
+                  mock.patch.object(offload, "finish_offload_claim", side_effect=release)):
+                self.assertEqual(build_targets.command_recover_probe(args), 0)
+            self.assertEqual(events, ["claim", "hold", "scripts", "source", "probe", "clear", "release"])
+
     def test_recovery_probe_children_are_reaped_after_exit(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -862,6 +921,35 @@ class StatusTests(IsolatedBuildTargetTest):
 
 
 class EligibleCommandTests(IsolatedBuildTargetTest):
+    def test_refused_mac_cleanup_uses_the_exact_saved_checkout(self) -> None:
+        target = target_config.SshTarget("mac", "macos", self.settings)
+        args = build_targets.CliArguments()
+        args.repo_root, args.pid = str(self.root), os.getpid()
+        path = self.mac_state / "claims" / "hana.json"
+        record: claim_state.RemoteJobClaim = {
+            "claim_id": "claim", "episode": "episode", "attempt": "attempt", "submitting_session": "",
+            "remote_host": "test-mac", "pid": args.pid, "proc_start": "cleanup-owner", "cleanup_pending": True,
+            "what": "check", "worktree": args.repo_root, "since": "2026-11-17T11:00:00+00:00",
+        }
+        scope = claim_state.RepositoryScope("hana")
+        claim = claim_state.HeldClaim(scope, path, record)
+        connection = eligibility.SshConnectionSettings("test-mac", 1, 1, UNREACHABLE_WAIT_FIXTURE_SECONDS)
+        with (mock.patch.object(mac_test, "target_claim_scope", return_value=scope),
+              mock.patch.object(mac_test, "cleanup_claim_matches", return_value=True),
+              mock.patch.object(mac_test, "read_claims", return_value=(claim,)),
+              mock.patch.object(mac_test, "read_run", return_value=record),
+              mock.patch.object(mac_test, "take_over_kept_claim", return_value=mac_test.ClaimFinished(13, ())),
+              mock.patch.object(mac_test, "command_release") as release,
+              mock.patch.object(process_identity, "process_start", return_value=process_identity.Started("cleanup-owner")),
+              mock.patch.object(eligibility, "read_connection_settings", return_value=connection),
+              mock.patch.object(offload, "mac_cleanup_lease", return_value=nullcontext()),
+              mock.patch.object(offload, "check_leftovers", return_value=offload.LeftoversRemain(1)) as cleanup):
+            build_targets.cleanup_refused_claims(target, args, session=WAITING_SESSION)
+
+        saved = offload.fixed_folder_record(claim_state.claim_identity(record), "mac", "hana")
+        cleanup.assert_called_once_with(connection, "test-mac", offload.ALL_MIRRORS, "mac", 1, saved_folder=saved)
+        release.assert_not_called()
+
     def test_refused_target_cleanup_keeps_relative_legacy_claim(self) -> None:
         self.write_claim()
         path = self.mac_state / "run.json"
@@ -960,20 +1048,20 @@ class StepKindEligibilityTests(IsolatedBuildTargetTest):
                 if background:
                     with ThreadPoolExecutor(max_workers=1) as worker:
                         output, errors = worker.submit(
-                            self.floor_answer, 60, offload.CommandOutput(0, "", "")).result(timeout=30)
+                            self.floor_answer, 60, offload.CommandOutput(0, "rc=0\n", "")).result(timeout=30)
                 else:
-                    output, errors = self.floor_answer(60, offload.CommandOutput(0, "", ""))
+                    output, errors = self.floor_answer(60, offload.CommandOutput(0, "rc=0\n", ""))
                 self.assertEqual(output.splitlines()[0], "any_target")
                 self.assertIn("mac\teligible\t-", output)
                 self.assertEqual(errors, "")
 
     def test_floor_sweep_shortfall_keeps_the_disk_route(self) -> None:
-        output, _ = self.floor_answer(59, offload.CommandOutput(0, "", ""))
+        output, _ = self.floor_answer(59, offload.CommandOutput(0, "rc=0\n", ""))
         self.assertEqual(output.splitlines()[0], "any_target")
         self.assertIn("mac\texcluded\tdisk", output)
 
     def test_floor_sweep_failure_keeps_the_disk_route_and_names_the_cause(self) -> None:
-        for result, cause in ((offload.CommandOutput(7, "", "disk busy"), "status 7: disk busy"),
+        for result, cause in ((offload.CommandOutput(0, "rc=7\n", "disk busy"), "status 7: disk busy"),
                               (offload.COMMAND_TIMED_OUT, "timed out")):
             for free_gib, route in ((59, "mac\texcluded\tdisk"), (200, "mac\teligible\t-")):
                 with self.subTest(cause=cause, free_gib=free_gib):

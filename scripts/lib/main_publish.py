@@ -296,11 +296,13 @@ def pull_mac(checkout: Path, *, ssh_program: str, mac: PurePosixPath = DEFAULT_M
 
 def run_mac_pull(command: str, *, ssh_program: str,
                  time_limit: CommandTimeLimit = ZONE_SSH_LIMIT) -> MacPulled | MacPullFailed:
+    from scripts.mac_test import mac_transport
+
     done = ssh(command, ssh_program=ssh_program, time_limit=time_limit)
     if isinstance(done, str):
         return MacPullFailed(done)
-    match = re.search(r"(?:^|\n)rc=(\d+)", done.stdout)
-    if done.returncode or match is None or int(match.group(1)):
+    status = mac_transport.read_mac_status(done.returncode, done.stdout, done.stderr)
+    if not isinstance(status, mac_transport.MacCommandExited) or status.status != 0:
         return MacPullFailed(first_line(done))
     return MacPulled()
 

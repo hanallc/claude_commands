@@ -36,8 +36,8 @@ class RunnerFenceCommandTests(unittest.TestCase):
         identity = claim_state.ClaimIdentity("claim", "episode", "attempt")
         # Pin all command bytes, including the export that appends fd 8 to COPIES_MIRROR_LEASE_FDS.
         for scope, expected in (
-            ("run", "8948cd12f086cf77b0d302e9e2cde73392c5c201b774f34fa1970c070d0d8c12"),
-            ("claims/alpha.json", "bcdd69303f84a2b2a9662ee18b2b1be94f2ee444199b2fa920fe61566a4a064c"),
+            ("run", "aa974597e6540faa1cbf8dc1baebb63e907ce18c922dbde6eeb047c3f48e70b9"),
+            ("claims/alpha.json", "c3181a778303aee368b2265286886e714c29e5440771649982f9c4f17e7620bc"),
         ):
             with self.subTest(scope=scope):
                 command = offload.fenced_start_command(identity, "mac", "printf 'mac_exit=42\\n'", scope_key=scope)
@@ -119,7 +119,7 @@ class OffloadCommandTests(SeededCleanupFixture):
             return self.command(settings=settings, separate_stderr=True)
 
     def test_completed_run_reads_the_cleanup_timeout_after_execution(self) -> None:
-        with mock.patch.object(offload, "check_leftovers", wraps=offload.check_leftovers) as cleanup:
+        with mock.patch.object(offload, "read_leftovers", wraps=offload.read_leftovers) as cleanup:
             result = self.command_with_changed_cleanup_timeout("23")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assert_wire("passed", "")
@@ -296,7 +296,7 @@ class OffloadCommandTests(SeededCleanupFixture):
                             self.assertEqual(call["args"], ["-a", "-u", str(os.getuid()), "-d", "cwd", "-Fpn"])
                     answer = (self.stub_directory / "selector-answer").read_text()
                     if pgrep_status == 1 and lsof_status == 0:
-                        self.assertIn("sleep", names)
+                        self.assertNotIn("sleep", names)
                         self.assertEqual(answer.splitlines(), ["leftovers=0", "rc=0"])
                         self.assertFalse(self.claim_file.exists())
                     else:

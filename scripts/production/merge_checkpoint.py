@@ -1670,7 +1670,7 @@ def pull_mac_checkout(mac: PurePosixPath, source: Path,
         attempt += 1
         if attempt == tries:
             if (isinstance(result, mac_transport.MacCommandUnconfirmed) and result.ssh_status == 255
-                    and not result.marker_seen):
+                    and result.receipt is not mac_transport.MacReceiptEvidence.TRANSPORT_FAILED_AFTER_SUCCESS):
                 try:
                     transport = subprocess.CompletedProcess(["ssh"], result.ssh_status, result.stdout, result.stderr)
                     main_publish.queue_pull_only(f"mac {mac}", main_publish.first_line(transport), pulls=(pull,))

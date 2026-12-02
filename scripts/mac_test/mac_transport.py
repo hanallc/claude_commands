@@ -35,6 +35,12 @@ class MacStatusMarker(Enum):
     APPEND_RC = "append rc"
 
 
+class MacReceiptEvidence(Enum):
+    MISSING = "missing"
+    MALFORMED = "malformed"
+    TRANSPORT_FAILED_AFTER_SUCCESS = "transport failed after success"
+
+
 @dataclass(frozen=True)
 class MacCommandExited:
     """The Mac reported the command status."""
@@ -50,7 +56,7 @@ class MacCommandUnconfirmed:
     """The SSH call could not confirm a command status."""
 
     ssh_status: int
-    marker_seen: bool
+    receipt: MacReceiptEvidence
     stdout: str
     stderr: str
 
@@ -58,7 +64,7 @@ class MacCommandUnconfirmed:
 def run_mac_command[CaptureFailure](
     ssh: Sequence[str], work: str,
     capture: Callable[[list[str]], subprocess.CompletedProcess[str] | CommandOutput | CaptureFailure],
-    *, marker: MacStatusMarker = MacStatusMarker.APPEND_RC,
+    *, marker: MacStatusMarker = MacStatusMarker.APPEND_RC, final_marker: bool = False,
 ) -> MacCommandExited | MacCommandUnconfirmed | CaptureFailure:
     """Get the command status from one complete marker in the SSH output."""
     if marker is MacStatusMarker.APPEND_RC:
@@ -72,18 +78,28 @@ def run_mac_command[CaptureFailure](
         ssh_status, stdout, stderr = reply.status, reply.stdout, reply.stderr
     else:
         return reply
-    lines = stdout.splitlines(keepends=True)
+    return read_mac_status(ssh_status, stdout, stderr, marker=marker, final_marker=final_marker)
+
+
+def read_mac_status(ssh_status: int, stdout: str, stderr: str, *,
+                    marker: MacStatusMarker = MacStatusMarker.RC, final_marker: bool = False
+                    ) -> MacCommandExited | MacCommandUnconfirmed:
+    """Read a complete receipt on an LF or CRLF boundary."""
+    lines = stdout.split("\n")
     markers = [index for index, line in enumerate(lines) if line.startswith(marker.value)]
+    receipt = MacReceiptEvidence.MALFORMED if markers else MacReceiptEvidence.MISSING
     if len(markers) == 1:
         index = markers[0]
-        status = lines[index].removeprefix(marker.value).rstrip("\r\n")
-        if (lines[index].endswith("\n") and 1 <= len(status) <= 3 and status.isascii() and status.isdecimal()
+        status = lines[index].removeprefix(marker.value).removesuffix("\r")
+        if (index < len(lines) - 1 and (not final_marker or index == len(lines) - 2 and not lines[-1])
+                and 1 <= len(status) <= 3 and status.isascii() and status.isdecimal()
                 and int(status) <= 255 and str(int(status)) == status):
             code = int(status)
             if code or ssh_status == 0:
                 del lines[index]
-                return MacCommandExited(code, stdout, stderr, "".join(lines))
-    return MacCommandUnconfirmed(ssh_status, bool(markers), stdout, stderr)
+                return MacCommandExited(code, stdout, stderr, "\n".join(lines))
+            receipt = MacReceiptEvidence.TRANSPORT_FAILED_AFTER_SUCCESS
+    return MacCommandUnconfirmed(ssh_status, receipt, stdout, stderr)
 
 
 def recover_smoke_over_ssh(host: str, episode: str) -> int:

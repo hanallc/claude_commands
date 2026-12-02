@@ -13,6 +13,7 @@ class MacCommandTests(unittest.TestCase):
             ("data\nrc=0\n", 0), ("data\nrc=7\n", 7), ("rc=255\r\n", 255),
             ("", -1), ("rc=bad\n", -1), ("rc=256\n", -1), ("rc=0tail\n", -1),
             ("rc=0\nrc=0\n", -1), ("rc=0", -1), ("rc=00\n", -1),
+            ("diagnostic\vrc=0\n", -1), ("diagnostic\rrc=0\n", -1), ("rc=0\r\r\n", -1),
         ):
             with self.subTest(output=output):
                 result = mac_transport.run_mac_command(["ssh", "mac"], "unused",
@@ -31,3 +32,12 @@ class MacCommandTests(unittest.TestCase):
         result = mac_transport.run_mac_command(["ssh", "mac"], "exit 42", capture)
         assert isinstance(result, mac_transport.MacCommandExited)
         self.assertEqual(result.status, 42)
+
+    def test_final_status_must_follow_the_size_record(self) -> None:
+        body = "fetch_kib=12\n"
+        self.assertIsInstance(mac_transport.read_mac_status(0, "rc=0\n" + body, "", final_marker=True),
+                              mac_transport.MacCommandUnconfirmed)
+        result = mac_transport.read_mac_status(0, body + "rc=0\n", "", final_marker=True)
+        self.assertIsInstance(result, mac_transport.MacCommandExited)
+        assert isinstance(result, mac_transport.MacCommandExited)
+        self.assertEqual(result.output, body)

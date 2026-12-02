@@ -53,6 +53,12 @@ FILTER = "package(hana) & (test(a) | test(b))"
 
 WORKING_TREE_SOURCE = offload.RepositoryWorkingTree()
 
+
+def hold_fixture_offload_folder(case: unittest.TestCase, path: Path) -> None:
+    token = offload.offload_fixed_folder.set(offload.HeldOffloadFolder(path))
+    case.addCleanup(offload.offload_fixed_folder.reset, token)
+
+
 FIXED_FOLDER_HOLDER = r'''
 import os
 from pathlib import Path
@@ -133,6 +139,7 @@ class CommandFixture(TypedDict):
     run_ssh_status: int
     hold_run: bool
     hold_after_first_line: bool
+    fetch_answer: NotRequired[str]
     cleanup_status: int
     hold_cleanup: bool
     cleanup_lines: list[str]
@@ -821,6 +828,11 @@ raise SystemExit(offload.main())
 
     def events_for(self, command: str) -> list[CommandEvent]:
         return [event for event in self.events() if event["command"] == command]
+
+    def remote_lint_event(self) -> CommandEvent:
+        event, = (event for event in self.events_for("ssh")
+                  if "~/.claude/scripts/lint/lint " in event["args"][-1])
+        return {**event, "args": mirror_use_payload(self, event["args"])}
 
     def clear_events(self) -> None:
         (self.stub_directory / "events.jsonl").unlink(missing_ok=True)

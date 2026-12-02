@@ -15,17 +15,29 @@ REQUIRED_SSH_STATUS = {"call", "check_call", "check_output"}
 MAC_FILES = {"mac_transport.py", "mac_queue_run.py", "offload.py", "mac_test.py"}
 
 ALLOW = {
-    ("scripts/mac_test/offload.py", "probe_reachability"): "SSH runs true to check only the connection.",
-    ("scripts/mac_test/offload.py", "reconnect_mac_attempt"): "SSH status classifies the loss of the connection.",
-    ("scripts/mac_test/mac_transport.py", "stop_remote"): "Success requires the group-specific mac_stopped receipt.",
-    ("scripts/mac_test/mac_transport.py", "stream_remote"): "The stream needs mac_exit to report a command result.",
-    ("scripts/mac_test/mac_queue_run.py", "read_smoke_result"): "Success requires the saved mac_smoke_status receipt.",
-    ("scripts/production/mac_run.sh", "short_ssh: true"): "SSH runs true to check only the connection.",
-    ("scripts/production/mac_run.sh", "short_ssh: rev-parse"): "Success requires the printed Git object ID.",
-    ("scripts/production/mac_run.sh", "legacy scratch cleanup"): "Success requires the printed cleanup receipt.",
-    ("scripts/notify/question_pushes.py", "opening"): "Success requires a valid Question reply in JSON.",
-    ("scripts/shot_report/shot_report.py", "_mac_evidence"): "Success requires a status receipt on stderr and a complete file.",
+    ("scripts/mac_test/offload.py", "probe_reachability",
+     "isinstance(result, CommandOutput) and result.status == 0"),
+    ("scripts/mac_test/offload.py", "reconnect_mac_attempt",
+     "transport_failed = reply.returncode == 255 and any(map(eligibility.ssh_transport_failed, "
+     + "errors.decode(errors='replace').splitlines()))"),
+    ("scripts/mac_test/mac_transport.py", "stop_remote",
+     "return result.returncode == 0 and result.stdout.strip() == f'mac_stopped={remote.group}'"),
+    ("scripts/mac_test/mac_queue_run.py", "read_smoke_result", "result.returncode or not result.stdout"),
+    ("scripts/production/mac_run.sh", "<shell>",
+     'short_ssh "$probe_timeout" true 2>/dev/null || { print "mac unreachable"; exit 3 }'),
+    ("scripts/production/mac_run.sh", "<shell>",
+     'base=$(short_ssh "$probe_timeout" "git -C $source_arg rev-parse --verify $sha^{commit} 2>/dev/null || '
+     + 'git -C $source_arg rev-parse --verify HEAD") || exit 4'),
+    ("scripts/production/mac_run.sh", "<shell>",
+     'if ! confirmation=$(ssh "${ssh_options[@]}" "$host" "/bin/zsh -c ${(q)remote}") || '
+     + "[[ $confirmation != 'mac_run: scratch cleanup complete' ]]; then"),
+    ("scripts/notify/question_pushes.py", "opening", "reply.returncode != 0"),
+    ("scripts/notify/question_pushes.py", "opening",
+     "raise OSError(f'cannot read Question on mac: {reply.stderr.strip() or reply.returncode}')"),
+    ("scripts/shot_report/shot_report.py", "_mac_evidence",
+     "receipt = mac_transport.read_mac_status(result.returncode, errors, '')"),
 }
+
 
 
 def name(node: ast.AST) -> str:
@@ -66,14 +78,23 @@ def mac_ssh_argv(node: ast.AST, variables: set[str], mac_file: bool) -> bool:
 
 
 def mac_ssh_process(node: ast.AST, argv: set[str], mac_file: bool) -> bool:
-    if not isinstance(node, ast.Call) or not node.args:
+    if not isinstance(node, ast.Call):
         return False
-    if name(node.func) == "enter_context":
+    if name(node.func) == "enter_context" and node.args:
         return mac_ssh_process(node.args[0], argv, mac_file)
-    return name(node.func) in PROCESS_CALLS and mac_ssh_argv(node.args[0], argv, mac_file)
+    if name(node.func) not in PROCESS_CALLS:
+        return False
+    arguments = node.args[0] if node.args else next((arg.value for arg in node.keywords if arg.arg == "args"), node)
+    return mac_ssh_argv(arguments, argv, mac_file)
 
 
-def python_status_reads(source: str, path: str) -> Iterator[tuple[str, int]]:
+def statement_text(node: ast.AST, parents: dict[ast.AST, ast.AST]) -> str:
+    while not isinstance(node, ast.stmt):
+        node = parents[node]
+    return ast.unparse(node.test if isinstance(node, ast.If) else node)
+
+
+def python_status_reads(source: str, path: str) -> Iterator[tuple[str, int, str]]:
     tree = ast.parse(source, filename=path)
     mac_file = Path(path).name in MAC_FILES
     for block in ast.walk(tree):
@@ -109,29 +130,31 @@ def python_status_reads(source: str, path: str) -> Iterator[tuple[str, int]]:
                         or isinstance(consumer, ast.Compare)
                         and any(isinstance(value, ast.Constant) and value.value is None for value in consumer.comparators)):
                         continue
-                yield scope, node.lineno
+                yield scope, node.lineno, statement_text(node, parents)
             elif isinstance(node, ast.Call) and mac_ssh_process(node, argv, mac_file):
                 if name(node.func) in REQUIRED_SSH_STATUS or any(
                     arg.arg == "check" and isinstance(arg.value, ast.Constant) and arg.value.value is True
                     for arg in node.keywords
                 ):
-                    yield scope, node.lineno
+                    yield scope, node.lineno, statement_text(node, parents)
 
 
-def shell_status_reads(source: str, path: str) -> Iterator[tuple[str, int]]:
+def shell_status_reads(source: str, path: str) -> Iterator[tuple[str, int, str]]:
     source = source.replace("\\\n", " ")
-    for number, line in enumerate(source.splitlines(), 1):
-        if line.lstrip().startswith("#"):
+    lines = [(number, line.strip()) for number, line in enumerate(source.splitlines(), 1)
+             if line.strip() and not line.lstrip().startswith("#")]
+    for index, (number, line) in enumerate(lines):
+        mac_runner = path == "scripts/production/mac_run.sh"
+        direct = re.search(r"\bssh\s", line) and (
+            mac_runner or re.search(r'\bssh\b.*(?:\bmac\b|\$\{?(?:host|mac_host|mac_target)\}?)', line))
+        if not direct and not (mac_runner and re.search(r"\bshort_ssh\b", line)):
             continue
-        if path == "scripts/production/mac_run.sh" and re.search(r"\bshort_ssh\b.*\|\|", line):
-            command = "true" if re.search(r"\btrue\b", line) else "rev-parse" if "rev-parse" in line else line.strip()
-            yield f"short_ssh: {command}", number
-        elif (re.search(r"\bssh\s", line) and re.search(r"\|\||&&|^\s*(if|elif|!)\s", line)
-              and (path == "scripts/production/mac_run.sh" or re.search(r"\bssh\b.*\bmac\b", line))):
-            if path == "scripts/production/mac_run.sh" and "confirmation=$(ssh " in line:
-                yield "legacy scratch cleanup", number
-            else:
-                yield line.strip(), number
+        following = lines[index + 1][1] if index + 1 < len(lines) else ""
+        if re.search(r"\|\||&&|^(if|elif|!)\s|\$\?", line):
+            continuation = (" " + following) if line.endswith(("||", "&&")) else ""
+            yield "<shell>", number, line + continuation
+        elif re.search(r"\$\?", following):
+            yield "<shell>", number, line + " " + following
 
 
 class MacSshStatusGuardTests(unittest.TestCase):
@@ -146,10 +169,12 @@ class MacSshStatusGuardTests(unittest.TestCase):
                     return "failed"
             ''')
         path = "scripts/mac_test/offload.py"
-        self.assertEqual(list(python_status_reads(old_sweep, path)), [("ensure_mac_disk_floor", 6)])
-        self.assertNotIn((path, "ensure_mac_disk_floor"), ALLOW)
+        self.assertEqual(list(python_status_reads(old_sweep, path)),
+                         [("ensure_mac_disk_floor", 6, "result.status != 0")])
+        self.assertNotIn((path, "ensure_mac_disk_floor", "result.status != 0"), ALLOW)
         root = Path(__file__).resolve().parents[2]
         violations: list[str] = []
+        exceptions: set[tuple[str, str, str]] = set()
         for path_object in sorted((root / "scripts").rglob("*")):
             if path_object.suffix not in {".py", ".sh"} or path_object.name.startswith("test_"):
                 continue
@@ -160,6 +185,20 @@ class MacSshStatusGuardTests(unittest.TestCase):
             if "ssh" not in source:
                 continue
             reads = python_status_reads if path_object.suffix == ".py" else shell_status_reads
-            violations.extend(f"{path}:{line} ({scope})" for scope, line in reads(source, path)
-                              if (path, scope) not in ALLOW)
+            for scope, line, statement in reads(source, path):
+                key = (path, scope, statement)
+                if key in ALLOW and key not in exceptions:
+                    exceptions.add(key)
+                else:
+                    violations.append(f"{path}:{line} ({scope}): {statement}")
         self.assertEqual(violations, [])
+        self.assertEqual(exceptions, ALLOW)
+
+    def test_status_guard_finds_keyword_arguments_and_shell_status_reads(self) -> None:
+        source = 'result = subprocess.run(args=["ssh", "mac", "work"])\nif result.returncode:\n    pass'
+        self.assertEqual(list(python_status_reads(source, "file.py")), [("<module>", 2, "result.returncode")])
+        self.assertEqual(list(shell_status_reads('ssh "$host" work && echo done', "file.sh")),
+                         [("<shell>", 1, 'ssh "$host" work && echo done')])
+        source = 'ssh "$host" work\nstatus=$?'
+        self.assertEqual(list(shell_status_reads(source, "file.sh")),
+                         [("<shell>", 1, 'ssh "$host" work status=$?')])

@@ -431,9 +431,33 @@ def slot_processes(mirror: Path, proc_root: Path = PROC_ROOT, *,
     return selection.pids
 
 
-def print_slot_processes(mirror: Path, *, require_boot_identity: bool = False) -> int:
+def check_open_checkout_files(checkout: Path, proc_root: Path) -> None:
+    """Refuse stale recovery when a process still has a checkout file open."""
+    root = checkout.resolve()
+    own_uid = os.getuid()
+    for process in proc_root.iterdir():
+        if not process.name.isdecimal():
+            continue
+        try:
+            identity = process_identity(int(process.name), proc_root)
+            if identity.real_uid != own_uid or identity.state in ('Z', 'X'):
+                continue
+            for fd in (process / 'fd').iterdir():
+                try:
+                    target = Path(os.readlink(fd).removesuffix(' (deleted)'))
+                except (FileNotFoundError, ProcessLookupError):
+                    continue
+                if target.is_absolute() and target.is_relative_to(root):
+                    raise SlotProcessesUnresolved('a process has a checkout file open')
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+
+
+def print_slot_processes(mirror: Path, *, require_boot_identity: bool = False, include_open_files: bool = False) -> int:
     """Refuse an uncertain external selection without a traceback or kill list."""
     try:
+        if include_open_files:
+            check_open_checkout_files(mirror, PROC_ROOT)
         pids = slot_processes(mirror, require_boot_identity=require_boot_identity)
     except SlotProcessesUnresolved:
         return SLOT_PROCESSES_UNRESOLVED
@@ -481,11 +505,12 @@ def slot_run(mirror: Path, *, require_boot_identity: bool = False) -> Generator[
                 marker.unlink(missing_ok=True)
 
 
-def mirror_selector_script(mirror: str, *, require_boot_identity: bool = False) -> str:
+def mirror_selector_script(mirror: str, *, require_boot_identity: bool = False, include_open_files: bool = False) -> str:
     """Select the runner and its children even outside the slot directory."""
     code = ("import sys; from pathlib import Path; "
             + "from scripts.mac_test.linux_runner import print_slot_processes; "
-            + f"sys.exit(print_slot_processes(Path(sys.argv[1]), require_boot_identity={require_boot_identity!r}))")
+            + f"sys.exit(print_slot_processes(Path(sys.argv[1]), require_boot_identity={require_boot_identity!r}"
+            + (", include_open_files=True" if include_open_files else "") + "))")
     path = shlex.quote(mirror) if Path(mirror).is_absolute() else '"$HOME"/' + shlex.quote(mirror)
     return ('select_leftovers() {\n'
             + f'    "$HOME/.claude/scripts/lib/py" -c {shlex.quote(code)} {path}\n'

@@ -213,7 +213,7 @@ class FloorSweepTests(unittest.TestCase):
         script = "osascript() { printf '128849018880\\n'; }\n"
         script += "hostname() { printf 'fake-mac\\n'; }\n"
         script += offload.probe_script(self.repository)
-        mirror = home / offload.remote_mirror(self.repository)
+        mirror = home / offload.mac_mirror_root().relative / self.repository.name
         answer = subprocess.run(["sh", "-c", script], env={**os.environ, "HOME": str(home)},
                                 capture_output=True, text=True, timeout=10, check=False)
         self.assertEqual(answer.returncode, 0, answer.stderr)
@@ -257,7 +257,7 @@ with copies.local_mirror_lease(Path(sys.argv[1]), "fixture"):
             with self.subTest(root=root):
                 _ = write_config_fixture(self.settings, f"mirror_root={root}\n")
                 with self.assertRaisesRegex(ValueError, "mirror_root"):
-                    _ = offload.remote_mirror(self.repository)
+                    _ = offload.mac_mirror_root()
 
     def test_sweep_rejects_invalid_mirror_roots(self) -> None:
         for root in ("~//tmp", "~/", "/abs", "~/a/../b", "~/a b", "~/a/./b", "~/a/", "~/a//b", "~/a$b"):
@@ -362,7 +362,7 @@ select_leftovers
         root = "~/fixture-mirrors"
         _ = write_config_fixture(self.settings,
             f"mirror_root={root}\nsweep_floor_roots=/tmp ~/rust {root}\n")
-        self.assertEqual(offload.remote_mirror(self.repository), "fixture-mirrors/hana")
+        self.assertEqual(offload.mac_mirror_root().relative, "fixture-mirrors")
         self.assertIn("[f]ixture-mirrors/", offload.mirror_selector_script(offload.ALL_MIRRORS))
         _, roots = sweep.mac_floor_settings(conf.read(self.settings))
         self.assertIn(root, roots)
