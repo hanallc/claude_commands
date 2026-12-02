@@ -1245,3 +1245,16 @@ Source: builds 10:57 EST Dec 2. Tip `testcut-lateimports-r1` 1619a23439, green -
 **Gotchas:**
 - One `-X importtime` start per form gives no usable ms: each after sample read higher than its before sample. Count modules for the scope, and use the AWS pair for the gain.
 - A test that patches a name where the code reads it must follow a late import: patch the module attribute (`atomic_file.write_text_atomic`), not the importer's name.
+
+### Phase 53 — List 643: L1, main script from cached bytecode in lib/py  · status: dropped
+
+#### As-built
+Source: builds 12:01 EST Dec 2. No change on main.
+
+- The writer loaded the `__main__` script through `SourceFileLoader.get_code`, so a valid gate pyc ran in place of a compile. The native `lib/py` start became `python -c '__import__("sitecustomize").run_native_shim_file()' file <script> ...`.
+- Both blind reviewers found readers of `/proc/<pid>/cmdline` that this breaks: `admission_records.run_script` (a queue request loses its staff owner), `memory_feed` (waiting Verify helpers leave memory accounting), `working_set` and `task_cpu` (script names lost). `-x` stopped skipping the first line, and each traceback got launcher frames. Six scripts with exact argument checks needed a by-name exclusion in the shim.
+- About 36 non-test modules read process command lines. builds dropped L1: 45 to 75 AWS CPU s does not pay for an argument-list change that each reader must learn.
+
+**Gotchas:**
+- Python compiles a `__main__` file from source in each start. The only start forms that use its bytecode are `-m` and a `-c` launcher, and both change the process argument list.
+- Running the script inside the startup hook keeps the argument list, but the process must then end by `os._exit`, which skips interpreter shutdown and can lose unflushed file data.
