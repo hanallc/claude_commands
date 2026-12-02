@@ -2971,6 +2971,8 @@ def check_mirror_removal(tree: Path, *, include_root: bool = True) -> None:
 
 def clear_mirror_fetch_folder(relative: str) -> None:
     """Clear the requested path in the checkout held by mirror-use."""
+    from scripts.mac_test import floor_claims
+
     parts = relative.split("/")
     if any(part in ("", ".", "..") for part in parts):
         raise CopyError(f"{relative}: expected a relative fetch path")
