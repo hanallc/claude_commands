@@ -1958,6 +1958,8 @@ def caller_copy_owner() -> str:
 
 def remove_numbered_copy(path: Path) -> None:
     """Remove one numbered copy of the caller's unit, or of a unit that the caller runs as showrunner."""
+    from scripts.lib import build_copies
+
     try:
         fields = build_folders.folder_lease_fields(path)
     except (OSError, ValueError) as error:
