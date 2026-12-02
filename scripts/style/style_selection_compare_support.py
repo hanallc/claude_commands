@@ -2,12 +2,20 @@
 
 from __future__ import annotations
 
+import json
+import math
+import re
 import sqlite3
+import statistics
+import subprocess
+import time
 from collections.abc import Iterable, Iterator
 from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
-from typing import cast
+from typing import Literal, NotRequired, TypedDict, cast
+
+from scripts.style.style_stage_times import StageReport
 
 LedgerRows = dict[str, list[tuple[object, ...]]]
 
@@ -79,3 +87,131 @@ def differences(python: SelectionEffects, rust: SelectionEffects) -> Iterator[st
         left, right = python.files.get(path), rust.files.get(path)
         if left != right:
             yield f"file {path}\n  python: {left!r}\n  rust: {right!r}\n"
+
+
+class ScopeReadings(TypedDict):
+    seconds: float
+    memory_peak: str
+    pids_peak: str
+
+
+class SelectionMeasurement(TypedDict):
+    seconds: float
+    memory_peak_bytes: int
+    peak_tasks: int
+
+
+type BlockedReply = Literal["repair_first", "unavailable"]
+type TrialReply = BlockedReply | Literal["assigned", "resume", "merge_wait", "sync_wait", "structure_wait",
+                                        "style_branch_wait", "failed", "unknown"]
+type Scenario = Literal["cold", "no_change", "one_commit", "assign"]
+
+
+class Trial(SelectionMeasurement):
+    exit_code: int
+    reply_kind: TrialReply
+    adapter_stages: list[StageReport] | Literal["not measured"]
+    rust_stages: list[StageReport] | Literal["not measured"]
+    diagnostic: str
+
+
+class MeasuredScenario(TypedDict):
+    trials: int
+    median_seconds: float
+    p95_seconds: float
+    max_seconds: float
+    target_seconds: float
+    status: Literal["met", "missed"]
+
+
+class ScenarioNotReached(TypedDict):
+    trials: Literal[0]
+    target_seconds: float
+    status: Literal["not reached"]
+
+
+class InsufficientSamples(TypedDict):
+    trials: int
+    requested_trials: int
+    target_seconds: float
+    status: Literal["insufficient samples"]
+
+
+type ScenarioSummary = MeasuredScenario | ScenarioNotReached | InsufficientSamples
+type WarmupStatus = Literal["ready", "blocked", "store unusable", "failed"]
+
+
+class WarmupReport(TypedDict):
+    trial: Trial
+    status: WarmupStatus
+
+
+class ScenarioReport(TypedDict):
+    summary: ScenarioSummary
+    trials: list[Trial]
+    blocked: dict[BlockedReply, int]
+    warmup: NotRequired[WarmupReport]
+
+
+class MeasurementReport(TypedDict):
+    schema: Literal[1]
+    tip: str
+    unit: str
+    scenarios: dict[Scenario, ScenarioReport]
+
+
+def run_in_scope(report: Path, command: list[str]) -> int:
+    """Read cgroup peaks before the scope exits."""
+    membership = Path("/proc/self/cgroup").read_text(encoding="utf-8").splitlines()
+    control_group = next((line[3:] for line in membership if line.startswith("0::")), "")
+    if not control_group.endswith(".scope"):
+        raise ValueError("cannot identify the trial's cgroup v2 scope")
+    cgroup = Path("/sys/fs/cgroup") / control_group.lstrip("/")
+    if (cgroup / "memory.max").read_text().strip() != str(2**31) or (cgroup / "memory.swap.max").read_text().strip() != "0":
+        raise ValueError("the trial scope does not enforce 2 GiB and no swap")
+    started = time.monotonic()
+    result = subprocess.run(command, check=False)
+    readings: ScopeReadings = {
+        "seconds": time.monotonic() - started,
+        "memory_peak": (cgroup / "memory.peak").read_text(),
+        "pids_peak": (cgroup / "pids.peak").read_text(),
+    }
+    _ = report.write_text(json.dumps(readings), encoding="utf-8")
+    return result.returncode
+
+
+def read_scope_measurement(report: Path) -> SelectionMeasurement:
+    readings = cast(ScopeReadings, json.loads(report.read_text(encoding="utf-8")))
+    return {"seconds": readings["seconds"], "memory_peak_bytes": int(readings["memory_peak"]),
+            "peak_tasks": int(readings["pids_peak"])}
+
+
+def reply_kind(output: str, exit_code: int) -> TrialReply:
+    if exit_code == 0 and any(re.fullmatch(r"phase written: \d+", line) for line in output.splitlines()):
+        return "assigned"
+    last_line = output.rstrip().rsplit("\n", maxsplit=1)[-1]
+    prefixes: tuple[tuple[str, TrialReply], ...] = (
+        ("resume ", "resume"), ("repair first", "repair_first"), ("waiting for merge:", "merge_wait"),
+        ("board unavailable:", "unavailable"), ("waiting for sync", "sync_wait"),
+        ("waiting for structure:", "structure_wait"), ("merge the style branch first:", "style_branch_wait"),
+    )
+    for prefix, kind in prefixes:
+        if last_line.startswith(prefix):
+            return kind
+    return "failed" if exit_code else "unknown"
+
+
+def summarize_trials(trials: list[Trial], target: float, scenario: Scenario,
+                     requested_trials: int) -> MeasuredScenario | InsufficientSamples:
+    counted = [trial for trial in trials if trial["reply_kind"] not in ("repair_first", "unavailable")
+               and (scenario != "assign" or trial["reply_kind"] == "assigned")]
+    seconds = sorted(trial["seconds"] for trial in counted)
+    if len(seconds) < requested_trials:
+        return {"trials": len(seconds), "requested_trials": requested_trials, "target_seconds": target,
+                "status": "insufficient samples"}
+    maximum = seconds[-1]
+    p95 = seconds[math.ceil(0.95 * len(seconds)) - 1]
+    met = (maximum if scenario == "cold" else p95) < target and all(trial["reply_kind"] != "failed" for trial in counted)
+    return {"trials": len(seconds), "median_seconds": statistics.median(seconds),
+            "p95_seconds": p95, "max_seconds": maximum,
+            "target_seconds": target, "status": "met" if met else "missed"}

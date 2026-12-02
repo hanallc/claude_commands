@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
+import runpy
 import shutil
 import sqlite3
 import stat
 import subprocess
+import sys
 import tempfile
+import time
 import unittest
-from contextlib import closing
+from contextlib import closing, redirect_stdout
 from dataclasses import replace
 from pathlib import Path
 from typing import cast
@@ -19,7 +23,7 @@ from unittest import mock
 from scripts.lib import berth_board
 from scripts.production import staff
 from scripts.style import unit_files
-from scripts.style import style_config, style_ledger, style_next_adapter, style_plan, style_proposals, style_reader
+from scripts.style import style_config, style_ledger, style_next_adapter, style_plan, style_proposals, style_reader, style_stage_times
 from scripts.style.ledger_test_support import LedgerTestCase, ticket_owner_id
 from scripts.style.style_plan_test_support import StylePlanFixture
 from scripts.style.style_next_adapter import NoLedgerRevision, Observation, PresentLedgerRevision, StaleSelection
@@ -104,8 +108,38 @@ class CargoStyleRunTests(unittest.TestCase):
                                                   state(berth_board.BoardUnavailable("down")), binary)
 
     def test_one_reply_line_is_the_reply(self) -> None:
-        reply = self.run_binary(self.binary(json.dumps({"schema": 1, "status": "resume", "ticket": "7"}) + "\n", 0))
-        self.assertEqual(reply["ticket"], "7")
+        binary = self.binary(json.dumps({"schema": 1, "status": "resume", "ticket": "7"}) + "\n", 0)
+        directory = binary.parent / "timings"
+        variable = style_stage_times.STAGE_DIRECTORY
+        for enabled in (False, True):
+            with self.subTest(enabled=enabled), mock.patch.dict(os.environ):
+                _ = os.environ.pop(variable, None)
+                if enabled:
+                    os.environ[variable] = str(directory)
+                    with style_next_adapter.record_next_phase(time.monotonic()):
+                        reply = self.run_binary(binary)
+                else:
+                    with mock.patch.object(style_stage_times.AdapterStageTimes, "call", side_effect=AssertionError()):
+                        reply = self.run_binary(binary)
+                self.assertEqual(reply["ticket"], "7")
+                paths = tuple(directory.glob("adapter-*.json"))
+                if not enabled:
+                    self.assertEqual(paths, ())
+                    continue
+                report, = style_stage_times.read_reports(paths, style_stage_times.ADAPTER_STAGES)
+                stages = {row["name"]: row["seconds"] for row in report["stages"]}
+                self.assertEqual(tuple(stages), ("start", "withdrawal", "proposals", "board", "dirty_paths",
+                                                "cargo_style", "publication", "other"))
+                self.assertGreater(stages["cargo_style"], 0.0)
+                self.assertAlmostEqual(sum(stages.values()), report["total_seconds"], places=8)
+        with self.subTest(route="CLI without timings"), mock.patch.dict(os.environ):
+            _ = os.environ.pop(variable, None)
+            with (mock.patch.object(sys, "argv", [style_plan.__file__, "next-phase", "--help"]),
+                  mock.patch.object(style_next_adapter, "record_next_phase",
+                                    side_effect=AssertionError("the untimed CLI entered the timing context")),
+                  redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as exit_status):
+                _ = cast(object, runpy.run_path(style_plan.__file__, run_name="__main__"))
+            self.assertEqual(exit_status.exception.code, 0)
 
     def test_the_unavailable_board_exit_still_reads_the_reply(self) -> None:
         reply = self.run_binary(self.binary(json.dumps({"schema": 1, "status": "unavailable"}) + "\n", 4))

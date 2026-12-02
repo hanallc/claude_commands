@@ -7,22 +7,45 @@ applies the effects only when the state that the reply observed is still the liv
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import tempfile
-from collections.abc import Mapping, Sequence
-from contextlib import redirect_stdout
+from collections.abc import Generator, Mapping, Sequence
+from contextlib import contextmanager, redirect_stdout
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import cast
 from pathlib import Path
 
 from scripts.lib import berth_board
 from scripts.production.issues import Issue, frontmatter
-from scripts.style import rules, style_ledger, style_proposals
+from scripts.style import rules, style_ledger, style_proposals, style_stage_times
 from scripts.style.unit_plans import PilotCrates, PilotScope
 from scripts.style.style_reader import json_integer, json_list, json_object, json_text, reader_binary
 
 STATE_SCHEMA = 1
+next_stage_times: ContextVar[style_stage_times.AdapterStageTimes | None] = ContextVar("next_stage_times", default=None)
+
+
+@contextmanager
+def record_next_phase(main_started: float) -> Generator[None]:
+    """Write one adapter report if this next-phase process used Rust."""
+    directory = os.environ.get(style_stage_times.STAGE_DIRECTORY)
+    if not directory:
+        yield
+        return
+    times = style_stage_times.AdapterStageTimes(Path(directory), style_stage_times.process_start(main_started), main_started)
+    token = next_stage_times.set(times)
+    try:
+        yield
+    finally:
+        next_stage_times.reset(token)
+        if times.measured:
+            try:
+                times.write()
+            except OSError as error:
+                print(f"adapter stage times: {error}", file=sys.stderr)
 
 
 class StaleSelection(style_ledger.LedgerError):
@@ -176,9 +199,14 @@ def run_cargo_style(command: str, repo: Path, ledger: Path, unit: str, state: Se
     with tempfile.TemporaryDirectory(prefix="style-selection-") as folder:
         path = Path(folder) / "state.json"
         _ = path.write_text(json.dumps(state.value()), encoding="utf-8")
-        result = subprocess.run([str(binary or reader_binary()), command, "--repo", str(repo), "--ledger", str(ledger),
-                                 "--unit", unit, "--state", str(path)],
-                                stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False)
+        arguments = [str(binary or reader_binary()), command, "--repo", str(repo), "--ledger", str(ledger),
+                     "--unit", unit, "--state", str(path)]
+        times = next_stage_times.get() if command == "next" else None
+        if times is None:
+            result = subprocess.run(arguments, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False)
+        else:
+            result = times.call("cargo_style", subprocess.run, arguments, stdin=subprocess.DEVNULL,
+                                capture_output=True, text=True, check=False)
     # Exit 4 is the typed unavailable board reply; it still carries a reply object.
     if result.returncode not in (0, 4):
         detail = result.stderr.strip().splitlines()

@@ -56,7 +56,7 @@ from scripts.style import rules, style_config
 from scripts.style import style_ledger
 from scripts.style.worker_group import worker_group
 from scripts.style import style_reader
-from scripts.style import style_next_adapter
+from scripts.style import style_next_adapter, style_stage_times
 from scripts.style.refill_findings import FindingFootprint, decode_proof, encode_proof, proof_types
 from scripts.style.style_ledger import (PendingPublication, SplitDeadline as SplitDeadline,
                                        SplitTimedOut as SplitTimedOut, atomic_write, publication_lock, publication_path)
@@ -3966,6 +3966,15 @@ def restore_ticket_worker(run: Path, worktree: Path, plan: Path, ticket_id: str,
             raise style_ledger.LedgerError(failure_detail(result) or "worker dispatch failed")
 
 
+def _discard_finished_phases(ledger: style_ledger.Ledger, plan: Path, original: str) -> str:
+    text, changes = discard_finished(ledger, original)
+    if text != original:
+        atomic_write(plan, text.encode())
+    for change in changes:
+        print(change)
+    return text
+
+
 def _next_phase(unit: str, plan: Path, repo: Path, run: Path | NoWorkerDispatch) -> NextPhase:
     plan, repo = plan.expanduser().resolve(), repo.expanduser().resolve()
     resolver = session_staff.RowResolver(staff.snapshot())
@@ -3983,13 +3992,15 @@ def _next_phase(unit: str, plan: Path, repo: Path, run: Path | NoWorkerDispatch)
     with style_ledger.open_ledger(repo, resolver=resolver) as ledger:
         unit = str(row.staff_id)
         definitions = {rule.rule_id: rule for rule in rules.load_rules(repo)}
-        _ = ledger.withdraw_superseded(definitions)
-        style_proposals.complete(ledger)
-        text, changes = discard_finished(ledger, original)
-        if text != original:
-            atomic_write(plan, text.encode())
-        for change in changes:
-            print(change)
+        times = style_next_adapter.next_stage_times.get()
+        if times is None:
+            _ = ledger.withdraw_superseded(definitions)
+            style_proposals.complete(ledger)
+            text = _discard_finished_phases(ledger, plan, original)
+        else:
+            _ = times.call("withdrawal", ledger.withdraw_superseded, definitions)
+            times.call("proposals", style_proposals.complete, ledger)
+            text = times.call("publication", _discard_finished_phases, ledger, plan, original)
         opened = ledger.ticket_open(unit)
         predecessor: WaitingCheckpoint | NoCheckpointBlock = NoCheckpointBlock()
         assigned = tuple(ticket for ticket in opened if ticket["state"] == "assigned")
@@ -4002,12 +4013,22 @@ def _next_phase(unit: str, plan: Path, repo: Path, run: Path | NoWorkerDispatch)
             origin = ledger.ticket_origin(ticket["id"])
             if isinstance(origin, style_ledger.ApprovedProposal):
                 for issue in origin.issues:
-                    style_proposals.proposal_command("start", str(issue))
-            write_phase(ledger, ticket, plan, text)
+                    if times is None:
+                        style_proposals.proposal_command("start", str(issue))
+                    else:
+                        times.call("publication", style_proposals.proposal_command, "start", str(issue))
+            if times is None:
+                write_phase(ledger, ticket, plan, text)
+            else:
+                times.call("publication", write_phase, ledger, ticket, plan, text)
             text = plan.read_text()
         if isinstance(run, Path):
             for ticket in assigned:
-                restore_ticket_worker(run, row.worktree, plan, ticket["id"], ticket_paths(ledger, ticket, row.worktree))
+                paths = ticket_paths(ledger, ticket, row.worktree)
+                if times is None:
+                    restore_ticket_worker(run, row.worktree, plan, ticket["id"], paths)
+                else:
+                    times.call("publication", restore_ticket_worker, run, row.worktree, plan, ticket["id"], paths)
         if style_config.refill_selection() == style_config.ReaderSource.RUST:
             return _rust_next_phase(RustRefill(ledger, row, config, doc, plan, repo, text, settings.first_files, limit),
                                     resolver.record)
@@ -4133,25 +4154,35 @@ def _rust_next_phase(refill: RustRefill, record: staff.StaffSnapshot) -> NextPha
     """Select with `cargo style next`, then write its effects and the selected phase with the Python writers."""
     ledger, row = refill.ledger, refill.row
     unit = str(row.staff_id)
-    branch_point = refill.config.route.branch_point
+    times = style_next_adapter.next_stage_times.get()
     with style_ledger.refill_lock(refill.repo):
         # The board goes to cargo style even when it is unavailable: a merge wait comes before the board.
+        board = (berth_board.read_board(refill.repo) if times is None
+                 else times.call("board", berth_board.read_board, refill.repo))
         state = _selection_state(ledger, row, refill.config, refill.doc, refill.repo, refill.first_files, refill.limit,
-                                 berth_board.read_board(refill.repo), record)
+                                 board, record)
         reply = style_next_adapter.run_cargo_style("next", refill.repo, ledger.database, unit, state)
         observed = style_next_adapter.observation(reply["observed"])
-        context = style_next_adapter.EffectContext(ledger, row.worktree)
-        phase_files: dict[Path, bytes] = {}
-        with ledger.selection_write():
-            style_next_adapter.check_current(
-                observed, style_next_adapter.live_observation(refill.repo, ledger, branch_point, row.branch))
-            style_next_adapter.apply_effects(context, style_next_adapter.reply_list(reply, "effects"))
-            for note in style_next_adapter.reply_list(reply, "notes"):
-                print(_note_line(note))
-            outcome = _rust_outcome(reply, refill, write=phase_files.__setitem__)
-        for path, content in phase_files.items():
-            atomic_write(path, content)
-        return outcome
+        if times is None:
+            return _publish_rust_reply(refill, reply, observed)
+        return times.call("publication", _publish_rust_reply, refill, reply, observed)
+
+
+def _publish_rust_reply(refill: RustRefill, reply: dict[str, object], observed: style_next_adapter.Observation) -> NextPhase:
+    ledger, row = refill.ledger, refill.row
+    context = style_next_adapter.EffectContext(ledger, row.worktree)
+    branch_point = refill.config.route.branch_point
+    phase_files: dict[Path, bytes] = {}
+    with ledger.selection_write():
+        style_next_adapter.check_current(
+            observed, style_next_adapter.live_observation(refill.repo, ledger, branch_point, row.branch))
+        style_next_adapter.apply_effects(context, style_next_adapter.reply_list(reply, "effects"))
+        for note in style_next_adapter.reply_list(reply, "notes"):
+            print(_note_line(note))
+        outcome = _rust_outcome(reply, refill, write=phase_files.__setitem__)
+    for path, content in phase_files.items():
+        atomic_write(path, content)
+    return outcome
 
 
 def _selection_state(ledger: style_ledger.Ledger, row: UnitWorktree, config: style_config.StyleRepositoryConfig,
@@ -4163,14 +4194,19 @@ def _selection_state(ledger: style_ledger.Ledger, row: UnitWorktree, config: sty
     holder = record.by_id(row.staff_id)
     owner = record.parent_of(holder) if holder is not None else None
     pending = publication_path(row.worktree, "pending-sync")
+    families = config.assignment(row.unit).families
+    scopes = family_pilot_scopes(doc, repo)
+    times = style_next_adapter.next_stage_times.get()
+    holders = (unit_file_holders(repo, doc, ledger, unit) if times is None
+               else times.call("dirty_paths", unit_file_holders, repo, doc, ledger, unit))
     return style_next_adapter.SelectionState(
         unit=style_next_adapter.UnitIdentity(unit, row.unit, row.branch),
         branch_point=config.route.branch_point,
-        families=config.assignment(row.unit).families,
+        families=families,
         first_files=first_files,
-        family_pilot_scopes=family_pilot_scopes(doc, repo),
+        family_pilot_scopes=scopes,
         board=board,
-        unit_file_holders=unit_file_holders(repo, doc, ledger, unit),
+        unit_file_holders=holders,
         open_tickets=limit,
         worktree=row.worktree,
         pending_sync=pending.read_text().strip() if pending.exists() else None,
@@ -4292,7 +4328,12 @@ def next_phase(unit: str, plan: Path, repo: Path, run: Path | NoWorkerDispatch =
         with style_ledger.open_ledger(repo) as ledger:
             if isinstance(run, Path):
                 ticket = ledger.ticket_get(result.ticket_id)
-                restore_ticket_worker(run, row.worktree, plan, ticket["id"], ticket_paths(ledger, ticket, row.worktree))
+                paths = ticket_paths(ledger, ticket, row.worktree)
+                times = style_next_adapter.next_stage_times.get()
+                if times is None:
+                    restore_ticket_worker(run, row.worktree, plan, ticket["id"], paths)
+                else:
+                    times.call("publication", restore_ticket_worker, run, row.worktree, plan, ticket["id"], paths)
             assigned = sum(ticket["state"] == "assigned" for ticket in ledger.ticket_open(unit_id))
         if assigned >= limit:
             break
@@ -4703,7 +4744,12 @@ def main(argv: list[str]) -> int:
             return 0
         result = (next_phase(args.unit, args.plan, args.repo, Path(args.session_dir)) if args.session_dir
                   else next_phase(args.unit, args.plan, args.repo))
-        style_ledger.record_refill(args.repo, args.unit, refill_outcome(result))
+        outcome = refill_outcome(result)
+        times = style_next_adapter.next_stage_times.get()
+        if times is None:
+            style_ledger.record_refill(args.repo, args.unit, outcome)
+        else:
+            times.call("publication", style_ledger.record_refill, args.repo, args.unit, outcome)
         # Catalog warnings still apply when a read can start immediately.
         if isinstance(result, PhaseWritten | PhasesReady | WaitingForSync | WaitingForStructure):
             unclassified = result.unclassified
@@ -4767,4 +4813,7 @@ class PlanArguments(argparse.Namespace):
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["next-phase"] and os.environ.get(style_stage_times.STAGE_DIRECTORY):
+        with style_next_adapter.record_next_phase(time.monotonic()):
+            raise SystemExit(main(sys.argv[1:]))
     raise SystemExit(main(sys.argv[1:]))

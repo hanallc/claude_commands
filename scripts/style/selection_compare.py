@@ -1,5 +1,5 @@
 #!/usr/bin/env -S ${HOME}/.claude/scripts/lib/py
-"""Compare Python and Rust selection on private copies of one unit's inputs."""
+"""Compare or measure selection on private copies of one unit's inputs."""
 
 from __future__ import annotations
 try:
@@ -17,19 +17,23 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import cast
 
-from scripts.lib import conf, git_files
+from scripts.lib import conf, conf_reads, git_files
 from scripts.lib.process_failure import failure_detail
 from scripts.lib.user_zone import user_zone
 from scripts.production import production_doc, record_store, staff, unit_lookup
-from scripts.style import style_config, style_ledger, style_plan, style_reader, style_rules
-from scripts.style.style_selection_compare_support import SelectionEffects, differences, effect_files, ledger_rows, normalize_reply
+from scripts.style import style_config, style_ledger, style_plan, style_reader, style_rules, style_stage_times
+from scripts.style.style_selection_compare_support import (
+    MeasurementReport, Scenario, ScenarioReport, SelectionEffects, Trial, WarmupStatus,
+    differences, effect_files, ledger_rows, normalize_reply, quote_identifier, read_scope_measurement, reply_kind,
+    summarize_trials,
+)
 from scripts.style.unit_files import unit_worktrees
 from scripts.style.unit_plans import unit_plan_path
 
@@ -67,6 +71,7 @@ class SelectionSnapshot:
     repo: Path
     plan: Path
     unit: str
+    worktree: Path
     tip: str
     ledger_relative: Path
     staff_file: Path
@@ -275,9 +280,20 @@ def snapshot(root: Path, repo: Path, unit: str, live: style_ledger.LedgerLocatio
                vault / "issues", vault / "backlog-rankings.jsonl", state / "record-ids")
     if git(repo, "rev-parse", "HEAD").decode().strip() != tip:
         raise style_ledger.LedgerError(f"{repo}: HEAD changed while copying the selection inputs")
-    return SelectionSnapshot(repo, plan, row.unit, tip, location,
+    return SelectionSnapshot(repo, plan, row.unit, row.worktree.resolve(), tip, location,
                              staff_file, style_reader.reader_binary().resolve(), mounts, tuple(configuration),
                              configuration_directory, "CONF_DIR" not in os.environ, configuration_commits, objects, effects)
+
+
+def private_snapshot(folder: Path, repo: Path, unit: str) -> tuple[style_ledger.LedgerLocation, SelectionSnapshot]:
+    with conf_reads.record_reads(folder / "snapshot-config-reads"):
+        shift_log = str(folder / "snapshot-config-shifts") if conf_reads.shift_reads_enabled() else ""
+        previous = conf_reads.set_shift_read_log(shift_log)
+        try:
+            live = style_ledger.ledger_location(repo)
+            return live, snapshot(folder, live.repo, unit, live)
+        finally:
+            _ = conf_reads.set_shift_read_log(previous)
 
 
 class SelectionInterrupted(BaseException):
@@ -340,12 +356,26 @@ def read_effect_files(report: Path) -> dict[Path, bytes | str]:
     return {Path(path): bytes.fromhex(data) if kind == "bytes" else data for path, kind, data in rows}
 
 
-def run_selection(saved: SelectionSnapshot, folder: Path, source: style_config.ReaderSource, bwrap: str) -> SelectionRun:
-    private = folder / source.value
+def prepare_copy(saved: SelectionSnapshot, folder: Path, private: Path) -> None:
     _ = shutil.copytree(folder / "before", private, symlinks=True)
-    temporary = private / "tmp"
-    temporary.mkdir()
+    (private / "tmp").mkdir()
+    for objects in saved.objects:
+        alternates = saved.private_path(private, objects.live) / "info" / "alternates"
+        _ = alternates.write_bytes(os.fsencode(objects.private_name) + b"\n")
+
+
+@dataclass(frozen=True)
+class SelectionView:
+    mounts: list[str]
+    environment: dict[str, str]
+    entrypoint: list[str]
+
+
+def selection_view(saved: SelectionSnapshot, folder: Path, private: Path,
+                   source: style_config.ReaderSource, bwrap: str) -> SelectionView:
     arguments = [bwrap, "--die-with-parent", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"]
+    # The gate places fixtures in /dev/shm. The private /dev hides that directory.
+    arguments.extend(("--ro-bind-try", "/dev/shm", "/dev/shm"))
     arguments.extend(("--overlay-src", "/tmp", "--tmp-overlay", "/tmp"))
     arguments.extend(("--bind", str(private), str(private)))
     for objects in saved.objects:
@@ -354,30 +384,41 @@ def run_selection(saved: SelectionSnapshot, folder: Path, source: style_config.R
         arguments.extend(mount.bind(private))
     for mount in saved.configuration:
         arguments.extend(mount.bind(folder, read_only=True))
-    for objects in saved.objects:
-        alternates = saved.private_path(private, objects.live) / "info" / "alternates"
-        _ = alternates.write_bytes(os.fsencode(objects.private_name) + b"\n")
-    report = private / "effect-files.json"
-    runner = ("import sys; from pathlib import Path\n"
-              + "sys.path.insert(0, sys.argv[1])\n"
-              + "from scripts.style.selection_compare import run_and_record_files\n"
-              + "split = sys.argv.index('--')\n"
-              + "raise SystemExit(run_and_record_files(Path(sys.argv[2]), tuple(map(Path, sys.argv[3:split])), "
-              + "sys.argv[split + 1:]))")
-    command = [sys.executable, "-c", runner, str(Path(__file__).resolve().parents[2]), str(report),
-               *(str(path) for path in saved.effect_paths), "--",
-               sys.executable, str(Path(style_plan.__file__).resolve()), "next-phase", "--unit", saved.unit,
-               "--plan", str(saved.plan), "--repo", str(saved.repo)]
+    # Redirect config traces inside the namespace, where the trial can write them.
+    for name in (conf_reads.CONF_READ_LOG, conf_reads.CONF_SHIFT_READ_LOG):
+        if os.environ.get(name):
+            arguments.extend(("--setenv", name, str(private / "tmp" / name)))
     environment = {**os.environ, "STAFF_FILE": str(saved.staff_file), "STYLE_READER_BINARY": str(saved.binary),
                    "STYLE_TEST_SELECTION_SOURCE": source.value, "STYLE_LEDGER_STATE_DIR": str(private / "ledger"),
                    "XDG_CACHE_HOME": str(private / "cache"), "GIT_OPTIONAL_LOCKS": "0",
-                   "TMPDIR": str(temporary),
+                   "TMPDIR": str(private / "tmp"),
                    "CONF_DIR": str(saved.configuration_directory),
                    conf.RECOVERY_REPOSITORY_FALLBACK_ENV: "1" if saved.configuration_uses_default else "0",
                    conf.RECOVERY_COMMITS_ENV: json.dumps(saved.configuration_commits),
                    "PYTHONDONTWRITEBYTECODE": "1"}
+    entrypoint = [sys.executable, str(Path(style_plan.__file__).resolve()), "next-phase", "--unit", saved.unit,
+                  "--plan", str(saved.plan), "--repo", str(saved.repo)]
+    return SelectionView([*arguments, "--"], environment, entrypoint)
+
+
+def python_runner(code: str, *arguments: str) -> list[str]:
+    return [sys.executable, "-c", "import sys; sys.path.insert(0, sys.argv.pop(1))\n" + code,
+            str(Path(__file__).resolve().parents[2]), *arguments]
+
+
+def run_selection(saved: SelectionSnapshot, folder: Path, source: style_config.ReaderSource, bwrap: str) -> SelectionRun:
+    private = folder / source.value
+    prepare_copy(saved, folder, private)
+    view = selection_view(saved, folder, private, source, bwrap)
+    report = private / "effect-files.json"
+    runner = ("from pathlib import Path\n"
+              + "from scripts.style.selection_compare import run_and_record_files\n"
+              + "split = sys.argv.index('--')\n"
+              + "raise SystemExit(run_and_record_files(Path(sys.argv[1]), tuple(map(Path, sys.argv[2:split])), "
+              + "sys.argv[split + 1:]))")
+    command = python_runner(runner, str(report), *(str(path) for path in saved.effect_paths), "--", *view.entrypoint)
     started = time.monotonic()
-    result = selection_process([*arguments, "--", *command], environment)
+    result = selection_process([*view.mounts, *command], view.environment)
     seconds = time.monotonic() - started
     if result.returncode not in SELECTION_EXIT_CODES:
         raise style_ledger.LedgerError(f"{source} selection: {failure_detail(result)}")
@@ -397,10 +438,9 @@ def compare(repo: Path, unit: str) -> str:
     bwrap = shutil.which("bwrap")
     if bwrap is None:
         raise ValueError("selection comparison requires bubblewrap (bwrap) to protect live files")
-    live = style_ledger.ledger_location(repo)
     with tempfile.TemporaryDirectory(prefix="selection-compare-") as temporary:
         folder = Path(temporary).resolve()
-        saved = snapshot(folder, live.repo, unit, live)
+        live, saved = private_snapshot(folder, repo, unit)
         python = run_selection(saved, folder, style_config.ReaderSource.PYTHON, bwrap)
         rust = run_selection(saved, folder, style_config.ReaderSource.RUST, bwrap)
         changes = tuple(differences(python.effects, rust.effects))
@@ -414,16 +454,213 @@ def compare(repo: Path, unit: str) -> str:
     return line
 
 
-def main(argv: list[str]) -> int:
+
+FACT_DATABASE = "selection.sqlite"
+FACT_STORE_FILES = tuple(FACT_DATABASE + suffix for suffix in ("", "-wal", "-shm", "-journal"))
+SCENARIOS: tuple[tuple[Scenario, int, float], ...] = (
+    ("cold", 3, 10.0), ("no_change", 20, 1.0), ("one_commit", 20, 3.0), ("assign", 20, 3.0),
+)
+
+
+def transfer_fact_store(source: Path, target: Path, *, preserve_source: bool = False) -> None:
+    for name in FACT_STORE_FILES:
+        entry = source / name
+        if entry.is_file():
+            if preserve_source:
+                _ = shutil.copyfile(entry, target / name)
+            else:
+                _ = entry.rename(target / name)
+
+
+def warmup_status(trial: Trial, private_ledger: Path) -> WarmupStatus:
+    if trial["exit_code"] not in SELECTION_EXIT_CODES:
+        return "failed"
+    if trial["reply_kind"] in ("repair_first", "unavailable"):
+        return "blocked"
+    database = private_ledger / FACT_DATABASE
+    try:
+        with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as connection:
+            tables = cast(list[tuple[str]], connection.execute(
+                "SELECT name FROM sqlite_schema WHERE type='table' AND substr(name, 1, 7) != 'sqlite_'"
+            ).fetchall())
+            if any(connection.execute(f"SELECT 1 FROM {quote_identifier(name)} LIMIT 1").fetchone() for name, in tables):
+                return "ready"
+    except sqlite3.Error:
+        pass
+    return "store unusable"
+
+
+def commit_trial_change(repo: Path, number: str) -> None:
+    """Commit a change to one clean Rust file in the private unit worktree."""
+    _ = git(repo, "symbolic-ref", "--quiet", "HEAD")
+    files = git(repo, "ls-files", "-z", "--", "*.rs").split(b"\0")
+    for entry in files:
+        if not entry:
+            continue
+        name = os.fsdecode(entry)
+        path = repo / name
+        if not path.is_file() or path.is_symlink() or not path.resolve().is_relative_to(repo):
+            continue
+        if git(repo, "diff", "--name-only", "HEAD", "--", name):
+            continue
+        if not any((parent / "Cargo.toml").is_file() for parent in path.parents if parent.is_relative_to(repo)):
+            continue
+        with path.open("ab") as source:
+            _ = source.write(f"\n// Selection measurement {number}\n".encode())
+        _ = git(repo, "-c", "user.name=Selection measurement", "-c", "user.email=selection-measure@example.invalid",
+                "-c", "core.hooksPath=/dev/null", "commit", "--no-gpg-sign", "--no-verify", "--only",
+                "-m", "Selection measurement", "--", name)
+        return
+    raise ValueError(f"{repo}: no clean tracked Rust file in a crate for the one_commit trial")
+
+
+type TrialScope = Callable[[list[str], dict[str, str], Path], subprocess.CompletedProcess[str]]
+
+
+def run_trial_scope(command: list[str], environment: dict[str, str], metrics: Path) -> subprocess.CompletedProcess[str]:
+    runner = ("from pathlib import Path\n"
+              + "from scripts.style.style_selection_compare_support import run_in_scope\n"
+              + "raise SystemExit(run_in_scope(Path(sys.argv[1]), sys.argv[2:]))")
+    scoped = ["systemd-run", "--user", "--scope", "--collect", "--quiet", "-p", "MemoryAccounting=yes",
+              "-p", "TasksAccounting=yes", "-p", "MemoryMax=2G", "-p", "MemorySwapMax=0", "--",
+              *python_runner(runner, str(metrics), *command)]
+    return selection_process(scoped, environment)
+
+
+def measure_trial(view: SelectionView, private: Path, trial_scope: TrialScope) -> Trial:
+    timing = private / "stages"
+    timing.mkdir()
+    view.environment[style_stage_times.STAGE_DIRECTORY] = str(timing)
+    metrics = private / "scope.json"
+    result = trial_scope([*view.mounts, *view.entrypoint], view.environment, metrics)
+    if not metrics.is_file():
+        raise ValueError(f"trial scope: {failure_detail(result)}")
+    measured = read_scope_measurement(metrics)
+    adapter = style_stage_times.read_reports(sorted(timing.glob("adapter-*.json")), style_stage_times.ADAPTER_STAGES)
+    rust = style_stage_times.read_reports(sorted(timing.glob("cargo-style-*.json")), style_stage_times.RUST_STAGES)
+    return {**measured, "exit_code": result.returncode, "reply_kind": reply_kind(result.stdout, result.returncode),
+            "adapter_stages": adapter or "not measured", "rust_stages": rust or "not measured",
+            "diagnostic": failure_detail(result) if result.returncode not in SELECTION_EXIT_CODES else ""}
+
+
+def measure_scenario(saved: SelectionSnapshot, folder: Path, bwrap: str, scenario: Scenario, count: int,
+                     target: float, trial_scope: TrialScope) -> ScenarioReport:
+    private = folder / "trial"
+    cache = folder / "warm-store"
+    cache.mkdir()
+    trials: list[Trial] = []
+    report: ScenarioReport = {"summary": {"trials": 0, "target_seconds": target, "status": "not reached"},
+                              "trials": trials, "blocked": {}}
+    warm = scenario != "cold"
+    for index in range(0 if warm else 1, count + 1):
+        prepare_copy(saved, folder, private)
+        view = selection_view(saved, folder, private, style_config.ReaderSource.RUST, bwrap)
+        private_ledger = (private / saved.ledger_relative).parent
+        transfer_fact_store(cache, private_ledger, preserve_source=scenario == "one_commit")
+        if scenario == "one_commit" and index != 0:
+            runner = ("from pathlib import Path\n"
+                      + "from scripts.style.selection_compare import commit_trial_change\n"
+                      + "commit_trial_change(Path(sys.argv[1]), sys.argv[2])")
+            result = selection_process([*view.mounts, *python_runner(runner, str(saved.worktree), str(index))],
+                                       view.environment)
+            if result.returncode:
+                raise ValueError(f"one_commit setup: {failure_detail(result)}")
+        trial = measure_trial(view, private, trial_scope)
+        kind = trial["reply_kind"]
+        if kind in ("repair_first", "unavailable"):
+            report["blocked"][kind] = report["blocked"].get(kind, 0) + 1
+        if index == 0:
+            status = warmup_status(trial, private_ledger)
+            report["warmup"] = {"status": status, "trial": trial}
+            if status != "ready":
+                shutil.rmtree(private)
+                break
+        else:
+            trials.append(trial)
+        if index == 0 or (warm and scenario != "one_commit"):
+            transfer_fact_store(private_ledger, cache)
+        shutil.rmtree(private)
+    shutil.rmtree(cache)
+    if "warmup" not in report or report["warmup"]["status"] == "ready":
+        report["summary"] = summarize_trials(trials, target, scenario, count)
+    return report
+
+
+def measure(repo: Path, unit: str, count: int | None, report: Path, trial_scope: TrialScope = run_trial_scope) -> int:
+    bwrap = shutil.which("bwrap")
+    if bwrap is None:
+        raise ValueError("selection measurement requires bubblewrap (bwrap) to protect live files")
+    if not sys.platform.startswith("linux"):
+        raise ValueError("selection measurement requires Linux cgroup v2")
+    report = report.expanduser()
+    if report.exists():
+        raise FileExistsError(f"measurement report already exists: {report}")
+    lines: list[str] = []
+    failed = False
+    with tempfile.TemporaryDirectory(prefix="selection-measure-") as temporary:
+        folder = Path(temporary).resolve()
+        _, saved = private_snapshot(folder, repo, unit)
+        measurement: MeasurementReport = {"schema": 1, "tip": saved.tip, "unit": saved.unit, "scenarios": {}}
+        for name, default_count, target in SCENARIOS:
+            group = measure_scenario(saved, folder, bwrap, name, count if count is not None else default_count,
+                                     target, trial_scope)
+            measurement["scenarios"][name] = group
+            summary = group["summary"]
+            failed |= any(trial["exit_code"] not in SELECTION_EXIT_CODES for trial in group["trials"])
+            line = f"{name} {summary['trials']} trials"
+            if summary["status"] == "met" or summary["status"] == "missed":
+                line += (f" median {summary['median_seconds']:.3f} s p95 {summary['p95_seconds']:.3f} s"
+                         + f" max {summary['max_seconds']:.3f} s")
+            else:
+                line += " median n/a p95 n/a max n/a"
+            line += f" target < {target:g} s {summary['status']}"
+            if summary["status"] == "insufficient samples":
+                line += f" ({summary['trials']} eligible of {summary['requested_trials']} requested)"
+            if "warmup" in group and group["warmup"]["status"] != "ready":
+                status = group["warmup"]["status"]
+                failed |= status == "failed"
+                line += f", warmup {status}"
+            for kind, blocked in group["blocked"].items():
+                line += f", {kind} {blocked}"
+            lines.append(line)
+    with report.open("x", encoding="utf-8") as output:
+        json.dump(measurement, output, indent=2)
+        _ = output.write("\n")
+    print("\n".join(lines))
+    return 2 if failed else 0
+
+
+def positive_trials(value: str) -> int:
+    count = int(value)
+    if count < 1:
+        raise argparse.ArgumentTypeError("trials must be positive")
+    return count
+
+
+class Arguments(argparse.Namespace):
+    command: str = ""
+    repo: Path = Path()
+    unit: str = ""
+    trials: int | None = None
+    report: Path = Path()
+
+
+def main(argv: list[str], *, trial_scope: TrialScope = run_trial_scope) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    commands = parser.add_subparsers(required=True)
+    commands = parser.add_subparsers(dest="command", required=True)
     run = commands.add_parser("run")
-    _ = run.add_argument("--repo", type=Path, required=True)
-    _ = run.add_argument("--unit", required=True)
-    args = parser.parse_args(argv)
+    benchmark = commands.add_parser("measure")
+    for command in (run, benchmark):
+        _ = command.add_argument("--repo", type=Path, required=True)
+        _ = command.add_argument("--unit", required=True)
+    _ = benchmark.add_argument("--trials", type=positive_trials)
+    _ = benchmark.add_argument("--report", type=Path, required=True)
+    args = parser.parse_args(argv, namespace=Arguments())
     try:
         with stop_on_signal():
-            print(compare(cast(Path, args.repo), cast(str, args.unit)))
+            if args.command == "measure":
+                return measure(args.repo, args.unit, args.trials, args.report, trial_scope)
+            print(compare(args.repo, args.unit))
     except SelectionInterrupted as stop:
         return 128 + stop.signum
     except (OSError, ValueError, sqlite3.Error, subprocess.CalledProcessError,

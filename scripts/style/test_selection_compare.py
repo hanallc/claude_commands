@@ -3,23 +3,29 @@
 from __future__ import annotations
 
 import io
+import json
 import os
 import shutil
 import signal
 import sqlite3
 import subprocess
 import sys
+import tempfile
+import time
 import unittest
+from collections.abc import Callable
 from contextlib import closing, redirect_stdout
 from dataclasses import replace
 from pathlib import Path
-from typing import cast, override
+from typing import Literal, cast, override
 from unittest import mock
 
-from scripts.lib import conf
+from scripts.lib import conf, conf_reads
 from scripts.lib.git_blob import git_blob_id
-from scripts.style import selection_compare, style_config, style_ledger, style_reader
-from scripts.style.style_plan_test_support import CLASS_RULES, StylePlanFixture
+from scripts.style import selection_compare, style_config, style_ledger, style_next_adapter, style_plan, style_proposals, style_reader, style_stage_times
+from scripts.style.ledger_test_support import ticket_owner_id
+from scripts.style.style_plan_test_support import CLASS_RULES, StylePlanFixture, install_unconfigured_board
+from scripts.style.style_selection_compare_support import ScopeReadings, Scenario, Trial, TrialReply, summarize_trials
 
 
 def files_in(root: Path) -> dict[Path, bytes | str]:
@@ -53,16 +59,11 @@ class SelectionProcessTests(unittest.TestCase):
         self.assertEqual([child.returncode for child in children], [-signal.SIGKILL])
 
 
-class SelectionCompareTests(StylePlanFixture):
-    @override
-    def setUp(self) -> None:
-        super().setUp()
-        binary = shutil.which("cargo-style")
-        if binary is None:
-            self.skipTest("requires the installed cargo-style")
+class SelectionCompareFixture(StylePlanFixture):
+    def configure_selection(self, binary: str) -> str:
         if shutil.which("bwrap") is None:
             self.skipTest("requires bubblewrap")
-        _ = self.rule("read")
+        rule = self.rule("read")
         for name in CLASS_RULES:
             _ = (self.rule_dir / f"{name}.md").write_text(f"---\ntier: E\n---\n# {name}\n")
         proposals = self.style / "ignored-proposals"
@@ -79,6 +80,17 @@ class SelectionCompareTests(StylePlanFixture):
         style_reader.reset_reader_cache()
         self.addCleanup(style_reader.reset_reader_cache)
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"STYLE_READER_BINARY": binary})))
+        return rule
+
+
+class SelectionCompareTests(SelectionCompareFixture):
+    @override
+    def setUp(self) -> None:
+        super().setUp()
+        binary = shutil.which("cargo-style")
+        if binary is None:
+            self.skipTest("requires the installed cargo-style")
+        _ = self.configure_selection(binary)
 
     def command(self) -> str:
         output = io.StringIO()
@@ -192,6 +204,256 @@ class SelectionCompareTests(StylePlanFixture):
         self.assertIn(f"{self.tip!r}, {self.tip!r}", held_changes[1])
         self.assertIn("table rust_only\n  python: None\n", changes)
         self.assertIn(f"file {archive}\n  python: b'# Closed\\n'\n  rust: None\n", changes)
+
+
+
+def fake_next(repo: Path, database: Path, state_path: Path, ticket_id: str, initial_tip: str) -> None:
+    """Reply from the private inputs and remember their tip in the private store."""
+    start = time.monotonic()
+    decode = style_reader.json_object
+    state = decode(cast(object, json.loads(state_path.read_text())))
+    branch = style_reader.json_text(decode(state["unit"])["branch"])
+    with style_ledger.Ledger(repo, database, access=style_ledger.LedgerAccess.READ_ONLY) as ledger:
+        observed = style_next_adapter.live_observation(repo, ledger, str(state["branch_point"]), branch)
+        ticket = ledger.ticket_get(ticket_id)
+        assigned = [item["id"] for item in ledger.ticket_open(ticket["unit"]) if item["state"] == "assigned"]
+        texts = [{"rule": pin.rule_id, "blob": pin.blob} for pin in ledger.pinned_rule_texts(ticket_id)]
+    revision = observed.ledger_revision
+    assert isinstance(revision, style_next_adapter.PresentLedgerRevision)
+    reply: dict[str, object] = {"schema": 1, "observed": {
+        "main_tip": observed.main_tip, "synced_tip": observed.synced_tip, "unit_tip": observed.unit_tip,
+        "rule_pins": observed.rule_pins, "ledger_revision": {"revision": revision.value},
+    }, "notes": [], "families": []}
+    if assigned:
+        resumed, = assigned
+        reply.update({"status": "resume", "ticket": resumed, "effects": []})
+        print(json.dumps(reply))
+        return
+    assert ticket["state"] == "queued", ticket
+    elapsed = time.monotonic() - start
+    cache = database.with_name("selection.sqlite")
+    warm = cache.is_file()
+    with closing(sqlite3.connect(cache)) as connection, connection:
+        _ = connection.execute("CREATE TABLE IF NOT EXISTS seen (tip TEXT)")
+        if observed.unit_tip != initial_tip:
+            prior = cast(list[tuple[str]], connection.execute("SELECT tip FROM seen").fetchall())
+            assert prior == [(initial_tip,)], prior
+        _ = connection.execute("INSERT INTO seen VALUES (?)", (observed.unit_tip,))
+    if observed.unit_tip != initial_tip:
+        changed = selection_compare.git(repo, "diff", "--name-only", initial_tip, str(observed.unit_tip)).decode().splitlines()
+        assert len(changed) == 1 and changed[0].endswith(".rs"), changed
+        assert selection_compare.git(repo, "rev-parse", f"{observed.unit_tip}^").decode().strip() == initial_tip
+        reply.update({"status": "sync_wait", "count": 0, "reason": "new commit", "effects": []})
+    else:
+        windows = {path: [{"start": 1, "end": len((repo / path).read_text().splitlines())}] for path in ticket["files"]}
+        phase: dict[str, object] = {"rule_texts": texts, "read_windows": windows, "proposal_cells": [], "finding_needs": {},
+                                   "held_findings": [], "waived_findings": [], "crate_targets": "library", "review_scope": "production"}
+        reply.update({"status": "selected", "ticket": {"id": ticket_id, "phase": phase},
+                      "effects": [{"kind": "ticket_assign", "ticket": ticket_id, "branch": branch}]})
+        stages: style_stage_times.StageReport = {"schema": 1, "total_seconds": time.monotonic() - start, "stages": [
+            {"name": stage, "seconds": elapsed if stage == ("cache" if warm else "facts") else 0.0}
+            for stage in style_stage_times.RUST_STAGES]}
+        path = Path(os.environ[style_stage_times.STAGE_DIRECTORY]) / f"cargo-style-{os.getpid()}.json"
+        _ = path.write_text(json.dumps(stages))
+    print(json.dumps(reply))
+
+
+class SelectionMeasureTests(SelectionCompareFixture):
+    def test_measure_runs_each_scenario_and_preserves_the_live_inputs(self) -> None:
+        if sys.platform != "linux":
+            self.skipTest("requires Linux bubblewrap")
+        binary = self.root / "bin" / "cargo-style"
+        _ = binary.write_text(f"#!{sys.executable}\n" + "print('cargo-style 0.1.0 protocol 1')\n")
+        binary.chmod(0o700)
+        _ = install_unconfigured_board(binary.parent, self.repo)
+        rule = self.configure_selection(str(binary))
+        with style_ledger.open_ledger(self.repo) as ledger:
+            ticket = ledger.next_ticket_id()
+            ledger.ticket_add(ticket, ticket_owner_id("names"), "read", "names", "crates/alpha", [self.sources[0]], [rule])
+        _ = binary.write_text(f"#!{sys.executable}\n"
+                              + "import sys\nfrom pathlib import Path\n"
+                              + "if sys.argv[1] == '--version':\n    print('cargo-style 0.1.0 protocol 1')\n    sys.exit(0)\n"
+                              + f"sys.path.insert(0, {str(Path(__file__).resolve().parents[2])!r})\n"
+                              + "from scripts.style.test_selection_compare import fake_next\n"
+                              + "def argument(name):\n    return Path(sys.argv[sys.argv.index(name) + 1])\n"
+                              + f"fake_next(argument('--repo'), argument('--ledger'), argument('--state'), {ticket!r}, {self.tip!r})\n")
+        read_log = self.root / "caller-config-reads"
+        _ = read_log.write_bytes(b"caller\n")
+        before = files_in(self.root)
+        report = self.root / "measure.json"
+        output = io.StringIO()
+        memory_peak = 2**20
+        peak_tasks = 3
+
+        def fixture_scope(command: list[str], environment: dict[str, str],
+                          metrics: Path) -> subprocess.CompletedProcess[str]:
+            started = time.monotonic()
+            result = selection_compare.selection_process(command, environment)
+            readings: ScopeReadings = {"seconds": time.monotonic() - started,
+                                       "memory_peak": f"{memory_peak}\n", "pids_peak": f"{peak_tasks}\n"}
+            _ = metrics.write_text(json.dumps(readings), encoding="utf-8")
+            return result
+
+        with redirect_stdout(output), conf_reads.record_reads(read_log):
+            code = selection_compare.main(["measure", "--repo", str(self.repo), "--unit", "names",
+                                           "--trials", "2", "--report", str(report)], trial_scope=fixture_scope)
+        self.assertEqual(code, 0, output.getvalue())
+        after = files_in(self.root)
+        del after[report]
+        self.assertEqual(after, before)
+        result = style_reader.json_object(cast(object, json.loads(report.read_text())))
+        scenarios = style_reader.json_object(result["scenarios"])
+        self.assertEqual(list(scenarios), ["cold", "no_change", "one_commit", "assign"])
+        for scenario, saved in scenarios.items():
+            with self.subTest(scenario=scenario):
+                group = style_reader.json_object(saved)
+                trials = cast(list[Trial], group["trials"])
+                self.assertEqual(len(trials), 2)
+                self.assertEqual(group["blocked"], {})
+                if scenario != "cold":
+                    self.assertEqual(style_reader.json_object(group["warmup"])["status"], "ready")
+                self.assertRegex(output.getvalue(), rf"(?m)^{scenario} 2 trials median .* (met|missed)$")
+            for trial in trials:
+                self.assertEqual(trial["memory_peak_bytes"], memory_peak)
+                self.assertEqual(trial["peak_tasks"], peak_tasks)
+                adapter = trial["adapter_stages"]
+                assert isinstance(adapter, list)
+                report, = adapter
+                adapter_times = {row["name"]: row["seconds"] for row in report["stages"]}
+                for stage in ("start", "withdrawal", "proposals", "board", "dirty_paths", "cargo_style", "publication"):
+                    self.assertGreater(adapter_times[stage], 0.0, stage)
+                self.assertAlmostEqual(sum(adapter_times.values()), report["total_seconds"], places=8)
+                self.assertEqual(trial["reply_kind"], "sync_wait" if scenario == "one_commit" else "assigned")
+                if scenario == "one_commit":
+                    self.assertEqual(trial["rust_stages"], "not measured")
+                    continue
+                stage_report = trial["rust_stages"]
+                assert isinstance(stage_report, list)
+                stages = {row["name"]: row["seconds"] for row in stage_report[0]["stages"]}
+                self.assertGreater(stages["facts" if scenario == "cold" else "cache"], 0)
+        with self.subTest(reply="resume"):
+            self.check_resumed_publication(ticket, rule)
+
+    def check_resumed_publication(self, read_ticket: str, rule: str) -> None:
+        source = self.sources[0]
+        issue = self.approved_decision(rule, (source,), "type")
+        with style_ledger.open_ledger(self.repo) as ledger:
+            ledger.ticket_drop(read_ticket)
+            ticket = ledger.next_ticket_id()
+            finding, = ledger.proposal_findings(issue)
+            ledger.ticket_add(ticket, ticket_owner_id("names"), "proposal", "names", "crates/alpha", [source], [rule],
+                              proposal=str(issue), finding_ids=(finding.finding_id,))
+            ledger.ticket_assign(ticket, self.git("symbolic-ref", "HEAD", cwd=self.unit))
+        before = self.plan.read_text()
+        run = self.root / "resume-run"
+        state = self.root / "resume-state"
+        state.mkdir()
+        _ = (state / "quota_alert.json").write_text('{"no_worker_mode": true}')
+        directory = self.root / "resume-timings"
+        progress = [str(style_plan.SCRIPTS / "lib/py"), str(style_plan.SCRIPTS / "direct/progress_history.py")]
+        environment = {style_stage_times.STAGE_DIRECTORY: str(directory), "XDG_STATE_HOME": str(state),
+                       "STYLE_TEST_SELECTION_SOURCE": "rust"}
+        call = style_stage_times.AdapterStageTimes.call
+        publication: list[object] = []
+        activations: list[tuple[str, tuple[str, ...]]] = []
+        active_stage: style_stage_times.AdapterStage | Literal["untimed"] = "untimed"
+
+        def activate_proposal(*arguments: str) -> None:
+            activations.append((active_stage, arguments))
+
+        def observe[R, **P](times: style_stage_times.AdapterStageTimes, name: style_stage_times.AdapterStage,
+                           action: Callable[P, R], /, *args: P.args, **kwargs: P.kwargs) -> R:
+            nonlocal active_stage
+            previous_stage = active_stage
+            active_stage = name
+            try:
+                result = call(times, name, action, *args, **kwargs)
+            finally:
+                active_stage = previous_stage
+            if name == "publication":
+                publication.append(action)
+            return result
+
+        output = io.StringIO()
+        with mock.patch.dict(os.environ, environment):
+            _ = subprocess.run([*progress, "start-run", "--session-dir", str(run), "--working-dir", str(self.unit),
+                                "--main-family", "codex", "--main-model", "fixture", "--main-effort", "low"],
+                               cwd=self.unit, capture_output=True, text=True, check=True)
+            with (mock.patch.object(style_stage_times.AdapterStageTimes, "call", new=observe),
+                  mock.patch.object(style_proposals, "proposal_command", new=activate_proposal),
+                  redirect_stdout(output), style_next_adapter.record_next_phase(time.monotonic())):
+                code = style_plan.main(["next-phase", "--repo", str(self.repo), "--plan", str(self.plan),
+                                        "--unit", "names", "--session-dir", str(run)])
+        self.assertEqual(code, 0, output.getvalue())
+        self.assertEqual(output.getvalue().splitlines()[-1], f"resume {ticket}")
+        plan = self.plan.read_text()
+        self.assertNotEqual(plan, before)
+        _, separator, phase = plan.partition("\n### Phase ")
+        self.assertEqual(separator, "\n### Phase ")
+        prompt, = run.glob("phases/*/ticket-work-order.md")
+        self.assertIn((separator + phase).strip(), prompt.read_text())
+        self.assertIn(style_plan.write_phase, publication)
+        self.assertIn(style_plan.restore_ticket_worker, publication)
+        self.assertIn(style_ledger.record_refill, publication)
+        self.assertEqual(activations, [("publication", ("start", str(issue)))])
+
+    def test_warmup_must_reach_selection_and_leave_cached_rows(self) -> None:
+        binary = self.root / "bin" / "cargo-style"
+        _ = binary.write_text("#!/bin/sh\nprintf '%s\\n' 'cargo-style 0.1.0 protocol 1'\n")
+        binary.chmod(0o700)
+        _ = self.configure_selection(str(binary))
+        bwrap = shutil.which("bwrap")
+        assert bwrap is not None
+        for reply, exit_code, status, blocked in (
+            ("repair first\n", 0, "blocked", {"repair_first": 1}),
+            ("board unavailable: fixture\n", 4, "blocked", {"unavailable": 1}),
+            ("resume 1\n", 0, "store unusable", {}),
+        ):
+            with self.subTest(reply=reply), tempfile.TemporaryDirectory() as temporary:
+                folder = Path(temporary).resolve()
+                _, saved = selection_compare.private_snapshot(folder, self.repo, "names")
+                calls = 0
+
+                def fixture_scope(command: list[str], _environment: dict[str, str],
+                                  metrics: Path) -> subprocess.CompletedProcess[str]:
+                    nonlocal calls
+                    calls += 1
+                    readings: ScopeReadings = {"seconds": 0.2, "memory_peak": "1024\n", "pids_peak": "1\n"}
+                    _ = metrics.write_text(json.dumps(readings), encoding="utf-8")
+                    return subprocess.CompletedProcess(command, exit_code, stdout=reply, stderr="")
+
+                group = selection_compare.measure_scenario(saved, folder, bwrap, "no_change", 2, 1.0, fixture_scope)
+                self.assertEqual(calls, 1)
+                self.assertIn("warmup", group)
+                assert "warmup" in group
+                self.assertEqual(group["warmup"]["status"], status)
+                self.assertEqual(group["trials"], [])
+                self.assertEqual(group["blocked"], blocked)
+                self.assertEqual(group["summary"], {"trials": 0, "target_seconds": 1.0, "status": "not reached"})
+
+
+class SelectionSummaryTests(unittest.TestCase):
+    def test_cold_uses_maximum_and_warm_uses_p95_without_blocked_replies(self) -> None:
+        def trial(seconds: float, kind: TrialReply, exit_code: int = 0) -> Trial:
+            return {"seconds": seconds, "reply_kind": kind, "exit_code": exit_code, "memory_peak_bytes": 1024,
+                    "peak_tasks": 1, "adapter_stages": "not measured", "rust_stages": "not measured", "diagnostic": ""}
+
+        trials = [trial(0.5, "assigned") for _ in range(19)]
+        trials += [trial(2.0, "assigned"), trial(4.0, "repair_first"), trial(4.0, "unavailable", 4)]
+        expected: dict[Scenario, str] = {"cold": "missed", "no_change": "met", "one_commit": "met", "assign": "met"}
+        for scenario, status in expected.items():
+            with self.subTest(scenario=scenario):
+                self.assertEqual(summarize_trials(trials, 1.0, scenario, 20), {
+                    "trials": 20, "median_seconds": 0.5, "p95_seconds": 0.5, "max_seconds": 2.0,
+                    "target_seconds": 1.0, "status": status,
+                })
+        for eligible in (0, 1):
+            with self.subTest(eligible=eligible):
+                partial = [trial(0.5, "assigned")] * eligible + [trial(0.1, "unavailable", 4)] * (20 - eligible)
+                self.assertEqual(summarize_trials(partial, 1.0, "no_change", 20), {
+                    "trials": eligible, "requested_trials": 20, "target_seconds": 1.0,
+                    "status": "insufficient samples",
+                })
 
 
 if __name__ == "__main__":
