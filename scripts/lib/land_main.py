@@ -169,9 +169,9 @@ def push_to_origin(checkout: Path, refspec: str, run_push: Callable[[Path, str, 
     return output
 
 
-def direct_push(checkout: Path, operation: str, remote: str, refspec: str) -> str:
+def direct_push(checkout: Path, _operation: str, remote: str, refspec: str) -> str:
     """Preserve the Git output and status for a direct branch push."""
-    _ = subprocess.run(["git", "-C", str(checkout), operation, remote, refspec], check=True)
+    _ = subprocess.run(["git", "-C", str(checkout), "push", remote, refspec], check=True)
     return ""
 
 

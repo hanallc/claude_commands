@@ -756,6 +756,7 @@ class LifecycleTests(LifecycleFixture):
                 result = self.run_lifecycle("open", "--no-ci", "--session", "test-showrunner")
                 self.assert_step(result, "ok")
                 self.assertEqual(submitted, [self.git("rev-parse", "HEAD")])
+                self.assertEqual(self.git("rev-parse", "--abbrev-ref", "@{upstream}"), "origin/main")
             with self.subTest(action="wrap"):
                 submitted.clear()
                 self.running()

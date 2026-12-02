@@ -179,7 +179,7 @@ def push_integration(source: Path, tip: str, branch: str, *, run_push: PushComma
 
 
 def push_checkpoint(production: production_doc.ProductionDocument, tip: str, *, run_push: PushCommand) -> None:
-    """Push the tested SHA to the branch that accepts checkpoints."""
+    """Push the exact commit to the branch that accepts checkpoints."""
     source, branch = production.checkout, production.merge_branch
     if is_main_branch(branch) and isinstance(production.enrolled_main, production_doc.LegacyProduction):
         with main_push_lock.main_push_lock(source):
