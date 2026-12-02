@@ -179,6 +179,9 @@ TEST_CONFIG_DEFAULTS = {
         "prefixes.style-review={owner}-\n"
         "prefixes.checkpoint-doc=checkpoint-doc-\n"
         "prefixes.checkpoint-paths=checkpoint-paths-\n"
+        "forms.build.natedev=per-unit\n"
+        "forms.build.mac=per-repository\n"
+        "forms.build.mac-linux=per-repository\n"
     ),
     "build_steps.conf": (
         "changes.default=no branch\n"
