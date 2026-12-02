@@ -1673,6 +1673,14 @@ Resumed launches keep that list and their offset-based ClientToken values.
 Older files with only `variant` retain configured order.
 Refusal handling, regional cost bookings, and the $35 daily and $400 monthly limits remain unchanged.
 
+Run `deploy.py cloudtrail-export --dry-run` first in a terminal.
+The dry run checks the encrypted administrator file and the terminal.
+It prints the regions, the 90-day window, the output path, and the AWS commands without credentials.
+Run `deploy.py cloudtrail-export` to read the event history with one passphrase prompt.
+The command reads the ordered union of `cloud_gate.conf` regions and the `aws_target.conf` region.
+It saves sorted counts by region, username, event source, and event name in `cloudtrail/summary.tsv` under the AWS target state directory.
+A failed regional read preserves the previous summary.
+
 The prices command prints regional Spot prices without resource identities.
 It reads gate regions, then `spot_candidate_regions`, without duplicates.
 It preserves the configured order within each list.
