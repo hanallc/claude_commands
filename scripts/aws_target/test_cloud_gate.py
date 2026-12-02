@@ -916,6 +916,102 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertEqual(self.lifetime_stops(), [(f"cloud gate attempt {self.request['attempt']}: launch refused", 20)])
         self.assertEqual(ledger.GateSpendingReader(self.state).read_launch_history().records[-1], appended)
 
+    def reserve_gate_for_ranking(self) -> None:
+        reservation = ledger.gate_booking(cloud_gate.settings(), ledger.text(self.request, 'attempt'),
+                                          int(self.now), ledger.instant(self.request, 'expires'))
+        self.assertIsInstance(self.book.reserve_gate(self.settings, reservation), ledger.GateReserved)
+
+    def test_gate_ranks_again_after_the_journal_grows(self) -> None:
+        self.reserve_gate_for_ranking()
+        override_fixture_settings(self.root / 'cloud_gate.conf', 'instance_types=m7a.8xlarge')
+        path = self.book.launch_history_path
+        store.append_line(path, {'time': self.now - 1, 'result': 'refused'})
+        journal = path.stat()
+        fstat = os.fstat
+        appended = False
+
+        def append_before_stat(fd: int) -> os.stat_result:
+            nonlocal appended
+            status = fstat(fd)
+            if not appended and (status.st_dev, status.st_ino) == (journal.st_dev, journal.st_ino):
+                appended = True
+                store.append_line(path, {'time': self.now, 'result': 'refused',
+                    'region': 'fixture-region', 'instance_type': 'm7a.8xlarge', 'availability_zone': 'a',
+                    'error_code': 'InsufficientInstanceCapacity'})
+                return fstat(fd)
+            return status
+
+        with mock.patch.object(os, 'fstat', side_effect=append_before_stat):
+            outcome = self.execute()
+
+        self.assertEqual(outcome['status'], 'complete')
+        launch, = self.fake.launches
+        self.assertEqual(launch['NetworkInterfaces'], [{'DeviceIndex': 0, 'SubnetId': 'fixture-b',
+            'Groups': ['fixture-group'], 'AssociatePublicIpAddress': True}])
+
+    def test_gate_ranking_refuses_a_replaced_or_shorter_journal(self) -> None:
+        path = self.book.launch_history_path
+        fstat = os.fstat
+
+        for change in ('replace', 'shrink'):
+            with self.subTest(change=change):
+                self.request['attempt'] = f'attempt-{change}'
+                cloud_gate.save(self.folder / 'request.json', self.request)
+                self.reserve_gate_for_ranking()
+                store.append_line(path, {'time': self.now, 'result': 'refused'})
+                journal = path.stat()
+                changed = False
+
+                def change_before_stat(fd: int) -> os.stat_result:
+                    nonlocal changed
+                    status = fstat(fd)
+                    if not changed and (status.st_dev, status.st_ino) == (journal.st_dev, journal.st_ino):
+                        changed = True
+                        if change == 'replace':
+                            replacement = path.with_suffix('.replacement')
+                            store.append_line(replacement, {'time': self.now, 'result': 'refused', 'attempt': 'other'})
+                            _ = replacement.replace(path)
+                        else:
+                            _ = path.write_bytes(b'')
+                        return fstat(fd)
+                    return status
+
+                with mock.patch.object(os, 'fstat', side_effect=change_before_stat):
+                    outcome = self.execute()
+
+                self.assertEqual(outcome, {'status': 'fallback',
+                    'reason': 'cloud-gate-launches.jsonl changed during the spending check'})
+                self.assertEqual(self.fake.launches, [])
+
+    def test_gate_stops_ranking_at_expiry_when_every_read_grows_the_journal(self) -> None:
+        expires = ledger.instant(self.request, 'expires')
+        self.reserve_gate_for_ranking()
+        path = self.book.launch_history_path
+        store.append_line(path, {'time': self.now, 'result': 'refused'})
+        journal = path.stat()
+        fstat = os.fstat
+        read_times: list[float] = []
+
+        def append_before_stat(fd: int) -> os.stat_result:
+            status = fstat(fd)
+            if ((status.st_dev, status.st_ino) == (journal.st_dev, journal.st_ino)
+                    and (fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE) == os.O_RDONLY):
+                self.assertLess(self.now, expires)
+                read_times.append(self.now)
+                self.now = expires - 1 if len(read_times) == 1 else expires
+                store.append_line(path, {'time': self.now, 'result': 'refused'})
+                return fstat(fd)
+            return status
+
+        started = self.now
+        with mock.patch.object(os, 'fstat', side_effect=append_before_stat):
+            outcome = self.execute()
+
+        self.assertEqual(read_times, [started, expires - 1])
+        self.assertEqual(outcome, {'status': 'fallback',
+            'reason': 'cloud-gate-launches.jsonl changed during the spending check'})
+        self.assertEqual(self.fake.launches, [])
+
     def test_gate_startup_skips_rows_that_spending_rejects(self) -> None:
         self.record_gate_startup()
         path = self.book.launch_history_path

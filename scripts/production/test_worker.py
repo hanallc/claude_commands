@@ -8136,21 +8136,19 @@ class WorkerCommandTests(unittest.TestCase):
         first, second, _ = self.recorded_list_fixture()
         for root in (None, *worker_panes.parent_run_roots()):
             with self.subTest(root=root), ExitStack() as cleanup:
-                expected_errors: list[str] = []
                 if root is not None:
                     run = root / "retired-owner"
                     owner = fixture_runtime_id("TEST-retired-owner")
                     path = run / unit_runs.STATE_FILE
                     atomic_file.write_text_atomic(path, json.dumps({"owner_staff_id": owner}))
                     _ = cleanup.callback(path.unlink)
-                    expected_errors.append(f"anomaly: {run.resolve()}: run owner {owner}: unit staff row is unavailable")
                 with patch.object(staff, "runtime_id", side_effect=AssertionError("no caller lookup")):
                     code, output, errors = self.command("list", "all", "--json", "--all-parents")
                 self.assertEqual(code, 0, errors)
                 rows = cast(list[dict[str, object]], json.loads(output))
                 self.assertEqual(len(rows), 2)
                 self.assertEqual({row["id"] for row in rows}, {first.id, second.id})
-                self.assertEqual(errors.splitlines(), expected_errors)
+                self.assertEqual(errors, "")
 
     def test_list_all_reads_each_record_once_without_live_calls(self) -> None:
         _first, _second, paths = self.recorded_list_fixture()

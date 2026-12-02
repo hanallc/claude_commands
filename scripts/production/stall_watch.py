@@ -317,13 +317,18 @@ def processes(*, deadline: float, limits: SenderLimits | None = None) -> Process
 
 
 def descendants(root: int, rows: list[Process]) -> list[Process]:
+    """Read each descendant PID once, even when the snapshot has a cycle."""
     children: dict[int, list[Process]] = {}
     for row in rows:
         children.setdefault(row.parent, []).append(row)
     found: list[Process] = []
     queue = [root]
+    visited = {root}
     for parent in queue:
         for child in children.get(parent, []):
+            if child.pid in visited:
+                continue
+            visited.add(child.pid)
             found.append(child)
             queue.append(child.pid)
     return found
