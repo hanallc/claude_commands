@@ -318,7 +318,7 @@ class ItemChange:
 
 
 @dataclass(frozen=True)
-class _ImageAnswerChange(ItemChange):
+class ImageAnswerChange(ItemChange):
     what: str
     key: str
     producer: staff.StaffId
@@ -2218,7 +2218,7 @@ def _validate(item: ListItem) -> None:
         seen_runs.add(delivery.key)
         seen_logs.add(delivery.log_index)
     for change in item.log:
-        if isinstance(change, _ImageAnswerChange):
+        if isinstance(change, ImageAnswerChange):
             if not change.what.strip() or change.source != _IMAGE_ANSWER_SOURCE:
                 raise ListError("invalid image answer log")
         elif isinstance(change.what, str):
@@ -2699,7 +2699,7 @@ def _read_log_line(line: str, number: int, read_schedule: Callable[[object], Sch
             case {"note": str(note)} if len(fields) == 1:
                 content = _read_legacy_note(note, source, number, read_schedule)
             case {"note": str(note), "image_answer": {"key": str(key), "producer": str(producer)}} if len(fields) == 2:
-                return _ImageAnswerChange(_required_time(time), note, source, _request_id(key),
+                return ImageAnswerChange(_required_time(time), note, source, _request_id(key),
                                           staff_id(producer, "image answer producer"))
             case {"action": "Parked", "fields": values, "request": request} if len(fields) == 3:
                 parking = _read_field_change("Parked", values, number, read_schedule)
@@ -3013,7 +3013,7 @@ def _stored_log_line(entry: ItemChange) -> str:
     if isinstance(entry.what, str) and entry.what.startswith(_TAG_CHANGE_NOTE):
         return f"- {entry.time.isoformat(' ')} {entry.what} — {entry.source}"
     fields = _log_content(entry.what)
-    if isinstance(entry, _ImageAnswerChange):
+    if isinstance(entry, ImageAnswerChange):
         fields["image_answer"] = {"key": entry.key, "producer": entry.producer}
     return "- " + json.dumps({"time": entry.time.isoformat(), "source": entry.source, **fields},
                               ensure_ascii=False)
@@ -3937,6 +3937,17 @@ class ReviewListUnit:
 def _review_unit_name(unit: ReviewListUnit, members: staff.StaffSnapshot) -> str:
     row = members.by_id(unit.id)
     return row.name if row is not None and row.kind == "unit" else ""
+
+
+def _resolve_unit_change(changes: ItemChanges, members: staff.StaffSnapshot | None) -> ItemChanges:
+    if not (value := changes.get("unit")):
+        return changes
+    try:
+        identity = staff.native_id(value)
+    except staff.StaffRefused:
+        return changes
+    unit = _review_unit_name(ReviewListUnit(identity), members if members is not None else staff.snapshot())
+    return {**changes, "unit": unit} if unit else changes
 
 
 def add_review_item(keeper: staff.StaffId, title: str, *, owner: staff.StaffId, producer: staff.StaffId,
@@ -6754,7 +6765,7 @@ def _update(keeper: staff.StaffId, identity: str, changes: ItemChanges, *, sourc
             schedule_scope: ScheduleScope = ScheduleScope.UNSPECIFIED,
             say_schedule: bool = False, page_edit: PageRequest | NoPageRequest = NoPageRequest.ABSENT,
             delivery: DeliveryRule = DeliveryRule.FREE, state_rules: StateRules = StateRules.FREE,
-            mark_edit: MarkEdit = NO_MARK_EDIT) -> ListEdit:
+            mark_edit: MarkEdit = NO_MARK_EDIT, members: staff.StaffSnapshot | None = None) -> ListEdit:
     scope: staff.StaffId | AllItems = AllItems.INCLUDED
     if assigned_to is not AllItems.INCLUDED:
         _check_producer_update_fields(changes)
@@ -6764,6 +6775,7 @@ def _update(keeper: staff.StaffId, identity: str, changes: ItemChanges, *, sourc
             raise ListError(f"{assigned_to.name}: retired producer. Choose an active producer.")
         source = assigned_to.name
         scope = assigned_to.id
+    changes = _resolve_unit_change(changes, members)
 
     def read_reference(number: int) -> ListItem:
         return load(keeper, f"L{number}")
@@ -8538,9 +8550,9 @@ def image_list_keeper(identity: str) -> staff.StaffId:
     return keeper
 
 
-def _image_answer_receipt(item: ListItem, key: str) -> _ImageAnswerChange | None:
+def _image_answer_receipt(item: ListItem, key: str) -> ImageAnswerChange | None:
     return next((entry for entry in reversed(item.log)
-                 if isinstance(entry, _ImageAnswerChange) and entry.key == key), None)
+                 if isinstance(entry, ImageAnswerChange) and entry.key == key), None)
 
 
 def image_answer_producer(item: ListItem, key: str) -> staff.StaffId:
@@ -8590,7 +8602,7 @@ def save_image_answer(keeper: staff.StaffId, identity: str, key: str, words: str
             log = (*log, ItemChange(moment, FieldChange("Updated", fields), _IMAGE_ANSWER_SOURCE))
         if item.unread_since is not NoTimestamp.UNSET:
             log = (*log, ItemChange(moment, MarkedRead(), _IMAGE_ANSWER_SOURCE))
-        answer = _ImageAnswerChange(moment, words, _IMAGE_ANSWER_SOURCE, key, item.producer)
+        answer = ImageAnswerChange(moment, words, _IMAGE_ANSWER_SOURCE, key, item.producer)
         _save_ask_changes(store, item, replace(changed, **changes, updated=moment, log=(*log, answer)))
         return answer.producer
 
@@ -9502,14 +9514,15 @@ def main(argv: list[str] | None = None) -> int:
                 _ = _update(keeper, identity, _cli_changes(args, record, add_evidence), source=source or "",
                             add_evidence=add_evidence or "", assigned_to=caller,
                             schedule_edits=_cli_schedule_edits(args), schedule_scope=schedule_scope, say_schedule=True,
-                            delivery=DeliveryRule.FIXED, state_rules=StateRules.MODEL, mark_edit=_cli_mark_edit(args))
+                            delivery=DeliveryRule.FIXED, state_rules=StateRules.MODEL, mark_edit=_cli_mark_edit(args),
+                            members=record)
                 return 0
             if source is None:
                 parser.error("update requires --source for morty")
             changed = _update(keeper, identity, _cli_changes(args, record, add_evidence), source=source,
                               add_evidence=add_evidence or "", schedule_edits=_cli_schedule_edits(args),
                               schedule_scope=schedule_scope, say_schedule=True, delivery=DeliveryRule.FIXED,
-                              state_rules=StateRules.MODEL, mark_edit=_cli_mark_edit(args))
+                              state_rules=StateRules.MODEL, mark_edit=_cli_mark_edit(args), members=record)
             if isinstance(changed, UnchangedEdit):
                 return 0
             return notify_producer_assignment(changed.item, changed.before.producer, keeper, caller=caller.id)
@@ -9584,7 +9597,7 @@ def main(argv: list[str] | None = None) -> int:
             edit_reviews = link if name == "link" else unlink
             _ = edit_reviews(keeper, identity, resolved, source=source)
         elif name == "add":
-            changes = _cli_changes(args, record, add_evidence)
+            changes = _resolve_unit_change(_cli_changes(args, record, add_evidence), record)
             if changes.get("state") is ItemState.DELIVERED:
                 raise ListError(DELIVER_COMMAND)
             number = cast(dict[str, object], vars(args)).get("number")

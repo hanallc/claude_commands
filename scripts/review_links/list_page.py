@@ -537,7 +537,9 @@ def field_html(field: str, value: object, today: datetime, names: staff_names.St
     if field in ("next_step", "latest_status", "done_when", "closing_words", "description"):
         return item_text_html(cast(str, value) or "Not recorded", paragraphs=True)
     if field == "unit":
-        return names.html(cast(str, value)) or "Not recorded"
+        reference = cast(str, value)
+        member = names.members.by_id(staff.StaffId(reference))
+        return names.html(reference, member.name if member is not None else "") or "Not recorded"
     if field == "blocked_by":
         dependencies = cast(tuple[the_list.ItemDependency, ...], value)
         return item_text_html(", ".join(f"L{entry.number} ({entry.condition})" for entry in dependencies)) or "None"

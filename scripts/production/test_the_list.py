@@ -2934,6 +2934,35 @@ the_list.fire_scheduled(timedelta(minutes=2))
             "title": "Ship the page", "unit": "unit-board", "done_when": "The page is live."}))
         self.assertEqual(saved.log[-1].source, OTHER.name)
 
+    def test_list_unit_id_saves_the_known_unit_name(self) -> None:
+        retired = replace(OWNER, worktree=staff.RemovedWorktree(local_machine(), self.root / "retired"))
+        rows = staff.snapshot()
+        for unit in (OWNER, retired):
+            with self.subTest(worktree=unit.worktree):
+                record = replace(rows, rows=tuple(unit if row.id == unit.id else row for row in rows.rows))
+                item = self.add(changes={"producer": OTHER.id})
+                with (staff.supplied_snapshot(record),
+                      patch.dict(os.environ, {"CODEX_THREAD_ID": OTHER.current_session})):
+                    self.assertEqual(self.command("update", "--id", item.id, "--unit", unit.id), (0, "", ""))
+                    saved = the_list.load(MORTY.id, item.id)
+                    self.assertEqual(saved.unit, unit.name)
+                    self.assertEqual(saved.log[-1].what, the_list.FieldChange("Updated", {"unit": unit.name}))
+                    code, number, error = self.command("add", "--title", "New item", "--item-type", "Task",
+                                                       "--source", OTHER.name, "--owner", OTHER.id, "--unit", unit.id)
+                    self.assertEqual((code, error), (0, ""))
+                    self.assertEqual(the_list.load(MORTY.id, number.strip()).unit, unit.name)
+                    self.assertEqual(the_list.update(MORTY.id, item.id, {"unit": unit.id}, source="test").unit, unit.name)
+
+    def test_list_unit_keeps_an_unknown_staff_id_and_a_plain_name(self) -> None:
+        item = self.add(changes={"producer": OTHER.id})
+        with patch.dict(os.environ, {"CODEX_THREAD_ID": OTHER.current_session}):
+            for value in (str(uuid4()), "unit-board"):
+                with self.subTest(value=value):
+                    self.assertEqual(self.command("update", "--id", item.id, "--unit", value), (0, "", ""))
+                    saved = the_list.load(MORTY.id, item.id)
+                    self.assertEqual(saved.unit, value)
+                    self.assertEqual(saved.log[-1].what, the_list.FieldChange("Updated", {"unit": value}))
+
     def test_producer_cannot_update_other_fields(self) -> None:
         item = self.add(changes={"producer": OTHER.id})
         fields = (("--producer", BOB.id), ("--producer", "invalid producer"), ("--requested-by", "nate"))
