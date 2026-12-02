@@ -325,6 +325,10 @@ The kernel lock determines when the copy is free.
 The owner passes the lock descriptor to children.
 The last holder releases the lock when it closes the descriptor.
 
+The held copy inventory skips a free copy without reading its lease.
+It reports an unknown lease when it cannot check the lock, the folder, or a held copy's lease.
+Using a copy still requires a prepared source record.
+
 A copy folder can be gone while its lock and lease files stay, for example after a hand removal or a killed maker.
 That pair uses no Git objects, so the borrower scan skips it when its lock is free and the lease marks no removal.
 A pair whose lock is held stays an unreadable record, because a maker can be creating the copy.

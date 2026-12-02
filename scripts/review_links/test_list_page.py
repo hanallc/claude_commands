@@ -5822,6 +5822,23 @@ document.body.append(result);
         self.assertIn("(controls.querySelector('[data-feedback-form]') ?? form).syncRepair?.();", list_page.SCRIPT)
         self.assertIn('rows="4"', words)
 
+    def test_suggested_action_prefers_works_then_mark_read(self) -> None:
+        state = the_list.ItemState
+        action = list_page.SuggestedAction
+        for item_state, works_shown, unread, expected in (
+            (state.DELIVERED, True, False, action.WORKS),
+            (state.DELIVERED, True, True, action.WORKS),
+            (state.DELIVERED, False, False, action.NONE),
+            (state.DELIVERED, False, True, action.MARK_READ),
+            (state.WORKING, False, True, action.MARK_READ),
+            (state.ANSWERED, False, True, action.MARK_READ),
+            (state.WORKING, False, False, action.NONE),
+            (state.ANSWERED, False, False, action.NONE),
+            (state.NEW, False, False, action.NONE),
+        ):
+            with self.subTest(state=item_state, works_shown=works_shown, unread=unread):
+                self.assertIs(list_page.suggested_action(item_state, works_shown=works_shown, unread=unread), expected)
+
     def test_record_fields_share_the_markdown_formatter(self) -> None:
         item = self.add("Formatted record")
         names = (("latest_status", "Status"), ("done_when", "Completion"), ("next_step", "Next"))
@@ -6926,15 +6943,70 @@ window.fetch=async(_path,options={})=>{
   await choose('all','58');row('58').querySelector('.list-toggle').click();
   const form=recordDetails(row('58')).querySelector('[data-feedback-form]');
   check(row('58').dataset.unread==='false' && !form.querySelector('[value="read"]'),'the unread sync case starts read');
+  check(!form.querySelector('[data-suggested]'),'The read form has no suggested action.');
   form.elements.words.value='Keep this result.';form.elements.words.dispatchEvent(new Event('input'));
+  const sample=document.createElement('span');document.body.append(sample);
+  const color=value=>{sample.style.color=value;return getComputedStyle(sample).color;};
+  const filledAccent=theme=>color(theme==='light' ? 'var(--filled-accent)' : 'var(--accent)');
+  const pixel=document.createElement('canvas').getContext('2d');
+  const luminance=color=>{
+   pixel.clearRect(0,0,1,1);
+   pixel.fillStyle=color;
+   pixel.fillRect(0,0,1,1);
+   const channels=[...pixel.getImageData(0,0,1,1).data].slice(0,3).map(value=>value/255);
+   const [red,green,blue]=channels.map(value=>value<=0.04045 ? value/12.92 : ((value+0.055)/1.055)**2.4);
+   return 0.2126*red+0.7152*green+0.0722*blue;
+  };
+  const checkContrast=(style,label)=>{
+   const ink=luminance(style.color),fill=luminance(style.backgroundColor);
+   const ratio=(Math.max(ink,fill)+0.05)/(Math.min(ink,fill)+0.05);
+   check(ratio>=4.5,label+' has '+ratio.toFixed(3)+':1 contrast in light mode. Expected at least 4.5:1.');
+  };
+  const root=document.documentElement,originalTheme=root.getAttribute('data-theme');
+  const inThemes=measure=>{
+   for(const theme of ['dark','light','contrast']){
+    root.dataset.theme=theme;measure(theme);
+   }
+   if(originalTheme===null) root.removeAttribute('data-theme');
+   else root.dataset.theme=originalTheme;
+  };
+  inThemes(theme=>{
+   for(const selector of ['[value="remove"]','[value="top"]','[data-later-toggle]']){
+    const style=getComputedStyle(form.querySelector(selector));
+    check(style.color===color('var(--ink)') && style.fontWeight==='600' &&
+     style.borderTopColor===color('var(--ink-3)') &&
+     style.backgroundColor===color('color-mix(in srgb,var(--ink) 14%,transparent)'),
+     theme+' uses the action style for '+selector+'.');
+   }
+   const ask=getComputedStyle(form.querySelector('[value="question"]:enabled'));
+   check(ask.color===color('var(--ink)') && ask.backgroundColor===color('var(--hover)') &&
+    ask.borderTopColor===color('#55534d') && ask.fontWeight==='500',theme+' keeps the Ask question style.');
+   const tell=getComputedStyle(form.querySelector('[value="tell"]:enabled'));
+   check(tell.color===color(theme==='contrast' ? 'var(--bg)' : '#fff') &&
+    tell.backgroundColor===filledAccent(theme) && tell.borderTopColor===filledAccent(theme) &&
+    tell.fontWeight==='600',theme+' uses the filled accent style for Tell.');
+   if(theme==='light') checkContrast(tell,'Tell');
+  });
   submit('58','tell');finishPost({item_state:'Working',parked:'false',unread:'true'});await flush();await flush();
   check(row('58').dataset.unread==='true' && row('58').dataset.unread==='true','an unread response restores the dot');
-  check(Boolean(form.querySelector('[value="read"]')),'an unread response restores Mark read');
-  if(form.querySelector('[value="read"]')){
+  const read=form.querySelector('[value="read"]');
+  check(Boolean(read),'an unread response restores Mark read');
+  if(read){
+   const suggested=[...form.querySelectorAll('[data-suggested]')];
+   check(suggested.length===1 && suggested[0]===read,'The rebuilt form suggests Mark read.');
+   inThemes(theme=>{
+    const style=getComputedStyle(read);
+    check(style.backgroundColor===filledAccent(theme) && style.borderTopColor===filledAccent(theme) &&
+     style.color===color(theme==='contrast' ? 'var(--bg)' : '#fff') && style.fontWeight==='600',
+     theme+' uses the accent style for Mark read.');
+    if(theme==='light') checkContrast(style,'Mark read');
+   });
    submit('58','read');finishPost({item_state:'Working',parked:'false',unread:'false'});await flush();await flush();
    check(row('58').dataset.unread!=='true' && !form.querySelector('[value="read"]'),'the restored Mark read button works');
+   check(!form.querySelector('[data-suggested]'),'The form clears the suggestion after Mark read.');
    check(!row('58').hidden,'Mark read keeps the row in All');
   }
+  sample.remove();
  }catch(error){failures.push(String(error));}
  const result=document.createElement('p');result.id='probe-results';result.textContent=JSON.stringify(failures);document.body.append(result);
 })();
@@ -9179,7 +9251,7 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
         self.assertIn('data-waiting-for-answer="false"', answered)
         self.assertIn('name="action" value="question"', answered)
         self.assertIn('data-unread="true"', answered)
-        self.assertIn('value="read">Mark read</button>', answered)
+        self.assertRegex(answered, r'<button\b[^>]*\bdata-suggested\b[^>]*\bvalue="read">Mark read</button>')
         panel, log = answered.split('<ol class="list-log">', 1)
         self.assertIn("Marked read <small>", log)
         self.assertNotIn("<strong>Answer</strong> to question Q1 <small>", log)
