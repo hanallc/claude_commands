@@ -1034,10 +1034,10 @@ if(example.filterOn){
  // Item 941 gives each state pill its own color, so the accent comes from --accent.
  const accent=document.createElement('span');accent.style.color='var(--accent)';links().append(accent);
  const accentColor=getComputedStyle(accent).color;accent.remove();
- check(longTitle!==document.activeElement && titleStyle.color===accentColor &&
-  titleStyle.textDecorationLine==='underline','The unfocused link uses the accent color and an underline.');
- check(['color','fontSize','fontWeight','textDecorationLine'].every(field=>titleStyle[field]===topStyle[field]),
-  'The linked item uses the same style as the Top priority link.');
+ // List 1088: the linked table shows a bold number link with no underline, in the color of the Top priority link.
+ check(longTitle!==document.activeElement && titleStyle.color===accentColor && titleStyle.color===topStyle.color &&
+  titleStyle.textDecorationLine==='none' && titleStyle.fontWeight==='600',
+  'The unfocused link is a bold number in the accent color with no underline.');
  refreshMarkup=FRESH_PAGE;
  dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
  await flush();
@@ -1064,7 +1064,7 @@ if(example.filterOn){
                                              open_number=494, window_size=(width, 900))
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
-    def test_browser_studio_description_edits_scrolls_and_keeps_a_narrow_log(self) -> None:
+    def test_browser_studio_description_edits_scrolls_and_the_folded_log_ends_the_item(self) -> None:
         long_words = "\n".join(f"Line {number} of the ask." for number in range(1, 21))
         item = self.add("Describe the ask", number=1)
         item = the_list.update(MORTY.id, item.id, {"description": long_words}, source="morty")
@@ -1074,10 +1074,12 @@ if(example.filterOn){
             self.assertEqual(self.title_eval(browser, """
 (() => {
  const detail=recordDetails(titleRow(1)),box=detail.querySelector('[data-description-text]');
- const log=detail.querySelector('.list-panel').lastElementChild.getBoundingClientRect().width;
- return [box.scrollHeight>box.clientHeight,getComputedStyle(box).overflowY,Math.round(log)];
+ // Item 1084: the folded log is the last line of the one column.
+ const last=detail.querySelector('.list-panel-column>div').lastElementChild;
+ const log=last.matches('.list-log-fold') && last.hidden && last.previousElementSibling.matches('[data-log-toggle]');
+ return [box.scrollHeight>box.clientHeight,getComputedStyle(box).overflowY,log];
 })()
-"""), [True, "auto", 340])
+"""), [True, "auto", True])
             section = "recordDetails(titleRow(1)).querySelector('[data-description]')"
             _ = self.title_eval(browser, f"{section}.querySelector('[data-edit-description]').click()")
             self.assertEqual(self.title_eval(browser, f"""
@@ -2029,10 +2031,10 @@ window.fetch=()=>new Promise(resolve=>{
  const pill=()=>picker.querySelector('[data-picker-value]').textContent+' '+picker.querySelector('[data-picker-count]').textContent;
  const first=rows.find(row=>row.dataset.number==='1');
  const title=first.querySelector('[data-label="Item"]');
- const review=title.querySelector('[data-tag-row][data-list-tag="review flow"]');
- // Item 941: the type icon, the title and the tag chips fill the Item cell.
+ const review=first.querySelector('[data-label="Tags"] [data-tag-row][data-list-tag="review flow"]');
+ // List 1088: the Item cell holds the type icon and the title; the Tags column holds the tag chips.
  check(title.querySelector('strong').textContent==='Item 1' && review && title.querySelector('.list-type') &&
-       title.children.length===3,'Tag chips are under the title.');
+       !title.querySelector('[data-tag-row]'),'Tag chips are in the Tags column.');
  check(pop.hidden && pill()==='All 6' && pressed(all) && all.querySelector('b').textContent==='6' &&
        tag('review flow').querySelector('b').textContent==='3' && tag('keyboard').querySelector('b').textContent==='2',
        'The Tag pill shows All and the pop-up has each tag with its count: '+pill());
@@ -4926,14 +4928,14 @@ window.fetch=()=>new Promise(resolve=>{
         self.assertIn(words, ordinary)
 
     def test_open_item_body_shows_no_state_section(self) -> None:
-        """List 1030: the state pill in the row shows the state; the open item body does not repeat it."""
+        """List 1030 and 1087: the row shows the state and the ETA; the open item body repeats neither."""
         root = self.root / "reviews"
         item = self.add("Show the state once", the_list.ItemState.WORKING)
         detail = list_page.render_item_detail(root, list_page.ListRecord(MORTY.id, item),
                                               status=change_page.DeliveryStatus(root),
                                               review_records=list_page.LinkedReviewRead.FROM_DISK).decode()
         self.assertNotIn('class="list-field-state"', detail)
-        self.assertIn('class="list-field-eta"', detail)
+        self.assertNotIn('class="list-field-eta"', detail)
 
     def test_legacy_log_text_renders_with_a_new_field_change(self) -> None:
         item = self.add("Keep the original log")
@@ -7867,8 +7869,11 @@ window.fetch=async(_path,options={})=>{
   const pick=selector=>recordDetails(item).querySelector(selector);
   const box=rectangle(pick('[data-feedback-form] textarea'));
   const remove=rectangle(pick('[value=remove]')),park=rectangle(pick('[data-later-toggle]'));
-  check(pick('[data-feedback-form] textarea').rows===4 && remove.bottom<box.top,'four lines below the controls');
-  check(near(remove.left,box.left) && near(park.right,box.right) && near(remove.top,park.top),'one aligned control row');
+  // List 1088: the text box and the buttons are one box; the buttons sit in its bottom bar.
+  const composer=rectangle(pick('.list-composer'));
+  check(pick('[data-feedback-form] textarea').rows===4 && remove.top>box.bottom,'four lines above the controls');
+  check(near(remove.top,park.top) && remove.left>composer.left && park.right<composer.right && remove.bottom<composer.bottom,
+   'one control row inside the box');
   check(pick('[value=unpark]').hidden===(item===other),'Unpark only shows on the parked item');
   check(pick('[data-parked-detail]').hidden===(item===other),'parking line only shows on the parked item');
   const padding=item===row ? '6px' : '12px';
@@ -7882,7 +7887,8 @@ window.fetch=async(_path,options={})=>{
    check(recordDetails(item).querySelectorAll('[data-parked-detail]:not([hidden])').length===1,
     'The expanded row shows one parking line.');
    pick('[data-later-toggle]').click();
-   check(near(rectangle(pick('[data-later-menu]')).right,box.right),'picker aligns with the text box');
+   const menu=rectangle(pick('[data-later-menu]')),later=rectangle(pick('.list-park'));
+   check(near(menu.right,later.right) && menu.bottom<=later.top,'picker opens above Park at its right edge');
    pick('[data-later-toggle]').click();
   }
  }
@@ -8369,10 +8375,11 @@ window.fetch=async(_path,options={})=>{
  const draggedTop=currentTop();
  await frame();
  const scrollAfterDrag=scrollY;
- check(main.firstElementChild===firstContent && scrollAfterDrag===240-space,
-  'The drag removes the top space and keeps the resulting scroll position.');
+ // The new rows can give the space a fraction of a pixel; the page scrolls by whole pixels.
+ check(main.firstElementChild===firstContent && Math.abs(scrollAfterDrag-(240-space))<1,
+  'The drag removes the top space and keeps the resulting scroll position. Space: '+space+' px, scroll: '+scrollAfterDrag+'.');
  if(!FINISH_IMMEDIATELY){
-  check(currentTop()===draggedTop,'Removing the top space keeps the row at the pixel selected by the drag.');
+  check(Math.abs(currentTop()-draggedTop)<1,'Removing the top space keeps the row at the pixel selected by the drag.');
   animation.currentTime=duration*.75;
   await frame();
   check(clip.getBoundingClientRect().height<heightBeforeDrag && currentTop()<draggedTop &&
@@ -9237,7 +9244,7 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
                                                   review_records=list_page.LinkedReviewRead.FROM_DISK).decode()
             found = re.search(r'<section class="list-field-description".*?</section>', detail, re.S)
             assert found is not None
-            self.assertLess(detail.index(found[0]), detail.index('class="list-field-eta"'))
+            self.assertLess(detail.index(found[0]), detail.index('data-log-toggle'))
             return found[0]
 
         shown = section(item)
@@ -11750,9 +11757,12 @@ check(ownerName(1).textContent==='cargo-liner-style-modules','The full cargo-lin
 check(parts(ownerName(2)).slice(0,-1).every(part=>part.textContent.endsWith('-')),
  'The long owner name breaks into parts at hyphens.');
 if(innerWidth>960){
- const width=label=>document.querySelector('[data-number="1"] td[data-label="'+label+'"]').getBoundingClientRect().width;
- check(Math.abs(width('Next step')-width('Item')*23/17)<1,
-  'Item and Next step share the available width in their original proportion.');
+ const cells=[...document.querySelectorAll('[data-number="1"] td[data-label]')];
+ const width=label=>cells.find(cell=>cell.dataset.label===label).getBoundingClientRect().width;
+ // Studio redesign: the Item column is the widest; Next step keeps a fixed share of the table.
+ const table=cells[0].closest('table').getBoundingClientRect().width;
+ check(cells.every(cell=>cell.dataset.label==='Item' || cell.getBoundingClientRect().width<width('Item')) &&
+  Math.abs(width('Next step')-table*.21)<1,'The Item column is the widest, and Next step is 21% of the table.');
 }
 const producerBounds=()=>rows[1].getBoundingClientRect();
 const wordsBounds=()=>document.getElementById('list-search').getBoundingClientRect();

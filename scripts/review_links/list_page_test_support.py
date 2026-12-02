@@ -1730,8 +1730,11 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
  if(CHECK_MARK){
   check(reply()?.closest('.page-question').querySelector('.question-unread')?.textContent==='New',
    'Show marks the new filed reply New.');
-  check(detail().querySelector('.question-unread')?.textContent===previousMark?.textContent,
-   'Show keeps the mark on the earlier answer.');
+  // The open item can show the new reply above the earlier answer, so read the mark of the earlier card itself.
+  const shownCard=reply()?.closest('.page-question');
+  const earlierMark=[...detail().querySelectorAll('.page-question')].filter(card=>card!==shownCard)
+   .map(card=>card.querySelector('.question-unread')?.textContent).find(Boolean);
+  check(earlierMark===previousMark?.textContent,'Show keeps the mark on the earlier answer.');
  }
 """.replace('UPDATED_PAGE', json.dumps(updated).replace('<', r'\u003c')).replace(
             'NEW_WORDS', json.dumps(incoming.answer.text)).replace('READ_REFUSAL', json.dumps(refusal)).replace(

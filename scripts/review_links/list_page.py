@@ -4933,6 +4933,10 @@ border:1px solid var(--line);border-radius:6px;overflow-wrap:anywhere}
 .link-table .link-order{width:100%;min-height:28px;border-radius:7px;font-size:13px}
 .link-table>li.link-add{display:grid;padding:10px 0 0;border-top:1px solid var(--line);margin:0}
 .link-table>li.link-add .link-add-field{grid-column:1/4}
+/* A phone hides the ETA column: the head keeps State over its column, and the Link row is one line of its own. */
+@media(max-width:640px){.item-links[data-linked-items] .link-table{grid-template-columns:minmax(0,1fr) auto auto auto}
+ .item-links .link-table>li.link-head>:nth-child(2){display:block}
+ .link-table>li.link-add{display:flex;align-items:center;gap:8px}.link-table>li.link-add .link-order{width:auto}}
 .link-table>li.link-add :is(input,select,[data-link-add-submit]){height:32px;min-height:32px;border-radius:8px;font-size:14px}
 .link-table>li.link-add [data-link-add-submit]{display:inline-flex;align-items:center;justify-content:center;justify-self:end;
  margin:0;padding:0 10px;border:1px solid #55534d;background:var(--hover);color:var(--ink);line-height:1;font-weight:500}

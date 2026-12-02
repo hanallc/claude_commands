@@ -2357,6 +2357,7 @@ The Studio shows **Linked items** in the detail of an open item with Related or 
 The heading shows how many links point to Closed items and how many links exist.
 The section is a table in number order with the columns Item, State, ETA and Order (List 1088).
 Each row ends with an **Unlink** button that shows the Kill icon of the Builds page (List 1090).
+On a page 640 px wide or less, the table hides the ETA column and the Link row is one line under the table.
 After Unlink, a fading Undo line takes the place of the row.
 The last row of the table links another item (List 1089).
 Type a number or words, choose a match, choose Related or After, and select **Link**.
