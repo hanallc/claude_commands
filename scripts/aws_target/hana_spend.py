@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
@@ -127,7 +127,13 @@ class _PreviewFileAbsent:
     """The file does not exist when the preview checks its inputs."""
 
 
-type _PreviewInputs = dict[Path, _PreviewFileVersion | _PreviewFileAbsent]
+@dataclass(frozen=True)
+class _PreviewLedgerVersion:
+    file: _PreviewFileVersion = field(compare=False)
+    spending: bytes
+
+
+type _PreviewInputs = dict[Path, _PreviewFileVersion | _PreviewFileAbsent | _PreviewLedgerVersion]
 _REPOSITORY_GATE_CONFIG = Path(__file__).resolve().parents[2] / 'config/cloud_gate.conf'
 
 
@@ -135,7 +141,8 @@ def _setup_record_path(book: ledger.CostLedger) -> Path:
     return book.directory / 'hana' / 'setup.json'
 
 
-def _preview_inputs(book: ledger.CostLedger, account: Path, workload: Path, lifecycle: Path) -> _PreviewInputs:
+def _preview_inputs(book: ledger.CostLedger, account: Path, workload: Path, lifecycle: Path,
+                    previous: _PreviewInputs) -> _PreviewInputs:
     versions: _PreviewInputs = {}
     for path in (book.path, book.launch_history_path, account, workload, lifecycle, _setup_record_path(book),
                  conf.path('cloud_gate'), _REPOSITORY_GATE_CONFIG, *book.bill_paths()):
@@ -144,7 +151,14 @@ def _preview_inputs(book: ledger.CostLedger, account: Path, workload: Path, life
         except FileNotFoundError:
             versions[path] = _PreviewFileAbsent()
         else:
-            versions[path] = _PreviewFileVersion(conf.ConfigurationStamp.from_stat(stat), stat.st_size)
+            version = _PreviewFileVersion(conf.ConfigurationStamp.from_stat(stat), stat.st_size)
+            versions[path] = version
+            if path == book.path:
+                saved = previous.get(path)
+                if isinstance(saved, _PreviewLedgerVersion) and saved.file == version:
+                    versions[path] = saved
+                elif (digest := book.spending_preview_digest(version.stamp)) is not None:
+                    versions[path] = _PreviewLedgerVersion(version, digest)
     return versions
 
 
@@ -173,13 +187,15 @@ class _PlacementPreview:
              ) -> StartAffordable | PermitRefused:
         with self.lock:
             workload = configuration.source
-            inputs = _preview_inputs(book, account, workload, lifecycle)
+            saved = self.cached
+            previous = saved.inputs if isinstance(saved, _SharedPlacementPreview) else {}
+            inputs = _preview_inputs(book, account, workload, lifecycle, previous)
             version = inputs[workload]
             current_workload = isinstance(version, _PreviewFileVersion) and version.stamp == configuration.stamp
             now, started = time.time(), time.monotonic()
-            saved = self.cached
             if (current_workload and isinstance(saved, _SharedPlacementPreview) and saved.inputs == inputs
                     and saved.checked_at <= now < saved.deadline and started < saved.monotonic_deadline):
+                self.cached = replace(saved, inputs=inputs)
                 return saved.result
             self.cached = _NoPlacementPreview()
             with conf.diagnostics() as configuration_warnings:
@@ -192,9 +208,10 @@ class _PlacementPreview:
                     max_age = 0
                 result = HanaSpending(book, account, settings).preview_start(int(now), int(now) + settings.permit_max_seconds)
             # Git recovery emits a warning and can change without a live file change.
-            if (current_workload and max_age > 0 and not configuration_warnings
-                    and inputs == _preview_inputs(book, account, workload, lifecycle)):
-                self.cached = _SharedPlacementPreview(inputs, result, now, now + max_age, started + max_age)
+            if current_workload and max_age > 0 and not configuration_warnings:
+                current = _preview_inputs(book, account, workload, lifecycle, inputs)
+                if inputs == current:
+                    self.cached = _SharedPlacementPreview(current, result, now, now + max_age, started + max_age)
             return result
 
 

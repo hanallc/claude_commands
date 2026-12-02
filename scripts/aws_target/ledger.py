@@ -1135,6 +1135,18 @@ def rows(row: dict[str, object], key: str) -> tuple[dict[str, object], ...]:
     return tuple(mapping(item) for item in cast(list[object], value))
 
 
+def _decode_limit_events(row: dict[str, object]) -> list[LimitEvent]:
+    return [
+        LimitEvent(text(r, "event_id"), instant(r, "at"), text(r, "period"), money(text(r, "estimate_usd")),
+                   money(text(r, "limit_usd")), text(r, "recipient"), instant(r, "timeout_s"),
+                   DeliveryState.EXPIRED if r.get("delivery") == "delivered" and r.get("expired") is True
+                   else DeliveryState(r.get("delivery", "pending")),
+                   instant(r, "retry_after") if "retry_after" in r else 0,
+                   DeliveryOwner(text(r, "owner")) if r.get("owner") else DeliveryUnowned())
+        for r in rows(row, "events")
+    ]
+
+
 @dataclass
 class _LedgerRows:
     """Keep immutable rows from the last valid ledger."""
@@ -1171,13 +1183,7 @@ def _decode(row: dict[str, object], *, reuse: _LedgerRows | None = None) -> Ledg
                             tuple(EstablishedDayCost(date.fromisoformat(text(d, "day")).isoformat(), money(text(d, "usd")))
                                   for d in rows(r, "established_days")) if "established_days" in r else ())
          for r in rows(row, "reconciliations")],
-        [LimitEvent(text(r, "event_id"), instant(r, "at"), text(r, "period"), money(text(r, "estimate_usd")),
-                    money(text(r, "limit_usd")), text(r, "recipient"), instant(r, "timeout_s"),
-                    DeliveryState.EXPIRED if r.get("delivery") == "delivered" and r.get("expired") is True
-                    else DeliveryState(r.get("delivery", "pending")),
-                    instant(r, "retry_after") if "retry_after" in r else 0,
-                    DeliveryOwner(text(r, "owner")) if r.get("owner") else DeliveryUnowned())
-         for r in rows(row, "events")],
+        _decode_limit_events(row),
         instant(row, "price_refresh_at"), mapping(row["decision"]),
         instant(row, "charge_refresh_at") if "charge_refresh_at" in row else 0)
     for record in rows(row, 'compute_requests') if 'compute_requests' in row else ():
@@ -2797,6 +2803,19 @@ class CostLedger:
         """Read the published evidence without creating coordination files."""
         return self._read()
 
+    def spending_preview_digest(self, stamp: conf.ConfigurationStamp) -> bytes | None:
+        """Identify the ledger contents that affect a spending preview."""
+        try:
+            with self.path.open() as stream:
+                document = mapping(cast(object, json.load(stream)))
+                if conf.ConfigurationStamp.from_stat(os.fstat(stream.fileno())) != stamp:
+                    return None
+            _ = _decode_limit_events(document)
+            del document["events"]
+            return sha256(json.dumps(document, sort_keys=True).encode()).digest()
+        except (OSError, ValueError, ArithmeticError):
+            return None
+
     def gate_claim_reservations(self, claim_id: str) -> tuple[GateReservation, ...]:
         """Read the reservations for a placement claim without the account lock."""
         state = _decode(mapping(cast(object, json.loads(self.path.read_text()))))
@@ -3665,9 +3684,10 @@ class CostLedger:
         attempted: set[str] = set()
 
         def pending_ids() -> list[str]:
-            with self._locked() as state:
-                return [event.event_id for event in state.events
-                        if event.delivery is DeliveryState.PENDING and event.event_id not in attempted]
+            if not self.path.exists():
+                return []
+            return [event.event_id for event in self.read_snapshot().events
+                    if event.delivery is DeliveryState.PENDING and event.event_id not in attempted]
 
         pending = pending_ids()
         while pending:
@@ -3686,11 +3706,11 @@ class CostLedger:
     def _deliver_notice(self, event_id: str, settings_path: Path, clock: Callable[[], float],
                         notify: Callable[[LimitEvent], bool]) -> None:
         owner = DeliveryOwner(uuid4().hex)
+        settings = read_settings(settings_path)
         with self._locked() as state:
             event = next(saved for saved in state.events if saved.event_id == event_id)
             if event.delivery is not DeliveryState.PENDING:
                 return
-            settings = read_settings(settings_path)
             attempt_at = clock()
             # An interrupted attempt leaves an owner and can have stopped before the send.
             needs_send = event.retry_after == 0 or isinstance(event.owner, DeliveryOwner)

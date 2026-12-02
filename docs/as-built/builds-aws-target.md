@@ -36,6 +36,7 @@ It makes this check even if a delivery confirmation fails to save.
 The Hana placement preview and start check share one budget notice per day.
 The Hana preview saves the notice under the preview lock.
 It starts the background sender after it releases the preview lock.
+Notice writes do not expire a cached Hana preview.
 Alerts row 23 controls delivery to builds.
 The Hana notice reads "The daily Hana limit for <day> applies."
 The guard retries a failed notice after its saved retry deadline if the accounting period is still open.

@@ -640,7 +640,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                 unrelated = replace(booking, attempt='unrelated', placement_claim='', at=now - 120, expires=now - 1)
                 state.gate_reservations.extend((booking, retry, unrelated))
             before = self.book.path.read_bytes()
-            with mock.patch.object(ledger.CostLedger, 'locked_snapshot') as lock:
+            with mock.patch.object(ledger.CostLedger, '_locked') as lock:
                 self.assertIsInstance(cloud_gate.settlement(episode, 10), placement.Pending)
             lock.assert_not_called()
             self.assertEqual(self.book.path.read_bytes(), before)

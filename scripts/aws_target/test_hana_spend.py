@@ -149,7 +149,8 @@ class HanaSpendTests(CostFixture):
             return hana_spend.preview_placement_start(
                 self.book, self.settings, conf.read(workload), self.state / 'hana-lifecycle.json')
 
-        with (mock.patch.object(time, 'time', return_value=self.start),
+        with (self.background_limit_notices(),
+              mock.patch.object(time, 'time', return_value=self.start),
               mock.patch('scripts.aws_target.hana_spend._placement_preview.lock', preview_lock),
               mock.patch.object(ledger, 'write_text_atomic', side_effect=save_notice),
               mock.patch.object(ledger, 'Thread', side_effect=sender),
