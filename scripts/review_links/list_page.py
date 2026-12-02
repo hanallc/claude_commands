@@ -54,7 +54,7 @@ FIELD_LABELS = {
     "requested_by": "Requested by", "next_step": "Next step", "latest_status": "Latest status",
     "evidence": "Evidence", "done_when": "Done when", "parked_until": "Parked until",
     "closing_words": "Closing words", "needs_me_sentence": "Needs me", "description": "Description",
-    "item_type": "Type",
+    "item_type": "Type", "work_group": "Work group",
 }
 HEADERS = ("#", FIELD_LABELS["owner"], FIELD_LABELS["producer"], "Item",
            *(FIELD_LABELS[field] for field in ("state", "next_step", "eta")), "Tags")
@@ -140,7 +140,12 @@ class ListChip(StrEnum):
     NEW = "new"
     WORKING = "working"
     NEEDS_ME = "needs-me"
-    # nate reads the answers to his questions under their own chip.
+    # Item 1037: a question item is in one of three chips until it closes.
+    # Question: the question waits for nate's answer.
+    QUESTION = "question"
+    # Answering: nate asked, and the producer has not answered.
+    ANSWERING = "answering"
+    # Answered: the answer is back for nate to read.
     ANSWERED = "answered"
     BLOCKED = "blocked"
     PAUSED = "paused"
@@ -156,6 +161,8 @@ class ListChip(StrEnum):
 # A Scheduled task waits for its start.
 CHIP_BY_STATE = {
     the_list.ItemState.NEW: ListChip.NEW,
+    # List 1103: a Queued item waits in its owner's queue; no one works on it yet.
+    the_list.ItemState.QUEUED: ListChip.NEW,
     the_list.ItemState.WORKING: ListChip.WORKING,
     the_list.ItemState.ANSWERED: ListChip.ANSWERED,
     # The scheduler sets Working at the start time; until then no one works on the item.
@@ -166,6 +173,14 @@ CHIP_BY_STATE = {
     the_list.ItemState.PAUSED: ListChip.PAUSED,
     the_list.ItemState.CLOSED: ListChip.CLOSED,
 }
+# The Show row shows these chips for a question item only when they hold an item.
+QUESTION_CHIPS = (ListChip.QUESTION, ListChip.ANSWERING)
+# With Type Question, the Show row has only the chips that a question item can have.
+QUESTION_TYPE_CHIPS = (ListChip.ALL, ListChip.QUESTION, ListChip.ANSWERING, ListChip.ANSWERED, ListChip.CLOSED,
+                       ListChip.PARKED)
+# The row pill of an open question item names its chip.
+QUESTION_PILLS = {ListChip.QUESTION: "state-needs-me", ListChip.ANSWERING: "state-working",
+                  ListChip.ANSWERED: "state-answered"}
 # Old links can name a Show chip that the model removed.
 RETIRED_SHOWS = {"questions": ListChip.NEEDS_ME, "answers": ListChip.ANSWERED,
                  "producer-answering": ListChip.WORKING, "waiting-answer": ListChip.WORKING,
@@ -222,19 +237,55 @@ SHOW_ALIASES = show_aliases()
 
 
 def list_chip(state: the_list.ItemState, *, parked: bool, unread_answer: bool = False, open_ask: bool = False,
-              question_item: bool = False, open_followup: bool = False) -> ListChip:
-    """Find the one Show chip. Needs me and Answered hold what waits for nate, Parked the hidden items."""
+              question: bool = False, open_followup: bool = False) -> ListChip:
+    """Find the one Show chip. Needs me, Question and Answered hold what waits for nate, Parked the hidden items."""
+    if question:
+        return question_chip(state, parked=parked, unread_answer=unread_answer, open_ask=open_ask,
+                             open_followup=open_followup)
     if state is the_list.ItemState.CLOSED:
-        # A closed question stays in view until nate reads its answer.
-        return ListChip.ANSWERED if question_item and unread_answer else ListChip.CLOSED
+        return ListChip.CLOSED
     if open_followup and not parked:
         # The producer has the next move: an answer to nate's follow-up.
         return ListChip.WORKING
-    if question_item and (state is the_list.ItemState.ANSWERED or unread_answer):
-        return ListChip.ANSWERED
     if unread_answer or open_ask:
         return ListChip.NEEDS_ME
     return ListChip.PARKED if parked else CHIP_BY_STATE[state]
+
+
+def question_chip(state: the_list.ItemState, *, parked: bool, unread_answer: bool, open_ask: bool,
+                  open_followup: bool) -> ListChip:
+    """Put a question item in Question, Answering or Answered until it closes (item 1037)."""
+    if state is the_list.ItemState.CLOSED:
+        # A closed question stays in view until nate reads its answer.
+        return ListChip.ANSWERED if unread_answer else ListChip.CLOSED
+    if open_followup and not parked:
+        # nate asked a follow-up, and the producer has the next move.
+        return ListChip.ANSWERING
+    if unread_answer or state in (the_list.ItemState.ANSWERED, the_list.ItemState.DELIVERED):
+        return ListChip.ANSWERED
+    if parked:
+        return ListChip.PARKED
+    if open_ask or state is the_list.ItemState.NEEDS_ME:
+        return ListChip.QUESTION
+    return ListChip.ANSWERING
+
+
+def is_question(item: the_list.ListItem) -> bool:
+    """Read a question item: its type is Question, or it is a native question."""
+    return (the_list.item_type(item) is the_list.ItemType.QUESTION
+            or the_list.question_item(item) is not the_list.NoQuestionItem.ORDINARY)
+
+
+def show_chips(counts: Counter[str], *, item_type: str, show: str, show_closed: bool) -> list[record_table.Chip]:
+    """Show each chip, with the question chips only where a question item can be (item 1037).
+
+    The selected chip always shows. Closed is left out when the Studio setting hides closed items.
+    """
+    question_type = item_type == type_value(the_list.ItemType.QUESTION)
+    return [record_table.Chip(chip.value, chip.label, counts[chip],
+                              hidden=chip != show and ((chip not in QUESTION_TYPE_CHIPS) if question_type
+                                                       else chip in QUESTION_CHIPS and not counts[chip]))
+            for chip in ListChip if show_closed or chip is not ListChip.CLOSED]
 
 
 class ListRecord(NamedTuple):
@@ -268,7 +319,8 @@ class TopPriorityMark(Enum):
 
 
 # Item 941: each state has its own pill color.
-STATE_TONES = {the_list.ItemState.NEW: "state-new", the_list.ItemState.WORKING: "state-working",
+STATE_TONES = {the_list.ItemState.NEW: "state-new", the_list.ItemState.QUEUED: "state-new",
+               the_list.ItemState.WORKING: "state-working",
                the_list.ItemState.NEEDS_ME: "state-needs-me", the_list.ItemState.BLOCKED: "state-blocked",
                the_list.ItemState.PAUSED: "state-paused", the_list.ItemState.DELIVERED: "state-delivered",
                the_list.ItemState.CLOSED: "state-closed", the_list.ItemState.ANSWERED: "room",
@@ -1336,9 +1388,17 @@ def staff_role_html(member: staff.StaffRow, names: staff_names.StaffNames) -> st
     return article + " " + names.role_label(role, role) + (" of " + names.html(parent.id, parent.name) if parent is not None else "")
 
 
+def go_sent_html(ask: the_list.Ask, names: staff_names.StaffNames) -> str:
+    """Say where a given Go went until its target starts; the log then shows the start and the result."""
+    agent = names.html(ask.target, owner_name(names.members, ask.target))
+    return (f'<p class="list-go-sent" data-go-sent="{html.escape(ask.ask_id, quote=True)}" role="status">'
+            + f'<b>Go sent to</b> {agent}. This log shows when {agent} starts and when it is done.</p>')
+
+
 def ask_boxes(entry: ListRecord, secret: str, names: staff_names.StaffNames) -> str:
-    """Show one box with a Go or Approved button for each open ask."""
-    boxes: list[str] = []
+    """Show one box with a Go or Approved button for each open ask, and where each given Go went."""
+    boxes = [go_sent_html(ask, names) for ask in entry.item.asks
+             if ask.kind is the_list.AskKind.GO and ask.state is the_list.GoState.GIVEN]
     row_id = entry.key.replace("/", "-")
     for ask in the_list.answerable_asks(entry.item, names.members):
         member = names.members.by_id(ask.target)
@@ -1357,7 +1417,9 @@ def ask_boxes(entry: ListRecord, secret: str, names: staff_names.StaffNames) -> 
             + f'<form method="post" action="{go_ledger.GO_PATH}" data-go-form>' + hidden
             + f'<button type="submit" aria-describedby="{box_id}-note">{ASK_BUTTONS[ask.kind]}</button>'
             + f'<small id="{box_id}-note">{ASK_NOTES[ask.kind].format(agent=names.html(member.id, member.name))}</small>'
-            + '</form></section>')
+            + '</form>'
+            + (f'<template data-go-sent>{go_sent_html(ask, names)}</template>' if ask.kind is the_list.AskKind.GO else '')
+            + '</section>')
     return '<div class="list-asks">' + ''.join(boxes) + '</div>' if boxes else ''
 
 
@@ -1525,7 +1587,7 @@ def console_item_label(address: SplitResult) -> str:
     if path.endswith(("/console/images", "/console/list", "/console/studio")):
         fragment = parse_qs(address.fragment)
         if path.endswith("/console/images") and fragment.get("image"):
-            return "Images page"
+            return "Mockups page"
         if path.endswith(("/console/list", "/console/studio")):
             item = re.fullmatch(r"(?:[^/]+/)?L?([0-9]+)", fragment.get("item", [""])[0])
             if item:
@@ -1637,6 +1699,13 @@ def waits_html(item: the_list.ListItem, links: ListLinks) -> str:
 
 def state_with_waits_html(item: the_list.ListItem, links: ListLinks) -> str:
     return state_badge(item.state) + waits_html(item, links)
+
+
+def row_state_badge(state: the_list.ItemState, chip: ListChip) -> str:
+    """Name the chip of an open question item in its pill, and the state of every other item."""
+    if chip not in QUESTION_PILLS:
+        return state_badge(state)
+    return f'<span class="list-state {QUESTION_PILLS[chip]}">{html.escape(chip.label)}</span>'
 
 
 @dataclass(frozen=True)
@@ -2562,7 +2631,8 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
               linked_records: Mapping[tuple[Path, int], ListRecord], links: ListLinks, changes_html: str = '',
               change_keys: frozenset[str] = NO_CHANGE_KEYS, change_unread: datetime | None = None,
               change_read: str = '',
-              change_versions: tuple[tuple[review_items.ReviewItem, change_page.LinkedChange], ...] = ()) -> str:
+              change_versions: tuple[tuple[review_items.ReviewItem, change_page.LinkedChange], ...] = (),
+              chip: ListChip) -> str:
     item = entry.item
     producer = owner_name(names.members, item.producer)
     unread_at = item.unread_at
@@ -2622,7 +2692,7 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
     if item.tags:
         tags = html.escape(json.dumps([tag.text for tag in item.tags], ensure_ascii=False), quote=True)
         attrs += f' data-tags="{tags}"'
-    state = state_with_waits_html(item, links)
+    state = row_state_badge(item.state, chip) + waits_html(item, links)
     if unread_answers or change_unread is not None:
         state += question_path.NEW_ANSWER_HTML
     state += state_note_html(item)
@@ -4040,7 +4110,7 @@ def closed_row(entry: ListRecord, index: int, *, names: staff_names.StaffNames, 
         search_text=closed_search_text(entry, owner_display), parked=False, open_question=False, open_ask=False,
         visibility=the_list.QuestionAttention(), unread_answers=frozenset(), schedule=the_list.NoSchedule.UNSET,
         mark=TopPriorityMark.HIDDEN, routing=routing, selected_tags=selected_tags, hidden=True,
-        linked_records=linked_records, links=links)
+        linked_records=linked_records, links=links, chip=ListChip.CLOSED)
 
 
 def list_routing(members: staff.StaffSnapshot, settings: conf.ConfigRead) -> the_list.ListQuestionRouting:
@@ -4170,8 +4240,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
         asked_after_park = parked and the_list.asked_after_park(entry.item)
         chip = list_chip(entry.item.state, parked=parked and not asked_after_park,
                          unread_answer=bool(unread_answers) or change_unread is not None, open_ask=open_ask,
-                         question_item=the_list.question_item(entry.item) is not the_list.NoQuestionItem.ORDINARY,
-                         open_followup=the_list.has_open_followup(entry.item))
+                         question=is_question(entry.item), open_followup=the_list.has_open_followup(entry.item))
         owner_cell, owner_sort, owner_search = owner_display(entry.item.owner)
         search_text = SearchText(owner_search, normalize_search_text(entry.item.title),
                                  normalize_search_text(request_search_words(entry.item)))
@@ -4206,7 +4275,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                         changes_html=(render_item_changes(entry.item, linked_changes, change_browser_view, change_answers,
                                                           members) if version_item is not None else ''),
                         change_keys=change_keys, change_unread=change_unread,
-                        change_read=change_read_data(change_answers), change_versions=linked_changes.items,
+                        change_read=change_read_data(change_answers), change_versions=linked_changes.items, chip=chip,
                         **({"embedded_detail": True} if version_item is not None else {}))
         if linked:
             linked_row = row
@@ -4235,8 +4304,8 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                                    owner_display=owner_display,
                                    links=folder_links.get(the_list.list_folder_identity(entry.keeper), NO_LINKS)))
     closed_rows = closed_filter_rows(closed, owner_display)
-    shows = [record_table.Chip(chip.value, chip.label, chip_totals["show"][chip])
-             for chip in ListChip if show_closed or chip is not ListChip.CLOSED]
+    shows = show_chips(chip_totals["show"], item_type=selection.selected["type"], show=selection.selected["show"],
+                       show_closed=show_closed)
     owner_chips = staff_chips(members, owners, chip_totals["owner"])
     producer_chips = staff_chips(members, producers, chip_totals["producer"])
     owner_selected = f'staff:{selection.selected["owner"]}' if selection.selected["owner"] else "all"
@@ -4758,6 +4827,9 @@ a:is(.list-top-link,[data-list-linked-card]){color:var(--accent);overflow-wrap:a
 font-weight:600;cursor:pointer}
 .list-ask button:disabled{opacity:.45;cursor:default}
 .list-ask small{color:var(--ink-3)}
+.list-go-sent{margin:0 0 12px;padding:10px 14px;border-left:3px solid var(--done);border-radius:4px;background:var(--done-bg);
+overflow-wrap:anywhere}
+.list-go-sent b{color:var(--done)}
 .list-parking-actions{display:flex;gap:inherit;margin-inline-start:auto}
 .list-table [data-parked]:not([data-parked="false"]) [data-list-check]{display:none}
 .list-table .list-row.open :is([data-parked-note],[data-scheduled-note]){display:none}
@@ -4774,6 +4846,7 @@ font-weight:600;cursor:pointer}
 .list-state-note.state-needs-me{color:light-dark(#835600,#edc46d)}
 .list-state.state-blocked{color:light-dark(#b42323,#ff7070);background:light-dark(#fde8e8,rgb(255 112 112/.13))}
 .list-state.state-paused{color:light-dark(#5b3fb0,#b49cff);background:light-dark(#efeafd,rgb(180 156 255/.13))}
+.list-state.state-answered{color:light-dark(#6a45c2,#af90ed);background:light-dark(#f1ecfd,rgb(175 144 237/.15))}
 .list-state.state-delivered{color:light-dark(#1d7a3c,#6fd08c);background:light-dark(#e5f6ea,rgb(111 208 140/.13))}
 .list-state.state-closed{color:light-dark(#767676,#8c8c8c);background:transparent}
 .list-park [data-later-menu]{max-height:calc(100dvh - 32px);overflow:auto;
@@ -5458,15 +5531,58 @@ const questionNeedsRead=data=>data.questionItem!==undefined &&
  (data.state==='Answered' || data.unreadAnswer==='true');
 const chipFor=data=>{
  if(data.undoPending==='true' || data.sendHeld!==undefined) return;
- if(data.state==='Closed') return questionNeedsRead(data) ? 'answered' : 'closed';
  const parked=isParked(data) && data.askedAfterPark!=='true';
+ const unreadAnswer=((data.questionItem!==undefined || data.unread==='true') && data.unreadAnswer==='true') ||
+  data.unreadChange==='true';
+ if(isQuestion(data)) return questionChipFor(data,parked,unreadAnswer);
+ if(data.state==='Closed') return 'closed';
  if(data.openFollowup==='true' && !parked) return 'working';
- if(questionNeedsRead(data)) return 'answered';
- const native=data.questionItem!==undefined;
- const unreadAnswer=(native || data.unread==='true') && data.unreadAnswer==='true';
- if(unreadAnswer || data.openAsk==='true' || data.unreadChange==='true') return 'needs-me';
+ if(unreadAnswer || data.openAsk==='true') return 'needs-me';
  return parked ? 'parked' : chipByState[data.state];
 };
+// Item 1037: the same rule as question_chip on the server.
+const questionType=''' + json.dumps(type_value(the_list.ItemType.QUESTION)) + r''';
+const isQuestion=data=>data.itemType===questionType || data.questionItem!==undefined;
+function questionChipFor(data,parked,unreadAnswer){
+ if(data.state==='Closed') return unreadAnswer ? 'answered' : 'closed';
+ if(data.openFollowup==='true' && !parked) return 'answering';
+ if(unreadAnswer || data.state==='Answered' || data.state==='Delivered') return 'answered';
+ if(parked) return 'parked';
+ return data.openAsk==='true' || data.state==='Needs me' ? 'question' : 'answering';
+}
+const questionPills=''' + json.dumps({chip.value: [chip.label, tone] for chip, tone in QUESTION_PILLS.items()}) + r''';
+const questionChips=new Set(''' + json.dumps([chip.value for chip in QUESTION_CHIPS]) + r''');
+const questionTypeChips=new Set(''' + json.dumps([chip.value for chip in QUESTION_TYPE_CHIPS]) + r''');
+/** Name the chip of an open question item in its pill, as row_state_badge does. */
+function showQuestionPill(item){
+ const pill=questionPills[chipFor(item.dataset)];
+ if(!pill) return;
+ const badge=item.querySelector('.list-row .list-state');
+ badge.textContent=pill[0];
+ badge.className='list-state '+pill[1];
+}
+/** Show the question chips only where a question item can be, as show_chips does. The selected chip always shows. */
+function showQuestionChips(type){
+ const row=filterControl.row(content,'show');
+ for(const button of filterControl.buttons(row)){
+  const value=filterControl.value(button);
+  if(value==='all' || button.getAttribute('aria-pressed')==='true'){button.hidden=false;continue;}
+  button.hidden=questionRuleHides(button,type);
+ }
+}
+/** Hide a chip by the question rule of show_chips: by Type Question, or a question chip at zero. */
+function questionRuleHides(button,type){
+ const value=filterControl.value(button);
+ return type===questionType ? !questionTypeChips.has(value)
+  : questionChips.has(value) && button.dataset.filterCount==='0';
+}
+/** Keep a selected Show chip that the question rule hides; another hidden chip falls back to All. */
+function questionChipKept(show,type){
+ // A refresh renders the Show row with no selection, so a chip at zero arrives hidden.
+ // showQuestionChips shows the kept chip again.
+ const button=filterControl.buttons(filterControl.row(content,'show')).find(button=>filterControl.value(button)===show);
+ return Boolean(button) && questionRuleHides(button,type);
+}
 let content=document.querySelector('[data-list]');
 function hiddenListControl(control){
  return control.closest('[data-list-item][hidden],[data-list-item] [data-detail][hidden],[data-record-motion]');
@@ -6225,6 +6341,7 @@ function showListState(item,value){
  const badge=item.querySelector('.list-row .list-state');
  badge.textContent=value;
  badge.className='list-state '+(''' + json.dumps(STATE_TONES) + r'''[value] || 'muted');
+ showQuestionPill(item);
  const note=item.querySelector('.list-row [data-state-note]');
  if(note) note.hidden=note.dataset.stateNote!==value;
  const sortValues=JSON.parse(item.dataset.sortValues);
@@ -6502,6 +6619,7 @@ function presentListDetail(item,result,view=tableView){
 const tableView=createRecordTable({content:()=>content,
  shows,
  defaultShow:'all',
+ keepHiddenShow:questionChipKept,
  normalizeWords,
  expandFilters:params=>{
   expandStateAlias(params,(show,state)=>{
@@ -6553,6 +6671,8 @@ const tableView=createRecordTable({content:()=>content,
  },
  applied:(_items,active,{rows,matches,count})=>{
   closedRowsSelection={active,matches,count};
+  for(const row of rows) if(isQuestion(row.dataset)) showQuestionPill(row);
+  showQuestionChips(active.type);
   queueMicrotask(loadClosedRowsWhenShown);
   releaseClosedQuestionUpdate();
   showListTagSelection(active,[...rows,...closedPending],matches);
@@ -6574,7 +6694,8 @@ const tableView=createRecordTable({content:()=>content,
  filterFacets,
  counts:(items,count,{counts,keys})=>
   count+' of '+(items.filter(item=>!closedHidden(item.dataset)).length+
-   (keys.size ? 0 : closedPending.filter(entry=>!closedHidden(entry.dataset)).length))+' items shown · '+((counts.show['needs-me'] ?? 0)+(counts.show.answered ?? 0))+' need you',
+   (keys.size ? 0 : closedPending.filter(entry=>!closedHidden(entry.dataset)).length))+' items shown · '+
+   ((counts.show['needs-me'] ?? 0)+(counts.show.question ?? 0)+(counts.show.answered ?? 0))+' need you',
 });
 function listOwnsFocus(){
  if(parent===window || document.hasFocus()) return true;
@@ -8038,7 +8159,10 @@ document.addEventListener('submit',async event=>{
   saved=true;
   view.preserveRecordRowTop(()=>{
    const asks=box.parentElement;
-   box.remove();
+   // A Go box becomes the line that says where the Go went; an approval box goes away.
+   const sent=box.querySelector('template[data-go-sent]');
+   if(sent) box.replaceWith(sent.content.cloneNode(true));
+   else box.remove();
    if(!asks.children.length) asks.remove();
    // The row's feedback form applies the saved state, so a Go that sets Working moves the row as Mark read does.
    recordDetails(item).querySelector('[data-feedback-form]')?.applySavedState?.(result);

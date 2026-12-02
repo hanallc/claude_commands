@@ -36,7 +36,7 @@ from scripts.lib import atomic_file, conf, main_publish, operation_deadline
 from scripts.lib.user_zone import shown_time
 from scripts.message import send_result, session_send
 from scripts.notify import review
-from scripts.production import change_review, delivery_state, go_notice, investigation, list_exchange, new_item_answer, record_store, repeat_rule, session_pane, staff, the_list, update_registration
+from scripts.production import change_review, delivery_state, go_notice, investigation, list_exchange, new_item_answer, queue_order, record_store, repeat_rule, session_pane, staff, the_list, update_registration
 from scripts.production.staff_test_support import legacy_producer_fixture
 from scripts.production.staff_rows_test_support import OWNER, OTHER, RUNNER
 from scripts.review_links import change_page, go_ledger, list_page, new_item_dialog, question_record, review_items, review_submissions, staff_names
@@ -257,8 +257,27 @@ class TheListTests(unittest.TestCase):
         moved = the_list.load(MORTY.id, one.id).log[-1]
         self.assertEqual((moved.source, moved.what), (the_list.FOLLOW_SOURCE,
                                                        the_list.FieldChange("Updated", {"state": working})))
+        self.assertEqual(self.notices, [(RUNNER.id, f"Item {one.number} can start: Waits for the first\n"
+                                         + f"The items before it are done: item {first.number} (First item). "
+                                         + "The item is Working now.")])
+        self.notices.clear()
         _ = the_list.close(MORTY.id, second.id, "Not needed.", source="morty")
         self.assertEqual(states(), (working, working, blocked))
+        self.assertEqual(self.notices, [(RUNNER.id, f"Item {both.number} can start: Waits for both\n"
+                                         + f"The items before it are done: item {first.number} (First item), "
+                                         + f"item {second.number} (Second item). The item is Working now.")])
+
+    def test_a_failed_start_notice_keeps_the_started_item(self) -> None:
+        first = self.add("First item", changes={"state": the_list.ItemState.WORKING})
+        follower = self.add("Waits", changes={"state": the_list.ItemState.BLOCKED, "blocked_by": (
+            the_list.ItemDependency(first.number, the_list.AFTER_CONDITION),)})
+        errors = io.StringIO()
+        with (patch.object(the_list, "_send_assignment_notice", side_effect=OSError("no delivery")),
+              redirect_stderr(errors)):
+            _ = the_list.close(MORTY.id, first.id, "Done.", source="morty")
+        self.assertIs(the_list.load(MORTY.id, follower.id).state, the_list.ItemState.WORKING)
+        self.assertEqual(errors.getvalue(), f"the_list: {follower.id} started. The notice to its owner {RUNNER.id} "
+                         + "failed. no delivery\n")
 
     def test_sequence_steps_put_the_items_before_one_item_in_its_step_before(self) -> None:
         def after(*numbers: int) -> the_list.ItemChanges:
@@ -2613,20 +2632,29 @@ the_list.fire_scheduled(timedelta(minutes=2))
         self.assertEqual([recipient for recipient, _ in self.notices], [OTHER.id])
         self.assertIn("The item has no assigned showrunner.", self.notices[0][1])
 
-    def test_assignment_refuses_notice_to_an_owner_without_a_current_showrunner_row(self) -> None:
+    def test_assignment_refuses_notice_to_an_owner_without_a_current_staff_row(self) -> None:
         missing = staff.StaffId("4bd6593c-bd3b-4de7-ae06-bd5186db2f4a")
-        for owner in (OWNER.id, missing):
-            with self.subTest(owner=owner):
-                item = the_list.add(MORTY.id, "Build plan", owner=owner, source="morty", changes={})
-                self.notices.clear()
-                result, output, error = self.command(
-                    "update", "--id", item.id, "--producer", "dwight", "--source", "morty")
-                self.assertEqual((result, output), (1, ""))
-                self.assertEqual(error, f"the_list: {item.id} was saved. The showrunner notice to {owner} failed. "
-                                 + "the owner has no current showrunner staff row\n")
-                self.assertEqual(the_list.load(MORTY.id, item.id).producer, OTHER.id)
-                self.assertEqual([recipient for recipient, _ in self.notices], [OTHER.id])
-                self.assertIn("The item has no assigned showrunner.", self.notices[0][1])
+        item = the_list.add(MORTY.id, "Build plan", owner=missing, source="morty", changes={})
+        self.notices.clear()
+        result, output, error = self.command("update", "--id", item.id, "--producer", "dwight", "--source", "morty")
+        self.assertEqual((result, output), (1, ""))
+        self.assertEqual(error, f"the_list: {item.id} was saved. The showrunner notice to {missing} failed. "
+                         + "the owner has no current showrunner or unit staff row\n")
+        self.assertEqual(the_list.load(MORTY.id, item.id).producer, OTHER.id)
+        self.assertEqual([recipient for recipient, _ in self.notices], [OTHER.id])
+        self.assertIn("The item has no assigned showrunner.", self.notices[0][1])
+
+    def test_a_task_takes_a_unit_or_a_producer_as_owner(self) -> None:
+        unit = self.command("add", "--item-type", "Task", "--title", "Unit task", "--owner", OWNER.id,
+                            "--producer", "dwight", "--source", "morty")
+        self.assertEqual(unit[:2], (0, "L1\n"))
+        self.assertEqual(the_list.load(MORTY.id, "L1").owner, OWNER.id)
+        self.assertEqual([recipient for recipient, _ in self.notices], [OTHER.id, OWNER.id])
+        self.assertIn(f"Its owner is {OWNER.name}.", self.notices[0][1])
+        self.notices.clear()
+        self.assertEqual(self.command("update", "--id", "L1", "--owner", MORTY.id, "--source", "morty"), (0, "", ""))
+        self.assertEqual(the_list.load(MORTY.id, "L1").owner, MORTY.id)
+        self.assertEqual(self.notices, [])
 
     def test_producer_lists_only_its_items_from_mortys_store(self) -> None:
         own = self.add("Dwight's item", changes={"producer": OTHER.id})
@@ -2804,8 +2832,8 @@ the_list.fire_scheduled(timedelta(minutes=2))
     def test_producer_update_rejects_an_invalid_owner(self) -> None:
         item = self.add(changes={"producer": OTHER.id})
         with patch.dict(os.environ, {"CODEX_THREAD_ID": OTHER.current_session}):
-            self.assertEqual(self.command("update", "--id", item.id, "--owner", OWNER.id),
-                             (1, "", "the_list: owner must name a showrunner staff id\n"))
+            self.assertEqual(self.command("update", "--id", item.id, "--owner", "4bd6593c-bd3b-4de7-ae06-bd5186db2f4a"),
+                             (1, "", "the_list: owner must name a showrunner, unit or producer staff id\n"))
         self.assertEqual(the_list.load(MORTY.id, item.id), item)
 
     def test_producer_scoped_update_cannot_reassign_an_item(self) -> None:
@@ -4424,7 +4452,8 @@ the_list.fire_scheduled(timedelta(minutes=2))
                     the_list.ReportKind.VALIDATION: the_list.ItemType.TASK,
                     the_list.ReportKind.QUESTION: the_list.ItemType.QUESTION,
                     the_list.ReportKind.PROPOSAL: the_list.ItemType.PROPOSAL,
-                    the_list.ReportKind.EFFICIENCY: the_list.ItemType.PROPOSAL}
+                    the_list.ReportKind.EFFICIENCY: the_list.ItemType.PROPOSAL,
+                    the_list.ReportKind.TASK: the_list.ItemType.TASK}
         self.assertEqual(set(expected), set(the_list.ReportKind))
         for kind, shown in expected.items():
             report = the_list.ListReport(kind, "key", "words")
@@ -4819,6 +4848,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
             ("closing_words", " ", " "),
             ("needs_me_sentence", "first\nsecond", "first\nsecond"),
             ("item_type", "Unknown", "Unknown"),
+            ("work_group", "first\nsecond", "first\nsecond"),
         )
         self.assertEqual({field for field, _, _ in cases}, set(the_list.LogFields.__annotations__))
         for field, native, stored in cases:
@@ -5469,6 +5499,50 @@ the_list.fire_scheduled(timedelta(minutes=2))
             self.assertNotIn(item.title, self.command("list")[1])
             self.assertFalse(any(isinstance(entry.what, the_list.Unparked) for entry in delivered.log))
 
+    def test_load_decodes_an_item_again_only_after_a_change(self) -> None:
+        item = self.add("Keep the decoded item")
+        first = the_list.load(MORTY.id, item.id)
+        with patch.object(the_list, "_decode_item", side_effect=AssertionError("an unchanged item was decoded again")):
+            self.assertIs(the_list.load(MORTY.id, item.id), first)
+            self.assertIs(next(row for row in the_list.records(MORTY.id) if row.id == item.id), first)
+        _ = the_list.update(MORTY.id, item.id, {"title": "Keep the new title"}, source="nate")
+        self.assertEqual(the_list.load(MORTY.id, item.id).title, "Keep the new title")
+        # A date with no time takes the user zone, so a new zone decodes the item again.
+        with (patch.object(the_list, "user_zone", return_value=ZoneInfo("Asia/Tokyo")),
+              patch.object(the_list, "_decode_item", side_effect=AssertionError("decoded again")),
+              self.assertRaisesRegex(AssertionError, "decoded again")):
+            _ = the_list.load(MORTY.id, item.id)
+
+    def test_load_reads_an_item_when_the_zone_setting_cannot_be_read(self) -> None:
+        item = self.add("Read without a zone")
+        unusable = conf.Unusable("user_zone.conf: zone='<missing>'")
+        with patch.object(the_list, "user_zone", side_effect=unusable):
+            first = the_list.load(MORTY.id, item.id)
+            self.assertEqual(first.title, "Read without a zone")
+            # With no zone to compare, the item is not kept, so each load decodes it again.
+            self.assertIsNot(the_list.load(MORTY.id, item.id), first)
+
+    def test_legacy_repeat_reads_its_allowance_at_each_load(self) -> None:
+        code, output, errors = self.add_scheduled(datetime(2026, 11, 30, 17, tzinfo=UTC).isoformat(),
+                                                  "--repeat", "FREQ=DAILY;COUNT=4")
+        self.assertEqual((code, errors), (0, ""))
+        identity = output.splitlines()[-1]
+        store = record_store.NumberedRecords(MORTY.id, "list", "L", "list item", the_list.ListError)
+        fields, body = store.read(identity)
+        legacy = cast(dict[str, object], json.loads(fields["schedule"]))
+        del legacy["run_allowance"]
+        fields["schedule"] = json.dumps(legacy)
+        store.write(identity, fields, body)
+        allowances: list[int] = []
+        settings = self.list_config.read_text()
+        for limit in (4, 2):
+            _ = self.list_config.write_text(settings.replace("series_run_limit=730", f"series_run_limit={limit}"))
+            series = the_list.load(MORTY.id, identity).schedule
+            assert isinstance(series, the_list.ScheduledSeries)
+            allowances.append(series.run_allowance)
+        # The text stays the same, so only a fresh decode reads the new setting.
+        self.assertEqual(allowances, [4, 2])
+
     def test_unpark_clears_active_parking_and_saves_one_notice(self) -> None:
         item = self.add(changes={"state": the_list.ItemState.WORKING})
         parked = the_list.park(MORTY.id, item.id, START + timedelta(days=1), source="nate")
@@ -5751,7 +5825,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
                     _ = the_list.load(MORTY.id, item.id)
                 _ = path.write_text(before)
         for args in (("add", "--item-type", "Task", "--title", "Bad\ntitle", "--owner", RUNNER.id, "--source", "nate"),
-                     ("add", "--item-type", "Task", "--title", "Title", "--owner", OWNER.id, "--source", "nate"),
+                     ("add", "--item-type", "Task", "--title", "Title", "--owner", "4bd6593c-bd3b-4de7-ae06-bd5186db2f4a", "--source", "nate"),
                      ("add", "--item-type", "Task", "--title", "Title", "--owner", RUNNER.id, "--number", "1", "--source", "nate"),
                      ("add", "--item-type", "Task", "--title", "Title", "--owner", RUNNER.id, "--producer", RUNNER.id, "--source", "nate"),
                      ("update", "--id", "L1", "--producer", "show", "--source", "morty"),
@@ -5844,6 +5918,92 @@ the_list.fire_scheduled(timedelta(minutes=2))
                              record_store.state_root() / "outstanding" / f"{MORTY.id}.json")
             self.assertEqual(investigation.state_root(), record_store.state_root())
 
+    def queue_rows(self, owner: staff.StaffId) -> list[tuple[the_list.ItemState, int | None, str, str | None]]:
+        rows = the_list.owner_queue(owner, the_list.records(MORTY.id), staff.snapshot())
+        return [(row.part, row.place, row.item.id, row.mark) for row in rows]
+
+    def test_queue_keeps_one_order_for_each_owner(self) -> None:
+        first, second, third, fresh = (self.add(title) for title in ("First", "Second", "Third", "Fresh"))
+        other = the_list.add(MORTY.id, "Other owner", owner=OWNER.id, source="nate", changes={})
+        for item in (first, second, other):
+            self.assertIs(the_list.queue_item(MORTY.id, item.id, top=False, source="runner").state,
+                          the_list.ItemState.QUEUED)
+        _ = the_list.queue_item(MORTY.id, third.id, top=True, source="runner")
+        the_list.move_before(MORTY.id, second.id, third.id)
+        changes: the_list.ItemChanges = {"eta": START.date() + timedelta(days=1), "work_group": "phases-l1103"}
+        started = the_list.start_item(MORTY.id, first.id, changes, source="runner")
+        self.assertEqual((started.state, started.work_group), (the_list.ItemState.WORKING, "phases-l1103"))
+        working, queued, new = the_list.ItemState.WORKING, the_list.ItemState.QUEUED, the_list.ItemState.NEW
+        self.assertEqual(self.queue_rows(RUNNER.id), [(working, None, first.id, None), (queued, 1, second.id, None),
+                                                      (queued, 2, third.id, None), (new, None, fresh.id, None)])
+        self.assertEqual(self.queue_rows(OWNER.id), [(queued, 1, other.id, None)])
+        # The item goes back to the queue: it drops its work group and goes to the bottom.
+        _ = the_list.queue_item(MORTY.id, first.id, top=False, source="runner")
+        self.assertEqual(the_list.load(MORTY.id, first.id).work_group, "")
+        self.assertEqual([row[2] for row in self.queue_rows(RUNNER.id)], [second.id, third.id, first.id, fresh.id])
+
+    def test_queue_json_has_the_fixed_read_format(self) -> None:
+        queued, fresh = self.add("Queued item"), self.add("New item")
+        _ = the_list.queue_item(MORTY.id, queued.id, top=False, source="runner")
+        _ = the_list.make_top_priority(MORTY.id, fresh.id)
+        self.assertEqual(self.command("queue", "--owner", RUNNER.id, "--json")[0], 0)
+        read = cast(object, json.loads(self.command("queue", "--owner", RUNNER.id, "--json")[1]))
+        self.assertEqual(read, {"owner": RUNNER.id, "items": [
+            {"id": queued.id, "title": "Queued item", "state": "Queued", "place": 1, "work_group": None,
+             "mark": None, "top": False},
+            {"id": fresh.id, "title": "New item", "state": "New", "place": None, "work_group": None,
+             "mark": None, "top": True}]})
+        self.assertEqual(self.command("queue", "--owner", OWNER.id), (0, "The queue is empty.\n", ""))
+
+    def test_queue_read_leaves_out_question_items(self) -> None:
+        task = self.add("A task")
+        _ = self.add("Question: why is a unit paused", changes={"item_type": the_list.ItemType.QUESTION})
+        self.assertEqual(self.queue_rows(RUNNER.id), [(the_list.ItemState.NEW, None, task.id, None)])
+
+    def test_queue_read_shows_old_wait_states_as_marks_in_working(self) -> None:
+        cases: dict[the_list.ItemState, the_list.ItemChanges] = {
+            the_list.ItemState.NEEDS_ME: {"state": the_list.ItemState.NEEDS_ME, "needs_me_sentence": "Pick a plan."},
+            the_list.ItemState.BLOCKED: {"state": the_list.ItemState.BLOCKED},
+            the_list.ItemState.PAUSED: {"state": the_list.ItemState.PAUSED}}
+        items = {state: self.add(state.value, changes=changes) for state, changes in cases.items()}
+        self.assertEqual(self.queue_rows(RUNNER.id), [(the_list.ItemState.WORKING, None, item.id, state.value)
+                                                      for state, item in items.items()])
+        with self.assertRaisesRegex(the_list.ListError, "Only a New, Queued or Working item can go to a queue"):
+            _ = the_list.queue_item(MORTY.id, items[the_list.ItemState.PAUSED].id, top=False, source="runner")
+
+    def test_queue_commands_refuse_moves_outside_the_queue_rules(self) -> None:
+        queued, fresh = self.add("Queued item"), self.add("New item")
+        _ = the_list.queue_item(MORTY.id, queued.id, top=False, source="runner")
+        with self.assertRaisesRegex(the_list.ListError, f"Both items must be Queued for {RUNNER.id}. {fresh.id} is New"):
+            the_list.move_before(MORTY.id, queued.id, fresh.id)
+        code, _, errors = self.command("update", "--id", fresh.id, "--state", "Queued", "--source", "morty")
+        self.assertEqual((code, errors.strip()), (1, "the_list: " + the_list.QUEUE_COMMAND))
+        with self.assertRaisesRegex(the_list.ListError, "A Working item needs an owner and an ETA"):
+            _ = the_list.start_item(MORTY.id, fresh.id, {}, source="runner")
+        _ = the_list.close(MORTY.id, fresh.id, "Not needed.", source="nate")
+        with self.assertRaisesRegex(the_list.ListError, "reopen the Closed item"):
+            _ = the_list.queue_item(MORTY.id, fresh.id, top=False, source="runner")
+
+    def test_a_showrunner_session_queues_and_starts_its_items(self) -> None:
+        item = self.add()
+        with patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": RUNNER.current_session}):
+            self.assertEqual(self.command("queue", str(item.number), "--top"), (0, f"{item.id} Queued for {RUNNER.id}\n", ""))
+            self.assertEqual(self.command("start", item.id, "--eta", "Waiting for nate", "--work-group", "phases-l1103"),
+                             (0, f"{item.id} Working\n", ""))
+        saved = the_list.load(MORTY.id, item.id)
+        self.assertEqual((saved.state, saved.work_group, saved.log[-1].source),
+                         (the_list.ItemState.WORKING, "phases-l1103", RUNNER.name))
+        self.assertEqual(queue_order.read(RUNNER.id), ())
+
+
+    def test_start_takes_no_time_yet_and_update_keeps_its_rule(self) -> None:
+        started, updated = self.add("Started item"), self.add("Updated item")
+        no_time: the_list.ItemChanges = {"eta": the_list.EtaStatus.NO_TIME_YET}
+        saved = the_list.start_item(MORTY.id, started.id, no_time, source="runner")
+        self.assertEqual((saved.state, saved.eta), (the_list.ItemState.WORKING, the_list.EtaStatus.NO_TIME_YET))
+        code, _, errors = self.command("update", "--id", updated.id, "--state", "Working", "--eta", "No time yet",
+                                       "--source", "morty")
+        self.assertEqual((code, errors.strip()), (1, "the_list: " + the_list.WORKING_FIELDS))
 
 if __name__ == "__main__":
     _ = unittest.main()

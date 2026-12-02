@@ -51,7 +51,7 @@ from scripts.production import list_exchange
 from scripts.production.staff_test_support import fixture_member
 from scripts.production import change_review, change_routing, footer_counts, investigation, investigation_items, next_item, proposal_issue, record_store, staff, the_list, update_registration
 from scripts.review_links import answer_sources, change_browser, change_page, console, for_you, page_frame, record_table, review_items, review_page
-from scripts.review_links import page_version, question_path, question_record, review_link
+from scripts.review_links import image_store, page_version, question_path, question_record, reply_proofs, review_link
 from scripts.review_links import decision_items, list_page, send_hold, test_change_page
 from scripts.review_links import efficiency_reviews, new_item_dialog, reply_tokens, review_actions, review_events, review_later, review_submissions
 from scripts.review_links.browser_test_support import (
@@ -3377,6 +3377,19 @@ function installCardTransport(view){
         snapshot = review_page.build_snapshot(self.root)
         self.assertIn(proposal, snapshot.records, 'F016: a malformed neighbor does not hide a proposal.')
         self.assertIn(bad, snapshot.source_stamps)
+
+    def test_snapshot_stamps_each_input_without_a_record_stamp(self) -> None:
+        change = next(item for item in review_items.read(self.root) if isinstance(item.source, review_items.ChangeSource))
+        assert isinstance(change.source, review_items.ChangeSource)
+        image = replace(change, source=replace(change.source, row={**change.source.row, 'Image': 'fixture-image'}))
+        with patch.object(review_items, 'read', return_value=[image]), patch.object(
+                change_review, 'image_path', return_value='/fixture-image.svg'):
+            snapshot = review_page.build_snapshot(self.root)
+        # With a stamp on each input, the worker needs no timed full check.
+        for path in (conf.path('change_review'), conf.path('console'), conf.path('machines'), reply_proofs.folder(),
+                     change_routing.review_root() / image_store.CHANGE_FOLDER / 'fixture-image'):
+            with self.subTest(path=path.name):
+                self.assertIn(path, snapshot.source_stamps)
 
     def test_snapshot_captures_the_change_list_stamp_before_the_read(self) -> None:
         target = self.fixture.review_list

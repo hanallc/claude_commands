@@ -1900,6 +1900,37 @@ def remove_trees(owner: str, repo: RepositoryScope = ALL_REPOSITORIES, *,
         raise failure_type("\n".join(failures))
 
 
+def caller_copy_owner() -> str:
+    """Read the staff name of the caller's unit, or of the showrunner that the caller is."""
+    from scripts.production import staff
+
+    try:
+        rows = staff.local_snapshot()
+    except staff.StaffUnreadable as error:
+        raise CopyError(f"calling session has no readable staff row: {error}".replace("\n", " ")) from error
+    member = rows.owner_of(staff.caller_identity())
+    if member is None:
+        raise CopyError("calling session has no staff row or unit owner")
+    return member.name
+
+
+def remove_numbered_copy(path: Path) -> None:
+    """Remove one numbered copy of the caller's unit, or of a unit that the caller runs as showrunner."""
+    try:
+        fields = build_folders.folder_lease_fields(path)
+    except (OSError, ValueError) as error:
+        raise CopyError(f"{path}: cannot read the copy lease: {error}") from error
+    owner = caller_copy_owner()
+    if owner not in (fields.get("unit"), fields.get("showrunner")):
+        raise CopyError(f"{path}: the copy belongs to unit {fields.get('unit')!r}, not to the caller")
+    try:
+        removed = build_copies.remove_numbered_copy(path)
+    except (build_copies.BuildFolderInUse, build_copies.CopyGitFailure, OSError, ValueError,
+            subprocess.SubprocessError) as error:
+        raise CopyError(f"{path}: kept: {error}") from error
+    print(f"removed {path}: {removed}")
+
+
 REMOTE_MIRROR_PROBE_TIMEOUT_S = 5
 
 
@@ -3310,6 +3341,9 @@ def run_copy_step(source: Path, args: CopyArguments) -> int:
             except OSError as error:
                 print(f"copies: publish: {error}", file=sys.stderr)
         target = checkout / os.environ.get("CARGO_TARGET_DIR", "target")
+        if args.target_file:
+            # The caller finds the step's build output here after the lease ends.
+            _ = Path(args.target_file).write_text(f"{target}\n")
         before = publication_candidates(checkout, target, command, paths)
         status = build_folders.run_build_command(command, path=checkout, environment=os.environ,
                                                  pass_fds=COMMAND_LOCKS.get())
@@ -3465,10 +3499,12 @@ class CopyArguments(argparse.Namespace):
     since: float = 0
     step: str = "hold"
     tree: str = ""
+    target_file: str = ""
     deadline: float = 0
     pid: int = 0
     verify_pid: int = 0
     scratch: bool = False
+    copy: str = ""
     branch: str = TYPE_CHECK_BRANCH
     production: str = ""
 
@@ -3530,6 +3566,8 @@ def parse_copy_arguments(argv: list[str] | None) -> CopyArguments:
     _ = hold.add_argument("--repo", required=True)
     _ = hold.add_argument("--tree", default="")
     _ = hold.add_argument("--step", default="hold")
+    _ = hold.add_argument("--target-file", default="",
+                          help="write the copy's Cargo target folder to this file before the step")
     _ = hold.add_argument("--scratch", action="store_true")
     _ = hold.add_argument("command", nargs=argparse.REMAINDER)
     snapshot_tree = commands.add_parser("snapshot-tree")
@@ -3540,6 +3578,8 @@ def parse_copy_arguments(argv: list[str] | None) -> CopyArguments:
     remove = commands.add_parser("remove", help="remove the caller's idle standing trees")
     _ = run.add_argument("--repo", required=True)
     _ = remove.add_argument("--repo")
+    _ = remove.add_argument("--copy", default="", metavar="PATH",
+                            help="remove one of the caller's numbered copies, or the pair that its removed folder left")
     _ = run.add_argument("--commit", required=True)
     _ = run.add_argument("--owner", default="", help="select a fixed owner or staff member ID")
     _ = run.add_argument("--apply-uncommitted")
@@ -3655,6 +3695,8 @@ def main(argv: list[str] | None = None) -> int:
             return run_type_check(args)
         if args.action == "list":
             list_trees()
+        elif args.copy:
+            remove_numbered_copy(Path(os.path.abspath(Path(args.copy).expanduser())))
         else:
             scope = (ALL_REPOSITORIES if args.repo is None else
                      SelectedRepository(repository_name(Path(args.repo).expanduser().resolve())))

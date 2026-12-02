@@ -5,10 +5,10 @@
 
 ## Configuration, place, and names
 
-`config/copies.conf` owns the settings. The existing
-`scripts.lint.config_values.config_values` reader reads its key-value settings
-(section headings are organizational); there is no separate parser. `COPIES_CONFIG` can select
-another configuration file, including a private test fixture. Every setting
+`config/copies.conf` owns the settings. `copies.py` reads its
+settings through `conf.read`; there is no separate parser. `CONF_DIR` selects a
+private test fixture folder. With `CONF_DIR` unset, it reads `config/copies.conf`
+of its own checkout. Every setting
 below is required; the implementation has no fallback values.
 
 | Key | Shipped value | Meaning |

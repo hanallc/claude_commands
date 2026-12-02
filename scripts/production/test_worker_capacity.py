@@ -12,7 +12,7 @@ import unittest
 from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager, nullcontext, redirect_stdout
 from pathlib import Path
-from threading import Barrier, Event
+from threading import Barrier, Event, Lock
 from typing import cast, override
 from unittest import mock
 
@@ -60,7 +60,9 @@ class WorkerCapacityTests(StaffTestCase):
     @override
     def setUp(self) -> None:
         super().setUp()
-        _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "shutdown.conf", "worker.stop_attempts=2\n")
+        _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "shutdown.conf",
+                                 "worker.stop_attempts=2\nworker.stop_parallel=4\n")
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(self.root / "state")})))
         runner = fixture_member("showrunner", name="capacity-runner")
         self.parent = fixture_member(
             "unit", name="capacity-unit", parent=runner.id, worktree=staff.PresentWorktree(remote.local_machine(), self.root))
@@ -122,10 +124,10 @@ class WorkerCapacityTests(StaffTestCase):
         _ = self.enterContext(mock.patch.object(showrunners, "load_settings", return_value=showrunners.ShowrunnerSettings(
             threshold_percent=1, stall_minutes=5, faults_to=FAULTS_TO, always=[])))
 
-    def stop(self, first: Sequence[worker_panes.WorkerPane], *later: worker_panes.WorkerPane) -> int:
+    def stop(self, first: Sequence[worker_panes.WorkerPane], *later: worker_panes.WorkerPane, repeat: bool = False) -> int:
         self.first = list(first)
         self.later = list(later)
-        return worker_capacity.stop()
+        return worker_capacity.stop(repeat=repeat)
 
     def open_worker(self, row: staff.StaffRow | None = None, status: herdr.AgentStatus = herdr.AgentStatus.WORKING) -> worker_panes.OpenWorker:
         return worker_panes.OpenWorker(row or self.codex, "p1", "t1", status)
@@ -174,6 +176,53 @@ class WorkerCapacityTests(StaffTestCase):
             (str(self.parent.id), f"Stopped: {self.codex.name}, {local_peer.name}."),
             (str(parent.id), f"Stopped: {row.name}, {other_peer.name}."),
         ])
+
+    def test_no_more_stops_run_at_one_time_than_the_config_allows(self) -> None:
+        _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "shutdown.conf", "worker.stop_parallel=2\n")
+        rows = [fixture_worker(f"implementer{index}", self.parent.id, backend=staff.CodexBackend(self.root / "codex"))
+                for index in range(5)]
+        guard = Lock()
+        running = 0
+        most = 0
+
+        def stop_worker(_parent: staff.StaffRow, selected: staff.StaffRow, _client: herdr.Herdr, *,
+                        sweep: worker_capacity.StopSweep) -> worker_capacity.WorkerStopped:
+            nonlocal running, most
+            del sweep
+            with guard:
+                running += 1
+                most = max(most, running)
+            _ = Event().wait(0.05)
+            with guard:
+                running -= 1
+            return worker_capacity.WorkerStopped(selected.name, "stopped", 0)
+
+        with (mock.patch.object(worker_panes, "observe_parents", return_value={
+                  self.parent.id: [self.open_worker(row) for row in rows]}),
+              mock.patch.object(worker_capacity, "stop_worker", side_effect=stop_worker)):
+            self.assertEqual(worker_capacity.stop(), 0)
+        self.assertEqual(most, 2)
+        self.assertIn(f"Stopped: {', '.join(row.name for row in rows)}.", self.sent[0][2])
+
+    def test_a_repeat_stop_sends_only_changed_reports_and_fails_only_on_new_faults(self) -> None:
+        opened = self.open_worker()
+        reason = "the stop did not prove that the worker stopped"
+        report = (str(self.parent.id), worker_capacity.SENDER, "\n".join([
+            HEADING, f"Not proved stopped: implementer: {reason}. Send it no work."]))
+        fault = (FAULTS_TO, worker_capacity.SENDER, "\n".join([
+            FAULT_HEADING, f"capacity-unit: implementer: not proved stopped: {reason}"]))
+        self.assertEqual(self.stop([opened], opened, opened, opened), 1)
+        self.assertEqual(self.sent, [report, fault])
+        self.assertEqual(self.stop([opened], opened, opened, opened, repeat=True), 0)
+        self.assertEqual(self.sent, [report, fault])
+        stopped = worker_panes.StoppedWorker(self.codex, "p1", "t1")
+        self.assertEqual(self.stop([opened], opened, stopped, repeat=True), 0)
+        self.assertEqual(self.sent[2:], [(str(self.parent.id), worker_capacity.SENDER, "\n".join([
+            HEADING, "Stopped: implementer.",
+            "Passes ended as canceled: implementer. Continue that work yourself from the worktree."]))])
+        self.sent.clear()
+        self.assertEqual(self.stop([opened], opened, opened, opened), 1)
+        self.assertEqual(self.sent, [report, fault])
 
     def test_mode_ends_after_one_stop_while_the_other_waits_for_its_lock(self) -> None:
         _ = self.second_parent()
@@ -712,7 +761,9 @@ class WorkerCapacityTests(StaffTestCase):
     def test_main_accepts_only_stop(self) -> None:
         self.assertEqual(worker_capacity.main([]), 2)
         self.assertEqual(worker_capacity.main(["start"]), 2)
+        self.assertEqual(worker_capacity.main(["stop", "--force"]), 2)
         self.assertEqual(worker_capacity.main(["stop"]), 0)
+        self.assertEqual(worker_capacity.main(["stop", "--repeat"]), 0)
 
 
 class CanceledWorkerAssignmentTests(unittest.TestCase):
