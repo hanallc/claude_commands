@@ -135,6 +135,7 @@ class PaneResultAttempt(TypedDict):
 
 class RunRecord(CommandRunRecord, TypedDict, total=False):
     worker_result_attempt: PaneResultAttempt
+    result_delivery_terminal: str
     pane_submit_failure_counted: Literal[True]
     push_alert_delivery: str
     push_alert_missing_director_reported: Literal[True]
@@ -2289,20 +2290,24 @@ class UncertainResultDelivery:
     reason: str
 
 
+@dataclass(frozen=True)
+class ConfirmedWorkerResults:
+    assignment: ResultSubmissionPass
+    receipts: tuple[WorkerResultReceipt, ...]
+
+
 def restore_result_evidence(
-    run: Path, pane: worker_panes.OpenWorker | worker_panes.ClosedWorker | worker_panes.StoppedWorker,
-    passed: dict[str, object], membership: staff.StaffSnapshot,
-) -> WorkerResultReceipt | UncertainResultDelivery | NoCurrentResultDelivery:
-    """Read current result evidence while restore holds the worker lock."""
-    from scripts.herdr import herdr, herdr_types, worker_panes
+    run: Path, worker: staff.StaffRow, passed: dict[str, object], membership: staff.StaffSnapshot,
+) -> ConfirmedWorkerResults | UncertainResultDelivery | NoCurrentResultDelivery:
+    """Verify result inputs in the worker conversation for the current pass."""
+    from scripts.herdr import herdr_types
     from scripts.message import send
 
     instance = passed.get("instance_id")
     if not isinstance(instance, str) or not instance or passed.get("status") not in ("active", "refused"):
         return NoCurrentResultDelivery.NONE
     current = result_submission_pass(passed)
-    worker = pane.row
-    confirmed: WorkerResultReceipt | NoCurrentResultDelivery = NoCurrentResultDelivery.NONE
+    confirmed: list[WorkerResultReceipt] = []
     for path, record in _worker_run_objects(run / DETACHED_RUNS_DIR, worker.id):
         receipt = read_worker_result_receipt(record)
         if (record.get("staff_id") != worker.id and _record_owner(path) != worker.id
@@ -2340,21 +2345,14 @@ def restore_result_evidence(
             if (isinstance(current, ResultSubmissionPass) and isinstance(saved_pass, ResultSubmissionPass)
                     and saved_pass.instance == instance and saved_pass != current):
                 continue
-        has_pane = isinstance(pane, (worker_panes.OpenWorker, worker_panes.StoppedWorker))
         if (isinstance(receipt, WorkerResultReceipt) and saved_pass == current
                 and path.name == f"{record['run_id']}.json" and receipt.identifies(record, worker, run)
-                and delivery.startswith("sent: worker ") and delivery.endswith(f" at {receipt.pane}")):
+                and delivery.startswith("sent: worker ") and delivery.endswith(f" at {receipt.pane}")
+                and record.get("result_delivery_terminal", receipt.terminal) == receipt.terminal):
             try:
-                # Restore verifies the current pane independently of the saved result.
-                replacement = (has_pane and receipt.pane != pane.pane
-                               and (receipt.park_acceptance is ParkedAssignmentAcceptance.UNRECORDED
-                                    or isinstance(pane, worker_panes.StoppedWorker)
-                                    or pane.status in (herdr.AgentStatus.WORKING, herdr.AgentStatus.RUNNING)))
-                same_input = send.worker_result_input_matches(worker, membership, receipt.run_id,
-                                                              receipt.cursor, receipt.input_digest)
-                if same_input and (not has_pane or replacement
-                                   or (receipt.pane, receipt.terminal) == (pane.pane, pane.terminal)):
-                    confirmed = receipt
+                if send.worker_result_input_matches(worker, membership, receipt.run_id, receipt.cursor,
+                                                    receipt.input_digest):
+                    confirmed.append(receipt)
                     continue
             except (OSError, ValueError, subprocess.SubprocessError, herdr_types.HerdrFailure):
                 pass
@@ -2362,7 +2360,9 @@ def restore_result_evidence(
         if (claims_input or ownership is ResultPassOwnership.UNKNOWN and (
                 _worker_result_pending(delivery) or not delivery and record.get("completion_pending"))):
             return uncertain
-    return confirmed
+    if isinstance(current, ResultSubmissionPass) and confirmed:
+        return ConfirmedWorkerResults(current, tuple(confirmed))
+    return NoCurrentResultDelivery.NONE
 
 
 def worker_results(runs: Path, worker: staff.StaffRow, *, since: float, pane_dispatch_id: str = "",
@@ -3654,6 +3654,8 @@ def _save_delivery(path: Path, delivery: str, *, if_current: str | None = None, 
             record["completion_pending"] = True
         if isinstance(worker_result_receipt, WorkerResultReceipt):
             record["worker_result_receipt"] = worker_result_receipt.to_json()
+            # Keep the delivery terminal for receipt checks after the current pane changes.
+            record["result_delivery_terminal"] = worker_result_receipt.terminal
         if (delivery not in (COVERED_BY_DONE, OTHER_PASS_DELIVERY)
                 and not _worker_result_pending(delivery) and "delivered_at" not in record):
             record["delivered_at"] = time.time()

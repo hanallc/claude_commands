@@ -3165,6 +3165,44 @@ class ResumeUnansweredResult:
         return BusyPass(self.assignment.instance)
 
 
+@dataclass(frozen=True)
+class ResumePromptBoundary:
+    """Identify the transcript prefix before the resume prompt."""
+
+    source: Path
+    cursor: TranscriptCursor
+
+    def confirms(self, text: str) -> bool:
+        expected = "user:\n" + script_prompt(text).rstrip()
+        records = worker_admission.transcript_records(
+            self.source, boundary=worker_admission.TranscriptRecordBoundary.COMPLETE_LINES)
+        after_boundary = False
+        for entry, cursor in worker_panes.transcript_record_cursors(records, self.cursor.stream):
+            if isinstance(entry, worker_admission.TornTranscriptRecord):
+                return False
+            if after_boundary and worker_admission.transcript_entry(entry, set()).rstrip() == expected:
+                return True
+            if cursor == self.cursor:
+                after_boundary = True
+        return False
+
+
+def _resume_prompt_boundary(row: staff.StaffRow) -> ResumePromptBoundary | NoTranscriptTurn:
+    backend = staff.backend(row)
+    if isinstance(backend, staff.BackendUnavailable):
+        return NoTranscriptTurn.UNRECORDED
+    source = worker_admission.transcript_source(row, backend)
+    stream = transcript_stream(row, source)
+    records = worker_admission.transcript_records(
+        source, boundary=worker_admission.TranscriptRecordBoundary.COMPLETE_LINES)
+    last: TranscriptCursor | NoTranscriptTurn = NoTranscriptTurn.UNRECORDED
+    for entry, cursor in worker_panes.transcript_record_cursors(records, stream):
+        if isinstance(entry, worker_admission.TornTranscriptRecord):
+            return NoTranscriptTurn.UNRECORDED
+        last = cursor
+    return ResumePromptBoundary(source, last) if isinstance(last, TranscriptCursor) else last
+
+
 def _resume_launcher(opened: worker_panes.OpenWorker, resume: WorkerResume | ResumeUnansweredResult, *,
                      on_submission: Callable[[], object] | NoLaunchCleanup = NO_LAUNCH_CLEANUP
                      ) -> Literal[ExitCode.OK] | DispatchEvidenceUnknown:
@@ -3199,8 +3237,20 @@ def _resume_launcher(opened: worker_panes.OpenWorker, resume: WorkerResume | Res
     submit = (client.prompt if isinstance(on_submission, NoLaunchCleanup) else
               partial(client.prompt, on_submission=on_submission))
     if isinstance(resume, ResumeUnansweredResult):
-        submit(pane_id, text, target=str(recipient.current_session),
-               proof=herdr.SubmitStarts(int(herdr.PROGRAM_TIMEOUT_SECONDS * 1000)))
+        boundary: ResumePromptBoundary | NoTranscriptTurn = NoTranscriptTurn.UNRECORDED
+        with suppress(OSError, ValueError, subprocess.SubprocessError):
+            boundary = _resume_prompt_boundary(row)
+        try:
+            submit(pane_id, text, target=str(recipient.current_session),
+                   proof=herdr.SubmitStarts(int(herdr.PROGRAM_TIMEOUT_SECONDS * 1000)))
+        except (herdr_types.HerdrFailure, subprocess.TimeoutExpired) as error:
+            if (isinstance(error, subprocess.TimeoutExpired)
+                    or error.code in ("agent_prompt_stalled", "timeout")
+                    or isinstance(error.__cause__, subprocess.TimeoutExpired)):
+                with suppress(OSError, ValueError, subprocess.SubprocessError):
+                    if isinstance(boundary, ResumePromptBoundary) and boundary.confirms(text):
+                        return ExitCode.OK
+            raise
     else:
         submit(pane_id, text, target=str(recipient.current_session))
     return ExitCode.OK
@@ -3488,9 +3538,9 @@ def _accepted_assignment(row: staff.StaffRow, passed: dict[str, object]) -> bool
 
 
 def _accepted_result_assignment(row: staff.StaffRow, passed: dict[str, object],
-                                evidence: detached_runs.WorkerResultReceipt) -> bool:
-    return (evidence.park_acceptance is detached_runs.ParkedAssignmentAcceptance.VERIFIED
-            or _accepted_assignment(row, passed))
+                                evidence: detached_runs.ConfirmedWorkerResults) -> bool:
+    return (any(receipt.park_acceptance is detached_runs.ParkedAssignmentAcceptance.VERIFIED
+                for receipt in evidence.receipts) or _accepted_assignment(row, passed))
 
 
 def clear_result_park(row: staff.StaffRow, park: worker_panes.ParkWaitingPass) -> bool:
@@ -3636,18 +3686,18 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
                         _require_review_delivery(current_holder, current, run, passed)
                         if isinstance(state, worker_panes.OpenWorker):
                             _require_running_review(current_holder, _client(), state)
-                    evidence = detached_runs.restore_result_evidence(run, state, passed, current_record)
+                    evidence = detached_runs.restore_result_evidence(run, state.row, passed, current_record)
                     if isinstance(evidence, detached_runs.UncertainResultDelivery):
                         failed(state.row, evidence.reason, action=RestoreFailureAction.INSPECT_WORKER)
                         continue
-                    if (isinstance(evidence, detached_runs.WorkerResultReceipt)
+                    if (isinstance(evidence, detached_runs.ConfirmedWorkerResults)
                             and not _accepted_result_assignment(state.row, passed, evidence)):
                         failed(state.row, "The result receipt does not prove assignment acceptance",
                                notice=f"anomaly: {name}: the result receipt does not prove assignment acceptance")
                         continue
                     # A result delivery can reopen the pane before restore checks the transcript.
                     recover_first = (parked or passed.get("status") == "canceled" or state.row.id in reaped_panes
-                                     or isinstance(evidence, detached_runs.WorkerResultReceipt))
+                                     or isinstance(evidence, detached_runs.ConfirmedWorkerResults))
                     plan = None if recover_first else _resume_needed(state, (run, *held_runs), current_record)
                     recovery = CompletionRecovery.NO_PENDING_NOTICE
                     if recover_first or plan is None:
@@ -3661,7 +3711,7 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
                     if recovery is CompletionRecovery.WAITING_ON_REAP:
                         failed(state.row, recovery.value, notice=f"{name}: {recovery.value}")
                         continue
-                    if parked or state.row.id in reaped_panes or isinstance(evidence, detached_runs.WorkerResultReceipt):
+                    if parked or state.row.id in reaped_panes or isinstance(evidence, detached_runs.ConfirmedWorkerResults):
                         fresh = read_locked_pane(current, current_holder, current_record, observed_rows)
                         if not isinstance(fresh, (worker_panes.OpenWorker, worker_panes.StoppedWorker,
                                                   worker_panes.ClosedWorker)):
@@ -3670,17 +3720,16 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
                             continue
                         state = fresh
                     result_park = None
-                    if isinstance(evidence, detached_runs.WorkerResultReceipt):
+                    if isinstance(evidence, detached_runs.ConfirmedWorkerResults):
                         if recovery is CompletionRecovery.PENDING_CLOSE:
                             failed(state.row, recovery.value, notice=f"{name}: {recovery.value}")
                             continue
                         passed = worker_panes.worker_pass(current, run, record=current_record)
-                        fresh_evidence = detached_runs.restore_result_evidence(run, state, passed, current_record)
+                        fresh_evidence = detached_runs.restore_result_evidence(run, state.row, passed, current_record)
                         if isinstance(fresh_evidence, detached_runs.UncertainResultDelivery):
                             failed(state.row, fresh_evidence.reason, action=RestoreFailureAction.INSPECT_WORKER)
                             continue
-                        if (fresh_evidence != evidence or not isinstance(evidence.assignment, detached_runs.ResultSubmissionPass)
-                                or not _accepted_result_assignment(state.row, passed, evidence)):
+                        if fresh_evidence != evidence or not _accepted_result_assignment(state.row, passed, evidence):
                             failed(state.row, "The result or assignment evidence changed during restore")
                             continue
                         if recovery is CompletionRecovery.WAITING_ON_RUNS:
@@ -3689,7 +3738,7 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
                                                        run=run, require_transcript=True)
                             if not (isinstance(waiting, DispatchWaitingForRuns) and waiting.has_live_run
                                     and isinstance(waiting.reply, DispatchAwaitingReply)
-                                    and evidence.run_id in waiting.reply.runs):
+                                    and any(receipt.run_id in waiting.reply.runs for receipt in evidence.receipts)):
                                 failed(state.row, recovery.value, notice=f"{name}: {recovery.value}")
                                 continue
                         if progress_history.parked_worker_pass(passed):
@@ -3703,9 +3752,7 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
                                 if isinstance(report, RestoreReport):
                                     report.restored.add(state.row.id)
                                 continue
-                            if (not state.status.idle
-                                    or evidence.park_acceptance is detached_runs.ParkedAssignmentAcceptance.VERIFIED
-                                    and not _accepted_assignment(state.row, passed)):
+                            if not state.status.idle:
                                 failed(state.row, "The result arrived", action=RestoreFailureAction.INSPECT_WORKER)
                                 continue
                         plan = ResumeUnansweredResult(evidence.assignment)
@@ -3789,7 +3836,7 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
                         continue
                     if (workers_held and not isinstance(state, worker_panes.OpenWorker)
                             and isinstance(staff.backend(state.row), staff.CodexBackend)):
-                        if isinstance(evidence, detached_runs.WorkerResultReceipt) or (
+                        if isinstance(evidence, detached_runs.ConfirmedWorkerResults) or (
                                 isinstance(plan, WorkerResume) and plan.detached):
                             failed(state.row, "No-worker mode keeps this worker stopped",
                                    notice=f"{name}: not resumed: no-worker mode")
