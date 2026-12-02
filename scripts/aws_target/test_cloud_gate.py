@@ -5323,10 +5323,10 @@ class GateDispatchJournalTests(unittest.TestCase):
 
     def test_reboot_recovers_controller_from_the_attempt_folder(self) -> None:
         run_slice = 'builds-detached-fixture.slice'
-        cgroup = Path('/builds.slice/builds-detached.slice') / run_slice / 'fixture.scope'
+        cgroup = Path('/builds.slice/builds-detached.slice') / run_slice / 'detached-other-fixture.scope'
         invocation = 'b' * 32
         for started, live, boundary in (
-            (True, False, 'unmarked'), (False, False, 'unmarked'), (True, True, 'unmarked'),
+            (True, False, 'private'), (False, False, 'private'), (True, True, 'private'),
             (True, False, 'direct test'), (True, False, 'module test'), (True, False, 'real gate'),
         ):
             with (self.subTest(started=started, live=live, boundary=boundary),
@@ -5342,7 +5342,10 @@ class GateDispatchJournalTests(unittest.TestCase):
                 })))
                 _ = os.environ.pop(GATE_CONTROLLER_REGISTRY_ENV, None)
                 registry_root = runtime
-                if boundary == 'direct test':
+                if boundary == 'private':
+                    registry_root = root / 'private'
+                    os.environ.update(testing_folders.gate_controller_test_environment(registry_root))
+                elif boundary == 'direct test':
                     registry_root = root / 'test-runs/r'
                     registry_root.mkdir(parents=True)
                     with (mock.patch.object(testing_folders, 'test_run_folder', return_value=nullcontext(registry_root)),
@@ -5361,8 +5364,11 @@ class GateDispatchJournalTests(unittest.TestCase):
                     working_folder.mkdir(parents=True)
                     os.environ[testing_folders.RUN_FOLDER_ENV] = str(working_folder)
                     _ = fixture.enter_context(chdir(checkout))
-                with mock.patch('scripts.lib.process_stop._cgroup_path', return_value=cgroup):
-                    controller = process_stop.GateController.register(unit, 10, folder)
+                if boundary == 'real gate':
+                    controller = self.register_real_gate_fixture(folder, cgroup)
+                else:
+                    with mock.patch('scripts.lib.process_stop._cgroup_path', return_value=cgroup):
+                        controller = process_stop.GateController.register(unit, 10, folder)
                 self.assertEqual(controller.record.parent, folder)
                 self.assertFalse(controller.record.is_symlink())
                 if registry_root != runtime:
@@ -5405,6 +5411,33 @@ class GateDispatchJournalTests(unittest.TestCase):
                         self.assertEqual(settle(), 'no launch')
                         systemctl.assert_called_once()
                     self.assertEqual(systemctl.call_args_list[0].args[0][-1], unit)
+
+    def register_real_gate_fixture(self, folder: Path, cgroup: Path) -> process_stop.GateController:
+        # The supervisor inherits the caller's cgroup. The gate enters the detached command scope.
+        probe = """import os, sys
+from pathlib import Path
+from unittest.mock import patch
+
+source, folder, cgroup = sys.argv[1:]
+sys.path.insert(0, source)
+from scripts.lib import process_stop
+from scripts.lib.python_startup import sitecustomize
+
+folder = Path(folder)
+with patch.object(os, "getppid", return_value=1):
+    with patch.object(sitecustomize, "_cgroup", return_value="/user.slice/session-1.scope"):
+        assert not sitecustomize.within_test_limit(), "the supervisor is in a test scope"
+    with (patch.object(sitecustomize, "_cgroup", return_value=cgroup),
+          patch.object(process_stop, "_cgroup_path", return_value=Path(cgroup))):
+        assert not sitecustomize.within_test_limit(), "the gate is in a test scope"
+        print(process_stop.GateController.register("cloud-gate-" + folder.name, 10, folder).record)
+"""
+        source = Path(__file__).resolve().parents[2]
+        result = subprocess.run([sys.executable, '-IBS', '-c', probe, str(source), str(folder), str(cgroup)],
+                                capture_output=True, text=True, check=False, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.stderr, '')
+        return process_stop.GateController.read(Path(result.stdout.strip()))
 
     def test_reconcile_recovers_a_dead_callers_controller_without_a_booking(self) -> None:
         invocation = 'b' * 32

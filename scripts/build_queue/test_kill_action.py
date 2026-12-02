@@ -1777,13 +1777,16 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
                   patch.object(process_stop, "read_user_unit", side_effect=AssertionError("The client died"))):
                 return int(not cloud_gate.submit_attempt_cleanup(folder, self.root, client))
 
-        environment = {**os.environ, "CONF_DIR": str(self.root), "XDG_RUNTIME_DIR": str(self.root),
+        runtime = self.root / "runtime"
+        runtime.mkdir()
+        environment = {**os.environ, "CONF_DIR": str(self.root), "XDG_RUNTIME_DIR": str(runtime),
                        **gate_controller_test_environment(self.root),
                        process_stop.DETACHED_SLICE_ENV: run_slice["unit"],
                        "AWS_TARGET_CONFIG": str(self.root / "aws_target.conf")}
         child = forked_main(abandoned_submission, (), environment, self.root, timeout=TEST_HANG_GUARD_SECS)
         self.assertEqual(child.returncode, 73, child.stderr)
         index, = (self.root / GATE_CONTROLLER_REGISTRY_DIR / run_slice["unit"]).glob("*.controller")
+        self.assertEqual(list(runtime.iterdir()), [])
         record = process_stop.GateController.read(index).record
         self.assertEqual(record.with_suffix(".started").read_text().strip(), invocation)
 
@@ -1812,6 +1815,7 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
             self.finish_run(target)
             result = self.resume()
 
+        self.assertEqual(list(runtime.iterdir()), [])
         self.assertEqual(result["stop"], kill_action.StopState.STOPPED if receipt else kill_action.StopState.UNCONFIRMED)
         self.assertNotIn("reason", result)
         if receipt:

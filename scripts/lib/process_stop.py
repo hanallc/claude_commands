@@ -20,6 +20,7 @@ from uuid import uuid4
 
 from scripts.lib import atomic_file, cancellation, file_lock, process_start
 from scripts.lib.gate_state_paths import GATE_CONTROLLER_REGISTRY_DIR, GATE_CONTROLLER_REGISTRY_ENV
+from scripts.lib.python_startup.sitecustomize import within_test_limit
 
 
 PROC = Path("/proc")
@@ -272,6 +273,8 @@ class GateController:
         folder = folder.resolve()
         slice_name = os.environ.get(DETACHED_SLICE_ENV, "")
         if slice_name:
+            if not os.environ.get(GATE_CONTROLLER_REGISTRY_ENV) and within_test_limit():
+                raise GateControllerRegistrationFailed(f"{unit}: {GATE_CONTROLLER_REGISTRY_ENV} is required in a test scope")
             if not any(parent.name == slice_name and _is_run_slice_path(parent)
                        for parent in _cgroup_path(os.getpid()).parents):
                 raise GateControllerStopFailed(f"{unit}: the caller is outside its run slice")
@@ -359,7 +362,7 @@ class GateController:
             with registration:
                 try:
                     controller = cls.register(unit, timeout, folder)
-                except GateControllerStopFailed:
+                except (GateControllerRegistrationFailed, GateControllerStopFailed):
                     raise
                 except OSError as error:
                     raise GateControllerRegistrationFailed(f"{unit}: {error}") from error

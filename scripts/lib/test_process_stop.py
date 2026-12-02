@@ -15,7 +15,7 @@ import unittest
 from unittest.mock import ANY, MagicMock, patch
 
 from scripts.lib import file_lock, process_stop
-from scripts.lib.gate_state_paths import GATE_CONTROLLER_REGISTRY_DIR
+from scripts.lib.gate_state_paths import GATE_CONTROLLER_REGISTRY_DIR, GATE_CONTROLLER_REGISTRY_ENV
 from scripts.lib.testing_folders import gate_controller_test_environment
 
 
@@ -57,6 +57,44 @@ class StopFixture:
 
 @unittest.skipUnless(process_stop.supported(), "pidfd stop needs Linux")
 class ProcessStopTests(unittest.TestCase):
+    def test_test_scope_child_requires_a_private_gate_controller_registry(self) -> None:
+        root = Path(self.enterContext(TemporaryDirectory()))
+        runtime = root / "runtime"
+        runtime.mkdir()
+        folder = root / "attempt"
+        folder.mkdir()
+        slice_name = "builds-detached-fixture.slice"
+        scope = f"claude-direct-test-{'a' * 32}.scope"
+        cgroup = f"/builds.slice/builds-detached.slice/{slice_name}/{scope}"
+        probe = """import sys
+from pathlib import Path
+from subprocess import CompletedProcess
+from unittest.mock import patch
+
+from scripts.lib import process_stop
+from scripts.lib.python_startup import sitecustomize
+
+folder, cgroup, unit = sys.argv[1:]
+with (patch.object(sitecustomize, "_cgroup", return_value=cgroup),
+      patch.object(process_stop, "_cgroup_path", return_value=Path(cgroup)),
+      patch("subprocess.run", return_value=CompletedProcess([], 0, "t 1000000\\ni 9\\n", ""))):
+    try:
+        process_stop.GateController.register(unit, 10, Path(folder))
+    except process_stop.GateControllerRegistrationFailed as error:
+        sys.exit(str(error))
+"""
+        environment = {key: value for key, value in os.environ.items() if key != GATE_CONTROLLER_REGISTRY_ENV}
+        environment.update({"XDG_RUNTIME_DIR": str(runtime), process_stop.DETACHED_SLICE_ENV: slice_name})
+        checkout = Path(__file__).resolve().parents[2]
+        result = subprocess.run([str(checkout / "scripts/lib/py"), "-B", "-c", probe,
+                                 str(folder), cgroup, CONTROLLER_UNIT], cwd=checkout, env=environment,
+                                capture_output=True, text=True, check=False, timeout=10)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(result.stderr,
+                         f"{CONTROLLER_UNIT}: {GATE_CONTROLLER_REGISTRY_ENV} is required in a test scope\n")
+        self.assertEqual(list(runtime.iterdir()), [])
+        self.assertEqual(list(folder.iterdir()), [])
+
     def test_publish_run_slice_removes_a_lock_opened_after_prune(self) -> None:
         with TemporaryDirectory() as folder:
             record = Path(folder) / "pruned.json"
