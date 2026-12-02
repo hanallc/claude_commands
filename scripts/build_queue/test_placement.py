@@ -2822,6 +2822,49 @@ class PlacementTests(unittest.TestCase):
                         self.assertEqual(recipient, f"session:{head.identity.session_id}")
                         self.assertIn("has not asked the queue since", message)
 
+    def test_a_service_reload_does_not_restart_the_silent_time_of_a_stopped_client(self) -> None:
+        # The head's client asks at 0 and then stops. Times are in estimate refresh times (List 1188).
+        # After a reload, the service counts from the head's estimate, but gives each client one refresh time to ask.
+        cases = (("no reload", (), 0.0, 2.0), ("one reload in the middle", (0.5,), 0.0, 2.0),
+                 ("two reloads 20 minutes apart", (1.5, 3.5), 0.0, 2.5),
+                 ("an old estimate and a reload", (0.5,), -10.0, 1.5))
+        for name, reloads, estimate, start in cases:
+            with self.subTest(name), PlacementFixture() as fixture, \
+                    mock.patch.object(alert_switch, "allowed", return_value=True):
+                refresh = records.read_memory_config().policy.timing.estimate_refresh_seconds
+                begin = fixture.clock.now()
+                fixture.free(60 * GIB)
+                write_pressure_reading(fixture.root / "pressure")
+                running = fixture.request(since=begin - 120, need=40 * GIB)
+                self.assertIsInstance(fixture.server.handle_request(running)[-1], wire.Admitted)
+                head = placement_request(fixture, since=begin - 60)
+                profile = fixture.request(need=30 * GIB).profile  # beside the running step, only the row behind fits
+                assert isinstance(profile, records.StepProfile)
+                head = replace(head, profile=replace(profile, estimated_at=begin + estimate * refresh),
+                               constraints=replace(head.constraints, candidates=(local_candidate(fixture),)))
+                behind = fixture.request(since=begin - 10, need=GIB)
+                self.assertIsInstance(fixture.server.handle_request(head)[-1], wire.PlacementWait)
+
+                def behind_starts_at(at: float) -> bool:
+                    for reload in reloads:
+                        if fixture.clock.now() < begin + reload * refresh <= begin + at:
+                            fixture.clock.advance(begin + reload * refresh - fixture.clock.now())
+                            fixture.restart()
+                    fixture.clock.advance(begin + at - fixture.clock.now())
+                    with mock.patch.object(fixture.server.no_client_alert_send, "send", return_value=True):
+                        _ = fixture.server.handle_request(replace(behind, profile=replace(
+                            behind.profile, estimated_at=fixture.clock.now())))
+                        _ = fixture.run_pass()
+                        _ = fixture.run_pass()
+                        for thread in threading.enumerate():
+                            if thread.name == "admission-no-client-alert":
+                                thread.join(TEST_HANG_GUARD_SECS)
+                    return behind.episode in fixture.server.reservations
+
+                self.assertFalse(behind_starts_at(start * refresh - 1))
+                self.assertTrue(behind_starts_at(start * refresh))
+                self.assertIn(head.episode, fixture.server.waiters)
+
     def test_a_head_keeps_its_local_place_while_a_mac_start_is_pending(self) -> None:
         hold_seconds = 600
         for ending in ("busy before authorization", "busy after authorization", "busy with stale local evidence",

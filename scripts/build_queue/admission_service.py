@@ -2941,7 +2941,7 @@ class AdmissionServer:
         self.placement_replacements: ReplayLedger = ReplayLedger({})
         self.placement_requests: dict[str, wire.PlacementRequest] = {}
         self.placement_request_digests: dict[str, bytes] = {}
-        # When each waiting placement's client last asked; a request loaded at start counts from the start.
+        # When each waiting placement's client last asked in this load; _stopped_clients covers the loaded requests.
         self.placement_heard_at: dict[str, float] = {}
         self.heard_from_start: float = self.clock.now()
         self.input_event_count: int = 0
@@ -4615,12 +4615,16 @@ class AdmissionServer:
 
     def _stopped_clients(self, now: float, policy: records.AdmissionPolicy) -> dict[str, tuple[records.Waiter, float]]:
         """Name each waiting placement whose client stopped asking, with the time it last asked (List 1188)."""
-        limit = NO_CLIENT_REFRESH_TIMES * policy.timing.estimate_refresh_seconds
+        refresh = policy.timing.estimate_refresh_seconds
+        limit = NO_CLIENT_REFRESH_TIMES * refresh
+        # A placement not heard since this load counts from its estimate, a time its client surely asked, so a
+        # reload does not restart the silent time. Each client still gets one refresh time to ask after the load.
+        loaded = self.heard_from_start - (NO_CLIENT_REFRESH_TIMES - 1) * refresh
         stopped: dict[str, tuple[records.Waiter, float]] = {}
         for episode, waiting in self.waiters.items():
             if episode not in self.placement_requests:
                 continue
-            heard_at = self.placement_heard_at.get(episode, self.heard_from_start)
+            heard_at = self.placement_heard_at.get(episode, max(waiting.row.get("estimated_at", loaded), loaded))
             if now - heard_at >= limit:
                 stopped[records.waiter_owner(waiting.row)] = (waiting.row, heard_at)
         return stopped
