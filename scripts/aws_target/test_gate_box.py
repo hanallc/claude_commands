@@ -1189,12 +1189,10 @@ class GateResourcesTests(unittest.TestCase):
         statements = [row for row in everything if 'Fn::If' not in row]
         by_action = {str(row['Action']): row for row in statements}
         self.assertEqual(properties['Users'], [{'Ref': 'ScalerUser'}])
-        terminate = by_action[str(['ec2:TerminateInstances'])]
+        # Reading the console of a gate box uses the same tag scope as ending it.
+        terminate = by_action[str(['ec2:TerminateInstances', 'ec2:GetConsoleOutput'])]
         self.assertEqual(ledger.mapping(ledger.mapping(terminate['Condition'])['StringEquals']), {
             'ec2:ResourceTag/GateDeployment': {'Ref': 'DeploymentId'}, 'ec2:ResourceTag/Workload': 'cloud-claude-gate'})
-        console = by_action[str(['ec2:GetConsoleOutput'])]
-        self.assertEqual(console['Resource'], terminate['Resource'])
-        self.assertEqual(console['Condition'], terminate['Condition'])
         role = by_action[str(['iam:PassRole'])]
         self.assertEqual(role['Resource'], {'Fn::GetAtt': ['GateRole', 'Arn']})
         self.assertEqual(role['Condition'], {'StringEquals': {'iam:PassedToService': 'ec2.amazonaws.com'}})

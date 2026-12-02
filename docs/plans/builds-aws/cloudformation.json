@@ -894,23 +894,7 @@
             {
               "Effect": "Allow",
               "Action": [
-                "ec2:TerminateInstances"
-              ],
-              "Resource": {
-                "Fn::Sub": "arn:${AWS::Partition}:ec2:*:${AWS::AccountId}:instance/*"
-              },
-              "Condition": {
-                "StringEquals": {
-                  "ec2:ResourceTag/GateDeployment": {
-                    "Ref": "DeploymentId"
-                  },
-                  "ec2:ResourceTag/Workload": "cloud-claude-gate"
-                }
-              }
-            },
-            {
-              "Effect": "Allow",
-              "Action": [
+                "ec2:TerminateInstances",
                 "ec2:GetConsoleOutput"
               ],
               "Resource": {
