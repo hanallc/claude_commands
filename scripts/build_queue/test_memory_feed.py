@@ -1784,7 +1784,8 @@ process.stdout.write($("leftover-rows").innerHTML);
             _ = fixture.server.handle_request(ci)
             published = queue_snapshot.read_view_snapshot(fixture.state_dir)
             ordered, = published.reading.ordered
-            self.assertEqual(gate.waiter_order(ordered[1])[1], now - 30)
+            order_since, _, _ = gate.waiter_order(ordered[1])
+            self.assertEqual(order_since, now - 30)
             self.assertEqual(ordered[1]["since"], now)
 
         publish_fixture_view(self.root / "buildlog" / "admission", published.reading, published.written_at)
