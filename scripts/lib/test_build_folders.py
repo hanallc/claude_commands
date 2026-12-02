@@ -3026,6 +3026,67 @@ assert not loaded, loaded
                   folders.temporary_build_folder(folders.UniqueBuildFolder("probe-", folders.ExplicitBuildParent(inside)))):
                 pass
 
+    def test_fixture_with_the_live_root_may_use_a_folder_in_the_test_run_folder(self) -> None:
+        # A direct run on natedev keeps its run folder and TMPDIR under /build (List 431 direct-run fault, 12-01).
+        template = self.root / "template"
+        write_private_build_roots(template / "build_folders.conf", self.root / "live", host_name())
+        live = folders.build_root(settings=conf.read(template / "build_folders.conf"))
+        run = live / folders.TEST_RUNS_NAME / "r1"
+        temporary = run / "tmp" / "builds"
+        temporary.mkdir(parents=True)
+        def check() -> None:
+            with folders.temporary_build_folder(
+                    folders.UniqueBuildFolder("probe-", folders.ExplicitBuildParent(temporary))) as path:
+                self.assertTrue(path.is_dir())
+                self.assertTrue(path.is_relative_to(run))
+            self.assertFalse(path.exists())
+            with (self.assertRaisesRegex(folders.LiveBuildRootInTest, "private build root"),
+                  folders.temporary_build_folder(folders.UniqueBuildFolder("probe-", folders.ExplicitBuildParent(live)))):
+                pass
+
+        with (mock.patch.dict(os.environ, {"CONF_DIR": str(template)}),
+              mock.patch.object(folders, "_template_build_root", return_value=str(live))):
+            with self.subTest(marked="process"), folders.mark_test_run_folder(run):
+                check()
+            with (self.subTest(marked="environment"), mock.patch.object(folders, "_test_run_folder", None),
+                  mock.patch.dict(os.environ, {folders.TEST_RUN_FOLDER_ENV: str(run)})):
+                check()
+
+    def test_fixture_with_the_live_root_may_use_a_folder_in_the_gate_module_folder(self) -> None:
+        # A natedev queue run gives each module a TMPDIR beside the run folder, both under /build (List 431, 12-02).
+        template = self.root / "template"
+        write_private_build_roots(template / "build_folders.conf", self.root / "live", host_name())
+        live = folders.build_root(settings=conf.read(template / "build_folders.conf"))
+        run = live / folders.TEST_RUNS_NAME / "r1"
+        module = live / folders.TEST_RUNS_NAME / "t1" / "m0001"
+        run.mkdir(parents=True)
+        module.mkdir(parents=True)
+        inner = module / "fixture"
+        inner.mkdir()
+
+        def probe(parent: Path) -> AbstractContextManager[Path]:
+            return folders.temporary_build_folder(folders.UniqueBuildFolder("probe-", folders.ExplicitBuildParent(parent)))
+
+        with (mock.patch.dict(os.environ, {"CONF_DIR": str(template), folders.TEST_RUN_FOLDER_ENV: str(run),
+                                           folders.GATE_MODULE_FOLDER_ENV: str(module)}),
+              mock.patch.object(folders, "_test_run_folder", None),
+              mock.patch.object(folders, "_template_build_root", return_value=str(live))):
+            with self.subTest(path="in the module folder"):
+                with probe(module) as path:
+                    self.assertTrue(path.is_dir())
+                    self.assertTrue(path.is_relative_to(module))
+                self.assertFalse(path.exists())
+            with (self.subTest(path="outside both folders"),
+                  self.assertRaisesRegex(folders.LiveBuildRootInTest, "private build root"), probe(live)):
+                pass
+            # A fixture root in the module folder is not the module's live root, so it gets no exception.
+            with (self.subTest(path="module folder holds the fixture root"),
+                  mock.patch.dict(os.environ, {folders.TEST_RUN_FOLDER_ENV: str(inner / folders.TEST_RUNS_NAME / "r2")}),
+                  mock.patch.object(folders, "_template_build_root", return_value=str(inner)),
+                  mock.patch.object(folders, "_configured_build_root", return_value=(inner, str(inner))),
+                  self.assertRaisesRegex(folders.LiveBuildRootInTest, "private build root"), probe(inner)):
+                pass
+
     def test_private_fixture_build_root_that_holds_the_test_run_folder_is_used(self) -> None:
         private = self.root / "private" / "build"
         run = private / folders.TEST_RUNS_NAME / "r1"

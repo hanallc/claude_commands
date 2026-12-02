@@ -23,6 +23,7 @@ from scripts.lib.removal_bwrap_test_support import LINUX_CHECKOUT, RemovalSandbo
 from scripts.lint import sweep
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.lint.test_removal_bwrap import CANARY
+from scripts.worktree import finished_worktrees
 
 HOLD = """
 import os
@@ -152,7 +153,11 @@ class FinishedWorktreeTests(unittest.TestCase):
                     f"removal.mode={mode}\n")
         _ = write_config_fixture(self.config, "".join(settings))
         text = io.StringIO()
-        with redirect_stdout(text):
+        # A fixed process scan: on a busy machine a thread in exit can make the live scan unreadable.
+        scan = finished_worktrees.ProcessDirectoriesRead((self.base,))
+        with (mock.patch.object(finished_worktrees, "linux_process_directories", return_value=scan),
+              mock.patch.object(finished_worktrees, "mac_process_directories", return_value=scan),
+              redirect_stdout(text)):
             status = sweep.sweep_unused_folders(False, now=time.time(), lint_settings=conf.read("lint"))
         self.assertEqual(status, 0, text.getvalue())
         return text.getvalue()

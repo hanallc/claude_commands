@@ -220,3 +220,47 @@ class MakeWorktreeTests(unittest.TestCase):
                                  "~/.claude/docs/as-built/removal-by-hand.md specifies.",
                                  "3. Run one removal command per path."])
         self.assertCountEqual(commands, [f"git -C '{source}' worktree remove '{path}'" for path in paths])
+
+
+class ExitingThreadScanTests(unittest.TestCase):
+    """A thread with no cwd is skipped only when a second read of its stat proves it is in exit."""
+
+    def scan(self, stat: str | None, *, error: int = errno.ENOENT) -> object:
+        with tempfile.TemporaryDirectory() as directory:
+            proc = Path(directory)
+            normal = proc / "10/task/10"
+            normal.mkdir(parents=True)
+            (normal / "cwd").symlink_to(proc)
+            exiting = proc / "50/task/51"
+            exiting.mkdir(parents=True)
+            if stat is not None:
+                _ = (exiting / "stat").write_text(stat)
+            readlink = Path.readlink
+
+            def read_cwd(path: Path) -> Path:
+                if path == exiting / "cwd":
+                    raise OSError(error, os.strerror(error), str(path))
+                return readlink(path)
+
+            with patch.object(Path, "readlink", new=read_cwd):
+                return finished_worktrees.linux_process_directories(proc)
+
+    @staticmethod
+    def stat(state: str, flags: int) -> str:
+        return " ".join(["51 (exiting)", state, "1", "1", "1", "0", "-1", str(flags), *["0"] * 12, "51"])
+
+    def test_a_proved_exit_skips_the_thread(self) -> None:
+        for name, stat in (("gone", None), ("zombie", self.stat("Z", 0)), ("dead", self.stat("X", 0)),
+                           ("exiting flag", self.stat("R", finished_worktrees.PF_EXITING | 0x400040))):
+            with self.subTest(name):
+                reading = self.scan(stat)
+                self.assertIsInstance(reading, finished_worktrees.ProcessDirectoriesRead)
+                assert isinstance(reading, finished_worktrees.ProcessDirectoriesRead)
+                self.assertEqual(len(reading.paths), 1)
+
+    def test_no_proof_keeps_the_scan_unreadable(self) -> None:
+        for name, stat, error in (("live state", self.stat("R", 0x400040), errno.ENOENT),
+                                  ("unreadable stat", "51 (exiting) R", errno.ENOENT),
+                                  ("other error", self.stat("R", finished_worktrees.PF_EXITING), errno.EIO)):
+            with self.subTest(name):
+                self.assertIsInstance(self.scan(stat, error=error), finished_worktrees.ProcessDirectoriesUnreadable)

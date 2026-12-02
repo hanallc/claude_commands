@@ -809,7 +809,7 @@ def worker_fallback_run(parent: staff.StaffRow, *,
         fields = worker_lifecycle.read_json_object(Path(supplied) / recorder_state.STATE_FILENAME)
         if fields.get(unit_runs.OWNER_FIELD) == current.id:
             return Path(supplied)
-    return unit_runs.state_dir() / "staff" / "workers" / parent.id
+    return unit_runs.staff_run_folder(parent.id)
 
 
 def parent_run_roots() -> tuple[Path, ...]:
@@ -881,6 +881,11 @@ class PassRuns:
             raise ValueError(f"worker {row.name}: run is unknown")
         return self.with_primary(row, found[0])
 
+    def dispatches(self, row: staff.StaffRow) -> tuple[
+            progress_history.ActiveDispatch | progress_history.NoActiveDispatch | progress_history.ActiveDispatchUnavailable, ...]:
+        """Return the active pass state of the worker in each of its pass runs."""
+        return tuple(progress_history.active_dispatch(row.id, run, record=self._record, read=self._read) for run in self.of(row))
+
     def with_primary(self, row: staff.StaffRow, primary: Path) -> tuple[Path, ...]:
         """Return this primary run and every other run that has a pass for the worker."""
         return (primary, *(run for run in self._directories.by_worker.get(row.id, ())
@@ -901,11 +906,11 @@ def worker_run(member: staff.StaffRow, *,
     record = staff.local_snapshot() if isinstance(record, unit_runs.RunStaffAtUse) else record
     current = record.by_id(member.id)
     if current is None:
-        return unit_runs.state_dir() / "staff" / "workers" / member.id
+        return unit_runs.staff_run_folder(member.id)
     member = current
     parent = record.parent_of(member) if member.kind == "worker" else member
     if parent is None:
-        return unit_runs.state_dir() / "staff" / "workers" / member.id
+        return unit_runs.staff_run_folder(member.id)
     if scanned is None:
         scanned = parent_run_index(record)
     read = cache(run_state)
@@ -931,7 +936,7 @@ def _parent_runs(parent: staff.StaffRow, held: list[str], *, read: Callable[[Pat
             if not unit_runs.terminal_run(fields):
                 return ParentRuns(tuple(runs), directory)
     first = next((run for run in runs if not unit_runs.terminal_run(read(run))),
-                 unit_runs.state_dir() / "staff" / "workers" / parent.id)
+                 unit_runs.staff_run_folder(parent.id))
     return ParentRuns(tuple(runs), first)
 
 

@@ -35,8 +35,14 @@ from scripts.aws_target.aws_target import AwsCli, AwsUnavailable, control_lock, 
 from scripts.aws_target.config import SpendingSettings, gate_deployment, read_settings
 from scripts.aws_target.daily_limit import (COUNTED_IN_DAILY_LIMIT, OUTSIDE_DAILY_LIMIT, DailyLimitScope, OutsideDailyLimit,
                                            daily_limit_scope)
+from scripts.aws_target.hana_placement import HanaStepRefused, gpu_setup, read_execution_transport
 from scripts.aws_target.gate_pin import REGION_FLAG, REGION_PIN, UNPINNED, PinValue, Pinned, saved_pin
+from scripts.build_queue import admission_records, admission_wire, step_estimator
+from scripts.build_queue.admission_client import AdmissionHoldCheck
+from scripts.build_queue.queue_place import QueuePlace, QueuePlaceRefused, RepositoryProgramRow, queue_place
 from scripts.build_targets import target_config
+from scripts.build_targets.execution_transport import HanaGpuNextestTransport
+from scripts.buildlog import repository
 from scripts.lib import conf, process_stop
 from scripts.production import gate
 from scripts.production.gate_modules import GateRefused
@@ -408,7 +414,7 @@ def trial_environment() -> dict[str, str]:
 
 
 def preflight(source: Path, environment: Mapping[str, str], *, guest_only: bool = False) -> dict[str, str]:
-    """Check external tools before admission without building the Rust toolchain."""
+    """Check external tools and evaluate the Rust toolchain before admission, without building it."""
     timeout = conf.read_or_repository('aws_target').number('gpu_size_trial_preflight_timeout_s')
     tools: dict[str, str] = {}
     specifications = (
@@ -450,11 +456,22 @@ def preflight(source: Path, environment: Mapping[str, str], *, guest_only: bool 
                 _ = hardware_vulkan(payload)
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             raise ValueError(f'GPU trial preflight failed for {context}: {error}') from error
+    # A Rust release that the overlay lacks fails here, before the queue wait, and not in preparation.
+    try:
+        _ = checked([tools['nix'], 'eval', '--impure', '--raw', '--expr', toolchain_bindings(source) + 'in chosen.drvPath'],
+                    source, environment=environment, timeout=timeout, capture_stderr=True)
+    except subprocess.CalledProcessError as error:
+        stderr = cast(object, error.stderr)
+        lines = [line.strip() for line in (stderr if isinstance(stderr, str) else '').splitlines() if line.strip()]
+        raise ValueError('GPU trial preflight failed for the Nix toolchain: '
+                         + (lines[-1] if lines else f'exit {error.returncode}')) from error
+    except (OSError, subprocess.SubprocessError) as error:
+        raise ValueError(f'GPU trial preflight failed for the Nix toolchain: {error}') from error
     return tools
 
 
 def trial_root() -> Path:
-    return Path.home() / '.local/state/gpu-size-trial'
+    return step_estimator.gpu_trial_root()
 
 
 def host_trial_folder(folder: Path) -> Path:
@@ -662,6 +679,30 @@ def prepare(repo: Path, commit: str, folder: Path) -> None:
         prepare_locked(repo, commit, folder)
 
 
+@contextmanager
+def preparation_place(repo: Path, source: Path, hold: gate.BuildHoldWait) -> Generator[QueuePlace]:
+    """Hold the natedev place of the preparation: a build row of the trial repository, sized from earlier trials.
+
+    When this process holds a live Hana GPU claim, the queue service starts the step at once.
+    """
+    name = repository.repo_name(str(repo))
+    if name is None:
+        raise GateRefused(f'Cannot read the repository name of {repo}')
+    first = step_estimator.memory_config().program_first_peaks.get('test-affected')
+    if first is None:
+        raise GateRefused(f"{conf.path('build_admission')}: program_first_peak_gib.test-affected is missing or invalid")
+    # A Hana row reads the test-affected first need: the Cargo first need of 12 GiB makes the first
+    # trial wait for no cause. No full preparation is measured yet; its learned need replaces this one.
+    sizing = admission_records.HistoryPeakSizing(first, admission_records.FirstProgramPeak(first), 0.0)
+    try:
+        with queue_place('build', source, sizing=sizing, row=RepositoryProgramRow(name),
+                         before_check=AdmissionHoldCheck(hold.wait_until_free, hold.admits),
+                         trace_sampling=admission_wire.ProcessTreeTraceSampling()) as place:
+            yield place
+    except QueuePlaceRefused as error:
+        raise GateRefused(str(error)) from error
+
+
 def prepare_locked(repo: Path, commit: str, folder: Path,
                    mode: GpuSizeComparison | HanaGpuRequest = GPU_SIZE_COMPARISON) -> None:
     """Check external tools, then admit the local preparation worker."""
@@ -686,7 +727,7 @@ def prepare_locked(repo: Path, commit: str, folder: Path,
         write_json(folder / 'request.json', request)
         hold = gate.BuildHoldWait()
         hold.wait_until_free()
-        with gate.gate_reservation(repo, folder, hold, mode=gate.SuiteMode.TARGETED) as place:
+        with preparation_place(repo, source, hold) as place:
             hold.wait_until_free()
             command = [sys.executable, '-m', 'scripts.aws_target.gpu_size_trial', '--prepare-worker', str(folder)]
             with log.open('wb') as output:
@@ -786,6 +827,20 @@ def verify_hana_nextest(source: Path, version: str) -> None:
         raise ValueError('Cargo nextest does not match the Hana CI pin ' + pinned)
 
 
+def toolchain_bindings(source: Path) -> str:
+    """Open a Nix let block that binds `chosen`: the source's own toolchain output, else its rust-toolchain.toml release."""
+    return ('let host = builtins.getFlake "path:/etc/nixos"; '
+        + 'hana = builtins.getFlake ' + nix_string('path:' + str(source)) + '; '
+        + 'pkgs = import host.inputs.nixpkgs { system = "x86_64-linux"; overlays = [ '
+        # The host's own rust-overlay input moves with each flake update; lanzaboote's copy stays at its pin.
+        + 'host.inputs.rust-overlay.overlays.default ]; }; '
+        + 'fallback = if builtins.pathExists ' + nix_string(str(source / 'rust-toolchain.toml'))
+        + ' then pkgs.rust-bin.fromRustupToolchainFile (builtins.toPath '
+        + nix_string(str(source / 'rust-toolchain.toml')) + ') else pkgs.symlinkJoin { '
+        + 'name = "gpu-trial-toolchain"; paths = [ pkgs.rustc pkgs.cargo ]; }; '
+        + 'chosen = hana.packages.x86_64-linux.rust-toolchain or (hana.packages.x86_64-linux.toolchain or fallback); ')
+
+
 def nix_toolchain(folder: Path, source: Path, environment: Mapping[str, str], *, hana_nextest: bool = False) -> str:
     nextest = '''
         nextest = pkgs.runCommand "cargo-nextest-0.9.143" {
@@ -799,15 +854,7 @@ def nix_toolchain(folder: Path, source: Path, environment: Mapping[str, str], *,
         '';
     ''' if hana_nextest else ''
     paths = '[ nextest chosen ]' if hana_nextest else '[ chosen pkgs.cargo-nextest ]'
-    expression = ('let host = builtins.getFlake "path:/etc/nixos"; '
-        + 'hana = builtins.getFlake ' + nix_string('path:' + str(source)) + '; '
-        + 'pkgs = import host.inputs.nixpkgs { system = "x86_64-linux"; overlays = [ '
-        + 'host.inputs.lanzaboote.inputs.rust-overlay.overlays.default ]; }; '
-        + 'fallback = if builtins.pathExists ' + nix_string(str(source / 'rust-toolchain.toml'))
-        + ' then pkgs.rust-bin.fromRustupToolchainFile (builtins.toPath '
-        + nix_string(str(source / 'rust-toolchain.toml')) + ') else pkgs.symlinkJoin { '
-        + 'name = "gpu-trial-toolchain"; paths = [ pkgs.rustc pkgs.cargo ]; }; '
-        + 'chosen = hana.packages.x86_64-linux.rust-toolchain or (hana.packages.x86_64-linux.toolchain or fallback); '
+    expression = (toolchain_bindings(source)
         + nextest + 'in pkgs.symlinkJoin { name = "gpu-trial-toolchain-with-nextest"; paths = ' + paths + '; }')
     toolchain = checked([environment.get('GPU_TRIAL_NIX', 'nix'), 'build', '--impure', '--out-link', str(folder / 'toolchain-profile'),
                          '--print-out-paths', '--expr', expression], folder,
@@ -1633,10 +1680,12 @@ class GpuTrialWorker:
             used += vcpus
         return max(Decimal(0), quota - used)
 
-    def require_no_open_booking(self, *, current_attempt: str = '') -> None:
-        if any(row.attempt != current_attempt and ledger.gate_is_open(row)
+    def require_no_open_gpu_trial(self, *, current_attempt: str = '') -> None:
+        # The Hana GPU queue slot limits concurrent runs. available_gpu_vcpus reads the GPU Spot quota.
+        if any(isinstance(row.trial, ledger.GateTrialBudget)
+               and row.attempt != current_attempt and ledger.gate_is_open(row)
                for row in self.gates.book.read_snapshot().gate_reservations):
-            raise ValueError('An earlier AWS gate booking remains open. Complete cleanup for that run, then retry.')
+            raise ValueError('An earlier GPU trial booking remains open. Complete cleanup for that run, then retry.')
 
     def select_nextest_offer(self, deployment: dict[str, object], prices: dict[str, Decimal], *,
                              lifetime_minutes: int, root_gib: int, extra_allowance: Decimal, request: HanaGpuRequest,
@@ -1890,7 +1939,7 @@ class GpuTrialWorker:
                 raise ValueError('The trial already has bookings; resume its original trial folder')
             root_gib = cloud_gate.settings().whole('gpu_size_trial_root_gib')
             if isinstance(mode, HanaGpuRequest):
-                self.require_no_open_booking()
+                self.require_no_open_gpu_trial()
                 limits = hana_nextest_limits(mode)
                 prices = {size: cap for size, cap in limits.spot_max_usd_per_hour.items() if size in allowed_types}
                 if not prices:
@@ -2050,7 +2099,7 @@ class GpuTrialWorker:
                         raise ValueError('The selected Hana GPU offer no longer fits the available Spot quota')
                     if isinstance(self.price_zone(regional, size, maximum, (subnet,)), str):
                         raise ValueError('The selected Hana GPU Spot price is unavailable or above the cap')
-                    self.require_no_open_booking(current_attempt=attempt)
+                    self.require_no_open_gpu_trial(current_attempt=attempt)
                     gate_settings = cloud_gate.settings()
                     poll_seconds = gate_settings.whole('gpu_size_trial_result_poll_s')
                     extra_cost = gpu_box_extra_cost(gate_settings, conf.read(self.gates.settings_path), region,
@@ -2172,9 +2221,22 @@ class StandaloneHanaGpuLaunch:
 STANDALONE_HANA_GPU_LAUNCH = StandaloneHanaGpuLaunch()
 
 
+def require_hana_gpu_setup() -> None:
+    """Refuse a hand run when AWS cannot take it, with the gpu_setup check of the queued path."""
+    transport = read_execution_transport(target_config.configured_ssh_target('hana-gpu'))
+    if not isinstance(transport, HanaGpuNextestTransport):
+        raise ValueError('The hana-gpu target does not use the Hana GPU transport')
+    setup = gpu_setup(transport)
+    if isinstance(setup, HanaStepRefused):
+        raise ValueError(setup.reason)
+
+
 def run_nextest(repo: Path, commit: str, request: HanaGpuRequest, *,
                 launch: AssignedHanaGpuLaunch | StandaloneHanaGpuLaunch = STANDALONE_HANA_GPU_LAUNCH
                 ) -> HanaGpuNextestResult:
+    if isinstance(launch, StandaloneHanaGpuLaunch):
+        # The queued path checks AWS before its claim; the hand command checks it here, before the preparation.
+        require_hana_gpu_setup()
     folder = trial_root() / (launch.trial if isinstance(launch, AssignedHanaGpuLaunch) else uuid4().hex)
     with new_trial(folder, prune_previous=False):
         with redirect_stdout(sys.stderr):

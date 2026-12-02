@@ -1144,6 +1144,9 @@ def runner_folder(owner: RunnerFolderOwner, name: str) -> Generator[Path]:
 
 
 def main(owner: RunnerFolderOwner, run_root: Path) -> None:
+    # The record switch is for this runner alone: start_watch read it before the test process started.
+    # A test that starts gate code or a nested runner must not inherit the gate's recording state.
+    _ = os.environ.pop(RECORD_USED_READS, None)
     violation_log = (owner.root if isinstance(owner, GateModuleLease) else run_root) / "live-config-writes"
     try:
         from scripts.lib import conf_reads

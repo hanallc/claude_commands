@@ -105,6 +105,10 @@ def wire_record(schema: type, record: dict[str, object], *, writing: bool) -> di
             and record.get("what") == ""):
         # An identity with no caller text keeps the wire shape of the clients from before the what field.
         del record["what"]
+    if (writing and schema.__module__ == "scripts.build_queue.admission_wire" and schema.__name__ == "Identity"
+            and record.get("replaces") == []):
+        # A run that replaces no waiting run keeps the wire shape of the readers from before List 590.
+        del record["replaces"]
     if writing and schema.__name__ == "KnownPlacementStatus":
         # A status reply carries the launch facts only when the caller asks for them.
         if record.get("permission") == {"kind": "LaunchPermissionNotReported"}:
