@@ -6,8 +6,9 @@ from contextlib import chdir, redirect_stderr, redirect_stdout
 from dataclasses import asdict, replace
 from io import BytesIO, StringIO
 import base64
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from email.utils import format_datetime
 import tarfile
 import json
 import os
@@ -1330,6 +1331,7 @@ class FakeGpuAws:
         self.events: list[str] = []
         self.discoveries: list[int] = []
         self.objects: dict[str, bytes] = {}
+        self.expirations: dict[str, str] = {}
         self.put_keys: list[str] = []
         self.instances: dict[str, str] = {}
         self.launch_requests: list[tuple[str, str, str, str]] = []
@@ -1407,9 +1409,18 @@ class FakeGpuAws:
             self.objects[key] = Path(arguments[arguments.index('--body') + 1]).read_bytes()
             self.put_keys.append(key)
             reply = {}
+        elif operation == 'head-object':
+            key = arguments[arguments.index('--key') + 1]
+            if key not in self.objects:
+                return subprocess.CompletedProcess(arguments, 1, '',
+                    'An error occurred (403) when calling the HeadObject operation: Forbidden')
+            reply = {'Expiration': self.expirations[key]} if key in self.expirations else {}
         elif operation == 'list-objects-v2':
             prefix = arguments[arguments.index('--prefix') + 1]
             self.events[-1] += ':' + prefix.rsplit('/', 1)[-1]
+            if prefix.startswith('requests/'):
+                return subprocess.CompletedProcess(arguments, 1, '',
+                    'An error occurred (AccessDenied) when calling the ListObjectsV2 operation: fixture')
             if self.result_list_error and prefix.startswith(trial.GPU_TRIAL_ARTIFACT_PREFIX):
                 return subprocess.CompletedProcess(arguments, 1, '',
                     f'An error occurred ({self.result_list_error}) when calling the ListObjectsV2 operation: fixture')
@@ -1967,10 +1978,19 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
         closure = self.folder / 'closure.export'
         sha256 = trial.digest(closure)
         closure_key = trial.GPU_TRIAL_REQUEST_PREFIX + 'closure/' + sha256 + '.export'
-        for name, present in (('closure absent', False), ('closure present', True)):
+        cases = (
+            ('closure absent', None, True),
+            ('closure present, far expiry', timedelta(days=5), False),
+            ('closure present, expiry inside the trial lifetime', timedelta(minutes=30), True),
+        )
+        for name, time_until_expiry, upload_closure in cases:
             with self.subTest(case=name):
-                if present:
+                expiry = None
+                if time_until_expiry is not None:
+                    expiry = datetime.fromtimestamp(self.fake.now, UTC) + time_until_expiry
                     self.fake.objects[closure_key] = closure.read_bytes()
+                    expiry_date = format_datetime(expiry, usegmt=True)
+                    self.fake.expirations[closure_key] = f'expiry-date="{expiry_date}", rule-id="GateArtifacts"'
                 put_start = len(self.fake.put_keys)
                 launch_start = len(self.fake.launches)
 
@@ -1979,11 +1999,14 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
                 self.assertEqual(code, 0, errors)
                 prefix = trial.GPU_TRIAL_REQUEST_PREFIX + ledger.text(self.fake.manifest, 'trial') + '/'
                 expected = [prefix + 'payload.tar', prefix + 'manifest.json']
-                if present:
-                    self.assertIn('upload skipped', output + errors)
-                else:
+                if upload_closure:
                     expected.append(closure_key)
                     self.assertEqual(self.fake.objects[closure_key], closure.read_bytes())
+                else:
+                    assert expiry is not None
+                    skip_line = next((line for line in (output + errors).splitlines() if 'upload skipped' in line), '')
+                    self.assertIn('upload skipped', skip_line)
+                    self.assertIn(expiry.strftime('%Y-%m-%d %H:%M UTC'), skip_line)
                 self.assertCountEqual(self.fake.put_keys[put_start:], expected)
                 launch, = self.fake.launches[launch_start:]
                 bootstrap = base64.b64decode(ledger.text(launch, 'UserData')).decode()

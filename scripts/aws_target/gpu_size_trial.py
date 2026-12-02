@@ -13,6 +13,7 @@ from contextlib import contextmanager, ExitStack, redirect_stdout
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
+from email.utils import parsedate_to_datetime
 import fcntl
 import hashlib
 import json
@@ -1580,6 +1581,16 @@ def gpu_closure_key(sha256: str) -> str:
     return GPU_TRIAL_REQUEST_PREFIX + 'closure/' + sha256 + '.export'
 
 
+@dataclass(frozen=True)
+class ReusableGpuClosure:
+    availability: str
+
+
+@dataclass(frozen=True)
+class GpuClosureNeedsUpload:
+    pass
+
+
 def gpu_signing_key(api: AwsCli) -> s3_presign.SigningKey:
     reply = api.call('export-credentials', '--format', 'process', service='configure')
     return s3_presign.SigningKey(ledger.text(reply, 'AccessKeyId'), ledger.text(reply, 'SecretAccessKey'),
@@ -1794,6 +1805,27 @@ class GpuTrialWorker:
         else:
             _ = self.gates.api.call('cp', str(path), 's3://' + bucket + '/' + key, '--only-show-errors', service='s3', timeout_s=timeout_s)
 
+    def closure_reuse(self, bucket: str, key: str, *, lifetime_minutes: int
+                      ) -> ReusableGpuClosure | GpuClosureNeedsUpload:
+        try:
+            metadata = self.gates.api.call('head-object', '--bucket', bucket, '--key', key, service='s3api')
+        except AwsUnavailable as error:
+            code = error.code if isinstance(error, cloud_gate.AwsServiceFailure) else aws_error_code(error, allow_status=True)
+            if code in ('403', '404'):
+                return GpuClosureNeedsUpload()
+            raise
+        if 'Expiration' not in metadata:
+            return ReusableGpuClosure('is in S3 with no expiration')
+        expiry_date = re.search(r'\bexpiry-date="([^"]+)"', ledger.text(metadata, 'Expiration'))
+        if expiry_date is None:
+            raise ValueError('The S3 closure expiration has no expiry date')
+        expiration = parsedate_to_datetime(expiry_date[1])
+        if expiration.tzinfo is None:
+            raise ValueError('The S3 closure expiration has no time zone')
+        if expiration.timestamp() <= self.gates.clock() + lifetime_minutes * 60:
+            return GpuClosureNeedsUpload()
+        return ReusableGpuClosure(f'is in S3 until {expiration.astimezone(UTC):%Y-%m-%d %H:%M UTC}')
+
     def artifacts(self, folder: Path, online: dict[str, object]) -> None:
         folder = host_trial_folder(folder)
         if online.get('uploaded'):
@@ -1818,15 +1850,17 @@ class GpuTrialWorker:
                 prefix = GPU_TRIAL_REQUEST_PREFIX + str(online['trial'])
                 bucket = ledger.text(online, 'bucket')
                 closure_hash = ledger.text(mapping(manifest['sha256']), 'closure.export')
+                lifetime_minutes = ledger.instant(online, 'lifetime_minutes')
                 for name in upload_names:
                     key = prefix + '/' + name
                     if name == 'closure.export':
                         key = gpu_closure_key(closure_hash)
-                        if gpu_object_exists(self.gates.api, bucket, key):
-                            print(f'GPU trial closure {closure_hash[:12]} is in S3 already (upload skipped)',
+                        reuse = self.closure_reuse(bucket, key, lifetime_minutes=lifetime_minutes)
+                        if isinstance(reuse, ReusableGpuClosure):
+                            print(f'GPU trial closure {closure_hash[:12]} {reuse.availability} (upload skipped)',
                                   file=sys.stderr, flush=True)
                             continue
-                    self.upload(bucket, key, folder / name, ledger.instant(online, 'lifetime_minutes') * 60)
+                    self.upload(bucket, key, folder / name, lifetime_minutes * 60)
                 online['uploaded'] = True
                 online['closure_by_sha256'] = True
                 online['payload_sha256'] = digest(payload)
