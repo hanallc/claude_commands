@@ -2211,8 +2211,10 @@ process.stdout.write($("leftover-rows").innerHTML);
             placement_candidates=gate_candidates(placement.AllowedHost()))
         # Before the consume, the queue has no start time and the gate starts nothing on the guest.
         available = replace(consumed, session_id="available-session", started_at=0.0)
-        hand_made = replace(available, session_id="hand-made-session", step=HAND_MADE.step, job=HAND_MADE,
-                            mac_placement="hand-made/attempt", counter=progress_profile.NoCounter())
+        hand_made = replace(consumed, session_id="hand-made-session", step=HAND_MADE.step, job=HAND_MADE,
+                            started_at=now - 25, mac_placement="hand-made/attempt",
+                            confirmed_guest=admission_records.ConfirmedGuest("hand-made-attempt"),
+                            counter=progress_profile.NoCounter())
         native = GatePlacementStep("mac-session", "fixture mac gate", "gate", "/Mac/claude_commands", 0,
             admission_records.RemoteMemoryUnavailable("remote memory is unavailable"),
             pid=8300, started_at=now - 20, assignment_host="mac", mac_placement="episode/native-attempt",
@@ -2233,6 +2235,7 @@ process.stdout.write($("leftover-rows").innerHTML);
         self.assertEqual((guest.get("machine"), guest.get("guest_unconfirmed")), ("mac-linux", "starting"))
         self.assertNotIn("guest_run", guest)
         hand, = (row for row in remote if "run_folder" not in row)
+        self.assertEqual(hand.get("guest_run"), {"target": "mac-linux", "attempt": "hand-made-attempt"})
         self.assertIsInstance(hand.get("used"), admission_records.RunUseUnavailable)
         self.assertNotIn("read_at", hand)
         self.assertNotIn("cpu_share", hand)
@@ -2246,8 +2249,10 @@ process.stdout.write($("leftover-rows").innerHTML);
         counts = {name: table.count(f'data-tip="row:{row.get("key")}" tabindex="0"')
                   for name, row in (("guest", guest), ("waiting", waiting), ("hand made", hand),
                                     ("host", host_row), ("mac", mac_row))}
-        # The Mac host run shows once, as its Mac build row; the guest run shows once, as its queue row.
-        self.assertEqual(counts, {"guest": 1, "waiting": 0, "hand made": 0, "host": 0, "mac": 1})
+        # Each guest has one queue row. The Mac host run has one Mac build row.
+        self.assertEqual(counts, {"guest": 1, "waiting": 0, "hand made": 1, "host": 0, "mac": 1})
+        _, _, hand_cells = table.partition(f'data-tip="row:{hand.get("key")}" tabindex="0"')
+        self.assertIn('<td class="cpu">—</td>', hand_cells.partition("</tr>")[0])
         # The Machine cell shows the bright guest icon and the confirmation status.
         self.assertIn('class="machine machine-icon run" data-machine="mac-linux"', table)
         # nate, 12-01 (List 1038): mac-linux shows a big Apple with a small Linux badge.
