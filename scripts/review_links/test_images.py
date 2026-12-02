@@ -1,4 +1,4 @@
-"""Test image registration, the Images page, deletes and feedback in private folders."""
+"""Test image registration, the Mockups page, deletes and feedback in private folders."""
 from __future__ import annotations
 
 import html
@@ -111,7 +111,7 @@ class ImagesFixture(unittest.TestCase):
         keeper = self.configure_list()
         producer = fixture_member("producer", name="shot-producer")
         item = the_list.add(keeper.id, "Check the picture", owner=keeper.id, source="nate",
-                            changes={"producer": producer.id, "state": the_list.ItemState.WAITING_FOR_NATE})
+                            changes={"producer": producer.id, "state": the_list.ItemState.NEEDS_ME})
         return keeper, producer, item
 
     def run_firefox(self, handler: type[BaseHTTPRequestHandler], complete: threading.Event, *, timeout: int = 45,
@@ -474,8 +474,23 @@ class ImagesTests(ImagesFixture):
   link.dispatchEvent(new MouseEvent('click', {bubbles:true, cancelable:true, ...modified}));
   check(allowed && !zoom.open, 'modified clicks keep the link action');
  }
- link.click();zoom.querySelector('img').click();
- check(!zoom.open && document.activeElement === link, 'an image click closes the zoom and returns focus');
+ link.click();
+ const level = () => zoom.querySelector('[data-image-zoom-level]').textContent;
+ const tool = name => zoom.querySelector(`[data-image-zoom-tool="${name}"]`);
+ check(level() === 'Fit' && tool('smaller').disabled && !tool('larger').disabled, 'the zoom opens at Fit');
+ check(tool('open').href === link.href && tool('open').target === '_blank', 'the zoom opens the image in a new tab');
+ zoom.querySelector('img').click();
+ check(zoom.open && level() === '1.5×' && !tool('smaller').disabled, 'an image click magnifies one step');
+ for (let step = 0; step < 5; step++) tool('larger').click();
+ check(level() === '4×' && tool('larger').disabled && document.activeElement === zoom,
+       'the steps end at 4x and the turned off tool returns focus to the zoom');
+ zoom.dispatchEvent(new KeyboardEvent('keydown', {key:'-', bubbles:true, cancelable:true}));
+ check(level() === '3×', 'the - key makes the image smaller');
+ tool('close').click();
+ check(!zoom.open && document.activeElement === link, 'the close tool closes the zoom and returns focus');
+ link.click();
+ check(level() === 'Fit', 'the zoom opens at Fit again');
+ zoom.dispatchEvent(new KeyboardEvent('keydown', {key:'Escape', bubbles:true}));
  link.click();zoom.click();
  check(!zoom.open, 'a backdrop click closes the zoom');
  link.click();zoom.dispatchEvent(new Event('cancel', {cancelable:true}));
@@ -950,7 +965,7 @@ class ImagesTests(ImagesFixture):
             + f'<input type="hidden" name="token" value="{token}">'
             + f'<input type="hidden" name="feedback_round" value="{images.feedback_round(set())}">'
             + f'<label for="feedback-{record['id']}">Feedback</label>'
-            + f'<textarea id="feedback-{record['id']}" name="feedback" rows="3" autocomplete="off"></textarea>'
+            + f'<textarea id="feedback-{record['id']}" name="feedback" rows="3" autocomplete="off" data-paste-image></textarea>'
             + '<div class="review-actions"><div class="review-action-group"><span>Closes the item</span><div>'
             + '<button data-send-receiver="shot-owner" aria-label="Approved, shot-owner"'
             + ' type="submit" name="action" value="approved">Approved</button>'
@@ -1083,7 +1098,7 @@ class ImagesTests(ImagesFixture):
                 record = self.register("After: the panel.")
                 self.submit(self.feedback_body(record, feedback, action))
                 self.assertEqual([message for _, _, message in self.sent], ["\n".join((
-                    f"From the user (via the Images page): {first}", *lines,
+                    f"From the user (via the Mockups page): {first}", *lines,
                     f"Image: http://127.0.0.1:8765/images/{record['id']}/image.png",
                     "Title: After: the panel.", "For: Phase console-images",
                     "After you act on it, delete the image: "
@@ -1499,7 +1514,7 @@ sessionStorage.setItem('images.answer-drafts:' + location.pathname, JSON.stringi
         recipient, sender, message = self.sent[0]
         self.assertEqual((recipient, sender), (f"session:{self.owner.current_session}", "images"))
         self.assertEqual(message, "\n".join((
-            "From the user (via the Images page): your image is not approved. The feedback follows.",
+            "From the user (via the Mockups page): your image is not approved. The feedback follows.",
             "Feedback: The counts are wrong.",
             f"Image: http://127.0.0.1:8765/images/{record['id']}/image.png",
             "Title: Panel counts", "Look for:", "- Check the counts.", "- Check their order.",

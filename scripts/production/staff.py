@@ -33,7 +33,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar, IO, Literal, NewType, Protocol, Self, TypeVar, cast, override
 from uuid import UUID, uuid4
 
-from scripts.lib import git_files
+from scripts.lib import git_files, ssh_text
 from scripts.production.production_names import MERGE_CHECKOUT_FIELD
 
 # The status line imports this module on each refresh. Defer imports for other paths.
@@ -41,7 +41,6 @@ if TYPE_CHECKING:
     from scripts.lib import lock_holder
     import argparse
     from scripts.accounts import role_map
-    from scripts.lib.models_registry import ProducerProfile
 
 OWNER_MACHINE = "natedev"
 StaffId = NewType("StaffId", str)
@@ -591,6 +590,16 @@ class NotAClone:
 
 
 @dataclass(frozen=True)
+class CodeMode:
+    """The unit runs in Code Mode, which a normal launch cannot resume."""
+
+
+@dataclass(frozen=True)
+class NoCodeMode:
+    """The unit runs with the normal tools."""
+
+
+@dataclass(frozen=True)
 class PriorityRequestKey:
     """Identify one priority request with the key of its words delivery."""
 
@@ -668,6 +677,7 @@ class StaffRow:
     resume_pending: ResumePending | NoPendingResume = field(default_factory=NoPendingResume, kw_only=True)
     clone_of: ProducerClone | NotAClone = field(default_factory=NotAClone, kw_only=True)
     design_claim: DesignWorkerClaim | NoDesignWorkerClaim = field(default=NO_DESIGN_WORKER_CLAIM, kw_only=True)
+    code_mode: CodeMode | NoCodeMode = field(default_factory=NoCodeMode, kw_only=True)
     unknown_fields: dict[str, object] = field(default_factory=dict, kw_only=True, compare=False)
 
     @property
@@ -723,6 +733,10 @@ class StaffRow:
             value["clone_of"] = self.clone_of.source
         if isinstance(self.design_claim, DesignWorkerClaim):
             value["design_claim"] = str(self.design_claim)
+        if isinstance(self.code_mode, CodeMode):
+            if self.kind != "unit":
+                raise StaffRefused(f"{self.kind} cannot hold code_mode")
+            value["code_mode"] = True
         return value
 
     @classmethod
@@ -791,6 +805,12 @@ class StaffRow:
                 raise StaffUnreadable("invalid producer clone source")
             clone_of = ProducerClone(StaffId(source))
             known_fields.add("clone_of")
+        code_mode: CodeMode | NoCodeMode = NoCodeMode()
+        if "code_mode" in fields:
+            if kind != "unit" or fields["code_mode"] is not True:
+                raise StaffUnreadable("invalid code_mode")
+            code_mode = CodeMode()
+            known_fields.add("code_mode")
         invalid: list[str] = []
         for key, fact in (("role", parsed_role), ("home", parsed_home)):
             if isinstance(fact, (KnownWorkerRole, SessionHome)):
@@ -823,7 +843,7 @@ class StaffRow:
                    exited=Exited.from_json(fields["exited"]) if "exited" in fields else Active(),
                    resume_pending=ResumePending.from_json(fields["resume_pending"])
                    if "resume_pending" in fields else NoPendingResume(),
-                   clone_of=clone_of, design_claim=design_claim, showrunner_log=showrunner_log,
+                   clone_of=clone_of, design_claim=design_claim, showrunner_log=showrunner_log, code_mode=code_mode,
                    unknown_fields=_unknown_fields(fields, known_fields))
 
 
@@ -2114,8 +2134,7 @@ def _remote(arguments: list[str], *, input_text: str | None = None, machine: str
         arguments = [*arguments, "--worker-row"]
     timeout = _wait_seconds("remote_seconds")
     removes_retired_unit = arguments[0] == "remove-retired-unit"
-    # A snapshot reply is about 300 KB of JSON; compression sends about one sixth.
-    command = ["ssh", "-o", "BatchMode=yes", "-o", "Compression=yes", machine,
+    command = ["ssh", "-o", "BatchMode=yes", machine,
                "~/.claude/scripts/lib/py ~/.claude/scripts/production/staff.py "
                + shlex.join([*arguments, "--json"])]
     try:
@@ -2152,8 +2171,14 @@ def _remote(arguments: list[str], *, input_text: str | None = None, machine: str
         raise StaffUnreadable(f"{machine} not reached" if done.returncode == 255 or not reason else reason)
     if done.stderr:
         print(done.stderr, end="", file=sys.stderr)
+    reply = done.stdout
+    if "--gzip" in arguments:
+        try:
+            reply = ssh_text.unpack(reply)
+        except ValueError as error:
+            raise StaffUnreadable(f"{machine}: {error}") from error
     try:
-        return _decode(done.stdout)
+        return _decode(reply)
     except StaffUnreadable as error:
         if removes_retired_unit:
             raise RetiredUnitRemovalUnconfirmed() from error
@@ -2269,7 +2294,7 @@ def mirror_authority_snapshot() -> StaffSnapshot:
 
 
 def _authority_snapshot_over_ssh() -> StaffSnapshot:
-    value = _remote(["show", "--snapshot"])
+    value = _remote(["show", "--snapshot", "--gzip"])
     if not isinstance(value, dict):
         raise StaffUnreadable("staff snapshot must be an object")
     return replace(_snapshot_value(cast(dict[str, object], value)), production=True)
@@ -2635,20 +2660,6 @@ def _transaction(edit: Callable[[list[StaffRow]], _Result]) -> _Result:
     return _record_transaction(lambda rows, pending, cleanup: edit(rows))
 
 
-def migrate_showrunner_logs() -> int:
-    """Copy legacy log paths into the staff record on its owner machine."""
-    if not is_owner():
-        raise StaffRefused(f"run migrate-showrunner-logs on {OWNER_MACHINE}")
-    edit = cast(Callable[[list[StaffRow]], tuple[list[str], list[str]]],
-                import_module("scripts.production.session_staff").fill_legacy_showrunner_logs)
-    filled, failed = _transaction(edit)
-    for message in filled:
-        print(message)
-    for message in failed:
-        print(message, file=sys.stderr)
-    return int(bool(failed))
-
-
 def _required(rows: list[StaffRow], staff_id: StaffId) -> StaffRow:
     row = _row_by_id(rows, staff_id)
     if row is None:
@@ -2776,26 +2787,25 @@ def create_session(name: str, identity: str, folder: SessionLaunchFolder, home: 
     return _transaction(edit)
 
 
-def create_producer_clone(name: str, identity: str, clone_of: ProducerClone,
-                          folder: PresentWorktree, home: SessionHome, *, profile: ProducerProfile) -> StaffRow:
-    """Publish the launch profile before admitting the producer clone."""
-    from scripts.agents import producer_creation, producer_lifecycle
-    from scripts.lib import models_registry
+class CloneProfile(Protocol):
+    """The launch profile that a producer clone admission writes inside its staff write."""
 
-    validate_name("session", name)
-    producer_lifecycle.check_name(name)
-    if not home.path.is_absolute():
-        raise StaffRefused(f"{name}: the session home must be absolute")
-    if not is_owner():
-        row = _remote_row(["create-producer-clone", identity, f"--name={name}", "--clone-of", clone_of.source,
-                           "--machine", folder.machine, "--path", str(folder.path), "--home", str(home.path),
-                           "--profile", profile.value()])
-        try:
-            producer_creation.sync_profile(name)
-        except (OSError, ValueError) as error:
-            raise StaffUnreadable(f"{name}: cannot read the shared launch profile: {error}") from error
-        return row
+    def check(self, source: StaffRow) -> None: ...
+    def write(self) -> None: ...
+    def remove(self) -> None: ...
 
+
+def remote_producer_clone(name: str, identity: str, clone_of: ProducerClone, folder: PresentWorktree,
+                          home: SessionHome, profile: str) -> StaffRow:
+    """Ask the staff owner to admit a producer clone and write its launch profile."""
+    return _remote_row(["create-producer-clone", identity, f"--name={name}", "--clone-of", clone_of.source,
+                        "--machine", folder.machine, "--path", str(folder.path), "--home", str(home.path),
+                        "--profile", profile])
+
+
+def admit_producer_clone(name: str, identity: str, clone_of: ProducerClone, folder: PresentWorktree,
+                         home: SessionHome, *, profile: CloneProfile) -> StaffRow:
+    """Admit a producer clone and write its profile in one staff write; remove the profile when that write fails."""
     profile_write_started = False
 
     def edit(rows: list[StaffRow]) -> StaffRow:
@@ -2805,39 +2815,33 @@ def create_producer_clone(name: str, identity: str, clone_of: ProducerClone,
             raise StaffRefused(f"{clone_of.source}: producer clone source is unavailable")
         if any(row.name.casefold() == name.casefold() for row in rows):
             raise StaffRefused(f"{name}: another staff row has this name")
-        profiles = models_registry.parse_registry(models_registry.registry_text()).get("producers", {})
-        if any(key.casefold() == name.casefold() for key in profiles):
-            raise StaffRefused(f"{name}: the registry already has a producer key")
-        if profiles.get(source.name) != profile.value():
-            raise StaffRefused(f"{source.name}: the registered profile changed before clone admission")
+        profile.check(source)
         row = _ensure_row(rows, "producer", name, STAFF_ROOT, worktree=folder, runtime_id=identity)
         clone = replace(row, home=home, clone_of=clone_of)
         rows[rows.index(row)] = clone
         profile_write_started = True
-        _ = models_registry.store_producer(name, *profile)
+        profile.write()
         return clone
 
-    with slot_operation("producer-marker-" + name.casefold(), name):
+    try:
+        return _transaction(edit)
+    except (OSError, StaffRefused, ValueError) as error:
+        if not profile_write_started:
+            if isinstance(error, ValueError):
+                raise StaffRefused(str(error)) from error
+            raise
+        # A write can fail after it makes the row or profile visible.
         try:
-            _ = producer_creation.require_record(name, {})
-            return _transaction(edit)
-        except (OSError, StaffRefused, ValueError) as error:
-            if not profile_write_started:
-                if isinstance(error, ValueError):
-                    raise StaffRefused(str(error)) from error
-                raise
-            # A write can fail after it makes the row or profile visible.
-            try:
-                admitted = _load(initial=True).by_id(native_id(identity))
-            except StaffUnreadable as read_error:
-                raise StaffUnreadable(f"{name}: cannot confirm clone admission after {error}: {read_error}") from read_error
-            if admitted is not None:
-                raise StaffUnreadable(str(error)) from error
-            try:
-                models_registry.remove_failed_clone_profile(name, profile)
-            except (OSError, ValueError) as cleanup_error:
-                raise StaffUnreadable(f"{error}. Cannot confirm removal of the clone profile: {cleanup_error}") from cleanup_error
-            raise StaffRefused(str(error)) from error
+            admitted = _load(initial=True).by_id(native_id(identity))
+        except StaffUnreadable as read_error:
+            raise StaffUnreadable(f"{name}: cannot confirm clone admission after {error}: {read_error}") from read_error
+        if admitted is not None:
+            raise StaffUnreadable(str(error)) from error
+        try:
+            profile.remove()
+        except (OSError, ValueError) as cleanup_error:
+            raise StaffUnreadable(f"{error}. Cannot confirm removal of the clone profile: {cleanup_error}") from cleanup_error
+        raise StaffRefused(str(error)) from error
 
 
 def ensure_worker(identity: StaffId, name: str, parent: StaffId, *,
@@ -3369,6 +3373,24 @@ def set_worktree(unit: StaffId, worktree: PresentWorktree | RemovedWorktree, *,
         if row.worktree != expected:
             raise StaffRefused(f"{unit}: worktree differs from the expected value {expected!r}; found {row.worktree!r}")
         changed = replace(row, worktree=_keep_location_fields(worktree, row.worktree))
+        rows[rows.index(row)] = changed
+        return changed
+
+    return _transaction(edit)
+
+
+def set_code_mode(unit: StaffId) -> StaffRow:
+    """Mark one unit as a Code Mode session, so a restart leaves it alone."""
+    if not is_owner():
+        return _remote_row(["set-code-mode", unit])
+
+    def edit(rows: list[StaffRow]) -> StaffRow:
+        row = _required(rows, unit)
+        if row.kind != "unit":
+            raise StaffRefused("set-code-mode requires a unit")
+        if isinstance(row.code_mode, CodeMode):
+            return row
+        changed = replace(row, code_mode=CodeMode())
         rows[rows.index(row)] = changed
         return changed
 
@@ -4258,6 +4280,7 @@ class _Arguments:
     parent: str | None = None
     json: bool = False
     snapshot: bool = False
+    gzip: bool = False
     live: bool = False
     row_write: bool = False
     worker_row: bool = False
@@ -4284,7 +4307,6 @@ def _parser() -> argparse.ArgumentParser:
 
     parser = argparse.ArgumentParser(description=__doc__)
     verbs = parser.add_subparsers(dest="verb", required=True)
-    _ = verbs.add_parser("migrate-showrunner-logs", help="copy legacy production log paths into staff")
     seal_design_start = verbs.add_parser("seal-design-start", help=argparse.SUPPRESS)
     _ = seal_design_start.add_argument("target")
     _ = seal_design_start.add_argument("--json", action="store_true")
@@ -4324,6 +4346,7 @@ def _parser() -> argparse.ArgumentParser:
     _ = show.add_argument("--live", action="store_true", help="show live member identities")
     _ = show.add_argument("--under", help="parent staff id or path")
     _ = show.add_argument("--snapshot", action="store_true", help=argparse.SUPPRESS)
+    _ = show.add_argument("--gzip", action="store_true", help=argparse.SUPPRESS)
     get = verbs.add_parser("get", help="find a member by id, names path or worktree path")
     _ = get.add_argument("target")
     add = verbs.add_parser("ensure", help=argparse.SUPPRESS)
@@ -4369,6 +4392,9 @@ def _parser() -> argparse.ArgumentParser:
     _ = producer_top_item.add_argument("--number", required=True, help="a List item number")
     _ = producer_top_item.add_argument("--clear", metavar="REVISION")
     _ = producer_top_item.add_argument("--json", action="store_true")
+    code_mode_parser = verbs.add_parser("set-code-mode", help=argparse.SUPPRESS)
+    _ = code_mode_parser.add_argument("target")
+    _ = code_mode_parser.add_argument("--json", action="store_true")
     priority_request = verbs.add_parser("settle-priority-request", help=argparse.SUPPRESS)
     _ = priority_request.add_argument("--producer", default="")
     _ = priority_request.add_argument("--number", default="")
@@ -4498,17 +4524,20 @@ def _mutate(arguments: _Arguments, seed_text: str) -> StaffRow | StaffSnapshot |
         return create_session(arguments.name, arguments.target,
                               SessionLaunchFolder(arguments.machine, Path(arguments.path)), SessionHome(Path(arguments.home)))
     if arguments.verb == "create-producer-clone":
-        from scripts.lib import models_registry
-
-        return create_producer_clone(arguments.name, arguments.target, ProducerClone(StaffId(arguments.clone_of)),
-                                     PresentWorktree(arguments.machine, Path(arguments.path)), SessionHome(Path(arguments.home)),
-                                     profile=models_registry.parse_producer_profile(arguments.profile))
+        # The clone admission also writes the launch profile, so its code sits above staff.
+        admit_clone = cast(Callable[[str, str, ProducerClone, PresentWorktree, SessionHome, str], StaffRow],
+                           import_module("scripts.agents.producer_creation").cli_admit_clone)
+        return admit_clone(arguments.name, arguments.target, ProducerClone(StaffId(arguments.clone_of)),
+                           PresentWorktree(arguments.machine, Path(arguments.path)), SessionHome(Path(arguments.home)),
+                           arguments.profile)
     if arguments.verb == "ensure-worker":
         assert arguments.parent is not None
         return ensure_worker(native_id(arguments.target), arguments.name, StaffId(arguments.parent),
                              design_claim=arguments.design_role)
     if arguments.verb == "update-current-session":
         return update_current_session(StaffId(arguments.target), native_id(arguments.new_id))
+    if arguments.verb == "set-code-mode":
+        return set_code_mode(StaffId(arguments.target))
     if arguments.verb == "set-producer-top-item":
         if not (arguments.number.isascii() and arguments.number.isdecimal()):
             raise StaffRefused("--number takes a List item number")
@@ -4595,8 +4624,6 @@ def _mutate(arguments: _Arguments, seed_text: str) -> StaffRow | StaffSnapshot |
 
 
 def _main(arguments: _Arguments) -> int:
-    if arguments.verb == "migrate-showrunner-logs":
-        return migrate_showrunner_logs()
     if arguments.verb == "retirement-cleanup":
         if not is_owner():
             raise StaffRefused("the staff owner must write the retirement cleanup receipt")
@@ -4691,8 +4718,8 @@ def _main(arguments: _Arguments) -> int:
             live_command = cast(Callable[[], int], import_module("scripts.production.staff_sources").cli_live)
             return live_command()
         if arguments.snapshot:
-            record = snapshot()
-            print(record.encode())
+            record = snapshot().encode()
+            print(ssh_text.pack(record) if arguments.gzip else record)
             return 0
         rows = _all_rows()
         paths = _paths(rows)

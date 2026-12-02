@@ -17,14 +17,16 @@ import sys
 import tempfile
 import time
 import unittest
-from typing import ClassVar, TextIO, cast, override
+from typing import ClassVar, TextIO, cast, final, override
 from unittest import mock
 
+from scripts.buildlog import record
 from scripts.buildlog.store import host_name
 from scripts.copies import copies
 from scripts.copies.workspace_test_support import registered_workspace
 from scripts.build_queue import admission_client, first_step, placement, queue_wait
 from scripts.lib.build_steps import GATE_RESULT_UNKNOWN_STATUS, MAC_LINUX_PRELAUNCH_REFUSED_STATUS
+from scripts.lib.git_test_support import NO_DETACHED_MAINTENANCE
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.copies.test_remote_copies import expected_remote_lease_columns
 from scripts.accounts import accounts
@@ -40,7 +42,7 @@ from scripts.lib.cargo_output import CargoOutputRoots
 from scripts.message import sessions
 from scripts.production.cli_fixture import ImmutableGitSeed, invoke_cli
 from scripts.lib import removal_guard
-from scripts.production import staff
+from scripts.production import nightly_run, staff
 from scripts.production.staff_test_support import isolated_staff_file, fixture_member, fixture_worker
 
 
@@ -152,6 +154,71 @@ class RunCopyTests(unittest.TestCase):
                     self.assertEqual(result, MAC_LINUX_PRELAUNCH_REFUSED_STATUS)
 
 
+@final
+class TypeCheckVerbTests(unittest.TestCase):
+    source: Path = Path()
+    commit: str = ""
+
+    @override
+    def setUp(self) -> None:
+        from scripts.lib.git_test_support import commit_repository, fixture_git_environment
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        environment = fixture_git_environment(root)
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, environment, clear=True)))
+        origin, self.source = root / "origin", root / "source"
+        _ = subprocess.run(["git", "init", "-q", "-b", "main", str(origin)], check=True,
+                           capture_output=True, timeout=TEST_HANG_GUARD_SECS)
+        _ = (origin / "README").write_text("fixture\n")
+        _ = commit_repository(origin, "Base", env=environment)
+        _ = subprocess.run(["git", "clone", "-q", str(origin), str(self.source)], check=True,
+                           capture_output=True, timeout=TEST_HANG_GUARD_SECS)
+        _ = (origin / "README").write_text("fixture change\n")
+        self.commit = commit_repository(origin, "Change after the clone", env=environment)
+        _ = cast(object, self.enterContext(mock.patch.object(nightly_run, "tell_not_run")))
+
+    def notice(self) -> mock.MagicMock:
+        return cast(mock.MagicMock, nightly_run.tell_not_run)
+
+    def type_check(self, *extra: str) -> int:
+        with redirect_stderr(io.StringIO()):
+            return copies.main(["basedpyright", "--repo", str(self.source), "--production", "sdlc", *extra])
+
+    def test_fetches_the_branch_and_type_checks_it_in_a_copy(self) -> None:
+        with mock.patch.object(copies, "run_copy", return_value=0) as run:
+            self.assertEqual(self.type_check(), 0)
+        args, command, source, merge = cast(
+            tuple[copies.CopyArguments, list[str], copies.CommittedSource, copies.NoMerge], run.call_args.args)
+        self.assertEqual(command, ["./scripts/lib/py", "scripts/production/gate.py", "--types-only",
+                                   "--merge-branch", "main", "--production", "sdlc", "--repo", "{tree}"])
+        self.assertEqual(source, copies.CommittedSource(self.commit))
+        self.assertIs(merge, copies.NO_MERGE)
+        self.assertEqual(args.owner, copies.fallback_owner("nightly"))
+        self.notice().assert_not_called()
+
+    def test_a_red_result_sends_no_second_notice(self) -> None:
+        with mock.patch.object(copies, "run_copy", return_value=1):
+            self.assertEqual(self.type_check(), 1)
+        self.notice().assert_not_called()
+
+    def test_a_run_with_no_result_tells_the_owner(self) -> None:
+        for name, effect, status, reason in (
+                ("fetch", None, 2, "nightly git fetch origin +refs/heads/absent:refs/remotes/origin/absent"),
+                ("refusal", first_step.FirstStepRefused("the queue refused the run"), 2, "the queue refused the run"),
+                ("placement exit", GATE_RESULT_UNKNOWN_STATUS, GATE_RESULT_UNKNOWN_STATUS,
+                 f"The type check ended with exit {GATE_RESULT_UNKNOWN_STATUS}")):
+            self.notice().reset_mock()
+            branch = "absent" if name == "fetch" else "main"
+            with (self.subTest(name=name),
+                  mock.patch.object(copies, "run_copy", side_effect=effect if isinstance(effect, Exception) else None,
+                                    return_value=effect) as run):
+                self.assertEqual(self.type_check("--branch", branch), status)
+                self.assertEqual(run.call_count, int(name != "fetch"))
+                branch_word, production, told = cast(tuple[str, str, str], self.notice().call_args.args)
+                self.assertEqual((branch_word, production), (branch, "sdlc"))
+                self.assertTrue(told.startswith(reason), told)
+
+
 def hold_clone_leases(root: Path, owner: str, session: str, names: tuple[str, ...], ready: int, release: int) -> int:
     """Take real folder leases, report their paths, and hold them until the release input closes."""
     with ExitStack() as leases:
@@ -255,7 +322,7 @@ class StandingTests(unittest.TestCase):
         environment = {key: value for key, value in os.environ.items()
                        if not key.startswith("GIT_") and key != "UNIT_RUN_DIR"}
         environment.update({
-            "HOME": str(home), "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
+            "HOME": str(home), "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1", **NO_DETACHED_MAINTENANCE,
             "GIT_TERMINAL_PROMPT": "0", "GIT_AUTHOR_NAME": "Gate Tests",
             "GIT_AUTHOR_EMAIL": "gate-tests@example.invalid", "GIT_COMMITTER_NAME": "Gate Tests",
             "GIT_COMMITTER_EMAIL": "gate-tests@example.invalid",
@@ -1549,6 +1616,24 @@ with patch.object(subprocess, 'run', pause_clone):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse(checkout.exists())
         self.assert_clone_project_removed(checkout, paths)
+
+    def test_mirror_removal_writes_one_row_with_the_size_removed(self) -> None:
+        checkout = copies.clone(self.source, "gate:remove-record")
+        copies.mark_mirror(checkout, "clone-owner", "hana", "fixture")
+        size = copies.mirror_blocks(checkout)
+        processes = copies.MirrorProcessScan(tmp_sweep.ProcessUsesKnown([]), frozenset())
+        with (mock.patch.object(copies, "scan_mirror_processes", return_value=processes),
+              mock.patch.object(copies, "mirror_metadata_locks",
+                                return_value=nullcontext(floor_claims.ClaimSnapshot(frozenset()))),
+              mock.patch.object(record, "sweep_trim") as sweep_trim):
+            result = self.cli("mirror-remove", "--path", str(checkout), "--owner", "clone-owner",
+                              "--repository", "hana", "--session", "fixture")
+            again = self.cli("mirror-remove", "--path", str(checkout), "--owner", "clone-owner",
+                             "--repository", "hana", "--session", "fixture")
+        self.assertEqual((result.returncode, again.returncode), (0, 0), result.stderr + again.stderr)
+        self.assertFalse(checkout.exists())
+        self.assertGreater(size, 0)
+        sweep_trim.assert_called_once_with(str(checkout), size, "whole", "mirror removal", mock.ANY)
 
     def test_mirror_retry_keeps_authority_until_absent_source_cargo_recovery_finishes(self) -> None:
         checkout = copies.clone(self.source, "gate:mirror-recovery")

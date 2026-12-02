@@ -756,7 +756,7 @@ returns it to its unit.
 
 <DesignAuthority>
 Use the producer route in **Designs and add-ons** for visual choices on List items.
-A List item with the line "Mockup first" needs one dark desktop picture of the change on the Images page, registered with `images.py register --list-item L<n>`. Build nothing for it before nate answers the picture. A Bug or Enhancement from New item has this line unless nate chose "No mockup".
+A List item with the line "Mockup first" needs one dark desktop picture of the change on the Mockups page, registered with `images.py register --list-item L<n>`. Build nothing for it before nate answers the picture. A Bug or Enhancement from New item has this line unless nate chose "No mockup".
 The producer answers from the agreed design or files the question for the user.
 The showrunner decides other visual choices for the production.
 The UX guide in the production doc gives the user's standards for wording, spacing, and layout.
@@ -1176,7 +1176,7 @@ See `commands/agents.md` and `docs/accounts.md`.
 <Wrap>
 When every unit's final-gate and as-built checkpoints are merged:
 
-A unit whose `.unit.toml` plan is `permanent` (the nightly review) is outside that
+A unit whose `.unit.toml` plan is `permanent` is outside that
 condition: wrap neither waits on it nor retires its worktree or branch.
 
 1. Run a final <CIPoint/> and all <PromoteMain/> checks on its exact sha:

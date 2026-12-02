@@ -138,6 +138,10 @@ The check inspects these entries without following symbolic links.
 
 `copies.py list` reads numbered copy leases and remote mirror rows.
 `copies.py remove` removes owned legacy editable copies and remote mirrors.
+`copies.py remove --copy <path>` removes one numbered copy of the caller's unit, or of a unit that the caller runs as showrunner.
+It removes the copy and its Git worktree entry under the claim lock, and it refuses a busy, kept, borrowed or unverified copy.
+When the copy folder is gone, it removes only the lock and lease pair, under the free lock.
+Numbered copies, their lock files and their lease files leave only through this command, never by hand.
 `gates_root()` reads the configured build root without creating it.
 The two-day sweep lists idle numbered copies with expired use stamps for manual review.
 See [Build folders](build-folders.md#numbered-copies-and-removal) for the lock and removal rules.
@@ -188,8 +192,6 @@ When admission refuses publication, the creator leaves the copy and reports its 
 Scratch hand-over keeps the source record when admission refuses the destination owner.
 Admission, discovery, and cleanup treat equivalent UUID spellings as one owner.
 An implicit clone has a local task record.
-The Mac gate uses the installed clone command to create and register a task-owned clone on the Mac.
-The Mac gate also publishes a mirror record on the sender.
 The sender saves the mirror lease path before publication.
 If a marker remains after interruption, cleanup checks the host, path, and task in the registry while it holds the mirror lease.
 Busy removal names the holder session and mirror path.
@@ -212,6 +214,9 @@ Both claim readers, the record lock, and the receipt read use the time left.
 An expired deadline keeps the mirror and any pending receipt.
 Authentication failures and remote removal refusals raise `RemoteMirrorKept`.
 Receipt-based mirror removal checks the current authority receipt while it holds the mirror lease.
+A mirror removal measures the tree with `du -sk` first.
+When the tree is gone and the size was not zero, it writes one `sweep_trim` build-log row.
+The row has the `mirror removal` cause and the `whole` extent. A failed write prints one line.
 Mirror hosts that do not own the staff record read it from natedev over SSH.
 A kept local tree prints one line, and retirement continues.
 The tmp sweep lists eligible local trees for vetted manual removal.

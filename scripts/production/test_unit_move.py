@@ -32,7 +32,7 @@ from scripts.production.rename_rerun_test_support import file_versions, saved_fi
 from scripts.production.rename_test_support import RenameDisplays
 from scripts.production.staff_test_support import fixture_member, fixture_unit_saved_name, fixture_worker
 from scripts.agents import pane_record, restart, shutdown_record
-from scripts.lib import build_folders
+from scripts.lib import build_folders, limit_stops
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.herdr import herdr
@@ -1105,6 +1105,22 @@ class UnitFolderMoveTests(FolderRenameFixture):
             self.assertEqual((backend.stops, backend.starts, backend.live), ([], [], False))
             self.assert_finished_rerun(backend)
 
+    def test_a_stop_wait_at_its_limit_writes_one_stop_line(self) -> None:
+        _ = write_config_fixture(self.configuration, "rename_run_stop_wait_seconds=1\n")
+        backend = FolderSessionFixture(self.owner, live=True)
+        wait_for_rows = cast(Callable[..., bool], getattr(unit_move, "_wait_folder_rows"))
+
+        def stops_never_seen(observe: Callable[[], set[staff.StaffId]], wanted: set[staff.StaffId], *,
+                             running: bool) -> bool:
+            return wait_for_rows(observe, wanted, running=running) if running else False
+
+        with (backend.installed(), mock.patch.object(unit_move, "_wait_folder_rows", side_effect=stops_never_seen),
+              mock.patch.object(limit_stops, "record") as stop):
+            result = self.move_folder()
+        self.assertIn("stop is incomplete", result.stderr)
+        stop.assert_called_once_with(limit_stops.ConfigLimit("production", "rename_run_stop_wait_seconds"), 1.0,
+                                     f"folder move of {self.owner.name}: its sessions did not stop")
+
     def test_incomplete_stop_report_still_starts_a_director_that_has_exited(self) -> None:
         backend = FolderSessionFixture(self.owner, live=True)
         def incomplete(row: staff.StaffRow, client: object) -> bool:
@@ -1311,6 +1327,52 @@ class ShowrunnerFolderMoveTests(FolderRenameFixture):
               mock.patch.object(restart, "start_row", side_effect=start),
               mock.patch.object(unit_move, "processes_inside", return_value=[])):
             yield
+
+    def test_showrunner_move_names_ended_background_tasks_to_the_restarted_session(self) -> None:
+        # List 921: a move ended four background tasks of the hana session without a word.
+        jobs = (worktree_links.BackgroundJob("bgate", "zsh -c gate.py"),)
+        openings: list[str] = []
+
+        def start(row: staff.StaffRow, _record: staff.StaffSnapshot, _client: herdr.Herdr, *,
+                  target_account: str | accounts.AccountSelection = "",
+                  opening: herdr.OpeningPrompt | herdr.NoOpeningPrompt = restart.NO_RESTART_MESSAGE) -> str:
+            del target_account
+            self.assertEqual(row.id, self.showrunner.id)
+            if isinstance(opening, herdr.OpeningPrompt):
+                openings.append(opening.text)
+            self.live = True
+            return "w1:p1"
+
+        def background(session: str) -> tuple[worktree_links.BackgroundJob, ...]:
+            return jobs if session == str(self.showrunner.current_session) else ()
+
+        with (self.native_session(), mock.patch.object(restart, "start_row", side_effect=start),
+              mock.patch.object(worktree_links, "session_background_jobs", side_effect=background)):
+            result = self.move_showrunner()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("info: runner: the move ends background task bgate: zsh -c gate.py", result.stdout)
+        self.assertEqual(len(openings), 1)
+        self.assertIn("ended its background tasks bgate", openings[0])
+
+    def test_showrunner_move_checks_workers_against_the_moved_document(self) -> None:
+        # List 921: worker checks after the move read the old document path.
+        worker = fixture_worker("idle-worker", self.showrunner.id)
+        failures: list[str] = []
+
+        def observe(rows: Iterable[staff.StaffRow], record: staff.StaffSnapshot) -> list[staff.StaffRow]:
+            for row in rows:
+                try:
+                    _ = shutdown_record.row_folder(row, record)
+                except ValueError as error:
+                    failures.append(str(error))
+            return [row for row in rows if self.live and row.id == self.showrunner.id]
+
+        with self.native_session(), mock.patch.object(restart, "live_members", side_effect=observe):
+            result = self.move_showrunner()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(failures, [])
+        self.assertFalse(self.doc.exists())
+        self.assertEqual(staff.by_id(worker.id), worker)
 
     def test_showrunner_move_stops_the_session_and_timers_before_git(self) -> None:
         relocate = unit_move.relocate_linked_checkout

@@ -37,7 +37,7 @@ from scripts.herdr.fake_herdr import CommandResponse
 from scripts.worktree import worktree_records, worktrees
 
 
-from scripts.production.add_unit_test_support import AddUnitTestCase, configure_test_zone, SCRIPT, SHARED, RemoteControlDeadlineClock, fixture_claude_pane_launch
+from scripts.production.add_unit_test_support import AddUnitTestCase, configure_test_zone, SHARED, RemoteControlDeadlineClock, fixture_claude_pane_launch
 
 
 LAUNCHED_AT = datetime(2026, 10, 6, 12, tzinfo=ZoneInfo("America/Los_Angeles"))
@@ -446,6 +446,7 @@ class AddUnitLaunchTests(AddUnitTestCase):
 
     def test_adopted_unit_home_can_acquire_a_phase_reservation(self) -> None:
         main = Path(self.env["HOME"]) / "rust/origin"
+        main.parent.mkdir(parents=True, exist_ok=True)
         _ = self.checkout.rename(main)
         self.checkout.symlink_to(main, target_is_directory=True)
         with patch.dict(os.environ, self.env):
@@ -666,7 +667,7 @@ class AddUnitLaunchTests(AddUnitTestCase):
         document = old_doc.read_bytes()
         for attempt in range(2):
             with self.subTest(attempt=attempt):
-                result = self.cli("alpha", "--plan", "docs/plans/given.md", subprocess_cli=True)
+                result = self.cli("alpha", "--plan", "docs/plans/given.md")
                 self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
                 self.assertEqual(result.stderr,
                     "add_unit: alpha is under original; to move it, run: staff.py move original/alpha build-followups\n")
@@ -1000,28 +1001,6 @@ class AddUnitLaunchTests(AddUnitTestCase):
         self.assertIn("on standby. You are permanent: wrap never retires you. Work only in your worktree",
                       self.opening_prompt())
 
-    def test_the_nightly_review_unit_runs_from_rust_under_the_review_settings(self) -> None:
-        folder = Path(self.env["HOME"]) / "rust"
-        config = Path(self.env["HOME"]) / ".claude2/.claude.json"
-        _ = config.write_text(json.dumps({
-            "oauthAccount": {"emailAddress": "owner@example.com"},
-            "projects": {**self.trusted_projects(), str(folder): {"hasTrustDialogAccepted": True}}}))
-        result = self.successful("nightly-review", "--permanent", "--responsibility", "nightly-review")
-        self.assertIn("nightly-review started: herdr session attach agents, workspace build-followups, tab nightly-review", result.stdout)
-        self.assertEqual(self.opened()[7], str(folder))
-        self.assertEqual(self.pane_environment()["CLAUDE_CONFIG_DIR"], str(config.parent))
-        arguments = self.agent_arguments()
-        self.assertEqual(arguments[arguments.index("--remote-control"):], [
-            "--remote-control", "nightly-review", "-n", "nightly-review",
-            "--add-dir", "/etc/nixos", "--add-dir", self.env["HOME"] + "/.claude",
-            "--settings", str(SCRIPT.parents[1] / "nightly_review/settings.json")])
-        prompt = self.opening_prompt()
-        self.assertIn("You run read-only from ~/rust", prompt)
-        self.assertIn("Each night the nightly timer sends you", prompt)
-        self.assertEqual(sum(row[2:4] == ["agent", "prompt"] for row in self.herdr_calls()), 1)
-        self.assertNotIn("claude", arguments)
-        self.assertNotIn(prompt, arguments)
-
     def test_standby_rejects_other_modes_before_any_change(self) -> None:
         original = self.doc.read_text()
         head = self.git("rev-parse", "HEAD")
@@ -1079,6 +1058,26 @@ class AddUnitLaunchTests(AddUnitTestCase):
                          rf"^- {LAUNCHED_AT:%H:%M %Z}: added alpha \(plan\), worktree ")
         self.assertEqual(len(self.log.read_text().splitlines()), 1)
         self.assertIn("alpha started: herdr session attach agents, workspace build-followups, tab alpha", result.stdout)
+
+    def test_code_mode_starts_without_remote_control_and_marks_the_staff_row(self) -> None:
+        with patch.object(add_unit, "wait_for_remote_control") as waited:
+            _ = self.successful("alpha", "--plan", "docs/plans/given.md", "--code-mode")
+        waited.assert_not_called()
+        arguments = self.agent_arguments()
+        self.assertNotIn("--remote-control", arguments)
+        self.assertEqual(arguments[arguments.index("-n"):], ["-n", "alpha", "--settings", '{"disableAgentView": true}'])
+        self.assertEqual(self.pane_environment()["CLAUDE_CODE_EXPERIMENTAL_CODE_MODE"], "1")
+        with patch.dict(os.environ, self.env):
+            row = next(row for row in staff.find(kind="unit") if row.name == "alpha")
+        self.assertEqual(row.code_mode, staff.CodeMode())
+
+    def test_a_default_launch_keeps_remote_control_and_no_code_mode(self) -> None:
+        _ = self.successful("alpha", "--plan", "docs/plans/given.md")
+        self.assertIn("--remote-control", self.agent_arguments())
+        self.assertNotIn("CLAUDE_CODE_EXPERIMENTAL_CODE_MODE", self.pane_environment())
+        with patch.dict(os.environ, self.env):
+            row = next(row for row in staff.find(kind="unit") if row.name == "alpha")
+        self.assertEqual(row.code_mode, staff.NoCodeMode())
 
     def test_a_review_named_unit_opens_unit_direct(self) -> None:
         _ = self.successful("review", "--plan", "docs/plans/given.md")

@@ -66,7 +66,7 @@ def placement_arguments(episode: str, since: float, pid: int, worktree: Path, pa
     return ["place-step", "--once", *(("--wait-events",) if wait_events else ()),
         "--episode", episode, "--since", str(since),
         "--pid", str(pid), "--repo-root", str(worktree), "--package", package, "--kind", kind,
-        "--source-key", source_key, "--session-id", session, "--target", "mac",
+        "--source-key", source_key, "--session-id", session, "--target", "mac", "--mac-queue",
         "--assignment-file", str(assignment_file), "--token", "none", "--", *argv]
 
 
@@ -120,7 +120,6 @@ MAC_BUSY_STATUS = 78
 MAC_RUN_REFUSED_STATUS = 9
 RUNS = ".local/state/mac-queue/runs"
 RECEIPTS = ".local/state/mac-queue/receipts"
-MAC_GATE_SCRIPT = Path("scripts/mac_test/mac_gate.py")
 MAC_RUN_SCRIPT = Path("scripts/production/mac_run.sh")
 
 
@@ -170,10 +169,10 @@ def clean_ended_runs(environment: dict[str, str]) -> None:
             if record.exists():
                 saved = cast(SavedRun, json.loads(record.read_text()))
                 try:
-                    script, phase = ended_run_callback(saved["lifecycle_script"])
+                    script = ended_run_callback(saved["lifecycle_script"])
                     argv_file = directory / "argv.json"
                     with lifecycle_mirror_lease(argv_file, saved["host"]):
-                        status = run_callback(str(script), phase, argv_file, saved["arguments"],
+                        status = run_callback(str(script), "cleanup", argv_file, saved["arguments"],
                                               {**environment, "MAC_QUEUE_HOST": saved["host"]})
                 except OSError as error:
                     print(f"mac queue: cleanup of an ended run failed: {error}; kept {directory}", file=sys.stderr)
@@ -187,15 +186,11 @@ def clean_ended_runs(environment: dict[str, str]) -> None:
             os.close(descriptor)
 
 
-def ended_run_callback(saved_script: str) -> tuple[Path, str]:
-    """Select an installed callback for a known script name."""
-    installed = Path.home() / ".claude"
-    name = Path(saved_script).name
-    if name == MAC_GATE_SCRIPT.name:
-        return installed / MAC_GATE_SCRIPT, "cleanup-ended"
-    if name == MAC_RUN_SCRIPT.name:
-        return installed / MAC_RUN_SCRIPT, "cleanup"
-    return Path(saved_script), "cleanup"
+def ended_run_callback(saved_script: str) -> Path:
+    """Select the installed callback for a known script name."""
+    if Path(saved_script).name == MAC_RUN_SCRIPT.name:
+        return Path.home() / ".claude" / MAC_RUN_SCRIPT
+    return Path(saved_script)
 
 
 @contextlib.contextmanager

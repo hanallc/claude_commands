@@ -119,7 +119,7 @@ class StylePlanTests(StylePlanFixture):
                         with self.assertRaisesRegex(RuntimeError, "interruption"):
                             _ = style_plan.next_phase("names", self.plan, self.repo)
                 else:
-                    real_write = style_plan.atomic_write
+                    real_write = style_ledger.atomic_write
                     def fail_plan(path: Path, data: bytes) -> None:
                         if path == self.plan:
                             raise RuntimeError("interruption")
@@ -171,7 +171,7 @@ class StylePlanTests(StylePlanFixture):
                 before = target.read_bytes()
                 with mock.patch.object(os, "replace", side_effect=OSError("interrupted replacement")):
                     with self.assertRaisesRegex(OSError, "interrupted replacement"):
-                        style_plan.atomic_write(target, b"incomplete")
+                        style_ledger.atomic_write(target, b"incomplete")
                 self.assertEqual(target.read_bytes(), before)
                 self.assertEqual(tuple(target.parent.glob(f".{target.name}.*")), ())
         self.assertEqual(self.plan.read_bytes(), expected)

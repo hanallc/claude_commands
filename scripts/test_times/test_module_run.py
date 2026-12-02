@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from scripts.lib.process_supervisor import ManagedProcess, launch as launch_process
 from scripts.lib.checkout_test_support import (STANDALONE_TEST_STARTUP, copy_test_runner,
                                               direct_test_fixture_environment, without_user_test_manager)
 
@@ -27,7 +28,7 @@ from unittest.mock import patch
 
 from scripts.direct.wait_for_test_state import wait_until
 from scripts.lib.py_floor_test_support import interpreter_cache_environment
-from scripts.lib.process_group import send_process_group, stop_process_group, watch_group_leader_exit
+from scripts.lib.process_group import send_process_group
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.message.process_test_support import OwnedTestProcesses
 from scripts.production import gate
@@ -1073,17 +1074,14 @@ shutil.rmtree(path)""", []),
             helper_stdout = outside / "helper.stdout"
             helper_stderr = outside / "helper.stderr"
             _ = request.write_text(json.dumps(list(fork_cases.items())), encoding="utf-8")
-            with request.open("rb") as cases_file, helper_stdout.open("wb") as statuses_file, helper_stderr.open("wb") as log:
-                helper = subprocess.Popen([sys.executable, "-c", FORK_AUDIT_CASES, str(start_dir)], cwd=root, env=environment,
-                                          stdin=cases_file, stdout=statuses_file, stderr=log, start_new_session=True)
-                try:
-                    with watch_group_leader_exit(helper) as wait_for_exit:
-                        wait_for_exit(TEST_HANG_GUARD_SECS)
-                finally:
-                    stop_process_group(helper)
+            with (request.open("rb") as cases_file, helper_stdout.open("wb") as statuses_file,
+                  helper_stderr.open("wb") as log,
+                  launch_process([sys.executable, "-c", FORK_AUDIT_CASES, str(start_dir)], cwd=root, env=environment,
+                                 stdin=cases_file, stdout=statuses_file, stderr=log) as helper):
+                helper_status = helper.wait(TEST_HANG_GUARD_SECS)
             statuses = helper_stdout.read_text(encoding="utf-8").splitlines()
             helper_diagnostic = helper_stderr.read_text(encoding="utf-8", errors="replace")
-            self.assertEqual(helper.returncode, 0, helper_diagnostic)
+            self.assertEqual(helper_status, 0, helper_diagnostic)
             self.assertEqual(len(statuses), len(fork_cases), helper_diagnostic)
             fork_status = dict(zip(fork_cases, map(int, statuses), strict=True))
 
@@ -1603,10 +1601,9 @@ class InheritedSignal(unittest.TestCase):
         environment = processes.environment(direct_test_fixture_environment(root))
         environment.update(HOME=str(root / "home"), BUILDLOG_DIR=str(root / "buildlog"),
                            PYTHONDONTWRITEBYTECODE="1", PYTHONPATH=str(root))
-        process: subprocess.Popen[str] = subprocess.Popen([str(RUNNER.parents[1] / "lib/py"), str(RUNNER), str(root), "test_orphan.py"],
+        process: ManagedProcess[str] = self.enterContext(launch_process([str(RUNNER.parents[1] / "lib/py"), str(RUNNER), str(root), "test_orphan.py"],
             cwd=root, env=environment, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE, text=True, start_new_session=True)
-        processes.track(process)
+            stderr=subprocess.PIPE, text=True))
         output = process.stdout
         self.assertIsNotNone(output)
         if output is None:
@@ -1618,7 +1615,10 @@ class InheritedSignal(unittest.TestCase):
         self.addCleanup(os.close, descriptor)
         if terminate:
             send_process_group(process.pid, signal.SIGTERM)
-        stdout, stderr = process.communicate(input="x", timeout=TEST_HANG_GUARD_SECS)
+        else:
+            assert process.stdin is not None
+            _ = process.stdin.write("x")
+        stdout, stderr = process.communicate(timeout=TEST_HANG_GUARD_SECS)
         expected = -signal.SIGTERM if terminate else 1 if fail else 0
         self.assertEqual(process.returncode, expected, stdout + stderr)
         # POLLHUP means the process was reaped, rather than left as a zombie.

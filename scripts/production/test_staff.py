@@ -27,7 +27,7 @@ from unittest import mock
 from scripts.production import demote_showrunner, production_lifecycle, promote_showrunner, staff
 from scripts.production.production_names import LIVE_DOCUMENT_SUFFIX, MERGE_CHECKOUT_FIELD
 from scripts.accounts import role_map
-from scripts.agents import remote, shutdown, status_entry, stop_resume, restart_support, worker_lifecycle
+from scripts.agents import producer_creation, remote, shutdown, status_entry, stop_resume, restart_support, worker_lifecycle
 from scripts.agents.remote import local_machine
 from scripts.agents.inventory import Inventory
 from scripts.production.cli_fixture import ImmutableGitSeed, invoke_cli
@@ -157,6 +157,23 @@ class NativeRuntimeIdentityTests(StaffCommandTestCase):
                 self.assertEqual(decoded.to_json()["unit_type"], unit_type)
                 self.assertNotIn("unit_type", decoded.unknown_fields)
                 self.assertEqual(staff.unit_command(decoded), f"/unit:{unit_type}")
+
+    def test_set_code_mode_marks_only_a_unit_and_round_trips(self) -> None:
+        runner, unit, worker = self.tree()
+        self.assertNotIn("code_mode", unit.to_json())
+        marked = staff.set_code_mode(unit.id)
+        self.assertEqual(marked.code_mode, staff.CodeMode())
+        self.assertIs(marked.to_json()["code_mode"], True)
+        self.assertEqual(staff.StaffRow.from_json(marked.to_json()), marked)
+        self.assertEqual(staff.by_id(unit.id), marked)
+        self.assertEqual(staff.set_code_mode(unit.id), marked)
+        for row in (runner, worker):
+            with self.subTest(kind=row.kind), self.assertRaisesRegex(staff.StaffRefused, "requires a unit"):
+                _ = staff.set_code_mode(row.id)
+        for row, value in ((unit, False), (unit, "yes"), (runner, True)):
+            with (self.subTest(kind=row.kind, value=value),
+                  self.assertRaisesRegex(staff.StaffUnreadable, "invalid code_mode")):
+                _ = staff.StaffRow.from_json({**row.to_json(), "code_mode": value})
 
     def test_old_unit_defaults_to_direct_and_writes_the_type_on_change(self) -> None:
         _, unit, _ = self.tree()
@@ -681,54 +698,6 @@ class RecordedWorkerRoleTests(StaffCommandTestCase):
 
 
 
-class ShowrunnerLogMigrationTests(StaffCommandTestCase):
-    @override
-    def setUp(self) -> None:
-        super().setUp()
-        # The staff owner child names its machine natedev; the test process must use the same name.
-        _ = self.enterContext(mock.patch.object(remote, "local_machine", return_value="natedev"))
-
-    def legacy_row(self, name: str, path: Path) -> staff.StaffRow:
-        _ = self.fixture_git(self.root, "init", "-qb", "main")
-        document = self.root / f"{name}-production.md"
-        _ = document.write_text(f"# Production\n- **Log:** `{path}` — Keep this path.\n")
-        row = fixture_member("showrunner", name=name)
-        return staff.set_doc(row.id, staff.LiveDoc(remote.local_machine(), document))
-
-    def test_migration_copies_each_missing_path_and_keeps_existing_paths(self) -> None:
-        from scripts.production.production_doc import read_production
-
-        paths = (Path("docs/handoff/tool_based_ui_team_review_handoff.md"), Path("docs/plans/natedev-log.md"))
-        hana = self.legacy_row("hana", paths[0])
-        linus = self.legacy_row("linus", paths[1])
-        existing = self.legacy_row("existing", Path("legacy.md"))
-        existing = staff.ensure("showrunner", name=existing.name, showrunner_log=staff.ShowrunnerLog(Path("recorded.md")))
-        self.assertEqual(read_production(hana).log, self.root / paths[0])
-        self.assertEqual(read_production(existing).log, self.root / "recorded.md")
-
-        result = self.cli("migrate-showrunner-logs")
-
-        self.assertCountEqual(result.stdout.splitlines(), [f"{row.name} {row.id}: {path}"
-                                                           for row, path in zip((hana, linus), paths, strict=True)])
-        record = staff.local_snapshot()
-        for row, path in zip((hana, linus), paths, strict=True):
-            self.assertEqual(record.by_id(row.id), replace(row, showrunner_log=staff.ShowrunnerLog(path)))
-        self.assertEqual(record.by_id(existing.id), existing)
-
-    def test_second_migration_keeps_the_staff_record_bytes_and_time(self) -> None:
-        row = self.legacy_row("legacy", Path("custom.log"))
-        _ = self.cli("migrate-showrunner-logs")
-        path = Path(os.environ["STAFF_FILE"])
-        before = path.read_bytes(), path.stat().st_mtime_ns
-        assert isinstance(row.doc, staff.LiveDoc)
-        _ = row.doc.path.write_text("# Production\n")
-
-        result = self.cli("migrate-showrunner-logs")
-
-        self.assertEqual(result.stdout, "")
-        self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns), before)
-
-
 class DocumentLookupTests(StaffCommandTestCase):
     def git(self, checkout: Path, *arguments: str) -> None:
         result = subprocess.run(["git", *arguments], cwd=checkout, capture_output=True,
@@ -879,9 +848,10 @@ class StaffTests(StaffCommandTestCase):
         repository = ImmutableGitSeed.create(self.root / "retirement", "main", "Staff Test",
                                              "staff@example.invalid", {
                                                  "file": "merged\n",
-                                                 filename: "# Production\n- **Merge branch:** main\n- **Log:** log.md\n",
+                                                 filename: "# Production\n- **Merge branch:** main\n",
                                              })
-        return staff.set_doc(runner.id, staff.LiveDoc("natedev", repository.checkout / filename))
+        runner = staff.set_doc(runner.id, staff.LiveDoc("natedev", repository.checkout / filename))
+        return staff.rename(runner.id, runner.name, showrunner_log=staff.ShowrunnerLog(Path("log.md")))
 
     def save_retirement_branch(self, unit: staff.StaffRow, branch: str = "models") -> None:
         path = production_lifecycle.wrap_branch_path(unit)
@@ -2205,7 +2175,7 @@ class StaffTests(StaffCommandTestCase):
         with (self.machine("mac"),
               mock.patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry), "MODELS_CONFIG_PUBLISH": "0",
                                           "MODELS_CONFIG_TIER_ONLY": "1"})):
-            clone = staff.create_producer_clone("morty-copy", identity, clone_of, folder, home, profile=profile)
+            clone = producer_creation.admit_clone("morty-copy", identity, clone_of, folder, home, profile=profile)
         self.assertEqual([command[0] for command in self.ssh_commands()], ["create-producer-clone"])
         self.assertEqual(models_registry.parse_registry(registry.read_text())["producers"][clone.name], profile.value())
         expected = staff.StaffRow(identity, "producer", "morty-copy", staff.StaffRoot(),
@@ -2230,7 +2200,7 @@ class StaffTests(StaffCommandTestCase):
         with (mock.patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry), "MODELS_CONFIG_PUBLISH": "0",
                                           "MODELS_CONFIG_TIER_ONLY": "1"}),
               self.assertRaisesRegex(staff.StaffRefused, "another staff row has this name")):
-            _ = staff.create_producer_clone("morty-copy", fixture_runtime_id("fork"), staff.ProducerClone(source.id),
+            _ = producer_creation.admit_clone("morty-copy", fixture_runtime_id("fork"), staff.ProducerClone(source.id),
                                            folder, home, profile=models_registry.ProducerProfile("claude", "sonnet", "medium"))
         self.assertEqual(self.staff_state(), before)
         self.assertEqual(registry.read_bytes(), profiles_before)
@@ -2246,7 +2216,7 @@ class StaffTests(StaffCommandTestCase):
         with (mock.patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry), "MODELS_CONFIG_PUBLISH": "0",
                                           "MODELS_CONFIG_TIER_ONLY": "1"}),
               self.assertRaisesRegex(staff.StaffRefused, "registry already has a producer key")):
-            _ = staff.create_producer_clone("morty-copy", fixture_runtime_id("fork"), staff.ProducerClone(source.id),
+            _ = producer_creation.admit_clone("morty-copy", fixture_runtime_id("fork"), staff.ProducerClone(source.id),
                                            folder, home, profile=models_registry.ProducerProfile("claude", "sonnet", "medium"))
         self.assertEqual(registry.read_bytes(), profiles_before)
         self.assertEqual(self.staff_state(), staff_before)
@@ -2260,7 +2230,7 @@ class StaffTests(StaffCommandTestCase):
         })))
 
         def admit() -> staff.StaffRow:
-            return staff.create_producer_clone("morty-copy", identity, staff.ProducerClone(source.id),
+            return producer_creation.admit_clone("morty-copy", identity, staff.ProducerClone(source.id),
                 staff.PresentWorktree("natedev", self.root / "launch"), staff.SessionHome(self.root / ".claude4"),
                 profile=models_registry.ProducerProfile("claude", "sonnet", "medium"))
 
@@ -3058,7 +3028,7 @@ class StaffTests(StaffCommandTestCase):
         self.assertEqual(staff.by_path("sdlc/registry/impl1"), worker)
         commands = self.ssh_commands()
         self.assertEqual(commands[:len(reads) + 1],
-                         [["show", "--snapshot", "--json"]] * len(reads) + [["show", "--json"]])
+                         [["show", "--snapshot", "--gzip", "--json"]] * len(reads) + [["show", "--json"]])
         self.assertEqual([command[0] for command in commands[len(reads) + 1:]], ["ensure-worker", "rename", "move", "retire", "show"])
 
     def test_mac_preserves_names_that_begin_with_a_dash(self) -> None:
@@ -3079,7 +3049,7 @@ class StaffTests(StaffCommandTestCase):
         with self.machine("mac"):
             self.assertEqual(staff.by_id(showrunner.id), showrunner)
         self.assertFalse(local_file.parent.exists())
-        self.assertEqual(self.ssh_commands(), [["show", "--snapshot", "--json"]])
+        self.assertEqual(self.ssh_commands(), [["show", "--snapshot", "--gzip", "--json"]])
 
     def test_explicit_staff_file_is_local_even_on_a_mac(self) -> None:
         with mock.patch.dict(os.environ, {"STAFF_FILE": str(self.mac_file)}), mock.patch(
@@ -3144,7 +3114,7 @@ class StaffTests(StaffCommandTestCase):
             self.assertIsNone(record.by_id(MISSING_ID))
             self.assertIsNone(record.by_path("sdlc/missing"))
             self.assertEqual(record.find(kind="worker", parent=unit.id), [worker])
-            self.assertEqual(self.ssh_commands(), [["show", "--snapshot", "--json"]])
+            self.assertEqual(self.ssh_commands(), [["show", "--snapshot", "--gzip", "--json"]])
             self.assertFalse(self.mac_file.exists())
         _ = staff.rename(unit.id, "panes")
         self.assertEqual(record.by_path("sdlc/models"), unit)
@@ -3192,7 +3162,7 @@ class StaffTests(StaffCommandTestCase):
                           mock.patch.object(status_entry, "inventory", side_effect=observed_inventory),
                           redirect_stdout(io.StringIO())):
                         self.assertEqual(shutdown.main(["status", "owner@example.com", "--here", "--json"]), 0)
-                    self.assertEqual(self.ssh_commands(), [] if supplied_roles else [["show", "--snapshot", "--json"]])
+                    self.assertEqual(self.ssh_commands(), [] if supplied_roles else [["show", "--snapshot", "--gzip", "--json"]])
                     self.assertEqual(role_reads, [] if supplied_roles else [("role-map-read",)])
 
     def test_local_snapshot_reads_retained_membership_without_contacting_the_owner(self) -> None:
@@ -3215,7 +3185,7 @@ class StaffTests(StaffCommandTestCase):
         with self.machine("mac"), mock.patch.dict(os.environ, {"STAFF_TEST_SSH_FAIL": "1"}):
             with self.assertRaisesRegex(staff.StaffUnreadable, "^natedev not reached$"):
                 _ = staff.snapshot()
-        self.assertEqual(self.ssh_commands(), [["show", "--snapshot", "--json"]])
+        self.assertEqual(self.ssh_commands(), [["show", "--snapshot", "--gzip", "--json"]])
         self.assertFalse(self.mac_file.exists())
         self.assertEqual(self.staff_file.read_bytes(), before)
 
@@ -3264,7 +3234,7 @@ class StaffTests(StaffCommandTestCase):
         for machine in ("natedev", "mac"):
             with self.subTest(machine=machine), self.machine(machine):
                 self.assertEqual(staff.initial_snapshot(), staff.StaffSnapshot(()))
-        self.assertEqual(self.ssh_commands(), [["show", "--snapshot", "--json"]])
+        self.assertEqual(self.ssh_commands(), [["show", "--snapshot", "--gzip", "--json"]])
         self.assertFalse(self.staff_file.exists())
         self.assertFalse(self.mac_file.exists())
 

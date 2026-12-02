@@ -9,12 +9,14 @@ from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum, auto
 from pathlib import Path
-from typing import Literal, NotRequired, TypedDict, cast
-from zoneinfo import ZoneInfo
+from typing import TYPE_CHECKING, Literal, NotRequired, TypedDict, cast
 
 from scripts.buildlog import store
 from scripts.lib import conf
 from scripts.lib.display_text import display_field
+
+if TYPE_CHECKING:
+    from zoneinfo import ZoneInfo
 
 
 @dataclass(frozen=True)

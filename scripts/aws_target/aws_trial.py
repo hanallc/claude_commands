@@ -226,8 +226,8 @@ def reserve_trial(worker: cloud_gate.GateWorker, requests: Sequence[dict[str, ob
     now = int(worker.clock())
     costs = ledger.costs_from_evidence(state, policy, now)
     daily_future, monthly_future = ledger.gate_future_costs(state, policy, now)
-    daily_room = policy.daily_limit_usd - costs.daily.usd - daily_future - policy.limit_reserve_usd
-    monthly_room = policy.monthly_limit_usd - costs.monthly.usd - monthly_future - policy.limit_reserve_usd
+    daily_room = policy.daily_limit_usd - costs.daily.usd - daily_future
+    monthly_room = policy.monthly_limit_usd - costs.monthly.usd - monthly_future
     estimate = sum((ledger.box_cost(ledger.BoxRate(rate, 'trial reserve'), ledger.instant(row, 'expires') - now,
                    policy.box_minimum_seconds) + Decimal(str(cloud_gate.settings().number('attempt_allowance_usd')))
                     for row in requests), Decimal(0))
@@ -263,7 +263,7 @@ def trial_cost(book: ledger.CostLedger, attempts: set[str], settings_path: Path,
             continue
         confirmed = isinstance(reservation.state, ledger.GateTerminated)
         complete = complete and confirmed
-        total += sum((row.usd for row in intervals if row.source == 'gate:' + reservation.attempt), Decimal(0))
+        total += sum((row.usd for row in intervals if row.source == ledger.gate_charge_source(reservation.attempt)), Decimal(0))
         total += ledger.gate_allowance(reservation).usd
     return total, complete
 

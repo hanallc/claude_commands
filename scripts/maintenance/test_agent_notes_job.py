@@ -69,6 +69,44 @@ class JobTests(unittest.TestCase):
             "--warn-seconds", "0", "--request-id", ANY,
             "--source-account", "member=claude4", "--", "member"], "move", log=ANY, log_fd=ANY)
 
+    def test_quota_part_hands_its_automatic_move_to_a_detached_batch(self) -> None:
+        from scripts.accounts import accounts, moves
+        from scripts.agents import stop_resume
+        from scripts.lib import live_settings, mac_wake
+        from scripts.message import sessions
+        from scripts.whoami import agent_accounts, agent_notes, note_file, quota_alert, usage_store
+
+        def quota_pass(*_notes: object, **_options: object) -> list[str]:
+            results = stop_resume.move_sessions(["member"], "claude5", why="claude4 at 90%", cause="auto",
+                                               source_accounts={"member": "claude4"})
+            self.assertEqual(results, [stop_resume.MoveHandedOff("member")])
+            return ["moved"]
+
+        output = io.StringIO()
+        with (patch.dict(os.environ, {"HOME": str(self.root)}),
+              patch.object(agent_accounts, "observe_workers_home"),
+              patch.object(accounts, "claude_account_selection"),
+              patch.object(agent_notes, "timer_usage_signature"),
+              patch.object(usage_store, "recent_timer_usage", return_value=None),
+              patch.object(quota_alert, "codex_alert_pass", return_value=[]),
+              patch.object(agent_notes, "watch_usage", return_value=[]),
+              patch.object(note_file, "read_notes", return_value=[]),
+              patch.object(quota_alert, "alert", side_effect=quota_pass),
+              patch.object(live_settings, "publish_waiting", return_value=[]),
+              patch.object(mac_wake, "start", return_value=[]),
+              patch.object(stop_resume, "_detach") as detach,
+              patch.object(stop_resume, "_tab_of", side_effect=stop_resume.SessionNotFound),
+              patch.object(stop_resume, "running_on_account", return_value=sessions.SessionNotLive()),
+              patch.object(stop_resume, "_stop") as stop,
+              patch.object(moves, "append_move") as append,
+              redirect_stdout(output)):
+            self.assertEqual(job._perform(Part.QUOTA), 0)  # pyright: ignore[reportPrivateUsage]
+        self.assertEqual(output.getvalue(), "moved\n")
+        stop.assert_not_called()
+        append.assert_not_called()
+        detach.assert_called_once()
+        self.assertEqual(cast(list[str], detach.call_args.args[0])[:3], ["batch", "--target", "claude5"])
+
     def test_successful_parts_are_saved_and_a_rerun_retries_only_the_failure(self) -> None:
         def part(name: Part, _cadence: Schedule, _deadline: float) -> job.PartResult:
             return job.PartResult(name, job.Outcome.FAILED if name is Part.PACER else job.Outcome.SUCCESS,
@@ -315,6 +353,23 @@ class JobTests(unittest.TestCase):
         self.assertEqual((good.outcome, good.exit_code, good.output.strip()), (job.Outcome.SUCCESS, 0, "completed"))
         self.assertEqual((bad.outcome, bad.exit_code), (job.Outcome.TIMED_OUT, 124))
         self.assertLess(bad.seconds, 2)
+        [stop] = self.limit_stops()
+        self.assertEqual((stop["limit"], stop["value"], stop["work"]),
+                         ("agent_notes.conf parts.notes.timeout_seconds", 0.2, "agent-notes part notes ended"))
+
+    def test_a_part_after_the_job_limit_records_the_job_limit(self) -> None:
+        result = job.run_part(Part.QUOTA, Schedule(1, 300), time.monotonic() - 1)
+        self.assertEqual((result.outcome, result.exit_code), (job.Outcome.TIMED_OUT, 124))
+        [stop] = self.limit_stops()
+        self.assertEqual((stop["limit"], stop["value"], stop["work"]),
+                         ("agent_notes.conf job.timeout_seconds", settings().job.timeout_seconds,
+                          "agent-notes part quota not started"))
+
+    def limit_stops(self) -> list[dict[str, object]]:
+        from scripts.lib import limit_stops
+
+        text = (self.root / limit_stops.RECORD_NAME).read_text(encoding="utf-8")
+        return [cast(dict[str, object], json.loads(line)) for line in text.splitlines()]
 
     def test_unexpected_part_exits_still_fail_the_job(self) -> None:
         script = self.root / "part.py"

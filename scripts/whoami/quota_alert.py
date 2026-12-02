@@ -313,6 +313,7 @@ AGENTS = Path(__file__).resolve().parent.parent / "agents" / "models_config.sh"
 # The session whose user is shown a switch on their next prompt.
 OWNER = "natedev"
 NO_WORKER_MODE_SENDER = "quota-alert"
+WORKER_STOP_UNIT = "codex-worker-stop"
 NO_WORKER_MODE_FYI = "FYI, no action:"
 KILL_GRACE = 10
 
@@ -535,6 +536,8 @@ class State(TypedDict):
     pending_move_failures: NotRequired[list[moves.FailedMove]]
     workers_move_notices: NotRequired[dict[str, str]]
     no_worker_mode: NotRequired[bool]
+    # When the last no-worker mode stop of Codex workers started, in ISO 8601.
+    no_worker_stop_at: NotRequired[str]
     weekly_zero_stop_cleanups: NotRequired[dict[str, WeeklyZeroStopCleanup]]
     weekly_zero_stop_reports: NotRequired[dict[str, dict[str, SavedCleanupNotice]]]
     weekly_zero_stop_accounts: NotRequired[dict[str, WeeklyZeroStopAccount]]
@@ -566,6 +569,8 @@ class StoredState(TypedDict):
     pending_move_failures: NotRequired[list[moves.FailedMove]]
     workers_move_notices: NotRequired[dict[str, str]]
     no_worker_mode: NotRequired[bool]
+    # When the last no-worker mode stop of Codex workers started, in ISO 8601.
+    no_worker_stop_at: NotRequired[str]
     weekly_zero_stop_cleanups: NotRequired[dict[str, WeeklyZeroStopCleanup]]
     weekly_zero_stop_reports: NotRequired[dict[str, dict[str, SavedCleanupNotice]]]
     weekly_zero_stop_accounts: NotRequired[dict[str, WeeklyZeroStopAccount]]
@@ -631,6 +636,8 @@ def _stored_state(state: State) -> StoredState:
         saved["claude_expiry"] = {label: attempt for label, attempt in expiry_attempts.items()}
     if "no_worker_mode" in state:
         saved["no_worker_mode"] = state["no_worker_mode"]
+    if "no_worker_stop_at" in state:
+        saved["no_worker_stop_at"] = state["no_worker_stop_at"]
     if cleanups := state.get("weekly_zero_stop_cleanups"):
         saved["weekly_zero_stop_cleanups"] = cleanups
     if reports := state.get("weekly_zero_stop_reports"):
@@ -847,7 +854,37 @@ def _broadcast_worker_mode(active: bool, *, stop_on_entry: bool) -> None:
     for producer in producers:
         _ = _start_detached(f"no-worker mode FYI to {producer}", "message/send.py", _fyi(producer, active))
     if active and stop_on_entry:
-        _ = _start_detached("Codex worker stop", "production/worker_capacity.py", lambda: ["stop"])
+        _start_worker_stop(["stop"])
+
+
+def _start_worker_stop(arguments: list[str]) -> None:
+    """Start the no-worker mode stop; the unit name lets only one stop run at a time."""
+    _ = _start_detached("Codex worker stop", "production/worker_capacity.py", lambda: arguments,
+                        unit_options=(f"--unit={WORKER_STOP_UNIT}",))
+
+
+def _worker_stop_due(state: State, *, mode_before: bool) -> bool:
+    """Stamp each stop start; True when a mode that stays on is due another stop.
+
+    A stop at mode entry can leave workers that it did not prove stopped, so the stop repeats.
+    """
+    if not state.get("no_worker_mode", False):
+        _ = state.pop("no_worker_stop_at", None)
+        return False
+    now = datetime.now(timezone.utc)
+    last = state.get("no_worker_stop_at")
+    if mode_before and last is not None:
+        try:
+            wait = timedelta(minutes=conf.read("accounts").whole("no_worker_stop_repeat_minutes"))
+            if now - datetime.fromisoformat(last) < wait:
+                return False
+        except (conf.Unusable, ValueError) as error:
+            print(f"quota-alert: Codex worker stop repeat failed: {' '.join(str(error).split())}")
+            return False
+        state["no_worker_stop_at"] = now.isoformat()
+        return True
+    state["no_worker_stop_at"] = now.isoformat()
+    return False
 
 
 def _fyi(producer: str, active: bool) -> Callable[[], list[str]]:
@@ -927,6 +964,8 @@ def state_file(*, stop_on_mode_entry: bool = True) -> Generator[State]:
                 state["workers_move_notices"] = saved["workers_move_notices"]
             if "no_worker_mode" in saved:
                 state["no_worker_mode"] = saved["no_worker_mode"]
+            if "no_worker_stop_at" in saved:
+                state["no_worker_stop_at"] = saved["no_worker_stop_at"]
             if "weekly_zero_stop_cleanups" in saved:
                 state["weekly_zero_stop_cleanups"] = saved["weekly_zero_stop_cleanups"]
             if "weekly_zero_stop_reports" in saved:
@@ -959,11 +998,14 @@ def state_file(*, stop_on_mode_entry: bool = True) -> Generator[State]:
         for episode in state["episodes"].values():
             _ = cast(dict[str, object], cast(object, episode)).pop("acknowledged", None)
         yield state
+        repeat_stop = _worker_stop_due(state, mode_before=mode_before)
         if json.dumps(_stored_state(state), sort_keys=True) != before:
             _write_state(state)
         mode_after = state.get("no_worker_mode", False)
     if mode_after != mode_before:
         _broadcast_worker_mode(mode_after, stop_on_entry=stop_on_mode_entry)
+    elif repeat_stop:
+        _start_worker_stop(["stop", "--repeat"])
 
 
 
@@ -2136,7 +2178,7 @@ def enforce_claude_credit_use(notes: Sequence[AgentNote], selection: ClaudeAccou
     from scripts.accounts import accounts
 
     stale_after = timedelta(minutes=conf.read("accounts").whole("usage_stale_minutes"))
-    mac_available = accounts.is_mac_claude_stop_authority()
+    mac_available = accounts.is_mac_stop_authority()
     mac_usage: dict[str, usage_store.StoredUsage] = {}
     log: list[str] = []
     if mac_available:
@@ -2240,7 +2282,7 @@ def _stop_exhausted_claude_on_mac(exhausted: Collection[ExhaustedClaudeAccount],
             reset = evidence.current_reset(now)
             if not isinstance(reset, refusals.KnownReset):
                 break
-            weekly_zero = codex_hard_stop.ClaudeWeeklyZero(evidence.login, evidence.source.weekly.at)
+            weekly_zero = codex_hard_stop.WeeklyZero("Claude", evidence.login, evidence.source.weekly.at)
             request = codex_hard_stop.MacClaudeStopRequest(home, weekly_zero, protections[covered])
             lease = role_map.RequestChannelLease((reset.at - now).total_seconds())
             try:
@@ -2383,7 +2425,8 @@ def _matching_cleanup(cleanups: dict[str, WeeklyZeroStopCleanup], home: Path, le
     return uuid.uuid4().hex
 
 
-def _stop_codex_account(owner: agent_accounts.KnownCodexAccount, clock: Callable[[], datetime]) -> None:
+def _stop_codex_account(owner: agent_accounts.KnownCodexAccount, clock: Callable[[], datetime]) -> bool:
+    """Stop the natedev Codex processes of an account at zero; return True when the stop is complete."""
     from scripts.accounts import accounts
 
     state: State | None = None
@@ -2467,10 +2510,10 @@ def _stop_codex_account(owner: agent_accounts.KnownCodexAccount, clock: Callable
         try:
             report = codex_hard_stop.stop_live(owner.home, before_signal=save_request, after_signals=save_signals)
         except AccountStopDeferred:
-            return
+            return False
         except (OSError, ValueError) as error:
             print(f"quota-alert: hard stop failed for {owner.label}: {error}", flush=True)
-            return
+            return False
         if state is None:
             state = locks.enter_context(state_file(stop_on_mode_entry=False))
         cleanups = state.get("weekly_zero_stop_cleanups", {})
@@ -2479,13 +2522,48 @@ def _stop_codex_account(owner: agent_accounts.KnownCodexAccount, clock: Callable
             if (request := cleanups.get(token)) is not None:
                 request["awaiting_exit"] = [entry for entry in request["awaiting_exit"]
                                             if ProcessLifetime(**entry) not in confirmed]
-        if not report.unverified and not report.failures and not report.awaiting_exit:
-            _ = state.get("weekly_zero_stop_accounts", {}).pop(str(owner.home), None)
         if captured:
             # Replace the request saved before the signal, even if the stop failed.
             _write_state(state)
 
     _log_account_stop(owner.label, report)
+    return not report.unverified and not report.failures and not report.awaiting_exit
+
+
+def _stop_codex_on_mac(owner: agent_accounts.KnownCodexAccount, clock: Callable[[], datetime]) -> bool:
+    """Stop the Mac Codex processes of an account natedev found at zero; return True when none is left."""
+    now = clock()
+    reading = refusals.stored_reading("codex", owner.login, now)
+    weekly = reading.weekly if isinstance(reading, (refusals.FreshReading, refusals.StaleReading)) else None
+    if not isinstance(weekly, refusals.ReadingWindow):
+        return False
+    if weekly.left != 0 or not isinstance(weekly.reset, refusals.KnownReset) or weekly.reset.at <= now:
+        return True
+    request = codex_hard_stop.MacCodexStopRequest(codex_hard_stop.WeeklyZero("Codex", owner.login, weekly.at))
+    lease = role_map.RequestChannelLease((weekly.reset.at - now).total_seconds())
+    try:
+        text = role_map.ssh_role_map(("codex-stop-local", request.encode()), machine="mac", lease=lease)
+        report = codex_hard_stop.decode_mac_stop_report(text)
+    except role_map.RemoteCommandRefused:
+        print(f"quota-alert: {owner.label}: Mac Codex stop not done; retry next pass.", flush=True)
+        return False
+    except (OSError, ValueError, subprocess.SubprocessError):
+        print(f"quota-alert: {owner.label}: Mac Codex stop not confirmed; retry next pass.", flush=True)
+        return False
+    _log_account_stop(f"{owner.label} on mac", report)
+    if report.failures or report.awaiting_exit or report.unverified:
+        print(f"quota-alert: {owner.label}: Mac Codex stop incomplete; retry next pass.", flush=True)
+        return False
+    return True
+
+
+def _end_weekly_zero_tracking(stopped: list[agent_accounts.KnownCodexAccount]) -> None:
+    """Stop tracking each account whose stops all reported done."""
+    with state_file(stop_on_mode_entry=False) as state:
+        tracked = state.get("weekly_zero_stop_accounts", {})
+        for owner in stopped:
+            if (prior := tracked.get(str(owner.home))) is not None and prior["login"] == owner.login:
+                del tracked[str(owner.home)]
 
 
 def _log_account_stop(label: str, report: codex_hard_stop.HardStopReport) -> None:
@@ -2596,14 +2674,21 @@ def _retry_weekly_zero_reports() -> None:
 @contextmanager
 def _weekly_zero_state(readings: CodexAlertPassReadings,
                        clock: Callable[[], datetime]) -> Generator[tuple[State, frozenset[str]]]:
+    from scripts.accounts import accounts
+
     with state_file(stop_on_mode_entry=False) as state:
         credit_accounts = agent_accounts.codex_credit_accounts()
         yield state, credit_accounts
         existing = set(state.get("weekly_zero_stop_cleanups", {}))
         exhausted = _exhausted_codex_accounts(state, readings, clock, credit_accounts)
 
-    for owner in exhausted:
-        _stop_codex_account(owner, clock)
+    # Keep an account tracked until each stop reports done, so a stale reading still retries.
+    stopped = [owner for owner in exhausted if _stop_codex_account(owner, clock)]
+    if exhausted and accounts.is_mac_stop_authority():
+        on_mac = [owner for owner in exhausted if _stop_codex_on_mac(owner, clock)]
+        stopped = [owner for owner in stopped if owner in on_mac]
+    if stopped:
+        _end_weekly_zero_tracking(stopped)
 
     _retry_weekly_zero_reports()
     if not existing and not exhausted:

@@ -12,6 +12,7 @@ A session must supply `--words` for a bump or clear.
 A plain shell without `--words` records "typed by nate in a plain shell".
 
 `<position|session|folder>` selects a waiting step or a kept place and records a bump for its unit.
+A step with no unit, such as a showrunner's run, moves alone to place 1, as a drag on the Builds page does.
 `clear` records a request to empty the priority list.
 `clear <unit>` records a request to remove one unit.
 The command prints `recorded` and the record id.

@@ -26,6 +26,7 @@ from unittest import mock
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.lib import conf
 from scripts.notify import pushover
+from scripts.notify.phone_footer import MESSAGE_MAX
 from scripts.notify import review
 from scripts.notify import push_texts
 from scripts.notify import push_reference
@@ -1081,7 +1082,7 @@ class PushoverTests(unittest.TestCase):
         with redirect_stdout(io.StringIO()):
             self.assertEqual(silence.off(lambda _argv: 0, lambda kept: pushover.post_kept(kept, self.keys, post)), 0)
         form = urllib.parse.parse_qs(cast(bytes, post.call_args.args[1]).decode())
-        self.assertEqual(form["message"], [footed(message, "nightly", "nightly.not_run")])
+        self.assertEqual(form["message"], [footed(header + "\n\n" + message.removeprefix(header + "\n"), "nightly", "nightly.not_run")])
         self.assertEqual(self.log_lines()[-1]["priority"], "0")
         self.assertEqual(self.log_lines()[-1]["header"], header)
 
@@ -1144,7 +1145,7 @@ class PushoverTests(unittest.TestCase):
         item = self.go_item()
         _ = self.add_go_ask(item, "remove arrange_jacks/  from\tphases/130/files; 140 owns it  ")
         for template, extra, session, sender, title, message in (
-            (entry, [], "Owner", "shutdown", "Owner is blocked", "Session: Owner\nAction: stop Owner\nReason: waiting."),
+            (entry, [], "Owner", "shutdown", "Owner is blocked", "Session: Owner\nAction: stop Owner\n\nReason: waiting."),
             (needs_go, [], "trunk", "natedev", "trunk waits for your go", "Session: trunk\n"
              + "Action: Press Go on List item 412: remove arrange_jacks/ from phases/130/files; 140 owns it"),
             (needs_go, ["--value", "ask=A2"], "trunk", "natedev", "trunk waits for your go", "Session: trunk\n"
@@ -1172,7 +1173,7 @@ class PushoverTests(unittest.TestCase):
         code, form = self.run_send(["--action", "open the herdr pane", "messaging stopped", body])
         self.assertEqual(code, 0)
         self.assertEqual(form["title"], ["messaging stopped"])
-        self.assertEqual(form["message"], [footed("Session: style\nAction: open the herdr pane\n"
+        self.assertEqual(form["message"], [footed("Session: style\nAction: open the herdr pane\n\n"
                                                   + "Counts are per-unit now. Read the trunk plan first.")])
         entry = push_texts.PushText("test", "{sender}", "decision", "{sender}: {session} is blocked",
             push_texts.ActionTemplate("stop {session}"), "Reason: {why}. Next: {next}.",
@@ -1184,7 +1185,7 @@ class PushoverTests(unittest.TestCase):
                                         "--value", "why=counts are per-unit and the trunk plan waits", "--value", "next=style"])
         self.assertEqual(code, 0)
         self.assertEqual(form["title"], ["cargo-liner: types is blocked"])
-        self.assertEqual(form["message"], [footed("Session: types\nAction: stop types\n"
+        self.assertEqual(form["message"], [footed("Session: types\nAction: stop types\n\n"
                                                   + "Reason: counts are per-unit and the trunk plan waits. Next: style.",
                                                   "cargo-liner", "test")])
 
@@ -1193,7 +1194,7 @@ class PushoverTests(unittest.TestCase):
         code, form = self.run_send(["--action", "stop Owner", "Owner is blocked", "Session: Owner\n" + "x" * 1200])
         self.assertEqual(code, 0)
         message = form["message"][0]
-        self.assertEqual(len(message), pushover.MESSAGE_MAX)
+        self.assertEqual(len(message), MESSAGE_MAX)
         self.assertTrue(message.startswith("Session: Owner\nAction: stop Owner\n"))
 
     def test_session_cannot_push_the_action_past_the_message_limit(self) -> None:
@@ -1233,7 +1234,7 @@ class PushoverTests(unittest.TestCase):
     def test_no_action_send_with_session_posts_session_and_body(self) -> None:
         code, form = self.run_send(["--no-action", "Owner is ready", "Session: Owner\nThe check passed."])
         self.assertEqual(code, 0)
-        self.assertEqual(form["message"], [footed("Session: Owner\nThe check passed.")])
+        self.assertEqual(form["message"], [footed("Session: Owner\n\nThe check passed.")])
 
     def test_note_posts_without_leading_blank_lines(self) -> None:
         code, form = self.run_send(["--no-action", "Build done", " \n\t\r\n  The build passed.\n\nThe logs are ready."])
@@ -1252,7 +1253,7 @@ class PushoverTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(form["retry"], [str(pushover.RETRY_S)])
         self.assertEqual(form["expire"], [str(pushover.EXPIRE_S)])
-        posted = footed("Action: run github-warmup\nGitHub credentials are cold.")
+        posted = footed("Action: run github-warmup\n\nGitHub credentials are cold.")
         self.assertEqual(form["message"], [posted])
         self.assert_log("2", "Hana: blocked", posted, "sent, receipt r1", header="Action: run github-warmup")
 
@@ -1363,13 +1364,13 @@ class PushoverTests(unittest.TestCase):
 
     def test_overlong_title_and_message_log_the_posted_values(self) -> None:
         title = "T" * (pushover.TITLE_MAX + 3)
-        message = "M" * (pushover.MESSAGE_MAX + 3)
+        message = "M" * (MESSAGE_MAX + 3)
         code, form = self.run_send(["--no-action", title, message])
         self.assertEqual(code, 0)
         self.assertEqual(form["title"], [title[:pushover.TITLE_MAX]])
         footer = footed("")
-        posted = message[:pushover.MESSAGE_MAX - len(footer)] + footer
-        self.assertEqual(len(posted), pushover.MESSAGE_MAX)
+        posted = message[:MESSAGE_MAX - len(footer)] + footer
+        self.assertEqual(len(posted), MESSAGE_MAX)
         self.assertEqual(form["message"], [posted])
         self.assert_log("0", title[:pushover.TITLE_MAX], posted, "sent", header="")
 
@@ -1422,15 +1423,15 @@ class PushoverTests(unittest.TestCase):
         self.assert_log("0", "title", "body", "refused before sending: priority 1 requires --action")
 
     def test_cut_keeps_the_action_line_and_cuts_only_the_body(self) -> None:
-        body = "B" * (pushover.MESSAGE_MAX + 20)
+        body = "B" * (MESSAGE_MAX + 20)
         _, form = self.run_send(["--action", "restart the service", "title", body])
         posted = form["message"][0]
-        self.assertEqual(len(posted), pushover.MESSAGE_MAX)
+        self.assertEqual(len(posted), MESSAGE_MAX)
         self.assertTrue(posted.startswith("Action: restart the service\n"))
         self.assertTrue(posted.endswith("B\n\nSent by: python test_pushover.py · Template: fixture.admitted"))
 
     def test_action_too_long_for_its_line_is_refused_without_posting(self) -> None:
-        action = "A" * pushover.MESSAGE_MAX
+        action = "A" * MESSAGE_MAX
         errors = io.StringIO()
         with redirect_stderr(errors):
             code, form = self.run_send(["--action", action, "title", "body"])
@@ -1458,7 +1459,7 @@ class PushoverTests(unittest.TestCase):
                 ("nightly.not_run", "fetch_failed", "nightly", "0", "Nightly check did not run",
                  "Why: git fetch of main failed: ssh connection timed out.\nNext run: Tue 11-24 00:53 PST."),
                 ("nightly.not_run", "cold_credentials", "nightly", "0", "Nightly check did not run",
-                 "Action: In a terminal on natedev, run github-warmup\n"
+                 "Action: In a terminal on natedev, run github-warmup\n\n"
                  + "Why: GitHub credentials are cold.\nNext run: Tue 11-24 00:53 PST.")):
             with self.subTest(text_id=text_id, example=example_name):
                 entry = next(item for item in push_texts.catalog() if item.id == text_id)
@@ -1574,7 +1575,7 @@ class PushoverTests(unittest.TestCase):
         with redirect_stdout(io.StringIO()):
             self.assertEqual(silence.off(lambda _argv: 0, lambda push: pushover.post_kept(push, self.keys, post)), 0)
         form = urllib.parse.parse_qs(cast(bytes, post.call_args.args[1]).decode())
-        self.assertEqual(form["message"], [footed("Session: Owner\n" + body, "writer", "none (free text)")])
+        self.assertEqual(form["message"], [footed("Session: Owner\n\n" + body, "writer", "none (free text)")])
         self.assertEqual(self.log_lines()[-1]["header"], "Session: Owner")
 
     def test_an_empty_sender_is_refused_and_nothing_is_posted(self) -> None:
@@ -1620,7 +1621,7 @@ class PushoverTests(unittest.TestCase):
             code = pushover.post_message("send.py in hana", "0", "t", "B" * 2000, self.keys, post,
                                          "", text_id="auto_mode.refused")
         self.assertEqual(code, 0)
-        self.assertEqual(len(sent[0]), pushover.MESSAGE_MAX)
+        self.assertEqual(len(sent[0]), MESSAGE_MAX)
         self.assertTrue(sent[0].startswith("BBB"))
         self.assert_footer(sent[0], "hana", "auto_mode.refused")
 
@@ -1638,7 +1639,7 @@ class PushoverTests(unittest.TestCase):
                 self.assertEqual(pushover.post_message(
                     f"send.py in {sender}", "0", "t", "No action needed.\n" + "B" * 2000,
                     self.keys, post, "", text_id="auto_mode.refused"), 0)
-            self.assertEqual(len(sent[-1]), pushover.MESSAGE_MAX)
+            self.assertEqual(len(sent[-1]), MESSAGE_MAX)
             self.assertTrue(sent[-1].startswith("BBB"), sent[-1][:40])
             self.assert_footer(sent[-1], sender[:limit], "auto_mode.refused")
 
@@ -1665,7 +1666,7 @@ class PushoverTests(unittest.TestCase):
         self.assertEqual(code, 0)
         read.assert_called_once_with(draft, revision=False)
         self.assertEqual(form["title"], [version.title])
-        self.assertEqual(form["message"], [footed(notification_header(version.action) + "\n" + version.body, draft.source)])
+        self.assertEqual(form["message"], [footed(notification_header(version.action) + "\n\n" + version.body, draft.source)])
         self.assertEqual(form["priority"], ["0"])
         self.assertIn("pushover: sent as rewritten:\n" + version.title + "\n" +
                       notification_header(version.action) + "\n" + version.body + "\n", output.getvalue())
@@ -1780,7 +1781,7 @@ class PushoverTests(unittest.TestCase):
             code, form = self.run_send(["--text-id", "test"])
         self.assertEqual(code, 0)
         self.assertEqual(form["title"], [rendered.title])
-        self.assertEqual(form["message"], [footed(notification_header(rendered.action) + "\n" + rendered.body, "script", "test")])
+        self.assertEqual(form["message"], [footed(notification_header(rendered.action) + "\n\n" + rendered.body, "script", "test")])
         self.assertEqual(self.reviews()[0]["text_id"], "test")
         self.assertIn("sent despite failed review", str(self.reviews()[0]["detail"]))
         fix.assert_called_once()
@@ -1797,7 +1798,7 @@ class PushoverTests(unittest.TestCase):
             code, form = self.run_send(["--text-id", "test"])
         self.assertEqual(code, 0)
         self.assertEqual(form["title"], [rendered.title])
-        self.assertEqual(form["message"], [footed(notification_header(rendered.action) + "\n" + rendered.body, "script", "test")])
+        self.assertEqual(form["message"], [footed(notification_header(rendered.action) + "\n\n" + rendered.body, "script", "test")])
         self.assertNotIn("sent as rewritten", output.getvalue())
         self.assertEqual(self.reviews()[0]["verdict"], "rewrite")
         self.assertEqual(cast(dict[str, object], self.reviews()[0]["sent"])["body"], rendered.body)
@@ -1857,7 +1858,7 @@ class PushoverTests(unittest.TestCase):
             code, form = self.run_send(["--text-id", "test"])
         self.assertEqual(code, 0)
         self.assertEqual(read.call_args.kwargs["text_id"], "test")
-        self.assertEqual(form["message"], [footed("Action: Choose retry.\nThe build stopped.", "script", "test")])
+        self.assertEqual(form["message"], [footed("Action: Choose retry.\n\nThe build stopped.", "script", "test")])
         self.assertIn("sent despite failed review", cast(str, self.log_lines()[-1]["outcome"]))
 
     def adhoc(self) -> tuple[review.Draft, list[str]]:
@@ -1997,7 +1998,7 @@ class PushoverTests(unittest.TestCase):
         with mock.patch.object(review, "review", side_effect=AssertionError("review while off")):
             code, form = self.run_send(self.arguments())
         self.assertEqual(code, 0)
-        self.assertEqual(form["message"], [footed(notification_header(self.draft().action) + "\n" + self.draft().body, "writer")])
+        self.assertEqual(form["message"], [footed(notification_header(self.draft().action) + "\n\n" + self.draft().body, "writer")])
         self.assertIn("review: off", str(self.log_lines()[0]["outcome"]))
 
     def test_review_off_preserves_multiline_and_single_line_actions(self) -> None:
@@ -2011,7 +2012,7 @@ class PushoverTests(unittest.TestCase):
                 expected_body = body[:1024 - len("Action: " + action + "\n")]
                 footer = footed("")
                 self.assertEqual(code, 0)
-                self.assertEqual(form["message"], [("Action: " + action + "\n" + expected_body)[:1024 - len(footer)] + footer])
+                self.assertEqual(form["message"], [("Action: " + action + "\n\n" + expected_body)[:1024 - len(footer)] + footer])
                 self.assertEqual(cast(dict[str, object], self.reviews()[-1]["draft"])["body"], expected_body)
 
     def test_unreviewed_preserves_multiline_and_single_line_actions(self) -> None:
@@ -2023,7 +2024,7 @@ class PushoverTests(unittest.TestCase):
                 expected_body = body[:1024 - len("Action: " + action + "\n")]
                 footer = footed("")
                 self.assertEqual(code, 0)
-                self.assertEqual(form["message"], [("Action: " + action + "\n" + expected_body)[:1024 - len(footer)] + footer])
+                self.assertEqual(form["message"], [("Action: " + action + "\n\n" + expected_body)[:1024 - len(footer)] + footer])
                 self.assertEqual(cast(dict[str, object], self.reviews()[-1]["draft"])["body"], expected_body)
 
     def test_action_refusal_happens_before_review(self) -> None:
@@ -2036,7 +2037,7 @@ class PushoverTests(unittest.TestCase):
             with self.subTest(why=why), mock.patch.object(review, "review", return_value=review.Unreviewed(why)):
                 code, form = self.run_send(self.arguments())
             self.assertEqual(code, 0)
-            self.assertEqual(form["message"], [footed(notification_header(draft.action) + "\n" + draft.body, "writer")])
+            self.assertEqual(form["message"], [footed(notification_header(draft.action) + "\n\n" + draft.body, "writer")])
             self.assertIn("unreviewed: " + why, str(self.log_lines()[-1]["outcome"]))
             self.assertEqual(self.reviews()[-1]["verdict"], "unreviewed: " + why)
 
@@ -2072,7 +2073,7 @@ class PushoverTests(unittest.TestCase):
         self.assertEqual(len(posted), 1)
         self.assertEqual(elapsed[0], 105)
         self.assertEqual(urllib.parse.parse_qs(posted[0].decode())["message"],
-                         [footed(notification_header(draft.action) + "\n" + draft.body, "writer")])
+                         [footed(notification_header(draft.action) + "\n\n" + draft.body, "writer")])
         self.assertIn("unreviewed: timeout", str(self.log_lines()[0]["outcome"]))
 
     def silence_on(self) -> None:
@@ -2139,7 +2140,7 @@ class PushoverTests(unittest.TestCase):
                     self.assertEqual(output.getvalue(), "pushover: sent\n")
                     self.assertEqual(len(posted), 1)
                     self.assertEqual(posted[0]["priority"], [priority])
-                    self.assertEqual(posted[0]["message"], [footed(push["message"], "Mac unit")])
+                    self.assertEqual(posted[0]["message"], [footed("Action: Check the build\n\nThe build passed.", "Mac unit")])
                     self.assertEqual(silence.read_kept(), [])
 
     def test_key_reaches_the_kept_push_and_a_newer_push_with_it_replaces_the_older(self) -> None:

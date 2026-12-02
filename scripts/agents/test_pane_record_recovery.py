@@ -143,8 +143,9 @@ class FakeClient(herdr.Herdr):
     def start_agent(self, name: str, pane: str, kind: str, agent_arguments: list[str],
                     opening: herdr.OpeningPrompt | herdr.NoOpeningPrompt, timeout_ms: int, *,
                     publication: herdr.LaunchPublicationTiming = herdr.LaunchPublicationTiming.ON_START,
+                    claude_pane: herdr.ClaudePaneLaunch | herdr.ClaudePaneData = herdr.ClaudePaneData.LOOK_UP_MEMBER,
                     ) -> herdr.PromptSubmissionNotRequired:
-        _ = (kind, opening, timeout_ms, publication)
+        _ = (kind, opening, timeout_ms, publication, claude_pane)
         if not any(row["pane_id"] == pane for row in self.rows):
             self.rows.append({"pane_id": pane, "label": name, "workspace_id": "w1",
                               "terminal_id": pane + "-terminal"})
@@ -166,8 +167,8 @@ class FakeClient(herdr.Herdr):
         return herdr.PromptSubmissionNotRequired()
 
     @override
-    def run_in_pane(self, pane: str, command: list[str], *, terminal: str = "") -> None:
-        _ = pane, command, terminal
+    def run_in_pane(self, pane: str, command: list[str], *, terminal: str = "", exit_marker: str = "") -> None:
+        _ = pane, command, terminal, exit_marker
 
     @override
     def native_session(self, pane: str, kind: str, timeout: float, *,

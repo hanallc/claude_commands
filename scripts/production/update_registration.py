@@ -41,7 +41,7 @@ from scripts.production.production_doc import (
 from scripts.production import change_routing, delivery_state, showrunners, session_staff, showrunner_tree, staff, unit_lookup
 from scripts.production.proposals_folder import issues_folder
 from scripts.production.store_owner import showrunner_id
-from scripts.production import production_log, record_store
+from scripts.production import new_item_answer, production_log, record_store
 from scripts.production.record_store import has_line_break, state_root
 from scripts.production.issues import Issue, frontmatter, issue_text_header
 from scripts.lib import urgency
@@ -1258,12 +1258,15 @@ def _question_records(issues: list[Issue], *, legacy_owner: str = "") -> list[Qu
         path = issue.path
         try:
             raw = cast(object, json.loads(issue.value("registration")))
-        except ValueError as error:
+        except (ValueError, RecursionError) as error:
             raise RegistrationFailure("questions", f"{path}: invalid question registration: {error}") from error
         if not isinstance(raw, dict):
             raise RegistrationFailure("questions", f"{path}: invalid question registration")
         fields = cast(dict[str, object], raw)
-        parsed, = parse_outstanding_entries([fields], path)
+        try:
+            parsed, = parse_outstanding_entries([fields], path)
+        except (InputError, ValueError) as error:
+            raise RegistrationFailure("questions", f"{path}: invalid question registration: {error}") from error
         item = cast(OutstandingItem, cast(object, fields))
         asker = item.get("asked_by", "")
         if not asker or asker != issue.value("asked_by"):
@@ -1344,20 +1347,37 @@ def _question_number_lock(owner: staff.StaffId, *, existing_only: bool = False) 
                             existing_only=existing_only)
 
 
-def _seed_question_id(path: Path) -> str:
-    fields = record_store.number_fields(path, frozenset(("record_type", "registration")))
-    return _stored_question_id(fields) if fields.value("record_type") == "question" else ""
+class UnreadableQuestionNumber(OSError):
+    """An unreadable record prevents a safe Question ID allocation."""
+
+
+def question_number_at(path: Path) -> str:
+    """Read the ID of a Question from its header."""
+    try:
+        fields = record_store.number_fields(path, frozenset(("record_type", "registration")))
+        return _stored_question_id(fields) if fields.value("record_type") == "question" else ""
+    except (OSError, RecursionError) as error:
+        raise UnreadableQuestionNumber(str(error)) from error
 
 
 def question_numbers(*, existing_only: bool = False) -> AbstractContextManager[record_store.LockedRecordNumbers]:
-    return record_store.record_numbers(record_store.RecordKind.QUESTION, _seed_question_id,
+    return record_store.record_numbers(record_store.RecordKind.QUESTION, question_number_at,
                                        existing_only=existing_only)
 
 
-def _publish_question(record: QuestionRecord, *, record_history: Callable[[], None] | None = None) -> str:
+def _publish_question(record: QuestionRecord, *, record_history: Callable[[], None] | None = None,
+                      allow_unnumbered_reply: bool = False) -> str:
     """Save the record and assign an ID if this is its first numbered write."""
     with _committed_question_writes() as closed, question_numbers() as numbers:
-        identity = _numbered_question_id(record) or numbers.next_id(record.path.parent)
+        identity = _numbered_question_id(record)
+        if not identity:
+            try:
+                identity = numbers.next_id(record.path.parent)
+            except UnreadableQuestionNumber:
+                if not allow_unnumbered_reply:
+                    raise
+                _write_question_text(record, _question_text(record), numbers, closed=closed)
+                return ""
         numbered = replace(record, item={**record.item, "review_id": identity})
         text = _question_text(numbered)
         if record_history is not None:
@@ -2670,7 +2690,15 @@ def prepare_submission_reply(path: Path, key: new_item_dialog.ScopedSubmissionKe
 def _native_reply_target(record: QuestionRecord, text: str, question_id: str
                          ) -> tuple[QuestionRecord, delivery_state.NoQuestion | delivery_state.OpenQuestion |
                                     delivery_state.AnsweredQuestion]:
-    current = current_open_question(record, "reply")
+    identity = _numbered_question_id(record)
+    if identity:
+        current = read_question_record(record.path, record.owner)
+        if current.owner != record.owner or _numbered_question_id(current) != identity:
+            raise RegistrationFailure("reply", f"{record.path}: The selected Question changed.")
+    else:
+        current = _current_legacy_question(record)
+    if current.status != "open":
+        raise RegistrationFailure("reply", f"{record.owner}/{identity or record.path.name}: no longer open")
     delivery = change_routing.delivery_path(change_routing.review_root(), current.path, current.path.stem)
     if "review_submission" in current.item:
         raise RegistrationFailure("reply", "Use the scoped reply from the Review item.")
@@ -2701,7 +2729,7 @@ def prepare_reply_record(record: QuestionRecord, text: str, who: str, *,
             if (current, current_exchange) != (selected, exchange):
                 raise RegistrationFailure("reply", "The selected Question changed.")
             record_followup_reply(current.item, text, who, review_unavailable=unavailable)
-            _ = _publish_question(current)
+            _ = _publish_question(current, allow_unnumbered_reply=True)
         _file_list_exchange(current, identities.record)
         report("reply", "ok", f"{scope.name}: {current.item['text']}: back on the open-questions list with the reply")
 
@@ -3004,6 +3032,8 @@ def main() -> int:
             _ = target.add_argument("--key", help="the full key of the selected item")
             if action == "reply":
                 _ = subcommand.add_argument("--text", required=True, help="your reply to the user's follow-up")
+                _ = subcommand.add_argument(new_item_answer.NEW_ITEM_OPTION, default="",
+                                            help=new_item_answer.NEW_ITEM_HELP)
         elif action == "ask":
             _ = subcommand.add_argument("--revise-title", default="", help="keep the review record from this former title")
             _ = subcommand.add_argument("--text", default="",
@@ -3078,6 +3108,8 @@ def main() -> int:
             words = cast(str, args.text) if action == "reply" else ""
             if action == "reply" and not words.strip():
                 raise RegistrationFailure(action, "the reply is empty")
+            if action == "reply":
+                words = new_item_answer.checked_text(words, cast(str, args.new_item))
             _ = act_on_question(scope, selector, action, identities, words=words, adopt=key is None)
             return 0
         if action == "questions-table":

@@ -142,11 +142,9 @@ def snapshot_permission_failure(failure: SnapshotFailure) -> bool:
 
 
 def snapshot_failure_push(failures: Sequence[SnapshotFailure]) -> push_texts.RenderedPush:
-    """Name each regional permission error and its repair."""
-    lines: list[str] = []
-    for failure in failures:
-        lines.append(f'AWS refused the {failure.region} {failure.read} read.')
-    return push_texts.render('aws.snapshot_failed', failures='\n'.join(lines))
+    """Send the region and read name for each permission error."""
+    reads = [{'region': failure.region, 'read': failure.read} for failure in failures]
+    return push_texts.render('aws.snapshot_failed', failures=json.dumps(reads))
 
 
 def withdraw_price_read_action(actions: ActionStore, *, reason: str, keep_key: str = '') -> None:
@@ -488,6 +486,13 @@ def snapshot(settings_path: Path, directory: Path, *, execute: AwsExecutor = exe
             last = 0
         if not force and last and 0 <= now - last < configuration.whole('price_refresh_seconds'):
             return 0
+        # The stamp is the last scheduled read, written before the reads, so a read that fails or stops does not
+        # repeat within the refresh interval. A forced read leaves it, so the next hourly read still runs.
+        if not force:
+            _ = lock.seek(0)
+            _ = lock.truncate()
+            _ = lock.write(str(now))
+            lock.flush()
         api = scaler_snapshot_api(configuration, admin_secrets.credentials_file(), execute)
         document = read_snapshot(directory)
         prices = list(ledger.rows(document, 'prices'))
@@ -593,11 +598,6 @@ def snapshot(settings_path: Path, directory: Path, *, execute: AwsExecutor = exe
                     streak = replace(streak, notice_claimed=False)
                     save_snapshot()
                     print('aws_target: snapshot user notice remains pending', file=sys.stderr)
-        # The stamp is the last scheduled read. A forced read leaves it, so the next hourly read still runs.
-        if not force:
-            _ = lock.seek(0)
-            _ = lock.truncate()
-            _ = lock.write(str(now))
         if aws_unavailable and allow_aws_unavailable:
             print('aws_target: AWS not available', file=sys.stderr)
         return status or int(aws_unavailable and not allow_aws_unavailable)
@@ -666,20 +666,49 @@ def fetch_account_charges(api: AwsCli, start: int, end: int, now: int,
     return (*readings[:-1], replace(readings[-1], query_usd=read_usd * pages))
 
 
+def price_read_due(directory: Path, configuration: conf.ConfigRead, now: int) -> bool:
+    """Say if no Spot quota row is current and no scheduled price read started in the refresh interval.
+
+    The hourly read skips while AWS is off, so after AWS turns on the gate has no current quota row."""
+    try:
+        quotas = ledger.read_spot_quotas(directory)
+    except (OSError, ValueError, KeyError, TypeError, ArithmeticError):
+        quotas = ()
+    if any(0 <= now - row.read_at <= configuration.whole('price_max_age_seconds') for row in quotas):
+        return False
+    try:
+        last = int((directory / 'spot-prices.lock').read_text().strip() or '0')
+    except FileNotFoundError:
+        last = 0
+    except (OSError, ValueError):
+        return False
+    return not (last and 0 <= now - last < configuration.whole('price_refresh_seconds'))
+
+
+def start_price_read(settings_path: Path, directory: Path) -> None:
+    """Start the hourly price read apart from the tick, because the read takes longer than the tick time limit."""
+    _ = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), 'snapshot', '--settings', str(settings_path),
+                          '--directory', str(directory)], stdin=subprocess.DEVNULL, start_new_session=True)
+
+
 @final
 class AccountRefresh:
     def __init__(self, settings_path: Path, directory: Path, *,
-                 execute: AwsExecutor = execute_command, clock: Callable[[], float] = time.time) -> None:
+                 execute: AwsExecutor = execute_command, clock: Callable[[], float] = time.time,
+                 start_read: Callable[[Path, Path], None] | None = None) -> None:
         self.settings_path = settings_path
         self.directory = directory
         self.execute = execute
         self.clock = clock
+        self.start_read = start_read
 
     def tick(self) -> None:
         if not isinstance(aws_switch(*machine_settings()), AwsOn):
             return
         now = int(self.clock())
         configuration = conf.read(self.settings_path)
+        if price_read_due(self.directory, configuration, now):
+            (start_price_read if self.start_read is None else self.start_read)(self.settings_path, self.directory)
         api = AwsCli(configuration.text('credentials_profile'), configuration.text('region'),
                      configuration.number('aws_timeout_s'), self.execute)
         _ = self.refresh_charges(api, now)
@@ -766,8 +795,44 @@ def serve(settings_path: Path, directory: Path, workload_path: Path, *,
     return 0
 
 
+def hana_disk_check(settings_path: Path, directory: Path, *, execute: AwsExecutor = execute_command,
+                    clock: Callable[[], float] = time.time) -> int:
+    """Close the open Hana storage row when AWS reports the saved data disk absent.
+
+    AWS can remove the disk without a down run (List 1041). Before this check, only a down run or a setup clear closed the row.
+    The read runs only while a storage row is open and no compute row is open."""
+    from scripts.aws_target import admin_secrets
+
+    book = ledger.CostLedger(directory)
+    setup = directory / 'hana' / 'setup.json'
+    if not book.path.exists() or not setup.is_file():
+        return 0
+    evidence = book.read_snapshot()
+    if (not any(isinstance(row.state, ledger.HanaExposureOpen) for row in evidence.hana_storage)
+            or any(isinstance(row.state, ledger.HanaExposureOpen) for row in evidence.hana_compute)):
+        return 0
+    saved = ledger.mapping(cast(object, json.loads(setup.read_text())))
+    volume, region = str(saved.get('data_volume') or ''), str(saved.get('region') or '')
+    credential_file = admin_secrets.credentials_file()
+    if not volume or not region or not credential_file.is_file():
+        return 0
+    api = scaler_snapshot_api(conf.read(settings_path), credential_file, execute, single_attempt=True).in_region(region)
+    volumes: tuple[dict[str, object], ...] = ()
+    try:
+        volumes = ledger.rows(api.call('describe-volumes', '--volume-ids', volume), 'Volumes')
+    except AwsUnavailable as error:
+        if 'InvalidVolume.NotFound' not in str(error):
+            raise
+    if any(row.get('State') != 'deleted' for row in volumes):
+        return 0
+    spending = hana_spend.HanaSpending(book, settings_path, hana_spend.read_settings(conf.read_or_repository('hana_aws')))
+    spending.confirm_storage_deleted(int(clock()))
+    print(f'aws_target: the Hana data disk {volume} is gone; its storage cost row is closed', file=sys.stderr)
+    return 0
+
+
 def hourly(settings_path: Path, directory: Path, *, allow_aws_unavailable: bool = False) -> int:
-    """Read prices and placement scores and check billed hours, only while AWS is on."""
+    """Read prices and placement scores, check billed hours and the Hana disk, only while AWS is on."""
     cloud_gate_settings, hana_settings = machine_settings()
     # With AWS off, no charge refresh runs, so a provisional bill would give false hours-gap notices.
     if not isinstance(aws_switch(cloud_gate_settings, hana_settings), AwsOn):
@@ -777,7 +842,8 @@ def hourly(settings_path: Path, directory: Path, *, allow_aws_unavailable: bool 
         return 0
     status = 0
     read_prices = partial(snapshot, allow_aws_unavailable=True) if allow_aws_unavailable else snapshot
-    for label, operation in (('price snapshot', read_prices), ('hours-gap check', hours_gap_notices)):
+    for label, operation in (('price snapshot', read_prices), ('hours-gap check', hours_gap_notices),
+                             ('Hana disk check', hana_disk_check)):
         try:
             status = max(status, operation(settings_path, directory))
         except Exception as error:

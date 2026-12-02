@@ -1846,6 +1846,279 @@ class PlacementStatusTests(unittest.TestCase):
                             for path in fixture.state_dir.rglob("*") if path.is_file()}, files)
 
 
+class GuestPlacementProbeTests(unittest.TestCase):
+    def waiting_guest(self, *, enabled: str = "on"
+                      ) -> tuple[PlacementFixture, wire.PlacementRequest]:
+        from scripts.build_queue.placement_test_support import (
+            ManualEvidenceWorker, PlacementFixture, local_candidate, mac_linux_candidate, mac_linux_fixture,
+            placement_request,
+        )
+        from scripts.build_targets import mac_linux
+
+        _ = self.enterContext(mock.patch.object(service, "HostEvidenceWorker", ManualEvidenceWorker))
+        fixture = self.enterContext(PlacementFixture())
+        _ = mac_linux_fixture(fixture, enabled=enabled)
+        _ = self.enterContext(mock.patch.object(mac_linux, "time", fixture.clock.now))
+        request = placement_request(fixture)
+        request = replace(request, constraints=replace(request.constraints,
+            candidates=(mac_linux_candidate(), local_candidate(fixture))))
+        evidence = fixture.server.system_evidence
+        assert isinstance(evidence, service.SystemEvidence)
+        fixture.server.system_reader = FixedSystemReader(replace(evidence, host=records.HostMemory(0, 60 * GIB),
+            pressure=records.MemoryPressure(99, condition="full"), processes=fixture.proc.processes()))
+
+        def probe(key: placement.HostEvidenceKey) -> placement.HostEvidence:
+            if service.is_mac_linux_guest(key.destination):
+                return fixture.read_host_evidence(key)
+            return fixture.read_provider(key)
+
+        fixture.server.host_probe = probe
+        return fixture, request
+
+    def update_processes(self, fixture: PlacementFixture) -> None:
+        reader = fixture.server.system_reader
+        assert isinstance(reader, FixedSystemReader)
+        reader.latest = replace(reader.latest, processes=fixture.proc.processes())
+
+    def probe(self, fixture: PlacementFixture, reply: subprocess.CompletedProcess[str]) -> None:
+        from scripts.build_queue.placement_test_support import ManualEvidenceWorker
+        from scripts.build_targets import mac_linux
+
+        worker = fixture.server.host_targets["ssh", "mac-linux"]
+        assert isinstance(worker, ManualEvidenceWorker)
+        with mock.patch.object(mac_linux, "run_guest_ssh", return_value=reply) as ssh:
+            _ = worker.probe_next()
+        ssh.assert_called_once()
+
+    def guest_choice(self, fixture: PlacementFixture, request: wire.PlacementRequest) -> placement.HostEligibility:
+        reply, = fixture.connect(request).replies()
+        assert isinstance(reply, wire.PlacementWait), reply
+        return reply.eligibility[0].eligibility
+
+    def test_fast_refusal_keeps_natedev_after_backoff(self) -> None:
+        from scripts.build_targets import mac_linux
+
+        fixture, request = self.waiting_guest()
+        self.assertIsInstance(self.guest_choice(fixture, request), placement.EvidenceNeeded)
+        refused = subprocess.CompletedProcess(["ssh"], 255, "", "ssh: connect to host fixture port 22: Connection refused")
+        self.probe(fixture, refused)
+        self.assertEqual(self.guest_choice(fixture, request), placement.TemporaryExclusion("mac_linux_backoff"))
+
+        backoff = conf.read("mac_test").number("unreachable_backoff_s")
+        fixture.clock.advance(backoff + mac_linux.GUEST_REF_TIMEOUT_SECONDS + 1)
+        reader = fixture.server.system_reader
+        assert isinstance(reader, FixedSystemReader)
+        reader.latest = replace(reader.latest, host=records.HostMemory(40 * GIB, 60 * GIB),
+                                pressure=records.NoPressureHold())
+        _ = fixture.run_pass()
+        grant, = fixture.connect(request).replies()
+        assert isinstance(grant, wire.LocalPlacementGranted), grant
+        self.assertEqual(grant.assignment.destination, request.constraints.candidates[1].destination)
+        self.assertEqual(fixture.server.placement_eligibility[request.episode][0].eligibility,
+                         placement.TemporaryExclusion(placement.MAC_LINUX_NO_ANSWER))
+
+    def test_an_inner_ssh_refusal_then_a_launch_error_keeps_natedev_available(self) -> None:
+        from scripts.build_queue.placement_test_support import ManualEvidenceWorker
+        from scripts.build_targets import mac_linux
+
+        fixture, request = self.waiting_guest()
+        self.assertIsInstance(self.guest_choice(fixture, request), placement.EvidenceNeeded)
+        worker = fixture.server.host_targets["ssh", "mac-linux"]
+        assert isinstance(worker, ManualEvidenceWorker)
+        refused = subprocess.CompletedProcess(["ssh"], mac_linux.INNER_CONNECT_STATUS, "",
+            f"{mac_linux.INNER_CONNECT_MARKER}\nssh: connect to host fixture port 22: Connection refused\n")
+        with (mock.patch.object(mac_linux, "run_guest_ssh",
+                side_effect=[refused, OSError("fixture retry did not launch")]) as ssh,
+              mock.patch.object(mac_linux, "sleep") as delay):
+            _ = worker.probe_next()
+        self.assertEqual(ssh.call_count, 2)
+        delay.assert_called_once_with(mac_linux.CONNECT_RETRY_SECONDS)
+
+        reader = fixture.server.system_reader
+        assert isinstance(reader, FixedSystemReader)
+        reader.latest = replace(reader.latest, host=records.HostMemory(40 * GIB, 60 * GIB),
+                                pressure=records.NoPressureHold())
+        _ = fixture.run_pass()
+        grant, = fixture.connect(request).replies()
+        assert isinstance(grant, wire.LocalPlacementGranted), grant
+        self.assertEqual(grant.assignment.destination, request.constraints.candidates[1].destination)
+        guest = mac_linux.GuestSshIdentity(("fixture-mac", "fixture-guest"), "fixture")
+        self.assertIs(worker.guest_probe_results[guest], service.GuestProbeResult.NO_ANSWER)
+        self.assertEqual(fixture.server.placement_eligibility[request.episode][0].eligibility,
+                         placement.TemporaryExclusion("mac_linux_backoff"))
+
+    def test_an_answer_during_a_busy_slot_is_kept_after_expiry(self) -> None:
+        from scripts.build_queue.placement_test_support import assignment_for, placement_request, publish_candidate
+        from scripts.build_targets import mac_linux
+
+        fixture, request = self.waiting_guest()
+        self.assertIsInstance(self.guest_choice(fixture, request), placement.EvidenceNeeded)
+        self.probe(fixture, subprocess.CompletedProcess(["ssh"], 0, "invalid", ""))
+
+        holder = placement_request(fixture, session=OwningSession("guest-holder"))
+        holder = replace(holder, constraints=replace(holder.constraints, candidates=request.constraints.candidates[:1]))
+        self.update_processes(fixture)
+        _ = publish_candidate(fixture, holder)
+        _ = assignment_for(fixture, holder)
+        self.assertEqual(self.guest_choice(fixture, request), placement.TemporaryExclusion("busy"))
+        self.probe(fixture, subprocess.CompletedProcess(["ssh"], 0, "", ""))
+        self.assertEqual(self.guest_choice(fixture, request), placement.TemporaryExclusion("busy"))
+
+        fixture.clock.advance(mac_linux.GUEST_REF_TIMEOUT_SECONDS + records.read_memory_config().waiting_pass_seconds + 1)
+        _ = fixture.server.handle_request(wire.CancelPlacement("close-guest", holder.episode, holder.owner, "test ended"))
+        _ = fixture.run_pass()
+        self.assertIsInstance(self.guest_choice(fixture, request), placement.EvidenceNeeded)
+
+    def test_off_and_blocked_readings_keep_the_last_answer(self) -> None:
+        from scripts.build_queue.placement_test_support import ManualEvidenceWorker, mac_linux_fixture
+        from scripts.build_targets import mac_linux
+        from scripts.mac_test import mac_test
+
+        for reason in ("mac_linux_off", "blocked"):
+            with self.subTest(reason=reason):
+                fixture, request = self.waiting_guest()
+                self.assertIsInstance(self.guest_choice(fixture, request), placement.EvidenceNeeded)
+                self.probe(fixture, subprocess.CompletedProcess(["ssh"], 0, "a" * 40, ""))
+                worker = fixture.server.host_targets["ssh", "mac-linux"]
+                assert isinstance(worker, ManualEvidenceWorker)
+                guest = mac_linux.GuestSshIdentity(("fixture-mac", "fixture-guest"), "fixture")
+                answered = worker.guest_probe_results[guest]
+                self.assertIs(answered, service.GuestProbeResult.ANSWERED)
+
+                paths = mac_test.state_paths()
+                if reason == "mac_linux_off":
+                    _ = mac_linux_fixture(fixture, enabled="off")
+                else:
+                    paths.block.parent.mkdir(parents=True, exist_ok=True)
+                    since = datetime.fromtimestamp(fixture.clock.now(), UTC)
+                    mac_test.write_block(paths.block, mac_test.ActiveMacBlock(
+                        "fixture", "private hold", since, since + timedelta(hours=1),
+                        mac_test.RecordedSession("guest-block-holder", "fixture"), mac_test.NO_SHOWRUNNER,
+                        "off_before", mac_test.FREE_MESSAGE_NOT_NEEDED))
+                with mock.patch.object(mac_linux, "run_guest_ssh") as ssh:
+                    _ = worker.probe_next()
+                ssh.assert_not_called()
+                _ = fixture.run_pass()
+                self.assertEqual(self.guest_choice(fixture, request), placement.TemporaryExclusion(reason))
+                self.assertEqual(worker.guest_probe_results[guest], answered)
+
+                if reason == "mac_linux_off":
+                    _ = mac_linux_fixture(fixture)
+                else:
+                    paths.block.unlink()
+                fixture.clock.advance(mac_linux.GUEST_REF_TIMEOUT_SECONDS
+                                      + records.read_memory_config().waiting_pass_seconds + 1)
+                _ = fixture.run_pass()
+                self.assertIsInstance(self.guest_choice(fixture, request), placement.EvidenceNeeded)
+
+    def test_a_probe_completion_replaces_the_result_after_the_pending_deadline(self) -> None:
+        from scripts.build_queue.placement_test_support import ManualEvidenceWorker
+        from scripts.build_targets import mac_linux
+
+        fixture, request = self.waiting_guest()
+        self.assertIsInstance(self.guest_choice(fixture, request), placement.EvidenceNeeded)
+        worker = fixture.server.host_targets["ssh", "mac-linux"]
+        assert isinstance(worker, ManualEvidenceWorker)
+
+        def answer_after_deadline(_command: tuple[str, ...], _timeout: float,
+                                  **_options: object) -> subprocess.CompletedProcess[str]:
+            fixture.clock.advance(mac_linux.GUEST_REF_TIMEOUT_SECONDS)
+            _ = fixture.run_pass()
+            self.assertEqual(self.guest_choice(fixture, request), placement.TemporaryExclusion(placement.MAC_LINUX_NO_ANSWER))
+            fixture.clock.epoch -= 2 * mac_linux.GUEST_REF_TIMEOUT_SECONDS
+            return subprocess.CompletedProcess(["ssh"], 0, "a" * 40, "")
+
+        with mock.patch.object(mac_linux, "run_guest_ssh", side_effect=answer_after_deadline) as ssh:
+            _ = worker.probe_next()
+        ssh.assert_called_once()
+        guest = mac_linux.GuestSshIdentity(("fixture-mac", "fixture-guest"), "fixture")
+        self.assertIs(worker.guest_probe_results[guest], service.GuestProbeResult.ANSWERED)
+
+    def test_time_off_before_the_first_probe_does_not_count(self) -> None:
+        from scripts.build_queue.placement_test_support import mac_linux_fixture
+        from scripts.build_targets import mac_linux
+
+        fixture, request = self.waiting_guest(enabled="off")
+        self.assertEqual(self.guest_choice(fixture, request), placement.TemporaryExclusion("mac_linux_off"))
+        self.assertNotIn(("ssh", "mac-linux"), fixture.server.host_targets)
+        fixture.clock.advance(2 * mac_linux.GUEST_REF_TIMEOUT_SECONDS)
+        _ = mac_linux_fixture(fixture)
+        _ = fixture.run_pass()
+        self.assertIsInstance(self.guest_choice(fixture, request), placement.EvidenceNeeded)
+        fixture.clock.advance(mac_linux.GUEST_REF_TIMEOUT_SECONDS - 1)
+        _ = fixture.run_pass()
+        self.assertIsInstance(self.guest_choice(fixture, request), placement.EvidenceNeeded)
+        guest = mac_linux.GuestSshIdentity(("fixture-mac", "fixture-guest"), "fixture")
+        worker = fixture.server.host_targets["ssh", "mac-linux"]
+        self.assertIs(worker.guest_probe_results.get(guest, service.GuestProbeResult.NEVER_PROBED),
+                      service.GuestProbeResult.NEVER_PROBED)
+
+    def test_a_skipped_probe_keeps_the_last_result(self) -> None:
+        from scripts.build_queue.placement_test_support import ManualEvidenceWorker
+        from scripts.build_targets import mac_linux
+
+        fixture, request = self.waiting_guest()
+        self.assertIsInstance(self.guest_choice(fixture, request), placement.EvidenceNeeded)
+        self.probe(fixture, subprocess.CompletedProcess(["ssh"], 0, "a" * 40, ""))
+        # Read the fresh answer without assigning the guest.
+        with mock.patch.object(fixture.server, "_placement_choices", return_value=()):
+            _ = fixture.run_pass()
+        self.assertEqual(fixture.server.placement_eligibility[request.episode][0].eligibility,
+                         placement.AllowedHost())
+        fixture.clock.advance(mac_linux.GUEST_REF_TIMEOUT_SECONDS + records.read_memory_config().waiting_pass_seconds + 1)
+        _ = fixture.run_pass()
+        self.assertIsInstance(self.guest_choice(fixture, request), placement.EvidenceNeeded)
+
+        guest = mac_linux.GuestSshIdentity(("fixture-mac", "fixture-guest"), "fixture")
+        worker = fixture.server.host_targets["ssh", "mac-linux"]
+        assert isinstance(worker, ManualEvidenceWorker)
+        result = worker.guest_probe_results[guest]
+        self.assertIs(result, service.GuestProbeResult.ANSWERED)
+        with mock.patch.object(mac_linux, "run_guest_ssh", side_effect=OSError("fixture SSH start failed")) as ssh:
+            _ = worker.probe_next()
+        ssh.assert_called_once()
+        self.assertEqual(worker.guest_probe_results[guest], result)
+        _ = fixture.run_pass()
+        self.assertIsInstance(self.guest_choice(fixture, request), placement.EvidenceNeeded)
+
+    def test_the_guest_probe_walk_preserves_the_natedev_place(self) -> None:
+        from scripts.build_queue.placement_test_support import placement_request, publish_candidate
+        from scripts.build_targets import mac_linux
+
+        fixture, request = self.waiting_guest()
+        local = request.constraints.candidates[1]
+        later = placement_request(fixture, since=fixture.clock.now() + 1)
+        later = replace(later, constraints=replace(later.constraints, candidates=(local,)))
+        self.update_processes(fixture)
+        _ = publish_candidate(fixture, request, placement.TemporaryExclusion("busy"))
+        self.assertEqual(self.guest_choice(fixture, request), placement.TemporaryExclusion("busy"))
+        self.assertIsInstance(fixture.connect(later).replies()[0], wire.PlacementWait)
+        owner = records.run_owner(request.owner.pid, request.owner.start_time)
+        place = fixture.server.run_places[owner]
+        expected_pids = [request.owner.pid, later.owner.pid]
+        self.assertEqual(fixture.queue_pids(), expected_pids)
+
+        fixture.clock.advance(mac_linux.GUEST_REF_TIMEOUT_SECONDS + records.read_memory_config().waiting_pass_seconds + 1)
+        _ = fixture.run_pass()
+        self.assertIsInstance(self.guest_choice(fixture, request), placement.EvidenceNeeded)
+        self.assertEqual(fixture.queue_pids(), expected_pids)
+        self.assertEqual(fixture.server.run_places[owner], place)
+
+        self.probe(fixture, subprocess.CompletedProcess(["ssh"], 0, "invalid", ""))
+        _ = fixture.run_pass()
+        self.assertEqual(self.guest_choice(fixture, request), placement.TemporaryExclusion(placement.MAC_LINUX_NO_ANSWER))
+        self.assertEqual(fixture.queue_pids(), expected_pids)
+        self.assertEqual(fixture.server.run_places[owner], place)
+
+        self.probe(fixture, subprocess.CompletedProcess(["ssh"], 0, "a" * 40, ""))
+        _ = fixture.run_pass()
+        assignment, = fixture.connect(request).replies()
+        assert isinstance(assignment, wire.Assignment), assignment
+        self.assertEqual(assignment.assignment.destination, request.constraints.candidates[0].destination)
+        self.assertEqual(fixture.queue_pids(), expected_pids)
+        self.assertEqual(fixture.server.run_places[owner], place)
+
+
 class EndedPlacementPruneTests(unittest.TestCase):
     def test_a_dead_owner_close_prunes_other_episodes_without_stopping_the_pass(self) -> None:
         from scripts.build_queue.placement_test_support import placement_request
@@ -4182,6 +4455,324 @@ class ProcessRunEvidenceTests(unittest.TestCase):
 
 
 class ReplyPublicationTests(unittest.TestCase):
+    def test_a_stale_drop_up_survives_a_kept_place_before_its_left_neighbor(self) -> None:
+        from scripts.build_queue.test_queue_order import move_line
+
+        with AdmissionFixture() as fixture:
+            fixture.free(0)
+            fixture.hold_starts()
+            now = fixture.clock.now()
+            for index in range(7):
+                self.assertIsInstance(fixture.server.handle_request(fixture.request(since=now + index))[0], wire.Wait)
+            line = move_line(fixture)
+            head, first, neighbor, fourth, moving, last, pinned = [row.row_id for row in line.members]
+            before, = fixture.server.handle_request(wire.QueueMoveRequest(
+                "pin-before-neighbor", pinned, line.revision, wire.QueueDrop(first, "after")))
+            assert isinstance(before, wire.QueueMoved)
+            before_ids = [head, first, pinned, neighbor, fourth, moving, last]
+            self.assertEqual([row.row_id for row in before.line.members], before_ids)
+
+            kept = records.HeldPlace("queue", "fixture", "lint", now + 0.5,
+                now, now + 100, "4242-99", ("natedev",), 1, "failed")
+            fixture.server.held_places = (kept,)
+            _ = fixture.run_pass()
+            current, = fixture.server.handle_request(wire.ViewRequest())
+            assert isinstance(current, wire.ViewReply)
+            self.assertEqual(current.reading.held_places, (replace(kept, position=2),))
+            self.assertNotEqual(move_line(fixture).revision, before.line.revision)
+
+            moved, = fixture.server.handle_request(wire.QueueMoveRequest(
+                "stale-up", moving, before.line.revision, wire.QueueDrop(neighbor, "before")))
+            assert isinstance(moved, wire.QueueMoved), "The kept place stays before the left neighbor."
+            self.assertEqual([row.row_id for row in moved.line.members],
+                             [head, first, pinned, moving, neighbor, fourth, last])
+            after, = fixture.server.handle_request(wire.ViewRequest())
+            assert isinstance(after, wire.ViewReply)
+            self.assertEqual(after.reading.held_places, (replace(kept, position=2),))
+
+    def test_a_stale_drop_down_leaves_a_kept_place_with_a_pinned_follower(self) -> None:
+        from scripts.build_queue.test_queue_order import move_line
+
+        with AdmissionFixture() as fixture:
+            fixture.free(0)
+            fixture.hold_starts()
+            now = fixture.clock.now()
+            for index in range(8):
+                self.assertIsInstance(fixture.server.handle_request(fixture.request(since=now + index))[0], wire.Wait)
+            line = move_line(fixture)
+            head, first, neighbor, third, fourth, last, moving, follower = [row.row_id for row in line.members]
+            pinned, = fixture.server.handle_request(wire.QueueMoveRequest(
+                "pin-source", moving, line.revision, wire.QueueDrop(head, "after")))
+            assert isinstance(pinned, wire.QueueMoved)
+            before, = fixture.server.handle_request(wire.QueueMoveRequest(
+                "pin-follower", follower, pinned.line.revision, wire.QueueDrop(moving, "after")))
+            assert isinstance(before, wire.QueueMoved)
+            self.assertEqual([row.row_id for row in before.line.members],
+                             [head, moving, follower, first, neighbor, third, fourth, last])
+
+            kept = records.HeldPlace("queue", "fixture", "lint", now - 0.5,
+                now, now + 100, "4242-99", ("natedev",), 1, "failed")
+            fixture.server.held_places = (kept,)
+            _ = fixture.run_pass()
+            current, = fixture.server.handle_request(wire.ViewRequest())
+            assert isinstance(current, wire.ViewReply)
+            self.assertEqual(current.reading.held_places, (replace(kept, position=1),))
+            self.assertNotEqual(move_line(fixture).revision, before.line.revision)
+
+            moved, = fixture.server.handle_request(wire.QueueMoveRequest(
+                "stale-down", moving, before.line.revision, wire.QueueDrop(neighbor, "after")))
+            assert isinstance(moved, wire.QueueMoved), "The pinned follower keeps the kept place before it."
+            self.assertEqual([row.row_id for row in moved.line.members],
+                             [head, follower, first, neighbor, moving, third, fourth, last])
+            after, = fixture.server.handle_request(wire.ViewRequest())
+            assert isinstance(after, wire.ViewReply)
+            self.assertEqual(after.reading.held_places, (replace(kept, position=1),))
+
+    def test_a_stale_drop_survives_a_kept_place_before_an_earlier_pin(self) -> None:
+        from scripts.build_queue.test_queue_order import move_line
+
+        with AdmissionFixture() as fixture:
+            fixture.free(0)
+            fixture.hold_starts()
+            now = fixture.clock.now()
+            for index in range(8):
+                self.assertIsInstance(fixture.server.handle_request(fixture.request(since=now + index))[0], wire.Wait)
+            line = move_line(fixture)
+            head, first, second, neighbor, fourth, moving, last, pinned = [row.row_id for row in line.members]
+            before, = fixture.server.handle_request(wire.QueueMoveRequest(
+                "pin-after-head", pinned, line.revision, wire.QueueDrop(head, "after")))
+            assert isinstance(before, wire.QueueMoved)
+            before_ids = [head, pinned, first, second, neighbor, fourth, moving, last]
+            self.assertEqual([row.row_id for row in before.line.members], before_ids)
+
+            kept = records.HeldPlace("queue", "fixture", "lint", now + 0.5,
+                now, now + 100, "4242-99", ("natedev",), 1, "failed")
+            fixture.server.held_places = (kept,)
+            _ = fixture.run_pass()
+            current, = fixture.server.handle_request(wire.ViewRequest())
+            assert isinstance(current, wire.ViewReply)
+            self.assertEqual(current.reading.held_places, (replace(kept, position=3),))
+            current_line = current.reading.view.move_line
+            assert isinstance(current_line, records.QueueMoveLine)
+            self.assertNotEqual(current_line.revision, before.line.revision)
+            self.assertEqual([row.row_id for row in current_line.members], before_ids)
+
+            moved, = fixture.server.handle_request(wire.QueueMoveRequest(
+                "stale-before-neighbor", moving, before.line.revision, wire.QueueDrop(neighbor, "before")))
+            assert isinstance(moved, wire.QueueMoved), "The kept place stays before the span."
+            self.assertEqual([row.row_id for row in moved.line.members],
+                             [head, pinned, first, second, moving, neighbor, fourth, last])
+            after, = fixture.server.handle_request(wire.ViewRequest())
+            assert isinstance(after, wire.ViewReply)
+            self.assertEqual(after.reading.held_places, (replace(kept, position=3),))
+
+    def test_a_stale_drop_applies_beside_a_kept_place(self) -> None:
+        from scripts.build_queue.test_queue_order import move_line
+
+        with AdmissionFixture() as fixture:
+            fixture.free(0)
+            fixture.hold_starts()
+            now = fixture.clock.now()
+            for index in range(5):
+                self.assertIsInstance(fixture.server.handle_request(fixture.request(since=now + index))[0], wire.Wait)
+            line = move_line(fixture)
+            moving = line.members[-1].row_id
+            pinned, = fixture.server.handle_request(wire.QueueMoveRequest(
+                "pin-head", moving, line.revision, wire.QueueHeadDrop()))
+            assert isinstance(pinned, wire.QueueMoved)
+            self.assertEqual(pinned.line.members[0].row_id, moving)
+
+            kept = records.HeldPlace("queue", "fixture", "lint", now + 2.5,
+                now, now + 100, "4242-99", ("natedev",), 1, "failed")
+            fixture.server.held_places = (kept,)
+            _ = fixture.run_pass()
+            current = move_line(fixture)
+            self.assertEqual(current.kept_runs, (kept.failed_run,))
+            self.assertEqual(tuple(row.kept_before for row in current.members), (0, 0, 0, 0, 1))
+
+            # A move applies in each queue state (List 944).
+            neighbor = line.members[2].row_id
+            reply, = fixture.server.handle_request(wire.QueueMoveRequest("stale-down", moving,
+                pinned.line.revision, wire.QueueDrop(neighbor, "after")))
+            assert isinstance(reply, wire.QueueMoved)
+            order = [row.row_id for row in reply.line.members]
+            self.assertEqual(order.index(moving), order.index(neighbor) + 1)
+
+    def test_a_stale_drop_survives_a_pinned_departure_outside_its_span(self) -> None:
+        from scripts.build_queue.test_queue_order import move_line
+
+        with AdmissionFixture() as fixture:
+            fixture.free(0)
+            fixture.hold_starts()
+            requests = [fixture.request(since=fixture.clock.now() + index) for index in range(7)]
+            for request in requests:
+                self.assertIsInstance(fixture.server.handle_request(request)[0], wire.Wait)
+            line = move_line(fixture)
+            moving, second, neighbor, fourth, fifth, sixth, leaving = [row.row_id for row in line.members]
+            pinned, = fixture.server.handle_request(wire.QueueMoveRequest(
+                "pin-tail", leaving, line.revision, wire.QueueDrop(sixth, "before")))
+            assert isinstance(pinned, wire.QueueMoved)
+            self.assertEqual(fixture.server.queue_pins, (service.QueuePin(leaving, service.QueueRowAnchor(fifth)),))
+
+            fixture.end_owner(requests[-1].owner)
+            _ = fixture.run_pass()
+            current = move_line(fixture)
+            self.assertNotEqual(current.revision, pinned.line.revision)
+            self.assertEqual(current.members[:4], pinned.line.members[:4])
+            self.assertEqual(fixture.server.queue_pins, ())
+
+            reply, = fixture.server.handle_request(wire.QueueMoveRequest(
+                "stale-away-from-tail", moving, pinned.line.revision, wire.QueueDrop(neighbor, "after")))
+            assert isinstance(reply, wire.QueueMoved), "A pin that left outside the drop span refused the move."
+            self.assertEqual([row.row_id for row in reply.line.members], [second, neighbor, moving, fourth, fifth, sixth])
+
+    def test_a_stale_drop_accepts_a_pin_change_that_keeps_the_result(self) -> None:
+        from scripts.build_queue.test_queue_order import move_line
+
+        with AdmissionFixture() as fixture:
+            fixture.free(0)
+            fixture.hold_starts()
+            for index in range(5):
+                self.assertIsInstance(fixture.server.handle_request(
+                    fixture.request(since=fixture.clock.now() + index))[0], wire.Wait)
+            line = move_line(fixture)
+            moving, second, pinned, neighbor, last = [row.row_id for row in line.members]
+            moved, = fixture.server.handle_request(wire.QueueMoveRequest(
+                "pin-away", pinned, line.revision, wire.QueueDrop(neighbor, "after")))
+            assert isinstance(moved, wire.QueueMoved)
+            restored, = fixture.server.handle_request(wire.QueueMoveRequest(
+                "pin-back", pinned, moved.line.revision, wire.QueueDrop(neighbor, "before")))
+            assert isinstance(restored, wire.QueueMoved)
+            self.assertEqual(restored.line.members, line.members)
+            pins = fixture.server.queue_pins
+            self.assertTrue(pins)
+
+            reply, = fixture.server.handle_request(wire.QueueMoveRequest(
+                "stale-changed-pin", moving, line.revision, wire.QueueDrop(neighbor, "after")))
+            assert isinstance(reply, wire.QueueMoved)
+            self.assertEqual([row.row_id for row in reply.line.members], [second, pinned, neighbor, moving, last])
+            self.assertEqual(fixture.server.queue_pins, (*pins, service.QueuePin(moving, service.QueueRowAnchor(neighbor))))
+
+    def test_a_stale_drop_applies_after_a_change_in_the_order_of_common_rows(self) -> None:
+        from scripts.build_queue.test_queue_order import move_line
+
+        with AdmissionFixture() as fixture:
+            fixture.free(0)
+            fixture.hold_starts()
+            for index in range(6):
+                self.assertIsInstance(fixture.server.handle_request(
+                    fixture.request(since=fixture.clock.now() + index))[0], wire.Wait)
+            line = move_line(fixture)
+            first, second, moving, crossed, neighbor, last = [row.row_id for row in line.members]
+            swapped, = fixture.server.handle_request(wire.QueueMoveRequest(
+                "swap-first-two", second, line.revision, wire.QueueHeadDrop()))
+            assert isinstance(swapped, wire.QueueMoved)
+            self.assertEqual([row.row_id for row in swapped.line.members], [second, first, moving, crossed, neighbor, last])
+            pins = fixture.server.queue_pins
+
+            # A move applies in each queue state (List 944).
+            reply, = fixture.server.handle_request(wire.QueueMoveRequest(
+                "stale-after-swap", moving, line.revision, wire.QueueDrop(neighbor, "after")))
+            assert isinstance(reply, wire.QueueMoved)
+            self.assertEqual([row.row_id for row in reply.line.members], [second, first, crossed, neighbor, moving, last])
+            self.assertNotEqual(fixture.server.queue_pins, pins)
+
+    def test_a_stale_head_drop_and_undo_apply(self) -> None:
+        from scripts.build_queue.test_queue_order import move_line
+
+        with AdmissionFixture() as fixture:
+            fixture.free(0)
+            fixture.hold_starts()
+            now = fixture.clock.now()
+            for index in range(3):
+                self.assertIsInstance(fixture.server.handle_request(fixture.request(since=now + index))[0], wire.Wait)
+            line = move_line(fixture)
+            first, second, moving = [row.row_id for row in line.members]
+            moved, = fixture.server.handle_request(wire.QueueMoveRequest(
+                "move-to-head", moving, line.revision, wire.QueueHeadDrop()))
+            assert isinstance(moved, wire.QueueMoved)
+            self.assertIsInstance(fixture.server.handle_request(fixture.request(since=now + 3))[0], wire.Wait)
+            current = move_line(fixture)
+            self.assertNotEqual(current.revision, moved.line.revision)
+            joined = current.members[-1].row_id
+
+            # A move applies in each queue state (List 944).
+            head, = fixture.server.handle_request(wire.QueueMoveRequest(
+                "stale-head", first, moved.line.revision, wire.QueueHeadDrop()))
+            assert isinstance(head, wire.QueueMoved)
+            self.assertEqual([row.row_id for row in head.line.members], [first, moving, second, joined])
+            undo, = fixture.server.handle_request(wire.QueueUndoRequest(
+                "stale-undo", moving, moved.line.revision, "move-to-head"))
+            assert isinstance(undo, wire.QueueMoved)
+            self.assertEqual([row.row_id for row in undo.line.members], [first, second, moving, joined])
+
+    def test_a_queue_move_with_unusable_configuration_logs_both_revisions(self) -> None:
+        from scripts.build_queue.test_queue_order import move_line
+
+        with AdmissionFixture() as fixture:
+            line = move_line(fixture)
+            reason = "private invalid configuration"
+            fixture.server.configuration = gate.UnusableAdmissionConfiguration(reason)
+            with redirect_stderr(io.StringIO()) as journal:
+                reply, = fixture.server.handle_request(wire.QueueMoveRequest(
+                    "bad-config", "moving-row", "old-revision", wire.QueueHeadDrop()))
+            self.assertEqual(reply, wire.Refused(reason))
+            self.assertEqual(journal.getvalue().splitlines(), [
+                "memory admission: queue move 'bad-config' refused for 'moving-row': "
+                + f"{reason} (requested revision 'old-revision', current revision {line.revision})"])
+
+    def test_a_move_across_four_rows_survives_a_mac_wait_outside_its_span(self) -> None:
+        from scripts.build_queue.placement_test_support import PlacementFixture, placement_request, publish_candidate
+
+        with PlacementFixture() as fixture:
+            fixture.free(0)
+            fixture.hold_starts()
+            now = fixture.clock.now()
+            requests = [fixture.request(since=now + index) for index in range(24)]
+            for request in requests:
+                self.assertIsInstance(fixture.server.handle_request(request)[0], wire.Wait)
+            mac = placement_request(fixture, since=now + 19.5)
+            mac = replace(mac, constraints=replace(mac.constraints, selection=placement.MacOnlyHost()))
+            _ = publish_candidate(fixture, mac, placement.TemporaryExclusion("busy"))
+            self.assertIsInstance(fixture.server.handle_request(mac)[0], wire.PlacementWait)
+            fixture.server.held_places = (records.HeldPlace("queue", "fixture", "lint", now + 8.5,
+                now, now + 100, "4242-99", ("natedev",), 1, "failed"),)
+            _ = fixture.run_pass()
+            before = queue_snapshot.read_view_snapshot(fixture.state_dir).reading.view.move_line
+            assert isinstance(before, records.QueueMoveLine)
+            self.assertEqual(len(before.members), 25)
+            self.assertTrue(before.members[20].movable)  # A natedev caller's Mac wait moves (List 836).
+            self.assertEqual(before.kept_runs, ("4242-99",))
+
+            joined = replace(placement_request(fixture, since=now + 1.5), constraints=mac.constraints)
+            _ = publish_candidate(fixture, joined, placement.TemporaryExclusion("busy"))
+            self.assertIsInstance(fixture.server.handle_request(joined)[0], wire.PlacementWait)
+            current = queue_snapshot.read_view_snapshot(fixture.state_dir).reading.view.move_line
+            assert isinstance(current, records.QueueMoveLine)
+            self.assertNotEqual(current.revision, before.revision)
+            self.assertEqual(current.members[:2] + current.members[3:], before.members)
+            self.assertTrue(current.members[2].movable)
+
+            anchor, moving = before.members[7], before.members[11]
+            moved, = fixture.server.handle_request(wire.QueueMoveRequest(
+                "long-drag", moving.row_id, before.revision, wire.QueueDrop(anchor.row_id, "before")))
+            assert isinstance(moved, wire.QueueMoved), "A Mac wait outside the move must not refuse the drop."
+            expected = list(current.members)
+            expected.remove(moving)
+            expected.insert(expected.index(anchor), replace(moving, kept_before=anchor.kept_before))
+            self.assertEqual(moved.line.members, tuple(expected))
+            self.assertEqual((moved.old_place, moved.new_place), (14, 9))
+
+            crossed = fixture.request(since=now + 9.5)
+            self.assertIsInstance(fixture.server.handle_request(crossed)[0], wire.Wait)
+            # A move applies in each queue state (List 944).
+            neighbor = before.members[12].row_id
+            again, = fixture.server.handle_request(wire.QueueMoveRequest(
+                "changed-span", moving.row_id, moved.line.revision, wire.QueueDrop(neighbor, "after")))
+            assert isinstance(again, wire.QueueMoved)
+            order = [row.row_id for row in again.line.members]
+            self.assertEqual(order.index(moving.row_id), order.index(neighbor) + 1)
+
     def test_the_parent_row_shows_nested_gate_targets_until_the_wrapper_closes(self) -> None:
         with AdmissionFixture() as fixture:
             owner = fixture.fixture_owner(4101, "123")
@@ -4405,6 +4996,8 @@ class ReplyPublicationTests(unittest.TestCase):
                 self.assertIn(other, steps)
                 guest, = (row for row in steps if row.assignment_target == "mac-linux")
                 self.assertEqual(guest.assignment_host, "fixture-guest")
+                # List 1010: the guest row names its copies.py run, so Kill can stop that run.
+                self.assertEqual(guest.owner_run, LiveBuildRun(request.run.pid, request.run.start_time, 0.0))
 
     def test_view_request_does_not_run_a_pending_or_stale_pass(self) -> None:
         for reason in ("pending configuration", "stale pass"):
@@ -5191,6 +5784,49 @@ class RunnerAuthorizationTests(unittest.TestCase):
                         f"CI {request.runner} {request.job}")
                     self.assertIsInstance(fixture.connect(wire.BuildHistoryRequest()).replies()[0], wire.BuildHistoryReply)
                     fixture.release(grant)
+
+    def test_a_memory_stop_retry_mark_reaches_its_waiter_row(self) -> None:
+        with AdmissionFixture() as fixture:
+            # The step that starts alone keeps the next two in the line.
+            _ = only_admitted(fixture.server.handle_request(fixture.request(need=200 * GIB)))
+            first = fixture.request(need=200 * GIB)
+            retry = replace(fixture.request(need=200 * GIB), memory_kill_retry=True)
+            for request in (first, retry):
+                waiting, = fixture.server.handle_request(request)
+                self.assertIsInstance(waiting, wire.Wait)
+            snapshot = queue_snapshot.read_queue_snapshot(fixture.state_dir)
+            assert isinstance(snapshot, queue_snapshot.QueueSnapshot)
+            rows = {row["pid"]: row for _, row in snapshot.inputs.ordered}
+            self.assertNotIn("memory_kill_retry", rows[first.owner.pid])
+            self.assertIs(rows[retry.owner.pid].get("memory_kill_retry"), True)
+
+    def test_a_memory_stop_retry_needs_at_least_the_killed_peak(self) -> None:
+        with AdmissionFixture() as fixture:
+            run = fixture.run_owner()
+            fixture.allow_next_start()
+            with fixture.loop_turn():
+                killed = only_admitted(fixture.server.handle_request(fixture.request(need=4 * GIB, run=run)))
+            # The killed step peaked above its 4 GiB estimate.
+            fixture.scoped_peak(killed, 20 * GIB)
+            with fixture.loop_turn():
+                reply, = fixture.server.handle_request(wire.ReleaseRequest("killed-release", killed.reservation, 137))
+            self.assertEqual(reply, wire.Ok())
+            self.assertEqual(gate.between_steps(fixture.server.slots[killed.reservation]).ended_peak, 20 * GIB)
+
+            # The retry asks for its 4 GiB estimate and is charged the 20 GiB killed peak.
+            fixture.allow_next_start()
+            retry = replace(fixture.request(need=4 * GIB, run=run), memory_kill_retry=True)
+            with fixture.loop_turn():
+                admitted = only_admitted(fixture.server.handle_request(retry))
+            self.assertEqual(admitted.need, 20 * GIB)
+            self.assertEqual(fixture.server.reservations[retry.episode].need, 20 * GIB)
+
+            # A first attempt of the same run keeps its estimate.
+            fixture.release(admitted)
+            fixture.allow_next_start()
+            with fixture.loop_turn():
+                first = only_admitted(fixture.server.handle_request(fixture.request(need=4 * GIB, run=run)))
+            self.assertEqual(first.need, 4 * GIB)
 
     def test_release_completes_when_the_runner_owns_a_read_only_sample_folder(self) -> None:
         with AdmissionFixture() as fixture:
@@ -6125,6 +6761,24 @@ class ProgressProfileServiceTests(unittest.TestCase):
             helper_sample, = (process for process in peak.processes if process.pid == helper.pid)
             self.assertEqual(helper_sample.command, ("rustc-outlier", "--private-fixture"))
             self.assertEqual(helper_sample.rss_anon, 11 * GIB // 4)
+
+    def test_each_gate_test_step_shows_its_module_counter(self) -> None:
+        # A named-module run showed no progress (List 960).
+        counter = progress.ProgressCounter("suites:1", 111, 272)
+        for step in ("gate", *sorted(records.TEST_JOB_FAMILY)):
+            with self.subTest(step=step), AdmissionFixture() as fixture, fixture.loop_turn():
+                owner = fixture.proc.spawn(used=GIB)
+                sidecar = fixture.scope(owner, current=GIB, anonymous=GIB)
+                request = replace(fixture.request(owner=owner, step=step, need=4 * GIB), sidecar=str(sidecar))
+                grant = only_admitted(fixture.server.handle_request(request))
+                progress.publish_counter(sidecar, counter)
+                _ = fixture.run_pass()
+                reply, = fixture.server.handle_request(wire.ViewRequest())
+                assert isinstance(reply, wire.ViewReply)
+                measured = reply.reading.view.running[0].measured
+                assert isinstance(measured, records.ProgressAdjustedMemory), measured
+                self.assertEqual(measured.counter, counter)
+                fixture.release(grant)
 
     def test_a_version_four_snapshot_is_rejected_until_a_new_pass_publishes_current_evidence(self) -> None:
         with AdmissionFixture() as fixture, fixture.loop_turn():
@@ -12396,7 +13050,7 @@ class VerifyRunSlotTests(unittest.TestCase):
                     ["/bin/sh", "-c", 'exec 3>&2; exec /bin/sh -c "$@"', "scope-test",
                      scope_script.replace('"/sys/fs/cgroup$(sed -n "s/^0:://p" /proc/self/cgroup)"', f'"{scope}"'),
                      str(marker), sys.executable, "-c", guard, str(lock), "caller", "cat", str(sidecar)],
-                    env={**os.environ, "BUILDLOG_DEFER_SCOPE_SIDECAR": "1",
+                    env={**os.environ, "BUILDLOG_DEFER_SCOPE_SIDECAR": "1", "VERIFY_STEP_OWNER_SOURCE": guard,
                          "VERIFY_PROCESS_GROUP_LIB": str(scripts / "lib"), "VERIFY_TOKEN_LOST_FILE": str(lost)},
                     capture_output=True, text=True, check=False, timeout=test_hang_guard.TEST_HANG_GUARD_SECS,
                 )
@@ -12870,6 +13524,53 @@ class RunPlaceTests(unittest.TestCase):
             write_pressure_reading(fixture.root / "pressure")
             _ = fixture.run_pass()
             self.assertEqual(set(fixture.server.reservations), {returning.episode})
+
+    def test_replacement_keeps_the_head_move_and_its_follower(self) -> None:
+        from scripts.build_queue.placement_test_support import PlacementFixture, local_candidate, placement_request
+
+        def unit_step(fixture: PlacementFixture, routed: bool) -> wire.AdmitRequest | wire.PlacementRequest:
+            if routed:
+                request = placement_request(fixture)
+                return replace(request, identity=replace(request.identity, unit="unit-board", job=StepJob("test-affected")),
+                               constraints=replace(request.constraints, candidates=(local_candidate(fixture),)))
+            direct = fixture.request(run=fixture.run_owner())
+            return replace(direct, identity=replace(direct.identity, unit="unit-board", job=StepJob("test-affected")))
+
+        for routed in (False, True):
+            with self.subTest(routed=routed), PlacementFixture() as fixture:
+                fixture.free(0)
+                fixture.hold_starts()
+                before = [fixture.request(since=fixture.clock.now() - offset) for offset in (2, 1)]
+                for request in before:
+                    self.assertIsInstance(fixture.server.handle_request(request)[0], wire.Wait)
+                old = unit_step(fixture, routed)
+                wait_type = wire.PlacementWait if routed else wire.Wait
+                self.assertIsInstance(fixture.server.handle_request(old)[0], wait_type)
+                fixture.clock.advance(1)
+                follower = fixture.request()
+                self.assertIsInstance(fixture.server.handle_request(follower)[0], wire.Wait)
+                line = self.reading(fixture).view.move_line
+                assert isinstance(line, records.QueueMoveLine)
+                self.assertEqual(fixture.queue_pids(), [*(request.owner.pid for request in before),
+                                                        old.owner.pid, follower.owner.pid])
+                _, _, old_row, follower_row = line.members
+                moved, = fixture.server.handle_request(wire.QueueMoveRequest(
+                    "unit-to-head", old_row.row_id, line.revision, wire.QueueHeadDrop()))
+                assert isinstance(moved, wire.QueueMoved)
+                self.assertEqual(moved.new_place, 1)
+                followed, = fixture.server.handle_request(wire.QueueMoveRequest(
+                    "follow-unit", follower_row.row_id, moved.line.revision, wire.QueueDrop(old_row.row_id, "after")))
+                assert isinstance(followed, wire.QueueMoved)
+                self.assertEqual(followed.new_place, 2)
+                pins = fixture.server.queue_pins
+
+                fixture.clock.advance(1)
+                new = unit_step(fixture, routed)
+                self.assertIsInstance(fixture.server.handle_request(new)[0], wait_type)
+                self.assertEqual(fixture.queue_pids(), [new.owner.pid, follower.owner.pid,
+                                                        *(request.owner.pid for request in before)])
+                self.assertEqual(self.reading(fixture).view.move_line, followed.line)
+                self.assertEqual(service.read_state(fixture.state_dir).queue_pins, pins)
 
     def test_replacement_gate_saves_its_move_id_with_the_inherited_arrival(self) -> None:
         with AdmissionFixture() as fixture:
@@ -13945,6 +14646,27 @@ class MemoryTraceCaptureTests(unittest.TestCase):
             self.assertEqual(trace.state.coverage, memory_trace.WholeRun())
             path, = (run.store.root / "finished").glob(f"*/*-{run.grant.reservation}.jsonl")
             print(f"General lint trace, 31 samples over 60 seconds: {path.stat().st_size} bytes")
+
+    def test_trace_counts_the_compilers_that_sccache_runs_for_its_scope(self) -> None:
+        # List 885: the step row counts its scope and the sccache compilers that name it; the chart shows the same use.
+        with AdmissionFixture() as fixture:
+            run = self.grant(fixture, repository="fixture", step="lint", argv=("verify.sh", "lint", "fixture"))
+            compilers = fixture.root / "builds.slice" / "sccache.service"
+            compilers.mkdir(parents=True, exist_ok=True)
+            _ = (compilers / "cgroup.procs").write_text("901\n902\n")
+            for pid, scope, used in ((901, Path(run.sidecar.read_text().strip()), 3 * GIB // 2),
+                                     (902, fixture.root / "scope-other", 4 * GIB)):
+                write_process(fixture.proc.path, pid, used, name="rustc")
+                _ = (fixture.proc.path / str(pid) / "environ").write_bytes(
+                    b"HOME=/h\0BUILDLOG_STEP_SCOPE=" + os.fsencode(scope) + b"\0")
+
+            def release() -> None:
+                self.assertEqual(fixture.server.handle_request(wire.ReleaseRequest(
+                    "compiler-release", run.grant.reservation, 0)), [wire.Ok()])
+
+            self.drive(fixture, run, 3, ((2.5, release),))
+            trace = self.sealed(run)
+            self.assertEqual([sample.program_bytes for sample in trace.compile_samples], [2 * GIB + 3 * GIB // 2] * 2)
 
     def test_placed_gate_records_one_trace_for_modules_in_separate_scopes(self) -> None:
         from scripts.build_queue.placement_test_support import PlacementFixture, local_candidate, placement_request

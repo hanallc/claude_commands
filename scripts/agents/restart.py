@@ -35,7 +35,7 @@ from scripts.herdr import herdr_types
 from scripts.message import sessions, codex_daemon, session_records
 from scripts.production import staff, session_staff, worker_admission
 from scripts.accounts import accounts
-from scripts.lib import conf, models_registry, nix_env, operation_deadline, unit_runs, resume_message
+from scripts.lib import conf, limit_stops, models_registry, nix_env, operation_deadline, unit_runs, resume_message
 from scripts.lib.atomic_file import create_text_atomic
 from scripts.lib.transcripts import codex_transcript_homes, open_transcript, transcript_paths
 from scripts.agents import member_account, shutdown_record, pane_record
@@ -1015,9 +1015,19 @@ def _observations(record: staff.StaffSnapshot, client: herdr.Herdr) -> RestartOb
     return RestartObservations(panes.codex, runs, owners, panes.names, panes.live_panes)
 
 
+CODE_MODE_REASON = "the unit runs in Code Mode, and a restart cannot resume it"
+
+
+def code_mode_reason(row: staff.StaffRow) -> str | None:
+    """Name why a Code Mode unit never restarts; None for any other row."""
+    return CODE_MODE_REASON if isinstance(row.code_mode, staff.CodeMode) else None
+
+
 def leaves_record(row: staff.StaffRow, record: staff.StaffSnapshot, *,
                   runs: dict[str, list[str]] | None = None) -> str | None:
     """Name why this row never restarts, so its id leaves the restart record; None when it can restart."""
+    if (reason := code_mode_reason(row)) is not None:
+        return reason
     if row.kind != "worker":
         return None
     worker = cast(WorkerRestore, cast(object, import_module("scripts.production.worker")))
@@ -1106,6 +1116,18 @@ def pane_holds_other_work(client: herdr.Herdr, pane_id: str, identity: str) -> b
     return False
 
 
+def _place_conversation(row: staff.StaffRow, folder: Path) -> None:
+    """Move a stopped Claude conversation into its launch folder's project before the resume."""
+    from scripts.worktree import worktree_links
+
+    match worktree_links.place_conversation(str(row.current_session), folder):
+        case worktree_links.ConversationKept(reason=reason):
+            _anomaly(row, f"conversation file kept in place: {reason}")
+        case worktree_links.ConversationPlaced(moved=moved):
+            if moved:
+                print(f"{row.name}: conversation moved to the project folder of {folder}")
+
+
 def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.Herdr, *,
               present: bool = False, target_account: str | accounts.AccountSelection = "", deadline: float = math.inf,
               resolver: session_staff.RowResolver | None = None,
@@ -1157,6 +1179,8 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
                 if row.kind != "session":
                     arguments = [*arguments, *models_registry.compact_window_arguments(
                         row.kind, session_id=row.current_session, configuration=configuration)]
+        if kind == "claude":
+            _place_conversation(row, Path(folder))
         selected = member_account.resume_account(kind, row, to=target_account)
         implicit = (member_account.implicit_claude_resume(row, projected, target_account)
                     if projected is not None else pane_launch.SelectedClaudeAccount.USE_SELECTION)
@@ -1287,13 +1311,25 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
         with scope:
             launch_seconds = (max(start_seconds, settings.number("opening_prompt_seconds"))
                               if kind == "claude" and isinstance(opening, herdr.OpeningPrompt) else start_seconds)
-            result = herdr.launch_prepared_agent(client.session, target, prepared, kind,
-                trust_arguments(kind, str(folder), arguments),
-                opening if kind == "claude" else NO_RESTART_MESSAGE,
-                int(operation_deadline.remaining(launch_seconds) * 1000), agent=row.name,
-                reported_unknown=(current.reason if isinstance(current, herdr.UnknownConversation) else
-                                  live.reason if isinstance(live, herdr.UnknownConversation) else ""),
-                codex=observed.codex if observed is not None else herdr.CodexLaunchRead.CURRENT, client=client)
+            launch_limit = limit_stops.ConfigLimit(
+                "shutdown", "start_seconds" if launch_seconds == start_seconds else "opening_prompt_seconds")
+            launch_work = f"restart of {row.name}: {kind} start not confirmed"
+            allowed = operation_deadline.remaining(launch_seconds)
+            began = time.monotonic()
+            try:
+                result = herdr.launch_prepared_agent(client.session, target, prepared, kind,
+                    trust_arguments(kind, str(folder), arguments),
+                    opening if kind == "claude" else NO_RESTART_MESSAGE,
+                    int(allowed * 1000), agent=row.name,
+                    reported_unknown=(current.reason if isinstance(current, herdr.UnknownConversation) else
+                                      live.reason if isinstance(live, herdr.UnknownConversation) else ""),
+                    codex=observed.codex if observed is not None else herdr.CodexLaunchRead.CURRENT, client=client)
+            except Exception:
+                limit_stops.record_spent(launch_limit, launch_seconds, allowed, time.monotonic() - began, launch_work)
+                raise
+        if (not isinstance(result.outcome, (herdr.PromptSubmissionNotRequired, herdr.ClaudeTrustNotWritten))
+                and result.outcome.state != "confirmed"):
+            limit_stops.record_spent(launch_limit, launch_seconds, allowed, time.monotonic() - began, launch_work)
         if isinstance(result.outcome, herdr.ClaudeTrustNotWritten):
             raise ClaudeTrustWriteFailed(result.outcome.reason)
         if not isinstance(result.outcome, herdr.PromptSubmissionNotRequired) and result.outcome.publication_error is not None:
@@ -1843,6 +1879,13 @@ def _restart(pane_evidence: ExitStack, operation: shutdown_record.RestartActivit
             if isinstance(reading, PartialLiveRows) and reading.registry_discovery_failed:
                 return 1
             selected = [row for row in reading.rows if row.id not in upkeep_blocked]
+            if after_stop is AfterStop.RESTART:
+                for row in [row for row in selected if code_mode_reason(row) is not None]:
+                    # A stop would end a Code Mode unit that the restart cannot bring back.
+                    selected.remove(row)
+                    if report is not None:
+                        report.track(row, record)
+                    _anomaly(row, CODE_MODE_REASON)
             if upkeep_blocked:
                 reading = PartialLiveRows(selected)
                 for identity, (before, error) in upkeep_blocked.items():
@@ -1888,7 +1931,7 @@ def _restart(pane_evidence: ExitStack, operation: shutdown_record.RestartActivit
             if row is None:
                 reason = "the producer is retired" if retired else "no staff row"
             else:
-                reason = None if select_only else leaves_record(row, record, runs=observed.runs)
+                reason = code_mode_reason(row) if select_only else leaves_record(row, record, runs=observed.runs)
             if row is None or reason is not None:
                 name = reference if row is None else row.name
                 if not dry_run:

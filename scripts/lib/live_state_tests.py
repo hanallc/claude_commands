@@ -294,6 +294,15 @@ KEPT_PLACES: tuple[KeptPlace, ...] = (
         ("test_a_folder_inside_a_repository_or_outside_the_temporary_root_is_refused",
          'commit_config_fixture(Path(tempfile.gettempdir()) / "build_admission.conf")'),
     )),
+    *kept_sites("scripts/mac_test/test_abandoned_sessions.py", Access.PROCESS, Effect.READ,
+                "Read the folder, descriptors and command of the recorder that the fixture started.", (
+        ("test_recorder_releases_listed_lease_before_python_starts",
+         'self.assertEqual((proc / "cwd").readlink(), Path("/"))'),
+        ("test_recorder_releases_listed_lease_before_python_starts",
+         'open_paths = [fd.readlink() for fd in (proc / "fd").iterdir()]'),
+        ("test_recorder_releases_listed_lease_before_python_starts",
+         'command_line = subprocess.run('),
+    )),
     *kept_sites("scripts/mac_test/test_copy_watch.py", Access.PROCESS, Effect.READ,
                 "Check that the fixture’s recorded process has ended.", (
         ("test_copy_failure_first_stops_the_natedev_group_and_wins",
@@ -433,6 +442,13 @@ KEPT_PLACES: tuple[KeptPlace, ...] = (
         ("test_wrapped_rows_preserve_text_and_remove_only_empty_columns",
          'settings = conf.read_or_repository("production")'),
     )),
+    *kept_sites("scripts/production/test_fast_track.py", Access.PROCESS, Effect.READ,
+                "Check that recovery reaped the stalled module child; the child writes its PID to a private file.", (
+        ("test_check_time_limit_recovers_a_gate_with_relative_state",
+         'state = Path(f"/proc/{pid}/stat").read_text().rpartition(") ")[2].split()[0]'),
+        ("test_check_time_limit_recovers_a_module_group_when_the_gate_stalls",
+         'state = Path(f"/proc/{pid}/stat").read_text().rpartition(") ")[2].split()[0]'),
+    )),
     *kept_sites("scripts/production/test_gate_suites_signals.py", Access.PROCESS, Effect.READ,
                 "Read the state of the child that the fixture gate records.", (
         ("test_termination_signals_roll_back_and_clean_module_groups",
@@ -482,6 +498,21 @@ KEPT_PLACES: tuple[KeptPlace, ...] = (
         ("test_refuses_the_callers_parent",
          'parent = os.getppid()'),
     )),
+    *kept_sites("scripts/lib/test_process_supervisor.py", Access.PROCESS, Effect.READ,
+                "Check that the guardian reaped the PIDs that its fixture workload reports.", (
+        ("test_close_handles_an_unregistered_session",
+         'self.assertFalse(Path(f"/proc/{child}").exists(), "The detached child must be reaped.")'),
+        ("test_close_rescans_when_a_listed_parent_forks_and_exits",
+         'self.assertFalse(Path(f"/proc/{child}").exists(), "The adopted child must be reaped.")'),
+        ("test_cleanup_reaps_adopted_descendants",
+         'self.assertEqual([pid for pid in children if Path(f"/proc/{pid}").exists()], [])'),
+        ("test_cleanup_reaps_children_with_a_low_descriptor_limit",
+         'self.assertEqual([pid for pid in children if Path(f"/proc/{pid}").exists()], [])'),
+        ("test_cleanup_returns_when_the_guardian_has_no_children",
+         'self.assertEqual([pid for pid in children if Path(f"/proc/{pid}").exists()], [])'),
+        ("test_guardian_reaps_an_adopted_child_while_the_owner_pipe_stays_open",
+         'self.assertFalse(Path(f"/proc/{child}").exists())'),
+    )),
     *kept_sites("scripts/mac_test/test_failed_probe_mark.py", Access.SIGNAL, Effect.PRIVATE_WRITE,
                 "On macOS, stop the recovery PID from the fixture claim report.", (
         ("test_stopped_recovery_releases_its_claim_and_the_next_step_can_recover",
@@ -491,6 +522,13 @@ KEPT_PLACES: tuple[KeptPlace, ...] = (
                 "On macOS, stop the watcher PID from the process report after checking its fixture parent.", (
         ("test_a_caller_watch_failure_after_ready_stops_the_queue_group",
          'os.kill(watchers[0], signal.SIGKILL)'),
+    )),
+    *kept_sites("scripts/production/test_fast_track.py", Access.SIGNAL, Effect.PRIVATE_WRITE,
+                "Kill the stalled module child that the fixture gate started; the child writes its PID to a private file.", (
+        ("test_check_time_limit_recovers_a_gate_with_relative_state",
+         "os.kill(int(pid_file.read_text()), signal.SIGKILL)"),
+        ("test_check_time_limit_recovers_a_module_group_when_the_gate_stalls",
+         "os.kill(int(pid_file.read_text()), signal.SIGKILL)"),
     )),
     *kept_sites("scripts/production/test_gate.py", Access.SIGNAL, Effect.PRIVATE_WRITE,
                 "Kill the gate fixture member by its pidfd; a zombie live-thread leader fails the descendant check.", (
@@ -517,6 +555,11 @@ KEPT_PLACES: tuple[KeptPlace, ...] = (
                 "On macOS, pause the verifier PID from the lint fixture report.", (
         ("test_a_stopped_verifier_is_killed_after_the_term_grace_period",
          'os.kill(verifier, signal.SIGSTOP)'),
+    )),
+    *kept_sites("scripts/test_times/test_coverage_overlap.py", Access.SIGNAL, Effect.PRIVATE_WRITE,
+                "Kill the fixture coverage child that still holds its private lock; the child writes its PID into the lock file.", (
+        ("test_macos_coverage_stops_its_child_on_sigterm",
+         "os.kill(int(lock.read()), signal.SIGKILL)"),
     )),
 )
 
@@ -558,13 +601,14 @@ STAFF_CASES = frozenset({
     "UnitRenameFixture", "UnitTransferFixture", "UnitConfigFixture", "ProducerFixture", "ReviewPageTests",
     "MergeGateFixture", "MergeCheckpointFixture", "LifecycleFixture", "StylePlanFixture",
     "RegistrationFixture", "ReportFixture", "ChangePageTests", "HookAssignmentFixture",
-    "ReviewLinksServerTests", "WorkerCommandTests",
+    "ReviewLinksServerTests", "WorkerCommandTests", "ListPageFixture",
 })
 CONFIG_CASES = frozenset({
     "AwsSettingsFixture", "CostFixture", "PageCostFixture", "ConfiguredTestCase", "ShutdownRepositoryFixture",
     "WorkerPaneTests", "ChangePageTests", "NixFixture", "CodexZeroEpisodeFixture", "FolderRenameFixture",
     "ReviewLinksServerTests",
     "AddUnitTestCase", "VerifyStepRoutesFixture", "ReviewPageTests", "HanaSourceTests", "SeededQuotaReminderFixture",
+    "ListPageFixture",
 })
 PRIVATE_CASE_PATHS = {
     **dict.fromkeys(("NixFixture", "ChangePageTests", "WorkerPaneTests", "FolderRenameFixture"),
@@ -577,7 +621,9 @@ PRIVATE_CASE_PATHS = {
 BINDING_CONTEXTS = frozenset({"enterContext", "enterClassContext", "enterModuleContext", "enter_context", "start"})
 SIGNAL_CALLS = frozenset({"os.kill", "os.killpg", "signal.pidfd_send_signal", "send_process_group"})
 SERVICES = frozenset({"systemctl", "systemd-run", "ssh", "herdr"})
-SPAWNS = frozenset({"subprocess.Popen", "asyncio.create_subprocess_exec", "asyncio.create_subprocess_shell"})
+# process_supervisor.launch starts a workload that its guardian ends with the test.
+SPAWNS = frozenset({"subprocess.Popen", "asyncio.create_subprocess_exec", "asyncio.create_subprocess_shell",
+                    "scripts.lib.process_supervisor.launch"})
 SUBPROCESS_CALLS = SPAWNS | frozenset({"subprocess.run", "subprocess.check_output", "subprocess.check_call", "subprocess.call"})
 FIXTURE_ENV = {
     "HOME": Access.HOME, "CONF_DIR": Access.CONFIG, "XDG_STATE_HOME": Access.STATE,

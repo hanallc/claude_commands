@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from scripts.direct import pass_record as pass_recorder
 from scripts.lib.fixture_test_support import set_up_fixture
+from scripts.lib.process_supervisor import launch as launch_process
+
 from scripts.lint.memory_test_support import copy_config_file_fixture, write_config_fixture
 
 import contextlib
@@ -74,6 +76,8 @@ PASS_COMPLETION_ID = "pass-1-2"
 
 
 _SOURCE_SCANS: dict[Path, dict[str, detached_runs.CompletionSourceLoader]] = {}
+# A supervisor stand-in: the process scan matches its arguments, and it lives until its input closes.
+SUPERVISOR_STAND_IN = ["/bin/sh", "-c", "echo ready; while read -r line; do :; done"]
 
 
 @final
@@ -99,9 +103,7 @@ def setUpModule() -> None:
 def private_supervisor(test: unittest.TestCase, path: Path) -> int:
     """Keep a private supervisor alive until the test closes its input."""
     guard = LauncherHangGuard("detached supervisor startup and cleanup")
-    stand_in = subprocess.Popen([sys.executable, "-c",
-                                 "import sys; print('ready', flush=True); sys.stdin.read()",
-                                 "detached_runs.py", "supervise", str(path)],
+    stand_in = subprocess.Popen([*SUPERVISOR_STAND_IN, "detached_runs.py", "supervise", str(path)],
                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
     test.addCleanup(lambda: stand_in.wait(timeout=guard.remaining()))
     test.addCleanup(stand_in.kill)
@@ -313,10 +315,8 @@ class DetachedRunsTests(unittest.TestCase):
             path = source.with_name(f"live-{index}.json")
             _ = path.write_text(template)
             guard = LauncherHangGuard("live-run limit fixture")
-            child = subprocess.Popen(
-                [sys.executable, "-c", "import sys; print('ready', flush=True); sys.stdin.read()",
-                 "detached_runs.py", "supervise", str(path)],
-                stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+            child = subprocess.Popen([*SUPERVISOR_STAND_IN, "detached_runs.py", "supervise", str(path)],
+                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
             self.addCleanup(child.wait, timeout=guard.remaining())
             self.addCleanup(child.kill)
             assert child.stdin is not None and child.stdout is not None
@@ -597,8 +597,7 @@ class DetachedRunsTests(unittest.TestCase):
                           + f"    Path({str(settled)!r}).write_text(worker)\n"
                           + "    return StoppedDiagnosticRecovery.SETTLED\n")
         replacement = 'raise ImportError("completion API moved")\n'
-        path = self.record([sys.executable, "-c",
-            f"from pathlib import Path; Path({str(module)!r}).write_text({replacement!r})"])
+        path = self.record(["/bin/sh", "-c", 'printf "%s" "$1" > "$2"', "sh", replacement, str(module)])
 
         def completion_import(name: str) -> object:
             return import_module(module_name if name == "scripts.herdr.turn_end" else name)
@@ -794,6 +793,24 @@ class DetachedRunsTests(unittest.TestCase):
         self.assert_start_reports_the_run_when_prune_fails(
             recorder_state.OldRecorderState(self.session / recorder_state.STATE_FILENAME))
 
+    def test_start_reports_the_run_when_old_run_results_fail(self) -> None:
+        # List 433: the results of old runs are cleanup too; an error there is one warning line.
+        error = PermissionError("fixture cannot read an old run record")
+        with (patch.dict(os.environ, {"CODEX_THREAD_ID": THREAD_ONE}),
+              patch.object(subprocess, "Popen", return_value=SimpleNamespace(pid=4321)),
+              patch.object(detached_runs.OrphanReapResult, "complete", side_effect=error) as complete,
+              contextlib.redirect_stdout(io.StringIO()) as output,
+              contextlib.redirect_stderr(io.StringIO()) as errors):
+            code = detached_runs.main(["start", "--", "fixture-command"])
+
+        self.assertEqual(code, 0)
+        runs = self.session / detached_runs.DETACHED_RUNS_DIR
+        record, = runs.glob("*.json")
+        complete.assert_called_once()
+        self.assertIn(f"run {record.stem} started detached for {WORKER} (pid 4321,", output.getvalue())
+        self.assertEqual(errors.getvalue().splitlines(),
+                         [f"detached_runs: could not finish old run results in {runs}: {error}"])
+
     def assert_start_reports_the_run_when_prune_fails(self, error: Exception) -> None:
         def fail_prune(runs: Path) -> list[str]:
             spawn.assert_called_once()
@@ -865,9 +882,7 @@ class DetachedRunsTests(unittest.TestCase):
         start_folder = self.root / "repair-checkout"
         start_folder.mkdir()
         result_file = self.root / "command-folder.txt"
-        command = [sys.executable, "-c",
-                   "from pathlib import Path; import sys; Path(sys.argv[1]).write_text(str(Path.cwd()))",
-                   str(result_file)]
+        command = ["/bin/sh", "-c", 'printf "%s" "$(pwd -P)" > "$1"', "sh", str(result_file)]
         with contextlib.chdir(start_folder):
             supervisor, output = self.start(command)
         self.assertIn("started detached", output)
@@ -2240,7 +2255,7 @@ sys.exit(1)
                                    f"process_stop.CGROUP_ROOT = Path({str(cgroups)!r})", "os.getpid = lambda: 701", ""))
                 launch = subprocess.run(
                     [sys.executable, "-IS", "-c", setup + detached_runs.SCOPE_SCRIPT, str(root), slice_name,
-                     command_scope.name, sys.executable, "-c", "import os; print(os.environ['DETACHED_RUN_SLICE'])"],
+                     command_scope.name, "printenv", "DETACHED_RUN_SLICE"],
                     env={**os.environ, "UNIT_DETACHED_RECORD": str(path)}, check=False, capture_output=True, timeout=2)
                 self.assertEqual(launch.returncode, 0, launch.stderr)
                 self.assertEqual(launch.stdout.decode().strip(), slice_name)
@@ -3032,11 +3047,10 @@ sys.exit(status)
                         environment = {**os.environ, "BUILDLOG_SCOPE": "1" if scoped else "0",
                                        "XDG_RUNTIME_DIR": str(runtime), "PATH": str(tools) + os.pathsep + os.environ["PATH"]}
                         with (Path(self.root / "supervisor.log").open("ab") as output,
-                              subprocess.Popen([sys.executable, "-c", supervisor_source, "detached_runs.py",
+                              launch_process([sys.executable, "-c", supervisor_source, "detached_runs.py",
                                                 "supervise", str(path), str(address), str(watcher)],
                                                env=environment,
-                                               stdout=output, stderr=subprocess.STDOUT,
-                                               start_new_session=True) as supervisor,
+                                               stdout=output, stderr=subprocess.STDOUT) as supervisor,
                               contextlib.ExitStack() as connections):
                             self.update_record(path, pid=supervisor.pid)
 
@@ -3595,7 +3609,7 @@ sys.exit(status)
                 self.assertEqual(path.read_bytes(), original)
 
     def test_command_receives_the_recorded_staff_owner_without_a_session_environment(self) -> None:
-        command = [sys.executable, "-c", "import os; print(os.environ['BUILDLOG_OWNER_STAFF_ID'])"]
+        command = ["printenv", "BUILDLOG_OWNER_STAFF_ID"]
         path = self.record(command)
         _ = self.record_worker(WORKER, THREAD_TWO)
         with patch.dict(os.environ, {"CODEX_THREAD_ID": "", "CLAUDE_CODE_SESSION_ID": "",
@@ -3891,7 +3905,7 @@ exit 143
         self.assertEqual(json.loads(path.read_text())["status"], "finished")
 
     def test_failure_and_done_message_rules(self) -> None:
-        path = self.record([sys.executable, "-c", "raise SystemExit(4)"])
+        path = self.record(["/bin/sh", "-c", "exit 4"])
         record = self.supervise(path)
         self.assertIn("Result: FAIL (exit 4)", cast(list[str], self.pending()["messages"])[0])
         self.assertEqual(record.get("exit_code"), 4)
@@ -3912,10 +3926,10 @@ exit 143
         self.assertIn(f"Stop reason: {reason}", message)
         self.assertEqual(record.get("stop_reason"), reason)
         (session_staff.inbox_path(self.worker_id)).unlink()
-        record = self.supervise(self.record([sys.executable, "-c", "raise SystemExit(1)"], done=str(done)))
+        record = self.supervise(self.record(["false"], done=str(done)))
         self.assertEqual(self.pending(), {})
         self.assertIn("nothing delivered", record.get("delivery", ""))
-        _ = self.supervise(self.record([sys.executable, "-c", "pass"], done=str(done)))
+        _ = self.supervise(self.record(["true"], done=str(done)))
         self.assertEqual(self.pending()["messages"], ["Stage 2: go"])
 
         with self.subTest(delivery="fresh Python process"):
@@ -3938,7 +3952,7 @@ def fake_sender(*arguments, **options):
 staff.local_snapshot = staff.initial_snapshot
 send.deliver_worker_text = fake_sender
 '''.replace("CHECKOUT_STARTUP", repr(str(Path(__file__).resolve().parents[1] / 'lib/python_startup/sitecustomize.py'))))
-            path = self.record([sys.executable, "-c", "pass"])
+            path = self.record(["true"])
             with (patch.dict(os.environ, {
                     "PYTHONPATH": str(startup) + os.pathsep + os.environ.get("PYTHONPATH", ""),
                     "FIXTURE_DELIVERY_PID": str(sender_pid),
@@ -3996,7 +4010,7 @@ send.deliver_worker_text = fake_sender
                                  ("during recheck", ""), ("during scope retry", "")):
             with self.subTest(cancellation=timing, previous=previous):
                 session_staff.inbox_path(self.worker_id).unlink(missing_ok=True)
-                path = self.record([sys.executable, "-c", "pass"])
+                path = self.record(["true"])
                 cancelled = Event()
                 if timing == "before publication":
                     if previous:
@@ -4105,7 +4119,7 @@ send.deliver_worker_text = fake_sender
                         record = publication.result(timeout=guard.remaining())
                         self.assertEqual(run_command.call_count, 2 if prefix else 1)
                         if prefix:
-                            run_command.assert_called_with([sys.executable, "-c", "pass"], ANY, Path(record["log"]))
+                            run_command.assert_called_with(["true"], ANY, Path(record["log"]))
                 message, = cast(list[str], self.pending()["messages"])
                 self.assertTrue(cancelled.is_set())
                 self.assertNotIn(reason, message)
@@ -4122,7 +4136,7 @@ send.deliver_worker_text = fake_sender
     def test_a_superseded_run_delivers_a_result_that_is_not_a_failure(self) -> None:
         done = self.root / "done.txt"
         _ = done.write_text("Stage 2: go", encoding="utf-8")
-        record = self.supervise(self.record([sys.executable, "-c", "raise SystemExit(76)"], done=str(done)))
+        record = self.supervise(self.record(["/bin/sh", "-c", "exit 76"], done=str(done)))
         message = cast(list[str], self.pending()["messages"])[0]
         self.assertIn("Result: SUPERSEDED (exit 76)", message)
         self.assertIn("nothing needs a repair", message)
@@ -9934,7 +9948,7 @@ class PaneRunDeliveryTests(unittest.TestCase):
             _ = os.environ.pop("UNIT_RUN_DIR", None)
             _ = os.environ.pop("PLAN_DELEGATE_BOARD_DIR", None)
             self.assertEqual(detached_runs.main(["start", "--label", "private result", "--",
-                                             sys.executable, "-c", "print('result after launcher exit')"]), 0)
+                                             "echo", "result after launcher exit"]), 0)
         paths = list((self.run_dir / detached_runs.DETACHED_RUNS_DIR).glob("*.json"))
         self.assertEqual(len(paths), 1)
         record = cast(detached_runs.RunRecord, json.loads(paths[0].read_text()))

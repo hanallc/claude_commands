@@ -14,11 +14,13 @@ import tempfile
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
+from collections.abc import Callable
 from typing import ClassVar, Literal, final, override
 from unittest import mock
 
+from scripts.lib.in_process_test_support import call_main
 from scripts.lib.py_floor_test_support import interpreter_cache_environment
-from scripts.lib import main_push_lock, models_registry, atomic_file, registry_rows  # noqa: E402
+from scripts.lib import live_settings, main_push_lock, models_registry, atomic_file, registry_rows  # noqa: E402
 from scripts.lib.test_models_registry import ExactRows, registry_text, write_registry  # noqa: E402
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS  # noqa: E402
 from scripts.lib.main_push_lock_test_support import publish_after_contender
@@ -33,6 +35,22 @@ sys.path.insert(0, sys.argv[1])
 from scripts.lib import live_settings
 live_settings.publish(Path.cwd(), wait=True)
 """
+
+
+def publish_waiting_rows() -> None:
+    """The work of PUBLISH_WAITING_ROWS in the test process."""
+    _ = live_settings.publish(Path.cwd(), wait=True)
+
+
+def print_publish_pending() -> None:
+    """The work of the publish_pending program in the test process.
+
+    A new interpreter reads DEFAULT_PATH from the HOME of its environment, so the call reads it the same way.
+    """
+    with mock.patch.object(models_registry, "DEFAULT_PATH", Path("~/.claude/config/models.conf").expanduser()):
+        print(models_registry.publish_pending(models_registry.registry_path()))
+
+
 LIVE_REGISTRY = Path.home() / ".claude/config/models.conf"
 DEFAULTS = registry_text({
     "assignments": ExactRows({"direct": "codex", "production": "claude"}),
@@ -94,7 +112,7 @@ class RegistryFixture(unittest.TestCase):
         self.registry.parent.mkdir(parents=True, exist_ok=True)
         _ = write_registry(self.registry, base_text=DEFAULTS)
         self.environment = {**os.environ, **interpreter_cache_environment(self.root / "cache"), "HOME": str(self.home),
-                            "CONF_DIR": str(self.registry.parent),
+                            "CLAUDE_CONFIG_DIR": str(self.home / ".claude"), "CONF_DIR": str(self.registry.parent),
                             "MODELS_CONFIG_PUBLISH": "1" if publishing else "0",
                             "MODELS_CONFIG_TIER_ONLY": "1", "CODEX_CONFIG_FILE": str(self.root / "codex.toml"),
                             "CODEX_MODELS_CACHE_FILE": str(self.root / "models.json"),
@@ -108,11 +126,19 @@ class RegistryFixture(unittest.TestCase):
 
     def command(self, *arguments: str, cwd: Path | None = None,
                 input_text: str | None = None) -> subprocess.CompletedProcess[str]:
+        self.assert_isolated_registry()
+        return subprocess.run(arguments, cwd=cwd or self.command_directory, env=self.environment, text=True,
+                              input=input_text, capture_output=True, check=False, timeout=TEST_HANG_GUARD_SECS)
+
+    def in_process(self, main: Callable[[], object]) -> subprocess.CompletedProcess[str]:
+        """Run the work of a `python -c` program in the test process, with the folder and environment of command."""
+        self.assert_isolated_registry()
+        return call_main(main, ["-c", str(REPO)], env=self.environment, cwd=self.command_directory)
+
+    def assert_isolated_registry(self) -> None:
         require_isolated_registry(self.environment)
         configured = models_registry.registry_path(self.environment).resolve()
         self.assertTrue(configured.is_relative_to(self.root), "registry fixture escaped its temporary folder")
-        return subprocess.run(arguments, cwd=cwd or self.command_directory, env=self.environment, text=True,
-                              input=input_text, capture_output=True, check=False, timeout=TEST_HANG_GUARD_SECS)
 
     def bash(self, operation: str, *arguments: str) -> subprocess.CompletedProcess[str]:
         return self.command("bash", "-c", 'source "$1"; shift; ' + operation,
@@ -158,9 +184,13 @@ class CliPublicationTests(RegistryFixture):
     def default_models(self, *arguments: str) -> subprocess.CompletedProcess[str]:
         return self.command("bash", str(AGENTS / "default_models.sh"), *arguments)
 
-    def committed(self, path: str) -> str:
-        """Return the file on origin/main after the next merge or the notes timer publishes the waiting rows."""
-        published = self.command(sys.executable, "-c", PUBLISH_WAITING_ROWS, str(REPO))
+    def committed(self, path: str, *, started: bool = False) -> str:
+        """Return the file on origin/main after the next merge or the notes timer publishes the waiting rows.
+
+        With started, a new interpreter runs PUBLISH_WAITING_ROWS; otherwise the test process publishes.
+        """
+        published = (self.command(sys.executable, "-c", PUBLISH_WAITING_ROWS, str(REPO)) if started
+                     else self.in_process(publish_waiting_rows))
         self.assert_ok(published)
         result = self.command(GIT, "show", f"origin/main:{path}")
         self.assert_ok(result)
@@ -172,7 +202,7 @@ class CliPublicationTests(RegistryFixture):
         self.assert_ok(result)
         self.assertIn("cli.merge_branch.claude.model — dormant", result.stdout)
         self.assertIn("task=cli.merge_branch family=claude agent=sonnet effort= active=no", result.stdout)
-        cli = self.committed("config/cli.conf")
+        cli = self.committed("config/cli.conf", started=True)
         self.assertIn("merge_branch.claude.model=sonnet\n", cli)
         self.assertEqual(self.registry.read_bytes(), registry)
         self.assert_ok(self.default_models("cli", "claude"))
@@ -614,10 +644,11 @@ models_registry.store_registry(p, text, text.replace('impl=gpt-a:high', 'impl=gp
         self.assert_ok(self.edit())
         self.assert_published(before)
 
-    def publish_pending(self) -> str:
+    def publish_pending(self, *, started: bool = False) -> str:
         program = ("from scripts.lib import models_registry; "
                    + "print(models_registry.publish_pending(models_registry.registry_path()))")
-        result = self.command(sys.executable, "-c", program)
+        result = (self.command(sys.executable, "-c", program) if started
+                  else self.in_process(print_publish_pending))
         self.assert_ok(result)
         return result.stdout.strip()
 
@@ -633,7 +664,7 @@ models_registry.store_registry(p, text, text.replace('impl=gpt-a:high', 'impl=gp
             self.assertEqual(self.git("--git-dir", str(self.remote), "rev-parse", "main").strip(), self.initial)
             self.assertEqual(self.publish_pending(), "False")
             self.assertEqual(self.git("rev-parse", "HEAD").strip(), self.initial)
-        self.assertEqual(self.publish_pending(), "True")
+        self.assertEqual(self.publish_pending(started=True), "True")
         self.assert_published(before, expected="direct=claude")
         self.assertEqual(self.publish_pending(), "False")
 

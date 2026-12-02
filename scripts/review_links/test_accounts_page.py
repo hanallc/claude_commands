@@ -26,7 +26,7 @@ import threading
 import unittest
 from types import SimpleNamespace
 from typing import cast, override
-from unittest.mock import ANY, patch
+from unittest.mock import ANY, Mock, call, patch
 from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
 
@@ -40,12 +40,12 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production import staff
 from scripts.review_links import accounts_page, console_theme, console_tune, new_item_dialog, page_frame, serve
 from scripts.review_links.server_test_support import started_review_server
-from scripts.whoami import account, agent_accounts, note_file, quota_state, run_out, usage_store
+from scripts.whoami import account, agent_accounts, github_unlock, note_file, quota_state, run_out, usage_store
 from scripts.whoami.account_test_support import create_claude_account, stored_room
 from scripts.whoami.credit_accounts_test_support import CLAUDE_CREDIT_CASES, hold_credit_accounts
 
 AT = datetime(2026, 11, 15, 15, tzinfo=timezone.utc)
-ACCOUNT_SETTINGS = "next_move_percent=1\nusage_stale_minutes=10\ncodex_credit_accounts=codex2\nclaude_credit_accounts=all\n"
+ACCOUNT_SETTINGS = "next_move_percent=1\nusage_stale_minutes=10\ncodex_credit_accounts=codex2\nclaude_credit_accounts=all\nnote_observation_max_age_hours=5\n"
 PAGE_STATUS_SETTINGS = (
     "status.round_trip_limit_seconds=1\nstatus.render_limit_seconds=1\n"
     + "status.reading_delay_seconds=1\nstatus.accounts.age_limit_seconds=45\n"
@@ -160,8 +160,9 @@ class MovesBoardTests(unittest.TestCase):
             interrupted, = moves.read_move_progress()
         self.assertFalse(interrupted.active)
         self.assertEqual(interrupted.members[:2], move.members[:2])
-        failures = [row.state.reason for row in interrupted.members[2:] if isinstance(row.state, moves.MemberMoveFailed)]
-        self.assertEqual(failures, ["The move ended before it recorded a result."] * 2)
+        failures = [(row.state.reason, row.state.failure_kind) for row in interrupted.members[2:]
+                    if isinstance(row.state, moves.MemberMoveFailed)]
+        self.assertEqual(failures, [(moves.MOVE_ENDED_REASON, moves.MoveFailureKind.MOVE_ENDED)] * 2)
 
     def test_current_move_shows_its_origin_progress_order_and_failures(self) -> None:
         move = move_progress_fixture()
@@ -292,7 +293,11 @@ class MovesBoardTests(unittest.TestCase):
             ("Another move is in progress.", moves.MoveFailureKind.OTHER, "The retry did not start. Try again."),
             ("Another move is in progress.", None, "Another move is in progress. Try again when it ends."),
             ("No saved session was found.", None, "fixture &lt;4&gt; has no saved session."),
-            ("Another operation held this row.", None, "The retry did not start. Try again."),
+            ("Another operation held this row.", None, "Another task held its row. Try again when it ends."),
+            ("Another operation held this row.", moves.MoveFailureKind.OTHER,
+             "Another task held its row. Try again when it ends."),
+            ("Fixture holder.", moves.MoveFailureKind.ROW_HELD, "Another task held its row. Try again when it ends."),
+            ("Fixture end.", moves.MoveFailureKind.MOVE_ENDED, "The move ended before it reached this row. Try again."),
             ("No saved session was found.", "fixture future kind", "The retry did not start. Try again."),
         )
         for index, (reason, kind, _) in enumerate(cases):
@@ -326,6 +331,52 @@ class MovesBoardTests(unittest.TestCase):
         for line, (reason, _, message) in zip(lines, cases):
             self.assertTrue(line.endswith(message), line)
             self.assertNotIn(f"</span> {reason}</p>", line)
+
+    def test_a_held_row_shows_moved_once_its_row_starts_on_the_target(self) -> None:
+        scratch = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        _ = self.enterContext(patch.object(moves, "store_file", return_value=scratch / "moves.jsonl"))
+        held = moves.MemberMoveFailed(AT, timedelta(milliseconds=10), moves.ROW_HELD_REASON, "claude6",
+                                      failure_kind=moves.MoveFailureKind.ROW_HELD)
+        move = replace(move_progress_fixture(), members=tuple(
+            moves.MoveMemberProgress(moves.MoveMember(reference, reference), held, moves.MoveMemberKind.STAFF)
+            for reference in ("started-on-target", "still-elsewhere", "no-home")))
+        moves.write_move_progress(moves.TrackedMove(move, moves.ClaimOwner(21, "start"), AT))
+        homes = {"started-on-target": Path("/fixture/.claude6"), "still-elsewhere": Path("/fixture/.claude4")}
+        record = Mock(rows=[Mock(id=identity, home=staff.SessionHome(home)) for identity, home in homes.items()]
+                      + [Mock(id="no-home", home=staff.HomeUnknown())])
+        with patch.object(staff, "initial_snapshot", return_value=record):
+            saved, = moves.read_move_progress()
+        states = [row.state for row in saved.members]
+        self.assertEqual(states[0], moves.MemberMoved(AT, timedelta(milliseconds=10), target="claude6", later=True))
+        self.assertEqual(states[1:], [held, held])
+        board = accounts_page.moves_dialog((saved,), timezone.utc, 75)
+        self.assertIn("1 of 3 moved", board)
+        # While another member still waits, the card names the past start; the label is not a forecast.
+        waiting = moves.MoveMemberProgress(moves.MoveMember("waits", "waits"), moves.MoveQueued(), moves.MoveMemberKind.STAFF)
+        self.assertIn('<span class="success">moved to claude6</span> <span class="next-muted">at a later start</span>',
+                      accounts_page.moves_board((replace(saved, members=(*saved.members, waiting)),), AT, timezone.utc, 75))
+
+    def test_an_ended_move_shows_each_unfinished_row_by_where_it_started_after(self) -> None:
+        scratch = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        _ = self.enterContext(patch.object(moves, "store_file", return_value=scratch / "moves.jsonl"))
+        move = replace(move_progress_fixture(), target="claude6", members=(
+            moves.MoveMemberProgress(moves.MoveMember("moved-later", "lfo"), moves.MemberMoving(AT, "claude6"),
+                                     moves.MoveMemberKind.STAFF),
+            moves.MoveMemberProgress(moves.MoveMember("still-source", "report"), moves.MoveQueued(),
+                                     moves.MoveMemberKind.STAFF)))
+        moves.write_move_progress(moves.TrackedMove(move, moves.ClaimOwner(21, "start"), AT + timedelta(seconds=30)))
+        homes = {"moved-later": Path("/fixture/.claude6"), "still-source": Path("/fixture/.claude4")}
+        record = Mock(rows=[Mock(id=identity, home=staff.SessionHome(home)) for identity, home in homes.items()])
+        with (patch.object(moves, "_claim_owner_is_live", return_value=False),
+              patch.object(staff, "initial_snapshot", return_value=record)):
+            ended, = moves.read_move_progress()
+        self.assertFalse(ended.active)
+        moved, failed = (row.state for row in ended.members)
+        self.assertEqual(moved, moves.MemberMoved(AT + timedelta(seconds=30), timedelta(seconds=30), target="claude6",
+                                                  later=True))
+        assert isinstance(failed, moves.MemberMoveFailed)
+        self.assertEqual((failed.reason, failed.failure_kind), (moves.MOVE_ENDED_REASON, moves.MoveFailureKind.MOVE_ENDED))
+        self.assertIn("1 of 2 moved", accounts_page.moves_dialog((ended,), timezone.utc, 75))
 
     def test_saved_move_uses_plain_labels_for_old_name_and_holder_fallbacks(self) -> None:
         scratch = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -913,6 +964,104 @@ window.fetch=(url,options)=>{{
             _ = accounts_page.page()
         cleared.assert_called_once_with(accounts_page.quota_state(self.review_root))
 
+    def test_page_shows_both_github_unlocks_above_accounts_in_the_page_zone(self) -> None:
+        reading = replace(sort_reading(), zone=ZoneInfo("America/Los_Angeles"))
+        observations = (
+            github_unlock.MachineUnlock("mac", github_unlock.Warm(AT + timedelta(days=1))),
+            github_unlock.MachineUnlock("natedev", github_unlock.Warm(AT + timedelta(days=3))),
+        )
+        settings = Path(os.environ["CONF_DIR"]) / "accounts.conf"
+        _ = write_config_fixture(settings, "github_unlock_notice_days=3\n")
+        with (patch.object(accounts, "read_status", return_value=reading),
+              patch.object(github_unlock, "read_all", return_value=observations) as unlocks):
+            page = accounts_page.page().decode()
+            _ = write_config_fixture(settings, "github_unlock_notice_days=1\n")
+            shorter = accounts_page.page().decode()
+        start = page.index('<h2>GitHub unlock</h2>')
+        card = page[start:page.index("</section>", start)]
+        self.assertLess(start, page.index('<h2>Accounts</h2>'))
+        self.assertIn('<th class="right" scope="col">days left</th>', card)
+        self.assertEqual(re.findall(r'<tr><td class="left">(.*?)</td>', card), ["mac", "natedev"])
+        self.assertIn('>Mon 11-16 07:00 PST</time></td><td class="right">1</td>', card)
+        self.assertIn('>Wed 11-18 07:00 PST</time></td><td class="right">3</td>', card)
+        self.assertEqual(card.count('<span class="warning">Unlocked</span>'), 1)
+        self.assertIn('<td class="left">Unlocked</td>', card)
+        short_card = shorter.split('<h2>GitHub unlock</h2>', 1)[1].split("</section>", 1)[0]
+        self.assertEqual(re.findall(r'<tr><td class="left">(.*?)</td>', short_card), ["mac"])
+        self.assertEqual(unlocks.call_args_list, [call(AT), call(AT)])
+
+    def test_github_unlock_matches_the_logins_card_width(self) -> None:
+        observations = (github_unlock.MachineUnlock("natedev", github_unlock.Locked()),)
+        with (patch.object(accounts, "read_status", return_value=sort_reading()),
+              patch.object(github_unlock, "read_all", return_value=observations)):
+            page = accounts_page.page().decode()
+        # The Logins card shows only while a login request is open, so the probe adds an empty one.
+        unlock = '<section class="card github-unlock-card">'
+        page = page.replace(unlock, '<section class="card lg-card"><h2>Logins</h2></section>' + unlock, 1)
+        probe = """<script>
+const failures=[];
+const cards=[...document.querySelectorAll('.lg-card,table[aria-label="GitHub unlock"]')]
+ .map(element=>element.closest('.card'));
+function checkWidths(frameWidth){
+ frameElement.style.width=frameWidth+'px';
+ const boxes=cards.map(card=>card.getBoundingClientRect());
+ if(boxes.length!==2 || !boxes.every(box=>box.left===boxes[0].left && box.right===boxes[0].right))
+  failures.push('The two cards have different widths at '+frameWidth+' px.');
+ if(boxes.some(box=>box.right>document.documentElement.clientWidth))
+  failures.push('A card extends past the viewport at '+frameWidth+' px.');
+ return boxes[0]?.width;
+}
+const desktop=checkWidths(1100);
+const phone=checkWidths(344);
+if(!(phone<desktop)) failures.push('The cards do not shrink on the phone.');
+fetch('/results',{method:'POST',body:JSON.stringify(failures)});
+</script>"""
+        self.assertEqual(firefox_probe_results(page.replace("</body>", probe + "</body>").encode()), [[]])
+
+    def test_github_unlock_shows_locked_rows_and_hides_unknown_rows(self) -> None:
+        observations = (
+            github_unlock.MachineUnlock("mac", github_unlock.Locked()),
+            github_unlock.MachineUnlock("natedev", github_unlock.Unknown()),
+            github_unlock.MachineUnlock("later", github_unlock.Warm(AT + timedelta(days=2))),
+        )
+        with patch.object(github_unlock, "read_all", return_value=observations):
+            card = accounts_page.github_unlock_board(sort_reading(), notice_days=1)
+        self.assertEqual(re.findall(r'<tr><td class="left">(.*?)</td>', card), ["mac"])
+        self.assertIn('<span class="error">Locked: run <code>github-warmup</code> at a terminal on mac</span>', card)
+
+    def test_github_unlock_hides_the_card_when_no_machine_has_a_row(self) -> None:
+        later = github_unlock.MachineUnlock("natedev", github_unlock.Warm(AT + timedelta(days=8)))
+        for observations in ((), (later,)):
+            with self.subTest(observations=observations), patch.object(github_unlock, "read_all", return_value=observations):
+                self.assertEqual(accounts_page.github_unlock_board(sort_reading(), notice_days=7), "")
+
+    def test_github_unlock_omits_a_peer_with_no_saved_reading(self) -> None:
+        state = Path.home() / ".local/state/github-unlock"
+        state.mkdir(parents=True)
+        observation = github_unlock.UnlockObservation(
+            github_unlock.UnavailableUnlockTime.MISSING, 600, github_unlock.SshCache.COLD, AT)
+        _ = (state / "natedev.json").write_text(observation.json_line())
+        _ = (state / "old-mac-host.json").write_text(observation.json_line())
+        settings = Path(os.environ["CONF_DIR"]) / "accounts.conf"
+        _ = write_config_fixture(settings, "github_unlock_remote_read_minutes=5\n")
+        card = accounts_page.github_unlock_board(sort_reading(), notice_days=7)
+        self.assertEqual(re.findall(r'<tr><td class="left">(.*?)</td>', card), ["natedev"])
+        self.assertIn('run <code>github-warmup</code> at a terminal on natedev', card)
+
+    def test_fable_left_is_green_above_zero_and_red_at_zero(self) -> None:
+        reading = replace(sort_reading(), rows=(
+            replace(status_row("claude1"), fable_left_percent=1),
+            replace(status_row("claude2"), fable_left_percent=0),
+            status_row("claude3"),
+        ))
+        page = accounts_page.board(reading)
+        for label, value in (("claude1", '<span class="success">1%</span>'),
+                             ("claude2", '<span class="error">0%</span>'),
+                             ("claude3", '<span class="next-muted">—</span>')):
+            with self.subTest(label=label):
+                row = page.split(f'data-account-row="{label}">', 1)[1].split("</tr>", 1)[0]
+                self.assertEqual(re.findall(r"<td[^>]*>(.*?)</td>", row)[4], value)
+
     def test_page_shows_token_states_and_renewal_steps_below_models(self) -> None:
         notes = self.review_root.parent / "agents"
         notes.mkdir()
@@ -1219,7 +1368,7 @@ window.fetch=(url,options)=>options?.method==='POST'
         self.assertIn('data-role-sort="role" tabindex="0" aria-sort="ascending"', roles_table)
         self.assertIn('style="color:#af875f" data-color-text="account.claude1">claude1</span>', account_table)
         self.assertIn('data-color-key="account.claude1"', account_table)
-        self.assertIn('<td class="right"><span class="default">60%</span></td>', account_table)
+        self.assertIn('<td class="right"><span class="success">60%</span></td>', account_table)
         self.assertIn('data-color-text="role.unit-director">units</span>', roles_table)
         self.assertIn('data-color-key="role.unit-director"', roles_table)
         self.assertIn('title="Not the selected account for a role"', account_table)
@@ -2341,14 +2490,14 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
 
         claude1 = markup.split('data-account-row="claude1"', 1)[1].split("</tr>", 1)[0]
         self.assertIn("2.0%</td>", claude1)
-        self.assertIn(f'<time datetime="{(AT + timedelta(hours=15)).isoformat()}" class="default" '
+        self.assertIn(f'<time datetime="{(AT + timedelta(hours=15)).isoformat()}" class="success" '
                       + 'title="At this rate, quota lasts until the weekly reset.">Mon 06:00</time>', claude1)
 
     def test_empty_at_uses_the_weekly_reset_format_and_left_color(self) -> None:
         _ = write_config_fixture(conf.path("accounts"), "rate.lookback_minutes=60\n")
         for after, expected, left, tone in ((timedelta(hours=12), "22:00", 7, "error"),
                                             (timedelta(days=6), "Sat 10:00", 18, "warning"),
-                                            (timedelta(days=7), "22 Nov", 60, "default")):
+                                            (timedelta(days=7), "22 Nov", 60, "success")):
             with self.subTest(after=after, left=left):
                 at = AT + after
                 row = replace(status_row("codex1"), tool="codex", resets_at=at, weekly_left_percent=left)
@@ -2357,7 +2506,7 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
                     markup = accounts_page.board(reading)
                 line = markup.split('data-account-row="codex1"', 1)[1].split("</tr>", 1)[0]
                 self.assertIn(f'<span class="{tone}">{left}%</span>', line)
-                self.assertIn(f'<td class="left"><time datetime="{at.isoformat()}" class="{tone}" '
+                self.assertIn(f'<td class="right"><time datetime="{at.isoformat()}" class="{tone}" '
                               + f'title="At this rate, quota lasts until the weekly reset.">{expected}</time></td>', line)
                 self.assertIn(f">{expected}</span></span></td>", line)
 
@@ -3649,7 +3798,7 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
         markup = accounts_page.board(reading)
         self.assertIn('data-move-account="claude1" data-move-group="units"', markup)
         self.assertEqual(markup.count("data-move-group="), 1)
-        targets = json.dumps([["claude1", "60%", "#af875f", "default"], ["claude2", "12%", "#b294bb", "warning"]])
+        targets = json.dumps([["claude1", "60%", "#af875f", "success"], ["claude2", "12%", "#b294bb", "warning"]])
         self.assertIn('data-move-percent="1"', markup)
         self.assertIn(f'data-move-targets="{html.escape(targets, quote=True)}"', markup)
         settings = Path(os.environ["CONF_DIR"]) / "accounts.conf"

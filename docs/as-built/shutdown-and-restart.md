@@ -274,6 +274,7 @@ A layout scan retains a pane without a notice when a new Claude process in its f
 If the arguments stay unreadable after that period, the next scan reports unknown evidence once per scan run.
 
 The notes timer delegates account moves to this detached batch before any stop.
+The refusal part and the quota part both do this, so a part time limit never ends a move.
 A move stops each session at once, even during a build step, a queued run, a verify call, or a Bash tool shell.
 The resumed session must do its interrupted work again.
 A later group account selection applies to the next stop attempt.
@@ -790,6 +791,7 @@ If the process omits `CODEX_HOME`, the pass uses that process's `$HOME/.codex`.
 It verifies each pinned process's account home, lifetime, and Codex tree before it sends any signals.
 It sends SIGKILL to each verified process.
 One `kill_grace_seconds` deadline bounds the wait for exit after SIGKILL.
+On natedev, the pass also stops the Codex processes of the same login on the Mac (see `accounts.md`).
 Before the first signal, the quota pass saves the account's staff workers, their open passes, and the selected process lifetimes.
 It holds each available worker lock through the stop.
 It includes workers with busy locks in the cleanup request and continues the stop.
@@ -1072,6 +1074,8 @@ The record holds only rows that a restart starts:
 - `stop --all` and scoped `held-sessions` save no worker that `worker.restore` would not start.
 - `worker.not_restored` names that worker: a Codex worker in no-worker mode, or a worker with no active dispatch and no detached run.
 - `restart` removes a saved id with no staff row or a saved worker that `worker.not_restored` names.
+- A Code Mode unit never restarts, because a normal launch cannot resume it. `stop --all` saves no Code Mode unit, and `restart` removes its saved id, also for `--only`.
+- `restart --all` does not stop a Code Mode unit. It prints one anomaly line for the unit.
 - The report names the removed entry and gives the reason.
 - `restart --dry-run` prints the same line with `would leave the restart record` and changes nothing.
 - Staff removal, `worker_panes.close`, and the Codex worker stop in `worker_capacity.py` remove IDs with `shutdown_record.forget`.

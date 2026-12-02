@@ -30,6 +30,7 @@ import json
 import math
 import os
 import re
+import resource
 import select
 import shlex
 import signal
@@ -50,7 +51,7 @@ from enum import Enum
 from functools import cache, cached_property
 from pathlib import Path
 from types import FrameType
-from typing import TYPE_CHECKING, Literal, NoReturn, TypeGuard, cast, overload, override
+from typing import TYPE_CHECKING, Literal, NoReturn, Protocol, TypeGuard, cast, overload, override
 
 from scripts.message import send_budget, send_result, session_send
 from scripts.message.session_send import session_send_argv
@@ -70,6 +71,7 @@ from scripts.lib.process_failure import failure_detail
 from scripts.lib.process_start import ProcessStart, Started, proc_table_start, process_start
 from scripts.lib.user_zone import user_zone  # noqa: E402
 if TYPE_CHECKING:
+    from scripts.production import staff
     from scripts.lint import tmp_sweep
     from scripts.copies import copies
     from scripts.lib import scratch
@@ -119,6 +121,9 @@ MAC_BUILD_PS_TIMEOUT = 10
 MAC_TARGET_ARGUMENT = re.compile(rf"(?:^|\s){TARGET_DIR_FLAG}(?:=|\s+)(\S+)")
 HASHED_DIRS = (".fingerprint", "build", "deps", "examples")
 FINGERPRINT_DIR = ".fingerprint"
+BUILD_DIR = "build"
+# Cargo's newer layout keeps a build script unit in build/<package>/<hash>/, with this fingerprint folder inside.
+UNIT_FINGERPRINT_DIR = "fingerprint"
 INCREMENTAL_DIR = "incremental"
 # The hashed directory a unit's own file stays in, and the directory, relative
 # to the build tree, that cargo copies it up into.
@@ -952,6 +957,44 @@ def unit_hash(name: str) -> UnitHash | NoUnitHash:
     if not separator or len(suffix) != HASH_LENGTH or not set(suffix) <= HEX_DIGITS:
         return NoUnitHash()
     return UnitHash(suffix)
+
+
+def is_unit_hash(name: str) -> bool:
+    return len(name) == HASH_LENGTH and set(name) <= HEX_DIGITS
+
+
+@dataclass(frozen=True)
+class HashedUnitEntry:
+    """One entry of a unit in a hashed Cargo directory, and the fingerprint folder that dates the unit's last use."""
+
+    entry: os.DirEntry[str]
+    digest: UnitHash
+    fingerprint: os.DirEntry[str] | None
+
+
+def hashed_unit_entries(tree: str, hashed: str, observations: ScanDirectoryObservations) -> Iterator[HashedUnitEntry]:
+    """Each unit entry in one hashed directory: <name>-<hash>, or build/<package>/<hash> in Cargo's newer layout.
+
+    A unit folder of the newer layout is one entry, so a removal takes its fingerprint, out and run folders together.
+    """
+    for entry in observations.entries(os.path.join(tree, hashed)):
+        digest = unit_hash(entry.name)
+        if isinstance(digest, UnitHash):
+            fingerprint = entry if hashed == FINGERPRINT_DIR and entry.is_dir(follow_symlinks=False) else None
+            yield HashedUnitEntry(entry, digest, fingerprint)
+        elif hashed == BUILD_DIR and entry.is_dir(follow_symlinks=False):
+            for unit in observations.entries(entry.path):
+                if is_unit_hash(unit.name) and unit.is_dir(follow_symlinks=False):
+                    fingerprint = next((child for child in observations.entries(unit.path)
+                                        if child.name == UNIT_FINGERPRINT_DIR and child.is_dir(follow_symlinks=False)),
+                                       None)
+                    yield HashedUnitEntry(unit, UnitHash(unit.name), fingerprint)
+
+
+def fingerprint_first(path: str) -> tuple[bool, str]:
+    """Put a unit's fingerprint first: a stopped removal then leaves no unit that Cargo calls fresh."""
+    parts = Path(path).parts
+    return (FINGERPRINT_DIR not in parts and parts[-1:] != (UNIT_FINGERPRINT_DIR,), path)
 
 
 def copied_name(name: str) -> str:
@@ -1815,10 +1858,8 @@ def group_roots(trees: list[str], scan: Scan, *,
                 break
         hashed_entries: dict[str, os.DirEntry[str]] = {}
         for hashed in HASHED_DIRS:
-            for entry in scan.observations.entries(os.path.join(tree, hashed)):
-                digest = unit_hash(entry.name)
-                if isinstance(digest, NoUnitHash):
-                    continue
+            for unit_entry in hashed_unit_entries(tree, hashed, scan.observations):
+                entry, digest = unit_entry.entry, unit_entry.digest
                 group = shared_units.get((workspace, profile, digest.value))
                 if group is None:
                     group = Group(kind="unit", build_tree=tree)
@@ -1827,8 +1868,12 @@ def group_roots(trees: list[str], scan: Scan, *,
                 units[digest.value] = group
                 attach(entry.path, group, roots)
                 hashed_entries[entry.path] = entry
-                if hashed == FINGERPRINT_DIR and entry.is_dir(follow_symlinks=False):
-                    used, compiled = newest_times(entry, scan.observations)
+                if unit_entry.fingerprint is not None:
+                    if unit_entry.fingerprint is not entry:
+                        # Its own entry, so the removal takes it before the unit's outputs.
+                        attach(unit_entry.fingerprint.path, group, roots)
+                        hashed_entries[unit_entry.fingerprint.path] = unit_entry.fingerprint
+                    used, compiled = newest_times(unit_entry.fingerprint, scan.observations)
                     group.last_used = max(group.last_used, used)
                     group.compiled = max(group.compiled, compiled)
                 if hashed in candidates:
@@ -2372,8 +2417,16 @@ class MacProcess:
     arguments: str
 
 
+MacProcessTable = Mapping[int, MacProcess]
+
+
 def mac_build_process_use(path: Path) -> TargetUse | BuildProcessScanUnavailable | NoBuildProcessUse:
     """Find the folder path in the Mac process list."""
+    return mac_process_table_use(read_mac_process_table(), path)
+
+
+def read_mac_process_table() -> MacProcessTable | BuildProcessScanUnavailable:
+    """Read the Mac process list once."""
     try:
         result = subprocess.run(MAC_BUILD_PS, capture_output=True, text=True, check=True,
                                 timeout=MAC_BUILD_PS_TIMEOUT)
@@ -2390,7 +2443,14 @@ def mac_build_process_use(path: Path) -> TargetUse | BuildProcessScanUnavailable
         processes[pid] = MacProcess(int(fields[1]), fields[2])
     if not processes:
         return BuildProcessScanUnavailable("empty Mac process list from ps")
+    return processes
 
+
+def mac_process_table_use(processes: MacProcessTable | BuildProcessScanUnavailable,
+                          path: Path) -> TargetUse | BuildProcessScanUnavailable | NoBuildProcessUse:
+    """Find the folder path in one read of the Mac process list."""
+    if isinstance(processes, BuildProcessScanUnavailable):
+        return processes
     caller = os.getpid()
     excluded = {caller}
     caller_row = processes.get(caller)
@@ -2430,7 +2490,12 @@ def mac_build_process_use(path: Path) -> TargetUse | BuildProcessScanUnavailable
     return NoBuildProcessUse()
 
 
-def form_folder_use(path: Path, guard: removal_guard.RemovalGuard) -> str:
+def form_folder_use(path: Path, guard: removal_guard.RemovalGuard,
+                    uses: Mapping[str, TargetUse] | None = None) -> str:
+    """Give the reason that a whole build folder is in use, or an empty text.
+
+    A caller that checks many folders passes one process scan for all of them in uses.
+    """
     from scripts.lint import tmp_sweep
 
     target = str(path)
@@ -2450,7 +2515,7 @@ def form_folder_use(path: Path, guard: removal_guard.RemovalGuard) -> str:
             return mac_use.reason
         if isinstance(mac_use, TargetUse):
             return f"pid {mac_use.pid} {mac_use.how}"
-    elif use := process_uses([target]).get(target):
+    elif use := (process_uses([target]) if uses is None else uses).get(target):
         return f"pid {use.pid} {use.how}"
     return ""
 
@@ -2499,20 +2564,27 @@ def assess_form_folders(guard: removal_guard.RemovalGuard, plan: removal_guard.R
                 if inner.is_dir(follow_symlinks=False):
                     collect(Path(inner.path))
     for _, path in sorted(candidates):
-        try:
-            with guard.check(path) as checked, form_folder_locks(path) as lease:
-                checked.recheck()
-                reason = lease if isinstance(lease, str) else form_folder_use(path, guard)
-                if reason:
-                    print(f"kept {str(path)!r}: {reason}")
-                    continue
-                size = directory_blocks(str(path))
-                stamp = removal_guard.fingerprint(path, checked)
-                if isinstance(plan, removal_guard.RemovalList):
-                    _ = plan.add_checked(checked, size, "idle build folder", stamp)
-                print(f"would remove {path}: {gib(size)}")
-        except (OSError, removal_guard.Refused) as error:
-            print(f"kept {path}: {removal_guard.single_line(error)}")
+        assess_whole_folder(guard, path, plan, "idle build folder")
+
+
+def assess_whole_folder(guard: removal_guard.RemovalGuard, path: Path,
+                        plan: removal_guard.RemovalList | removal_guard.ListMode, reason: str,
+                        uses: Mapping[str, TargetUse] | None = None) -> None:
+    """List one whole folder that passes the guard, the folder locks and the use check."""
+    try:
+        with guard.check(path) as checked, form_folder_locks(path) as lease:
+            checked.recheck()
+            kept = lease if isinstance(lease, str) else form_folder_use(path, guard, uses)
+            if kept:
+                print(f"kept {str(path)!r}: {kept}")
+                return
+            size = directory_blocks(str(path))
+            stamp = removal_guard.fingerprint(path, checked)
+            if isinstance(plan, removal_guard.RemovalList):
+                _ = plan.add_checked(checked, size, reason, stamp)
+            print(f"would remove {path}: {gib(size)}" + ("" if reason == "idle build folder" else f" ({reason})"))
+    except (OSError, removal_guard.Refused) as error:
+        print(f"kept {path}: {removal_guard.single_line(error)}")
 
 
 def remove_listed_output(row: removal_guard.ListedEntry, guard: removal_guard.RemovalGuard,
@@ -2531,7 +2603,9 @@ def remove_listed_output(row: removal_guard.ListedEntry, guard: removal_guard.Re
             return removal_guard.Kept("the build folder was used after assessment")
         row.verify(checked)
         account = remove_checked_entry(checked, lease)
-        cause = "floor take" if row.reason == "below the free-space floor" else "budget take"
+        cause: Literal["budget take", "floor take", "finished worktree"] = (
+            "floor take" if row.reason == "below the free-space floor"
+            else "finished worktree" if row.reason == FINISHED_REASON else "budget take")
         extent = "partial" if account.failures else "whole"
         stamp_error = ""
         if account.removed and not account.failures:
@@ -3920,7 +3994,7 @@ def fit_disk_floor_push(free: int, floor: int, choices: FolderChoices, *,
     limit = lint_settings.whole("sweep_push_text_limit")
     for candidate in (choices, UNAVAILABLE_FOLDER_CHOICES):
         rendered = disk_floor_push(free, floor, candidate, machine=machine)
-        if len(rendered.message) < limit:
+        if len(rendered.phone_message) < limit:
             return rendered
     print("lint sweep: phone text exceeds sweep_push_text_limit", file=sys.stderr)
     return NO_PHONE_ALERT
@@ -4326,6 +4400,8 @@ class MacOutputRemoval(Enum):
     REPOSITORY_BUSY = "a run or claim prevents further removal in this repository"
 
 
+# Tests keep scratch checkouts in CARGO_TARGET_TMPDIR. The trim keeps that folder: the guard never removes Git work.
+MAC_TARGET_TMP_DIR = "tmp"
 MAC_LOOSE_CARGO_DIRS = (FINGERPRINT_DIR, "build", "deps", INCREMENTAL_DIR)
 
 
@@ -4475,6 +4551,9 @@ def observe_mac_output(output: MacBuildOutput) -> MacOutputObservation:
             folder_info = os.fstat(descriptor)
             if folder_info.st_dev != checked.info.st_dev or removal_guard.mount_id(descriptor) != checked.mount:
                 raise removal_guard.Refused(removal_guard.RefusalReason.MOUNT, str(path.parent / directory))
+            if directory == os.path.join(path.name, MAC_TARGET_TMP_DIR):
+                folders.clear()
+                continue
             if any(name.casefold() in (GIT_DIR, "cargo.toml") for name in (*folders, *files)):
                 raise removal_guard.ChangedEntry("the output contains a source checkout")
             observed_folder = path.parent / directory
@@ -4539,18 +4618,28 @@ def mac_output_locks(outputs: Mapping[MacBuildOutput, MacOutputObservation],
 
 def mac_output_in_use(path: Path, *, entries: Sequence[Path] = ()) -> bool:
     """Keep a folder when another process uses it or the check is unavailable."""
+    return mac_outputs_in_use((path,), entries=entries)
+
+
+def mac_outputs_in_use(paths: Sequence[Path], *, entries: Sequence[Path] = ()) -> bool:
+    """Keep the folders when another process uses one of them; one lsof and one ps read serve all of them."""
     from scripts.lint import tmp_sweep
 
-    uses = tmp_sweep.lsof_paths(str(path), require_complete=True)
+    if not paths:
+        return False
+    uses = tmp_sweep.lsof_paths(tuple(str(path) for path in paths), require_complete=True)
     if isinstance(uses, tmp_sweep.ProcessUsesUnavailable):
         return True
     if any(Path(name).is_relative_to(path)
            and (not entries or any(Path(name).is_relative_to(entry) for entry in entries)
                 or how == tmp_sweep.WORKS_IN and any(entry.is_relative_to(name) for entry in entries))
            and (pid != os.getpid() or how == tmp_sweep.WORKS_IN)
-           for name, pid, how in uses.paths):
+           for path in paths for name, pid, how in uses.paths):
         return True
-    return sys.platform == "darwin" and not isinstance(mac_build_process_use(path), NoBuildProcessUse)
+    if sys.platform != "darwin":
+        return False
+    processes = read_mac_process_table()
+    return any(not isinstance(mac_process_table_use(processes, path), NoBuildProcessUse) for path in paths)
 
 
 def remove_mac_output_entries(output: MacBuildOutput, observed: MacOutputObservation,
@@ -4581,7 +4670,10 @@ def remove_mac_output_entries(output: MacBuildOutput, observed: MacOutputObserva
 
 
 def scan_mac_trim(root: str, observed: MacOutputObservation, lint_settings: conf.ConfigRead) -> Scan:
-    """Give each loose file in a Cargo directory its own group."""
+    """Give each loose file directly in a Cargo directory its own group.
+
+    A file deeper down with no unit stays: removing it alone could leave its unit's fingerprint over a missing output.
+    """
     trees = _build_trees(root, lint_settings.whole("sweep_max_tree_depth"), lint_settings=lint_settings,
                          profile_markers=MAC_LOOSE_CARGO_DIRS)
     scan = Scan(discovered_targets=(root,))
@@ -4591,9 +4683,10 @@ def scan_mac_trim(root: str, observed: MacOutputObservation, lint_settings: conf
         directory = path
         while directory != root and directory not in owners:
             if directory in loose_roots:
-                group = Group(kind="orphan", build_tree=loose_roots[directory])
-                attach(path, group, owners)
-                scan.groups.append(group)
+                if os.path.dirname(path) == directory:
+                    group = Group(kind="orphan", build_tree=loose_roots[directory])
+                    attach(path, group, owners)
+                    scan.groups.append(group)
                 break
             directory = os.path.dirname(directory)
     walk(root, None, owners, scan, lint_settings=lint_settings)
@@ -4618,9 +4711,22 @@ def remove_mac_trim_group(output: MacBuildOutput, observed: MacOutputObservation
 
 
 def trim_mac_outputs(outputs: Mapping[MacBuildOutput, MacOutputObservation], budget: int, recent_minutes: float,
-                     *, lint_settings: conf.ConfigRead, stop: Callable[[], bool],
-                     remove_group: MacGroupRemoval = remove_mac_trim_group) -> MacTrimOutcome:
-    """Remove one Cargo group at a time until the outputs meet their budget."""
+                     *, cause: Literal["budget take", "floor take"], lint_settings: conf.ConfigRead,
+                     stop: Callable[[], bool], remove_group: MacGroupRemoval = remove_mac_trim_group) -> MacTrimOutcome:
+    """Remove one Cargo group at a time until the outputs meet their budget; each output that freed space gets a row."""
+    freed_by_output: dict[MacBuildOutput, int] = {}
+    try:
+        return _trim_mac_outputs(outputs, budget, recent_minutes, freed_by_output, lint_settings=lint_settings,
+                                 stop=stop, remove_group=remove_group)
+    finally:
+        for output, bytes_freed in freed_by_output.items():
+            if bytes_freed:
+                _ = record_sweep_removal(str(output.path), cause, bytes_freed, "partial", time.time())
+
+
+def _trim_mac_outputs(outputs: Mapping[MacBuildOutput, MacOutputObservation], budget: int, recent_minutes: float,
+                      freed_by_output: dict[MacBuildOutput, int], *, lint_settings: conf.ConfigRead,
+                      stop: Callable[[], bool], remove_group: MacGroupRemoval) -> MacTrimOutcome:
     left = 0
     recent = time.time() - recent_minutes * 60
     groups: list[tuple[MacBuildOutput, Group]] = []
@@ -4644,7 +4750,8 @@ def trim_mac_outputs(outputs: Mapping[MacBuildOutput, MacOutputObservation], bud
         reached_floor = stop()
         if reached_floor:
             break
-        paths = tuple(Path(path) for path in sorted(set(group.entries)) if path in group.observed)
+        paths = tuple(Path(path) for path in sorted(set(group.entries), key=fingerprint_first)
+                      if path in group.observed)
         if not paths:
             continue
         result = remove_group(output, outputs[output], group, paths)
@@ -4654,6 +4761,7 @@ def trim_mac_outputs(outputs: Mapping[MacBuildOutput, MacOutputObservation], bud
         if isinstance(result, MacOutputRemoval):
             continue
         freed += result.bytes
+        freed_by_output[output] = freed_by_output.get(output, 0) + result.bytes
         removed += result.removed
         failures += result.failures
         if result.failures:
@@ -4664,10 +4772,32 @@ def trim_mac_outputs(outputs: Mapping[MacBuildOutput, MacOutputObservation], bud
     return MacTrimOutcome(ConfirmedDeletion(freed, failures, removed), left)
 
 
-def trim_mac_run(target: Path, budget: int, recent_minutes: float, *, lint_settings: conf.ConfigRead) -> int:
-    """Trim only the registered mirror that the caller still leases."""
+def raise_mac_open_file_limit() -> None:
+    """Let the trim hold every directory of a large group open: a Mac process starts with 256 open files."""
+    if sys.platform != "darwin":
+        return
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
     try:
-        mirror = MacMirrorRoot.read(conf.read("mac_test")).local_path()
+        reading = subprocess.run(["sysctl", "-n", "kern.maxfilesperproc"], capture_output=True, text=True,
+                                 check=True).stdout.strip()
+    except subprocess.SubprocessError as error:
+        raise OSError(f"cannot read kern.maxfilesperproc: {removal_guard.single_line(error)}") from error
+    if not reading.isdecimal():
+        raise OSError(f"invalid kern.maxfilesperproc: {reading!r}")
+    ceiling = int(reading) if hard == resource.RLIM_INFINITY else min(hard, int(reading))
+    if soft < ceiling:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (ceiling, hard))
+
+
+def trim_mac_run(target: Path, budget: int, recent_minutes: float, *, lint_settings: conf.ConfigRead) -> int:
+    """Trim only the registered mirror that the caller still leases.
+
+    The trim stops before the next Cargo group at floor_sweep_timeout_s, the time natedev waits for it.
+    A natedev caller that ends at that limit leaves no trim on the Mac that holds the mirror lease.
+    """
+    try:
+        mac_settings = conf.read("mac_test")
+        mirror = MacMirrorRoot.read(mac_settings).local_path()
         checkout = target.parent
         if target.name != "target" or checkout.parent != mirror:
             return 2
@@ -4677,20 +4807,24 @@ def trim_mac_run(target: Path, budget: int, recent_minutes: float, *, lint_setti
         if not marker.is_file() or marker.is_symlink():
             print(display_field(f"missing or invalid mirror mark (kept {target})"))
             return 1
+        raise_mac_open_file_limit()
         with ExitStack() as mirror_lease:
             try:
                 _ = mirror_lease.enter_context(build_folders.mac_mirror_hold(checkout, build_folders.MacMirrorHold.UPGRADE))
             except BlockingIOError:
                 print(display_field(f"repository lease is busy (kept {target})"))
                 return 1
+            deadline = time.monotonic() + mac_settings.number("floor_sweep_timeout_s")
             output = MacBuildOutput(target, checkout.name, MacOutputLocation.MIRROR, mirror)
             outputs = {output: observe_mac_output(output)}
             with mac_output_locks(outputs) as locks:
                 if isinstance(locks, MacOutputRemoval):
                     print(display_field(f"output locks are busy (kept {target})"))
                     return 1
-                result = trim_mac_outputs(outputs, budget, recent_minutes, lint_settings=lint_settings,
-                                          stop=lambda: False)
+                result = trim_mac_outputs(outputs, budget, recent_minutes, cause="budget take",
+                                          lint_settings=lint_settings, stop=lambda: time.monotonic() >= deadline)
+        if result.remaining_bytes > budget and time.monotonic() >= deadline:
+            print(display_field(f"trim time limit reached (kept {target})"))
         return int(bool(result.deletion.failures) or result.remaining_bytes > budget)
     except conf.Unusable as error:
         print(display_field(f"cannot read Mac trim settings: {error} (kept {target})"))
@@ -4825,9 +4959,8 @@ def mac_repository_is_held(outputs: Sequence[MacBuildOutput], names: frozenset[s
         return True
     if any(mirror.name in names for mirror in policy.busy_mirrors):
         return True
-    return any(claims.holds(str(output.path), policy.mirror)
-               or mac_output_in_use(output.path)
-               for output in outputs)
+    return (any(claims.holds(str(output.path), policy.mirror) for output in outputs)
+            or mac_outputs_in_use([output.path for output in outputs]))
 
 
 @contextmanager
@@ -5005,7 +5138,7 @@ def cull_mac_repository(
         keys = (f"mac_budget_gib.{name}" for name in (repository, *sorted(names)))
         key = next((key for key in keys if key in values), "mac_budget_gib")
         budget = int(configuration.number(key) * GIB)
-        return trim_mac_outputs(observations, budget, recent_minutes, lint_settings=lint_settings,
+        return trim_mac_outputs(observations, budget, recent_minutes, cause="floor take", lint_settings=lint_settings,
                                 stop=floor_reached, remove_group=remove_group).deletion
 
     build = Path.home().resolve() / "build"
@@ -5067,6 +5200,9 @@ def cull_mac_repository(
                 if isinstance(result, MacOutputRemoval):
                     busy.add(str(output.path))
                     break
+                if result.bytes:
+                    _ = record_sweep_removal(str(output.path), "floor take", result.bytes,
+                                             "partial" if result.failures else "whole", time.time())
                 return MacWholeFolderRemoved(result) if not result.failures and result.removed else result
     if recent:
         return trim_recent(recent)
@@ -5797,7 +5933,8 @@ def parse_sweep_removals(rows: Iterable[dict[str, object]]) -> list[SweepRemoval
     return events
 
 
-def record_sweep_removal(target: str, cause: Literal["budget take", "floor take"],
+def record_sweep_removal(target: str,
+                         cause: Literal["budget take", "floor take", "abandoned session", "finished worktree"],
                          bytes_freed: int, extent: Literal["whole", "partial"], at: float) -> bool:
     """One build-log row per target take, including when stdout is discarded."""
     from scripts.buildlog import record
@@ -6036,57 +6173,166 @@ def rebuilds_main(argv: list[str]) -> int:
     return 0
 
 
-def _form_children(parent: Path) -> Iterator[Path]:
-    """List real child directories without following links."""
-    with os.scandir(parent) as entries:
-        for entry in entries:
-            if entry.is_dir(follow_symlinks=False):
-                yield Path(entry.path)
+FINISHED_REASON = "finished build folder"
 
 
-def _unused_form_paths(repo: Path) -> Iterator[tuple[Path, build_folders.FolderForm]]:
-    for entry in _form_children(repo):
-        if entry.name == "main":
-            paths = (entry,)
-        else:
-            paths = _form_children(entry)
-        for path in paths:
-            form = build_folders.parse_form(path)
-            if isinstance(form, (build_folders.WorktreeOutput, build_folders.BuildCopy,
-                                 build_folders.MainOutput, build_folders.CiOutput)):
-                yield path, form
-            elif isinstance(form, build_folders.UnverifiedFolderPath):
-                print(f"lint sweep: {path}: {form.error}", file=sys.stderr)
+FINISHED_WORKTREE_REASON = "finished worktree"
 
 
-def sweep_unused_folders(dry_run: bool, *, now: float, lint_settings: conf.ConfigRead) -> int:
-    """List expired build folders for review."""
-    _ = lint_settings
-    root = build_folders.build_root()
-    settings = conf.read_or_repository("build_folders")
-    cutoff = now - settings.whole("folders.unused_days") * 86400
-    plan = removal_guard.ListMode.PRINT_ONLY if dry_run else removal_guard.RemovalList(removal_guard.Tool.BUILD)
+@dataclass(frozen=True)
+class FinishedWorktree:
+    """A finished worktree of a unit, with what the check before its removal needs."""
+
+    source: Path
+    unit_folder: Path
+    path: Path
+
+
+class _FinishedWorktreeRule(Protocol):
+    def finished_unit_worktrees(self, source: Path, unit_folder: Path, unit: str, snapshot: staff.StaffSnapshot, *,
+                                keep_unstarted: bool = False) -> tuple[Path, ...]: ...
+
+
+def finished_worktree_rule() -> _FinishedWorktreeRule:
+    """Load the rule of scripts/worktree/finished_worktrees.py, whose imports lead back to this module."""
+    from importlib import import_module
+
+    return cast(_FinishedWorktreeRule, cast(object, import_module("scripts.worktree.finished_worktrees")))
+
+
+def finished_worktree_rows(plan: removal_guard.RemovalList | removal_guard.ListMode) -> list[FinishedWorktree]:
+    """List the finished worktrees of each unit under the worktree root."""
+    from scripts.production import staff as staff_record
+    from scripts.worktree import worktree_records
+
+    finished_worktrees = finished_worktree_rule()
+    root = copy_record.worktree_root()
     if not removal_guard.is_real_directory(root):
+        return []
+    try:
+        snapshot = staff_record.snapshot()
+    except staff_record.StaffAbsent:
+        return []
+    except (OSError, ValueError, staff_record.StaffRefused) as error:
+        print(f"kept every finished worktree: {removal_guard.single_line(error)}")
+        return []
+    units = {row.name for row in snapshot.rows if row.kind == "unit"}
+    rows: list[FinishedWorktree] = []
+    for repository in sorted(root.iterdir()):
+        if repository.name.startswith(".") or not removal_guard.is_real_directory(repository):
+            continue
+        try:
+            source = worktree_records.main_checkout_for_word(repository.name)
+        except (OSError, ValueError):
+            continue
+        for unit_folder in sorted(repository.iterdir()):
+            if unit_folder.name not in units or not removal_guard.is_real_directory(unit_folder):
+                continue
+            try:
+                finished = finished_worktrees.finished_unit_worktrees(
+                    source, unit_folder, unit_folder.name, snapshot, keep_unstarted=True)
+            except (OSError, ValueError, subprocess.SubprocessError, worktree_records.Refused) as error:
+                print(f"kept the worktrees of {unit_folder}: {removal_guard.single_line(error)}")
+                continue
+            for path in finished:
+                rows.append(FinishedWorktree(source, unit_folder, path))
+                print(f"kept for a manual removal list: {path} (sweep, {FINISHED_WORKTREE_REASON})")
+                if isinstance(plan, removal_guard.RemovalList):
+                    _ = plan.add_manual(removal_guard.Tool.BUILD, path, path, 0, FINISHED_WORKTREE_REASON)
+    return rows
+
+
+def remove_finished_worktree(row: FinishedWorktree) -> int:
+    """Check the worktree again with a new staff record, then remove it with git worktree remove.
+
+    git worktree remove refuses a changed worktree. The staff record is read again because a unit can take the
+    worktree as its home after the list is made.
+    """
+    from scripts.production import staff as staff_record
+    from scripts.worktree import worktree_records
+
+    try:
+        still = finished_worktree_rule().finished_unit_worktrees(
+            row.source, row.unit_folder, row.unit_folder.name, staff_record.snapshot(), keep_unstarted=True)
+    except (OSError, ValueError, subprocess.SubprocessError, worktree_records.Refused, staff_record.StaffAbsent,
+            staff_record.StaffRefused) as error:
+        print(f"kept {str(row.path)!r}: {removal_guard.single_line(error)}")
+        return 1
+    if row.path not in still:
+        print(f"kept {str(row.path)!r}: it is no longer a finished worktree")
         return 0
+    size = directory_blocks(str(row.path))
+    result = worktree_records.git(row.source, "worktree", "remove", str(row.path), check=False)
+    if result.returncode:
+        print(f"kept {str(row.path)!r}: git worktree remove: {removal_guard.single_line(result.stderr)}")
+        return 1
+    print(f"removed worktree {str(row.path)!r}")
+    return 0 if record_sweep_removal(str(row.path), "finished worktree", size, "whole", time.time()) else 1
+
+
+def worktree_removed(form: build_folders.WorktreeOutput) -> bool:
+    """Check that the worktree of an output folder is gone while its repository folder stays."""
+    repository = copy_record.worktree_root() / form.repo
+    return (not form.unit.startswith(".") and removal_guard.is_real_directory(repository)
+            and not os.path.lexists(repository / form.unit / form.short_name))
+
+
+def finished_build_folders(root: Path, plan: removal_guard.RemovalList | removal_guard.ListMode,
+                           cutoff: float) -> list[Path]:
+    """List saved copy removals and expired folders for review, and assess finished worktree output."""
     for record in build_folders.numbered_copy_records():
         if isinstance(record, build_folders.NumberedCopyRemovalPending):
             path = record.copy.path
             print(f"kept for a manual removal list: {path} (sweep, saved numbered copy removal)")
             if isinstance(plan, removal_guard.RemovalList):
                 _ = plan.add_manual(removal_guard.Tool.BUILD, path, root, 0, "saved numbered copy removal")
-    for repo in sorted(root.iterdir()):
-        if (repo.name in build_folders.BUILD_ROOT_EXCEPTIONS or repo.name in removal_guard.PROTECTED_TOP
-                or repo.name.startswith("old-") or not removal_guard.is_real_directory(repo)):
+    finished: list[Path] = []
+    for path, form in build_folders.form_folders(root, removal_guard.PROTECTED_TOP):
+        if isinstance(form, build_folders.WorktreeOutput) and worktree_removed(form):
+            finished.append(path)
             continue
-        for path, form in _unused_form_paths(repo):
-            if isinstance(form, build_folders.CiOutput) or not build_folders.expired_folder(path, cutoff=cutoff):
-                continue
-            print(f"kept for a manual removal list: {path} (sweep, expired build folder)")
-            if isinstance(plan, removal_guard.RemovalList):
-                _ = plan.add_manual(removal_guard.Tool.BUILD, path, root, 0, "expired build folder")
-    if isinstance(plan, removal_guard.RemovalList):
-        plan.report()
-    return 0
+        if isinstance(form, build_folders.CiOutput) or not build_folders.expired_folder(path, cutoff=cutoff):
+            continue
+        print(f"kept for a manual removal list: {path} (sweep, expired build folder)")
+        if isinstance(plan, removal_guard.RemovalList):
+            _ = plan.add_manual(removal_guard.Tool.BUILD, path, root, 0, "expired build folder")
+    if finished:
+        try:
+            guard = removal_guard.read()
+        except removal_guard.Refused as error:
+            print(f"kept {len(finished)} finished build folders: {removal_guard.single_line(error)}")
+        else:
+            uses = process_uses([str(path) for path in finished])
+            for path in finished:
+                assess_whole_folder(guard, path, plan, FINISHED_REASON, uses)
+    return finished
+
+
+def sweep_unused_folders(dry_run: bool, *, now: float, lint_settings: conf.ConfigRead) -> int:
+    """List expired build folders, finished worktree output and finished worktrees for review.
+
+    Output is finished at once when its worktree is removed. Other folders expire by their use stamp.
+    With removal.mode=remove, it also removes the free finished output and the finished worktrees.
+    """
+    _ = lint_settings
+    root = build_folders.build_root()
+    settings = conf.read_or_repository("build_folders")
+    cutoff = now - settings.whole("folders.unused_days") * 86400
+    plan = removal_guard.ListMode.PRINT_ONLY if dry_run else removal_guard.RemovalList(removal_guard.Tool.BUILD)
+    finished = finished_build_folders(root, plan, cutoff) if removal_guard.is_real_directory(root) else []
+    worktree_rows = finished_worktree_rows(plan)
+    if not isinstance(plan, removal_guard.RemovalList):
+        return 0
+    listing = plan.publish()
+    print(f"removal list: {listing}")
+    if not (finished or worktree_rows) or settings.text("removal.mode") != "remove":
+        return 0
+    # The published list is the record of each removal, and it exists before the first removal.
+    status = removal_guard.remove_list(listing, hashlib.sha256(listing.read_bytes()).hexdigest()) if finished else 0
+    # A removed worktree makes its build output finished; the next sweep removes that output.
+    for row in worktree_rows:
+        status |= remove_finished_worktree(row)
+    return status
 
 
 def switch_removal_list() -> int:

@@ -19,6 +19,7 @@ from unittest import mock
 
 from scripts.lib import conf, conf_reads, live_settings, main_publish, main_sync, waiting_rows
 from scripts.lib.atomic_file import write_text_atomic
+from scripts.lib.git_test_support import NO_DETACHED_MAINTENANCE
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.test_main_publish import pending_rows
 from scripts.lint.memory_test_support import write_config_fixture
@@ -45,6 +46,7 @@ class WaitingRowsTests(unittest.TestCase):
                            GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_SYSTEM=os.devnull,
                            GIT_TERMINAL_PROMPT="0", GIT_AUTHOR_NAME="Rows Test", GIT_AUTHOR_EMAIL="rows@example.invalid",
                            GIT_COMMITTER_NAME="Rows Test", GIT_COMMITTER_EMAIL="rows@example.invalid")
+        environment.update(NO_DETACHED_MAINTENANCE)
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, environment, clear=True)))
         _ = os.environ.pop("MODELS_CONFIG_FILE", None)
         self.enterContext(isolated_staff_file(self.root / "staff.json", {}))
@@ -124,11 +126,12 @@ class WaitingRowsTests(unittest.TestCase):
         integration = self.root / "integration"
         self.run_git(self.checkout, "worktree", "add", "-qb", "integration", str(integration))
         doc = self.checkout / "fixture-production-live.md"
-        enrolled_document(doc, integration, log="live.log")
+        enrolled_document(doc, integration)
         log = self.checkout / "live.log"
         _ = log.write_text("live log\n")
         _ = (self.checkout / ".git/info/exclude").write_text("/live.log\n")
-        _ = fixture_member("showrunner", name="fixture", doc=staff.LiveDoc(remote.local_machine(), doc))
+        _ = fixture_member("showrunner", name="fixture", doc=staff.LiveDoc(remote.local_machine(), doc),
+                           showrunner_log=staff.ShowrunnerLog(Path("live.log")))
         _ = (self.peer / "live.log").write_text("incoming log\n")
         self.run_git(self.peer, "add", "live.log")
         self.run_git(self.peer, "commit", "-qm", "Incoming log")

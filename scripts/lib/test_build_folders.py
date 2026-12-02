@@ -24,6 +24,8 @@ from typing import Never, cast, final, override
 from unittest import mock
 from contextlib import AbstractContextManager, chdir, nullcontext, redirect_stdout
 
+from scripts.lib.process_supervisor import launch
+from scripts.lib.sigint_test_support import with_default_sigint
 from scripts.buildlog.store import host_name
 from scripts.lib import build_folder_lock, build_folders as folders, conf, copy_record, git_files, scratch, unit_runs, process_group
 from scripts.lib.build_copies_test_support import write_private_build_roots
@@ -2830,6 +2832,62 @@ assert not loaded, loaded
                                                "prefixes.verify-hold=private.{owner}."))
         self.assertEqual(folders.FOLDER_PREFIXES["verify-hold"], "private.{owner}.")
 
+    def test_fixture_build_root_that_keeps_the_live_value_is_refused(self) -> None:
+        template = self.root / "template"
+        _ = write_config_fixture(template / "build_folders.conf")
+        live = Path(conf.read(template / "build_folders.conf").text("roots.build")).expanduser()
+        run = live / folders.TEST_RUNS_NAME / "r1"
+        outside = Path(os.sep) / "outside-test-run"
+        with mock.patch.dict(os.environ, {"CONF_DIR": str(template)}):
+            with folders.mark_test_run_folder(run), self.assertRaisesRegex(folders.LiveBuildRootInTest, "private build root"):
+                _ = folders.build_root()
+            with (mock.patch.object(folders, "_test_run_folder", None),
+                  mock.patch.dict(os.environ, {folders.TEST_RUN_FOLDER_ENV: str(run)}),
+                  self.assertRaises(folders.LiveBuildRootInTest)):
+                _ = folders.build_root()
+            with folders.mark_test_run_folder(outside):
+                self.assertEqual(folders.build_root(), live)
+
+    def test_fixture_with_the_live_root_may_use_a_folder_outside_it(self) -> None:
+        # A test socket folder sits under roots.system, outside the build root (List 431 base red on natedev).
+        template = self.root / "template"
+        write_private_build_roots(template / "build_folders.conf", self.root / "live", host_name())
+        live = folders.build_root(settings=conf.read(template / "build_folders.conf"))
+        run = live / folders.TEST_RUNS_NAME / "r1"
+        outside, inside = self.root / "sockets", live / "inside"
+        outside.mkdir()
+        inside.mkdir(parents=True)
+        with (mock.patch.dict(os.environ, {"CONF_DIR": str(template)}),
+              mock.patch.object(folders, "_template_build_root", return_value=str(live)),
+              folders.mark_test_run_folder(run)):
+            with folders.temporary_build_folder(folders.UniqueBuildFolder("probe-", folders.ExplicitBuildParent(outside))) as path:
+                self.assertTrue(path.is_dir())
+            self.assertFalse(path.exists())
+            with (self.assertRaisesRegex(folders.LiveBuildRootInTest, "private build root"),
+                  folders.temporary_build_folder(folders.UniqueBuildFolder("probe-", folders.ExplicitBuildParent(inside)))):
+                pass
+
+    def test_private_fixture_build_root_that_holds_the_test_run_folder_is_used(self) -> None:
+        private = self.root / "private" / "build"
+        run = private / folders.TEST_RUNS_NAME / "r1"
+        run.mkdir(parents=True)
+        write_private_build_roots(Path(os.environ["CONF_DIR"]) / "build_folders.conf", private.parent, host_name())
+        with folders.mark_test_run_folder(run):
+            self.assertEqual(folders.build_root(), private)
+        with (mock.patch.object(folders, "_test_run_folder", None),
+              mock.patch.dict(os.environ, {folders.TEST_RUN_FOLDER_ENV: str(run)})):
+            self.assertEqual(folders.build_root(), private)
+
+    def test_build_root_without_a_fixture_configuration_is_not_checked(self) -> None:
+        live = self.root / "live" / "build"
+        run = live / folders.TEST_RUNS_NAME / "r1"
+        run.mkdir(parents=True)
+        write_private_build_roots(Path(os.environ["CONF_DIR"]) / "build_folders.conf", live.parent, host_name())
+        settings = conf.read_or_repository("build_folders")
+        with folders.mark_test_run_folder(run), mock.patch.dict(os.environ):
+            del os.environ["CONF_DIR"]
+            self.assertEqual(folders.build_root(settings=settings), live)
+
     def test_folder_rules_keep_the_live_config_reader_without_a_private_override(self) -> None:
         home = self.root / "home"
         _ = write_config_fixture(home / ".claude/config/build_folders.conf",
@@ -2883,15 +2941,12 @@ os._exit(0)
     def test_run_group_stop_leaves_only_free_recorded_residue(self) -> None:
         probe = "import os, pathlib, signal; print(str(pathlib.Path.cwd()), os.getpid(), flush=True); signal.pause()"
 
-        def restore_sigint() -> None:
-            _ = signal.signal(signal.SIGINT, signal.SIG_DFL)
-
         for number in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT, signal.SIGKILL):
             with self.subTest(signal=number):
-                process: subprocess.Popen[str] = subprocess.Popen([sys.executable, str(Path(folders.__file__)), "run", "--owner", "unit",
-                                            "--name", "proof", "--", sys.executable, "-c", probe],
-                                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                                           start_new_session=True, preexec_fn=restore_sigint)
+                process = self.enterContext(launch(
+                    with_default_sigint([sys.executable, str(Path(folders.__file__)), "run", "--owner", "unit",
+                                         "--name", "proof", "--", sys.executable, "-c", probe]),
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True))
                 try:
                     assert process.stdout is not None
                     descriptor = process.stdout.fileno()
@@ -2934,7 +2989,7 @@ os._exit(0)
                     self.assertFalse(folder.with_name(folder.name + ".lease.json").exists())
                     self.assertFalse(folder.with_name(folder.name + ".lock").exists())
                 finally:
-                    process_group.stop_process_group(process)
+                    process.close()
 
     def test_a_sweep_without_wait_tries_a_held_lock_once(self) -> None:
         held = folders.create_build_folder(folders.UniqueBuildFolder("sweep-held-"))

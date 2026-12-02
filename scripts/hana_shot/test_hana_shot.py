@@ -1149,13 +1149,24 @@ class LaunchRecordRecoveryTests(HanaShotTest):
         self.assertIn(f"HOME={launch_scratch}", self.launch_command)
         self.assertIn(f"XDG_CONFIG_HOME={launch_scratch / 'config'}", self.launch_command)
 
-    def test_scene_launch_fails_and_shuts_down_when_hana_creates_a_screen(self) -> None:
+    def test_scene_launch_fails_shuts_down_and_keeps_the_log_when_hana_creates_a_screen(self) -> None:
         self.stop_fake_listener()
+        kept = self.scratch / "scene-lost"
+        kept.mkdir()
+        hana_log = "ready\nINFO hana: Created Screen.\n"
         with mock.patch.object(hana_shot, "shutdown") as shutdown, self.assertRaisesRegex(
-            hana_shot.Failure, "did not keep the saved scene: .* shows 'Created Screen'",
+            hana_shot.Failure,
+            f"did not keep the saved scene: line 2 shows 'Created Screen': INFO hana: Created Screen. \\(log kept at {kept / 'hana.log'}\\)",
         ):
-            _ = self.launch_scene(self.saved_scene(), hana_log="Created Screen\n")
+            _ = self.launch_scene(self.saved_scene(), hana_log=hana_log, kept=kept)
         shutdown.assert_called_once()
+        self.assertEqual((kept / "hana.log").read_text(), hana_log)
+
+    def test_scene_launch_ignores_the_screen_that_the_startup_warm_up_creates(self) -> None:
+        self.stop_fake_listener()
+        with mock.patch.object(hana_shot, "shutdown") as shutdown:
+            _ = self.launch_scene(self.saved_scene(), hana_log="INFO hana::run_log_only: Created Screen.\nready\n")
+        shutdown.assert_not_called()
 
     def test_scene_launch_without_its_toolbox_refuses_before_starting_hana(self) -> None:
         self.stop_fake_listener()
@@ -1188,10 +1199,14 @@ class LaunchRecordRecoveryTests(HanaShotTest):
         self.enterContext(mock.patch.dict(os.environ, {"HOME": str(home)}))
         return saved
 
-    def launch_scene(self, saved: Path, *, hana_log: str) -> Path:
-        """Launch with --scene; the strip tool runs, and the Hana start writes hana_log."""
+    def launch_scene(self, saved: Path, *, hana_log: str, kept: Path | None = None) -> Path:
+        """Launch with --scene; the strip tool runs, the Hana start writes hana_log, and a kept log goes to kept."""
         launch_scratch = Path(os.environ["SCRATCH_ROOT"]) / f"hana-shot-{self.port}"
         launch_scratch.mkdir(parents=True)
+        folders = iter((launch_scratch, kept))
+
+        def next_folder(**_: object) -> Path | None:
+            return next(folders)
         process = cast(subprocess.Popen[bytes], mock.Mock(pid=424242))
         start_process = subprocess.Popen
 
@@ -1208,7 +1223,7 @@ class LaunchRecordRecoveryTests(HanaShotTest):
 
         with (
             mock.patch.object(hana_shot, "uncommitted_build_paths", return_value=[]),
-            mock.patch.object(scratch_folders, "new", return_value=launch_scratch),
+            mock.patch.object(scratch_folders, "new", side_effect=next_folder),
             mock.patch.object(subprocess, "Popen", side_effect=start),
             mock.patch.object(hana_shot, "wait_ready"),
             redirect_stderr(io.StringIO()),

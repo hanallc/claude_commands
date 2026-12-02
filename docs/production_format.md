@@ -176,7 +176,7 @@ Direct units use `style_sync.py` for normal main merges; see `docs/style_product
 The Git top level of the staff document identifies the showrunner folder.
 Git in that folder supplies the repository's main checkout.
 For an enrolled production, the document is in the main checkout on `main`.
-`Merge checkout` names a separate integration worktree in the same repository.
+`Merge checkout` names an integration worktree in the same repository, or the main checkout.
 Git in the integration worktree supplies the branch that receives checkpoints.
 The integration worktree must have a checked out branch.
 The serving merge unit uses a separate staging worktree.
@@ -185,10 +185,7 @@ The staff row records the log path in `showrunner_log`.
 Resolve this relative path from the checkout that contains the staff document.
 For a new showrunner, specify `--log` to use a custom path.
 The default is `<showrunner>-log.md` beside the document.
-When the staff row has no path, readers use the document's `Log` field.
-Run `./scripts/lib/py scripts/production/staff.py migrate-showrunner-logs` on natedev after deployment.
-The command copies missing paths into staff and reports each row it checks.
-Keep each legacy `Log` field until the command records its path.
+No reader reads a `Log` field in the document.
 Write one log line per event.
 Keep both files and the production notes untracked and ignored.
 For a legacy production, Git in the showrunner folder supplies the branch that receives checkpoints.

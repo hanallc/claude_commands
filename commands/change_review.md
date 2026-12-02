@@ -26,6 +26,7 @@ A showrunner answer, feedback action or fault returns the change to Open.
 A works result moves the change to Done without a notice.
 Ask question sends the words to the owner and returns the item after the owner answers.
 Owners use `change_page.py answer-question --item <Review key> --question <id> --text "<answer>"` for all five types.
+An answer that makes a new List item adds `--new-item L<n>`; an answer that says new item without it is refused.
 Use the question ID from the request message.
 Later keeps the state and hides the item from Review, the For you count and `/next` until its time.
 A change hand-off clears the saved Later time.
@@ -137,6 +138,33 @@ Conflicting List numbers cause the command to propose a new item.
 It reads all configured Change Review lists unless you pass `--list`.
 Use `--repo` to supply a checkout for the commit search.
 
+```sh
+… backfill-items --write --production <name> [--list <path>] [--repo <directory>] [--owner <list>=<name>] [--matches <tsv>]
+```
+
+`--write` saves the List item of each row in the row's Item cell (List 753).
+1. A row that matches a List item gets that item. The match comes from the saved item, the reviews key, the commit text or the row text.
+2. `--matches` names a tsv file with the columns `key` and `item`. Each item is a List number such as `L698`, or `new`. A `new` row gets no link.
+3. A row with no match and a closed verdict stays out of the List. Its Item cell says `before the List`.
+4. A row with no match and no closed verdict gets a new open item.
+A closed verdict starts with works, fine or withdrawn, or names the change as superseded, obsolete, closed, retired, removed or a duplicate.
+A verdict that starts with `not works` or `returned` is not closed.
+The row's routed owner owns a new item. `--owner hanadocs=sdlc` gives the owner for a list with no routed owner.
+The command prints one line for each new item, then the count of each result.
+A second run changes nothing, because each row then names its item or `before the List`.
+
+```sh
+… backfill-items --trial <folder> --slices <n> [--list <path>] [--repo <directory>]
+```
+
+`--trial` maps each row to an existing List item or to a new item, and writes no List item (List 753).
+Each backfill action also links a row when its cells other than the title name one List item.
+`trial.tsv` holds every row with its item, its match and its plan:
+`link, item closed`, `link, item open`, `before the List` or `new item, open`.
+Each `slice-<n>.tsv` holds an equal share of the rows with no match, in list order.
+In each slice row, write a List item number such as `L698` or `new` in the `item` cell.
+The command prints the matched and left counts of each list, then the totals.
+
 ## Change images
 
 Every change review carries one image: a dark mode shot at desktop width, or `image --output <text file>` for terminal output.
@@ -167,10 +195,10 @@ Click the thumbnail to zoom over the page.
 Press Escape or click the zoom to return.
 Shift-click or use the right-click menu to open the full image in a new tab.
 A landing or return verdict deletes the image and clears its cell.
-Change images use `change-images/` and never appear on the Images page.
-`| image <id>` accepts a change image id or an Images page id.
-An Images page id copies its file into `change-images/` and uses the new id in the row.
-For a pair, it copies the after image. The source stays on the Images page.
+Change images use `change-images/` and never appear on the Mockups page.
+`| image <id>` accepts a change image id or a Mockups page id.
+An Mockups page id copies its file into `change-images/` and uses the new id in the row.
+For a pair, it copies the after image. The source stays on the Mockups page.
 The server deletes unclaimed images after `change_image_unclaimed_days`, which starts at 14 days.
 
 ## list-ready and live

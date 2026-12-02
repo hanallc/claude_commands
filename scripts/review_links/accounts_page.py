@@ -23,7 +23,7 @@ from scripts.lib import atomic_file, conf, file_lock, live_settings, waiting_row
 from scripts.production import staff
 from scripts.review_links import change_page, console_theme, console_tune, page_frame, page_version, review_link
 from scripts.review_links.console_tune import Refused as Refused, Saved as Saved, SaveFailed as SaveFailed
-from scripts.whoami import agent_accounts, mac_fallback_token, quota_alert, run_out, token_expiry
+from scripts.whoami import agent_accounts, github_unlock, mac_fallback_token, quota_alert, run_out, token_expiry
 from scripts.whoami.note_file import InvalidAccountLabel, NoResetKnown
 # The alias keeps the module apart from this page's quota_state() path function.
 from scripts.whoami import quota_state as worker_quota_state
@@ -456,7 +456,7 @@ ACCOUNT_COLUMNS = tuple(
                          heading=heading, align="right" if align == "right" else "left")
     for heading, align in (
         ("", "left"), ("account", "left"), ("", "left"), ("left", "right"), ("Fable left", "right"),
-        ("used / hour", "right"), ("empty at", "left"), ("role", "left"), ("", "left"), ("next", "left"),
+        ("used / hour", "right"), ("empty at", "right"), ("role", "left"), ("", "left"), ("next", "left"),
         ("weekly reset", "right"), ("resets", "right"), ("credits", "right"), ("enabled", "left"),
     )
 )
@@ -760,7 +760,8 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
         fable = row.fable_left_percent if row.tool == "claude" and isinstance(row.fable_left_percent, (int, float)) else None
         fable_text = "" if row.tool == "codex" else DASH
         if fable is not None:
-            fable_text = f'<span class="{"error" if fable == 0 else "default"}">{round(fable)}%</span>'
+            fable_tone = "success" if fable > 0 else "error" if fable == 0 else "default"
+            fable_text = f'<span class="{fable_tone}">{round(fable)}%</span>'
         reset_count = row.limit_reset_count if row.tool == "codex" and isinstance(row.limit_reset_count, int) else None
         reset_count_text = (
             '<span class="next-muted" title="Claude does not give this count to our tools.">—</span>'
@@ -829,7 +830,7 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
             _cell(f'<span title="{dot}" aria-label="{dot}">{_spans(cells["dot"])}</span>')
             + f'<td class="left" data-account-name>{name}</td>'
             + _cell(_swatch(cells["label"])) + _cell(left, "right") + _cell(fable_text, "right")
-            + _cell(rate_text, "right", title=rate_title) + _cell(empty_text)
+            + _cell(rate_text, "right", title=rate_title) + _cell(empty_text, "right")
         )
         enabled = (_credit_switch(label, credit_use) if live_settings.is_credit_account_label(label, row.tool)
                    else _spans(cells["enabled"]))
@@ -846,7 +847,7 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
             paired = pair_text and move == "auto"
             rows.append(f'<tr{pair_row if paired else ""} data-account-row="{html.escape(label, quote=True)}">'
                         + (account_start if index == 0 else _cell("") + '<td class="left" data-account-name></td>'
-                           + _cell("") + _cell("", "right") * 3 + _cell(""))
+                           + _cell("") + _cell("", "right") * 4)
                         + _cell(_spans(visible_role)) + _cell(_swatch(visible_role))
                         + _cell(_tip_target(f"pair-auto-{label}", "next-muted", "", "auto", pair_text) if paired else _next_cell(line, move, labels), "left next-cell")
                         + (account_end if index == 0 else _cell("", "right") * 3 + _cell("")) + "</tr>")
@@ -1150,6 +1151,35 @@ def _token_steps(token: token_expiry.TokenExpiry) -> str:
             + f'<summary>{html.escape(heading)}</summary>{content}</details>')
 
 
+def github_unlock_board(reading: accounts.StatusReading, *, notice_days: int) -> str:
+    notice = timedelta(days=notice_days)
+    rows: list[str] = []
+    for observation in github_unlock.read_all(reading.checked_at):
+        machine = html.escape(observation.machine)
+        state = observation.state
+        end = days = DASH
+        if isinstance(state, github_unlock.Warm):
+            remaining = state.ends_at - reading.checked_at
+            if remaining > notice:
+                continue
+            at = state.ends_at.astimezone(reading.zone)
+            end = f'<time datetime="{state.ends_at.isoformat()}">{at:%a %m-%d %H:%M %Z}</time>'
+            days = str(ceil(remaining / timedelta(days=1)))
+            status = ('<span class="warning">Unlocked</span>' if remaining <= timedelta(days=1) else "Unlocked")
+        elif isinstance(state, github_unlock.Locked):
+            status = f'<span class="error">Locked: run <code>github-warmup</code> at a terminal on {machine}</span>'
+        else:
+            continue
+        rows.append("<tr>" + _cell(machine) + _cell(end) + _cell(days, "right") + _cell(status) + "</tr>")
+    if not rows:
+        return ""
+    head = "".join(f'<th class="{align}" scope="col">{heading}</th>' for heading, align in (
+        ("machine", "left"), ("ends", "left"), ("days left", "right"), ("state", "left")))
+    return ('<section class="card github-unlock-card"><h2>GitHub unlock</h2><div class="scroll">'
+            f'<table aria-label="GitHub unlock"><thead><tr>{head}</tr></thead>'
+            f'<tbody>{"".join(rows)}</tbody></table></div></section>')
+
+
 def tokens_board(reading: accounts.StatusReading) -> str:
     mac = mac_fallback_token.read()
     now, zone = reading.checked_at, reading.zone
@@ -1269,6 +1299,10 @@ def move_failure_text(kind: moves.MoveFailureKind, member_name: str = "") -> str
             return "Another move is in progress. Try again when it ends."
         case moves.MoveFailureKind.NO_SAVED_SESSION:
             return f"{member_name} has no saved session."
+        case moves.MoveFailureKind.ROW_HELD:
+            return "Another task held its row. Try again when it ends."
+        case moves.MoveFailureKind.MOVE_ENDED:
+            return "The move ended before it reached this row. Try again."
         case moves.MoveFailureKind.OTHER:
             return "The retry did not start. Try again."
 
@@ -1300,7 +1334,9 @@ def _move_members(move: moves.MoveProgress) -> str:
             word = f'<span class="success">moved{destination}</span>'
             if state.recovered_holder:
                 word += f' <span class="next-muted">after a hung {html.escape(state.recovered_holder)}</span>'
-            elapsed = _move_duration(state.elapsed)
+            if state.later:
+                word += ' <span class="next-muted">at a later start</span>'
+            elapsed = "" if state.later else _move_duration(state.elapsed)
         elif isinstance(state, moves.MemberAlreadyOnTarget):
             word = f'<span class="next-muted">already on {html.escape(state.target)}</span>'
             elapsed = _move_duration(state.elapsed)
@@ -1565,6 +1601,7 @@ def page() -> bytes:
     retryable = _retryable_members(history, reading)
     body = (moves_board(history, reading.checked_at, reading.zone, retryable=retryable)
             + logins_board(reading)
+            + github_unlock_board(reading, notice_days=accounts.github_unlock_notice_days())
             + board(reading, alerts, role_arrivals=accounts.read_role_arrivals(history, reading.checked_at))
             + models_board(reading) + tokens_board(reading))
     settings = conf.read("review_links")
@@ -1611,7 +1648,6 @@ def main() -> int:
 STYLE = "<style>\n" + console_theme.CSS + page_frame.STYLE + """
 h2{margin:16px 0 4px}
 [data-accounts] .card>h2:first-child{margin-top:0}
-.mv-card.card{width:895px;box-sizing:border-box}
 .mv-head,.mv-line{margin:0 0 6px;font-size:.93rem}
 .mv-head{margin-bottom:8px}
 .mv-bar{display:flex;height:10px;margin:0 0 8px;border-radius:5px;overflow:hidden;background:var(--line)}
@@ -1638,7 +1674,7 @@ font:13px/18px system-ui,sans-serif;cursor:pointer}
 .fault-note{margin:12px 0 0;font-size:.93rem}
 [data-moves-history] .mv-line{white-space:normal;min-width:16ch}
 .card{--column-gap:1.125rem;--table-font-size:.86rem;width:fit-content;max-width:100%;padding-right:var(--column-gap)}
-.lg-card{box-sizing:border-box;width:895px;max-width:100%}
+.lg-card,.github-unlock-card{box-sizing:border-box;width:895px;max-width:100%}
 .lg-heading{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:4px}
 .lg-heading h2{margin:0}
 [data-read-logins]{font-size:.86rem}

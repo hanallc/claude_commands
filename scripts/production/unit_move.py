@@ -36,7 +36,7 @@ from scripts.herdr import herdr  # noqa: E402
 from scripts.agents import pane_record, detached_run_process  # noqa: E402
 from scripts.lib.process_failure import failure_detail  # noqa: E402
 from scripts.lib.atomic_file import write_bytes_atomic, write_text_atomic
-from scripts.lib import build_folders, conf, copy_record, git_files, unit_runs  # noqa: E402
+from scripts.lib import build_folders, conf, copy_record, git_files, limit_stops, unit_runs  # noqa: E402
 from scripts.lib.file_lock import LockResult, exclusive
 from scripts.agents import worker_lifecycle  # noqa: E402
 from scripts.production import staff  # noqa: E402
@@ -1258,7 +1258,15 @@ class UseRestartAccount(Enum):
 
 class StartMovedRow(Protocol):
     def __call__(self, row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.Herdr, *,
-                 target_account: str | accounts.AccountSelection = "") -> str: ...
+                 target_account: str | accounts.AccountSelection = "",
+                 opening: herdr.OpeningPrompt | herdr.NoOpeningPrompt = ...) -> str: ...
+
+
+def ended_jobs_message(jobs: tuple[worktree_links.BackgroundJob, ...]) -> herdr.OpeningPrompt:
+    """Tell a moved session which background tasks the move ended."""
+    names = ", ".join(job.task for job in jobs)
+    return herdr.OpeningPrompt(f"The folder move stopped this session and ended its background tasks {names}. "
+                               + "Start each one again that you still need.")
 
 
 SessionLaunch = Callable[[str, str], tuple[Literal["claude", "codex"], dict[str, str], list[str]]]
@@ -1380,7 +1388,10 @@ def _move_folder(unit: staff.StaffId, destination: Path, *, branch: str | KeepBr
         def observe() -> set[staff.StaffId]:
             nonlocal observed_live
             _check_move_deadline()
-            found = {member.id for member in live_members(members, record)}
+            # Read staff now: a moved showrunner document makes the first record's paths stale.
+            latest = staff.snapshot()
+            rows = [latest.by_id(member.id) or member for member in members]
+            found = {member.id for member in live_members(rows, latest)}
             _check_move_deadline()
             observed_live = found
             return found
@@ -1399,6 +1410,7 @@ def _move_folder(unit: staff.StaffId, destination: Path, *, branch: str | KeepBr
             return True
         changed = False
         reported = set[staff.StaffId]()
+        ended: dict[staff.StaffId, tuple[worktree_links.BackgroundJob, ...]] = {}
 
         def restart_notice(member: staff.StaffRow, error: object) -> None:
             if member.id not in reported:
@@ -1433,8 +1445,10 @@ def _move_folder(unit: staff.StaffId, destination: Path, *, branch: str | KeepBr
                         raise RenameRefused(f"{member.name}: the native session changed during the move")
                     try:
                         _check_move_deadline()
-                        resumed = (start_row(latest, current, client) if isinstance(selection, UseRestartAccount)
-                                   else start_row(latest, current, client, target_account=selection))
+                        start = (partial(start_row, opening=ended_jobs_message(jobs))
+                                 if (jobs := ended.get(member.id)) else start_row)
+                        resumed = (start(latest, current, client) if isinstance(selection, UseRestartAccount)
+                                   else start(latest, current, client, target_account=selection))
                         _check_move_deadline()
                         if resumed and member.id in retained:
                             pane, terminal = retained[member.id]
@@ -1454,18 +1468,29 @@ def _move_folder(unit: staff.StaffId, destination: Path, *, branch: str | KeepBr
                             restart_notice(member, "restart is incomplete")
 
         showrunner_changes = (ShowrunnerMoveChanges(showrunner, row, checkout_folders(folder).git_dir,
-                                                   worktree_links.transcript_moves(old, destination))
+                                                   worktree_links.transcript_moves(
+                                                       old, destination, session=str(row.current_session)))
                               if showrunner is not None else None)
         showrunner_finished = False
         resumed_at_destination = False
         try:
             if move_source:
                 move_lock_created = _lock_move(folder, unit)
-            stop_deadline = time.monotonic() + _move_timeout("rename_run_stop_wait_seconds")
+            stop_limit = conf.read("production").number("rename_run_stop_wait_seconds")
+            stop_seconds = _move_timeout("rename_run_stop_wait_seconds")
+            stop_deadline = time.monotonic() + stop_seconds
             with worker_lifecycle.operation_deadline(deadline=stop_deadline):
                 for member in members:
                     if member.id in live:
                         _check_move_deadline()
+                        jobs = worktree_links.session_background_jobs(str(member.current_session))
+                        if isinstance(jobs, worktree_links.BackgroundJobsUnknown):
+                            print(f"unit_move: anomaly: {member.name}: {jobs.reason}; background tasks unknown",
+                                  file=sys.stderr)
+                        elif jobs:
+                            ended[member.id] = jobs
+                            for job in jobs:
+                                print(f"info: {member.name}: the move ends background task {job.task}: {job.command}")
                         observed_live.discard(member.id)
                         stopped = stop_row(member, client)
                         _check_move_deadline()
@@ -1473,6 +1498,9 @@ def _move_folder(unit: staff.StaffId, destination: Path, *, branch: str | KeepBr
                             print(f"unit_move: anomaly: {member.name}: stop is incomplete", file=sys.stderr)
                             return False
                 if not _wait_folder_rows(observe, live, running=False):
+                    if stop_seconds == stop_limit:
+                        limit_stops.record(limit_stops.ConfigLimit("production", "rename_run_stop_wait_seconds"),
+                                           stop_limit, f"folder move of {row.name}: its sessions did not stop")
                     print(f"unit_move: anomaly: {row.name}: stop is incomplete", file=sys.stderr)
                     return False
             if showrunner_changes is not None:

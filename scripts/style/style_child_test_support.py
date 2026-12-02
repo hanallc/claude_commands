@@ -14,6 +14,7 @@ from unittest import mock
 from scripts.build_queue import queue_place
 from scripts.build_queue import first_step
 from scripts.lib.build_copies import CopyQueuePosition
+from scripts.lib.socket_test_support import STYLE_SOCKET_PREFIX, short_socket_directory, socket_address
 from scripts.lint.memory_test_support import admission_configuration_fixture
 
 
@@ -119,8 +120,9 @@ class StyleQueueFake:
 def unqueued_style_children() -> Generator[StyleQueueFake]:
     """Replace the queue boundary for direct calls and child CLI fixtures."""
     fake = StyleQueueFake()
-    with (tempfile.TemporaryDirectory(prefix="style-admission-") as directory,
-          mock.patch.dict(os.environ, {"ADMISSION_SOCKET": str(Path(directory) / "admission.sock")}),
+    # The socket folder is short: a long TMPDIR, as on the Linux guest, exceeds the Unix socket address limit.
+    with (short_socket_directory(STYLE_SOCKET_PREFIX) as directory,
+          mock.patch.dict(os.environ, {"ADMISSION_SOCKET": str(socket_address(Path(directory), "admission.sock"))}),
           mock.patch.object(queue_place, "queue_place", new=fake),
           mock.patch.object(first_step, "admitted_run", new=fake.admitted_command)):
         yield fake

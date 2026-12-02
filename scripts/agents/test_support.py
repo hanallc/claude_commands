@@ -21,6 +21,7 @@ from scripts.agents import remote
 from scripts.agents import remote_control
 from scripts.agents import restart
 from scripts.herdr import herdr
+from scripts.lib.fsync_test_support import fsync_skipped
 from scripts.agents import restart_support
 from scripts.message import sessions
 from scripts.agents.unit_staff_test_support import isolated_parents
@@ -96,6 +97,8 @@ class ShutdownTestCase(unittest.TestCase):
         _ = self.enterContext(redirect_stdout(io.StringIO()))
         _ = self.enterContext(redirect_stderr(io.StringIO()))
         _ = self.enterContext(isolated_parents())
+        # Fixture files live in temporary folders, so a disk sync only spends time under the time limit.
+        _ = self.enterContext(fsync_skipped())
         faulthandler.dump_traceback_later(TEST_TIME_LIMIT_SECONDS, exit=True, file=2)
         self.addCleanup(faulthandler.cancel_dump_traceback_later)
         registry = Path(self.enterContext(tempfile.TemporaryDirectory())) / "sessions"

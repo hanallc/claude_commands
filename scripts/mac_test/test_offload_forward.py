@@ -15,6 +15,7 @@ from scripts.build_queue import execution_identity
 from scripts.build_hold.owning_session import OwningSession
 from scripts.build_queue import placement
 from scripts.mac_test import eligibility, nextest_log, offload
+from scripts.mac_test.abandoned_sessions import removal_script
 from scripts.mac_test.claim_state import RepositoryScope
 from scripts.buildlog import sync as buildlog_sync
 from scripts.mac_test.offload_test_support import HANA, CommandEvent, OffloadCommandFixture
@@ -92,10 +93,9 @@ sys.exit(sweep.sweep_workspace(sys.argv[1], config, False, recent_minutes,
                                mac_trim=sweep.MacRunTrim.LEASED_MIRROR))
 """
         expected = (
-            'cd .local/state/mac-test/test-mirror/hana && { find "$HOME"/.local/state/mac-test/test-mirror/hana/target -maxdepth 5 -type d '
-            + r"\( -name deps -o -name build -o -name .fingerprint -o -name examples \) -prune -o "
-            + f"-type d -name 's-*-working' -mmin +{config.abandoned_session_minutes} -prune "
-            + "-exec sh -c 'for session do rm -rf -- \"$session\" \"${session%-working}.lock\"; done' sh {} + >/dev/null 2>&1 || :; } && "
+            "cd .local/state/mac-test/test-mirror/hana && "
+            + removal_script('"$HOME"/.local/state/mac-test/test-mirror/hana/target', config.abandoned_session_minutes)
+            + " && "
             + nextest_log.capture_function(nextest_log.output_limits(config.settings)) + " && "
             + 'PATH="$HOME/.claude/scripts/mac_test/cargo_gate/bin:$HOME/.cargo/bin:$PATH" '
             + "BUILDLOG_CALLER=verify-mac BUILDLOG_PINNED_TARGET='' BUILDLOG_CALL_ID=call-forward BUILDLOG_SYNC=1 "
@@ -130,7 +130,7 @@ sys.exit(sweep.sweep_workspace(sys.argv[1], config, False, recent_minutes,
         command = offload.remote_test_command(config, request, HANA)
         self.assertEqual(command, expected)
         fetch = offload.remote_test_command(config, replace(request, fetch=offload.FetchFolder("target/shots")), HANA)
-        self.assertTrue(fetch.startswith("cd .local/state/mac-test/test-mirror/hana && { find "))
+        self.assertTrue(fetch.startswith("cd .local/state/mac-test/test-mirror/hana && { { abandoned_session_kib=$(find "))
         self.assertIn(" || :; } && rm -rf -- target/shots && run_nextest_logged() ", fetch)
         self.assertTrue(fetch.endswith("; echo mac_cleanup=kept"))
         self.assertNotIn(free_space.IMPORTANT_USAGE_KEY, fetch)

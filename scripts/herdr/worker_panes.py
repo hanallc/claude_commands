@@ -38,7 +38,7 @@ from scripts.herdr import herdr_types
 from scripts.lib import conf, file_lock, models_registry, nix_env, unit_runs
 from scripts.lib.transcripts import uncompressed_path
 from scripts.whoami import note_file, quota_state
-from scripts.production import holds, session_staff, staff, worker_admission
+from scripts.production import hold_registry, session_staff, staff, worker_admission
 from scripts.production.production_doc import EnrolledPaths, ProductionPathsError, resolve_production_paths
 from scripts.production.staff import serving_merge_unit
 from scripts.agents import detached_run_process, pane_record, shutdown_record, worker_lifecycle
@@ -841,7 +841,7 @@ def worker_run_directories(record: staff.StaffSnapshot, *, scanned: dict[str, li
         return unit_runs.LauncherRunDirectories({}, {})
 
     scanned = parent_run_index(record) if scanned is None else scanned
-    linked = progress_history.recorded_dispatch_runs()
+    linked = progress_history.recorded_dispatch_runs(row.id for row in workers)
     read = cache(run_state) if read is None else read
     parents: dict[StaffId, tuple[ParentRuns, tuple[Path, ...]]] = {}
     found: dict[StaffId, tuple[Path, ...]] = {}
@@ -865,14 +865,33 @@ def worker_run_directories(record: staff.StaffSnapshot, *, scanned: dict[str, li
     return unit_runs.LauncherRunDirectories(found, scanned)
 
 
+@final
+class PassRuns:
+    """Find the pass runs of many workers with one read of each run state."""
+
+    def __init__(self, record: staff.StaffSnapshot, *, scanned: dict[str, list[str]] | None = None) -> None:
+        self._record = record
+        self._read = cache(run_state)
+        self._directories = worker_run_directories(record, scanned=scanned, read=self._read)
+
+    def of(self, row: staff.StaffRow) -> tuple[Path, ...]:
+        """Return the worker's primary run and every other run that has a pass for the worker."""
+        found = self._directories.by_worker.get(row.id)
+        if not found:
+            raise ValueError(f"worker {row.name}: run is unknown")
+        return self.with_primary(row, found[0])
+
+    def with_primary(self, row: staff.StaffRow, primary: Path) -> tuple[Path, ...]:
+        """Return this primary run and every other run that has a pass for the worker."""
+        return (primary, *(run for run in self._directories.by_worker.get(row.id, ())
+                           if run != primary and _worker_passes_in(row, self._read(run), self._record)))
+
+
 def worker_pass_runs(row: staff.StaffRow, primary: Path, record: staff.StaffSnapshot, *,
                      scanned: dict[str, list[str]] | None = None) -> tuple[Path, ...]:
     """Include the primary run and every other run that has a pass for the worker."""
     selected = replace(record, rows=tuple(member for member in record.rows if member.kind != "worker" or member.id == row.id))
-    read = cache(run_state)
-    directories = worker_run_directories(selected, scanned=scanned, read=read)
-    return (primary, *(run for run in directories.by_worker.get(row.id, ())
-                       if run != primary and _worker_passes_in(row, read(run), record)))
+    return PassRuns(selected, scanned=scanned).with_primary(row, primary)
 
 
 def worker_run(member: staff.StaffRow, *,
@@ -1581,10 +1600,10 @@ def start_hold(
              = ConfiguredWorkerAccount.CURRENT,
     *,
     claude_workers: Callable[[], bool] = lambda: True,
-) -> holds.Hold | None:
+) -> hold_registry.Hold | None:
     """Resolve the launch account only when an account hold can apply."""
     now = datetime.now(timezone.utc)
-    active = holds.in_force(now)
+    active = hold_registry.in_force(now)
     if not active:
         return None
     if universal := next((hold for hold in active if hold.scope == "workers"), None):
@@ -1610,7 +1629,7 @@ def start_hold(
         except (OSError, ValueError):
             # The launcher reports an account selection failure.
             pass
-    return holds.blocking(kind, label, datetime.now(timezone.utc))
+    return hold_registry.blocking(kind, label, datetime.now(timezone.utc))
 
 
 def launch_environment(policy: LaunchPolicy, account: ConfiguredWorkerAccount | DestinationWorkerAccount | accounts.AccountSelection,

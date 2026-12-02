@@ -1,6 +1,7 @@
 """Check lease renewal, admission retry, and loaded lint input identity."""
 from __future__ import annotations
 
+from scripts.lib.process_supervisor import ManagedProcess, launch
 from contextlib import ExitStack
 import fcntl
 import os
@@ -8,7 +9,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
-from typing import override
+from typing import NamedTuple, override
 import unittest
 from unittest import mock
 
@@ -33,6 +34,10 @@ def token_renewal_functions() -> str:
 def token_admission_functions() -> str:
     return shell_functions(VERIFY, "record_token_wait", "buildlog_wait_for_memory")
 
+
+
+class StepMember(NamedTuple):
+    pid: int
 
 
 class LongStepOwnershipTests(VerifyTokenWaitFixture):
@@ -120,7 +125,7 @@ bash "$BOARD_HELPER" release "$BOARD_DIR" "$BOARD_SLOT" cargo --pid $$
         self.assertEqual(result.stdout.count("command started after renewal"), 2)
 
     def memory_wait_process(self, *, lose_at_launch: bool = False, scoped_attempt: bool = False,
-                            board_helper: Path = BOARD, noncompiling: bool = False) -> subprocess.Popen[str]:
+                            board_helper: Path = BOARD, noncompiling: bool = False) -> ManagedProcess[str]:
         # Use the real board and ownership guard with controlled admission replies.
         _ = write_config_fixture(self.root / "direct.conf", "verify_token_hold_seconds=2\nverify_token_renew_seconds=1")
         source = VERIFY.read_text()
@@ -242,15 +247,13 @@ release_token
                        "TEST_SCOPED_ATTEMPT": "1" if scoped_attempt else "0",
                        "TEST_REAL_BOARD": str(BOARD), "TEST_NONCOMPILING": "1" if noncompiling else "0",
                        "TEST_BLOCK": "1", "TEST_RUNNING": str(self.root / "command-ran")}
-        process = subprocess.Popen(["bash", str(harness), str(board_helper), str(self.root / "board"), sys.executable,
+        process = self.enterContext(launch(["bash", str(harness), str(board_helper), str(self.root / "board"), sys.executable,
                                     str(SCRIPTS / "lint" / "invoke.sh")],
-                                   cwd=self.root, env=environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                                   start_new_session=True)
-        self.started_groups.add(process.pid)
+                                   cwd=self.root, env=environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True))
         self.addCleanup(self.finish_memory_wait, process)
         return process
 
-    def finish_memory_wait(self, process: subprocess.Popen[str]) -> None:
+    def finish_memory_wait(self, process: ManagedProcess[str]) -> None:
         (self.root / "release").touch()
         if process.poll() is None:
             self.end_group(process.pid)
@@ -268,7 +271,7 @@ release_token
         self.assertEqual((self.root / "admission-holders").read_text().splitlines(), ["0"])
         self.assertEqual((self.root / "acquisitions").read_text().splitlines(), ["acquired"])
         self.assertFalse(lock.exists())
-        self.assertEqual(self.live_group_processes(process.pid), [])
+        self.assertEqual(self.live_owned_processes(process), [])
 
     def test_a_grant_keeps_its_reservation_while_a_peer_holds_the_token(self) -> None:
         process = self.memory_wait_process()
@@ -290,7 +293,7 @@ release_token
         self.assertEqual((self.root / "recorded-statuses").read_text().splitlines(), ["0"])
         self.assertFalse((self.root / "reservation").exists())
         self.assertFalse((self.root / "hold").exists())
-        self.assertEqual(self.live_group_processes(process.pid), [])
+        self.assertEqual(self.live_owned_processes(process), [])
 
     def test_ownership_guard_refusal_readmits_before_running_and_records_only_the_step(self) -> None:
         os.mkfifo(self.root / "sampler-stop")
@@ -348,7 +351,7 @@ release_token
         survivors = self.live_group_processes(wrapper_pid) + self.live_group_processes(step_group)
         self.assertEqual(survivors, [], f"Live PIDs in the fixture sessions: {survivors}")
 
-    def test_survivor_check_detects_a_step_after_its_wrapper_exits(self) -> None:
+    def test_survivor_check_detects_a_live_step_and_the_wrapper_end_ends_it(self) -> None:
         board = self.root / "board"
         with ExitStack() as cleanup:
             process = self.start_owned_step(self.blocked_step_environment(board))
@@ -358,12 +361,16 @@ release_token
             step_group = self.owned_step_group(board)
             self.started_groups.add(step_group)
             with self.verified_step_cleanup(process.pid, step_group):
-                self.end_group(process.pid)
-                _ = process.wait(timeout=TEST_HANG_GUARD_SECS)
-                self.assertEqual(self.live_group_processes(process.pid), [])
-                self.assertIn(int((self.root / "cargo-pid").read_text()), self.live_group_processes(step_group))
+                step_members = self.live_group_processes(step_group)
+                self.assertIn(int((self.root / "cargo-pid").read_text()), step_members)
                 with self.assertRaisesRegex(AssertionError, "Live PIDs in the fixture sessions"):
                     self.assert_no_step_survivors(process.pid, step_group)
+                # The step guardian ends the step when its owner in the wrapper group ends.
+                self.end_group(process.pid)
+                _ = process.wait(timeout=TEST_HANG_GUARD_SECS)
+                wait_until(lambda: not self.live_group_processes(step_group), self.root,
+                           processes=[StepMember(pid) for pid in step_members])
+                self.assert_no_step_survivors(process.pid, step_group)
 
 
 class LintInputIdentityTests(VerifyLintCacheFixture):
