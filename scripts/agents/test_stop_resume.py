@@ -58,6 +58,7 @@ from scripts.lib.resume_message import ClaudeChildResume
 from scripts.production.staff_test_support import StaffTestCase, fixture_member, fixture_worker, fixture_runtime_id, isolated_staff_file
 from scripts.usage import agents_log
 from scripts.herdr import herdr, pane_launch
+from scripts.worktree import worktree_links
 from scripts.herdr.test_herdr import codex_foreground_cases
 from scripts.agents import pane_record, shutdown
 from scripts.message import codex_daemon, session_records, sessions
@@ -5428,7 +5429,7 @@ class StopResumeTests(unittest.TestCase):
         self.detach.assert_called()
 
     def test_resume_prepares_the_transcript_cursor_before_launch(self) -> None:
-        path = Path(str(cast(staff.SessionHome, pane_launch.config_home(self.entry)).path)) / "projects" / "fixture" / f"{self.entry['session_id']}.jsonl"
+        path = Path(str(cast(staff.SessionHome, pane_launch.config_home(self.entry)).path)) / "projects" / worktree_links.project_folder(Path(self.entry["cwd"])) / f"{self.entry['session_id']}.jsonl"
         path.parent.mkdir(parents=True, exist_ok=True)
         _ = path.write_text('{"type":"assistant","message":{"content":"old context"}}\n')
         before = path.stat().st_size
@@ -5656,6 +5657,32 @@ class StopResumeTests(unittest.TestCase):
         self.start.assert_called_once()
         command = self._typed(cast(tuple[str, ...], self.start.call_args.args))
         self.assertEqual(command[command.index("resume") + 1], str(new / "crates"))
+
+    def test_saved_launch_resume_moves_the_conversation_to_the_moved_folder_project(self) -> None:
+        from scripts.worktree import worktrees
+
+        old = self.root / "old checkout"
+        new = self.root / "new checkout"
+        (old / "crates").mkdir(parents=True)
+        self.entry["cwd"] = str(old / "crates")
+        pane_record.write("agents", self.entry)
+        identity = self.entry["session_id"]
+        earlier = self.root / ".claude3" / "projects" / worktree_links.project_folder(old / "crates")
+        earlier.mkdir(parents=True)
+        for transcript in (self.root / ".claude3" / "projects").glob(f"*/{identity}.jsonl"):
+            _ = transcript.rename(earlier / transcript.name)
+        folder_identity = worktrees.FolderIdentity.read(old)
+        _ = old.rename(new)
+        move = worktrees.WorktreeMove(old, new, "origin", "alpha", "test", worktrees.MoveOutput.LIVE_UNIT)
+        journal = worktrees.MoveJournal(move, folder_identity, folder_identity, "", Path(".git"), (),
+                                        worktrees.MoveStage.FINISHED)
+        with patch.dict(os.environ, {"WORKTREES_STATE_DIR": str(self.root / "worktrees")}):
+            worktrees.write_move(journal)
+            result = stop_resume.resume("alpha", why="account move")
+        self.assertIsInstance(result, stop_resume.ClaudeUp)
+        destination = self.root / ".claude3" / "projects" / worktree_links.project_folder(new / "crates")
+        self.assertTrue((destination / f"{identity}.jsonl").is_file())
+        self.assertFalse((earlier / f"{identity}.jsonl").exists())
 
     def test_resume_uses_the_saved_folder_with_an_incomplete_move_record(self) -> None:
         from scripts.worktree import worktrees
