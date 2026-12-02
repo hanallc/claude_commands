@@ -2206,9 +2206,7 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
             ranked = self.worker.select_nextest_offer(self.deployment, offers, lifetime_minutes=90, root_gib=100,
                 extra_allowance=Decimal(allowance),
                 request=trial.HanaGpuRequest(('--test', 'shader_variants'), (size,)))
-            if isinstance(ranked, trial.NoEligibleHanaGpuOffer):
-                return ranked
-            return trial.next_hana_gpu_offer(ranked, excluded_regions=excluded_regions)
+            return trial.next_hana_gpu_offer(ranked.offers, excluded_regions=excluded_regions)
 
         for allowance in ('.055', '.05'):
             with self.subTest(allowance=allowance):
@@ -2258,6 +2256,7 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
 
     def test_hana_retries_the_next_offer_after_a_capacity_refusal(self) -> None:
         region = self.fake.region
+        skipped_region = conf.read('cloud_gate').words('spot_candidate_regions')[1]
         first, second = 'g4dn.2xlarge', 'g6.2xlarge'
         zone_a, zone_b = region + 'a', region + 'b'
         self.add_nextest_zone(zone_b)
@@ -2269,15 +2268,23 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
         refusal = 'An error occurred (InsufficientInstanceCapacity) when calling the RunInstances operation: fixture'
         upload = self.worker.artifacts
         cases = (
-            ('next zone', (cheapest,), (next_zone,), 0),
-            ('next type', (cheapest, next_zone), (next_type,), 0),
-            ('no offer left', (cheapest, next_zone, next_type), (), 0),
-            ('shorter poll window', (cheapest,), (next_zone,), 600),
+            ('next zone', (cheapest,), (next_zone,), 0, False),
+            ('next type', (cheapest, next_zone), (next_type,), 0, False),
+            ('no offer left', (cheapest, next_zone, next_type), (), 0, False),
+            ('shorter poll window', (cheapest,), (next_zone,), 600, False),
+            ('region over allowance', (cheapest, next_zone, next_type), (), 0, True),
         )
-        for name, refused_offers, launched_offers, retry_delay in cases:
+        for name, refused_offers, launched_offers, retry_delay, skip_region in cases:
             with self.subTest(case=name):
                 self.fake.objects.clear()
                 self.fake.launch_errors.clear()
+                if skip_region:
+                    self.fake.quotas[skipped_region] = 8
+                    self.fake.live_prices.update({(skipped_region, first): Decimal('.10'),
+                                                  (skipped_region, second): Decimal('.15')})
+                    override_fixture_settings(conf.path('cloud_gate'),
+                        'gpu_size_trial_box_extra_usd=0.05\n'
+                        + 'gpu_size_trial_gp3_usd_per_gib_month_by_region=' + json.dumps({skipped_region: 0.10}))
                 for size, zone in refused_offers:
                     self.fake.launch_errors[region, size, zone] = refusal
                 request_start = len(self.fake.launch_requests)
@@ -2300,7 +2307,8 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
                 self.assertEqual([request[:3] for request in requests],
                                  [(region, *offer) for offer in (*refused_offers, *launched_offers)])
                 first_launch = self.fake.events.index('run-instances', event_start)
-                self.assertEqual(self.fake.events[event_start:first_launch].count('describe-instance-type-offerings'), 2)
+                self.assertEqual(self.fake.events[event_start:first_launch].count('describe-instance-type-offerings'),
+                                 4 if skip_region else 2)
                 retry_events = self.fake.events[first_launch + 1:]
                 self.assertNotIn('describe-instance-type-offerings', retry_events)
                 self.assertEqual(retry_events.count('describe-spot-price-history'), len(requests) - 1)
@@ -2323,6 +2331,16 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
                     self.assertIn('No Hana GPU Spot offer has capacity', errors)
                     for size, zone in refused_offers:
                         self.assertIn(f'{size} {zone} (InsufficientInstanceCapacity)', errors)
+                    if skip_region:
+                        tried = (f'{first} {zone_a} (InsufficientInstanceCapacity), '
+                                 f'{first} {zone_b} (InsufficientInstanceCapacity), '
+                                 f'{second} {zone_a} (InsufficientInstanceCapacity)')
+                        skipped = ('Regions skipped because the box extra cost is over the $0.05 allowance: '
+                                   f'{skipped_region} ($0.05484).')
+                        self.assertIn(
+                            f'No Hana GPU Spot offer has capacity. The worker tried {tried}. {skipped}\n', errors)
+                    else:
+                        self.assertNotIn('Regions skipped', errors)
                 self.assertEqual(self.fake.events.count('put-object') - uploads, 3)
 
     def test_hana_resumes_after_a_saved_capacity_refusal(self) -> None:
@@ -2339,16 +2357,31 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
             if path.name == 'result.json' and 'InsufficientInstanceCapacity' in fields.values():
                 raise InterruptedError('The fixture stops after saving the refusal')
 
+        skip_sentence = ('Regions skipped because the box extra cost is over the $0.05 allowance: '
+                         f'{unavailable_region} ($0.05484), {refused_region} ($0.05309).')
         cases = (
-            ('saved offers', True, False, 0),
-            ('older trial with a refusal', False, False, 1),
-            ('older trial with a running box and a result', False, True, 0),
+            ('saved offers', True, False, 0, None),
+            ('older trial with a refusal', False, False, 1, None),
+            ('older trial with a running box and a result', False, True, 0, None),
+            ('saved regions skipped for cost', True, False, 0, skip_sentence),
+            ('saved offers without a skipped region key', True, False, 0, ''),
         )
-        for name, saved_offers, running_box, offer_reads in cases:
+        for name, saved_offers, running_box, offer_reads, expected_skip_sentence in cases:
             with self.subTest(case=name):
                 self.fake.objects.clear()
                 self.fake.quota_timeouts.clear()
                 self.fake.launch_errors = {} if running_box else {(region, size, zone_a): refusal}
+                exhaust_offers = expected_skip_sentence is not None
+                if exhaust_offers:
+                    self.fake.launch_errors[region, size, zone_b] = refusal
+                    self.fake.quotas.update({refused_region: 8, unavailable_region: 8})
+                    self.fake.live_prices.update({(refused_region, size): Decimal('.10'),
+                                                  (unavailable_region, size): Decimal('.15')})
+                    override_fixture_settings(conf.path('cloud_gate'),
+                        f'spot_candidate_regions={region} {unavailable_region} {refused_region}\n'
+                        + 'gpu_size_trial_box_extra_usd=0.05\n'
+                        + 'gpu_size_trial_gp3_usd_per_gib_month_by_region='
+                        + json.dumps({refused_region: 0.0952, unavailable_region: 0.10}))
                 request_start = len(self.fake.launch_requests)
                 booking_start = len(self.book.read_snapshot().gate_reservations)
                 uploads = self.fake.events.count('put-object')
@@ -2381,19 +2414,28 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
                         self.fake.quota_timeouts.add(refused_region)
                         if running_box:
                             self.fake.quota_timeouts.add(unavailable_region)
+                    if expected_skip_sentence == '':
+                        path = folder / 'online.json'
+                        online = trial.read_json(path)
+                        _ = online.pop('skipped_box_extra_cost_regions', None)
+                        trial.write_json(path, online)
+                    if exhaust_offers:
+                        override_fixture_settings(conf.path('cloud_gate'), 'gpu_size_trial_box_extra_usd=0.055\n')
                     event_start = len(self.fake.events)
-                    trial.GpuTrialWorker(self.worker.gates).execute(folder, deployment)
-                    retry_events = self.fake.events[event_start:]
-                    self.assertEqual(retry_events.count('describe-instance-type-offerings'), offer_reads)
-                    self.assertEqual(retry_events.count('describe-spot-price-history'), offer_reads + int(not running_box))
-                    self.assertNotIn('get-service-quota:' + refused_region, retry_events)
-                    if running_box:
-                        self.assertFalse(any(event.startswith('get-service-quota:') for event in retry_events))
+                    try:
+                        trial.GpuTrialWorker(self.worker.gates).execute(folder, deployment)
+                    finally:
+                        retry_events = self.fake.events[event_start:]
+                        self.assertEqual(retry_events.count('describe-instance-type-offerings'), offer_reads)
+                        self.assertEqual(retry_events.count('describe-spot-price-history'), offer_reads + int(not running_box))
+                        self.assertNotIn('get-service-quota:' + refused_region, retry_events)
+                        if running_box:
+                            self.assertFalse(any(event.startswith('get-service-quota:') for event in retry_events))
 
                 with mock.patch.object(self.worker, 'execute', new=restart):
                     code, _, errors = self.nextest_cli((size,), ('--test', 'shader_variants'))
 
-                self.assertEqual(code, 0, errors)
+                self.assertEqual(code, trial.NEXTEST_INFRASTRUCTURE_EXIT if exhaust_offers else 0, errors)
                 requests = [request[:3] for request in self.fake.launch_requests[request_start:]]
                 bookings = self.book.read_snapshot().gate_reservations[booking_start:]
                 if running_box:
@@ -2403,7 +2445,15 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
                     self.assertEqual(requests, [(region, size, zone_a), (region, size, zone_b)])
                     refused, launched = bookings
                     self.assertIsInstance(refused.state, ledger.GateAbsent)
-                self.assertIsInstance(launched.state, ledger.GateTerminated)
+                if exhaust_offers:
+                    self.assertIsInstance(launched.state, ledger.GateAbsent)
+                    self.assertIn('No Hana GPU Spot offer has capacity', errors)
+                    if expected_skip_sentence:
+                        self.assertIn(expected_skip_sentence, errors)
+                    else:
+                        self.assertNotIn('Regions skipped', errors)
+                else:
+                    self.assertIsInstance(launched.state, ledger.GateTerminated)
                 self.assertEqual(self.fake.events.count('put-object') - uploads, 3)
 
     def test_hana_uploads_only_a_missing_closure_and_signs_its_hash_key(self) -> None:
