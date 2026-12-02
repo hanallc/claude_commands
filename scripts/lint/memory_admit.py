@@ -2167,7 +2167,8 @@ def inputs_room(inputs: QueueInputs, policy: AdmissionPolicy) -> MemoryRoom | Re
 
 def head_policy(inputs: QueueInputs, now: float, policy: AdmissionPolicy, next_start: NextStartAt) -> HeadPolicy:
     ordered = ranked_queue_waiters(inputs)
-    candidate = first_queued_waiter((row for _, row in ordered), inputs.pending_remote_starts)
+    candidate = first_queued_waiter((row for _, row in ordered if records.waiter_owner(row) not in inputs.stopped_clients),
+                                    inputs.pending_remote_starts)
     queued_head: QueuedHead | NoQueuedHead = QueuedHead(candidate.waiter) if isinstance(candidate, QueuedWaiter) else NoQueuedHead()
     safety = policy.safety_bytes
     returned_claims: set[str] = set()
@@ -2392,6 +2393,9 @@ def admission_walk(inputs: QueueInputs, ordered: list[tuple[Path, RankedWaiter]]
             if held_by_run_limit:
                 run_limit_waiters[owner] = repository
                 _ = first_held_by_run_limit.setdefault(repository, row)
+            elif owner in inputs.stopped_clients and not folder_busy:
+                # A row whose queue client stopped keeps its place, but the rows behind it may start (List 1188).
+                pass
             else:
                 memory_head_seen |= local
                 if isinstance(first_held, NoWaiter):

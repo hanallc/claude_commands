@@ -460,9 +460,11 @@ class AdmissionAlertSend:
         self.launch_gate: offload.CaptureLaunchGate = launch_gate
         self.active: threading.Lock = threading.Lock()
 
-    def send(self, recipient: str, message: str) -> bool:
+    def send(self, recipient: str, message: str, once_key: str = "") -> bool:
         token = _ALERT_SEND.set(self)
         try:
+            if once_key:
+                return send_admission_alert(recipient, message, once_key=once_key)
             return send_admission_alert(recipient, message)
         finally:
             _ALERT_SEND.reset(token)
@@ -502,6 +504,11 @@ def run_admission_sender(command: list[str], *, message: str, timeout: float) ->
 READING_ALERT = 55
 PLACEMENT_ALERT = 58
 SOURCE_ALERT = 59
+# The Head with no client row on the Alerts page: the owner hears once that its run's queue client stopped (List 1188).
+NO_CLIENT_ALERT = 67
+# A live placement client asks again within one waiting pass. A client silent for two estimate refresh times
+# has stopped (List 1188). The factor is a rule of this code, not a value to tune.
+NO_CLIENT_REFRESH_TIMES = 2
 
 
 def send_admission_alert(recipient: str, message: str, *, once_key: str = "") -> bool:
@@ -2836,7 +2843,11 @@ class ServiceEstimatedAdmission(wire.AdmitRequest):
 
 def wait_line_name(waiting: WaitingAdmission) -> str:
     """Name a queued build from its recorded owner and step."""
-    row = waiting.row
+    return row_line_name(waiting.row)
+
+
+def row_line_name(row: records.Waiter) -> str:
+    """Name a queued build from its waiter row."""
     what = codec.row_what(row.get("what", ""), row.get("step", ""))
     return codec.wait_line_name(row.get("unit", ""), row.get("session_name", ""), row.get("folder", ""), what)
 
@@ -2930,6 +2941,9 @@ class AdmissionServer:
         self.placement_replacements: ReplayLedger = ReplayLedger({})
         self.placement_requests: dict[str, wire.PlacementRequest] = {}
         self.placement_request_digests: dict[str, bytes] = {}
+        # When each waiting placement's client last asked; a request loaded at start counts from the start.
+        self.placement_heard_at: dict[str, float] = {}
+        self.heard_from_start: float = self.clock.now()
         self.input_event_count: int = 0
         self.pending_coordinators: dict[placement.SubmittingOwner, PendingCoordinatorEvidence] = {}
         self.assignments: dict[str, records.SavedPlacementAssignment] = {}
@@ -2985,6 +2999,9 @@ class AdmissionServer:
         self.reading_alert_send: AdmissionAlertSend = AdmissionAlertSend(self.capture_launch_gate)
         self.settlement_alert_send: AdmissionAlertSend = AdmissionAlertSend(self.capture_launch_gate)
         self.source_alert_send: AdmissionAlertSend = AdmissionAlertSend(self.capture_launch_gate)
+        self.no_client_alert_send: AdmissionAlertSend = AdmissionAlertSend(self.capture_launch_gate)
+        # The notices sent for runs whose clients are still stopped; send.py keeps each key across restarts.
+        self.no_client_notices: set[str] = set()
         self.reading_alert_needs_clear: bool = True
         self.outage_alert_needs_clear: bool = True
         self.listener_started_at: float = float("inf")
@@ -3971,6 +3988,7 @@ class AdmissionServer:
                 key = self._placement_replacement_key(episode, submitted.owner)
                 self.placement_replacements[key] = ReplayEntry(refused, self.clock.now())
                 _ = self.placement_request_digests.pop(episode, None)
+                _ = self.placement_heard_at.pop(episode, None)
                 self._end_placement_rank(submitted)
             waiting = self.waiters.get(episode)
             if waiting is not None:
@@ -4379,7 +4397,8 @@ class AdmissionServer:
             and gate.queue_unit(row.get("unit", ""), session, labels) == limits.exempt_unit)
         inputs = gate.build_queue_inputs(local_rows, memories, readings, now, self.priority, unowned)
         inputs = replace(inputs, pending_remote_starts=pending_remote_starts & local_owners, local_waits=local_waits,
-                         local_machine=self.host, run_limit_exempt_owners=exempt)
+                         local_machine=self.host, run_limit_exempt_owners=exempt,
+                         stopped_clients=frozenset(self._stopped_clients(now, config.policy)) & local_owners)
         represented = {(step.run.pid, step.run.start_time) for step in inputs.running
                        if isinstance(step.run, LiveBuildRun)}
         between = tuple(step for step in evidence.between
@@ -4594,6 +4613,42 @@ class AdmissionServer:
         except (OSError, ValueError, RuntimeError) as error:
             print(f"memory admission: cannot start reading alert: {error}", file=sys.stderr)
 
+    def _stopped_clients(self, now: float, policy: records.AdmissionPolicy) -> dict[str, tuple[records.Waiter, float]]:
+        """Name each waiting placement whose client stopped asking, with the time it last asked (List 1188)."""
+        limit = NO_CLIENT_REFRESH_TIMES * policy.timing.estimate_refresh_seconds
+        stopped: dict[str, tuple[records.Waiter, float]] = {}
+        for episode, waiting in self.waiters.items():
+            if episode not in self.placement_requests:
+                continue
+            heard_at = self.placement_heard_at.get(episode, self.heard_from_start)
+            if now - heard_at >= limit:
+                stopped[records.waiter_owner(waiting.row)] = (waiting.row, heard_at)
+        return stopped
+
+    def _check_no_client(self, inputs: records.QueueInputs, policy: records.AdmissionPolicy) -> None:
+        """Tell the owner session once when a waiting run's queue client stops (List 1188)."""
+        stopped = {f"queue-no-client:{owner}:{heard_at:.0f}": (row, heard_at)
+                   for owner, (row, heard_at) in self._stopped_clients(inputs.now, policy).items()
+                   if owner in inputs.stopped_clients}
+        self.no_client_notices &= stopped.keys()
+        for key, (row, heard_at) in stopped.items():
+            if key in self.no_client_notices:
+                continue
+            self.no_client_notices.add(key)
+            session = row.get("session_id", "")
+            if not session or not switch.allowed(NO_CLIENT_ALERT):
+                continue
+            since = datetime.fromtimestamp(heard_at, user_zone()).strftime("%H:%M %Z")
+            message = (f"Build queue: your run {row_line_name(row)} has not asked the queue since {since}.\n"
+                       "Its queue client stopped, so the run cannot start. The run keeps its place, "
+                       "and the runs behind it start.\nCheck the run. If it hangs, end it.")
+            try:
+                thread = threading.Thread(target=self.no_client_alert_send.send, args=(f"session:{session}", message),
+                                          kwargs={"once_key": key}, name="admission-no-client-alert", daemon=True)
+                thread.start()
+            except RuntimeError as error:
+                print(f"memory admission: cannot send the no-client notice: {error}", file=sys.stderr)
+
     def _pass_allowed_at(self) -> float:
         """Passes start at least min_pass_gap_seconds apart, so a burst of requests shares one pass."""
         config = self.last_usable_configuration
@@ -4707,6 +4762,7 @@ class AdmissionServer:
         for reservation in result.policy.returned_claims:
             del self.slots[reservation]
         self._check_reading_alert(inputs, result, config)
+        self._check_no_client(inputs, policy)
         self.last_inputs, self.last_result, self.last_policy = inputs, result, policy
         cloud_waiters, cloud_groups = self._cloud_waiters()
         cloud_started = self._cloud_pass(inputs, self.configuration, cloud_waiters, cloud_groups)
@@ -6451,6 +6507,7 @@ done
                 self._end_placement_rank(request)
             _ = self.placement_requests.pop(episode, None)
             _ = self.placement_request_digests.pop(episode, None)
+            _ = self.placement_heard_at.pop(episode, None)
             _ = self.prerequisites.pop(episode, None)
             _ = self.placement_eligibility.pop(episode, None)
             self._remove_waiter(self.waiters.get(episode))
@@ -6786,6 +6843,7 @@ done
         self._end_placement_rank(request)
         del self.placement_requests[request.episode]
         _ = self.placement_request_digests.pop(request.episode, None)
+        _ = self.placement_heard_at.pop(request.episode, None)
         _ = self.prerequisites.pop(request.episode, None)
         _ = self.placement_eligibility.pop(request.episode, None)
         self._remove_waiter(self.waiters.get(request.episode), claim_disposition=WaiterClaimDisposition.RETURN)
@@ -8519,6 +8577,8 @@ done
             self.persist()
             return [wire.Ok()]
         if isinstance(request, wire.PlacementRequest):
+            if request.episode in self.placement_requests:
+                self.placement_heard_at[request.episode] = self.clock.now()
             digest = connection.placement_request_digest if isinstance(connection, Connection) else None
             if digest is None:
                 digest = hashlib.sha256(wire.encode_request(request).encode().removesuffix(b"\n")).digest()
@@ -8579,6 +8639,7 @@ done
             self._schedule_pass()
             self.placement_requests[request.episode] = request
             self.placement_request_digests[request.episode] = digest
+            self.placement_heard_at[request.episode] = self.clock.now()
             if previous is None:
                 self.prerequisites[request.episode] = request.prerequisite
             if self._placement_waiting(request):
@@ -10078,6 +10139,7 @@ done
         self.reading_alert_send.finish()
         self.settlement_alert_send.finish()
         self.source_alert_send.finish()
+        self.no_client_alert_send.finish()
         os.close(self.reading_events)
         os.close(self.config_events)
         os.close(self.priority_events)
