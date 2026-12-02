@@ -1677,7 +1677,7 @@ addEventListener('DOMContentLoaded', async () => {
         with patch.object(console_tune, "publish_setting", return_value=console_tune.Saved()) as publish:
             self.assertEqual(self.post(alerts_page.PAGE_PATH, "alert=4&switch=on", origin=origin),
                              (200, b'{"switch": "on"}'))
-            for body in ("alert=4&switch=maybe", "alert=4&switch=on&switch=off", "switch=on", "alert=6&switch=on"):
+            for body in ("alert=4&switch=maybe", "alert=4&switch=on&switch=off", "switch=on", "alert=9&switch=on"):
                 with self.subTest(body=body):
                     self.assertEqual(self.post(alerts_page.PAGE_PATH, body, origin=origin)[0], 400)
             self.assertEqual(self.post(alerts_page.PAGE_PATH, "alert=4&switch=off")[0], 403)
