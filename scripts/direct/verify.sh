@@ -1407,7 +1407,9 @@ run() {
 run_step() {
     local -a command=("$@")
     local cargo_index=0 BUILDLOG_VERIFY_POSITION=1
+    local linux_coverage=0
     local VERIFY_WAIT_DIR=${HOLD_WAIT_DIR:-}
+    STEP_PASSED_MAC_TARGET=""
     if [[ "${command[0]:-}" == env ]]; then
         cargo_index=1
         while :; do
@@ -1421,6 +1423,11 @@ run_step() {
     if [[ "${command[cargo_index]:-}" == cargo ]]; then
         (( cargo_index += 1 ))
         if [[ "${command[cargo_index]:-}" == +* ]]; then (( cargo_index += 1 )); fi
+        if [[ -s "${NATEDEV_FOLLOWUP_FILE:-}" ]]; then
+            case "${CMD:-}:${command[cargo_index]:-}" in
+                check:check|lint:clippy|lint:mend) linux_coverage=1 ;;
+            esac
+        fi
         case "${CMD:-}:${command[cargo_index]:-}" in
             final:nextest) BUILDLOG_VERIFY_POSITION=2 ;;
             lint:clippy) BUILDLOG_VERIFY_POSITION=${VERIFY_STEP_COUNT:-1} ;;
@@ -1462,6 +1469,7 @@ run_step() {
     fi
     if step_writes_tree "$@"; then
         STEP_WRITES_TREE=1
+        linux_coverage=0
         # Keep the call's decision for the next step.
         if [[ "${STEP_RECORD_ACTIVE:-0}" == 1 ]]; then
             step_state local_noncompiling
@@ -1497,7 +1505,19 @@ run_step() {
         if [[ -f "${HOLD_WAIT_DIR:-/nonexistent}/lint-held" ]]; then HOLD_LINT=1; fi
         if buildlog_step_compiles "$@"; then
             route_compiling_step "$@" || { status=$?; rm -f "$step_log"; return "$status"; }
-            if [[ "$STEP_RAN_ON_MAC" == 1 ]]; then rm -f "$step_log"; return 0; fi
+            if [[ "$STEP_RAN_ON_MAC" == 1 ]]; then
+                rm -f "$step_log"
+                if (( linux_coverage )) && [[ "${LINT_MAC_FIX:-0}" == 0 ]] && needs_natedev_followup "$BUILDLOG_TARGET"; then
+                    local mac_target=$BUILDLOG_TARGET
+                    step_state local_noncompiling
+                    PLACEMENT_EPISODE="" PLACEMENT_OUTCOME=""
+                    status=0
+                    run_natedev_followup run_step "$@" || status=$?
+                    if (( status == 0 )); then STEP_PASSED_MAC_TARGET=$mac_target; fi
+                    return "$status"
+                fi
+                return 0
+            fi
             if [[ "${LINT_MAC_FIX:-0}" == 1 ]]; then rm -f "$step_log"; return "$LINT_LEFT_QUEUE_STATUS"; fi
         fi
         if buildlog_step_compiles "$@"; then
@@ -1611,6 +1631,7 @@ run_step() {
             RUN_LAST_ATTEMPT_KILLED=1
         fi
         if ! step_was_killed_for_memory "$step_log" "$started" "$ended"; then
+            if (( linux_coverage )); then printf 'verify.sh: %s failed on natedev (exit %s).\n' "${command[cargo_index]}" "$status" >&2; fi
             rm -f "$step_log"
             return "$status"
         fi
@@ -1621,6 +1642,7 @@ run_step() {
         if (( attempt == 2 )); then
             [[ -z "${MEM_KILL_FILE:-}" ]] || : > "${MEM_KILL_FILE}.stopped"
             echo "killed for memory twice: $*" >&2
+            if (( linux_coverage )); then printf 'verify.sh: %s failed on natedev (exit 137).\n' "${command[cargo_index]}" >&2; fi
             rm -f "$step_log"
             return 137
         fi
@@ -3133,6 +3155,9 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             exec 9>&-
             rm -f "$MAC_LOG_FILE"
             MAC_LOG_FILE=""
+            if [[ "${linux_coverage:-0}" == 1 ]]; then
+                printf 'verify.sh: %s failed on %s (exit %s).\n' "$MAC_VERB" "$selected_target" "$runner_status" >&2
+            fi
             if [[ "$MAC_FINISH_CALL" == 0 ]]; then return "$runner_status"; fi
             note_event failed "${SECONDS}" 0 "" 0 "$runner_status"
             exit "$runner_status"
@@ -3195,6 +3220,12 @@ initialize_step_record() {
     local answer table line name eligibility reason settings platform extra status=0 decision_reason="no eligible SSH target"
     local eligible_names="" mac_names="" mac_disk_exclusions=""
     local arguments=(constraints --new-step --probe-marks-file "$HOLD_WAIT_DIR/probe-marks" --kind "$CMD" --repo-root "$(git rev-parse --show-toplevel)")
+    NATEDEV_FOLLOWUP_FILE=""
+    case "$CMD" in
+        check|lint)
+            NATEDEV_FOLLOWUP_FILE="$HOLD_WAIT_DIR/natedev-followup"
+            arguments+=(--natedev-followup-file "$NATEDEV_FOLLOWUP_FILE") ;;
+    esac
     if [[ "$CMD" == final ]]; then arguments+=(--remote-kinds-file "$HOLD_WAIT_DIR/remote-step-kinds"); fi
     PKG="${ARGS[0]:-}"
     arguments+=(--package "$PKG")
@@ -3275,6 +3306,17 @@ initialize_step_record() {
         printf 'verify.sh: Mac only (%s): route movable steps to the Mac.\n' "$MAC_REASON" >&2
     fi
 
+}
+
+needs_natedev_followup() {
+    [[ -s "${NATEDEV_FOLLOWUP_FILE:-}" ]] && grep -Fxq -- "$1" "$NATEDEV_FOLLOWUP_FILE"
+}
+
+run_natedev_followup() {
+    local LOCAL_ONLY=1 LOCAL_REASON='the package has Linux-only code'
+    local STEP_FORCE_MAC=0 LINT_MEMORY_JUDGMENT=0 natedev_followup=1
+    local -x BUILDLOG_LOCAL_REASON="$LOCAL_REASON"
+    "$@"
 }
 
 # Reuse the call's decision. A hold check supplies the only local allow.
@@ -3753,7 +3795,7 @@ take_local_placement() {
 route_test() {
     local last_decline="" wait_reason="" wait_holder="" name eligibility reason settings platform refresh_source=0
     while IFS=$'\t' read -r name eligibility reason settings platform; do
-        if [[ "$eligibility" == excluded && "$settings" != - && "$platform" == macos ]]; then
+        if [[ "$eligibility" == excluded && "$settings" != - && "$platform" == macos && "${natedev_followup:-0}" == 0 ]]; then
             BUILDLOG_MAC=declined
             if [[ "$LOCAL_ONLY" == 0 && "$MAC_ONLY" == 0 ]]; then
                 BUILDLOG_MAC_REASON=$reason
@@ -4041,6 +4083,8 @@ run_local_test() {
 # with. Sets LOOKUP_KEY either way, --no-cache included.
 cache_lookup() {
     [[ -z "${BUILDLOG_FIRST_STEP_REQUEST:-}" ]] || return 1
+    # A shared lint record cannot show that both platforms passed.
+    [[ "$CMD" != lint || ! -s "${NATEDEV_FOLLOWUP_FILE:-}" ]] || return 1
     # The lint key identifies the local cargo-mend binary.
     if [[ "$CMD" == lint && ( "$MAC_ONLY" == 1 || "${PINNED_TARGET:-natedev}" != natedev ) ]]; then
         return 1
@@ -4132,6 +4176,7 @@ user_clock() {
 
 cache_record() {
     local kind=$1 repeat=$2 host=${3:-} key verb=passed other=fail key_options=()
+    [[ "$CMD" != lint || ! -s "${NATEDEV_FOLLOWUP_FILE:-}" ]] || return 1
     # A lost token gives no verdict about the tree.
     (( EXIT_STATUS != 125 )) || return 1
     if [[ -n "${VERIFY_COPY_EXECUTED_TREE:-}" ]]; then
@@ -5311,7 +5356,8 @@ invoke_judging_clippy() {
         mac) STEP_FORCE_MAC=1 ;;
     esac
     invoke_clippy "$@" || status=$?
-    if (( status == 0 )) && [[ -n "$LINT_HELD_CLIPPY_TARGET" && "${BUILDLOG_TARGET:-}" != "$LINT_HELD_CLIPPY_TARGET" ]]; then
+    if (( status == 0 )) && [[ -n "$LINT_HELD_CLIPPY_TARGET" && "${BUILDLOG_TARGET:-}" != "$LINT_HELD_CLIPPY_TARGET" \
+            && "${STEP_PASSED_MAC_TARGET:-}" != "$LINT_HELD_CLIPPY_TARGET" ]]; then
         printf 'verify.sh: clippy failed on %s, but the next clippy ran on %s; the lint fails.\n' \
             "$LINT_HELD_CLIPPY_TARGET" "${BUILDLOG_TARGET:-an unknown machine}" >&2
         return 1
@@ -5382,7 +5428,7 @@ run_lint_judgment() {
 # the tree key that the copy sent. Any other answer leaves the tree as it was,
 # and the caller repairs it on natedev.
 run_mac_lint_fix() {
-    local STEP_FORCE_MAC=1 LINT_MAC_FIX=1 fix_status=0
+    local STEP_FORCE_MAC=1 LINT_MAC_FIX=1 fix_status=0 fix_target
     MAC_FIX_RESULT=""
     echo 'verify.sh: mend found findings on the Mac; running the fix pass there.'
     invoke_mend --workspace --fix "${FEATURE_FLAGS[@]}" || fix_status=$?
@@ -5398,10 +5444,16 @@ run_mac_lint_fix() {
         echo 'verify.sh: the Mac fix pass did not finish; natedev repairs the tree.'
         return 1
     fi
+    fix_target=$BUILDLOG_TARGET
     # Format the returned files with natedev's rustfmt, then judge this tree.
     lint_copy_begin
     lint_rewrite fmt_cargo --all
     lint_copy_return || exit 1
+    if needs_natedev_followup "$fix_target"; then
+        start_tree_watch
+        LINT_MAC_FIX=0 run_natedev_followup invoke_clippy --workspace --all-targets --all-features || exit "$?"
+        finish_tree_watch
+    fi
     if [[ -n "${RUN_LOG}" ]]; then
         set_verdict_keys
     fi
