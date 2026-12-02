@@ -12,10 +12,6 @@ from dataclasses import dataclass
 from scripts.lib import conf
 
 
-class MachineConfigError(ValueError):
-    """The machine configuration does not name one machine for a role."""
-
-
 @dataclass(frozen=True)
 class Workstation:
     alias: str
@@ -65,16 +61,3 @@ def other_machine() -> str:
     """Return the alias of the workstation other than this one."""
     platform = _platform()
     return next(workstation.alias for workstation in workstations() if workstation.platform != platform)
-
-
-def home_machine() -> str:
-    """Return the machine that runs the build queue: the one local target of build_targets.conf."""
-    registry = conf.read("build_targets")
-    names = tuple(name.strip() for name in registry.text("targets").split(","))
-    local = tuple(name for name in names if registry.text(f"kind.{name}") == "local")
-    if len(local) != 1:
-        raise MachineConfigError(f"build_targets: expected one local target, found {len(local)}")
-    home = local[0]
-    if home not in {workstation.alias for workstation in workstations()}:
-        raise MachineConfigError(f"build_targets: local target {home!r} is not an alias in machines.conf")
-    return home
