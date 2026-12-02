@@ -51,7 +51,7 @@ from enum import Enum
 from functools import cache, cached_property
 from pathlib import Path
 from types import FrameType
-from typing import TYPE_CHECKING, Literal, NoReturn, TypeGuard, cast, overload, override
+from typing import TYPE_CHECKING, Literal, NoReturn, Protocol, TypeGuard, cast, overload, override
 
 from scripts.message import send_budget, send_result, session_send
 from scripts.message.session_send import session_send_argv
@@ -71,6 +71,7 @@ from scripts.lib.process_failure import failure_detail
 from scripts.lib.process_start import ProcessStart, Started, proc_table_start, process_start
 from scripts.lib.user_zone import user_zone  # noqa: E402
 if TYPE_CHECKING:
+    from scripts.production import staff
     from scripts.lint import tmp_sweep
     from scripts.copies import copies
     from scripts.lib import scratch
@@ -2489,7 +2490,12 @@ def mac_process_table_use(processes: MacProcessTable | BuildProcessScanUnavailab
     return NoBuildProcessUse()
 
 
-def form_folder_use(path: Path, guard: removal_guard.RemovalGuard) -> str:
+def form_folder_use(path: Path, guard: removal_guard.RemovalGuard,
+                    uses: Mapping[str, TargetUse] | None = None) -> str:
+    """Give the reason that a whole build folder is in use, or an empty text.
+
+    A caller that checks many folders passes one process scan for all of them in uses.
+    """
     from scripts.lint import tmp_sweep
 
     target = str(path)
@@ -2509,7 +2515,7 @@ def form_folder_use(path: Path, guard: removal_guard.RemovalGuard) -> str:
             return mac_use.reason
         if isinstance(mac_use, TargetUse):
             return f"pid {mac_use.pid} {mac_use.how}"
-    elif use := process_uses([target]).get(target):
+    elif use := (process_uses([target]) if uses is None else uses).get(target):
         return f"pid {use.pid} {use.how}"
     return ""
 
@@ -2558,20 +2564,27 @@ def assess_form_folders(guard: removal_guard.RemovalGuard, plan: removal_guard.R
                 if inner.is_dir(follow_symlinks=False):
                     collect(Path(inner.path))
     for _, path in sorted(candidates):
-        try:
-            with guard.check(path) as checked, form_folder_locks(path) as lease:
-                checked.recheck()
-                reason = lease if isinstance(lease, str) else form_folder_use(path, guard)
-                if reason:
-                    print(f"kept {str(path)!r}: {reason}")
-                    continue
-                size = directory_blocks(str(path))
-                stamp = removal_guard.fingerprint(path, checked)
-                if isinstance(plan, removal_guard.RemovalList):
-                    _ = plan.add_checked(checked, size, "idle build folder", stamp)
-                print(f"would remove {path}: {gib(size)}")
-        except (OSError, removal_guard.Refused) as error:
-            print(f"kept {path}: {removal_guard.single_line(error)}")
+        assess_whole_folder(guard, path, plan, "idle build folder")
+
+
+def assess_whole_folder(guard: removal_guard.RemovalGuard, path: Path,
+                        plan: removal_guard.RemovalList | removal_guard.ListMode, reason: str,
+                        uses: Mapping[str, TargetUse] | None = None) -> None:
+    """List one whole folder that passes the guard, the folder locks and the use check."""
+    try:
+        with guard.check(path) as checked, form_folder_locks(path) as lease:
+            checked.recheck()
+            kept = lease if isinstance(lease, str) else form_folder_use(path, guard, uses)
+            if kept:
+                print(f"kept {str(path)!r}: {kept}")
+                return
+            size = directory_blocks(str(path))
+            stamp = removal_guard.fingerprint(path, checked)
+            if isinstance(plan, removal_guard.RemovalList):
+                _ = plan.add_checked(checked, size, reason, stamp)
+            print(f"would remove {path}: {gib(size)}" + ("" if reason == "idle build folder" else f" ({reason})"))
+    except (OSError, removal_guard.Refused) as error:
+        print(f"kept {path}: {removal_guard.single_line(error)}")
 
 
 def remove_listed_output(row: removal_guard.ListedEntry, guard: removal_guard.RemovalGuard,
@@ -2590,7 +2603,9 @@ def remove_listed_output(row: removal_guard.ListedEntry, guard: removal_guard.Re
             return removal_guard.Kept("the build folder was used after assessment")
         row.verify(checked)
         account = remove_checked_entry(checked, lease)
-        cause = "floor take" if row.reason == "below the free-space floor" else "budget take"
+        cause: Literal["budget take", "floor take", "finished worktree"] = (
+            "floor take" if row.reason == "below the free-space floor"
+            else "finished worktree" if row.reason == FINISHED_REASON else "budget take")
         extent = "partial" if account.failures else "whole"
         stamp_error = ""
         if account.removed and not account.failures:
@@ -5918,7 +5933,8 @@ def parse_sweep_removals(rows: Iterable[dict[str, object]]) -> list[SweepRemoval
     return events
 
 
-def record_sweep_removal(target: str, cause: Literal["budget take", "floor take", "abandoned session"],
+def record_sweep_removal(target: str,
+                         cause: Literal["budget take", "floor take", "abandoned session", "finished worktree"],
                          bytes_freed: int, extent: Literal["whole", "partial"], at: float) -> bool:
     """One build-log row per target take, including when stdout is discarded."""
     from scripts.buildlog import record
@@ -6157,57 +6173,166 @@ def rebuilds_main(argv: list[str]) -> int:
     return 0
 
 
-def _form_children(parent: Path) -> Iterator[Path]:
-    """List real child directories without following links."""
-    with os.scandir(parent) as entries:
-        for entry in entries:
-            if entry.is_dir(follow_symlinks=False):
-                yield Path(entry.path)
+FINISHED_REASON = "finished build folder"
 
 
-def _unused_form_paths(repo: Path) -> Iterator[tuple[Path, build_folders.FolderForm]]:
-    for entry in _form_children(repo):
-        if entry.name == "main":
-            paths = (entry,)
-        else:
-            paths = _form_children(entry)
-        for path in paths:
-            form = build_folders.parse_form(path)
-            if isinstance(form, (build_folders.WorktreeOutput, build_folders.BuildCopy,
-                                 build_folders.MainOutput, build_folders.CiOutput)):
-                yield path, form
-            elif isinstance(form, build_folders.UnverifiedFolderPath):
-                print(f"lint sweep: {path}: {form.error}", file=sys.stderr)
+FINISHED_WORKTREE_REASON = "finished worktree"
 
 
-def sweep_unused_folders(dry_run: bool, *, now: float, lint_settings: conf.ConfigRead) -> int:
-    """List expired build folders for review."""
-    _ = lint_settings
-    root = build_folders.build_root()
-    settings = conf.read_or_repository("build_folders")
-    cutoff = now - settings.whole("folders.unused_days") * 86400
-    plan = removal_guard.ListMode.PRINT_ONLY if dry_run else removal_guard.RemovalList(removal_guard.Tool.BUILD)
+@dataclass(frozen=True)
+class FinishedWorktree:
+    """A finished worktree of a unit, with what the check before its removal needs."""
+
+    source: Path
+    unit_folder: Path
+    path: Path
+
+
+class _FinishedWorktreeRule(Protocol):
+    def finished_unit_worktrees(self, source: Path, unit_folder: Path, unit: str, snapshot: staff.StaffSnapshot, *,
+                                keep_unstarted: bool = False) -> tuple[Path, ...]: ...
+
+
+def finished_worktree_rule() -> _FinishedWorktreeRule:
+    """Load the rule of scripts/worktree/finished_worktrees.py, whose imports lead back to this module."""
+    from importlib import import_module
+
+    return cast(_FinishedWorktreeRule, cast(object, import_module("scripts.worktree.finished_worktrees")))
+
+
+def finished_worktree_rows(plan: removal_guard.RemovalList | removal_guard.ListMode) -> list[FinishedWorktree]:
+    """List the finished worktrees of each unit under the worktree root."""
+    from scripts.production import staff as staff_record
+    from scripts.worktree import worktree_records
+
+    finished_worktrees = finished_worktree_rule()
+    root = copy_record.worktree_root()
     if not removal_guard.is_real_directory(root):
+        return []
+    try:
+        snapshot = staff_record.snapshot()
+    except staff_record.StaffAbsent:
+        return []
+    except (OSError, ValueError, staff_record.StaffRefused) as error:
+        print(f"kept every finished worktree: {removal_guard.single_line(error)}")
+        return []
+    units = {row.name for row in snapshot.rows if row.kind == "unit"}
+    rows: list[FinishedWorktree] = []
+    for repository in sorted(root.iterdir()):
+        if repository.name.startswith(".") or not removal_guard.is_real_directory(repository):
+            continue
+        try:
+            source = worktree_records.main_checkout_for_word(repository.name)
+        except (OSError, ValueError):
+            continue
+        for unit_folder in sorted(repository.iterdir()):
+            if unit_folder.name not in units or not removal_guard.is_real_directory(unit_folder):
+                continue
+            try:
+                finished = finished_worktrees.finished_unit_worktrees(
+                    source, unit_folder, unit_folder.name, snapshot, keep_unstarted=True)
+            except (OSError, ValueError, subprocess.SubprocessError, worktree_records.Refused) as error:
+                print(f"kept the worktrees of {unit_folder}: {removal_guard.single_line(error)}")
+                continue
+            for path in finished:
+                rows.append(FinishedWorktree(source, unit_folder, path))
+                print(f"kept for a manual removal list: {path} (sweep, {FINISHED_WORKTREE_REASON})")
+                if isinstance(plan, removal_guard.RemovalList):
+                    _ = plan.add_manual(removal_guard.Tool.BUILD, path, path, 0, FINISHED_WORKTREE_REASON)
+    return rows
+
+
+def remove_finished_worktree(row: FinishedWorktree) -> int:
+    """Check the worktree again with a new staff record, then remove it with git worktree remove.
+
+    git worktree remove refuses a changed worktree. The staff record is read again because a unit can take the
+    worktree as its home after the list is made.
+    """
+    from scripts.production import staff as staff_record
+    from scripts.worktree import worktree_records
+
+    try:
+        still = finished_worktree_rule().finished_unit_worktrees(
+            row.source, row.unit_folder, row.unit_folder.name, staff_record.snapshot(), keep_unstarted=True)
+    except (OSError, ValueError, subprocess.SubprocessError, worktree_records.Refused, staff_record.StaffAbsent,
+            staff_record.StaffRefused) as error:
+        print(f"kept {str(row.path)!r}: {removal_guard.single_line(error)}")
+        return 1
+    if row.path not in still:
+        print(f"kept {str(row.path)!r}: it is no longer a finished worktree")
         return 0
+    size = directory_blocks(str(row.path))
+    result = worktree_records.git(row.source, "worktree", "remove", str(row.path), check=False)
+    if result.returncode:
+        print(f"kept {str(row.path)!r}: git worktree remove: {removal_guard.single_line(result.stderr)}")
+        return 1
+    print(f"removed worktree {str(row.path)!r}")
+    return 0 if record_sweep_removal(str(row.path), "finished worktree", size, "whole", time.time()) else 1
+
+
+def worktree_removed(form: build_folders.WorktreeOutput) -> bool:
+    """Check that the worktree of an output folder is gone while its repository folder stays."""
+    repository = copy_record.worktree_root() / form.repo
+    return (not form.unit.startswith(".") and removal_guard.is_real_directory(repository)
+            and not os.path.lexists(repository / form.unit / form.short_name))
+
+
+def finished_build_folders(root: Path, plan: removal_guard.RemovalList | removal_guard.ListMode,
+                           cutoff: float) -> list[Path]:
+    """List saved copy removals and expired folders for review, and assess finished worktree output."""
     for record in build_folders.numbered_copy_records():
         if isinstance(record, build_folders.NumberedCopyRemovalPending):
             path = record.copy.path
             print(f"kept for a manual removal list: {path} (sweep, saved numbered copy removal)")
             if isinstance(plan, removal_guard.RemovalList):
                 _ = plan.add_manual(removal_guard.Tool.BUILD, path, root, 0, "saved numbered copy removal")
-    for repo in sorted(root.iterdir()):
-        if (repo.name in build_folders.BUILD_ROOT_EXCEPTIONS or repo.name in removal_guard.PROTECTED_TOP
-                or repo.name.startswith("old-") or not removal_guard.is_real_directory(repo)):
+    finished: list[Path] = []
+    for path, form in build_folders.form_folders(root, removal_guard.PROTECTED_TOP):
+        if isinstance(form, build_folders.WorktreeOutput) and worktree_removed(form):
+            finished.append(path)
             continue
-        for path, form in _unused_form_paths(repo):
-            if isinstance(form, build_folders.CiOutput) or not build_folders.expired_folder(path, cutoff=cutoff):
-                continue
-            print(f"kept for a manual removal list: {path} (sweep, expired build folder)")
-            if isinstance(plan, removal_guard.RemovalList):
-                _ = plan.add_manual(removal_guard.Tool.BUILD, path, root, 0, "expired build folder")
-    if isinstance(plan, removal_guard.RemovalList):
-        plan.report()
-    return 0
+        if isinstance(form, build_folders.CiOutput) or not build_folders.expired_folder(path, cutoff=cutoff):
+            continue
+        print(f"kept for a manual removal list: {path} (sweep, expired build folder)")
+        if isinstance(plan, removal_guard.RemovalList):
+            _ = plan.add_manual(removal_guard.Tool.BUILD, path, root, 0, "expired build folder")
+    if finished:
+        try:
+            guard = removal_guard.read()
+        except removal_guard.Refused as error:
+            print(f"kept {len(finished)} finished build folders: {removal_guard.single_line(error)}")
+        else:
+            uses = process_uses([str(path) for path in finished])
+            for path in finished:
+                assess_whole_folder(guard, path, plan, FINISHED_REASON, uses)
+    return finished
+
+
+def sweep_unused_folders(dry_run: bool, *, now: float, lint_settings: conf.ConfigRead) -> int:
+    """List expired build folders, finished worktree output and finished worktrees for review.
+
+    Output is finished at once when its worktree is removed. Other folders expire by their use stamp.
+    With removal.mode=remove, it also removes the free finished output and the finished worktrees.
+    """
+    _ = lint_settings
+    root = build_folders.build_root()
+    settings = conf.read_or_repository("build_folders")
+    cutoff = now - settings.whole("folders.unused_days") * 86400
+    plan = removal_guard.ListMode.PRINT_ONLY if dry_run else removal_guard.RemovalList(removal_guard.Tool.BUILD)
+    finished = finished_build_folders(root, plan, cutoff) if removal_guard.is_real_directory(root) else []
+    worktree_rows = finished_worktree_rows(plan)
+    if not isinstance(plan, removal_guard.RemovalList):
+        return 0
+    listing = plan.publish()
+    print(f"removal list: {listing}")
+    if not (finished or worktree_rows) or settings.text("removal.mode") != "remove":
+        return 0
+    # The published list is the record of each removal, and it exists before the first removal.
+    status = removal_guard.remove_list(listing, hashlib.sha256(listing.read_bytes()).hexdigest()) if finished else 0
+    # A removed worktree makes its build output finished; the next sweep removes that output.
+    for row in worktree_rows:
+        status |= remove_finished_worktree(row)
+    return status
 
 
 def switch_removal_list() -> int:

@@ -152,7 +152,7 @@ For an enrolled production, the staff document is in the main checkout.
 `showrunner_git(document)` reads the main checkout from the Git common directory.
 It reads the current branch from Git in the showrunner folder.
 The reader refuses a detached HEAD.
-`Merge checkout` gives the path of the separate integration worktree in the same Git repository.
+`Merge checkout` gives the path of an integration worktree in the same Git repository, or of the main checkout.
 Git in that worktree supplies the branch that receives checkpoints.
 The showrunner staff row stores `showrunner_log` as a relative path.
 `session_staff.showrunner_log` resolves the path below the document's Git top level.
@@ -408,7 +408,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/review_links/for_you.py` | read | snapshot names each For you action owner and finds the open run of a waiting worker's unit |
 | `scripts/review_links/go_check.py` | read | snapshot, by_current_session and caller_identity find the caller's staff id, which the Go check sends to the server |
 | `scripts/review_links/go_ledger.py` | read | StaffId (type) names the List keeper and each Go recipient in the ledger record |
-| `scripts/review_links/images.py` | read | snapshot().by_id checks each image owner at register and names the owner on the Images page |
+| `scripts/review_links/images.py` | read | snapshot().by_id checks each image owner at register and names the owner on the Mockups page |
 | `scripts/review_links/new_item_dialog.py` | read | StaffId (type) identifies the selected recipient and the recipient in the scoped reply key. |
 | `scripts/review_links/page_frame.py` | read | StaffRow and StaffSnapshot (types) carry the page owner and the staff rows that name it in the owner control. |
 | `scripts/review_links/page_question.py` | read | StaffId (type) identifies the question recipient. |

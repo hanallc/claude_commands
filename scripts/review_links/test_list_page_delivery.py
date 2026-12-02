@@ -320,7 +320,7 @@ class ListPageDeliveryTests(ListPageFixture):
         with (patch.object(change_page, "send_to_staff", side_effect=send),
               patch.object(change_page, "review_alert_showrunners", return_value=(OWNER.id,)),
               self.studio_review_server() as origin):
-            self.open_studio_review_fixture(origin, "#show=needs-me")
+            self.open_studio_review_fixture(origin, "#show=question")
             self.studio_review_check(r"""
  const item=row(1);
  item.querySelector('.list-toggle').click();
@@ -353,7 +353,7 @@ class ListPageDeliveryTests(ListPageFixture):
         with (patch.object(change_page, "send_to_staff", side_effect=send_pending),
               patch.object(change_page, "review_alert_showrunners", return_value=()),
               self.studio_review_server() as origin):
-            self.open_studio_review_fixture(origin, "#show=needs-me")
+            self.open_studio_review_fixture(origin, "#show=question")
             self.studio_review_check(r"""
  const item=row(1);
  item.querySelector('.list-toggle').click();
