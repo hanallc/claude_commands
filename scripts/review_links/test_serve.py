@@ -91,7 +91,7 @@ from scripts.lib.fsync_test_support import fsync_skipped
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.maintenance.schedule import IntervalHistory, locked_history
 from scripts.statusline import assignment, rebuild_row
-from scripts.whoami import agent_accounts, usage_store
+from scripts.whoami import agent_accounts, github_unlock, usage_store
 
 
 ROLE_COLOR_CONFIG = (
@@ -336,6 +336,8 @@ def setUpModule() -> None:
     _ = unittest.enterModuleContext(fsync_skipped())
     configuration = Path(unittest.enterModuleContext(tempfile.TemporaryDirectory()))
     _ = cast(object, unittest.enterModuleContext(patch.dict(os.environ, write_server_config(configuration))))
+    # The Settings page reads GitHub unlock state from the home folder; the server tests use none.
+    _ = unittest.enterModuleContext(patch.object(github_unlock, "read_all", return_value=()))
 
 
 class ServerConfigFolderTests(unittest.TestCase):
