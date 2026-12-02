@@ -151,6 +151,8 @@ This exception applies only if the folder contains none of `.git`, `HEAD`, `obje
 The check inspects these entries without following symbolic links.
 
 `copies.py list` reads numbered copy leases and remote mirror rows.
+It checks the numbered copy lock before it looks for a holder.
+A free copy can appear as idle with an unprepared source record.
 `copies.py remove` removes owned legacy editable copies and remote mirrors.
 It also releases the caller unit's idle numbered copies in each repository, or only in the `--repo` repository (List 1091).
 Each copy is checked under its claim lock with `build_copies.claim_unused_build_folder`.
@@ -160,6 +162,8 @@ The lease records the removal before the delete, so a later `remove` finishes an
 Each release prints `removed <path>` and writes one `sweep_trim` build log row with the `copy release` cause and the `whole` extent.
 
 `copies.py remove --copy <path>` removes one numbered copy of the caller's unit, or of a unit that the caller runs as showrunner.
+A showrunner can also remove a copy whose unit name no active staff row holds, an empty unit name included (List 969).
+When removed staff rows name that unit, only the showrunner that the unit reported to can remove the copy.
 It removes the copy and its Git worktree entry under the claim lock, and it refuses a busy, kept, borrowed or unverified copy.
 When the copy folder is gone, it removes only the lock and lease pair, under the free lock.
 The command also accepts a direct test run at `/build/<repo>/<unit>/<short>/test-runs/<name>` or its remaining lock and lease pair.
@@ -175,6 +179,8 @@ It holds the unit allocation lock during removal.
 The command removes finished worktree output at `/build/<repo>/<unit>/<short>` even in report mode.
 The command and the sweep share their output checks in `scripts/lib/finished_output.py`.
 The worktree must be absent and the output must pass the sweep's lease, process use, and removal guard checks.
+The guard treats `claude` as a build repository and checks its output against the configured path templates.
+It refuses legacy `claude/scratch` paths because it reserves the unit name `scratch`.
 The command checks again while it holds the worktree move lock, the output claim, and the output lease.
 The command records the output removal in the build log.
 For an absent build unit folder, only the retired unit's showrunner can remove its claim locks and allocation lock.

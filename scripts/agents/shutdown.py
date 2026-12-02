@@ -1008,6 +1008,19 @@ def main(argv: list[str] | None = None) -> int:
     if arguments[:1] == ["_retire-production"] and (
             len(arguments) == 2 or len(arguments) == 3 and arguments[2] == "--legacy"):
         return retirement_production_command(staff.StaffId(arguments[1]), legacy=len(arguments) == 3)
+    if len(arguments) == 3 and arguments[0] == "_retire-list-owner":
+        try:
+            identity, owner = map(staff.native_id, arguments[1:])
+            record = staff.authority_snapshot()
+            row = record.by_id(identity)
+            parent = record.parent_of(row) if row is not None else None
+            if row is None or row.kind != "unit" or parent is None or parent.kind != "showrunner" or parent.id != owner:
+                raise RetirementBeforeRemoval("The unit or its showrunner changed before the item and review row moves.")
+            retirement_move_list_items(identity, owner)
+            return 0
+        except (RetirementBeforeRemoval, *RETIREMENT_IO_ERRORS) as error:
+            print(error)
+            return 1
 
     if len(arguments) == 3 and arguments[0] == "_retired-origin-tip":
         try:
@@ -2918,6 +2931,24 @@ def retired_record_retry(row: staff.StaffRow, record: staff.StaffSnapshot) -> Re
     return journal
 
 
+def retirement_move_list_items(previous: staff.StaffId, owner: staff.StaffId) -> None:
+    """Move the retiring unit's List items and change-review rows on natedev."""
+    if sys.platform == "darwin":
+        status, output = run_remote(["_retire-list-owner", previous, owner])
+        if status:
+            raise RetirementBeforeRemoval(output.strip() or "Cannot move the unit's List items and review rows on natedev.")
+        return
+    from scripts.production import change_review, the_list
+
+    for entry in the_list.scan_list_records():
+        if entry.item.owner == previous:
+            _ = the_list.move_owner(entry.keeper, entry.item.id, previous, owner, source=producer_lifecycle.RETIRE_SOURCE)
+    try:
+        _ = change_review.move_producer(previous, owner, write=True)
+    except (change_review.ChangeReviewError, OSError, ValueError) as error:
+        raise RetirementBeforeRemoval(str(error)) from error
+
+
 def retire_local_unit(unit: RetiringUnit, *, settings: conf.ConfigRead,
                       record: staff.StaffSnapshot, saved: dict[str, object],
                       kept_work: str = "") -> RetirementResult:
@@ -2961,6 +2992,7 @@ def retire_local_unit(unit: RetiringUnit, *, settings: conf.ConfigRead,
     saved.update(cleanup_token=token, merge_branch=unit.production.merge_branch,
                  parent=parent.to_json(), workers=[worker.to_json() for worker in workers])
     save_retirement_completion(unit, saved)
+    retirement_move_list_items(row.id, parent.id)
     try:
         staff.remove_unit_for_retirement(row, parent, workers, token)
     except staff.StaffNotFound as error:

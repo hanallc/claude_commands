@@ -308,7 +308,7 @@ A user systemd service uses the scaler profile and removes inherited AWS key, pr
 The user alone runs the administrator deployment command:
 
 ```sh
-python3 scripts/aws_target/deploy.py up --workload merge-gates --approve-resources
+python3 scripts/aws_target/deploy.py up --workload gates --approve-resources
 ```
 
 The existing Rust foundation stack must exist first.
@@ -905,7 +905,7 @@ An unassigned red result never sends a user push.
 `gate.py nightly-check` alerts the production owner when an unassigned result reaches its deadline.
 The alert repeats once in each later deadline window until the fix is assigned.
 `nightly_assign_minutes=30` sets that window in `config/gate.conf`.
-The alert uses the key `merge-gate-nightly-unassigned:<id>` and names the `nightly-assigned` command.
+The alert uses the key `gate-nightly-unassigned:<id>` and names the `nightly-assigned` command.
 A failed alert stays due, and the next check sends it again.
 The existing `scripts/maintenance/herdr_upkeep.py` job runs this check every 120 seconds.
 It checks results before it restores terminal sessions.
@@ -1694,7 +1694,13 @@ Use [/showrunner:units](../../commands/showrunner/units.md) to read current unit
 ## List 527 run word migration
 
 The migration changes `merge-gate` to `gate` and `targeted-test` to `test-affected` in the live AWS launch journal.
-The readers accept both forms during deployment.
+The live migration ran on 2026-12-02 at 09:54 EST.
+The post-migration count was zero in the AWS launch journal and the other checked stores.
+Tip 2 removes the old aliases from the AWS cost report, the AWS prices page, and the queue.
+New gate test fixtures use `gate-tests` as their parent.
+Nightly notices use the `gate-nightly:`, `gate-nightly-unassigned:`, and `gate-nightly-not-run:` keys.
+A notice can repeat once at deployment.
+
 The AWS writer takes `cloud-gate-launches.lock` before it opens the journal.
 Buildlog appenders compare the locked inode with the current path.
 They reopen the file if a replacement changed the inode.

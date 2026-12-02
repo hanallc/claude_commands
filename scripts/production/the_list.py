@@ -318,7 +318,7 @@ class ItemChange:
 
 
 @dataclass(frozen=True)
-class _ImageAnswerChange(ItemChange):
+class ImageAnswerChange(ItemChange):
     what: str
     key: str
     producer: staff.StaffId
@@ -2218,7 +2218,7 @@ def _validate(item: ListItem) -> None:
         seen_runs.add(delivery.key)
         seen_logs.add(delivery.log_index)
     for change in item.log:
-        if isinstance(change, _ImageAnswerChange):
+        if isinstance(change, ImageAnswerChange):
             if not change.what.strip() or change.source != _IMAGE_ANSWER_SOURCE:
                 raise ListError("invalid image answer log")
         elif isinstance(change.what, str):
@@ -2699,7 +2699,7 @@ def _read_log_line(line: str, number: int, read_schedule: Callable[[object], Sch
             case {"note": str(note)} if len(fields) == 1:
                 content = _read_legacy_note(note, source, number, read_schedule)
             case {"note": str(note), "image_answer": {"key": str(key), "producer": str(producer)}} if len(fields) == 2:
-                return _ImageAnswerChange(_required_time(time), note, source, _request_id(key),
+                return ImageAnswerChange(_required_time(time), note, source, _request_id(key),
                                           staff_id(producer, "image answer producer"))
             case {"action": "Parked", "fields": values, "request": request} if len(fields) == 3:
                 parking = _read_field_change("Parked", values, number, read_schedule)
@@ -3013,7 +3013,7 @@ def _stored_log_line(entry: ItemChange) -> str:
     if isinstance(entry.what, str) and entry.what.startswith(_TAG_CHANGE_NOTE):
         return f"- {entry.time.isoformat(' ')} {entry.what} — {entry.source}"
     fields = _log_content(entry.what)
-    if isinstance(entry, _ImageAnswerChange):
+    if isinstance(entry, ImageAnswerChange):
         fields["image_answer"] = {"key": entry.key, "producer": entry.producer}
     return "- " + json.dumps({"time": entry.time.isoformat(), "source": entry.source, **fields},
                               ensure_ascii=False)
@@ -3484,7 +3484,8 @@ def scan_list_records(*, skip_unreadable: Callable[[staff.StaffId, str], bool] |
             if not stat.S_ISDIR(owner.lstat().st_mode):
                 continue
             keeper = staff.StaffId(owner.name)
-            path = folder(keeper)
+            store = _store(keeper)
+            path = store.folder()
             location = str(path)
             if not record_store.saved_path_exists(path):
                 continue
@@ -3493,7 +3494,7 @@ def scan_list_records(*, skip_unreadable: Callable[[staff.StaffId, str], bool] |
                 continue
             seen.add(physical)
             for row in sorted(path.iterdir()):
-                if not row.name.startswith("L") or row.suffix != ".md":
+                if row.suffix != ".md" or not store.valid_id(row.stem):
                     continue
                 location = f"{keeper}/{row.stem}"
                 try:
@@ -3936,6 +3937,17 @@ class ReviewListUnit:
 def _review_unit_name(unit: ReviewListUnit, members: staff.StaffSnapshot) -> str:
     row = members.by_id(unit.id)
     return row.name if row is not None and row.kind == "unit" else ""
+
+
+def _resolve_unit_change(changes: ItemChanges, members: staff.StaffSnapshot | None) -> ItemChanges:
+    if not (value := changes.get("unit")):
+        return changes
+    try:
+        identity = staff.native_id(value)
+    except staff.StaffRefused:
+        return changes
+    unit = _review_unit_name(ReviewListUnit(identity), members if members is not None else staff.snapshot())
+    return {**changes, "unit": unit} if unit else changes
 
 
 def add_review_item(keeper: staff.StaffId, title: str, *, owner: staff.StaffId, producer: staff.StaffId,
@@ -6753,7 +6765,7 @@ def _update(keeper: staff.StaffId, identity: str, changes: ItemChanges, *, sourc
             schedule_scope: ScheduleScope = ScheduleScope.UNSPECIFIED,
             say_schedule: bool = False, page_edit: PageRequest | NoPageRequest = NoPageRequest.ABSENT,
             delivery: DeliveryRule = DeliveryRule.FREE, state_rules: StateRules = StateRules.FREE,
-            mark_edit: MarkEdit = NO_MARK_EDIT) -> ListEdit:
+            mark_edit: MarkEdit = NO_MARK_EDIT, members: staff.StaffSnapshot | None = None) -> ListEdit:
     scope: staff.StaffId | AllItems = AllItems.INCLUDED
     if assigned_to is not AllItems.INCLUDED:
         _check_producer_update_fields(changes)
@@ -6763,6 +6775,7 @@ def _update(keeper: staff.StaffId, identity: str, changes: ItemChanges, *, sourc
             raise ListError(f"{assigned_to.name}: retired producer. Choose an active producer.")
         source = assigned_to.name
         scope = assigned_to.id
+    changes = _resolve_unit_change(changes, members)
 
     def read_reference(number: int) -> ListItem:
         return load(keeper, f"L{number}")
@@ -6864,6 +6877,20 @@ def move_open_producer(keeper: staff.StaffId, identity: str, previous: staff.Sta
         return replace(item, producer=producer)
 
     return _change(keeper, identity, edit, FieldChange("Updated", {"producer": producer}), source).item
+
+
+def move_owner(keeper: staff.StaffId, identity: str, previous: staff.StaffId,
+               owner: staff.StaffId, *, source: str) -> bool:
+    """Change only the owner and log if the item still has the previous owner."""
+    store = _store(keeper)
+    with store.locked():
+        fields, body = store.read(identity)
+        if fields["owner"] != previous or owner == previous:
+            return False
+        fields["owner"] = owner
+        event = ItemChange(now(), FieldChange("Updated", {"owner": owner}), source)
+        store.write(identity, fields, body.removesuffix("\n") + "\n" + _stored_log_line(event))
+    return True
 
 
 @contextmanager
@@ -8523,9 +8550,9 @@ def image_list_keeper(identity: str) -> staff.StaffId:
     return keeper
 
 
-def _image_answer_receipt(item: ListItem, key: str) -> _ImageAnswerChange | None:
+def _image_answer_receipt(item: ListItem, key: str) -> ImageAnswerChange | None:
     return next((entry for entry in reversed(item.log)
-                 if isinstance(entry, _ImageAnswerChange) and entry.key == key), None)
+                 if isinstance(entry, ImageAnswerChange) and entry.key == key), None)
 
 
 def image_answer_producer(item: ListItem, key: str) -> staff.StaffId:
@@ -8575,7 +8602,7 @@ def save_image_answer(keeper: staff.StaffId, identity: str, key: str, words: str
             log = (*log, ItemChange(moment, FieldChange("Updated", fields), _IMAGE_ANSWER_SOURCE))
         if item.unread_since is not NoTimestamp.UNSET:
             log = (*log, ItemChange(moment, MarkedRead(), _IMAGE_ANSWER_SOURCE))
-        answer = _ImageAnswerChange(moment, words, _IMAGE_ANSWER_SOURCE, key, item.producer)
+        answer = ImageAnswerChange(moment, words, _IMAGE_ANSWER_SOURCE, key, item.producer)
         _save_ask_changes(store, item, replace(changed, **changes, updated=moment, log=(*log, answer)))
         return answer.producer
 
@@ -8716,6 +8743,7 @@ def model_move_plan(keeper: staff.StaffId, members: staff.StaffSnapshot) -> str:
 
 
 TYPE_MOVE_SOURCE = "item type move"
+OWNER_MOVE_SOURCE = "owner-move"
 
 
 def type_move(keeper: staff.StaffId, members: staff.StaffSnapshot, *, write: bool) -> str:
@@ -8738,6 +8766,32 @@ def type_move(keeper: staff.StaffId, members: staff.StaffSnapshot, *, write: boo
             lines.append(f"{kind.value}: {len(entries)}")
             lines.extend("  " + entry for entry in entries)
     return "\n".join(lines) + "\n"
+
+
+def _cli_owner_move(members: staff.StaffSnapshot, assignments: Sequence[str], *, write: bool) -> None:
+    showrunners = staff.active(members, "showrunner")
+    targets: dict[staff.StaffId, staff.StaffRow] = {}
+    for assignment in assignments:
+        removed, _, target = assignment.partition("=")
+        if not removed or not target:
+            raise ListError("Use --to REMOVED_ID=SHOWRUNNER.")
+        row = members.resolve_member_reference(target)
+        if (not isinstance(row, staff.StaffRow) or row not in showrunners
+                or isinstance(row.exited, staff.Exited) or row.id in members.pending_retire):
+            raise ListError(f"{target}: choose a live showrunner.")
+        targets[staff_id(removed, "removed owner")] = row
+    for entry in scan_list_records():
+        item = entry.item
+        owner = item.owner
+        if isinstance(owner, UnassignedOwner) or members.page_name(owner, unavailable=""):
+            continue
+        target_row = targets.get(owner)
+        destination = "no target" if target_row is None else f"{target_row.name} ({target_row.id})"
+        if write and target_row is not None and not move_owner(
+                entry.keeper, item.id, owner, target_row.id, source=OWNER_MOVE_SOURCE):
+            destination += " (owner changed before the move)"
+        title = item.title if len(item.title) <= 80 else item.title[:77] + "..."
+        print(f"{item.id}  {item.state}  {title}  {owner} -> {destination}")
 
 
 def mark_move(keeper: staff.StaffId, *, write: bool) -> str:
@@ -9170,6 +9224,10 @@ def _parser(prog: str) -> argparse.ArgumentParser:
     _ = commands.add_parser("model-move", help="dry run: say what the item model move changes; write nothing")
     type_move_command = commands.add_parser("type-move", help="give each item with no type its most likely type")
     _ = type_move_command.add_argument("--write", action="store_true", help="save the types; without it, write nothing")
+    owner_move_command = commands.add_parser("owner-move", help="find List items whose owner has no staff row")
+    _ = owner_move_command.add_argument("--to", action="append", default=[], metavar="REMOVED_ID=SHOWRUNNER",
+                                        help="name a showrunner for a removed owner")
+    _ = owner_move_command.add_argument("--write", action="store_true", help="move the items that have a target")
     marks_move_command = commands.add_parser("mark-move", help="convert old wait states to marks")
     _ = marks_move_command.add_argument("--write", action="store_true", help="save the marks")
     withdrawal = commands.add_parser("withdraw-ask", help="withdraw an open List ask")
@@ -9308,6 +9366,9 @@ def main(argv: list[str] | None = None) -> int:
             fire_scheduled(timedelta(seconds=cast(float, args.interval_seconds)))
             return 0
         record = staff.snapshot()
+        if name == "owner-move":
+            _cli_owner_move(record, cast(list[str], args.to), write=cast(bool, args.write))
+            return 0
         if name == "queue":
             owner, item_id, as_json = (cast(staff.StaffId | None, args.owner), cast(str | None, args.id),
                                        cast(bool, args.json))
@@ -9453,14 +9514,15 @@ def main(argv: list[str] | None = None) -> int:
                 _ = _update(keeper, identity, _cli_changes(args, record, add_evidence), source=source or "",
                             add_evidence=add_evidence or "", assigned_to=caller,
                             schedule_edits=_cli_schedule_edits(args), schedule_scope=schedule_scope, say_schedule=True,
-                            delivery=DeliveryRule.FIXED, state_rules=StateRules.MODEL, mark_edit=_cli_mark_edit(args))
+                            delivery=DeliveryRule.FIXED, state_rules=StateRules.MODEL, mark_edit=_cli_mark_edit(args),
+                            members=record)
                 return 0
             if source is None:
                 parser.error("update requires --source for morty")
             changed = _update(keeper, identity, _cli_changes(args, record, add_evidence), source=source,
                               add_evidence=add_evidence or "", schedule_edits=_cli_schedule_edits(args),
                               schedule_scope=schedule_scope, say_schedule=True, delivery=DeliveryRule.FIXED,
-                              state_rules=StateRules.MODEL, mark_edit=_cli_mark_edit(args))
+                              state_rules=StateRules.MODEL, mark_edit=_cli_mark_edit(args), members=record)
             if isinstance(changed, UnchangedEdit):
                 return 0
             return notify_producer_assignment(changed.item, changed.before.producer, keeper, caller=caller.id)
@@ -9535,7 +9597,7 @@ def main(argv: list[str] | None = None) -> int:
             edit_reviews = link if name == "link" else unlink
             _ = edit_reviews(keeper, identity, resolved, source=source)
         elif name == "add":
-            changes = _cli_changes(args, record, add_evidence)
+            changes = _resolve_unit_change(_cli_changes(args, record, add_evidence), record)
             if changes.get("state") is ItemState.DELIVERED:
                 raise ListError(DELIVER_COMMAND)
             number = cast(dict[str, object], vars(args)).get("number")

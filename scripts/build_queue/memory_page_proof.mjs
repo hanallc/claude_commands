@@ -2734,7 +2734,10 @@ try {
                 const xs = Array.from({length:Math.max(0, Math.floor(right-left))}, (_, step) => left+step+0.5);
                 const x = xs.find(rowOnly);
                 const point = {x:x ?? (left+right)/2, y};
-                row.addEventListener('click', () => { row.dataset.proofClicked = 'yes'; }, {once:true});
+                // Each feed render makes a new row, so the document records a click on the row shown at that time.
+                document.addEventListener('click', event => {
+                  window.proofGuestClicked = event.target.closest('tr[data-tip="row:shot-guest"]') ? 'yes' : 'no';
+                }, {capture:true, once:true});
                 return {point, overlap:right>left && bottom>top && x !== undefined};
               })()`);
               assert.ok(clickTarget.overlap, 'The guest row does not overlap the current tooltip.');
@@ -2744,7 +2747,7 @@ try {
                 await call('Input.dispatchMouseEvent', {type:'mouseReleased', ...point, button:'left', clickCount:1});
               };
               await click(rowPoint);
-              assert.equal(await evaluate(`document.querySelector('tr[data-tip="row:shot-guest"]').dataset.proofClicked`),
+              assert.equal(await evaluate('window.proofGuestClicked'),
                 'yes', 'The tooltip blocks the guest row click.');
               assert.equal(await evaluate('tips.key() ?? null'), null, 'The trigger click did not close the tooltip.');
 
