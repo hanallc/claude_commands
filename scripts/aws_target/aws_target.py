@@ -9,6 +9,7 @@ except FileNotFoundError:
 import argparse
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor, wait
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -699,10 +700,17 @@ def start_price_read(settings_path: Path, directory: Path) -> None:
                           '--directory', str(directory)], stdin=subprocess.DEVNULL, start_new_session=True)
 
 
+_ACCOUNT_REFRESH_CLOCK: ContextVar[Callable[[], float]] = ContextVar('account_refresh_clock', default=time.time)
+
+
+def _account_refresh_time() -> float:
+    return _ACCOUNT_REFRESH_CLOCK.get()()
+
+
 @final
 class AccountRefresh:
     def __init__(self, settings_path: Path, directory: Path, *,
-                 execute: AwsExecutor = execute_command, clock: Callable[[], float] = time.time,
+                 execute: AwsExecutor = execute_command, clock: Callable[[], float] = _account_refresh_time,
                  start_read: Callable[[Path, Path], None] | None = None) -> None:
         self.settings_path = settings_path
         self.directory = directory
@@ -785,9 +793,17 @@ def controller_tick(settings_path: Path, directory: Path, workload_path: Path, *
     status = 0
     controller = HanaController(directory, settings_path, workload_path,
         AwsHanaProvider.from_settings(settings_path, directory, workload_path))
+
+    def account_step() -> object:
+        token = _ACCOUNT_REFRESH_CLOCK.set(clock)
+        try:
+            run = AccountRefresh(settings_path, directory).tick if refresh is None else refresh
+            return run()
+        finally:
+            _ACCOUNT_REFRESH_CLOCK.reset(token)
+
     for name, step in (('Hana lifecycle', controller.tick if lifecycle is None else lifecycle),
-                       ('account refresh', AccountRefresh(settings_path, directory, clock=clock).tick
-                        if refresh is None else refresh)):
+                       ('account refresh', account_step)):
         try:
             _ = step()
         except (OSError, ValueError, RuntimeError, ArithmeticError, subprocess.SubprocessError) as error:

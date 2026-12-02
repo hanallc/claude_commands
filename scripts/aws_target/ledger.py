@@ -2926,6 +2926,10 @@ class CostLedger:
                 fcntl.flock(lock, fcntl.LOCK_UN)
 
     def _save(self, state: LedgerEvidence) -> None:
+        self._publish(state)
+
+    def _publish(self, state: LedgerEvidence) -> None:
+        """Validate the ledger and replace it atomically."""
         document = _encode(state)
         _ = _decode(document)
         write_text_atomic(self.path, json.dumps(document, sort_keys=True) + "\n")
@@ -3671,7 +3675,8 @@ class CostLedger:
                                            if day >= day_start or isinstance(notice, ChargeReadLimitPending)}
         if len(state.cost_explorer_reads) == limit and day_start not in state.charge_read_limit_notices:
             state.charge_read_limit_notices[day_start] = ChargeReadLimitPending(now, limit)
-        self._save(state)
+        # Commit the read reservation separately from the reconciliation.
+        self._publish(state)
         return True
 
     def _save_account_charge(self, state: LedgerEvidence, settings: SpendingSettings, now: int,

@@ -1206,6 +1206,8 @@ The hourly account refresh makes one scheduled query each day.
 The setup probe reads the previous UTC day.
 A gate start and a trial reconcile the saved bills.
 The ledger saves the daily count before each refresh or probe read.
+A refresh saves the returned bill before it saves the reconciliation.
+If reconciliation fails, the next refresh recovers the saved bill before it checks the schedule.
 A separate lock serializes the refresh and the probe.
 The ledger releases its lock during the Cost Explorer read and notice sends.
 A failed count write prevents the read.
@@ -1215,6 +1217,7 @@ A later tick retries a pending cap notice with the original UTC day key.
 A confirmed send marks the cap notice delivered.
 A failed read keeps the last good bill and records the fee for the pages AWS returned.
 If AWS refuses the key, the account refresh tries to save the credential hold before it sends Cost Explorer notices.
+The account refresh uses the controller clock unless the caller supplies a refresh clock.
 If the hold write fails, the account refresh logs the write error and preserves the AWS error and fee.
 The controller tries the hold write again if it sees the refusal code and finds no hold.
 Alert 68 sends one notice per failure streak with a key from the first failure.
