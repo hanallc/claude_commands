@@ -1474,8 +1474,9 @@ new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve
  check(link?.textContent==='#1' && link.parentElement?.textContent==='#1 Check the last result' &&
   link.closest('li')?.querySelector('.list-state')?.textContent==='Closed','The middle item shows the Closed target and its title.');
  const linkStyle=getComputedStyle(link),sourceLinkStyle=getComputedStyle(recordDetails(source).querySelector('[data-list-linked-card]'));
- check(link!==document.activeElement && linkStyle.color===sourceLinkStyle.color && linkStyle.textDecorationLine==='underline',
-  'The unfocused overlay link keeps the link color and underline.');
+ check(link!==document.activeElement && linkStyle.color===sourceLinkStyle.color &&
+  linkStyle.textDecorationLine===sourceLinkStyle.textDecorationLine,
+  'The unfocused overlay link keeps the link color and decoration of the linked table.');
  link.click();await until(()=>recordDetails(opened())?.querySelector('.list-log'));
  check(opened().dataset.number==='1' && recordDetails(opened()).textContent.includes('The leaf log is complete.') &&
   !recordDetails(opened()).querySelector('[data-feedback-form]') && closedReads.join()==='L2,L1','The target replaces the overlay item.');
@@ -5048,23 +5049,23 @@ window.fetch=()=>new Promise(resolve=>{
         self.assertRegex(markup, r'\bstyle="(?:[^"]*;)?--list-log-max-height:9rem[;"]')
         probe = r'''<script>
 document.querySelector('.list-toggle').click();
-const panel=document.querySelector('.list-panel'),[left,right]=panel.children;
-const log=right.querySelector('.list-log-scroll');
-const logStyle=getComputedStyle(log);
-const desktop=innerWidth>600,box=log.getBoundingClientRect();
+const panel=document.querySelector('.list-panel'),toggle=panel.querySelector('[data-log-toggle]');
+toggle.click();
+const log=panel.querySelector('.list-log-fold .list-log-scroll');
+const logStyle=getComputedStyle(log),box=log.getBoundingClientRect(),bounds=panel.getBoundingClientRect();
 const rem=parseFloat(getComputedStyle(document.documentElement).fontSize);
 const failures=[];
 if(logStyle.overflowY!=='auto' || log.scrollHeight<=log.clientHeight)
  failures.push('The log scrolls in its own area.');
-const ink=getComputedStyle(right.querySelector('h3')).color;
+const sample=document.createElement('span');sample.style.color='var(--ink-3)';log.append(sample);
+const ink=getComputedStyle(sample).color;sample.remove();
 if(logStyle.scrollbarColor!==ink+' rgba(0, 0, 0, 0)')
  failures.push('The log uses the theme for the thumb and shows the panel color through the track.');
-if(desktop && !(box.left>left.getBoundingClientRect().right && box.bottom<=panel.getBoundingClientRect().bottom &&
- panel.getBoundingClientRect().height<innerHeight))
- failures.push('On a desktop the log sits beside the details and ends with the panel. Panel height: '+
-  panel.getBoundingClientRect().height+' px. Viewport height: '+innerHeight+' px.');
-if(!desktop && Math.abs(log.clientHeight-9*rem)>1)
- failures.push('On a narrow page the log is 9rem tall from the config. Found '+log.clientHeight+' px.');
+// Item 1084: the open log is under its button, inside the one column of the item.
+if(!(box.top>toggle.getBoundingClientRect().bottom && box.left>=bounds.left && box.right<=bounds.right))
+ failures.push('The open log is under its button and inside the item.');
+if(Math.abs(log.clientHeight-9*rem)>1)
+ failures.push('The log is 9rem tall from the config. Found '+log.clientHeight+' px.');
 const result=document.createElement('p');result.id='probe-results';
 result.textContent=JSON.stringify(failures);
 document.body.append(result);
@@ -5082,6 +5083,7 @@ document.body.append(result);
             _ = the_list.update(MORTY.id, item.id, {"next_step": "The newest step."}, source="morty")
             fresh = self.render_card_fixture(self.root / "reviews").decode()
         steps = r"""
+ recordDetails(row).querySelector('[data-log-toggle]').click();
  const log=recordDetails(row).querySelector('.list-log-scroll');
  row.scrollIntoView({block:'start',behavior:'instant'});
  scrollBy({top:-40,behavior:'instant'});
@@ -5095,6 +5097,8 @@ document.body.append(result);
  await flush();
  const freshLog=recordDetails(row).querySelector('.list-log-scroll');
  check(freshLog.querySelectorAll('[data-log-index]').length>entries,'The refresh adds the new log entry.');
+ check(recordDetails(row).querySelector('[data-log-toggle]').getAttribute('aria-expanded')==='true' &&
+  !freshLog.closest('.list-log-fold').hidden,'The refresh keeps the log open.');
  check(row.getBoundingClientRect().top===top,
   'The open row keeps its place. Expected '+top+' px, found '+row.getBoundingClientRect().top+' px.');
  const entry=freshLog.querySelector('[data-log-index="'+index+'"]');
@@ -5118,6 +5122,7 @@ document.body.append(result);
             saved = self.render_card_fixture(self.root / "reviews").decode()
         setup = r"""
  const scrolledLog=()=>{
+  recordDetails(row).querySelector('[data-log-toggle]').click();
   const log=recordDetails(row).querySelector('.list-log-scroll');
   log.scrollTop=Math.round(log.scrollHeight/2);
   const top=log.getBoundingClientRect().top;

@@ -4615,7 +4615,7 @@ font-weight:700}
 .list-log-toggle[aria-expanded="true"] .list-chevron{transform:rotate(90deg)}
 .list-log-fold{margin-top:10px;padding:12px 16px;border:1px solid var(--line);border-radius:10px;background:var(--card)}
 .list-log-fold>.list-log-panel{contain:none}.list-log-fold>.list-log-panel>h3{display:none}
-.list-log-fold .list-log-scroll{max-height:560px}
+.list-log-fold .list-log-scroll{max-height:var(--list-log-max-height)}
 .item-links .link-table,.list-changes .link-table{display:grid;grid-template-columns:minmax(0,1fr) 62px 116px 104px 64px;
 column-gap:12px;list-style:none;padding:0;margin:0 0 16px;font-size:14px}
 .link-table>li{display:grid;grid-column:1/-1;grid-template-columns:subgrid;align-items:center;padding:5px 0;
@@ -6157,6 +6157,7 @@ async function refreshListOverlay(item,view,{focusButton,changeKey,reason,snapsh
    if(replaceDetails){
     form?.retainDraft?.();
     detail.replaceChildren(...incoming.childNodes);
+    keepOpenLogs(detail);
     row.dataset.detailRevision=revision;
     showListState(row,snapshot.dataset.state);
     for(const name of ['unreadChange','changeAnswerTime','unreadAnswer','unreadDelivery']){
@@ -6475,6 +6476,7 @@ function replaceListDetail(detail,text,{retainLinkedItems=true}={}){
  const sequence=retainLinkedItems ? detail.querySelector('[data-sequence]') : null;
  const opened=openLinkedChanges(detail);
  detail.innerHTML=text;
+ keepOpenLogs(detail);
  restoreLinkedChanges(detail,opened);
  if(linked && !detail.querySelector('[data-linked-items]')) detail.querySelector('.list-item-fields')?.after(linked);
  if(sequence && !detail.querySelector('[data-sequence]')){
@@ -8265,6 +8267,7 @@ function applyListSnapshot(fresh){
   for(const name of ['src','srcset']) next?.setAttribute(name,picture.getAttribute(name));
  }
  restoreEvidenceDetails(fresh);
+ keepOpenLogs(fresh);
  keepClosedRows(fresh);
  const key=tableView.openItem?.dataset.key;
  const nextItem=key && rowIn(fresh,key);
@@ -8918,12 +8921,25 @@ async function saveLinkedItem(key,signed,action,words,request,showError){
  return saved;
 }
 /** Item 1084: the log is folded under the buttons; one click opens or folds it. */
-function toggleItemLog(button){
- const fold=document.getElementById(button.getAttribute('aria-controls'));
- if(!fold) return;
- const open=button.getAttribute('aria-expanded')!=='true';
+const openLogs=new Set();
+function showItemLog(button,open){
+ const fold=button.nextElementSibling;
+ if(!fold?.matches('.list-log-fold')) return;
  button.setAttribute('aria-expanded',String(open));
  fold.hidden=!open;
+}
+function toggleItemLog(button){
+ const key=recordFromDetail(button)?.dataset.key,open=button.getAttribute('aria-expanded')!=='true';
+ showItemLog(button,open);
+ if(!key) return;
+ if(open) openLogs.add(key); else openLogs.delete(key);
+}
+// A refresh or a save replaces the detail; an open log stays open.
+function keepOpenLogs(root){
+ for(const button of root.querySelectorAll('[data-log-toggle]')){
+  const key=recordFromDetail(button)?.dataset.key;
+  if(key && openLogs.has(key)) showItemLog(button,true);
+ }
 }
 async function unlinkListItem(button){
  const item=recordFromDetail(button);

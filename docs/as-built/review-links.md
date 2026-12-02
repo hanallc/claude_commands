@@ -1776,6 +1776,7 @@ The List discards a result if a newer snapshot has replaced its source.
 The open row's log scrolls in its own area.
 The log is folded under the buttons (List 1084). Select **Log N** to open or fold it.
 The open log is at most `list_log_max_height_rem` tall, which each render reads.
+A refresh or a save that replaces the item keeps an open log open.
 A refresh, a save result, a sort or a filter change keeps the log's first visible entry at the same place.
 Opening a List item leaves its unread state unchanged.
 After a lost Park or Close reply, The List reads the current row state.
