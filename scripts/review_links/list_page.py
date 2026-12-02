@@ -54,7 +54,7 @@ FIELD_LABELS = {
     "requested_by": "Requested by", "next_step": "Next step", "latest_status": "Latest status",
     "evidence": "Evidence", "done_when": "Done when", "parked_until": "Parked until",
     "closing_words": "Closing words", "needs_me_sentence": "Needs me", "description": "Description",
-    "item_type": "Type", "work_group": "Work group",
+    "item_type": "Type", "work_group": "Work group", "start_delay_hours": "Start",
 }
 HEADERS = ("#", FIELD_LABELS["owner"], FIELD_LABELS["producer"], "Item",
            *(FIELD_LABELS[field] for field in ("state", "next_step", "eta")), "Tags")
@@ -531,6 +531,8 @@ def field_html(field: str, value: object, today: datetime, names: staff_names.St
         return ", ".join(f"#{number}" for number in cast(tuple[int, ...], value)) or "None"
     if field in ("state", "requested_by"):
         return html.escape(cast(str, value)) or "Not recorded"
+    if field == "start_delay_hours":
+        return html.escape(start_delay_choice(cast(int, value)))
     return item_text_html(cast(str, value)) or "Not recorded"
 
 
@@ -1684,17 +1686,35 @@ def waiting_befores(item: the_list.ListItem, links: ListLinks) -> tuple[int, ...
                  if (before := links.read(number)) is None or not the_list.before_done(before))
 
 
-def waits_line_html(numbers: Sequence[int]) -> str:
-    """Name the items that an item still waits for."""
+def item_names(numbers: Sequence[int]) -> str:
+    """Name items in a sentence: "item 1124", or "items 1079 and 1112"."""
+    return (f"item {numbers[0]}" if len(numbers) == 1
+            else "items " + ", ".join(map(str, numbers[:-1])) + f" and {numbers[-1]}")
+
+
+def waits_line_html(numbers: Sequence[int], delay_hours: int = 0) -> str:
+    """Name the items that an item still waits for, and the wait after them (List 1126)."""
     if not numbers:
         return ''
-    names = (f"item {numbers[0]}" if len(numbers) == 1
-             else "items " + ", ".join(map(str, numbers[:-1])) + f" and {numbers[-1]}")
-    return f'<small data-list-waits>Waits for {names}</small>'
+    if delay_hours:
+        complete = "is complete" if len(numbers) == 1 else "are complete"
+        return (f'<small data-list-waits>Starts {delay_words(delay_hours)} after {item_names(numbers)}'
+                + f' {complete}</small>')
+    return f'<small data-list-waits>Waits for {item_names(numbers)}</small>'
 
 
 def waits_html(item: the_list.ListItem, links: ListLinks) -> str:
-    return waits_line_html(waiting_befores(item, links)) if item.state is the_list.ItemState.BLOCKED else ''
+    if item.state is not the_list.ItemState.BLOCKED:
+        return ''
+    return waits_line_html(waiting_befores(item, links), item.start_delay_hours)
+
+
+def delay_note_html(item: the_list.ListItem) -> str:
+    """Name where the start time of an item comes from when the After clock set it (List 1126)."""
+    if the_list.follow_scheduled(item) is None or not item.start_delay_hours:
+        return ''
+    return (f'<small data-start-delay-note>{delay_words(item.start_delay_hours)} after'
+            + f' {item_names(the_list.after_numbers(item))}</small>')
 
 
 def state_with_waits_html(item: the_list.ListItem, links: ListLinks) -> str:
@@ -1726,7 +1746,7 @@ class ItemSequence:
                             {number: waiting_befores(found, links) for number, found in items.items()})
 
     def version(self) -> str:
-        return repr((self.steps, tuple((number, item.title, item.state, self.waits[number])
+        return repr((self.steps, tuple((number, item.title, item.state, self.waits[number], item.start_delay_hours)
                                        for number, item in sorted(self.items.items()))))
 
 
@@ -1746,7 +1766,7 @@ def sequence_html(entry: ListRecord, sequence: ItemSequence) -> str:
         current = ' aria-current="true"' if here else ''
         you = '<span class="sequence-here">this item</span>' if here else ''
         blocked = found.state is the_list.ItemState.BLOCKED
-        waits = waits_line_html(sequence.waits[number]) if blocked else ''
+        waits = waits_line_html(sequence.waits[number], found.start_delay_hours) if blocked else ''
         return (f'<li class="{classes}"{current}><span class="sequence-top">'
                 + f'<a data-list-linked-card aria-haspopup="dialog" href="{item_card_href(ListRecord(entry.keeper, found))}">'
                 + f'#{number}</a>{you}</span><span class="sequence-title" title="{html.escape(found.title, quote=True)}">'
@@ -1782,6 +1802,53 @@ LINK_ADD_ROW = ('<li class="link-add" data-link-add=""><span class="link-add-fie
                 + ''.join(f'<option value="{order.value}">{order.value.capitalize()}</option>' for order in the_list.LinkOrder)
                 + '</select><button type="button" data-link-add-submit="">Link</button></li>')
 NOT_ON_MAIN = '<span class="link-main not-yet">not yet</span>'
+# List 1126: the wait after the items before an item, in hours. The approved mockup sets these choices; Custom takes any.
+START_DELAYS = ((0, "At once"), (1, "1 hour later"), (24, "1 day later"), (48, "2 days later"), (168, "1 week later"))
+DELAY_UNITS = ((1, "hours"), (24, "days"), (168, "weeks"))
+CLOCK_ICON = ('<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10"/>'
+              + '<path d="M12 6v6l4 2"/></svg>')
+
+
+def delay_unit(hours: int) -> int:
+    """Give the largest unit, in hours, that holds a wait a whole number of times."""
+    return next(size for size, _ in reversed(DELAY_UNITS) if hours % size == 0)
+
+
+def delay_words(hours: int) -> str:
+    """Name a wait in its largest whole unit: "1 hour", "2 days", "1 week"."""
+    size = delay_unit(hours)
+    count = hours // size
+    unit = dict(DELAY_UNITS)[size]
+    return f"{count} {unit.removesuffix('s') if count == 1 else unit}"
+
+
+def start_delay_choice(hours: int) -> str:
+    return "At once" if not hours else delay_words(hours) + " later"
+
+
+def start_delay_html(item: the_list.ListItem) -> str:
+    """Show when the item starts after the items before it are complete. Only an item with After links has it."""
+    afters = the_list.after_numbers(item)
+    if not afters:
+        return ''
+    hours = item.start_delay_hours
+    preset = hours in dict(START_DELAYS)
+    options = ''.join(f'<option value="{value}"{' selected="selected"' if value == hours else ""}>{label}</option>'
+                      for value, label in START_DELAYS)
+    options += f'<option value="custom"{"" if preset else ' selected="selected"'}>Custom</option>'
+    size = delay_unit(hours) if hours else 24
+    units = ''.join(f'<option value="{value}"{' selected="selected"' if value == size else ""}>{label}</option>'
+                    for value, label in DELAY_UNITS)
+    complete = "is complete" if len(afters) == 1 else "are complete"
+    return (f'<li class="link-wait" data-start-delay="{hours}">' + CLOCK_ICON
+            + f'<span>When {item_names(afters)} {complete}, start this item</span>'
+            + '<select class="link-order" data-start-delay-choice="" aria-label="Wait before this item starts">'
+            + options + '</select>'
+            + f'<span class="start-delay-custom" data-start-delay-custom=""{' hidden="hidden"' if preset else ""}>'
+            + f'<input type="number" min="1" step="1" inputmode="numeric" value="{hours // size if hours else ""}"'
+            + ' data-start-delay-count="" aria-label="Number of the wait"/>'
+            + '<select class="link-order" data-start-delay-unit="" aria-label="Unit of the wait">' + units + '</select>'
+            + '<span>later</span></span></li>')
 NO_ETA = '<span class="link-eta">—</span>'
 
 
@@ -1843,7 +1910,7 @@ def linked_items_html(entry: ListRecord, linked_records: Mapping[tuple[Path, int
             + f'<section class="item-links" data-linked-items><h3>Linked items · {closed} of {len(rows)} closed</h3>'
             + f'<ul class="link-table" data-related-to="{json.dumps(entry.item.related_to)}"'
             + f' data-unlink-request="{html.escape(request, quote=True)}" data-unlink-token="{token}">'
-            + LINK_TABLE_HEAD + ''.join(rows) + LINK_ADD_ROW + '</ul>'
+            + LINK_TABLE_HEAD + ''.join(rows) + start_delay_html(entry.item) + LINK_ADD_ROW + '</ul>'
             + '<p data-unlink-error="" role="status" hidden="hidden"></p></section>')
 
 
@@ -1876,9 +1943,10 @@ def related_card_version(entry: ListRecord, linked_records: Mapping[tuple[Path, 
     folder = the_list.list_folder_identity(entry.keeper)
     afters = the_list.after_numbers(entry.item)
     return repr((tuple((number, number in afters, target.item.title, target.item.state, target.item.eta,
-                        the_list.reached_main(target.item), waiting_befores(target.item, links))
+                        the_list.reached_main(target.item), waiting_befores(target.item, links),
+                        target.item.start_delay_hours)
                        for number in numbers if (target := linked_records.get((folder, number))) is not None),
-                 sequence.version()))
+                 sequence.version(), entry.item.start_delay_hours))
 
 
 @dataclass(frozen=True)
@@ -2703,6 +2771,7 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
     state += check_row_html(item, today, parked=parked or scheduled)
     if scheduled:
         state += '<small data-scheduled-note>' + html.escape(schedule_label(schedule, today)) + '</small>'
+        state += delay_note_html(item)
     parking_label = field_html("parked_until", item.parked_until, today, names) if parked else ""
     if parking_label:
         state += '<small data-parked-note>Parked until ' + parking_label + '</small>'
@@ -3329,7 +3398,7 @@ def save_action(root: Path, body: str, status: change_page.DeliveryStatus | None
     changed_item: the_list.ListItem | None = None
     removed_tags: list[str] = []
     edits_tags = action in (ListTagAction.ADD, ListTagAction.REMOVE)
-    edits_links = action in ("unlink-item", "undo-unlink-item", "link-order", "link-item")
+    edits_links = action in ("unlink-item", "undo-unlink-item", "link-order", "link-item", "start-delay")
     edits_title = action == "edit-title"
     edits_description = action == "edit-description"
     if action in {"schedule", "unschedule", "start-now", "remove", "park"}:
@@ -3377,6 +3446,9 @@ def save_action(root: Path, body: str, status: change_page.DeliveryStatus | None
         delivery = change_page.NoMessageDelivery()
     elif action == "link-item":
         changed_item = the_list.save_link_item(keeper, identity, the_list.PageRequest(request, action, words))
+        delivery = change_page.NoMessageDelivery()
+    elif action == "start-delay":
+        changed_item = the_list.save_start_delay(keeper, identity, the_list.PageRequest(request, action, words))
         delivery = change_page.NoMessageDelivery()
     elif (kind := work_item_kind(action)) is not None:
         changed_item = the_list.make_work_item(keeper, identity, kind, source=the_list.PAGE_SOURCE)
@@ -4718,7 +4790,7 @@ box-shadow:0 8px 24px rgb(0 0 0 / .35);font-size:13px}
 .link-add-matches b{margin-right:6px;color:var(--accent)}
 .item-links[data-linked-items] .link-table{grid-template-columns:minmax(0,1fr) 62px 116px 104px 92px 26px}
 .link-table .link-state,.sequence-state{display:flex;flex-direction:column;align-items:flex-start;gap:2px}
-[data-list-waits]{display:block;font-size:12px;color:var(--ink-3)}
+[data-list-waits],[data-start-delay-note]{display:block;font-size:12px;color:var(--ink-3)}
 .link-order{min-height:26px;margin:0;padding:0 6px;border:1px solid var(--line);border-radius:5px;
 background:var(--card);color:var(--ink);font:inherit;font-size:12px;cursor:pointer}
 .link-order.after{border-color:var(--accent);color:var(--accent);font-weight:600}
@@ -4832,7 +4904,7 @@ overflow-wrap:anywhere}
 .list-go-sent b{color:var(--done)}
 .list-parking-actions{display:flex;gap:inherit;margin-inline-start:auto}
 .list-table [data-parked]:not([data-parked="false"]) [data-list-check]{display:none}
-.list-table .list-row.open :is([data-parked-note],[data-scheduled-note]){display:none}
+.list-table .list-row.open :is([data-parked-note],[data-scheduled-note],[data-start-delay-note]){display:none}
 .list-state.scheduled{color:light-dark(#12666d,#62d7dd);background:light-dark(#e7f7f8,#103238)}
 .list-type{display:inline-flex;vertical-align:-3px;margin-inline-end:6px}.list-type svg{width:16px;height:16px}
 .list-type-chip{display:inline-flex;vertical-align:-3px;margin-inline-end:5px}.list-type-chip svg{width:15px;height:15px}
@@ -5005,6 +5077,15 @@ border:1px solid var(--line);border-radius:6px;overflow-wrap:anywhere}
 .link-table .link-eta{font-size:13px;line-height:17px;color:var(--ink-2);white-space:nowrap}
 .link-table .link-order{width:100%;min-height:28px;border-radius:7px;font-size:13px}
 .link-table>li.link-add{display:grid;padding:10px 0 0;border-top:1px solid var(--line);margin:0}
+.link-table>li.link-wait{display:flex;flex-wrap:wrap;align-items:center;gap:9px;min-height:46px;color:var(--ink-2)}
+.link-wait>svg{flex:none;width:15px;height:15px;fill:none;stroke:var(--ink-3);stroke-width:2;stroke-linecap:round;
+ stroke-linejoin:round}
+.link-table>li.link-wait .link-order{width:146px}
+.start-delay-custom{display:inline-flex;align-items:center;gap:8px}
+.start-delay-custom[hidden]{display:none}
+.start-delay-custom input{box-sizing:border-box;width:64px;min-height:28px;padding:0 8px;border:1px solid var(--line);
+ border-radius:7px;background:var(--card);color:var(--ink);font:inherit;font-size:13px}
+.link-table>li.link-wait .start-delay-custom .link-order{width:auto}
 .link-table>li.link-add .link-add-field{grid-column:1/4}
 /* A phone hides the ETA column: the head keeps State over its column, and the Link row is one line of its own. */
 @media(max-width:640px){.item-links[data-linked-items] .link-table{grid-template-columns:minmax(0,1fr) auto auto auto}
@@ -9210,6 +9291,41 @@ async function orderLinkedItem(select){
 document.addEventListener('change',event=>{
  const select=event.target instanceof Element && event.target.closest('[data-link-order]');
  if(select instanceof HTMLSelectElement) void orderLinkedItem(select);
+});
+/** List 1126: the item starts a set time after the items before it are complete. */
+async function saveStartDelay(line,hours){
+ const item=recordFromDetail(line),key=item?.dataset.key,section=line.closest('[data-linked-items]');
+ const shown=Number(line.dataset.startDelay),choice=line.querySelector('[data-start-delay-choice]');
+ const custom=line.querySelector('[data-start-delay-custom]');
+ const reset=()=>{
+  const preset=[...choice.options].some(option=>option.value===String(shown));
+  choice.value=preset ? String(shown) : 'custom';custom.hidden=preset;
+ };
+ if(!key || hours===shown){reset();return;}
+ if(linkedItemSaves.has(key)){reset();return;}
+ const list=section.querySelector('ul'),error=section.querySelector('[data-unlink-error]');
+ const signed={request:list.dataset.unlinkRequest,token:list.dataset.unlinkToken};
+ const controls=[...line.querySelectorAll('select,input')];
+ error.hidden=true;
+ for(const control of controls) control.disabled=true;
+ const saved=await saveLinkedItem(key,signed,'start-delay',JSON.stringify([shown,hours]),freshListRequest(signed.request),
+  message=>{error.textContent=message;error.hidden=false;});
+ if(!saved && line.isConnected){for(const control of controls) control.disabled=false;reset();}
+}
+document.addEventListener('change',event=>{
+ const control=event.target instanceof Element && event.target.closest('[data-start-delay] :is(select,input)');
+ if(!control) return;
+ const line=control.closest('[data-start-delay]'),choice=line.querySelector('[data-start-delay-choice]');
+ const custom=line.querySelector('[data-start-delay-custom]');
+ if(control===choice){
+  custom.hidden=choice.value!=='custom';
+  if(choice.value==='custom') custom.querySelector('input').focus();
+  else void saveStartDelay(line,Number(choice.value));
+  return;
+ }
+ const count=Number(custom.querySelector('[data-start-delay-count]').value);
+ const unit=Number(custom.querySelector('[data-start-delay-unit]').value);
+ if(Number.isInteger(count) && count>0) void saveStartDelay(line,count*unit);
 });
 document.addEventListener('click',event=>{
  if(!(event.target instanceof Element) || !hiddenListControl(event.target)) return;

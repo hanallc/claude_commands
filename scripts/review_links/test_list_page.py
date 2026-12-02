@@ -1373,7 +1373,9 @@ new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve
         links = section(middle_panel, 'item-links')
         rows = [(text(line, 'span'), line.get('data-link-after'),
                  [(option.get('value'), option.get('selected')) for option in line.findall('span/select/option')])
-                for line in links.findall('ul/li') if line.get('data-link-head') is None and line.get('data-link-add') is None]
+                for line in links.findall('ul/li')
+                if line.get('data-link-head') is None and line.get('data-link-add') is None
+                and line.get('data-start-delay') is None]
         self.assertEqual(rows, [
             ('#1 Ship the store', 'true', [('related', None), ('after', 'selected')]),
             ('#2 Write the reader', 'true', [('related', None), ('after', 'selected')]),
@@ -1381,6 +1383,42 @@ new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve
         ])
         self.assertNotIn('data-sequence', panel(5))
         self.assertIn('Sequence <span>· step 3 of 3</span>', panel(4))
+        # List 1126: an item with After links has one wait line under its linked items.
+        waits = [line for line in links.findall('ul/li') if line.get('data-start-delay') is not None]
+        self.assertEqual([(line.get('data-start-delay'), text(line, 'span'),
+                           [(option.get('value'), option.text, option.get('selected')) for option in line.findall('select/option')],
+                           [custom.get('hidden') for custom in line.findall('span[@data-start-delay-custom]')])
+                          for line in waits], [
+            ('0', 'When items 1 and 2 are complete, start this item',
+             [('0', 'At once', 'selected'), ('1', '1 hour later', None), ('24', '1 day later', None),
+              ('48', '2 days later', None), ('168', '1 week later', None), ('custom', 'Custom', None)], ['hidden'])])
+        self.assertNotIn('data-start-delay=', panel(5))
+
+    def test_a_start_delay_shows_its_wait_before_and_after_the_clock_starts(self) -> None:
+        """List 1126: the row names the wait while the item is Blocked, and where the start time comes from after."""
+        before = self.add("Ship the store", number=1)
+        waiting = self.add("Review the limits", number=2)
+        self.add_after(waiting, 1)
+        _ = the_list.update(MORTY.id, waiting.id, {"start_delay_hours": 72}, source="morty")
+        root = self.root / "reviews"
+
+        def panel() -> str:
+            markup = self.render_card_fixture(root, include_counts=False).decode()
+            return markup.split('data-number="2"', 1)[1].split('</tbody>', 1)[0]
+
+        blocked = panel()
+        self.assertIn('<small data-list-waits>Starts 3 days after item 1 is complete</small>',
+                      blocked.split('</tr>', 1)[0])
+        self.assertIn('<option value="custom" selected="selected">Custom</option>', blocked)
+        self.assertIn('<span class="start-delay-custom" data-start-delay-custom=""><input type="number" min="1" step="1"'
+                      + ' inputmode="numeric" value="3"', blocked)
+        self.assertIn('<option value="24" selected="selected">days</option>', blocked)
+        _ = the_list.update(MORTY.id, before.id, {"state": the_list.ItemState.DELIVERED}, source="morty")
+        self.assertIs(the_list.load(MORTY.id, waiting.id).state, the_list.ItemState.SCHEDULED)
+        row = panel().split('</tr>', 1)[0]
+        self.assertNotIn('data-list-waits', row)
+        self.assertIn('<small data-scheduled-note>Starts ', row)
+        self.assertIn('<small data-start-delay-note>3 days after item 1</small>', row)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_order_choice_makes_a_linked_item_wait_and_start(self) -> None:
