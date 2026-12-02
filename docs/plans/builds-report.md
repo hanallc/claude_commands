@@ -2159,3 +2159,18 @@ As built:
 - The user can choose a different producer. The submission includes the row evidence.
 
 Tests: `test_new_item_dialog.py` checks the producer lookup, the reason, the choice of another producer, and the submission. `memory_page_proof.mjs` checks both tables.
+
+### L1177 — ended child processes left by ci_cargo_front.py and serve.py · status: done
+
+From builds (12-02, List 1177, producer bob):
+
+> Two tools leave ended child processes (zombies) on natedev. Find the cause in each, fix it where it lives, and add a test that fails without the fix.
+
+As built:
+
+- The live Cargo front adopted orphans but waited only for Cargo. List 765 added a reap loop while Cargo runs. The loop stopped when Cargo exited, before queue cleanup stopped the remaining processes.
+- Queue cleanup reaps ended children after Cargo's `Popen` collects its status. It reuses the existing cleanup loop and keeps the reservation until the surviving processes stop.
+- Review Links uses `execve` to reload code in the same process. The reload kept the child processes but removed the threads that waited for them.
+- On Linux, the new server reads the inherited children before it starts work. One thread waits for those children by pidfd. The server keeps its listening socket and serves requests while the thread waits.
+
+Tests: `test_cargo_reaps_an_ended_child_while_another_child_stops` and `test_code_restart_reaps_a_child_from_the_old_process_image` check that the parent reaps each ended child. Both failed before the fixes and passed after them.

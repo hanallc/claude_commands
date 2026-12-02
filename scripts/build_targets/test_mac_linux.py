@@ -29,6 +29,7 @@ from typing import ClassVar, cast, final, override
 import unittest
 from unittest.mock import Mock, call, patch
 
+from scripts.aws_target import cloud_gate
 from scripts.build_hold.owning_session import OwningSession
 from scripts.build_queue import admission_client, admission_protocol as wire, admission_records, admission_wire, execution_identity, first_step, mac_run, placement, progress_profile, queue_place
 from scripts.build_queue.admission_jobs import GATE_JOB_NOT_RECORDED, GateJobNotRecorded, StepJob
@@ -1357,6 +1358,9 @@ class MacLinuxRouteTests(unittest.TestCase):
             for folder in ('config', 'scripts/lib', 'scripts/production', 'scripts/fixture', 'scripts/build_targets'):
                 (repo / folder).mkdir(parents=True)
             _ = (repo / 'scripts/production/gate.py').write_text(GATE_FIXTURE, encoding='utf-8')
+            # The route reads the SuiteMode values of the candidate commit.
+            _ = shutil.copyfile(CHECKOUT / 'scripts/production/gate_routes.py',
+                                repo / 'scripts/production/gate_routes.py')
             for module in ('test_first.py', 'test_second.py'):
                 (repo / 'scripts/fixture' / module).touch()
             package_root = shlex.quote(str(CHECKOUT))
@@ -3035,6 +3039,16 @@ fi
                                  record=RecordSelection('full'), module_time_limit_s=3,
                                  gate_job=GATE_JOB_NOT_RECORDED, assignment=self.placed)
         self.assertEqual(result, 'mac-linux: the targeted run has no module list from the natedev selection')
+        self.assert_guest_clean()
+
+    def test_a_candidate_without_the_current_suite_mode_values_fails_before_ssh(self) -> None:
+        routes = self.repo / 'scripts/production/gate_routes.py'
+        _ = routes.write_text(routes.read_text().replace('"gate"', '"other-gate"')
+                              .replace('"test-affected"', '"other-affected"'))
+        _ = self.git('commit', '-qam', 'Use suite mode values this code does not read')
+        result = self.route()
+        self.assertEqual(result, 'mac-linux: ' + cloud_gate.old_candidate_reason(SuiteMode.GATE))
+        self.assertIn('Merge main first.', str(result))
         self.assert_guest_clean()
 
     def test_mac_claim_refuses_another_sessions_block(self) -> None:

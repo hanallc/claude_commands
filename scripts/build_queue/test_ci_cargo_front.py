@@ -118,6 +118,36 @@ sys.stdin.readline()
 raise SystemExit(int(sys.argv[-1]))
 """
 
+FAKE_CARGO_WITH_CLEANUP_CHILDREN = """#!/usr/bin/env python3
+import json
+import os
+import signal
+import sys
+import threading
+
+ready_read, ready_write = os.pipe()
+lingering = os.fork()
+if lingering == 0:
+    stopping = threading.Event()
+    signal.signal(signal.SIGTERM, lambda *_: stopping.set())
+    os.close(ready_read)
+    os.close(ready_write)
+    if stopping.wait(20):
+        print('cleanup started', flush=True)
+        sys.stdin.readline()
+    os._exit(0)
+os.close(ready_write)
+os.read(ready_read, 1)
+os.close(ready_read)
+ending = os.fork()
+if ending == 0:
+    signal.pause()
+    os._exit(0)
+print(json.dumps({'ending': ending}), flush=True)
+sys.stdin.readline()
+raise SystemExit(37)
+"""
+
 DENIED_HOME_FRONT = """
 import faulthandler
 import runpy
@@ -428,6 +458,33 @@ class CargoLifetimeTests(unittest.TestCase):
                 stream.flush()
                 output, errors = front.communicate(timeout=TEST_HANG_GUARD_SECS)
                 self.assertEqual(front.returncode, status, output + errors)
+
+    def test_cargo_reaps_an_ended_child_while_another_child_stops(self) -> None:
+        with AdmissionFixture() as fixture:
+            fixture.configure(program_sample_seconds=0.01, program_stop_seconds=10.0)
+            with fixture.serving(), ExitStack() as cleanup:
+                front = self.start_front(fixture, "build", cargo_script=FAKE_CARGO_WITH_CLEANUP_CHILDREN)
+                ending = cast(int, self.started(front)["ending"])
+                descriptor = os.pidfd_open(ending)
+                _ = cleanup.callback(os.close, descriptor)
+                stream = cast(TextIO, front.stdin)
+                output = cast(TextIO, front.stdout)
+                try:
+                    _ = stream.write("exit cargo\n")
+                    stream.flush()
+                    self.assertTrue(select.select([output], [], [], TEST_HANG_GUARD_SECS)[0])
+                    self.assertEqual(output.readline(), "cleanup started\n")
+                    poller = select.poll()
+                    poller.register(descriptor, select.POLLHUP)
+                    events = poller.poll(3000)
+                    self.assertTrue(events and events[0][1] & select.POLLHUP,
+                                    "the ended child still belongs to the front during cleanup")
+                    self.assertIsNone(front.poll())
+                finally:
+                    _ = stream.write("finish cleanup\n")
+                    stream.flush()
+                    words, errors = front.communicate(timeout=TEST_HANG_GUARD_SECS)
+                self.assertEqual(front.returncode, 37, words + errors)
 
 
 class JobStartTests(unittest.TestCase):

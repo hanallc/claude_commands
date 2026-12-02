@@ -67,6 +67,7 @@ from pathlib import Path
 from scripts.lib.transcripts import open_transcript, transcript_paths, uncompressed_path
 from typing import Protocol, cast
 
+from scripts.alerts import switch
 from scripts.lint import sweep, tmp_sweep
 from scripts.message import session_send
 from scripts.lint.tmp_sweep import SYSTEM_TEMP_NAMES, SYSTEM_TEMP_PREFIXES, TEMPFILE_NAME
@@ -74,6 +75,8 @@ from scripts.lib import build_folders, cargo_output, conf, copy_record, scratch,
 from scripts.lib.conf import UseConfiguredValue
 from scripts.lint.tmp_sweep import ProcessUsesUnavailable as ProcessUsesUnavailable
 
+# The Loose folders row on the Alerts page (scripts/alerts/registry.py).
+LOOSE_ALERT = 13
 RUST_ROOTS_FILE = Path(__file__).resolve().parents[2] / "config" / "rust_roots.txt"
 RUST_SCRATCH_NAME = "scratch"
 TEMP_SCAN_ROOTS = (Path("/tmp"), Path("/tmp/claude"))
@@ -850,7 +853,7 @@ def main(argv: list[str]) -> int:
         by_maker.setdefault(folder.maker, []).append(folder)
     gone = sum(folder.outcome in (REMOVED, WOULD_REMOVE) for folder in loose)
     print(f"folder audit: {len(loose)} loose folder(s), {gone} {'removed' if removing else 'would be removed (dry run)'}")
-    if send:
+    if send and switch.allowed(LOOSE_ALERT):
         for maker, folders in by_maker.items():
             if maker:
                 _ = subprocess.run(session_send.send_argv("--to", f"session:{maker}", "--from", "folder-audit",
