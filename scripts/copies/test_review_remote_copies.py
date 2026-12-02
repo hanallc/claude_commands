@@ -1131,7 +1131,7 @@ if os.environ.get("REMOVAL_RECEIVER"):
         reader = "local" if program == "floor_claims.py" else "remote"
         record(reader + ".pid")
         if case.name == "combined":
-            time.sleep(2 if reader == "local" else 8.5)
+            time.sleep(6 if reader == "local" else 9)
         elif case.name == "partial" and reader == "local":
             os.write(1, b'{"repositories":')
             hold()
@@ -1155,10 +1155,11 @@ os.execv(original, [original, *arguments])
         request = staff.RetiredCopyCleanupRequest(owner, receipt.token, receipt.machine)
         staff_file = Path(os.environ["STAFF_FILE"])
         # Allow eight times the measured work before the block or the end of a successful removal.
-        # The combined case took 0.963 s of work before the remote reader started, after the 2 s fixture wait.
+        # The combined case took 0.963 s of work before the remote reader started, after the local fixture wait.
+        # Its 6 s and 9 s waits together pass 14 s. Each wait alone leaves room for a slow reader.
         # The record estimate adds 0.342 s from the receipt case to the 1.023 s remote reader start.
         for name, receiver_seconds, started, refusal in (
-            ("combined", 10, "remote", "claim evidence unavailable"),
+            ("combined", 14, "remote", "claim evidence unavailable"),
             ("partial", 6, "local", "claim evidence unavailable"),
             ("exit", 6, "local", "claim evidence unavailable"),
             ("record", 11, "remote", "timed out acquiring lock"),
