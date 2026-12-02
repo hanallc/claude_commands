@@ -309,6 +309,15 @@ class MergeResult(NamedTuple):
     before: str
 
 
+class ShowrunnerCheckoutState(NamedTuple):
+    branch: str
+    head: str
+    reflog: str
+    index_entries: str
+    tracked_edits: str
+    untracked_files: dict[str, bytes]
+
+
 class MergeCheckpointFixture(unittest.TestCase):
     def __init__(self, methodName: str = "runTest") -> None:
         super().__init__(methodName)
@@ -389,6 +398,7 @@ class MergeCheckpointFixture(unittest.TestCase):
                     "UNIT_RUN_DIR": "", "UNIT_SESSION_DIR": "", "PLAN_DELEGATE_BOARD_DIR": "",
                     "CODEX_THREAD_ID": "", "CLAUDE_CODE_SESSION_ID": "",
                     "MERGE_CHECKPOINT_RUN_ROOT": str(self.root / "unit-runs"),
+                    "MERGE_CHECKPOINT_GATE_ROOT": str(self.root / "gates"),
                     "UNIT_HISTORY_DIR": str(self.root / "history"), "UNIT_SYNC_WRITES": "0",
                     "CLAUDE_PROBE_SESSION": ""}
 
@@ -459,6 +469,21 @@ class MergeCheckpointFixture(unittest.TestCase):
         self.assertEqual(result.returncode, 0, (args, result.stdout, result.stderr))
         return result.stdout.strip()
 
+    @property
+    def gate_checkout(self) -> Path:
+        return Path(self.env["MERGE_CHECKPOINT_GATE_ROOT"]) / "example"
+
+    def showrunner_state(self) -> ShowrunnerCheckoutState:
+        untracked = self.git("-c", "core.quotePath=false", "ls-files", "--others", "--exclude-standard")
+        return ShowrunnerCheckoutState(
+            self.git("branch", "--show-current"),
+            self.git("rev-parse", "HEAD"),
+            self.git("reflog", "--format=%H%x09%gs", "HEAD"),
+            self.git("ls-files", "--stage"),
+            self.git("diff", "--binary", "--no-ext-diff"),
+            {name: (self.checkout / name).read_bytes() for name in untracked.splitlines()},
+        )
+
     def write(self, checkout: Path, relative: str, content: str) -> None:
         path = checkout / relative
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -519,6 +544,22 @@ class MergeCheckpointFixture(unittest.TestCase):
         _ = self.git("commit", "-m", subject, cwd=writer)
         _ = self.git("push", "origin", "main", cwd=writer)
         return self.git("rev-parse", "HEAD", cwd=writer)
+
+    def advance_origin_past_tracking_ref(self) -> tuple[str, str]:
+        """Publish a second checkpoint while the local tracking ref names the first merge."""
+        first = self.checkpoint("src/first.txt", "First checkpoint\n")
+        _ = self.git("switch", "--detach", "production", cwd=self.other)
+        _ = self.git("merge", "--no-ff", "-m", f"Merge alpha phase 1 ({first[:7]}) into production", first,
+                     cwd=self.other)
+        _ = self.git("push", "origin", "HEAD:refs/heads/production", cwd=self.other)
+        second = self.checkpoint("src/second.txt", "Second checkpoint\n")
+        _ = self.git("merge", "--no-ff", "-m", f"Merge alpha phase 2 ({second[:7]}) into production", second,
+                     cwd=self.other)
+        published = self.git("rev-parse", "HEAD", cwd=self.other)
+        _ = self.git("push", str(self.origin), "HEAD:refs/heads/production", cwd=self.other)
+        self.assertEqual(self.git("rev-parse", "origin/production^2"), first)
+        self.assertEqual(self.git("rev-parse", "production^2", cwd=self.origin), second)
+        return second, published
 
     def run_checkpoint(self, sha: str, *extra: str, phase: str = "2",
                        review: bool = True, trial: str = TRIAL,
@@ -591,7 +632,9 @@ class MergeCheckpointFixture(unittest.TestCase):
         self.executable(self.bin / "git", "\n".join([
             "#!/bin/sh", "slot_add() {",
             '    while [ "$#" -ge 2 ] && { [ "$1" = -c ] || [ "$1" = -C ]; }; do shift 2; done',
-            '    [ "$1" = worktree ] && [ "$2" = add ]', "}",
+            '    [ "$1" = worktree ] && [ "$2" = add ] || return 1',
+            f'    for word do [ "$word" != {shlex.quote(str(self.gate_checkout))} ] || return 1; done',
+            "    return 0", "}",
             'if slot_add "$@"; then', "    echo 'fixture slot refused' >&2", "    exit 1", "fi",
             f'exec {shlex.quote(git)} "$@"', "",
         ]))
@@ -717,7 +760,7 @@ class MergeCheckpointFixture(unittest.TestCase):
             pass
 
     def stop_bump_gate(self, run: BumpGateObservation) -> None:
-        if run.checkout == self.checkout:
+        if run.checkout in (self.checkout, self.gate_checkout):
             return
         if isinstance(sessions.process_liveness(run.gate_pid, run.gate_start), sessions.LiveSessionProcess):
             # The gate is not a child of this test; its reaper can remove it after the liveness check.

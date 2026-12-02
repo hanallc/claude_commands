@@ -29,6 +29,7 @@ class MergeCheckpointTests(MergeCheckpointFixture):
     def test_recorded_checkpoints_keep_retired_units(self) -> None:
         checkpoint = self.checkpoint()
         _ = self.git("merge", "--no-ff", "-m", "Integrate completed work", "alpha-branch")
+        _ = self.git("update-ref", "-d", "refs/remotes/origin/production")
         runs = self.root / "history/runs"
         runs.mkdir(parents=True, exist_ok=True)
         _ = (runs / "checkpoints.jsonl").write_text(json.dumps({
@@ -49,6 +50,7 @@ class MergeCheckpointTests(MergeCheckpointFixture):
         _ = self.git("merge", "--no-ff", "-m", "Integrate completed work", "alpha-branch")
         second = self.checkpoint(content="second change\n")
         _ = self.git("merge", "--no-ff", "-m", "Integrate more work", "alpha-branch")
+        _ = self.git("push", "origin", "production")
         absent = self.checkpoint(content="not yet merged\n")
         runs = self.root / "history/runs"
         runs.mkdir(parents=True, exist_ok=True)
@@ -62,7 +64,23 @@ class MergeCheckpointTests(MergeCheckpointFixture):
                 found = merge_checkpoint.merged_checkpoints(production)
         self.assertEqual(found, (merge_checkpoint.MergedCheckpoint("alpha", "1", first),
                                  merge_checkpoint.MergedCheckpoint("alpha", "2", second)))
-        self.assertEqual([call.args[1] for call in calls.call_args_list], ["rev-list"])
+        self.assertEqual([call.args[1] for call in calls.call_args_list], ["show-ref", "rev-list"])
+
+    def test_recorded_checkpoints_include_publication_with_a_kept_showrunner_checkout(self) -> None:
+        checkpoint = self.checkpoint()
+        self.write(self.checkout, "operator.txt", "Keep local work\n")
+        showrunner = self.showrunner_state()
+
+        result = self.run_checkpoint(checkpoint).process
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("showrunner checkout: kept", result.stdout)
+        self.assertEqual(self.showrunner_state(), showrunner)
+        tip = self.git("rev-parse", "production", cwd=self.origin)
+        self.assertEqual(self.git("rev-parse", f"{tip}^2"), checkpoint)
+        with mock.patch.dict(os.environ, self.env):
+            found = merge_checkpoint.merged_checkpoints(read_production("example"))
+        self.assertEqual(found, (merge_checkpoint.MergedCheckpoint("alpha", "2", checkpoint),))
 
     def test_merge_evidence_finds_first_later_and_unmerged_checkpoints_with_few_git_calls(self) -> None:
         first = self.git("rev-list", "--max-parents=0", "HEAD").splitlines()[0]
