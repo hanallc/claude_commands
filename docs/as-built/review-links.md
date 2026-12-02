@@ -1935,7 +1935,9 @@ If a refresh removes an open item, its row closes.
 `/console/studio.html` reads the numbered List records when it renders.
 The live console keeps rendered pages and their gzip copies for up to 8 queries (`studio_cache.py`).
 This limit includes the start query, which stays in the cache.
-When the cache is full, a new query drops the other query with the oldest read.
+When the cache is full, a new query drops the query with the oldest read among the other queries without an active render.
+The cache can exceed the limit while renders run.
+When a render ends, the cache drops eligible queries until it reaches the limit or only protected queries remain.
 A later read of the dropped query renders a new page.
 Each render has an ETag in the HTML and the response headers.
 The first refresh reads a full page and retains its rows and ETag for later refreshes.

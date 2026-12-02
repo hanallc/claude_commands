@@ -268,23 +268,35 @@ class StudioPageCache:
     def read(self, query: str) -> StudioPage:
         """Return a current page. A write to a file that the render read makes the next read render again."""
         with self._lock:
-            slot = self._slot(query)
-            self._read_sequence += 1
-            slot.read_sequence = self._read_sequence
-            slot.read_at = time.monotonic()
+            slot = self._read_slot(query)
         return self._page(query, slot, "read")
+
+    def _read_slot(self, query: str) -> _QuerySlot:
+        """Record a read while the caller holds the lock."""
+        slot = self._slot(query)
+        self._read_sequence += 1
+        slot.read_sequence = self._read_sequence
+        slot.read_at = time.monotonic()
+        return slot
 
     def _slot(self, query: str) -> _QuerySlot:
         """Get or add a slot while the caller holds the lock."""
         if (slot := self._slots.get(query)) is not None:
             return slot
-        if len(self._slots) >= MAX_QUERY_SLOTS:
-            oldest = min((key for key in self._slots if key != START_QUERY),
-                         key=lambda key: self._slots[key].read_sequence)
-            del self._slots[oldest]
+        self._trim_slots(MAX_QUERY_SLOTS - 1)
         slot = _QuerySlot(time.monotonic())
         self._slots[query] = slot
         return slot
+
+    def _trim_slots(self, limit: int) -> None:
+        """Drop the oldest eligible slots while the caller holds the lock."""
+        while len(self._slots) > limit:
+            oldest = min((key for key, slot in self._slots.items()
+                          if key != START_QUERY and slot.rendering is None),
+                         key=lambda key: self._slots[key].read_sequence, default=None)
+            if oldest is None:
+                return
+            del self._slots[oldest]
 
     def current(self, page: StudioPage) -> bool:
         """A page is current while its inputs and the stamps of the files it read stay the same."""
@@ -299,6 +311,8 @@ class StudioPageCache:
         checked: StudioPage | None = None
         while True:
             with self._lock:
+                if cause == "read" and self._slots.get(query) is not slot:
+                    slot = self._read_slot(query)
                 kept, pending = slot.page, slot.rendering
             if kept is not None and kept is not checked:
                 if self.current(kept):
@@ -312,9 +326,11 @@ class StudioPageCache:
                 continue
             owned: Future[StudioPage] = Future()
             with self._lock:
-                # A warm pass can still hold a slot after a read drops it.
-                if cause == "change" and kept is not None and self._slots.get(query) is not slot:
-                    return kept
+                # The slot can expire or be dropped during the page check.
+                if self._slots.get(query) is not slot:
+                    if cause == "change" and kept is not None:
+                        return kept
+                    continue
                 claimed = slot.rendering is None and slot.page is kept
                 if claimed:
                     slot.rendering = owned
@@ -357,11 +373,13 @@ class StudioPageCache:
         except BaseException as error:
             with self._lock:
                 slot.rendering = None
+                self._trim_slots(MAX_QUERY_SLOTS)
             owned.set_exception(error)
             raise
         with self._lock:
             slot.rendering = None
             slot.page = page
+            self._trim_slots(MAX_QUERY_SLOTS)
         owned.set_result(page)
         return page
 
