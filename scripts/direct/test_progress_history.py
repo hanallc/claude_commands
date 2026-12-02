@@ -9754,6 +9754,15 @@ class PublicPhaseHelperTests(unittest.TestCase):
         with patch.dict(os.environ, {"UNIT_HISTORY_DIR": str(self.root / "history")}):
             self.assertEqual(plan_history.plan_runs(plan, record=staff.StaffSnapshot(())), [mine])
 
+    def test_checkpoint_readers_read_past_a_run_of_a_retired_unit(self) -> None:
+        retired: dict[str, object] = {unit_runs.OWNER_FIELD: "da82452f-3640-4dec-b6c5-0c783d77e79f",
+                                      "run_id": "run", "phase_id": "1"}
+        checkpoint = {**retired, "event_type": "checkpoint", "checkpoint_commit": "a" * 40}
+        with (patch.object(progress_history, "load_events", return_value=([checkpoint], 0)),
+              patch.object(staff, "initial_snapshot", return_value=staff.StaffSnapshot(()))):
+            self.assertEqual(progress_history.events_for_worktrees((self.root,), frozenset({"checkpoint"})), [])
+        self.assertEqual(pass_recorder.staff_directory(dict(retired), staff.StaffSnapshot(())), retired)
+
     def test_plan_runs_matches_a_plan_saved_under_the_former_worktree(self) -> None:
         from scripts.worktree import worktree_records
 

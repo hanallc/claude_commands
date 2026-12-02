@@ -122,6 +122,30 @@ Studio shows readable List rows when a record fails to load.
 The page names the unavailable source and offers **Retry**.
 A refresh clears a failed action notice when the saved row changes or leaves the List.
 
+## Work queue
+
+Each owner has one queue of List items (List 1103).
+The item record holds the **Queued** state. `<state root>/<owner>/queue.json` holds only the order.
+An item can hold a `work_group` line, the branch it shares with other items. Start sets it.
+Studio shows a Queued item with the New chip until the queue view comes.
+Any staff session can run the queue commands. The item log names the caller.
+
+- `the_list.py queue <item> [--top]` puts a New, Queued or Working item of its owner at the bottom or the top.
+  The item needs an owner. A Working item goes back to Queued.
+- `the_list.py move <item> --before <item>` changes the order. Both items are Queued for the same owner.
+  The move writes only the order file.
+- `the_list.py start <item> --eta <eta> [--work-group <branch>]` sets Working and takes the item out of the order.
+  The ETA can be `No time yet` here. `the_list.py update` still refuses a Working item with that ETA.
+- `the_list.py update` refuses a move to Queued and names the queue command.
+- `the_list.py queue --owner <staff id> [--json]` reads the queue. It needs no staff session.
+  The read lists Working items, then Queued items in queue order, then New items.
+  The read leaves out Question items. A question has no work.
+  Needs me, Blocked and Paused items show under Working, with their state word as the mark.
+  Queued items not in the order file come after the ordered ones, by number.
+  The JSON form is fixed: `{"owner": "<staff id>", "items": [{"id", "title", "state", "place", "work_group", "mark", "top"}]}`.
+  `state` is Working, Queued or New. `place` counts from 1 in the Queued part and is null in the other parts.
+  `work_group` and `mark` are null when empty. `top` is true for the producer's top priority item.
+
 ## Go requests
 
 The List stores a Go request in the item's `asks` field with `kind` set to `go`.
