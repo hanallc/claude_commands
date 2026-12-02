@@ -28,7 +28,7 @@ from scripts.copies import copies
 from scripts.lib.build_copies_test_support import private_copy_config
 from scripts.copies.copies_test_support import copies_environment, fake_remote_removal, mirror_arguments, publish_mirror
 from scripts.copies.remote_test_support import local_remote_transport, own_cgroup_process_scan, warm_claim_servers
-from scripts.lib import build_folder_lock, build_folders, conf, file_lock
+from scripts.lib import build_folder_lock, build_folders, conf, file_lock, process_start
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.mac_test import floor_claims
 from scripts.lint import tmp_sweep
@@ -597,6 +597,35 @@ class RemoteCopiesTests(unittest.TestCase):
         remove.assert_called_once_with(mirror)
         self.assertEqual(copies.owned_remote_mirrors(str(unit.id)), [])
 
+    def test_remove_repo_matches_the_callers_mirror_name_and_id(self) -> None:
+        owner, worker = self.list_members()
+        assert isinstance(owner.parent, staff.ReportsTo)
+        neighbor = fixture_member("unit", name=owner.name + "-neighbor", parent=owner.parent.id)
+        repository = copies.SelectedRepository(copies.repository_name(self.source))
+        legacy = replace(self.remote(owner.name, "mirror/by-name"), repository=repository)
+        current = replace(self.remote(str(owner.id), "mirror/by-id"), repository=repository)
+        other_unit = replace(self.remote(neighbor.name, "mirror/other-unit"), repository=repository)
+        other_repo = replace(self.remote(owner.name, "mirror/other-repo"),
+                             repository=copies.SelectedRepository("other-repository"))
+        with (fake_remote_removal((legacy, current, other_unit, other_repo)) as remove,
+              mock.patch.dict(os.environ, {"CODEX_THREAD_ID": str(worker.current_session)})):
+            self.assertEqual(copies.main(["remove", "--repo", str(self.source)]), 0)
+        self.assertCountEqual([call.args[0] for call in remove.call_args_list], [legacy, current])
+        self.assertCountEqual(copies.remote_mirrors(), [other_unit, other_repo])
+
+    def test_remove_repo_keeps_a_mirror_with_an_ambiguous_unit_name(self) -> None:
+        owner, worker = self.list_members()
+        other_parent = fixture_member("showrunner", name="other-production")
+        _ = fixture_member("unit", name=owner.name, parent=other_parent.id)
+        repository = copies.SelectedRepository(copies.repository_name(self.source))
+        legacy = replace(self.remote(owner.name), repository=repository)
+        current = replace(self.remote(str(owner.id), "mirror/by-id"), repository=repository)
+        with (fake_remote_removal((legacy, current)) as remove,
+              mock.patch.dict(os.environ, {"CODEX_THREAD_ID": str(worker.current_session)})):
+            self.assertEqual(copies.main(["remove", "--repo", str(self.source)]), 0)
+        remove.assert_called_once_with(current)
+        self.assertEqual(copies.remote_mirrors(), [legacy])
+
     def test_staged_source_keeps_only_index_content_without_source_changes(self) -> None:
         original = self.source / "source.txt"
         _ = original.write_text("staged\n")
@@ -1125,10 +1154,59 @@ signal.pause()
                 "PATH": str(tools) + os.pathsep + os.environ["PATH"]}):
             self.assertTrue(copies.mirror_has_process(self.mirror, copies.scan_mirror_processes((self.mirror,))))
 
+    def test_mirror_writers_only_record_a_group_the_holder_leads(self) -> None:
+        mirror = self.remote(path=str(self.mirror))
+        for action in ("mirror-receive", "mirror-use"):
+            for leads_group in (False, True):
+                with self.subTest(action=action, leads_group=leads_group):
+                    group = os.getpid() if leads_group else os.getpid() + 1
+                    with mock.patch.object(os, "getpgrp", return_value=group):
+                        self.assertEqual(copies.mirror_run(mirror_arguments(mirror, action)), 0)
+                    fields = floor_claims.read_mirror_record(self.mirror / floor_claims.MIRROR_RECORD)
+                    if leads_group:
+                        self.assertEqual(fields["process_group"], os.getpid())
+                        identity = process_start.process_start(os.getpid())
+                        self.assertIsInstance(identity, process_start.Started)
+                        assert isinstance(identity, process_start.Started)
+                        self.assertEqual(fields["group_leader_start"], identity.start)
+                    else:
+                        self.assertNotIn("process_group", fields)
+                        self.assertNotIn("group_leader_start", fields)
+
+    def test_foreign_group_does_not_keep_an_idle_mirror_busy(self) -> None:
+        self.mirror.mkdir(parents=True)
+        group = os.getpid() + 1
+        scan = copies.MirrorProcessScan(tmp_sweep.ProcessUsesKnown([]), frozenset({group}))
+        for fields in ({}, {"group_leader_start": "former-holder"}):
+            with self.subTest(fields=fields):
+                copies.mark_mirror(self.mirror, "alpha", "repository", "former-holder",
+                                   process_group=group, **fields)
+                with (mock.patch.object(copies, "scan_mirror_processes", return_value=scan),
+                      mock.patch.object(process_start, "process_start", return_value=process_start.Started("other")),
+                      copies.local_mirror_lease(self.mirror, "remove", create=False)):
+                    self.assertTrue(self.mirror.is_dir())
+
+    def test_foreign_group_mirror_stays_busy_while_its_holder_has_the_lease(self) -> None:
+        group = os.getpid() + 1
+        scan = copies.MirrorProcessScan(tmp_sweep.ProcessUsesKnown([]), frozenset({group}))
+        with mock.patch.object(copies, "scan_mirror_processes", return_value=scan):
+            with copies.local_mirror_lease(self.mirror, "live-holder"):
+                copies.mark_mirror(self.mirror, "alpha", "repository", "live-holder", process_group=group)
+                with self.assertRaisesRegex(copies.CopyError, r"busy; held by session live-holder \(mirror lease\)"):
+                    with copies.local_mirror_lease(self.mirror, "remove", create=False):
+                        self.fail("The second caller acquired the mirror lease")
+            with copies.local_mirror_lease(self.mirror, "remove", create=False):
+                self.assertTrue(self.mirror.is_dir())
+
     def test_unreadable_process_in_the_lease_group_keeps_the_mirror(self) -> None:
         self.mirror.mkdir(parents=True)
         with self.open_file_process(self.root / "outside/output") as child:
-            copies.mark_mirror(self.mirror, "alpha", "repository", "group-session", process_group=os.getpgid(child.pid))
+            identity = process_start.process_start(child.pid)
+            self.assertIsInstance(identity, process_start.Started)
+            assert isinstance(identity, process_start.Started)
+            self.assertEqual(os.getpgid(child.pid), child.pid)
+            copies.mark_mirror(self.mirror, "alpha", "repository", "group-session",
+                               process_group=child.pid, group_leader_start=identity.start)
             cwd = f"/proc/{child.pid}/cwd"
             cwd_paths = (cwd, os.fsencode(cwd))
             readlink = os.readlink

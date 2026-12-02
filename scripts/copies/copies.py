@@ -483,14 +483,21 @@ def caller_owner() -> str:
     return str(caller_owner_row().id)
 
 
-def caller_owner_row() -> StaffRow:
-    """Read the calling session's unit owner row from the local staff record."""
+def caller_staff_snapshot() -> staff.StaffSnapshot:
+    """Read the staff records that identify the caller."""
     from scripts.production import staff
 
     try:
-        record = staff.local_snapshot()
+        return staff.local_snapshot()
     except staff.StaffUnreadable as error:
         raise CopyError(f"calling session has no readable staff row: {error}".replace("\n", " ")) from error
+
+
+def caller_owner_row(snapshot: staff.StaffSnapshot | UseConfiguredValue = UseConfiguredValue.CURRENT) -> StaffRow:
+    """Read the calling session's unit owner row."""
+    from scripts.production import staff
+
+    record = caller_staff_snapshot() if isinstance(snapshot, UseConfiguredValue) else snapshot
     row = record.owner_of(staff.caller_identity())
     if row is None:
         raise CopyError("calling session has no staff row or unit owner")
@@ -1957,7 +1964,8 @@ ORDINARY_COPY_REMOVAL = OrdinaryCopyRemoval()
 
 
 def remove_trees(owner: str, repo: RepositoryScope = ALL_REPOSITORIES, *,
-                 retirement: staff.RetiredCopyCleanupRequest | OrdinaryCopyRemoval = ORDINARY_COPY_REMOVAL) -> None:
+                 retirement: staff.RetiredCopyCleanupRequest | OrdinaryCopyRemoval = ORDINARY_COPY_REMOVAL,
+                 mirror_names: tuple[RoleCopyOwner, ...] = ()) -> None:
     """Remove an owner's idle trees within the selected repository scope."""
     from scripts.lib import git_rescue, scratch
 
@@ -1966,7 +1974,7 @@ def remove_trees(owner: str, repo: RepositoryScope = ALL_REPOSITORIES, *,
     failures: list[str] = []
     failure_type: type[CopyError] = CopyError
     try:
-        owned_mirrors = owned_remote_mirrors(owner, scope)
+        owned_mirrors = owned_remote_mirrors(owner, scope, names=mirror_names)
     except CopyError as error:
         failures.append(str(error))
         failure_type = RemoteMirrorKept
@@ -2488,11 +2496,12 @@ def remote_mirrors(scope: RepositoryScope = ALL_REPOSITORIES) -> list[RemoteMirr
     return [mirror for mirror in remote_registrations(scope) if isinstance(mirror, RemoteMirror)]
 
 
-def owned_remote_mirrors(owner: str, scope: RepositoryScope = ALL_REPOSITORIES) -> list[RemoteMirror]:
+def owned_remote_mirrors(owner: str, scope: RepositoryScope = ALL_REPOSITORIES, *,
+                         names: tuple[RoleCopyOwner, ...] = ()) -> list[RemoteMirror]:
     if not owner:
         return []
-    selected_owner = copy_owner(owner)
-    return [mirror for mirror in remote_mirrors(scope) if copy_owner(mirror.owner) == selected_owner]
+    selected = {copy_owner(owner), *names}
+    return [mirror for mirror in remote_mirrors(scope) if copy_owner(mirror.owner) in selected]
 
 
 def clone_owner_prefix(owner: str) -> str:
@@ -2835,6 +2844,17 @@ def mark_mirror(tree: Path, owner: str, repo: str, session: str, **extra: object
     write_text_atomic(tree / floor_claims.MIRROR_MARK, "registered remote mirror\n")
 
 
+def mark_mirror_use(tree: Path, owner: str, repo: str, session: str) -> None:
+    """Record a group only when this process leads it and has a start identity."""
+    fields: dict[str, object] = {"last_use": time.time()}
+    pid = os.getpid()
+    if os.getpgrp() == pid:
+        identity = process_start.process_start(pid)
+        if isinstance(identity, process_start.Started):
+            fields.update(process_group=pid, group_leader_start=identity.start)
+    mark_mirror(tree, owner, repo, session, **fields)
+
+
 @dataclass(frozen=True)
 class MirrorProcessScan:
     """Share process paths and unreadable lease groups across mirror checks."""
@@ -2867,7 +2887,7 @@ def scan_mirror_processes(mirrors: Sequence[Path]) -> MirrorProcessScan:
 
 
 def mirror_has_process(tree: Path, processes: MirrorProcessScan) -> bool:
-    """Keep a mirror with an active path, unreadable lease group, or unavailable scan."""
+    """Keep a mirror with active path use, an unreadable holder group, or an unavailable scan."""
     from scripts.lint import tmp_sweep
     from scripts.mac_test import floor_claims
 
@@ -2883,10 +2903,13 @@ def mirror_has_process(tree: Path, processes: MirrorProcessScan) -> bool:
            for path, pid, how in processes.uses.paths):
         return True
     try:
-        group = floor_claims.read_mirror_record(tree / floor_claims.MIRROR_RECORD).get("process_group")
+        record = floor_claims.read_mirror_record(tree / floor_claims.MIRROR_RECORD)
     except (OSError, ValueError):
         return False
-    return isinstance(group, int) and group in processes.unreadable_groups
+    group, leader_start = record.get("process_group"), record.get("group_leader_start")
+    return (type(group) is int and group in processes.unreadable_groups
+            and isinstance(leader_start, str)
+            and process_start.process_start(group) == process_start.Started(leader_start))
 
 
 @contextmanager
@@ -3862,9 +3885,8 @@ def receive_metadata(tree: Path, args: CopyArguments) -> None:
         if not previous and not fixed:
             previous = pending
     tree.mkdir(exist_ok=True)
-    mark_mirror(tree, cast(str, previous.get("owner", args.owner)),
-                cast(str, previous.get("repo", args.repository)), args.session,
-                last_use=time.time(), process_group=os.getpgrp())
+    mark_mirror_use(tree, cast(str, previous.get("owner", args.owner)),
+                    cast(str, previous.get("repo", args.repository)), args.session)
     if not keep_authority:
         authority.unlink(missing_ok=True)
 
@@ -3931,8 +3953,7 @@ def mirror_run(args: CopyArguments) -> int:
                 else:
                     receive_metadata(tree, args)
             else:
-                mark_mirror(tree, args.owner, args.repository, args.session,
-                            last_use=time.time(), process_group=os.getpgrp())
+                mark_mirror_use(tree, args.owner, args.repository, args.session)
         command = command_tail(args.command)
         if not command:
             raise CopyError("remote mirror requires a command")
@@ -4218,9 +4239,14 @@ def main(argv: list[str] | None = None) -> int:
         else:
             scope = (ALL_REPOSITORIES if args.repo is None else
                      SelectedRepository(repository_name(Path(args.repo).expanduser().resolve())))
-            owner = caller_owner_row()
+            snapshot = caller_staff_snapshot()
+            owner = caller_owner_row(snapshot)
+            mirror_names = ((RoleCopyOwner(owner.name),)
+                            if isinstance(scope, SelectedRepository) and owner.kind == "unit"
+                            and not any(row.id != owner.id and row.name == owner.name for row in snapshot.rows)
+                            else ())
             release_unit_copies(owner.name, None if args.repo is None else Path(args.repo).expanduser().resolve())
-            remove_trees(str(owner.id), scope)
+            remove_trees(str(owner.id), scope, mirror_names=mirror_names)
     except RunTerminated:
         print("copies: stopped by TERM; the run left the queue and freed its copy", file=sys.stderr)
         return TERMINATED_EXIT
