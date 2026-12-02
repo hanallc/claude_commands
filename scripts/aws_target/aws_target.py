@@ -733,6 +733,8 @@ class AccountRefresh:
 def refused_key_code(error: Exception) -> str:
     """Name the AWS code when AWS refused the key itself; empty for every other failure."""
     from scripts.aws_target.hana_provider import ProviderKeyRefused, ProviderStartRefused
+    if isinstance(error, ledger.ChargeReadError) and isinstance(error.__cause__, AwsUnavailable):
+        error = error.__cause__
     if isinstance(error, ProviderKeyRefused):
         return error.code
     if isinstance(error, ProviderStartRefused):

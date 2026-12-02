@@ -36,15 +36,12 @@ def count_s3_request(operation: str, now: float, folder: Path | None = None) -> 
         descriptor = os.open(folder / f'{day.isoformat()}.count', os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
         try:
             _ = os.write(descriptor, b'\n')
-            first = os.fstat(descriptor).st_size == 1
         finally:
             os.close(descriptor)
-        if first:
-            # The first request of a day removes the counts older than the day before.
-            oldest = f'{(day - timedelta(days=1)).isoformat()}.count'
-            for path in folder.glob('*.count'):
-                if path.name < oldest:
-                    path.unlink(missing_ok=True)
+        oldest = f'{(day - timedelta(days=1)).isoformat()}.count'
+        for path in folder.glob('*.count'):
+            if path.name < oldest:
+                path.unlink(missing_ok=True)
     except OSError as error:
         print(f'aws_target: cannot count the S3 request {operation}: {error!r}', file=sys.stderr)
 

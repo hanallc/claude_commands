@@ -3,10 +3,12 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime
 import json
+import os
 import re
 import subprocess
-import time
+import sys
 from typing import Protocol, cast, final, get_args
 
 from scripts.aws_target import ledger
@@ -34,15 +36,58 @@ def aws_service_operation(arguments: Sequence[str]) -> tuple[str, str] | None:
     return (arguments[index], arguments[index + 1]) if index + 1 < len(arguments) else None
 
 
+_REQUEST_TRACE = re.compile(
+    r'^(?P<at>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2},\d{3}) - (?P<thread>\S+) - (?:'
+    + r'botocore\.hooks - DEBUG - Event request-created\.(?P<service>[\w-]+)\.(?P<operation>\w+): '
+    + r'calling handler <bound method UserAgentString\.rebuild_and_replace_user_agent_handler\b'
+    + r'|botocore\.endpoint - DEBUG - Sending http request: )', re.MULTILINE)
+
+
+def _count_s3_attempts(trace: str) -> None:
+    from scripts.aws_target.paid_calls import count_s3_request
+
+    # The user agent hook names the operation after credential calls and before the send.
+    operations: dict[str, str] = {}
+    for event in _REQUEST_TRACE.finditer(trace):
+        thread = event['thread']
+        if event['service'] is not None:
+            operations[thread] = event['operation'] if event['service'] == 's3' else ''
+        elif operation := operations.pop(thread, ''):
+            at = datetime.fromisoformat(event['at']).replace(tzinfo=UTC)
+            count_s3_request(re.sub(r'(?<!^)(?=[A-Z])', '-', operation).lower(), at.timestamp())
+
+
 def execute_command(arguments: Sequence[str], *, capture_output: bool, text: bool,
                     timeout: float, check: bool, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
     command = aws_service_operation(arguments)
-    if command is not None and command[0] == 's3api':
-        # Count each S3 request where it runs, before it starts, so a failed request counts too (List 947).
-        from scripts.aws_target.paid_calls import count_s3_request
-        count_s3_request(command[1], time.time())
-    return subprocess.run(command_arguments(arguments), capture_output=capture_output, text=text, timeout=timeout,
-                          check=check, env=env)
+    argv = command_arguments(arguments)
+    if command is None or command[0] != 's3api':
+        return subprocess.run(argv, capture_output=capture_output, text=text, timeout=timeout, check=check, env=env)
+    # Keep the CLI's retry and pagination rules. Count each attempt using its UTC send time.
+    argv.append('--debug')
+    environment = dict(os.environ if env is None else env, TZ='UTC')
+    try:
+        if capture_output:
+            result = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, check=False, env=environment)
+        else:
+            result = subprocess.run(argv, stderr=subprocess.PIPE, text=True, timeout=timeout, check=False, env=environment)
+    except subprocess.TimeoutExpired as error:
+        trace = cast(bytes | str | None, error.stderr)
+        error.stderr = None
+        _count_s3_attempts(trace.decode(errors='replace') if isinstance(trace, bytes) else trace or '')
+        raise
+    _count_s3_attempts(result.stderr)
+    # Return the CLI error without the debug trace, which can include credential data.
+    diagnostic = re.search(r'^aws: \[ERROR\]: .*', result.stderr, re.MULTILINE | re.DOTALL)
+    if ' - DEBUG - ' in result.stderr:
+        result.stderr = diagnostic[0] if diagnostic else ''
+    if not capture_output:
+        if result.stderr:
+            print(result.stderr, file=sys.stderr, end='')
+        result = subprocess.CompletedProcess[str](argv, result.returncode)
+    if check:
+        result.check_returncode()
+    return result
 
 
 class AwsUnavailable(RuntimeError):

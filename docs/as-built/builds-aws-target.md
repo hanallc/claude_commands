@@ -1136,6 +1136,9 @@ The scaler holds the shared account stack lock during package uploads and launch
 Teardown holds the exclusive lock.
 Teardown verifies the live deployment tag before it empties the home bucket.
 Each S3 request for this deletion specifies the expected account owner.
+The local S3 count includes each paid CLI request attempt, including pages and retries.
+Each attempt counts on its UTC day.
+The count excludes S3 writes from the box.
 If a late write blocks deletion, teardown verifies the stack and bucket again before it retries.
 Teardown removes `gate-deployment.json` with the other local deployment records.
 
@@ -1199,14 +1202,22 @@ The adjustment preserves query fees and any open gate allowances or reservations
 
 Each scheduled Cost Explorer read requests the last `cost_explorer_watch_days=45` completed UTC days.
 The watch must cover at least `cost_explorer_lookback_days=7`.
-The reader makes one scheduled query each day. Only the hourly account refresh reads; a gate start and a trial reconcile the saved bills and make no paid read.
-A failed read keeps the last good bill, and the next hourly refresh reads again.
+The hourly account refresh makes one scheduled query each day.
+The setup probe reads the previous UTC day.
+A gate start and a trial reconcile the saved bills.
+The ledger saves the daily count before each refresh or probe read.
+A failed count write prevents the read.
+The cap resets at 00:00 UTC.
+A failed read keeps the last good bill and records the fee for the pages AWS returned.
+Alert 68 sends one notice per failure streak.
+If delivery fails, the next failed read retries the same notice.
+A successful read ends the failure streak.
 It saves the lookback days before it saves the older days.
 It logs a save error for an older day and continues with the other days.
 The query groups costs and quantities by usage type.
 AWS charges USD 0.01 for each page of the answer.
 The 45-day answer can take more than one page.
-The ledger records the actual fee for each read.
+The ledger records the fees for the scheduled reads.
 The watch derives the first settled amount from the first sequence of equal counted reads.
 The last section of the AWS page, `Late bill changes`, gives one summary line: the count of changed days, the total change and the largest change.
 Its day table lists each day with a different current amount and stays closed until it is opened.
@@ -1828,6 +1839,8 @@ After deployment, `deploy.py up --workload merge-gates --approve-resources` chec
 Setup compares the profile's caller ARN with the stack's scaler user ARN. A mismatch fails setup.
 It reads instances, offerings, Spot prices, and quota in the home region.
 It uses the trial's Cost Explorer reader and probes local credential export.
+The Cost Explorer probe shares the daily cap with the account refresh.
+At the cap, setup reports the limit and its UTC reset time.
 It sends a tagged `RunInstances` DryRun with the trial launch template when a saved subnet offers the type.
 If no saved subnet offers a type, setup reports the launch as unverified for that type.
 Setup reports each wait before it retries a denied launch DryRun.

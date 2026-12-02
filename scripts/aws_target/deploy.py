@@ -133,8 +133,11 @@ class ScalerProbePassed:
 class ScalerProbeFailure:
     operation: str
     code: str
+    advice: str = ''
 
     def next_step(self) -> str:
+        if self.advice:
+            return self.advice
         if self.code in PROBE_DENIED_CODES or self.code in ('AuthFailure', 'TerminationGrantDenied'):
             return 'Check the gate scaler permissions and repeat approved setup.'
         if ((self.operation, self.code) == ('get-cost-and-usage', 'LimitExceededException')
@@ -166,11 +169,17 @@ def run_scaler_probes(label: str, api: AwsCli, probes: Iterable[ScalerProbe], *,
     failures: list[ScalerProbeFailure] = []
     for probe in probes:
         code = ''
+        advice = ''
         try:
             result = probe.call(api)
         except (KeyError, OSError, ValueError, AwsUnavailable, subprocess.SubprocessError) as error:
-            code = aws_error_code(error, allow_status=show_codes) if isinstance(error, AwsUnavailable) else ''
-            code = code or (type(error).__name__ if show_codes else '')
+            if isinstance(error, ledger.CostExplorerDailyLimit):
+                code = 'DailyReadLimit'
+                advice = str(error)
+            else:
+                cause = error.__cause__ if isinstance(error, ledger.ChargeReadError) else error
+                code = aws_error_code(cause, allow_status=show_codes) if isinstance(cause, AwsUnavailable) else ''
+                code = code or (type(error).__name__ if show_codes else '')
             verdict = gate_probe.ProbeVerdict.FAIL
             reason = (gate_probe.ProbeReason.SCALER_IDENTITY_MISMATCH if isinstance(error, ScalerIdentityMismatch)
                       else gate_probe.ProbeReason.CHECK_FAILED)
@@ -186,7 +195,7 @@ def run_scaler_probes(label: str, api: AwsCli, probes: Iterable[ScalerProbe], *,
             checks.append(gate_probe.ProbeCheck(operation, verdict, reason))
             operation = operation.operation
         if verdict is gate_probe.ProbeVerdict.FAIL:
-            failures.append(ScalerProbeFailure(operation, code))
+            failures.append(ScalerProbeFailure(operation, code, advice))
         report = gate_probe.format_verdict(operation, verdict, reason, failure_code=code, show_success_code=show_codes)
         print(f'{label}: {report}', flush=True)
     return ScalerProbeRun(tuple(checks), tuple(failures))
@@ -3175,7 +3184,6 @@ class Deployment:
         deployment_id = ledger.text(manifest, 'deployment_id')
         now = int(self.clock())
         started = datetime.fromtimestamp(now, UTC).isoformat()
-        utc_day = now - now % 86400
         nonce = uuid4().hex
         key = gpu_size_trial.GPU_TRIAL_ARTIFACT_PREFIX + 'setup-probe.json'
         input_key = gpu_size_trial.GPU_TRIAL_REQUEST_PREFIX + 'setup-probe.json'
@@ -3284,11 +3292,10 @@ class Deployment:
             reply = api.call('create-multipart-upload', *location, service='s3api')
             _ = api.call('abort-multipart-upload', *location, '--upload-id', ledger.text(reply, 'UploadId'), service='s3api')
 
-        def account_charges(api: AwsCli) -> object:
-            # The probe read counts in the same daily Cost Explorer limit as every other read (List 947).
-            if not ledger.CostLedger(self.directory).count_cost_explorer_read(self.settings_path, now):
-                raise ledger.ChargeReadError('The Cost Explorer daily read limit is reached', Decimal(0))
-            return fetch_account_charges(api, utc_day - 86400, utc_day, now, spending.cost_explorer_read_usd)
+        def account_charges(api: AwsCli) -> None:
+            ledger.CostLedger(self.directory).probe_charges(
+                self.settings_path, self.clock,
+                lambda start, end, now, fee: fetch_account_charges(api, start, end, now, fee))
 
         def probes() -> Iterable[ScalerProbe]:
             regional = gate_probe.RegionalCheck

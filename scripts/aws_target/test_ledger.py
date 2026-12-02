@@ -20,13 +20,14 @@ from unittest import mock
 import unittest
 from zoneinfo import ZoneInfo
 
-from scripts.aws_target import aws_trial, config, ledger, run_cost, spend
+from scripts.alerts import switch
+from scripts.aws_target import aws_target, aws_trial, config, key_refusal, ledger, run_cost, spend
 from scripts.aws_target.daily_limit import COUNTED_IN_DAILY_LIMIT, DailyLimitScope, OutsideDailyLimit
 from scripts.aws_target.ledger_test_support import (
     AwsSettingsFixture, CostFixture, charge_readings, git_only, instant,
 )
 from scripts.buildlog import store
-from scripts.lib import conf, process_stop
+from scripts.lib import conf, process_stop, user_zone
 from scripts.lib.atomic_file import AtomicDurabilityUnconfirmed, write_text_atomic
 
 
@@ -2110,7 +2111,7 @@ class LedgerTests(CostFixture):
         self.assertEqual(argv[argv.index('--text') + 1], expected)
 
     def test_failed_reads_send_one_notice_for_each_failure_streak(self) -> None:
-        """List 947: a failed read after a good read sends one notice; later failures in the streak send none."""
+        """Retry a pending notice with the first failure's key."""
         self.costs({'cost_explorer_lookback_days': '1', 'cost_explorer_watch_days': '1',
                     'cost_explorer_interval_seconds': '60'})
         start = self.start
@@ -2122,18 +2123,54 @@ class LedgerTests(CostFixture):
         at = end + 61
         failing = mock.Mock(side_effect=ledger.ChargeReadError('Unit: expected nonempty text', Decimal('0.01')))
         good = mock.Mock(return_value=(bill,))
-        with mock.patch.object(ledger, 'send_read_failure_notice', return_value=True) as notice:
-            for offset in (0, 3600):
+        sent = subprocess.CompletedProcess[str]([], 0, 'SENT: ok', '')
+        with (mock.patch.object(subprocess, 'run',
+                                side_effect=[subprocess.TimeoutExpired('send', 1), sent, sent]) as sender,
+              mock.patch.object(switch, 'allowed', return_value=True),
+              mock.patch.object(user_zone, 'user_zone', return_value=ZoneInfo('UTC'))):
+            for offset, delivery in ((0, ledger.DeliveryState.PENDING), (60, ledger.DeliveryState.DELIVERED),
+                                     (120, ledger.DeliveryState.DELIVERED)):
                 with self.assertRaises(ledger.ChargeReadError):
-                    _ = self.book.refresh_charges(self.settings, at + offset, failing)
-            notice.assert_called_once_with(config.read_settings(self.settings), at, 'Unit: expected nonempty text', bill)
+                    _ = ledger.CostLedger(self.state).refresh_charges(self.settings, at + offset, failing)
+                self.assertEqual(self.book.read_snapshot().charge_read_notice, ledger.ChargeReadNotice(at, delivery))
+            self.assertEqual(sender.call_count, 2)
 
-            # A good read ends the streak, so the next failure sends a second notice.
-            _ = self.book.refresh_charges(self.settings, at + 7200, good)
+            _ = self.book.refresh_charges(self.settings, at + 180, good)
+            self.assertIsNone(self.book.read_snapshot().charge_read_notice)
             with self.assertRaises(ledger.ChargeReadError):
-                _ = self.book.refresh_charges(self.settings, at + 10800, failing)
-        self.assertEqual(notice.call_count, 2)
-        self.assertEqual(notice.call_args.args[1], at + 10800)
+                _ = self.book.refresh_charges(self.settings, at + 240, failing)
+        commands = [cast(list[str], call.args[0]) for call in sender.call_args_list]
+        self.assertEqual([cmd[cmd.index('--key') + 1] for cmd in commands],
+                         [f'aws-cost-read-failed:{at}'] * 2 + [f'aws-cost-read-failed:{at + 240}'])
+        self.assertEqual([failure.at for failure in self.book.read_snapshot().charge_read_failures],
+                         [at, at + 60, at + 120, at + 240])
+
+    def test_notice_error_preserves_the_aws_error_and_credential_hold(self) -> None:
+        at = self.start + 60
+        error = aws_target.AwsUnavailable(
+            'An error occurred (InvalidClientTokenId) when calling the GetCostAndUsage operation: key refused')
+        fetch = mock.Mock(side_effect=error)
+
+        def refresh() -> None:
+            try:
+                _ = self.book.refresh_charges(self.settings, at, fetch)
+            except Exception as raised:
+                self.assertIs(raised, error)
+                raise
+
+        workload = self.root / 'hana_aws.conf'
+        with (mock.patch.object(switch, 'allowed', return_value=True),
+              mock.patch.object(user_zone, 'user_zone', side_effect=ValueError('bad zone')) as zone):
+            self.assertEqual(aws_target.controller_tick(self.settings, self.state, workload,
+                             lifecycle=lambda: None, refresh=refresh, clock=lambda: at), 1)
+            zone.assert_called_once()
+        self.assertEqual(key_refusal.read(self.state), key_refusal.KeyRefused('InvalidClientTokenId', at, False))
+        self.assertEqual(self.book.read_snapshot().charge_read_failures,
+                         [ledger.ChargeReadFailure(at, str(error), Decimal(0))])
+        self.assertEqual(self.book.read_snapshot().charge_read_notice, ledger.ChargeReadNotice(at))
+        partial = ledger.ChargeReadError(str(error), Decimal('0.01'))
+        partial.__cause__ = error
+        self.assertEqual(aws_target.refused_key_code(partial), 'InvalidClientTokenId')
 
     def test_the_read_failure_notice_goes_to_the_configured_recipient_without_aws_ids(self) -> None:
         settings = config.read_settings(self.settings)
@@ -2154,7 +2191,8 @@ class LedgerTests(CostFixture):
     def test_a_probe_read_counts_in_the_same_daily_limit(self) -> None:
         """List 947: the gate-setup probe read and the refresh reads share one daily count."""
         self.costs({'cost_explorer_lookback_days': '1', 'cost_explorer_watch_days': '1',
-                    'cost_explorer_interval_seconds': '60', 'paid_calls.cost_explorer.daily_limit': '2'})
+                    'cost_explorer_interval_seconds': '60', 'paid_calls.cost_explorer.daily_limit': '2',
+                    'cost_explorer_read_usd': '0.01'})
         start = self.start
         end = start + 86400
         self.inventory(start)
@@ -2165,10 +2203,26 @@ class LedgerTests(CostFixture):
         good = mock.Mock(return_value=(bill,))
         with mock.patch.object(ledger, 'send_read_limit_notice', return_value=True) as notice:
             _ = self.book.refresh_charges(self.settings, at, good)
-            self.assertTrue(self.book.count_cost_explorer_read(self.settings, at + 5))
-            self.assertFalse(self.book.count_cost_explorer_read(self.settings, at + 10))
+            probe = mock.Mock(return_value=())
+            self.book.probe_charges(self.settings, lambda: at + 5, probe)
+            with self.assertRaises(ledger.CostExplorerDailyLimit):
+                self.book.probe_charges(self.settings, lambda: at + 10, probe)
+        probe.assert_called_once_with(start, end, at + 5, Decimal('0.01'))
         notice.assert_called_once()
         self.assertEqual(self.book.read_snapshot().cost_explorer_reads, [at, at + 5])
+
+    def test_probe_makes_no_paid_read_when_the_count_write_fails(self) -> None:
+        at = self.start + 60
+        fetch = mock.Mock(return_value=())
+        with mock.patch.object(ledger, 'write_text_atomic', side_effect=OSError('disk full')) as save:
+            with self.assertRaisesRegex(OSError, 'disk full'):
+                self.book.probe_charges(self.settings, lambda: at, fetch)
+        save.assert_called_once()
+        fetch.assert_not_called()
+        self.assertFalse(self.book.path.exists())
+        self.book.probe_charges(self.settings, lambda: at + 1, fetch)
+        self.assertEqual(self.book.read_snapshot().cost_explorer_reads, [at + 1])
+        fetch.assert_called_once()
 
     def test_bill_settlement_requires_a_positive_whole_live_setting(self) -> None:
         key = 'cost_explorer_unchanged_reads'
