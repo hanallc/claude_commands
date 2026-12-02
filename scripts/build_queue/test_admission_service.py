@@ -11107,6 +11107,10 @@ class ServiceTests(unittest.TestCase):
             request = replace(request, sidecar=str(fixture.scope(request.owner)))
             granted = only_admitted(fixture.server.handle_request(request))
             fixture.scoped_peak(granted)
+            # The grant stages a source refusal clear for the alert thread. Its end changes the saved outbox,
+            # so let it end and save before the count; under load it can end inside the release.
+            _ = fixture.server.alerts.submit(lambda: None).result(timeout=3)
+            fixture.server.persist()
             fixture.fault.seen.clear()
             self.assertEqual(fixture.server.handle_request(wire.ReleaseRequest("release-saves", granted.reservation, 0)),
                              [wire.Ok()])
