@@ -1169,3 +1169,17 @@ Source: builds 22:59 EST Dec 1 (a linus flake order).
 
 **Gotchas:**
 - A bash `cp` to a path that another process can write at the same time is a race. Use a redirection, or copy to a private name and `mv`.
+
+### Phase 46 — List 643: base red: the AWS box drops an inherited RECORD_USED_READS  · status: done
+
+#### As-built
+Source: builds 00:52 and 00:55 EST Dec 2 (main c41a1ae367 base red).
+
+- Fault: on AWS, `test_candidate_accepts_the_affected_suite_mode` and `test_candidate_accepts_the_new_suite_mode_values` failed at test_gate_box.py:885 with received-record '1' != ''.
+- Cause: the first merge gate of a day records used reads (phase 24, 962cb8044c), so its box process sets `RECORD_USED_READS=1` in `os.environ`. Each test module inherits it. The box code under test only set the variable for a recording request and never removed it, so a test-affected request passed the inherited 1 to the stub.
+- Fix: `gate_box.py` removes `RECORD_USED_READS` when the request does not record. The request alone decides.
+- Proof: direct runs of both functions with the variable unset and set to 1; the failure reproduced on main with 1. The AWS run of the whole module on tip `testcut-recordenv` e5abac38e8 recorded used reads and passed.
+- Search: no other test depends on the real day state. The tests of `gate.used_reads_due`, `prompt_ledger.daily_due` and `postmaster._today_counts` set their own day.
+
+**Gotchas:**
+- A variable that the gate sets in its own process reaches every test module. Code that reads such a variable must also clear it when its own input says no.
