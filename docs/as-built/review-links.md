@@ -934,6 +934,10 @@ Only a Question filed through the dialog appears as a Response after an answer.
 The Response uses the Question's existing key, owner, exchanges and log.
 The Question stays in its native store during the complete exchange.
 Proposals show `<owner>/P<n>` and efficiencies show `<owner>/E<n>`, where the owner is the production's showrunner.
+Proposal filing stores the proposer's staff ID.
+Review resolves a legacy proposer name to a staff ID when exactly one live staff row has that name.
+Review keeps the stored reference when there is no match or more than one match.
+The recorded production still controls routing.
 The table columns are Id, Type, Owner, Item, State and Age.
 One row can open its card in place.
 `record_table.py` supplies the table styles, filters, sorting and open-row controls for Review and The List.
