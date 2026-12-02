@@ -508,7 +508,8 @@ subprocess.run(["git", "-C", {str(self.root / "main-fix-writer")!r}, "push", "or
 
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                 self.assertEqual(self.events("checkpoint-test"), [[]] if late_main else [])
-                self.assertEqual("batch: resume" in result.stdout, route != "fresh")
+                self.assertEqual("batch: resume" in result.stdout, route == "resumed after push")
+                self.assertEqual("batch: restart" in result.stdout, route == "resumed after gate")
                 self.assertEqual(conflict_tips, [self.git("rev-parse", "HEAD")])
                 conflict = "origin/main conflicts: src/beta.txt"
                 self.assertIn(f"push: held — {conflict}", result.stdout)
@@ -713,11 +714,13 @@ raise SystemExit(1)
                 if case == "committed merge":
                     self.assertEqual(len(interrupted_tips), 1)
                     self.assertEqual(abort_tips, [])
+                elif resumed_main_merge:
+                    # The rerun aborts the open merge, merges the rows again, and stops at the same conflict.
+                    self.assertIn("batch: restart", result.stdout)
+                    self.assertEqual(len(abort_tips), 2)
+                    self.assertEqual(abort_tips[:1], interrupted_tips)
                 else:
                     self.assertEqual(len(abort_tips), 1)
-                if resumed_main_merge:
-                    self.assertIn("batch: resume", result.stdout)
-                    self.assertEqual(abort_tips, interrupted_tips)
                 self.assert_rolled_back(start)
 
     def test_batch_cleans_autostash_at_the_rollback_start(self) -> None:
@@ -807,6 +810,16 @@ raise SystemExit(1)
     def batch_record(self) -> Path:
         return Path(self.git("rev-parse", "--path-format=absolute", "--git-path", "checkpoint-batches/production"))
 
+    def assert_restarted(self, result: subprocess.CompletedProcess[str], untested: str, checkpoints: list[str]) -> None:
+        """The rerun merged and tested every row again, because no test run ended green on the old tip."""
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(f"batch: restart — no test run ended green on {untested}", result.stdout)
+        self.assertNotIn("is already merged", result.stdout)
+        tip = self.git("rev-parse", "production", cwd=self.origin)
+        merges = self.git("rev-list", "--first-parent", "--merges", f"{tip}~{len(checkpoints)}..{tip}").splitlines()
+        self.assertEqual([self.git("rev-parse", f"{merge}^2") for merge in reversed(merges)], checkpoints)
+        self.assertFalse(self.batch_record().exists())
+
     def interrupt_batch(self, *lines: str) -> str:
         self.executable(self.bin / "checkpoint-test", STUB + "raise KeyboardInterrupt\n")
         with self.assertRaises(KeyboardInterrupt):
@@ -895,9 +908,7 @@ raise SystemExit(1)
         self.assertEqual(self.git("rev-parse", "HEAD^2"), commit)
 
         result = self.land_batch([line])
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("batch: resume — alpha phase 2 is already merged", result.stdout)
-        self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), unpublished)
+        self.assert_restarted(result, unpublished, [commit])
 
     def test_an_unresolvable_item_refuses_the_batch_before_any_merge(self) -> None:
         published = self.git("rev-parse", "HEAD")
@@ -968,12 +979,8 @@ raise SystemExit(1)
                 saved = self.batch_record().read_text(encoding="utf-8").splitlines()
 
                 result = self.land_batch(lines)
-                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertEqual(saved, [f"{first}\t{lines[0]}", f"{second}\t{lines[1]}", "in-flight\t-"])
-                for unit in ("alpha", "beta"):
-                    self.assertIn(f"batch: resume — {unit} phase 2 is already merged", result.stdout)
-                self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), unpublished)
-                self.assertFalse(self.batch_record().exists())
+                self.assert_restarted(result, unpublished, [first, second])
 
     def test_a_batch_record_unlink_error_warns_and_allows_promotion(self) -> None:
         self.promotions = str(self.promote)
@@ -1042,10 +1049,7 @@ raise SystemExit(1)
 
         equivalent = "  " + original.replace("alpha 2", "'alpha' 2", 1)
         same = self.land_batch([equivalent])
-        self.assertEqual(same.returncode, 0, same.stdout + same.stderr)
-        self.assertIn("batch: resume — alpha phase 2 is already merged", same.stdout)
-        self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), unpublished)
-        self.assertFalse(self.batch_record().exists())
+        self.assert_restarted(same, unpublished, [first])
 
     def assert_rolled_back(self, start: str) -> None:
         self.assertEqual(self.git("rev-parse", "HEAD"), start)
@@ -1302,11 +1306,74 @@ raise SystemExit(1)
         with patch.object(merge_checkpoint, "prepare_checkpoint", side_effect=stop):
             result = self.land_batch(rows)
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-        self.assertIn("batch: resume — alpha phase 2 is already merged", result.stdout)
+        self.assertIn("batch: restart — no test run ended green on", result.stdout)
         self.assertIn("batch: stopped — the batch run was stopped", result.stdout)
         self.assertIn("send alpha:", result.stdout)
         self.assertIn("send beta:", result.stdout)
         self.assert_rolled_back(start)
+
+    def interrupted_batch(self) -> tuple[str, str, str, list[str]]:
+        """Two rows whose batch stops after the merges, before any test run."""
+        self.promotions = str(self.promote)
+        self.production_doc()
+        start = self.git("rev-parse", "HEAD")
+        alpha = self.checkpoint("src/alpha.txt", "alpha change\n")
+        beta = self.beta_checkpoint("src/beta.txt", "beta change\n")
+        rows = [self.batch_line("alpha", "2", alpha), self.batch_line("beta", "2", beta)]
+        return start, alpha, beta, rows
+
+    def test_a_rerun_without_a_green_test_run_merges_and_tests_every_row_again(self) -> None:
+        start, alpha, beta, rows = self.interrupted_batch()
+        with (patch.object(merge_checkpoint, "prepare_checkpoint", side_effect=KeyboardInterrupt),
+              self.assertRaises(KeyboardInterrupt)):
+            _ = self.land_batch(rows)
+        untested = self.git("rev-parse", "HEAD")
+        self.assertEqual([self.git("rev-parse", "HEAD^1^2"), self.git("rev-parse", "HEAD^2")], [alpha, beta])
+        self.assertNotIn("green", self.batch_record().read_text())
+
+        with patch.object(merge_checkpoint, "run_batch_tests", wraps=merge_checkpoint.run_batch_tests) as tests:
+            result = self.land_batch(rows)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(f"batch: restart — no test run ended green on {untested}", result.stdout)
+        self.assertNotIn("is already merged", result.stdout)
+        self.assertEqual(tests.call_count, 1)
+        _ = self.assert_landed(start, [alpha, beta])
+
+    def test_a_rerun_after_a_green_test_run_publishes_the_tested_commit_without_tests(self) -> None:
+        start, _, _, rows = self.interrupted_batch()
+        with (patch.object(merge_checkpoint, "publish_checkpoint", side_effect=KeyboardInterrupt),
+              self.assertRaises(KeyboardInterrupt)):
+            _ = self.land_batch(rows)
+        green = self.git("rev-parse", "HEAD")
+        self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), start)
+        self.assertTrue(self.batch_record().read_text().endswith(f"in-flight\t-\ngreen\t{green}\n"))
+
+        with patch.object(merge_checkpoint, "run_batch_tests", wraps=merge_checkpoint.run_batch_tests) as tests:
+            result = self.land_batch(rows)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(f"batch: resume — a test run ended green on {green}; publishing that commit", result.stdout)
+        self.assertIn(f"test: ok — a batch test run ended green on {green}", result.stdout)
+        self.assertEqual(tests.call_count, 0)
+        self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), green)
+        self.assertEqual(self.git("rev-parse", "main", cwd=self.origin), green)
+
+    def test_a_green_record_for_another_commit_never_publishes_and_keeps_an_operator_commit(self) -> None:
+        start, _, _, rows = self.interrupted_batch()
+        with (patch.object(merge_checkpoint, "publish_checkpoint", side_effect=KeyboardInterrupt),
+              self.assertRaises(KeyboardInterrupt)):
+            _ = self.land_batch(rows)
+        _ = self.git("commit", "--allow-empty", "-m", "operator commit after the green run")
+        moved = self.git("rev-parse", "HEAD")
+
+        with patch.object(merge_checkpoint, "run_batch_tests", wraps=merge_checkpoint.run_batch_tests) as tests:
+            result = self.land_batch(rows)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn(f"batch: held — could not start the batch again: {moved}", result.stdout)
+        self.assertIn("send alpha:", result.stdout)
+        self.assertIn("send beta:", result.stdout)
+        self.assertEqual(tests.call_count, 0)
+        self.assertEqual(self.git("rev-parse", "HEAD"), moved)
+        self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), start)
 
     def test_survivor_with_dropped_ancestor_keeps_todays_stop(self) -> None:
         start, alpha, beta, rows = self.prepare_row_drop(dependent=True)
@@ -1332,7 +1399,7 @@ raise SystemExit(1)
         self.assertEqual(result.stdout.count("send alpha:"), 1)
         self.assertEqual(result.stdout.count("send beta:"), 1)
 
-    def test_interrupted_red_batch_stops_and_retries_all_rows(self) -> None:
+    def test_an_interrupted_red_batch_merges_and_tests_all_rows_again(self) -> None:
         for survivors, beta_first in ((False, False), (True, False), (True, True)):
             with self.subTest(survivors=survivors, beta_first=beta_first):
                 shutil.rmtree(self.root)
@@ -1343,7 +1410,6 @@ raise SystemExit(1)
                     rows.reverse()
                 runs: list[RowDropRun] = []
                 gate = self.row_drop_gate(runs)
-                resend_gate = self.row_drop_gate(runs, survivor_red=survivors, resumed=survivors)
 
                 def interrupt(command: list[str], folder: Path, *, merge_head: str = "",
                               raise_start_errors: bool = False) -> subprocess.CompletedProcess[str]:
@@ -1363,21 +1429,15 @@ raise SystemExit(1)
                         expected = [beta, alpha] if beta_first else [alpha, beta]
                         self.assertEqual([line.split("\t", 1)[0] for line in recorded], [*expected, "in-flight"])
                     self.assertNotIn("\ndrop\t", record.read_text())
+                    self.assertNotIn("\ngreen\t", record.read_text())
                     self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), start)
-                    runs.clear()
-                    with self.mock_row_drop_gate(resend_gate):
-                        retry = self.land_batch(rows)
-                    self.assertEqual(retry.returncode, 1, retry.stdout + retry.stderr)
-                    if survivors:
-                        self.assertIn("batch: resume — beta phase 2 is already merged", retry.stdout)
-                    self.assertNotIn("batch: dropped", retry.stdout)
-                    self.assertIn("send alpha:", retry.stdout)
-                    self.assertIn("send beta:", retry.stdout)
-                    self.assertEqual(runs, [RowDropRun(False, not survivors, True, False)])
-                    self.assert_rolled_back(start)
+                    untested = self.git("rev-parse", "HEAD")
                     runs.clear()
                     retry = self.land_batch(rows)
                 self.assertEqual(retry.returncode, 0, retry.stdout + retry.stderr)
+                self.assertIn(f"batch: restart — no test run ended green on {untested}", retry.stdout)
+                self.assertNotIn("is already merged", retry.stdout)
+                self.assertIn("batch: dropped — alpha phase 2", retry.stdout)
                 self.assertEqual(runs[0], RowDropRun(False, True, True, False))
                 self.assertEqual(runs[-1], RowDropRun(False, False, True, False))
                 self.assertEqual(sum(run.probe for run in runs), 4)
@@ -1488,7 +1548,7 @@ raise SystemExit(1)
         self.assertEqual(next_item.returncode, 0, next_item.stdout + next_item.stderr)
         _ = self.assert_landed(start, [beta])
 
-    def test_resumed_batch_returns_both_rows_after_one_red_test(self) -> None:
+    def test_restarted_batch_returns_both_rows_after_one_red_test(self) -> None:
         self.promotions = str(self.promote)
         self.production_doc()
         start = self.git("rev-parse", "HEAD")
@@ -1506,7 +1566,7 @@ raise SystemExit(1)
 
         result = self.land_batch(rows)
 
-        self.assertIn("batch: resume — alpha phase 2 is already merged", result.stdout)
+        self.assertIn("batch: restart — no test run ended green on", result.stdout)
         self.assert_red_batch(result, alpha, beta)
         self.assert_rolled_back(start)
         next_item = self.land_batch([self.batch_line("beta", "2", beta)])
@@ -1602,7 +1662,7 @@ subprocess.run(["git", "-C", {str(self.checkout)!r}, "switch", *{switch.split()!
                 self.assertEqual(result.returncode, 77, result.stdout + result.stderr)
 
     def test_batch_stop_keeps_the_gate_failure_and_notifies_pending_rows(self) -> None:
-        cases = ("invalid result log", "unrelated later row", "completed later row", "reset fails", "later merge parent")
+        cases = ("invalid result log", "completed later row", "reset fails", "later merge parent")
         for case in self.batch_cases(cases):
             with self.subTest(case=case):
                 self.promotions = str(self.promote)
@@ -1623,24 +1683,6 @@ subprocess.run(["git", "-C", {str(self.checkout)!r}, "switch", *{switch.split()!
                 if case == "invalid result log":
                     results.parent.mkdir(parents=True)
                     _ = results.write_bytes(b"\xff\n")
-                elif case == "unrelated later row":
-                    unrelated = self.git("commit-tree", "HEAD^{tree}", "-m", "Unrelated checkpoint", cwd=self.other)
-                    _ = self.git("push", "origin", f"{unrelated}:refs/heads/unrelated", cwd=self.other)
-                    rows.insert(1, self.batch_line("beta", "1", unrelated))
-                    expected.insert(1, "send beta")
-                    merge_checkpoint_row = merge_checkpoint.merge_checked_checkpoint
-
-                    def interrupt_after_alpha(
-                        request: merge_checkpoint.MergeRequest, *, batch_checkout: merge_checkpoint.ResetBatchCheckout,
-                    ) -> merge_checkpoint.CheckedCheckpointMerge:
-                        if request.commit != alpha:
-                            raise KeyboardInterrupt
-                        return merge_checkpoint_row(request, batch_checkout=batch_checkout)
-
-                    with (patch.object(merge_checkpoint, "merge_checked_checkpoint", interrupt_after_alpha),
-                          self.assertRaises(KeyboardInterrupt)):
-                        _ = self.land_batch(rows)
-                    self.assertEqual(self.git("rev-parse", "HEAD^2"), alpha)
                 elif case == "completed later row":
                     with (patch.object(merge_checkpoint, "finish_checkpoint", side_effect=KeyboardInterrupt),
                           self.assertRaises(KeyboardInterrupt)):
@@ -1679,9 +1721,6 @@ subprocess.run(["git", "-C", {str(self.checkout)!r}, "switch", *{switch.split()!
                     self.assertEqual(results.read_bytes(), b"\xff\n")
                     self.assertEqual(result.stdout.count("land result: not recorded"), 2)
                     self.assertLess(result.stdout.index(notices[-1]), result.stdout.index("land result: not recorded"))
-                elif case == "unrelated later row":
-                    self.assertIn("changed paths unknown", notices[1])
-                    self.assertIn("this row's tests include no reported red step", notices[2])
                 elif case == "completed later row":
                     with patch.dict("os.environ", self.env):
                         self.assertEqual(land_runs.last_results()[beta], beta_result)
@@ -1769,36 +1808,36 @@ raise SystemExit(1)
                     self.assertEqual(self.git("show", "-s", "--format=%s", "HEAD"), "Operator commit")
                     self.assertEqual(self.git("rev-parse", "HEAD^"), tested_tip)
 
-    def test_resumed_red_gate_preserves_an_operator_merge_of_a_pending_row(self) -> None:
+    def test_a_restart_keeps_an_operator_merge_of_a_pending_row_open(self) -> None:
         start = self.git("rev-parse", "HEAD")
         _ = self.checkpoint("src/alpha.txt", "alpha first change\n", push=False)
         alpha = self.checkpoint("src/beta.txt", "alpha second change\n")
         _ = self.beta_checkpoint("src/alpha.txt", "beta first change\n")
         beta = self.beta_checkpoint("src/beta.txt", "beta second change\n")
         rows = [self.batch_line("alpha", "2", alpha), self.batch_line("beta", "2", beta)]
-        resumed_tip = self.interrupt_batch_before_row(rows, beta)
+        untested = self.interrupt_batch_before_row(rows, beta)
         self.assertEqual(self.git("rev-parse", "HEAD^2"), alpha)
-        self.assertTrue(self.batch_record().read_text().endswith("in-flight\t-\n"))
-        saved_index = self.merge_as_operator_during_gate(beta, "src/alpha.txt")
+        conflict = subprocess.run(["git", "merge", "--no-ff", "--no-commit", beta], cwd=self.checkout, env=self.env,
+                                  capture_output=True, text=True, check=False, timeout=TEST_HANG_GUARD_SECS)
+        self.assertEqual(conflict.returncode, 1, conflict.stdout + conflict.stderr)
+        self.write(self.checkout, "src/alpha.txt", "operator resolution\n")
+        _ = self.git("add", "src/alpha.txt")
+        saved_index = (self.checkout / ".git/index").read_bytes()
 
         result = self.land_batch(rows)
 
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-        self.assertIn("batch: resume — alpha phase 2 is already merged", result.stdout)
-        before, _, warning = result.stdout.partition("rollback failed:")
-        notices = [line for line in before.splitlines() if line.startswith("send ")]
+        self.assertIn(f"batch: held — could not start the batch again: the batch left the operator merge open: {beta}",
+                      result.stdout)
+        notices = [line for line in result.stdout.splitlines() if line.startswith("send ")]
         self.assertEqual([line.split(":", 1)[0] for line in notices], ["send alpha", "send beta"])
-        for notice in notices:
-            self.assertIn("repair merge test 1", notice)
-        self.assertIn(f"the batch left the operator merge open: {beta}", warning)
-        self.assertEqual(self.git("rev-parse", "HEAD"), resumed_tip)
+        self.assertEqual(self.git("rev-parse", "HEAD"), untested)
         self.assertEqual(self.git("rev-parse", "MERGE_HEAD"), beta)
-        self.assertEqual((self.checkout / ".git/index").read_bytes(), saved_index.read_bytes())
+        self.assertEqual((self.checkout / ".git/index").read_bytes(), saved_index)
         self.assertEqual(self.git("show", ":src/alpha.txt"), "operator resolution")
-        self.assertTrue(self.git("ls-files", "--unmerged", "--", "src/beta.txt"))
         self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), start)
 
-    def test_resumed_batch_captures_pending_attribution_before_the_gate(self) -> None:
+    def test_restarted_batch_captures_row_attribution_before_the_gate(self) -> None:
         start = self.git("rev-parse", "HEAD")
         manifest = "crates/alpha-proof/Cargo.toml"
         alpha = self.checkpoint(manifest, '[package]\nname = "alpha-proof"\n')
@@ -1808,7 +1847,6 @@ raise SystemExit(1)
                 self.batch_line("alpha", "3", later)]
         _ = self.interrupt_batch_before_row(rows, beta)
         self.assertEqual(self.git("rev-parse", "HEAD^2"), alpha)
-        self.write(self.checkout, "crates/damaged/Cargo.toml", "[package]\n")
         self.executable(self.bin / "verify.sh", STUB + f'''
 Path({str(self.checkout / manifest)!r}).write_text("[package]\\n")
 raise SystemExit(1)
@@ -1821,7 +1859,8 @@ raise SystemExit(1)
         notices = [line for line in result.stdout.splitlines() if line.startswith("send ")]
         self.assertEqual([line.split(":", 1)[0] for line in notices], ["send alpha", "send beta", "send alpha"])
         self.assertIn(f"phase 2 ({alpha[:12]}): this row's tests include a red step", notices[0])
-        self.assertIn(f"phase 2 ({beta[:12]}): changed paths unknown: 'name'", notices[1])
+        self.assertIn("batch: restart — no test run ended green on", result.stdout)
+        self.assertIn(f"phase 2 ({beta[:12]}): this row's tests include no reported red step", notices[1])
         self.assertIn(f"phase 3 ({later[:12]}): this row's tests include no reported red step", notices[2])
         self.assertIn("rollback failed:", result.stdout)
         self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), start)

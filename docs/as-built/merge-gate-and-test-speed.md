@@ -1200,6 +1200,12 @@ A batch can contain one item.
    If the record is missing or differs, refuse the batch and tell the requester how to start again.
    Remove the record after publication or when the batch ends without unpushed merges.
    If record removal fails, report a warning and continue.
+   When a batch test run ends green, write `green\t<tested commit>` to the record before the push.
+   A new merge in the batch removes that line.
+   Keep the unpushed merges only when the green line names the checkout `HEAD` and no batch merge is open.
+   Then skip the tests and publish that tested commit, unless main moved and the gate tests the new tip.
+   Otherwise reset the checkout to the tip before the first unpushed batch merge, and merge and test those rows again.
+   A failed reset stops every row and names the cause.
    Resume each item that the merge branch already contains through the single command's route, in file order.
 3. Retain the starting tip and whether a merge is unfinished.
 4. Check each remaining item and make its own merge commit.
@@ -1207,7 +1213,7 @@ A batch can contain one item.
 6. Use one `tested_main_push` hold, one push, and one local promotion.
 7. Complete each item's branch cleanup, receipt, review record, scratch cleanup, and director result.
 
-A resumed item tests an unpushed merge or resumes promotion of a pushed merge.
+A resumed item publishes a green unpushed merge or resumes promotion of a pushed merge.
 A stop during test preparation, a red test, or a main conflict returns every pending item in the resumed batch.
 A published merge with a promotion marker keeps its completed result.
 For other stops, the existing resume rules apply.

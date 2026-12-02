@@ -246,7 +246,9 @@ raise SystemExit(1)
                     self.executable(self.bin / "git", merge_wrapper.replace("__ON_MERGE__", ": > " + shlex.quote(str(merged_marker))))
                 result = invoke_checkpoint(args, self.env, self.checkout, self.root)
                 if partial:
-                    self.assertFalse(merged_marker.exists())
+                    # No test run ended green on the interrupted tip, so the rerun merges alpha again.
+                    self.assertTrue(merged_marker.exists())
+                    self.assertIn("batch: restart — no test run ended green on", result.stdout)
                 push_log = self.state / f"merge_{alpha[:7]}_push.log"
                 if published:
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -258,13 +260,15 @@ raise SystemExit(1)
                     self.assertIn(f"error: invalid TOML — log {push_log}", result.stdout)
                     notices = [line for line in result.stdout.splitlines() if line.startswith("send ")]
                     if beta_already_published:
+                        # The restart leaves the published beta merge; it resumes before alpha merges again.
                         self.assertEqual(notices, [
+                            f"send beta: phase 2 merged and pushed as {start}; continue with the next step",
                             f"send alpha: repair the push failure in {path} and send a new checkpoint",
                         ])
                         with patch.dict("os.environ", self.env):
                             beta_land = land_runs.last_results()[beta]
                         self.assertTrue(results_before[beta]["landed"])
-                        self.assertEqual(beta_land, results_before[beta])
+                        self.assertEqual({**beta_land, "time": ""}, {**results_before[beta], "time": ""})
                         self.assertFalse(batch_record.exists())
                         self.assertEqual(self.git("rev-parse", "HEAD"), start)
                     elif partial:

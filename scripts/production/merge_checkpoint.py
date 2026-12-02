@@ -2176,6 +2176,9 @@ def run(request: MergeRequest, *, push_scope: StandaloneCheckpointPush | Resumed
 
         if request.bump:
             checkpoint_gate.report("test", "ok", "user bump: the gate runs on the pushed tip in the background")
+        elif (isinstance(pushed, NotYetPushed) and isinstance(batch_checkout, ResetBatchCheckout)
+              and batch_checkout.record.green_tip == test_tip):
+            checkpoint_gate.report("test", "ok", f"a batch test run ended green on {test_tip}")
         elif isinstance(pushed, NotYetPushed):
             retest(paths, test_tip)
         promotion_done = production_checkpoint_step_record(request.production, merge_head, "promotion")
@@ -2191,6 +2194,8 @@ def run(request: MergeRequest, *, push_scope: StandaloneCheckpointPush | Resumed
                     with tested_main_push(request.production, published_tip, retest, rollback_tip,
                                           follow_main=not isinstance(pushed, PushedTip) or not promotion_done.exists(),
                                           checkout_tip=test_tip, batch_checkout=batch_checkout) as tested_tip:
+                        if isinstance(batch_checkout, ResetBatchCheckout):
+                            batch_checkout.record.store_green(tested_tip)
                         batch_checkout = KEEP_BATCH_CHECKOUT
                         if isinstance(pushed, PushedTip):
                             tip = pushed.tip
@@ -2288,14 +2293,23 @@ class BatchResumeRecord:
     retirement_attempted: bool = False
     resuming: bool = False
     awaiting_survivor_result: bool = False
+    green_tip: str = ""
 
     def checkpoint_rows(self) -> str:
         return "".join(f"{item.commit}\t{item.batch_argument_line}\n" for item in self.checkpoints)
 
     def store_merge_state(self, state: NoBatchMerge | InFlightBatchMerge) -> None:
+        """Save the merge state. A new merge state ends the green result of an earlier test run."""
         target = state.target if isinstance(state, InFlightBatchMerge) else "-"
         write_text_atomic(self.path, self.checkpoint_rows() + f"in-flight\t{target}\n")
         self.merge_state = state
+        self.green_tip = ""
+
+    def store_green(self, tip: str) -> None:
+        """Save the commit that a batch test run ended green on."""
+        write_text_atomic(self.path, self.checkpoint_rows() + f"in-flight\t-\ngreen\t{tip}\n")
+        self.merge_state = NO_BATCH_MERGE
+        self.green_tip = tip
 
     def retire(self) -> None:
         self.retirement_attempted = True
@@ -2660,6 +2674,7 @@ def run_batch_attempt(requests: tuple[MergeRequest, ...], log: Path,
             try:
                 with tested_main_push(shared.production, test_tip, retest, start_tip,
                                       batch_checkout=batch_checkout) as tested_tip:
+                    batch_checkout.record.store_green(tested_tip)
                     with push_rollback(shared.production, start_tip, expected_tip=tested_tip):
                         publication_started = True
                         tip = publish_checkpoint(shared, log.parent, tested_tip)
@@ -2886,8 +2901,9 @@ def batch_resume_record(requests: tuple[MergeRequest, ...], upstream: str) -> Ge
     except (FileNotFoundError, UnicodeError):
         saved = ""
     suffix = saved[len(rows):]
-    target = suffix.removeprefix("in-flight\t").removesuffix("\n")
-    has_merge_field = suffix == f"in-flight\t{target}\n" and (
+    green = re.fullmatch(r"in-flight\t-\ngreen\t([0-9a-f]{40}|[0-9a-f]{64})\n", suffix)
+    target = "-" if green else suffix.removeprefix("in-flight\t").removesuffix("\n")
+    has_merge_field = green is not None or suffix == f"in-flight\t{target}\n" and (
         target == "-" or MERGE_TARGET_ID.fullmatch(target) is not None)
     legacy = all(entry.startswith("main\t") and MERGE_TARGET_ID.fullmatch(entry[5:]) for entry in suffix.splitlines())
     record_matches = saved.startswith(rows) and (has_merge_field or legacy)
@@ -2896,6 +2912,8 @@ def batch_resume_record(requests: tuple[MergeRequest, ...], upstream: str) -> Ge
                       + "reset the merge branch to its pushed tip, then start a fresh batch")
     if record_matches:
         record.resuming = True
+        if green:
+            record.green_tip = green[1]
         if legacy:
             record.merge_state = LegacyBatchMerge()
         elif target != "-":
@@ -2935,10 +2953,50 @@ def run_batch(requests: tuple[MergeRequest, ...]) -> int:
 
 def run_recorded_batch(resume_record: BatchResumeRecord) -> int:
     """Resume merged rows and run the remaining batch once."""
+    if resume_record.unpublished_checkpoints:
+        try:
+            restart_untested_batch(resume_record)
+        except (checkpoint_gate.Stop, OSError, ValueError) as error:
+            stop = checkpoint_gate.Stop("batch", "held", f"could not start the batch again: {error}",
+                                        "the showrunner will inspect the merge branch")
+            return finish_batch_stop(stop, batch_stop_notices(resume_record.checkpoints, stop))
     requests, resumed = resume_merged_items(resume_record)
     if not requests:
         return resumed
     return run_pending_batch(requests, resume_record) or resumed
+
+
+def restart_untested_batch(record: BatchResumeRecord) -> None:
+    """Undo the unpushed batch merges unless a batch test run ended green on the checkout tip.
+
+    The next run then merges and tests every unpushed row again from the tip before the batch.
+    """
+    production = record.checkpoints[0].production
+    checkout = production.checkout
+    head = good(git(checkout, "rev-parse", "HEAD"), "merge")
+    if record.green_tip == head and isinstance(record.merge_state, NoBatchMerge):
+        checkpoint_gate.report("batch", "resume", f"a test run ended green on {head}; publishing that commit")
+        return
+    start_tip = good(git(checkout, "rev-parse", f"{merged_checkpoint(record.unpublished_checkpoints[0])}^1"), "merge")
+    rows = {row.commit for row in record.checkpoints}
+    for line in good(git(checkout, "rev-list", "--first-parent", "--parents", f"{start_tip}..HEAD"), "merge").splitlines():
+        commit, *parents = line.split()
+        if len(parents) != 2 or parents[1] not in rows and git(
+                checkout, "merge-base", "--is-ancestor", parents[1], "refs/remotes/origin/main").returncode:
+            raise checkpoint_gate.Stop("batch", "held", f"{commit} after {start_tip} is not a batch or main merge",
+                                       "the showrunner will inspect the merge branch")
+    published_tip = good(git(checkout, "rev-parse", f"refs/remotes/origin/{production.merge_branch}"), "merge")
+    warnings: list[str] = []
+    try:
+        reset_batch(ResetBatchCheckout(production, start_tip, head, published_tip, record), warnings)
+    finally:
+        for warning in warnings:
+            checkpoint_gate.report("batch", "warning", warning)
+    record.store_merge_state(NO_BATCH_MERGE)
+    record.unpublished_checkpoints = ()
+    record.resuming = False
+    checkpoint_gate.report("batch", "restart", f"no test run ended green on {head}; "
+                           + f"merging and testing the batch again from {start_tip}")
 
 
 def drop_batch_row(red: BatchRed) -> int:

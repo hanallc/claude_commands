@@ -380,6 +380,8 @@ Sync refuses incoming paths that overlap the live document, LOG, or notes.
      A command that cannot start on the base, and a main conflict, also leave the red with the unit.
      A resumed merge whose restored tip already holds the checkpoint runs no base check.
      A batch stops at its first red test step and returns every row with the failed step and the row's test selection.
+     A batch rerun publishes the merge tip only when the batch record names a green test run on that exact tip.
+     Otherwise, it resets to the tip before the batch, then merges and tests every row again.
   9. *push and promote*: `tested_main_push` acquires `main_push_lock` and fetches main after tests.
      It publishes only when the tested tip contains main.
      Otherwise, it keeps the lock, merges main, retests the new paths, and tries again.
