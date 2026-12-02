@@ -2572,6 +2572,35 @@ class LedgerTests(CostFixture):
         self.assertIsInstance(self.guard(now), ledger.SpendingRefused)
         self.assertEqual(len(self.notices), 1)
 
+    def test_interrupted_first_notice_keeps_its_owner_and_retries_after_midnight(self) -> None:
+        midnight = instant("2026-01-16T00:00:00+00:00")
+        self.text_setting("accounting_zone", "UTC")
+        settings = config.read_settings(self.settings)
+        event = ledger.LimitEvent("daily:2026-01-15", midnight - 1, "daily", Decimal(20), Decimal(20),
+                                  settings.notification_recipient, settings.notification_timeout_s)
+        self.assertTrue(self.book.save_limit_events((event,)))
+
+        interrupt = mock.Mock(side_effect=KeyboardInterrupt)
+        with self.assertRaises(KeyboardInterrupt):
+            self.book.deliver_limit_notices(self.settings, midnight - 1, interrupt)
+
+        interrupt.assert_called_once()
+        book = ledger.CostLedger(self.state)
+        interrupted, = book.read_snapshot().events
+        self.assertIs(interrupted.delivery, ledger.DeliveryState.PENDING)
+        self.assertIsInstance(interrupted.owner, ledger.DeliveryOwner)
+        self.assertGreaterEqual(interrupted.retry_after, midnight)
+
+        notify = mock.Mock(return_value=True)
+        book.deliver_limit_notices(self.settings, interrupted.retry_after, notify)
+
+        notify.assert_called_once()
+        sent = cast(ledger.LimitEvent, notify.call_args.args[0])
+        self.assertEqual(sent.event_id, event.event_id)
+        delivered, = book.read_snapshot().events
+        self.assertIs(delivered.delivery, ledger.DeliveryState.DELIVERED)
+        self.assertIsInstance(delivered.owner, ledger.DeliveryUnowned)
+
     def test_guard_retries_delivery_after_visible_unconfirmed_publication(self) -> None:
         now = self.reach_limit()
         def unconfirmed(path: Path, text: str) -> None:

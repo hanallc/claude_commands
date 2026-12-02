@@ -3776,11 +3776,18 @@ class CostLedger:
     def _deliver_notice(self, event_id: str, settings_path: Path, clock: Callable[[], float],
                         notify: Callable[[LimitEvent], bool]) -> None:
         owner = DeliveryOwner(uuid4().hex)
+
+        def save_if_owned(state: LedgerEvidence, event: LimitEvent) -> None:
+            for index, saved in enumerate(state.events):
+                if saved.event_id == event_id and saved.owner == owner:
+                    state.events[index] = event
+                    self._save(state)
+                    return
+
         for _ in range(3):
             configuration = conf.read(settings_path, load=conf.read_bytes)
             settings = read_settings(configuration)
-            claimed_from: LimitEvent | None = None
-            delivery: DeliveryState | None = None
+            restore: LimitEvent | None = None
             try:
                 with self._locked() as state:
                     index = next(index for index, event in enumerate(state.events) if event.event_id == event_id)
@@ -3801,39 +3808,33 @@ class CostLedger:
                     # Older readers require a whole-second retry deadline.
                     attempt = replace(event, retry_after=ceil(attempt_at + settings.notification_retry_s), owner=owner)
                     state.events[index] = attempt
-                    claimed_from = event
+                    restore = event
                     self._save(state)
                     if configuration.stamp != conf.file_stamp(configuration.source):
                         continue
                     if not needs_send and event.period_has_ended(clock(), settings.accounting_zone):
-                        delivery = DeliveryState.EXPIRED
+                        restore = replace(attempt, owner=DeliveryUnowned(), delivery=DeliveryState.EXPIRED)
                         return
-                notice = replace(attempt, recipient=settings.notification_recipient,
-                                 timeout_s=settings.notification_timeout_s)
-                delivery = DeliveryState.PENDING
-                try:
-                    if notify(notice):
-                        delivery = DeliveryState.DELIVERED
-                except Exception:
-                    pass
-                return
+                    restore = None
             finally:
-                if claimed_from is not None:
+                if restore is not None:
                     with self._locked() as state:
-                        for index, saved in enumerate(state.events):
-                            if saved.event_id != event_id or saved.owner != owner:
-                                continue
-                            if delivery is None:
-                                # Restore the saved retry state when the pass makes no delivery decision.
-                                state.events[index] = claimed_from
-                            else:
-                                if (delivery is DeliveryState.PENDING
-                                        and configuration.stamp == conf.file_stamp(configuration.source)
-                                        and saved.period_has_ended(clock(), settings.accounting_zone)):
-                                    delivery = DeliveryState.EXPIRED
-                                state.events[index] = replace(saved, owner=DeliveryUnowned(), delivery=delivery)
-                            self._save(state)
-                            break
+                        save_if_owned(state, restore)
+
+            notice = replace(attempt, recipient=settings.notification_recipient,
+                             timeout_s=settings.notification_timeout_s)
+            try:
+                sent = notify(notice)
+            except Exception:
+                sent = False
+            with self._locked() as state:
+                delivery = DeliveryState.DELIVERED if sent else DeliveryState.PENDING
+                if (delivery is DeliveryState.PENDING
+                        and configuration.stamp == conf.file_stamp(configuration.source)
+                        and attempt.period_has_ended(clock(), settings.accounting_zone)):
+                    delivery = DeliveryState.EXPIRED
+                save_if_owned(state, replace(attempt, owner=DeliveryUnowned(), delivery=delivery))
+            return
 
     def guard(self, settings_path: Path, purpose: SpendingPurpose, now: float,
               notify: Callable[[LimitEvent], bool] = send_limit_event, *,
