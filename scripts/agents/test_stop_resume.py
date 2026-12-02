@@ -41,8 +41,8 @@ from scripts.accounts import accounts, moves, role_map, worker_names
 from scripts.accounts.move_test_support import write_claude_move_credentials
 from scripts.whoami import account, agent_accounts, quota_state, usage_store
 from scripts.whoami.account_test_support import write_codex_auth
-from scripts.agents import (member_account, producer_creation, producer_transfer, restart, restart_support, shutdown_record,
-                            stop_resume, stop_results)
+from scripts.agents import (code_mode, member_account, producer_creation, producer_transfer, restart,
+                            restart_support, shutdown_record, stop_resume, stop_results)
 from scripts.lib import (agent_program, atomic_file, autocompact, conf, limit_stops, lock_holder, models_registry, operation_deadline,
                          process_start, process_stop, unit_runs)
 from scripts.lib.conf_fixture import write_session_retries_fixture
@@ -5657,6 +5657,43 @@ class StopResumeTests(unittest.TestCase):
         self.assertIn("Continue where you stopped", opening.text)
         self.assertEqual(self.client.closed, [])
         self.assertEqual(self.client.started, [])
+
+    def test_resume_uses_code_mode_from_the_transcript_and_prepares_the_account(self) -> None:
+        account_home = self.root / ".claude3"
+        transcript = account_home / "projects" / "fixture" / f"{self.entry['session_id']}.jsonl"
+        _ = transcript.write_text('{"type":"repl-mode","replMode":true}\n', encoding="utf-8")
+        settings = account_home / ".claude.json"
+        original = cast(dict[str, object], json.loads(settings.read_text(encoding="utf-8")))
+
+        result = stop_resume.resume("alpha", why="maintenance")
+
+        self.assertEqual(result, stop_resume.ClaudeUp(self.entry["session_id"], "w1:p2", "claude3"))
+        self.start.assert_called_once()
+        command = self._typed(cast(tuple[str, ...], self.start.call_args.args))
+        self.assertIn(f"{code_mode.CODE_MODE_ENV}=1", command)
+        self.assertEqual(command[command.index("-n") + 1], "alpha")
+        self.assertNotIn("--remote-control", command)
+        self.assertEqual(json.loads(settings.read_text(encoding="utf-8")),
+                         {**original, "codeModeCaveatsAcceptedV1": True,
+                          "codeModeAutoModeCaveatAcceptedV1": True})
+
+    def test_resume_in_normal_mode_clears_the_key_and_keeps_remote_control(self) -> None:
+        account_home = self.root / ".claude3"
+        transcript = account_home / "projects" / "fixture" / f"{self.entry['session_id']}.jsonl"
+        _ = transcript.write_text('{"type":"repl-mode","replMode":false}\n', encoding="utf-8")
+        settings = account_home / ".claude.json"
+        original = cast(object, json.loads(settings.read_text(encoding="utf-8")))
+
+        with patch.dict(os.environ, {code_mode.CODE_MODE_ENV: "1"}):
+            result = stop_resume.resume("alpha", why="maintenance")
+
+        self.assertEqual(result, stop_resume.ClaudeUp(self.entry["session_id"], "w1:p2", "claude3"))
+        self.start.assert_called_once()
+        command = self._typed(cast(tuple[str, ...], self.start.call_args.args))
+        self.assertEqual(command[command.index(code_mode.CODE_MODE_ENV) - 1], "-u")
+        self.assertFalse(any(part.startswith(f"{code_mode.CODE_MODE_ENV}=") for part in command))
+        self.assertEqual(command[command.index("--remote-control") + 1], "alpha")
+        self.assertEqual(json.loads(settings.read_text(encoding="utf-8")), original)
 
     def test_resume_standalone_claude_preserves_its_implicit_home(self) -> None:
         home = self.root / "source-home"
