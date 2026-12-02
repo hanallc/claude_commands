@@ -342,7 +342,8 @@ class MigrateGateWordsTests(unittest.TestCase):
         self.assertEqual(unexpected.read_text(), "outside the store")
 
     def test_live_write_uses_only_the_aws_launch_lock(self) -> None:
-        case = StateCopy(self.enterContext(test_run_folder()).resolve())
+        fixture_home = self.enterContext(test_run_folder()).resolve()
+        case = StateCopy(fixture_home / ".local" / "state")
         launches = case.save(case.aws / migration.AWS_LAUNCH_LOG, '{"mode":"merge-gate"}\n')
         retired = case.save(
             launches.with_name(f".{launches.name}{migration.STAGING_SUFFIX}"), "partial launch log")
@@ -353,6 +354,7 @@ class MigrateGateWordsTests(unittest.TestCase):
         )
         before = {path: path.read_bytes() for path in other_paths}
         with (mock.patch.object(migration, "LIVE_ROOT", case.root),
+              mock.patch.dict(os.environ, {"HOME": str(fixture_home), "BUILD_TARGETS_STATE_DIR": ""}),
               mock.patch.object(migration, "retained_gate_folders", return_value=set()),
               case.save(case.aws / "cost-ledger.lock", "").open("rb") as cost_lock,
               case.save(case.admission / "lock", "").open("rb") as admission_lock):
@@ -374,3 +376,27 @@ class MigrateGateWordsTests(unittest.TestCase):
         self.assertEqual(cast(object, json.loads(launches.read_bytes())), {"mode": "gate"})
         self.assertEqual({path: path.read_bytes() for path in other_paths}, before)
         self.assertFalse(retired.exists())
+
+    def test_live_preview_and_write_use_the_configured_aws_directory(self) -> None:
+        fixture_home = self.enterContext(test_run_folder()).resolve()
+        live = StateCopy(fixture_home / ".local" / "state")
+        live.root.mkdir(parents=True)
+        configured = fixture_home / "configured-targets"
+        journal = configured / "aws" / migration.AWS_LAUNCH_LOG
+        old_row = '{"mode":"merge-gate"}\n'
+        _ = live.save(journal, old_row)
+        copied = StateCopy(fixture_home / "copy")
+        copied_journal = copied.save(copied.aws / migration.AWS_LAUNCH_LOG, old_row)
+
+        with (mock.patch.object(migration, "LIVE_ROOT", live.root),
+              mock.patch.dict(os.environ, {"HOME": str(fixture_home), "BUILD_TARGETS_STATE_DIR": str(configured)}),
+              mock.patch.object(migration, "retained_gate_folders", return_value=set())):
+            self.assertIn("AWS launch log: found 1 records", self.run_migration(live, "--dry-run"))
+            self.assertEqual(journal.read_text(), old_row)
+            self.assertEqual(self.run_migration(live), "AWS launch log: rewrote 1 records\n")
+            self.assertIn("AWS launch log: found 0 records", self.run_migration(live, "--dry-run"))
+            self.assertIn("AWS launch log: would rewrite 1 records", self.run_migration(copied, "--dry-run"))
+
+        self.assertEqual(cast(object, json.loads(journal.read_bytes())), {"mode": "gate"})
+        self.assertEqual(copied_journal.read_text(), old_row)
+        self.assertFalse((live.root / "build-targets").exists())

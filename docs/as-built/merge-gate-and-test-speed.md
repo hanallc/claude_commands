@@ -1680,22 +1680,30 @@ Buildlog appenders compare the locked inode with the current path.
 They reopen the file if a replacement changed the inode.
 The migration preserves the byte offsets of complete rows and the bytes of any incomplete tail.
 
+Use the same `BUILD_TARGETS_STATE_DIR` setting as the AWS writers for the preview and migration.
+
 1. Deploy Tip 1 with the writer changes and the reader aliases.
 2. Wait until every cloud gate worker and journal appender from before the deployment exits.
-3. From the deployed checkout on natedev, run the preview and record the `AWS launch log` count.
+3. Record the `AWS launch log` count from the preview in the deployed checkout on natedev.
 
    ```sh
    ./scripts/lib/py -m scripts.production.migrate_gate_words ~/.local/state --dry-run
    ```
 
-4. Check the queue view for AWS ranking before you run the migration.
-5. When no AWS ranking is active, run the migration on natedev.
+4. Check the queue view and gate `active-runs` records for gates from older checkouts.
+   The records are in `${GATE_STATE_DIR:-~/.local/state/gate}/active-runs`.
+   The `repo` field identifies the checkout.
+   For a numbered copy, read the `commit` field in its adjacent `<copy>.lease.json` record.
+   Verify that Tip 1 is an ancestor of each active gate's revision.
+   Keep older checkouts idle until migration ends.
+5. Wait until no row in the queue view shows `waits for launch`.
+6. Run the migration on natedev.
 
    ```sh
    ./scripts/lib/py -m scripts.production.migrate_gate_words ~/.local/state
    ```
 
-6. Run the preview again and check that it reports zero old AWS launch rows.
+7. Check that the preview now reports zero old AWS launch rows.
 
 Keep the services running.
 A concurrent ranking read can detect the journal replacement and end its AWS attempt before launch.

@@ -20,6 +20,7 @@ from typing import BinaryIO, cast
 
 from scripts.aws_target.ledger import LAUNCH_JOURNAL_LOCK
 from scripts.build_queue import progress_profile, step_estimator
+from scripts.build_targets import target_config
 from scripts.buildlog import index, record, store, sync
 from scripts.lib import build_folders
 from scripts.lib.atomic_file import sync_folder
@@ -459,14 +460,15 @@ def migrate(root: Path, *, dry_run: bool, host: str, gate_parents: Sequence[Path
             report: Callable[[str, int], None] | None = None) -> list[str]:
     buildlog = root / "buildlog"
     admission = buildlog / "admission"
-    aws = root / "build-targets" / "aws"
+    live = root == LIVE_ROOT.resolve()
+    aws = target_config.ssh_target_state_directory("aws") if live else root / "build-targets" / "aws"
     check_path(aws)
 
     def count(name: str, records: int) -> None:
         if report is not None:
             report(name, records)
 
-    if root == LIVE_ROOT.resolve() and not dry_run:
+    if live and not dry_run:
         launch_log = aws / AWS_LAUNCH_LOG
         check_path(launch_log)
         rewritten = 0
@@ -526,11 +528,11 @@ def main() -> int:
         root = cast(Path, args.root).expanduser().resolve(strict=True)
         if not root.is_dir():
             raise ValueError(f"The state root must be a folder: {root}")
-        if not any((root / name).is_dir() for name in ("buildlog", "build-targets")):
+        live = root == LIVE_ROOT.resolve()
+        if not live and not any((root / name).is_dir() for name in ("buildlog", "build-targets")):
             raise ValueError(f"No buildlog or build-targets folder in {root}.")
         dry_run = cast(bool, args.dry_run)
         key_file = cast(Path | None, args.profile_keys)
-        live = root == LIVE_ROOT.resolve()
         action = ("found" if live else "would rewrite") if dry_run else "rewrote"
 
         def report(name: str, count: int) -> None:
