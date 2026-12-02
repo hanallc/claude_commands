@@ -5767,6 +5767,26 @@ function decodeListKeys(list){
 }
 decodeListKeys(content);
 
+let studioRevealItem='',studioRevealFrame=0,studioRevealReady=false;
+function readStudioReveal(){
+ const params=recordPlaceParams();
+ studioRevealItem=location.pathname===studioPath && !history.state?.recordTable && params.get('reveal')==='1'
+  ? params.get('item') ?? '' : '';
+}
+function scheduleStudioReveal(){
+ if(!studioRevealReady || !studioRevealItem || studioRevealFrame) return;
+ studioRevealFrame=requestAnimationFrame(()=>{
+  studioRevealFrame=0;
+  const item=tableView.openItem;
+  if(!studioRevealItem || item?.dataset.key!==resolveListKey(content,studioRevealItem)) return;
+  const row=visibleRecordRow(item);
+  if(!row) return;
+  studioRevealItem='';
+  const inset=stuckPageActionsBottom(),box=row.getBoundingClientRect();
+  if(box.top<inset || box.bottom>innerHeight)
+   scrollTo({top:scrollY+box.top-inset-16,behavior:'instant'});
+ });
+}
 
 const actionPath=content.dataset.listPath || location.pathname;
 const goPath=''' + json.dumps(go_ledger.GO_PATH) + r''';
@@ -6886,6 +6906,7 @@ const tableView=createRecordTable({content:()=>content,
   showFilterPills();
   mountTitleControls(tableView.openItem);
   placeUndoNotices();
+  scheduleStudioReveal();
  },
  eligibleChip:(data,search,{filters})=>{
   if(search && !matchesWords(data,search)) return;
@@ -9566,6 +9587,7 @@ document.addEventListener('click',event=>{
  reviewDialog.append(frame);
  showReviewCard(card);
 });
+readStudioReveal();
 tableView.place();
 tableView.bind();bindListControls();tableView.apply(true);
 content.addEventListener('keydown',event=>{
@@ -9580,7 +9602,15 @@ content.addEventListener('keydown',event=>{
  tableView.apply();
 });
 addEventListener('popstate',tableView.restorePlace);
-addEventListener('hashchange',tableView.restorePlace);
+addEventListener('hashchange',event=>{
+ readStudioReveal();
+ tableView.restorePlace(event);
+});
+// Scroll after the browser restores the frame's position on load.
+addEventListener('pageshow',()=>{
+ studioRevealReady=true;
+ scheduleStudioReveal();
+},{once:true});
 const pageRefresh=createPageRefresh(refresh,()=>content.dataset.refreshSeconds,undefined,
  studioStatus.dataset.studioEtag ? {...pageRefreshFacts(),answeredAt:Date.now()/1000} : undefined);
 function refreshAfterNewItem(){

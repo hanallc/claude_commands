@@ -8327,6 +8327,39 @@ addEventListener('DOMContentLoaded', async () => {
                          tuple(replace(change, cleared=True) for change in notice.changes))
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for Studio.")
+    def test_browser_delivered_reveals_an_item_far_down_in_studio(self) -> None:
+        _ = self.check_console_browser(console_probe(br"""
+ const delivered=document.querySelector('iframe[data-console-page="delivered"]');
+ const studio=()=>document.querySelector('iframe[data-console-page="studio"]:not([hidden])');
+ const itemLink=number=>[...delivered.contentDocument.querySelectorAll('[data-delivered] li a')]
+  .find(link=>link.textContent==='#'+number);
+ await until(()=>delivered.contentDocument.readyState==='complete' && itemLink(493) && itemLink(1504),
+  'Delivered did not finish loading both item links.');
+ let previous;
+ for(const [number,state] of [[493,'Closed'],[1504,'Delivered'],[493,'Closed'],[1504,'Delivered']]){
+  itemLink(number).click();
+  const label=state+' item #'+number+(previous ? ' after Studio was open' : ' on the first visit');
+  let page,win,row;
+  await until(()=>{
+   page=studio()?.contentDocument;
+   if(!page || page===previous) return false;
+   win=page.defaultView;
+   const item=page.querySelector('[data-number="'+number+'"][data-state="'+state+'"]');
+   row=item?.querySelector('.list-row');
+   return page.readyState==='complete' && row && item.querySelector('[data-detail]:not([hidden]) .list-panel');
+  },'Studio did not open '+label+'.');
+  check(row.getBoundingClientRect().top+win.scrollY>20*win.innerHeight,label+' has a long list above it.');
+  await until(()=>{
+   const box=row.getBoundingClientRect();
+   return box.top>=page.querySelector('.page-top').getBoundingClientRect().bottom && box.bottom<=win.innerHeight;
+  },'Studio did not scroll '+label+' below the frozen header.');
+  previous=page;
+  win.scrollTo(0,0);
+  document.querySelector('[data-page="delivered"]').click();
+ }
+"""), console_page="delivered", show_closed=True, rows_before_delivered=1000)
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for Studio.")
     def test_browser_studio_tell_saves_in_a_filtered_row(self) -> None:
         with capture_sender("send_to_staff") as send:
             notice, _ = self.check_console_browser(console_probe(br"""
@@ -8611,8 +8644,8 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertIs(raised.exception, failure)
         self.assertEqual(operations, ["register", "read exit", "close"])
 
-    def check_console_browser(self, probe: bytes, *, undo_seconds: int | None = None,
-                              console_page: str = "studio", show_closed: bool = False) -> tuple[version_notice.Notice, Path]:
+    def check_console_browser(self, probe: bytes, *, undo_seconds: int | None = None, console_page: str = "studio",
+                              show_closed: bool = False, rows_before_delivered: int = 0) -> tuple[version_notice.Notice, Path]:
         self.server.verified_tailscale_address = "127.0.0.1"
         case = self.review_fixture(changes=1)
         keeper = fixture_member("producer", name="morty")
@@ -8625,6 +8658,7 @@ addEventListener('DOMContentLoaded', async () => {
         if undo_seconds is not None:
             _ = write_config_fixture(conf.path("review_links"), f"undo_seconds={undo_seconds}\n")
         change = next(item for item in cache.get().records.values() if item.type == review_items.ReviewType.CHANGE)
+        delivery = the_list.DeliveryFacts("Open Studio", "The console", "The item is visible")
         changes: list[version_notice.Change] = []
         for number, title in (
             (493, "Umbrella items show their linked items and state."),
@@ -8636,20 +8670,26 @@ addEventListener('DOMContentLoaded', async () => {
                 changes_for_item["item_type"] = {
                     493: the_list.ItemType.TASK, 499: the_list.ItemType.ENHANCEMENT, 504: the_list.ItemType.BUG,
                 }[number]
-            item = the_list.add(keeper.id, title, owner=the_list.UnassignedOwner.NATE, source="nate", number=number,
+            added_rows = rows_before_delivered if number == 504 else 0
+            for before in range(number, number + added_rows):
+                _ = the_list.add(keeper.id, f"Producer item {before}", owner=the_list.UnassignedOwner.NATE,
+                                 source="nate", number=before, changes={})
+            item = the_list.add(keeper.id, title, owner=the_list.UnassignedOwner.NATE, source="nate",
+                                number=number + added_rows,
                                 changes=changes_for_item)
             if number == 493:
+                if rows_before_delivered:
+                    _ = the_list.deliver(keeper.id, item.id, delivery, source="morty")
                 _ = the_list.close(keeper.id, item.id, "The List item is closed.", source="nate")
             if number == 504:
                 _ = the_list.link(keeper.id, item.id, (change.key,), source="nate")
                 if console_page == "delivered":
                     _ = the_list.update(keeper.id, item.id, {"description": "Read this line.\n\n" * 52}, source="nate")
-                    _ = the_list.deliver(keeper.id, item.id, the_list.DeliveryFacts(
-                        "Open Studio", "The console", "The item is visible"), source="morty")
-            changes.append(version_notice.Change(number, f"{keeper.id}/{item.id}", title))
+                    _ = the_list.deliver(keeper.id, item.id, delivery, source="morty")
+            changes.append(version_notice.Change(item.number, f"{keeper.id}/{item.id}", title))
         if show_closed:
             _ = settings_page.save_studio_closed(case.root, "on")
-            for number in range(600, 649):
+            for number in range(600 + rows_before_delivered, 649 + rows_before_delivered):
                 _ = the_list.add(keeper.id, f"Producer item {number}", owner=the_list.UnassignedOwner.NATE,
                                  source="nate", number=number, changes={})
         notice = version_notice.Notice("b" * 40, tuple(reversed(changes)))
