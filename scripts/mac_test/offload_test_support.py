@@ -1080,7 +1080,8 @@ raise SystemExit(offload.main())
 
     def reset_leftover_case(self) -> None:
         """Give each case its own claim state and fixed build folder."""
-        case =Path(self.enterContext(tempfile.TemporaryDirectory(prefix="leftovers-", dir=self.root)))
+        # The root cleanup removes the case after the admission service stops; the service can still write its state lock.
+        case = Path(tempfile.mkdtemp(prefix="leftovers-", dir=self.root))
         home = case / "home"
         install_saved_folder_recovery(home)
         state = case / "state"
