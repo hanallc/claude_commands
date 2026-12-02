@@ -5,7 +5,6 @@ from collections.abc import Callable, Mapping, Sequence
 from contextlib import chdir, redirect_stderr, redirect_stdout
 from dataclasses import asdict, replace
 from io import BytesIO, StringIO
-import base64
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from email.utils import format_datetime
@@ -2413,8 +2412,9 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
                     self.assertIn(expiry.strftime('%Y-%m-%d %H:%M UTC'), skip_line)
                 self.assertCountEqual(self.fake.put_keys[put_start:], expected)
                 launch, = self.fake.launches[launch_start:]
-                bootstrap = base64.b64decode(ledger.text(launch, 'UserData')).decode()
-                download = next(line for line in bootstrap.splitlines() if '-o "$root/closure.export"' in line)
+                user_data = ledger.text(launch, 'UserData')
+                self.assertTrue(user_data.startswith('#!/bin/sh\n'), f'UserData starts with {user_data[:4]!r}')
+                download = next(line for line in user_data.splitlines() if '-o "$root/closure.export"' in line)
                 url = next(word for word in shlex.split(download) if word.startswith('https://'))
                 self.assertEqual(urlsplit(url).path, '/' + closure_key)
 
@@ -2703,7 +2703,7 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
         tag_spec = ledger.rows(launch, 'TagSpecifications')[0]
         tag_expiry = next(int(str(tag['Value'])) for tag in ledger.rows(tag_spec, 'Tags') if tag['Key'] == 'ExpiresAt')
         self.assertLessEqual(tag_expiry + schedule * 60 + timeout, booking.expires)
-        bootstrap = base64.b64decode(str(launch['UserData'])).decode()
+        bootstrap = ledger.text(launch, 'UserData')
         root = self.root / 'guest-root'
         tools = self.root / 'guest-commands'
         tools.mkdir()
@@ -3235,7 +3235,7 @@ sys.exit(status)
         for size in (first, second):
             self.assertTrue((self.folder / 'machines' / size / '2/samples/test.json').exists())
         for launch in self.fake.launches:
-            bootstrap = base64.b64decode(str(launch['UserData'])).decode()
+            bootstrap = ledger.text(launch, 'UserData')
             self.assertIn('switch-to-configuration', bootstrap)
             self.assertIn('reboot', bootstrap)
             self.assertNotIn('fixture-secret', bootstrap)
@@ -3846,7 +3846,7 @@ CMD=test
                 self.assertEqual(booking.expires, deadline + 67 * 60)
                 tags = ledger.rows(ledger.rows(launch, 'TagSpecifications')[0], 'Tags')
                 self.assertIn({'Key': 'ExpiresAt', 'Value': str(deadline)}, tags)
-                bootstrap = base64.b64decode(str(launch['UserData'])).decode()
+                bootstrap = ledger.text(launch, 'UserData')
                 self.assertIn(f'--on-calendar=@{deadline} ', bootstrap)
                 self.assertEqual(set(self.fake.instances.values()), {'terminated'})
 

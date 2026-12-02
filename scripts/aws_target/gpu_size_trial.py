@@ -6,7 +6,6 @@ except FileNotFoundError:
     pass
 
 import argparse
-import base64
 import inspect
 from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager, ExitStack, redirect_stdout
@@ -1549,7 +1548,7 @@ def guest_program() -> str:
 
 
 def gpu_user_data(links: dict[str, str], system: str, toolchain: str, expires: int, stop_at: int) -> str:
-    """Import the prepared system and reboot once before the unit starts."""
+    """Return the bootstrap script as UserData for the AWS CLI to base64-encode once."""
     if not re.fullmatch(r'/nix/store/[A-Za-z0-9+._?-]+', system) or not re.fullmatch(r'/nix/store/[A-Za-z0-9+._?-]+', toolchain):
         raise ValueError('The prepared system or toolchain path is invalid')
     retries = shlex.join(BOX_CURL_RETRY)
@@ -1623,7 +1622,7 @@ reboot
 '''
     if len(script.encode()) > 16384 or stop_at > expires:
         raise ValueError('The GPU bootstrap exceeds its size or time limit')
-    return base64.b64encode(script.encode()).decode()
+    return script
 
 
 def gpu_aws_executor(execute: AwsExecutor) -> AwsExecutor:
