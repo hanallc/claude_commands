@@ -794,7 +794,7 @@ STATUS_PAGES = (
     ("aws_machines", "AWS Machines", "server", "AWS Machines", 3900),
     ("builds", "Builds", "hammer", "Builds", 15),
     ("disks", "Disks", "hard-drive", "Disks", 600),
-    ("images", "Images", "image", "Images", 45),
+    ("images", "Mockups", "image", "Mockups", 45),
     ("list", "List", "list-checks", "The List", 45),
     ("review", "Review", "inbox", "Review", 45),
 )

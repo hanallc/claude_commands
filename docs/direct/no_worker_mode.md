@@ -11,7 +11,7 @@ Apply <PrepareSession/> when no run remains.
 
 The no-capacity broadcast stops every Codex worker on the machine; you stop none yourself.
 `worker_capacity.py` sends you one stop report when it changed a worker of yours.
-While a worker is not proved stopped or a pane close is uncertain, each quota pass runs the stop again.
+While the mode stays on, the stop runs again every `no_worker_stop_repeat_minutes`.
 You get a new report only when its text changes. A worker that ends later has its pane closed.
 A dead worker's pane that waits only for its DONE line closes too, unless a detached run is live. Its result records stay.
 - `Stopped` names each worker whose process it stopped.

@@ -166,7 +166,7 @@ The page hides the card when no login is due.
 The action reads the latest saved usage on each machine under the timer lock.
 It skips the wait between timer exchanges.
 A new login appears after that machine's next usage read.
-In `config/agent_notes.toml`, `mac_usage.interval_seconds` sets the Claude usage read interval on the Mac.
+In `config/agent_notes.conf`, `mac_usage.interval_seconds` sets the Claude usage read interval on the Mac.
 On natedev, `parts.notes.interval_seconds` sets the interval for scheduled notes updates, which read usage.
 A busy lock causes the action to refuse the request.
 The action updates the card in place when the read succeeds.
@@ -594,12 +594,14 @@ An unfinished Claude switch or failed restoration retains the flag until recover
 The state context saves each flag change and releases the lock before it starts a separate broadcast unit.
 When the flag goes on after a refusal, the same step starts `scripts/production/worker_capacity.py stop` as a second transient unit.
 That command uses pane proof to stop the Codex workers of local parents.
-It runs at most `worker.stop_parallel` stops (`config/shutdown.conf`) at the same time, so each stop finishes inside its deadline.
-One stop runs at a time; a second start returns at once.
-A stop that leaves a worker not proved stopped, or a pane close uncertain, writes `quota_worker_stop_owed.json` beside the quota state.
-Each quota pass starts the stop again while that record exists, so a worker that ends later loses its pane.
-The record holds the delivered reports; a later stop sends a director a report again only when its text changes.
-The stop deletes the record when it leaves nothing open or when the mode ends.
+It stops at most `worker.stop_parallel` workers at one time (`config/shutdown.conf`).
+More stops at one time slowed the Herdr reads past each stop deadline, and then no stop was proved.
+The stop keeps each staff row and Codex thread, ends each open pass as canceled and closes only the pane.
+While the flag stays on, the quota pass starts `worker_capacity.py stop --repeat` every `no_worker_stop_repeat_minutes` (`config/accounts.conf`).
+Both stops use the unit name `codex-worker-stop`, so only one stop runs at a time.
+`no_worker_stop_at` in the quota state records the last start; it is removed when the flag goes off.
+A repeat stop sends a report to a director or to the fault reader only when the text changed in this flag episode.
+`worker-stop-reports.json` beside the quota state holds a digest of each sent report.
 A stopped worker whose pass waits only for its DONE line, with no live detached run, loses its pane.
 A dead process sends no DONE. The pass and its result records stay.
 At weekly zero with credits off, the quota pass first checks if it can move the workers to an account with room.

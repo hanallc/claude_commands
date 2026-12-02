@@ -1,4 +1,4 @@
-"""Test image registration, the Images page, deletes and feedback in private folders."""
+"""Test image registration, the Mockups page, deletes and feedback in private folders."""
 from __future__ import annotations
 
 import html
@@ -1098,7 +1098,7 @@ class ImagesTests(ImagesFixture):
                 record = self.register("After: the panel.")
                 self.submit(self.feedback_body(record, feedback, action))
                 self.assertEqual([message for _, _, message in self.sent], ["\n".join((
-                    f"From the user (via the Images page): {first}", *lines,
+                    f"From the user (via the Mockups page): {first}", *lines,
                     f"Image: http://127.0.0.1:8765/images/{record['id']}/image.png",
                     "Title: After: the panel.", "For: Phase console-images",
                     "After you act on it, delete the image: "
@@ -1514,7 +1514,7 @@ sessionStorage.setItem('images.answer-drafts:' + location.pathname, JSON.stringi
         recipient, sender, message = self.sent[0]
         self.assertEqual((recipient, sender), (f"session:{self.owner.current_session}", "images"))
         self.assertEqual(message, "\n".join((
-            "From the user (via the Images page): your image is not approved. The feedback follows.",
+            "From the user (via the Mockups page): your image is not approved. The feedback follows.",
             "Feedback: The counts are wrong.",
             f"Image: http://127.0.0.1:8765/images/{record['id']}/image.png",
             "Title: Panel counts", "Look for:", "- Check the counts.", "- Check their order.",

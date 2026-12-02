@@ -26,11 +26,6 @@ def state_path() -> Path:
     return Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state") / "quota_alert.json"
 
 
-def worker_stop_owed_path(state: Path | None = None) -> Path:
-    """The record of a no-capacity stop that left a worker or pane open; the quota pass runs the stop again."""
-    return (state or state_path()).with_name("quota_worker_stop_owed.json")
-
-
 def no_worker_mode() -> bool:
     """Whether Codex workers have no capacity now; a missing or unreadable state reads as False.
 

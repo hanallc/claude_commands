@@ -8,11 +8,6 @@ Other stops use pane proof before they signal a worker.
 No command starts workers again. When capacity returns, quota_alert.py sends
 the notice, and the next assign of a unit director starts its worker.
 
-A sweep that leaves a worker not proved stopped, or a pane close uncertain,
-records that it is owed. Each quota pass runs the sweep again while the mode
-stays on, so a worker that ends later loses its pane. A director gets a report
-again only when its text changes.
-
 A detached run outside the stopped process tree can continue.
 Its result goes to the director.
 """
@@ -49,7 +44,9 @@ from scripts.whoami import quota_state
 SENDER = "worker-capacity"
 # A dispatch holds the worker lock while it submits; the stop waits this long for it.
 LOCK_WAIT_SECONDS = 60
-USAGE = "usage: worker_capacity.py stop | retry-report REPORT_ID"
+USAGE = "usage: worker_capacity.py stop [--repeat] | retry-report REPORT_ID"
+# One stop episode sends each report text to a recipient once; a repeated stop sends only changed reports.
+SENT_REPORTS_NAME = "worker-stop-reports.json"
 _PANE_RECOVERY = Lock()
 
 
@@ -358,6 +355,35 @@ def _send(recipient: str, text: str, *options: str) -> bool:
     return not failure
 
 
+class SentReports:
+    """The digest of the last report each recipient got in this stop episode."""
+
+    def __init__(self, *, repeat: bool) -> None:
+        self.path: Path = quota_state.state_path().with_name(SENT_REPORTS_NAME)
+        self.digests: dict[str, str] = {}
+        if repeat:
+            with suppress(OSError, ValueError):
+                saved = cast(object, json.loads(self.path.read_text(encoding="utf-8")))
+                if isinstance(saved, dict):
+                    self.digests = {str(key): value for key, value in cast(dict[object, object], saved).items()
+                                    if isinstance(value, str)}
+
+    def send(self, recipient: str, text: str) -> bool:
+        digest = hashlib.sha256(text.encode()).hexdigest()
+        if self.digests.get(recipient) == digest:
+            return True
+        if not _send(recipient, text):
+            return False
+        self.digests[recipient] = digest
+        return True
+
+    def save(self) -> None:
+        try:
+            atomic_file.write_text_atomic(self.path, json.dumps(self.digests, sort_keys=True))
+        except OSError as error:
+            print(f"worker-capacity: report record failed: {' '.join(str(error).split())}", file=sys.stderr, flush=True)
+
+
 def _stop_observed(parent: staff.StaffRow, state: worker_panes.WorkerPane, record: staff.StaffSnapshot,
                    scanned: dict[str, list[str]], client: herdr.Herdr, sweep: StopSweep,
                    ) -> WorkerStopped | WorkerNotStopped | StopSkipped:
@@ -375,41 +401,15 @@ def _stop_observed(parent: staff.StaffRow, state: worker_panes.WorkerPane, recor
         return WorkerNotStopped(state.row.name, " ".join(str(error).split()))
 
 
-def _owed_reports(path: Path) -> dict[str, str]:
-    """The reports that the last sweep delivered, by recipient, when that sweep left work owed."""
-    try:
-        value = cast(object, json.loads(path.read_text(encoding="utf-8")))
-    except (OSError, ValueError):
-        return {}
-    if not isinstance(value, dict):
-        return {}
-    return {str(key): text for key, text in cast(dict[object, object], value).items() if isinstance(text, str)}
+def stop(*, repeat: bool = False) -> int:
+    """Stop local Codex workers in no-worker mode.
 
-
-def _leaves_work_owed(outcome: WorkerStopped | WorkerNotStopped) -> bool:
-    """A worker that can still run, or a pane that may not have closed, needs another sweep."""
-    if isinstance(outcome, WorkerNotStopped):
-        return True
-    return outcome.pane is not None and outcome.pane.close == "uncertain"
-
-
-def stop() -> int:
-    """Stop local Codex workers in no-worker mode; one sweep runs at a time."""
-    owed = quota_state.worker_stop_owed_path()
-    owed.parent.mkdir(parents=True, exist_ok=True)
-    with file_lock.exclusive(owed.with_name(f".{owed.name}.lock"), wait=False) as lock:
-        if lock is file_lock.LockResult.BUSY:
-            return 0
-        return _sweep(owed)
-
-
-def _sweep(owed: Path) -> int:
+    The quota pass repeats the stop while the mode stays on; a repeat sends only reports that changed.
+    """
     sweep = StopSweep()
     if not sweep.active():
-        owed.unlink(missing_ok=True)
         print("No-worker mode ended during the stop.", flush=True)
         return 0
-    reported = _owed_reports(owed)
     record = staff.snapshot()
     parents = session_staff.pane_parents(record)
     observed = worker_panes.observe_parents(parents, record)
@@ -417,14 +417,13 @@ def _sweep(owed: Path) -> int:
     client = herdr.Herdr(herdr.shared_session())
     targets = [(parent, state) for parent in parents for state in observed[parent.id]
                if isinstance(record.backends.get(state.row.id), staff.CodexBackend)]
+    sent = SentReports(repeat=repeat)
     if not targets:
-        owed.unlink(missing_ok=True)
+        sent.save()
         return 0
     delivered = True
-    open_work = False
     faults: list[str] = []
-    sent: dict[str, str] = {}
-    # Each stop has a fixed deadline; too many pane reads at once make the stops miss it.
+    # Too many stops at once slow the Herdr reads past each stop deadline, and then no stop is proved.
     with ThreadPoolExecutor(max_workers=min(len(targets), conf.read("shutdown").whole("worker.stop_parallel"))) as pool:
         pending: dict[Future[WorkerStopped | WorkerNotStopped | StopSkipped], staff.StaffRow] = {}
         by_parent: dict[staff.StaffId, list[Future[WorkerStopped | WorkerNotStopped | StopSkipped]]] = {}
@@ -440,39 +439,23 @@ def _sweep(owed: Path) -> int:
             del by_parent[parent.id]
             outcomes = [result for item in siblings
                         if isinstance(result := item.result(), (WorkerStopped, WorkerNotStopped))]
-            open_work = any(map(_leaves_work_owed, outcomes)) or open_work
             faults.extend(_fault_lines(parent, outcomes))
             if (text := report_text(outcomes)) and sweep.active():
-                if reported.get(str(parent.id)) == text:
-                    sent[str(parent.id)] = text
-                    continue
                 for line in [f"{parent.name}:", *text.splitlines()]:
                     print(line, flush=True)
                 if sweep.active():
-                    if _send(str(parent.id), text):
-                        sent[str(parent.id)] = text
-                    else:
-                        delivered = False
+                    delivered = sent.send(str(parent.id), text) and delivered
     if faults and sweep.active():
         heading = "Codex worker stop is incomplete. A Codex worker that still runs can spend credits."
         text = "\n".join([heading, *faults])
         for line in [heading, *faults]:
             print(line, file=sys.stderr, flush=True)
         recipient = showrunners.load_settings()["faults_to"]
-        if reported.get(recipient) == text:
-            sent[recipient] = text
-        elif sweep.active():
-            if _send(recipient, text):
-                sent[recipient] = text
-            else:
-                delivered = False
+        if sweep.active():
+            delivered = sent.send(recipient, text) and delivered
+    sent.save()
     if not sweep.active():
-        owed.unlink(missing_ok=True)
         print("No-worker mode ended during the stop.", flush=True)
-    elif open_work:
-        atomic_file.write_text_atomic(owed, json.dumps(sent), new_file_mode=0o600)
-    else:
-        owed.unlink(missing_ok=True)
     return 0 if delivered and not faults else 1
 
 
@@ -656,6 +639,8 @@ def main(arguments: list[str]) -> int:
             from scripts.whoami import quota_alert
 
             return _retry_account_report(quota_alert.STATE.parent / "quota-stop-reports" / f"{arguments[1]}.json")
+        if arguments == ["stop", "--repeat"]:
+            return stop(repeat=True)
         if arguments != ["stop"]:
             print(USAGE, file=sys.stderr, flush=True)
             return 2

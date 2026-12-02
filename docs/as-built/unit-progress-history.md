@@ -47,6 +47,9 @@ Telemetry does not stop the launch.
 
 `owner_staff_id` is the run's owner field.
 Owner lookup uses a fixed staff id and reads the current unit or showrunner row.
+A scan of past runs (`plan_history.plan_runs`, project timing, `unit_lookup.read_run_states`) reads an owner with no staff row as `RunOwnerRetired`.
+Retirement removes the rows of a unit and its workers, so one retired owner does not stop the scan.
+A live run read still requires the row.
 Fixed owner references resolve current staff facts.
 Historical session identities remain event-time data.
 Saved event names remain historical text.

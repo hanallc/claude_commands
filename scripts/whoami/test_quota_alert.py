@@ -13,7 +13,7 @@ import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext, redirect_stdout
-from collections.abc import Callable, Generator
+from collections.abc import Generator
 from threading import Event
 from datetime import datetime, timedelta
 from io import StringIO
@@ -799,6 +799,35 @@ always=always-there
         with quota_alert.state_file() as state:
             self.assertEqual(state["episodes"]["codex1"].get("push"), "due")
 
+    def test_no_worker_mode_that_stays_on_repeats_the_worker_stop_after_the_wait(self) -> None:
+        launched: list[list[str]] = []
+        record = self.broadcasts.record_command
+
+        def launch(arguments: list[str], **options: object) -> subprocess.CompletedProcess[str]:
+            launched.append(arguments)
+            return record(arguments, **options)
+
+        with mock.patch.object(self.broadcasts, "record_command", side_effect=launch):
+            with quota_alert.state_file() as state:
+                state["no_worker_mode"] = True
+            with quota_alert.state_file() as state:
+                stamp = datetime.fromisoformat(state.get("no_worker_stop_at", ""))
+            self.assertEqual(self.broadcasts.stops, [["worker_capacity.py", "stop"]])
+            with quota_alert.state_file() as state:
+                wait = timedelta(minutes=conf.read("accounts").whole("no_worker_stop_repeat_minutes"))
+                state["no_worker_stop_at"] = (stamp - wait).isoformat()
+            with quota_alert.state_file() as state:
+                self.assertGreaterEqual(datetime.fromisoformat(state.get("no_worker_stop_at", "")), stamp)
+            self.assertEqual(self.broadcasts.stops, [["worker_capacity.py", "stop"], ["worker_capacity.py", "stop", "--repeat"]])
+            with quota_alert.state_file() as state:
+                state["no_worker_mode"] = False
+            with quota_alert.state_file() as state:
+                self.assertNotIn("no_worker_stop_at", state)
+        stops = [arguments for arguments in launched if "worker_capacity.py" in " ".join(arguments)]
+        self.assertEqual(len(stops), 2)
+        for arguments in stops:
+            self.assertIn(f"--unit={quota_alert.WORKER_STOP_UNIT}", arguments)
+
     def test_runnable_workers_entry_keeps_the_reminder_due_until_removed(self) -> None:
         config = quota_alert.load_config()
         config["threshold_percent"] = 2
@@ -1314,20 +1343,6 @@ class QuotaAlertRerunTests(support.CodexRerunFixture):
                                  and row["why"] == f"auto: {head.id}"]
                     self.assertEqual({row["move_id"] for row in requested}, {original_move_id})
 
-
-
-class WorkerStopRetryTests(unittest.TestCase):
-    def test_the_quota_pass_runs_the_worker_stop_again_only_while_a_stop_is_owed(self) -> None:
-        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        state = folder / "quota_alert.json"
-        _ = self.enterContext(mock.patch.object(quota_alert, "STATE", state))
-        retry = cast(Callable[[], None], getattr(quota_alert, "_retry_worker_stop"))
-        with support.worker_mode_broadcasts() as sent:
-            retry()
-            self.assertEqual(sent.stops, [])
-            _ = quota_state.worker_stop_owed_path(state).write_text("{}")
-            retry()
-            self.assertEqual(sent.stops, [["worker_capacity.py", "stop"]])
 
 
 class NoWorkerModeReadTests(unittest.TestCase):
