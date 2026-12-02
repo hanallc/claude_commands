@@ -2991,7 +2991,7 @@ The Studio uses the List status age limit and has no `status.studio` key.
 
 #### Org chart view
 
-The Studio has two views: **List** and **Org chart** (List 1103). The switch sits under the page title.
+The Studio has two views: **List** and **Org chart** (List 1103). The switch sits at the right end of the Live status row (morty, Dec 1), so the frozen top stays short. On a phone, it has its own row under the status.
 The browser keeps the view and the open person in `localStorage` (`studio-view`, `studio-org-person`).
 In the Org chart view, the page hides the List filters and rows. A List refresh keeps the switch and the chart.
 `org_chart.py` builds the chart. The browser reads it from `/console/studio.html?org-chart=1&person=<staff id>`.

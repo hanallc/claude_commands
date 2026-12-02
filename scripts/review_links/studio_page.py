@@ -136,13 +136,21 @@ letter-spacing:.08em;text-transform:uppercase;white-space:nowrap}
 .list-top-meta small{color:var(--ink-3);font-size:12px}
 .list-top-flag{width:14px;height:14px;fill:currentColor;flex:none}
 .list-top-mark{display:inline-flex;vertical-align:-2px;margin-right:4px;color:var(--warning)}
-/* List 1103: the view switch under the title. The Org chart view hides the List, its tabs and its filters. */
-.studio-view{display:inline-flex;margin-top:18px;padding:3px;border:1px solid var(--line);border-radius:10px;background:var(--card)}
-.studio-view button{height:30px;margin:0;padding:0 16px;border:0;border-radius:7px;background:none;font-size:14px;font-weight:500;
+/* List 1103: the view switch at the right end of the Live status row (morty, Dec 1), so the frozen top stays short.
+   The Org chart view hides the List, its tabs and its filters. */
+.studio-view{display:inline-flex;justify-self:end;padding:2px;border:1px solid var(--line);border-radius:10px;background:var(--card)}
+.studio-view button{height:26px;margin:0;padding:0 12px;border:0;border-radius:7px;background:none;font-size:14px;font-weight:500;
 color:var(--ink-2)}
 .studio-view button[aria-pressed=true]{background:var(--filter-selected-bg);color:var(--filter-selected-ink,var(--ink));font-weight:600}
 body:has(.studio-view[data-view=org-chart]) :is([data-list]>:not(.page-top),[data-page-top-controls]){display:none}
 [data-org-view]{margin-top:16px}
+@media(width > 640px){
+[data-list]>.page-top{display:grid;grid-template-columns:minmax(0,1fr) auto;column-gap:12px;align-items:center}
+[data-list]>.page-top>*{grid-column:1/-1}
+[data-list]>.page-top>.page-status{grid-column:1}
+[data-list]>.page-top>.studio-view{grid-column:2}
+}
+@media(max-width:640px){.studio-view{margin-bottom:20px}}
 [data-org-view][hidden]{display:none}
 .org-failure{color:var(--ink-2)}
 /* Each column takes the room its names need; a narrow page puts the columns on more lines. */
