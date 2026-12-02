@@ -828,7 +828,7 @@ class DirectGatePlacementTests(unittest.TestCase):
             with gate.gate_suite_target(args, source, gate.NO_GATE_ASSIGNMENT) as target:
                 _ = gate.run_gate_suites(source, target=target, named=args.modules)
         admit.assert_not_called()
-        run.assert_called_once_with(source, mode=gate.SuiteMode.GATE, machine=gate.WholeMachine(),
+        run.assert_called_once_with(source, mode=gate.SuiteMode.GATE, machine=gate.NamedLandingOnNatedev(),
             local_grant=gate.NO_LOCAL_GATE_GRANT, selected=gate.NamedModules(tuple(f"scripts/{name}" for name in args.modules)),
             time_limit=NoGateTimeLimit("named modules"))
 

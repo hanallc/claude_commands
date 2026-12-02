@@ -250,6 +250,11 @@ class WholeMachine:
 
 
 @dataclass(frozen=True)
+class NamedLandingOnNatedev(WholeMachine):
+    """Use the whole machine after the queue admits a verified named landing test."""
+
+
+@dataclass(frozen=True)
 class GateBoxParent:
     """Use the AWS gate box's memory root, so its suites do not wait on the box disk."""
 
@@ -2276,8 +2281,7 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
     placed = isinstance(local_grant, LocalGateAssignment)
     under_parent = shared and named and not placed and isinstance(outer_reservation(match_cpu_pool=True), OuterReservation)
     needs_shared_slots = shared and not under_parent
-    # The named whole-machine path for a local checkout is the verified landing path.
-    needs_reservation = needs_shared_slots or (not shared and named and isinstance(suite_location, CheckoutTestRuns))
+    needs_reservation = needs_shared_slots or isinstance(machine, NamedLandingOnNatedev)
     if under_parent:
         max_running_jobs = 1
     try:
@@ -4439,11 +4443,6 @@ class AwsGateAssignment:
     assignment: placement.PlacementAssignment
 
 
-@dataclass(frozen=True)
-class NamedLandingOnNatedev:
-    """A verified named landing test can use the whole machine."""
-
-
 GateTarget = (str | LocalGateAssignment | MacLinuxAssignment | AwsGateAssignment | NoGateAssignment
               | NamedLandingOnNatedev)
 
@@ -4852,8 +4851,8 @@ def run_gate_suites(repo: Path, type_dirs: Sequence[str] = (),
             ACTIVE_ROUTED_GATE_TREE.reset(token)
 
     match gate_target_kind(target) if isinstance(target, str) else target:
-        case NamedLandingOnNatedev():
-            return run_named_modules(repo, named, mode, machine=WholeMachine())
+        case NamedLandingOnNatedev() as landing:
+            return run_named_modules(repo, named, mode, machine=landing)
         case LocalGateAssignment() as local_assignment:
             status = 1
             try:

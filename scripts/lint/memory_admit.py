@@ -7,7 +7,6 @@ try:
 except FileNotFoundError:
     pass
 
-import argparse
 import errno
 from contextlib import closing
 import importlib
@@ -3112,32 +3111,13 @@ def landing_wait_report(directory: Path, since: float) -> str:
     return "\n".join(lines)
 
 
-def landing_wait_since(value: str) -> float:
-    try:
-        since = float(value)
-    except ValueError:
-        parsed = datetime.fromisoformat(value)
-        if parsed.utcoffset() is None:
-            raise ValueError("a date requires a UTC offset")
-        since = parsed.timestamp()
-    if not math.isfinite(since):
-        raise ValueError("the time must be finite")
-    return since
-
-
 def main() -> None:
     try:
         if len(sys.argv) == 3 and sys.argv[1] == "tripwire":
             check_memory_reading(Path(sys.argv[2]))
         elif sys.argv[1:2] == ["landing-waits"]:
-            class Arguments(argparse.Namespace):
-                since: float = 0.0
-
-            parser = argparse.ArgumentParser(prog="memory_admit.py landing-waits")
-            _ = parser.add_argument("--since", type=landing_wait_since, required=True,
-                                    help="Unix seconds or an ISO 8601 time with a UTC offset")
-            arguments = parser.parse_args(sys.argv[2:], namespace=Arguments())
-            print(landing_wait_report(admission_dir(store.root()), arguments.since))
+            since = land_runs.landing_wait_since_argument(sys.argv[2:])
+            print(landing_wait_report(admission_dir(store.root()), since))
         else:
             raise ValueError("admission actions use queue_place.py")
     except LiveMemoryReading as error:

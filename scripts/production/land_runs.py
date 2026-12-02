@@ -8,11 +8,14 @@ The units board reads the records to tell a running checkpoint from a queued one
 from __future__ import annotations
 
 import json
+import math
 import os
+import sys
 from datetime import datetime, timezone
 from collections.abc import Collection, Generator, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
+from getopt import GetoptError, getopt
 from pathlib import Path
 from typing import NotRequired, TypedDict, cast
 
@@ -241,3 +244,38 @@ def result_for(results: dict[str, LandResult], commit: str) -> LandResult | None
     """The newest result whose commit names this commit; a result can name a short hash."""
     found = [row for listed, row in results.items() if holds(frozenset({listed}), commit)]
     return max(found, key=lambda row: row["time"]) if found else None
+
+
+def _landing_wait_since(value: str) -> float:
+    try:
+        since = float(value)
+    except ValueError:
+        parsed = datetime.fromisoformat(value)
+        if parsed.utcoffset() is None:
+            raise ValueError("a date requires a UTC offset")
+        since = parsed.timestamp()
+    if not math.isfinite(since):
+        raise ValueError("the time must be finite")
+    return since
+
+
+def landing_wait_since_argument(arguments: Sequence[str]) -> float:
+    """Read the time filter for the landing wait report."""
+    command = "memory_admit.py landing-waits"
+    usage = f"usage: {command} [-h] --since SINCE"
+    try:
+        options, remaining = getopt(list(arguments), "h", ["help", "since="])
+        if any(name in {"-h", "--help"} for name, _ in options):
+            print(usage)
+            print("\noptions:\n  -h, --help   show this help message and exit")
+            print("  --since SINCE   Unix seconds or an ISO 8601 time with a UTC offset")
+            raise SystemExit(0)
+        if remaining:
+            raise ValueError(f"unrecognized arguments: {' '.join(remaining)}")
+        if not options:
+            raise ValueError("the following arguments are required: --since")
+        return _landing_wait_since(options[-1][1])
+    except (GetoptError, ValueError) as error:
+        print(usage, file=sys.stderr)
+        print(f"{command}: error: {error}", file=sys.stderr)
+        raise SystemExit(2) from error
