@@ -32,11 +32,16 @@ from scripts.aws_target.ledger_test_support import (
     CostFixture, install_aws_fixture_settings, override_fixture_settings,
 )
 from scripts.build_hold import build_hold
+from scripts.build_queue import admission_records, admission_wire, execution_identity, placement, step_estimator
+from scripts.build_queue.admission_client import AdmissionHoldCheck
+from scripts.build_queue.queue_place import RepositoryProgramRow
+from scripts.buildlog import repository
 from scripts.build_targets import build_targets
 from scripts.lib import conf
 from scripts.lib.shell_test_support import shell_functions
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
-from scripts.lint.memory_test_support import config_environment
+from scripts.lint.memory_test_support import admission_configuration_fixture, config_environment, write_config_fixture
+from scripts.mac_test import claim_state
 from scripts.production import gate
 from scripts.production.gate_modules import GateRefused
 
@@ -55,6 +60,15 @@ NEXTEST_PLAN = '    Starting 1 test across 1 binary\n'
 def fake_tool_path(name: str, *, path: str | None = None) -> str:
     _ = path
     return name
+
+
+def install_gpu_route_fixture(root: Path, deployment: dict[str, object]) -> None:
+    """Give the CLI private settings and saved AWS grants."""
+    _ = write_config_fixture(conf.path('build_targets'),
+        'targets=natedev\npinned_targets=hana-gpu\nkind.hana-gpu=ssh\n'
+        + 'platform.hana-gpu=linux\nsettings.hana-gpu=cloud_gate.conf')
+    (root / 'aws').mkdir(parents=True)
+    trial.write_json(root / 'aws/gate-deployment.json', deployment)
 
 
 class LogReadProbe:
@@ -87,7 +101,9 @@ class GpuTrialTests(unittest.TestCase):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         install_aws_fixture_settings(self.root / 'config')
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {**config_environment(self.root / 'config'),
-                'HOME': str(self.root), 'GIT_CONFIG_GLOBAL': os.devnull, 'GIT_CONFIG_NOSYSTEM': '1'})))
+                'HOME': str(self.root), 'XDG_STATE_HOME': str(self.root / 'state'),
+                'BUILD_TARGETS_STATE_DIR': str(self.root / 'targets'),
+                'GIT_CONFIG_GLOBAL': os.devnull, 'GIT_CONFIG_NOSYSTEM': '1'})))
 
     def test_limits_follow_live_configuration(self) -> None:
         before = trial.settings()
@@ -349,6 +365,7 @@ elif name == 'cargo':
                 self.assertRegex(expression, r'sha256 = "[a-f0-9]{64}"')
                 self.assertIn('paths = [ nextest chosen ]', expression)
                 self.assertNotIn('pkgs.cargo-nextest', expression)
+                self.assertIn('overlays = [ host.inputs.rust-overlay.overlays.default ]', expression)
                 return toolchain
             if argv[0] == toolchain + '/bin/cargo-nextest':
                 self.assertEqual(argv[1:], ['nextest', '--version'])
@@ -374,6 +391,7 @@ elif name == 'cargo':
         self.assertEqual((manifest['toolchain'], manifest['nextest']), (toolchain, 'cargo-nextest 0.9.143'))
 
     def test_nextest_cli_keeps_real_preparation_hold_progress_on_stderr(self) -> None:
+        install_gpu_route_fixture(self.root / 'targets', {'gpu_instance_types': ['g6.2xlarge']})
         override_fixture_settings(conf.path('cloud_gate'),
             'hana_gpu_instance_types=g6.2xlarge\nhana_gpu_spot_max_usd_per_hour={"g6.2xlarge":0.8}')
         holder = build_hold.Holder('fixture holder', datetime.now(UTC), 'fixture', build_hold.UnknownReleaseEta(), 'fixture')
@@ -400,7 +418,7 @@ elif name == 'cargo':
               mock.patch.object(build_hold, 'home_holds', return_value=holds),
               mock.patch.object(build_targets, 'caller_waits_on_hold', side_effect=[True, False, False]),
               mock.patch.object(gate, 'local_release_waiter'),
-              mock.patch.object(gate, 'gate_reservation') as admission,
+              mock.patch.object(trial, 'preparation_place') as admission,
               mock.patch.object(trial, 'start_service', side_effect=service),
               redirect_stdout(stdout), redirect_stderr(stderr)):
             context = cast(mock.MagicMock, admission.return_value)
@@ -414,6 +432,17 @@ elif name == 'cargo':
         self.assertEqual(trial.mapping(cast(object, json.loads(stdout.getvalue())))['attempt'], attempt)
         self.assertIn('held by fixture holder', stderr.getvalue())
         self.assertIn('Gate hold: released', stderr.getvalue())
+
+    def test_nextest_cli_refuses_aws_off_before_preparation(self) -> None:
+        install_gpu_route_fixture(self.root / 'targets', {'gpu_instance_types': ['g4dn.2xlarge', 'g6.2xlarge']})
+        _ = write_config_fixture(conf.path('cloud_gate'), 'enabled=off')
+        errors = StringIO()
+        with (mock.patch.object(trial, 'prepare_locked') as prepare, redirect_stderr(errors)):
+            code = trial.main(['nextest', '--repo', str(self.root), '--commit', 'HEAD',
+                               '--instance-types', 'g6.2xlarge', '--', '--test', 'shader_variants'])
+        self.assertEqual(code, trial.NEXTEST_INFRASTRUCTURE_EXIT)
+        self.assertIn(placement.CLOUD_GATE_OFF_REASON, errors.getvalue())
+        prepare.assert_not_called()
 
     def test_environment_removes_software_overrides(self) -> None:
         with mock.patch.dict(os.environ, {'VK_DRIVER_FILES': 'lavapipe.json', 'LIBGL_ALWAYS_SOFTWARE': '1',
@@ -475,6 +504,7 @@ elif name == 'cargo':
         self.assertEqual(trial.comparison(incomplete, same), 'incomplete')
 
     def test_nextest_service_supplies_the_user_runtime_directory(self) -> None:
+        install_gpu_route_fixture(self.root / 'targets', {'gpu_instance_types': ['g4dn.2xlarge', 'g6.2xlarge']})
         request = trial.HanaGpuRequest(('--test', 'fixture'), ('g6.2xlarge',))
         trial_id = 'a' * 32
         manifest = trial.ValidatedTrialManifest(
@@ -509,6 +539,7 @@ elif name == 'cargo':
         stop.assert_called_once_with(['systemctl', '--user', 'stop', trial.gpu_service_name(trial_id)], env=mock.ANY)
 
     def test_nextest_worker_exit_without_manifest_keeps_the_exit_reason(self) -> None:
+        install_gpu_route_fixture(self.root / 'targets', {'gpu_instance_types': ['g4dn.2xlarge', 'g6.2xlarge']})
         request = trial.HanaGpuRequest(('--test', 'fixture'), ('g6.2xlarge',))
         with (mock.patch.object(trial, 'prepare_locked'),
               mock.patch.object(trial, 'start_service', return_value=7),
@@ -722,6 +753,74 @@ elif name == 'cargo':
                     for name in ('junit.xml', 'samples/test.json', 'nextest.log'):
                         self.assertTrue((run / name).is_file())
 
+    def test_preparation_place_is_a_build_row_of_the_trial_repository(self) -> None:
+        source = trial.trial_root() / 'trial/source'
+        hold = gate.BuildHoldWait()
+        configuration = admission_configuration_fixture()
+        first = configuration.program_first_peaks['test-affected']
+        claim = placement.ProviderClaimReference('ssh', 'hana-gpu', claim_state.RepositoryScope('hana'), 'claim-a', 'episode-a', 'attempt')
+        for held_place in (claim, placement.NoProviderClaim()):
+            with (self.subTest(held_place=held_place),
+                  mock.patch.object(step_estimator, 'memory_config', return_value=configuration),
+                  mock.patch.object(repository, 'repo_name', return_value='hana') as name,
+                  mock.patch.object(trial, 'queue_place') as place):
+                with trial.preparation_place(self.root, source, hold, held_place=held_place):
+                    pass
+                name.assert_called_once_with(str(self.root))
+                place.assert_called_once_with('build', source,
+                    sizing=admission_records.HistoryPeakSizing(first, admission_records.FirstProgramPeak(first), 0.0),
+                    row=RepositoryProgramRow('hana'), before_check=AdmissionHoldCheck(hold.wait_until_free, hold.admits),
+                    trace_sampling=admission_wire.ProcessTreeTraceSampling(), held_place=held_place)
+
+    def test_preparation_place_refuses_a_source_without_a_repository_name(self) -> None:
+        with (mock.patch.object(repository, 'repo_name', return_value=None),
+              mock.patch.object(trial, 'queue_place') as place):
+            with self.assertRaisesRegex(GateRefused, 'Cannot read the repository name'):
+                with trial.preparation_place(self.root, trial.trial_root() / 'trial/source', gate.BuildHoldWait(),
+                                             held_place=placement.NoProviderClaim()):
+                    self.fail('the preparation took a place without a repository name')
+        place.assert_not_called()
+
+    def test_preparation_receives_the_held_provider_claim(self) -> None:
+        class PreparationReached(Exception):
+            pass
+
+        # The standalone launch checks the Hana GPU setup before its preparation.
+        install_gpu_route_fixture(self.root / 'targets', {'gpu_instance_types': ['g4dn.2xlarge', 'g6.2xlarge']})
+        override_fixture_settings(conf.path('cloud_gate'),
+            'hana_gpu_instance_types=g6.2xlarge\nhana_gpu_spot_max_usd_per_hour={"g6.2xlarge":0.8}')
+        scope = claim_state.RepositoryScope('hana', 'https://github.com/hanallc/hana')
+        episode, attempt = 'episode', 'attempt'
+        claim_id = execution_identity.assigned_claim_id(episode, attempt)
+        reference = placement.ProviderClaimReference('ssh', 'hana-gpu', scope, claim_id, episode, attempt)
+        launch = trial.AssignedHanaGpuLaunch(reference, lambda: self.fail('The GPU service started during preparation'))
+        self.assertEqual(launch.trial, reference.claim_id)
+        request = trial.HanaGpuRequest(('--test', 'fixture'), ('g6.2xlarge',))
+        folder = trial.trial_root() / 'comparison'
+        cases = (
+            ('size comparison', lambda: trial.prepare(self.root, 'HEAD', folder), placement.NoProviderClaim()),
+            ('assigned nextest', lambda: trial.run_nextest(self.root, 'HEAD', request, launch=launch), reference),
+            ('standalone nextest', lambda: trial.run_nextest(self.root, 'HEAD', request), placement.NoProviderClaim()),
+        )
+
+        with (mock.patch.object(trial, 'checked', return_value='a' * 40),
+              mock.patch.object(trial, 'export_source', return_value=self.root),
+              mock.patch.object(trial, 'preflight', return_value={}),
+              mock.patch.object(gate.BuildHoldWait, 'wait_until_free')):
+            for name, run, expected in cases:
+                with (self.subTest(name=name),
+                      mock.patch.object(trial, 'preparation_place', create=True,
+                                        side_effect=PreparationReached) as preparation):
+                    with self.assertRaises(PreparationReached):
+                        _ = run()
+                    preparation.assert_called_once()
+                    assert preparation.call_args is not None
+                    held_place = cast(object, preparation.call_args.kwargs['held_place'])
+                    if isinstance(expected, placement.ProviderClaimReference):
+                        self.assertIs(held_place, expected)
+                    else:
+                        self.assertEqual(held_place, expected)
+
     def test_prepare_stops_before_build_when_hold_refuses(self) -> None:
         outside = self.root / 'outside'
         outside.mkdir()
@@ -740,7 +839,7 @@ elif name == 'cargo':
               mock.patch.object(trial, 'export_source', side_effect=export),
               mock.patch.object(trial, 'preflight', return_value={}),
               mock.patch.object(gate.BuildHoldWait, 'wait_until_free', side_effect=GateRefused('held')),
-              mock.patch.object(gate, 'gate_reservation') as admission):
+              mock.patch.object(trial, 'preparation_place') as admission):
             with self.assertRaisesRegex(GateRefused, 'held'):
                 trial.prepare(self.root, 'HEAD', trial.trial_root() / 'trial')
         admission.assert_not_called()
@@ -756,7 +855,7 @@ elif name == 'cargo':
               mock.patch.object(trial, 'export_source'),
               mock.patch.object(trial, 'preflight', return_value={}),
               mock.patch.object(gate.BuildHoldWait, 'wait_until_free', side_effect=[None, GateRefused('held again')]),
-              mock.patch.object(gate, 'gate_reservation') as admission):
+              mock.patch.object(trial, 'preparation_place') as admission):
             with self.assertRaisesRegex(GateRefused, 'held again'):
                 trial.prepare(self.root, 'HEAD', trial.trial_root() / 'trial')
         place = cast(mock.MagicMock, cast(mock.MagicMock, cast(mock.MagicMock, admission.return_value).__enter__).return_value)
@@ -769,7 +868,7 @@ elif name == 'cargo':
               mock.patch.object(trial, 'export_source'),
               mock.patch.object(trial, 'preflight', return_value={'vulkaninfo': '/nix/store/fixture/bin/vulkaninfo'}),
               mock.patch.object(gate.BuildHoldWait, 'wait_until_free'),
-              mock.patch.object(gate, 'gate_reservation') as admission,
+              mock.patch.object(trial, 'preparation_place') as admission,
               redirect_stdout(StringIO())):
             place = cast(mock.MagicMock, cast(mock.MagicMock, cast(mock.MagicMock, admission.return_value).__enter__).return_value)
             popen = cast(mock.MagicMock, place.popen)
@@ -792,7 +891,7 @@ elif name == 'cargo':
               mock.patch.object(trial, 'export_source'),
               mock.patch.object(trial, 'preflight', return_value={}),
               mock.patch.object(gate.BuildHoldWait, 'wait_until_free'),
-              mock.patch.object(gate, 'gate_reservation') as admission):
+              mock.patch.object(trial, 'preparation_place') as admission):
             place = cast(mock.MagicMock, cast(mock.MagicMock, cast(mock.MagicMock, admission.return_value).__enter__).return_value)
             popen = cast(mock.MagicMock, place.popen)
             wait = cast(mock.MagicMock, cast(mock.MagicMock, popen.return_value).wait)
@@ -819,7 +918,7 @@ elif name == 'cargo':
               mock.patch.object(trial, 'export_source'),
               mock.patch.object(trial, 'preflight', return_value={}),
               mock.patch.object(gate.BuildHoldWait, 'wait_until_free'),
-              mock.patch.object(gate, 'gate_reservation') as admission):
+              mock.patch.object(trial, 'preparation_place') as admission):
             place = cast(mock.MagicMock, cast(mock.MagicMock, cast(mock.MagicMock, admission.return_value).__enter__).return_value)
             popen = cast(mock.MagicMock, place.popen)
             wait = cast(mock.MagicMock, cast(mock.MagicMock, popen.return_value).wait)
@@ -900,7 +999,7 @@ elif name == 'cargo':
                       mock.patch('shutil.which', side_effect=fake_tool_path),
                       mock.patch.object(trial, 'export_source', return_value=self.root),
                       mock.patch.object(gate.BuildHoldWait, 'wait_until_free') as hold,
-                      mock.patch.object(gate, 'gate_reservation') as admission):
+                      mock.patch.object(trial, 'preparation_place') as admission):
                     with self.assertRaisesRegex(ValueError, missing):
                         trial.prepare(self.root, 'HEAD', trial.trial_root() / missing)
                 hold.assert_not_called()
@@ -932,6 +1031,52 @@ elif name == 'cargo':
                       mock.patch('shutil.which', side_effect=fake_tool_path)):
                     with self.assertRaisesRegex(ValueError, 'vulkaninfo'):
                         _ = trial.preflight(self.root, {})
+
+    def test_preflight_refuses_a_rust_release_the_overlay_lacks_before_any_hold_wait(self) -> None:
+        expected_timeout = conf.read('aws_target').number('gpu_size_trial_preflight_timeout_s')
+        evaluations: list[tuple[str, ...]] = []
+        for available in (True, False):
+            with self.subTest(available=available):
+                def checked(argv: Sequence[str], _cwd: Path, *, environment: Mapping[str, str] = os.environ,
+                            timeout: float | None = None, capture_stderr: bool = False) -> str:
+                    _ = environment
+                    if 'rev-parse' in argv:
+                        return 'a' * 40
+                    if argv[-1] == 'nixpkgs#vulkan-tools':
+                        return '/nix/store/fixture-vulkan-tools'
+                    if 'command -v "$1"' in argv:
+                        return argv[-1]
+                    if argv[-1] == '--summary':
+                        return HARDWARE
+                    if argv[-1].endswith('in chosen.drvPath'):
+                        evaluations.append(tuple(argv))
+                        self.assertEqual(timeout, expected_timeout)
+                        self.assertTrue(capture_stderr)
+                        if available:
+                            return '/nix/store/fixture-rust.drv'
+                        raise subprocess.CalledProcessError(1, argv, output='', stderr=(
+                            'error:\n       … while evaluating the attribute\n\n'
+                            + '       error: Stable 1.100.1 is not available\n'))
+                    return 'fixture version'
+
+                with (mock.patch.object(trial, 'checked', side_effect=checked),
+                      mock.patch('shutil.which', side_effect=fake_tool_path),
+                      mock.patch.object(trial, 'export_source', return_value=self.root),
+                      mock.patch.object(gate.BuildHoldWait, 'wait_until_free') as hold,
+                      mock.patch.object(gate, 'gate_reservation') as admission):
+                    if available:
+                        self.assertEqual(trial.preflight(self.root, {})['nix'], 'nix')
+                    else:
+                        with self.assertRaisesRegex(
+                                ValueError, '^GPU trial preflight failed for the Nix toolchain: '
+                                            + 'error: Stable 1.100.1 is not available$'):
+                            trial.prepare(self.root, 'HEAD', trial.trial_root() / 'release')
+                hold.assert_not_called()
+                admission.assert_not_called()
+        self.assertEqual(len(evaluations), 2)
+        self.assertEqual(evaluations[0][:5], ('nix', 'eval', '--impure', '--raw', '--expr'))
+        self.assertIn('rust-toolchain.toml', evaluations[0][-1])
+        self.assertIn('host.inputs.rust-overlay.overlays.default', evaluations[0][-1])
 
     def test_junit_config_preserves_groups_and_existing_options(self) -> None:
         original = '[profile.ci]\ndefault-filter="all()"\n[profile.ci.junit]\npath="old.xml"\nstore-success-output=true\n[test-groups.slow]\nmax-threads=1\n'
@@ -1050,6 +1195,8 @@ elif name == 'cargo':
             if argv[0] == 'git':
                 with mock.patch.object(subprocess, 'run', real_run):
                     return real_checked(argv, cwd, environment=environment)
+            if argv[:2] == ['nix', 'eval'] and argv[-1].endswith('in chosen.drvPath'):
+                return '/nix/store/fixture-rust.drv'
             if argv[:2] == ['nix', 'eval']:
                 self.assertTrue((folder / 'inventory.json').exists())
                 return '/nix/store/fixture-nixpkgs'
@@ -1422,6 +1569,9 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
             {'region': candidate, 'template': 'lt-fixture', 'version': '1', 'image': 'ami-nixos',
              'security_group': 'sg-fixture', 'subnets': [{'id': 'subnet-fixture', 'zone': candidate + 'a'}]}
             for candidate in candidates], 'gpu_instance_types': ['g4dn.2xlarge', 'g6.2xlarge', 'g6.4xlarge']}
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {'XDG_STATE_HOME': str(self.state),
+            'BUILD_TARGETS_STATE_DIR': str(self.root / 'targets')})))
+        install_gpu_route_fixture(self.root / 'targets', self.deployment)
 
     def execute(self) -> None:
         with redirect_stdout(StringIO()):
@@ -1445,7 +1595,10 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
         self.fake.manifest['sha256'] = {name: checksum for name, checksum in
             trial.mapping(self.fake.manifest['sha256']).items() if name not in
             ('hana-tests.tar.zst', 'gpu_trial_wrapper.py', 'inventory.json')}
-        def prepared(repo: Path, commit: str, folder: Path, request: trial.HanaGpuRequest) -> None:
+        def prepared(repo: Path, commit: str, folder: Path, request: trial.HanaGpuRequest, *,
+                     held_place: placement.ProviderClaimReference | placement.NoProviderClaim) -> None:
+            # A hand command holds no place on another target, so its preparation waits in the line.
+            self.assertEqual(held_place, placement.NoProviderClaim())
             self.fake.manifest['trial'] = folder.name
             self.assertEqual(repo, self.root)
             self.assertEqual(commit, 'a' * 40)

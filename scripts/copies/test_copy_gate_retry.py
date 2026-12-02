@@ -139,7 +139,7 @@ class CopyGateRetryTests(unittest.TestCase):
 
         if report_failure:
             settle.assert_called_once_with(wire.ClaimFailure("refusal", guest, placement.MAC_LINUX_NO_ANSWER))
-            self.assertEqual(place.call_args_list, [mock.call(request, "the caller left before first-step admission")] * 2)
+            self.assertEqual(place.call_args_list, [mock.call(request, "the caller left before first-step admission", team_hint=client.NO_TEAM_RUNS_HINT)] * 2)
         else:
             settle.assert_not_called()
             place.assert_called_once()
@@ -201,7 +201,7 @@ class CopyGateRetryTests(unittest.TestCase):
             (("natedev", placement.GATE_CALLER_EXCLUSION), ("mac-linux", placement.GATE_CALLER_EXCLUSION)),
             caller_supplied=True)
         self.assertEqual(prepare.call_args.args[:3], (list(command), self.root, targets))
-        place.assert_called_once_with(request, "the caller left before first-step admission")
+        place.assert_called_once_with(request, "the caller left before first-step admission", team_hint=client.NO_TEAM_RUNS_HINT)
 
     def test_tree_placeholder_in_the_gate_path_can_request_aws(self) -> None:
         command = (sys.executable, "{tree}/scripts/production/gate.py")

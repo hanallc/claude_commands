@@ -2905,7 +2905,11 @@ END_WITHOUT_DONE = "The director ended the pass after the worker pane became una
 
 def _stop_pass_with_finished_results(row: staff.StaffRow, director: staff.StaffRow, run: Path,
                                      passed: dict[str, object], delivery: pass_recorder.DispatchDelivery,
-                                     receipt: DispatchWaitingForRuns | DispatchAwaitingReply) -> None:
+                                     receipt: DispatchWaitingForRuns | DispatchAwaitingReply, *, pane_open: bool) -> None:
+    """Save the finished run results in the reply file, then cancel the pass.
+
+    An open pane must be idle; the caller closes it after the pass ends (List 354).
+    """
     directory = run / detached_runs.DETACHED_RUNS_DIR
     if detached_runs.live_runs(directory, row.name, identity=row.id):
         raise ValueError("a detached run is live")
@@ -2924,7 +2928,8 @@ def _stop_pass_with_finished_results(row: staff.StaffRow, director: staff.StaffR
                                or Path(results[run_id].run["session_dir"]).resolve() != run.resolve()
                                for run_id in receipt.runs):
         raise ValueError("a detached run result is unavailable")
-    staff.require_stopped(row.id)
+    if not pane_open:
+        staff.require_stopped(row.id)
     artifacts = CompletionArtifacts(director, run)
     reply = Path(delivery.reply_file)
     saved = ""
@@ -3001,10 +3006,17 @@ def end(parent: StaffId, name: WorkerName, *,
                 receipt = (dispatch_receipt(row, delivery.line, delivery.completion_id, run=run, require_transcript=True)
                            if passed.get("status") in ("active", "refused") and delivery.line else DispatchNotSubmitted())
                 if (isinstance(completion, progress_history.NoHookCompletion)
-                        and isinstance(receipt, (DispatchAwaitingReply, DispatchWaitingForRuns))
-                        and isinstance(worker_panes.observe_worker(parent, row, record),
-                                       (worker_panes.StoppedWorker, worker_panes.ClosedWorker))):
-                    _stop_pass_with_finished_results(row, director, run, passed, delivery, receipt)
+                        and isinstance(receipt, (DispatchAwaitingReply, DispatchWaitingForRuns))):
+                    observed = worker_panes.observe_worker(parent, row, record)
+                    # An open pane with a live run keeps the normal path, which names the live run.
+                    open_pane = (isinstance(observed, worker_panes.OpenWorker)
+                                 and not (isinstance(receipt, DispatchWaitingForRuns) and receipt.has_live_run))
+                    if open_pane and isinstance(observed, worker_panes.OpenWorker) and not observed.status.idle:
+                        print(f"{row.name}: the worker is in a turn (agent state is {observed.status.value}); "
+                              + "run end again after the turn ends", file=sys.stderr)
+                        return ExitCode.KEPT
+                    if open_pane or isinstance(observed, (worker_panes.StoppedWorker, worker_panes.ClosedWorker)):
+                        _stop_pass_with_finished_results(row, director, run, passed, delivery, receipt, pane_open=open_pane)
                     passed = worker_panes.worker_pass(row, run, record=record)
                     completion = progress_history.hook_completion(passed)
                 if (passed.get("status") == "canceled" and isinstance(completion, progress_history.HookCompletion)
@@ -4276,6 +4288,8 @@ def main(arguments: list[str] | None = None) -> int:
         if owner is None or owner.kind not in ("unit", "showrunner"):
             print("staff: caller: not opened: caller is not a unit or showrunner", file=sys.stderr)
             return ExitCode.REFUSED
+        if args.name and (named := worker_admission.find_worker(record, owner.id, args.name)) is not None:
+            args.name = named.name  # A staff id names the same worker as its name, under the same lock (List 354).
         if args.command == "list":
             return _print_workers(list_workers(owner.id, record, as_json=args.json, selection=args.selection), args.json, record)
         if args.command == "check":

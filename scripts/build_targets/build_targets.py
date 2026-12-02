@@ -1539,10 +1539,11 @@ def wait_sleep(seconds: float) -> None:
 
 
 def local_target() -> LocalTarget:
-    for target in read_targets():
-        if target.name == "natedev" and isinstance(target, LocalTarget):
-            return target
-    raise ConfigError("targets: natedev local target is required")
+    """Return the one local target: the home machine, which runs the build queue."""
+    local = tuple(target for target in read_targets() if isinstance(target, LocalTarget))
+    if len(local) != 1:
+        raise ConfigError(f"targets: expected one local target, found {len(local)}")
+    return local[0]
 
 
 # wait-local's status when its leave hook found another target free: the call

@@ -67,7 +67,8 @@ Codex review prompts also include section 3's command block.
    `~/.claude/scripts/lib/py ~/.claude/scripts/agents/detached_runs.py reap --session-dir <run>`.
    ```
 
-   Claude workers use `run_in_background: true` and end the turn until the result arrives.
+   A Claude worker's typed `verify.sh` call detaches as a Codex worker's does (List 1079).
+   Claude workers end the turn until the result message arrives.
    Before a role change, require this command from herdr pane writers:
    `bash ~/.claude/scripts/direct/board.sh role <slot> <impl|fix|test|review> "<why>"`.
    The director records a pane reviewer's role change.
