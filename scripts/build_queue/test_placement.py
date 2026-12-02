@@ -1873,7 +1873,8 @@ class PlacementTests(unittest.TestCase):
                     attempts.add(assignment.attempt)
                     _ = fixture.server.handle_request(wire.ClaimFailure(f"decline-{decline}", assignment, "no capacity"))
                     self.assertIsInstance(fixture.server.handle_request(request)[0], wire.PlacementWait)
-                    fixture.clock.advance(1)
+                    # After the decline wait ends, AWS still needs a new available reading.
+                    fixture.clock.advance(181)
                     _ = publish_candidate(fixture, request, placement.TemporaryExclusion("no quota"))
                     self.assertIsInstance(fixture.server.handle_request(request)[0], wire.PlacementWait)
                     fixture.clock.advance(1)
@@ -1916,7 +1917,7 @@ class PlacementTests(unittest.TestCase):
                 persist.assert_called_once()
                 persist.reset_mock()
                 confirm_scaler_absent(binding, folder, fixture.clock.now())
-                fixture.clock.advance(1)
+                fixture.clock.advance(181)
                 _ = publish_candidate(fixture, request)
                 with mock.patch.object(service.HostEvidenceWorker, "dispatch_pending", return_value=False):
                     self.assertIsInstance(server.handle_request(request, connection)[0], wire.Assignment)

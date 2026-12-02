@@ -2517,7 +2517,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                     dispatch=dispatch)
                 with mock.patch.object(cloud_progress, 'publish', side_effect=disable_at_launch):
                     outcome = worker.execute(folder, request, self.deployment)
-                self.assertEqual(outcome['status'], 'fallback')
+                self.assertEqual(outcome['status'], gate_dispatch.AWS_CLOSED)
                 self.assertIn('off', str(outcome['reason']))
                 self.assertEqual(self.fake.launches, [])
                 booking = next(row for row in self.book.read_snapshot().gate_reservations if row.attempt == folder.name)
@@ -3387,7 +3387,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.fake.refusals = [reason]
         with redirect_stdout(StringIO()) as output:
             outcome = self.execute()
-        self.assertEqual(outcome['status'], 'fallback')
+        self.assertEqual(outcome['status'], gate_dispatch.AWS_CLOSED)
         self.assertIn('InvalidParameterValue', str(outcome['reason']))
         self.assertIsInstance(self.book.read_snapshot().gate_reservations[0].state, ledger.GateAbsent)
         rows = self.book.launches()
@@ -3486,7 +3486,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
 
     def test_missing_image_allows_fallback(self) -> None:
         self.fake.refusals = ['An error occurred (InvalidAMIID.NotFound) when calling the RunInstances operation: fixture']
-        self.assertEqual(self.execute()['status'], 'fallback')
+        self.assertEqual(self.execute()['status'], gate_dispatch.AWS_CLOSED)
 
     def test_access_denial_allows_local_fallback(self) -> None:
         self.fake.upload_error = 'AccessDenied'
@@ -3771,7 +3771,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         # With no other type left, the refusal ends the launch.
         text_setting(self.root / 'cloud_gate.conf', 'instance_types', 'm7a.4xlarge')
         self.fake.refusals = ['An error occurred (UnauthorizedOperation) when calling the RunInstances operation: fixture']
-        self.assertEqual(self.execute()['status'], 'fallback')
+        self.assertEqual(self.execute()['status'], gate_dispatch.AWS_CLOSED)
         self.assertEqual(len(self.fake.launches), 1)
         self.assertEqual(self.book.read_snapshot().gate_reservations[0].state, ledger.GateAbsent(int(self.now)))
 

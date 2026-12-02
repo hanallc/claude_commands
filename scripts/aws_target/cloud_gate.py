@@ -1186,7 +1186,8 @@ class GateWorker:
             except conf.Unusable as error:
                 return CloudDeclined(str(error))
             if not isinstance(candidate.eligibility, placement.AllowedHost):
-                return CloudDeclined(f'The AWS scaler is {candidate.eligibility.reason}')
+                # A target switched off in the registry closes AWS for the run, as the main switch does.
+                return CloudDeclined(f'The AWS scaler is {candidate.eligibility.reason}', 'aws_closed')
         return switch
 
     def _launch_access(self, request: dict[str, object], deployment: dict[str, object]) -> AbstractContextManager[None]:

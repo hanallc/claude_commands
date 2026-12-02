@@ -8420,10 +8420,12 @@ done
                 persist_change=persist_change)
         elif (isinstance(outcome, (placement.PrelaunchRefused, placement.AttemptDeclined))
                 and not self._settle_hana_prelaunch(saved, report)):
+            # The queue asked for this settlement; AWS did not decline, so the run takes the next placement at once.
+            wait = 0.0 if outcome.reason == SCALER_SETTLEMENT_REQUESTED.reason else self._decline_wait_seconds()
             self._close_placement(saved, outcome.reason,
                 saved.retry if isinstance(saved.retry, placement.RetryAt) else
                 placement.retry_decision(saved.assignment.destination, outcome.reason, report.received_at,
-                    self._decline_wait_seconds(), outcome.decline_kind if isinstance(outcome, placement.PrelaunchRefused) else "temporary"),
+                    wait, outcome.decline_kind if isinstance(outcome, placement.PrelaunchRefused) else "temporary"),
                 persist_change=persist_change)
 
     def _report_lost_attempt(self, request: wire.ExecutionReport, outcome: placement.AttemptLost) -> wire.DispatchStatus:
