@@ -3706,6 +3706,7 @@ function fitLabels() {}
             functions += html[start:html.index('$("queue-action").addEventListener', start)]
             constants += """
 const document = {activeElement:null};
+function beginCapUpdate() { return null; }
 function showKillResults() {}
 let painted;
 renderWalk = reading => { painted = reading; };
