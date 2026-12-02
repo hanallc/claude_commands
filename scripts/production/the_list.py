@@ -3752,10 +3752,8 @@ def add(keeper: staff.StaffId, title: str, *, owner: ItemOwner, source: str,
         before_save: Callable[[int], None] | None = None,
         state_rules: StateRules = StateRules.FREE,
         mark_edit: MarkEdit = NO_MARK_EDIT,
-        members: staff.StaffSnapshot | None = None,
         ) -> ListItem:
     """Create an item. Call before_save with its reserved number under the allocation lock."""
-    changes = _resolve_unit_change(changes, members)
     store = _store(keeper)
 
     def read_reference(number: int, *, scope: staff.StaffId | AllItems) -> ListItem:
@@ -9599,7 +9597,7 @@ def main(argv: list[str] | None = None) -> int:
             edit_reviews = link if name == "link" else unlink
             _ = edit_reviews(keeper, identity, resolved, source=source)
         elif name == "add":
-            changes = _cli_changes(args, record, add_evidence)
+            changes = _resolve_unit_change(_cli_changes(args, record, add_evidence), record)
             if changes.get("state") is ItemState.DELIVERED:
                 raise ListError(DELIVER_COMMAND)
             number = cast(dict[str, object], vars(args)).get("number")
@@ -9627,7 +9625,7 @@ def main(argv: list[str] | None = None) -> int:
                 _say_schedule(schedule)
             item = add(keeper, cast(str, args.title), owner=owner, source=source,
                        number=number if isinstance(number, int) else NextNumber.AVAILABLE, changes=changes,
-                       assigned_to=assigned_to, state_rules=StateRules.MODEL, mark_edit=_cli_mark_edit(args), members=record)
+                       assigned_to=assigned_to, state_rules=StateRules.MODEL, mark_edit=_cli_mark_edit(args))
             print(item.id)
             return notify_producer_assignment(item, keeper, keeper, caller=caller.id)
         elif name == "park":

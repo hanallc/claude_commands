@@ -1093,14 +1093,41 @@ class ProducerWriterTests(ProducerFixture):
         record = staff.snapshot()
         showrunner = unit_lookup.doc_owner(self.doc, record)
         remaining = replace(record, rows=tuple(row for row in record.rows if row.id != self.unit.id))
-        source = change_review.UnitSource(self.doc, change_review.MissingUnitWorktree(), self.unit.name, self.unit.id)
-        change = change_review.PublicationChange(Visible("Publication", "Read", "Proof"), source,
-                                                 self.unit.id, "a" * 40, self.unit.name)
+        machine = remote.local_machine()
+        removed = replace(self.unit, worktree=staff.RemovedWorktree(machine, self.root / "unit"))
+        receipt = staff.RetiredUnitCopyCleanup("a" * 32, machine, (self.unit.id,),
+                                               (self.unit.current_session,), showrunner.id)
+        claim = staff.RetirementCheckoutClaim("b" * 32, machine, self.root / "unit", self.root / "unit")
+        for evidence, snapshot in (
+            ("staff row", replace(remaining, rows=(*remaining.rows, removed))),
+            ("copy receipt", replace(remaining, retirement_cleanup={self.unit.id: receipt})),
+            ("checkout receipt", replace(remaining, retirement_cleanup={self.unit.id: claim})),
+        ):
+            with self.subTest(evidence=evidence):
+                self.listing.unlink(missing_ok=True)
+                source = change_review.UnitSource(self.doc, change_review.MissingUnitWorktree(), self.unit.name, self.unit.id)
+                change = change_review.PublicationChange(Visible("Publication", "Read", "Proof"), source,
+                                                         self.unit.id, "a" * 40, self.unit.name)
+                changes = pictured_changes([change, Visible("Manual", "Read", "Proof")])
+                _ = change_review.append_rows(self.listing, changes, date(2026, 11, 2), "", self.doc,
+                                              producers=[self.unit.id, self.unit.id], record=snapshot)
+                rows = change_review.pending(self.listing)
+                self.assertEqual([(row["Producer"], row["Production"]) for row in rows],
+                                 [(showrunner.id, showrunner.id)] * 2)
+
+    def test_append_rows_keeps_an_unknown_producer_unrouted(self) -> None:
+        record = staff.snapshot()
+        unknown = staff.StaffId(fixture_runtime_id("unknown-producer"))
+        change = change_review.PublicationChange(Visible("Publication", "Read", "Proof"),
+                                                 change_review.UnresolvedSource(), unknown, "a" * 40, "")
         changes = pictured_changes([change, Visible("Manual", "Read", "Proof")])
         _ = change_review.append_rows(self.listing, changes, date(2026, 11, 2), "", self.doc,
-                                      producers=[self.unit.id, self.unit.id], record=remaining)
+                                      producers=[unknown, unknown], record=record)
+        routing = change_routing.StaffRouting(record, {})
         rows = change_review.pending(self.listing)
-        self.assertEqual([(row["Producer"], row["Production"]) for row in rows], [(showrunner.id, showrunner.id)] * 2)
+        self.assertEqual([row["Producer"] for row in rows], [unknown, unknown])
+        for row in rows:
+            self.assertIsInstance(routing.owner(row, self.listing), change_routing.UnroutedChange)
 
     def test_unit_merge_with_an_unmatched_slug_writes_the_units_staff_id(self) -> None:
         merged = self.merge("unmatched-checkpoint-slug")

@@ -3690,12 +3690,12 @@ Tabs show each showrunner and its waiting count.
 `scripts/production/change_routing.py` owns the routing rule for the page, the status line, and `/next`.
 Each row stores one fixed staff id in the `Producer` cell.
 The cell stores no name.
-If a new row's Producer ID is absent from the staff snapshot, the writer uses the Production showrunner's ID.
+If the staff snapshot identifies a new row's producer as a retired unit, the row uses the Production showrunner's ID.
 The router reads the name and parent ids from the staff record at use.
 A unit producer belongs to its current staff showrunner.
 A showrunner producer belongs to that showrunner.
 An empty Producer cell belongs to the list's showrunner.
-A rename or a removed worktree does not change the producer id.
+A rename leaves the Producer cell as saved.
 An unknown id or a broken parent chain belongs to `unrouted`.
 The page shows its note under the change.
 The router prints the note and change id to stderr.
