@@ -473,7 +473,7 @@ Sync refuses incoming paths that overlap the live document, LOG, or notes.
   A row without a known merge also covers the change.
   A row of another merge covers a checkpoint that its merge brought, with any words.
   A merge brought the checkpoint when its first parent lacked it.
-  A line whose Images page picture has an approved last answer is covered.
+  A line whose Mockups page picture has an approved last answer is covered.
   That line adds no row and no verdict; the scan prints `covered: image <id> approved <date>`.
   The date comes from the answer file time, in the user zone.
   A line with an unavailable image and no approved answer keeps the image refusal.

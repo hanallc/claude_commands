@@ -324,8 +324,8 @@ def read_run_states(*, record: staff.StaffSnapshot | None = None) -> RunStates:
             first = _event(handle.readline().decode("utf-8"))
         if first is None or first.get("event_type") != "run_started":
             continue
-        row = unit_runs.run_owner(first, record)
-        if isinstance(row, unit_runs.RunOwnerUnrecorded) or isinstance(row.worktree, staff.WorktreeUnfilled):
+        row = unit_runs.recorded_run_owner(first, record)
+        if not isinstance(row, staff.StaffRow) or isinstance(row.worktree, staff.WorktreeUnfilled):
             continue
         worktree = str(row.worktree.path.resolve())
         started = first.get("run_started_at")

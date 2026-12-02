@@ -1503,6 +1503,31 @@ class AnswerSourceTests(unittest.TestCase):
                 self.assertEqual(fields.get("question_source_key"), key if isinstance(kind, the_list.QuestionItemKind)
                                  else None)
 
+    def test_question_rules_follow_the_current_type(self) -> None:
+        key = "submission/question/request"
+        asked = list_exchange.Exchange(list_exchange.Source.SCOPED_REPLY, key, "initial",
+            list_exchange.Direction.ANSWER_TO_NATE, "Which plan?", START, list_exchange.Nate.USER, OWNER.id,
+            list_exchange.QuestionWithoutAnswer.OPEN)
+        with the_list.lock_exchange_source(key) as source:
+            row = the_list.file_exchanges(source, (asked,), asked.question,
+                                          linked=the_list.NextNumber.AVAILABLE, owner=OWNER.id, members=MEMBERS)
+        item = the_list.load(row.keeper, f"L{row.number}")
+        self.assertEqual((item.question_kind, item.state), (the_list.QuestionItemKind.FROM_NATE, the_list.ItemState.WORKING))
+        changes: the_list.ItemChanges = {"item_type": the_list.ItemType.ENHANCEMENT}
+        typed = the_list.update(row.keeper, item.id, changes, source="morty")
+        self.assertIs(typed.question_kind, the_list.NoQuestionItem.ORDINARY)
+        self.assertIsInstance(typed.native_question, the_list.NativeQuestionItem)
+        answered = replace(asked, answer=list_exchange.ExchangeAnswer("Plan A.", FIRST_REPLY, list_exchange.AnswerRead.UNREAD))
+        with the_list.lock_exchange_source(key) as source:
+            _ = the_list.file_exchanges(source, (answered,), asked.question,
+                                        linked=investigation.ListDestination(row.keeper, row.number), owner=OWNER.id,
+                                        members=MEMBERS)
+        self.assertIs(the_list.load(row.keeper, item.id).state, the_list.ItemState.WORKING)
+        read = the_list.mark_read(row.keeper, item.id, source="nate")
+        self.assertIs(read.state, the_list.ItemState.WORKING)
+        _ = the_list.close(row.keeper, item.id, "Plan A shipped.", source="nate")
+        self.assertIs(the_list.reopen(row.keeper, item.id, source="nate").state, the_list.ItemState.NEW)
+
     def test_morty_can_close_the_working_question_morty_asked(self) -> None:
         key = "question/staff/morty.md"
         exchange = list_exchange.Exchange(list_exchange.Source.STAFF_QUESTION, key, "initial",
@@ -1659,7 +1684,7 @@ class AnswerSourceTests(unittest.TestCase):
             "review_id": "Q1", "review_submission": new_item_dialog.stored_submission(origin("request-1234567890")),
             "followups": [{"followup": "Which plan?", "reply": "Plan A.", "replied_at": FIRST_REPLY.isoformat()}],
         })
-        number = the_list.add_review_item(KEEPER.id, "Which plan?", item_type=the_list.ItemType.TASK, owner=OWNER.id, producer=OWNER.id, unit="",
+        number = the_list.add_review_item(KEEPER.id, "Which plan?", item_type=the_list.ItemType.QUESTION, owner=OWNER.id, producer=OWNER.id, unit="",
             words="Which plan?", evidence="", review_key=key, source="nate via New item",
             reservation=self.root / "list-number")
         identity = f"L{number}"
@@ -1728,7 +1753,7 @@ class AnswerSourceTests(unittest.TestCase):
         key = self.native("unlinked-first", {"since": FILED, "text": "Which plan?", "question": "Which plan?",
             "review_id": "Q1", "review_submission": new_item_dialog.stored_submission(origin(request)),
             "followup": {"text": "Which plan?", "sent": FILED}})
-        number = the_list.add_review_item(KEEPER.id, "Which plan?", item_type=the_list.ItemType.TASK, owner=OWNER.id, producer=OWNER.id, unit="",
+        number = the_list.add_review_item(KEEPER.id, "Which plan?", item_type=the_list.ItemType.QUESTION, owner=OWNER.id, producer=OWNER.id, unit="",
             words="Which plan?", evidence="/console/review.html#" + urlencode({"jump": key}), review_key=key,
             source="nate via New item", reservation=self.root / "legacy-number")
         row = the_list.unlink(KEEPER.id, f"L{number}", (key,), source="nate")
@@ -1792,7 +1817,7 @@ class AnswerSourceTests(unittest.TestCase):
             _ = (folder / "list-filing.json").write_text(json.dumps({
                 "keeper": KEEPER.id, "owner": OWNER.id, "producer": OWNER.id, "unit": "", "source": "nate via New item",
             }), encoding="utf-8")
-        number = the_list.add_review_item(KEEPER.id, "Which plan?", item_type=the_list.ItemType.TASK, owner=OWNER.id, producer=OWNER.id, unit="",
+        number = the_list.add_review_item(KEEPER.id, "Which plan?", item_type=the_list.ItemType.QUESTION, owner=OWNER.id, producer=OWNER.id, unit="",
             words="Which plan?", evidence="/console/review.html#" + urlencode({"jump": key}), review_key=key,
             source="nate via New item", reservation=(folder if reserved else self.root) / "list-number")
         source = record_store.default_question_folder(OWNER.id) / key.rsplit("/", 1)[1]
@@ -1909,7 +1934,7 @@ class AnswerSourceTests(unittest.TestCase):
     def test_unlinked_staff_question_files_on_its_original_item_through_planning_and_final_pass(self) -> None:
         key = self.native("original-staff-question", {"since": FILED, "text": "Choose a plan", "question": "Which plan?"})
         native = the_list.NativeQuestionItem(the_list.QuestionItemKind.TO_NATE, key)
-        number = the_list.add_review_item(KEEPER.id, "Choose a plan", item_type=the_list.ItemType.TASK, owner=OWNER.id, producer=OWNER.id, unit="",
+        number = the_list.add_review_item(KEEPER.id, "Choose a plan", item_type=the_list.ItemType.QUESTION, owner=OWNER.id, producer=OWNER.id, unit="",
             words="Which plan?", evidence="/console/review.html#" + urlencode({"jump": key}), review_key=key,
             source="nate via New item", reservation=self.root / "staff-list-number")
         identity = f"L{number}"
@@ -2062,7 +2087,7 @@ class AnswerSourceTests(unittest.TestCase):
             ("original", "Which plan?", "Q1", "request-original"),
             ("second", "Which route?", "Q2", "request-second"),
         ))
-        number = the_list.add_review_item(KEEPER.id, "Which plan?", item_type=the_list.ItemType.TASK, owner=OWNER.id, producer=OWNER.id, unit="",
+        number = the_list.add_review_item(KEEPER.id, "Which plan?", item_type=the_list.ItemType.QUESTION, owner=OWNER.id, producer=OWNER.id, unit="",
             words="Which plan?", evidence="", review_key=first, source="nate via New item",
             reservation=self.root / "list-number")
         item = the_list.link(KEEPER.id, f"L{number}", (second,), source="nate")
