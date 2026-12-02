@@ -5457,6 +5457,19 @@ class AdmissionServer:
             record = replace(record, slot_staff=step_staff(record.queue_waiter, self.host))
         return self._freeze_test_phase_need(record, config, share_percent)
 
+    def _step_ssh_attempts_proved_no_start(self, admission: ReservationRecord) -> bool:
+        owner = placement.SubmittingOwner(self.host, admission.owner.pid, admission.owner.start_time)
+        attempts = tuple(saved for saved in self.assignments.values()
+            if saved.assignment.episode == admission.episode and saved.assignment.owner == owner
+            and saved.assignment.since == admission.queue_waiter["since"]
+            and saved.assignment.destination.provider != "local"
+            and isinstance(saved.permission, placement.PermissionConsumed))
+        return bool(attempts) and all(
+            saved.assignment.destination.provider == "ssh" and not _guest_start_observed(saved)
+            and isinstance(report := saved.terminal_report, placement.TerminalAttemptReport)
+            and isinstance(report.outcome, BeforeLaunchRefusal)
+            for saved in attempts)
+
     def _save_gate_rank(self, admission: ReservationRecord, move_id: str) -> None:
         run = admission.run
         row = admission.queue_waiter
@@ -5472,17 +5485,9 @@ class AdmissionServer:
             if not isinstance(line, status_wire.UnitPlace) or line.took_place == "":
                 return
             if line.reservations != 0:
-                # SSH launch permission counts before the command starts.
                 if (line.reservations != 1 or not isinstance(line.first_status, status_wire.NoFirstStatus)
-                        or line.first_step != _local_step(admission).key):
-                    return
-                owner = placement.SubmittingOwner(self.host, admission.owner.pid, admission.owner.start_time)
-                if not any(saved.assignment.episode == admission.episode
-                           and saved.assignment.owner == owner and saved.assignment.since == row["since"]
-                           and saved.assignment.destination.provider == "ssh"
-                           and isinstance(saved.permission, placement.PermissionConsumed)
-                           and isinstance(saved.state, placement.ClosedAssignment)
-                           for saved in self.assignments.values()):
+                        or line.first_step != _local_step(admission).key
+                        or not self._step_ssh_attempts_proved_no_start(admission)):
                     return
         self.run_places[key] = replace(rank, move_id=rank.move_id or move_id,
                                       repository=rank.repository or row.get("repository_name", admission.repo))
