@@ -1143,10 +1143,16 @@ Sources: builds, 18:30, 19:14, 19:34, 19:35, 19:38 and 19:39 EST Dec 1. Measure 
 - `cleanup_old_folders` refuses an environment with GIT_CONFIG_COUNT, so its tests remove the runner setting in setUp.
 - `finish-phase` and `start-phase` print "phase table not written: StaffUnreadable" for run owner da82452f; the phase records are written.
 
-### Phase 44 — List 643: history readers skip a removed run owner (StaffUnreadable fix)  · status: todo
+### Phase 44 — List 643: history readers skip a removed run owner (StaffUnreadable fix)  · status: done
 
-Source: builds 20:11 and 20:18 EST Dec 1. A retired unit's staff row is removed (8bf72b40f9), but run history keeps its owner id. `unit_runs.run_owner` raises for the absent row, so the phase table, `production_lifecycle.py load --resume` and unit state reads stop.
+#### As-built
+Sources: builds, 20:11, 20:18 and 21:00 EST Dec 1.
 
-- `unit_runs` gets a history reader with a typed "owner removed" result. It names each removed owner once for each command.
-- `plan_history.plan_runs`, `pass_record.staff_directory`, `unit_lookup.read_run_states` and `progress_history._historical_project_timing` use it and keep the run's recorded fields.
-- `run_owner` stays strict for live-run and permission callers. A row of the wrong kind still raises.
+- Cause: since 8bf72b40f9 (11-27), `agents retire` removes an old retired unit's staff row. The run history keeps its `owner_staff_id`. The strict `unit_runs.run_owner` raised StaffUnreadable for the absent row, so the first retired owner (da82452f, the cargo-port "tile" unit, 17 runs) stopped each scan of past runs. Two more owners had no row: fc0ab8f8 (6 runs) and 51607412 (1 run).
+- Main bf0d322616 and e1c2023b75 (an sdlc order, 19:12 and 19:25 EST) added `unit_runs.recorded_run_owner` for `plan_history.plan_runs`, project timing and `unit_lookup.read_run_states`. My first tip did the same and conflicted, so it was not sent and is removed.
+- `pass_record.staff_directory` still used `run_owner`. `progress_history.events_for_worktrees` calls it, so `merge_checkpoint.merged_checkpoints` and `production_lifecycle.py load --resume` still stopped ("input: failed"). Tip `testcut-staffdir` d86dd8eaaa moves it to `recorded_run_owner`, green --affected (743 modules). builds verified it at linus 21:00 EST.
+- No line names a retired owner: it is normal history, not a fault.
+
+**Gotchas:**
+- `StaffUnreadable` is an `OSError`. In `load` it was raised outside the session `try`, so it showed as "input: failed".
+- A probe of the worktree code must run through the worktree's own `scripts/lib/py`, or it imports the live `~/.claude` modules.
