@@ -3440,7 +3440,7 @@ def handoff_list_records(keys: Collection[str], *, sources: list[Path] | None = 
     """Read only the List rows whose filed exchange or report key is in keys.
 
     The status line reads and watches the one index file, not every List row (List 391).
-    on_read_error gets each failed path, its error, and its match in the saved index.
+    on_read_error gets each failed path, its error, and its match in the index that selected the row.
     """
     if sources is not None:
         sources.append(handoff_index_path())
@@ -3465,10 +3465,7 @@ def handoff_list_records(keys: Collection[str], *, sources: list[Path] | None = 
             failures.append((folder(keeper) / f"{row['id']}.md", error))
             print(f"List item {keeper}/{row['id']}: {error}", file=sys.stderr)
     if failures and on_read_error is not None:
-        saved = None
-        with suppress(OSError):
-            saved = _read_handoff_index()
-        _report_handoff_failures(failures, saved, on_read_error)
+        _report_handoff_failures(failures, index, on_read_error)
     return found
 
 

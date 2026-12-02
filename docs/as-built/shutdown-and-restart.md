@@ -1160,6 +1160,8 @@ The record saves the command's process group.
 The supervisor uses default TERM, INT, and HUP dispositions.
 It installs no signal handler.
 `detached_runs.py stop` checks the supervisor and the command identity before it signals the command group.
+`stop` takes the record path or a bare run id. It finds a bare id in the `detached_runs` folder of each open run in the staff file.
+When no record matches, it names each folder it searched.
 The supervisor stays alive to record the exit status and deliver the result.
 A worker that stops its own run keeps its pass active.
 A stop from another caller can end the pass and notify the director.
