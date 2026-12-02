@@ -36,8 +36,8 @@ from scripts.production.issues import Issue
 from scripts.production.production_doc import WRAPPED, Refusal
 from scripts.production.record_store import SubmissionConflict as SubmissionConflict, SubmissionError as SubmissionError
 from scripts.review_links import (
-    image_store, list_draft, new_item_dialog, page_frame, reply_proofs, reply_tokens, review_events, review_later,
-    review_link,
+    delivery_stops, image_store, list_draft, new_item_dialog, page_frame, reply_proofs, reply_tokens, review_events,
+    review_later, review_link,
 )
 from scripts.review_links.new_item_dialog import (
     KEY_PREFIX as KEY_PREFIX, NATIVE_ID_PREFIX, check_recipient_id,
@@ -2161,6 +2161,8 @@ def deliver_list_notices(root: Path, draft_id: new_item_dialog.ScheduledDraftId,
                 if deliver(notice, saved.id, f"new-item:{draft_id.value}:{notice.role}"):
                     saved = replace(saved, confirmed=(*saved.confirmed, notice.recipient))
                     _write_location(receipt, saved)
+        if saved.pending_notices:
+            delivery_stops.record(tries, f"New item notice {draft_id.value}", len(saved.pending_notices))
         for notice in saved.pending_notices:
             unrouted_alert.notify(
                 root, f"List of {saved.claim.keeper}", {"#": saved.id, "Change": notice.text},
