@@ -240,6 +240,10 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
         "Read the last line of a month file from a fixed tail.",
     ),
     InternalLiteral(
+        "scripts/lib/python_startup/sitecustomize.py", "_DIRECT_TEST_MAX_CASES",
+        "A direct test run outside the queue runs one test function (List 286).",
+    ),
+    InternalLiteral(
         "scripts/lib/python_startup/sitecustomize.py", "_GATE_ANCESTOR_LIMIT",
         "Bound the gate ancestor scan during Python startup.",
     ),

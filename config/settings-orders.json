@@ -62,6 +62,9 @@
     "account.claude7": 46,
     "role.worker": 12
   },
+  "style_reader": {
+    "membership": 68
+  },
   "user_zone": {
     "zone": 31
   }
