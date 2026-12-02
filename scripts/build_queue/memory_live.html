@@ -8,6 +8,7 @@
 html { overflow-anchor: none; }
 /*__CONSOLE_TOKENS__*/
 :root {
+  --memory-motion: 0.6s ease;
   --used: var(--accent); --cap: var(--error); --block: var(--warning);
   --res-a: #427caf; --res-b: #6b91b7;
   --building: #1f6fd6; --testing: #c25a0c; --done-dim: #a3a19b; --dur-shift: -24%;
@@ -59,7 +60,7 @@ __PAGE_FRAME_STYLE__
 :root { --amt: 7rem; --gap: 10px; --details: 0px; --bar-details: 0px; }
 .bar-wrap { position: relative; padding: 52px 0 54px; margin-top: 10px; margin-left: calc(var(--amt) + var(--gap)); margin-right: var(--bar-details); }
 .bar { display: flex; gap: 0; height: 44px; }
-.bar > div { height: 100%; border-radius: 2px; min-width: 0; transition: flex-basis 0.6s ease; position: relative; display: flex; align-items: center; justify-content: center; overflow: hidden; }
+.bar > div { height: 100%; border-radius: 2px; min-width: 0; transition: flex-basis var(--memory-motion); position: relative; display: flex; align-items: center; justify-content: center; overflow: hidden; }
 .lbl { flex: none; font-size: 0.85rem; font-weight: 700; font-variant-numeric: tabular-nums; padding: 1px 6px; border-radius: 5px; background: color-mix(in srgb, var(--card) 82%, transparent); color: var(--ink); white-space: nowrap; pointer-events: none; transition: opacity 0.2s ease; }
 .lbl.hide { opacity: 0; }
 .lbl.tight { padding: 1px 2px; font-size: 0.75rem; }
@@ -338,7 +339,7 @@ td small { color: var(--ink-3); }
 .gauge { grid-column: 1 / -1; padding-bottom: 22px; display: grid; grid-template-columns: subgrid; gap: var(--gap); align-items: center; font-size: 0.88rem; cursor: help; }
 .gauge > span { white-space: nowrap; }
 .gauge .gt { position: relative; height: 14px; background: var(--free); border-radius: 3px; }
-.gauge .gf { position: absolute; left: 0; top: 0; bottom: 0; border-radius: 3px; background: var(--room); transition: width 0.6s ease; }
+.gauge .gf { position: absolute; left: 0; top: 0; bottom: 0; border-radius: 3px; background: var(--room); transition: width var(--memory-motion); }
 .gauge .gf.warn { background: var(--floor); } .gauge .gf.hold { background: var(--cap); }
 .gauge .gl { position: absolute; top: -4px; bottom: -4px; border-left: 3px solid var(--cap); margin-left: -1px; }
 .gauge .amounts { position: absolute; top: 14px; width: 100%; }
@@ -543,7 +544,10 @@ body.queue-unavailable .card { display: none; }
 body.queue-unavailable [data-page-action^="builds-"] { display: none; }
 .track { position: relative; height: var(--track-height); margin-top: calc((var(--row-line) - var(--track-height)) / 2); cursor: help; overflow: hidden; }
 .track .bud { position: absolute; top: -5px; bottom: -5px; margin-left: -1px; border-left: 2px dashed var(--cap); pointer-events: none; }
-.track .b { position: absolute; top: 0; bottom: 0; border-radius: 3px; overflow: hidden; display: flex; z-index: 1; transition: left 0.6s ease, width 0.6s ease; }
+.track .b { position: absolute; top: 0; bottom: 0; border-radius: 3px; overflow: hidden; display: flex; z-index: 1; transition: left var(--memory-motion), width var(--memory-motion); }
+@media (prefers-reduced-motion: reduce) {
+  .bar > div, .track .b { transition: none; }
+}
 .progress-track { position: absolute; left: 0; top: calc(50% - 1px); height: 2px; background: color-mix(in srgb, var(--ink) 20%, transparent); z-index: 0; pointer-events: none; }
 .track .b.row-progress { top: calc(50% - 1px); bottom: auto; height: 2px; border-radius: 0; z-index: 2; pointer-events: none; }
 .row-progress, .sw.progress { box-shadow: 0 -1px 0 var(--card), 0 1px 0 var(--card); }
@@ -2788,6 +2792,9 @@ function render(d) {
     throw new Error("The queue did not answer.");
   }
   const view = captureReportView();
+  const movesCap = !queueDrag && !reducedCapMotion.matches && !document.body.classList.contains("queue-unavailable")
+    && latest && hasCap(latest) && hasCap(d) && capEnd(latest) !== capEnd(d);
+  const before = movesCap ? {parts: capMotionParts(), gaps: capMotion?.gaps ?? capGaps} : null;
   refreshBuildStaffNames(d);
   for (const [theme, colors] of Object.entries(d.colors)) {
     document.documentElement.style.setProperty(`--remote-memory-${theme}`, colors.remote_memory);
@@ -2866,6 +2873,7 @@ function render(d) {
   renderOutsideQueue(d);
   placeOutsideKillDialog();
   restoreReportView(view);
+  if (before) moveCap(before);
 }
 
 const buildLimitIcons = __BUILD_LIMIT_ICONS__;
@@ -3489,6 +3497,7 @@ function showQueue(d) {
 }
 
 function showWalk(d) {
+  stopCapMotion();
   displayedQueue = d;
   const focusedMove = document.activeElement?.dataset.moveId;
   renderWalk({...d, queueControls:{
@@ -4560,13 +4569,72 @@ function placeMemoryBars(d) {
 }
 
 const CAP_TEXT_GAP = 3;
+const reducedCapMotion = matchMedia("(prefers-reduced-motion: reduce)");
+let capGaps = [], capMotion = null;
+
+function capMotionParts() {
+  const walk = $("walk");
+  const parts = [
+    ["walk-cap", walk.querySelector(".walk-bud")], ["table", walk.querySelector(".walk-table")],
+    ["top-cap", $("cap-line")],
+  ];
+  for (const bar of walk.querySelectorAll(".track .b")) {
+    // The first class after b names the bar. The other classes show its state.
+    const row = bar.closest(".wrow")?.dataset.tip ?? "room";
+    parts.push([`${row}/${bar.classList[1]}`, bar]);
+  }
+  return new Map(parts.filter(([, element]) => element && !element.hidden)
+    .map(([key, element]) => [key, {element, bounds:element.getBoundingClientRect()}]));
+}
+
+function stopCapMotion() {
+  if (!capMotion) return;
+  const motion = capMotion;
+  capMotion = null;
+  for (const animation of motion.animations) animation.cancel();
+  motion.restoreLine?.();
+}
+
+function moveCap(before) {
+  const after = capMotionParts();
+  const [seconds, easing] = getComputedStyle(document.documentElement).getPropertyValue("--memory-motion").trim().split(/\s+/);
+  const timing = {duration:parseFloat(seconds) * 1000, easing};
+  const motion = {animations:[], gaps:capGaps, restoreLine:null, needsLayout:false};
+  for (const [key, {element, bounds}] of after) {
+    const old = before.parts.get(key)?.bounds;
+    if (!old) continue;
+    const offset = old.left - bounds.left;
+    const bar = element.classList.contains("b");
+    if (Math.abs(offset) < 1 && (!bar || Math.abs(old.width - bounds.width) < 1)) continue;
+    const frames = bar
+      ? [{left:`${parseFloat(element.style.left) + offset}px`, width:`${old.width}px`},
+         {left:element.style.left, width:element.style.width}]
+      : [{transform:`translateX(${offset}px)`}, {transform:"translateX(0)"}];
+    if (key === "walk-cap" && before.gaps.length) {
+      const finalParts = element.innerHTML;
+      motion.gaps = [...before.gaps, ...capGaps];
+      motion.restoreLine = () => { element.innerHTML = finalParts; };
+      drawCapLine(element, bounds.height, motion.gaps);
+    }
+    motion.animations.push(element.animate(frames, timing));
+  }
+  if (!motion.animations.length) return;
+  capMotion = motion;
+  Promise.all(motion.animations.map(animation => animation.finished)).then(() => {
+    if (capMotion !== motion) return;
+    capMotion = null;
+    motion.restoreLine?.();
+    if (motion.needsLayout) fitLabels();
+  }, () => {});
+}
+
 // The cap line stops at each line of chart text that it would cross, so no text sits on it.
 function cutCapLine() {
   const line = $("walk").querySelector(".walk-bud");
+  capGaps = [];
   if (!line) return;
   const bounds = line.getBoundingClientRect();
   const range = document.createRange();
-  const gaps = [];
   const walker = document.createTreeWalker(line.parentElement, NodeFilter.SHOW_TEXT);
   for (let node = walker.nextNode(); node; node = walker.nextNode()) {
     if (!node.textContent.trim()) continue;
@@ -4579,18 +4647,22 @@ function cutCapLine() {
     for (const rect of range.getClientRects()) {
       if (rect.width && rect.left < bounds.right + CAP_TEXT_GAP && Math.min(rect.right, right) > bounds.left - CAP_TEXT_GAP &&
         rect.top < bounds.bottom && rect.bottom > bounds.top) {
-        gaps.push([rect.top - bounds.top - CAP_TEXT_GAP, rect.bottom - bounds.top + CAP_TEXT_GAP]);
+        capGaps.push([rect.top - bounds.top - CAP_TEXT_GAP, rect.bottom - bounds.top + CAP_TEXT_GAP]);
       }
     }
   }
-  gaps.sort((a, b) => a[0] - b[0]);
+  drawCapLine(line, bounds.height, capGaps);
+}
+
+function drawCapLine(line, height, gaps) {
   const parts = [];
   let end = 0;
-  for (const [top, bottom] of gaps) {
+  for (const [top, bottom] of [...gaps].sort((a, b) => a[0] - b[0])) {
+    if (top >= height) break;
     if (top > end) parts.push([end, top]);
     end = Math.max(end, bottom);
   }
-  if (end < bounds.height) parts.push([end, bounds.height]);
+  if (end < height) parts.push([end, height]);
   line.innerHTML = parts.map(([top, bottom]) => `<span class="cap-part" style="top:${top}px;height:${bottom - top}px"></span>`).join("");
 }
 
@@ -4615,6 +4687,10 @@ function fitWaitNotes() {
 }
 
 function fitLabels() {
+  if (capMotion) {
+    capMotion.needsLayout = true;
+    return;
+  }
   fitWalkDetails();
   if (latest) placeMemoryBars(latest);
   fitWaitNotes();
@@ -4642,7 +4718,14 @@ function fitLabels() {
   }
   placeOutsideKillDialog();
 }
-window.addEventListener("resize", fitLabels);
+function settleCapLayout() {
+  stopCapMotion();
+  fitLabels();
+}
+window.addEventListener("resize", settleCapLayout);
+reducedCapMotion.addEventListener("change", () => {
+  if (reducedCapMotion.matches && capMotion) settleCapLayout();
+});
 
 function esc(s) {
   return String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));

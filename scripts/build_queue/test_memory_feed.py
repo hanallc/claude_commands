@@ -7532,6 +7532,10 @@ class BuildsPageProofTests(unittest.TestCase):
         _, verdict = self.run_page_proof(gate=True, mode="--new-item-focus")
         self.assertEqual(verdict.get("proof"), "New item focus")
 
+    def test_builds_cap_refresh_eases_the_chart_and_table(self) -> None:
+        _, verdict = self.run_page_proof(gate=True, mode="--cap-motion")
+        self.assertEqual(verdict.get("proof"), "Cap motion")
+
     def test_builds_updates_restore_focus_to_a_replaced_swap_button(self) -> None:
         _, verdict = self.run_page_proof(gate=True, mode="--swap-focus")
         self.assertEqual(verdict.get("proof"), "Swap focus")

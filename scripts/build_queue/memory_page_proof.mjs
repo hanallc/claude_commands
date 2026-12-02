@@ -88,6 +88,7 @@ const queueDragProof = previousPage === '--queue-drag';
 const queueConflictProof = previousPage === '--queue-conflict';
 const newItemProof = previousPage === '--new-item-focus';
 const swapFocusProof = previousPage === '--swap-focus';
+const capMotionProof = previousPage === '--cap-motion';
 const parentSpaceProof = previousPage === '--parent-space';
 const queueRowsProof = previousPage === '--queue-rows';
 const guestTipProof = previousPage === '--guest-tip';
@@ -107,7 +108,7 @@ const killProof = killShot || killVerifyShot || killControlProof || killBothShot
   || killEveryRow;
 const focusedProof = stepCallProof || buildToolsProof || ciServicesProof || queueDragProof || queueConflictProof
   || queueRowsProof || guestTipProof || guestMemoryProof || runningTipProof || standingProof || handlerTipProof
-  || outsideQueueProof || killProof || newItemProof || swapFocusProof || parentSpaceProof;
+  || outsideQueueProof || killProof || newItemProof || swapFocusProof || parentSpaceProof || capMotionProof;
 const themes = gateMode ? ['dark'] : ['light','dark'];
 const widths = gateMode ? [1400] : [1400,900,390];
 // nate, 11-30 (List 919): the Moved column is removed from both tables.
@@ -344,6 +345,132 @@ async function assertRowCenters(evaluate) {
     assert.ok(row.detailTops.every(top => top > row.track), `${row.key} has detail on the center line`);
   }
 }
+
+function measureCapMotion(reading) {
+  const cap = () => document.querySelector('.walk-bud');
+  const parts = () => [
+    ['walk cap', cap()], ['top cap', document.querySelector('#cap-line')],
+    ['table', document.querySelector('.walk-table')],
+    ...[...document.querySelectorAll('#walk .track .b')].map(bar =>
+      [(bar.closest('.wrow')?.dataset.tip ?? 'room') + '/' + bar.classList[1], bar]),
+  ];
+  const boxes = () => Object.fromEntries(parts().map(([key, element]) => {
+    const {left, width} = element.getBoundingClientRect();
+    return [key, {left, width}];
+  }));
+  const lineParts = () => [...cap().children].map(part => {
+    const top = parseFloat(part.style.top);
+    return [top, top + parseFloat(part.style.height)];
+  });
+  const frame = (animations, time) => {
+    for (const animation of animations) {
+      animation.pause();
+      animation.currentTime = time;
+    }
+    return boxes();
+  };
+  const near = (a, b) => Math.abs(a - b) < 0.1;
+  const between = (value, start, end) => value > Math.min(start, end) && value < Math.max(start, end);
+  return (async () => {
+    const firstPaint = document.getAnimations().length;
+    const a = latest;
+    // Put the chart heading across the first cap to give the line a distinct gap.
+    const style = document.createElement('style');
+    const headingLeft = cap().getBoundingClientRect().left - cap().parentElement.getBoundingClientRect().left;
+    style.textContent = '.walk-chart .report-window { position: absolute; top: 32px; width: 18px;'
+      + ' white-space: nowrap; overflow: hidden; left: ' + (headingLeft - 9) + 'px; }';
+    document.head.append(style);
+    fitLabels();
+    const old = boxes(), oldParts = lineParts();
+
+    render(reading);
+    const moves = document.getAnimations();
+    const start = frame(moves, 0), middle = frame(moves, 300), end = frame(moves, 600);
+    const movingParts = lineParts();
+    const keys = new Map(parts().map(([key, element]) => [element, key]));
+    const targets = new Map(moves.map(animation => [keys.get(animation.effect.target), animation.effect]));
+    await Promise.all(moves.map(animation => { animation.finish(); return animation.finished; }));
+    const final = boxes(), finalParts = lineParts();
+    const fixed = ['walk cap', 'top cap', 'table'];
+    const bars = Object.keys(final).filter(key => old[key] && key.includes('/') &&
+      (Math.abs(final[key].left - old[key].left) >= 1 || Math.abs(final[key].width - old[key].width) >= 1));
+    const properties = (key, fields) => {
+      const effect = targets.get(key), timing = effect?.getTiming();
+      return timing?.duration === 600 && timing.easing === 'ease' &&
+        effect.getKeyframes().every(({offset, computedOffset, easing, composite, ...values}) =>
+          fields.length === Object.keys(values).length && fields.every(field => field in values));
+    };
+    const intersect = oldParts.flatMap(([oldTop, oldBottom]) => finalParts.flatMap(([newTop, newBottom]) => {
+      const top = Math.max(oldTop, newTop), bottom = Math.min(oldBottom, newBottom);
+      return bottom > top ? [[top, bottom]] : [];
+    }));
+    const equalParts = (first, second) => first.length === second.length &&
+      first.every(([top, bottom], index) => near(top, second[index][0]) && near(bottom, second[index][1]));
+
+    render({...reading, read_at:reading.read_at + 1});
+    const sameCap = document.getAnimations().length;
+    render(a);
+    const interrupted = document.getAnimations();
+    const during = frame(interrupted, 300);
+    render(reading);
+    const resumedMoves = document.getAnimations();
+    const resumed = frame(resumedMoves, 0);
+    const cancelled = interrupted.every(animation => animation.playState === 'idle');
+    window.dispatchEvent(new Event('resize'));
+    const afterResize = document.getAnimations().length;
+
+    const withNewRow = {...a, waiters:[...a.waiters.slice(1), {...a.waiters[0], key:'motion-new-row'}]};
+    render(withNewRow);
+    const newRow = document.querySelector('.wrow[data-tip="wait:motion-new-row"]');
+    const removedRow = document.querySelector('.wrow[data-tip="wait:' + CSS.escape(a.waiters[0].key) + '"]');
+    const newRowMoves = newRow.getAnimations({subtree:true});
+    const changedRowsMove = document.getAnimations().length > 0;
+    window.dispatchEvent(new Event('resize'));
+    style.remove();
+
+    const moving = moves.length > 0;
+    const allMatch = (first, second, names) => names.every(key =>
+      near(first[key].left, second[key].left) && near(first[key].width, second[key].width));
+    const checks = {
+      'first-paint-still': moving && firstPaint === 0,
+      'cap-and-table-midpoint': fixed.every(key => properties(key, ['transform']) &&
+        near(start[key].left, old[key].left) && between(middle[key].left, old[key].left, final[key].left)),
+      'bars-midpoint': bars.length > 0 && bars.every(key => properties(key, ['left', 'width']) &&
+        allMatch(start, old, [key]) && ['left', 'width'].every(field =>
+          near(old[key][field], final[key][field]) || between(middle[key][field], old[key][field], final[key][field]))),
+      'final-geometry': moving && allMatch(end, final, Object.keys(final)),
+      'text-gaps': moving && !equalParts(intersect, finalParts) && equalParts(movingParts, intersect),
+      'same-cap-still': moving && sameCap === 0,
+      'restart-at-current-position': resumedMoves.length > 0 && cancelled && allMatch(resumed, during, [...fixed, ...bars]),
+      'resize-still': resumedMoves.length > 0 && afterResize === 0,
+      'row-changes-immediate': changedRowsMove && !!newRow && !removedRow && newRowMoves.length === 0,
+    };
+    return {checks, gaps:{oldParts, movingParts, finalParts}};
+  })();
+}
+
+async function checkCapMotion(navigate, evaluate, call, base) {
+  const media = value => call('Emulation.setEmulatedMedia', {features:[
+    {name:'prefers-color-scheme',value:'dark'}, {name:'prefers-reduced-motion',value},
+  ]});
+  await media('no-preference');
+  await navigate('memory_live.html', false);
+  const gib = 1024**3;
+  const reading = {...base, cap:base.cap + 8, read_at:base.read_at + 1, room:base.room + 8,
+    ram:{...base.ram, cap_bytes:base.ram.cap_bytes + 8*gib, room_bytes:base.ram.room_bytes + 8*gib}};
+  const {checks, gaps} = await evaluate(`(${measureCapMotion})(${JSON.stringify(reading)})`);
+  await media('reduce');
+  try {
+    await navigate('memory_live.html', false);
+    const count = await evaluate(`render(${JSON.stringify(reading)}); document.getAnimations().length`);
+    checks['reduced-motion-still'] = checks['cap-and-table-midpoint'] && count === 0;
+  } finally {
+    await media('no-preference');
+  }
+  assert.ok(Object.values(checks).every(Boolean), 'Cap motion: ' + JSON.stringify({checks, gaps}));
+  return checks;
+}
+
 const folder = callerFolder ? resolve(callerFolder) : await mkdtemp(join(tmpdir(), 'memory-page-proof-'));
 try {
   await mkdir(folder, {recursive:true});
@@ -881,6 +1008,13 @@ try {
           fitLabels();
           })()`);
         };
+        if (capMotionProof || gateMode && !focusedProof) {
+          const checks = await checkCapMotion(navigate, evaluate, call, base);
+          if (capMotionProof) {
+            console.log(JSON.stringify({pass:true,proof:'Cap motion',checks}));
+            break browserProof;
+          }
+        }
         if (handlerTipProof) {
           await call('Emulation.setDeviceMetricsOverride', {width:1440,height:1100,deviceScaleFactor:1,mobile:false});
           const handlerTooltip = async reading => {
