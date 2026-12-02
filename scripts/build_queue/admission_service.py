@@ -8288,9 +8288,9 @@ done
         episode = assignment.episode
         attempt_key = execution_identity.attempt_key(episode, assignment.attempt)
         previous = saved.terminal_report
-        resubmitted = (isinstance(previous, placement.TerminalAttemptReport)
-                       and previous.outcome == GUEST_SETTLEMENT_REQUESTED
-                       and not saved.guest_settlement_requested_by_coordinator)
+        settlement_requested = (isinstance(previous, placement.TerminalAttemptReport)
+                                and previous.outcome == GUEST_SETTLEMENT_REQUESTED)
+        inferred_request = settlement_requested and not saved.guest_settlement_requested_by_coordinator
 
         def holds_slot() -> bool:
             active = self.assignments.get(attempt_key)
@@ -8306,10 +8306,16 @@ done
             result = guest_settlement(episode, placement.scaler_attempt_number(assignment.attempt),
                 holds_slot=holds_slot,
                 legacy_holder_ended=legacy_holder_ended)
-            if (resubmitted and isinstance(result, placement.DispatchPathSettled) and not _guest_start_observed(saved)
-                    and isinstance(saved.provider, placement.ProviderClaimReference)
-                    and _guest_no_start_proven(saved.provider)):
-                return GuestNoStartSettled()
+            if (settlement_requested and isinstance(result, placement.DispatchPathSettled)
+                    and not _guest_start_observed(saved)
+                    and isinstance(saved.provider, placement.ProviderClaimReference)):
+                try:
+                    if _guest_no_start_proven(saved.provider):
+                        return GuestNoStartSettled()
+                except (OSError, conf.Unusable):
+                    # Keep the provider's settlement for an explicit request.
+                    if inferred_request:
+                        raise
             return result
 
         probe = self._dispatch_settlement_probe(saved, read_dispatch)
@@ -8326,7 +8332,7 @@ done
         report = expired.terminal_report
         # A resubmit without no-start proof cannot retry if the coordinator ends.
         may_have_started = _guest_start_observed(saved) or (
-            resubmitted and not isinstance(settlement.result, GuestNoStartSettled))
+            inferred_request and not isinstance(settlement.result, GuestNoStartSettled))
         if may_have_started and (isinstance(report, placement.NoTerminalReport)
                 or isinstance(report.outcome, placement.AttemptDeclined | placement.PrelaunchRefused)):
             report = placement.TerminalAttemptReport(

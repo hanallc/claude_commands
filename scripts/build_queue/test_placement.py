@@ -2757,7 +2757,11 @@ class PlacementTests(unittest.TestCase):
     def test_local_gate_saves_inherited_rank_when_the_settled_guest_journal_is_unreadable(self) -> None:
         self.assert_local_gate_saves_rank_after_guest_settlement(journal_unreadable=True)
 
-    def assert_local_gate_saves_rank_after_guest_settlement(self, *, journal_unreadable: bool) -> None:
+    def test_local_gate_saves_inherited_rank_after_coordinator_requested_no_start_settlement(self) -> None:
+        self.assert_local_gate_saves_rank_after_guest_settlement(journal_unreadable=False, coordinator_request=True)
+
+    def assert_local_gate_saves_rank_after_guest_settlement(
+            self, *, journal_unreadable: bool, coordinator_request: bool = False) -> None:
         from scripts.build_queue.test_place_take import unit_place
 
         with (PlacementFixture(private_child_starts=True) as fixture,
@@ -2778,6 +2782,8 @@ class PlacementTests(unittest.TestCase):
             self.assertEqual((rank.move_id, rank.repository), ("", ""))
             _ = fixture.run_pass()
             fixture.end_owner(holder)
+            if coordinator_request:
+                self.assertEqual(fixture.server.handle_request(wire.SettlementRequest(remote)), [wire.Ok()])
             self.assertIsInstance(fixture.server.handle_request(request)[0], wire.PlacementWait)
             write_guest_no_start_proof(fixture, authorized.claim)
             attempt = execution_identity.attempt_key(remote.episode, remote.attempt)
@@ -2785,7 +2791,7 @@ class PlacementTests(unittest.TestCase):
             worker = fixture.server.host_readers[key].worker
             assert isinstance(worker, ManualEvidenceWorker)
             self.assertEqual(worker.probe_next(), key)
-            self.assertIsInstance(worker.dispatch_observations[attempt].result, service.GuestNoStartSettled)
+            proof = worker.dispatch_observations[attempt].result
             fixture.hold_starts()
             _ = publish_candidate(fixture, request, placement.TemporaryExclusion("disk"))
             _ = fixture.run_pass()
@@ -2793,7 +2799,6 @@ class PlacementTests(unittest.TestCase):
             reason = service.GUEST_SETTLEMENT_REQUESTED.reason
             self.assertEqual(settled.state, placement.ClosedAssignment(reason))
             assert isinstance(settled.terminal_report, placement.TerminalAttemptReport), settled
-            self.assertEqual(settled.terminal_report.outcome, placement.PrelaunchRefused(reason))
             self.assertEqual(settled.terminal_report.path, placement.DispatchPathSettled())
             self.assertNotIn(request.episode, fixture.server.reservations)
             reply, = fixture.server.handle_request(status_wire.PlacementStatusRequest(
@@ -2816,6 +2821,8 @@ class PlacementTests(unittest.TestCase):
             self.assertEqual(saved.since, rank.since)
             self.assertTrue(saved.move_id)
             self.assertEqual(saved.repository, "fixture")
+            self.assertIsInstance(proof, service.GuestNoStartSettled)
+            self.assertEqual(settled.terminal_report.outcome, placement.PrelaunchRefused(reason))
 
     def test_local_gate_does_not_save_inherited_rank_after_a_started_ssh_attempt_is_lost(self) -> None:
         from scripts.build_queue.test_place_take import unit_place
@@ -3732,6 +3739,12 @@ class PlacementTests(unittest.TestCase):
             self.assertIsInstance(fixture.server.assignments[attempt].state, placement.ClosedAssignment)
 
     def test_guest_exit_80_waits_for_exact_settlement(self) -> None:
+        self.assert_guest_exit_80_retries_after_settlement(journal_unreadable=False)
+
+    def test_guest_exit_80_retries_if_no_start_proof_becomes_unreadable(self) -> None:
+        self.assert_guest_exit_80_retries_after_settlement(journal_unreadable=True)
+
+    def assert_guest_exit_80_retries_after_settlement(self, *, journal_unreadable: bool) -> None:
         settle = mock.Mock(return_value=placement.Pending("guest end unproven"))
         reconcile = mock.Mock()
         provider = mock.Mock(spec=["settlement", "reconcile_unproven"], settlement=settle, reconcile_unproven=reconcile)
@@ -3755,6 +3768,8 @@ class PlacementTests(unittest.TestCase):
             reconcile.assert_called_once_with(*exact)
             self.assertIsInstance(fixture.server.handle_request(request)[0], wire.PlacementWait)
             settle.return_value = placement.Settled()
+            if journal_unreadable:
+                mac_linux_end_proof_journal().mkdir(parents=True)
             self.assertEqual(worker.probe_next(), key)
             replacement, = fixture.server.handle_request(request)
             assert isinstance(replacement, wire.Assignment | wire.LocalPlacementGranted), replacement
