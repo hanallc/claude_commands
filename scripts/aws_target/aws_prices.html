@@ -118,7 +118,7 @@ td.dearest, tbody tr:hover td.dearest { background: var(--dearest); color: var(-
 .region-toggle:focus-visible, .region-footer button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .chips { display: flex; flex-wrap: wrap; gap: 4px; }
 .region-popup .chips { display: grid; grid-template-columns: repeat(4, max-content); gap: 5px;
-  min-block-size: 0; overflow-y: auto; }
+  min-block-size: 0; overflow-y: auto; padding: 3px; margin: -3px; scroll-padding: 3px; }
 @media (max-width: 920px) {
   .filter-row { position: relative; }
   .region-picker { position: static; }
@@ -131,7 +131,7 @@ td.dearest, tbody tr:hover td.dearest { background: var(--dearest); color: var(-
 /* A geography with some of its regions chosen. */
 .chips button[aria-pressed="mixed"] { background: color-mix(in srgb, var(--accent) 22%, var(--card)); border-color: var(--accent); color: var(--ink); }
 .chips button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-.region-popup .chips button:focus-visible { outline-offset: -2px; }
+.region-popup .chips button:focus-visible { outline-color: var(--ink); outline-offset: 1px; }
 .chips .all { font-weight: 600; }
 /* The spend tiles sit in one row, and stack on a narrow screen. */
 .tiles { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin: 10px 0 0; }
@@ -1039,8 +1039,10 @@ const regionChips = document.getElementById("region-chips");
 function fitRegionPopup() {
   if (regionPopup.hidden) return;
   const anchor = regionPopup.offsetParent.getBoundingClientRect();
-  const below = document.documentElement.clientHeight - anchor.bottom;
-  const above = anchor.top;
+  const root = document.documentElement;
+  const headerBottom = parseFloat(getComputedStyle(root).getPropertyValue("--page-top-height")) || 0;
+  const below = root.clientHeight - anchor.bottom;
+  const above = anchor.top - headerBottom;
   const fullHeight = regionPopup.offsetHeight + regionChips.scrollHeight - regionChips.clientHeight;
   const openAbove = below < fullHeight && above > below;
   regionPopup.classList.toggle("above", openAbove);
@@ -1055,7 +1057,7 @@ regionToggle.addEventListener("click", () => setRegionPopup(regionPopup.hidden))
 regionPicker.addEventListener("focusout", event => {
   if (!regionPopup.hidden && event.relatedTarget && !regionPicker.contains(event.relatedTarget)) setRegionPopup(false);
 });
-addEventListener("resize", fitRegionPopup);
+addEventListener("page-top-resize", fitRegionPopup);
 addEventListener("scroll", fitRegionPopup);
 addEventListener("click", event => {
   if (!regionPopup.hidden && !regionPicker.contains(event.target)) setRegionPopup(false);

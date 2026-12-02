@@ -699,17 +699,31 @@ class AwsCombinedTableTests(PageCostFixture):
     payload.textContent = JSON.stringify(refreshed);
     window.fetch = async () => ({ok: true, text: async () => document.documentElement.outerHTML});
     await loadAws();
-    document.querySelector("nav.regions").scrollIntoView();
+    measurePageActions();
+    const header = document.querySelector(".page-top .page-title");
+    const anchor = document.querySelector("nav.regions .filter-row");
+    const rect = element => element.getBoundingClientRect();
+    const viewportBottom = document.documentElement.clientHeight;
+    const targetTop = (viewportBottom - rect(anchor).height + rect(header).bottom / 2) / 2;
+    scrollBy(0, rect(anchor).top - targetTop);
+    const below = viewportBottom - rect(anchor).bottom;
+    check(rect(anchor).top > below && rect(anchor).top - rect(header).bottom < below,
+          "Only the space below the anchor is larger when the frozen header is excluded");
     document.getElementById("region-toggle").click();
     const popup = document.getElementById("regions");
     const chips = document.getElementById("region-chips");
     const footer = document.querySelector(".region-footer");
     const last = chips.lastElementChild;
-    const bottom = element => element.getBoundingClientRect().bottom;
-    const viewportBottom = document.documentElement.clientHeight;
+    const bottom = element => rect(element).bottom;
     const footerBottom = bottom(footer);
-    check(bottom(popup) <= viewportBottom && footerBottom <= viewportBottom,
-          "The popup and footer fit in the short viewport");
+    check(rect(popup).top >= bottom(anchor) && bottom(popup) <= viewportBottom,
+          "The popup fits below the anchor in the short viewport");
+    for (const control of popup.querySelectorAll("h3, #region-count, #region-actions button")) {
+      const box = rect(control);
+      const hit = document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2);
+      check(box.top >= bottom(header) && box.bottom <= viewportBottom && control.contains(hit),
+            `${control.textContent} is visible below the frozen header`);
+    }
     check(chips.scrollHeight > chips.clientHeight && bottom(last) > bottom(chips),
           "The last chip starts below the scroll area");
     check(chips.scrollWidth === chips.clientWidth, "The chips fit without horizontal scrolling");
@@ -717,6 +731,37 @@ class AwsCombinedTableTests(PageCostFixture):
     check(chips.scrollTop > 0 && bottom(last) <= bottom(chips) + 1 && bottom(footer) === footerBottom,
           "Scrolling reaches the last chip while the footer stays in place");
 """, window_size=(390, 330))
+
+    def test_region_chips_show_an_outside_focus_ring_in_both_selection_states(self) -> None:
+        self.run_browser_checks("", """
+    document.getElementById("region-toggle").click();
+    const chips = document.getElementById("region-chips");
+    const first = chips.firstElementChild;
+    const last = chips.lastElementChild;
+    last.click();
+    const checkRing = (chip, selected) => {
+      chip.focus();
+      check(chip.matches(":focus-visible") && chip.getAttribute("aria-pressed") === selected,
+            `The chip has keyboard focus with aria-pressed=${selected}`);
+      const style = getComputedStyle(chip);
+      const offset = parseFloat(style.outlineOffset);
+      const width = parseFloat(style.outlineWidth);
+      const ring = offset + width;
+      check(style.outlineStyle === "solid" && width >= 2 && offset > 0 &&
+            style.outlineColor === getComputedStyle(document.body).color,
+            "Keyboard focus uses the page text color outside the chip");
+      const box = chip.getBoundingClientRect();
+      const clip = chips.getBoundingClientRect();
+      check(box.left - ring >= clip.left && box.right + ring <= clip.right &&
+            box.top - ring >= clip.top && box.bottom + ring <= clip.bottom,
+            "The chip scroll area shows the full focus ring");
+    };
+    for (const theme of ["light", "dark", "contrast"]) {
+      document.documentElement.dataset.theme = theme;
+      checkRing(first, "true");
+      checkRing(last, "false");
+    }
+""", window_size=(1400, 1100))
 
     def test_region_refresh_keeps_focus_in_the_open_popup(self) -> None:
         self.run_browser_checks("", """
