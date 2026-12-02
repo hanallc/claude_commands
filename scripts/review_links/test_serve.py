@@ -14674,6 +14674,117 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertNotEqual(fresh.body, cold.body)
         self.assertEqual(fresh.body, list_page.render_review_updates(case.root, staff.snapshot(), disk).encode())
 
+    @contextmanager
+    def studio_detail_review_fixture(self, *, changes: int = 1
+                                     ) -> Generator[tuple[test_review_page.ReviewPageTests, staff.StaffId, the_list.ListItem]]:
+        case = self.review_fixture(changes=changes)
+        keeper = fixture_member("producer", name="morty").id
+        item = the_list.add(keeper, "Read the linked change", owner=the_list.UnassignedOwner.NATE,
+                            source="nate", changes={})
+        item = the_list.link(keeper, item.id, tuple(f"page-owner/C{row}" for row in range(1, changes + 1)), source="nate")
+        with (patch.object(self.server, "root", case.root),
+              patch.object(self.server, "delivery_status", case.status),
+              patch.object(self.server, "list_review_records", return_value={}),
+              patch.object(secrets, "token_hex", side_effect=lambda size=32: "a" * (2 * size))):
+            yield case, keeper, item
+
+    def test_studio_detail_reuses_the_full_review_read(self) -> None:
+        with (self.studio_detail_review_fixture() as (case, keeper, item),
+              patch.object(list_page, "read_linked_reviews", wraps=list_page.read_linked_reviews) as read):
+            members = staff.snapshot()
+            counts = self.server.list_review_cache.read(case.root, members)
+            self.assertIs(cast(object, read.call_args.kwargs["history_scope"]), record_store.HistoryScope.CHECKOUT)
+            read.reset_mock()
+            cold = self.studio_detail(keeper, item)
+            self.assertIn(b"1 change for you", cold.body)
+            self.assertEqual(self.studio_detail(keeper, item).body, cold.body)
+            read.assert_called_once()
+            self.assertIs(cast(object, read.call_args.kwargs["history_scope"]), record_store.HistoryScope.ALL)
+            self.assertIs(self.server.list_review_cache.read(case.root, members), counts)
+            read.assert_called_once()
+
+    def test_studio_detail_reads_again_after_review_delivery_and_list_writes(self) -> None:
+        with (self.studio_detail_review_fixture(changes=2) as (case, keeper, item),
+              patch.object(list_page, "read_linked_reviews", wraps=list_page.read_linked_reviews) as read):
+            cold = self.studio_detail(keeper, item)
+            self.assertIn(b"2 changes for you", cold.body)
+            self.assertEqual(self.studio_detail(keeper, item).body, cold.body)
+            read.assert_called_once()
+
+            listing = case.fixture.review_list
+            delivery = change_routing.delivery_path(case.root, listing, "C1")
+            _ = delivery.write_text(json.dumps({"validation": {"attempt": "recorded", "state": "pending",
+                                                               "feedback": "Check it"}}), encoding="utf-8")
+            validating = self.studio_detail(keeper, item)
+            self.assertIn(b"1 change for you", validating.body)
+            self.assertEqual(read.call_count, 2)
+
+            verdict = change_review.save_verdict(listing, "C2", "works", case.fixture.production)
+            self.assertIsInstance(verdict, change_review.VerdictSaved)
+            reviewed = self.studio_detail(keeper, item)
+            self.assertIn(b"1 review waiting on others", reviewed.body)
+            self.assertEqual(read.call_count, 3)
+
+            saved = the_list.update(keeper, item.id, {"next_step": "Read the latest result"}, source="nate")
+            updated = self.studio_detail(keeper, saved)
+            self.assertIn(b"Read the latest result", updated.body)
+            self.assertEqual(read.call_count, 4)
+            self.assertEqual(self.studio_detail(keeper, saved).body, updated.body)
+            self.assertEqual(read.call_count, 4)
+
+    def test_studio_detail_retries_a_review_fill_with_a_notice_or_read_error(self) -> None:
+        with self.studio_detail_review_fixture() as (case, keeper, item):
+            read_disk = list_page.read_linked_reviews
+            delivery = change_routing.delivery_path(case.root, case.fixture.review_list, "C1")
+            for fault in ("notice", "read error"):
+                with self.subTest(fault=fault):
+                    self.server.list_review_cache = list_page.LinkedReviewCache()
+                    failed = True
+
+                    def read_reviews(root: Path, *, members: staff.StaffSnapshot,
+                                     sources: list[Path] | None = None,
+                                     history_scope: record_store.HistoryScope = record_store.HistoryScope.ALL
+                                     ) -> list[review_items.ReviewItem]:
+                        if failed and isinstance(sources, review_items.LinkedReviewSourceStamps):
+                            error = OSError("The delivery file is temporarily unavailable.")
+                            if fault == "read error":
+                                raise error
+                            sources.skipped(delivery, "C1", error, retry=False)
+                            return []
+                        return read_disk(root, members=members, sources=sources, history_scope=history_scope)
+
+                    with patch.object(list_page, "read_linked_reviews", side_effect=read_reviews) as read:
+                        first = self.studio_detail(keeper, item)
+                        read.reset_mock()
+                        failed = False
+                        second = self.studio_detail(keeper, item)
+                        read.assert_called_once()
+                        self.assertEqual(second.body, first.body)
+                        self.assertEqual(self.studio_detail(keeper, item).body, second.body)
+                        read.assert_called_once()
+
+    def test_studio_detail_rejects_a_review_fill_when_a_source_changes(self) -> None:
+        with self.studio_detail_review_fixture() as (case, keeper, item):
+            read_disk = list_page.read_linked_reviews
+            delivery = change_routing.delivery_path(case.root, case.fixture.review_list, "C1")
+
+            def read_reviews(root: Path, *, members: staff.StaffSnapshot, sources: list[Path] | None = None,
+                             history_scope: record_store.HistoryScope = record_store.HistoryScope.ALL
+                             ) -> list[review_items.ReviewItem]:
+                result = read_disk(root, members=members, sources=sources, history_scope=history_scope)
+                if not delivery.exists():
+                    _ = delivery.write_text(json.dumps({"validation": {"attempt": "recorded", "state": "pending",
+                                                                       "feedback": "Check it"}}), encoding="utf-8")
+                return result
+
+            with patch.object(list_page, "read_linked_reviews", side_effect=read_reviews) as read:
+                self.assertIn(b"1 change for you", self.studio_detail(keeper, item).body)
+                fresh = self.studio_detail(keeper, item)
+                self.assertIn(b"1 review waiting on others", fresh.body)
+                self.assertEqual(read.call_count, 2)
+                self.assertEqual(self.studio_detail(keeper, item).body, fresh.body)
+                self.assertEqual(read.call_count, 2)
+
     def test_studio_checks_published_review_sources_before_reusing_links(self) -> None:
         case = self.review_fixture(changes=1)
         cache = serve.ConsoleReviewSnapshotCache(case.root, start_worker=False)

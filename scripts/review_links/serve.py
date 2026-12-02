@@ -3368,7 +3368,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         reviews = server.list_review_records()
         if detail_only:
             content = list_page.render_item_detail(server.root, entry, status=server.delivery_status,
-                                                   review_records=reviews)
+                                                   review_records=reviews, disk_cache=server.list_review_cache)
         else:
             content = list_page.render(server.root, include_counts=False, status=server.delivery_status,
                                        query=query, review_records=reviews, version_item=entry)

@@ -2303,14 +2303,38 @@ class LinkedReviewProjection:
     stamps: Mapping[Path, record_store.FileStamp]
     records: ReviewRecords
 
+    def matches(self, root: Path, members: staff.StaffSnapshot, zone: ZoneInfo) -> bool:
+        """Check that the projection still has the same inputs."""
+        return (self.root == root and self.members == members and self.zone == zone
+                and review_sources_current(self.stamps))
+
 
 class LinkedReviewCache:
-    """Reuse the disk projection and checked missing links while their sources match."""
+    """Reuse the counts and detail projections while their sources match."""
 
     def __init__(self) -> None:
         self._lock: threading.Lock = threading.Lock()
         self.projection: LinkedReviewProjection | Literal[LinkedReviewRead.FROM_DISK] = LinkedReviewRead.FROM_DISK
+        self._full_projection: LinkedReviewProjection | Literal[LinkedReviewRead.FROM_DISK] = LinkedReviewRead.FROM_DISK
         self._missing: tuple[set[str], Mapping[Path, record_store.FileStamp]] | None = None
+
+    def read_full(self, root: Path, members: staff.StaffSnapshot) -> ReviewRecords:
+        """Reuse a complete Review read for item details."""
+        with self._lock:
+            projection = self._full_projection
+            zone = user_zone()
+            if isinstance(projection, LinkedReviewProjection) and projection.matches(root, members, zone):
+                return projection.records
+            self._full_projection = LinkedReviewRead.FROM_DISK
+            # A remote production document can change without a local stamp.
+            if members.production and any(
+                    isinstance(runner.doc, (staff.LiveDoc, staff.WrappedDoc)) and record_store.local_document(runner) is None
+                    for runner in members.find(kind='showrunner')):
+                return {item.key: item for item in read_linked_reviews(root, members=members)}
+            reviews, stamps = self._read_disk(root, members, record_store.HistoryScope.ALL, None, detail=True)
+            if stamps is not None and user_zone() == zone:
+                self._full_projection = LinkedReviewProjection(root, members, zone, stamps, reviews)
+            return reviews
 
     def read(self, root: Path, members: staff.StaffSnapshot, *, keys: Iterable[str] = (),
              sources: review_items.ReviewSourceStamps | None = None) -> ReviewRecords:
@@ -2318,9 +2342,7 @@ class LinkedReviewCache:
         with self._lock:
             projection = self.projection
             zone = user_zone()
-            if (isinstance(projection, LinkedReviewProjection) and projection.root == root
-                    and projection.members == members and projection.zone == zone
-                    and review_sources_current(projection.stamps)):
+            if isinstance(projection, LinkedReviewProjection) and projection.matches(root, members, zone):
                 reviews = projection.records
             else:
                 self.projection = LinkedReviewRead.FROM_DISK
@@ -2343,20 +2365,23 @@ class LinkedReviewCache:
 
     @staticmethod
     def _read_disk(root: Path, members: staff.StaffSnapshot, history_scope: record_store.HistoryScope,
-                   failures: review_items.ReviewSourceStamps | None
+                   failures: review_items.ReviewSourceStamps | None, *, detail: bool = False
                    ) -> tuple[ReviewRecords, Mapping[Path, record_store.FileStamp] | None]:
         sources = review_items.LinkedReviewSourceStamps(failures.failure_filer if failures is not None else None)
         sources.extend((root, record_store.state_root(), conf.path('change_review'), conf.path('production')))
         try:
+            if detail:
+                _stamp_list_handoff_inputs(sources)
             items = read_linked_reviews(root, members=members, sources=sources, history_scope=history_scope)
         except change_review.ChangeReviewError:
-            raise
+            if not detail:
+                raise
         except (*console.ITEM_ERRORS, staff.StaffRefused, RegistrationFailure):
             pass
         else:
             if failures is not None:
                 failures.notices.update(sources.notices)
-            if not sources.retry_without_stamps:
+            if not sources.retry_without_stamps and not (detail and sources.notices):
                 stamps = (sources.before_read
                           if not sources.notices and review_sources_current(sources.before_read) else None)
                 return {item.key: item for item in items}, stamps
@@ -2364,15 +2389,36 @@ class LinkedReviewCache:
         return {item.key: item for item in items}, None
 
 
+def _stamp_list_handoff_inputs(sources: review_items.LinkedReviewSourceStamps) -> None:
+    """Track List writes that can change the handoffs found by a scan."""
+    store = record_store.state_root()
+    sources.append(the_list.handoff_index_path())
+    try:
+        for owner in store.iterdir():
+            if owner.is_symlink() or not owner.is_dir():
+                continue
+            folder = the_list.folder(staff.StaffId(owner.name))
+            sources.append(folder)
+            try:
+                sources.extend(path for path in folder.iterdir() if path.suffix == '.md')
+            except (FileNotFoundError, NotADirectoryError):
+                pass
+    except FileNotFoundError:
+        pass
+
+
 def linked_reviews(root: Path, members: staff.StaffSnapshot, records: ImmediateReviewRecords,
                    items: Iterable[the_list.ListItem], *, defer_missing: bool = False,
                    disk_cache: LinkedReviewCache | None = None,
+                   cached_history_scope: record_store.HistoryScope = record_store.HistoryScope.CHECKOUT,
                    sources: review_items.ReviewSourceStamps | None = None) -> ReviewRecords:
     keys = {key for item in items for key in _review_detail_keys(item)}
     if records is not LinkedReviewRead.FROM_DISK and (defer_missing or keys <= records.keys()):
         return records
     if disk_cache is None:
         return {review.key: review for review in read_linked_reviews(root, members=members, sources=sources)}
+    if cached_history_scope is record_store.HistoryScope.ALL:
+        return disk_cache.read_full(root, members)
     return disk_cache.read(root, members, keys=keys, sources=sources)
 
 
@@ -2635,14 +2681,15 @@ def closed_detail(entry: ListRecord, today: datetime, secret: str, names: staff_
 
 
 def render_item_detail(root: Path, entry: ListRecord, *, status: change_page.DeliveryStatus,
-                       review_records: ImmediateReviewRecords) -> bytes:
+                       review_records: ImmediateReviewRecords, disk_cache: LinkedReviewCache | None = None) -> bytes:
     """Render the detail for a single List record."""
     item = entry.item
     today = the_list.now().astimezone(user_zone())
     names = staff_names.StaffNames(staff.snapshot())
     changes = item_changes(entry, review_page.read_linked_changes(root, set(item.reviews), names.members, zone=user_zone()))
     change_answers = changes.unread_answers()
-    reviews: ReviewRecords = (linked_reviews(root, names.members, review_records, (item,))
+    reviews: ReviewRecords = (linked_reviews(root, names.members, review_records, (item,), disk_cache=disk_cache,
+                                             cached_history_scope=record_store.HistoryScope.ALL)
                               if _review_detail_keys(item, change_keys=changes.keys) else {})
     visibility = (the_list.question_visibility(entry.keeper, item, status)
                   if item.state is not the_list.ItemState.CLOSED and the_list.has_open_question(item)

@@ -3083,16 +3083,19 @@ If that pass fails, the server reads each showrunner separately to keep counts f
 The linked updates use the published Review records when their sources still match and they contain every requested key.
 A changed card marks the snapshot as partial until the Review worker publishes a full snapshot.
 Studio uses the disk projection while the snapshot is partial.
-A missing key or stale source uses the full Review projection.
-The server reuses that projection while its files, folders, staff and time zone match.
+Studio item details use the full Review read when the published records lack a linked key.
+The server keeps this complete projection apart from the counts projection.
+It reuses the complete projection while every source stamp, the staff snapshot and the time zone match.
+A notice or read error uses the direct disk read and prevents reuse.
+A source change during the read also prevents reuse.
+A remote production document requires a fresh read because local stamps cannot track its changes.
 The source check tracks store discovery paths, folder aliases, and the exact reply proof for each submitted record.
-Studio caches history from each production checkout's HEAD.
+The counts projection caches history from each production checkout's HEAD.
 The source check tracks Git directory links and the attributes that affect the history patches.
 Only the full read can assign an owner to a legacy Question with no recorded owner.
 If a Question or Proposal link is missing, Studio also searches the other refs for that link.
 It remembers which links were missing while the sources of the full read still match.
-An incomplete projection uses the existing disk read and bypasses the cache.
-If a source changes during the read, the server returns the result and checks the sources again on the next request.
+An incomplete counts projection uses the existing disk read and bypasses the cache.
 
 Each producer can name one top priority item with the `top_item` List number in its staff row.
 `top_item_revision` identifies the current assignment.
