@@ -22,6 +22,7 @@ class Spend:
     days: tuple[ledger.DailySpend, ...]
     daily_limit: Decimal
     monthly_limit: Decimal
+    outside_daily_limit_sources: frozenset[str] = frozenset()
 
 
 NO_SPEND = Spend((), Decimal(0), Decimal(0))
@@ -47,6 +48,14 @@ class CardSpend:
     hana_storage: Decimal
     booked: Decimal
     outside: Decimal
+
+    @property
+    def inside_usd(self) -> Decimal:
+        return sum((amount.quantize(Decimal('0.01')) for amount in (self.used, self.fixed, self.booked)), Decimal(0))
+
+    @property
+    def total_usd(self) -> Decimal:
+        return self.inside_usd + self.outside.quantize(Decimal('0.01'))
 
     def __add__(self, other: CardSpend) -> CardSpend:
         return CardSpend(self.used + other.used, self.fixed + other.fixed, self.hana_storage + other.hana_storage,
@@ -139,7 +148,8 @@ def spend_from(inputs: measurement.MeasurementInputs, snapshot: measurement.AwsM
     days = sorted((spend for spend in spends if spend.source == 'AWS bill'
                    or (spend.day <= last_day and (spend.day >= month_start or spend.day > newest_bill_day))),
                   key=lambda spend: spend.day, reverse=True)
-    return Spend(tuple(days), inputs.settings.daily_limit_usd, inputs.settings.monthly_limit_usd)
+    return Spend(tuple(days), inputs.settings.daily_limit_usd, inputs.settings.monthly_limit_usd,
+                 ledger.outside_daily_limit_sources(inputs.state.gate_reservations))
 
 
 def read_spend(settings_path: Path, directory: Path, instant: int, last_day: str) -> Spend | aws_config.MeasurementUnavailable:

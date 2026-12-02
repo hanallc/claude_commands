@@ -6,6 +6,7 @@ except FileNotFoundError:
     pass
 
 import argparse
+import calendar
 from collections import defaultdict
 from collections.abc import Mapping, Sequence, Set
 import json
@@ -13,12 +14,12 @@ import os
 import sys
 import time
 from dataclasses import replace
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from enum import Enum, StrEnum
 from html import escape
 from pathlib import Path
-from statistics import median
+from statistics import linear_regression, median
 from typing import Literal, NotRequired, TypedDict
 
 from scripts.aws_target import cloud_gate, config as aws_config, console_help, ledger, quota_amounts, quota_requests, run_cost, spend as aws_spend, spot_table
@@ -95,12 +96,43 @@ class SpendTile(TypedDict):
     label: str
     usd: str
     note: str
+    period: NotRequired[str]
+    readout: NotRequired['DailySpendReadout | MonthlySpendReadout']
+    chart: NotRequired['SpendChart']
+    status: NotRequired[Literal['no spend day yet', 'no billed day yet']]
     # nate's words for the runs outside the daily limit; absent on a day with none.
     title: NotRequired[str]
     # The label under `usd`, and the amount outside the daily limit beside it; absent on a card with no spend.
     inside: NotRequired[str]
     outside: NotRequired['OutsidePart']
+    # A page that is already open can refresh from this payload.
     breakdown: NotRequired[list['SpendRow']]
+
+
+class DailySpendReadout(TypedDict):
+    kind: Literal['day']
+    inside_runs: int
+    outside_runs: int
+    runs: int
+    total_usd: str
+    per_run: str
+
+
+class MonthlySpendReadout(TypedDict):
+    kind: Literal['month']
+    runs: int
+    total_usd: str
+    per_run: str
+
+
+class SpendChart(TypedDict):
+    # Each point gives the hour since the start and the accrued USD.
+    points: list[tuple[float, float]]
+    end_hour: int
+    limit: float
+    trend_start: float
+    trend_end: float
+    forecast: str
 
 
 class OutsidePart(TypedDict):
@@ -431,19 +463,22 @@ def without_prices(table: spot_table.Table) -> spot_table.Table:
 
 def card_tile(label: str, card: aws_spend.CardSpend, note: str, words: Sequence[str] = ()) -> SpendTile:
     """One spend card as nate approved it in picture 58b35fc5f5fd (List 1023)."""
-    used, fixed, booked = (amount.quantize(Decimal('0.01')) for amount in (card.used, card.fixed, card.booked))
-    total = f'${used + fixed + booked:.2f}'
+    total = f'${card.inside_usd:.2f}'
     tile: SpendTile = {
         'label': label, 'usd': total, 'note': note, 'inside': 'inside the daily limit',
         'outside': {'usd': f'${card.outside:.2f}', 'label': 'outside the daily limit'},
-        'breakdown': [{'label': 'Used', 'usd': f'${used:.2f}', 'kind': ''},
-                      {'label': 'Fixed', 'usd': f'${fixed:.2f}', 'kind': ''},
+        'breakdown': [{'label': 'Used', 'usd': f'${card.used:.2f}', 'kind': ''},
+                      {'label': 'Fixed', 'usd': f'${card.fixed:.2f}', 'kind': ''},
                       {'label': 'Hana storage', 'usd': f'${card.hana_storage:.2f}', 'kind': 'sub'},
-                      {'label': 'Booked rest of running machines', 'usd': f'${booked:.2f}', 'kind': ''},
+                      {'label': 'Booked rest of running machines', 'usd': f'${card.booked:.2f}', 'kind': ''},
                       {'label': 'Total', 'usd': total, 'kind': 'total'}]}
     if words:
         tile['title'] = 'Outside the daily limit: ' + '; '.join(words)
     return tile
+
+
+def spend_per_run(total: Decimal, runs: int) -> str:
+    return f'${total / runs:.3f}' if runs else ''
 
 
 def day_tile(label: str, day: str, spend: aws_spend.Spend, *, past: bool = False,
@@ -451,7 +486,8 @@ def day_tile(label: str, day: str, spend: aws_spend.Spend, *, past: bool = False
     """A past day shows the AWS bill so far and the highest daily limit of that day (List 1042)."""
     found = next((row for row in spend.days if row.day == day), None)
     if found is None:
-        return {'label': label, 'usd': '—', 'note': f'UTC {day}: no spend day yet'}
+        return {'label': label, 'period': day, 'usd': '—', 'status': 'no spend day yet',
+                'note': f'UTC {day}: no spend day yet'}
     if found.provisional_bill or (past and found.bill_so_far is not None):
         source = 'AWS bill so far (it can still change), of'
     else:
@@ -461,27 +497,81 @@ def day_tile(label: str, day: str, spend: aws_spend.Spend, *, past: bool = False
     outside = found.outside_daily_limit
     runs = (f'{found.runs} gate runs.' if not outside.runs
             else f'{found.runs - outside.runs} gate runs inside the limit, {outside.runs} outside.')
-    return card_tile(label, aws_spend.day_card(found, bill_so_far=past), f'UTC {day}, {of_limit}. {runs}',
-                     outside.words)
+    card = aws_spend.day_card(found, bill_so_far=past)
+    tile = card_tile(label, card, f'UTC {day}, {of_limit}. {runs}', outside.words)
+    total_runs = max(found.runs, outside.runs)
+    tile['period'] = day
+    tile['readout'] = {'kind': 'day', 'inside_runs': total_runs - outside.runs, 'outside_runs': outside.runs,
+                       'runs': total_runs, 'total_usd': f'${card.total_usd:.2f}',
+                       'per_run': spend_per_run(card.total_usd, total_runs)}
+    return tile
+
+
+def hourly_spend_points(charges: Sequence[ledger.ChargedInterval], now: int) -> list[tuple[float, float]]:
+    """Sample accrued USD from the start of the UTC day."""
+    start = now - now % 86400
+    if not charges or now == start:
+        return []
+    times = (*range(start, now, 3600), now)
+    return [((at - start) / 3600, float(ledger.period_cost(charges, start, at))) for at in times]
+
+
+def spend_chart(points: list[tuple[float, float]], end_hour: int, limit: Decimal, end_label: str, *, daily: bool) -> SpendChart:
+    """Fit the forecast line to the saved spend points."""
+    hours, amounts = zip(*points, strict=True)
+    fit = linear_regression(hours, amounts)
+    forecast = fit.intercept + fit.slope * end_hour
+    words = ' inside the limit' if daily and forecast <= limit else ''
+    over = ', over the limit' if forecast > limit else ''
+    return {'points': points, 'end_hour': end_hour, 'limit': float(limit),
+            'trend_start': fit.intercept, 'trend_end': forecast,
+            'forecast': f'Forecast ${forecast:.2f}{words} at {end_label}{over}'}
 
 
 def spend_data(spend: aws_spend.Spend | aws_config.MeasurementUnavailable, now: int, pace_days: int,
                limit_changes: Sequence[aws_spend.LimitChange] = ()) -> SpendData:
-    """Today, yesterday and the month to date, each split as nate's List 1023 picture shows."""
+    """Show UTC day amounts and the month to date in the Spend card."""
     if isinstance(spend, aws_config.MeasurementUnavailable):
         return {'unavailable': f'AWS spend unavailable: {spend.reason}.', 'tiles': [], 'forecast': ''}
     today = datetime.fromtimestamp(now, UTC).date()
     tiles = [day_tile('Today', today.isoformat(), spend),
              day_tile('Yesterday', (today - timedelta(days=1)).isoformat(), spend, past=True, limit_changes=limit_changes)]
+    today_charges = tuple(charge for day in spend.days if day.day == today.isoformat()
+                          for charge in day.intervals if charge.kind != 'explorer')
+    daily_points = hourly_spend_points(tuple(charge for charge in today_charges
+                                            if charge.source not in spend.outside_daily_limit_sources), now)
+    if daily_points:
+        tiles[0]['chart'] = spend_chart(daily_points, 24, spend.daily_limit, '24:00 UTC', daily=True)
     month = aws_spend.month_spend(spend.days, today, pace_days)
+    period = f'{today:%Y-%m}'
     if month is None:
-        tiles.append({'label': 'Month to date', 'usd': '—', 'note': f'UTC {today:%Y-%m}: no billed day yet'})
+        tiles.append({'label': 'Month to date', 'period': period, 'usd': '—', 'status': 'no billed day yet',
+                      'note': f'UTC {period}: no billed day yet'})
         return {'unavailable': '', 'tiles': tiles, 'forecast': ''}
-    words = tuple(dict.fromkeys(words for day in spend.days if day.day.startswith(f'{today:%Y-%m}')
-                                for words in day.outside_daily_limit.words))
-    tiles.append(card_tile('Month to date', aws_spend.month_card(spend.days, today),
-                           f'UTC {today:%Y-%m}, of the ${spend.monthly_limit:.2f} monthly limit. '
-                           + 'The monthly limit counts both amounts.', words))
+    month_days = sorted((day for day in spend.days if day.day.startswith(period) and day.day <= today.isoformat()),
+                        key=lambda day: day.day)
+    words = tuple(dict.fromkeys(words for day in month_days for words in day.outside_daily_limit.words))
+    card = aws_spend.month_card(month_days, today)
+    tile = card_tile('Month to date', card, f'UTC {period}, of the ${spend.monthly_limit:.2f} monthly limit. '
+                     + 'The monthly limit counts both amounts.', words)
+    runs = sum(max(day.runs, day.outside_daily_limit.runs) for day in month_days)
+    tile['period'] = period
+    tile['readout'] = {'kind': 'month', 'runs': runs, 'total_usd': f'${card.total_usd:.2f}',
+                       'per_run': spend_per_run(card.total_usd, runs)}
+    points = [(0.0, 0.0)]
+    accrued = Decimal(0)
+    for day in month_days:
+        day_of_month = date.fromisoformat(day.day).day
+        if day_of_month == today.day:
+            points.extend(((day_of_month - 1) * 24 + hour, float(accrued) + amount)
+                          for hour, amount in hourly_spend_points(today_charges, now) if hour > 0)
+            break
+        accrued += day.usd
+        points.append((float(day_of_month * 24), float(accrued)))
+    if len(points) > 1:
+        last_day = today.replace(day=calendar.monthrange(today.year, today.month)[1])
+        tile['chart'] = spend_chart(points, last_day.day * 24, spend.monthly_limit, f'{last_day:%b} {last_day.day}', daily=False)
+    tiles.append(tile)
     forecast = (f'Month forecast: ${month.forecast:.2f} at ${month.pace:.2f} a day, the average of the last '
                 + f'{month.billed_days} billed days. 32-CPU gate compute is {month.gate_share:.0%} of the spend on those days.')
     return {'unavailable': '', 'tiles': tiles, 'forecast': forecast}

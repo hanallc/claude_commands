@@ -107,22 +107,31 @@ td.dearest, tbody tr:hover td.dearest { background: var(--dearest); color: var(-
 .chips button[aria-pressed="mixed"] { background: color-mix(in srgb, var(--accent) 22%, var(--card)); border-color: var(--accent); color: var(--ink); }
 .chips button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .chips .all { font-weight: 600; }
-/* The spend tiles sit in one row, and stack on a narrow screen. */
-.tiles { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin: 10px 0 0; }
-@media (max-width: 760px) { .tiles { grid-template-columns: minmax(0, 1fr); } }
+/* Stack the tiles when the amount labels need more room. */
+.tiles { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(0, 1.25fr) minmax(0, .75fr);
+  gap: 12px; margin: 10px 0 0; }
+@media (max-width: 1100px) { .tiles { grid-template-columns: minmax(0, 1fr); } }
 .tile { border: 1px solid var(--line); border-radius: 10px; padding: 10px 14px; }
+.tile-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; white-space: nowrap; }
 .tile-label { color: var(--ink-2); font-size: 0.86rem; font-weight: 600; }
+.tile-day { color: var(--ink-2); font-size: 0.78rem; }
 .tile-usd { font-size: 1.6rem; font-weight: 700; font-variant-numeric: tabular-nums; }
 .tile-note { color: var(--ink-3); font-size: 0.82rem; }
-.tile-parts { display: flex; flex-wrap: wrap; gap: 4px 28px; margin-bottom: 4px; }
-.tile-part { color: var(--ink-2); font-size: 0.82rem; font-weight: 600; }
+.tile-parts { display: flex; flex-wrap: wrap; gap: 4px 14px; margin-bottom: 4px; }
+.tile-part { color: var(--ink-2); font-size: 0.74rem; font-weight: 600; white-space: nowrap; }
 .tile-outside .tile-usd, .tile-outside .tile-part { color: var(--warning); }
-/* The breakdown of a card: Used, Fixed with its Hana storage part, Booked and Total (nate, List 1023). */
-.tile-breakdown { display: grid; gap: 2px; margin: 6px 0; font-size: 0.86rem; }
-.tile-row { display: flex; justify-content: space-between; gap: 16px; color: var(--ink-2); }
-.tile-row .n { font-variant-numeric: tabular-nums; text-align: right; }
-.tile-row.sub { padding-left: 16px; color: var(--ink-3); }
-.tile-row.total { border-top: 1px solid var(--line); padding-top: 3px; margin-top: 2px; font-weight: 700; color: var(--ink); }
+.tile-per-run { color: var(--ink-2); font-size: 0.86rem; font-weight: 600; margin: 2px 0 4px; }
+.tile-per-run-usd { color: var(--ink); font-size: 1.15rem; font-weight: 700; font-variant-numeric: tabular-nums; }
+.spend-chart { position: relative; margin: 6px 0 2px; }
+.spend-chart svg { display: block; width: 100%; height: 72px; overflow: visible; }
+.spend-chart line, .spend-chart polyline { vector-effect: non-scaling-stroke; }
+.spend-accrued-line { fill: none; stroke: var(--accent); stroke-width: 2; stroke-linejoin: round; }
+.spend-forecast-line { stroke: var(--ink-2); stroke-width: 1.5; stroke-dasharray: 5 4; }
+.spend-limit-line { stroke: var(--error); opacity: 0.8; }
+.spend-accrued-dot { fill: var(--accent); }
+.spend-chart-limit { position: absolute; right: 0; transform: translateY(-115%); font-size: 0.72rem; color: var(--error); }
+.spend-chart-forecast { color: var(--ink-2); font-size: 0.82rem; font-weight: 600; margin-bottom: 2px; }
+.spend-chart-forecast.over { color: var(--warning); }
 #spend .note { margin-top: 12px; }
 #quota-help, #hours details { margin-top: 10px; font-size: 0.86rem; }
 #quota-help summary, #hours summary { font-weight: 600; cursor: pointer; }
@@ -450,34 +459,72 @@ function drawLaunchState() {
 }
 drawLaunchState();
 
+function drawSpendChart(chart) {
+  const width = 300, height = 72;
+  const amounts = chart.points.map(([, amount]) => amount);
+  const low = Math.min(0, chart.trend_start, chart.trend_end, ...amounts);
+  const high = Math.max(chart.limit, chart.trend_start, chart.trend_end, ...amounts);
+  const range = (high - low) * 1.08 || 1;
+  const x = hour => hour / chart.end_hour * width;
+  const y = amount => height - (amount - low) / range * (height - 6);
+  const limitY = y(chart.limit);
+  const [lastHour, lastAmount] = chart.points.at(-1);
+  const plot = icon([
+    ["line", {x1: 0, x2: width, y1: limitY, y2: limitY, class: "spend-limit-line"}],
+    ["line", {x1: 0, x2: width, y1: y(chart.trend_start), y2: y(chart.trend_end), class: "spend-forecast-line"}],
+    ["polyline", {points: chart.points.map(([hour, amount]) => `${x(hour)},${y(amount)}`).join(" "),
+      class: "spend-accrued-line"}],
+    ["circle", {cx: x(lastHour), cy: y(lastAmount), r: 2.6, class: "spend-accrued-dot"}],
+  ]);
+  plot.setAttribute("viewBox", `0 0 ${width} ${height}`);
+  plot.setAttribute("preserveAspectRatio", "none");
+  const limit = element("div", `limit $${chart.limit.toFixed(2)}`, "spend-chart-limit");
+  limit.style.top = `${limitY / height * 100}%`;
+  const box = element("div", undefined, "spend-chart");
+  box.append(plot, limit);
+  const forecast = element("div", chart.forecast,
+    chart.trend_end > chart.limit ? "spend-chart-forecast over" : "spend-chart-forecast");
+  return [box, forecast];
+}
+
 function drawSpend() {
   const tiles = data.spend.tiles.map(tile => {
     const box = element("div", undefined, "tile");
-    const part = (usd, label, kind) => {
+    const head = element("div", undefined, "tile-head");
+    head.append(element("div", tile.label, "tile-label"));
+    if (tile.period) head.append(element("span", `UTC ${tile.period}`, "tile-day"));
+    box.append(head);
+    if (tile.title) box.title = tile.title;
+    const readout = tile.readout;
+    if (!readout) {
+      box.append(element("div", tile.usd, "tile-usd"), element("div", tile.status ?? tile.note, "tile-note"));
+      return box;
+    }
+    const part = (usd, runs, label, kind) => {
       const node = element("div", undefined, kind);
-      node.append(element("div", usd, "tile-usd"));
+      node.append(element("div", usd, "tile-usd"), element("div", `${runs} runs`, "tile-part"));
       if (label) node.append(element("div", label, "tile-part"));
       return node;
     };
     const parts = element("div", undefined, "tile-parts");
-    parts.append(part(tile.usd, tile.inside ?? "", "tile-inside"));
-    if (tile.outside) parts.append(part(tile.outside.usd, tile.outside.label, "tile-outside"));
-    box.append(element("div", tile.label, "tile-label"), parts);
-    if (tile.breakdown) {
-      const list = element("div", undefined, "tile-breakdown");
-      for (const row of tile.breakdown) {
-        const line = element("div", undefined, row.kind ? `tile-row ${row.kind}` : "tile-row");
-        line.append(element("span", row.label), element("span", row.usd, "n"));
-        list.append(line);
-      }
-      box.append(list);
+    if (readout.kind === "day") {
+      parts.append(part(tile.usd, readout.inside_runs, tile.inside, "tile-inside"),
+                   part(tile.outside.usd, readout.outside_runs, tile.outside.label, "tile-outside"));
     }
-    box.append(element("div", tile.note, "tile-note"));
-    if (tile.title) box.title = tile.title;
+    parts.append(part(readout.total_usd, readout.runs, readout.kind === "day" ? "day total" : "", "tile-total"));
+    box.append(parts);
+    if (readout.per_run) {
+      const perRun = element("div", undefined, "tile-per-run");
+      perRun.append(element("strong", readout.per_run, "tile-per-run-usd"), " per run");
+      box.append(perRun);
+    }
+    if (tile.chart) box.append(...drawSpendChart(tile.chart));
     return box;
   });
   document.getElementById("spend-tiles").replaceChildren(...tiles);
-  document.getElementById("spend-note").textContent = data.spend.unavailable || data.spend.forecast;
+  const note = document.getElementById("spend-note");
+  note.textContent = data.spend.unavailable || (data.spend.tiles.some(tile => tile.chart) ? "" : data.spend.forecast);
+  note.hidden = !note.textContent;
   const limits = (data.limit_notes ?? []).map(note => element("p", note, "note"));
   document.getElementById("limit-notes").replaceChildren(...limits);
   drawLateBill();
