@@ -224,14 +224,15 @@ fi
         _ = config.write_text(config.read_text()
             + f"\nmax_runs.{conf.host_key_name(fixture.server.host)}.fixture=1\nmax_runs.exempt_unit=natemerge\n")
 
-    def finish_verify_step(self, fixture: AdmissionFixture, probe: RunProbe, run: wire.RunIdentity) -> wire.Owner:
+    def finish_verify_step(self, fixture: AdmissionFixture, probe: RunProbe, run: wire.RunIdentity, *,
+                           step: records.VerifyVerb = "check") -> wire.Owner:
         reading = fixture.proc.owner_start(probe["pid"])
         assert isinstance(reading, service.LiveOwnerIdentity)
         owner = wire.Owner(probe["pid"], reading.start_time)
         fixture.proc.register(owner)
-        request = fixture.request(owner=owner, episode=probe["name"], run=run)
+        request = fixture.request(owner=owner, episode=probe["name"], run=run, step=step)
         request = replace(request,
-            identity=replace(request.identity, verify=records.VerifyCall("check", "verify check", 1, 1)))
+            identity=replace(request.identity, verify=records.VerifyCall(step, f"verify {step}", 1, 1)))
         _ = fixture.finish_step(request)
         return owner
 
@@ -262,6 +263,24 @@ fi
             self.assertNotEqual(inner["pid"], outer["pid"])
             _ = self.finish_verify_step(fixture, inner, run)
             self.assertEqual(list(fixture.server.verify_run_slots.values()), [service.VerifyRunSlot("fixture", owner)])
+            self.proceed(process)
+            output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
+            self.assertEqual(process.returncode, 0, output + errors)
+
+    def test_nested_doc_step_uses_the_outer_slot_at_limit_one(self) -> None:
+        with AdmissionFixture() as fixture:
+            self.limit_runs_to_one(fixture)
+            process = self.start(self.script(fixture), "outer")
+            outer = self.probe(process)
+            run = self.identity(fixture, outer)
+            self.proceed(process)
+            inner = self.probe(process)
+            self.assertNotEqual(inner["pid"], outer["pid"])
+            _ = self.finish_verify_step(fixture, inner, run, step="doc")
+            owner = fixture.proc.owner_start(outer["pid"])
+            assert isinstance(owner, service.LiveOwnerIdentity)
+            self.assertEqual(list(fixture.server.verify_run_slots.values()),
+                             [service.VerifyRunSlot("fixture", wire.Owner(outer["pid"], owner.start_time))])
             self.proceed(process)
             output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
             self.assertEqual(process.returncode, 0, output + errors)

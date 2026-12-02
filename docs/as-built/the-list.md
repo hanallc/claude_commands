@@ -5,6 +5,10 @@ Each item has a number, owner, producer, and state.
 The owner is a showrunner, a unit or a producer (List 1114).
 A Blocked item that waits only on After links goes to Working when those items are done.
 The List then sends its owner one message with the done items (List 1114). A failed send keeps the item Working.
+An item with a start delay (`start_delay_hours`, List 1126) goes to Scheduled instead, the delay after that time.
+The scheduled run does the next step of the item, and the message names the start time.
+`the_list.save_start_delay` sets the delay. A clock that runs moves its start by the change; the start is never before now.
+The delay belongs to the After links: an unlink that removes the last After link sets it to 0.
 
 Bug, Enhancement, Investigation, Change, and Validation use one report workflow.
 The report type names the work in the List details.
@@ -159,8 +163,10 @@ It writes `<holder>.md` for each showrunner or producer that owns open items.
 It writes `producers.md`: each open item whose producer field disagrees with `producer_map.producer_for` of the owner after the move.
 Each holder corrects its Owner and State cells. morty settles the producer rows.
 
-`owner_move.py --write <folder>` applies the corrected lists, except `producers.md`, as the List keeper.
+`owner_move.py --write <folder> --backup <file>` applies the corrected lists, except `producers.md`, as the List keeper.
 - It checks every row first. One bad owner or state refuses the write, and no record changes.
+- Before the first change, it saves the owner, state and work group of each row, and the queue order of each owner, to the new backup file. A file that exists refuses the write.
+- `owner_move.py --restore <file>` puts back each owner and queue order. It puts back a state only when the item is still Queued; the result names each other row.
 - A row can only keep its state or move New or Working to Queued. It skips a Closed item.
 - A state that changed after the dry run (the Now cell) stays as it is. The row sets only the owner, and the result names it.
 - In item number order, it sets each new owner and puts each Queued item at the bottom of its owner's queue.

@@ -2292,8 +2292,8 @@ def admission_walk(inputs: QueueInputs, ordered: list[tuple[Path, RankedWaiter]]
         local_route = can_use_natedev(row)
         local = local_route and isinstance(state, QueuedWaiter)
         wait = inputs.local_waits.get(owner)
-        # The step of a run that holds a live place on another target skips the line (List 1142).
-        if "held_place" in row:
+        # The step of a process that holds a live Hana GPU claim skips the line (List 1142).
+        if "gpu_claim" in row:
             can_start = local and not remote_start_pending and disk_allows_start and wait is None
             fits = readable and extra <= remaining
             decision = AdmissionDecision("admit" if can_start else "hold",
@@ -2492,7 +2492,7 @@ def admission_pass(inputs: QueueInputs, now: float, policy: AdmissionPolicy) -> 
         if isinstance(entry.state, TokenWaitingWaiter) and not isinstance(entry.cargo_folder, placement.CargoFolderWait):
             reason: WaitReason = entry.state
         else:
-            holds_place = "held_place" in row
+            holds_place = "gpu_claim" in row
             expired = not holds_place and estimate_expired(row, now, policy)
             if holds_place:
                 if remote_start_pending:
