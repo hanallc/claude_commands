@@ -2,12 +2,13 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
-from collections.abc import Sequence
+from contextlib import closing, contextmanager
+from collections.abc import Generator, Sequence
 from datetime import date
 from decimal import Decimal
 import json
 import os
+from pathlib import Path
 import re
 import time
 import subprocess
@@ -21,6 +22,18 @@ from scripts.aws_target.ledger_test_support import account_reply, instant
 from scripts.aws_target.control_test_support import AwsReplies
 
 from scripts.buildlog import aws_report, index, report, store
+from scripts.lib.atomic_file import write_text_atomic
+
+
+@contextmanager
+def fail_reconciliation_write(book: ledger.CostLedger, message: str) -> Generator[None]:
+    def write(path: Path, document: str) -> None:
+        if path == book.path and ledger.mapping(cast(object, json.loads(document))).get("reconciliations"):
+            raise OSError(message)
+        write_text_atomic(path, document)
+
+    with mock.patch.object(ledger, "write_text_atomic", side_effect=write):
+        yield
 
 
 class MeasurementTests(MeasurementFixture):
@@ -34,7 +47,7 @@ class MeasurementTests(MeasurementFixture):
     def test_newest_pending_reply_recovers_without_reading_corrupt_older_charges(self) -> None:
         self.seed_previous_day()
         fetch = self.charge_fetch(Decimal(2))
-        with mock.patch.object(ledger.CostLedger, "_save", side_effect=OSError("confirmation failed")), self.assertRaises(OSError):
+        with fail_reconciliation_write(self.book(), "confirmation failed"), self.assertRaises(OSError):
             _ = measurement.read_charges(self.settings, self.state, NOW, fetch)
         older = self.state / "charges" / "2026-01-13.json"
         _ = older.write_text("{broken")
@@ -255,8 +268,7 @@ class MeasurementTests(MeasurementFixture):
         self.seed_previous_day(hours=0)
         fetch = self.charge_fetch(Decimal("1.25"))
         before_midnight = MIDNIGHT + 86400 - 1
-        with mock.patch.object(ledger.CostLedger, "_save", side_effect=OSError("ledger write failed")), \
-             self.assertRaises(OSError):
+        with fail_reconciliation_write(self.book(), "ledger write failed"), self.assertRaises(OSError):
             _ = measurement.read_charges(self.settings, self.state, before_midnight, fetch)
         _ = measurement.read_charges(self.settings, self.state, before_midnight + 2, fetch)
         fetch.assert_called_once()
