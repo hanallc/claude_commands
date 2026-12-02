@@ -259,7 +259,16 @@ Before this rule, a waiting Mac step made one refused attempt each second.
 A kept Mac claim is not busy, because the next claim takes it over.
 Before this, a dead copy's kept claim held the Mac with no work until the claim watcher released it after 15 idle minutes.
 The service also freed the dead copy's placement only when the claim watcher released the claim. On 2026-11-14 this held the Mac with no hana step for 16 minutes.
-Other temporary Mac refusals delay that destination for 180 seconds.
+Other temporary Mac refusals delay that destination for `remote_decline_wait_seconds` (180 seconds in `config/build_admission.conf`).
+
+Each AWS decline before launch has a kind (`placement.DeclineKind`):
+1. `temporary`: AWS is closed to the run for `remote_decline_wait_seconds`. The run takes the next machine in its placement, or waits. After the wait, AWS also needs a new reading. A decline with no kind, such as the text of an old tree, is temporary.
+2. `aws_closed`: AWS is at fault, for example the main switch or the registry target is off, the stack or image is absent, AWS refused the launch, or a retry limit is reached. AWS is closed to the run for good. The run takes the next machine, and ends only when no machine is left.
+3. `run_ends`: the request or the tested tree is at fault, for example a run word that the worker cannot read or a tree that must merge main first. The run ends at once.
+
+The AWS worker saves `aws closed` or `run word refused` as the status in its `outcome.json`. The queue reads that status through the claim journal, so a decline from an old tree that sends only text gets the same kind.
+A settlement that the queue asks for is not an AWS decline: the run places again at once, with no wait.
+When a run ends, the gate prints `Gate placement blocked.` and the reason. An old tree prints no reason; the queue record holds it.
 
 Across passes, a current Mac assignment blocks a grant that overlaps its scope.
 A whole-Mac scope overlaps every repository scope on the same target.
@@ -1555,6 +1564,19 @@ The push clears when `admission_client.py view`, through `scripts/lib/py`, succe
 The sender releases the claim only when both sends return `failed`, `refused`, or `retry`.
 Every other outcome preserves the delivered claim.
 The sender prints each send outcome header to the journal.
+
+A waiting placement whose client stopped asking keeps its place, but it holds no row behind it (List 1188).
+A live placement client asks again each waiting pass. The service keeps the time of each client's last request in memory.
+A client that has not asked for 2 × `estimate_refresh_seconds` has stopped. The factor 2 is a rule of the code, not a setting.
+A service start or reload keeps no request times. A loaded placement counts from the later of its estimate time
+and the load time less one `estimate_refresh_seconds`. Its client surely asked at its estimate time, so a reload
+does not restart the silent time. Each client still gets one refresh time after a load to ask again.
+Limit: after each load a dead head stops no sooner than one refresh time later, so loads closer than that, without end, keep it.
+The pass gives such rows to the walk in `QueueInputs.stopped_clients`. The walk does not make such a row the queue head or the first held row.
+The row cannot start, so it takes no memory. When its client asks again, the row is the head again at once.
+The service tells the owner session one time for each stop, through `send_admission_alert` with a once key.
+The notice is row 67 "Head with no client" on the Alerts page. It names the run and the time of its last request.
+An admission client with a socket never counts as stopped: a closed socket already ends its wait.
 
 `build_queue/head_stall.py` watches for a stalled queue head. `buildlog sample` runs it each minute on natedev.
 It reads `queue.json` and the tail of `queue_times.jsonl`. It does not ask the service.

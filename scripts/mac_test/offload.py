@@ -904,21 +904,12 @@ class MacMirrorProcess:
     start_time: str
 
 
-class MacMirrorSetup(Enum):
-    """The result of preparing a mirror for a step."""
-
-    READY = "ready"
-    FAILED = "failed"
-    UNREPORTED = "unreported"
-
-
 @dataclass(frozen=True)
 class MacHostProbeSnapshot:
-    """Disk space, mirror setup, and mirror processes from one SSH command."""
+    """Disk space and mirror processes from one SSH command."""
 
     disk: ProbeSnapshot
     processes: dict[str, MacMirrorProcess]
-    setup: dict[eligibility.LegacyMirrorName, MacMirrorSetup]
 
 
 @dataclass(frozen=True)
@@ -2112,7 +2103,7 @@ def remote_mirror(repository: KnownRepository, target: str = "mac", slot: int = 
     if isinstance(fixed := offload_fixed_folder.get(), HeldOffloadFolder):
         return str(fixed.path)
     if target_config.uses_legacy_mac_layout(eligibility.configured_ssh_target(target or "mac").platform):
-        return f"{mac_mirror_root().relative}/{repository.legacy_mirror_name}"
+        return f"{mac_mirror_root().relative}/{repository.name}"
     if slot < 1:
         raise ValueError("slot must be positive")
     name = build_folders.repository_key_for(repository.policy_name, repository.key or repository.name)
@@ -2145,12 +2136,8 @@ def remote_fixed_folder(controller: ProcessController, config: OffloadConfig, re
         raise ValueError("a fixed build folder needs an exact claim")
     target = request.target or "mac"
     state = fixed_folder_record(identity, target, controller.claim_scope_key)
-    repository_request = str(repository.policy_name)
-    if target_config.uses_legacy_mac_layout(eligibility.configured_ssh_target(target).platform):
-        mirror = f"{mac_mirror_root().relative}/{repository.legacy_mirror_name}"
-        repository_request += "/" + mirror
     command = ("~/.claude/scripts/lib/py ~/.claude/scripts/mac_test/mac_queue_run.py "
-               + shlex.join(["hold-offload-folder", target, repository_request, request.owner, str(state.path)]))
+               + shlex.join(["hold-offload-folder", target, repository.policy_name, request.owner, str(state.path)]))
     with (
         ExitStack() as inventory,
         subprocess.Popen([*ssh_prefix(config), command], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -2167,8 +2154,6 @@ def remote_fixed_folder(controller: ProcessController, config: OffloadConfig, re
                 if not line.startswith(b"build_folder="):
                     holder.stdin.close()
                     status = holder.wait(timeout=max(0.0, deadline - time.monotonic()))
-                    if status == build_folders.LEGACY_TARGET_MOVE_REFUSED_STATUS:
-                        raise build_folders.LegacyTargetMoveRefused
                     if status == os.EX_TEMPFAIL:
                         raise BlockingIOError("the fixed build folder is held")
                     raise ValueError("the remote host did not report its build folder")
@@ -2187,11 +2172,6 @@ def remote_fixed_folder(controller: ProcessController, config: OffloadConfig, re
                 holder.stdin.flush()
                 _, confirmation = next(replies, (RunStream.RUNNER, b""))
                 if confirmation != b"build_folder_confirmed\n":
-                    if not confirmation and holder.wait(timeout=max(0.0, deadline - time.monotonic())) == (
-                            build_folders.LEGACY_TARGET_MOVE_REFUSED_STATUS):
-                        pending.unlink(missing_ok=True)
-                        armed = False
-                        raise build_folders.LegacyTargetMoveRefused
                     raise ValueError("the remote host did not confirm the build folder lease")
             copies.record_remote_holder(folder)
             _ = inventory.callback(copies.unregister_remote, folder.host, folder.path)
@@ -2634,7 +2614,7 @@ def _probe_failure_reason(result: CapturedCommandResult, timeout_s: float) -> st
 
 
 def prepare_mac_probe_mirrors(root: str, wait_seconds: float, mirrors: Sequence[str]) -> None:
-    """Prepare mirrors under leases with one deadline for the batch."""
+    """Serve mirror setup requests from older coordinators during rollout."""
     from scripts.copies import copies
 
     deadline = build_folders.MacFloorWaitDeadline(time.monotonic() + wait_seconds)
@@ -2659,34 +2639,11 @@ def prepare_mac_probe_mirrors(root: str, wait_seconds: float, mirrors: Sequence[
 
 
 def probe_mac_host(controller: ProcessController, config: eligibility.SshProbeSettings, target: str,
-                   mirrors: Sequence[str], *, setup_mirrors: Sequence[eligibility.LegacyMirrorName] = (),
+                   mirrors: Sequence[str],
                    ) -> MacHostProbeSnapshot | UnavailableProbe:
-    """Read disk space, prepare step mirrors, and scan saved mirrors in one SSH command."""
-    script: list[str] = []
+    """Read disk space and scan saved mirrors in one SSH command."""
+    script = [_MAC_DISK_PROBE]
     timeout = config.probe_timeout_s
-    if setup_mirrors:
-        from scripts.copies import copies
-
-        # Admission keeps a reading for one probe time limit, so the floor wait stays inside it.
-        # Half of the limit is for the wait; the other half is for the disk and process readings.
-        wait_seconds = min(config.configuration.number("floor_sweep_timeout_s"), timeout / 2)
-        root = mac_mirror_root().relative
-        script.append("set --")
-        for index, mirror in enumerate(setup_mirrors):
-            mark = copies.mac_mirror_shell_path(str(Path(root) / mirror / floor_claims.MIRROR_MARK))
-            request = shlex.quote(f"{index}:{mirror}")
-            script.append(f'test -f {mark} && printf \'mirror_setup={index}\\tready\\n\' || set -- "$@" {request}')
-        program = ("import sys; from scripts.mac_test.offload import prepare_mac_probe_mirrors; "
-                   + "prepare_mac_probe_mirrors(bytes.fromhex(sys.argv[1]).decode(), float(sys.argv[2]), sys.argv[3:])")
-        setup = "~/.claude/scripts/lib/py " + shlex.join([
-            "-B", "-c", program, root.encode().hex(), str(wait_seconds),
-        ])
-        script.extend((
-            f'if [ "$#" -gt 0 ] && ! {setup} "$@"; then',
-            'for request in "$@"; do printf \'mirror_setup=%s\\tfailed\\n\' "${request%%:*}"; done',
-            "fi",
-        ))
-    script.append(_MAC_DISK_PROBE)
     if mirrors:
         script.append('if mac_cwd_records=$(lsof -a -u "$(id -u)" -d cwd -Fpn); then')
         script.append('lsof() { printf "%s\\n" "$mac_cwd_records"; }')
@@ -2699,32 +2656,24 @@ def probe_mac_host(controller: ProcessController, config: eligibility.SshProbeSe
         script.append("fi")
     started_ns = time.time_ns()
     result = controller.capture([*ssh_prefix(config), "\n".join(script)], CommandTimeLimit(timeout))
-    if isinstance(result, CommandOutput):
-        for line in result.stderr.splitlines():
-            if line.startswith(("mac_test: waiting for the Mac floor sweep", build_folders.MAC_FLOOR_WAIT_TIMEOUT)):
-                print(line, file=sys.stderr, flush=True)
     if isinstance(result, CommandOutput) and result.status == 0:
         disk = parse_probe(result.stdout)
         if isinstance(disk, ProbeSnapshot):
             record_reachable(target, probe_started_ns=started_ns)
             processes: dict[str, MacMirrorProcess] = {}
-            setups = dict.fromkeys(setup_mirrors, MacMirrorSetup.UNREPORTED)
             for line in result.stdout.splitlines():
                 label, _, payload = line.partition("=")
-                if label not in ("mirror_setup", "mirror_process"):
+                if label != "mirror_process":
                     continue
                 index_text, tab, payload = payload.partition("\t")
                 if not (tab and index_text.isascii() and index_text.isdecimal()):
                     continue
                 index = int(index_text)
-                if label == "mirror_setup":
-                    if index < len(setup_mirrors) and payload in ("ready", "failed"):
-                        setups[setup_mirrors[index]] = MacMirrorSetup(payload)
-                elif index < len(mirrors):
+                if index < len(mirrors):
                     pid_text, _, start_time = payload.partition("\t")
                     if pid_text.isascii() and pid_text.isdecimal() and int(pid_text) > 0 and start_time.strip():
                         _ = processes.setdefault(mirrors[index], MacMirrorProcess(int(pid_text), start_time.strip()))
-            return MacHostProbeSnapshot(disk, processes, setups)
+            return MacHostProbeSnapshot(disk, processes)
     return _record_probe_failure(target, _probe_failure_reason(result, timeout))
 
 
@@ -3865,7 +3814,7 @@ def mac_cleanup_lease(saved: claim_state.SavedMacRepository,
     from scripts.copies import copies
 
     scope = mac_cleanup_scope(saved)
-    path = (f"{mirror_root.relative}/{scope.legacy_mirror_name}"
+    path = (f"{mirror_root.relative}/{scope.name}"
             if mirror_root is not None and isinstance(scope, KnownRepository) else None)
     lease = (copies.remote_host_lease(host, exclusive=True) if isinstance(scope, AllMirrors) else
              copies.remote_lease(copies.RemoteMirror("", copies.SelectedRepository(scope.name), host,
@@ -4866,7 +4815,7 @@ def leased_offload(controller: ProcessController, config: OffloadConfig, request
     if not isinstance(saved, claim_state.MacRepositoryIdentity):
         _ = release_claim(controller, request.target)
         return declined("state", started)
-    if repository.legacy_mirror_name != saved.mirror_name:
+    if repository.name != saved.mirror_name:
         _ = release_claim(controller, request.target)
         return DeclinedMacRun("state", elapsed_seconds(started), "The claim has a different mirror than the lease")
     repository = KnownRepository(saved.mirror_name, saved.key)
@@ -4882,9 +4831,6 @@ def leased_offload(controller: ProcessController, config: OffloadConfig, request
                     controller.fixed_clearance = FixedOffloadClearance.PENDING
                     _ = remote_folder.enter_context(remote_fixed_folder(controller, config, selected, repository))
                     fixed = True
-            except build_folders.LegacyTargetMoveRefused:
-                _ = release_claim(controller, request.target)
-                return declined("disk", started)
             except (OSError, ValueError, subprocess.SubprocessError, copies.CopyError) as error:
                 if isinstance(controller.pending, SettledDispatchOperations):
                     _ = release_claim(controller, request.target)

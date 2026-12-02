@@ -86,7 +86,6 @@ def _git(source: Path, *arguments: str, pass_fds: Sequence[int] = (), accepted: 
     return result.stdout.strip()
 
 
-
 def source_checkout(source: Path) -> Path:
     """Read the main checkout, including repositories with separate Git metadata."""
     # --show-cdup prints a line only inside a work tree: the path from source to its top.

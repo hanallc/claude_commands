@@ -60,7 +60,7 @@ from scripts.alerts import switch
 from scripts.agents import remote
 from scripts.agents.remote import local_machine
 from scripts.build_queue import admission_wire, kill_action, memory_feed, memory_files
-from scripts.for_you.action import ActionStore
+from scripts.for_you.action import ActionStore, review_place
 from scripts.message import send_result, session_send
 from scripts.review_links.test_for_you import comparison_cache_details
 from scripts.review_links.test_page_question import question_outcome
@@ -13618,6 +13618,41 @@ addEventListener('DOMContentLoaded', async () => {
         entry, = payload['entries']
         self.assertEqual((entry['key'], entry['title']), (action.key, action.title))
 
+    def test_for_you_review_index_updates_after_a_list_handoff(self) -> None:
+        case = self.review_fixture(changes=1)
+        keeper = case.prepare_list_handoff('C1')
+        action = ActionStore().add(title='Restore GitHub access', command='github-warmup', machine='natedev',
+                                   cwd='/fixture', requested_by=case.fixture.unit.id, reason='The login needs your browser.',
+                                   waits='The release check', concerns='admin-console', dedupe_key='github-access')
+        reported = threading.Event()
+        cache = review_page.ReviewSnapshotCache(case.root, start_worker=False, interval=0.02,
+                                                report=lambda _line: reported.set())
+        self.addCleanup(cache.close)
+        key = 'page-owner/C1'
+
+        def shown() -> set[str]:
+            page = self.request(review_place())
+            self.assertEqual(page.status, 200)
+            embedded = page.body.decode().split('data-review-index>', 1)[1].split('</script>', 1)[0]
+            cards = test_review_page.unpack_index(embedded)
+            self.assertEqual({(card['key'], card['title']) for card in cards
+                              if card['type'] == review_items.ReviewType.FOR_YOU}, {(action.key, action.title)})
+            reply = self.request(review_place() + '&index=1&for-you=1')
+            self.assertEqual(reply.status, 200)
+            payload = test_review_page.unpack_index(json.dumps(json.loads(reply.body)['index']))
+            keys = {entry['key'] for entry in payload}
+            self.assertEqual({card['key'] for card in cards}, keys, 'The For you page must use the current index.')
+            return keys
+
+        with patch.object(self.server, 'review_cache', cache):
+            before = shown()
+            self.assertTrue({key, action.key} <= before)
+            _ = case.file_list_handoff(keeper)
+            cache.start()
+            self.assertTrue(reported.wait(TEST_HANG_GUARD_SECS))
+            cache.synchronize()
+            self.assertEqual(shown(), before - {key})
+
     def test_for_you_json_reads_global_actions_without_caching_the_response(self) -> None:
         payload: console.ForYouPayload = {"available": True, "count": 0, "entries": []}
         with patch.object(console, "for_you_payload", return_value=payload) as read:
@@ -13999,6 +14034,8 @@ addEventListener('DOMContentLoaded', async () => {
 
     def test_studio_serves_the_list_rows_under_picture_tabs(self) -> None:
         keeper, item = self.list_keeper_item("Read the Studio page")
+        _, stable = self.list_keeper_item("Keep the second Studio row")
+        _ = the_list.update(keeper.id, item.id, {"item_type": the_list.ItemType.BUG}, source="morty")
         encoding = {"Accept-Encoding": "gzip"}
         response = self.request(studio_page.PAGE_PATH, headers=encoding)
         self.assertEqual(response.status, 200, response.body)
@@ -14011,6 +14048,8 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual(page.count(b'aria-label="Producer" data-filter-row="producer">'), 1)
         self.assertIn(f'data-list-path="{studio_page.PAGE_PATH}"'.encode(), page)
         etag = response.headers["etag"]
+        filtered_path = f"{studio_page.PAGE_PATH}?type=bug"
+        filtered_etag = self.request(filtered_path, headers=encoding).headers["etag"]
         self.assertIn(f'data-studio-etag="{html.escape(etag, quote=True)}"'.encode(), page)
         refresh_headers = {**encoding, "If-None-Match": etag}
         unchanged = self.request(studio_page.PAGE_PATH, headers=refresh_headers)
@@ -14019,10 +14058,15 @@ addEventListener('DOMContentLoaded', async () => {
             path = f"{studio_page.PAGE_PATH}?delivery={check}"
             delivery_etag = self.request(path, headers=encoding).headers["etag"]
             delivery = self.request(path, headers={**encoding, "If-None-Match": delivery_etag})
+            _ = settings_page.save_theme(self.server.store_folder, "dark")
+            changed_delivery = self.request(path, headers={
+                **encoding, "If-None-Match": delivery_etag, studio_page.DELTA_HEADER: "1"})
         self.assertEqual((delivery.status, delivery.headers["x-item-delivery-pending"]), (200, "true"))
         self.assertEqual(delivery.headers["etag"], delivery_etag)
         self.assertIn(item.title.encode(), gzip.decompress(delivery.body))
-        _ = settings_page.save_theme(self.server.store_folder, "dark")
+        self.assertEqual((changed_delivery.status, changed_delivery.content_type), (200, response.content_type))
+        self.assertNotEqual(changed_delivery.headers["etag"], delivery_etag)
+        self.assertIn(item.title.encode(), gzip.decompress(changed_delivery.body))
         themed = self.request(studio_page.PAGE_PATH, headers=refresh_headers)
         self.assertEqual(themed.status, 200)
         self.assertNotEqual(themed.headers["etag"], etag)
@@ -14034,6 +14078,38 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertNotEqual(changed.headers["etag"], etag)
         self.assertNotEqual(changed.headers["etag"], themed.headers["etag"])
         self.assertIn(b"Read the updated Studio page", gzip.decompress(changed.body))
+        delta_headers = {**refresh_headers, studio_page.DELTA_HEADER: "1"}
+        delta = self.request(studio_page.PAGE_PATH, headers=delta_headers)
+        self.assertEqual((delta.status, delta.content_type, delta.headers["etag"]),
+                         (200, studio_page.DELTA_MEDIA, changed.headers["etag"]))
+        difference = cast(studio_cache.StudioDeltaPayload, json.loads(gzip.decompress(delta.body)))
+        self.assertEqual(difference["base"], themed.headers["etag"])
+        self.assertEqual(difference["removed"], [])
+        self.assertNotIn("order", difference)
+        self.assertEqual(difference["rows"].count('<tbody data-list-item'), 1)
+        self.assertIn("Read the updated Studio page", difference["rows"])
+        self.assertNotIn(stable.title, difference["rows"])
+        self.assertIn(f'data-studio-etag="{html.escape(changed.headers["etag"], quote=True)}"', difference["shell"])
+        for validator in ('W/"unknown"', etag):
+            with self.subTest(validator=validator):
+                full = self.request(studio_page.PAGE_PATH, headers={**delta_headers, "If-None-Match": validator})
+                self.assertEqual((full.status, full.content_type, full.body), (200, changed.content_type, changed.body))
+        current = self.request(studio_page.PAGE_PATH, headers={**delta_headers, "If-None-Match": changed.headers["etag"]})
+        self.assertEqual((current.status, current.body, current.headers["etag"]), (304, b"", changed.headers["etag"]))
+        with self.subTest(query="type=bug"):
+            filtered_headers = {**delta_headers, "If-None-Match": filtered_etag}
+            delta = self.request(filtered_path, headers=filtered_headers)
+            self.assertEqual((delta.status, delta.content_type), (200, studio_page.DELTA_MEDIA))
+            difference = cast(studio_cache.StudioDeltaPayload, json.loads(gzip.decompress(delta.body)))
+            self.assertEqual(difference["base"], filtered_etag)
+            self.assertIn('id="filter-type-bug" data-filter-value="bug" aria-pressed="true"', difference["shell"])
+            self.assertEqual(difference["rows"].count('<tbody data-list-item'), 1)
+            self.assertIn("Read the updated Studio page", difference["rows"])
+            self.assertNotIn(stable.title, difference["rows"])
+            current = self.request(filtered_path, headers={**filtered_headers, "If-None-Match": delta.headers["etag"]})
+            self.assertEqual((current.status, current.body, current.headers["etag"]), (304, b"", delta.headers["etag"]))
+            other_query = self.request(studio_page.PAGE_PATH, headers=filtered_headers)
+            self.assertEqual((other_query.status, other_query.content_type), (200, changed.content_type))
         review = self.request(review_page.PAGE_PATH)
         self.assertEqual(review.status, 200)
         self.assertNotIn(b'<div data-page-top-controls>', review.body)

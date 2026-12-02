@@ -369,7 +369,7 @@ only to complete a report.
 
 - For a `detached_runs.py` run, run
   `~/.claude/scripts/lib/py ~/.claude/scripts/agents/detached_runs.py stop --reason "<why>" <record>` with its record in
-  `${SESSION_DIR}/detached_runs/` (the `.json` beside its log). It checks the
+  `${SESSION_DIR}/detached_runs/` (the `.json` beside its log) or its bare run id. It checks the
   supervisor and the command identity, so a reused pid is never hit, and stops
   the command's process group. The supervisor delivers the stopped result.
 - A detached `verify.sh` run uses the same record and command: `verify.sh`
