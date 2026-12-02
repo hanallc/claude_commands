@@ -1680,7 +1680,7 @@ Buildlog appenders compare the locked inode with the current path.
 They reopen the file if a replacement changed the inode.
 The migration preserves the byte offsets of complete rows and the bytes of any incomplete tail.
 
-Use the same `BUILD_TARGETS_STATE_DIR` setting as the AWS writers for the preview and migration.
+If set, use the queue service's absolute path for `BUILD_TARGETS_STATE_DIR`.
 
 1. Deploy Tip 1 with the writer changes and the reader aliases.
 2. Wait until every cloud gate worker and journal appender from before the deployment exits.
@@ -1690,12 +1690,10 @@ Use the same `BUILD_TARGETS_STATE_DIR` setting as the AWS writers for the previe
    ./scripts/lib/py -m scripts.production.migrate_gate_words ~/.local/state --dry-run
    ```
 
-4. Check the queue view and gate `active-runs` records for gates from older checkouts.
-   The records are in `${GATE_STATE_DIR:-~/.local/state/gate}/active-runs`.
-   The `repo` field identifies the checkout.
-   For a numbered copy, read the `commit` field in its adjacent `<copy>.lease.json` record.
-   Verify that Tip 1 is an ancestor of each active gate's revision.
-   Keep older checkouts idle until migration ends.
+4. Keep new AWS callers with older or unknown revisions idle until migration ends.
+   Check `ps -eo pid,lstart,args` for AWS callers, including `gate.py --types-only` and cloud gate workers.
+   Identify each caller's checkout from the script path or `/proc/<pid>/cwd`.
+   Wait for every caller whose revision is unknown or lacks Tip 1 to exit.
 5. Wait until no row in the queue view shows `waits for launch`.
 6. Run the migration on natedev.
 

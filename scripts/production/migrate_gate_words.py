@@ -461,8 +461,14 @@ def migrate(root: Path, *, dry_run: bool, host: str, gate_parents: Sequence[Path
     buildlog = root / "buildlog"
     admission = buildlog / "admission"
     live = root == LIVE_ROOT.resolve()
-    aws = target_config.ssh_target_state_directory("aws") if live else root / "build-targets" / "aws"
-    check_path(aws)
+    if live:
+        configured = os.environ.get("BUILD_TARGETS_STATE_DIR")
+        if configured and not Path(configured).expanduser().is_absolute():
+            raise ValueError("Set BUILD_TARGETS_STATE_DIR to the absolute path used by the queue service.")
+        aws = target_config.ssh_target_state_directory("aws").resolve()
+    else:
+        aws = root / "build-targets" / "aws"
+        check_path(aws)
 
     def count(name: str, records: int) -> None:
         if report is not None:
