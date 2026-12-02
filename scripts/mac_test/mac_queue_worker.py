@@ -75,16 +75,16 @@ def hold_offload_folder(machine: str, repository_request: str, unit: str, state:
     from scripts.lib import build_folders
     from scripts.mac_test.offload import retire_fixed_offload_fence
 
-    if machine != "mac-linux":
-        machine = remote.this_machine()
+    if "/" in repository_request:
+        raise ValueError("the offload request must name only a repository")
     if state.is_absolute() or ".." in state.parts or state.suffix != ".folder":
         raise ValueError("the offload record must name a relative folder record")
+    if machine != "mac-linux":
+        machine = remote.this_machine()
     record = Path.home() / state
     if record.exists() or record.is_symlink():
         raise BlockingIOError(f"{record}: the attempt already has a saved build folder")
-    # An older coordinator can still send a mirror suffix.
-    repository = repository_request.partition("/")[0]
-    name = build_folders.build_repository_name(repository)
+    name = build_folders.build_repository_name(repository_request)
     with build_folders.fixed_repository_build_folder(name, machine=machine, unit=unit) as checkout:
         _ = build_folders.fixed_cargo_folder(checkout)
         fence = record.with_suffix(".lock")
