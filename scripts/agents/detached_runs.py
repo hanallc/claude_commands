@@ -927,6 +927,19 @@ def _number(value: object, default: float) -> float:
     return float(value) if isinstance(value, (int, float)) else default
 
 
+def _finished_within(path: Path, record: Mapping[str, object]) -> bool:
+    """Keep a director's finished run for the configured age: no receipt proves that the director read it.
+
+    Read the end time, or the record's last write when the end time is absent.
+    """
+    stamp = record.get("finished_at")
+    try:
+        finished = datetime.fromisoformat(stamp).timestamp() if isinstance(stamp, str) else path.stat().st_mtime
+    except ValueError:
+        finished = path.stat().st_mtime
+    return time.time() - finished < conf.read("detached_runs").whole("finished_director_run_keep_seconds")
+
+
 def _group_is_live(
     group: int, *, budget: process_start.ProcessReadBudget = process_start.STANDARD_PROCESS_READ_BUDGET,
 ) -> bool:
@@ -1641,7 +1654,8 @@ def _prune_finished_locked(runs: Path) -> list[str]:
                                 worker_panes.CloseAllowed)
                 if not settled[member.id]:
                     continue
-        elif (member is not None or not staff_id) and started >= newest[str(raw.get("worker", ""))]:
+        elif (member is not None or not staff_id) and (started >= newest[str(raw.get("worker", ""))]
+                                                       or _finished_within(path, raw)):
             continue
         if not owner_gone and "worker_result_receipt" in raw:
             receipt = read_worker_result_receipt(raw)
