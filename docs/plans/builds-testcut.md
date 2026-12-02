@@ -1173,3 +1173,44 @@ Source: builds 01:38 EST Dec 2 (replaces the phase 46 fix).
 **Gotchas:**
 - A variable that the gate sets in its own process reaches every test module. Clear a runner switch in the runner, after the runner reads it and before the test code starts.
 - A box fixture can put a stub module on the import path. Box code must not import a module that it does not use for the request.
+
+### Phase 48 — List 643: cut 1, the coverage tool children import no gate  · status: done
+
+#### As-built
+Source: builds, Dec 2 (the test_times/test_coverage_overlap.py cut).
+
+- Cause: L286 (23eccf45a4) put the `gate.py` and `measurement_gate` imports at the top of `coverage_overlap.py`, so each measurement child imported the gate.
+- Fix: `coverage_overlap.main` imports the gate names on the parent path, after the child path returns. `test_coverage_overlap.py` imports `measurement_gate` only in the admission refusal test.
+- Tip `testcut-covcut` 0ef0a69e03, green --affected (313 modules). On main as dc3511ee14.
+- **AWS gain:** 97.51 to 88.52 CPU s (−9.0) on the module. The local cProfile of one child (1.004 s to 0.229 s) gave an estimate of 60 to 85.
+- The other 88 CPU s: each of the 45 tests makes its own fixture checkout. cProfile of one test (natedev, 2.98 s wall): the tool run under coverage about 1.1 s, `copy_runtime` 0.34 s, `commit_repository` 0.32 s, `AdmissionFixture` start 0.29 s. A seed checkout for each class would save about 0.66 s of each test (estimate 15 to 25 AWS s). It waits on builds.
+
+### Phase 49 — List 643: cut 2, test_mac_linux.py guests reuse checkout bytecode  · status: dropped
+
+#### As-built
+Source: builds, Dec 2. No change on main.
+
+- Tip `testcut-maclinuxcut` b54454e506 removed the class warm-up process and let the guest bootstrap write bytecode for its first imports only.
+- **AWS pair:** 218.89 to 276.96 CPU s (+58, +27%). builds dropped it.
+- Cause: the bootstrap turns bytecode writes off again after `gate_box` and `ledger`, and the gate's `PYTHONDONTWRITEBYTECODE=1` holds for the rest of the guest. So each guest compiles the runner's checkout imports from source at each start. The base warm-up compiled all of them into the class cache once. Gate index: 85 guest route tests rose by 0.3 to 2.2 s each, the other 28 tests stayed flat.
+
+**Gotchas:**
+- A cProfile of one test function counts the class setup inside that one test. It cannot show a cost that moves from the class setup into each test. Use the AWS pair, or profile the second test of a class.
+
+### Phase 50 — List 643: what one tool start holds, and a design to cut it  · status: done
+
+#### As-built
+Source: bob through builds, Dec 2 (items a, b and c). No repo change.
+
+**One start of each most-started tool** (natedev, `-X importtime` and `getrusage`, `PYTHONDONTWRITEBYTECODE=1` after the gate's compile), weighted by AWS starts: 110 ms in all. Interpreter and site 6.3 ms (6%), `scripts/lib/py` and the startup hook 8.0 (7%), stdlib imports 34.3 (31%), repository imports 22.9 (21%), main script compile 16.1 (15%), tool work 22.1 (20%).
+- `verify_helper.py` starts in about 100 ms. Its 466 ms per start in the `module_cost` tables is the work of one helper process that serves many requests.
+- The startup hook loads in nearly each Python child, also in `python3` starts, through the inherited `PYTHONPATH`. In a fixture copy with no bytecode it costs 18.9 ms, against 5.1 ms in the checkout.
+- The largest stdlib item is `dataclasses`, which imports `inspect`, `ast` and `dis`: 10 to 14 ms in each start that loads a repository dataclass module.
+
+**Design (estimates in AWS CPU s for one full run):**
+1. Main script from bytecode: `scripts/lib/py` runs a checkout script as its module, so Python loads the gate's compiled bytecode. 45 to 75.
+2. Late imports on the tested command path of `build_folders.py`, `mac_test.py`, `models_registry.py` and `admission_client.py`. 10 to 30.
+3. A lighter startup hook: 1 to 2 ms of each of about 24,400 starts. 10 to 35. It needs one cProfile of the hook first.
+- builds order: late imports, then the verify seed helper, then the main script from bytecode, then the hook profile.
+
+**State of the Dec 1 design (phase 23):** levers A, B and C are done (phases 24 to 28). The AWS pairs of B and C gave 16.2 and 23.3 CPU s, against an estimate of 550 to 900. The design did not cover the main script compile or the startup hook.
