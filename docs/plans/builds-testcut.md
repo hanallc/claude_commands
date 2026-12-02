@@ -1290,3 +1290,38 @@ Source: builds 13:50 EST Dec 2. Checkpoint 9e47dacd62 on `testcut-p55`. Tip c1f0
 - Copy proof on private copies of the four records: on the base, all four stay `running`. On the tip, all four finish, queue their completion and leave no links. The `lib/py` shim takes its package root from the working folder, so the proof runs as `env -C <tree> <tree>/scripts/lib/py proof.py --repo <tree> --out <folder>`.
 - Review: one blocker (an `OSError` escaped the listing) and one minor (`ELOOP` counted as gone), both repaired in round 1. `--affected` on the join: PASS, 384 of 1005 modules.
 - Not this phase: a test registers gate controllers in the live registry while its run inherits `DETACHED_RUN_SLICE`. Sent to builds.
+
+### Phase 56 — base red (builds 15:49 EST Dec 2): one hang budget per offload test, so a stall fails before the 1800 s module limit  · status: active
+
+#### Work Order
+
+**Goal:** the style gate for 06cbbdaf9b killed `mac_test/test_offload_lifecycle.py` at the 1800 s module limit. Each fixture wait took its own 600 s guard, so one test with three waits reached the limit before any test reported a stall. Each offload test gets one budget for all its waits and fails at once with the waiting site and the process tree.
+
+**State:** phase id `offhang`, worktree `/home/natepiano/worktrees/claude/testcut/offhang`. Tip 12163cbc95 (branch `testcut-offhang-r5`, main 37b7860fe7 merged); its `--affected` gate runs.
+
+### Phase 57 — follow-up to Phase 56: the test admission refused its own source in a gate copy and held a test  · status: todo
+
+#### Work Order
+
+**Goal:** a test's fixture admission never refuses the test's own source in a gate copy, and a fixture admission alert reaches a stub, not a loop of failed sends.
+
+**Evidence:** the style gate run for 06cbbdaf9b (Dec 2, 13:37 EST). The kept output of the killed `mac_test/test_offload_lifecycle.py` ends with many lines `memory admission: alert to bob failed: send.py: staff lookup for 'bob': cannot read staff record: ... staff.json`. The only admission alert to bob is the source refusal alert (`admission_service.py` `deliver_source_refusal`). So the fixture admission refused the source and held the command until the module limit.
+
+**Spec:**
+1. Find why the fixture admission's source watch refused the source in the gate copy (`/build/claude/style/1`). Read what the source watch checks ("source watch checks N paths") and what changes in a gate copy while tests run.
+2. Fix the cause where it lives, in the fixture or in the source watch.
+3. A fixture admission sends its alerts to a stub that records them. A failed alert send does not repeat in a tight loop.
+4. A failing-first test reproduces the refusal.
+
+**Files:**
+- `scripts/build_queue/admission_service.py`
+- `scripts/build_queue/admission_test_support.py`
+- the matching test modules
+
+**Workers:** fix or implement through `assign.sh`.
+
+**Constraints from prior phases:**
+- Phase 56: each offload test has one hang budget, so this stall now fails at 600 s with the process tree. The budget does not remove the cause.
+- builds 17:19 EST Dec 2: file this as a follow-up phase after offhang.
+
+**Acceptance gate:** the failing-first test fails on the base and passes on the tip. `basedpyright` 0/0/0 on the changed files. The `--affected` run on the tip is green.
