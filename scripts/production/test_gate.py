@@ -241,7 +241,7 @@ class GateFolderGuardTests(unittest.TestCase):
         move_fixtures = {
             ("scripts/disks/test_cleanup_old_folders.py",
              r'f"roots.build={self.build}\n' + gate_key
-             + r'={self.gate}\n# range: 0.001..1\nlocks.probe_retry_seconds=0.005\n")'),
+             + r'={self.gate}\n# range: 0.001..1\nlocks.probe_retry_seconds=0.005\n"'),
         }
         # List 542 tip B removes these fixture lines with the key.
         main_fixtures = {
@@ -280,8 +280,33 @@ class GateFolderGuardTests(unittest.TestCase):
         # The List 527 migration reads the configured root to find retained gate fixtures.
         word_migration = {("scripts/production/migrate_gate_words.py",
                            f'temporary = {{build_folders.{root_reader}().resolve(), Path("/tmp").resolve()}}')}
+        # L365: the fixed build folder fixtures and the scratch root list name the gate root.
+        fixed_folders = {
+            ("scripts/build_queue/test_mac_run.py",
+             '+ f"' + gate_key + '={self.root / \'gate\'}\\nforms.build.mac=per-repository\\n")'),
+            ("scripts/mac_test/test_offload.py",
+             '+ f"' + gate_key + '={home / \'gate.fixture\'}\\n")'),
+            ("scripts/build_targets/test_mac_linux.py",
+             "+ f'" + gate_key + ".mac-linux={self.gate_root}\\n')"),
+            ("scripts/build_targets/test_mac_linux.py",
+             "_ = write_config_fixture(config, f'roots.build=~/{name}\\n" + gate_key
+             + '.mac-linux={self.root / "guest-gate-root"}\\n\')'),
+            ("scripts/build_targets/test_mac_linux.py",
+             "hidden = Path(self.enterContext(tempfile.TemporaryDirectory(dir='" + memory + "')))"),
+            ("scripts/build_targets/test_mac_linux.py",
+             "shared = Path(self.enterContext(tempfile.TemporaryDirectory(dir='" + memory + "')))"),
+            ("scripts/lib/build_folders.py",
+             'for key in ("roots.scratch", "roots.copies", "roots.temporary", "' + gate_key + '", "roots.workspace"):'),
+            ("scripts/lib/build_copies_test_support.py",
+             gate_key + "={root / 'gate'}"),
+            ("scripts/lib/build_copies_test_support.py",
+             'replaced_prefixes = tuple(f"{key}." for key in keys if key != "' + gate_key + '")'),
+            ("scripts/worktree/test_worktrees.py",
+             '+ f"' + gate_key + '={self.root / \'gate\'}\\n"'),
+        }
         allowed = (move_worker | guest_parent | guest_isolation | removal_isolation | move_fixtures
-                   | main_fixtures | memory_mentions | aws_box | chrome_mentions | word_migration)
+                   | main_fixtures | memory_mentions | aws_box | chrome_mentions | fixed_folders
+                   | word_migration)
         checkout = Path(__file__).resolve().parents[2]
         excluded = {".git", "__pycache__", "docs", "node_modules", "target", "test-runs", "typecheck-venv"}
         # The /tune order record names each tuned key with its order number. It reads no root.

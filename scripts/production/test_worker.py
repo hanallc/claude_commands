@@ -4889,6 +4889,49 @@ class WorkerCommandTests(unittest.TestCase):
         self.assertIn("Detached run: late-result\n", notice)
         self.assertEqual(self.command(*assign_next), (0, "submitted\n", ""))
 
+    def test_an_alerted_result_the_idle_worker_never_took_stops_holding_assign(self) -> None:
+        stalled = ("unconfirmed: herdr agent prompt: agent_prompt_stalled: agent prompt produced no observed "
+                   "working or blocked state within 5000 ms; current status is done")
+        row, pane, path, assign_next = self.ended_pass_with_result("interrupted", stalled)
+        backend = staff.backend(row)
+        assert isinstance(backend, (staff.ClaudeBackend, staff.CodexBackend))
+        source = worker_admission.transcript_source(row, backend)
+        record = cast(dict[str, object], json.loads(path.read_text()))
+        record["worker_result_attempt"] = {"session": str(row.current_session), "submitted_at": time.time(),
+                                           "transcript_path": str(source), "transcript_identity": file_lock.device_key(source)}
+        atomic_file.write_text_atomic(path, json.dumps(record))
+        self.assert_assign_waits_for_result_reply(assign_next)
+
+        record["push_alert_attempted"] = True
+        atomic_file.write_text_atomic(path, json.dumps(record))
+        self.assertEqual(self.command(*assign_next), (0, "submitted\n", ""))
+        _, prompt = self.agent.submitted[-1]
+        self.assertIn("next-prompt.md", prompt)
+        self.assertNotIn("Detached run: late-result", prompt)
+
+        # The stalled input arrives late: the worker gets it once, apart from the new prompt.
+        self.agent.append(pane, "user", "Detached run: late-result\nRun finished: private verification")
+        self.agent.complete(pane)
+        self.assertFalse(any("Detached run: late-result" in line for _, line in self.agent.submitted))
+        delivery = pass_recorder.dispatch_delivery(worker_panes.worker_pass(row, self.run_dir))
+        receipt = worker.dispatch_receipt(row, delivery.line, delivery.completion_id, run=self.run_dir)
+        self.assertIsInstance(receipt, worker.DispatchComplete)
+        self.assertEqual(worker_lifecycle.read_json_object(path)["delivery"], stalled)
+
+    def test_an_alerted_result_still_holds_assign_after_the_transcript_moved(self) -> None:
+        row, pane, path, assign_next = self.ended_pass_with_result(
+            "interrupted", "unconfirmed: the worker transcript has no result receipt")
+        backend = staff.backend(row)
+        assert isinstance(backend, (staff.ClaudeBackend, staff.CodexBackend))
+        source = worker_admission.transcript_source(row, backend)
+        record = cast(dict[str, object], json.loads(path.read_text()))
+        record.update(push_alert_attempted=True, worker_result_attempt={
+            "session": str(row.current_session), "submitted_at": time.time() - 1,
+            "transcript_path": str(source), "transcript_identity": file_lock.device_key(source)})
+        atomic_file.write_text_atomic(path, json.dumps(record))
+        self.agent.append(pane, "assistant", "Working on the result.")
+        self.assert_assign_waits_for_result_reply(assign_next)
+
     def test_restore_evidence_skips_a_result_the_transcript_proved_without_a_receipt(self) -> None:
         self.assertIs(self.dispatch(), worker.DispatchSubmission.SUBMITTED)
         pane, _ = self.agent.submitted[-1]
