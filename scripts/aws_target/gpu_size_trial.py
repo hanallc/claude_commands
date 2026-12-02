@@ -26,6 +26,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import time
 import tomllib
 from typing import cast, final
 from uuid import uuid4
@@ -55,6 +56,7 @@ WRAPPER = Path(__file__).with_name('gpu_trial_wrapper.py')
 ARCHIVE_PROFILE = 'gpu-size-trial-archive'
 NEXTEST_INFRASTRUCTURE_EXIT = 125
 NEXTEST_LOG_TAIL_CHUNK_BYTES = 64 * 1024
+GPU_PROGRESS_UPLOAD_TIMEOUT_SECONDS = 20
 PENDING_END_NOTICE = 'end of the machine requested, not yet confirmed'
 # Use the upper limits for expiry_schedule_minutes and expiry_timeout_s in cloud_gate.conf.
 MAX_GATE_EXPIRY_INTERVAL_MINUTES = 60
@@ -1349,6 +1351,19 @@ def start_service(folder: Path, directory: Path, settings_path: Path,
         return execute(command)
 
 
+def upload_gpu_progress(root: Path, links: dict[str, object], step: str, line: str = '') -> None:
+    url = links.get('progress')
+    if not isinstance(url, str):
+        return
+    try:
+        path = root / 'progress.json'
+        write_json(path, {'step': step, 'at': int(time.time()), 'line': line})
+        _ = subprocess.run(['curl', '--fail', '--silent', '--max-time', str(GPU_PROGRESS_UPLOAD_TIMEOUT_SECONDS),
+                            '-T', str(path), url], check=True, stderr=subprocess.DEVNULL)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+
+
 def run_hana_nextest(root: Path, source: Path, manifest: dict[str, object], links: dict[str, object],
                      environment: dict[str, str]) -> dict[str, object]:
     _ = hardware_vulkan(checked(['vulkaninfo', '--summary'], source, environment=environment))
@@ -1370,8 +1385,38 @@ def run_hana_nextest(root: Path, source: Path, manifest: dict[str, object], link
         command = [cargo, 'nextest', 'run', *locked, *offline,
                    '--target-dir', str(target), '--no-tests', 'fail', '--color', 'never',
                    '--message-format', 'libtest-json', '--message-format-version', '0.1', *arguments]
+    progress_seconds = int(str(links['progress_seconds']))
+    step = 'build start'
+    tail_bytes = 4096
+    nextest_start = re.compile(rb'^[ \t]*Starting \d+ tests? across', re.MULTILINE)
+    stderr_offset = 0
+    partial_line = b''
     with (root / 'stdout').open('w+b') as stdout, (root / 'stderr').open('w+b') as stderr:
-        status = subprocess.run(command, cwd=source, env=environment, stdout=stdout, stderr=stderr).returncode
+        upload_gpu_progress(root, links, step)
+        with subprocess.Popen(command, cwd=source, env=environment, stdout=stdout, stderr=stderr) as process:
+            while True:
+                try:
+                    status = process.wait(timeout=progress_seconds)
+                    break
+                except subprocess.TimeoutExpired:
+                    try:
+                        descriptor = stderr.fileno()
+                        end = os.fstat(descriptor).st_size
+                        # Read stderr without moving the cargo file position.
+                        if step == 'build start':
+                            new_stderr = os.pread(descriptor, end - stderr_offset, stderr_offset)
+                            stderr_offset += len(new_stderr)
+                            pending = partial_line + new_stderr
+                            if nextest_start.search(pending):
+                                step = 'test start'
+                            else:
+                                partial_line = pending[pending.rfind(b'\n') + 1:]
+                        tail = os.pread(descriptor, min(end, tail_bytes), max(0, end - tail_bytes))
+                    except OSError:
+                        tail = b''
+                    lines = tail.decode('utf-8', errors='replace').splitlines()
+                    line = next((line.strip()[:200] for line in reversed(lines) if line.strip()), '')
+                    upload_gpu_progress(root, links, step, line)
         if status < 0:
             raise ValueError(f'Cargo {verb or "nextest"} stopped on signal {-status}')
         if status == 4 and not verb:
@@ -1387,6 +1432,7 @@ GUEST = r'''
 root = Path('/var/lib/gpu-size-trial')
 os.chdir(root)
 links = read_json(root / 'links.json')
+upload_gpu_progress(root, links, 'runner start')
 manifest = read_json(root / 'manifest.json')
 
 
@@ -1455,11 +1501,12 @@ finally:
 def guest_program() -> str:
     definitions = (mapping, read_json, write_json, open_regular_input, digest, checked, hardware_vulkan, trial_environment,
                    _trial_entry, remove_trial_folder, archive_arguments, junit_config, no_publish, measure_machine, string_list,
-                   verify_hana_nextest, run_hana_nextest)
+                   verify_hana_nextest, upload_gpu_progress, run_hana_nextest)
     return ('from __future__ import annotations\n'
             + 'from pathlib import Path\nfrom collections.abc import Callable, Generator, Mapping, Sequence\n'
             + 'from contextlib import contextmanager\n'
             + 'from typing import cast\nimport hashlib, json, os, re, shlex, shutil, subprocess, sys, tarfile, time\n'
+            + f'GPU_PROGRESS_UPLOAD_TIMEOUT_SECONDS = {GPU_PROGRESS_UPLOAD_TIMEOUT_SECONDS}\n'
             + '\n'.join(inspect.getsource(definition) for definition in definitions) + GUEST)
 
 
@@ -1480,7 +1527,13 @@ root=/var/lib/gpu-size-trial
 [ ! -e "$root/imported" ] || exit 0
 mkdir -p "$root"
 exec >> "$root/boot.log" 2>&1
+progress_url={shlex.quote(links['progress'])}
+progress() {{
+    printf '{{"step":"%s","at":%s,"line":""}}\\n' "$1" "$(date +%s)" > "$root/progress.json" || return 0
+    curl --fail --silent --max-time {GPU_PROGRESS_UPLOAD_TIMEOUT_SECONDS} -T "$root/progress.json" "$progress_url" || true
+}}
 boot=$(date +%s)
+progress boot
 curl --fail --silent --max-time {max(1, stop_at - int(links['started']))} {shlex.quote(links['payload'])} -o "$root/payload.tar" 2>/dev/null ||
     {{ echo "Download GPU payload failed"; exit 1; }}
 echo {shlex.quote(links['payload_sha256'] + '  /var/lib/gpu-size-trial/payload.tar')} | sha256sum -c -
@@ -1488,9 +1541,11 @@ tar -xf "$root/payload.tar" -C "$root"
 curl --fail --silent --max-time {max(1, stop_at - int(links['started']))} {shlex.quote(links['closure'])} -o "$root/closure.export" 2>/dev/null ||
     {{ echo "Download GPU closure failed"; exit 1; }}
 echo {shlex.quote(links['closure_sha256'] + '  /var/lib/gpu-size-trial/closure.export')} | sha256sum -c -
+progress import
 import_start=$(date +%s)
 nix-store --import < "$root/closure.export"
 import_end=$(date +%s)
+progress reboot
 cat > "$root/links.json" <<'GPU_LINKS'
 {json.dumps(links)}
 GPU_LINKS
@@ -1938,6 +1993,8 @@ class GpuTrialWorker:
         closure_key = gpu_closure_key(closure_hash) if online.get('closure_by_sha256') else prefix + '/closure.export'
         links = {'payload': url('GET', prefix + '/payload.tar'), 'closure': url('GET', closure_key),
                  'finished': url('PUT', result_prefix + '/finished.json'),
+                 'progress': url('PUT', result_prefix + '/progress.json'),
+                 'progress_seconds': str(cloud_gate.settings().whole('gpu_size_trial.progress_seconds')),
                  'payload_sha256': str(online['payload_sha256']), 'closure_sha256': closure_hash,
                  'instance_type': str(request['instance_type']), 'started': str(request['started'])}
         if isinstance(nextest_request(manifest), HanaGpuRequest):
@@ -2002,7 +2059,8 @@ class GpuTrialWorker:
     def collect_nextest(self, box: Path, request: dict[str, object], online: dict[str, object],
                         poll_seconds: int) -> None:
         attempt = ledger.text(request, 'attempt')
-        key = f'artifacts/gpu-size-trial/{attempt}/finished.json'
+        prefix = GPU_TRIAL_ARTIFACT_PREFIX + attempt
+        key = prefix + '/finished.json'
         path = box / 'finished.json'
         bucket = ledger.text(online, 'bucket')
         stop_at = ledger.instant(request, 'stop_at')
@@ -2012,8 +2070,25 @@ class GpuTrialWorker:
             remaining = stop_at - self.gates.clock()
             if remaining > 0:
                 self.gates.pause(min(poll_seconds, remaining))
-        if not self.download_result(bucket, key, path):
-            raise ValueError('The Hana GPU box reached its stop time without a result')
+        if self.download_result(bucket, key, path):
+            return
+        progress = box / 'progress.json'
+        try:
+            if self.download_result(bucket, prefix + '/progress.json', progress):
+                record = read_json(progress)
+                step = ledger.text(record, 'step')
+                minutes = (ledger.instant(record, 'at') - ledger.instant(request, 'started')) // 60
+                line = record.get('line')
+                if not isinstance(line, str):
+                    raise ValueError('The GPU progress record has an invalid line')
+                detail = f'last step: {step} at {minutes} min after launch'
+                if line:
+                    detail += f' ({line})'
+            else:
+                detail = 'the box sent no progress'
+        except (AwsUnavailable, OSError, ValueError) as error:
+            detail = f'the progress record could not be read ({error})'
+        raise ValueError(f'The Hana GPU box reached its stop time without a result; {detail}')
 
     def execute(self, folder: Path, deployment: dict[str, object]) -> None:
         folder = host_trial_folder(folder)
