@@ -3344,6 +3344,16 @@ class ReviewSubmissionTests(unittest.TestCase):
         self.assertEqual(self.proposals(), [])
 
 
+@final
+class PastedImageValidationTests(unittest.TestCase):
+    def test_validate_retina_size_png(self) -> None:
+        png = subprocess.check_output(
+            ["magick", "-limit", "thread", "2", "-size", "5120x2880", "xc:#1e334480",
+             "-depth", "8", "-define", "png:compression-level=1", "PNG32:-"], timeout=4)
+        reference = new_item_dialog.ImageReference("000000000001", "image.png")
+        submissions._validate_image(submissions._ImageUpload(reference, "png", png))  # pyright: ignore[reportPrivateUsage]
+
+
 _NATEDEV = staff.StaffRow(staff.StaffId("natedev-staff"), "showrunner", "natedev", staff.StaffRoot(),
                          current_session=staff.StaffId("natedev-session"),
                          doc=staff.LiveDoc(local_machine(), Path("/natedev-production.md")))
