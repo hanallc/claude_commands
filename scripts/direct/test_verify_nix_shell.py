@@ -18,6 +18,7 @@ import unittest
 
 from scripts.direct.wait_for_test_state import wait_until
 from scripts.lib import conf_reads
+from scripts.lib.git_test_support import NO_DETACHED_MAINTENANCE
 from scripts.lib.nix_env_test_support import NixFixture
 from scripts.lib.process_stat import process_fields
 from scripts.lib.shell_test_support import shell_functions
@@ -269,7 +270,7 @@ class VerifyScriptPinTests(NixFixture):
         _ = self.env.pop(conf_reads.CONF_SHIFT_READ_LOG, None)
         self.env.update({"IN_NIX_SHELL": "pure", "TMPDIR": str(self.temporary),
                          "CLAUDE_PYTHON": sys.executable, "GIT_CONFIG_NOSYSTEM": "1",
-                         "GIT_CONFIG_GLOBAL": "/dev/null"})
+                         "GIT_CONFIG_GLOBAL": "/dev/null", **NO_DETACHED_MAINTENANCE})
         _ = self.git("init", "-q")
         _ = self.git("add", "scripts")
         _ = self.git("commit", "-qm", "Initial Verify scripts")
