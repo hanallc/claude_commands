@@ -42,7 +42,7 @@ from scripts.accounts import accounts, moves
 from scripts.production.staff import STAFF_ROOT
 from scripts.whoami import account as account_reader
 from scripts.whoami import agent_accounts, note_file
-from scripts.lib import agent_program, conf, lock_holder, models_registry, nix_env, operation_deadline, session_folder
+from scripts.lib import agent_program, conf, limit_stops, lock_holder, models_registry, nix_env, operation_deadline, session_folder
 from scripts.lib.probe_session import PROBE_ENV
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.script_envelope import script_prompt
@@ -1258,6 +1258,8 @@ def _stop(session: str, kind: str = "", *,
         else:
             return Stopped(identity, live.pid)
         if _same_process(live.pid, started):
+            limit_stops.record(limit_stops.ConfigLimit("shutdown", "stop_grace_seconds"), stop_grace,
+                               f"session {identity} (pid {live.pid}) still ran after SIGTERM")
             try:
                 if not herdr.check_native_target(live.pid, kind, proved):
                     return StopFailed(identity, "process identity changed; no signal sent")
@@ -1542,6 +1544,8 @@ def _start_session(tab: herdr.TabSession, entry: pane_launch.NativePaneLaunch, a
         if remaining > 0:
             time.sleep(min(0.5, remaining))
     else:
+        limit_stops.record(limit_stops.ConfigLimit("shutdown", "start_seconds"), start_seconds,
+                           f"resume of session {entry['session_id']}: never started")
         raise herdr_types.HerdrFailure("never started")
     if isinstance(live, sessions.SessionLivenessUnknown):
         raise herdr_types.HerdrFailure(live.reason)
@@ -2191,11 +2195,17 @@ def _watch_resume(identity: str, pane: str, account: str,
 
 _STOP_RESUME_PROGRAM = Path(__file__).resolve()
 _DETACHED_START_SECONDS = 15
+_WARN_SEND_SECONDS = 15
 _MOVE_INITIATOR_ENV = "ACCOUNTS_MOVE_INITIATOR"
 
 
 class DetachedStartupUnconfirmed(OSError):
     """The launcher could not confirm whether it released the child."""
+
+
+def _record_detached_start_stop(task: str) -> None:
+    limit_stops.record(limit_stops.CodeLimit("scripts/agents/stop_resume.py _DETACHED_START_SECONDS"),
+                       _DETACHED_START_SECONDS, f"detached {task} start not confirmed")
 
 
 def _with_options(command: list[str], *options: str) -> list[str]:
@@ -2213,7 +2223,12 @@ def _launch_mac_with_log(command: list[str], environment: dict[str, str], log_fd
                                  start_new_session=True, stdin=subprocess.DEVNULL, stdout=log_fd, pass_fds=(ready_fd,))
             child.close()
             parent.settimeout(_DETACHED_START_SECONDS)
-            if parent.recv(1) != b"1":
+            try:
+                ready = parent.recv(1)
+            except TimeoutError:
+                _record_detached_start_stop(command[2])
+                raise
+            if ready != b"1":
                 raise OSError("The detached move exited before it confirmed readiness")
             try:
                 parent.sendall(b"1")
@@ -2229,6 +2244,7 @@ def _launch_mac_with_log(command: list[str], environment: dict[str, str], log_fd
         finally:
             os.close(ready_fd)
         if not select.select([read_fd], [], [], _DETACHED_START_SECONDS)[0]:
+            _record_detached_start_stop(command[2])
             raise subprocess.TimeoutExpired(command, _DETACHED_START_SECONDS)
         if not os.read(read_fd, 1):
             raise OSError("The detached process exited before it confirmed the log claim")
@@ -2300,6 +2316,8 @@ def _detach(arguments: list[str], task: str, *, program: Path = _STOP_RESUME_PRO
                                    capture_output=True, text=True, errors="replace" if batch_launch else None,
                                    check=True, timeout=_DETACHED_START_SECONDS)
             except (OSError, subprocess.SubprocessError) as error:
+                if isinstance(error, subprocess.TimeoutExpired):
+                    _record_detached_start_stop(arguments[0])
                 if not batch_launch:
                     if isinstance(error, subprocess.TimeoutExpired):
                         raise DetachedStartupUnconfirmed(str(error)) from error
@@ -2318,10 +2336,14 @@ def _detach(arguments: list[str], task: str, *, program: Path = _STOP_RESUME_PRO
         _ = subprocess.Popen(command, env=environment, start_new_session=True,
                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     else:
-        _ = subprocess.run(["systemd-run", "--user", "--collect", "--quiet", "--no-block",
-                            "env", "-u", "CLAUDE_CODE_SESSION_ID", *origin, *command],
-                           env=environment, stdin=subprocess.DEVNULL, capture_output=True,
-                           text=True, check=True, timeout=15)
+        try:
+            _ = subprocess.run(["systemd-run", "--user", "--collect", "--quiet", "--no-block",
+                                "env", "-u", "CLAUDE_CODE_SESSION_ID", *origin, *command],
+                               env=environment, stdin=subprocess.DEVNULL, capture_output=True,
+                               text=True, check=True, timeout=_DETACHED_START_SECONDS)
+        except subprocess.TimeoutExpired:
+            _record_detached_start_stop(arguments[0])
+            raise
     return log
 
 
@@ -2477,9 +2499,14 @@ def _warn_session(session: str, target: str, why: str, seconds: int) -> None:
     tab = _tab_of(session)
     if isinstance(tab, SessionNotFound):
         return
-    _ = subprocess.run(session_send.send_argv("--to", f"session:{tab.session_id}", "--from", "shutdown",
-        "--text", f"Account move in {seconds} seconds: {why}. You will resume on {target}; continue your work and workers."),
-        capture_output=True, timeout=15, check=False)
+    try:
+        _ = subprocess.run(session_send.send_argv("--to", f"session:{tab.session_id}", "--from", "shutdown",
+            "--text", f"Account move in {seconds} seconds: {why}. You will resume on {target}; continue your work and workers."),
+            capture_output=True, timeout=_WARN_SEND_SECONDS, check=False)
+    except subprocess.TimeoutExpired:
+        limit_stops.record(limit_stops.CodeLimit("scripts/agents/stop_resume.py _WARN_SEND_SECONDS"),
+                           _WARN_SEND_SECONDS, f"account move warning to {session}")
+        raise
 
 
 def _prepare_move_request(reference: str, plan: MoveStopTarget, target: str, why: str, cause: moves.MoveCause,
@@ -3438,6 +3465,12 @@ class MoveHolderWatch:
                 stuck_seconds = self.settings.number("move.stuck_seconds")
 
                 def publish(proof: lock_holder.ProvedLockHolder, outcome: lock_holder.HolderEnd) -> None:
+                    if outcome is lock_holder.HolderEnd.ENDED:
+                        holder = proof.record
+                        operation = "restart" if holder.restart else _holder_operation(holder.command)
+                        names = ", ".join(row.member.name or row.session for row in proved[proof])
+                        limit_stops.record(limit_stops.ConfigLimit("shutdown", "move.stuck_seconds"), stuck_seconds,
+                                           f"account move ended a hung {operation} (pid {holder.pid}) that held {names}")
                     for row in proved[proof]:
                         checks[row.session].set_result(HolderRecovery(row, proof.record, outcome, stuck_seconds))
 
