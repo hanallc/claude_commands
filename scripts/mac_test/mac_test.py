@@ -93,10 +93,6 @@ from scripts.mac_test.claim_state import (
     coordination_depth as coordination_depth,
 )
 from scripts.lib import conf
-from scripts.buildlog import transfer_bytes
-from scripts.lib.user_zone import user_zone
-
-from scripts.message import session_send
 from scripts.lib import process_start as process_identity
 from scripts.build_targets import target_config
 from scripts.build_targets.target_config import ConfigError
@@ -105,6 +101,7 @@ from scripts.buildlog.mac_idle_alert import MacIdleConfigError, idle_config as i
 if TYPE_CHECKING:
     from scripts.build_queue.placement import SubmittingSession
     from scripts.build_queue import placement
+    from scripts.buildlog import transfer_bytes
     from scripts.mac_test import eligibility, offload
 
 MESSAGE_TIMEOUT_S = 30.0
@@ -826,15 +823,21 @@ def record_hold_event(
 
 
 def local_time(instant: str, include_zone: bool = True) -> str:
+    from scripts.lib.user_zone import user_zone
+
     format_string = "%H:%M %Z" if include_zone else "%H:%M"
     return datetime.fromisoformat(instant).astimezone(user_zone()).strftime(format_string)
 
 
 def block_time(instant: datetime) -> str:
+    from scripts.lib.user_zone import user_zone
+
     return instant.astimezone(user_zone()).strftime("%a %H:%M %Z")
 
 
 def message_time(instant: datetime) -> str:
+    from scripts.lib.user_zone import user_zone
+
     return instant.astimezone(user_zone()).strftime("%H:%M %Z")
 
 
@@ -1046,6 +1049,8 @@ def send_message(
     repeat_minutes: float,
     text: str,
 ) -> bool:
+    from scripts.message import session_send
+
     send_script = Path(os.environ.get("MAC_TEST_SEND", str(session_send.SEND_SCRIPT))).expanduser()
     try:
         result = subprocess.run(
@@ -1642,6 +1647,8 @@ printf 'active=%s\nwork=%s\nrc=0\n' "$active_count" "$work_count"
 
 
 def check_mac_activity(config: MacTestConfig, host: str) -> MacActivity:
+    from scripts.buildlog import transfer_bytes
+
     arguments = ["ssh", "-o", "BatchMode=yes", "-o",
                  f"ConnectTimeout={config.connect_timeout_s:g}", host, mac_activity_script()]
     try:
@@ -1690,6 +1697,7 @@ def claim_host(run: RunRecord, config: MacTestConfig) -> str:
 
 def claim_watch_pass(paths: StatePaths, config: MacTestConfig) -> bool:
     """Check each kept mirror and share one idle check per host."""
+    from scripts.buildlog import transfer_bytes
 
     with locked(paths.lock):
         claim_state.recover_lost_mac_retirement(paths)
@@ -1796,6 +1804,8 @@ def apply_claim_activity(
     *, release_remote: bool, check_mirror: bool = False,
 ) -> bool:
     """Check the saved claim again before updating or releasing it."""
+    from scripts.buildlog import transfer_bytes
+
     run = claim.record
     with locked(paths.lock):
         current = read_run(claim.path)

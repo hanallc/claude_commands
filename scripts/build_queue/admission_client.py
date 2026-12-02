@@ -402,7 +402,6 @@ def _query(request: wire.ViewRequest | wire.ExplainRequest | wire.MineRequest | 
            | wire.ClaimFailure | wire.ConsumePermission | wire.ExecutionReport | wire.PrerequisiteReport
            | wire.CancelPlacement | wire.SettlementRequest
            | status_wire.PlacementStatusRequest, *, wait_for_service: bool = True) -> wire.Reply:
-    from scripts.build_queue import admission_protocol as wire, admission_records as records
     if wait_for_service and _waits_for_live_service(request):
         reply = _call(request, lambda _wait: None, report_refusal=False)
         if isinstance(reply, LeftQueue):
@@ -410,28 +409,29 @@ def _query(request: wire.ViewRequest | wire.ExplainRequest | wire.MineRequest | 
         if isinstance(reply, wire.Refused):
             raise wire.AdmissionUnavailable(reply.reason)
         return reply
-    assert isinstance(request, wire.CallerCode)
+    from scripts.build_queue import admission_protocol as protocol, admission_records as records
+    assert isinstance(request, protocol.CallerCode)
     request = replace(request, code_version=LOADED_ADMISSION_CODE_VERSION)
     timeout = records.read_memory_config().query_timeout_seconds
     deadline = CLOCK.monotonic() + timeout
     try:
         with _connect(_remaining_seconds(deadline)) as connection:
-            outgoing = wire.encode_request(request).encode()
+            outgoing = protocol.encode_request(request).encode()
             connection.settimeout(_remaining_seconds(deadline))
             connection.sendall(outgoing)
             line = _line(connection, bytearray(), deadline)
-            reply = wire.parse_reply(line, request)
-            if isinstance(reply, wire.Refused):
-                raise wire.AdmissionUnavailable(reply.reason)
+            reply = protocol.parse_reply(line, request)
+            if isinstance(reply, protocol.Refused):
+                raise protocol.AdmissionUnavailable(reply.reason)
             return reply
     except FileNotFoundError as error:
-        raise wire.AdmissionUnavailable("no socket") from error
+        raise protocol.AdmissionUnavailable("no socket") from error
     except ConnectionRefusedError as error:
-        raise wire.AdmissionUnavailable("connect refused") from error
+        raise protocol.AdmissionUnavailable("connect refused") from error
     except TimeoutError as error:
-        raise wire.AdmissionUnavailable(f"no answer in {timeout:g} s") from error
+        raise protocol.AdmissionUnavailable(f"no answer in {timeout:g} s") from error
     except (OSError, ValueError) as error:
-        raise wire.AdmissionUnavailable(str(error) or "invalid answer") from error
+        raise protocol.AdmissionUnavailable(str(error) or "invalid answer") from error
 
 
 def placement_status(episode: str, attempt: str) -> status_wire.PlacementStatusReply:

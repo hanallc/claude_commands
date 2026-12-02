@@ -69,7 +69,6 @@ from scripts.lint import memory_admit as gate
 from scripts.message.owner_role import OWNER_NOT_RECORDED
 from scripts.build_hold import override_guard
 from scripts.production import staff
-from scripts.production.gate_routes import SuiteMode
 
 from scripts.buildlog import repository, store
 from scripts.lib import test_phase
@@ -91,6 +90,7 @@ if TYPE_CHECKING:
     from scripts.build_targets.mac_linux import GuestSshIdentity
     from scripts.mac_test import eligibility, offload
     from scripts.mac_test.claim_state import ClaimScope, HeldClaim, RemoteJobClaim
+    from scripts.production.gate_routes import SuiteMode
 
 
 
@@ -5316,7 +5316,7 @@ class AdmissionServer:
         if profile.step == "build":
             shape = build_shape(list(request.argv)).key
         elif profile.step in {"gate", "merge-gate"}:
-            shape = gate.merge_gate_shape(request.argv)
+            shape = gate.gate_shape(request.argv)
         else:
             shape = ""
         cloud = isinstance(request.place, wire.CloudPlace)
@@ -6019,6 +6019,7 @@ class AdmissionServer:
         from scripts.mac_test import claim_state, mac_test, offload
         from scripts.mac_test.eligibility import recorded_step_kind
         from scripts.build_hold import build_hold
+        from scripts.production.gate_routes import SuiteMode
 
         destination = key.destination
         if destination.provider == "local":

@@ -62,6 +62,7 @@ STATE_CHIPS = {
     the_list.ItemState.NEEDS_ME: list_page.ListChip.NEEDS_ME,
     the_list.ItemState.DELIVERED: list_page.ListChip.DELIVERED,
     the_list.ItemState.PAUSED: list_page.ListChip.PAUSED,
+    the_list.ItemState.QUEUED: list_page.ListChip.NEW,
 }
 # Use the natedev font for the layout checks on each machine.
 LAYOUT_PROOF_FONT = '<style>html:root,body .page-owner{font-family:"Noto Sans",system-ui,sans-serif}</style>'
@@ -71,16 +72,17 @@ def without_scripts(markup: str) -> str:
     return re.sub(r'<script\b[^>]*>.*?</script>', '', markup, flags=re.DOTALL)
 
 
-FIXTURE_ETA = "Nov 16 15:00 EST"
+# List 1088: the linked items table shows only the date of each fixture ETA.
+FIXTURE_DATE = "Nov 16"
 # A New item send in the live window test makes up to three real server saves and a recipient read.
 # A loaded gate machine can take more than 5 s for them, so each step has 30 s; a hang still fails.
 LIVE_WINDOW_STEP_MS = 30_000
 
 
 def linked_rows(section: ElementTree.Element) -> list[tuple[str, ...]]:
-    """Read each linked item row as its item, on main, ETA and state cells."""
-    return [tuple(''.join(cell.itertext()) for cell in list(row)[:4])
-            for row in section.findall('ul/li') if row.get('data-link-head') is None]
+    """Read each linked item row as its item, state and ETA cells."""
+    return [tuple(''.join(cell.itertext()) for cell in list(row)[:3])
+            for row in section.findall('ul/li') if row.get('data-link-head') is None and row.get('data-link-add') is None]
 
 
 AWAIT_STUDIO_FORM = r"""(row=>new Promise((resolve,reject)=>{
@@ -1089,7 +1091,7 @@ async function studioUntil(condition,message){
     def check_list_tag_editor(self, steps: str) -> None:
         self.check_list_browser_actions(r'''
  const summary=()=>row().querySelector('.list-row');
- const editor=()=>recordDetails(row()).querySelector('[data-tag-editor]');
+ const editor=()=>row().querySelector('.list-row [data-tag-editor]');
  const input=()=>editor().querySelector('[data-tag-input]');
  const tags=()=>JSON.parse(row().dataset.tags ?? '[]');
  const type=text=>{input().value=text;input().dispatchEvent(new Event('input',{bubbles:true}));};
@@ -1703,6 +1705,7 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
  const toast=()=>detail().querySelector('[data-studio-question-update]');
  const oldLog=detail().querySelector('.list-log').textContent;
  const previousMark=detail().querySelector('.question-unread');
+ const earlierWords=previousMark?.closest('h3')?.nextElementSibling?.textContent;
  const content=document.querySelector('[data-list]');
  const replaced=new Promise(resolve=>{
   const observer=new MutationObserver(()=>{
@@ -1729,8 +1732,14 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
  if(CHECK_MARK){
   check(reply()?.closest('.page-question').querySelector('.question-unread')?.textContent==='New',
    'Show marks the new filed reply New.');
-  check(detail().querySelector('.question-unread')?.textContent===previousMark?.textContent,
-   'Show keeps the mark on the earlier answer.');
+  // Item 1087: the open item shows the newest answer. An earlier answer keeps its mark on its card,
+  // or it moves to the log.
+  const shownCard=reply()?.closest('.page-question');
+  const earlierCard=[...detail().querySelectorAll('.page-question')]
+   .find(card=>card!==shownCard && card.textContent.includes(earlierWords));
+  check(earlierCard ? earlierCard.querySelector('.question-unread')?.textContent===previousMark?.textContent
+   : detail().querySelector('.list-log').textContent.includes(earlierWords),
+   'Show keeps the mark on the earlier answer, or moves the answer to the log.');
  }
 """.replace('UPDATED_PAGE', json.dumps(updated).replace('<', r'\u003c')).replace(
             'NEW_WORDS', json.dumps(incoming.answer.text)).replace('READ_REFUSAL', json.dumps(refusal)).replace(
@@ -1918,7 +1927,13 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
             "eta": the_list.EtaRange(NOW + timedelta(hours=1), NOW + timedelta(hours=2))}
         if isinstance(item_type, the_list.ItemType):
             changes["item_type"] = item_type
-        return the_list.add(MORTY.id, title, owner=owner, number=number, source="nate", changes=changes)
+        item = the_list.add(MORTY.id, title, owner=owner, number=number, source="nate", changes=changes)
+        if isinstance(item_type, the_list.ItemType):
+            return item
+        # Item 753: only a record from before the type field has no type.
+        path = the_list.folder(MORTY.id) / f"{item.id}.md"
+        _ = path.write_text(re.sub(r"^item_type: .*\n", "", path.read_text(), count=1, flags=re.MULTILINE))
+        return the_list.load(MORTY.id, item.id)
 
     def fixture_items(self) -> list[the_list.ListItem]:
         paused = self.add("Shared documentation structure", the_list.ItemState.PAUSED, number=41)
@@ -2067,6 +2082,8 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
   methods.push(args[1]?.method || 'GET');return Reflect.apply(fetch,receiver,args);
  }});
  refreshMarkup=fixture.saved;
+ // Item 1084: the log is folded under its button. Open it before the save: the row in motion takes no click.
+ if(!parks) recordDetails(prior).querySelector('[data-log-toggle]').click();
  submit(parks ? 'park-until-delivered' : 'unpark',recordDetails(prior).querySelector('[data-feedback-form]'));
  if(parks) editOther();
  else recordDetails(prior).querySelector('.list-log-scroll').focus();
@@ -3084,7 +3101,7 @@ window.fetch=async(_path,options={})=>{
   if(fields.get('action')==='read'){
    const page=new DOMParser().parseFromString(original,'text/html');
    const row=[...page.querySelectorAll('[data-list-item]')].find(row=>row.dataset.number==='106');
-   row.dataset.unread='false';row.querySelector('.list-dot')?.remove();recordDetails(row).querySelector('[value="read"]')?.remove();
+   row.dataset.unread='false';recordDetails(row).querySelector('[value="read"]')?.remove();
    original=page.documentElement.outerHTML;
   }
   const result={headers:new Headers(),ok:true,status:200,json:async()=>({state:'sent',unread:'false',
@@ -3213,7 +3230,7 @@ try{
  check(visible().map(row=>row.dataset.number).join(',')==='41,58,63,105,106','The number sort includes the parked row.');
  document.querySelector('[data-sort="0"]').click();
  check(visible().map(row=>row.dataset.number).join(',')==='106,105,63,58,41','A second click reverses the sort.');
- for(let column=1;column<8;column++){
+ for(let column=1;column<7;column++){
   document.querySelector('[data-sort="'+column+'"]').click();
   check(document.querySelector('[data-sort="'+column+'"]').parentElement.getAttribute('aria-sort')==='ascending','sort column '+column);
   if(column===1) await refreshOrder('Rows with equal Owner values keep their order after a refresh.');
@@ -3301,10 +3318,14 @@ try{
   'a zero chip stays in the row, dimmed and enabled');
  show('blocked');
  check(visible().length===0 && count('working')===2,'Selecting a zero chip keeps the other status counts.');
+ // Item 1018: the Owner chips live in the Owner pop-up, so open it to see them.
+ const ownerPicker=document.querySelector('[data-picker="owner"] [data-picker-open]');
+ ownerPicker.click();
  const zeroStaff=[staffChip('owner',OWNER),staffChip('producer',DWIGHT)];
  check(zeroStaff.every(button=>button.dataset.filterCount==='0' && !button.hidden && !button.disabled &&
   Number(getComputedStyle(button).opacity)<1 && button.getBoundingClientRect().width>0),
   'The zero staff chips stay visible, enabled and dimmed.');
+ ownerPicker.click();
 
  show('working');select('owner',OWNER);select('producer',DWIGHT);
  check(visible().length===0 && staffCount('owner','all')===1 && staffCount('producer','all')===1 && count('all')===1,
@@ -3331,7 +3352,9 @@ try{
  check(!selected.querySelector('label[for="'+words.id+'"]'),'the words box has no repeated visible label');
  check(!tell.closest('.list-actions') && tell.parentElement.querySelector('[data-send-status]'),'the status stays beside the separate primary button');
  const wordsRect=words.getBoundingClientRect(),tellRect=tell.getBoundingClientRect();
- check(tellRect.top>=wordsRect.bottom && Math.abs(tellRect.right-wordsRect.right)<1,'the button sits below the box at its right edge');
+ const composerRect=words.closest('.list-composer').getBoundingClientRect();
+ check(tellRect.top>=wordsRect.bottom && tellRect.bottom<=composerRect.bottom && tellRect.right<=composerRect.right
+       && composerRect.right-tellRect.right<=16,'the button sits in the bar of the words box at its right edge');
  check(tell.disabled,'empty words disable Tell morty');
  words.value=' \t\n ';words.dispatchEvent(new Event('input'));
  check(tell.disabled,'spaces disable Tell morty');

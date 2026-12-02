@@ -89,17 +89,14 @@ from scripts.lib import process_group
 from scripts.lib.process_start import Started, Unreadable, Zombie, process_start
 from scripts.copies import copies
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
-from scripts.lib import build_folders, cancellation, conf, git_files, main_push_lock, unit_runs, waiting_rows
+from scripts.lib import build_folders, cancellation, conf, git_files, unit_runs
 from scripts.lib.atomic_file import create_text_atomic, write_text_atomic
 from scripts.lib.build_steps import (
     CLAIM_FAILURE_SUFFIX, gate_job_for_command, gate_job_from_process, gate_natedev_only_flag,
     gate_target_kind, read_step_names,
 )
 from scripts.lint import memory_admit
-from scripts.message import send_budget, session_send
-from scripts.production import (  # noqa: E402
-    affected_modules, nightly_run, session_staff, showrunners, staff, unit_config, unit_lookup, unit_names,
-)
+from scripts.production import affected_modules, showrunners, staff  # noqa: E402
 from scripts.production.gate_modules import GateRefused, discover_test_modules, is_test_module, test_module_name
 from scripts.production.gate_routes import (
     ALL_MODULES as ALL_MODULES, AllModules as AllModules, GatePlacementIncomplete, GateResultUnknown, GateTookNoRun,
@@ -108,7 +105,8 @@ from scripts.production.gate_routes import (
     SuiteMode as SuiteMode, TreeSelection as TreeSelection,
 )
 from scripts.production.affected_modules import (  # noqa: E402
-    AffectedSelection, CertifiedBase, FullSuite, NoCertifiedBase, SelectionRun, select_affected,
+    AffectedSelection, CertifiedBase, FullSuite, NoCertifiedBase, RecordsFresh, RecordsTooOld, SelectionRun,
+    select_affected,
 )
 from scripts.lib.release_waiter import local_release_waiter  # noqa: E402
 from scripts.buildlog import store  # noqa: E402
@@ -999,7 +997,7 @@ class NoGateRecovery:
 
 NO_GATE_RECOVERY = NoGateRecovery()
 ACTIVE_GATE_RECOVERY: ContextVar[GateRecovery | NoGateRecovery] = ContextVar(
-    "merge_gate_recovery", default=NO_GATE_RECOVERY)
+    "active_gate_recovery", default=NO_GATE_RECOVERY)
 _reported_foreign_gate_refusals: set[tuple[int, Path]] = set()
 
 
@@ -1480,9 +1478,14 @@ def _gate_program_source() -> BinaryIO:
 _GATE_PLACEMENT_VARIABLES = copies.CALLER_PLACEMENT_VARIABLES
 
 
-def _gate_job_environment(environment: Mapping[str, str], leases: tuple[int, ...]) -> dict[str, str]:
-    """Remove the gate placement, and filter descriptor variables with names that end in _FD or _FDS, or contain _FD_."""
-    passed_leases = {str(lease) for lease in leases}
+def gate_child_environment(environment: Mapping[str, str], descriptors: tuple[int, ...], *,
+                           kind: GateJobKind = GateJobKind.TEST_MODULE) -> tuple[dict[str, str], tuple[int, ...]]:
+    """Return the child environment and its descriptors.
+
+    Remove the gate placement and filter descriptor variables against the passed descriptors.
+    Add the gate source descriptor for a Linux test module.
+    """
+    passed_leases = {str(descriptor) for descriptor in descriptors}
     job_environment: dict[str, str] = {}
     for name, value in environment.items():
         if name in ("LISTEN_FDS", GATE_PARENT_SOURCE_FD, *_GATE_PLACEMENT_VARIABLES):
@@ -1495,7 +1498,11 @@ def _gate_job_environment(environment: Mapping[str, str], leases: tuple[int, ...
             continue
         job_environment[name] = value
     job_environment["GATE_PARENT_PID"] = str(os.getpid())
-    return job_environment
+    if sys.platform == "linux" and kind is GateJobKind.TEST_MODULE:
+        source = _gate_program_source().fileno()
+        job_environment[GATE_PARENT_SOURCE_FD] = str(source)
+        descriptors = (*descriptors, source)
+    return job_environment, descriptors
 
 
 def start_gate_job(suite: str, path: Path, argv: Sequence[str], repo: Path,
@@ -1507,12 +1514,7 @@ def start_gate_job(suite: str, path: Path, argv: Sequence[str], repo: Path,
     started_at = time.time()
     try:
         with cancellation.defer_cleanup_signals():
-            descriptors = copies.COMMAND_LOCKS.get()
-            job_environment = _gate_job_environment(environment, descriptors)
-            if sys.platform == "linux" and kind is GateJobKind.TEST_MODULE:
-                descriptor = _gate_program_source().fileno()
-                job_environment[GATE_PARENT_SOURCE_FD] = str(descriptor)
-                descriptors = (*descriptors, descriptor)
+            job_environment, descriptors = gate_child_environment(environment, copies.COMMAND_LOCKS.get(), kind=kind)
             process = subprocess.Popen([str(python_shim(repo)), "-c", SUITE_BOOTSTRAP, *argv],
                                        cwd=repo, env=job_environment,
                                        stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT, text=True,
@@ -1959,6 +1961,10 @@ def report_selection(selection: AffectedSelection | FullSuite, total: int) -> No
                    + f"other {run.other_s:.1f} s; lock {run.lock.value})")
     print(f"affected: {len(selection.modules)} of {total} modules (base {selection.base.commit[:12]}, {when}), "
           + f"{len(selection.changed_files)} changed files, selected in {selection_s:.1f} s{details}", flush=True)
+    if isinstance(records := selection.records, RecordsFresh | RecordsTooOld):
+        newest = records.newest.astimezone(user_zone()).strftime("%Y-%m-%d %H:%M %Z")
+        print(f"read records: newest full run {newest}, {records.age_hours()} h old; limit {records.limit_hours} h",
+              flush=True)
     if len(selection.modules) <= 10:
         print(", ".join(f"{path.parent.name}/{path.name}" for path in selection.modules) or "(none)", flush=True)
 
@@ -2921,7 +2927,7 @@ def checkpoint_retry_record(repo: Path, origin: str, checkpoint: str, head: str,
 
 def promote(args: GateArguments, *, release_lock_wait_s: float = RELEASE_LOCK_WAIT_S,
             release_lock_poll_s: float = 0.2) -> None:
-    from scripts.lib import land_main
+    from scripts.lib import land_main, main_push_lock, waiting_rows
     from scripts.production import change_review, promotion
     from scripts.production.checkpoint_gate import Stop
 
@@ -2980,6 +2986,8 @@ def promote(args: GateArguments, *, release_lock_wait_s: float = RELEASE_LOCK_WA
 
 
 def promote_mac(args: GateArguments, main_repo: Path, published: promotion.PublishedMain) -> None:
+    from scripts.lib import waiting_rows
+
     promoted = published.sha
     # Retain shell expansion of ~, while quoting arbitrary non-home paths.
     mac_repo = str(args.mac_repo)
@@ -3343,7 +3351,7 @@ def record_changes(repo: Path, review_list: Path, production: Path, merge_branch
 
 
 def nightly_owner(args: GateArguments) -> str:
-    from scripts.production import change_review
+    from scripts.production import change_review, session_staff, unit_lookup
     try:
         doc = change_review.production_doc(args.production)
     except change_review.ChangeReviewError:
@@ -3393,6 +3401,7 @@ def nightly_check_values(result: GateRun, *, tests_due: bool = True) -> dict[str
 
 
 def push_nightly_result(args: GateArguments, result: GateRun, *, tests_due: bool = True) -> None:
+    from scripts.production import nightly_run
     nightly_run.send_push(args.merge_branch, "nightly.result", lambda: {
         "branch": args.merge_branch, "time": datetime.now(user_zone()).strftime("%H:%M %Z"),
         **nightly_check_values(result, tests_due=tests_due)})
@@ -3967,6 +3976,7 @@ def _nightly_merge_receipts() -> list[NightlyMergeReceipt]:
 
 def _nightly_plan_author(issue: str, production: staff.StaffId,
                          members: staff.StaffSnapshot) -> staff.StaffRow | NoNightlyAuthor:
+    from scripts.production import session_staff, unit_config
     if not issue:
         return NoNightlyAuthor()
     plan = Path(issue)
@@ -3987,7 +3997,7 @@ def _nightly_plan_author(issue: str, production: staff.StaffId,
 
 def _nightly_author(repo: Path, tip: str, blamed: str, receipts: Sequence[NightlyMergeReceipt],
                     members: staff.StaffSnapshot, production: staff.StaffId) -> staff.StaffRow | NoNightlyAuthor:
-    from scripts.production import change_review
+    from scripts.production import change_review, unit_names
     subject = checked_git(repo, "show", "-s", "--format=%s", blamed)
     match = re.fullmatch(rf"fast-track\(({unit_names.NAME.pattern})\):\s+.+", subject)
     if match:
@@ -4198,6 +4208,7 @@ def type_check(args: GateArguments, repo: Path, target: Callable[[], GateTarget]
     The placement check runs here, so a refused placement also tells the owner.
     """
     from scripts.build_queue import first_step
+    from scripts.production import nightly_run
     result_sent = False
     try:
         commit = checked_git(repo, "rev-parse", "HEAD")
@@ -4232,6 +4243,7 @@ def type_check(args: GateArguments, repo: Path, target: Callable[[], GateTarget]
 
 
 def nightly_git(repo: Path, *arguments: str) -> str:
+    from scripts.production import nightly_run
     return nightly_run.git(repo, *arguments)
 
 
@@ -4259,6 +4271,7 @@ def _nightly_unit(args: GateArguments) -> str:
 
 def nightly(args: GateArguments, target: GateTarget = "natedev") -> int:
     from scripts.build_queue import first_step
+    from scripts.production import nightly_run
     unit = _nightly_unit(args)
     run: GateRun | NightlyRunState = NightlyRunState.NOT_STARTED
     result_sent = False
@@ -4650,7 +4663,9 @@ def run_gate_suites(repo: Path, type_dirs: Sequence[str] = (),
     def run_local(types: Sequence[str]) -> GateRun:
         return run_suites(repo, types, module_time_limit_s, source=source, full=full, mode=mode)
 
-    cloud = cast(AssignedCloudGateRoute, cast(object, import_module('scripts.aws_target.cloud_gate')))
+    def cloud_route() -> AssignedCloudGateRoute:
+        # Only a routed run imports cloud_gate. A named module run on natedev does not route, so it skips this cost.
+        return cast(AssignedCloudGateRoute, cast(object, import_module('scripts.aws_target.cloud_gate')))
 
     def run_local_subset(paths: tuple[str, ...], types: Sequence[str]) -> GateRun:
         return run_suites(repo, types, module_time_limit_s, source=source, full=full,
@@ -4669,9 +4684,10 @@ def run_gate_suites(repo: Path, type_dirs: Sequence[str] = (),
         # The AWS box names its own record selection from the request mode.
         try:
             # Only a type check run has the box install the type checker; other runs check types on natedev.
-            outcome = cloud.route(repo, mode=mode, full=full, module_time_limit_s=module_time_limit_s,
-                                  selected=selection, gate_job=gate_job, type_dirs=type_dirs if types_only else (),
-                                  assignment=assignment, daily_limit=daily_limit, pin=pin)
+            outcome = cloud_route().route(repo, mode=mode, full=full, module_time_limit_s=module_time_limit_s,
+                                          selected=selection, gate_job=gate_job,
+                                          type_dirs=type_dirs if types_only else (),
+                                          assignment=assignment, daily_limit=daily_limit, pin=pin)
         except AwsGateTookNoRun as error:
             claim = placement.assigned_claim_reference(assignment)
             try:
@@ -4743,6 +4759,7 @@ def run_gate_suites(repo: Path, type_dirs: Sequence[str] = (),
         return finish_remote(outcome) if local_types else outcome
 
     def run_routed(select: Callable[[RoutedGateTree, set[str]], GateRun]) -> GateRun:
+        cloud = cloud_route()
         absent = [name for name in type_dirs if not (repo / name).exists()]
         if absent:
             raise GateRefused(f"type dirs not found under {repo}: {', '.join(absent)}")
@@ -4932,6 +4949,7 @@ def run_tests_only(args: GateArguments, mode: SuiteMode, target: GateTarget) -> 
 def _sweep_nightly_build_folders() -> None:
     """Sweep unused build folders after the nightly run."""
     from scripts.lint import sweep
+    from scripts.message import send_budget, session_send
     for machine in ("natedev", "Mac"):
         try:
             if machine == "natedev":

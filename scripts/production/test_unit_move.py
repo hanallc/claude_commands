@@ -32,7 +32,7 @@ from scripts.production.rename_rerun_test_support import file_versions, saved_fi
 from scripts.production.rename_test_support import RenameDisplays
 from scripts.production.staff_test_support import fixture_member, fixture_unit_saved_name, fixture_worker
 from scripts.agents import pane_record, restart, shutdown_record
-from scripts.lib import build_folders
+from scripts.lib import build_folders, limit_stops
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.herdr import herdr
@@ -1104,6 +1104,22 @@ class UnitFolderMoveTests(FolderRenameFixture):
             stop.assert_not_called()
             self.assertEqual((backend.stops, backend.starts, backend.live), ([], [], False))
             self.assert_finished_rerun(backend)
+
+    def test_a_stop_wait_at_its_limit_writes_one_stop_line(self) -> None:
+        _ = write_config_fixture(self.configuration, "rename_run_stop_wait_seconds=1\n")
+        backend = FolderSessionFixture(self.owner, live=True)
+        wait_for_rows = cast(Callable[..., bool], getattr(unit_move, "_wait_folder_rows"))
+
+        def stops_never_seen(observe: Callable[[], set[staff.StaffId]], wanted: set[staff.StaffId], *,
+                             running: bool) -> bool:
+            return wait_for_rows(observe, wanted, running=running) if running else False
+
+        with (backend.installed(), mock.patch.object(unit_move, "_wait_folder_rows", side_effect=stops_never_seen),
+              mock.patch.object(limit_stops, "record") as stop):
+            result = self.move_folder()
+        self.assertIn("stop is incomplete", result.stderr)
+        stop.assert_called_once_with(limit_stops.ConfigLimit("production", "rename_run_stop_wait_seconds"), 1.0,
+                                     f"folder move of {self.owner.name}: its sessions did not stop")
 
     def test_incomplete_stop_report_still_starts_a_director_that_has_exited(self) -> None:
         backend = FolderSessionFixture(self.owner, live=True)

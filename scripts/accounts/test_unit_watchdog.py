@@ -48,6 +48,8 @@ from scripts.message import session_records, sessions
 from scripts.production import stall_watch, unit_lookup
 from scripts.whoami import quota_alert
 from scripts.lib.atomic_file import write_text_atomic
+from scripts.lib import limit_stops
+from scripts.maintenance.settings import settings
 from scripts.whoami import agent_accounts
 NOW = fixtures.NOW
 
@@ -1208,15 +1210,19 @@ class UnitWatchdogTests(unittest.TestCase):
         notice = unit_watchdog.RestartFailureNotice(account="claude3", generation="original",
                                                     session="alpha", reference="alpha")
         exited = unit_watchdog.ExitRecovery("alpha", notice)
-        with patch.object(stop_resume, "_send_move_push", return_value=True) as push:
+        with (patch.object(stop_resume, "_send_move_push", return_value=True) as push,
+              patch.object(limit_stops, "record") as stop):
             self.assertEqual(self.pass_at(0), [])
             self.assertEqual(self.pass_at(2, exited=exited), [])
             self.assertTrue(exited.managed)
             self.assertEqual(self.pass_at(3), [])
             push.assert_not_called()
+            stop.assert_not_called()
             lines = self.pass_at(8)
             self.assertTrue(any("detached restart did not finish within its time limit" in line for line in lines))
             push.assert_called_once()
+        stop.assert_called_once_with(limit_stops.ConfigLimit("agent_notes", "watchdog.recovery_seconds"),
+                                     settings().recovery_seconds, "unit watchdog restart of alpha")
 
     def test_gone_folder_ends_recovery_and_alerts_once(self) -> None:
         owner = self.add_unit("alpha")

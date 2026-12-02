@@ -841,7 +841,7 @@ def worker_run_directories(record: staff.StaffSnapshot, *, scanned: dict[str, li
         return unit_runs.LauncherRunDirectories({}, {})
 
     scanned = parent_run_index(record) if scanned is None else scanned
-    linked = progress_history.recorded_dispatch_runs()
+    linked = progress_history.recorded_dispatch_runs(row.id for row in workers)
     read = cache(run_state) if read is None else read
     parents: dict[StaffId, tuple[ParentRuns, tuple[Path, ...]]] = {}
     found: dict[StaffId, tuple[Path, ...]] = {}
@@ -865,14 +865,33 @@ def worker_run_directories(record: staff.StaffSnapshot, *, scanned: dict[str, li
     return unit_runs.LauncherRunDirectories(found, scanned)
 
 
+@final
+class PassRuns:
+    """Find the pass runs of many workers with one read of each run state."""
+
+    def __init__(self, record: staff.StaffSnapshot, *, scanned: dict[str, list[str]] | None = None) -> None:
+        self._record = record
+        self._read = cache(run_state)
+        self._directories = worker_run_directories(record, scanned=scanned, read=self._read)
+
+    def of(self, row: staff.StaffRow) -> tuple[Path, ...]:
+        """Return the worker's primary run and every other run that has a pass for the worker."""
+        found = self._directories.by_worker.get(row.id)
+        if not found:
+            raise ValueError(f"worker {row.name}: run is unknown")
+        return self.with_primary(row, found[0])
+
+    def with_primary(self, row: staff.StaffRow, primary: Path) -> tuple[Path, ...]:
+        """Return this primary run and every other run that has a pass for the worker."""
+        return (primary, *(run for run in self._directories.by_worker.get(row.id, ())
+                           if run != primary and _worker_passes_in(row, self._read(run), self._record)))
+
+
 def worker_pass_runs(row: staff.StaffRow, primary: Path, record: staff.StaffSnapshot, *,
                      scanned: dict[str, list[str]] | None = None) -> tuple[Path, ...]:
     """Include the primary run and every other run that has a pass for the worker."""
     selected = replace(record, rows=tuple(member for member in record.rows if member.kind != "worker" or member.id == row.id))
-    read = cache(run_state)
-    directories = worker_run_directories(selected, scanned=scanned, read=read)
-    return (primary, *(run for run in directories.by_worker.get(row.id, ())
-                       if run != primary and _worker_passes_in(row, read(run), record)))
+    return PassRuns(selected, scanned=scanned).with_primary(row, primary)
 
 
 def worker_run(member: staff.StaffRow, *,

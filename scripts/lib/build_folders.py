@@ -11,13 +11,10 @@ from contextlib import AbstractContextManager, ExitStack, contextmanager, suppre
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
-import ctypes
 import fcntl
-import json
 import os
 import errno
 import re
-import secrets
 import signal
 import stat
 import subprocess
@@ -26,12 +23,9 @@ from functools import cache
 from importlib import import_module
 from pathlib import Path
 import sys
-import tempfile
 from threading import Lock, Thread, current_thread
 import time
 from typing import TYPE_CHECKING, Literal, Protocol, cast, final, overload, override
-
-from urllib.parse import urlsplit
 
 from scripts.lib import build_folder_lock, git_files, process_start
 from scripts.lib.boot_identity import boot_identity
@@ -329,7 +323,11 @@ EditableRepositoryRequest = LinkedEditableRepository | RemoteEditableRepository
 
 def inherited_temporary_parent() -> Path:
     """Read the caller's current temporary parent."""
-    return Path(os.environ.get("TMPDIR") or tempfile.gettempdir())
+    if inherited := os.environ.get("TMPDIR"):
+        return Path(inherited)
+    import tempfile
+
+    return Path(tempfile.gettempdir())
 
 
 def configured_gate_root() -> Path:
@@ -630,6 +628,8 @@ def repo_word(repository: Path) -> str:
             timeout=repository_git_timeout(),
         ).stdout.rstrip("\n")
         if "://" in origin:
+            from urllib.parse import urlsplit
+
             location = urlsplit(origin).path
         else:
             location = re.sub(r"^(?:[^/:]+@)?(?:\[[^\]]+\]|[^/:]+):", "", origin, count=1)
@@ -947,6 +947,8 @@ def repository_key(repository: Path) -> str:
 
 
 def _new_suffix(length: int, settings: ConfigRead) -> str:
+    import secrets
+
     if length <= 0:
         raise ValueError("a unique build folder needs a suffix")
     characters = settings.text("names.suffix_characters")
@@ -1460,6 +1462,8 @@ def _temporary_claim_location(path: Path, root: Path | None = None) -> Path | No
 
 
 def _read_folder_lease(path: Path, directory: int, *, allow_empty: bool = False) -> dict[str, object]:
+    import json
+
     sidecar = lease_path(path)
     descriptor = os.open(sidecar.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
     with os.fdopen(descriptor, encoding="utf-8") as record:
@@ -2275,6 +2279,9 @@ def _write_lease(path: Path, directory: int, spec: BuildFolderSpec, *, released:
 
 
 def _publish_lease(path: Path, directory: int, record: Mapping[str, object]) -> None:
+    import json
+    import secrets
+
     name = path.name + ".lease.json"
     try:
         existing = os.stat(name, dir_fd=directory, follow_symlinks=False)
@@ -2607,6 +2614,8 @@ def _delete_renamed_folder(path: Path, directory: int, expected: os.stat_result,
 
 def _rename_without_replacing(directory: int, source: str, destination: str) -> None:
     """Rename entries in one parent and refuse an occupied destination."""
+    import ctypes
+
     library = ctypes.CDLL(None, use_errno=True)
     try:
         if sys.platform == "linux":
@@ -2688,6 +2697,8 @@ def _remove_folder(path: Path, directory: int, allocated: os.stat_result, *,
                    child_locks: tuple[int, ...] = (), delete: RemovalTreeAction | None = None,
                    before_stage: RemovalTreeAction | None = None, review_temporary: bool = False) -> bool:
     """Rename the checked tree, check for new leases, and delete it."""
+    import secrets
+
     if not stat.S_ISDIR(allocated.st_mode) or not may_remove_folder_tree(path):
         return False
     hidden = path.with_name(f".removing-{os.getpid()}-{secrets.token_hex(8)}")

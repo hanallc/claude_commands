@@ -1118,6 +1118,54 @@ class WorkerPaneTests(StaffTestCase):
                 directories = worker_panes.worker_run_directories(staff.snapshot())
                 self.assertEqual(directories.by_worker[opened.row.id][0], expected)
 
+    def pass_run_workers(self) -> tuple[list[staff.StaffRow], Path, Path]:
+        rows = [self.worker(name, family="codex") for name in ("first", "second", "third")]
+        primary = self.worker_run("a-primary", "unit", self.parent.current_session, director_run=True,
+            passes=tuple({"worker_id": row.id, "instance_id": f"new-{row.name}", "started_at": 20} for row in rows))
+        older = self.worker_run("b-older", "unit", self.parent.current_session,
+            passes=({"worker_id": rows[0].id, "instance_id": "old-first", "started_at": 10},))
+        for row in rows:
+            link = staff.record_path().parent / "dispatches" / row.id
+            link.parent.mkdir(parents=True, exist_ok=True)
+            link.symlink_to(primary / unit_runs.STATE_FILE)
+        return rows, primary, older
+
+    def test_pass_runs_read_each_run_once_for_all_workers(self) -> None:
+        rows, primary, older = self.pass_run_workers()
+        record = staff.snapshot()
+        expected = {row.id: worker_panes.worker_pass_runs(row, worker_panes.worker_run(row, record=record), record)
+                    for row in rows}
+        reads: list[Path] = []
+        run_state = worker_panes.run_state
+
+        def counted(run: Path) -> dict[str, object]:
+            reads.append(run)
+            return run_state(run)
+
+        with patch.object(worker_panes, "run_state", side_effect=counted):
+            pass_runs = worker_panes.PassRuns(record)
+            found = {row.id: pass_runs.of(row) for row in rows}
+        self.assertEqual(found, expected)
+        self.assertEqual(found[rows[0].id], (primary, older))
+        self.assertEqual(found[rows[1].id], (primary,))
+        self.assertCountEqual(reads, set(reads))
+
+    def test_one_worker_pass_lookup_reads_only_its_own_dispatch_link(self) -> None:
+        rows, primary, _older = self.pass_run_workers()
+        record = staff.snapshot()
+        links = staff.record_path().parent / "dispatches"
+        readlink = os.readlink
+        read: list[str] = []
+
+        def recorded(path: str | Path) -> str:
+            if Path(path).parent == links:
+                read.append(Path(path).name)
+            return readlink(path)
+
+        with patch.object(os, "readlink", side_effect=recorded):
+            self.assertEqual(worker_panes.worker_pass_runs(rows[1], primary, record), (primary,))
+        self.assertEqual(set(read), {rows[1].id})
+
     def test_worker_run_checks_the_recorded_dispatch_with_the_supplied_staff(self) -> None:
         row = self.worker("before-rename")
         _ = self.recorded_dispatch(row, "completed", at=20)
