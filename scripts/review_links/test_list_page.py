@@ -3510,11 +3510,12 @@ window.fetch=()=>new Promise(resolve=>{
             self.open_studio_review_fixture(origin)
             self.studio_review_check(r"""
  const show=value=>document.querySelector('[data-filter-row="show"] button[data-filter-value="'+value+'"]');
- for(const [chip,numbers] of [['needs-me',[1]],['answered',[3]],['working',[2]]]){
+ // List 1037: a question item shows under Question, Answering or Answered.
+ for(const [chip,numbers] of [['question',[1]],['answered',[3]],['answering',[2]]]){
   show(chip).click();await paint();
   check([1,2,3].filter(index=>!row(index).hidden).join()===numbers.join(),'Only the matching items appear under '+chip+'.');
  }
- for(const [number,label] of [[1,'Needs me'],[2,'Working'],[3,'Answered']])
+ for(const [number,label] of [[1,'Question'],[2,'Answering'],[3,'Answered']])
   check(row(number).querySelector('[data-label="State"] .list-state').textContent===label,'Row '+number+' shows '+label+'.');
  show('answered').click();await paint();
  const item=row(3);
@@ -3547,7 +3548,7 @@ window.fetch=()=>new Promise(resolve=>{
 """)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
-    def test_studio_need_you_total_counts_the_needs_me_chip(self) -> None:
+    def test_studio_need_you_total_counts_the_question_chips(self) -> None:
         _ = self.studio_team_question()
         self.file_answered_studio_question()
         with self.studio_review_server() as origin:
@@ -3555,8 +3556,8 @@ window.fetch=()=>new Promise(resolve=>{
             self.studio_review_check(r"""
  const count=name=>document.querySelector('[data-filter-row="show"] [data-filter-value="'+name+'"]').dataset.filterCount;
  const total=document.querySelector('[data-list-count]');
- check(count('needs-me')==='1' && count('answered')==='1','Needs me holds the question and Answered holds the answer.');
- check(total.textContent.endsWith(' · 2 need you'),'The total adds the Needs me and Answered counts.');
+ check(count('question')==='1' && count('answered')==='1','Question holds the question and Answered holds the answer.');
+ check(total.textContent.endsWith(' · 2 need you'),'The total adds the Question and Answered counts.');
 """)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
@@ -3793,7 +3794,7 @@ window.fetch=()=>new Promise(resolve=>{
 """)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
-    def test_browser_saved_followup_moves_the_row_to_working(self) -> None:
+    def test_browser_saved_followup_moves_the_row_to_answering(self) -> None:
         self.file_answered_studio_question()
         with (patch.object(change_page, "send_question", return_value=question_outcome()),
               self.studio_review_server() as origin):
@@ -3802,7 +3803,7 @@ window.fetch=()=>new Promise(resolve=>{
  const show=value=>document.querySelector('[data-filter-row="show"] [data-filter-value="'+value+'"]');
  const count=value=>show(value).dataset.filterCount;
  const item=row(1);
- check(count('answered')==='1' && count('working')==='0','Start with one answer.');
+ check(count('answered')==='1' && count('answering')==='0','Start with one answer.');
  const form=(await openRow(item)).querySelector('[data-question-read]');
  const fetchPage=window.fetch.bind(window);
  window.fetch=(url,options)=>{
@@ -3817,12 +3818,12 @@ window.fetch=()=>new Promise(resolve=>{
  await until(()=>item.dataset.openFollowup==='true');
  await paint();
  check(count('answered')==='0','Remove the row from the Answered count.');
- check(count('working')==='1','Count the row under Working.');
+ check(count('answering')==='1','Count the row under Answering.');
  check(item.querySelector('[data-open-question-note]')?.textContent==='Producer answering',
   'Show the Producer answering note after the save.');
- show('working').click();
+ show('answering').click();
  await paint();
- check(!item.hidden,'Show the row under Working.');
+ check(!item.hidden,'Show the row under Answering.');
 """)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
@@ -3878,7 +3879,7 @@ window.fetch=()=>new Promise(resolve=>{
  check(form.elements.feedback.value==='Use the wide layout.','The choice fills Your words.');
  check(!form.querySelector('[value="question"]').disabled,'Words enable Ask question.');
  check(form.querySelector('[data-later-toggle]').textContent.trim().startsWith('Later'),'The card has Later.');
- show('needs-me').click();await paint();
+ show('question').click();await paint();
  form.querySelector('[value="answer"]').click();
  await until(()=>row(1)?.hidden);
  check(!dialog.open,'Answer leaves Questions without opening a window.');
@@ -5154,8 +5155,8 @@ document.body.append(result);
                          ['owner', 'type', 'show'])
         shows = controls.split('data-filter-row="show"', 1)[1].split('</div>', 1)[0]
         self.assertEqual(re.findall(r'data-filter-value="([^"]+)"[^>]*>([^<]+) <b>', shows),
-                         [("all", "All"), ("new", "New"), ("working", "Working"), ("needs-me", "Needs me"), ("answered", "Answered"),
-                          ("blocked", "Blocked"), ("paused", "Paused"), ("delivered", "Delivered"),
+                         [("all", "All"), ("new", "New"), ("working", "Working"), ("needs-me", "Needs me"), ("question", "Question"),
+                          ("answering", "Answering"), ("answered", "Answered"), ("blocked", "Blocked"), ("paused", "Paused"), ("delivered", "Delivered"),
                           ("closed", "Closed"), ("parked", "Parked")])
         self.assertNotIn('list-unread', body)
         self.assertNotIn('Unread only', body)
@@ -5684,10 +5685,11 @@ document.body.append(result);
         markup = self.render_card_fixture(root, status=status, include_counts=False).decode()
         controls = markup.split('data-filter-row="show"', 1)[1].split('</div>', 1)[0]
         # A park at or after the answer reads the answer and puts item 21 in Parked.
-        self.assertEqual(re.findall(r'data-filter-count="(\d+)"', controls), ["21", "3", "3", "2", "0", "1", "1", "2", "2", "7"])
+        self.assertEqual(re.findall(r'data-filter-count="(\d+)"', controls), ["21", "3", "3", "2", "0", "0", "0", "1", "1", "2", "2", "7"])
         probe = '''<script>
 const failures=[],check=(ok,message)=>{if(!ok) failures.push(message);};
-const chips=[...document.querySelectorAll('[data-filter-row="show"] button')];
+// List 1037: the Question and Answering chips hide while they hold no item.
+const chips=[...document.querySelectorAll('[data-filter-row="show"] button:not([hidden])')];
 const chip=name=>chips.find(button=>button.dataset.filterValue===name);
 const total=document.querySelector('[data-list-count]');
 // The static page cannot read the Closed rows, so All and Closed count items 8 and 16 and show no row for them.
@@ -5762,7 +5764,7 @@ document.body.append(result);
         def check_counts(page: str, needs_me: int, working: int, parked: int) -> None:
             controls = page.split('data-filter-row="show"', 1)[1].split('</div>', 1)[0]
             self.assertEqual(re.findall(r'data-filter-count="(\d+)"', controls),
-                             ["2", "0", str(working), str(needs_me), "0", "0", "0", "0", "0", str(parked)])
+                             ["2", "0", str(working), str(needs_me), "0", "0", "0", "0", "0", "0", "0", str(parked)])
 
         check_counts(initial, 0, 2, 0)
         answered = self.render_card_fixture(root, include_counts=False).decode()
@@ -5840,7 +5842,7 @@ document.body.append(result);
                 self.assertEqual((state["parked"], state.get("unread_answer")), ("true", "false"))
             parked = without_scripts(self.render_card_fixture(root, include_counts=False).decode())
             controls = parked.split('data-filter-row="show"', 1)[1].split('</div>', 1)[0]
-            self.assertEqual(re.findall(r'data-filter-count="(\d+)"', controls), ["2", "0", "0", "0", "0", "0", "0", "0", "0", "2"])
+            self.assertEqual(re.findall(r'data-filter-count="(\d+)"', controls), ["2", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0", "2"])
             self.assertNotIn("<small data-new-answer>New answer</small>", parked)
             with patch.object(the_list, "now", return_value=NOW + timedelta(minutes=2)):
                 answer("Q2")
@@ -9285,13 +9287,13 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
                 self.assertIs(list_page.list_chip(state, parked=False, open_followup=True), chips.WORKING)
         self.assertIs(list_page.list_chip(the_list.ItemState.CLOSED, parked=False), chips.CLOSED)
         self.assertIs(list_page.list_chip(the_list.ItemState.CLOSED, parked=False, unread_answer=True,
-                                          question_item=True), chips.ANSWERED)
+                                          question=True), chips.ANSWERED)
         for state in (the_list.ItemState.WORKING, the_list.ItemState.DELIVERED):
             with self.subTest(parked_state=state):
                 self.assertIs(list_page.list_chip(state, parked=True, unread_answer=True), chips.NEEDS_ME)
                 self.assertIs(list_page.list_chip(state, parked=True, open_ask=True), chips.NEEDS_ME)
         self.assertIs(list_page.list_chip(the_list.ItemState.WORKING, parked=True, open_followup=True,
-                                         question_item=True), chips.PARKED)
+                                         question=True), chips.PARKED)
 
     def test_a_question_on_a_parked_item_goes_through_the_answer_chips(self) -> None:
         # nate, Review I219 (List 868): a question on a parked item goes into the answer process.
@@ -9325,6 +9327,76 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
             with self.subTest(state=state):
                 self.assertIs(list_page.list_chip(state, parked=False, unread_answer=True), list_page.ListChip.NEEDS_ME)
                 self.assertIs(list_page.list_chip(state, parked=False, unread_answer=False), expected)
+
+    def test_a_question_item_has_one_of_three_question_chips(self) -> None:
+        # nate, List 1037: Question waits for nate, Answering for the producer, Answered for nate to read.
+        chips, states = list_page.ListChip, the_list.ItemState
+
+        def chip(state: the_list.ItemState, *, parked: bool = False, unread_answer: bool = False,
+                 open_ask: bool = False, open_followup: bool = False) -> list_page.ListChip:
+            return list_page.list_chip(state, parked=parked, unread_answer=unread_answer, open_ask=open_ask,
+                                       question=True, open_followup=open_followup)
+
+        self.assertIs(chip(states.NEEDS_ME), chips.QUESTION)
+        self.assertIs(chip(states.WORKING, open_ask=True), chips.QUESTION)
+        for state in (states.NEW, states.WORKING, states.SCHEDULED, states.BLOCKED, states.PAUSED):
+            with self.subTest(state=state):
+                self.assertIs(chip(state), chips.ANSWERING)
+                self.assertIs(chip(state, unread_answer=True), chips.ANSWERED)
+                self.assertIs(chip(state, parked=True), chips.PARKED)
+        for state in (states.ANSWERED, states.DELIVERED):
+            with self.subTest(answered_state=state):
+                self.assertIs(chip(state), chips.ANSWERED)
+        self.assertIs(chip(states.NEEDS_ME, open_followup=True), chips.ANSWERING)
+        self.assertIs(chip(states.CLOSED), chips.CLOSED)
+        self.assertIs(chip(states.CLOSED, unread_answer=True), chips.ANSWERED)
+
+    def test_the_show_row_shows_question_chips_where_a_question_can_be(self) -> None:
+        # nate, List 1037: with another Type, the Show row still shows a question chip that holds an item.
+        _ = self.add("Which check failed?", the_list.ItemState.NEEDS_ME, item_type=the_list.ItemType.QUESTION)
+        _ = self.add("Run the check")
+        root = self.root / "reviews"
+
+        def shown(query: str) -> dict[str, str]:
+            page = without_scripts(self.render_card_fixture(root, include_counts=False, query=query).decode())
+            self.assertIn('<span class="list-state state-needs-me">Question</span>', page)
+            controls = page.split('data-filter-row="show"', 1)[1].split('</div>', 1)[0]
+            return {match[2]: match[3] for match in re.finditer(
+                r'<button type="button"( hidden)? id="filter-show-[^"]+" data-filter-value="([^"]+)"'
+                + r' aria-pressed="[a-z]+" data-filter-count="(\d+)"', controls) if not match[1]}
+
+        self.assertEqual(shown(""), {"all": "2", "new": "0", "working": "1", "needs-me": "0", "question": "1",
+                                     "answered": "0", "blocked": "0", "paused": "0", "delivered": "0", "closed": "0",
+                                     "parked": "0"})
+        self.assertEqual(shown("type=question"), {"all": "1", "question": "1", "answering": "0", "answered": "0",
+                                                  "closed": "0", "parked": "0"})
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
+    def test_browser_type_question_shows_only_the_question_chips(self) -> None:
+        # nate, List 1037: the Show row follows the Type choice, and the header counts a question as need you.
+        _ = self.add("Which check failed?", the_list.ItemState.NEEDS_ME, item_type=the_list.ItemType.QUESTION)
+        _ = self.add("Run the check")
+        markup = self.render_card_fixture(self.root / "reviews", include_counts=False).decode()
+        probe = r"""<script>
+const failures=[];
+const shown=()=>[...document.querySelectorAll('[data-filter-row="show"] [data-filter-value]')]
+ .filter(button=>!button.hidden).map(button=>button.dataset.filterValue).join();
+const total=()=>document.querySelector('[data-list-count]').textContent;
+const all='all,new,working,needs-me,question,answered,blocked,paused,delivered,closed,parked';
+if(shown()!==all) failures.push('All types: '+shown());
+if(!total().endsWith(' · 1 need you')) failures.push('The total counts the question: '+total());
+const pill=document.querySelector('[data-list-item][data-number="1"] .list-row .list-state');
+if(pill.textContent!=='Question') failures.push('The pill names the question chip: '+pill.textContent);
+document.querySelector('#filter-type-question').click();
+if(shown()!=='all,question,answering,answered,closed,parked') failures.push('Type Question: '+shown());
+document.querySelector('#filter-type-all').click();
+if(shown()!==all) failures.push('All types again: '+shown());
+const result=document.createElement('p');
+result.id='probe-results';
+result.textContent=JSON.stringify(failures);
+document.body.append(result);
+</script>"""
+        self.browser_actions(markup, "", probe)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
     def test_browser_list_chip_question_state_matrix(self) -> None:
@@ -9381,6 +9453,11 @@ const failures=[];
 const chip=name=>document.querySelector('#filter-show-'+name);
 for(const [name,numbers] of Object.entries(expected)){
  const button=chip(name);
+ // Item 1037: the Show row hides a question chip with no item.
+ if(button.hidden){
+  if(numbers.length) failures.push(name+' is hidden but has items.');
+  continue;
+ }
  button.click();
  const visible=[...document.querySelectorAll('[data-list-item]:not([hidden])')].map(row=>Number(row.dataset.number));
  // This fixture never loads the Closed row, but the chips count it.

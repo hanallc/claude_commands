@@ -115,6 +115,9 @@ Settings uses the shared owner corner and New item dialog.
 `page.settings.owner` names morty in the shipped config.
 The New item dialog captures Settings as `/console/settings.html`.
 Settings shows **Theme** above **Undo time**, with the chips **Dark**, **Light** and **High contrast**.
+**Undo time** is the shared Slider in whole seconds, from `undo_seconds_slider_min` to `undo_seconds_slider_max`.
+The page saves the time when you release the slider or press an arrow key, and shows Saved with Undo.
+The Now mark shows the saved time. A failed save returns the slider to that time.
 The server saves the choice in `.review-link-theme.json` in the store folder. A choice has no Undo; select another chip to change it.
 The server adds `data-theme` to the `<html>` tag of each HTML page that it serves, so every console page uses the saved theme.
 Without a saved theme, each page follows the light or dark mode of the system, and Settings selects the matching chip.
@@ -590,7 +593,8 @@ A page includes `__PAGE_SETTING_CONTROLS__` once in its head.
 `page_frame.template` replaces that slot with the style and script from `setting_controls.py`.
 The page renders these controls with the following functions.
 
-1. `slider` takes the label, bounds, step, chosen value, live value, decimal places and an optional live note.
+1. `slider` takes the label, bounds, step, chosen value, live value, decimal places, an optional unit and an optional live note.
+   A unit such as `s` or `days` follows each shown value after a space, also in `format(value)`.
    `pageSettingControls.connectSlider(root)` connects the native range input to the display.
    Read `value` for the choice or `live` for the saved value.
    Use `setValue(value)`, `setLive(value, note)` and `format(value)` to update or display a value.
@@ -1151,7 +1155,8 @@ The HTTP server retains one `ReviewSnapshot` with the records, index and shell.
 The worker records file timestamps and timestamps for directories it scans before each read.
 Files such as the console's news record do not trigger a build when they share a source's parent directory.
 The background worker checks source timestamps every half second.
-It also checks all stores every thirty seconds.
+Each input of a build has a timestamp, so the worker has no timed full check.
+The inputs include each change image folder, the reply proof folder, the configuration files and each document's `.git` entry.
 A complete update replaces the current snapshot.
 Requests retain the current snapshot during an update.
 The server starts recovery before the snapshot worker.
@@ -1800,7 +1805,8 @@ If a refresh removes an open item, its row closes.
 The live console keeps the rendered page and its gzip copy for each query (`studio_cache.py`).
 A read gets the kept page while each of these stays the same:
 - every file and folder that the render opened or listed, by its file stamp before the read;
-- the staff snapshot, the user zone and the Review records object.
+- the staff snapshot, the user zone and the version of the published Review records.
+  A Review rebuild with no change keeps its version, so the kept page stays current.
 A Python audit hook records the file stamps on the render thread.
 Otherwise the read renders again, so a read after a write shows the write.
 Two reads of one query share one render.
@@ -1953,10 +1959,15 @@ Each item shows under one Show chip, which follows its state (item 941).
 New, Working, Needs me, Blocked, Paused, Delivered, and Closed each hold the items in that state.
 New also holds Scheduled items, because no one works on them before their start time.
 The scheduler sets Working at the start time.
-Answered holds question items in the Answered state and question items with an unread answer, open or closed.
-They wait for Nate to read the answer, and they do not count under Needs me.
+A question item has the type Question or is a native question (item 1037).
+It shows under one of three question chips until it closes, and not under the state chips:
+1. Question holds a question item that waits for Nate's answer: the Needs me state or an open Go request.
+2. Answering holds a question item that waits for the producer's answer: New, Working, Scheduled, Blocked, or Paused.
+3. Answered holds a question item in the Answered or Delivered state, or with an unread answer, open or closed.
+A question item with an open follow-up shows under Answering, because the producer has the next move.
+A parked question item shows under Parked, unless it has an unread answer.
+The row pill of an open question item names its question chip, in the Needs me color, the Working color, or purple.
 On any other item, an unread answer, an open Go request, or an unread change answer puts the item under Needs me, in any open state.
-A question item with an open follow-up shows under Working, because the producer has the next move.
 Mark read clears the unread mark and applies the chip for the saved state.
 Parked holds items with an active park, no unread answer, and no open Go request.
 An unread answer on a parked item shows under Needs me, or Answered for a question item, until Mark read returns it to Parked.
@@ -1989,8 +2000,12 @@ Words break only at ASCII spaces and marks, so Python and the browser split the 
 A typed word of 4 to 7 letters can have one error, and a word of 8 or more letters can have two errors.
 An error adds, removes, changes, or swaps two adjacent letters. Shorter words and numbers stay exact.
 In All, each Owner and Producer chip counts matching parked items.
-The “need you” total adds the Needs me and Answered chip counts.
-A zero-count chip stays visible and dimmed.
+The “need you” total adds the Needs me, Question, and Answered chip counts.
+A zero-count chip stays visible and dimmed, except the Question and Answering chips.
+They show only when they hold an item, so the Show row of a List without question items does not change.
+With Type Question, the Show row has only All, Question, Answering, Answered, Closed, and Parked, with each count. Closed shows only when the Settings switch shows closed items.
+The selected Show chip always shows, also after a refresh brings its count to zero.
+A selected Show chip that the question rule does not hide falls back to All when it hides, as on the other pages.
 When filters hide every row, the empty row names the filters and offers a reset.
 The chip rows wrap when the available width decreases.
 
@@ -4280,6 +4295,9 @@ The scripts read `config/review_links.conf` through `scripts/lib/conf.py` when e
 `delivery_tries` and `delivery_pause_seconds` control message attempts.
 `feedback_rows` sets the textarea height from 1 to 20 rows and starts at 5.
 `undo_seconds` sets how long a send waits for Undo, from 0 to 60 seconds, and starts at 10. Zero turns Undo off. Each send reads it.
+`undo_seconds_slider_min` and `undo_seconds_slider_max` set the Settings slider range, from 1 to 60 seconds; they start at 1 and 10.
+The minimum must be below the maximum. Otherwise Settings shows an error, and each send uses `undo_seconds`.
+A saved time outside the range also uses `undo_seconds`. `undo_seconds_choices` has no reader.
 `review_words_rows` sets the height of the Review page **Your words** box from 1 to 20 rows and starts at 4.
 The List and Review pages read the parking settings at each render.
 `later_soon_minutes` is 1 to 1440 minutes and starts at 60.

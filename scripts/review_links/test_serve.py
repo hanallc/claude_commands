@@ -314,7 +314,7 @@ def write_server_config(configuration: Path) -> dict[str, str]:
         + "# whole: 1..524288\nnew_item.max_bug_page_state_bytes=524288\n"
         + "# whole: 1..8192\nnew_item.max_page_url_chars=8192\n"
         + f"# whole: 1..{FIXTURE_CAPTURE_LIMIT}\npage_capture.max_active={FIXTURE_CAPTURE_LIMIT}\n"
-        + "undo_seconds_choices=5,10,20,30\n"
+        + "undo_seconds_slider_min=1\nundo_seconds_slider_max=10\n"
         + f"studio_avatar_root={configuration / 'studio-avatars'}\n")
     _ = write_config_fixture(configuration / "console.conf",
         "page.review.title=Review\npage.review.url=python:scripts.review_links.review_page:page_url\n"
@@ -1814,26 +1814,30 @@ addEventListener('DOMContentLoaded', async () => {
     def test_settings_saves_at_once_and_changes_the_send_hold_time(self) -> None:
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=10\n")
         with patch.object(serve, "tailscale_ip", return_value="127.0.0.1"):
-            status, held, saved = self.post_undo_time("20", token=self.server.new_item_token)
-            self.assertEqual((status, held, saved["seconds"], saved["previous"]), (200, "", 20, 10))
+            status, held, saved = self.post_undo_time("7", token=self.server.new_item_token)
+            self.assertEqual((status, held, saved["seconds"], saved["previous"]), (200, "", 7, 10))
             config = conf.read("review_links")
             self.assertEqual(config.whole("undo_seconds"), 10)
-            self.assertEqual(settings_page.undo_seconds(self.root, config), 20)
+            self.assertEqual(settings_page.undo_seconds(self.root, config), 7)
             page = self.request(settings_page.PAGE_PATH)
             self.assertEqual(page.status, 200, page.body)
-            self.assertIn(b'value="20" aria-pressed="true">20 s', page.body)
+            self.assertIn(b'min="1" max="10" step="1" value="7" aria-valuetext="7 s"', page.body)
+            self.assertIn(b'data-slider-value>7 s</output>', page.body)
+            self.assertIn(b'id="undo-seconds-now">Now 7 s</span>', page.body)
             self.assertEqual(self.request("/" + settings_page.SETTINGS_FILE).status, 404)
             status, held, send = self.held_http("POST", images.PAGE_PATH, b"action=answer",
                                                headers={send_hold.HOLD_HEADER: "1"})
-            self.assertEqual((status, held, send["seconds"]), (202, "held", 20))
+            self.assertEqual((status, held, send["seconds"]), (202, "held", 7))
             self.assertEqual(self.held_http("POST", f'{send_hold.HOLD_PATH}/{send["hold"]}/undo')[0], 200)
             self.assertEqual(self.held_http("POST", f'{send_hold.HOLD_PATH}/{saved["hold"]}/undo')[0], 200)
             self.assertEqual(settings_page.undo_seconds(self.root, config), 10)
 
-    def test_settings_refuses_an_unlisted_time_and_a_bad_token(self) -> None:
+    def test_settings_refuses_a_time_outside_the_slider_and_a_bad_token(self) -> None:
         with patch.object(serve, "tailscale_ip", return_value="127.0.0.1"):
-            self.assertEqual(self.post_undo_time("15", token=self.server.new_item_token)[0], 400)
-            self.assertEqual(self.post_undo_time("20", token="wrong")[0], 403)
+            for refused in ("0", "11", "07", "7.0", "+7", "７", ""):
+                with self.subTest(refused=refused):
+                    self.assertEqual(self.post_undo_time(refused, token=self.server.new_item_token)[0], 400)
+            self.assertEqual(self.post_undo_time("7", token="wrong")[0], 403)
             self.assertFalse((self.root / settings_page.SETTINGS_FILE).exists())
 
     def test_settings_saves_the_studio_closed_items_switch(self) -> None:
@@ -1890,25 +1894,25 @@ addEventListener('DOMContentLoaded', async () => {
     def test_studio_tag_undo_uses_the_saved_settings_time(self) -> None:
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=10\n")
         with patch.object(serve, "tailscale_ip", return_value="127.0.0.1"):
-            status, held, saved = self.post_undo_time("30", token=self.server.new_item_token)
-            self.assertEqual((status, held, saved["seconds"], saved["previous"]), (200, "", 30, 10))
+            status, held, saved = self.post_undo_time("8", token=self.server.new_item_token)
+            self.assertEqual((status, held, saved["seconds"], saved["previous"]), (200, "", 8, 10))
             self.assertEqual(conf.read("review_links").whole("undo_seconds"), 10)
             page = self.request(studio_page.PAGE_PATH)
             self.assertEqual(page.status, 200)
             self.assertIn(b'data-undo-enabled="true"', page.body)
-            self.assertIn(b'data-tag-undo-seconds="30"', page.body)
+            self.assertIn(b'data-tag-undo-seconds="8"', page.body)
 
     def test_settings_undo_restores_the_previous_choice(self) -> None:
         with patch.object(serve, "tailscale_ip", return_value="127.0.0.1"):
             token = self.server.new_item_token
-            _, _, first = self.post_undo_time("20", token=token)
-            _, _, second = self.post_undo_time("30", token=token)
+            _, _, first = self.post_undo_time("7", token=token)
+            _, _, second = self.post_undo_time("8", token=token)
             stale = f'{send_hold.HOLD_PATH}/{first["hold"]}/undo'
             recent = f'{send_hold.HOLD_PATH}/{second["hold"]}/undo'
             self.assertEqual(self.held_http("POST", stale)[0], 404)
             self.assertEqual(self.held_http("POST", recent)[::2], (200, {"outcome": "undone"}))
             self.assertEqual(self.held_http("POST", recent)[::2], (200, {"outcome": "undone"}))
-            self.assertEqual(settings_page.undo_seconds(self.root, conf.read("review_links")), 20)
+            self.assertEqual(settings_page.undo_seconds(self.root, conf.read("review_links")), 7)
 
     def test_settings_confirms_visible_state_after_folder_sync_failure(self) -> None:
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=10\n")
@@ -1916,11 +1920,11 @@ addEventListener('DOMContentLoaded', async () => {
         sync_folder = atomic_file.sync_folder
         with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
               patch.object(atomic_file, "sync_folder", side_effect=OSError("Directory sync failed.")) as sync):
-            status, _, saved = self.post_undo_time("20", token=token)
-            self.assertEqual((status, saved["seconds"], saved["previous"]), (503, 20, 10))
+            status, _, saved = self.post_undo_time("7", token=token)
+            self.assertEqual((status, saved["seconds"], saved["previous"]), (503, 7, 10))
             sync.assert_called_once_with(self.root)
-            self.assertIn(b'value="20" aria-pressed="true"', self.request(settings_page.PAGE_PATH).body)
-            status, _, retry = self.post_undo_time("20", token=token)
+            self.assertIn(b'>Now 7 s</span>', self.request(settings_page.PAGE_PATH).body)
+            status, _, retry = self.post_undo_time("7", token=token)
             self.assertEqual((status, retry["hold"], retry["previous"]), (503, saved["hold"], 10))
             self.assertEqual(sync.call_count, 2)
             undo = f'{send_hold.HOLD_PATH}/{saved["hold"]}/undo'
@@ -1928,7 +1932,7 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual((status, reply["outcome"]), (503, "undone"))
             self.assertIn("could not confirm the save", str(reply["reason"]))
             self.assertEqual(sync.call_count, 3)
-            self.assertIn(b'value="10" aria-pressed="true"', self.request(settings_page.PAGE_PATH).body)
+            self.assertIn(b'>Now 10 s</span>', self.request(settings_page.PAGE_PATH).body)
             self.assertEqual(self.held_http("POST", undo)[0], 503)
             self.assertEqual(sync.call_count, 4)
             sync.side_effect = sync_folder
@@ -1955,7 +1959,7 @@ addEventListener('DOMContentLoaded', async () => {
             result = browser.command("Runtime.evaluate", {"awaitPromise": True, "expression": r"""
 (async()=>{
  const form=document.getElementById('undo-time'),error=document.getElementById('settings-error');
- const pick=form.querySelector('button[value="20"]'), attempts=[];
+ const input=form.querySelector('input[type=range]'),now=form.querySelector('.setting-slider-now'),attempts=[];
  const nativeFetch=window.fetch;
  window.fetch=(...args)=>{
   const response=nativeFetch(...args);
@@ -1967,12 +1971,13 @@ addEventListener('DOMContentLoaded', async () => {
    if(!form.dataset.saving){observer.disconnect();resolve();}
   });
   observer.observe(form,{attributes:true,attributeFilter:['data-saving']});
-  pick.click();
+  input.value='7';
+  input.dispatchEvent(new Event('change',{bubbles:true}));
  });
  for(let attempt=0;attempt<2;attempt++){
   await choose();
   const toast=document.querySelector('[data-send-undo]');
-  if(pick.getAttribute('aria-pressed')!=='true' || !error.hidden ||
+  if(now.textContent!=='Now 7 s' || !error.hidden ||
      !toast?.textContent.includes('The server could not confirm the save.') ||
      toast.querySelector('button')?.textContent!=='Undo')
    throw new Error('Settings shows the active choice and the sync error.');
@@ -2001,7 +2006,8 @@ addEventListener('DOMContentLoaded', async () => {
             result = browser.command("Runtime.evaluate", {"awaitPromise": True, "expression": r"""
 (async()=>{
  const form=document.getElementById('undo-time'),error=document.getElementById('settings-error');
- const pick=seconds=>form.querySelector(`button[value="${seconds}"]`);
+ const input=form.querySelector('input[type=range]'),now=form.querySelector('.setting-slider-now');
+ const shows=seconds=>now.textContent==='Now '+seconds+' s' && input.value===String(seconds);
  const message='The server could not confirm the save.';
  const removed=(target,done)=>new Promise(resolve=>{
   const observer=new MutationObserver(()=>{
@@ -2011,20 +2017,21 @@ addEventListener('DOMContentLoaded', async () => {
  });
  const choose=async seconds=>{
   const saved=removed(form,()=>!form.dataset.saving);
-  pick(seconds).click();
+  input.value=String(seconds);
+  input.dispatchEvent(new Event('change',{bubbles:true}));
   await saved;
   const toast=document.querySelector('[data-send-undo]');
-  if(pick(seconds).getAttribute('aria-pressed')!=='true' || !error.hidden ||
+  if(!shows(seconds) || !error.hidden ||
      !toast?.querySelector('[role=alert]')?.textContent.includes(message) ||
      toast.querySelector('button')?.textContent!=='Undo' || !toast.querySelector('[data-send-undo-bar]'))
    throw new Error('The sync error and Undo appear in the same message.');
   return toast;
  };
- const first=await choose(20);
+ const first=await choose(7);
  const undone=removed(first.parentElement,()=>!first.isConnected);
  first.querySelector('button').click();
  await undone;
- if(pick(10).getAttribute('aria-pressed')!=='true' || !error.hidden)
+ if(!shows(10) || !error.hidden)
   throw new Error('Undo restores the previous choice and clears the error.');
  const second=await choose(5);
  const expired=removed(second.parentElement,()=>!second.isConnected);
@@ -2038,24 +2045,26 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual(sync.call_count, 3)
         self.assertEqual(settings_page.undo_seconds(self.root, conf.read("review_links")), 5)
 
-    def test_invalid_settings_choices_keep_held_sends_and_undo_available(self) -> None:
+    def test_an_invalid_slider_range_keeps_held_sends_and_undo_available(self) -> None:
         path = conf.path("review_links")
         _ = write_config_fixture(path, "undo_seconds=10\n")
         config = "".join(line for line in path.read_text().splitlines(keepends=True)
-                         if not line.startswith("undo_seconds_choices="))
+                         if not line.startswith(("undo_seconds_slider_min=", "undo_seconds_slider_max=")))
         with patch.object(serve, "tailscale_ip", return_value="127.0.0.1"):
             token = self.server.new_item_token
-            for invalid in ("", "undo_seconds_choices=5,5\n", "undo_seconds_choices=5,no\n"):
+            for invalid in ("", "undo_seconds_slider_min=5\nundo_seconds_slider_max=5\n",
+                            "undo_seconds_slider_min=1\nundo_seconds_slider_max=no\n"):
                 with self.subTest(invalid=invalid):
-                    _ = write_config_fixture(path, "undo_seconds_choices=5,10,20,30\n")
-                    status, _, saved = self.post_undo_time("20", token=token)
+                    _ = write_config_fixture(path, "undo_seconds_slider_min=1\nundo_seconds_slider_max=10\n")
+                    status, _, saved = self.post_undo_time("7", token=token)
                     self.assertEqual(status, 200, saved)
                     _ = path.write_text(config + invalid, encoding="utf-8")
                     page = self.request(settings_page.PAGE_PATH)
                     self.assertEqual(page.status, 200)
-                    self.assertIn(b'The undo_seconds_choices setting is missing or invalid.', page.body)
-                    self.assertNotIn(b'name="seconds"', page.body)
-                    self.assertEqual(self.post_undo_time("20", token=token)[0], 400)
+                    self.assertIn(b'The undo_seconds_slider_min or undo_seconds_slider_max setting is missing or invalid.',
+                                  page.body)
+                    self.assertNotIn(b'type="range"', page.body)
+                    self.assertEqual(self.post_undo_time("7", token=token)[0], 400)
                     status, held, send = self.held_http("POST", images.PAGE_PATH, b"action=answer",
                                                        headers={send_hold.HOLD_HEADER: "1"})
                     self.assertEqual((status, held, send["seconds"]), (202, "held", 10))
@@ -2194,11 +2203,12 @@ addEventListener('DOMContentLoaded', async () => {
   });
   observer.observe(form,{attributes:true,attributeFilter:['data-saving']});
  });
- const pick=form.querySelector('button[value="5"]');
- pick.click();
+ const input=form.querySelector('input[type=range]');
+ input.value='5';
+ input.dispatchEvent(new Event('change',{bubbles:true}));
  await saved;
  const toast=document.querySelector('[data-send-undo]');
- if(pick.getAttribute('aria-pressed')!=='true' || toast?.textContent!=='Saved.' ||
+ if(form.querySelector('.setting-slider-now').textContent!=='Now 5 s' || toast?.textContent!=='Saved.' ||
     toast.querySelector('button,[data-send-undo-bar]'))
   throw new Error('The save shows Saved without Undo after the deadline.');
 })();
@@ -2243,7 +2253,9 @@ addEventListener('DOMContentLoaded', async () => {
   });
   observer.observe(document.body,{childList:true,subtree:true});
  });
- form.querySelector('[value="5"]').click();
+ const input=form.querySelector('input[type=range]');
+ input.value='5';
+ input.dispatchEvent(new Event('change',{bubbles:true}));
  const toast=await toastAdded, reply=await save;
  const duration=toast.getAnimations()[0].effect.getTiming().duration;
  if(reply.seconds!==5 || !(reply.remaining_seconds>2 && reply.remaining_seconds<=3))
@@ -2259,7 +2271,7 @@ addEventListener('DOMContentLoaded', async () => {
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the Settings browser test.")
     def test_browser_opens_settings_and_saves_with_undo_in_dark_mode(self) -> None:
-        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=20\n")
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=10\n")
         browser = shared_chrome(self)
         session = browser.session
         _ = browser.command("Emulation.setDeviceMetricsOverride",
@@ -2294,14 +2306,19 @@ addEventListener('DOMContentLoaded', async () => {
   'Settings is below For you.');
  if(!frame.contentDocument?.querySelector('#undo-time')) await new Promise(resolve=>frame.addEventListener('load',resolve,{once:true}));
  window.settingsDocument=frame.contentDocument;
- const choices=[...settingsDocument.querySelectorAll('#undo-time button')];
+ const input=settingsDocument.querySelector('#undo-time input[type=range]');
+ window.settingsNow=settingsDocument.querySelector('#undo-time .setting-slider-now');
  settingsCheck(innerWidth===1440 && innerHeight===900 && matchMedia('(prefers-color-scheme:dark)').matches,
   'The browser uses the dark 1440 x 900 view.');
- settingsCheck(settingsDocument.querySelector('h1').textContent==='Settings' && choices.map(button=>button.textContent).join(',')===
-  '5 s,10 s,20 s,30 s','Settings shows the four approved choices.');
- choices[1].click();
+ settingsCheck(settingsDocument.querySelector('h1').textContent==='Settings' && input.min==='1' && input.max==='10'
+  && input.step==='1' && input.value==='10' && settingsNow.textContent==='Now 10 s',
+  'Settings shows the Undo time slider from 1 to 10 seconds at the saved time.');
+ input.value='4';
+ input.dispatchEvent(new Event('input',{bubbles:true}));
+ settingsCheck(settingsDocument.querySelector('#undo-time output').value==='4 s','The value follows the slider.');
+ input.dispatchEvent(new Event('change',{bubbles:true}));
  await settingsWhen(document.body,()=>document.querySelector('[data-send-undo] button'));
- settingsCheck(choices[1].getAttribute('aria-pressed')==='true','The 10 s choice is selected.');
+ settingsCheck(settingsNow.textContent==='Now 4 s','The Now mark shows the saved 4 s.');
  const toast=document.querySelector('[data-send-undo]');
  settingsCheck(toast.querySelector('span').textContent==='Saved.' && toast.querySelector('button').textContent==='Undo',
   'The shared Saved. message offers Undo.');
@@ -2314,11 +2331,11 @@ addEventListener('DOMContentLoaded', async () => {
             evaluate(r"""
 (async()=>{
  document.querySelector('[data-send-undo] button').click();
- await settingsWhen(settingsDocument.body,()=>settingsDocument.querySelector('#undo-time button[aria-pressed=true]').value==='20');
+ await settingsWhen(settingsDocument.body,()=>settingsNow.textContent==='Now 10 s');
  settingsCheck(!document.querySelector('[data-send-undo]'),'Undo removes the saved message.');
 })();
 """)
-            self.assertEqual(settings_page.undo_seconds(self.root, conf.read("review_links")), 20)
+            self.assertEqual(settings_page.undo_seconds(self.root, conf.read("review_links")), 10)
 
     def test_browser_settings_theme_changes_the_shell_and_the_page_at_once(self) -> None:
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=10\n")
@@ -11128,7 +11145,7 @@ addEventListener('DOMContentLoaded', async () => {
 
     def test_studio_inline_team_question_uses_the_review_answer(self) -> None:
         case, key, row = self.filed_studio_team_question()
-        self.assertEqual(self.list_filter_markup("?show=needs-me")[0], [str(row.item.number)])
+        self.assertEqual(self.list_filter_markup("?show=question")[0], [str(row.item.number)])
         studio = self.request(studio_page.PAGE_PATH)
         self.assertNotIn(b'>Answer question</a>', studio.body)
         detail = self.studio_detail(row.keeper, row.item)
@@ -11835,7 +11852,7 @@ addEventListener('DOMContentLoaded', async () => {
                     self.assertEqual(the_list.main(["answer", item.id, "--question", f"Q{index}",
                                                     "--text", "Use the wide layout."]), 0)
 
-    def test_studio_followup_keeps_two_replies_unread_under_working(self) -> None:
+    def test_studio_followup_keeps_two_replies_unread_under_answering(self) -> None:
         keeper = self.configure_list_keeper()
         owner = fixture_member("producer", name="layout-owner")
         item = self.working_studio_question(keeper.id, owner.id)
@@ -11856,9 +11873,9 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual(the_list.unread_answer_ids(pending), {"Q1", "Q2"})
         self.assertEqual(self.list_filter_markup("?show=needs-me")[0], [])
         self.assertEqual(self.list_filter_markup("?show=needs-me")[0], [])
-        visible, chips = self.list_filter_markup("?show=working")
+        visible, chips = self.list_filter_markup("?show=answering")
         self.assertEqual(visible, [str(item.number)])
-        self.assertEqual(chips["show", "working"], ("true", "1"))
+        self.assertEqual(chips["show", "answering"], ("true", "1"))
         read = the_list.mark_read(keeper.id, item.id, source=the_list.PAGE_SOURCE)
         self.assertEqual(the_list.unread_answer_ids(read), frozenset())
         self.assertTrue(the_list.has_open_followup(read))
@@ -11908,7 +11925,7 @@ addEventListener('DOMContentLoaded', async () => {
                 self.assertEqual((status, saved.get("open_followup")), (200, "true"), saved)
                 self.assertEqual(self.list_filter_markup("?show=needs-me")[0], [])
                 self.assertEqual(self.list_filter_markup("?show=needs-me")[0], [])
-                self.assertEqual(self.list_filter_markup("?show=working")[0], [str(item.number)])
+                self.assertEqual(self.list_filter_markup("?show=answering")[0], [str(item.number)])
                 self.assertEqual(send.call_args.args[0], owner.id)
             self.assertEqual(send.call_count, 3)
         saved_item, = the_list.records(keeper.id)
@@ -14249,6 +14266,13 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual(second.status, 200)
             self.assertNotEqual(second.body, first.body)
             read.assert_called_once()
+
+    def test_studio_review_version_stays_after_a_rebuild_with_no_change(self) -> None:
+        case = self.review_fixture(changes=1)
+        cache = serve.ConsoleReviewSnapshotCache(case.root, start_worker=False)
+        version = cache.get().version
+        self.assertEqual(cache.linked_version(), version)
+        self.assertEqual(review_page.build_snapshot(case.root).version, version)
 
     def test_studio_checks_the_full_snapshot_after_one_card_is_published(self) -> None:
         case = self.review_fixture(changes=2)
