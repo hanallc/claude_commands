@@ -28,7 +28,8 @@ from zoneinfo import ZoneInfo
 from scripts.aws_target.daily_limit import (COUNTED_IN_DAILY_LIMIT, OUTSIDE_DAILY_LIMIT, CountedInDailyLimit, DailyLimitScope,
                                              OutsideDailyLimit, daily_limit_scope)
 from scripts.lib.atomic_file import sync_folder, write_text_atomic
-from scripts.lib import conf, user_zone
+from scripts.lib import conf, machines, user_zone
+from scripts.alerts import active, switch
 from scripts.aws_target import hana_result, remote
 from scripts.message import send_result, session_send
 from scripts.aws_target.config import (
@@ -1881,8 +1882,15 @@ def _sent_settled_changes(record: dict[str, object]) -> set[Decimal]:
     return {conf.decimal(text(row, 'actual_usd')) for row in rows(record, 'settled_change_notices_sent')}
 
 
+# The Cost read limit and Settled cost changed rows on the Alerts page (scripts/alerts/registry.py).
+COST_READS_ALERT = 25
+SETTLED_CHANGE_ALERT = 26
+
+
 def send_settled_changes(settings: SpendingSettings, changes: Sequence[_UnsentSettledChange]) -> bool:
-    """Send one keyed notice for the current changes."""
+    """Send one keyed notice for the current changes. A switched-off alert counts as sent."""
+    if not switch.allowed(SETTLED_CHANGE_ALERT):
+        return True
     identities = tuple((notice.day, notice.change.newest_usd.as_integer_ratio()) for notice in changes)
     key = 'aws-settled-changes:' + sha256(repr(identities).encode()).hexdigest()
     repeat_minutes = (datetime.max - datetime.min) // timedelta(minutes=1) + 1
@@ -1900,6 +1908,8 @@ def send_settled_changes(settings: SpendingSettings, changes: Sequence[_UnsentSe
 def send_read_limit_notice(settings: SpendingSettings, now: int, reads: int,
                            last_good: ChargeRead | MeasurementUnavailable) -> bool:
     """Send the notice of the read that reaches the daily limit; the key keeps it to one for each UTC day."""
+    if not switch.allowed(COST_READS_ALERT):
+        return True
     day = datetime.fromtimestamp(now, ZoneInfo('UTC')).date().isoformat()
     repeat_minutes = (datetime.max - datetime.min) // timedelta(minutes=1) + 1
     message = (f'AWS paid calls: get-cost-and-usage made {reads} calls today (UTC), at the limit of '
@@ -2623,17 +2633,53 @@ def _accrued_days(cost: Decimal, accrual: _GuardAccrual, estimates: CostEstimate
     return tuple(days)
 
 
+# The Spending limit row on the Alerts page (scripts/alerts/registry.py).
+SPENDING_ALERT = 21
+
+
 def send_limit_event(event: LimitEvent) -> bool:
     """Use the existing message interface after persisting the event identity."""
     # Keep the key active across every date that the message interface can represent.
     repeat_minutes = (datetime.max - datetime.min) // timedelta(minutes=1) + 1
     _, _, period_key = event.event_id.partition(":")
+    notice = (f"The AWS spending guard refused new work. The {event.period} limit for {period_key} applies. "
+              + f"Drain the target. Estimate ${event.estimate_usd}. Limit ${event.limit_usd}.")
+    if not switch.allowed(SPENDING_ALERT):
+        record_limit_alert(event, notice)
+        return True
     result = subprocess.run(session_send.send_argv("--to", event.recipient, "--from", "aws-spending-guard",
                              "--key", f"aws-limit:{event.event_id}", "--repeat-minutes", str(repeat_minutes), "--text",
-                             f"The AWS spending guard refused new work. The {event.period} limit for {period_key} applies. "
-                             + f"Drain the target. Estimate ${event.estimate_usd}. Limit ${event.limit_usd}."),
-                            capture_output=True, text=True, timeout=event.timeout_s, check=False)
-    return send_result.delivered_or_kept(result.returncode, result.stdout, accept_skipped=True)
+                             notice), capture_output=True, text=True, timeout=event.timeout_s, check=False)
+    delivered = send_result.delivered_or_kept(result.returncode, result.stdout, accept_skipped=True)
+    if delivered:
+        record_limit_alert(event, notice)
+    return delivered
+
+
+def limit_period_end(event: LimitEvent, zone: ZoneInfo) -> int:
+    """The end of the day or month that the limit event names, in the accounting zone."""
+    period, _, key = event.event_id.partition(":")
+    if period == "daily":
+        return period_bounds(date.fromisoformat(key), zone)[1]
+    year, month = (int(part) for part in key.split("-"))
+    return int(datetime(year + month // 12, month % 12 + 1, 1, tzinfo=zone).timestamp())
+
+
+def record_limit_alert(event: LimitEvent, notice: str) -> None:
+    """Show the spending limit as active on the Alerts page until its period ends."""
+    try:
+        zone = ZoneInfo(conf.read("aws_target").text("accounting_zone"))
+        linux_alias = next((workstation.alias for workstation in machines.workstations()
+                            if workstation.platform == "linux"), None)
+        if linux_alias is None:
+            raise ValueError("machines.conf has no Linux workstation")
+        active.record(SPENDING_ALERT, active.ActiveAlert(
+            happened=f"AWS spend reached the {event.period} limit: ${event.estimate_usd} of ${event.limit_usd}.",
+            since=event.at, action=f"New AWS work drains to {linux_alias}. Runs on AWS finish.", notice=notice,
+            sent_to=event.recipient, clears=f"The {event.period} period ends, or nate raises the limit.",
+            until=limit_period_end(event, zone)))
+    except (OSError, ValueError, conf.Unusable) as error:
+        print(f"ledger: cannot record the Alerts page state: {error}", file=sys.stderr)
 
 
 def record_limit_event(state: LedgerEvidence, settings: SpendingSettings, period: str, key: str,

@@ -5705,7 +5705,7 @@ def _account_board_rows(row: StatusRow, reading: StatusReading, *, account_confi
     known = not isinstance(weekly, (StatusUnavailable, WeeklyNotReadSince))
     tone: BoardTone = weekly_left_tone(weekly) if known else "default"
     left = f"{round(weekly)}%" if known else "—"
-    reset = (compact_account_time(row.resets_at, reading.zone, reading.checked_at)
+    reset = (compact_account_time(next_moves.reset_minute(row.resets_at), reading.zone, reading.checked_at)
              if isinstance(row.resets_at, datetime) else "")
     balance = ("" if isinstance(row.credits, StatusUnavailable) else "unlimited" if row.credits == "unlimited"
                else f"{row.credits:,.0f}")
