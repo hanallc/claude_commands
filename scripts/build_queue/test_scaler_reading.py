@@ -219,7 +219,7 @@ class ScalerChildTests(unittest.TestCase):
     def test_an_aws_reading_stuck_in_the_pipe_read_does_not_block_the_service_close(self) -> None:
         from scripts.build_queue.admission_test_support import AdmissionFixture
 
-        child = ScalerChild(__name__)
+        child = ScalerChild(__name__, answer_limit=lambda: ANSWER_LIMIT_SECONDS)
         failures: list[ScalerReadingFailed] = []
 
         def read_stuck() -> None:
