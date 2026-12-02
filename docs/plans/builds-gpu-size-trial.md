@@ -114,7 +114,7 @@ The folder must not exist.
 The user runs these commands:
 
 ```sh
-python3 scripts/aws_target/deploy.py up --workload merge-gates --approve-resources
+python3 scripts/aws_target/deploy.py up --workload gates --approve-resources
 python3 scripts/aws_target/deploy.py gpu-size-trial run --trial-folder DIR --approve-resources
 ```
 
