@@ -726,7 +726,7 @@ send._bound_relay(message, 2, [], {}, attempt)
             fake = base / "fake-claude"
             message = fixture_bound_message("uds:/fixture", "copy-sender", "Copy", "body")
             payload = stream(INIT, call(send.agent_text(message, via_relay=True)), answer(OK))
-            _ = fake.write_text(f"#!{sys.executable}\nprint({payload!r}, end='')\n")
+            _ = fake.write_text(f"#!/bin/sh\nprintf '%s' {shlex.quote(payload)}\n")
             fake.chmod(0o755)
             with (mock.patch.dict(os.environ, {
                     "HOME": str(home), "PYTHONPATH": str(other), "RELAY_IMPORT_RECORD": str(record),
@@ -7539,6 +7539,36 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             command = cast(list[str], run.call_args.args[0])
             self.assertEqual(command[command.index("--priority") + 1], "1")
             self.assertEqual(command[command.index("--due") + 1], due)
+
+    def test_gpu_template_follows_the_alert_switch(self) -> None:
+        config = self.root / "config/alerts.conf"
+        gpu = ["--from", "gpu", "--need", "decision", "--text-id", "nixos.gpu_stopped",
+               "--value", "xid=79", "--value", "meaning=GPU has fallen off the bus", "--value", "time=02:17 EDT"]
+        disk = ["--text-id", "nixos.disk_low", "--value", "free=149", "--value", "shortfall=1"]
+        for state, arguments, delivered in (("off", gpu, False), ("off", disk, True),
+                                            ("on", gpu, True), ("unreadable", gpu, True)):
+            if state == "unreadable":
+                config.unlink()
+                config.mkdir()
+            else:
+                _ = write_config_fixture(config, "off=6 7\n" if state == "off" else "off=6\n")
+            commands: list[list[str]] = []
+
+            def channel(command: list[str], _stdin: str, _timeout: float) -> tuple[int, str, str]:
+                commands.append(command)
+                return 0, "pushover: sent\n", ""
+
+            with (self.subTest(state=state, arguments=arguments), mock.patch.object(send, "run", new=channel),
+                  redirect_stdout(io.StringIO()) as output):
+                self.assertEqual(send.main(["--here", "--to", "user", *arguments]), 0)
+                line, = output.getvalue().splitlines()
+                if delivered:
+                    command, = commands
+                    self.assertEqual(command[command.index("--text-id") + 1], arguments[arguments.index("--text-id") + 1])
+                    self.assertTrue(line.startswith("SENT: "))
+                else:
+                    self.assertEqual(commands, [])
+                    self.assertRegex(line, r"(?i)\b(?:GPU stopped|alert 7)\b")
 
     def test_decision_priority_one_without_a_due_time_reaches_the_channel_as_normal(self) -> None:
         options = local_options(["--to", "user", "--from", "test", "--summary", "Choose retry",

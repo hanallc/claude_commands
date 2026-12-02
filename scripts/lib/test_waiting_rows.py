@@ -1,6 +1,7 @@
 """A checkout moves to a new main and keeps each live setting row that main does not have yet."""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import chdir, redirect_stderr
 import fcntl
 import io
@@ -13,6 +14,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+from threading import Event
 from typing import cast, override
 import unittest
 from unittest import mock
@@ -250,40 +252,6 @@ class WaitingRowsTests(unittest.TestCase):
                              ["main: amount=3 has a newer live value; no commit", "main: origin has it", "mac: pulled"])
         self.assertEqual(self.output("rev-parse", "HEAD").strip(), target)
         self.assertEqual((self.checkout / "config/example.conf").read_text(), SETTINGS.replace("amount=2", "amount=4"))
-
-    def test_an_old_gate_save_uses_the_current_file_and_order(self) -> None:
-        config = self.checkout / "config"
-        gate = config / "gate.conf"
-        legacy_gate = config / "merge_gate.conf"
-        original = "gate_time_limit_factor=2\nother=4\n"
-        _ = gate.write_text(original)
-        legacy_gate.symlink_to("gate.conf")
-        orders = self.checkout / waiting_rows.ORDER_PATH
-        journal = waiting_rows.journal_path()
-        journal.parent.mkdir(parents=True, exist_ok=True)
-        for published_order, expected in ((2, "3"), (5, "2")):
-            with self.subTest(published_order=published_order):
-                _ = gate.write_text(original)
-                _ = orders.write_text(json.dumps({"gate": {"gate_time_limit_factor": published_order}}))
-                self.run_git(self.checkout, "add", "config/gate.conf", "config/merge_gate.conf", waiting_rows.ORDER_PATH)
-                self.run_git(self.checkout, "commit", "-qm", f"Published order {published_order}")
-                _ = journal.write_text(json.dumps({
-                    "last_order": 3,
-                    "register": {"merge_gate": {"GATE_TIME_LIMIT_FACTOR": {"order": 3, "value": "3"}}},
-                    "changes": [{"stem": "merge_gate", "key": "GATE_TIME_LIMIT_FACTOR", "value": "3",
-                                 "message": "tune(gate): Save time limit", "save_order": 3}],
-                }))
-                legacy_gate.unlink()
-                _ = legacy_gate.write_text(original.replace("gate_time_limit_factor=2", "GATE_TIME_LIMIT_FACTOR=3 # local note"))
-                waiting_rows.restore_live(self.checkout)
-                self.assertTrue(legacy_gate.is_symlink())
-                self.assertEqual(legacy_gate.readlink(), Path("gate.conf"))
-                self.assertEqual(gate.read_text(), original.replace("factor=2", f"factor={expected} # local note"))
-                with waiting_rows.locked_journal(journal) as pending:
-                    self.assertEqual(pending.order("gate", "gate_time_limit_factor"), max(3, published_order))
-                    self.assertEqual(pending.changes[0].stem, "gate")
-                    self.assertEqual(pending.changes[0].key, "gate_time_limit_factor")
-                    self.assertNotIn("merge_gate", pending.accepted)
 
     def test_publication_recovers_the_legacy_row_appended_during_the_rename(self) -> None:
         relative = "config/example.conf"
@@ -574,6 +542,31 @@ class WaitingRowsTests(unittest.TestCase):
         self.assertEqual((self.checkout / path).read_text(), STATUSLINE)
         with waiting_rows.locked_journal(waiting_rows.journal_path()) as journal:
             self.assertEqual(journal.accepted["statusline"][key], waiting_rows.AcceptedOrder(2))
+
+    def test_a_checkout_move_waits_for_a_placement_reader(self) -> None:
+        relative = "config/example.conf"
+        target = self.peer_change(relative, "amount=2", "amount=3")
+        head = self.output("rev-parse", "HEAD").strip()
+        lock_path = waiting_rows.journal_path().with_name("checkout-move.lock")
+        lock_path.parent.mkdir(parents=True)
+        started = Event()
+
+        def move() -> None:
+            started.set()
+            waiting_rows.move_to(self.checkout, target, fast_forward=True)
+
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            with lock_path.open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_SH)
+                result = worker.submit(move)
+                self.assertTrue(started.wait(timeout=TEST_HANG_GUARD_SECS))
+                with self.assertRaises(TimeoutError):
+                    result.result(timeout=1)
+                self.assertEqual(self.output("rev-parse", "HEAD").strip(), head)
+                self.assertEqual((self.checkout / relative).read_text(), SETTINGS)
+            result.result(timeout=TEST_HANG_GUARD_SECS)
+        self.assertEqual(self.output("rev-parse", "HEAD").strip(), target)
+        self.assertEqual((self.checkout / relative).read_text(), SETTINGS.replace("amount=2", "amount=3"))
 
     def test_a_failed_ref_update_leaves_the_move_ready_to_retry(self) -> None:
         path = self.checkout / "config/example.conf"

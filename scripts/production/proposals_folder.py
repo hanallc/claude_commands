@@ -6,7 +6,7 @@ from pathlib import Path
 
 
 from scripts.agents.remote import local_machine
-from scripts.production import record_store, staff, unit_lookup
+from scripts.production import proposal_issue, record_store, staff, unit_lookup
 from scripts.production import showrunner_tree
 from scripts.production.issues import ALL_FIELDS, Issue
 # Callers such as rename read the tag here.
@@ -44,9 +44,9 @@ def scope_docs(doc: Path, below: bool = False, *,
     return owner_docs(doc, record=record) if below else [doc]
 
 
-def owners(doc: Path, below: bool = False) -> frozenset[str]:
+def owners(doc: Path, below: bool = False, *, record: staff.StaffSnapshot | None = None) -> frozenset[str]:
     """Read the fixed ids of each production and its units."""
-    record = staff.snapshot()
+    record = staff.snapshot() if record is None else record
     identities: set[str] = set()
     for production in scope_docs(doc, below, record=record):
         owner = unit_lookup.doc_owner(production, record)
@@ -55,16 +55,12 @@ def owners(doc: Path, below: bool = False) -> frozenset[str]:
     return frozenset(identities)
 
 
-def proposer(issue: Issue) -> str:
-    """Read the proposer's fixed staff id."""
-    return issue.value("proposed_by")
-
-
 def proposal_issues(doc: Path, *, sources: list[Path] | None = None,
-                    select: Callable[[Issue], bool] | None = None, keys: frozenset[str] = ALL_FIELDS) -> list[Issue]:
+                    select: Callable[[Issue], bool] | None = None, keys: frozenset[str] = ALL_FIELDS,
+                    record: staff.StaffSnapshot | None = None) -> list[Issue]:
     """Read open proposals, including records in former folders."""
     try:
-        row = staff.snapshot().by_doc(local_machine(), doc.resolve())
+        row = (staff.snapshot() if record is None else record).by_doc(local_machine(), doc.resolve())
     except (staff.StaffUnreadable, staff.StaffRefused, OSError):
         if sources is not None:
             raise
@@ -90,5 +86,9 @@ def proposal_issues(doc: Path, *, sources: list[Path] | None = None,
 def open_proposals(doc: Path, *, sources: list[Path] | None = None) -> list[Issue]:
     """The open proposal issues in the production's folder that are its own. Staff is read only when issues exist."""
     found = proposal_issues(doc, sources=sources)
-    names = owners(doc) if found else frozenset[str]()
-    return [issue for issue in found if issue.value("production_id") or proposer(issue) in names]
+    if not found:
+        return []
+    record = staff.snapshot()
+    names = owners(doc, record=record)
+    return [issue for issue in found
+            if issue.value("production_id") or proposal_issue.proposal_proposer(issue, record) in names]

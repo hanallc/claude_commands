@@ -16,6 +16,7 @@ import subprocess
 import sys
 import threading
 from typing import cast, final, override
+import unittest
 from unittest import mock
 
 from scripts.build_queue import execution_identity
@@ -189,7 +190,7 @@ class HanaPlacementTests(CostFixture):
                     ('cargo', 'check'), self.assignment.session, 'source', selection=Pinned('fixture'))
                 self.assertIsInstance(constraints.candidates[0].eligibility, placement.FixedExclusion)
                 self.assertEqual(constraints.candidates[0].eligibility, placement.FixedExclusion('command'))
-                self.assertIsInstance(placement.retry_decision(constraints.candidates[0].destination, 'command', 0), placement.DoNotRetry)
+                self.assertIsInstance(placement.retry_decision(constraints.candidates[0].destination, 'command', 0, 180), placement.DoNotRetry)
 
     def test_claim_waits_for_a_controller_tick(self) -> None:
         entered, release = threading.Event(), threading.Event()
@@ -955,3 +956,7 @@ class HanaGpuPlacementTests(CostFixture):
         self.assertEqual((status, stdout), (100, 'output\n'))
         self.assertEqual(stderr, 'diagnostics\nHana GPU queue report failed: fixture queue outage\n')
         self.assertEqual(report.outcome, placement.AttemptCompleted(100))
+
+
+if __name__ == '__main__':
+    _ = unittest.main()

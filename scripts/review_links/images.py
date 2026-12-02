@@ -42,6 +42,7 @@ ANSWERS = {"approved": image_store.APPROVED_ANSWER, "feedback": "your image is n
 # A page loaded before the answer buttons existed can still post delete.
 ACTIONS = frozenset(("delete", "question", "retry", *ANSWERS))
 ANSWER_PREFIX = image_store.ANSWER_PREFIX
+NEW_PICTURE_REQUEST = "Show the user a new picture unless the feedback asks you to skip it."
 
 
 NO_OPEN_QUESTIONS: Mapping[str, QuestionSendState] = MappingProxyType({})
@@ -660,7 +661,7 @@ def render(status: change_page.DeliveryStatus, *, held_bodies: Callable[[], tupl
     content = (STYLE + page_frame.title("Mockups", "images", SCRIPT_VERSION)
                + page_frame.action_failure("image-action-failure")
                + f'<p hidden data-image-waiting role="status">{waiting_text}</p>'
-               + '<div data-image-layout><nav data-image-groups aria-label="Image groups"></nav>'
+               + '<div data-image-layout><nav data-image-groups data-page-top-offset aria-label="Image groups"></nav>'
                + f'<div><div data-images data-refresh-seconds="{refresh_seconds}"'
                + f' data-handled-answers="{" ".join(handled)}"'
                + f' {card_motion.attributes()} data-request-timeout-seconds="{request_timeout}"'
@@ -768,7 +769,7 @@ def answer_question(root: Path, identity: str, question_id: str, text: str) -> N
 
 
 def answer_message(record: image_store.ImageRecord, answer: str, feedback: str) -> str:
-    """Name the answer, then the feedback when the user wrote some, the image, and the delete command."""
+    """Build the answer for a current picture."""
     origin = f"http://{review_link.link_host()}:{conf.read('review_links').whole('server_port')}"
     return "\n".join((
         ANSWER_PREFIX + ANSWERS[answer],
@@ -776,6 +777,7 @@ def answer_message(record: image_store.ImageRecord, answer: str, feedback: str) 
         *(f"{label or 'Image'}: {origin}{image_path(record, file)}" for label, file in shown_files(record)),
         f"Title: {record['title']}", *image_store.look_for_message_lines(record), f"For: {record['subject']}",
         *((f"List item: {record['list_item']}",) if "list_item" in record else ()),
+        *((NEW_PICTURE_REQUEST,) if answer == "feedback" else ()),
         "After you act on it, delete the image: "
         + f"~/.claude/scripts/lib/py ~/.claude/scripts/review_links/images.py delete --id {record['id']}"))
 
@@ -844,6 +846,8 @@ def _picture_answer(directory: Path, identity: str, answer: str, feedback: str, 
                 message += "\nFeedback: " + feedback
             if "list_item" in saved:
                 message += "\nList item: " + saved["list_item"]
+            if answer == "feedback":
+                message += "\n" + NEW_PICTURE_REQUEST
         else:
             # Keep the original question round when a request started before the store moved.
             legacy = folder / (".review-link-feedback-" + key.removeprefix("review:"))

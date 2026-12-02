@@ -28,7 +28,8 @@ from zoneinfo import ZoneInfo
 from scripts.aws_target.daily_limit import (COUNTED_IN_DAILY_LIMIT, OUTSIDE_DAILY_LIMIT, CountedInDailyLimit, DailyLimitScope,
                                              OutsideDailyLimit, daily_limit_scope)
 from scripts.lib.atomic_file import sync_folder, write_text_atomic
-from scripts.lib import conf, user_zone
+from scripts.lib import conf, machines, user_zone
+from scripts.alerts import active, switch
 from scripts.aws_target import hana_result, remote
 from scripts.message import send_result, session_send
 from scripts.aws_target.config import (
@@ -40,6 +41,7 @@ SpendingPurpose = Literal["deployment", "start", "admission"]
 ChargeKind = Literal["instance", "fixed", "explorer", "reconciliation"]
 
 LEDGER_VERSION = 2
+LAUNCH_JOURNAL_LOCK = "cloud-gate-launches.lock"
 
 
 @dataclass(frozen=True)
@@ -760,12 +762,6 @@ class ChargeReadError(ValueError):
         self.query_usd: Decimal = query_usd
 
 
-class AfterFailedRead(Enum):
-    """What a charge refresh does when the last Cost Explorer read failed."""
-    REUSE_LAST_GOOD = 'reuse last good'
-    READ_AGAIN = 'read again'
-
-
 class InvalidChargeFilePolicy(Enum):
     SKIP = 'skip'
     REJECT = 'reject'
@@ -1034,6 +1030,10 @@ class LedgerUnavailable(ValueError):
 
 class SpendingInputsChanged(LedgerUnavailable):
     """A cost file changed while the spending check read it, so a new read gives the answer."""
+
+
+class _GateLaunchJournalGrew(SpendingInputsChanged):
+    """The launch journal grew during the ranking read."""
 
 
 class LedgerLockBusy(LedgerUnavailable):
@@ -1883,8 +1883,16 @@ def _sent_settled_changes(record: dict[str, object]) -> set[Decimal]:
     return {conf.decimal(text(row, 'actual_usd')) for row in rows(record, 'settled_change_notices_sent')}
 
 
+# The Cost read limit, Settled cost changed and Cost read failed rows on the Alerts page (scripts/alerts/registry.py).
+COST_READS_ALERT = 25
+SETTLED_CHANGE_ALERT = 26
+COST_READ_FAILED_ALERT = 68
+
+
 def send_settled_changes(settings: SpendingSettings, changes: Sequence[_UnsentSettledChange]) -> bool:
-    """Send one keyed notice for the current changes."""
+    """Send one keyed notice for the current changes. A switched-off alert counts as sent."""
+    if not switch.allowed(SETTLED_CHANGE_ALERT):
+        return True
     identities = tuple((notice.day, notice.change.newest_usd.as_integer_ratio()) for notice in changes)
     key = 'aws-settled-changes:' + sha256(repr(identities).encode()).hexdigest()
     repeat_minutes = (datetime.max - datetime.min) // timedelta(minutes=1) + 1
@@ -1902,6 +1910,8 @@ def send_settled_changes(settings: SpendingSettings, changes: Sequence[_UnsentSe
 def send_read_limit_notice(settings: SpendingSettings, now: int, reads: int,
                            last_good: ChargeRead | MeasurementUnavailable) -> bool:
     """Send the notice of the read that reaches the daily limit; the key keeps it to one for each UTC day."""
+    if not switch.allowed(COST_READS_ALERT):
+        return True
     day = datetime.fromtimestamp(now, ZoneInfo('UTC')).date().isoformat()
     message = (f'AWS paid calls: get-cost-and-usage made {reads} calls today (UTC), at the limit of '
                f'{settings.cost_explorer_daily_limit}. Later calls today are refused')
@@ -1915,9 +1925,13 @@ def send_read_limit_notice(settings: SpendingSettings, now: int, reads: int,
 
 def send_read_failure_notice(settings: SpendingSettings, failed_at: int, error: str,
                              last_good: ChargeRead | MeasurementUnavailable) -> bool:
-    """Send the notice of the failed read that starts a failure streak; a good read ends the streak (List 947)."""
+    """Send the notice of the failed read that starts a failure streak; a good read ends the streak (List 947).
+
+    A switched-off alert counts as sent."""
     from scripts.aws_target.admin_secrets import redact
 
+    if not switch.allowed(COST_READ_FAILED_ALERT):
+        return True
     zone = user_zone.user_zone()
     reason = ' '.join(redact(error).split()).rstrip('.') or 'no error text'
     message = f'AWS costs cannot be read since {datetime.fromtimestamp(failed_at, zone):%H:%M %Z}: {reason}.'
@@ -1992,10 +2006,14 @@ def spend_group(usage_type: str) -> str:
     return 'other'
 
 
+def _cost_explorer_request_usage(usage_type: str) -> bool:
+    return usage_type.rsplit('-', 1)[-1] == 'APIRequest'
+
+
 def _run_related_usage(usage_type: str) -> bool:
     usage = usage_type.lower()
     return spend_group(usage_type) == 'data transfer' or any(marker in usage for marker in (
-        'spotusage:', 'boxusage:', 'publicipv4:inuseaddress', 'requests-tier', 'costexplorer-apirequest',
+        'spotusage:', 'boxusage:', 'publicipv4:inuseaddress', 'requests-tier',
     ))
 
 
@@ -2003,8 +2021,11 @@ def _carried_bill_groups(bill: ChargeRead, *, idle: bool) -> tuple[SpendGroupCos
     """Carry saved usage amounts and retain unknown usage."""
     groups: dict[str, Decimal] = dict.fromkeys(SPEND_GROUPS, Decimal(0))
     for row in bill.usage_types:
-        if 'SpotUsage:' not in row.usage_type and not (idle and _run_related_usage(row.usage_type)):
-            groups[spend_group(row.usage_type)] += row.usd
+        usage_type = row.usage_type
+        if 'SpotUsage:' in usage_type or _cost_explorer_request_usage(usage_type):
+            continue
+        if not idle or not _run_related_usage(usage_type):
+            groups[spend_group(usage_type)] += row.usd
     groups['other'] += bill.actual_usd - sum((row.usd for row in bill.usage_types), Decimal(0))
     return tuple(SpendGroupCost(group, usd) for group, usd in groups.items())
 
@@ -2637,17 +2658,53 @@ def _accrued_days(cost: Decimal, accrual: _GuardAccrual, estimates: CostEstimate
     return tuple(days)
 
 
+# The Spending limit row on the Alerts page (scripts/alerts/registry.py).
+SPENDING_ALERT = 21
+
+
 def send_limit_event(event: LimitEvent) -> bool:
     """Use the existing message interface after persisting the event identity."""
     # Keep the key active across every date that the message interface can represent.
     repeat_minutes = (datetime.max - datetime.min) // timedelta(minutes=1) + 1
     _, _, period_key = event.event_id.partition(":")
+    notice = (f"The AWS spending guard refused new work. The {event.period} limit for {period_key} applies. "
+              + f"Drain the target. Estimate ${event.estimate_usd}. Limit ${event.limit_usd}.")
+    if not switch.allowed(SPENDING_ALERT):
+        record_limit_alert(event, notice)
+        return True
     result = subprocess.run(session_send.send_argv("--to", event.recipient, "--from", "aws-spending-guard",
                              "--key", f"aws-limit:{event.event_id}", "--repeat-minutes", str(repeat_minutes), "--text",
-                             f"The AWS spending guard refused new work. The {event.period} limit for {period_key} applies. "
-                             + f"Drain the target. Estimate ${event.estimate_usd}. Limit ${event.limit_usd}."),
-                            capture_output=True, text=True, timeout=event.timeout_s, check=False)
-    return send_result.delivered_or_kept(result.returncode, result.stdout, accept_skipped=True)
+                             notice), capture_output=True, text=True, timeout=event.timeout_s, check=False)
+    delivered = send_result.delivered_or_kept(result.returncode, result.stdout, accept_skipped=True)
+    if delivered:
+        record_limit_alert(event, notice)
+    return delivered
+
+
+def limit_period_end(event: LimitEvent, zone: ZoneInfo) -> int:
+    """The end of the day or month that the limit event names, in the accounting zone."""
+    period, _, key = event.event_id.partition(":")
+    if period == "daily":
+        return period_bounds(date.fromisoformat(key), zone)[1]
+    year, month = (int(part) for part in key.split("-"))
+    return int(datetime(year + month // 12, month % 12 + 1, 1, tzinfo=zone).timestamp())
+
+
+def record_limit_alert(event: LimitEvent, notice: str) -> None:
+    """Show the spending limit as active on the Alerts page until its period ends."""
+    try:
+        zone = ZoneInfo(conf.read("aws_target").text("accounting_zone"))
+        linux_alias = next((workstation.alias for workstation in machines.workstations()
+                            if workstation.platform == "linux"), None)
+        if linux_alias is None:
+            raise ValueError("machines.conf has no Linux workstation")
+        active.record(SPENDING_ALERT, active.ActiveAlert(
+            happened=f"AWS spend reached the {event.period} limit: ${event.estimate_usd} of ${event.limit_usd}.",
+            since=event.at, action=f"New AWS work drains to {linux_alias}. Runs on AWS finish.", notice=notice,
+            sent_to=event.recipient, clears=f"The {event.period} period ends, or nate raises the limit.",
+            until=limit_period_end(event, zone)))
+    except (OSError, ValueError, conf.Unusable) as error:
+        print(f"ledger: cannot record the Alerts page state: {error}", file=sys.stderr)
 
 
 def record_limit_event(state: LedgerEvidence, settings: SpendingSettings, period: str, key: str,
@@ -3343,12 +3400,42 @@ class CostLedger:
         state.charge_refresh_at = max(state.charge_refresh_at, reading.at)
         self._save(state)
 
-    def refresh_charges(self, settings_path: Path, now: int, fetch: Callable[[int, int], Sequence[ChargeRead]], *,
-                        after_failure: AfterFailedRead = AfterFailedRead.REUSE_LAST_GOOD) -> ChargeRead | MeasurementUnavailable:
+    def _recover_saved_bills(self, state: LedgerEvidence,
+                             settings: SpendingSettings) -> tuple[ChargeRead | MeasurementUnavailable, bool]:
+        """Reconcile each day of the last query from its saved file; name the last good bill and if all days are saved."""
+        newest = max((self.directory / 'charges').glob('*.json'), default=None)
+        if newest is None:
+            return MeasurementUnavailable('No account bill was read'), False
+        previous = read_charge(newest)
+        if not previous.account_bill:
+            return MeasurementUnavailable('No account bill was read'), False
+        complete = True
+        for offset in range(settings.cost_explorer_lookback_days):
+            saved_day = date.fromisoformat(previous.day) - timedelta(days=offset)
+            path = self.directory / 'charges' / f'{saved_day.isoformat()}.json'
+            if path.exists():
+                reading = read_charge(path)
+                if reading.account_bill and reading.at == previous.at:
+                    self._reconcile_charge(state, reading)
+                else:
+                    complete = False
+            else:
+                complete = False
+        return previous, complete
+
+    def saved_charges(self, settings_path: Path) -> ChargeRead | MeasurementUnavailable:
+        """Reconcile the saved bills and make no paid read; only the hourly refresh reads Cost Explorer."""
+        settings = read_settings(conf.read(settings_path))
+        with self._locked() as state:
+            last_good, _complete = self._recover_saved_bills(state, settings)
+        return last_good
+
+    def refresh_charges(self, settings_path: Path, now: int,
+                        fetch: Callable[[int, int], Sequence[ChargeRead]]) -> ChargeRead | MeasurementUnavailable:
         """Refresh recent account bills through the shared schedule and recovery lock.
 
-        A failed read is saved with its fee. A REUSE_LAST_GOOD caller (a gate start) then gets the last good bill
-        and makes no paid read until a read succeeds. A READ_AGAIN caller (the account refresh) gets the error.
+        Only the hourly account refresh calls this. A failed read is saved with its fee, and the caller gets the error,
+        so a refused key still stops every later call. The saved bills stay the last good bill.
         """
         configuration = conf.read(settings_path)
         settings = read_settings(configuration)
@@ -3357,33 +3444,14 @@ class CostLedger:
         lookback_day = (day - timedelta(days=settings.cost_explorer_lookback_days - 1)).isoformat()
         start -= (settings.cost_explorer_watch_days - 1) * 86400
         with self._locked() as state:
-            newest = max((self.directory / 'charges').glob('*.json'), default=None)
-            last_good: ChargeRead | MeasurementUnavailable = MeasurementUnavailable('No account bill was read')
-            if newest is not None:
-                previous = read_charge(newest)
-                if previous.account_bill:
-                    last_good = previous
-                    # Recover every day from the last query before applying its schedule.
-                    complete = True
-                    for offset in range(settings.cost_explorer_lookback_days):
-                        saved_day = date.fromisoformat(previous.day) - timedelta(days=offset)
-                        path = self.directory / 'charges' / f'{saved_day.isoformat()}.json'
-                        if path.exists():
-                            reading = read_charge(path)
-                            if reading.account_bill and reading.at == previous.at:
-                                self._reconcile_charge(state, reading)
-                            else:
-                                complete = False
-                        else:
-                            complete = False
-                    if complete and now < previous.at + settings.cost_explorer_interval_seconds:
-                        return previous
-            failed_at = max((row.at for row in state.charge_read_failures), default=0)
-            if after_failure is AfterFailedRead.REUSE_LAST_GOOD and failed_at > state.charge_refresh_at:
+            # Recover every day from the last query before applying its schedule.
+            last_good, complete = self._recover_saved_bills(state, settings)
+            if complete and isinstance(last_good, ChargeRead) and now < last_good.at + settings.cost_explorer_interval_seconds:
                 return last_good
             if not self._count_read(state, settings, now, last_good):
                 return last_good
             # A failure after the last good read continues its streak, which already sent its notice.
+            failed_at = max((row.at for row in state.charge_read_failures), default=0)
             streak_open = failed_at > state.charge_refresh_at
             try:
                 readings = fetch(start, end)
@@ -3394,11 +3462,8 @@ class CostLedger:
                 self._save(state)
                 if not streak_open and not send_read_failure_notice(settings, now, reason, last_good):
                     print('aws_target: the Cost Explorer read failure notice is not sent', file=sys.stderr)
-                if after_failure is AfterFailedRead.READ_AGAIN:
-                    # The account refresh reports the error itself, so a refused key still stops every later call.
-                    raise
-                print(f'aws_target: Cost Explorer read failed: {error!r}', file=sys.stderr)
-                return last_good
+                # The account refresh reports the error itself, so a refused key still stops every later call.
+                raise
             estimate_state = replace(state)
             saved_recent = [self._save_account_charge(estimate_state, settings, now, reading)
                             for reading in readings if reading.day >= lookback_day]
@@ -3845,6 +3910,10 @@ class GateLaunchHistory:
         ordered = sorted(self._by_time[first:end], key=lambda entry: entry[1])
         return [(at, self.records[position]) for at, position in ordered]
 
+    def span(self, since: float, before: float) -> tuple[int, int]:
+        """Return the time index bounds of the rows timed in [since, before). Equal bounds mean the same rows."""
+        return bisect_left(self._by_time, (since, -1)), bisect_left(self._by_time, (before, -1))
+
     def with_appended_rows(self, rows: tuple[dict[str, object], ...]) -> GateLaunchHistory:
         """Index the new rows and keep the original snapshot available."""
         indexed = _launch_index(rows, self.index)
@@ -3947,6 +4016,17 @@ class GateSpendingReader:
         saved = self._read_launch_history()
         return saved.value if isinstance(saved, _SpendingFileRead) else _EMPTY_GATE_HISTORY
 
+    def read_ranking_launch_history(self, expires: int, clock: Callable[[], float]) -> GateLaunchHistory:
+        """Read the journal again after growth until the gate request expires."""
+        while True:
+            try:
+                saved = self._read_launch_history(for_ranking=True)
+            except _GateLaunchJournalGrew:
+                if clock() >= expires:
+                    raise
+            else:
+                return saved.value if isinstance(saved, _SpendingFileRead) else _EMPTY_GATE_HISTORY
+
     def startup_launches(self, since: float, through: float) -> Iterator[tuple[float, Mapping[str, object]]]:
         """Read startup samples in newest-first journal order."""
         try:
@@ -3962,7 +4042,7 @@ class GateSpendingReader:
             yield from reversed(saved.value.window(since, through))
 
     def _read_launch_history(
-        self, *, keep_snapshot_on_append: bool = False,
+        self, *, keep_snapshot_on_append: bool = False, for_ranking: bool = False,
     ) -> _SpendingFileRead[GateLaunchHistory] | _SpendingFileMissing:
         path = self._book.launch_history_path.absolute()
         versions = _gate_launch_cache.versions
@@ -3984,10 +4064,20 @@ class GateSpendingReader:
                     _ = stream.seek(0)
             content = stream.read()
             after = _SpendingFileVersion.from_stat(os.fstat(stream.fileno()))
+            changed = f'{path.name} changed during the spending check'
+            if for_ranking:
+                current_path = _spending_file_version(path)
+                if current_path != after:
+                    if isinstance(current_path, _SpendingFileMissing) or not current_path.grew_from(after):
+                        raise SpendingInputsChanged(changed)
+                    after = current_path
             if len(content) != version.size - start or after != version:
-                if keep_snapshot_on_append and saved is not None and start > 0 and after.grew_from(version):
-                    return saved.history
-                raise SpendingInputsChanged(f'{path.name} changed during the spending check')
+                if after.grew_from(version):
+                    if keep_snapshot_on_append and saved is not None and start > 0:
+                        return saved.history
+                    if for_ranking:
+                        raise _GateLaunchJournalGrew(changed)
+                raise SpendingInputsChanged(changed)
         current = _SpendingFileRead(version, prior.with_appended_rows(tuple(_ordinary_launch_rows(content.decode()))))
         if saved is None and len(versions) == 4:
             del versions[next(iter(versions))]

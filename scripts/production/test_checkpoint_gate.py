@@ -113,7 +113,7 @@ class CheckpointGateTests(unittest.TestCase):
                 assert probe is not None
                 self.assertEqual(command_daily_limit(probe), scope)
 
-    def test_merge_gate_uses_the_committed_copy_for_the_initial_run_and_flake_retry(self) -> None:
+    def test_gate_uses_the_committed_copy_for_the_initial_run_and_flake_retry(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             folder = Path(temporary).resolve()
             production = ProductionDocument(folder / "production.md", "fixture", "merge", folder,

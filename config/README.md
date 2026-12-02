@@ -232,13 +232,11 @@ Both callers read the value when they use it.
 
 ## gate.conf
 
-`merge_gate.conf` links to `gate.conf`.
-
 `nightly_result_push=on` sends the nightly result or the reason that the checks did not run.
 `off` disables both pushes. The user can remove this push later.
 `nightly_result_modules=8` limits the failed test modules named in a result push.
 Both values are read at use. The module limit must be a whole number of at least one.
-`memory_stop_reruns=1` sets the reruns alone after a module exceeds `merge_gate_governor_gib` from `build_admission.conf`.
+`memory_stop_reruns=1` sets the reruns alone after a module exceeds `gate_memory_limit_gib` from `build_admission.conf`.
 The gate reads the retry count at use. It must be a whole number of at least zero.
 Each memory stop sends sdlc the module, peak, limit, gate, and next action.
 An exhausted retry count fails the gate. A failed message does not change the result.
@@ -543,7 +541,7 @@ natedev counts its paid S3 requests in each UTC day; `python3 -m scripts.aws_tar
 The S3 count has no limit and no notice yet, and it does not count the S3 writes of the box.
 `cost_explorer_change_recipient=bob` names the session that receives notices of changes to settled amounts.
 
-Both the controller and the gate worker use one Cost Explorer reader.
+Only the hourly account refresh reads Cost Explorer. A gate start and a trial use the saved bills and make no paid read.
 It requests daily `UnblendedCost` and `UsageQuantity` for the account, grouped by `USAGE_TYPE`, and reads every page.
 It excludes `Credit` and `Refund` records, so the amounts show usage before credits.
 It uses no tag filter and needs no tag activation or deployment change.

@@ -95,17 +95,13 @@ def registered_worktree(folder: Path) -> bool:
         return False
 
 
-def _git_environment() -> dict[str, str]:
-    """Keep caller overrides from choosing git's repository or object store."""
-    return {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
-
-
 def _envrc_matches_commit(envrc: Path, git_directory: Path, commit: str) -> bool:
     """Compare the file bytes with one commit in the proven repository."""
     import subprocess
+    from scripts.buildlog.repository import checkout_git_environment
 
     timeout = _settings().number("command_timeout_seconds")
-    environment = _git_environment()
+    environment = checkout_git_environment()
     command = ["git", "--git-dir", str(git_directory)]
     expected = subprocess.run(
         [*command, "rev-parse", "--verify", "--end-of-options", f"{commit}:.envrc"],

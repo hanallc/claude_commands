@@ -111,7 +111,9 @@ class ImagesFixture(unittest.TestCase):
         keeper = self.configure_list()
         producer = fixture_member("producer", name="shot-producer")
         item = the_list.add(keeper.id, "Check the picture", owner=keeper.id, source="nate",
-                            changes={"producer": producer.id, "state": the_list.ItemState.NEEDS_ME})
+                            changes={"producer": producer.id, "state": the_list.ItemState.WORKING,
+                                     "marks": frozenset({the_list.ItemMark.NEEDS_ME}),
+                                     "needs_me_sentence": "Check the picture."})
         return keeper, producer, item
 
     def run_firefox(self, handler: type[BaseHTTPRequestHandler], complete: threading.Event, *, timeout: int = 45,
@@ -395,7 +397,7 @@ class ImagesTests(ImagesFixture):
         self.assertIn('data-card-fade-out-ms="365" data-card-fade-in-ms="725"', source)
         self.assertIn("prefers-reduced-motion: reduce", source)
         self.assertLess(source.index(older["id"]), source.index(newer["id"]))
-        self.assertIn('<nav data-image-groups aria-label="Image groups"></nav>', source)
+        self.assertIn('<nav data-image-groups data-page-top-offset aria-label="Image groups"></nav>', source)
         self.assertIn("last.owner === card.dataset.owner", source)
         self.assertIn("link.href = '#' + row.card.id;", source)
         self.assertIn("document.getElementById('image-' + start.get('image'))", source)
@@ -1087,7 +1089,7 @@ class ImagesTests(ImagesFixture):
         token = images.request_token(images.console_token(self.root), record["id"])
         return urlencode({"image": record["id"], "token": token, "feedback": feedback, "action": action})
 
-    def test_approved_and_feedback_send_the_answer_with_feedback_only_when_written(self) -> None:
+    def test_only_feedback_requests_a_new_picture(self) -> None:
         for action, first, feedback, lines in (
                 ("approved", "your image is approved.", "", ()),
                 ("approved", "your image is approved.", "  The counts are right. ", ("Feedback: The counts are right.",)),
@@ -1095,12 +1097,13 @@ class ImagesTests(ImagesFixture):
                  ("Feedback: The counts are wrong.",))):
             with self.subTest(action=action, feedback=feedback):
                 self.sent.clear()
+                request = ("Show the user a new picture unless the feedback asks you to skip it.",) if action == "feedback" else ()
                 record = self.register("After: the panel.")
                 self.submit(self.feedback_body(record, feedback, action))
                 self.assertEqual([message for _, _, message in self.sent], ["\n".join((
                     f"From the user (via the Mockups page): {first}", *lines,
                     f"Image: http://127.0.0.1:8765/images/{record['id']}/image.png",
-                    "Title: After: the panel.", "For: Phase console-images",
+                    "Title: After: the panel.", "For: Phase console-images", *request,
                     "After you act on it, delete the image: "
                     + f"~/.claude/scripts/lib/py ~/.claude/scripts/review_links/images.py delete --id {record['id']}"))])
                 self.assertIn("feedback_at", image_store.read_record(self.root / image_store.IMAGES_FOLDER / record["id"]))
@@ -1519,6 +1522,7 @@ sessionStorage.setItem('images.answer-drafts:' + location.pathname, JSON.stringi
             f"Image: http://127.0.0.1:8765/images/{record['id']}/image.png",
             "Title: Panel counts", "Look for:", "- Check the counts.", "- Check their order.",
             "For: Phase console-images",
+            "Show the user a new picture unless the feedback asks you to skip it.",
             "After you act on it, delete the image: "
             + f"~/.claude/scripts/lib/py ~/.claude/scripts/review_links/images.py delete --id {record['id']}")))
         folder = self.root / image_store.IMAGES_FOLDER / record["id"]
@@ -2774,6 +2778,15 @@ class ImagePairTests(ImagesFixture):
   if(groups.getBoundingClientRect().top<top.bottom+15.5){
    failures.push('The image group index stays 16 px or more below the frozen top.');
   }
+  const extra=document.createElement('div');
+  extra.style.height='40px';
+  frozen.append(extra);
+  await painted();
+  const groupStyle=getComputedStyle(groups), height=frozen.getBoundingClientRect().height;
+  if(height<=top.height || Math.abs(parseFloat(groupStyle.top)-height-16)>0.5 ||
+     Math.abs(parseFloat(groupStyle.maxHeight)-(innerHeight-32-height))>0.5){
+   failures.push('The group index uses the new header height for its position and maximum height.');
+  }
  }catch(error){failures.push(String(error));}
  await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();</script>'''
@@ -3650,7 +3663,9 @@ function refreshImages() {
         self.assertEqual([recipient for recipient, _, _ in self.sent],
                          [f"session:{self.owner.current_session}" if self.owner is not None else "",
                           f"session:{producer.current_session}"])
-        self.assertTrue(all(words in message for _, _, message in self.sent))
+        for _, _, message in self.sent:
+            self.assertIn(words, message)
+            self.assertIn("Show the user a new picture unless the feedback asks you to skip it.", message.splitlines())
 
     def test_held_linked_picture_answer_can_be_undone_or_released_once(self) -> None:
         keeper, producer, item = self.list_item()

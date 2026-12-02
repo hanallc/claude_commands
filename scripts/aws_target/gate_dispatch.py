@@ -11,7 +11,7 @@ from typing import Literal, cast
 
 from scripts.aws_target.ledger import (
     CostLedger, GateAbsent, GateLaunchPending, GateTerminated, LedgerLockBusy, LedgerLockDeadline, LedgerUnavailable,
-    gate_is_open, mapping,
+    gate_is_open, mapping, text,
 )
 from scripts.build_queue import placement, snapshot_codec
 from scripts.lib import conf
@@ -57,6 +57,34 @@ class GateDispatchBinding:
 
 
 GateDispatchSettlement = Literal["no launch", "launch ended"]
+# The worker saves one of these statuses in outcome.json when it refuses a request before launch.
+# The request or the tested tree is at fault, so the run ends.
+RUN_WORD_REFUSED = "run word refused"
+# AWS is at fault, so AWS cannot take this run, and the other machines still can.
+AWS_CLOSED = "aws closed"
+
+
+@dataclass(frozen=True)
+class NoWorkerRefusal:
+    """The worker result has no final refusal, or the result file is absent."""
+
+
+def worker_refusal(folder: Path) -> placement.AttemptCancelled | placement.PrelaunchRefused | NoWorkerRefusal:
+    """Read the worker result for a refusal that ends the run or closes AWS to the run."""
+    path = folder / 'outcome.json'
+    try:
+        outcome = mapping(cast(object, json.loads(path.read_text())))
+        status = text(outcome, 'status')
+        if status == RUN_WORD_REFUSED:
+            return placement.AttemptCancelled(text(outcome, 'reason'))
+        if status == AWS_CLOSED:
+            return placement.PrelaunchRefused(text(outcome, 'reason'), "aws_closed")
+    except FileNotFoundError:
+        return NoWorkerRefusal()
+    except (OSError, ValueError, RecursionError) as error:
+        return placement.AttemptCancelled(
+            f'The AWS worker result at {path} is unreadable: {error}. The queue gives no replacement.')
+    return NoWorkerRefusal()
 
 
 @dataclass(frozen=True)

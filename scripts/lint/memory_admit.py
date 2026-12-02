@@ -64,7 +64,6 @@ from scripts.build_queue.admission_records import (
     BetweenStepsSlot,
     CallerRun,
     CapNotRecorded,
-    CapUnavailable,
     CappedAtBudget,
     CompilerJob,
     CompilerServiceMemory,
@@ -195,7 +194,7 @@ GATE_TESTS = "tests"
 GATE_TYPES = "types"
 
 
-def merge_gate_shape(argv: Sequence[str]) -> str:
+def gate_shape(argv: Sequence[str]) -> str:
     """Separate type-check profiles from test-only profiles."""
     return GATE_TYPES if "--type-dirs" in argv else GATE_TESTS
 
@@ -676,12 +675,8 @@ def memory_room(host: HostMemory | ReadingUnavailable, runs: Sequence[RunMemory]
                   for run in runs)
     used = sum(run.use.bytes for run in runs if isinstance(run.use, AnonymousRunUse))
     kept = sum(run.bytes for run in holds)
-    unavailable = tuple(run for run in runs if isinstance(run.use, RunUseUnavailable))
-    # Reserve RAM for the measured swap-in burst while MemAvailable tracks current use.
-    cap: int | CapUnavailable = (CapUnavailable(unavailable) if unavailable
-                                 else max(0, used + ci_use + host.available - safety - agent_swap_demand))
     return MemoryRoom(host.available, safety, used, kept,
-                      host.available - safety - kept - agent_swap_demand, cap, holds, total=host.total,
+                      host.available - safety - kept - agent_swap_demand, holds, total=host.total,
                       ci_use=ci_use, agent_swap_demand=agent_swap_demand, returning_swap=returning_swap)
 
 
@@ -2172,7 +2167,8 @@ def inputs_room(inputs: QueueInputs, policy: AdmissionPolicy) -> MemoryRoom | Re
 
 def head_policy(inputs: QueueInputs, now: float, policy: AdmissionPolicy, next_start: NextStartAt) -> HeadPolicy:
     ordered = ranked_queue_waiters(inputs)
-    candidate = first_queued_waiter((row for _, row in ordered), inputs.pending_remote_starts)
+    candidate = first_queued_waiter((row for _, row in ordered if records.waiter_owner(row) not in inputs.stopped_clients),
+                                    inputs.pending_remote_starts)
     queued_head: QueuedHead | NoQueuedHead = QueuedHead(candidate.waiter) if isinstance(candidate, QueuedWaiter) else NoQueuedHead()
     safety = policy.safety_bytes
     returned_claims: set[str] = set()
@@ -2289,9 +2285,23 @@ def admission_walk(inputs: QueueInputs, ordered: list[tuple[Path, RankedWaiter]]
         within = reused and need <= held and not row.get("memory_kill_retry", False)
         remote_start_pending = owner in inputs.pending_remote_starts
         state = QueuedWaiter(row) if remote_start_pending else waiter_state(row)
-        fresh = not estimate_expired(row, now, policy)
         local_route = can_use_natedev(row)
         local = local_route and isinstance(state, QueuedWaiter)
+        wait = inputs.local_waits.get(owner)
+        # The step of a process that holds a live Hana GPU claim skips the line (List 1142).
+        if "gpu_claim" in row:
+            can_start = local and not remote_start_pending and disk_allows_start and wait is None
+            fits = readable and extra <= remaining
+            decision = AdmissionDecision("admit" if can_start else "hold",
+                extra + kept + safety, kept, safety, used, charged=used + kept, reused_slot=reused,
+                room=RoomCheck(extra, remaining, fits, basis=Fits() if fits else DoesNotFit()))
+            decisions.append(WaiterAdmission(row, decision, state))
+            if can_start:
+                memory_head_seen = True
+                remaining += held - need
+                new_started |= not reused
+            continue
+        fresh = not estimate_expired(row, now, policy)
         repository = row.get("repository_name", "")
         verify_owner = inputs.verify_slot_requests.get(owner)
         limit: records.RepositoryRunLimit | records.NoRepositoryRunLimit = records.NoRepositoryRunLimit()
@@ -2327,7 +2337,6 @@ def admission_walk(inputs: QueueInputs, ordered: list[tuple[Path, RankedWaiter]]
         room_passes = not isinstance(basis, DoesNotFit)
         spacing = (inputs.spacing.at if isinstance(inputs.spacing, NextStartAt) and not due else
                    next_start.at if new_started and now < next_start.at else 0.0)
-        wait = inputs.local_waits.get(owner)
         ready = (local and disk_allows_start and wait is None and not remote_start_pending and fresh
                  and (within or readable and clear and room_passes) and (reused or not spacing))
         gpu_step = gpu.holds(row.get("repository_name", ""), row.get("step", ""))
@@ -2384,6 +2393,9 @@ def admission_walk(inputs: QueueInputs, ordered: list[tuple[Path, RankedWaiter]]
             if held_by_run_limit:
                 run_limit_waiters[owner] = repository
                 _ = first_held_by_run_limit.setdefault(repository, row)
+            elif owner in inputs.stopped_clients and not folder_busy:
+                # A row whose queue client stopped keeps its place, but the rows behind it may start (List 1188).
+                pass
             else:
                 memory_head_seen |= local
                 if isinstance(first_held, NoWaiter):
@@ -2479,11 +2491,21 @@ def admission_pass(inputs: QueueInputs, now: float, policy: AdmissionPolicy) -> 
         if isinstance(entry.state, TokenWaitingWaiter) and not isinstance(entry.cargo_folder, placement.CargoFolderWait):
             reason: WaitReason = entry.state
         else:
-            expired = estimate_expired(row, now, policy)
-            if (not remote_start_pending and can_use_natedev(row)
+            holds_place = "gpu_claim" in row
+            expired = not holds_place and estimate_expired(row, now, policy)
+            if holds_place:
+                if remote_start_pending:
+                    cause: HeadCause = BehindHead("remote startup", row["since"], "")
+                elif can_use_natedev(row) and isinstance(inputs.build_space, records.BuildSpaceHold):
+                    cause = inputs.build_space
+                elif isinstance(local_wait, placement.EvidenceNeeded):
+                    cause = ReadingUnavailable(local_wait.reason)
+                else:
+                    cause = ReadyForAdmission()
+            elif (not remote_start_pending and can_use_natedev(row)
                     and isinstance(inputs.build_space, records.BuildSpaceHold)):
                 if expired:
-                    cause: HeadCause = EstimateExpired(row.get("estimated_at", now))
+                    cause = EstimateExpired(row.get("estimated_at", now))
                 elif isinstance(decision.order_hold, HeldBehindHead):
                     cause = queue_order_reason(decision, RecordedQueueIdentities())
                 else:

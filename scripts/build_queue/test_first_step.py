@@ -353,7 +353,30 @@ class FirstStepTests(unittest.TestCase):
                               mock.patch.object(queue_place, "wait_for_placement", return_value=exhausted)):
                             result = admitted.run_gate(run)
                         self.assertEqual(result.returncode, GATE_PRELAUNCH_REFUSED_STATUS)
-                        self.assertEqual(result.stderr, "Gate placement blocked\n")
+                        self.assertEqual(result.stderr, "Gate placement blocked. no capacity\n")
+                        run.assert_called_once()
+
+                    with first_step.admitted_run(GATE_COMMAND, source) as admitted:
+                        admitted.handoff(source)
+                        original = client.read_assignment(admitted.assignment_file).assignment
+                        reason = "AWS gate took no run. image or stack is absent"
+                        refusal = wire.ClaimFailure("aws-closed", original, reason)
+                        report = admitted.assignment_file.with_name(admitted.assignment_file.name + CLAIM_FAILURE_SUFFIX)
+                        _ = report.write_text(admission_wire.encode_request(refusal))
+                        # A final AWS decline closes only AWS, so the wrapper places again instead of stopping.
+                        closed = wire.DispatchStatus(original, placement.ClosedAssignment(reason),
+                            placement.PermissionAvailable(), retry=placement.DoNotRetry(reason))
+                        exhausted = wire.DispatchStatus(placement.UnknownAssignment(original.episode, ""),
+                            placement.ClosedAssignment(reason), placement.NoLaunchPermission(reason),
+                            "no machine is left", placement.DoNotRetry(reason))
+                        run = mock.Mock(return_value=subprocess.CompletedProcess(GATE_COMMAND, GATE_PRELAUNCH_REFUSED_STATUS))
+                        with (mock.patch.object(client, "claim_failure", return_value=closed),
+                              mock.patch.object(first_step, "_placement_grant", side_effect=wait_for_grant),
+                              mock.patch.object(queue_place, "wait_for_placement", return_value=exhausted) as place):
+                            result = admitted.run_gate(run)
+                        place.assert_called_once()
+                        self.assertEqual(result.returncode, GATE_PRELAUNCH_REFUSED_STATUS)
+                        self.assertEqual(result.stderr, "Gate placement blocked. no machine is left\n")
                         run.assert_called_once()
 
     def test_explicit_gate_targets_override_the_claude_default(self) -> None:
@@ -501,7 +524,7 @@ class FirstStepTests(unittest.TestCase):
             _ = write_config_fixture(fixture.root / "cloud_gate.conf", "enabled=off\n")
             targets = first_step.gate_targets(GATE_COMMAND, source, requested="natedev,claude-aws")
             owner = fixture.fixture_owner(os.getpid(), "123")
-            def check_request(request: wire.PlacementRequest, _reason: str) -> wire.Assignment:
+            def check_request(request: wire.PlacementRequest, _reason: str, **_options: object) -> wire.Assignment:
                 scaler = next(candidate for candidate in request.constraints.candidates
                               if candidate.destination.provider == "scaler")
                 affected = (placement.CandidateEligibility(scaler.destination, scaler.eligibility),)
@@ -526,7 +549,7 @@ class FirstStepTests(unittest.TestCase):
             _ = write_config_fixture(fixture.root / "cloud_gate.conf", "enabled=on\n")
             owner = fixture.fixture_owner(os.getpid(), "123")
 
-            def grant(request: wire.PlacementRequest, _reason: str) -> wire.Assignment:
+            def grant(request: wire.PlacementRequest, _reason: str, **_options: object) -> wire.Assignment:
                 candidate, = request.constraints.candidates
                 self.assertEqual(candidate.destination.target, "claude-aws")
                 self.assertEqual(candidate.destination.provider, "scaler")

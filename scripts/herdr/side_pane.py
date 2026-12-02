@@ -17,7 +17,7 @@ from typing import Literal, cast, final, get_args
 
 from scripts.herdr import herdr, pane_launch, worker_panes
 from scripts.herdr import herdr_types
-from scripts.lib import conf, nix_env
+from scripts.lib import conf, limit_stops, nix_env
 from scripts.production import staff
 from scripts.agents import stop_resume
 
@@ -247,10 +247,13 @@ def close(label: str) -> ClosedSidePane | SidePaneCloseUnavailable:
         if not herdr.check_target(process, action="signal"):
             return _close_unavailable(client, current.pane, "agent process is unproved")
         os.kill(process.pid, signal.SIGTERM)
-        deadline = monotonic() + stop_resume.stop_grace_seconds()
+        grace = stop_resume.stop_grace_seconds()
+        deadline = monotonic() + grace
         while not isinstance(client.pane_activity(current.pane), herdr.PaneAtShell):
             remaining = deadline - monotonic()
             if remaining <= 0:
+                limit_stops.record(limit_stops.ConfigLimit("shutdown", "stop_grace_seconds"), grace,
+                                   f"side pane {current.pane} close: agent pid {process.pid} still ran after SIGTERM")
                 return _close_unavailable(client, current.pane, "agent has not ended")
             _ = Event().wait(min(0.1, remaining))
     fresh = [pane for pane in client.panes() if pane.get("terminal_id") == current.terminal]

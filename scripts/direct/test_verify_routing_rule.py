@@ -207,8 +207,11 @@ class RemoteCommandTests(VerifySshTargetsFixture):
         self.environment["TEST_METADATA"] = json.dumps(metadata)
         _ = self.runner.write_text(self.runner.read_text().replace(
             'build_target_directory=target', 'build_target_directory=/remote/cargo output'))
-        result = self.verify("build", "sample", "--target", "mac")
+        result = self.verify("build", "sample", "--target", "mac", extra={"BUILDLOG_RUN": "123:456"})
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        words, = self.received_arguments()
+        self.assertEqual(words[words.index("--target") + 1], "mac")
+        self.assertEqual(words[words.index("--run-id") + 1], "123:456")
         self.assertIn("binary: mac:/remote/cargo output/debug/sample-cli", result.stdout)
         self.assertEqual([event for event in self.cargo_events() if event["args"][:1] == ["build"]], [])
 
@@ -292,7 +295,12 @@ from scripts.mac_test import eligibility, offload
 parsed = offload.parser().parse_args(namespace=offload.CliArguments())
 request = offload.request_from_arguments(parsed)
 config = eligibility.read_config(Path(parsed.settings))
-command = offload.remote_test_command(config, request, eligibility.KnownRepository("hana"))
+folder = offload.HeldOffloadFolder(Path(os.environ["TEST_RUNNER_STATE"]) / "build/hana/mac")
+token = offload.offload_fixed_folder.set(folder)
+try:
+    command = offload.remote_test_command(config, request, eligibility.KnownRepository("hana"))
+finally:
+    offload.offload_fixed_folder.reset(token)
 with Path(os.environ["TEST_RUNNER_STATE"], "remote-commands").open("a") as output:
     output.write(json.dumps({{"verb": request.verb, "environment": dict(request.environment),
                              "command": command, "copy": parsed.copy}}) + "\\n")

@@ -180,6 +180,9 @@ A conflict or a merge commit names the commit and preserves main.
 `scripts/lib/waiting_rows.py` moves the checkout and keeps each waiting row live.
 A waiting row is a `config/*.conf` value that differs from HEAD; other edits in those files refuse the move.
 Main synchronization, local promotion, the Mac pull and the registry fast-forward use the same move.
+The move takes `checkout-move.lock` beside the journal before it writes the checkout or HEAD.
+It keeps the journal lock first and checks the move before it takes the write lock.
+Recovery also takes the write lock.
 After publication, the Mac pulls or receives a queued pull.
 `scripts/lib/mac_wake.py` sends a queued pull as soon as the Mac answers.
 Each queue writer and each quota pass call `mac_wake.start()`.
@@ -1016,6 +1019,7 @@ New answers mark the navigation entry until the user visits the page.
   The review allows at most three questions for missing facts across all verdicts.
   The filing command returns the failed rules and quotes to the writer. The hold keeps the draft.
   A quote that differs from the draft keeps the draft on hold.
+  A quote can join lines from several parts with `; ` or a line break. Each piece must be in the draft.
   If the model is unavailable, `ask` records the reason.
   The record keeps the parts in `parts` and their full text in `question`.
   The Review page shows question parts as sections: the items as a numbered list, links as links, and each choice as a radio item that fills the answer box.
@@ -1142,25 +1146,8 @@ Pane labels do not identify a consultation.
   Copied `STAFF_ID`, timer targets, folders, and names do not select a row.
   Quota and notifier refresh paths keep their own behavior.
 
-- **For you.** A unit director sees waiting questions, changes, proposals, and efficiency items from that unit.
-  The payload's current session selects the unit staff row.
-  The unit's parent supplies the production document.
-  Counts match the unit's fixed staff id against `asked_by`, `Producer`, `proposed_by`, and `[by: <staff id>]`.
-  Items without a recorded source count for no unit.
-  Unit counts omit unrouted changes.
-  Showrunner sessions retain the full production counts.
-  `counts_row.py --unit <staff id>` writes `<showrunner state>/counts/<unit staff id>`.
-  Each cache retains the counts line, deadline, and watched paths.
-  Successful reads add the `review-cache=1` format tag.
-  The status line refreshes a nonempty counts line without the current format tag.
-  A refresh reads each proposal issue file once; the watched paths and the proposals count use that one read.
-  A status line refresh keeps decoded proposal and question headers in `<showrunner state>/counts/record-headers.json`.
-  Each saved header holds the file stamp; a header is read again when the stamp changes.
-  Only the status line refresh uses this file; other readers read each header from its file.
-  A unit cache ends with `source=unit:<staff id>`.
-  A source marker mismatch forces a refresh, even when the cache is newer than staff.
-  The status line refreshes only that unit's cache when a watched path changes or the deadline passes.
-  Failed reads save a blank counts line and use the existing retry deadline.
+- **Review row.** The status line `Review:` row shows only the session's adhoc review items (List 1096, nate 2026-12-01).
+  It shows no production counts in any role, and the status line does not run `counts_row.py`.
 
 - **Configured zones.** The status line reads `USER_ZONE`, else `zone=` from `user_zone.conf` in `CONF_DIR` or the repository config folder.
   `send_later.py --at` reads the user's zone and sends UTC to systemd.

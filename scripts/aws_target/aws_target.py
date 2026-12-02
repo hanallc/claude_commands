@@ -25,6 +25,7 @@ from time import monotonic
 from typing import cast, final
 from uuid import uuid4
 
+from scripts.alerts import switch
 from scripts.aws_target import hana_spend, key_refusal, ledger, measurement, price_days, quota_requests, run_cost
 from scripts.aws_target.aws_cli import KEY_REFUSED_CODES, aws_error_code
 from scripts.aws_target.aws_cli import AwsCli as AwsCli, AwsExecutor as AwsExecutor, AwsUnavailable as AwsUnavailable, execute_command as execute_command
@@ -51,6 +52,9 @@ SNAPSHOT_ERROR_PATTERNS = (
 SNAPSHOT_DUMP_LINE = re.compile(
     r'(?i)^(?:(?:request|response|headers?)\b|'
     + r'(?:[a-z0-9]+(?:-[a-z0-9]+)+|authorization|host|date|connection|cookie)\s*:|[{\[<])')
+# The Billed hours gap and Snapshot failed rows on the Alerts page (scripts/alerts/registry.py).
+HOURS_GAP_ALERT = 24
+SNAPSHOT_FAILED_ALERT = 27
 HOURS_GAP_RECIPIENT = 'staff:a898cb38-dbac-4751-b72b-d0b14ab9c38d'
 PRICE_READ_ACTION_KEY = 'aws-price-read'
 
@@ -126,7 +130,9 @@ def snapshot_failures(document: dict[str, object]) -> tuple[SnapshotFailure, ...
 
 
 def snapshot_failure_notice(key: str, push: push_texts.RenderedPush, timeout: float) -> bool:
-    """Send a keyed user notice through the existing message interface."""
+    """Send a keyed user notice through the existing message interface. A switched-off alert counts as sent."""
+    if not switch.allowed(SNAPSHOT_FAILED_ALERT):
+        return True
     try:
         result = subprocess.run(push_texts.user_send_argv(push, key=key),
                                 capture_output=True, text=True, check=False, timeout=timeout)
@@ -358,7 +364,9 @@ def hours_gap_message(day: str, size: str, region: str, check: run_cost.HoursChe
 
 
 def send_hours_gap(message: str, delivery_timeout: float) -> bool:
-    """Check whether send.py confirms delivery or accepts the message for bob's queue."""
+    """Check whether send.py confirms delivery or accepts the message for bob's queue. A switched-off alert counts as sent."""
+    if not switch.allowed(HOURS_GAP_ALERT):
+        return True
     command = send_argv('--to', HOURS_GAP_RECIPIENT, '--from', 'AWS hours check',
                         '--timeout', f'{delivery_timeout:g}', '--text', message)
     try:
@@ -719,8 +727,7 @@ class AccountRefresh:
             settings = read_settings(self.settings_path)
             return fetch_account_charges(api, start, end, now, settings.cost_explorer_read_usd)
 
-        return measurement.read_charges(self.settings_path, self.directory, now, fetch,
-                                        after_failure=ledger.AfterFailedRead.READ_AGAIN)
+        return measurement.read_charges(self.settings_path, self.directory, now, fetch)
 
 
 def refused_key_code(error: Exception) -> str:
@@ -796,8 +803,44 @@ def serve(settings_path: Path, directory: Path, workload_path: Path, *,
     return 0
 
 
+def hana_disk_check(settings_path: Path, directory: Path, *, execute: AwsExecutor = execute_command,
+                    clock: Callable[[], float] = time.time) -> int:
+    """Close the open Hana storage row when AWS reports the saved data disk absent.
+
+    AWS can remove the disk without a down run (List 1041). Before this check, only a down run or a setup clear closed the row.
+    The read runs only while a storage row is open and no compute row is open."""
+    from scripts.aws_target import admin_secrets
+
+    book = ledger.CostLedger(directory)
+    setup = directory / 'hana' / 'setup.json'
+    if not book.path.exists() or not setup.is_file():
+        return 0
+    evidence = book.read_snapshot()
+    if (not any(isinstance(row.state, ledger.HanaExposureOpen) for row in evidence.hana_storage)
+            or any(isinstance(row.state, ledger.HanaExposureOpen) for row in evidence.hana_compute)):
+        return 0
+    saved = ledger.mapping(cast(object, json.loads(setup.read_text())))
+    volume, region = str(saved.get('data_volume') or ''), str(saved.get('region') or '')
+    credential_file = admin_secrets.credentials_file()
+    if not volume or not region or not credential_file.is_file():
+        return 0
+    api = scaler_snapshot_api(conf.read(settings_path), credential_file, execute, single_attempt=True).in_region(region)
+    volumes: tuple[dict[str, object], ...] = ()
+    try:
+        volumes = ledger.rows(api.call('describe-volumes', '--volume-ids', volume), 'Volumes')
+    except AwsUnavailable as error:
+        if 'InvalidVolume.NotFound' not in str(error):
+            raise
+    if any(row.get('State') != 'deleted' for row in volumes):
+        return 0
+    spending = hana_spend.HanaSpending(book, settings_path, hana_spend.read_settings(conf.read_or_repository('hana_aws')))
+    spending.confirm_storage_deleted(int(clock()))
+    print(f'aws_target: the Hana data disk {volume} is gone; its storage cost row is closed', file=sys.stderr)
+    return 0
+
+
 def hourly(settings_path: Path, directory: Path, *, allow_aws_unavailable: bool = False) -> int:
-    """Read prices and placement scores and check billed hours, only while AWS is on."""
+    """Read prices and placement scores, check billed hours and the Hana disk, only while AWS is on."""
     cloud_gate_settings, hana_settings = machine_settings()
     # With AWS off, no charge refresh runs, so a provisional bill would give false hours-gap notices.
     if not isinstance(aws_switch(cloud_gate_settings, hana_settings), AwsOn):
@@ -807,7 +850,8 @@ def hourly(settings_path: Path, directory: Path, *, allow_aws_unavailable: bool 
         return 0
     status = 0
     read_prices = partial(snapshot, allow_aws_unavailable=True) if allow_aws_unavailable else snapshot
-    for label, operation in (('price snapshot', read_prices), ('hours-gap check', hours_gap_notices)):
+    for label, operation in (('price snapshot', read_prices), ('hours-gap check', hours_gap_notices),
+                             ('Hana disk check', hana_disk_check)):
         try:
             status = max(status, operation(settings_path, directory))
         except Exception as error:

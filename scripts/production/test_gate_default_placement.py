@@ -117,6 +117,9 @@ def run_held_direct_gate(ready: Path, arguments: list[str]) -> int:
         return gate.main(arguments)
 
 
+MEMORY_ROOT = '/dev/shm'
+
+
 class GateDefaultPlacementTests(unittest.TestCase):
     def test_sigterm_releases_each_direct_placement_after_owner_exit(self) -> None:
         repository = Path(__file__).resolve().parents[2]
@@ -125,7 +128,10 @@ class GateDefaultPlacementTests(unittest.TestCase):
         cases = [(arguments, 'natedev') for arguments in DIRECT_GATE_ARGUMENTS]
         cases.append((('--tests-only',), 'mac-linux'))
         for arguments, target in cases:
-            with self.subTest(arguments=arguments, target=target), AdmissionFixture() as fixture:
+            # A release writes the service state four times, each with fsync. The limit measures pass gaps, so the
+            # state stays in memory: on a disk under write load, one fsync took up to 9 seconds.
+            with (self.subTest(arguments=arguments, target=target), TemporaryDirectory(dir=MEMORY_ROOT) as memory,
+                  AdmissionFixture(root=Path(memory)) as fixture):
                 def available(key: placement.HostEvidenceKey) -> placement.FreshHostEvidence:
                     return placement.FreshHostEvidence(key, fixture.clock.now(),
                         key.configuration_generation, placement.AllowedHost())
@@ -460,7 +466,7 @@ class GateDefaultPlacementTests(unittest.TestCase):
                 "targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n"
                 + "# whole: 1..2147483647\nstall_timeout_seconds=120\n")
 
-            def place(request: wire.PlacementRequest, _reason: str) -> wire.Assignment:
+            def place(request: wire.PlacementRequest, _reason: str, **_options: object) -> wire.Assignment:
                 destination, = (item.destination for item in request.constraints.candidates)
                 self.assertEqual(destination.target, "natedev")
                 self.assertEqual(destination.provider, "local")
@@ -894,7 +900,7 @@ class GateDefaultPlacementTests(unittest.TestCase):
                 'targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n'
                 + "# whole: 1..2147483647\nstall_timeout_seconds=120\n")
 
-            def place(request: wire.PlacementRequest, _reason: str) -> wire.Assignment:
+            def place(request: wire.PlacementRequest, _reason: str, **_options: object) -> wire.Assignment:
                 destination, = (item.destination for item in request.constraints.candidates)
                 return wire.Assignment(placement.PlacementAssignment(request.episode, 'attempt', destination,
                     request.constraints.source_key, request.owner, request.constraints.session, request.since))
@@ -1080,8 +1086,12 @@ class GateDefaultPlacementTests(unittest.TestCase):
         start = subprocess.run
         for returncode, expected in ((0, ('scripts',)), (1, ())):
             with (self.subTest(returncode=returncode), TemporaryDirectory() as directory,
-                  mock.patch.dict(os.environ, {'GATE_UV': 'fixture-uv'}),
+                  mock.patch.dict(os.environ, {'GATE_UV': 'fixture-uv', 'CONF_DIR': directory}),
                   mock.patch.object(gate, 'gate_state_dir', return_value=Path(directory))):
+                # A gate run on a guest exports its own GATE_BASEDPYRIGHT; the test reads only the one it installs.
+                _ = os.environ.pop('GATE_BASEDPYRIGHT', None)
+                _ = write_config_fixture(Path(directory) / 'gate.conf', 'type_checker_heap_mib=7168\n')
+                heap_option = f'--max-old-space-size={conf.read("gate").whole("type_checker_heap_mib")}'
                 # The fixture node prints its arguments, so the launcher shows what it starts.
                 node = Path(directory) / 'node'
                 _ = node.write_text('#!/bin/sh\necho "$@"\n')
@@ -1100,10 +1110,24 @@ class GateDefaultPlacementTests(unittest.TestCase):
                     self.assertIn('Type checker not installed: stderr: fixture uv failure. natedev runs the type check.',
                                   output.getvalue())
                     continue
-                self.assertEqual(installed, str(Path(directory) / 'type-checker' / 'basedpyright'))
+                launcher = Path(directory) / 'type-checker' / 'basedpyright'
+                self.assertEqual(installed, str(launcher))
                 self.assertIn('Type checker installed: basedpyright==1.39.10 in ', output.getvalue())
+                self.assertIn(heap_option, launcher.read_text())
                 shown = start([str(installed), '--version'], capture_output=True, text=True, check=True).stdout
-                self.assertEqual(shown, f'{packages / "basedpyright" / "index.js"} --version\n')
+                self.assertEqual(shown, f'{heap_option} {packages / "basedpyright" / "index.js"} --version\n')
+
+    def test_box_with_an_unusable_heap_limit_leaves_the_type_check_to_natedev(self) -> None:
+        reason = 'type_checker_heap_mib has no usable value'
+        settings = mock.Mock(whole=mock.Mock(side_effect=conf.Unusable(reason)))
+        with (TemporaryDirectory() as directory, mock.patch.object(gate, 'gate_state_dir', return_value=Path(directory)),
+              mock.patch.object(shutil, 'which', return_value='/fixture/tool'),
+              mock.patch.object(conf, 'read', return_value=settings), mock.patch.object(shutil, 'rmtree') as remove,
+              mock.patch.object(subprocess, 'run') as run, redirect_stdout(io.StringIO()) as output):
+            self.assertEqual(gate.box_type_dirs(['scripts'], 'basedpyright==1.39.10'), ())
+        remove.assert_not_called()
+        run.assert_not_called()
+        self.assertIn(f'Type checker not installed: {reason}. natedev runs the type check.', output.getvalue())
 
     def test_box_without_node_leaves_the_type_check_to_natedev(self) -> None:
         with (mock.patch.object(shutil, 'which', return_value=None), mock.patch.object(subprocess, 'run') as run,

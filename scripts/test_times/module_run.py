@@ -1144,6 +1144,9 @@ def runner_folder(owner: RunnerFolderOwner, name: str) -> Generator[Path]:
 
 
 def main(owner: RunnerFolderOwner, run_root: Path) -> None:
+    # The record switch is for this runner alone: start_watch read it before the test process started.
+    # A test that starts gate code or a nested runner must not inherit the gate's recording state.
+    _ = os.environ.pop(RECORD_USED_READS, None)
     violation_log = (owner.root if isinstance(owner, GateModuleLease) else run_root) / "live-config-writes"
     try:
         from scripts.lib import conf_reads
@@ -1248,14 +1251,16 @@ def start_collection() -> None:
     gc.enable()
 
 
-def run_with_descendant_cleanup(owner: RunnerFolderOwner, cleanup: ExitStack) -> None:
+def run_with_descendant_cleanup(
+        owner: RunnerFolderOwner, cleanup: ExitStack,
+        run: Callable[[RunnerFolderOwner, Path], None] = main) -> None:
     """Use kernel events while the supervisor reaps every adopted descendant."""
     global startup_cpu_s
     from scripts.lib.descendants import adopt_descendants
 
     if not adopt_descendants():
         start_collection()
-        main(owner, cleanup.enter_context(private_run_roots(owner)))
+        run(owner, cleanup.enter_context(private_run_roots(owner)))
         return
     parent = gate_parent(consume=True)
     libc = ctypes.CDLL(None, use_errno=True)
@@ -1293,7 +1298,7 @@ def run_with_descendant_cleanup(owner: RunnerFolderOwner, cleanup: ExitStack) ->
         startup_cpu_s = usage.ru_utime + usage.ru_stime
         _ = signal.signal(signal.SIGCHLD, previous_sigchld)
         _ = signal.pthread_sigmask(signal.SIG_SETMASK, blocked)
-        main(owner, run_root)
+        run(owner, run_root)
         return
     status = 0
     received = 0

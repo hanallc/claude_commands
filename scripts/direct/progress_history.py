@@ -8,6 +8,7 @@ except FileNotFoundError:
     pass
 
 import argparse
+import errno
 import fcntl
 import hashlib
 import io
@@ -821,14 +822,28 @@ class ActiveDispatchUnavailable:
     reason: str
 
 
-def active_dispatch(worker_id: staff.StaffId, run: Path) -> ActiveDispatch | NoActiveDispatch | ActiveDispatchUnavailable:
-    """Read the active pass through the worker's fixed staff id."""
+class StaffAtCall(Enum):
+    READ = "read the staff record when the call runs"
+
+
+def _run_state(run: Path) -> dict[str, object]:
+    return worker_lifecycle.read_json_object(pass_recorder.state_path(run))
+
+
+def active_dispatch(worker_id: staff.StaffId, run: Path, *,
+                    record: staff.StaffSnapshot | StaffAtCall = StaffAtCall.READ,
+                    read: Callable[[Path], dict[str, object]] = _run_state,
+                    ) -> ActiveDispatch | NoActiveDispatch | ActiveDispatchUnavailable:
+    """Read the active pass through the worker's fixed staff id.
+
+    `read` returns the state of a run. A caller that checks many workers passes one staff record and one shared read.
+    """
     try:
-        record = staff.snapshot()
+        record = staff.snapshot() if isinstance(record, StaffAtCall) else record
         row = record.by_id(worker_id)
         if row is None or row.kind != "worker":
             return ActiveDispatchUnavailable(f"worker {worker_id}: staff row is unavailable")
-        state = worker_lifecycle.read_json_object(pass_recorder.state_path(run))
+        state = read(run)
         owner = unit_runs.run_owner(state, record)
         if not isinstance(owner, staff.StaffRow) or row.parent != staff.ReportsTo(owner.id):
             return NoActiveDispatch()
@@ -1908,24 +1923,28 @@ def recorded_dispatch_run(worker_id: staff.StaffId
     return RecordedDispatchRun(path.parent)
 
 
-def recorded_dispatch_runs() -> dict[staff.StaffId, RecordedDispatchRun]:
-    """Map each linked worker to its pass state run with one read of the link folder."""
-    try:
-        with os.scandir(_dispatch_state_links()) as entries:
-            links = {entry.name: (entry.path, os.readlink(entry.path)) for entry in entries if entry.is_symlink()}
-    except FileNotFoundError:
-        return {}
+def recorded_dispatch_runs(worker_ids: Iterable[staff.StaffId]) -> dict[staff.StaffId, RecordedDispatchRun]:
+    """Map each linked worker to its pass state run; read only the links of these workers."""
+    # The link folder holds a link for every worker ever dispatched; one worker must not read them all.
+    links: dict[staff.StaffId, tuple[Path, str]] = {}
+    for worker_id in worker_ids:
+        link = _dispatch_state_link(worker_id)
+        try:
+            links[worker_id] = (link, os.readlink(link))
+        except OSError as error:
+            if error.errno not in (errno.ENOENT, errno.ENOTDIR, errno.EINVAL):
+                raise
     # Many workers link to one run; resolve each target once.
     runs: dict[str, RecordedDispatchRun | DispatchRunNotRecorded] = {}
     found: dict[staff.StaffId, RecordedDispatchRun] = {}
-    for name, (path, target) in links.items():
+    for worker_id, (path, target) in links.items():
         if target not in runs:
             try:
-                runs[target] = RecordedDispatchRun(Path(path).resolve(strict=True).parent)
+                runs[target] = RecordedDispatchRun(path.resolve(strict=True).parent)
             except FileNotFoundError:
                 runs[target] = DispatchRunNotRecorded.MISSING
         if isinstance(run := runs[target], RecordedDispatchRun):
-            found[staff.StaffId(name)] = run
+            found[worker_id] = run
     return found
 
 

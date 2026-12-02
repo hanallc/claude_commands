@@ -379,8 +379,8 @@ class LedgerTests(CostFixture):
 
         legacy = spend.read_spend(self.settings, self.state, now, '2026-11-20')
         assert isinstance(legacy, spend.Spend)
-        # Base 740aae528 counts every dispatch without evidence of refusal.
-        self.assertEqual(legacy.days[0].usd, Decimal('2.01288'))
+        # Each dispatch without a refusal record adds its compute estimate.
+        self.assertEqual(legacy.days[0].usd, Decimal('1.99288'))
         legacy_guard = self.book.accrued_cost(self.settings, now, window='day')
         self.assertEqual(legacy_guard.cost, Decimal('.28288'))
 
@@ -390,7 +390,11 @@ class LedgerTests(CostFixture):
         published = spend.read_spend(self.settings, self.state, now, '2026-11-20')
         assert isinstance(published, spend.Spend)
         self.assertEqual([(day.day, day.usd) for day in published.days], [
-            ('2026-11-20', Decimal('1.18')), ('2026-11-19', Decimal('1.18')), ('2026-11-18', Decimal('7.73'))])
+            ('2026-11-20', Decimal('1.18')),
+            ('2026-11-19', Decimal('1.18')),
+            ('2026-11-18', Decimal('7.73')),
+            *((f'2026-11-{day:02d}', Decimal('1.71')) for day in range(17, 0, -1)),
+        ])
         self.assertEqual(published.days[0].runs, 0)
         accrued = self.book.accrued_cost(self.settings, now, window='day')
         self.assertEqual((accrued.cost, accrued.limit_count), (Decimal('1.18'), Decimal('1.18')))
@@ -404,28 +408,43 @@ class LedgerTests(CostFixture):
         self.assertEqual(sum((row.hana_reserved_hours for row in hours.values()), Decimal(0)), Decimal(0))
 
     def test_run_related_usage_stays_on_run_days_and_unknown_usage_stays_on_idle_days(self) -> None:
+        self.costs({'cost_explorer_read_usd': '.01', 'cost_explorer_interval_seconds': '86400'})
         self.inventory(self.start)
         self.observe(self.start, 'terminated')
         end = self.start + 86400
-        self.write_complete_bill_fixture(ledger.ChargeRead('2026-01-15', end, self.start, end,
+        bill = ledger.ChargeRead('2026-01-15', end, self.start, end,
             Decimal(21), Decimal(0), Decimal(0), (
                 ledger.UsageTypeCost('USE2-EBS:VolumeUsage.gp3', Decimal(1)),
                 ledger.UsageTypeCost('USE2-EBS:VolumeP-IOPS.gp3', Decimal(3)),
                 ledger.UsageTypeCost('USE2-PublicIPv4:InUseAddress', Decimal(5)),
                 ledger.UsageTypeCost('UnknownUsage', Decimal(9)),
                 ledger.UsageTypeCost('USE2-Requests-Tier1', Decimal(3)),
-            )))
+            ))
         now = end + 2 * 86400 + 7200
         with self.book.transaction() as evidence:
             evidence.gate_reservations.append(ledger.GateReservation(
                 'completed', end, end + 86400, Decimal(2), Decimal(0),
                 state=ledger.GateTerminated(end + 86400, 'fixture'), region='us-east-2'))
         settings = config.read_settings(self.settings)
-        days = {row.day: row for row in self.book.spend_days(settings, now)}
-        # The completed run uses the estimate from base 740aae528.
-        self.assertEqual(days['2026-01-16'].usd, Decimal(69))
-        self.assertEqual(days['2026-01-17'].usd, Decimal(21))
-        self.assertEqual(days['2026-01-18'].usd, Decimal(13))
+        for extra_usage, extra_carry in (
+            ((), Decimal(0)),
+            ((
+                ledger.UsageTypeCost('USE1-APIRequest', Decimal('30.84'), Decimal(3084), 'Requests'),
+                ledger.UsageTypeCost('APIRequest', Decimal('.01')),
+                ledger.UsageTypeCost('USE2-AWSSecretsManagerAPIRequest', Decimal('.25')),
+            ), Decimal('.25')),
+        ):
+            with self.subTest(extra_usage=extra_usage):
+                self.write_complete_bill_fixture(replace(bill,
+                    actual_usd=bill.actual_usd + sum(row.usd for row in extra_usage),
+                    usage_types=(*bill.usage_types, *extra_usage)))
+                days = {row.day: row for row in self.book.spend_days(settings, now)}
+                for day, base_usd in (('2026-01-16', 69), ('2026-01-17', 21), ('2026-01-18', 13)):
+                    spend_day = days[day]
+                    expected = Decimal(base_usd) + extra_carry
+                    self.assertEqual(spend_day.usd, expected, day)
+                    self.assertEqual(spend_day.query_usd, Decimal('.01'), day)
+                    self.assertEqual(sum(row.usd for row in spend_day.intervals), expected + Decimal('.01'), day)
 
     def test_dispatch_and_observed_acceptance_keep_the_original_hana_hours(self) -> None:
         self.inventory(self.start)
@@ -618,9 +637,39 @@ class LedgerTests(CostFixture):
             '2026-01-17', now, third, now, Decimal(5), Decimal(0), Decimal(0)))
         published = spend.read_spend(self.settings, self.state, now, '2026-01-18')
         assert isinstance(published, spend.Spend)
-        # Base 740aae528 hides the gap on the page and counts the gap in the guard.
-        self.assertEqual(sum((day.usd for day in published.days if day.day < '2026-01-18'), Decimal(0)), Decimal(7))
+        self.assertEqual(sum((day.usd for day in published.days if day.day < '2026-01-18'), Decimal(0)),
+                         Decimal('83.449'))
+        self.assertEqual([day.usd for day in published.days if day.source == 'AWS bill'], [Decimal(5), Decimal(2)])
+        gap = next(day for day in published.days if day.day == '2026-01-16')
+        self.assertEqual(gap.source, 'estimated from the newest bill')
         self.assertEqual(self.book.accrued_cost(self.settings, now, window='month').cost, Decimal(10))
+
+    def test_month_keeps_an_unsettled_day_older_than_a_settled_day(self) -> None:
+        self.replace('cost_explorer_unchanged_reads', '1')
+        november_bill = instant('2026-11-29T00:00:00+00:00')
+        december_bill = instant('2026-12-02T00:00:00+00:00')
+        now = december_bill + 86400
+        self.inventory(november_bill)
+        self.observe(november_bill, 'terminated')
+        self.write_complete_bill_fixture(ledger.ChargeRead(
+            '2026-11-29', now, november_bill, november_bill + 86400, Decimal(3), Decimal(0), Decimal(0)))
+        self.write_complete_bill_fixture(ledger.ChargeRead(
+            '2026-12-02', now, december_bill, now, Decimal(5), Decimal(0), Decimal(0), (
+                ledger.UsageTypeCost('USE2-SpotUsage:m7a.8xlarge', Decimal(3), Decimal(1), 'Hrs'),
+                ledger.UsageTypeCost('USE2-EBS:VolumeUsage.gp3', Decimal(2)),
+            )))
+
+        published = spend.read_spend(self.settings, self.state, now, '2026-12-02')
+        assert isinstance(published, spend.Spend)
+        self.assertEqual([(day.day, day.source, day.usd) for day in published.days], [
+            ('2026-12-02', 'AWS bill', Decimal(5)),
+            ('2026-12-01', 'estimated from the newest bill', Decimal(2)),
+            ('2026-11-29', 'AWS bill', Decimal(3)),
+        ])
+        month = spend.month_spend(published.days, date(2026, 12, 2), pace_days=7)
+        assert month is not None
+        self.assertEqual(month.to_date, Decimal(7))
+        self.assertEqual((month.pace, month.billed_days), (Decimal(4), 2))
 
     def test_quota_refusal_without_saved_time_is_expired(self) -> None:
         pool = ledger.SpotQuotaPool('us-west-2', ledger.SpotQuotaClass.STANDARD)
@@ -1985,7 +2034,7 @@ class LedgerTests(CostFixture):
         ))
 
     def test_a_failed_charge_read_keeps_the_last_good_bill_and_counts_its_fee(self) -> None:
-        """List 947: a failed read keeps the last good bill, and only the hourly refresh pays for a new read."""
+        """List 947: a failed read keeps the last good bill; List 950: only the hourly refresh pays for a read."""
         self.costs({'cost_explorer_lookback_days': '1', 'cost_explorer_watch_days': '1',
                     'cost_explorer_interval_seconds': '60'})
         start = self.start
@@ -1997,7 +2046,8 @@ class LedgerTests(CostFixture):
         at = end + 61
         failing = mock.Mock(side_effect=ledger.ChargeReadError('Unit: expected nonempty text', Decimal('0.01')))
         notice = self.enterContext(mock.patch.object(ledger, 'send_read_failure_notice', return_value=True))
-        self.assertEqual(self.book.refresh_charges(self.settings, at, failing), bill)
+        with self.assertRaises(ledger.ChargeReadError):
+            _ = self.book.refresh_charges(self.settings, at, failing)
         notice.assert_called_once()
         failure = ledger.ChargeReadFailure(at, 'Unit: expected nonempty text', Decimal('0.01'))
         self.assertEqual(self.book.read_snapshot().charge_read_failures, [failure])
@@ -2005,13 +2055,13 @@ class LedgerTests(CostFixture):
         self.assertIn(ledger.ChargedInterval(at, at, Decimal('0.01'), 'failed Cost Explorer read', 'explorer'),
                       costs.intervals)
 
-        # A gate start after the failure makes no paid read.
-        self.assertEqual(self.book.refresh_charges(self.settings, at + 120, failing), bill)
+        # A gate start uses the saved bill and makes no paid read.
+        self.assertEqual(self.book.saved_charges(self.settings), bill)
         failing.assert_called_once()
 
-        # The hourly refresh reads again, and a good read ends the failure mark.
+        # The hourly refresh reads again when it is due.
         good = mock.Mock(return_value=(bill,))
-        _ = self.book.refresh_charges(self.settings, at + 180, good, after_failure=ledger.AfterFailedRead.READ_AGAIN)
+        _ = self.book.refresh_charges(self.settings, at + 180, good)
         _ = self.book.refresh_charges(self.settings, at + 300, good)
         self.assertEqual(good.call_count, 2)
         self.assertEqual(self.book.read_snapshot().charge_read_failures, [failure])
@@ -2033,10 +2083,8 @@ class LedgerTests(CostFixture):
         with mock.patch.object(ledger, 'send_read_limit_notice', return_value=True) as notice:
             for offset in (0, 5, 10):
                 with self.assertRaises(ledger.ChargeReadError):
-                    _ = self.book.refresh_charges(self.settings, at + offset, failing,
-                                                  after_failure=ledger.AfterFailedRead.READ_AGAIN)
-            self.assertEqual(self.book.refresh_charges(self.settings, at + 15, failing,
-                                                       after_failure=ledger.AfterFailedRead.READ_AGAIN), bill)
+                    _ = self.book.refresh_charges(self.settings, at + offset, failing)
+            self.assertEqual(self.book.refresh_charges(self.settings, at + 15, failing), bill)
         self.assertEqual(failing.call_count, 3)
         notice.assert_called_once_with(config.read_settings(self.settings), at + 10, 3, bill)
         self.assertEqual(self.book.read_snapshot().cost_explorer_reads, [at, at + 5, at + 10])
@@ -2044,7 +2092,7 @@ class LedgerTests(CostFixture):
         # A new UTC day counts from zero.
         tomorrow = at - at % 86400 + 86400
         good = mock.Mock(return_value=(bill,))
-        _ = self.book.refresh_charges(self.settings, tomorrow, good, after_failure=ledger.AfterFailedRead.READ_AGAIN)
+        _ = self.book.refresh_charges(self.settings, tomorrow, good)
         good.assert_called_once()
         self.assertEqual(self.book.read_snapshot().cost_explorer_reads, [tomorrow])
 
@@ -2074,17 +2122,16 @@ class LedgerTests(CostFixture):
         at = end + 61
         failing = mock.Mock(side_effect=ledger.ChargeReadError('Unit: expected nonempty text', Decimal('0.01')))
         good = mock.Mock(return_value=(bill,))
-        again = ledger.AfterFailedRead.READ_AGAIN
         with mock.patch.object(ledger, 'send_read_failure_notice', return_value=True) as notice:
             for offset in (0, 3600):
                 with self.assertRaises(ledger.ChargeReadError):
-                    _ = self.book.refresh_charges(self.settings, at + offset, failing, after_failure=again)
+                    _ = self.book.refresh_charges(self.settings, at + offset, failing)
             notice.assert_called_once_with(config.read_settings(self.settings), at, 'Unit: expected nonempty text', bill)
 
             # A good read ends the streak, so the next failure sends a second notice.
-            _ = self.book.refresh_charges(self.settings, at + 7200, good, after_failure=again)
+            _ = self.book.refresh_charges(self.settings, at + 7200, good)
             with self.assertRaises(ledger.ChargeReadError):
-                _ = self.book.refresh_charges(self.settings, at + 10800, failing, after_failure=again)
+                _ = self.book.refresh_charges(self.settings, at + 10800, failing)
         self.assertEqual(notice.call_count, 2)
         self.assertEqual(notice.call_args.args[1], at + 10800)
 
@@ -2117,7 +2164,7 @@ class LedgerTests(CostFixture):
         at = end + 61
         good = mock.Mock(return_value=(bill,))
         with mock.patch.object(ledger, 'send_read_limit_notice', return_value=True) as notice:
-            _ = self.book.refresh_charges(self.settings, at, good, after_failure=ledger.AfterFailedRead.READ_AGAIN)
+            _ = self.book.refresh_charges(self.settings, at, good)
             self.assertTrue(self.book.count_cost_explorer_read(self.settings, at + 5))
             self.assertFalse(self.book.count_cost_explorer_read(self.settings, at + 10))
         notice.assert_called_once()
@@ -2222,7 +2269,8 @@ class LedgerTests(CostFixture):
         self.costs({'daily_limit_usd': '.035'})
         prior_day = datetime.fromtimestamp(self.start - 86400, UTC).date().isoformat()
         self.write_complete_bill_fixture(ledger.ChargeRead(prior_day, self.start, self.start - 86400, self.start,
-            Decimal('.01'), Decimal(0), Decimal(0)))
+            Decimal('30.85'), Decimal(0), Decimal(0),
+            (ledger.UsageTypeCost('USE1-APIRequest', Decimal('30.84'), Decimal(3084), 'Requests'),)))
         reader = ledger.GateSpendingReader(self.state)
         for at, expected in ((now, ''), (now + 1, 'daily_limit')):
             with self.subTest(at=at):
