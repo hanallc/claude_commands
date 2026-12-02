@@ -5442,7 +5442,7 @@ try {
                 };
                 return {title:heading.textContent,font:getComputedStyle(heading).font,
                   hover:tipText(heading.dataset.tip,latest).join('\\n'),
-                  headers:[...columns.querySelectorAll('th')].map(${headerName}),
+                  headers:[...columns.querySelectorAll('th:not(.row-action, .kill)')].map(${headerName}),
                   free:header.querySelector('.free-amount')?.textContent,
                   freeBarWidth:header.querySelector('.roomb')?.getBoundingClientRect().width,
                   headerHeight:header.getBoundingClientRect().height,
