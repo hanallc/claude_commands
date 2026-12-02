@@ -2020,7 +2020,7 @@ The `/new_item` command (`scripts/review_links/new_item.py`) sends the dialog re
 The source names the filing agent or the session ID with “no staff row”.
 The command uses the strict `nate_turns` reader for the caller's Claude transcript.
 It checks typed prompts and queued prompts that the model received against the prompt ledger.
-The strict reader currently discards prompts that include pasted text.
+Only the words Nate typed outside a paste count as his.
 When it finds the description, the record names Nate as requester and the page labels the words as his.
 Otherwise, the record and page attribute the words to the filer.
 The server checks the producer against current staff under the List lock.

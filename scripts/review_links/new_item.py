@@ -874,14 +874,13 @@ def _filing_words(session: str, description: str) -> new_item_dialog.FilingWords
         matched = False
         with closing(worker_admission.transcript_records(source)) as rows:
             for turn in nate_turns.transcript_prompts(rows, all_ages=False):
-                words = nate_turns.typed_words(turn.text)
-                if description not in " ".join(words.split()):
+                if description not in " ".join(turn.text.split()):
                     continue
-                recorded = ledger.has(session, turn.text, turn.time)
+                recorded = ledger.has(session, turn.full_text, turn.time)
                 if isinstance(turn, nate_turns.QueuedNateWords) and not recorded and not refreshed:
                     prompt_record.record_queued(source)
                     ledger, refreshed = prompt_ledger.Index.current(), True
-                    recorded = ledger.has(session, turn.text, turn.time)
+                    recorded = ledger.has(session, turn.full_text, turn.time)
                 matched |= recorded
         return new_item_dialog.FilingWords.NATE if matched else new_item_dialog.FilingWords.FILER
     except (OSError, ValueError, RuntimeError, catch_up.NoSavedTranscript, subprocess.CalledProcessError):
