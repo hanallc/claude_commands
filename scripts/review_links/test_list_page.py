@@ -195,6 +195,20 @@ document.body.append(result);
         self.assertNotIn("<small data-list-check>", row)
         self.assertEqual(list_page.saved_action_state(MORTY.id, item.id)["check_html"], "")
 
+    def test_an_open_closed_item_says_who_closed_it_and_when(self) -> None:
+        # List 1149: a Closed item has no Close buttons, so its open item says why in their place.
+        for number, source, name in ((125, the_list.PAGE_SOURCE, "nate"), (126, "morty", "morty")):
+            with self.subTest(source=source):
+                item = self.add("Show who closed the item", number=number)
+                closed = the_list.close(MORTY.id, item.id, "The change is live.", source=source)
+                assert isinstance(closed.closed, datetime)
+                local = closed.closed.astimezone(user_zone())
+                detail = str(list_page.saved_action_state(MORTY.id, item.id, include_detail=True).get("detail_html", ""))
+                note = detail.split("<p data-closed-note>", 1)[1].split("</p>", 1)[0]
+                self.assertIn("This item is closed. ", note)
+                self.assertIn(name, note)
+                self.assertTrue(note.endswith(f" closed it on {local:%b} {local.day} at {local:%H:%M %Z}."), note)
+
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_exact_window_retry_returns_the_first_item_and_closes(self) -> None:
         self.check_live_window_send(lose_reply=True)

@@ -1229,6 +1229,20 @@ def waiting_note(entry: ListRecord, names: staff_names.StaffNames, *, hidden: bo
     return f'<p data-waiting-note{" hidden" if hidden else ""}>{text}</p>'
 
 
+def closed_note(item: the_list.ListItem, names: staff_names.StaffNames, zone: tzinfo | None) -> str:
+    """List 1149: an open Closed item says who closed it and when, in the place of the buttons of an open item."""
+    close = next((change for change in reversed(item.log)
+                  if isinstance(change.what, the_list.FieldChange) and change.what.action == "Closed"), None)
+    moment = item.closed if isinstance(item.closed, datetime) else close.time if close else None
+    text = "This item is closed."
+    if close and moment:
+        name = ("nate" if close.source in the_list.PAGE_SOURCES
+                else names.html(close.source, owner_name(names.members, staff.StaffId(close.source))))
+        local = moment.astimezone(zone)
+        text += f" {name} closed it on {local:%b} {local.day} at {local:%H:%M %Z}."
+    return f'<p data-closed-note>{text}</p>'
+
+
 def producer_answering_note(names: staff_names.StaffNames) -> str:
     label = names.role_label("producer", FIELD_LABELS["producer"])
     return f'<small data-open-question-note>{label} answering</small>'
@@ -2518,7 +2532,7 @@ def closed_detail(entry: ListRecord, today: datetime, secret: str, names: staff_
     item = entry.item
     links = ListLinks.loaded(entry.keeper) if links is None else links
     can_read = the_list.question_can_mark_read(item, unread_answers)
-    sections = _report_review_details(item, reviews)
+    sections = _report_review_details(item, reviews) + closed_note(item, names, today.tzinfo)
     if can_read:
         sections += panel_questions(item, today, unread_answers, answer_links=AnswerLinks(entry.keeper, links)) + waiting_feedback_form(
             entry, secret, "", names.members, unread=True, mark=TopPriorityMark.HIDDEN)
@@ -4935,6 +4949,7 @@ overflow-wrap:anywhere}
 .page-question .question-unread{margin-inline-start:6px;color:var(--accent);text-transform:none}
 .list-panel:has([data-waiting-note]:not([hidden])){min-height:12rem}
 .list-panel [data-waiting-note]{margin-top:16px}
+.list-panel [data-closed-note]{margin-top:16px;color:var(--ink-2)}
 .list-table td[data-label="State"]{color:var(--ink)}
 .list-table td[data-label="Producer"],.list-table td[data-label="ETA"]{color:var(--ink-2)}
 .list-eta{display:block;position:relative;min-width:0}
