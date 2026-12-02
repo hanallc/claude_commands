@@ -36,7 +36,11 @@ from scripts.aws_target.config import SpendingSettings, gate_deployment, read_se
 from scripts.aws_target.daily_limit import (COUNTED_IN_DAILY_LIMIT, OUTSIDE_DAILY_LIMIT, DailyLimitScope, OutsideDailyLimit,
                                            daily_limit_scope)
 from scripts.aws_target.gate_pin import REGION_FLAG, REGION_PIN, UNPINNED, PinValue, Pinned, saved_pin
+from scripts.build_queue import admission_records, admission_wire, step_estimator
+from scripts.build_queue.admission_client import AdmissionHoldCheck
+from scripts.build_queue.queue_place import QueuePlace, QueuePlaceRefused, RepositoryProgramRow, queue_place
 from scripts.build_targets import target_config
+from scripts.buildlog import repository
 from scripts.lib import conf, process_stop
 from scripts.production import gate
 from scripts.production.gate_modules import GateRefused
@@ -454,7 +458,7 @@ def preflight(source: Path, environment: Mapping[str, str], *, guest_only: bool 
 
 
 def trial_root() -> Path:
-    return Path.home() / '.local/state/gpu-size-trial'
+    return step_estimator.gpu_trial_root()
 
 
 def host_trial_folder(folder: Path) -> Path:
@@ -662,6 +666,27 @@ def prepare(repo: Path, commit: str, folder: Path) -> None:
         prepare_locked(repo, commit, folder)
 
 
+@contextmanager
+def preparation_place(repo: Path, source: Path, hold: gate.BuildHoldWait) -> Generator[QueuePlace]:
+    """Hold the natedev place of the preparation: a build row of the trial repository, sized from earlier trials."""
+    name = repository.repo_name(str(repo))
+    if name is None:
+        raise GateRefused(f'Cannot read the repository name of {repo}')
+    first = step_estimator.memory_config().program_first_peaks.get('test-affected')
+    if first is None:
+        raise GateRefused(f"{conf.path('build_admission')}: program_first_peak_gib.test-affected is missing or invalid")
+    # A Hana row reads the test-affected first need: a preparation measured about 4.5 GiB,
+    # and the Cargo first need of 12 GiB makes the first trial wait for no cause.
+    sizing = admission_records.HistoryPeakSizing(first, admission_records.FirstProgramPeak(first), 0.0)
+    try:
+        with queue_place('build', source, sizing=sizing, row=RepositoryProgramRow(name),
+                         before_check=AdmissionHoldCheck(hold.wait_until_free, hold.admits),
+                         trace_sampling=admission_wire.ProcessTreeTraceSampling()) as place:
+            yield place
+    except QueuePlaceRefused as error:
+        raise GateRefused(str(error)) from error
+
+
 def prepare_locked(repo: Path, commit: str, folder: Path,
                    mode: GpuSizeComparison | HanaGpuRequest = GPU_SIZE_COMPARISON) -> None:
     """Check external tools, then admit the local preparation worker."""
@@ -686,7 +711,7 @@ def prepare_locked(repo: Path, commit: str, folder: Path,
         write_json(folder / 'request.json', request)
         hold = gate.BuildHoldWait()
         hold.wait_until_free()
-        with gate.gate_reservation(repo, folder, hold, mode=gate.SuiteMode.TARGETED) as place:
+        with preparation_place(repo, source, hold) as place:
             hold.wait_until_free()
             command = [sys.executable, '-m', 'scripts.aws_target.gpu_size_trial', '--prepare-worker', str(folder)]
             with log.open('wb') as output:

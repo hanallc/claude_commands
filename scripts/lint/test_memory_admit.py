@@ -3718,6 +3718,32 @@ class ProgramProfileTests(MemoryQueueFixture):
                 self.assertEqual(step_estimator.program_peak_estimate("gate", "host", NOW, self.root, 4 * GIB),
                                  admission_records.MeasuredProgramPeak(expected, len(peaks)))
 
+    def test_gpu_trial_build_reads_only_the_build_history_of_gpu_trials(self) -> None:
+        trials = self.root / "gpu-size-trial"
+        history = gate.admission_dir(self.root) / "anon_peaks.jsonl"
+        ended = store.utc_iso((NOW - timedelta(hours=1)).timestamp())
+        cargo = {"step": "build", "host": "host", "repo": "hana", "worktree": str(self.root / "rust/hana"),
+                 "anon_peak_bytes": 13 * GIB, "ended_at": ended}
+        trial_gate = {"step": "test-affected", "host": "host", "worktree": str(trials / "old/source"),
+                      "anon_peak_bytes": 20 * GIB, "ended_at": ended}
+        trial_build = {"step": "build", "host": "host", "repo": "hana", "worktree": str(trials / "old/source"),
+                       "anon_peak_bytes": 9 * GIB // 2, "ended_at": ended}
+        profile = admission_records.ProgramProfile("build", "hana", str(trials / "new/source"),
+            admission_records.HistoryPeakSizing(4 * GIB, admission_records.FirstProgramPeak(4 * GIB), 0.0))
+        cases = (((cargo, trial_gate), admission_records.FirstProgramPeak(4 * GIB)),
+                 ((cargo, trial_gate, trial_build), admission_records.MeasuredProgramPeak(9 * GIB // 2, 1)))
+        for rows, expected in cases:
+            with self.subTest(rows=len(rows)):
+                _ = history.write_text("".join(json.dumps(row) + "\n" for row in rows))
+                with (patch.object(step_estimator, "gpu_trial_root", return_value=trials),
+                      patch.object(store, "host_name", return_value="host"),
+                      patch.object(step_estimator, "git_identity", side_effect=AssertionError("the trial inferred a cargo identity"))):
+                    result = step_estimator.step_estimate(["build"], str(trials / "new/source"), profile, NOW, self.root,
+                        admission_policy_fixture(), first_peak_bytes=admission_configuration_fixture().program_first_peaks["cargo"])
+                assert isinstance(result.profile, admission_records.ProgramProfile)
+                self.assertEqual(result.profile.sizing.estimate, expected)
+                self.assertEqual((result.profile.repo, result.profile.step), ("hana", "build"))
+
     def test_expired_measured_gate_profile_retains_its_original_fallback_cap(self) -> None:
         profile = admission_records.ProgramProfile("gate", "installed/.claude", "checkout",
             admission_records.HistoryPeakSizing(4 * GIB, admission_records.MeasuredProgramPeak(GIB, 1),
@@ -3735,9 +3761,11 @@ class ProgramProfileTests(MemoryQueueFixture):
             admission_records.HistoryPeakSizing(4 * GIB, admission_records.FirstProgramPeak(4 * GIB),
                 NOW_EPOCH - admission_policy_fixture().timing.estimate_refresh_seconds))
         def estimate(program: str, host: str, now: datetime, root: Path, cap: int, *,
-                     share_percent: int | progress.ConfiguredPeakShare) -> admission_records.MeasuredProgramPeak:
+                     share_percent: int | progress.ConfiguredPeakShare,
+                     folder: Path | step_estimator.AllFolders) -> admission_records.MeasuredProgramPeak:
             self.assertEqual((program, cap, now, root), ("gate", 4 * GIB, NOW, self.root))
             self.assertIs(share_percent, progress.CONFIGURED_PEAK_SHARE)
+            self.assertIs(folder, step_estimator.ALL_FOLDERS)
             self.assertTrue(host)
             return admission_records.MeasuredProgramPeak(6 * GIB, 2)
         with patch.object(step_estimator, "program_peak_estimate", side_effect=estimate) as refreshed, \

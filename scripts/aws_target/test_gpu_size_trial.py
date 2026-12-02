@@ -32,11 +32,15 @@ from scripts.aws_target.ledger_test_support import (
     CostFixture, install_aws_fixture_settings, override_fixture_settings,
 )
 from scripts.build_hold import build_hold
+from scripts.build_queue import admission_records, admission_wire, step_estimator
+from scripts.build_queue.admission_client import AdmissionHoldCheck
+from scripts.build_queue.queue_place import RepositoryProgramRow
+from scripts.buildlog import repository
 from scripts.build_targets import build_targets
 from scripts.lib import conf
 from scripts.lib.shell_test_support import shell_functions
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
-from scripts.lint.memory_test_support import config_environment
+from scripts.lint.memory_test_support import admission_configuration_fixture, config_environment
 from scripts.production import gate
 from scripts.production.gate_modules import GateRefused
 
@@ -400,7 +404,7 @@ elif name == 'cargo':
               mock.patch.object(build_hold, 'home_holds', return_value=holds),
               mock.patch.object(build_targets, 'caller_waits_on_hold', side_effect=[True, False, False]),
               mock.patch.object(gate, 'local_release_waiter'),
-              mock.patch.object(gate, 'gate_reservation') as admission,
+              mock.patch.object(trial, 'preparation_place') as admission,
               mock.patch.object(trial, 'start_service', side_effect=service),
               redirect_stdout(stdout), redirect_stderr(stderr)):
             context = cast(mock.MagicMock, admission.return_value)
@@ -722,6 +726,30 @@ elif name == 'cargo':
                     for name in ('junit.xml', 'samples/test.json', 'nextest.log'):
                         self.assertTrue((run / name).is_file())
 
+    def test_preparation_place_is_a_build_row_of_the_trial_repository(self) -> None:
+        source = trial.trial_root() / 'trial/source'
+        hold = gate.BuildHoldWait()
+        configuration = admission_configuration_fixture()
+        first = configuration.program_first_peaks['test-affected']
+        with (mock.patch.object(step_estimator, 'memory_config', return_value=configuration),
+              mock.patch.object(repository, 'repo_name', return_value='hana') as name,
+              mock.patch.object(trial, 'queue_place') as place):
+            with trial.preparation_place(self.root, source, hold):
+                pass
+        name.assert_called_once_with(str(self.root))
+        place.assert_called_once_with('build', source,
+            sizing=admission_records.HistoryPeakSizing(first, admission_records.FirstProgramPeak(first), 0.0),
+            row=RepositoryProgramRow('hana'), before_check=AdmissionHoldCheck(hold.wait_until_free, hold.admits),
+            trace_sampling=admission_wire.ProcessTreeTraceSampling())
+
+    def test_preparation_place_refuses_a_source_without_a_repository_name(self) -> None:
+        with (mock.patch.object(repository, 'repo_name', return_value=None),
+              mock.patch.object(trial, 'queue_place') as place):
+            with self.assertRaisesRegex(GateRefused, 'Cannot read the repository name'):
+                with trial.preparation_place(self.root, trial.trial_root() / 'trial/source', gate.BuildHoldWait()):
+                    self.fail('the preparation took a place without a repository name')
+        place.assert_not_called()
+
     def test_prepare_stops_before_build_when_hold_refuses(self) -> None:
         outside = self.root / 'outside'
         outside.mkdir()
@@ -740,7 +768,7 @@ elif name == 'cargo':
               mock.patch.object(trial, 'export_source', side_effect=export),
               mock.patch.object(trial, 'preflight', return_value={}),
               mock.patch.object(gate.BuildHoldWait, 'wait_until_free', side_effect=GateRefused('held')),
-              mock.patch.object(gate, 'gate_reservation') as admission):
+              mock.patch.object(trial, 'preparation_place') as admission):
             with self.assertRaisesRegex(GateRefused, 'held'):
                 trial.prepare(self.root, 'HEAD', trial.trial_root() / 'trial')
         admission.assert_not_called()
@@ -756,7 +784,7 @@ elif name == 'cargo':
               mock.patch.object(trial, 'export_source'),
               mock.patch.object(trial, 'preflight', return_value={}),
               mock.patch.object(gate.BuildHoldWait, 'wait_until_free', side_effect=[None, GateRefused('held again')]),
-              mock.patch.object(gate, 'gate_reservation') as admission):
+              mock.patch.object(trial, 'preparation_place') as admission):
             with self.assertRaisesRegex(GateRefused, 'held again'):
                 trial.prepare(self.root, 'HEAD', trial.trial_root() / 'trial')
         place = cast(mock.MagicMock, cast(mock.MagicMock, cast(mock.MagicMock, admission.return_value).__enter__).return_value)
@@ -769,7 +797,7 @@ elif name == 'cargo':
               mock.patch.object(trial, 'export_source'),
               mock.patch.object(trial, 'preflight', return_value={'vulkaninfo': '/nix/store/fixture/bin/vulkaninfo'}),
               mock.patch.object(gate.BuildHoldWait, 'wait_until_free'),
-              mock.patch.object(gate, 'gate_reservation') as admission,
+              mock.patch.object(trial, 'preparation_place') as admission,
               redirect_stdout(StringIO())):
             place = cast(mock.MagicMock, cast(mock.MagicMock, cast(mock.MagicMock, admission.return_value).__enter__).return_value)
             popen = cast(mock.MagicMock, place.popen)
@@ -792,7 +820,7 @@ elif name == 'cargo':
               mock.patch.object(trial, 'export_source'),
               mock.patch.object(trial, 'preflight', return_value={}),
               mock.patch.object(gate.BuildHoldWait, 'wait_until_free'),
-              mock.patch.object(gate, 'gate_reservation') as admission):
+              mock.patch.object(trial, 'preparation_place') as admission):
             place = cast(mock.MagicMock, cast(mock.MagicMock, cast(mock.MagicMock, admission.return_value).__enter__).return_value)
             popen = cast(mock.MagicMock, place.popen)
             wait = cast(mock.MagicMock, cast(mock.MagicMock, popen.return_value).wait)
@@ -819,7 +847,7 @@ elif name == 'cargo':
               mock.patch.object(trial, 'export_source'),
               mock.patch.object(trial, 'preflight', return_value={}),
               mock.patch.object(gate.BuildHoldWait, 'wait_until_free'),
-              mock.patch.object(gate, 'gate_reservation') as admission):
+              mock.patch.object(trial, 'preparation_place') as admission):
             place = cast(mock.MagicMock, cast(mock.MagicMock, cast(mock.MagicMock, admission.return_value).__enter__).return_value)
             popen = cast(mock.MagicMock, place.popen)
             wait = cast(mock.MagicMock, cast(mock.MagicMock, popen.return_value).wait)
@@ -900,7 +928,7 @@ elif name == 'cargo':
                       mock.patch('shutil.which', side_effect=fake_tool_path),
                       mock.patch.object(trial, 'export_source', return_value=self.root),
                       mock.patch.object(gate.BuildHoldWait, 'wait_until_free') as hold,
-                      mock.patch.object(gate, 'gate_reservation') as admission):
+                      mock.patch.object(trial, 'preparation_place') as admission):
                     with self.assertRaisesRegex(ValueError, missing):
                         trial.prepare(self.root, 'HEAD', trial.trial_root() / missing)
                 hold.assert_not_called()
