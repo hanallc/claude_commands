@@ -34,7 +34,7 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
 from pathlib import Path
 from typing import BinaryIO, Literal, NamedTuple, NotRequired, TypedDict, cast, override
-from urllib.parse import SplitResult, parse_qs, unquote, urlsplit
+from urllib.parse import SplitResult, parse_qs, unquote, urljoin, urlsplit
 
 # Detect file changes before the first stamp, including changes during imports.
 STARTED_NS = time.time_ns()
@@ -191,7 +191,9 @@ function prepare(snapshot, source, depth = 0) {
  captured.querySelectorAll('script,base,meta[http-equiv],frame,object,embed,template,link:not([rel~="stylesheet"])')
   .forEach(node => node.remove());
  const base = captured.createElement('base');
- base.href = source;
+ const address = new URL(source);
+ address.pathname = captured.documentElement.dataset.captureDocumentPath ?? address.pathname;
+ base.href = address.href;
  captured.head.prepend(base);
  for (const frame of captured.querySelectorAll('iframe')) {
   const document = frame.getAttribute('srcdoc');
@@ -275,15 +277,13 @@ def _capture_markup(base: str, snapshot: str, dark: bool) -> str:
             f'{_LAYOUT_CAPTURE}</script>')
 
 
-def page_screenshot(firefox: str, base: str, capture: new_item_dialog.LivePageCapture) -> bytes:
+def page_screenshot(firefox: str, render_url: str, capture: new_item_dialog.LivePageCapture) -> bytes:
     """Render the live snapshot at its original viewport size."""
     request = capture.request
     limit = new_item_dialog.read_stored_image_byte_limit()
     with tempfile.TemporaryDirectory(prefix="console-capture-") as folder:
         profile = Path(folder)
         output = profile / "page.png"
-        document = profile / "page.html"
-        _ = document.write_text(_capture_markup(base, capture.document, request.dark), encoding="utf-8")
         theme = int(request.dark)
         _ = (profile / "user.js").write_text(
             f'user_pref("ui.systemUsesDarkTheme", {theme});\n'
@@ -291,7 +291,7 @@ def page_screenshot(firefox: str, base: str, capture: new_item_dialog.LivePageCa
             + 'user_pref("ui.prefersReducedMotion", 1);\n'
             + 'user_pref("network.proxy.type", 0);\n', encoding="utf-8")
         run_process_group([firefox, "--headless", "--no-remote", "--profile", folder,
-                           "--window-size", f"{request.width},{request.height}", "--screenshot", str(output), document.as_uri()],
+                           "--window-size", f"{request.width},{request.height}", "--screenshot", str(output), render_url],
                           timeout=15).check_returncode()
         with output.open("rb") as stream:
             image = stream.read(limit + 1)
@@ -303,6 +303,7 @@ def page_screenshot(firefox: str, base: str, capture: new_item_dialog.LivePageCa
 PAGE_CAPTURE_TTL_SECONDS = 600
 PAGE_CAPTURE_PREVIEW_SECONDS = 20
 PAGE_CAPTURE_FOLDER = ".review-link-page-captures"
+PAGE_CAPTURE_RENDER_PATH = "/console/capture-render/"
 REVIEW_SAVE_ATTEMPTS_FOLDER = ".review-link-save-attempts"
 PAGE_ATTACHMENT_RETRY_SECONDS = 5
 
@@ -1737,10 +1738,27 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
     close_connection: bool
 
     @override
+    def log_request(self, code: int | str = "-", size: int | str = "-") -> None:
+        if getattr(self, "path", "").partition("?")[0].endswith(PAGE_CAPTURE_RENDER_PATH):
+            # Keep the render token out of the access log.
+            self.log_message('"%s %s %s" %s %s', self.command, PAGE_CAPTURE_RENDER_PATH,
+                             self.request_version, str(code), str(size))
+        else:
+            super().log_request(code, size)
+
+    @override
     def send_head(self) -> BinaryIO | None:
         server = cast(ReviewLinksServer, self.server)
         root = server.root
         route = urlsplit(self.path)
+        if route.path == PAGE_CAPTURE_RENDER_PATH:
+            if (document := server.capture_documents.get(route.query)) is not None:
+                self.send_encoded_response(200, document, "text/html; charset=utf-8",
+                                           {"Content-Security-Policy": "frame-ancestors 'none'",
+                                            "Referrer-Policy": "no-referrer"}, b"")
+            else:
+                self.send_error(404)
+            return None
         fixture_options = route.path == review_page.NEW_ITEM_PATH and route.query == "page=list"
         held = route.path.startswith(send_hold.HOLD_PATH + "/")
         fixture_page = route.path in LIST_ACTION_PATHS or route.path.startswith(f"{studio_page.AVATAR_PATH}/")
@@ -4986,6 +5004,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
         self.kill_actions: kill_action.KillActions = kill_action.KillActions(
             self.store_folder, memory_feed.live_outside_kill_targets)
         self.capture_slot: threading.BoundedSemaphore = threading.BoundedSemaphore()
+        self.capture_documents: dict[str, bytes] = {}
         self.page_captures: PageCaptures = PageCaptures(self.root / PAGE_CAPTURE_FOLDER)
         self.next_attachment_retry: float = time.monotonic() + PAGE_ATTACHMENT_RETRY_SECONDS
         self.next_tailscale_check: float = time.monotonic() + settings.number("tailscale_check_seconds")
@@ -5361,15 +5380,20 @@ class ReviewLinksServer(ThreadingHTTPServer):
 
     def capture_page(self, key: str, firefox: str, base: str, capture: new_item_dialog.LivePageCapture) -> None:
         image: new_item_dialog.PageScreenshot | new_item_dialog.NoPageScreenshot = new_item_dialog.NO_PAGE_SCREENSHOT
+        render_query = f"token={secrets.token_urlsafe(24)}"
         try:
-            png = page_screenshot(firefox, base, capture)
             request = capture.request
+            # Render from the console origin so Firefox can load same-origin images.
+            self.capture_documents[render_query] = _capture_markup(base, capture.document, request.dark).encode()
+            render_url = urljoin(base, f"{PAGE_CAPTURE_RENDER_PATH}?{render_query}")
+            png = page_screenshot(firefox, render_url, capture)
             image = new_item_dialog.PageScreenshot(png, new_item_dialog.PageViewport(request.width, request.height, request.dark))
         except (OSError, subprocess.SubprocessError):
             pass
         except conf.Unusable as error:
             print(f"review-links page capture: {error}", file=sys.stderr)
         finally:
+            _ = self.capture_documents.pop(render_query, None)
             self.capture_slot.release()
             saved = self.page_captures.complete(key, image)
         if not isinstance(image, new_item_dialog.PageScreenshot):

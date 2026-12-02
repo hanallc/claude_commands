@@ -1861,6 +1861,133 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual(capture.request.place, settings_page.PAGE_PATH)
             self.assertIn("<title>Settings</title>", capture.document)
 
+    @unittest.skipUnless(
+        shutil.which("google-chrome") and shutil.which("firefox") and shutil.which("magick"),
+        "Chrome, Firefox and ImageMagick are required.")
+    def test_browser_new_item_capture_shows_the_open_for_you_panel(self) -> None:
+        morty = fixture_member("producer", name="morty")
+        _ = write_config_fixture(conf.path("console"), f"page.settings.owner={morty.id}\n")
+        _ = write_config_fixture(conf.path("review_links"),
+                                 "new_item.max_capture_bytes=262144\nnew_item.max_capture_document_bytes=1048576\n")
+        image = subprocess.check_output(
+            ["magick", "-size", "2200x1400", "-seed", "1231", "xc:gray", "+noise", "Random",
+             "-colorspace", "sRGB", "-fill", "#22a588", "-draw", "rectangle 850,500 1350,900",
+             "-quality", "95", "jpeg:-"],
+            timeout=TEST_HANG_GUARD_SECS,
+        )
+        render_settings = settings_page.render
+
+        def settings_with_image(root: Path, settings: conf.ConfigRead, token: str) -> bytes:
+            source = review_page.ATTACHMENT_PATH
+            picture = (f'<a data-image-zoom href="{source}"><img src="{source}" width="160" alt="Fixture image"></a>')
+            return page_frame.with_zoom(
+                render_settings(root, settings, token).replace(b"</main>", picture.encode() + b"</main>", 1))
+
+        def attachment(handler: serve.ReviewLinksHandler, _query: str) -> BinaryIO:
+            return handler.attachment_response(image, "image/jpeg")
+
+        browser = shared_chrome(self)
+        session = browser.session
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(console, "read_pages", return_value=()),
+              patch.object(console, "read_rebuilds", return_value=console.UnavailablePage()),
+              patch.object(console, "for_you_payload", return_value={"available": True, "count": 0, "entries": []}),
+              patch.object(settings_page, "render", side_effect=settings_with_image),
+              patch.object(serve.ReviewLinksHandler, "review_attachment", autospec=True, side_effect=attachment)):
+            for width, zoom, fallback in ((1440, False, None), (4200, False, "viewport"), (1440, True, None),
+                                          (1440, False, "document"), (1440, False, "compressed")):
+                with self.subTest(width=width, zoom=zoom, fallback=fallback):
+                    _ = browser.command("Emulation.setDeviceMetricsOverride",
+                                        {"width": width, "height": 900, "deviceScaleFactor": 1, "mobile": False}, session)
+                    browser.navigate(f"http://127.0.0.1:{self.port}/console/?page=settings")
+                    expression = r"""
+    (async (zoom, fallback) => {
+     const check = (ok, message) => { if (!ok) throw new Error(message); };
+     const frame = document.querySelector('iframe[data-console-page="settings"]');
+     const launcher = () => frame?.contentDocument.querySelector('[data-owner-new]');
+     if (!launcher() || frame.contentDocument.readyState !== 'complete') await new Promise((resolve, reject) => {
+      const timeout = setTimeout(() => reject(new Error('Settings did not load.')), 5000);
+      frame?.addEventListener('load', () => { clearTimeout(timeout); resolve(); }, {once: true});
+     });
+     check(launcher(), 'Settings has a New item button.');
+     const doc = frame.contentDocument, view = frame.contentWindow;
+     if (fallback === 'document' || fallback === 'compressed') {
+      const padding = document.createElement('div');
+      padding.hidden = true;
+      if (fallback === 'document') padding.textContent = 'x'.repeat(1048577);
+      else {
+       for (let index = 0; index < 6; index++) {
+        const bytes = crypto.getRandomValues(new Uint8Array(65536));
+        padding.textContent += btoa(String.fromCharCode(...bytes));
+       }
+      }
+      document.body.append(padding);
+     }
+     document.querySelector('.sidebar [data-for-you-toggle]').click();
+     const panel = document.querySelector('#action-popover');
+     check(!panel.hidden, 'For you opens before New item.');
+     const {left, top} = panel.getBoundingClientRect();
+     const background = getComputedStyle(panel).backgroundColor.match(/\d+/g).slice(0, 3).map(Number);
+     let button = launcher(), zoomCenter;
+     if (zoom) {
+      doc.querySelector('[data-image-zoom]').click();
+      const dialog = doc.querySelector('[data-image-zoom-dialog]');
+      const image = dialog.querySelector('img');
+      await image.decode();
+      check(image.naturalWidth === 2200 && image.naturalHeight === 1400, 'Zoom loads the large JPEG.');
+      await new Promise(resolve => view.requestAnimationFrame(() => view.requestAnimationFrame(resolve)));
+      const box = image.getBoundingClientRect();
+      const offset = frame.getBoundingClientRect();
+      zoomCenter = [offset.left + box.left + box.width / 2, offset.top + box.top + box.height / 2];
+      button = dialog.querySelector('[data-owner-new]');
+     }
+     button.focus({preventScroll: true});
+     button.click();
+     check(!panel.hidden, 'For you stays open when New item opens.');
+     const dialog = doc.querySelector('#review-new-item[open]');
+     const shot = dialog.querySelector('[data-shot]');
+     await new Promise((resolve, reject) => {
+      const observer = new MutationObserver(checkPreview);
+      const timeout = setTimeout(() => {
+       observer.disconnect();
+       reject(new Error('The preview did not load.'));
+      }, 16000);
+      function checkPreview() {
+       if (shot.hidden) return;
+       clearTimeout(timeout);
+       observer.disconnect();
+       resolve();
+      }
+      observer.observe(shot, {attributes: true});
+      checkPreview();
+     });
+     const image = shot.querySelector('img');
+     await image.decode();
+     const canvas = doc.createElement('canvas');
+     canvas.width = image.naturalWidth;
+     canvas.height = image.naturalHeight;
+     const pixels = canvas.getContext('2d');
+     pixels.drawImage(image, 0, 0);
+     check(canvas.width === (fallback ? view.innerWidth : innerWidth) &&
+           canvas.height === (fallback ? view.innerHeight : innerHeight), 'The PNG has the selected viewport size.');
+     if (!fallback) {
+      const color = pixels.getImageData(Math.round(left + 20), Math.round(top + 8), 1, 1).data;
+      check(background.every((channel, index) => Math.abs(channel - color[index]) <= 1),
+       'The PNG shows the For you panel.');
+     }
+     if (zoom) {
+      const color = pixels.getImageData(...zoomCenter.map(Math.round), 1, 1).data;
+      check([34, 165, 136].every((channel, index) => Math.abs(channel - color[index]) < 10),
+       'The PNG shows the center of the zoom image. Pixel: ' + [...color]);
+     }
+     dialog.querySelector('[data-cancel]').click();
+    })
+    """
+                    arguments = json.dumps([zoom, fallback])
+                    result = browser.command("Runtime.evaluate",
+                                             {"awaitPromise": True, "expression": f"{expression}(...{arguments})"}, session)
+                    self.assertNotIn("exceptionDetails", result, result)
+
     def test_settings_saves_at_once_and_changes_the_send_hold_time(self) -> None:
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=10\n")
         with patch.object(serve, "tailscale_ip", return_value="127.0.0.1"):
@@ -4924,12 +5051,14 @@ addEventListener('DOMContentLoaded', async () => {
         cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
         place = "/console/review.html?show=all#owner=builds"
         url = f"http://127.0.0.1:{self.port}{place}"
+        render_url = f"http://127.0.0.1:{self.port}/console/capture-render/?token=fixture-render-token"
         image = base64.b64decode(PNG)
         report_folder = case.root / "page-states"
         with (patch.object(self.server, "root", case.root), patch.object(self.server, "review_cache", cache),
               patch.object(self.server, "delivery_status", case.status), patch.object(change_page, "send_to_staff"),
               patch.object(review_submissions, "this_machine", return_value="natedev"),
               patch.object(shutil, "which", side_effect=fake_firefox),
+              patch.object(serve.secrets, "token_urlsafe", return_value="fixture-render-token"),
               patch.object(serve, "page_screenshot", return_value=image) as capture):
             for checked in (False, True):
                 with self.subTest(checked=checked):
@@ -4976,7 +5105,7 @@ addEventListener('DOMContentLoaded', async () => {
                     self.assertEqual(self.request("/page-states/" + path.name).status, 404)
                     self.assertEqual(capture.call_count, int(checked))
             capture.assert_called_once_with(
-                "/test/firefox", f"http://127.0.0.1:{self.port}{urlsplit(place).path}",
+                "/test/firefox", render_url,
                 live_capture(new_item_dialog.PageCaptureRequest(place, 1280, 800, True)))
         self.assertEqual(len(list(report_folder.glob("*.json"))), 2)
         self.assertEqual(len(investigation.records(owner.id)), 2)
@@ -5067,20 +5196,39 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertIn("AWS%20reports", place)
         data = new_item_dialog.PageDataEvidence("AWS", (("AWS reports",),))
         request = replace(request, page="aws", evidence=data, page_state=replace(state, url=url))
-        with (patch.object(shutil, "which", side_effect=fake_firefox),
-              patch.object(serve, "page_screenshot", return_value=base64.b64decode(PNG)) as capture,
+        image = base64.b64decode(PNG)
+        rendered: list[tuple[HttpReply, HttpReply]] = []
+        log = StringIO()
+        render_path = "/console/capture-render/"
+        render_target = f"{render_path}?token=fixture-render-token"
+
+        def render(_firefox: str, render_url: str, _capture: new_item_dialog.LivePageCapture) -> bytes:
+            address = urlsplit(render_url)
+            rendered.append((self.request(address.path + "?" + address.query), self.request(address.path)))
+            return image
+
+        with (redirect_stderr(log), patch.object(shutil, "which", side_effect=fake_firefox),
+              patch.object(serve.secrets, "token_urlsafe", return_value="fixture-render-token"),
+              patch.object(serve, "page_screenshot", side_effect=render) as capture,
               patch.object(change_page, "send_to_staff") as deliver):
             self.assertEqual(self.request(place).status, 200)
             capture_key = self.start_page_capture(place, 1280, 800)
-            self.assertEqual(self.page_capture_preview(capture_key).body, base64.b64decode(PNG))
+            self.assertEqual(self.page_capture_preview(capture_key).body, image)
             fields = {**asdict(request), "token": self.server.new_item_token,
                       "capture_key": capture_key}
             response = self.new_item_http(json.dumps(fields).encode(), finished=True)
         self.assertEqual(response.status, 200, response.body)
         deliver.assert_called_once()
         capture.assert_called_once_with(
-            "/test/firefox", f"http://127.0.0.1:{self.port}{urlsplit(place).path}",
+            "/test/firefox", f"http://127.0.0.1:{self.port}{render_target}",
             live_capture(new_item_dialog.PageCaptureRequest(place, 1280, 800, True)))
+        (authorized, logged), = rendered
+        self.assertEqual(authorized.status, 200)
+        self.assertIn(f"const source={json.dumps(url)}".encode(), authorized.body)
+        self.assertIn(f'"GET {render_path} HTTP/1.1" 200', log.getvalue())
+        self.assertNotIn("fixture-render-token", log.getvalue())
+        self.assertEqual(logged.status, 404)
+        self.assertEqual(self.request(render_target).status, 404)
         key = cast(dict[str, str], json.loads(response.body))["key"]
         self.assertIn(b"Screenshot of AWS", cache.get().body(key))
         path, = folder.glob("*.json")
@@ -5337,7 +5485,9 @@ addEventListener('DOMContentLoaded', async () => {
         _, cache, request = self.page_bug_fixture()
         server = self.server
         image = base64.b64decode(PNG)
+        render_url = f"http://127.0.0.1:{self.port}/console/capture-render/?token=fixture-render-token"
         with (patch.object(shutil, "which", side_effect=fake_firefox),
+              patch.object(serve.secrets, "token_urlsafe", return_value="fixture-render-token"),
               patch.object(serve, "page_screenshot", return_value=image) as screenshot,
               patch.object(change_page, "send_to_staff") as deliver):
             ready = self.start_page_capture()
@@ -5357,8 +5507,7 @@ addEventListener('DOMContentLoaded', async () => {
                     self.assertEqual(screenshot.call_count, 1)
                 self.assertEqual(self.page_capture_preview(pending), HttpReply(200, "image/png", image))
                 self.assertEqual(screenshot.call_count, 2)
-                screenshot.assert_called_with(
-                    "/test/firefox", f"http://127.0.0.1:{self.port}{FIXTURE_CAPTURE.place}", live_capture())
+                screenshot.assert_called_with("/test/firefox", render_url, live_capture())
                 attempt = replace(request, request_id="r6-" + uuid4().hex)
                 body = json.dumps({**asdict(attempt), "token": server.new_item_token, "capture_key": pending}).encode()
                 filed = self.new_item_http(body, finished=True)

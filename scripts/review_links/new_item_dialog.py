@@ -709,6 +709,8 @@ def read_evidence(value: object, limits: PageDataLimits | None = None) -> Eviden
 
 
 PAGE_CAPTURE_KEY = re.compile(r"(?:[0-9a-f]{32}|r[26]-[0-9a-f]{64})")
+CAPTURE_MAX_WIDTH = 4096
+CAPTURE_MAX_HEIGHT = 2160
 
 
 def read_capture_key(value: object) -> str:
@@ -728,8 +730,8 @@ def read_capture_viewport(value: object) -> PageViewport:
     """Check the viewport dimensions for a screenshot."""
     data = _mapping(value, "Capture viewport")
     width, height, dark = data.get("width"), data.get("height"), data.get("dark")
-    if (type(width) is not int or not 240 <= width <= 4096
-            or type(height) is not int or not 200 <= height <= 2160 or not isinstance(dark, bool)):
+    if (type(width) is not int or not 240 <= width <= CAPTURE_MAX_WIDTH
+            or type(height) is not int or not 200 <= height <= CAPTURE_MAX_HEIGHT or not isinstance(dark, bool)):
         raise SubmissionError("The page size is outside the screenshot limits.")
     return PageViewport(width, height, dark)
 
@@ -1128,6 +1130,7 @@ def render() -> str:
     limits = json.dumps({"types": list(IMAGE_FORMATS), "images": settings.images,
                          "imageBytes": settings.image_bytes, "captureBytes": settings.capture.compressed_bytes,
                          "captureDocumentBytes": settings.capture.document_bytes,
+                         "captureMaxWidth": CAPTURE_MAX_WIDTH, "captureMaxHeight": CAPTURE_MAX_HEIGHT,
                          "totalImageBytes": settings.total_image_bytes, "pageDataBytes": settings.page_data.bytes,
                          "pageRows": settings.page_data.rows, "pageSections": settings.page_data.sections,
                          "sectionRows": settings.page_data.section_rows,
@@ -2093,15 +2096,16 @@ function bindDraft(dialog, fresh = false) {
   return data;
  }
 
- function viewport() {
-  const theme = document.documentElement.dataset.theme;
-  const dark = theme ? theme !== 'light' : matchMedia('(prefers-color-scheme: dark)').matches;
-  return {width: innerWidth, height: innerHeight, dark};
+ function viewport(view = window) {
+  const theme = view.document.documentElement.dataset.theme;
+  const dark = theme ? theme !== 'light' : view.matchMedia('(prefers-color-scheme: dark)').matches;
+  return {width: view.innerWidth, height: view.innerHeight, dark};
  }
 
  function copyLiveDocument(doc, depth = 0, focused = doc.activeElement) {
   const view = doc.defaultView, root = doc.documentElement;
   const copy = root.cloneNode(true);
+  copy.dataset.captureDocumentPath = view.location.pathname;
   const originals = root.querySelectorAll('*'), copies = copy.querySelectorAll('*');
   const windows = view.pageCaptureWindows?.() ?? [...root.querySelectorAll('dialog:modal')];
   function imagePixels(image) {
@@ -2158,7 +2162,7 @@ function bindDraft(dialog, fresh = false) {
     duplicate.removeAttribute('srcdoc');
     duplicate.removeAttribute('loading');
     const inside = element.contentDocument;
-    if (depth < 3 && inside?.documentElement) {
+    if (!element.hidden && depth < 3 && inside?.documentElement) {
      duplicate.setAttribute('data-capture-frame-path', inside.location.pathname);
      duplicate.setAttribute('srcdoc', copyLiveDocument(inside, depth + 1,
       element === focused ? inside.activeElement : null));
@@ -2182,14 +2186,35 @@ function bindDraft(dialog, fresh = false) {
 
  async function preparePageSnapshot(signal) {
   try {
-   const request = {place: location.pathname, ...viewport()};
-   const documentBytes = new Blob([copyLiveDocument(document)]);
-   if (documentBytes.size > limits.captureDocumentBytes) return;
-   const stream = documentBytes.stream().pipeThrough(new CompressionStream('gzip'), {signal});
-   const compressed = await new Response(stream).blob();
-   if (compressed.size > limits.captureBytes) return;
-   const {base64_data} = await pastedData(compressed, signal);
-   if (!signal.aborted) pageCapture = {status: 'prepared', request, document_gzip: base64_data};
+   let doc = document;
+   for (let frame = window.frameElement; frame; frame = frame.ownerDocument.defaultView.frameElement) {
+    const host = frame.ownerDocument;
+    if (!host.getElementById('console-shell')) continue;
+    const view = host.defaultView;
+    if (view.innerWidth <= limits.captureMaxWidth && view.innerHeight <= limits.captureMaxHeight) doc = host;
+    break;
+   }
+   const candidates = [];
+   // Copy before New item changes the focus. Copy the page frame too only when the shell copy may not fit:
+   // gzip adds at most 18 bytes plus 5 bytes for each 64 KiB, so half the limit always fits.
+   for (const candidate of doc === document ? [document] : [doc, document]) {
+    if (candidates[0]?.bytes.size <= limits.captureBytes / 2) break;
+    try {
+     const request = {place: location.pathname, ...viewport(candidate.defaultView)};
+     const bytes = new Blob([copyLiveDocument(candidate)]);
+     if (bytes.size <= limits.captureDocumentBytes) candidates.push({request, bytes});
+    } catch (_) {
+     // Try the page frame if a console window cannot be copied.
+    }
+   }
+   for (const {request, bytes} of candidates) {
+    const stream = bytes.stream().pipeThrough(new CompressionStream('gzip'), {signal});
+    const compressed = await new Response(stream).blob();
+    if (compressed.size > limits.captureBytes) continue;
+    const {base64_data} = await pastedData(compressed, signal);
+    if (!signal.aborted) pageCapture = {status: 'prepared', request, document_gzip: base64_data};
+    return;
+   }
   } catch (_) {
    // Use the page data if the browser cannot prepare a screenshot.
   } finally {
