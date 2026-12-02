@@ -1134,7 +1134,7 @@ try {
             ['admin-console','builds','role.unit-director','role.showrunner'],
           ]);
           assert.deepEqual(measured.map(({machine,icons}) => [machine,...icons]), [
-            ['natedev','#machine-linux'], ['mac-linux','#machine-linux','#machine-apple'], ['mac','#machine-apple'],
+            ['natedev','#machine-linux'], ['mac-linux','#machine-apple','#machine-linux'], ['mac','#machine-apple'],
           ]);
           assert.deepEqual([...measured, waiting].map(row => row.vcpus), [String(local.vcpus),'8','12',null]);
           assert.deepEqual(measured.map(row => row.memory), ['seg-used','seg-remote','seg-remote']);
@@ -2092,7 +2092,7 @@ try {
           const machineGraphics = {
             'natedev':['#machine-linux', null],
             'mac':['#machine-apple', null],
-            'mac-linux':['#machine-linux', '#machine-apple'],
+            'mac-linux':['#machine-apple', '#machine-linux'],
             'aws':['#machine-cloud', '#machine-linux'],
             'claude-aws':['#machine-cloud', '#machine-linux'],
             'hana-aws':['#machine-cloud', '🌸'],

@@ -902,7 +902,7 @@ function machineName(name) {
   return `<span class="machine" data-machine="${esc(name)}">${esc(name)}</span>`;
 }
 const MACHINE_ICONS = new Map([["natedev", {symbol: "linux"}], ["mac", {symbol: "apple"}],
-  ["mac-linux", {symbol: "linux", badgeSymbol: "apple"}], ["aws", {symbol: "cloud", badgeSymbol: "linux"}],
+  ["mac-linux", {symbol: "apple", badgeSymbol: "linux"}], ["aws", {symbol: "cloud", badgeSymbol: "linux"}],
   ["claude-aws", {symbol: "cloud", badgeSymbol: "linux"}],
   ["hana-aws", {symbol: "cloud", badge: "🌸"}], ["hana-gpu", {symbol: "cloud", badge: "⚡"}]]);
 // A known machine shows as its icon in its machine color, with its name as the accessible name.

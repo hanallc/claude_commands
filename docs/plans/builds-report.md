@@ -2119,6 +2119,23 @@ From nate (List 898, producer bob), via builds 12-01 09:40 EST: "what i want is 
 - integrate and promote keep their branch line.
 - Tests: `test_memory_feed` (test-only jobs have empty changes text), `test_memory_hover` (a test-only gate row shows Work and no Changes line; an integrate row shows its branch). `builds_page_real_rows.json` has the empty text.
 
+### L1010c — A test run on natedev shows Kill · status: done
+From builds (10:11 EST, a bug in List 1010 route c): "natedev gate rows take the gate-run Kill check (route c)." nate approved Kill for test run rows in route c.
+
+As built:
+
+- A natedev hold row of a test run gets its Kill reference through its copies.py run, as a guest or AWS test run row does. The reference comes from `kill_action.gate_candidate` and `kill_action.gate_target`.
+- A build row keeps its own Kill route first. The test run route applies only when that route gives no reference.
+- The Kill action side needs no change: `kill_action.live_gate_targets()` already resolves each natedev test run.
+- Tests: `test_memory_feed.test_a_natedev_test_run_row_gets_kill_through_its_copies_run` (natedev with a stop route gets the copies.py run reference; no stop route and the Mac give no Kill).
+
+### L1038 — The mac-linux icon is a big Apple with a small Linux badge · status: in progress
+
+From nate (List 1038, I259), via builds 12-01 09:59 EST: "for mac linux maek the mac icon big and the linux icon be the attachment - basically the oppolsite of what it is right now". He approved mockup 442629504510 at 10:06 EST.
+
+- `MACHINE_ICONS` gives `mac-linux` the Apple symbol with a Tux badge. The Machine cells and the Legend use it.
+- Tests: `test_memory_hover` (each machine icon in both states), `test_memory_feed` (the guest row Machine cell), `memory_page_proof.mjs` (row and legend icons).
+
 ### L1076 — Kill moves to the end of the row and its tip names the pid · status: done
 
 From nate (List 1076, producer bob), via builds 12-01 EST: "the kill button should go to the end - the pid should be removed - if you hover on the kill button it should show the pid along with the kill this run and … copy icon next to it". nate approved mockup 886599bd85e6 at 12:55 EST, with the Waiting table addition.
