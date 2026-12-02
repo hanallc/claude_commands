@@ -19,6 +19,7 @@ import unittest
 from typing import TextIO, cast, override
 from unittest import mock
 
+from scripts.agents import worker_lifecycle
 from scripts.mac_test import eligibility, offload
 from scripts.lib import conf, free_space
 from scripts.lint import sweep
@@ -419,13 +420,22 @@ class FloorSweepCommandTests(OffloadCommandFixture):
         self.assertEqual(self.events_for("rsync"), [])
         self.assertFalse(self.claim_file.exists())
 
+    def assert_lock_available(self, path: Path) -> None:
+        with path.open("a+") as lock:
+            try:
+                worker_lifecycle.acquire_flock(lock, deadline=time.monotonic() + 3)
+            except worker_lifecycle.OperationDeadlineExpired:
+                self.fail(f"Timed out acquiring {path}.")
+
     def test_cancel_during_sweep_releases_the_sweep_and_claim_locks(self) -> None:
+        self.config["floor_sweep_timeout_s"] = "10"
+        self.sync_config()
         os.mkfifo(self.stub_directory / "continue-sweep")
+        state_lock = self.state_directory / "state.lock"
         process = self.start_command()
         try:
             self.wait_for_path(self.stub_directory / "sweeps")
-            with (self.state_directory / "state.lock").open("a+") as lock:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assert_lock_available(state_lock)
             process.send_signal(signal.SIGTERM)
             output, _ = process.communicate(timeout=20)
         finally:
@@ -436,9 +446,8 @@ class FloorSweepCommandTests(OffloadCommandFixture):
         self.assertFalse(self.claim_file.exists())
         locks = list(self.state_directory.glob("floor-sweep-*.lock"))
         self.assertEqual(len(locks), 1)
-        for path in [*locks, self.state_directory / "state.lock"]:
-            with path.open("a+") as lock:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        for path in [*locks, state_lock]:
+            self.assert_lock_available(path)
         self.assertFalse((self.stub_directory / "sweep-finished").exists())
 
 
