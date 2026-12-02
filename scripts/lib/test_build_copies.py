@@ -434,7 +434,7 @@ class BuildCopiesTests(unittest.TestCase):
     def test_sweep_notices_distinguish_copy_guard_refusals_from_a_held_lease(self) -> None:
         cases = (
             ("protected mount", "may_remove_folder_tree", "the folder or a mount is protected"),
-            ("guarded removal", "remove_build_folder", "the guarded removal kept the copy"),
+            ("guarded removal", "remove_build_folder_result", "the guarded removal kept the copy"),
             ("held lease", None, "a lease lock is active"),
         )
         for number, (case, check, reason) in enumerate(cases, 1):
@@ -446,7 +446,8 @@ class BuildCopiesTests(unittest.TestCase):
                     path = copy.path
                 cutoff = (path / build_folders.COPY_USE_STAMP).stat().st_mtime + 1
                 if check is not None:
-                    _ = stack.enter_context(mock.patch.object(build_folders, check, return_value=False))
+                    result = build_folders.FolderRemovalResult.PROTECTED if check == "remove_build_folder_result" else False
+                    _ = stack.enter_context(mock.patch.object(build_folders, check, return_value=result))
                 else:
                     _ = stack.enter_context(build_folders.folder_removal_lease(path))
                 send = stack.enter_context(mock.patch.object(sweep, "send_sweep_keep"))

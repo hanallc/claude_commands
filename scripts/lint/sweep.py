@@ -5721,6 +5721,7 @@ class FinishedWorktree:
     source: Path
     unit_folder: Path
     path: Path
+    unit_folder_only: bool = False
 
 
 @dataclass
@@ -5801,15 +5802,14 @@ def finished_worktree_rows(plan: removal_guard.RemovalList | removal_guard.ListM
     except (OSError, ValueError, staff.StaffRefused) as error:
         print(f"kept every finished worktree: {removal_guard.single_line(error)}")
         return []
-    units = ({scope.owner.unit} if isinstance(scope, finished_output.RetiringUnitSweep)
+    units = ({scope.unit} if isinstance(scope, finished_output.RetiringUnitSweep)
              else {row.name for row in snapshot.rows if row.kind == "unit"})
     rows: list[FinishedWorktree] = []
     notices = SWEEP_NOTICES.get()
     if isinstance(scope, finished_output.AllSweepFolders):
         repositories = sorted(root.iterdir())
     else:
-        repo = scope.repository if isinstance(scope, finished_output.RetiringUnitSweep) else scope
-        repositories = [root / repo.word]
+        repositories = [root / scope.word]
     for repository in repositories:
         if repository.name.startswith(".") or not removal_guard.is_real_directory(repository):
             continue
@@ -5819,15 +5819,17 @@ def finished_worktree_rows(plan: removal_guard.RemovalList | removal_guard.ListM
             except (OSError, ValueError):
                 continue
         else:
-            source = (scope.repository if isinstance(scope, finished_output.RetiringUnitSweep) else scope).checkout
-        unit_folders = ([repository / scope.owner.unit] if isinstance(scope, finished_output.RetiringUnitSweep)
+            source = scope.checkout
+        unit_folders = ([repository / scope.unit] if isinstance(scope, finished_output.RetiringUnitSweep)
                         else sorted(repository.iterdir()))
         for unit_folder in unit_folders:
             if unit_folder.name not in units or not removal_guard.is_real_directory(unit_folder):
                 continue
             try:
+                unit_folder_only = isinstance(scope, finished_output.RetiringUnitSweep)
                 assessed = finished_worktrees.assess_unit_worktrees(
-                    source, unit_folder, unit_folder.name, snapshot, keep_unstarted=True)
+                    source, unit_folder, unit_folder.name, snapshot, keep_unstarted=True,
+                    unit_folder_only=unit_folder_only)
             except (OSError, ValueError, subprocess.SubprocessError, worktree_records.Refused) as error:
                 print(f"kept the worktrees of {unit_folder}: {removal_guard.single_line(error)}")
                 continue
@@ -5843,7 +5845,7 @@ def finished_worktree_rows(plan: removal_guard.RemovalList | removal_guard.ListM
                             notices.unsafe_worktrees[path] = reason
                 if isinstance(assessment, finished_worktrees.KeptWorktree):
                     continue
-                rows.append(FinishedWorktree(source, unit_folder, path))
+                rows.append(FinishedWorktree(source, unit_folder, path, unit_folder_only=unit_folder_only))
                 print(f"kept for a manual removal list: {path} (sweep, {FINISHED_WORKTREE_REASON})")
                 if isinstance(plan, removal_guard.RemovalList):
                     _ = plan.add_manual(removal_guard.Tool.BUILD, path, path, 0, FINISHED_WORKTREE_REASON)
@@ -5858,7 +5860,8 @@ def remove_finished_worktree(row: FinishedWorktree) -> int:
     """
     try:
         still = finished_worktrees.finished_unit_worktrees(
-            row.source, row.unit_folder, row.unit_folder.name, staff.snapshot(), keep_unstarted=True)
+            row.source, row.unit_folder, row.unit_folder.name, staff.snapshot(), keep_unstarted=True,
+            unit_folder_only=row.unit_folder_only)
     except (OSError, ValueError, subprocess.SubprocessError, worktree_records.Refused, staff.StaffAbsent,
             staff.StaffRefused) as error:
         print(f"kept {str(row.path)!r}: {removal_guard.single_line(error)}")
@@ -5927,7 +5930,11 @@ def assess_unused_folders(dry_run: bool, now: float, scope: finished_output.Swee
         return 0
     listing = plan.publish()
     print(f"removal list: {listing}")
-    if not (finished.worktree_outputs or finished.numbered_copies or worktree_rows) or settings.text("removal.mode") != "remove":
+    if not (finished.worktree_outputs or finished.numbered_copies or worktree_rows):
+        return 0
+    if settings.text("removal.mode") != "remove":
+        for copy in finished.numbered_copies:
+            finished_output.assess_finished_numbered_copy(copy, notices.record_failure)
         return 0
     # The published list is the record of each removal, and it exists before the first removal.
     status = (removal_guard.remove_list(listing, hashlib.sha256(listing.read_bytes()).hexdigest())
@@ -5976,9 +5983,10 @@ def unused_folders_main(argv: list[str]) -> int:
     try:
         scope: finished_output.SweepScope = finished_output.ALL_SWEEP_FOLDERS
         if args.repo is not None:
-            repo = finished_output.RepositorySweep(args.repo.expanduser().resolve())
-            scope = (finished_output.RetiringUnitSweep(repo, finished_output.RetiringUnitOwner(args.showrunner, args.unit))
-                     if args.unit is not None and args.showrunner is not None else repo)
+            checkout = args.repo.expanduser().resolve()
+            scope = (finished_output.RetiringUnitSweep(checkout, showrunner=args.showrunner, unit=args.unit)
+                     if args.unit is not None and args.showrunner is not None
+                     else finished_output.RepositorySweep(checkout))
         return sweep_unused_folders(args.dry_run, now=time.time(), lint_settings=conf.read("lint"), scope=scope)
     except (OSError, ValueError, subprocess.SubprocessError, worktree_records.Refused) as error:
         print(f"lint sweep: {removal_guard.single_line(error)}", file=sys.stderr)

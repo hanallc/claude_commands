@@ -343,10 +343,12 @@ The guest keeps the shell cache under `~/build/hana/main/shells` and holds the m
 
 `lint/sweep.py --unused-folders` uses each folder's `.lint-sweep-used` stamp. The cutoff is two days. The sweep checks the stamp again under the folder lock. It keeps unstamped folders, folders in use, and CI folders. It lists eligible folders and keeps unit and repository parents.
 The sweep lists folders with `build_folders.form_folders`. It skips links, root exceptions, protected names and `old-*` folders.
-After a push to origin/main, the shared push helper submits the sweep with `--repo <main checkout>`.
+Production start, wrap, checkpoint and promotion use the shared helper for pushes to `origin/main`.
+After each successful push, the helper submits the sweep with `--repo <main checkout>`.
 After retirement removes the primary checkout, it submits the sweep on the worktree host.
 The retirement sweep takes `--repo <main checkout> --unit <name> --showrunner <name>`.
-It scans only the selected unit and selects copies whose leases name that unit and showrunner.
+It opens Git metadata and records only for worktrees under the selected unit folder.
+It selects numbered copies in that repository and unit. The copy lease must name the unit and showrunner.
 It checks the copy owner again before removal.
 The push and retirement wait only for submission. A sweep failure stays separate from the push or retirement result.
 The nightly sweep uses both hosts and all managed repositories.
@@ -354,7 +356,8 @@ With `removal.mode=report`, the sweep publishes the list and keeps every folder.
 The sweep sends bob one keyed notice per folder that needs a person. It sends notices in report mode too.
 A finished worktree with changes or a retiring worktree with unpublished commits needs a person.
 A guard refusal or an incomplete removal needs a person when the next sweep finds the same failure for the folder.
-The sweep counts a protected mount as a guard refusal. It also counts a guarded removal that keeps a numbered copy.
+Report mode runs the claim checks for expired numbered copies and records guard refusals such as protected mounts.
+In remove mode, the sweep also records guard refusals that occur during removal. A held lock is a normal wait.
 The sweep records those failures in `~/.local/state/removal-lists/sweep-keeps`.
 Unit homes, unstarted worktrees, active use, and work that awaits publication stay without a notice.
 Dry-run prints the assessment without publishing a list or sending a notice.

@@ -913,7 +913,7 @@ def open_production(production: Production, lines: list[str]) -> None:
         raise LifecycleStop("push", "failed", remote.stderr.strip())
     if not remote.stdout.startswith(tip):
         if publication.is_main_branch(production.merge_branch) and isinstance(enrolled, production_doc.LegacyProduction):
-            _ = checked(production.checkout, "push", "push", "-u", "origin", "main")
+            push_legacy_main(production.checkout, "push", "-u")
         else:
             push_integration_tip(production, tip, "push")
             branch = production.merge_branch.removeprefix("refs/heads/")
@@ -967,6 +967,11 @@ def ci_steps(production: Production, tip: str, no_ci: bool,
                             + f"{smoke_commit.stdout.strip() or 'no commit'}, merge tip is {tip}")
     report("smoke-launch", "ok", "live smoke verdict passed")
     report("mac-run", "ok", "Mac run is recorded with the CI point")
+
+
+def push_legacy_main(checkout: Path, step: str, *options: str) -> None:
+    _ = land_main.push_to_origin(checkout, "main", lambda path, operation, remote, ref: checked(
+        path, step, operation, *options, remote, ref))
 
 
 def push_integration_tip(production: Production, tip: str, step: str) -> None:
@@ -1468,7 +1473,7 @@ def wrap(production: Production, lines: list[str], no_ci: bool,
             raise LifecycleStop("wrap", "held", f"integration tip changed from {tip} to {current}")
         if (publication.is_main_branch(production.merge_branch)
                 and isinstance(production.enrolled_main, production_doc.LegacyProduction)):
-            _ = checked(production.checkout, "push", "push", "origin", "main")
+            push_legacy_main(production.checkout, "push")
         else:
             push_integration_tip(production, tip, "push")
         report("push", "ok", f"{production.merge_branch} pushed")
@@ -1561,7 +1566,7 @@ def wrap(production: Production, lines: list[str], no_ci: bool,
     if not remote_tip.stdout.startswith(current_tip):
         if (publication.is_main_branch(production.merge_branch)
                 and isinstance(production.enrolled_main, production_doc.LegacyProduction)):
-            _ = checked(production.checkout, "wrap", "push", "origin", "main")
+            push_legacy_main(production.checkout, "wrap")
         else:
             push_integration_tip(production, current_tip, "wrap")
         report("wrap", "ok", "production doc pushed")

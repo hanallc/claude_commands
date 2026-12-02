@@ -148,10 +148,22 @@ def belongs_to_unit(path: Path, unit_folder: Path, unit: str, snapshot: staff.St
     return path.parent == unit_folder
 
 
-def matches_repository(path: Path, common_dir: Path) -> bool:
+def matches_repository(path: Path, common_dir: Path, *, require_registration: bool = False) -> bool:
     try:
-        return git_files.at(path).common_dir == common_dir
-    except git_files.GitFilesError:
+        checkout = git_files.at(path)
+        if checkout.common_dir != common_dir:
+            return False
+        if not require_registration:
+            return True
+        registrations = common_dir / "worktrees"
+        if checkout.git_dir.parent != registrations:
+            return False
+        parent = os.open(registrations, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            return git_files.worktree_back_pointer(checkout.git_dir, parent=parent) == checkout.toplevel / ".git"
+        finally:
+            os.close(parent)
+    except (OSError, git_files.GitFilesError):
         return False
 
 
@@ -189,11 +201,11 @@ def finished_worktrees(source: Path, destination: Path, unit: str, snapshot: sta
 def finished_unit_worktrees(source: Path, unit_folder: Path, unit: str, snapshot: staff.StaffSnapshot, *,
                             read_directories: Callable[[], ProcessDirectoriesRead | ProcessDirectoriesUnreadable]
                             = process_directories, paths: tuple[Path, ...] | None = None,
-                            keep_unstarted: bool = False) -> tuple[Path, ...]:
+                            keep_unstarted: bool = False, unit_folder_only: bool = False) -> tuple[Path, ...]:
     """Return each finished worktree of the unit."""
     return tuple(row.path for row in assess_unit_worktrees(
         source, unit_folder, unit, snapshot, read_directories=read_directories, paths=paths,
-        keep_unstarted=keep_unstarted) if isinstance(row, FinishedWorktree))
+        keep_unstarted=keep_unstarted, unit_folder_only=unit_folder_only) if isinstance(row, FinishedWorktree))
 
 
 class WorktreeKeepReason(Enum):
@@ -221,20 +233,27 @@ class FinishedWorktree:
 def assess_unit_worktrees(source: Path, unit_folder: Path, unit: str, snapshot: staff.StaffSnapshot, *,
                           read_directories: Callable[[], ProcessDirectoriesRead | ProcessDirectoriesUnreadable]
                           = process_directories, paths: tuple[Path, ...] | None = None,
-                          keep_unstarted: bool = False) -> tuple[FinishedWorktree | KeptWorktree, ...]:
+                          keep_unstarted: bool = False, unit_folder_only: bool = False,
+                          ) -> tuple[FinishedWorktree | KeptWorktree, ...]:
     """Run the finished-worktree checks and retain each reason a worktree stays."""
-    if paths is None:
+    if unit_folder_only:
+        with os.scandir(unit_folder) as entries:
+            paths = tuple(Path(entry.path) for entry in entries if entry.is_dir(follow_symlinks=False))
+    elif paths is None:
         paths = tuple(tree.path for tree in worktrees.linked_trees(source))
     if not paths:
         return ()
     common_dir = git_files.at(source).common_dir
     machine = local_machine()
     homes = {row.worktree.path.resolve() for row in snapshot.rows if row.kind == "unit"
-             and isinstance(row.worktree, staff.PresentWorktree) and row.worktree.machine == machine}
+             and isinstance(row.worktree, staff.PresentWorktree) and row.worktree.machine == machine
+             and (not unit_folder_only or row.worktree.path.parent == unit_folder)}
     rows: list[FinishedWorktree | KeptWorktree] = []
     clean_landed: list[Path] = []
     for path in paths:
-        if not matches_repository(path, common_dir) or not belongs_to_unit(path, unit_folder, unit, snapshot):
+        if not matches_repository(path, common_dir, require_registration=unit_folder_only):
+            continue
+        if not belongs_to_unit(path, unit_folder, unit, snapshot):
             continue
         if path in homes:
             rows.append(KeptWorktree(path, WorktreeKeepReason.UNIT_HOME))

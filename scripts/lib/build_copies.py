@@ -695,8 +695,13 @@ def remove_numbered_copy(path: Path, *, unused_before: float | Literal["any age"
                 and not build_folders.expired_folder(path, cutoff=unused_before)):
             raise CopyNoLongerExpired("the numbered copy no longer meets the expiry cutoff")
         copy = _copy_source(path)
-        if not build_folders.remove_build_folder(path, wait=False):
+        result = build_folders.remove_build_folder_result(path, wait=False)
+        if result in (build_folders.FolderRemovalResult.PROTECTED, build_folders.FolderRemovalResult.REVIEW_ONLY):
             raise BuildFolderGuardRefusal(f"{path}: the guarded removal kept the copy")
+        if result is build_folders.FolderRemovalResult.FOLDER_PRESENT:
+            raise OSError(f"{path}: {result.value}")
+        if result is not build_folders.FolderRemovalResult.REMOVED:
+            raise BuildFolderInUse(f"{path}: {result.value}")
     try:
         _ = _git(copy.source, "worktree", "prune")
     except OSError as error:
