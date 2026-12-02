@@ -321,6 +321,9 @@ Report mode lists each finished worktree with the reason `finished worktree` and
 Remove mode checks each one again and runs `git worktree remove`, which refuses a changed worktree. It keeps the branch.
 The build log records each removal with the cause `finished worktree`. The next sweep then finds the worktree's build output finished.
 
+The sweep lists idle numbered copies for review in both modes.
+Only `removal.mode=remove` uses the numbered copy claim to check and remove them.
+
 Use `build_copies.unused_build_folders` to list free numbered copies.
 The inventory also lists gone unit folders when all their numbered copies are free and the unit folder holds no other file.
 It lists each unit folder after its copies.
