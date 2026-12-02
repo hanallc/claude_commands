@@ -20,10 +20,10 @@ from unittest import mock
 import unittest
 from zoneinfo import ZoneInfo
 
-from scripts.aws_target import aws_trial, config, ledger, run_cost, spend
+from scripts.aws_target import aws_trial, config, key_refusal, ledger, run_cost, spend
 from scripts.aws_target.daily_limit import COUNTED_IN_DAILY_LIMIT, DailyLimitScope, OutsideDailyLimit
 from scripts.aws_target.ledger_test_support import (
-    AwsSettingsFixture, CostFixture, charge_readings, git_only, instant,
+    AwsSettingsFixture, CostFixture, charge_readings, git_only, instant, override_fixture_settings,
 )
 from scripts.buildlog import store
 from scripts.lib import conf, process_stop
@@ -2150,6 +2150,75 @@ class LedgerTests(CostFixture):
         expected = ('AWS costs cannot be read since 19:01 EST: AccessDenied: [redacted] is not authorized. '
                     + 'Gate starts use the costs read at 13:00 EST. The hourly refresh tries again.')
         self.assertEqual(argv[argv.index('--text') + 1], expected)
+
+    def test_overdue_read_notice_uses_the_latest_attempt_and_keeps_the_last_good_time(self) -> None:
+        self.replace('cost_explorer_interval_seconds', '60')
+        override_fixture_settings(self.root / 'hana_aws.conf', 'tick_interval_s=45')
+        self.text_setting('cost_explorer_change_recipient', 'fixture-recipient')
+        good = instant('2026-01-15T18:00:00+00:00')
+        failed = instant('2026-01-15T18:01:22+00:00')
+        with self.book.transaction() as state:
+            state.charge_refresh_at = good
+            state.charge_read_failures.append(ledger.ChargeReadFailure(good - 60, 'fixture', Decimal(0)))
+
+        sent = subprocess.CompletedProcess[str]([], 0, 'SENT: ok', '')
+        with mock.patch.object(subprocess, 'run', return_value=sent) as run, \
+                mock.patch.dict(os.environ, {'USER_ZONE': 'America/New_York'}):
+            self.assertFalse(self.book.check_cost_read_overdue(self.settings, good + 149))
+            run.assert_not_called()
+            self.assertTrue(self.book.check_cost_read_overdue(self.settings, good + 150))
+            first = cast(list[str], run.call_args.args[0])
+            self.assertEqual(first[first.index('--key') + 1], f'aws-cost-read-overdue:{good}')
+
+            with self.book.transaction() as state:
+                state.charge_read_failures.insert(0, ledger.ChargeReadFailure(failed, 'fixture', Decimal(0)))
+            saved = self.book.path.read_bytes()
+            run.reset_mock()
+            self.assertFalse(self.book.check_cost_read_overdue(self.settings, failed + 149))
+            run.assert_not_called()
+            self.assertTrue(self.book.check_cost_read_overdue(self.settings, failed + 150))
+            self.assertTrue(self.book.check_cost_read_overdue(self.settings, failed + 210))
+        self.assertEqual(run.call_count, 2)
+        for invocation in run.call_args_list:
+            argv = cast(list[str], invocation.args[0])
+            self.assertEqual(argv[argv.index('--to') + 1], 'fixture-recipient')
+            self.assertEqual(argv[argv.index('--key') + 1], f'aws-cost-read-overdue:{failed}')
+            self.assertEqual(argv[argv.index('--text') + 1],
+                'AWS costs were not read since 13:01 EST. A read was due by 13:03 EST. '
+                + 'Gate starts use the costs read at 13:00 EST. Check that aws-target.service runs.')
+        self.assertEqual(self.book.path.read_bytes(), saved)
+
+    def test_overdue_read_notice_respects_the_aws_switch_daily_limit_and_key_hold(self) -> None:
+        self.costs({'cost_explorer_interval_seconds': '60', 'paid_calls.cost_explorer.daily_limit': '2'})
+        now = self.start + 600
+        with self.book.transaction() as state:
+            state.charge_refresh_at = self.start
+            state.cost_explorer_reads = [self.start - 2, self.start - 1]
+
+        sent = subprocess.CompletedProcess[str]([], 0, 'SENT: ok', '')
+        with mock.patch.object(subprocess, 'run', return_value=sent) as run, \
+                mock.patch.dict(os.environ, {'USER_ZONE': 'UTC'}):
+            self.assertTrue(self.book.check_cost_read_overdue(self.settings, now))
+            run.assert_called_once()
+            run.reset_mock()
+
+            _ = (self.root / 'alerts.conf').write_text('off=69\n')
+            self.assertTrue(self.book.check_cost_read_overdue(self.settings, now))
+            run.assert_not_called()
+            (self.root / 'alerts.conf').unlink()
+
+            self.configure_gate('enabled=off')
+            self.assertFalse(self.book.check_cost_read_overdue(self.settings, now))
+            self.configure_gate('enabled=on')
+
+            key_refusal.write(self.state, key_refusal.KeyRefused('AuthFailure', self.start + 1, off_seen=False))
+            self.assertFalse(self.book.check_cost_read_overdue(self.settings, now))
+            key_refusal.clear(self.state)
+
+            with self.book.transaction() as state:
+                state.cost_explorer_reads = [self.start, self.start + 1]
+            self.assertFalse(self.book.check_cost_read_overdue(self.settings, now))
+            run.assert_not_called()
 
     def test_a_probe_read_counts_in_the_same_daily_limit(self) -> None:
         """List 947: the gate-setup probe read and the refresh reads share one daily count."""

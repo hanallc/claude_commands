@@ -33,7 +33,8 @@ from scripts.alerts import active, switch
 from scripts.aws_target import hana_result, remote
 from scripts.message import send_result, session_send
 from scripts.aws_target.config import (
-    LimitSettingEvidence, MeasurementUnavailable, SpendingConfigurationUnavailable, SpendingSettings, money, read_settings,
+    AwsOn, LimitSettingEvidence, MeasurementUnavailable, SpendingConfigurationUnavailable, SpendingSettings,
+    aws_switch, money, read_settings,
 )
 
 InstanceState = Literal["pending", "running", "stopping", "stopped", "shutting-down", "terminated", "unknown"]
@@ -961,6 +962,10 @@ class LedgerEvidence:
     # The start time of each Cost Explorer read in the current UTC day, good or failed.
     cost_explorer_reads: list[int] = field(default_factory=list)
 
+    def last_cost_read_at(self) -> int:
+        """Return the latest successful or failed read time. Zero means no read."""
+        return max(self.charge_refresh_at, max((row.at for row in self.charge_read_failures), default=0))
+
     def builder_observations(self) -> list[InstanceObservation]:
         return sorted((row for row in self.observations if row.state != 'unknown'), key=lambda row: row.at)
 
@@ -1462,8 +1467,7 @@ def _explorer_charges(state: LedgerEvidence, settings: SpendingSettings, window_
                       inventory_at: int, readings: Sequence[CostReconciliation]) -> Iterator[ChargedInterval]:
     interval = settings.cost_explorer_interval_seconds
     # The next scheduled read follows the last read, good or failed.
-    last_read = max((row.at for row in state.charge_read_failures), default=state.charge_refresh_at)
-    last_read = max(last_read, state.charge_refresh_at)
+    last_read = state.last_cost_read_at()
     origin = last_read + interval if last_read else inventory_at
     first_read = origin + max(0, (window_start - origin + interval - 1) // interval) * interval
     for at in range(first_read, pricing_end, interval):
@@ -1883,10 +1887,11 @@ def _sent_settled_changes(record: dict[str, object]) -> set[Decimal]:
     return {conf.decimal(text(row, 'actual_usd')) for row in rows(record, 'settled_change_notices_sent')}
 
 
-# The Cost read limit, Settled cost changed and Cost read failed rows on the Alerts page (scripts/alerts/registry.py).
+# Cost Explorer rows on the Alerts page (scripts/alerts/registry.py).
 COST_READS_ALERT = 25
 SETTLED_CHANGE_ALERT = 26
 COST_READ_FAILED_ALERT = 68
+COST_READ_OVERDUE_ALERT = 69
 
 
 def send_settled_changes(settings: SpendingSettings, changes: Sequence[_UnsentSettledChange]) -> bool:
@@ -2808,6 +2813,45 @@ class CostLedger:
     def read_snapshot(self) -> LedgerEvidence:
         """Read the published evidence without creating coordination files."""
         return self._read()
+
+    def check_cost_read_overdue(self, settings_path: Path, now: int) -> bool:
+        """Check for an overdue read and send one keyed notice per overdue streak."""
+        from scripts.aws_target import key_refusal
+
+        hana_settings = conf.read_or_repository('hana_aws')
+        gate_settings = conf.read_or_repository('cloud_gate')
+        if not isinstance(aws_switch(gate_settings, hana_settings), AwsOn):
+            return False
+        if isinstance(key_refusal.read(self.directory), key_refusal.KeyRefused):
+            return False
+        state = self.read_snapshot()
+        last_read = state.last_cost_read_at()
+        if not last_read:
+            return False
+        settings = read_settings(settings_path)
+        reads_today = sum(at >= now - now % 86400 for at in state.cost_explorer_reads)
+        if reads_today >= settings.cost_explorer_daily_limit:
+            return False
+        due = last_read + settings.cost_explorer_interval_seconds + 2 * hana_settings.whole('tick_interval_s')
+        if now < due:
+            return False
+        if not switch.allowed(COST_READ_OVERDUE_ALERT):
+            return True
+
+        zone = user_zone.user_zone()
+
+        def shown(at: int) -> str:
+            return user_zone.shown_time(datetime.fromtimestamp(at, zone), zone, labeled=True).rsplit(', ', 1)[-1]
+
+        message = f'AWS costs were not read since {shown(last_read)}. A read was due by {shown(due)}.'
+        if state.charge_refresh_at:
+            message += f' Gate starts use the costs read at {shown(state.charge_refresh_at)}.'
+        else:
+            message += ' Gate starts have no saved cost read.'
+        message += ' Check that aws-target.service runs.'
+        if not _send_cost_notice(settings, f'aws-cost-read-overdue:{last_read}', message):
+            print('aws_target: the overdue Cost Explorer read notice is not sent', file=sys.stderr)
+        return True
 
     def gate_claim_reservations(self, claim_id: str) -> tuple[GateReservation, ...]:
         """Read the reservations for a placement claim without the account lock."""

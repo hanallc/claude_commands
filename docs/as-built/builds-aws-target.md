@@ -1201,6 +1201,14 @@ Each scheduled Cost Explorer read requests the last `cost_explorer_watch_days=45
 The watch must cover at least `cost_explorer_lookback_days=7`.
 The reader makes one scheduled query each day. Only the hourly account refresh reads; a gate start and a trial reconcile the saved bills and make no paid read.
 A failed read keeps the last good bill, and the next hourly refresh reads again.
+Alerts row 68 reports the first failed read in each failure streak.
+The machine watch checks for an overdue read each minute on natedev.
+Alerts row 69 sends one notice to `cost_explorer_change_recipient` per overdue streak.
+The due time uses the latest successful or failed read, plus `cost_explorer_interval_seconds` and two ticks.
+The service reads `tick_interval_s` from `hana_aws.conf`.
+The notice names the last read, the due time, and the last successful read in the user's time zone.
+The check skips the notice when AWS is off, the UTC day reaches its read limit, or the refused key record holds calls.
+The next read ends the overdue streak.
 It saves the lookback days before it saves the older days.
 It logs a save error for an older day and continues with the other days.
 The query groups costs and quantities by usage type.
