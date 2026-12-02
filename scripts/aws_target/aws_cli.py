@@ -2,15 +2,19 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from configparser import Error as ConfigError, RawConfigParser
 from dataclasses import dataclass
 from datetime import UTC, datetime
 import json
 import locale
 import os
+from pathlib import Path
 import re
 import select
+import shlex
 import subprocess
 import sys
+from tempfile import NamedTemporaryFile
 import time
 from typing import Protocol, cast, final, get_args
 
@@ -158,6 +162,48 @@ def _run_counted_s3(argv: list[str], *, capture_output: bool, timeout: float,
     return subprocess.CompletedProcess(argv, status, output, ''.join(diagnostics))
 
 
+def _read_aws_config(name: str, env: dict[str, str]) -> RawConfigParser:
+    name = re.sub(r'\$(\w+|\{[^}]+\})', lambda match: env.get(match[1].strip('{}'), match[0]), name)
+    if name.startswith('~/') and 'HOME' in env:
+        name = os.path.join(env['HOME'], name[2:])
+    path = Path(name).expanduser()
+    config = RawConfigParser()
+    try:
+        if path.is_file():
+            _ = config.read(path)
+    except (ConfigError, UnicodeError):
+        raise AwsUnavailable('The AWS CLI config is invalid') from None
+    return config
+
+
+def _classic_s3_config(argv: list[str], env: dict[str, str]) -> RawConfigParser:
+    """Copy the CLI config and select the classic client for the active profile."""
+    config = _read_aws_config(env.get('AWS_CONFIG_FILE', '~/.aws/config'), env)
+    selected = argv[argv.index('--profile') + 1] if '--profile' in argv else env.get(
+        'AWS_PROFILE', env.get('AWS_DEFAULT_PROFILE'))
+    profile = selected or 'default'
+    sections: list[str] = []
+    for section in cast(list[str], config.sections()):
+        try:
+            if (section == 'default' and profile == 'default') or shlex.split(section) == ['profile', profile]:
+                sections.append(section)
+        except ValueError:
+            continue
+    if not sections:
+        if selected is not None:
+            credentials = _read_aws_config(env.get('AWS_SHARED_CREDENTIALS_FILE', '~/.aws/credentials'), env)
+            if not credentials.has_section(profile):
+                return config
+        section = 'default' if profile == 'default' else f'profile {shlex.quote(profile)}'
+        config.add_section(section)
+        sections.append(section)
+    for section in sections:
+        options = config[section].get('s3', '').splitlines()
+        settings = [line for line in options if line.partition('=')[0].strip() != 'preferred_transfer_client']
+        config.set(section, 's3', '\n' + '\n'.join([*settings, 'preferred_transfer_client = classic']))
+    return config
+
+
 def execute_command(arguments: Sequence[str], *, capture_output: bool, text: bool,
                     timeout: float, check: bool, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
     command = aws_service_operation(arguments)
@@ -167,7 +213,16 @@ def execute_command(arguments: Sequence[str], *, capture_output: bool, text: boo
     # Keep the CLI's retry and pagination rules. Count each attempt using its UTC send time.
     argv.append('--debug')
     environment = dict(os.environ if env is None else env, TZ='UTC')
-    result = _run_counted_s3(argv, capture_output=capture_output, timeout=timeout, env=environment)
+    if command == ('s3', 'cp'):
+        config = _classic_s3_config(argv, environment)
+        # CRT transfers do not emit Botocore send events.
+        with NamedTemporaryFile(mode='w') as config_file:
+            config.write(config_file)
+            config_file.flush()
+            environment['AWS_CONFIG_FILE'] = config_file.name
+            result = _run_counted_s3(argv, capture_output=capture_output, timeout=timeout, env=environment)
+    else:
+        result = _run_counted_s3(argv, capture_output=capture_output, timeout=timeout, env=environment)
     if check:
         result.check_returncode()
     return result

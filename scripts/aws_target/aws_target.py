@@ -730,7 +730,7 @@ class AccountRefresh:
             except Exception as error:
                 code = refused_key_code(error)
                 if code:
-                    key_refusal.write(self.directory, key_refusal.KeyRefused(code, int(self.clock()), off_seen=False))
+                    _save_key_refusal(self.directory, code, int(self.clock()))
                 raise
 
         return measurement.read_charges(self.settings_path, self.directory, now, fetch)
@@ -747,6 +747,13 @@ def refused_key_code(error: Exception) -> str:
         return error.code if error.code in KEY_REFUSED_CODES else ''
     code = aws_error_code(error) if isinstance(error, AwsUnavailable) else ''
     return code if code in KEY_REFUSED_CODES else ''
+
+
+def _save_key_refusal(directory: Path, code: str, at: int) -> None:
+    try:
+        key_refusal.write(directory, key_refusal.KeyRefused(code, at, off_seen=False))
+    except OSError as error:
+        print(f'aws_target: cannot save the AWS key hold: {error}', file=sys.stderr)
 
 
 def key_refusal_holds(directory: Path) -> bool:
@@ -789,7 +796,7 @@ def controller_tick(settings_path: Path, directory: Path, workload_path: Path, *
             code = refused_key_code(error)
             if code:
                 if isinstance(key_refusal.read(directory), key_refusal.NoKeyRefusal):
-                    key_refusal.write(directory, key_refusal.KeyRefused(code, int(clock()), off_seen=False))
+                    _save_key_refusal(directory, code, int(clock()))
                 print(f'aws_target: {key_refusal.REFUSED_REASON} ({code})', file=sys.stderr)
                 return 1
             status = 1

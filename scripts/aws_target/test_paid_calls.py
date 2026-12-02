@@ -231,7 +231,9 @@ class PaidCallsTest(unittest.TestCase):
         credentials = folder.parent / 'credentials'
         _ = credentials.write_text('[fixture]\naws_access_key_id=fixture\naws_secret_access_key=fixture\n')
         configuration = folder.parent / 'aws-config'
-        _ = configuration.write_text('[profile fixture]\ns3 =\n    multipart_threshold = 5MB\n    multipart_chunksize = 5MB\n')
+        original = ('[profile fixture]\ns3 =\n    preferred_transfer_client = crt\n'
+                    + '    multipart_threshold = 5MB\n    multipart_chunksize = 5MB\n')
+        _ = configuration.write_text(original)
         payload = folder.parent / 'payload'
         with payload.open('wb') as file:
             _ = file.truncate(6 * 1024**2)
@@ -248,6 +250,7 @@ class PaidCallsTest(unittest.TestCase):
         self.assertCountEqual(requests[1:-1], ['part:1', 'part:2'])
         self.assertEqual(requests[-1], 'complete:fixture')
         self.assertEqual(sum(path.stat().st_size for path in folder.glob('*.count')), len(requests))
+        self.assertEqual(configuration.read_text(), original)
 
     def test_retained_bucket_counts_the_cli_retry_and_each_list_page(self) -> None:
         if not shutil.which('aws'):
