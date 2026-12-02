@@ -503,43 +503,24 @@ Closed: the AWS pair gains 0.80 CPU s, under the 3 CPU s bar (before gate-1a5133
 
 **Acceptance gate:** a fixture run of the verb places through the queue and reports type errors per unit. A red and a failed start each send a message. `basedpyright` 0/0/0 on the changed files. The Round flow `--affected` run on the tip is green.
 
-### Phase 18 — List 929 step e: a pass of the same tree on AWS is reused, with no second AWS run  · status: todo
+### Phase 18 — List 929 step e: a pass of the same tree on AWS is reused, with no second AWS run  · status: done
 
-#### Work Order
+#### As-built
+Source: bob's go 18:45 EST Nov 30; builds "go 18" 03:25 EST Dec 2. Main waits until bob brings the rule to nate.
 
-**Goal:** a test run whose code tree already passed on AWS does not start a second AWS box. It reuses the pass.
+- Record: after a routed AWS run passes and `finalize_gate` finds the checkout clean on the tested tree, `PassedTreeLedger.append_aws_pass` appends one record per attempt (under `passed-trees.lock`, an attempt with a record is skipped). Each selected module needs exactly one execution in `run.executions`, with exit 0 and no stop, restart, memory stop or tripwire. A time limit report, a lost earlier box (`earlier_box_lost`), a named run or a reused run writes no record.
+- Fields: the local fields with `host` set to the box host, plus `target: "aws"` and `attempt`. An affected record adds its sorted `modules`. A full record has no `modules`, because its tree fixes the module set.
+- A merge gate or `--full` run takes its module list and suites from the tested Git tree (`cloud_gate.request_test_modules`). A listing or ledger error writes no record and keeps the verdict.
+- `cloud_gate._complete_outcome` returns an `AwsGateRun` with the attempt and the box host, for new and saved results.
+- Reuse: `PassedTreeLedger.reuse_aws` runs for a targeted, non-full, non-named run with an AWS assignment, after selection and before the box. It takes the newest record with the same tree and suites: full, or affected with each selected module. The gate returns before `cloud_gate.route`; the `finally` in `first_step.admitted_run` closes the unused claim. Merge gates, natedev and Mac runs never reuse.
+- Output: `tests reused from AWS attempt <attempt> (<time>, full, all modules) for tree <12 characters>`, or `(<time>, affected, <N> modules)`. The gate run record has `selection: reused` and that reason. The Builds page has no gate result row, so the gate log and the run record carry the text.
+- Local `reuse()` and `certified_base()` skip records with `target`.
+- Review round 1 fixed 4 findings: the full path used the natedev file scan, empty executions certified a pass, 4 refusal rows passed for a second reason, and full records held every module path. Declined: a lost earlier box still blocks the record; a short ledger write and a stop between the checkout check and the append are older or cost-only edges; a full AWS pass certifies its tree like local reuse.
+- Tip `testcut-passreuse` 22b6b25f76 (c441b4a127 and a merge of main 85d239befb). Green --affected: 427 of 991 modules, 0 Rerun alone. natedev then wrote the first live AWS record (affected, 427 modules, attempt 641bea143cd2). A second --affected run of the same tip printed the reuse line and started no box.
 
-**Spec:**
-1. Today the passed-trees ledger in `scripts/production/gate.py` reuses only a pass from the same host. Each AWS box is a new host, so an AWS pass is never reused.
-2. An AWS pass record keeps the tree id, the suites, and the set of modules that passed.
-3. A later run reuses that pass only when all of these match: the git tree id, the suites, the target kind (AWS), and each module the run selects is in the passed set. A full pass covers each selection. A red, killed or partial result is never reused.
-4. A reused run starts no box. Its run record and the Builds page show that it reused the pass, and name the attempt and time of that pass.
-5. The exact rule and the Builds page text go to builds with the tip. Main waits until bob brings the rule to nate.
-
-**Code today (read Nov 30 19:30 EST):**
-- Reuse: `gate.py` about line 2214. Only an `AllModules` run that is not `--full` and has no full-required marker calls `PassedTreeLedger.reuse()`. It needs a record of kind `full`, the same tree, `host == host_name()` and the same suites.
-- So an `--affected` run and a merge line subset run (`SelectedModules`) never reuse a pass.
-- Publish: `gate.py` about line 2645. A passed run makes a `PendingTestPass`; a routed gate holds it in `RoutedGateTree.pending_pass`, else it publishes at once. `finalize_gate` (about line 1832) publishes it in the process that ran the suites. On AWS that is the box, so the pass goes to the box's own ledger file and is lost with the box. natedev decodes the box result but writes no pass record. Confirmed: no file in `scripts/aws_target/` writes or reads `passed-trees.jsonl`.
-
-**Measure (Nov 30, from AWS run records):** 71 of 707 runs tested a tree that had a pass before they started. They used 5.2 box h (about 2.4 USD). 54 were merge line subset runs, 14 were affected runs, 3 were full runs. The module-set rule decides how many of the 71 a pass covers.
-
-**Files:**
-- `scripts/production/gate.py`
-- `scripts/production/test_gate.py`
-- `scripts/aws_target/cloud_gate.py`
-- `scripts/aws_target/test_cloud_gate.py`
-- `scripts/build_queue/queue_view.py` — the Builds page rows
-- `docs/as-built/merge-gate-and-test-speed.md`
-
-**Workers:** none.
-
-**State:** none.
-
-**Constraints from prior phases:**
-- bob's go 18:45 EST via builds. Start after the List 899 tip, about 22:30 EST.
-- No check is removed or made weaker. No config key without nate's go.
-
-**Acceptance gate:** fixture tests prove each match rule and each refusal. A reused run starts no box and shows the reuse on the Builds page. `basedpyright` 0/0/0 on the changed files. The Round flow `--affected` run on the tip is green.
+**Gotchas:**
+- natedev's file scan can hold ignored test files that the tested Git tree does not hold. Compare box results with the tree's module list.
+- A refusal row must have one cause. A row with a flag and a duplicate execution passes even when the flag check is gone.
 
 ### Phase 19 — List 943: remove the old route that ran test files on macOS itself  · status: done
 
