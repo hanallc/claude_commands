@@ -7,6 +7,7 @@ from itertools import takewhile
 from pathlib import Path
 import os
 import shutil
+import sys
 from time import perf_counter
 from typing import NamedTuple
 
@@ -77,6 +78,7 @@ def copy_helpers(home: Path, *folders: str) -> Path:
     installed = home / ".claude"
     installed.mkdir(parents=True, exist_ok=True)
     count = size = 0
+    cache_tag = sys.implementation.cache_tag
     files = helper_files(tuple(folders))
     selected_files = frozenset(files)
     # A folder that mkdir made or found real stays real: the copy adds links only where no path exists.
@@ -99,6 +101,16 @@ def copy_helpers(home: Path, *folders: str) -> Path:
             source = SOURCE / relative
             if not source.is_symlink():
                 _ = shutil.copy2(source, destination)
+                if source.suffix == ".py":
+                    cache_name = f"{source.stem}.{cache_tag}.pyc"
+                    bytecode = source.with_name("__pycache__") / cache_name
+                    cache_dir = destination.with_name("__pycache__")
+                    target = cache_dir / cache_name
+                    if bytecode.is_file() and not cache_dir.is_symlink() and not os.path.lexists(target):
+                        cache_dir.mkdir(exist_ok=True)
+                        _ = shutil.copy2(bytecode, target)
+                        count += 1
+                        size += target.lstat().st_size
             elif (resolved := source.resolve()).is_dir():
                 target = Path(os.readlink(source))
                 if (target.is_absolute() or not resolved.is_relative_to(SOURCE)
