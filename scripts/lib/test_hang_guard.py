@@ -15,6 +15,7 @@ import sys
 import threading
 from time import monotonic
 from types import FrameType
+from typing import Never
 
 
 # A real hang must fail well before the gate's 1800-second module limit.
@@ -187,6 +188,21 @@ class FixtureHang(BaseException):
     """Escape product recovery handlers when synchronous fixture work hangs."""
 
 
+@dataclass(frozen=True)
+class _HangGuardAlarm:
+    name: str
+
+    def __call__(self, _signum: int, frame: FrameType | None) -> Never:
+        site = (f" at {frame.f_code.co_filename}:{frame.f_lineno} ({frame.f_code.co_name})"
+                if frame is not None else "")
+        failure = FixtureHang(f"{self.name}: synchronous fixture hang guard expired{site}")
+        # Add the process tree to the exception so a full stderr pipe cannot block the handler.
+        try:
+            failure.add_note(process_tree(self.name))
+        finally:
+            raise failure from None
+
+
 @dataclass
 class LauncherHangGuard:
     """Bound a launcher handshake without letting machine load advance test time."""
@@ -225,24 +241,12 @@ class LauncherHangGuard:
 
         remaining = self.remaining()
         outer_remaining, _ = signal.getitimer(signal.ITIMER_REAL)
-        if 0 < outer_remaining <= remaining:
+        if 0 < outer_remaining <= remaining and isinstance(signal.getsignal(signal.SIGALRM), _HangGuardAlarm):
             yield
             return
 
-        def expired(_signum: int, _frame: FrameType | None) -> None:
-            # Product recovery also catches Exception. The one-shot alarm must
-            # escape that boundary so recovery cannot silently consume it.
-            site = (f" at {_frame.f_code.co_filename}:{_frame.f_lineno} ({_frame.f_code.co_name})"
-                    if _frame is not None else "")
-            failure = FixtureHang(f"{self.name}: synchronous fixture hang guard expired{site}")
-            # The traceback reports the diagnostic. The handler does not write to stderr.
-            try:
-                failure.add_note(process_tree(self.name))
-            finally:
-                raise failure from None
-
         replaced_timer: tuple[float, tuple[float, float]] | None = None
-        handler = signal.signal(signal.SIGALRM, expired)
+        handler = signal.signal(signal.SIGALRM, _HangGuardAlarm(self.name))
         try:
             remaining = self.remaining()
             replaced_timer = monotonic(), signal.setitimer(signal.ITIMER_REAL, remaining)
