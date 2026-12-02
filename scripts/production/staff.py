@@ -734,7 +734,7 @@ class StaffRow:
         if isinstance(self.design_claim, DesignWorkerClaim):
             value["design_claim"] = str(self.design_claim)
         if isinstance(self.code_mode, CodeMode):
-            if self.kind != "unit":
+            if self.kind not in {"unit", "showrunner"}:
                 raise StaffRefused(f"{self.kind} cannot hold code_mode")
             value["code_mode"] = True
         return value
@@ -807,7 +807,7 @@ class StaffRow:
             known_fields.add("clone_of")
         code_mode: CodeMode | NoCodeMode = NoCodeMode()
         if "code_mode" in fields:
-            if kind != "unit" or fields["code_mode"] is not True:
+            if kind not in {"unit", "showrunner"} or fields["code_mode"] is not True:
                 raise StaffUnreadable("invalid code_mode")
             code_mode = CodeMode()
             known_fields.add("code_mode")
@@ -2949,11 +2949,16 @@ def clear_run(identity: StaffId, run: Path) -> StaffRow:
     return _transaction(edit)
 
 
-def update_current_session(old_session: StaffId, new_session: StaffId) -> StaffRow:
+_KEEP_SESSION_HOME = HomeUnknown()
+
+
+def update_current_session(old_session: StaffId, new_session: StaffId, *,
+                           home: SessionHome | HomeUnknown = _KEEP_SESSION_HOME) -> StaffRow:
     """Publish a proved runtime handoff without changing the member or its links."""
     _ = native_id(new_session)
     if not is_owner():
-        return _remote_row(["update-current-session", old_session, new_session])
+        return _remote_row(["update-current-session", old_session, new_session,
+                            *(["--home", str(home.path)] if isinstance(home, SessionHome) else [])])
     def edit(rows: list[StaffRow]) -> StaffRow:
         old = next((row for row in rows if row.current_session == old_session), None)
         destination = next((row for row in rows if row.current_session == new_session), None)
@@ -2966,7 +2971,7 @@ def update_current_session(old_session: StaffId, new_session: StaffId) -> StaffR
         fixed = _row_by_id(rows, new_session)
         if destination is not None or (fixed is not None and fixed.id != old.id):
             raise StaffRefused(f"{new_session}: runtime identity already belongs to another member")
-        changed = replace(old, current_session=new_session)
+        changed = replace(old, current_session=new_session, home=home if isinstance(home, SessionHome) else old.home)
         rows[rows.index(old)] = changed
         return changed
     with row_operation(old_session):
@@ -3379,15 +3384,15 @@ def set_worktree(unit: StaffId, worktree: PresentWorktree | RemovedWorktree, *,
     return _transaction(edit)
 
 
-def set_code_mode(unit: StaffId) -> StaffRow:
-    """Mark one unit as a Code Mode session, so a restart leaves it alone."""
+def set_code_mode(identity: StaffId) -> StaffRow:
+    """Mark a unit or showrunner to launch in Code Mode."""
     if not is_owner():
-        return _remote_row(["set-code-mode", unit])
+        return _remote_row(["set-code-mode", identity])
 
     def edit(rows: list[StaffRow]) -> StaffRow:
-        row = _required(rows, unit)
-        if row.kind != "unit":
-            raise StaffRefused("set-code-mode requires a unit")
+        row = _required(rows, identity)
+        if row.kind not in {"unit", "showrunner"}:
+            raise StaffRefused("set-code-mode requires a unit or showrunner")
         if isinstance(row.code_mode, CodeMode):
             return row
         changed = replace(row, code_mode=CodeMode())
@@ -4377,6 +4382,7 @@ def _parser() -> argparse.ArgumentParser:
     session_parser = verbs.add_parser("update-current-session", help=argparse.SUPPRESS)
     _ = session_parser.add_argument("target")
     _ = session_parser.add_argument("new_id")
+    _ = session_parser.add_argument("--home", default="")
     _ = session_parser.add_argument("--json", action="store_true")
     _ = session_parser.add_argument("--row-write", action="store_true", help=argparse.SUPPRESS)
     _ = add.add_argument("--runtime-id", default="")
@@ -4535,7 +4541,8 @@ def _mutate(arguments: _Arguments, seed_text: str) -> StaffRow | StaffSnapshot |
         return ensure_worker(native_id(arguments.target), arguments.name, StaffId(arguments.parent),
                              design_claim=arguments.design_role)
     if arguments.verb == "update-current-session":
-        return update_current_session(StaffId(arguments.target), native_id(arguments.new_id))
+        home = SessionHome(Path(arguments.home)) if arguments.home else HomeUnknown()
+        return update_current_session(StaffId(arguments.target), native_id(arguments.new_id), home=home)
     if arguments.verb == "set-code-mode":
         return set_code_mode(StaffId(arguments.target))
     if arguments.verb == "set-producer-top-item":

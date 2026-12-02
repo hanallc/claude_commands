@@ -5677,6 +5677,42 @@ class StopResumeTests(unittest.TestCase):
                          {**original, "codeModeCaveatsAcceptedV1": True,
                           "codeModeAutoModeCaveatAcceptedV1": True})
 
+    def test_resume_checks_the_new_session_after_a_code_mode_takeover(self) -> None:
+        source = self.entry["session_id"]
+        fresh = staff.native_id(fixture_runtime_id("resumed-code-mode-takeover"))
+        account_home = self.root / ".claude3"
+        transcript = account_home / "projects" / "fixture" / f"{source}.jsonl"
+        _ = transcript.write_text('{"type":"repl-mode","replMode":false}\n', encoding="utf-8")
+        _ = subprocess.run(["git", "init", "-q", str(self.root)], check=True, capture_output=True)
+        document = self.root / "production.md"
+        _ = document.write_text("# Fixture production\n")
+        stored = fixture_member("showrunner", name="alpha", runtime_id=source,
+                                doc=staff.LiveDoc(remote.local_machine(), document))
+        _ = staff.set_home(stored.id, staff.SessionHome(account_home))
+
+        marked = staff.set_code_mode(stored.id)
+
+        def start(row: staff.StaffRow, _record: staff.StaffSnapshot, _client: herdr.Herdr, *,
+                  source_switch: code_mode.CodeModeSwitch, **_options: object) -> str:
+            self.assertEqual(row, marked)
+            self.assertEqual(source_switch.transcript, transcript)
+            _ = staff.update_current_session(staff.native_id(source), fresh)
+            return "w1:p9"
+
+        def running(identity: str, pane: str, *, kind: str) -> stop_resume.ClaudeUp | sessions.SessionNotLive:
+            self.assertEqual(kind, "claude")
+            if identity == source:
+                return sessions.SessionNotLive()
+            self.assertEqual((identity, pane), (fresh, "w1:p9"))
+            return stop_resume.ClaudeUp(identity, pane, "claude3")
+
+        with (patch.object(restart, "start_row", side_effect=start) as started,
+              patch.object(stop_resume, "running_on_account", side_effect=running)):
+            result = stop_resume.resume("alpha", keep_workers=True)
+            self.assertEqual(result, stop_resume.ClaudeUp(fresh, "w1:p9", "claude3"), repr(result))
+        started.assert_called_once()
+        self.start.assert_not_called()
+
     def test_resume_in_normal_mode_clears_the_key_and_keeps_remote_control(self) -> None:
         account_home = self.root / ".claude3"
         transcript = account_home / "projects" / "fixture" / f"{self.entry['session_id']}.jsonl"
