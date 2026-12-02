@@ -51,7 +51,7 @@ from itertools import islice
 from pathlib import Path
 from threading import Thread
 from types import CodeType, ModuleType
-from typing import IO, TYPE_CHECKING, BinaryIO, Literal, Protocol, TypedDict, TypeGuard, cast, override
+from typing import IO, TYPE_CHECKING, BinaryIO, Literal, Protocol, TypedDict, TypeGuard, Unpack, cast, override
 
 from scripts.agents import detached_run_process, worker_lifecycle
 from scripts.agents.detached_run_record import (
@@ -140,6 +140,7 @@ class RunRecord(CommandRunRecord, TypedDict, total=False):
     push_alert_missing_director_reported: Literal[True]
     push_alert_reported_causes: list[str]
     copies_source_released: Literal[True]
+    test_controller_registry: str
 
 
 def _valid_delivery_fields(fields: Mapping[str, object]) -> bool:
@@ -164,7 +165,13 @@ def _read_record_if_present(path: Path) -> RunRecord | None:
         return None
     if not _valid_delivery_fields(record):
         raise SystemExit(f"detached_runs: {path} has invalid delivery fields")
-    return cast(RunRecord, record)
+    current = cast(RunRecord, record)
+    if (saved := current.get("command_slice")) is not None and (identity := process_stop.slice_identity(saved)) != saved:
+        assert identity is not None
+        if (registry := process_stop.saved_controller_cleanup(current).get("test_registry")) is not None:
+            current["test_controller_registry"] = str(registry)
+        current["command_slice"] = identity
+    return current
 
 
 def _read_record(path: Path) -> RunRecord:
@@ -384,10 +391,13 @@ def _read_failed_slice_stops(path: Path) -> list[process_stop.RunSliceIdentity]:
     try:
         saved = cast(object, json.loads(path.read_text(encoding="utf-8")))
         if isinstance(saved, list):
-            entries = cast(list[object], saved)
-            if all(process_stop.is_slice_identity(entry)
-                   and len(entry) == 4 + int("test_controller_registry" in entry) for entry in entries):
-                return cast(list[process_stop.RunSliceIdentity], entries)
+            entries: list[process_stop.RunSliceIdentity] = []
+            for entry in cast(list[object], saved):
+                if (identity := process_stop.slice_identity(entry)) is None:
+                    break
+                entries.append(identity)
+            else:
+                return entries
         raise ValueError("expected a list of run slice identities")
     except FileNotFoundError:
         return []
@@ -640,10 +650,11 @@ def _signal_frozen_builds_slice(
         return set(members)
 
 
-def stop_builds_slice(run_slice: process_stop.RunSliceIdentity, grace: float, kill_grace: float) -> None:
+def stop_builds_slice(run_slice: process_stop.RunSliceIdentity, grace: float, kill_grace: float,
+                      **cleanup: Unpack[process_stop.ControllerCleanup]) -> None:
     """Stop a Builds run through its verified slice and refuse protected work."""
     _stop_builds_slice_processes(run_slice, grace, kill_grace)
-    process_stop.stop_gate_controllers(run_slice)
+    process_stop.stop_gate_controllers(run_slice, **cleanup)
 
 
 def _stop_builds_slice_processes(run_slice: process_stop.RunSliceIdentity, grace: float, kill_grace: float) -> None:
@@ -714,14 +725,15 @@ def _finish_slice_stop(
                     write_text_atomic(path, json.dumps(record, indent=2, sort_keys=True))
         elif not commit_synced:
             atomic_file.sync_folder(path.parent)
+        controller_cleanup = process_stop.saved_controller_cleanup(record)
         if _is_builds_stop(record):
             try:
-                stop_builds_slice(run_slice, grace, kill_grace)
+                stop_builds_slice(run_slice, grace, kill_grace, **controller_cleanup)
             except (BuildsSliceStopRefused, BuildsSliceProcessSurvived):
                 _refuse_builds_slice_stop(path)
                 raise
         else:
-            process_stop.stop_slice(run_slice, grace, kill_grace)
+            process_stop.stop_slice(run_slice, grace, kill_grace, **controller_cleanup)
     _confirm_slice_end(path, run_slice)
 
 
@@ -751,7 +763,7 @@ def _resume_slice_stop(path: Path, run_slice: process_stop.RunSliceIdentity, *, 
         record = _read_record(path)
         if record.get("command_slice") != run_slice or record["status"] != "running":
             return
-        if process_stop.slice_has_ended(run_slice):
+        if process_stop.slice_has_ended(run_slice, **process_stop.saved_controller_cleanup(record)):
             _confirm_slice_end(path, run_slice)
             return
         if record.get("scope_error") == BUILDS_SLICE_STOP_REFUSAL:
@@ -762,11 +774,12 @@ def _resume_slice_stop(path: Path, run_slice: process_stop.RunSliceIdentity, *, 
             _finish_slice_stop(path, run_slice, ended=False, grace=grace, kill_grace=kill_grace, cleanup=cleanup)
 
 
-def _read_slice_end(run_slice: process_stop.RunSliceIdentity, *, retry_seconds: float) -> bool:
+def _read_slice_end(run_slice: process_stop.RunSliceIdentity, *, retry_seconds: float,
+                    **cleanup: Unpack[process_stop.ControllerCleanup]) -> bool:
     deadline = time.monotonic() + retry_seconds
     while True:
         try:
-            return process_stop.slice_has_ended(run_slice)
+            return process_stop.slice_has_ended(run_slice, **cleanup)
         except process_stop.SliceStopFailed:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -783,7 +796,8 @@ def _stop_slice_command(
         record = _read_record_if_present(path)
         if record is None or record.get("command_slice") != run_slice or record["status"] != "running":
             return False
-        ended = _read_slice_end(run_slice, retry_seconds=grace if retry_slice_read else 0.0)
+        ended = _read_slice_end(run_slice, retry_seconds=grace if retry_slice_read else 0.0,
+                                **process_stop.saved_controller_cleanup(record))
         with record_lock(path):
             record = _read_record_if_present(path)
             if record is None or record.get("command_slice") != run_slice or record["status"] != "running" or not check():
@@ -872,8 +886,8 @@ def stop_command(
     if "command_slice" in record:
         if not use_pidfd:
             return False
-        run_slice = record["command_slice"]
-        if not process_stop.is_slice_identity(run_slice):
+        run_slice = process_stop.slice_identity(record["command_slice"])
+        if run_slice is None:
             raise process_stop.SliceStopFailed("the saved run slice is invalid")
         self_stop = (stop_pass and not stop_notice_id and not hold_request_id
                      and _stop_caller_is_owner(record.get("staff_id"), os.environ))
@@ -1061,9 +1075,10 @@ def _command_has_ended(
     *, budget: process_start.ProcessReadBudget = process_start.STANDARD_PROCESS_READ_BUDGET,
 ) -> bool:
     if "command_slice" in raw:
-        run_slice = raw["command_slice"]
+        run_slice = process_stop.slice_identity(raw["command_slice"])
         try:
-            return process_stop.is_slice_identity(run_slice) and process_stop.slice_has_ended(run_slice)
+            return run_slice is not None and process_stop.slice_has_ended(
+                run_slice, **process_stop.saved_controller_cleanup(raw))
         except process_stop.SliceStopFailed:
             return False
     command = _saved_process(raw.get("command_pid"), raw.get("command_started"), budget=budget)
@@ -1759,6 +1774,11 @@ def _prune_finished_locked(runs: Path) -> list[str]:
                         print(f"detached_runs: kept {path}: could not copy hold stop confirmations: {error}",
                               file=sys.stderr)
                         continue
+            if (run_slice := process_stop.slice_identity(current.get("command_slice"))) is not None:
+                registry = process_stop.saved_controller_cleanup(current).get("test_registry")
+                if registry is not None and registry == process_stop.detached_test_registry(path, run_slice["unit"]):
+                    with contextlib.suppress(FileNotFoundError):
+                        shutil.rmtree(registry)
             # Remove the record first so each holder can detect pruning and remove its lock.
             for name in _RUN_FILES:
                 (runs / name.format(run_id)).unlink(missing_ok=True)
@@ -4336,8 +4356,9 @@ def _finish_command_slice(path: Path, run_slice: process_stop.RunSliceIdentity) 
         committed = bool(record.get("stop_pass_requested"))
         if not (committed or record.get("slice_cleanup_pending")):
             return
-        ended = (process_stop.slice_has_ended(run_slice) if committed
-                 else process_stop.slice_ends_by(run_slice, time.monotonic() + grace))
+        controller_cleanup = process_stop.saved_controller_cleanup(record)
+        ended = (process_stop.slice_has_ended(run_slice, **controller_cleanup) if committed
+                 else process_stop.slice_ends_by(run_slice, time.monotonic() + grace, **controller_cleanup))
         _finish_slice_stop(path, run_slice, ended=ended, grace=grace, kill_grace=kill_grace, cleanup=not committed)
 
 

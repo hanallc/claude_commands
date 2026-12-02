@@ -23,6 +23,7 @@ import os
 import re
 import selectors
 import shlex
+import shutil
 import signal
 from pathlib import Path
 import sqlite3
@@ -5321,7 +5322,7 @@ class GateDispatchJournalTests(unittest.TestCase):
         return dispatch
 
     def controller_after_test_exit(self, root: Path, unit: str, folder: Path, cgroup: Path,
-                                   environment: dict[str, str]) -> process_stop.GateController:
+                                   environment: dict[str, str], boundary: str) -> process_stop.GateController:
         run_slice = cgroup.parent
         cgroups = root / 'cgroup'
         scope_folder = cgroups / run_slice.relative_to('/')
@@ -5339,6 +5340,9 @@ from unittest.mock import patch
 from scripts.lib import process_stop
 
 if sys.argv[1:] == ['register']:
+    if {boundary == 'empty module environment'!r}:
+        os.environ[{gate.GATE_MODULE_TEMP_DIR!r}] = ''
+        os.environ[{TEST_RUN_FOLDER_ENV!r}] = ''
     with patch.object(process_stop, '_cgroup_path', return_value=Path({str(cgroup)!r})):
         print(process_stop.GateController.register({unit!r}, 10, Path({str(folder)!r})).record)
 else:
@@ -5355,17 +5359,42 @@ else:
         fields = cast(dict[str, object], json.loads(record.read_text()))
         saved = fields['command_slice']
         assert process_stop.is_slice_identity(saved)
+        cleanup = process_stop.saved_controller_cleanup(fields)
         with (mock.patch.dict(os.environ, {'XDG_RUNTIME_DIR': environment['XDG_RUNTIME_DIR'],
                            gate.GATE_MODULE_TEMP_DIR: '', TEST_RUN_FOLDER_ENV: ''}),
               mock.patch.object(process_stop, 'CGROUP_ROOT', cgroups)):
-            self.assertFalse(process_stop.slice_has_ended(saved))
+            self.assertFalse(process_stop.slice_has_ended(saved, **cleanup))
+            if boundary == 'module removed':
+                self.assertEqual(list(process_stop.GateController.pending_in(folder)), [controller])
+                shutil.rmtree(folder.parent)
+                invocation = 'b' * 32
+                active = process_stop.UserUnitReading(process_stop.UserUnitState.LIVE, invocation, controller.description)
+                gone = process_stop.UserUnitReading(process_stop.UserUnitState.GONE, '', '')
+
+                def stop_unit(arguments: list[str], **_options: object) -> subprocess.CompletedProcess[str]:
+                    with mock.patch.dict(os.environ, {'INVOCATION_ID': invocation,
+                                         process_stop.GATE_CONTROLLER_ENV: str(controller.record)}):
+                        process_stop.record_gate_controller_cleanup()
+                    return subprocess.CompletedProcess(arguments, 0, '', '')
+
+                with (mock.patch.object(process_stop, 'read_user_unit', side_effect=[active, gone]),
+                      mock.patch.object(subprocess, 'run', side_effect=stop_unit) as stop):
+                    process_stop.stop_slice(saved, 0, 0, **cleanup)
+                self.assertEqual(stop.call_args.args[0], ['systemctl', '--user', 'stop', unit])
+                self.assertTrue(process_stop.slice_has_ended(saved, **cleanup))
+                self.assertEqual(process_stop.unconfirmed_gate_controllers(saved, **cleanup).units, ())
+                self.assertFalse(folder.parent.exists())
         return controller
 
     def test_reboot_recovers_controller_from_the_attempt_folder(self) -> None:
         run_slice = 'builds-detached-fixture.slice'
         cgroup = Path('/builds.slice/builds-detached.slice') / run_slice / 'fixture.scope'
         invocation = 'b' * 32
-        after_exit = ((True, False, 'module', '', '.', 'supervisor'),) if sys.platform == 'linux' else ()
+        after_exit = (
+            (True, False, 'module', '', '.', 'supervisor'),
+            (True, False, 'module', '', '.', 'empty module environment'),
+            (True, True, 'module', '', '.', 'module removed'),
+        ) if sys.platform == 'linux' else ()
         for started, live, module_folder, run_folder, registry_root, boundary in (
             (True, False, '', '', 'old-runtime', 'unmarked'),
             (False, False, '', '', 'old-runtime', 'unmarked'),
@@ -5380,16 +5409,20 @@ else:
             with self.subTest(boundary=boundary, started=started, live=live, run=run_folder), TemporaryDirectory() as directory:
                 root = Path(directory)
                 dispatch = self.dispatch_fixture(root)
-                folder = root / ('a' * 32)
+                folder = (root / module_folder if boundary == 'module removed' else root) / ('a' * 32)
                 unit = cloud_gate.gate_unit(folder)
                 dispatch.journal.register(dispatch.binding.claim, dispatch.holder, folder)
                 runtime = root / 'old-runtime'
                 environment = {'XDG_RUNTIME_DIR': str(runtime), process_stop.DETACHED_SLICE_ENV: run_slice,
                                gate.GATE_MODULE_TEMP_DIR: str(root / module_folder) if module_folder else '',
                                TEST_RUN_FOLDER_ENV: str(root / run_folder) if run_folder else ''}
-                with mock.patch.object(run_folder_state, 'test_run_folder', run_folder_state.inherited_test_run_folder):
-                    if boundary == 'supervisor':
-                        controller = self.controller_after_test_exit(root, unit, folder, cgroup, environment)
+                with (mock.patch.object(run_folder_state, 'test_run_folder', run_folder_state.inherited_test_run_folder),
+                      mock.patch.object(run_folder_state, '_INITIAL_MODULE_FOLDER', None),
+                      mock.patch.object(run_folder_state, '_INITIAL_TEST_RUN_FOLDER', None)):
+                    if boundary in ('supervisor', 'empty module environment', 'module removed'):
+                        controller = self.controller_after_test_exit(root, unit, folder, cgroup, environment, boundary)
+                        if boundary == 'module removed':
+                            continue
                     else:
                         with (mock.patch.dict(os.environ, environment),
                               mock.patch('scripts.lib.process_stop._cgroup_path', return_value=cgroup), ExitStack() as marks):
@@ -5409,7 +5442,11 @@ else:
                                 _ = marks.enter_context(build_folders.mark_test_run_folder(root / run_folder))
                                 del os.environ[TEST_RUN_FOLDER_ENV]
                             controller = process_stop.GateController.register(unit, 10, folder)
-                self.assertEqual(controller.record.parent, folder)
+                if boundary in ('supervisor', 'empty module environment'):
+                    self.assertEqual(list(process_stop.GateController.pending_in(folder)), [controller])
+                    self.assertTrue(controller.record.is_relative_to(root / 'claude-gate-controllers' / run_slice))
+                else:
+                    self.assertEqual(controller.record.parent, folder)
                 self.assertFalse(controller.record.is_symlink())
                 if root / registry_root != runtime:
                     self.assertFalse((runtime / 'claude-gate-controllers').exists())

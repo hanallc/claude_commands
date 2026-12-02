@@ -1625,7 +1625,24 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
     def test_detached_route_matches_the_saved_slice_for_a_step_scope(self) -> None:
         target, table, member_scope = self.scoped_target()
         run, route = target.candidate, target.route
-        self.assertEqual(kill_action.stop_route(run, target.recipient, table), route)
+        for saved in ("fixture", "published", "legacy"):
+            with self.subTest(saved=saved):
+                if saved == "published":
+                    scope = process_stop.ScopeUnit(route.run_slice["unit"], member_scope.name)
+                    with patch.object(process_stop, "command_slice", return_value=route.run_slice.copy()):
+                        process_stop.publish_run_slice(route.record, scope)
+                    record = worker_lifecycle.read_json_object(route.record)
+                    self.assertEqual(record["command_slice"], route.run_slice)
+                    self.assertEqual(record["test_controller_registry"],
+                                     str(process_stop.detached_test_registry(route.record, scope.slice)))
+                elif saved == "legacy":
+                    record = worker_lifecycle.read_json_object(route.record)
+                    record["command_slice"] = {**route.run_slice,
+                                               "test_controller_registry": record.pop("test_controller_registry")}
+                    _ = route.record.write_text(json.dumps(record))
+                self.assertEqual(kill_action.stop_route(run, target.recipient, table), route)
+                offers, _ = kill_action.KillActions(self.root).options(15)
+                self.assertIn(run.reference, offers)
         other_slice = member_scope.parent.with_name("builds-detached-other.slice")
         step = kill_action.PROC / str(run.holder_pid)
         _ = (step / "cgroup").write_text(f"0::{other_slice / member_scope.name}\n")

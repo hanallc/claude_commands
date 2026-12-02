@@ -23,11 +23,7 @@ def inherited_test_run_folder() -> Path | None:
 test_run_folder: Callable[[], Path | None] = inherited_test_run_folder
 
 
-def process_environment_value(name: str) -> str:
-    """Read an inherited mark even if a test removed it from the environment."""
-    current = os.environ.get(name)
-    if current is not None:
-        return current
+def _initial_environment_value(name: str) -> str:
     if sys.platform == "linux":
         prefix = os.fsencode(name) + b"="
         with suppress(OSError):
@@ -37,14 +33,29 @@ def process_environment_value(name: str) -> str:
     return ""
 
 
+def process_environment_value(name: str) -> str:
+    """Read an inherited mark even if a test removed it from the environment."""
+    current = os.environ.get(name)
+    return current if current is not None else _initial_environment_value(name)
+
+
+def _initial_test_folder(name: str) -> Path | None:
+    value = _initial_environment_value(name) or os.environ.get(name, "")
+    return Path(value).resolve() if value else None
+
+
+_INITIAL_MODULE_FOLDER = _initial_test_folder(GATE_MODULE_TEMP_DIR)
+_INITIAL_TEST_RUN_FOLDER = _initial_test_folder(TEST_RUN_FOLDER_ENV)
+
+
 def controller_test_root() -> Path | None:
     """Use the module or direct test folder unless it belongs to the real gate."""
-    module = process_environment_value(GATE_MODULE_TEMP_DIR)
+    module = os.environ.get(GATE_MODULE_TEMP_DIR, "")
     if module and (folder := Path(module)).is_absolute():
         return folder
-    folder = test_run_folder()
-    if folder is None and (inherited := process_environment_value(TEST_RUN_FOLDER_ENV)):
-        folder = Path(inherited).resolve()
+    if _INITIAL_MODULE_FOLDER is not None:
+        return _INITIAL_MODULE_FOLDER
+    folder = test_run_folder() or _INITIAL_TEST_RUN_FOLDER
     if folder is not None and str(folder) != process_environment_value(_GATE_RUN_FOLDER_ENV):
         return folder
     return None

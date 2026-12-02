@@ -347,13 +347,13 @@ def outside_stop_route(
         path = record.path
         raw = worker_lifecycle.read_json_object(path)
         group = detached_runs.command_group(path)
-        run_slice = raw.get("command_slice")
+        run_slice = process_stop.slice_identity(raw.get("command_slice"))
         if (group is not None and raw.get("run_id") == path.stem and raw.get("staff_id") == recipient
                 and raw.get("command_pid") == group.group and raw.get("completion_after_slice_cleanup") is True
                 and isinstance(supervisor := raw.get("pid"), int) and supervisor > 1
                 and isinstance(start := raw.get("supervisor_started"), str)
                 and live(supervisor, start) and detached_run_process.supervisor_match(supervisor, path) is True
-                and live(group.group, group.started) and process_stop.is_slice_identity(run_slice)
+                and live(group.group, group.started) and run_slice is not None
                 and in_run_slice(process_stop.ProcessLifetime(run.row_pid, run.row_start), run_slice)
                 and slice_allows_kill(run_slice)):
             return DetachedCommand(path, group.group, group.started, supervisor, start, run_slice)
@@ -612,9 +612,9 @@ def detached_leader(path: Path, pid: int, recipient: staff.StaffId,
     if raw.get("completion_after_slice_cleanup") is not True:
         raise ValueError("The detached run has no slice completion contract")
     group = detached_runs.command_group(path)
-    run_slice = raw.get("command_slice")
+    run_slice = process_stop.slice_identity(raw.get("command_slice"))
     process = processes[pid]
-    if (process_stop.is_slice_identity(run_slice) and raw.get("run_id") == path.stem
+    if (run_slice is not None and raw.get("run_id") == path.stem
             and group is not None and group.group == pid and group.started == process.start
             and raw.get("command_pid") == pid and raw.get("staff_id") == recipient
             and isinstance(supervisor := raw.get("pid"), int) and supervisor == process.parent
@@ -1105,10 +1105,9 @@ def detached_run_state(
     if not isinstance(raw, dict):
         return ChangedDetachedRun()
     record = cast(dict[str, object], raw)
-    run_slice = record.get("command_slice")
     if (record.get("completion_after_slice_cleanup") is not True
             or record.get("run_id") != route.record.stem or record.get("staff_id") != recipient
-            or not process_stop.is_slice_identity(run_slice) or run_slice != route.run_slice):
+            or process_stop.slice_identity(record.get("command_slice")) != route.run_slice):
         return ChangedDetachedRun()
     owns_stop = bool(notice_id) and record.get("stop_notice_id") == notice_id
     committed = owns_stop and record.get("stop_pass_requested") is True
@@ -1475,9 +1474,10 @@ class KillActions:
             return self._refuse_detached(action)
         if not state.stop_committed:
             return self._finish(action, {**action.result, "stop": StopState.ALREADY_ENDED})
-        if not process_stop.slice_has_ended(route.run_slice):
+        controller_cleanup = process_stop.saved_controller_cleanup(worker_lifecycle.read_json_object(route.record))
+        if not process_stop.slice_has_ended(route.run_slice, **controller_cleanup):
             return action
-        cleanup = process_stop.unconfirmed_gate_controllers(route.run_slice)
+        cleanup = process_stop.unconfirmed_gate_controllers(route.run_slice, **controller_cleanup)
         details = (*cleanup.units, *(f"unreadable controller record {record.path.name}: {record.reason}"
                                      for record in cleanup.unreadable_records))
         if details:
