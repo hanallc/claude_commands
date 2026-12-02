@@ -773,30 +773,32 @@ def _shown_weekly_left(row: accounts.StatusRow, current: run_out.Reading | run_o
     return run_out.estimated_weekly_left(readings, current, points_per_hour, now)
 
 
-def _shown_fable_left(row: accounts.StatusRow, measured_left: float, inputs: accounts.AccountUsageRateInputs) -> int | float:
-    measured = round(measured_left)
+def _shown_fable_left(row: accounts.StatusRow, measured_left: float, inputs: accounts.AccountUsageRateInputs) -> float:
     observation = row.fable_observation_time
     if not isinstance(observation, accounts.FableObservationTime) or not isinstance(observation.reset, datetime):
-        return measured
+        return measured_left
     reset = observation.reset
     current = run_out.Reading(observation.at, 100 - measured_left)
     if not run_out.is_current_weekly_reading(current, inputs.now, reset):
-        return measured
+        return measured_left
     history = [entry.reading for entry in inputs.history.fable.get(row.label, [])
                if entry.reset == reset and entry.reading.at >= reset - run_out.WEEK]
     rate = run_out.observed_quota_rate(history, current, inputs.now, lookback=inputs.lookback,
                                       last_rise_reach=inputs.last_rise_reach)
     if isinstance(rate, run_out.NoUsageRate):
-        return measured
-    estimated = run_out.estimated_weekly_left(history, current, rate.points_per_hour, inputs.now)
-    return round(estimated, 1)
+        return measured_left
+    return run_out.estimated_weekly_left(history, current, rate.points_per_hour, inputs.now)
+
+
+def _format_quota_percent(left: float) -> str:
+    return f"{left:.1f}%"
 
 
 def _left_spans(spans: list[accounts.BoardSpan], weekly_left: float | None) -> list[accounts.BoardSpan]:
     """Show the weekly percent left with one decimal place."""
     if weekly_left is None:
         return spans
-    first: accounts.BoardSpan = {**spans[0], "text": f"{weekly_left:.1f}%"}
+    first: accounts.BoardSpan = {**spans[0], "text": _format_quota_percent(weekly_left)}
     return [first, *spans[1:]]
 
 
@@ -830,7 +832,7 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
         left_tone = cells["left"][0]["tone"]
         fable = row.fable_left_percent if row.tool == "claude" and isinstance(row.fable_left_percent, (int, float)) else None
         shown_fable = _shown_fable_left(row, fable, rate_inputs) if fable is not None else None
-        fable_left = f"{shown_fable}%" if shown_fable is not None else "—"
+        fable_left = _format_quota_percent(shown_fable) if shown_fable is not None else "—"
         fable_text = "" if row.tool == "codex" else DASH
         if fable is not None:
             fable_tone = "success" if fable > 0 else "error" if fable == 0 else "default"
@@ -895,7 +897,7 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
         account_values: SortValues = {
             "account": label.casefold(),
             "left": weekly_left,
-            "Fable left": shown_fable, "used / hour": rate,
+            "Fable left": round(shown_fable, 1) if shown_fable is not None else None, "used / hour": rate,
             "empty at": empty.at.timestamp() if isinstance(empty, run_out.RunOutAt) else None,
             "resets": reset.timestamp() if isinstance(reset, datetime) else None, "reset count": reset_count,
             "credits": float("inf") if credit_sort == "unlimited" else
