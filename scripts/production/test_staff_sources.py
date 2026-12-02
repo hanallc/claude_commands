@@ -703,7 +703,7 @@ class StaffSourcesTests(StaffTestCase):
         self.assertEqual(self.staff_file.read_bytes(), before)
 
 
-    def test_persisted_member_reference_survives_two_clears_rename_and_name_reuse(self) -> None:
+    def test_persisted_member_reference_survives_two_clears_and_rename_with_former_name_reserved(self) -> None:
         parent, unit, _ = self.tree()
         _ = self.production("sdlc", "models")
         launch = pane_record.read_strict("agents")["fixture:sdlc/models"]
@@ -713,7 +713,9 @@ class StaffSourcesTests(StaffTestCase):
         _ = staff.update_current_session(unit.current_session, second)
         current = staff.update_current_session(second, third)
         current = staff.rename(current.id, "renamed")
-        replacement = fixture_member("unit", name="models", parent=parent.id,
+        with self.assertRaisesRegex(staff.StaffRefused, "models: another staff row has this name"):
+            _ = fixture_member("unit", name="models", parent=parent.id)
+        replacement = fixture_member("unit", name="other-models", parent=parent.id,
                                      runtime_id=fixture_runtime_id("replacement-models"))
         path = pane_record.record_path("agents")
         selector = staff_sources.UnitMember("sdlc", "models")
@@ -812,7 +814,7 @@ class StaffSourcesTests(StaffTestCase):
         current = staff.update_current_session(unit.current_session, staff.StaffId(fixture_runtime_id("lookup-B")))
         current = staff.rename(current.id, "renamed")
         other = fixture_member("showrunner", name="other")
-        _ = fixture_member("unit", name="models", parent=other.id)
+        _ = fixture_member("unit", name="other-models", parent=other.id)
         sources, record = session_staff.member_sources(), staff.snapshot()
         path = pane_record.record_path("agents")
         before = path.read_bytes(), path.stat().st_mtime_ns
@@ -840,7 +842,7 @@ class StaffSourcesTests(StaffTestCase):
         showrunner, unit, _ = self.tree()
         _ = self.production("sdlc", "models")
         renamed = staff.rename(unit.id, "panes")
-        fallback = fixture_member("unit", name="models", parent=showrunner.id,
+        fallback = fixture_member("unit", name="other-models", parent=showrunner.id,
                                   runtime_id=fixture_runtime_id("new-models-backend"))
         self.pane("w1:old", session_id=fallback.id, written_at="2026-10-29T09:00:00+00:00", environment={
             "STAFF_ID": fallback.id, ('' + 'SHOWRUNNER_' + 'UNIT'): "sdlc", ('' + 'SHOWRUNNER_' + 'UNIT_ID'): "models",
