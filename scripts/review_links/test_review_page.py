@@ -3246,14 +3246,13 @@ function installCardTransport(view){
                 self.assertEqual(review_items.source_path(snapshot.list_detail_records[key]), archived)
                 self.assertEqual(key in snapshot.records, has_current)
                 with patch.object(list_page, 'read_linked_reviews', wraps=list_page.read_linked_reviews) as read:
-                    full = list_page.render(self.root, include_counts=False, status=self.status,
-                                            review_records=snapshot.records, version_item=entry)
+                    updates = list_page.render_review_updates(self.root, snapshot.members, snapshot.records).encode()
                     detail = list_page.render_item_detail(self.root, entry, status=self.status,
                                                           review_records=snapshot.records)
-                self.assertEqual(read.call_count, 0)
+                read.assert_not_called()
                 links = detail.partition(marker)[2].partition(b'</div>')[0]
                 self.assertIn(b'Reviews done', links)
-                self.assertEqual(full.partition(marker)[2].partition(b'</div>')[0], links)
+                self.assertEqual(updates.partition(marker)[2].partition(b'</div>')[0], links)
 
     def test_saved_list_action_uses_the_retained_question_copy(self) -> None:
         keeper, identity, key, current, archived = self.linked_question_copies()
