@@ -1323,6 +1323,20 @@ class BuildFolderTests(unittest.TestCase):
                     self.assertEqual((path / "source.txt").read_text(), "committed source\n")
                     self.assertEqual(folders.build_folder_state(path), "free")
 
+    def test_detached_editable_worktree_registers_the_requested_commit_and_lock(self) -> None:
+        source, tip, _ = self.editable_source()
+        _ = (source / "source.txt").write_text("later source\n")
+        _ = commit_repository(source, "later")
+        path = self.root / "detached gate"
+        reason = "checkpoint-gate:fixture"
+        request = folders.LinkedEditableRepository(path, source, folders.DetachedWorktreeCommit(tip, reason))
+
+        self.assertEqual(folders.create_build_folder(request), path)
+
+        registered = subprocess.check_output(["git", "-C", str(source), "worktree", "list", "--porcelain"], text=True)
+        self.assertIn(f"worktree {path}\nHEAD {tip}\ndetached\nlocked {reason}\n", registered)
+        self.assertEqual((path / "source.txt").read_text(), "committed source\n")
+
     def test_remote_editable_clones_keep_the_ref_and_depth(self) -> None:
         source, tip, bare = self.editable_source()
         _ = (source / "source.txt").write_text("later source\n")

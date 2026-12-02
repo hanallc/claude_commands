@@ -174,7 +174,11 @@ Each release prints `removed <path>`.
 Each completed release writes a `sweep_trim` row with the `copy release` cause and the `whole` extent.
 
 `copies.py remove --copy <path>` removes one numbered copy of the caller's unit, or of a unit that the caller runs as showrunner.
-A showrunner can also remove a copy whose unit name no active staff row holds, an empty unit name included (List 969).
+An active staff row keeps access to its former unit names after promotion.
+Its showrunner shares that access.
+A former name grants access only if no other active row uses it as its current name.
+A showrunner can also remove a copy whose unit name no active row holds as a current or former name.
+This includes an empty unit name (List 969).
 When removed staff rows name that unit, only the showrunner that the unit reported to can remove the copy.
 It removes the copy and its Git worktree entry under the claim lock, and it refuses a busy, kept, borrowed or unverified copy.
 It reads the Git link files through the held directories and removes only this copy's Git worktree entry.
