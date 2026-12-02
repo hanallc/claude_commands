@@ -1831,6 +1831,7 @@ The page has no age limit for a read.
 A background worker keeps the start query (no filters) and each query read in the last `studio_cache_warm_minutes` warm:
 - At live console start, it renders the start query before the first read. A fixture server renders only the queries it reads.
 - A pass with no query reads no settings.
+- When the server closes, the worker stops. The close waits up to 5 seconds for a render in progress, so no render reads after the server closes.
 - After a write, it renders the query again before the next read.
 - At `studio_cache_clock_seconds` of page age, it renders the query again, so time text such as an overdue ETA stays that new.
   A read during this render gets the kept page.

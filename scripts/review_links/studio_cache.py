@@ -132,7 +132,10 @@ class StudioPageCache:
         self._thread.start()
 
     def close(self) -> None:
+        """Stop the worker and wait for a render in progress, so that no render reads after the server closes."""
         self._stop.set()
+        if self._thread.ident is not None:
+            self._thread.join(5)
 
     def read(self, query: str) -> StudioPage:
         """Return a current page. A write to a file that the render read makes the next read render again."""
@@ -206,7 +209,7 @@ class StudioPageCache:
         """Render the start query, then render each recently read query again after a write or at its clock age."""
         last_failure = ''
         first = self.warm_start
-        while first or not self._stop.wait(self.interval):
+        while not self._stop.is_set() and (first or not self._stop.wait(self.interval)):
             try:
                 if first:
                     first = False
