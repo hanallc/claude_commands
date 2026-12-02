@@ -1997,6 +1997,10 @@ Select a row to open it.
 If a row save is in progress, the List refreshes when that save ends.
 
 The `/new_item` command (`scripts/review_links/new_item.py`) sends the dialog request to the same New item endpoint.
+The source names the filing agent or the session ID with “no staff row”.
+The command checks the caller's transcript for Nate's description, including queued prompts.
+When it finds the description, the record names Nate as requester and the page labels the words as his.
+Otherwise, the record and page attribute the words to the filer.
 The server checks the producer against current staff under the List lock.
 If the producer is active, the server writes the row in morty's List folder before it sends the notice.
 The server reply contains the Review item ID and key.

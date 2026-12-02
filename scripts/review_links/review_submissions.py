@@ -744,7 +744,7 @@ def _image_fingerprints(uploads: tuple[_ImageUpload, ...]) -> tuple[tuple[str, s
 def _fingerprint(payload: list[object], *,
                  notice: new_item_dialog.Notice = new_item_dialog.DefaultSubmissionNotice.FILED_KIND_FROM_REVIEW) -> str:
     if isinstance(notice, new_item_dialog.SubmissionNotice):
-        payload = [*payload, asdict(notice)]
+        payload = [*payload, notice.fields()]
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
 
 
@@ -1378,23 +1378,23 @@ def _list_filing_producer(member: staff.StaffRow, members: staff.StaffSnapshot
 
 
 def _plan_list_filing(assignee: ListCommandAssignee | ListWindowAssignee, recipient: staff.StaffRow,
-                      members: staff.StaffSnapshot) -> ListFilingRoute | ListFilingUnavailable:
+                      members: staff.StaffSnapshot, notice: new_item_dialog.Notice
+                      ) -> ListFilingRoute | ListFilingUnavailable:
     from scripts.production import producer_map
 
     keeper = record_store.list_keeper(conf.read_or_repository("console"), members)
     if keeper is None:
         return ListFilingUnavailable("The List has no active producer.", assignee)
     member = recipient
-    source = "nate via New item"
     if isinstance(assignee, ListCommandAssignee):
         member = producer_map.find_member(assignee.id, members, producer_map.ASSIGNEE_KINDS)
         if (isinstance(member, producer_map.UnknownMember) or member.id != assignee.id
                 or recipient.id not in investigation.owner_chain(member.id, members)):
             raise SubmissionConflict("The List assignee or recipient changed. Run /new_item again.")
-        source = "nate via /new_item"
     producer = _list_filing_producer(member, members)
     if isinstance(producer, ListFilingUnavailable):
         return replace(producer, retry=assignee)
+    source = new_item_dialog.filing_source(notice, legacy_command=isinstance(assignee, ListCommandAssignee))
     route = ListFilingRoute(keeper=keeper.id, owner=recipient.id, producer=producer.id, unit="", source=source)
     if member.kind == "unit":
         route["unit_id"] = member.id
@@ -1486,7 +1486,7 @@ def retry_list_filing_route(saved: SavedSubmission, unavailable: ListFilingUnava
         recipient = members.by_id(saved.owner)
         if recipient is None:
             raise OSError(f"The recipient for {saved.id} is unavailable.")
-        route = _plan_list_filing(retry, recipient, members)
+        route = _plan_list_filing(retry, recipient, members, saved.details.notice)
     if isinstance(route, ListFilingUnavailable):
         raise OSError(f"Cannot file {saved.id} on the List: {route.reason}")
     _write_request_file(_request_folder(saved.request_id) / "list-filing.json", route)
@@ -2386,8 +2386,9 @@ def _list_draft_replay(folder: Path, send: ListDraftSend, intent: new_item_dialo
         if item.destination.request_id.startswith(send.request_id + "-"):
             digest = _browser_payload_hash(request, words, evidence, uploads, screenshot, delivery)
             matches = saved_digest == digest
-            if (not matches and isinstance(request.notice, new_item_dialog.SubmissionNotice)
-                    and request.notice.from_command and isinstance(item.details.notice, new_item_dialog.DefaultSubmissionNotice)):
+            if (not matches and isinstance(request.notice, new_item_dialog.SubmissionNotice) and request.notice.from_command
+                    and (isinstance(item.details.notice, new_item_dialog.DefaultSubmissionNotice)
+                         or item.details.notice == replace(request.notice, filing=new_item_dialog.NoCommandFiling.RECORDED))):
                 legacy = replace(request, notice=item.details.notice)
                 matches = saved_digest == _browser_payload_hash(legacy, words, evidence, uploads, screenshot, delivery)
         else:
@@ -2718,12 +2719,11 @@ def _submit(request: NewItemRequest, *, members: staff.StaffSnapshot | None, lim
             if producer_route:
                 member = assigned_member(request.assignment, recipient, current)
                 if isinstance(initial_delivery, InitialDelivery):
-                    source = ("nate via /new_item" if isinstance(notice, new_item_dialog.SubmissionNotice)
-                              and notice.from_command else "nate via New item")
+                    source = new_item_dialog.filing_source(notice)
                     unit = member.name if member.kind == "unit" else ""
                     route = _plan_producer_filing(PendingProducerFiling(member.id, recipient.id, unit, source), current)
             elif list_page_request and isinstance(initial_delivery, InitialDelivery):
-                route = _plan_list_filing(initial_delivery.list_assignee, recipient, current)
+                route = _plan_list_filing(initial_delivery.list_assignee, recipient, current, notice)
             pending_file = folder / "pending.json"
             images = tuple(upload.reference for upload in uploads)
             proof = reply_tokens.mint()

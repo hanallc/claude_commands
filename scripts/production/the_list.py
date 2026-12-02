@@ -214,6 +214,10 @@ class RequestedBy(StrEnum):
     DWIGHT = "dwight"
 
 
+SessionRequester = NewType("SessionRequester", str)
+type ItemRequester = RequestedBy | staff.StaffId | SessionRequester
+
+
 @dataclass(frozen=True)
 class ReviewByShownId:
     """Select a review through its shown ID, which can be ambiguous."""
@@ -1006,7 +1010,7 @@ class ListItem:
     parked_until: Parking
     blocked_by: tuple[ItemDependency, ...]
     related_to: tuple[int, ...]
-    requested_by: RequestedBy
+    requested_by: ItemRequester
     opened: Timestamp
     updated: Timestamp
     closed: Timestamp
@@ -1150,12 +1154,18 @@ def _added_review_link(added: ItemChange) -> str:
         return ""
 
 
+def item_filing(item: ListItem) -> new_item_dialog.CommandFiling | new_item_dialog.NoCommandFiling:
+    return (new_item_dialog.command_filing_source(item.log[0].source) if item.log
+            else new_item_dialog.NoCommandFiling.RECORDED)
+
+
 def original_question_link(item: ListItem) -> str:
     """Find the Review link saved when this List item was added."""
     if not item.log or isinstance(item.report, ListReport):
         return ""
     added = item.log[0]
-    if not is_page_source(added.source) and added.source not in ("nate via New item", "nate via /new_item"):
+    if (not is_page_source(added.source) and added.source not in ("nate via New item", "nate via /new_item")
+            and isinstance(item_filing(item), new_item_dialog.NoCommandFiling)):
         return ""
     if key := _added_review_link(added):
         return key
@@ -1210,7 +1220,7 @@ class ItemFieldChanges(TypedDict, total=False):
     eta: Eta
     blocked_by: tuple[ItemDependency, ...]
     related_to: tuple[int, ...]
-    requested_by: RequestedBy
+    requested_by: ItemRequester
     next_step: str
     latest_status: str
     evidence: str
@@ -1961,10 +1971,17 @@ def _record_marks(item: ListItem, marks: frozenset[ItemMark], moment: datetime, 
     return replace(changed, updated=max(item.updated, moment), log=(*changed.log, event))
 
 
-def _requester(value: str) -> RequestedBy:
-    if value not in RequestedBy:
-        raise ListError("invalid requester")
-    return RequestedBy(value)
+def _requester(value: str) -> ItemRequester:
+    if value in RequestedBy:
+        return RequestedBy(value)
+    if value.endswith(new_item_dialog.NO_STAFF_ROW):
+        session = value.removesuffix(new_item_dialog.NO_STAFF_ROW)
+        if new_item_dialog.valid_filing_session(session):
+            return SessionRequester(value)
+    try:
+        return staff.native_id(value)
+    except staff.StaffRefused:
+        raise ListError("invalid requester") from None
 
 
 def _validate_unit(value: str) -> None:
@@ -3042,7 +3059,7 @@ def _save(store: record_store.NumberedRecords, item: ListItem, *, previous_produ
               "related_to": json.dumps(item.related_to), "reviews": json.dumps(item.reviews),
               "tags": json.dumps([tag.text for tag in item.tags], ensure_ascii=False),
               "marks": json.dumps(ordered_marks(item.marks)),
-              "requested_by": item.requested_by.value,
+              "requested_by": item.requested_by,
               "opened": _time_text(item.opened), "updated": _time_text(item.updated),
               "closed": _time_text(item.closed), "closing_words": item.closing_words}
     if item.schedule is not NoSchedule.UNSET:
@@ -3668,7 +3685,7 @@ class _CreationDefaults(TypedDict):
     parked_until: Parking
     blocked_by: tuple[ItemDependency, ...]
     related_to: tuple[int, ...]
-    requested_by: RequestedBy
+    requested_by: ItemRequester
     closing_words: str
     next_step: str
     latest_status: str
@@ -3745,7 +3762,7 @@ def _require_model_state(before: ItemState, item: ListItem, fields: Collection[s
 
 def add(keeper: staff.StaffId, title: str, *, owner: ItemOwner, source: str,
         changes: ItemChanges,
-        number: int | NextNumber = NextNumber.AVAILABLE, requested_by: RequestedBy = _CREATION_DEFAULTS["requested_by"],
+        number: int | NextNumber = NextNumber.AVAILABLE, requested_by: ItemRequester = _CREATION_DEFAULTS["requested_by"],
         assigned_to: staff.StaffId | AllItems = AllItems.INCLUDED,
         new_item_draft_id: list_draft.ListDraftOrigin = list_draft.NoNewItemDraft.ABSENT,
         assignee_copy: ScheduledAssigneeCopy | NoScheduledAssigneeCopy = NoScheduledAssigneeCopy.ABSENT,
@@ -3812,11 +3829,19 @@ def add(keeper: staff.StaffId, title: str, *, owner: ItemOwner, source: str,
 
 
 def _new_item(number: int, title: str, owner: ItemOwner, keeper: staff.StaffId, source: str,
-              changes: ItemChanges, *, requested_by: RequestedBy = RequestedBy.NATE,
+              changes: ItemChanges, *, requested_by: ItemRequester = RequestedBy.NATE,
               reviews: tuple[str, ...] = (),
               new_item_draft_id: list_draft.ListDraftOrigin = list_draft.NoNewItemDraft.ABSENT) -> ListItem:
     moment = now()
     defaults = _CREATION_DEFAULTS.copy()
+    filing = new_item_dialog.command_filing_source(source)
+    if isinstance(filing, new_item_dialog.CommandFiling):
+        if filing.words is new_item_dialog.FilingWords.NATE:
+            requested_by = RequestedBy.NATE
+        elif isinstance(filing.filer, new_item_dialog.StaffFiler):
+            requested_by = filing.filer.staff_id
+        else:
+            requested_by = SessionRequester(filing.filer.label)
     defaults["requested_by"] = requested_by
     item = ListItem(number, title, owner, keeper, unread_since=moment, opened=moment, updated=moment,
                     closed=NoTimestamp.UNSET, log=(), reviews=reviews,
