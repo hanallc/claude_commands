@@ -1311,9 +1311,17 @@ def staff_role_html(member: staff.StaffRow, names: staff_names.StaffNames) -> st
     return article + " " + names.role_label(role, role) + (" of " + names.html(parent.id, parent.name) if parent is not None else "")
 
 
+def go_sent_html(ask: the_list.Ask, names: staff_names.StaffNames) -> str:
+    """Say where a given Go went until its target starts; the log then shows the start and the result."""
+    agent = names.html(ask.target, owner_name(names.members, ask.target))
+    return (f'<p class="list-go-sent" data-go-sent="{html.escape(ask.ask_id, quote=True)}" role="status">'
+            + f'<b>Go sent to</b> {agent}. This log shows when {agent} starts and when it is done.</p>')
+
+
 def ask_boxes(entry: ListRecord, secret: str, names: staff_names.StaffNames) -> str:
-    """Show one box with a Go or Approved button for each open ask."""
-    boxes: list[str] = []
+    """Show one box with a Go or Approved button for each open ask, and where each given Go went."""
+    boxes = [go_sent_html(ask, names) for ask in entry.item.asks
+             if ask.kind is the_list.AskKind.GO and ask.state is the_list.GoState.GIVEN]
     row_id = entry.key.replace("/", "-")
     for ask in the_list.answerable_asks(entry.item, names.members):
         member = names.members.by_id(ask.target)
@@ -1332,7 +1340,9 @@ def ask_boxes(entry: ListRecord, secret: str, names: staff_names.StaffNames) -> 
             + f'<form method="post" action="{go_ledger.GO_PATH}" data-go-form>' + hidden
             + f'<button type="submit" aria-describedby="{box_id}-note">{ASK_BUTTONS[ask.kind]}</button>'
             + f'<small id="{box_id}-note">{ASK_NOTES[ask.kind].format(agent=names.html(member.id, member.name))}</small>'
-            + '</form></section>')
+            + '</form>'
+            + (f'<template data-go-sent>{go_sent_html(ask, names)}</template>' if ask.kind is the_list.AskKind.GO else '')
+            + '</section>')
     return '<div class="list-asks">' + ''.join(boxes) + '</div>' if boxes else ''
 
 
@@ -1500,7 +1510,7 @@ def console_item_label(address: SplitResult) -> str:
     if path.endswith(("/console/images", "/console/list", "/console/studio")):
         fragment = parse_qs(address.fragment)
         if path.endswith("/console/images") and fragment.get("image"):
-            return "Images page"
+            return "Mockups page"
         if path.endswith(("/console/list", "/console/studio")):
             item = re.fullmatch(r"(?:[^/]+/)?L?([0-9]+)", fragment.get("item", [""])[0])
             if item:
@@ -4624,6 +4634,9 @@ a:is(.list-top-link,[data-list-linked-card]){color:var(--accent);overflow-wrap:a
 font-weight:600;cursor:pointer}
 .list-ask button:disabled{opacity:.45;cursor:default}
 .list-ask small{color:var(--ink-3)}
+.list-go-sent{margin:0 0 12px;padding:10px 14px;border-left:3px solid var(--done);border-radius:4px;background:var(--done-bg);
+overflow-wrap:anywhere}
+.list-go-sent b{color:var(--done)}
 .list-parking-actions{display:flex;gap:inherit;margin-inline-start:auto}
 .list-table [data-parked]:not([data-parked="false"]) [data-list-check]{display:none}
 .list-table .list-row.open :is([data-parked-note],[data-scheduled-note]){display:none}
@@ -7788,7 +7801,10 @@ document.addEventListener('submit',async event=>{
   saved=true;
   view.preserveRecordRowTop(()=>{
    const asks=box.parentElement;
-   box.remove();
+   // A Go box becomes the line that says where the Go went; an approval box goes away.
+   const sent=box.querySelector('template[data-go-sent]');
+   if(sent) box.replaceWith(sent.content.cloneNode(true));
+   else box.remove();
    if(!asks.children.length) asks.remove();
    // The row's feedback form applies the saved state, so a Go that sets Working moves the row as Mark read does.
    recordDetails(item).querySelector('[data-feedback-form]')?.applySavedState?.(result);

@@ -50,6 +50,8 @@ class CleanupTests(unittest.TestCase):
         self.gate.mkdir()
         self.configuration = base / "disks.conf"
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"HOME": str(self.home), "CONF_DIR": str(base)})))
+        # The test runner overrides the Git config to stop detached maintenance. Cleanup refuses an override.
+        _ = os.environ.pop("GIT_CONFIG_COUNT", None)
         _ = (base / "build_folders.conf").write_text(
             f"roots.build={self.build}\nroots.gate={self.gate}\n# range: 0.001..1\nlocks.probe_retry_seconds=0.005\n")
         _ = self.enterContext(mock.patch.object(

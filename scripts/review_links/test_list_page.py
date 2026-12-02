@@ -4406,8 +4406,8 @@ window.fetch=()=>new Promise(resolve=>{
         list_place = studio_page.PAGE_PATH + list_page.item_link(MORTY.id, 210)
         review_place = review_page.PAGE_PATH + "#key=sdlc%2FC1"
         for path, expected in (
-            (relative_image, "Images page"),
-            (images.PAGE_PATH + "#image=sample", "Images page"),
+            (relative_image, "Mockups page"),
+            (images.PAGE_PATH + "#image=sample", "Mockups page"),
             ("/console/" + console.place_query("studio", list_place), "List item 210"),
             (list_place, "List item 210"),
             (list_page.PAGE_PATH + list_page.item_link(MORTY.id, 210), "List item 210"),
@@ -4440,7 +4440,7 @@ window.fetch=()=>new Promise(resolve=>{
         links = panel.split('<section class="item-links">', 1)[1].split("</section>", 1)[0]
         rows = ElementTree.fromstring(f"<section>{links}</section>").findall("ul/li")
         self.assertEqual([(row[0].text, row[1].text, row[2].text) for row in rows], [
-            ("Images page", "Latest status", images),
+            ("Mockups page", "Latest status", images),
             ("Review item", "Answer", review),
             ("List item 210", "Evidence", related),
             ("example.test/check", "Note", external),
@@ -4474,7 +4474,7 @@ window.fetch=()=>new Promise(resolve=>{
         parsed = ElementTree.fromstring(f"<section>{section.replace(' data-record-jump ', ' data-record-jump="" ')}</section>")
         anchors = parsed.findall("ul/li/a[@class='item-link-label']")
         self.assertEqual([(anchor.get("href"), anchor.text) for anchor in anchors], [
-            (shared, "Images page"),
+            (shared, "Mockups page"),
             (next_step, "example.test/next"),
             (condition, "example.test/condition"),
         ])
@@ -4792,7 +4792,7 @@ window.fetch=()=>new Promise(resolve=>{
         self.assertNotIn("09:00 CST", log)
 
     def test_question_item_shows_only_item_numbers(self) -> None:
-        item = self.add("Ask about the review")
+        item = self.add("Ask about the review", item_type=the_list.ItemType.QUESTION)
         _ = self.add("First related item", number=750)
         _ = self.add("Second related item", number=916)
         _ = the_list.link(MORTY.id, item.id, ("question/morty/Q748",), source="morty")
@@ -9417,7 +9417,7 @@ document.body.append(result);
             if state is the_list.ItemState.DELIVERED:
                 item = replace(item, report=the_list.ListReport(the_list.ReportKind.BUG, "L999", "The gate failed."))
             if state is the_list.ItemState.ANSWERED:
-                item = replace(item, native_question=the_list.NativeQuestionItem(
+                item = replace(item, item_type=the_list.ItemType.QUESTION, native_question=the_list.NativeQuestionItem(
                     the_list.QuestionItemKind.FROM_NATE, "submission/question/chip-matrix"))
             # The producer has the next move before the answer, and nate after it.
             before_answer = list_page.ListChip.PARKED if parked else STATE_CHIPS[state]
@@ -10752,11 +10752,21 @@ document.body.append(result);
         self.assertEqual(markup.count("data-ask="), 1)
         self.assertIn("natemerge, the merge director of sdlc", text(without_role_colors(markup)))
         self.assertRegex(markup, r'Pressing Go sends your go to <span[^>]*data-color-text="role.unit-director"[^>]*>natemerge</span>\.')
+        sent = "Go sent to natemerge. This log shows when natemerge starts and when it is done."
+        # The open Go box holds the line only in its template; the page shows it after the Go.
+        self.assertEqual((markup.count("<template data-go-sent>"), markup.count('class="list-go-sent"')), (1, 1))
         _ = the_list.give_go(MORTY.id, item.id, ask.ask_id, "0" * 32, source="nate")
         with patch.object(list_page, "counts_strip", return_value=""):
             markup = self.render_card_fixture(self.root / "reviews").decode()
         self.assertNotIn("data-ask=", markup)
         self.assertIn("Go — nate: Merge needsme to main. → natemerge", text(without_role_colors(markup)))
+        # List 1059: a given Go names where it went until the target starts it; then the log says it runs.
+        self.assertEqual(text(without_role_colors(markup)).count(sent), 1)
+        _ = the_list.start_go(MORTY.id, item.id, ask.ask_id, "0" * 32, caller=merge.id)
+        with patch.object(list_page, "counts_strip", return_value=""):
+            markup = self.render_card_fixture(self.root / "reviews").decode()
+        self.assertNotIn(sent, text(without_role_colors(markup)))
+        self.assertIn("Go request A1 is running", text(without_role_colors(markup)))
         closed = self.add("Closed with an open ask", number=2)
         _ = the_list.add_ask(MORTY.id, closed.id, kind=the_list.AskKind.GO, target=merge.id, what="Merge.",
                              why="It needs nate.", config=False, requester=MORTY.id, source="morty")

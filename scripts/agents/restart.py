@@ -1120,14 +1120,12 @@ def _place_conversation(row: staff.StaffRow, folder: Path) -> None:
     """Move a stopped Claude conversation into its launch folder's project before the resume."""
     from scripts.worktree import worktree_links
 
-    try:
-        move = worktree_links.conversation_move(str(row.current_session), folder)
-        move.apply()
-    except (OSError, ValueError) as error:
-        _anomaly(row, f"conversation file kept in place: {_error_reason(error)}")
-        return
-    if move.steps:
-        print(f"{row.name}: conversation moved to the project folder of {folder}")
+    match worktree_links.place_conversation(str(row.current_session), folder):
+        case worktree_links.ConversationKept(reason=reason):
+            _anomaly(row, f"conversation file kept in place: {reason}")
+        case worktree_links.ConversationPlaced(moved=moved):
+            if moved:
+                print(f"{row.name}: conversation moved to the project folder of {folder}")
 
 
 def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.Herdr, *,

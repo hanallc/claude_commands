@@ -5,14 +5,12 @@ from scripts.console_text.test_support import accepting_console_text
 from scripts.lint.memory_test_support import copy_config_fixture, write_config_fixture
 
 import contextlib
-import errno
 import fcntl
 import base64
 import hashlib
 import html
 import importlib.util
 import io
-import ipaddress
 import json
 import gzip
 import os
@@ -43,7 +41,6 @@ from decimal import Decimal
 from functools import partial
 from http.client import HTTPConnection, RemoteDisconnected, parse_headers
 from io import BytesIO, StringIO
-from math import inf
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import ANY, Mock, ThreadingMock, call, patch
@@ -421,6 +418,46 @@ print("SENT: recorded by the fixture")
 
 def read_new_item_notices(log: Path) -> list[NewItemNotice]:
     return [cast(NewItemNotice, json.loads(line)) for line in log.read_text().splitlines()]
+
+
+VERSION_NOTICE_EXIT_POLL_SECS = 0.2
+
+
+class _VersionNoticeFirefox:
+    """Hold the Firefox that the version notice tests of this module share, with its folder.
+
+    A Firefox start costs about 2.6 s of CPU. Each page clears the cookies, storage, caches and history.
+    """
+
+    held: tuple[Firefox, Path] | None = None
+
+
+def version_notice_firefox() -> tuple[Firefox, Path]:
+    """Return the shared version notice Firefox and its folder; start it on first use and again after it stopped."""
+    held = _VersionNoticeFirefox.held
+    if held is not None and held[0].process.poll() is not None:
+        close_version_notice_firefox()
+    if _VersionNoticeFirefox.held is None:
+        root = Path(tempfile.mkdtemp(prefix="version-notice-browser-"))
+        try:
+            browser = Firefox(root, timeout=TEST_HANG_GUARD_SECS)
+        except BaseException:
+            shutil.rmtree(root, ignore_errors=True)
+            raise
+        _VersionNoticeFirefox.held = browser, root
+        unittest.addModuleCleanup(close_version_notice_firefox)
+    return _VersionNoticeFirefox.held
+
+
+def close_version_notice_firefox() -> None:
+    """Close the shared version notice Firefox and remove its folder."""
+    held, _VersionNoticeFirefox.held = _VersionNoticeFirefox.held, None
+    if held is not None:
+        browser, root = held
+        try:
+            browser.close()
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
 
 
 class HandlerCalls:
@@ -3397,7 +3434,7 @@ addEventListener('DOMContentLoaded', async () => {
         reservation = review_submissions.list_filing_reservation(saved)
         route = reservation.with_name("list-filing.json")
         review_key = review_items.submission_review_key(saved)
-        number = the_list.add_review_item(keeper.id, "Choose a layout", item_type=the_list.ItemType.TASK, owner=owner.id, producer=owner.id, unit="",
+        number = the_list.add_review_item(keeper.id, "Choose a layout", item_type=the_list.ItemType.QUESTION, owner=owner.id, producer=owner.id, unit="",
             words=saved.words, evidence=review_page.PAGE_PATH + "#" + urlencode({"jump": review_key}),
             review_key=review_key, source="nate via New item", reservation=self.root / "legacy-number")
         destination = investigation.ListDestination(keeper.id, number)
@@ -3461,7 +3498,7 @@ addEventListener('DOMContentLoaded', async () => {
         reservation = review_submissions.list_filing_reservation(saved)
         route = reservation.with_name("list-filing.json")
         review_key = review_items.submission_review_key(saved)
-        number = the_list.add_review_item(keeper.id, "Choose a layout", item_type=the_list.ItemType.TASK, owner=owner.id, producer=owner.id, unit="",
+        number = the_list.add_review_item(keeper.id, "Choose a layout", item_type=the_list.ItemType.QUESTION, owner=owner.id, producer=owner.id, unit="",
             words=saved.words, evidence=review_page.PAGE_PATH + "#" + urlencode({"jump": review_key}),
             review_key=review_key, source="nate via New item", reservation=self.root / "legacy-number")
         identity = f"L{number}"
@@ -7214,7 +7251,7 @@ addEventListener('DOMContentLoaded', async () => {
                                 continue
                             request = new_item_dialog.NewItemRequest(
                                 "r6-" + uuid4().hex,
-                                "enhancement" if kind == "enhancement" else new_item_dialog.SubmissionKind(kind), owner,
+                                "enhancement" if kind == "enhancement" else "task" if kind == "task" else new_item_dialog.SubmissionKind(kind), owner,
                                 f"Check the {kind} record.", new_item_dialog.NoEvidence(), page=page,
                                 page_recipient=new_item_dialog.PageRecipient.PRODUCER)
                             response = self.new_item_http(self.new_item_body(request), finished=True)
@@ -8316,6 +8353,7 @@ addEventListener('DOMContentLoaded', async () => {
         send.assert_called_once()
 
     def test_version_notice_probe_closes_firefox_when_watcher_start_fails(self) -> None:
+        _ = self.enterContext(patch.object(_VersionNoticeFirefox, "held", None))
         handler = self.server.RequestHandlerClass
         failure = RuntimeError("The watcher did not start.")
         process = self.enterContext(launch_process([sys.executable, "-c", "pass"]))
@@ -8340,6 +8378,7 @@ addEventListener('DOMContentLoaded', async () => {
         join.assert_not_called()
 
     def test_version_notice_probe_reports_the_firefox_exit_status(self) -> None:
+        _ = self.enterContext(patch.object(_VersionNoticeFirefox, "held", None))
         process = self.enterContext(launch_process([sys.executable, "-c", "raise SystemExit(7)"]))
 
         @contextmanager
@@ -8357,6 +8396,7 @@ addEventListener('DOMContentLoaded', async () => {
 
     def test_late_firefox_watcher_uses_the_exit_event_registered_before_cleanup(self) -> None:
         # The workload runs until the browser closes, so the watch registers before the exit.
+        _ = self.enterContext(patch.object(_VersionNoticeFirefox, "held", None))
         process = self.enterContext(launch_process([sys.executable, "-c", "import sys; sys.stdin.read(); raise SystemExit(7)"],
                                                    stdin=subprocess.PIPE))
         failure = RuntimeError("The page did not open.")
@@ -8371,7 +8411,7 @@ addEventListener('DOMContentLoaded', async () => {
                 operations.append("register")
                 return []
             self.assertEqual(process.returncode, 7)
-            self.assertEqual((count, timeout), (1, None))
+            self.assertEqual((count, timeout), (1, VERSION_NOTICE_EXIT_POLL_SECS))
             operations.append("read exit")
             return [event]
 
@@ -8497,16 +8537,24 @@ addEventListener('DOMContentLoaded', async () => {
         route = "/version-browser?" + urlencode({"page": console_page})
 
         origin = f"http://127.0.0.1:{self.port}"
-        with tempfile.TemporaryDirectory(prefix="version-notice-browser-") as folder, ExitStack() as process_watches:
+        with ExitStack() as process_watches:
             handler = self.server.RequestHandlerClass
             started_watcher: threading.Thread | None = None
-            browser = Firefox(Path(folder), timeout=TEST_HANG_GUARD_SECS)
+            browser, folder = version_notice_firefox()
+            passed = False
+            test_ended = threading.Event()
             try:
                 wait_for_exit = process_watches.enter_context(browser.process.exit_watch())
 
                 def watch_exit() -> None:
-                    wait_for_exit(inf)
-                    results.put(FirefoxExited())
+                    # The shared Firefox stays open after a test that passes, so the watch stops at the test end.
+                    while not test_ended.is_set():
+                        try:
+                            wait_for_exit(VERSION_NOTICE_EXIT_POLL_SECS)
+                        except subprocess.TimeoutExpired:
+                            continue
+                        results.put(FirefoxExited())
+                        return
 
                 watcher = threading.Thread(target=watch_exit, daemon=True)
 
@@ -8519,7 +8567,7 @@ addEventListener('DOMContentLoaded', async () => {
                         except queue.Empty:
                             self.fail(f"The version notice probe stopped at this step. {step}")
                         if isinstance(result, FirefoxExited):
-                            log = (Path(folder) / "firefox.log").read_text(errors="replace")
+                            log = (folder / "firefox.log").read_text(errors="replace")
                             raise FirefoxExited(f"during this step. {step}\n{log}")
                         self.assertEqual(result, [])
                         if picture is not None:
@@ -8532,13 +8580,18 @@ addEventListener('DOMContentLoaded', async () => {
                     run(route + "&shot=1", Path(proof))
                     state.unlink()
                 run(route)
+                passed = True
             except FirefoxExited as error:
                 with suppress(subprocess.TimeoutExpired):
                     _ = browser.process.wait(TEST_HANG_GUARD_SECS)
                 self.fail(f"Firefox exited with status {browser.process.returncode} {error}")
             finally:
                 self.server.RequestHandlerClass = handler
-                browser.close()
+                if passed:
+                    test_ended.set()
+                else:
+                    # A failed test can leave Firefox in an unknown state, so the next test starts a new Firefox.
+                    close_version_notice_firefox()
                 if started_watcher is not None:
                     started_watcher.join(TEST_HANG_GUARD_SECS)
         return notice, root
@@ -15180,19 +15233,17 @@ addEventListener('DOMContentLoaded', async () => {
                                      [(keeper.id, notice), (owner.id, notice)])
                     send.reset_mock()
 
-    def go_fixture(self, *, natedev: bool = False, waiting: bool = False, producer: staff.StaffRow | None = None,
+    def go_fixture(self, *, waiting: bool = False, producer: staff.StaffRow | None = None,
                    page_path: str = list_page.PAGE_PATH
                    ) -> tuple[staff.StaffRow, staff.StaffRow, the_list.ListItem, the_list.Ask, str]:
         """Open one Go ask for a unit row; return the signed Go form body.
 
-        The test client is a loopback address. Without natedev, the fixture accepts it as another device.
+        The test client is a loopback address on natedev; a Go from natedev counts (List 1083).
         With waiting, the item waits for nate. With a producer, that row produces the item; else morty does.
         """
         _ = write_config_fixture(conf.path("review_links"), "delivery_tries=3\ndelivery_pause_seconds=0\n")
         _ = self.enterContext(patch.object(review_link, "tailscale_ip",
                                           side_effect={4: "192.0.2.1", 6: "2001:db8::1"}.__getitem__))
-        if not natedev:
-            _ = self.enterContext(patch.object(go_ledger, "natedev_address", return_value=False))
         morty, item = self.list_keeper_item("Merge the needsme unit")
         unit = staff.StaffRow(staff.StaffId("fixture-unit"), "unit", "devtools", staff.StaffRoot(),
                               current_session=staff.StaffId("fixture-unit-session"))
@@ -15529,101 +15580,17 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual(saved.state, the_list.ItemState.WORKING)
         self.assertEqual(the_list.feedback_requests(saved)[the_list.go_next_step_request(go_id)].state, "sent")
 
-    def test_list_go_from_natedev_is_refused_and_writes_nothing(self) -> None:
-        morty, _unit, item, _ask, body = self.go_fixture(natedev=True)
-        self.assertTrue(go_ledger.host_owns(ipaddress.ip_address("127.0.0.1")))
-        for client, owned in (("127.0.0.2", False), ("192.0.2.7", True)):
-            with (self.subTest(client=client),
-                  patch.object(go_ledger, "host_owns", return_value=owned) as owner_check):
-                code, reply, delivery = self.post_go(body, client=client)
-                self.assertEqual(code, 403)
-                self.assertIn("A Go from natedev is refused.", cast(dict[str, str], json.loads(reply))["reason"])
-                self.assertEqual(owner_check.called, owned)
-                delivery.assert_not_called()
-                self.assertFalse((self.root / go_ledger.LEDGER_FOLDER).exists())
-                self.assertEqual(the_list.load(morty.id, item.id), item)
-
-    def test_list_go_refuses_both_local_tailscale_addresses(self) -> None:
-        morty, _unit, item, _ask, body = self.go_fixture(natedev=True)
-        for client in ("192.0.2.1", "::ffff:192.0.2.1", "2001:db8::1"):
-            with (self.subTest(client=client), patch.object(go_ledger, "host_owns", return_value=False),
-                  patch.object(review_link, "tailscale_ip", side_effect=["192.0.2.1", "2001:db8::1"]) as read):
-                status, reply, delivery = self.post_go(body, client=client)
-                self.assertEqual(status, 403, reply)
-                self.assertEqual(read.call_args_list, [call(4), call(6)])
-                delivery.assert_not_called()
-                self.assertFalse((self.root / go_ledger.LEDGER_FOLDER).exists())
-                self.assertEqual(the_list.load(morty.id, item.id), item)
-
-    def test_list_go_refuses_a_failed_address_read_without_writing(self) -> None:
-        morty, _unit, item, _ask, body = self.go_fixture(natedev=True)
-        command = ["tailscale", "ip", "-6"]
-        for error in (OSError("Tailscale is unavailable."), subprocess.CalledProcessError(1, command),
-                      subprocess.TimeoutExpired(command, 0.1), ValueError("Tailscale gave no address.")):
-            with (self.subTest(error=error),
-                  patch.object(review_link, "tailscale_ip", side_effect=["192.0.2.1", error]) as read,
-                  patch.object(go_ledger, "host_owns", return_value=False) as probe):
-                status, reply, delivery = self.post_go(body, client="192.0.2.7")
-                self.assertEqual((status, json.loads(reply)["reason"]),
-                                 (503, "Could not check natedev's addresses. Try again."))
-                self.assertEqual(read.call_args_list, [call(4), call(6)])
-                probe.assert_not_called()
-                delivery.assert_not_called()
-                self.assertFalse((self.root / go_ledger.LEDGER_FOLDER).exists())
-                self.assertEqual(the_list.load(morty.id, item.id), item)
-
-    def test_list_go_accepts_a_remote_address_after_both_reads(self) -> None:
-        morty, _unit, item, _ask, body = self.go_fixture(natedev=True)
-        client = "192.0.2.7"
-        with (patch.object(go_ledger, "host_owns", return_value=False) as probe,
-              patch.object(review_link, "tailscale_ip", side_effect=["192.0.2.1", "2001:db8::1"]) as read):
-            status, reply, _delivery = self.post_go(body, client=client)
-        self.assertEqual(status, 200, reply)
-        self.assertEqual(read.call_args_list, [call(4), call(6)])
-        probe.assert_called_once_with(ipaddress.ip_address(client))
-        entry, = self.go_ledger_records()
-        self.assertEqual(go_ledger.read(self.root, entry.stem)["client"], client)
-        self.assertFalse(the_list.load(morty.id, item.id).asks[0].is_open)
-
-    def test_go_refusal_fails_closed_on_a_bind_error_other_than_address_not_available(self) -> None:
-        morty, _unit, item, _ask, body = self.go_fixture(natedev=True)
-        self.assertTrue(go_ledger.refused_address("not an address"))
-        binds: list[tuple[str, int]] = []
-
-        class FailingSocket:
-            error: int = errno.EACCES
-
-            def __init__(self, _family: int, _kind: int) -> None:
-                pass
-
-            def __enter__(self) -> FailingSocket:
-                return self
-
-            def __exit__(self, *_details: object) -> None:
-                pass
-
-            def bind(self, address: tuple[str, int]) -> None:
-                binds.append(address)
-                raise OSError(FailingSocket.error, os.strerror(FailingSocket.error))
-
-        for error in (errno.EACCES, errno.EADDRINUSE, errno.EADDRNOTAVAIL):
-            FailingSocket.error = error
-            binds.clear()
-            with self.subTest(error=errno.errorcode[error]), patch.object(socket, "socket", FailingSocket):
-                if error == errno.EADDRNOTAVAIL:
-                    self.assertFalse(go_ledger.refused_address("192.0.2.7"))
-                else:
-                    with self.assertRaises(OSError) as raised:
-                        _ = go_ledger.refused_address("192.0.2.7")
-                    self.assertEqual(raised.exception.errno, error)
-            self.assertEqual(binds, [("192.0.2.7", 0)])
-        with patch.object(go_ledger, "host_owns", side_effect=OSError(errno.EACCES, "Bind refused.")):
-            status, reply, delivery = self.post_go(body, client="192.0.2.7")
-        self.assertEqual((status, json.loads(reply)["reason"]),
-                         (503, "Could not check natedev's addresses. Try again."))
-        delivery.assert_not_called()
-        self.assertFalse((self.root / go_ledger.LEDGER_FOLDER).exists())
-        self.assertEqual(the_list.load(morty.id, item.id), item)
+    def test_list_go_from_natedev_counts(self) -> None:
+        # List 1083: nate presses Go in Chrome on natedev too, so natedev's own addresses send the Go.
+        for client in ("127.0.0.1", "::ffff:192.0.2.1", "2001:db8::1"):
+            with self.subTest(client=client):
+                before = set(self.go_ledger_records())
+                morty, _unit, item, _ask, body = self.go_fixture()
+                status, reply, _delivery = self.post_go(body, client=client)
+                self.assertEqual(status, 200, reply)
+                entry, = set(self.go_ledger_records()) - before
+                self.assertEqual(go_ledger.read(self.root, entry.stem)["client"], client)
+                self.assertFalse(the_list.load(morty.id, item.id).asks[0].is_open)
 
     def test_list_go_removes_the_ledger_record_when_the_list_save_fails(self) -> None:
         morty, _unit, item, _ask, body = self.go_fixture()

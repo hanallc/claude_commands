@@ -1795,7 +1795,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                         handled_answers=lambda sequence: server.handled_image_requests(requested, sequence))
             except (OSError, ValueError) as error:
                 print(f"review-links images: {error}", file=sys.stderr)
-                self.html_response(503, change_page.document("<p>The Images page is not available.</p>"))
+                self.html_response(503, change_page.document("<p>The Mockups page is not available.</p>"))
                 return None
             self.html_response(200, owned_document(content, "images"))
             return None
@@ -4254,17 +4254,9 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         self.json_response(200, result)
 
     def go_post(self) -> None:
-        """Refuse a Go from natedev; else write the ledger record, close the ask and send the Go."""
+        """Write the ledger record, close the ask and send the Go. A Go from any device counts, natedev included."""
         server = cast(ReviewLinksServer, self.server)
         client = self.client_address[0]
-        try:
-            refused = go_ledger.refused_address(client)
-        except (OSError, ValueError, subprocess.SubprocessError) as error:
-            self.browser_failure(503, "Could not check natedev's addresses. Try again.", error)
-            return
-        if refused:
-            self.json_response(403, {"reason": "Press Go from your own device. A Go from natedev is refused."})
-            return
         try:
             length = int(self.headers.get("Content-Length", "0"))
             if not 0 < length <= 100000:

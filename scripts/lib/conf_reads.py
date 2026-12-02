@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections.abc import Generator, Iterator, Mapping
 import os
 from contextlib import contextmanager
+from functools import lru_cache
 import re
 from threading import local
 from typing import NamedTuple, final, override
@@ -93,18 +94,21 @@ class ShiftedValue(NamedTuple):
     line: int
 
 
-def shifted_values(contents: str) -> Iterator[ShiftedValue]:
-    """Find marked settings whose current value agrees with the marker."""
+@lru_cache(maxsize=256)
+def shifted_values(contents: str) -> tuple[ShiftedValue, ...]:
+    """Find marked settings whose current value agrees with the marker; traced reads repeat the same texts."""
     if SHIFT_MARK not in contents:
-        return
+        return ()
+    shifts: list[ShiftedValue] = []
     previous = before_limit = ""
     for index, line in enumerate(contents.splitlines()):
         if previous.startswith(("# whole:", "# range:")) and before_limit.startswith(SHIFT_MARK):
             key, separator, value = line.partition("=")
             value = re.split(r"\s+#", value, maxsplit=1)[0].strip()
             if separator and (original := shifted_original(before_limit, value)):
-                yield ShiftedValue(key.strip(), original, value, index)
+                shifts.append(ShiftedValue(key.strip(), original, value, index))
         before_limit, previous = previous, line.strip()
+    return tuple(shifts)
 
 
 def shift_reads_enabled() -> bool:

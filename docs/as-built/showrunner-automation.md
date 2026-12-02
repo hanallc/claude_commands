@@ -329,8 +329,10 @@ Sync refuses incoming paths that overlap the live document, LOG, or notes.
      A shrink changes the plan doc and can also change `<plan stem>-next.md`.
      A shrink with no paths in scope passes if a clean test merge leaves the fetched `origin/main` tree unchanged.
      The test merge uses the shrink's first parent as its base.
-     An as-built commit passes when every changed path is Markdown and the commit changes or deletes `docs/plans/<slug>.md`, from its `docs(<slug>): as-built` subject.
-     The plan in `.unit.toml` does not change that path, because the as-built step repoints it first.
+     An as-built commit passes when every changed path is Markdown and the commit changes or deletes `<plan folder>/<slug>.md`, from its `docs(<slug>): as-built` subject.
+     The plan folder is the folder of the plan in `.unit.toml`, for example `docs/cargo-tile` in a cargo-liner unit.
+     When the as-built step has pointed that plan at an as-built doc, the plan folder is beside the as-built folder: `docs/plans` for `docs/as-built`, `docs/<crate>` for `docs/<crate>/as-built`.
+     A standby or permanent unit uses `docs/plans`. A shrink finds its plan in the same folder.
      It also passes when that plan is absent on the production's merge branch and every changed path matches `docs/as-built/*.md`.
   3. *conflicts*: `merge-tree --write-tree --name-only` exit 1 is held, asking the unit to merge the merge branch and send a new hash.
   4. *other units*: overlap of this change's paths with each other unit's branch diff and its worktree's `status --short`, printed as data, never a stop.
@@ -472,7 +474,7 @@ Sync refuses incoming paths that overlap the live document, LOG, or notes.
   A row without a known merge also covers the change.
   A row of another merge covers a checkpoint that its merge brought, with any words.
   A merge brought the checkpoint when its first parent lacked it.
-  A line whose Images page picture has an approved last answer is covered.
+  A line whose Mockups page picture has an approved last answer is covered.
   That line adds no row and no verdict; the scan prints `covered: image <id> approved <date>`.
   The date comes from the answer file time, in the user zone.
   A line with an unavailable image and no approved answer keeps the image refusal.
@@ -1098,7 +1100,7 @@ Pane labels do not identify a consultation.
 
 - **User zone.** `scripts.lib.user_zone` supplies `user_zone`, `user_zone_name`, and `zone_label`.
   `config/user_zone.conf` supplies the configured zone.
-  `USER_ZONE` overrides that value, and `USER_ZONE_CONF` selects another file.
+  `USER_ZONE` overrides that value, and `CONF_DIR` selects a test folder.
   Production documents do not select a zone.
   Scripts use package imports; shell displays call the helper through `scripts/lib/py`.
   A stored time retains its original zone when that zone identifies the recorded instant.
@@ -1160,7 +1162,7 @@ Pane labels do not identify a consultation.
   The status line refreshes only that unit's cache when a watched path changes or the deadline passes.
   Failed reads save a blank counts line and use the existing retry deadline.
 
-- **Configured zones.** The status line reads `USER_ZONE`, else `zone=` from `USER_ZONE_CONF` or `config/user_zone.conf`.
+- **Configured zones.** The status line reads `USER_ZONE`, else `zone=` from `user_zone.conf` in `CONF_DIR` or the repository config folder.
   `send_later.py --at` reads the user's zone and sends UTC to systemd.
   `verify.sh` uses the user's zone for recorded results.
 - **Display times.** User displays use `scripts.lib.user_zone`.
