@@ -416,11 +416,14 @@ def _decode_images(images: tuple[PastedImage, ...], limits: NewItemLimits) -> tu
 
 
 def _identify_image(extension: str, path: Path) -> subprocess.CompletedProcess[bytes]:
+    area_megapixels = 32
+    # Q16-HDRI uses 4 bytes per channel. PNG can hold the RGB and RGBA caches at the same time.
+    cache_bytes = str(area_megapixels * 1_000_000 * (3 + 4) * 4)
     return subprocess.run(
         ["magick", "identify", "-regard-warnings", "-limit", "width", "8192",
-         "-limit", "height", "8192", "-limit", "area", "32MP",
-         "-limit", "list-length", "32", "-limit", "memory", "128MiB",
-         "-limit", "map", "128MiB", "-limit", "disk", "0",
+         "-limit", "height", "8192", "-limit", "area", f"{area_megapixels}MP",
+         "-limit", "list-length", "32", "-limit", "memory", cache_bytes,
+         "-limit", "map", cache_bytes, "-limit", "disk", "0",
          "-format", "%m\n", f"{extension}:{path}"],
         capture_output=True, timeout=4, check=False)
 
