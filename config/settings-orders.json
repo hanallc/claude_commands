@@ -1,7 +1,7 @@
 {
   "accounts": {
     "claude_credit_accounts": 45,
-    "codex_credit_accounts": 38,
+    "codex_credit_accounts": 63,
     "login_sitting_interval_days": 25
   },
   "agent_notes": {
@@ -47,7 +47,7 @@
   },
   "mac_test": {
     "free_floor_gib": 27,
-    "offload": 57,
+    "offload": 65,
     "probe_timeout_s": 26
   },
   "send": {
