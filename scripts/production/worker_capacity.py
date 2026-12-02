@@ -43,7 +43,9 @@ from scripts.whoami import quota_state
 SENDER = "worker-capacity"
 # A dispatch holds the worker lock while it submits; the stop waits this long for it.
 LOCK_WAIT_SECONDS = 60
-USAGE = "usage: worker_capacity.py stop | retry-report REPORT_ID"
+USAGE = "usage: worker_capacity.py stop [--repeat] | retry-report REPORT_ID"
+# One stop episode sends each report text to a recipient once; a repeated stop sends only changed reports.
+SENT_REPORTS_NAME = "worker-stop-reports.json"
 _PANE_RECOVERY = Lock()
 
 
@@ -341,6 +343,35 @@ def _send(recipient: str, text: str, *options: str) -> bool:
     return not failure
 
 
+class SentReports:
+    """The digest of the last report each recipient got in this stop episode."""
+
+    def __init__(self, *, repeat: bool) -> None:
+        self.path: Path = quota_state.state_path().with_name(SENT_REPORTS_NAME)
+        self.digests: dict[str, str] = {}
+        if repeat:
+            with suppress(OSError, ValueError):
+                saved = cast(object, json.loads(self.path.read_text(encoding="utf-8")))
+                if isinstance(saved, dict):
+                    self.digests = {str(key): value for key, value in cast(dict[object, object], saved).items()
+                                    if isinstance(value, str)}
+
+    def send(self, recipient: str, text: str) -> bool:
+        digest = hashlib.sha256(text.encode()).hexdigest()
+        if self.digests.get(recipient) == digest:
+            return True
+        if not _send(recipient, text):
+            return False
+        self.digests[recipient] = digest
+        return True
+
+    def save(self) -> None:
+        try:
+            atomic_file.write_text_atomic(self.path, json.dumps(self.digests, sort_keys=True))
+        except OSError as error:
+            print(f"worker-capacity: report record failed: {' '.join(str(error).split())}", file=sys.stderr, flush=True)
+
+
 def _stop_observed(parent: staff.StaffRow, state: worker_panes.WorkerPane, record: staff.StaffSnapshot,
                    scanned: dict[str, list[str]], client: herdr.Herdr, sweep: StopSweep,
                    ) -> WorkerStopped | WorkerNotStopped | StopSkipped:
@@ -358,8 +389,11 @@ def _stop_observed(parent: staff.StaffRow, state: worker_panes.WorkerPane, recor
         return WorkerNotStopped(state.row.name, " ".join(str(error).split()))
 
 
-def stop() -> int:
-    """Stop local Codex workers in no-worker mode."""
+def stop(*, repeat: bool = False) -> int:
+    """Stop local Codex workers in no-worker mode.
+
+    The quota pass repeats the stop while the mode stays on; a repeat sends only reports that changed.
+    """
     sweep = StopSweep()
     if not sweep.active():
         print("No-worker mode ended during the stop.", flush=True)
@@ -371,11 +405,14 @@ def stop() -> int:
     client = herdr.Herdr(herdr.shared_session())
     targets = [(parent, state) for parent in parents for state in observed[parent.id]
                if isinstance(record.backends.get(state.row.id), staff.CodexBackend)]
+    sent = SentReports(repeat=repeat)
     if not targets:
+        sent.save()
         return 0
     delivered = True
     faults: list[str] = []
-    with ThreadPoolExecutor(max_workers=len(targets)) as pool:
+    # Too many stops at once slow the Herdr reads past each stop deadline, and then no stop is proved.
+    with ThreadPoolExecutor(max_workers=min(len(targets), conf.read("shutdown").whole("worker.stop_parallel"))) as pool:
         pending: dict[Future[WorkerStopped | WorkerNotStopped | StopSkipped], staff.StaffRow] = {}
         by_parent: dict[staff.StaffId, list[Future[WorkerStopped | WorkerNotStopped | StopSkipped]]] = {}
         for parent, state in targets:
@@ -395,7 +432,7 @@ def stop() -> int:
                 for line in [f"{parent.name}:", *text.splitlines()]:
                     print(line, flush=True)
                 if sweep.active():
-                    delivered = _send(str(parent.id), text) and delivered
+                    delivered = sent.send(str(parent.id), text) and delivered
     if faults and sweep.active():
         heading = "Codex worker stop is incomplete. A Codex worker that still runs can spend credits."
         text = "\n".join([heading, *faults])
@@ -403,7 +440,8 @@ def stop() -> int:
             print(line, file=sys.stderr, flush=True)
         recipient = showrunners.load_settings()["faults_to"]
         if sweep.active():
-            delivered = _send(recipient, text) and delivered
+            delivered = sent.send(recipient, text) and delivered
+    sent.save()
     if not sweep.active():
         print("No-worker mode ended during the stop.", flush=True)
     return 0 if delivered and not faults else 1
@@ -589,6 +627,8 @@ def main(arguments: list[str]) -> int:
             from scripts.whoami import quota_alert
 
             return _retry_account_report(quota_alert.STATE.parent / "quota-stop-reports" / f"{arguments[1]}.json")
+        if arguments == ["stop", "--repeat"]:
+            return stop(repeat=True)
         if arguments != ["stop"]:
             print(USAGE, file=sys.stderr, flush=True)
             return 2

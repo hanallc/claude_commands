@@ -40,7 +40,7 @@ Only `answer` and `update` accept `--keeper <staff ID>` to select a legacy keepe
 See `commands/producer/produce.md` for the commands that each producer uses on its own items.
 Closed items retain their records and logs.
 Do not write `current.md`, the `items` or `removed_items` parts of `checkins.json`, or `open-questions.json`.
-Each item has a stable number, showrunner owner, state, next action, ETA, latest report, source time, and unread flag.
+Each item has a stable number, owner (a showrunner, unit or producer), state, next action, ETA, latest report, source time, and unread flag.
 Retain unit names as supporting detail. Display only the showrunner in Owner.
 Resolve ownership from staff records when unclear. Never infer the owner from a unit name.
 Treat repeated requests as one item. Acknowledge briefly; do not ask nate to reconcile them.
