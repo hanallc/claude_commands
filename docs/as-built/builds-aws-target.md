@@ -1093,6 +1093,7 @@ The entry point accepts the box directory, links, and mutable result dictionary.
 The candidate supplies its own suite, timing, and record code.
 The guest installs no signal handler.
 The module time limit and process groups stop the gate.
+The box stops a module above `gate_box_module_memory_gib` and reports a red result with the module name and peak memory.
 A paired trial uses the changed candidate's entry point to supervise both verified trees.
 A candidate without the entry point publishes `candidate predates guest entry point` through the existing boot error link.
 The controller reports the failure to the queue.

@@ -42,7 +42,7 @@ from scripts.lib.cargo_output_test_support import fake_cargo_output_roots
 from scripts.lib.cargo_output import CargoOutputRoots
 from scripts.message import sessions
 from scripts.production.cli_fixture import ImmutableGitSeed, invoke_cli
-from scripts.lib import removal_guard
+from scripts.lib import process_supervisor, removal_guard
 from scripts.production import nightly_run, staff
 from scripts.production.staff_test_support import isolated_staff_file, fixture_member, fixture_worker
 
@@ -127,6 +127,75 @@ class DetachRunTests(unittest.TestCase):
             self.assertEqual(copies.main(["run", "--repo", ".", "--commit", "abc", "--", "true"]), 0)
         detached.assert_called_once_with(["run", "--repo", ".", "--commit", "abc", "--", "true"])
         run_copy.assert_not_called()
+
+
+class CopyRemoverTests(unittest.TestCase):
+    def test_the_current_showrunner_of_the_unit_may_remove_its_copy(self) -> None:
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        environment: dict[str, str] = {}
+        _ = self.enterContext(isolated_staff_file(folder / "staff.json", environment))
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, environment)))
+        showrunner = fixture_member("showrunner", name="current")
+        other = fixture_member("showrunner", name="other")
+        _ = fixture_member("unit", name="moved", parent=showrunner.id)
+        _ = fixture_member("unit", name="elsewhere", parent=other.id)
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
+            "CLAUDE_CODE_SESSION_ID": showrunner.current_session, "CODEX_THREAD_ID": ""})))
+        for fields, allowed in (({"unit": "moved", "showrunner": "old"}, True),
+                                ({"unit": "elsewhere", "showrunner": "current"}, True),
+                                ({"unit": "elsewhere", "showrunner": "old"}, False),
+                                ({"unit": "gone", "showrunner": "old"}, False)):
+            with self.subTest(fields=fields):
+                self.assertEqual(copies.caller_copy_owner().may_remove(fields), allowed)
+
+    def test_remove_copy_accepts_only_an_owned_empty_test_run_parent_of_a_removed_copy(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.enterContext(mock.patch.dict(os.environ, private_copy_config(root).environment))
+        build = build_folders.build_root()
+        unit = build / "test-runs/claude/queue"
+        orphaned, live, occupied, link = (unit / str(number) for number in (1, 2, 3, 4))
+        orphaned.mkdir(parents=True)
+        live.mkdir()
+        (build / "claude/queue/2").mkdir(parents=True)
+        marker = occupied / "run"
+        marker.mkdir(parents=True)
+        outside = root / "outside"
+        outside.mkdir()
+        link.symlink_to(outside, target_is_directory=True)
+        (unit.parent / "linked").symlink_to(unit, target_is_directory=True)
+
+        def remove(path: Path, owner: str) -> tuple[int, str, str]:
+            with (mock.patch.object(copies, "caller_copy_owner", return_value=copies.CopyRemover(owner, frozenset())),
+                  redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors):
+                status = copies.main(["remove", "--copy", str(path)])
+            return status, output.getvalue(), errors.getvalue()
+
+        status, _, error = remove(orphaned, "other")
+        self.assertNotEqual(status, 0)
+        self.assertIn("belongs to unit 'queue'", error)
+        self.assertTrue(orphaned.is_dir())
+        self.assertEqual(remove(orphaned, "queue"), (0, f"pruned {orphaned}\n", ""))
+        self.assertFalse(orphaned.exists())
+        self.assertTrue(unit.is_dir())
+        self.assertEqual(remove(occupied, "queue"),
+                         (0, f"kept {occupied}: the test-run copy parent is not empty\n", ""))
+        self.assertTrue(marker.is_dir())
+        status, _, error = remove(live, "queue")
+        self.assertNotEqual(status, 0)
+        self.assertIn("the numbered copy or its lock exists", error)
+        self.assertTrue(live.is_dir())
+        for path in (link, unit.parent / "linked" / occupied.name):
+            with self.subTest(path=path):
+                self.assertNotEqual(remove(path, "queue")[0], 0)
+        self.assertTrue(link.is_symlink())
+        self.assertTrue(outside.is_dir())
+        self.assertTrue(marker.is_dir())
+        sole = unit.with_name("sole") / "1"
+        sole.mkdir(parents=True)
+        self.assertEqual(remove(sole, "sole"), (0, f"pruned {sole}, {sole.parent}\n", ""))
+        self.assertFalse(sole.exists())
+        self.assertFalse(sole.parent.exists())
+        self.assertTrue(sole.parent.parent.is_dir())
 
 
 class RunCopyTests(unittest.TestCase):
@@ -607,6 +676,108 @@ source_check_seconds=1
         ))
         self.assertEqual(next_run.returncode, 0, next_run.stderr)
         self.assertEqual(Path(location.read_text()), first)
+
+    def test_verify_releases_its_source_before_the_remote_step_uses_the_moved_worktree(self) -> None:
+        trusted = Path.home() / "rust"
+        trusted.mkdir()
+        _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "nix_env.conf", "trusted_home_folders=rust\n")
+        storage = self.base / "build/origin/source-store/1"
+        storage.mkdir(parents=True)
+        _ = self.git(storage, "init", "-qb", "main")
+        _ = (storage / "tracked.txt").write_text("Saved source.\n")
+        _ = self.git(storage, "add", ".")
+        _ = self.git(storage, "commit", "-qm", "Save the source")
+        old = trusted / "before"
+        moved = trusted / "after"
+        _ = self.git(storage, "worktree", "add", "-qb", "before", str(old))
+        head = self.git(old, "rev-parse", "HEAD")
+        record_path = self.base / "run.json"
+        driver = self.base / "copies.py"
+        _ = driver.write_text(dedent("""\
+            import json
+            import os
+            import sys
+            import time
+            from pathlib import Path
+
+            from scripts.copies import copies
+            from scripts.lib import process_start
+
+            pid = os.getpid()
+            started = process_start.process_start(pid)
+            assert isinstance(started, process_start.Started)
+            path = Path(os.environ["UNIT_DETACHED_RECORD"])
+            path.write_text(json.dumps({
+                "run_id": path.stem, "session_dir": str(path.parent), "worker": "copies-test",
+                "staff_id": os.environ["BUILDLOG_OWNER_STAFF_ID"], "label": "Verify fixture",
+                "log": str(path.with_suffix(".log")), "started_at": time.time(), "pid": os.getppid(),
+                "director_dir": "", "done_message_file": "",
+                "status": "running", "command_pid": pid, "command_group": os.getpgid(pid),
+                "command_started": started.start, "command": [sys.executable, *sys.argv],
+            }))
+            raise SystemExit(copies.main(sys.argv[1:]))
+            """))
+        verifier = self.base / "verify.sh"
+        _ = verifier.write_text(dedent("""\
+            import json
+            import os
+            import subprocess
+            import sys
+            from pathlib import Path
+
+            sys.path.insert(0, sys.argv[2])
+            from scripts.copies import copies
+            from scripts.lib import copy_record, nix_env
+            from scripts.mac_test.offload import trusted_linux_source
+
+            print("Snapshot ready", flush=True)
+            if sys.stdin.readline() != "continue\\n":
+                raise SystemExit(2)
+            source = Path(os.environ["COPIES_STEP_SOURCE"])
+            tree = subprocess.check_output(["git", "write-tree"], cwd=source, text=True).strip()
+            caller = Path(os.environ["COPIES_STEP_REPOSITORY"])
+            git_dir = Path(os.environ["COPIES_STEP_GIT_DIR"])
+            trust = copies.SshSourceTrust(trusted_linux_source, nix_env.trusted_root, nix_env.registered_worktree)
+            with copies.remote_step_source(source, tree, caller, trust, caller_git_dir=git_dir) as checkout:
+                saved = copy_record.read_record(checkout / copy_record.RECORD)
+                assert isinstance(saved, copy_record.Registered)
+                Path(sys.argv[1]).write_text(json.dumps({
+                    "snapshot": str(source), "file": (checkout / "tracked.txt").read_text(),
+                    "source": saved.fields.get("source_path"), "commit": saved.fields.get("source_commit"),
+                }))
+            """))
+        checkout = Path(copies.__file__).resolve().parents[2]
+        output = self.base / "verify-result.json"
+        errors = self.base / "verify-errors"
+        environment = {**os.environ, "PYTHONPATH": str(checkout), "UNIT_DETACHED_RUN": "1",
+                       "UNIT_DETACHED_RECORD": str(record_path), "BUILDLOG_OWNER_STAFF_ID": self.owner_id}
+        command = [sys.executable, str(driver), "run", "--repo", str(old), "--commit", "HEAD", "--",
+                   sys.executable, str(verifier), str(output), str(checkout)]
+        with errors.open("w+") as logs, process_supervisor.launch(command, cwd=old, env=environment, text=True,
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=logs) as child:
+            assert child.stdout is not None and child.stdin is not None
+            output_pipe = cast(TextIO, child.stdout)
+            self.assertTrue(select.select([output_pipe], [], [], TEST_HANG_GUARD_SECS)[0],
+                            "Verify did not reach its snapshot.")
+            self.assertEqual(output_pipe.readline().strip(), "Snapshot ready", errors.read_text())
+            with self.subTest(check="source lease"):
+                with build_folders.folder_removal_lease(storage, create=True, wait=False) as lease:
+                    self.assertIsInstance(lease, build_folders.HeldFolderRemovalLease)
+            with self.subTest(check="release record"):
+                released = cast(dict[str, object], json.loads(record_path.read_text()))
+                self.assertIs(released.get("copies_source_released"), True)
+            if sys.platform == "linux":
+                cwd = Path(os.readlink(f"/proc/{child.pid}/cwd"))
+                self.assertFalse(cwd.is_relative_to(old), cwd)
+            _ = self.git(storage, "worktree", "move", str(old), str(moved))
+            _ = (moved / "tracked.txt").write_text("Later edit.\n")
+            _ = child.stdin.write("continue\n")
+            child.stdin.flush()
+            _ = child.communicate(timeout=TEST_HANG_GUARD_SECS)
+            self.assertEqual(child.returncode, 0, errors.read_text())
+        result = cast(dict[str, str], json.loads(output.read_text()))
+        self.assertEqual((result["file"], result["source"], result["commit"]), ("Saved source.\n", str(moved), head))
+        self.assertNotEqual(Path(result["snapshot"]), moved)
 
     def test_claude_and_codex_workers_use_their_unit_owner(self) -> None:
         unit = next(row for row in staff.local_snapshot().rows if row.kind == "unit")

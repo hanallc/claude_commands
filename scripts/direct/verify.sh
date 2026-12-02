@@ -2738,7 +2738,7 @@ doc_tree() {
 }
 
 doc_checkout() {
-    local top=$1 tree=$2 ssh_caller=${3:-} writer reader status=0 lease_fd
+    local top=$1 tree=$2 ssh_caller=${3:-} ssh_git_dir=${4:-} writer reader status=0 lease_fd
     local ssh_source_py='
 from pathlib import Path
 import sys
@@ -2749,7 +2749,9 @@ from scripts.mac_test.offload import trusted_linux_source
 
 trust = copies.SshSourceTrust(trusted_caller=trusted_linux_source, trusted_root=nix_env.trusted_root,
                              registered_worktree=nix_env.registered_worktree)
-with copies.remote_step_source(Path(sys.argv[2]), sys.argv[3], Path(sys.argv[4]), trust) as checkout:
+git_dir = Path(sys.argv[5]) if sys.argv[5] else None
+with copies.remote_step_source(Path(sys.argv[2]), sys.argv[3], Path(sys.argv[4]), trust,
+                               caller_git_dir=git_dir) as checkout:
     print(checkout, flush=True)
     sys.stdin.read(1)
 '
@@ -2757,7 +2759,7 @@ with copies.remote_step_source(Path(sys.argv[2]), sys.argv[3], Path(sys.argv[4])
         [[ -z "${VERIFY_EXIT_STDERR_FD:-}" ]] || close_verify_exit_stderr
         if [[ -n "$ssh_caller" ]]; then
             VERIFY_PY_HELPER=SSH_SOURCE_PY exec_verify_live_python -c "$ssh_source_py" \
-                "$VERIFY_LIVE_SCRIPTS/copies/copies.py" "$top" "$tree" "$ssh_caller"
+                "$VERIFY_LIVE_SCRIPTS/copies/copies.py" "$top" "$tree" "$ssh_caller" "$ssh_git_dir"
         fi
         exec "$PY" "$STEP_COPIES_SCRIPT" hold --repo "$top" --tree "$tree" --scratch
     }
@@ -3762,7 +3764,13 @@ route_test() {
     # A placement wait holds no cargo token, also after an earlier step; a local grant takes it again.
     release_token || return $?
     while :; do
-        local placement_status=0 admission=0 placement_wait_folder=""
+        local placement_status=0 admission=0 placement_wait_folder="" group_signal=""
+        # The helper writes each group signal it gets to this marker. Bash 5.3 can drop a trapped
+        # signal (6 of 55 group TERMs in a placement wait), so each pass sends the signal again.
+        if [[ -n "${VERIFY_HELPER_LOCK:-}" && -s "$VERIFY_HELPER_LOCK.signal" ]] \
+                && read -r group_signal < "$VERIFY_HELPER_LOCK.signal"; then
+            kill -n "$group_signal" "${BASHPID:-$$}"
+        fi
         check_routing_hold || admission=$?
         (( admission == 0 || admission == 10 )) || return "$admission"
         placement_once "$refresh_source" placement_wait_folder || placement_status=$?
@@ -3834,7 +3842,8 @@ route_test() {
         if [[ -n "${VERIFY_COPY_SOURCE:-}" && ( "$STEP_ASSIGNED_TARGET" == hana-gpu || -f "$MAC_RUNNER" ) ]]; then
             if [[ "$PLACEMENT_PROVIDER" == ssh && "$STEP_ASSIGNED_PLATFORM" == linux &&
                     ( "$CMD" != doc || "$VERIFY_COPY_SOURCE" == "${COPIES_STEP_SOURCE:-}" ) ]]; then
-                doc_checkout "$VERIFY_COPY_SOURCE" "$VERIFY_COPY_TREE" "${COPIES_STEP_REPOSITORY:-$VERIFY_COPY_SOURCE}" || return $?
+                doc_checkout "$VERIFY_COPY_SOURCE" "$VERIFY_COPY_TREE" "${COPIES_STEP_REPOSITORY:-$VERIFY_COPY_SOURCE}" \
+                    ${COPIES_STEP_GIT_DIR:+"$COPIES_STEP_GIT_DIR"} || return $?
                 STEP_REMOTE_REPO_ROOT=$MAC_SOURCE_ROOT
             elif [[ "$CMD" != doc && "$VERIFY_COPY_TREE" != "$VERIFY_COPY_HEAD" ]]; then
                 doc_checkout "$VERIFY_COPY_SOURCE" "$VERIFY_COPY_TREE" || return $?

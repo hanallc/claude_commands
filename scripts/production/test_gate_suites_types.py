@@ -1200,7 +1200,7 @@ class MainRedTests(unittest.TestCase):
         with self.assertRaisesRegex(GateRefused, "expected a main red result table"):
             _ = gate.read_main_red(path)
 
-    def test_a_merge_gate_run_counts_only_after_a_push_puts_its_exact_commit_on_origin_main(self) -> None:
+    def test_a_gate_run_counts_only_after_a_push_puts_its_exact_commit_on_origin_main(self) -> None:
         base = self.commit("fast-track(fixes): add the send test", main=True)
         origin = self.root / "origin.git"
         _ = subprocess.run(["git", "init", "-q", "--bare", str(origin)], check=True)

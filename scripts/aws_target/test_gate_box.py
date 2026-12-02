@@ -38,7 +38,7 @@ class GateBoxTests(unittest.TestCase):
     def test_old_candidate_reads_both_wire_modes_from_its_commit(self) -> None:
         repo = Path(self.enterContext(tempfile.TemporaryDirectory()))
         _ = gate.checked_git(repo, 'init', '-q')
-        runner = repo / 'scripts/production/merge_gate.py'
+        runner = repo / 'scripts/production/gate.py'
         runner.parent.mkdir(parents=True)
         _ = runner.write_text('''from enum import Enum
 
@@ -190,7 +190,6 @@ subprocess.run = fail_log_put
         self.assertNotIn('basedpyright', gate_box.GUEST)
         startup = repr(inspect.getsource(python_startup))
         self.assertIn(startup, gate_box.GUEST)
-        self.assertNotIn('merge_gate', gate_box.GUEST)
         self.assertIn('gate_runner.SelectedModules', gate_box.CANDIDATE_GUEST)
         self.assertIn("'HEAD^{tree}'", gate_box.GUEST)
         self.assertIn("'update-ref', 'refs/remotes/origin/main', gate_request['origin_main']", gate_box.GUEST)
@@ -486,7 +485,6 @@ with mock.patch.object(gate, 'process_memory_mib'):
     compile(gate_box.GUEST, '<bootstrap>', 'exec')
     startup = repr(inspect.getsource(python_startup))
     assert startup in gate_box.GUEST
-    assert 'merge_gate' not in gate_box.GUEST.replace(startup, '')
     assert 'inspect.getsource' not in gate_box.GUEST
 '''
         reply = subprocess.run([sys.executable, '-c', code], cwd=ROOT, capture_output=True, text=True,
@@ -532,13 +530,16 @@ with mock.patch.object(gate, 'process_memory_mib'):
                     _ = (library / name).write_bytes((ROOT / 'scripts/lib' / name).read_bytes())
                 _ = (library / 'build_folders.py').write_text(
                     'from pathlib import Path\ndef configured_gate_root(): return Path("/fixture/gate-root")\n')
-                _ = (repo / 'config/cloud_gate.conf').write_text('# range: 10..300\nresult_margin_s=60\n')
+                _ = (repo / 'config/cloud_gate.conf').write_text(
+                    '# range: 10..300\nresult_margin_s=60\n# range: 0.001..\ngate_box_module_memory_gib=5.5\n')
                 _ = (repo / 'scripts/test_times/module_run.py').write_text(
                     f'RECORD_USED_READS = {module_run.RECORD_USED_READS!r}\n')
                 _ = (repo / 'scripts/production/gate.py').write_text(
                     'from __future__ import annotations\nfrom types import SimpleNamespace\nfrom enum import Enum\nfrom typing import override\nimport os\n'
                     + inspect.getsource(gate.SuiteMode)
-                    + 'WholeMachine = lambda times: times\nSelectedModules = tuple\nGateBoxParent = lambda path: f"box {path}"\n'
+                    + 'BoxModuleMemoryStop = lambda gib: SimpleNamespace(gib=gib)\n'
+                    + 'WholeMachine = lambda times, *, module_memory_stop: SimpleNamespace(module_memory_stop=module_memory_stop)\n'
+                    + 'SelectedModules = tuple\nGateBoxParent = lambda path: f"box {path}"\n'
                     + 'gate_record = SimpleNamespace(GateTimeLimit=lambda seconds: seconds, NoGateTimeLimit=lambda reason: reason)\n'
                     + 'def box_type_dirs(requested, checker): return (*requested, checker)\n'
                     + 'def run_suites(*args, **kwargs):\n'
@@ -547,6 +548,8 @@ with mock.patch.object(gate, 'process_memory_mib'):
                     + '    with open(os.environ["FIXTURE"] + "/received-limit", "w") as output: output.write(str(kwargs["time_limit"]))\n'
                     + '    with open(os.environ["FIXTURE"] + "/received-mode", "w") as output: output.write(kwargs["mode"].value)\n'
                     + '    with open(os.environ["FIXTURE"] + "/received-location", "w") as output: output.write(kwargs["suite_location"])\n'
+                    + '    with open(os.environ["FIXTURE"] + "/received-memory-stop", "w") as output:\n'
+                    + '        output.write(str(kwargs["machine"].module_memory_stop.gib))\n'
                     + '    with open(os.environ["FIXTURE"] + "/received-record", "w") as output: output.write(os.environ.get("RECORD_USED_READS", ""))\n'
                     + '    return SimpleNamespace(passed=True, jobs=(), seconds=1, peak_memory_mib=0)\n')
                 _ = (repo / 'scripts/aws_target/gate_box.py').write_text(
@@ -881,6 +884,7 @@ elif name == 'runuser':
                         self.assertEqual(limit, 2.5)
                     self.assertEqual((root / 'received-mode').read_text(), mode.value)
                     self.assertEqual((root / 'received-location').read_text(), 'box /fixture/gate-root')
+                    self.assertEqual((root / 'received-memory-stop').read_text(), '5.5')
                     recording = mode is gate.SuiteMode.GATE
                     self.assertEqual((root / 'received-record').read_text(), '1' if recording else '')
                     self.assertEqual('used reads: recorded for 0 of 0 modules' in (box / 'gate.log').read_text(), recording)

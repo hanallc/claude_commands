@@ -5679,6 +5679,9 @@ class RunnerAuthorizationTests(unittest.TestCase):
                             self.assertEqual(service.read_state(fixture.state_dir).build_history_generation, 1)
                         elif operation == "finalization clear":
                             intents.clear(service.reservation_row(record))
+                            # clear changes memory only; the caller's next save writes the removal.
+                            self.assertIn(request.episode, service.read_state(fixture.state_dir).reservations)
+                            fixture.server.persist()
                             self.assertNotIn(request.episode, service.read_state(fixture.state_dir).reservations)
                         else:
                             with mock.patch.object(service, "SystemProc", return_value=fixture.proc):
@@ -8582,7 +8585,7 @@ class RoomAndSlotTests(unittest.TestCase):
             self.assertEqual(grant.need, 100 * GIB)
             self.assertEqual(set(fixture.server.reservations), {request.episode})
 
-    def test_the_1222_mend_head_starts_before_three_merge_gates(self) -> None:
+    def test_the_1222_mend_head_starts_before_three_gates(self) -> None:
         with AdmissionFixture() as fixture:
             fixture.hold_starts()
             mend = fixture.request(need=int(7.3 * GIB), step="mend")
@@ -9086,7 +9089,7 @@ class CiSliceAdmissionTests(unittest.TestCase):
 
 class ServiceTests(unittest.TestCase):
 
-    def test_merge_gate_keeps_the_explicit_unit_from_another_director(self) -> None:
+    def test_gate_keeps_the_explicit_unit_from_another_director(self) -> None:
         runner = staff.StaffRow(staff.StaffId("runner"), "showrunner", "fixture", staff.StaffRoot(),
                                 current_session=staff.StaffId("runner-session"))
         units = tuple(staff.StaffRow(staff.StaffId(f"director-{name}"), "unit", name, staff.ReportsTo(runner.id),
@@ -11097,6 +11100,49 @@ class ServiceTests(unittest.TestCase):
                 self.assertFalse(Path(record.path).exists())
                 self.assertFalse(Path(granted.max_path).exists())
                 self.assertFalse(fixture.server.reservations)
+
+    def test_release_writes_service_state_twice(self) -> None:
+        with AdmissionFixture() as fixture:
+            request = fixture.request()
+            request = replace(request, sidecar=str(fixture.scope(request.owner)))
+            granted = only_admitted(fixture.server.handle_request(request))
+            fixture.scoped_peak(granted)
+            fixture.fault.seen.clear()
+            self.assertEqual(fixture.server.handle_request(wire.ReleaseRequest("release-saves", granted.reservation, 0)),
+                             [wire.Ok()])
+            # One save holds the ending and the finalization intent; one holds the removal and the reply.
+            self.assertEqual(fixture.fault.seen.count("after_state_write"), 2)
+            self.assertEqual(len(fixture.history()), 1)
+            self.assertFalse(service.read_state(fixture.state_dir).reservations)
+
+    def test_release_stopped_before_its_intent_save_finishes_from_the_repeated_release(self) -> None:
+        with AdmissionFixture() as fixture:
+            request = fixture.request()
+            request = replace(request, sidecar=str(fixture.scope(request.owner)))
+            granted = only_admitted(fixture.server.handle_request(request))
+            fixture.scoped_peak(granted)
+            release = wire.ReleaseRequest("release-before-intent", granted.reservation, 3)
+            # The window: the service holds the ending in memory only, after the release arrives and
+            # before the finalization intent save. A stop there saves no ending and sends no reply.
+            # A stop runs no handler, so the fault is a BaseException that the release error path does not catch.
+            class StopBeforeIntent(BaseException):
+                pass
+
+            with mock.patch.object(service.StateIntents, "save", side_effect=StopBeforeIntent("before the intent save")):
+                with self.assertRaises(StopBeforeIntent):
+                    _ = fixture.server.handle_request(release)
+            saved = wire.parse_record(fixture.state_text(), service.ServiceState).reservations[request.episode]
+            self.assertIsInstance(saved.ending, service.NotEnding)
+            self.assertIsInstance(saved.finalization, service.NoFinalizationIntent)
+            self.assertFalse(fixture.history())
+            fixture.restart()
+            # The live caller repeats the same release, so its status reaches history.
+            self.assertEqual(fixture.server.handle_request(release), [wire.Ok()])
+            rows = fixture.history()
+            self.assertEqual(len(rows), 1)
+            self.assertEqual((rows[0]["reservation_id"], rows[0]["outcome"], rows[0]["status"]),
+                             (saved.reservation_id, "failed", 3))
+            self.assertFalse(fixture.server.reservations)
 
     def test_normal_release_appends_without_reading_history_rows(self) -> None:
         with AdmissionFixture() as fixture:
