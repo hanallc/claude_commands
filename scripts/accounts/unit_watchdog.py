@@ -30,6 +30,7 @@ from scripts.whoami import account
 from scripts.agents import stop_results
 
 SCRIPTS = Path(__file__).resolve().parents[1]
+RECOVERY_REASON = "unit watchdog recovery"
 
 from scripts.agents.remote import local_machine
 
@@ -59,11 +60,9 @@ class RestartFailureNotice(TypedDict):
     delivered: NotRequired[bool]
 
 
-@dataclass
-class ExitRecovery:
-    identity: str
-    notice: RestartFailureNotice | None
-    managed: bool = False
+class InstantExitHold(TypedDict):
+    account: str
+    revision: NotRequired[str]
 
 
 class DownOutage(TypedDict):
@@ -71,6 +70,26 @@ class DownOutage(TypedDict):
     job: NotRequired[RecoveryJob]
     alert_context: NotRequired[RecoveryOwner]
     restart_notice: NotRequired[RestartFailureNotice]
+    instant_exit_hold: NotRequired[InstantExitHold]
+
+
+@dataclass(frozen=True)
+class WatchdogResumeExit:
+    unit: str
+    account: str
+
+
+@dataclass(frozen=True)
+class OtherResumeExit:
+    """The watchdog did not start the session."""
+
+
+@dataclass
+class ExitRecovery:
+    identity: str
+    notice: RestartFailureNotice | None
+    managed: bool = False
+    origin: WatchdogResumeExit | OtherResumeExit = OtherResumeExit()
 
 
 @dataclass(frozen=True)
@@ -143,6 +162,15 @@ def _read_state() -> dict[str, DownOutage]:
                     raise ValueError("invalid watchdog restart notice")
                 outage["restart_notice"] = RestartFailureNotice(account=label, generation=generation,
                     session=session, reference=reference, delivered=details.get("delivered") is True)
+            hold = fields.get("instant_exit_hold")
+            if isinstance(hold, dict):
+                details = cast(dict[str, object], hold)
+                label, revision = details.get("account"), details.get("revision")
+                if not isinstance(label, str) or (revision is not None and not isinstance(revision, str)):
+                    raise ValueError("invalid watchdog instant exit hold")
+                outage["instant_exit_hold"] = InstantExitHold(account=label)
+                if isinstance(revision, str):
+                    outage["instant_exit_hold"]["revision"] = revision
             job = fields.get("job")
             if isinstance(job, dict):
                 job_fields = cast(dict[str, object], job)
@@ -238,7 +266,7 @@ def _restart(label: str, identity: str, source: str) -> str:
             if isinstance(live, sessions.LiveSessionProcess):
                 return ""  # Another recovery already brought this conversation back.
             resume = cast(ResumeUnit, import_module("scripts.agents.stop_resume").resume)
-            result = resume(identity, why="unit watchdog recovery", to=label)
+            result = resume(identity, why=RECOVERY_REASON, to=label)
         if isinstance(result, stop_results.ClaudeUp):
             return ""
         return (result.reason
@@ -344,6 +372,16 @@ def _retain_exit(exited: ExitRecovery, outage: DownOutage, state: dict[str, Down
     exited.managed = True
 
 
+def _code_revision() -> str:
+    """Return an empty string if Git cannot read the installed revision."""
+    try:
+        result = subprocess.run(["git", "-C", str(SCRIPTS.parent), "rev-parse", "--verify", "HEAD"],
+                                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=2, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return result.stdout.strip() if result.returncode == 0 else ""
+
+
 def _run(now: datetime, *, dry_run: bool, exited: ExitRecovery | None = None) -> list[str]:
     """Check local production units, under the watcher's lock."""
     lines: list[str] = []
@@ -351,12 +389,25 @@ def _run(now: datetime, *, dry_run: bool, exited: ExitRecovery | None = None) ->
     from scripts.maintenance.settings import settings
     limits = settings()
     dispatch_deadline = time.monotonic() + limits.recovery_dispatch_seconds
+    code_revision = cache(_code_revision)
     try:
         state = _read_state()
         before = deepcopy(state)
-        if exited is not None and (outage := state.get(exited.identity)) is not None and "job" in outage:
-            exited.managed = True
-            _retain_exit(exited, outage, state)
+        if exited is not None:
+            if isinstance(exited.origin, WatchdogResumeExit):
+                # Save the hold even if the recovery job still owns the staff row.
+                outage = state.setdefault(exited.identity, DownOutage(first_seen=now.isoformat()))
+                if "instant_exit_hold" not in outage:
+                    hold = InstantExitHold(account=exited.origin.account)
+                    if revision := code_revision():
+                        hold["revision"] = revision
+                    outage["instant_exit_hold"] = hold
+                    _write_state(state)
+                    lines.append(f"watchdog: {exited.origin.unit}: held after an instant exit on {exited.origin.account}; "
+                                 + "retry when the code or account changes")
+                _retain_exit(exited, outage, state)
+            elif (outage := state.get(exited.identity)) is not None and "job" in outage:
+                _retain_exit(exited, outage, state)
         sources = _sources(lines.append)
         runners = showrunners.registered_showrunners()
         observed_at = time.time()
@@ -430,11 +481,24 @@ def _run(now: datetime, *, dry_run: bool, exited: ExitRecovery | None = None) ->
                         reported_exit = exited is not None and key == exited.identity
                         if exited is not None and reported_exit and not exited.managed:
                             _retain_exit(exited, outage, retained)
-                        # A reported exit, such as a failed move start, starts its recovery at once.
-                        if datetime.fromisoformat(outage["first_seen"]) >= now and not reported_exit:
+                        hold = outage.get("instant_exit_hold")
+                        retry_after_hold = False
+                        if hold is not None:
+                            revision = code_revision()
+                            held_revision = hold.get("revision")
+                            retry_after_hold = (source.label != hold["account"]
+                                                or bool(revision and held_revision and revision != held_revision))
+                            if retry_after_hold:
+                                _ = outage.pop("instant_exit_hold")
+                            elif revision and not held_revision:
+                                hold["revision"] = revision
+                        held = "instant_exit_hold" in outage
+                        if (datetime.fromisoformat(outage["first_seen"]) >= now
+                                and not reported_exit and not retry_after_hold):
                             continue
                         if dry_run:
-                            lines.append(f"watchdog: would restart {unit} from {source.label}'s pane launch")
+                            if not held:
+                                lines.append(f"watchdog: would restart {unit} from {source.label}'s pane launch")
                             continue
                         job = outage.get("job")
                         if job is not None:
@@ -460,13 +524,16 @@ def _run(now: datetime, *, dry_run: bool, exited: ExitRecovery | None = None) ->
                             text = (f"watchdog: {unit} was down since {since}; restarted on {restored}" if restored else
                                 f"watchdog: {unit} was down since {since}; {failure or 'restart did not make the session live'}; "
                                 + f"retry from {source.label}'s pane launch")
-                            lines.append(text)
+                            if restored or not held:
+                                lines.append(text)
                             if restored:
                                 del retained[key]
                                 _ = state.pop(key, None)
                             _write_state({**state, **retained})
                             if restored:
                                 continue
+                        if held:
+                            continue
                         remaining = dispatch_deadline - time.monotonic()
                         if remaining <= 0:
                             continue
