@@ -29,7 +29,7 @@ from weakref import ref
 from collections.abc import Callable, Generator, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from importlib import import_module
 from pathlib import Path
 from threading import Barrier, Event, current_thread
@@ -1464,7 +1464,8 @@ class DetachedRunsTests(unittest.TestCase):
         _ = self.finished_run("in-pass", started_at=opened + 1)
         _ = self.finished_run("pending", started_at=opened - 10, completion_pending=True)
         _ = self.finished_run("running", started_at=opened - 10, status="running")
-        _ = self.finished_run("director-old", worker="director", staff_id="", started_at=opened)
+        _ = self.finished_run("director-old", worker="director", staff_id="", started_at=opened,
+                              finished_at="2026-11-10T21:00:00+00:00")
         _ = self.finished_run("director-new", worker="director", staff_id="", started_at=opened + 5)
         _ = self.finished_run("owner-gone", worker="gone", staff_id="00000000-0000-4000-8000-000000000000")
         self.assertEqual(sorted(detached_runs.prune_finished(runs)), ["before-pass", "director-old", "owner-gone"])
@@ -1517,10 +1518,31 @@ class DetachedRunsTests(unittest.TestCase):
             self.assertFalse(path.exists())
             self.assertFalse(pending_stop.exists())
 
+    def test_prune_keeps_a_director_run_until_its_age_limit_though_a_newer_run_started(self) -> None:
+        runs = self.session / detached_runs.DETACHED_RUNS_DIR
+        ended = datetime.now(timezone.utc)
+        keep = conf.read("detached_runs").whole("finished_director_run_keep_seconds")
+        recent = self.finished_run("director-recent", worker="director", staff_id="", started_at=1.0,
+                                   finished_at=(ended - timedelta(seconds=60)).isoformat())
+        unstamped = self.finished_run("director-unstamped", worker="director", staff_id="", started_at=2.0)
+        old = self.finished_run("director-old", worker="director", staff_id="", started_at=3.0,
+                                finished_at=(ended - timedelta(seconds=keep + 60)).isoformat())
+        _ = self.finished_run("director-new", worker="director", staff_id="", started_at=4.0, status="running")
+        self.assertEqual(detached_runs.prune_finished(runs), [old.stem])
+        self.assertEqual(self.run_files(old.stem), [])
+        for kept in (recent, unstamped):
+            self.assertEqual(self.run_files(kept.stem), [f".{kept.stem}.delivery.lock", f"{kept.stem}.json",
+                                                         f"{kept.stem}.log", f"{kept.stem}.record.lock"])
+        # The record's last write stands in for an absent end time.
+        stale = time.time() - keep - 60
+        os.utime(unstamped, (stale, stale))
+        self.assertEqual(detached_runs.prune_finished(runs), [unstamped.stem])
+
     def test_prune_without_staff_keeps_records_with_staff_owners(self) -> None:
         runs = self.session / detached_runs.DETACHED_RUNS_DIR
         worker = self.finished_run("worker")
-        older = self.finished_run("director-old", worker="director", staff_id="", started_at=1.0)
+        older = self.finished_run("director-old", worker="director", staff_id="", started_at=1.0,
+                                  finished_at="2026-11-10T21:00:00+00:00")
         newest = self.finished_run("director-new", worker="director", staff_id="", started_at=2.0)
 
         with patch.dict(os.environ, {"STAFF_FILE": str(self.root / "absent-staff.json")}):
