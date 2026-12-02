@@ -2878,6 +2878,118 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertEqual(self.book.read_snapshot().gate_reservations[0].state,
                          ledger.GateTerminated(int(self.now), 'i-group', ('i-extra',)))
 
+    def test_cleanup_reports_last_states_without_instance_ids(self) -> None:
+        region = 'fixture-region'
+        instances = ('i-shutting-down', 'i-stopping')
+        box = cloud_gate.GateTermination('fixture', ledger.GateCleanupTargets(region, instances), ledger.GateOwnerUnknown())
+        reads = 0
+
+        def transport(arguments: Sequence[str], **_options: object) -> subprocess.CompletedProcess[str]:
+            nonlocal reads
+            self.assertIn('describe-instances', arguments)
+            reads += 1
+            states = ('running', 'running') if reads == 1 else ('shutting-down', 'stopping')
+            reply = {'Reservations': [{'Instances': [{'InstanceId': instance, 'State': {'Name': state}}
+                                                     for instance, state in zip(instances, states, strict=True)]}]}
+            return subprocess.CompletedProcess(arguments, 0, json.dumps(reply), '')
+
+        worker = cloud_gate.GateWorker(AwsCli('fixture', region, 1, execute=transport),
+            self.book, self.settings, self.folder / 'sidecar', clock=lambda: self.now, pause=self.advance)
+        timeout = cloud_gate.settings().number('termination_timeout_s')
+        with redirect_stderr(StringIO()) as errors:
+            self.assertFalse(worker.confirm_terminations((box,), self.now + timeout))
+        self.assertGreater(reads, 1)
+        self.assertEqual(errors.getvalue(), f'gate cleanup: termination not confirmed in {timeout:g} s in {region}; '
+                         + 'last state: shutting-down, stopping\n')
+
+    def test_cleanup_reports_unknown_when_describe_times_out(self) -> None:
+        region = 'fixture-region'
+        box = cloud_gate.GateTermination('fixture', ledger.GateCleanupTargets(region, ('i-private',)),
+                                         ledger.GateOwnerUnknown())
+
+        def transport(arguments: Sequence[str], **options: object) -> subprocess.CompletedProcess[str]:
+            timeout = cast(float, options['timeout'])
+            self.advance(timeout)
+            raise subprocess.TimeoutExpired(arguments, timeout)
+
+        worker = cloud_gate.GateWorker(AwsCli('fixture', region, 1, execute=transport),
+            self.book, self.settings, self.folder / 'sidecar', clock=lambda: self.now, pause=self.advance)
+        timeout = cloud_gate.settings().number('termination_timeout_s')
+        with redirect_stderr(StringIO()) as errors:
+            self.assertFalse(worker.confirm_terminations((box,), self.now + timeout))
+        self.assertIn('describe-instances: TimeoutExpired', errors.getvalue())
+        self.assertIn(f'gate cleanup: termination not confirmed in {timeout:g} s in {region}; last state: unknown\n',
+                      errors.getvalue())
+        self.assertNotIn('i-private', errors.getvalue())
+
+    def test_cleanup_does_not_describe_with_less_than_one_poll_left(self) -> None:
+        region = 'fixture-region'
+        box = cloud_gate.GateTermination('fixture', ledger.GateCleanupTargets(region, ('i-fixture',)),
+                                         ledger.GateOwnerUnknown())
+        worker = cloud_gate.GateWorker(AwsCli('fixture', region, 1, execute=self.fake),
+            self.book, self.settings, self.folder / 'sidecar', clock=lambda: self.now, pause=self.advance)
+        poll_seconds = cloud_gate.settings().number('result_poll_s')
+        with redirect_stderr(StringIO()):
+            self.assertFalse(worker.confirm_terminations((box,), self.now + poll_seconds - 0.25))
+        self.assertEqual(self.fake.commands, [])
+
+    def test_lost_launch_lookup_stops_with_less_than_one_poll_left(self) -> None:
+        override_fixture_settings(self.root / 'cloud_gate.conf', 'termination_timeout_s=10\nresult_poll_s=2')
+        reservations = [ledger.GateReservation(attempt, int(self.now) - 100, int(self.now) - 1,
+            Decimal('.8'), Decimal('.02'), region='fixture-region') for attempt in ('first', 'second')]
+        with self.book.transaction() as snapshot:
+            snapshot.gate_reservations = reservations
+        attempts = [cloud_gate.GateCleanupAttempt(row, {}, False) for row in reservations]
+        lookups: list[str] = []
+
+        def transport(arguments: Sequence[str], **options: object) -> subprocess.CompletedProcess[str]:
+            self.assertIn('describe-instances', arguments)
+            lookups.append(arguments[arguments.index('--filters') + 1])
+            timeout = cast(float, options['timeout'])
+            self.assertEqual(timeout, 10)
+            self.advance(timeout - 1)
+            return subprocess.CompletedProcess(arguments, 0, '{"Reservations":[]}', '')
+
+        worker = cloud_gate.GateWorker(AwsCli('fixture', 'fixture-region', 1, execute=transport),
+            self.book, self.settings, self.folder / 'sidecar', clock=lambda: self.now, pause=self.advance)
+        self.assertFalse(cloud_gate.cleanup_attempts(attempts, worker))
+        self.assertEqual(lookups, ['Name=tag:GateAttempt,Values=first'])
+        first, second = self.book.read_snapshot().gate_reservations
+        self.assertIsInstance(first.state, ledger.GateAbsent)
+        self.assertIsInstance(second.state, ledger.GateLaunchPending)
+
+    def test_worker_termination_stops_with_less_than_one_poll_left(self) -> None:
+        override_fixture_settings(self.root / 'cloud_gate.conf', 'termination_timeout_s=10\nresult_poll_s=2')
+        region, instance = 'fixture-region', 'i-private'
+        self.assertIsInstance(self.book.reserve_gate(self.settings, ledger.GateReservation(
+            'private', int(self.now), int(self.now) + 1200, Decimal('.8'), Decimal('.02'),
+            region=region)), ledger.GateReserved)
+        owner = ledger.GateWorkerOwner(os.getpid(), 'fixture-start', str(self.folder))
+        self.book.gate_owner('private', owner)
+        self.book.resolve_gate('private', ledger.GateRunning(instance))
+        operations: list[str] = []
+
+        def transport(arguments: Sequence[str], **options: object) -> subprocess.CompletedProcess[str]:
+            operation = arguments[arguments.index('ec2') + 1]
+            operations.append(operation)
+            self.assertEqual(options['timeout'], 10)
+            if operation == 'terminate-instances':
+                return subprocess.CompletedProcess(arguments, 0, '{}', '')
+            self.advance(7)
+            reply = {'Reservations': [{'Instances': [
+                {'InstanceId': instance, 'LaunchTime': 'fixture', 'State': {'Name': 'shutting-down'}}]}]}
+            return subprocess.CompletedProcess(arguments, 0, json.dumps(reply), '')
+
+        worker = cloud_gate.GateWorker(AwsCli('fixture', region, 1, execute=transport),
+            self.book, self.settings, self.folder / 'sidecar', clock=lambda: self.now, pause=self.advance)
+        with redirect_stderr(StringIO()) as errors, self.assertRaisesRegex(AwsUnavailable, 'Termination is unconfirmed'):
+            worker.terminate('private', instance, owner)
+        self.assertEqual(operations, ['terminate-instances', 'describe-instances'])
+        self.assertEqual(errors.getvalue(), f'gate cleanup: termination not confirmed in 10 s in {region}; '
+                         + 'last state: shutting-down\n')
+        booking, = self.book.read_snapshot().gate_reservations
+        self.assertIsInstance(booking.cleanup, ledger.GateCleanupPending)
+
     def test_reconcile_resolves_a_lost_termination_reply(self) -> None:
         def lose_termination_reply(arguments: Sequence[str], **options: object) -> subprocess.CompletedProcess[str]:
             result = self.fake(arguments, **options)
@@ -2952,6 +3064,33 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         with mock.patch.object(cloud_gate, 'process_start', return_value=Started('fixture-start')):
             self.assertEqual(worker.execute(self.folder, self.request, self.deployment)['status'], 'complete')
         self.assertEqual(confirmed_ledgers, [self.book.path.read_bytes()])
+
+    def test_reconcile_during_termination_describe_timeout_keeps_the_complete_result(self) -> None:
+        received_at = int(self.now)
+        confirmed_ledgers: list[bytes] = []
+        recovery = cloud_gate.GateWorker(AwsCli('fixture', 'fixture-region', 1, execute=self.fake),
+            self.book, self.settings, self.folder / 'sidecar', clock=lambda: self.now, pause=self.advance)
+
+        def transport(arguments: Sequence[str], **options: object) -> subprocess.CompletedProcess[str]:
+            if 'describe-instances' in arguments and self.fake.terminated:
+                recovery.reconcile()
+                self.assertEqual(self.book.read_snapshot().gate_reservations[0].state,
+                                 ledger.GateTerminated(received_at, 'i-fixture'))
+                confirmed_ledgers.append(self.book.path.read_bytes())
+                timeout = cast(float, options['timeout'])
+                self.advance(timeout)
+                raise subprocess.TimeoutExpired(arguments, timeout)
+            return self.fake(arguments, **options)
+
+        worker = cloud_gate.GateWorker(AwsCli('fixture', 'fixture-region', 1, execute=transport),
+            self.book, self.settings, self.folder / 'sidecar', clock=lambda: self.now, pause=self.advance)
+        with (mock.patch.object(cloud_gate, 'process_start', return_value=Started('fixture-start')),
+              redirect_stderr(StringIO()) as errors):
+            outcome = worker.execute(self.folder, self.request, self.deployment)
+        self.assertEqual(outcome['status'], 'complete', outcome)
+        self.assertEqual(cloud_gate.outcome_result(self.folder, outcome), self.fake.result)
+        self.assertEqual(confirmed_ledgers, [self.book.path.read_bytes()])
+        self.assertNotIn('termination not confirmed', errors.getvalue())
 
     def test_reconcile_command_ends_an_expired_gate_and_launches_no_box(self) -> None:
         self.record_running_gate('expired', 'm7a.8xlarge', 'us-east-2')
