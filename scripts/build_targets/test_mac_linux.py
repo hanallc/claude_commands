@@ -442,7 +442,6 @@ import signal
 import socket
 import subprocess
 from time import sleep
-from unittest.mock import patch
 
 from scripts.copies import copies
 from scripts.lib import build_folders, conf
@@ -532,6 +531,8 @@ def run_suites(repo, *, type_dirs, full, mode, machine, selected, module_time_li
     assert checked_git(repo, 'rev-parse', 'main') == os.environ['FIXTURE_EXPECTED_MAIN']
     assert checked_git(repo, 'rev-parse', 'origin/main') == os.environ['FIXTURE_EXPECTED_MAIN']
     if os.environ['FIXTURE_GUEST_RESULT'] == 'candidate-rerun-limit':
+        from unittest.mock import patch
+
         with patch.object(real_gate, '_gate_job_parent', return_value=Path(os.environ['TMPDIR'])):
             assert conf.path('gate').resolve() == repo / 'config/gate.conf'
             return real_gate.run_suites(
@@ -616,17 +617,29 @@ print('Type check: ' + ', '.join(paths))
 '''
 
 
-GUEST_BOOTSTRAP = '''from importlib.util import module_from_spec, spec_from_file_location
+GUEST_BOOTSTRAP = '''import sys
+
+# Only this interpreter can write to the checkout bytecode cache.
+sys.dont_write_bytecode = False
+from importlib.machinery import SourceFileLoader
+from importlib.util import module_from_spec, spec_from_file_location
 import os
 from pathlib import Path
 import runpy
 import signal
 import socket
-import sys
 
 import scripts
 from scripts.aws_target import gate_box, ledger
 
+runner = Path(sys.argv[2])
+fixture_scripts = Path(scripts.__path__[0])
+fixture_runner = fixture_scripts / 'build_targets/mac_linux.py'
+fixture_code = None
+if runner.read_bytes() == fixture_runner.read_bytes():
+    fixture_code = SourceFileLoader('__main__', str(fixture_runner)).get_code('__main__')
+# A later archive can replace a module at the same path with the same size and timestamp.
+sys.dont_write_bytecode = True
 os.chdir(sys.argv[1])
 socket.gethostname = lambda: 'nixos'
 if ('--check-placement' not in sys.argv
@@ -634,11 +647,11 @@ if ('--check-placement' not in sys.argv
     print('fixture pause before take_copy', file=sys.stderr, flush=True)
     signal.pause()
 sys.argv = sys.argv[2:]
-runner_root = Path(sys.argv[0]).parents[2]
+runner_root = runner.parents[2]
 if '--run-copy' in sys.argv and os.environ['FIXTURE_GUEST_RESULT'] == 'candidate-rerun-limit':
     from scripts.production import gate as real_gate
 real_report = os.environ['FIXTURE_GUEST_RESULT'] in ('rerun-alone', 'rerun-red')
-gate_root = Path(scripts.__path__[0]) if real_report else runner_root / 'scripts'
+gate_root = fixture_scripts if real_report else runner_root / 'scripts'
 scripts.__path__ = [str(runner_root / 'scripts'), *scripts.__path__]
 if '--run-copy' in sys.argv:
     spec = spec_from_file_location('scripts.production.gate', gate_root / 'production/gate.py')
@@ -650,7 +663,12 @@ if '--run-copy' in sys.argv:
     if real_report:
         gate._gate_job_parent = lambda: Path(os.environ['TMPDIR'])
         os.environ['GATE_PYTHON'] = sys.executable
-runpy.run_path(sys.argv[0], run_name='__main__')
+if fixture_code is not None:
+    # Keep the archived runner path for guest commands.
+    __file__ = str(runner)
+    exec(fixture_code)
+else:
+    runpy.run_path(sys.argv[0], run_name='__main__')
 '''
 
 
@@ -1347,17 +1365,6 @@ class MacLinuxRouteTests(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.bootstrap_cache = Path(cls.enterClassContext(tempfile.TemporaryDirectory(prefix='mac-linux-bytecode-'))).resolve()
         cls.dataclass_cache = Path(cls.enterClassContext(tempfile.TemporaryDirectory(prefix='mac-linux-dataclass-'))).resolve()
-        _ = subprocess.run(
-            [sys.executable, '-I', '-X', f'pycache_prefix={cls.bootstrap_cache}', '-c',
-             'import sys\n'
-             + 'sys.path.insert(0, sys.argv[1])\n'
-             + 'from scripts.aws_target import gate_box, ledger\n'
-             + 'from scripts.lib.python_startup import sitecustomize\n'
-             + 'from scripts.build_targets import mac_linux\n'
-             + 'from scripts.copies import copies\n'
-             + 'from scripts.production import gate_modules, gate_routes\n'
-             + 'from scripts.test_times import gate_record\n',
-             str(CHECKOUT)], check=True, timeout=20)
         cls.repository_template = Path(cls.enterClassContext(tempfile.TemporaryDirectory(prefix='mac-linux-repo-')))
         cls.prepare_repository_template()
 
@@ -1396,11 +1403,11 @@ fi
                      + '    esac\n'
                      + 'fi\n')
             cls.executable(repo / 'scripts/lib/py', shim
-                            # Use the startup hook and a private dataclass code cache for the fixture guest.
+                            # Fill the private bytecode cache with code from the checkout.
                             + f'cd {package_root}\nexport PYTHONPATH={shlex.quote(startup_pythonpath(""))}:{package_root}\n'
                             + 'unset CLAUDE_DISABLE_DATACLASS_CODE_CACHE\n'
                             + f'export {DATACLASS_CODE_ROOT_ENV}={shlex.quote(str(cls.dataclass_cache))}\n'
-                            + f'exec {python} -B "${{options[@]}}" -X {cache_option}'
+                            + f'exec {python} "${{options[@]}}" -X {cache_option}'
                             + f' -c {shlex.quote(GUEST_BOOTSTRAP)} "$candidate" "$@"\n')
             _ = shutil.copyfile(Path(mac_linux.__file__), repo / mac_linux.RUNNER_PATH)
             # Each test writes its guest build roots, then commits the main checkout.
@@ -6230,7 +6237,9 @@ with (patch.object(conf, 'read', read_config),
                     + f'assert REVISION == {form.value!r}\n'
                     + 'from scripts.aws_target import gate_box, ledger', 1), encoding='utf-8')
                 _ = self.git_at(self.runner_repo, 'add', 'scripts')
-                _ = self.git_at(self.runner_repo, 'commit', '-qm', 'Advance the guest runner')
+                # Both archives give the equal-length module the same modification time.
+                with patch.dict(os.environ, {'GIT_COMMITTER_DATE': '2001-01-01T00:00:00+00:00'}):
+                    _ = self.git_at(self.runner_repo, 'commit', '-qm', 'Advance the guest runner')
                 commit = self.git_at(self.runner_repo, 'rev-parse', 'HEAD')
                 result = self.route(selected=selected)
                 assert isinstance(result, mac_linux.MacLinuxGateRun), result
@@ -6617,6 +6626,7 @@ with (patch.object(conf, 'read', read_config),
         kept = self.guest_home / 'build/claude/main' / state.name / cache.name
         for status in (0, 4):
             program = ('import os, sys\nfrom pathlib import Path\n'
+                       + 'assert sys.dont_write_bytecode, "The guest Python command can write bytecode."\n'
                        + f'cache = Path.home() / {str(cache)!r}\n'
                        + ('assert cache.read_bytes() == b"0"\n' if status else 'assert not cache.exists()\n')
                        + f'cache.write_bytes({str(status).encode()!r})\n'
