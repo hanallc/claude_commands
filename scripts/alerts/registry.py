@@ -344,7 +344,7 @@ SECTIONS: tuple[Section, ...] = (
               (Setting("aws_target", "cost_explorer_unchanged_reads", Unit.COUNT, after=" reads"),), "bob",
               _fixed("Per change"), "—", LEDGER),
         Alert(68, "Cost read failed", "A paid Cost Explorer read fails", NONE, "bob",
-              _fixed("Once per failure streak"), "Next good read", LEDGER),
+              _fixed("Once per streak"), "Next good read", LEDGER),
         Alert(69, "Cost read overdue", "A Cost Explorer read is overdue", NONE, "bob",
               _fixed("Once per overdue streak"), "Next read", LEDGER),
         Alert(27, "Snapshot failed", "AWS refuses the hourly snapshot",

@@ -1139,6 +1139,9 @@ The scaler holds the shared account stack lock during package uploads and launch
 Teardown holds the exclusive lock.
 Teardown verifies the live deployment tag before it empties the home bucket.
 Each S3 request for this deletion specifies the expected account owner.
+The local S3 count includes each paid CLI request attempt, including pages and retries.
+Each attempt counts on its UTC day.
+The count excludes S3 writes from the box.
 If a late write blocks deletion, teardown verifies the stack and bucket again before it retries.
 Teardown removes `gate-deployment.json` with the other local deployment records.
 
@@ -1203,37 +1206,53 @@ The adjustment preserves query fees and any open gate allowances or reservations
 
 Each scheduled Cost Explorer read requests the last `cost_explorer_watch_days=45` completed UTC days.
 The watch must cover at least `cost_explorer_lookback_days=7`.
-The hourly account refresh makes scheduled reads.
-A gate start and a trial reconcile the saved bills without a paid read.
-The gate-setup probe and the hourly account refresh share the same UTC daily read limit (List 947).
-The ledger saves the count before each paid read, so a failed read still counts.
-The read that reaches the daily limit sends one notice.
-A failed read keeps the last good bill, and the next hourly refresh reads again.
-Alerts row 68 reports the first failed read in each failure streak.
+The hourly account refresh makes one scheduled query each day.
+The setup probe reads the previous UTC day.
+A gate start and a trial reconcile the saved bills.
+The ledger saves the daily count before each refresh or probe read.
+A refresh saves the returned bill before it saves the reconciliation.
+If reconciliation fails, the next refresh recovers the saved bill before it checks the schedule.
+A separate lock serializes the refresh and the probe.
+The ledger releases its lock during the Cost Explorer read and notice sends.
+A failed count write prevents the read.
+The cap resets at 00:00 UTC.
+The count that reaches the cap also saves alert 25 as pending.
+A later tick retries a pending cap notice with the original UTC day key.
+A confirmed send marks the cap notice delivered.
+A failed read keeps the last good bill and records the fee for the pages AWS returned.
+If AWS refuses the key, the account refresh tries to save the credential hold before it sends Cost Explorer notices.
+The account refresh uses the controller clock unless the caller supplies a refresh clock.
+If the hold write fails, the account refresh logs the write error and preserves the AWS error and fee.
+The controller tries the hold write again if it sees the refusal code and finds no hold.
+Alert 68 sends one notice per failure streak with a key from the first failure.
+The next failed read retries a pending notice with the same key.
+A durable queue receipt marks the notice delivered.
+A successful read ends the failure streak and clears the active alert.
 The machine watch checks for an overdue read each minute on natedev (List 947).
-The account refresh replaces `cost-read-status.json` atomically under the ledger lock.
-The status holds the latest recorded read attempt, the last success, the failure streak, and the UTC read count.
+The ledger replaces `cost-read-status.json` atomically under the ledger lock.
+The status holds the latest recorded attempt, the last success, the failure streak, and the UTC read count.
 The watch compares the modification times of the status file and the ledger in nanoseconds.
 If the status is newer, the watch reads only the status file.
-If the status is missing or its modification time is at or before the ledger's time, the watch rebuilds the status.
-The watch takes the ledger lock for the rebuild without waiting. If the lock is busy, the watch skips the check.
-The watch uses the same atomic writer as the account refresh.
-If the status write fails, the watch logs the error and makes its decision from the rebuilt status.
+If the status is missing or its time is at or before the ledger's time, the watch rebuilds the status.
+The watch skips the check if the ledger lock is busy.
+If the status write fails, the watch logs the error and uses the rebuilt status.
 Alerts row 69 sends one notice to `cost_explorer_change_recipient` per overdue streak.
-The due time uses the latest successful or failed read, plus `cost_explorer_interval_seconds` and two ticks.
+The due time uses the latest recorded read attempt, plus `cost_explorer_interval_seconds` and two ticks.
 The service reads `tick_interval_s` from `hana_aws.conf`.
 The notice names the last read, the due time, and the last successful read in the user's time zone.
-The check skips the notice when AWS is off, the UTC day reaches its read limit, or the refused key record holds calls.
-The watch skips a check during an account refresh. It releases the refresh lock before it reads the receipt or sends a notice.
-After the receipt lookup, the watch reads the status again. It cancels the notice if a new read succeeded.
-The sender records a receipt when it queues a notice. The watch accepts the queued notice and sends one copy per key.
+The watch skips the notice when AWS is off, the UTC day reaches its read limit, or the refused key record holds calls.
+The watch skips the check during an account refresh or setup probe.
+It releases the refresh lock before the receipt lookup or notice send.
+After the receipt lookup, the watch reads the status again.
+It cancels the notice if a new read completed or the count reached the daily limit.
+The watch uses the durable receipt to send one copy per key.
 The next recorded account refresh ends the overdue streak.
 It saves the lookback days before it saves the older days.
 It logs a save error for an older day and continues with the other days.
 The query groups costs and quantities by usage type.
 AWS charges USD 0.01 for each page of the answer.
 The 45-day answer can take more than one page.
-The ledger records the actual fee for each read.
+The ledger records the fees for the scheduled reads.
 The watch derives the first settled amount from the first sequence of equal counted reads.
 The last section of the AWS page, `Late bill changes`, gives one summary line: the count of changed days, the total change and the largest change.
 Its day table lists each day with a different current amount and stays closed until it is opened.
@@ -1867,7 +1886,12 @@ After deployment, `deploy.py up --workload gates --approve-resources` checks GPU
 Setup compares the profile's caller ARN with the stack's scaler user ARN. A mismatch fails setup.
 It reads instances, offerings, Spot prices, and quota in the home region.
 It uses the trial's Cost Explorer reader and probes local credential export.
-At the daily read limit, setup reports that the Cost Explorer check did not run and continues the other checks.
+The Cost Explorer probe shares the daily cap with the account refresh.
+At the cap, setup reports `fail (not run. The Cost Explorer daily read limit is reached)`.
+It reports the UTC reset time and continues the other checks.
+The S3 counter on natedev records paid requests as the AWS CLI sends them.
+Counted `s3 cp` commands use the classic transfer client through a private copy of the CLI config.
+It counts each page, retry, and multipart request that Botocore sends.
 It sends a tagged `RunInstances` DryRun with the trial launch template when a saved subnet offers the type.
 If no saved subnet offers a type, setup reports the launch as unverified for that type.
 Setup reports each wait before it retries a denied launch DryRun.

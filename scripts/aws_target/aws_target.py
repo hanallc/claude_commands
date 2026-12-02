@@ -14,6 +14,7 @@ except FileNotFoundError:
 import argparse
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor, wait
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -704,10 +705,17 @@ def start_price_read(settings_path: Path, directory: Path) -> None:
                           '--directory', str(directory)], stdin=subprocess.DEVNULL, start_new_session=True)
 
 
+_ACCOUNT_REFRESH_CLOCK: ContextVar[Callable[[], float]] = ContextVar('account_refresh_clock', default=time.time)
+
+
+def _account_refresh_time() -> float:
+    return _ACCOUNT_REFRESH_CLOCK.get()()
+
+
 @final
 class AccountRefresh:
     def __init__(self, settings_path: Path, directory: Path, *,
-                 execute: AwsExecutor = execute_command, clock: Callable[[], float] = time.time,
+                 execute: AwsExecutor = execute_command, clock: Callable[[], float] = _account_refresh_time,
                  start_read: Callable[[Path, Path], None] | None = None) -> None:
         self.settings_path = settings_path
         self.directory = directory
@@ -730,7 +738,13 @@ class AccountRefresh:
 
         def fetch(start: int, end: int) -> tuple[ledger.ChargeRead, ...]:
             settings = read_settings(self.settings_path)
-            return fetch_account_charges(api, start, end, now, settings.cost_explorer_read_usd)
+            try:
+                return fetch_account_charges(api, start, end, now, settings.cost_explorer_read_usd)
+            except Exception as error:
+                code = refused_key_code(error)
+                if code:
+                    _save_key_refusal(self.directory, code, int(self.clock()))
+                raise
 
         return measurement.read_charges(self.settings_path, self.directory, now, fetch)
 
@@ -738,12 +752,21 @@ class AccountRefresh:
 def refused_key_code(error: Exception) -> str:
     """Name the AWS code when AWS refused the key itself; empty for every other failure."""
     from scripts.aws_target.hana_provider import ProviderKeyRefused, ProviderStartRefused
+    if isinstance(error, ledger.ChargeReadError) and isinstance(error.__cause__, AwsUnavailable):
+        error = error.__cause__
     if isinstance(error, ProviderKeyRefused):
         return error.code
     if isinstance(error, ProviderStartRefused):
         return error.code if error.code in KEY_REFUSED_CODES else ''
     code = aws_error_code(error) if isinstance(error, AwsUnavailable) else ''
     return code if code in KEY_REFUSED_CODES else ''
+
+
+def _save_key_refusal(directory: Path, code: str, at: int) -> None:
+    try:
+        key_refusal.write(directory, key_refusal.KeyRefused(code, at, off_seen=False))
+    except OSError as error:
+        print(f'aws_target: cannot save the AWS key hold: {error}', file=sys.stderr)
 
 
 def key_refusal_holds(directory: Path) -> bool:
@@ -775,8 +798,17 @@ def controller_tick(settings_path: Path, directory: Path, workload_path: Path, *
     status = 0
     controller = HanaController(directory, settings_path, workload_path,
         AwsHanaProvider.from_settings(settings_path, directory, workload_path))
+
+    def account_step() -> object:
+        token = _ACCOUNT_REFRESH_CLOCK.set(clock)
+        try:
+            run = AccountRefresh(settings_path, directory).tick if refresh is None else refresh
+            return run()
+        finally:
+            _ACCOUNT_REFRESH_CLOCK.reset(token)
+
     for name, step in (('Hana lifecycle', controller.tick if lifecycle is None else lifecycle),
-                       ('account refresh', AccountRefresh(settings_path, directory).tick if refresh is None else refresh)):
+                       ('account refresh', account_step)):
         try:
             _ = step()
         except (OSError, ValueError, RuntimeError, ArithmeticError, subprocess.SubprocessError) as error:
@@ -784,7 +816,8 @@ def controller_tick(settings_path: Path, directory: Path, workload_path: Path, *
             print(f'aws_target: {name} unavailable: {detail}', file=sys.stderr)
             code = refused_key_code(error)
             if code:
-                key_refusal.write(directory, key_refusal.KeyRefused(code, int(clock()), off_seen=False))
+                if isinstance(key_refusal.read(directory), key_refusal.NoKeyRefusal):
+                    _save_key_refusal(directory, code, int(clock()))
                 print(f'aws_target: {key_refusal.REFUSED_REASON} ({code})', file=sys.stderr)
                 return 1
             status = 1
