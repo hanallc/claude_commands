@@ -463,7 +463,7 @@ def _read_file(file: str | Path, source: Path, *, load: Callable[[Path], Configu
         else:
             contents = source.read_text(encoding="utf-8")
     except (OSError, UnicodeError) as error:
-        return ConfigRead(file, source, _UnreadableFile(str(error), isinstance(error, FileNotFoundError)),
+        return ConfigRead(file, source, _UnreadableFile(str(error), isinstance(error, (FileNotFoundError, NotADirectoryError))),
                           repository_allowed, stamp)
     return ConfigRead(file, source, _read_settings(contents, source), repository_allowed, stamp)
 

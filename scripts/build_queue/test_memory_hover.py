@@ -784,7 +784,8 @@ class MemoryHoverTests(unittest.TestCase):
         forms = {
             "natedev": ("#machine-linux", None, None),
             "mac": ("#machine-apple", None, None),
-            "mac-linux": ("#machine-linux", "#machine-apple", None),
+            # nate, 12-01 (List 1038): a big Apple with a small Linux badge.
+            "mac-linux": ("#machine-apple", "#machine-linux", None),
             "aws": ("#machine-cloud", "#machine-linux", None),
             "claude-aws": ("#machine-cloud", "#machine-linux", None),
             "hana-aws": ("#machine-cloud", None, "🌸"),
@@ -1716,7 +1717,9 @@ render({...confirmed, walk: [pending]});
 const row = document.querySelector('.walk-table tr[data-tip="' + key + '"]');
 row.scrollIntoView({block: "center"});
 const bounds = row.getBoundingClientRect();
-const x = Math.min(bounds.right - 1, innerWidth - 8);
+// clientWidth is the visible width; innerWidth also counts the scrollbar.
+const {clientWidth} = document.documentElement;
+const x = Math.min(bounds.right - 1, clientWidth - 8);
 row.dispatchEvent(new PointerEvent('pointermove', {
   bubbles: true, pointerType: 'mouse', clientX: x, clientY: (bounds.top + bounds.bottom) / 2,
 }));
@@ -1726,8 +1729,9 @@ const before = value();
 render({...confirmed, walk: [guest]});
 const card = tip.firstElementChild.getBoundingClientRect();
 document.querySelector('#result').textContent = JSON.stringify({
-  before, after: value(), nearRight: innerWidth - x < 100, open: tip.classList.contains('on'),
-  card: [card.left, card.top, card.right, card.bottom], viewport: [innerWidth, innerHeight],
+  // A card centered on the pointer would cross the right edge, so the page must move it left.
+  before, after: value(), nearRight: x + card.width / 2 > clientWidth - 8, open: tip.classList.contains('on'),
+  card: [card.left, card.top, card.right, card.bottom], viewport: [clientWidth, innerHeight],
 });
 </script>
 """
@@ -3702,6 +3706,7 @@ function fitLabels() {}
             functions += html[start:html.index('$("queue-action").addEventListener', start)]
             constants += """
 const document = {activeElement:null};
+function beginCapUpdate() { return null; }
 function showKillResults() {}
 let painted;
 renderWalk = reading => { painted = reading; };

@@ -3453,6 +3453,35 @@ print(scratch.target('gate:proof', 'tree'))
         self.assertIn("cannot check numbered copy source", kept.reason)
         self.assertTrue((source / ".git/objects").is_dir())
 
+    def test_a_copy_removed_during_the_scan_keeps_only_its_own_source(self) -> None:
+        source = self.numbered_copy_source()
+        other = self.base / "other"
+        other.mkdir()
+        self.git(other, "init", "-q")
+        self.git(other, "commit", "--allow-empty", "-qm", "other")
+        with build_copies.take_copy(source, "HEAD", showrunner="maker", unit="demo", work="test",
+                                   purpose="test lease") as copy:
+            pass
+        staged = copy.path.with_name(".removing-staged")
+        with ExitStack() as held:
+            # A remover holds the lock and has moved the folder away; the lease goes last.
+            lock = os.open(copy.path.with_name(copy.path.name + ".lock"), os.O_RDWR)
+            _ = held.callback(os.close, lock)
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            _ = copy.path.rename(staged)
+            _ = held.callback(staged.rename, copy.path)
+            self.assertIsInstance(build_folders.numbered_copy_record(copy.path),
+                                  build_folders.UnreadableNumberedCopySource)
+            self.assertEqual(scratch.numbered_source_lifetime(other),
+                             scratch.Ended("no copy borrows from it"))
+            self.assertEqual(scratch.numbered_source_lifetime(source),
+                             scratch.Live(f"borrowed: {copy.path} still uses its Git source"))
+            _ = copy.path.with_name(copy.path.name + ".lease.json").write_text("invalid")
+            unknown = scratch.numbered_source_lifetime(other)
+            self.assertIsInstance(unknown, scratch.Unknown)
+            assert isinstance(unknown, scratch.Unknown)
+            self.assertIn("cannot check numbered copy source", unknown.reason)
+
     def test_task_end_keeps_a_managed_checkout(self) -> None:
         workspace = build_folders.worktree_path("hana", "demo", "edit")
         workspace.mkdir(parents=True)
@@ -3473,6 +3502,23 @@ print(scratch.target('gate:proof', 'tree'))
         self.assertIsInstance(record, copy_record.Registered)
         assert isinstance(record, copy_record.Registered)
         self.assertEqual(record.task, ROW)
+
+    def test_adopt_refuses_build_roots_and_former_fixed_folders(self) -> None:
+        root = build_folders.build_root()
+        with (self.subTest(source="configured build root ancestor"),
+              mock.patch.object(shutil, "move", side_effect=AssertionError("Adopt tried to move the build root")),
+              self.assertRaisesRegex(scratch.ScratchError, "configured build root")):
+            _ = scratch.adopt(self.base, ROW)
+
+        with build_folders.fixed_repository_build_folder("hana", machine="mac", unit="demo") as folder:
+            _ = (folder / "output").write_text("Keep this output\n")
+        former = self.base / "former-build"
+        _ = root.rename(former)
+        with (self.subTest(source="former fixed folder ancestor"),
+              mock.patch.object(shutil, "move", side_effect=AssertionError("Adopt tried to move a fixed folder")),
+              self.assertRaisesRegex(scratch.ScratchError, "fixed build folder")):
+            _ = scratch.adopt(former, ROW)
+        self.assertEqual((former / folder.relative_to(root) / "output").read_text(), "Keep this output\n")
 
     def test_renew_moves_the_records_time(self) -> None:
         path = scratch.new(RUN)

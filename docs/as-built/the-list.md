@@ -3,8 +3,13 @@
 The List tracks work that needs more than one action.
 Each item has a number, owner, producer, and state.
 The owner is a showrunner, a unit or a producer (List 1114).
-A Blocked item that waits only on After links goes to Working when those items are done.
+An After link sets the Blocked mark and keeps the state.
+When only completed After links hold the item, the List clears Blocked and starts the item.
 The List then sends its owner one message with the done items (List 1114). A failed send keeps the item Working.
+An item with a start delay (`start_delay_hours`, List 1126) goes to Scheduled instead, the delay after that time.
+The scheduled run does the next step of the item, and the message names the start time.
+`the_list.save_start_delay` sets the delay. A clock that runs moves its start by the change; the start is never before now.
+The delay belongs to the After links: an unlink that removes the last After link sets it to 0.
 
 Bug, Enhancement, Investigation, Change, and Validation use one report workflow.
 The report type names the work in the List details.
@@ -73,7 +78,8 @@ If an unreadable item names any joined row in its review links, the join stops b
 The add request ID follows the row through a join.
 The `unlink` command can remove the review key from the item in the `Item` cell.
 The backfill reports proposed item links without writing files.
-When standalone Review files a report on a **Needs me** or **Delivered** item, the item moves to **Working**.
+When standalone Review files a report, it clears the **Needs me** mark.
+A **Delivered** item moves to **Working**.
 If the verdict save fails, the next attempt updates the report with the new verdict words.
 A failed validation shows the validator's words under **Validation result** on the item with the Validation report.
 The item with the report shows its reply regardless of the review link location.
@@ -140,11 +146,52 @@ Any staff session can run the queue commands. The item log names the caller.
 - `the_list.py queue --owner <staff id> [--json]` reads the queue. It needs no staff session.
   The read lists Working items, then Queued items in queue order, then New items.
   The read leaves out Question items. A question has no work.
-  Needs me, Blocked and Paused items show under Working, with their state word as the mark.
+  A marked item keeps its state and place. The read shows the first mark in this order: Needs me, New answer, Blocked, Paused.
   Queued items not in the order file come after the ordered ones, by number.
   The JSON form is fixed: `{"owner": "<staff id>", "items": [{"id", "title", "state", "place", "work_group", "mark", "top"}]}`.
   `state` is Working, Queued or New. `place` counts from 1 in the Queued part and is null in the other parts.
   `work_group` and `mark` are null when empty. `top` is true for the producer's top priority item.
+
+### Marks
+
+Use `--mark` and `--clear-mark` on `the_list.py add` and `the_list.py update`.
+Set marks on New, Queued or Working items. Delivered and Closed clear all marks.
+Needs me requires `--needs-me-sentence`. Clearing Needs me clears the sentence.
+Blocked requires `--blocked-by`.
+A question to nate marks a work item Needs me. An unread reply to nate marks it New answer until Mark read.
+The record and its log save the `marks` field. Answered is a state of Question items.
+
+`the_list.py mark-move` prints the changes. Add `--write` to save them under the List lock.
+The reader and the move restore the work state from before the wait. Both use Working if the log has no prior work state.
+An old Answered work item gets New answer if the answer is unread.
+A second write prints `unchanged`.
+
+`the_list.py owner-move` lists each item whose owner has no staff row. It writes nothing.
+Add `--to REMOVED_ID=SHOWRUNNER` for each removed owner and `--write` to move those items to a live showrunner.
+The move changes only the owner and keeps the state, also Closed. Each moved item gets one `owner-move` log entry.
+
+### Owner move
+
+`scripts/production/owner_move.py --out <folder>` reads the List and changes no record (List 1103 Phase 3).
+It writes `<holder>.md` for each showrunner or producer that owns open items.
+- Each row proposes an owner: the member that the unit field names by name or staff ID, else the holder.
+- A unit of the item's own holder wins over a unit of the same name elsewhere.
+- A unit field that names no single unit or showrunner keeps the holder and gets a note.
+- A New item with a new owner goes to Queued. A Working item stays Working. Other states stay until the marks phase.
+- The Owner cell holds the name, or the path (`show/unit`) when two members have the same name.
+
+It writes `producers.md`: each open item whose producer field disagrees with `producer_map.producer_for` of the owner after the move.
+Each holder corrects its Owner and State cells. morty settles the producer rows.
+
+`owner_move.py --write <folder> --backup <file>` applies the corrected lists, except `producers.md`, as the List keeper.
+- It checks every row first. One bad owner or state refuses the write, and no record changes.
+- Before the first change, it saves the owner, state and work group of each row, and the queue order of each owner, to the new backup file. A file that exists refuses the write.
+- `owner_move.py --restore <file>` puts back each owner and queue order. It puts back a state only when the item is still Queued; the result names each other row.
+- A row can only keep its state or move New or Working to Queued. It skips a Closed item.
+- A state that changed after the dry run (the Now cell) stays as it is. The row sets only the owner, and the result names it.
+- In item number order, it sets each new owner and puts each Queued item at the bottom of its owner's queue.
+- It changes no producer field. morty changes a producer field on a producer's word.
+- A rerun changes nothing.
 
 ## Go requests
 

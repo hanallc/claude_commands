@@ -32,8 +32,8 @@ from scripts.build_hold import owning_session as session_owner
 from scripts.build_hold.owning_session import NoOwningSession, OwningSession
 from scripts.build_hold import override_guard
 from scripts.mac_test import claim_state
-from scripts.build_targets.execution_transport import HanaGpuNextestTransport, SshCommandTransport
-from scripts.lib import conf
+from scripts.build_targets.execution_transport import HanaControlTransport, HanaGpuNextestTransport, SshCommandTransport
+from scripts.lib import cancellation, conf
 from scripts.lib.display_text import display_field
 from scripts.build_queue.placement import (
     MAC_RUN_KINDS, CommandKind, ConfiguredProviderSettings, ExplicitProviderSettings, ProviderSettings,
@@ -79,12 +79,14 @@ class CliArguments(argparse.Namespace):
         self.no_probe: bool = False
         self.mac_only: bool = False
         self.remote_kinds_file: str = ""
+        self.natedev_followup_file: str = ""
         self.session: SubmittingSession | claim_state.CallingSession = claim_state.CALLING_SESSION
         self.claim_identity_file: str = ""
         self.claim_id: str = ""
         self.episode: str = ""
         self.attempt: str = ""
         self.assignment_file: str = ""
+        self.settings: str = ""
         self.result_file: str = ""
         self.box_type: str = ""
         self.region: str = ""
@@ -147,6 +149,11 @@ def parser() -> argparse.ArgumentParser:
     _ = commands.add_parser("submitting-session")
     source = commands.add_parser("source-key")
     _ = source.add_argument("--repo-root", required=True)
+    coverage = commands.add_parser("natedev-coverage")
+    _ = coverage.add_argument("--assignment-file", required=True)
+    _ = coverage.add_argument("--settings", required=True)
+    _ = coverage.add_argument("--repo-root", required=True)
+    _ = coverage.add_argument("--package", default="")
     backoff = commands.add_parser("probe-backoff")
     _ = backoff.add_argument("--target", required=True)
     _ = backoff.add_argument("--no-probe", action="store_true")
@@ -161,6 +168,7 @@ def parser() -> argparse.ArgumentParser:
     _ = eligible.add_argument("--target", default="")
     _ = eligible.add_argument("--mac", dest="mac_only", action="store_true")
     _ = eligible.add_argument("--remote-kinds-file", default="")
+    _ = eligible.add_argument("--natedev-followup-file", default="")
     _ = eligible.add_argument("--new-step", action="store_true")
     _ = eligible.add_argument("--probe-marks-file", default="")
     register = commands.add_parser("register-local")
@@ -458,7 +466,6 @@ def fixed_remote_candidates(
     *, selection: TargetSelection,
 ) -> tuple[placement.PlacementCandidate, ...]:
     """Read the remote keys that determine the fixed candidate set."""
-    from scripts.aws_target import hana_placement
     from scripts.build_queue import placement
     from scripts.build_targets import target_config
     from scripts.mac_test import eligibility
@@ -486,10 +493,12 @@ def fixed_remote_candidates(
                     package, kind, command, configuration=configuration)
             destination = placement.PlacementDestination('ssh', target.name, transport.host, scope, 1)
             return (placement.PlacementCandidate(destination, policy, settings),)
-        if isinstance(transport, hana_placement.HanaControlTransport):
+        if isinstance(transport, HanaControlTransport):
+            # Only a Hana control target reads the Hana route.
+            from scripts.aws_target import hana_placement, hana_placement_adapter
+
             scope = (claim_state.RepositoryScope(repository.name, repository.key)
                      if isinstance(repository, eligibility.KnownRepository) else claim_state.WHOLE_MAC)
-            from scripts.aws_target import hana_placement_adapter
             route = hana_placement_adapter.configured_route(configuration, str(repo_root), kind)
             if isinstance(rule, NatedevOnly):
                 policy = placement.FixedExclusion(rule.reason)
@@ -540,8 +549,6 @@ def fixed_mac_linux_candidate(target: SshTarget, settings: ProviderSettings, rep
     """Name the single guest slot for a supported gate or a hand made run (kind HAND_MADE_KIND)."""
     from scripts.build_queue import placement
     from scripts.build_queue.admission_jobs import StepJob
-    from scripts.build_targets import mac_linux
-    from scripts.lib import build_folders
     from scripts.lib.build_steps import gate_job_for_command
 
     host = target.name
@@ -553,6 +560,10 @@ def fixed_mac_linux_candidate(target: SshTarget, settings: ProviderSettings, rep
             "test-affected", "test-all", "test-modules", "test-nightly", "integrate")):
         policy = placement.FixedExclusion("command")
     else:
+        # Only an accepted guest step reads the guest settings.
+        from scripts.build_targets import mac_linux
+        from scripts.lib import build_folders
+
         try:
             if build_folders.repo_word(repo_root) == "claude":
                 host = mac_linux.read_settings(conf.read("build_targets")).ssh_hops[1]
@@ -565,6 +576,56 @@ def fixed_mac_linux_candidate(target: SshTarget, settings: ProviderSettings, rep
             policy = placement.FixedExclusion("mac_linux_settings_unreadable")
     destination = placement.PlacementDestination("ssh", target.name, host, claim_state.RepositoryScope("claude"), 1)
     return placement.PlacementCandidate(destination, policy, settings)
+
+
+def natedev_followup_targets(constraints: placement.PlacementConstraints, targets: Mapping[str, LocalTarget | SshTarget],
+                            repo_root: Path, package: str) -> list[str]:
+    """List the Mac targets whose compile step also needs a Linux compile."""
+    from scripts.build_queue import placement
+    from scripts.mac_test import eligibility
+
+    names: list[str] = []
+    for candidate in constraints.candidates:
+        destination = candidate.destination
+        target = targets.get(destination.target)
+        if (not isinstance(target, SshTarget) or target.platform != "macos"
+                or not isinstance(candidate.eligibility, placement.AllowedHost)
+                or not isinstance(destination.scope, claim_state.RepositoryScope)):
+            continue
+        repository = eligibility.KnownRepository(destination.scope.name)
+        excluded = eligibility.linux_only_packages(conf.read(target.settings), repository)
+        if isinstance(excluded, set) and excluded and eligibility.has_linux_only(repo_root, package, excluded):
+            names.append(target.name)
+    return names
+
+
+def command_natedev_coverage(args: CliArguments) -> int:
+    """Read the assigned Mac's current Linux-only policy after its pass."""
+    from scripts.build_queue import admission_wire
+    from scripts.mac_test import eligibility
+
+    try:
+        saved = admission_wire.read_assignment(Path(args.assignment_file))
+        if not isinstance(saved, admission_wire.Assignment):
+            raise ValueError("expected a Mac assignment")
+        assignment = saved.assignment
+        scope = assignment.destination.scope
+        if assignment.destination.provider != "mac" or not isinstance(scope, claim_state.RepositoryScope):
+            raise ValueError("expected a Mac assignment for the repository")
+        config = conf.read(Path(args.settings))
+        key = f"linux_only.{scope.name}"
+        if not isinstance(config.settings, dict) or config.effective_key(key) not in config.settings:
+            raise ValueError(f"{config.source}: cannot read {key}")
+        excluded = config.value(key, eligibility.comma_values, allow_blank=True, recover_invalid=False)
+        if excluded and eligibility.has_linux_only(Path(args.repo_root), args.package, excluded):
+            source = assignment.source_key
+            print(f"required {source.key}" if isinstance(source, execution_identity.SourceKeyKnown) else "required")
+        else:
+            print("not-required")
+    except (OSError, ValueError, admission_wire.AdmissionUnavailable) as error:
+        print(f"build targets: cannot check Linux-only package coverage after the Mac pass: {error}", file=sys.stderr)
+        return 2
+    return 0
 
 
 def command_constraints(args: CliArguments) -> int:
@@ -585,15 +646,28 @@ def command_constraints(args: CliArguments) -> int:
     session = claim_state.submitting_session(args.session)
     routing = LocalRequired(args.local_reason) if args.local_reason else ANY_ELIGIBLE_TARGET
     selection = Pinned(args.target or "mac") if args.target or args.mac_only else ROUTED
-    rule = step_routing_rule(cast(StepKind, args.kind), routing, selection)
-    constraints = fixed_placement_constraints(Path(args.repo_root).resolve(), args.package,
-        cast(StepKind, args.kind), (), session, execution_identity.SourceKeyUnavailable("source is not submitted yet"), routing, selection)
-    print("any_target" if isinstance(rule, AnyTarget) else f"natedev_only {rule.reason}")
+    kind = cast(StepKind, args.kind)
+    rule = step_routing_rule(kind, routing, selection)
     selected_name = selection.target if isinstance(selection, Pinned) and isinstance(rule, AnyTarget) else ""
+    repo_root = Path(args.repo_root).resolve()
+    source = execution_identity.SourceKeyUnavailable("source is not submitted yet")
     shown: set[str] = set()
     with conf.report_key_changes():
         targets = {target.name: target for target in read_targets(
             selected=selected_name, purpose=RegistryRead.PLACEMENT)}
+        followup: list[str] = []
+        inspect_followup = (args.natedev_followup_file and kind in ("check", "lint")
+                            and selection == ROUTED and routing == ANY_ELIGIBLE_TARGET)
+        constraints = fixed_placement_constraints(repo_root, args.package, kind, (), session, source, routing, selection)
+        if inspect_followup:
+            try:
+                followup = natedev_followup_targets(constraints, targets, repo_root, args.package)
+            except (OSError, ValueError, conf.Unusable) as error:
+                print(f"build targets: cannot check Linux-only package coverage: {error}", file=sys.stderr)
+                return 2
+    if args.natedev_followup_file:
+        write_text_atomic(Path(args.natedev_followup_file), "".join(f"{name}\n" for name in followup))
+    print("any_target" if isinstance(rule, AnyTarget) else f"natedev_only {rule.reason}")
     for candidate in constraints.candidates:
         destination = candidate.destination
         if destination.target in shown:
@@ -1178,26 +1252,27 @@ def publish_wait_reservation(args: CliArguments, target: SshTarget,
 
 def reserve_assigned(args: CliArguments) -> int:
     """Claim the target and repository in the saved assignment."""
-    from scripts.build_queue import admission_protocol as wire, placement
-    from scripts.mac_test import mac_test
+    # The wire module reads an assignment without the queue records that the full protocol loads.
+    from scripts.build_queue import admission_wire as wire
     from scripts.build_targets import target_config
+    from scripts.mac_test import eligibility
 
     saved = wire.parse_reply(Path(args.assignment_file).read_text())
     if not isinstance(saved, wire.Assignment):
         raise ValueError("reservation requires a remote assignment")
     assignment = saved.assignment
     target = target_config.configured_ssh_target(assignment.destination.target)
-    from scripts.aws_target import hana_placement
-    from scripts.mac_test import eligibility
-
     transport = target_config.read_execution_transport(target)
     if (target.platform == "linux" and target.name != eligibility.MAC_LINUX_TARGET
             and isinstance(transport, SshCommandTransport)):
         print(eligibility.LINUX_SSH_OFFLOAD_REFUSED, file=sys.stderr)
         return 1
-    if isinstance(transport, hana_placement.HanaControlTransport):
+    if isinstance(transport, HanaControlTransport):
+        from scripts.aws_target import hana_placement
+        from scripts.build_queue import placement
         from scripts.buildlog import store
         from scripts.lib import process_start
+
         owner = process_start.process_start(args.pid)
         if not isinstance(owner, process_start.Started):
             return 78
@@ -1210,6 +1285,8 @@ def reserve_assigned(args: CliArguments) -> int:
             assignment.episode, assignment.attempt)
         publish_wait_reservation(args, target, identity, assignment.session)
         return 0
+    from scripts.mac_test import mac_test
+
     paths = mac_test.state_paths(target.name)
     expected = claim_state.ClaimIdentity(execution_identity.assigned_claim_id(assignment.episode, assignment.attempt),
                                         assignment.episode, assignment.attempt)
@@ -1533,10 +1610,11 @@ def wait_sleep(seconds: float) -> None:
 
 
 def local_target() -> LocalTarget:
-    for target in read_targets():
-        if target.name == "natedev" and isinstance(target, LocalTarget):
-            return target
-    raise ConfigError("targets: natedev local target is required")
+    """Return the one local target: the home machine, which runs the build queue."""
+    local = tuple(target for target in read_targets() if isinstance(target, LocalTarget))
+    if len(local) != 1:
+        raise ConfigError(f"targets: expected one local target, found {len(local)}")
+    return local[0]
 
 
 # wait-local's status when its leave hook found another target free: the call
@@ -1693,7 +1771,7 @@ def command_wait_local(call_id: str, *, pid: int = 0, leave_hook: str = "", call
     notifications = ExitStack()
 
     def interrupted(signum: int, _frame: object) -> None:
-        raise SystemExit(128 + signum)
+        cancellation.stop(SystemExit(128 + signum))
 
     try:
         for signum in (signal.SIGINT, signal.SIGTERM):
@@ -1796,8 +1874,10 @@ def command_interrupt_local(call_id: str, signal_name: str) -> int:
             return 0
         os.kill(pid, signal.SIGINT if signal_name == "INT" else signal.SIGTERM)
         deadline = time.monotonic() + 2
-        while path.exists() and time.monotonic() < deadline:
-            time.sleep(0.01)
+        with cancellation.deferred_stops():
+            while path.exists() and time.monotonic() < deadline:
+                cancellation.check()
+                time.sleep(0.01)
         return 0
     except (FileNotFoundError, ProcessLookupError):
         return 0
@@ -1896,6 +1976,8 @@ def main() -> int:
 
             print(treekey.tree_key(args.repo_root) or "")
             return 0
+        if args.command == "natedev-coverage":
+            return command_natedev_coverage(args)
         if args.command == "submitting-session":
             print(claim_state.session_id(claim_state.submitting_session(args.session)))
             return 0

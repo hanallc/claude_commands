@@ -15,7 +15,7 @@ from typing import Self, cast, override
 from unittest.mock import call, patch
 
 from scripts.agents import remote
-from scripts.lib import file_lock
+from scripts.lib import conf, file_lock
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.whoami import github_unlock
 
@@ -27,6 +27,8 @@ PEER_OBSERVATION = github_unlock.UnlockObservation(
     AT - timedelta(minutes=1), 7200, github_unlock.SshCache.WARM, AT)
 GPG_COMMAND = ("gpg-connect-agent", "--no-autostart", "keyinfo --ssh-list", "/bye")
 GPGCONF_COMMAND = ("gpgconf", "--list-options", "gpg-agent")
+RELOAD_COMMAND = ("gpg-connect-agent", "--no-autostart", "RELOADAGENT", "/bye")
+UNLOCK_DAYS = 2
 SSH_COMMAND = ("ssh", "-o", "BatchMode=yes", "mac", github_unlock.REMOTE_OBSERVE)
 MAC_UNKNOWN = github_unlock.MachineUnlock("mac", github_unlock.Unknown())
 
@@ -66,7 +68,8 @@ class GitHubUnlockTests(unittest.TestCase):
         self.unlocked_at.parent.mkdir(parents=True)
         self.write_unlock_time(AT - timedelta(seconds=20))
         config = root / "config" / "accounts.conf"
-        _ = write_config_fixture(config, f"github_unlock_remote_read_minutes={PEER_INTERVAL_MINUTES}\n")
+        _ = write_config_fixture(config, f"github_unlock_remote_read_minutes={PEER_INTERVAL_MINUTES}\n"
+                                 + f"github_unlock_days={UNLOCK_DAYS}\n")
         _ = write_config_fixture(config.with_name("machines.conf"),
             "aliases=natedev mac\nnatedev.platform=linux\nnatedev.hosts=natedev\n"
             + "mac.platform=darwin\nmac.hosts=old-mac-host\n")
@@ -276,3 +279,49 @@ class GitHubUnlockTests(unittest.TestCase):
             .json_line().strip(),
         ])
         self.assertFalse(self.state.exists())
+
+    def test_unlock_days_end_an_unlock_before_a_longer_agent_lifetime(self) -> None:
+        agent_ttl = int(timedelta(days=UNLOCK_DAYS + 1).total_seconds())
+        _ = self.publish(ssh_ttl=agent_ttl, general_ttl=agent_ttl,
+                         peer=subprocess.CompletedProcess(SSH_COMMAND, 255, "", "offline"))
+        self.assertEqual(github_unlock.read_all(AT)[0], github_unlock.MachineUnlock(
+            "natedev", github_unlock.Warm(AT - timedelta(seconds=20) + timedelta(days=UNLOCK_DAYS))))
+
+    def relock(self, *, unlocked_at: datetime, replies: list[subprocess.CompletedProcess[str]]
+               ) -> tuple[github_unlock.Relock, list[tuple[str, ...]]]:
+        self.write_unlock_time(unlocked_at)
+        with (patch.object(github_unlock, "datetime", FixtureClock),
+              patch.object(subprocess, "run", side_effect=replies) as run):
+            result = github_unlock.relock()
+        return result, [cast(tuple[str, ...], entry.args[0]) for entry in run.call_args_list]
+
+    def test_relock_runs_no_command_before_the_unlock_days_end(self) -> None:
+        self.assertEqual(self.relock(unlocked_at=AT - timedelta(days=UNLOCK_DAYS) + timedelta(seconds=1), replies=[]),
+                         (github_unlock.Relock.NOT_DUE, []))
+
+    def test_relock_clears_a_warm_cache_after_the_unlock_days_end(self) -> None:
+        reload = subprocess.CompletedProcess(RELOAD_COMMAND, 0, "OK\n", "")
+        self.assertEqual(self.relock(unlocked_at=AT - timedelta(days=UNLOCK_DAYS), replies=[cache(), reload]),
+                         (github_unlock.Relock.RELOCKED, [GPG_COMMAND, RELOAD_COMMAND]))
+
+    def test_relock_leaves_a_cold_cache_alone(self) -> None:
+        self.assertEqual(self.relock(unlocked_at=AT - timedelta(days=UNLOCK_DAYS + 1), replies=[cache(cached=False)]),
+                         (github_unlock.Relock.COLD, [GPG_COMMAND]))
+
+    def test_relock_reports_a_failed_reload(self) -> None:
+        refused = subprocess.CompletedProcess(RELOAD_COMMAND, 0, "ERR 67108881 Not implemented\n", "")
+        self.assertEqual(self.relock(unlocked_at=AT - timedelta(days=UNLOCK_DAYS), replies=[cache(), refused]),
+                         (github_unlock.Relock.FAILED, [GPG_COMMAND, RELOAD_COMMAND]))
+
+    def test_relock_without_a_usable_setting_runs_no_command(self) -> None:
+        with patch.object(conf, "read", side_effect=conf.Unusable("Fixture config is unusable.")):
+            self.assertEqual(self.relock(unlocked_at=AT - timedelta(days=UNLOCK_DAYS), replies=[]),
+                             (github_unlock.Relock.NO_SETTING, []))
+
+    def test_relock_cli_prints_its_result_and_fails_only_on_a_failure(self) -> None:
+        self.write_unlock_time(AT)
+        with (patch.object(sys, "argv", ["github_unlock.py", "relock"]),
+              patch.object(github_unlock, "datetime", FixtureClock),
+              redirect_stdout(io.StringIO()) as output):
+            self.assertEqual(github_unlock.main(), 0)
+        self.assertEqual(output.getvalue(), "not due\n")

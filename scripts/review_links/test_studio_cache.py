@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections.abc import Generator
 from contextlib import contextmanager
 import os
+import re
 from pathlib import Path
 import tempfile
 import threading
@@ -13,7 +14,7 @@ from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 from scripts.production import staff
-from scripts.review_links import studio_cache
+from scripts.review_links import settings_page, studio_cache
 
 ZONE = ZoneInfo("America/New_York")
 
@@ -27,7 +28,7 @@ class Inputs:
         self.reviews: str = "first version"
 
     def read(self) -> studio_cache.StudioInputs:
-        return studio_cache.StudioInputs(self.members, self.zone, self.reviews)
+        return studio_cache.StudioInputs(self.members, self.zone, self.reviews, settings_page.SystemTheme())
 
 
 class Renderer:
@@ -96,6 +97,7 @@ class StudioPageCacheTests(unittest.TestCase):
             first = case.cache.read("")
             second = case.cache.read("")
         self.assertIs(second, first)
+        self.assertEqual(second.etag, first.etag)
         self.assertEqual(case.renderer.renders, 1)
         self.assertTrue(first.gzip_body.startswith(b"\x1f\x8b"))
 
@@ -109,11 +111,15 @@ class StudioPageCacheTests(unittest.TestCase):
     def test_a_list_write_makes_the_next_read_render_again(self) -> None:
         case = self.fixture()
         with periods(60):
-            _ = case.cache.read("")
+            first = case.cache.read("")
             write(case.record, "second")
             page = case.cache.read("")
             case.cache.close()
         self.assertEqual(page.body, b":second:2")
+        self.assertIs(first.previous, studio_cache.NoPreviousStudioRender.FIRST_RENDER)
+        self.assertIs(first.delta, first.previous)
+        self.assertEqual(page.previous, studio_cache.PreviousStudioRender(first.etag, first.body))
+        self.assertIs(page.delta, studio_cache.NoStudioDelta.ROWS_UNAVAILABLE)
 
     def test_a_new_file_in_a_read_folder_makes_the_next_read_render_again(self) -> None:
         case = self.fixture()
@@ -193,7 +199,9 @@ class StudioPageCacheTests(unittest.TestCase):
             case.renderer.go.set()
             self.assertTrue(case.renderer.rendered.wait(10))
             case.cache.close()
+            renewed = case.cache.read("show=answered")
         self.assertEqual(case.renderer.queries[:3], ["show=answered", "", "show=answered"])
+        self.assertNotEqual(renewed.etag, kept.etag)
 
     def test_a_failed_render_keeps_no_page_and_the_next_read_tries_again(self) -> None:
         case = self.fixture()
@@ -217,6 +225,31 @@ class StudioPageCacheTests(unittest.TestCase):
         self.assertEqual(page.body, b":second:2")
         self.assertEqual(case.renderer.renders, 2)
 
+    def test_each_render_writes_one_report_line_with_its_count_query_seconds_and_cause(self) -> None:
+        case = self.fixture(interval=0.01)
+        lines: list[str] = []
+        changed = threading.Event()
+
+        def report(line: str) -> None:
+            lines.append(line)
+            if line.endswith("(change)"):
+                changed.set()
+
+        case.cache.report = report
+        with periods(60):
+            _ = case.cache.read("")
+            _ = case.cache.read("")
+            _ = case.cache.read("show=answered")
+            # Write before the worker starts, so that its first pass finds both queries changed.
+            write(case.record, "second")
+            case.cache.start()
+            self.assertTrue(changed.wait(10))
+            case.cache.close()
+        shown = [re.sub(r"\d+\.\d\d s", "N s", line) for line in lines[:3]]
+        self.assertEqual(shown, ["Studio render 1 of the start query: N s, CPU N s (read)",
+                                 "Studio render 2 of 'show=answered': N s, CPU N s (read)",
+                                 "Studio render 3 of the start query: N s, CPU N s (change)"])
+
     def test_the_background_worker_drops_a_query_after_the_warm_period_but_keeps_the_start_query(self) -> None:
         case = self.fixture(interval=0.01)
         with periods(60, warm_minutes=0):
@@ -228,6 +261,23 @@ class StudioPageCacheTests(unittest.TestCase):
             self.assertTrue(case.renderer.rendered.wait(10))
             case.cache.close()
         self.assertEqual(case.renderer.queries, ["show=answered", "", ""])
+    def test_close_waits_for_a_render_in_progress_and_a_closed_worker_renders_nothing(self) -> None:
+        case = self.fixture(interval=0.01)
+        case.renderer.go.clear()
+        with periods(60):
+            case.cache.start()
+            self.assertTrue(case.renderer.started.wait(10))
+            release = threading.Timer(0.2, case.renderer.go.set)
+            release.start()
+            case.cache.close()
+            self.assertEqual(case.renderer.renders, 1)
+            release.join()
+            closed = self.fixture(interval=0.01)
+            closed.cache.close()
+            closed.cache.start()
+            closed.cache.close()
+        self.assertFalse(closed.renderer.started.is_set())
+
 
 if __name__ == "__main__":
     _ = unittest.main()

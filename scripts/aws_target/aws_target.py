@@ -25,6 +25,7 @@ from time import monotonic
 from typing import cast, final
 from uuid import uuid4
 
+from scripts.alerts import switch
 from scripts.aws_target import hana_spend, key_refusal, ledger, measurement, price_days, quota_requests, run_cost
 from scripts.aws_target.aws_cli import KEY_REFUSED_CODES, aws_error_code
 from scripts.aws_target.aws_cli import AwsCli as AwsCli, AwsExecutor as AwsExecutor, AwsUnavailable as AwsUnavailable, execute_command as execute_command
@@ -51,6 +52,9 @@ SNAPSHOT_ERROR_PATTERNS = (
 SNAPSHOT_DUMP_LINE = re.compile(
     r'(?i)^(?:(?:request|response|headers?)\b|'
     + r'(?:[a-z0-9]+(?:-[a-z0-9]+)+|authorization|host|date|connection|cookie)\s*:|[{\[<])')
+# The Billed hours gap and Snapshot failed rows on the Alerts page (scripts/alerts/registry.py).
+HOURS_GAP_ALERT = 24
+SNAPSHOT_FAILED_ALERT = 27
 HOURS_GAP_RECIPIENT = 'staff:a898cb38-dbac-4751-b72b-d0b14ab9c38d'
 PRICE_READ_ACTION_KEY = 'aws-price-read'
 
@@ -126,7 +130,9 @@ def snapshot_failures(document: dict[str, object]) -> tuple[SnapshotFailure, ...
 
 
 def snapshot_failure_notice(key: str, push: push_texts.RenderedPush, timeout: float) -> bool:
-    """Send a keyed user notice through the existing message interface."""
+    """Send a keyed user notice through the existing message interface. A switched-off alert counts as sent."""
+    if not switch.allowed(SNAPSHOT_FAILED_ALERT):
+        return True
     try:
         result = subprocess.run(push_texts.user_send_argv(push, key=key),
                                 capture_output=True, text=True, check=False, timeout=timeout)
@@ -358,7 +364,9 @@ def hours_gap_message(day: str, size: str, region: str, check: run_cost.HoursChe
 
 
 def send_hours_gap(message: str, delivery_timeout: float) -> bool:
-    """Check whether send.py confirms delivery or accepts the message for bob's queue."""
+    """Check whether send.py confirms delivery or accepts the message for bob's queue. A switched-off alert counts as sent."""
+    if not switch.allowed(HOURS_GAP_ALERT):
+        return True
     command = send_argv('--to', HOURS_GAP_RECIPIENT, '--from', 'AWS hours check',
                         '--timeout', f'{delivery_timeout:g}', '--text', message)
     try:
@@ -719,8 +727,7 @@ class AccountRefresh:
             settings = read_settings(self.settings_path)
             return fetch_account_charges(api, start, end, now, settings.cost_explorer_read_usd)
 
-        return measurement.read_charges(self.settings_path, self.directory, now, fetch,
-                                        after_failure=ledger.AfterFailedRead.READ_AGAIN)
+        return measurement.read_charges(self.settings_path, self.directory, now, fetch)
 
 
 def refused_key_code(error: Exception) -> str:

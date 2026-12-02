@@ -755,7 +755,7 @@ class AwsCombinedTableTests(PageCostFixture):
     }
 """)
 
-    def test_old_merge_gate_url_selects_the_gate_scope(self) -> None:
+    def test_old_gate_url_selects_the_gate_scope(self) -> None:
         self.run_browser_checks('?prices=cost&runs=merge-gate', """
     check(scope === "gate" && scopeCosts().scope === "gate", "The old URL selects the gate scope");
 """)

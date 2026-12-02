@@ -8,6 +8,7 @@
 html { overflow-anchor: none; }
 /*__CONSOLE_TOKENS__*/
 :root {
+  --memory-motion: 0.6s ease;
   --used: var(--accent); --cap: var(--error); --block: var(--warning);
   --res-a: #427caf; --res-b: #6b91b7;
   --building: #1f6fd6; --testing: #c25a0c; --done-dim: #a3a19b; --dur-shift: -24%;
@@ -59,8 +60,9 @@ __PAGE_FRAME_STYLE__
 :root { --amt: 7rem; --gap: 10px; --details: 0px; --bar-details: 0px; }
 .bar-wrap { position: relative; padding: 52px 0 54px; margin-top: 10px; margin-left: calc(var(--amt) + var(--gap)); margin-right: var(--bar-details); }
 .bar { display: flex; gap: 0; height: 44px; }
-.bar > div { height: 100%; border-radius: 2px; min-width: 0; transition: flex-basis 0.6s ease; position: relative; display: flex; align-items: center; justify-content: center; overflow: hidden; }
+.bar > div { height: 100%; border-radius: 2px; min-width: 0; transition: flex-basis var(--memory-motion); position: relative; display: flex; align-items: center; justify-content: center; overflow: hidden; }
 .lbl { flex: none; font-size: 0.85rem; font-weight: 700; font-variant-numeric: tabular-nums; padding: 1px 6px; border-radius: 5px; background: color-mix(in srgb, var(--card) 82%, transparent); color: var(--ink); white-space: nowrap; pointer-events: none; transition: opacity 0.2s ease; }
+.memory-first-paint .lbl { transition: none; }
 .lbl.hide { opacity: 0; }
 .lbl.tight { padding: 1px 2px; font-size: 0.75rem; }
 .legend-box { margin-top: 12px; }
@@ -175,7 +177,16 @@ __PAGE_FRAME_STYLE__
 .tip .group { margin-top: 6px; padding-top: 6px; border-top: 1px solid color-mix(in srgb, currentColor 22%, transparent); }
 .tip .sum { font-weight: 700; }
 .tip .long { grid-column: 1 / -1; padding-left: 0; text-align: left; white-space: normal; opacity: 0.7; }
-#tip > .tip:has(dd.folder) { min-width: min-content; grid-template-columns: fit-content(44%) minmax(min-content, 1fr); }
+/* nate, 12-01 (List 1086), bob 22:20: a step tooltip is as wide as its longest line.
+   The columns are the labels, the values and the title status. The title spans the label and value columns,
+   so a long title adds no width to the label column. The title and each label stay on one line. */
+#tip > .tip:is(:has(dd.folder), :has(dd.program-memory)) { min-width: min-content;
+  grid-template-columns: max-content minmax(min-content, 1fr) max-content; }
+#tip > .tip:is(:has(dd.folder), :has(dd.program-memory)) > dt { grid-column: 1; max-width: none; white-space: nowrap; overflow-wrap: normal; }
+#tip > .tip:is(:has(dd.folder), :has(dd.program-memory)) > dd { grid-column: 2 / -1; }
+#tip > .tip:is(:has(dd.folder), :has(dd.program-memory)) > dt.title { grid-column: 1 / 3; }
+#tip > .tip:is(:has(dd.folder), :has(dd.program-memory)) > dd.title { grid-column: 3; white-space: nowrap; }
+#tip > .tip:is(:has(dd.folder), :has(dd.program-memory)) > :is(.caption, .long, .program-memory) { grid-column: 1 / -1; }
 .tip dd.folder { white-space: normal; overflow-wrap: normal; }
 .tip dd.folder span { display: inline-block; white-space: pre; }
 @media (min-width: 900px) {
@@ -329,7 +340,7 @@ td small { color: var(--ink-3); }
 .gauge { grid-column: 1 / -1; padding-bottom: 22px; display: grid; grid-template-columns: subgrid; gap: var(--gap); align-items: center; font-size: 0.88rem; cursor: help; }
 .gauge > span { white-space: nowrap; }
 .gauge .gt { position: relative; height: 14px; background: var(--free); border-radius: 3px; }
-.gauge .gf { position: absolute; left: 0; top: 0; bottom: 0; border-radius: 3px; background: var(--room); transition: width 0.6s ease; }
+.gauge .gf { position: absolute; left: 0; top: 0; bottom: 0; border-radius: 3px; background: var(--room); transition: width var(--memory-motion); }
 .gauge .gf.warn { background: var(--floor); } .gauge .gf.hold { background: var(--cap); }
 .gauge .gl { position: absolute; top: -4px; bottom: -4px; border-left: 3px solid var(--cap); margin-left: -1px; }
 .gauge .amounts { position: absolute; top: 14px; width: 100%; }
@@ -534,7 +545,11 @@ body.queue-unavailable .card { display: none; }
 body.queue-unavailable [data-page-action^="builds-"] { display: none; }
 .track { position: relative; height: var(--track-height); margin-top: calc((var(--row-line) - var(--track-height)) / 2); cursor: help; overflow: hidden; }
 .track .bud { position: absolute; top: -5px; bottom: -5px; margin-left: -1px; border-left: 2px dashed var(--cap); pointer-events: none; }
-.track .b { position: absolute; top: 0; bottom: 0; border-radius: 3px; overflow: hidden; display: flex; z-index: 1; transition: left 0.6s ease, width 0.6s ease; }
+.track .b { position: absolute; top: 0; bottom: 0; border-radius: 3px; overflow: hidden; display: flex; z-index: 1; transition: left var(--memory-motion), width var(--memory-motion); }
+.memory-resizing :is(.bar > div, .track .b, .lbl, .gauge .gf) { transition: none; }
+@media (prefers-reduced-motion: reduce) {
+  .bar > div, .track .b, .lbl, .gauge .gf { transition: none; }
+}
 .progress-track { position: absolute; left: 0; top: calc(50% - 1px); height: 2px; background: color-mix(in srgb, var(--ink) 20%, transparent); z-index: 0; pointer-events: none; }
 .track .b.row-progress { top: calc(50% - 1px); bottom: auto; height: 2px; border-radius: 0; z-index: 2; pointer-events: none; }
 .row-progress, .sw.progress { box-shadow: 0 -1px 0 var(--card), 0 1px 0 var(--card); }
@@ -681,7 +696,7 @@ small .aws-point { cursor: help; }
 }
 </style>
 </head>
-<body>
+<body class="memory-first-paint">
 <svg width="0" height="0" style="position: absolute" aria-hidden="true">
   <!-- Tux design by Larry Ewing (lewing@isc.tamu.edu), drawn with The GIMP. -->
   <symbol id="machine-linux" viewBox="0 0 24 24">
@@ -902,7 +917,7 @@ function machineName(name) {
   return `<span class="machine" data-machine="${esc(name)}">${esc(name)}</span>`;
 }
 const MACHINE_ICONS = new Map([["natedev", {symbol: "linux"}], ["mac", {symbol: "apple"}],
-  ["mac-linux", {symbol: "linux", badgeSymbol: "apple"}], ["aws", {symbol: "cloud", badgeSymbol: "linux"}],
+  ["mac-linux", {symbol: "apple", badgeSymbol: "linux"}], ["aws", {symbol: "cloud", badgeSymbol: "linux"}],
   ["claude-aws", {symbol: "cloud", badgeSymbol: "linux"}],
   ["hana-aws", {symbol: "cloud", badge: "🌸"}], ["hana-gpu", {symbol: "cloud", badge: "⚡"}]]);
 // A known machine shows as its icon in its machine color, with its name as the accessible name.
@@ -2779,6 +2794,9 @@ function render(d) {
     throw new Error("The queue did not answer.");
   }
   const view = captureReportView();
+  const movesCap = !queueDrag && !reducedCapMotion.matches && !document.body.classList.contains("queue-unavailable")
+    && latest && hasCap(latest) && hasCap(d) && capEnd(latest) !== capEnd(d);
+  const before = beginCapUpdate(movesCap);
   refreshBuildStaffNames(d);
   for (const [theme, colors] of Object.entries(d.colors)) {
     document.documentElement.style.setProperty(`--remote-memory-${theme}`, colors.remote_memory);
@@ -2857,6 +2875,7 @@ function render(d) {
   renderOutsideQueue(d);
   placeOutsideKillDialog();
   restoreReportView(view);
+  if (before) moveCap(before);
 }
 
 const buildLimitIcons = __BUILD_LIMIT_ICONS__;
@@ -3480,6 +3499,7 @@ function showQueue(d) {
 }
 
 function showWalk(d) {
+  const before = beginCapUpdate();
   displayedQueue = d;
   const focusedMove = document.activeElement?.dataset.moveId;
   renderWalk({...d, queueControls:{
@@ -3488,7 +3508,7 @@ function showWalk(d) {
     highlighted:queueHighlight
   }});
   showKillResults();
-  fitLabels();
+  fitLabels(before);
   if (focusedMove) $("walk").querySelector(`.queue-grip[data-move-id="${CSS.escape(focusedMove)}"]`)?.focus({preventScroll:true});
 }
 
@@ -3837,7 +3857,8 @@ function killView(row, item, outside) {
   return {text: `Killed by you at ${status.time} · ${delivery}`, button: false, title: ""};
 }
 
-function showKillResults() {
+function showKillResults(refit = false) {
+  const before = beginCapUpdate();
   const visible = new Set();
   const rows = new Map(killInfo?.listed.map(reference => [reference, {offer: killInfo.offers[reference]}]));
   for (const status of killInfo?.results ?? []) {
@@ -3876,6 +3897,7 @@ function showKillResults() {
     return [details ? `${details.step} (pid ${details.pid}) · ${view.text}` : view.text];
   }).join("\n");
   if (strip && strip.textContent !== text) strip.textContent = text;
+  if (refit || before) fitLabels(before);
 }
 
 async function refreshKill() {
@@ -3902,8 +3924,7 @@ async function refreshKill() {
     if (request !== killRequest) return;
     killInfo = null;
   }
-  showKillResults();
-  fitLabels();
+  showKillResults(true);
 }
 
 function placeKillDialog(anchor) {
@@ -4078,7 +4099,7 @@ function renderWalk(d) {
     cells(stageText(r), labels, r.started_at ? ago(r.started_at, d.read_at) : r.state || "",
       r.pid, target, r.vcpus, `row:${r.key}`, "", doneText(r), r.tokens, r.kind === "mac-unavailable" ? "" : r.name, r.kill_ref,
       cpuShareText(r.cpu_share), runningRowLook(r, d.read_at));
-    return `<div class="wrow${r.kind === "cloud" ? " cloud-work" : ""}" data-tip="row:${r.key}" data-run="${r.key}">${rowLabel(labels)}` +
+    return `<div class="wrow${r.kind === "cloud" ? " cloud-work" : ""}" data-tip="row:${r.key}" data-run="${r.key}" data-motion-key="${r.run_key ?? r.key}">${rowLabel(labels)}` +
       (r.kind === "cloud" ? cloudStatus(r, `row:${r.key}`) : rowMemory(`row:${r.key}`)) + `</div>`;
   });
   const notices = $("bump-notices");
@@ -4230,7 +4251,7 @@ document.addEventListener('click', event => {
   const preview = document.createElement('template');
   preview.innerHTML = tipRowsHtml(clippedTip);
   hideTip();
-  const dialog = open({trigger: button, recipientName: 'builds', evidence, tipPreview: preview.content.firstElementChild});
+  const dialog = open({trigger: button, recipientPage: 'builds', evidence, tipPreview: preview.content.firstElementChild});
   dialog?.addEventListener('close', () => {
     if (!button.isConnected) document.querySelector(`tr[data-tip="${CSS.escape(key)}"] .row-add`)?.focus({preventScroll: true});
   }, {once: true});
@@ -4551,37 +4572,117 @@ function placeMemoryBars(d) {
 }
 
 const CAP_TEXT_GAP = 3;
-// The cap line stops at each line of chart text that it would cross, so no text sits on it.
-function cutCapLine() {
-  const line = $("walk").querySelector(".walk-bud");
-  if (!line) return;
-  const bounds = line.getBoundingClientRect();
-  const range = document.createRange();
+const reducedCapMotion = matchMedia("(prefers-reduced-motion: reduce)");
+let capMotion = null;
+
+function capMotionParts(readTracks = false) {
+  const walk = $("walk");
+  const parts = [
+    ["walk-cap", walk.querySelector(".walk-bud")], ["table", walk.querySelector(".walk-table")],
+    ["top-cap", $("cap-line")],
+  ];
+  for (const bar of walk.querySelectorAll(".track .b")) {
+    // The first class after b names the bar. The other classes show its state.
+    const row = bar.closest(".wrow")?.dataset;
+    const key = row?.motionKey ? `run:${row.motionKey}` : row?.tip ?? "room";
+    parts.push([`${key}/${bar.classList[1]}`, bar, bar.parentElement]);
+  }
+  const tracks = new Map();
+  return new Map(parts.filter(([, element]) => element && !element.hidden)
+    .map(([key, element, track]) => {
+      if (readTracks && track && !tracks.has(track)) tracks.set(track, track.getBoundingClientRect());
+      return [key, {element, bounds:element.getBoundingClientRect(), track:tracks.get(track)}];
+    }));
+}
+
+function clearCapMotion(motion) {
+  capMotion = null;
+  motion.restoreLine?.();
+}
+
+function stopCapMotion() {
+  if (!capMotion) return;
+  const motion = capMotion;
+  clearCapMotion(motion);
+  for (const animation of motion.animations) animation.cancel();
+}
+
+function beginCapUpdate(movesCap = false) {
+  if (!capMotion && !movesCap) return null;
+  const before = reducedCapMotion.matches ? null : capMotionParts();
+  stopCapMotion();
+  return before;
+}
+
+function moveCap(before) {
+  const after = capMotionParts(true);
+  const [seconds, easing] = getComputedStyle(document.documentElement).getPropertyValue("--memory-motion").trim().split(/\s+/);
+  const timing = {duration:parseFloat(seconds) * 1000, easing};
+  const motion = {animations:[], restoreLine:null};
+  for (const [key, {element, bounds, track}] of after) {
+    const old = before.get(key)?.bounds;
+    if (!old) continue;
+    const startLeft = track ? Math.max(track.left, Math.min(track.right, old.left)) : old.left;
+    const startWidth = track ? Math.max(0, Math.min(track.right, old.right) - startLeft) : old.width;
+    if (track && startWidth === 0) continue;
+    const offset = startLeft - bounds.left;
+    if (Math.abs(offset) < 1 && (!track || Math.abs(startWidth - bounds.width) < 1)) continue;
+    const frames = track
+      ? [{left:`${parseFloat(element.style.left) + offset}px`, width:`${startWidth}px`},
+         {left:element.style.left, width:element.style.width}]
+      : [{transform:`translateX(${offset}px)`}, {transform:"translateX(0)"}];
+    if (key === "walk-cap") {
+      const finalParts = element.innerHTML;
+      motion.restoreLine = () => { element.innerHTML = finalParts; };
+      cutCapLine(element, bounds, offset);
+    }
+    motion.animations.push(element.animate(frames, timing));
+  }
+  if (!motion.animations.length) return;
+  capMotion = motion;
+  Promise.all(motion.animations.map(animation => animation.finished)).then(() => {
+    if (capMotion === motion) clearCapMotion(motion);
+  }, () => {});
+}
+
+// Cut gaps for the text that the line crosses between its start and end.
+function cutCapLine(line, bounds, offset = 0) {
+  const left = bounds.left + Math.min(0, offset);
+  const right = bounds.right + Math.max(0, offset);
   const gaps = [];
+  const range = document.createRange();
   const walker = document.createTreeWalker(line.parentElement, NodeFilter.SHOW_TEXT);
   for (let node = walker.nextNode(); node; node = walker.nextNode()) {
     if (!node.textContent.trim()) continue;
     range.selectNodeContents(node);
     // Text past the edge of a clipped box, such as a name that ends in an ellipsis, does not show.
-    let right = Infinity;
+    let visibleLeft = -Infinity, visibleRight = Infinity;
     for (let box = node.parentElement; box !== line.parentElement; box = box.parentElement) {
-      if (getComputedStyle(box).overflowX !== "visible") right = Math.min(right, box.getBoundingClientRect().right);
+      if (getComputedStyle(box).overflowX === "visible") continue;
+      const clip = box.getBoundingClientRect();
+      visibleLeft = Math.max(visibleLeft, clip.left);
+      visibleRight = Math.min(visibleRight, clip.right);
     }
     for (const rect of range.getClientRects()) {
-      if (rect.width && rect.left < bounds.right + CAP_TEXT_GAP && Math.min(rect.right, right) > bounds.left - CAP_TEXT_GAP &&
+      const textLeft = Math.max(rect.left, visibleLeft), textRight = Math.min(rect.right, visibleRight);
+      if (textLeft < textRight && textLeft < right + CAP_TEXT_GAP && textRight > left - CAP_TEXT_GAP &&
         rect.top < bounds.bottom && rect.bottom > bounds.top) {
         gaps.push([rect.top - bounds.top - CAP_TEXT_GAP, rect.bottom - bounds.top + CAP_TEXT_GAP]);
       }
     }
   }
-  gaps.sort((a, b) => a[0] - b[0]);
+  drawCapLine(line, bounds.height, gaps);
+}
+
+function drawCapLine(line, height, gaps) {
   const parts = [];
   let end = 0;
-  for (const [top, bottom] of gaps) {
+  for (const [top, bottom] of gaps.sort((a, b) => a[0] - b[0])) {
+    if (top >= height) break;
     if (top > end) parts.push([end, top]);
     end = Math.max(end, bottom);
   }
-  if (end < bounds.height) parts.push([end, bounds.height]);
+  if (end < height) parts.push([end, height]);
   line.innerHTML = parts.map(([top, bottom]) => `<span class="cap-part" style="top:${top}px;height:${bottom - top}px"></span>`).join("");
 }
 
@@ -4605,11 +4706,12 @@ function fitWaitNotes() {
   notes.forEach((note, index) => note.style.setProperty("--note-room", rooms[index]));
 }
 
-function fitLabels() {
+function fitLabels(before = beginCapUpdate()) {
   fitWalkDetails();
   if (latest) placeMemoryBars(latest);
   fitWaitNotes();
-  cutCapLine();
+  const line = $("walk").querySelector(".walk-bud");
+  if (line) cutCapLine(line, line.getBoundingClientRect());
   fitAxisLabels();
   // A narrow bracket shows two lines when no bracket is under it, then the amount alone, then nothing.
   for (const label of document.querySelectorAll("#barwrap .brace-label")) {
@@ -4632,8 +4734,24 @@ function fitLabels() {
     if (label.offsetWidth + 8 > part.clientWidth) label.classList.add("outside");
   }
   placeOutsideKillDialog();
+  if (before) moveCap(before);
 }
-window.addEventListener("resize", fitLabels);
+function settleCapLayout() {
+  stopCapMotion();
+  const body = document.body;
+  body.classList.add("memory-resizing");
+  try {
+    fitLabels();
+  } finally {
+    // Apply the final styles before enabling transitions.
+    void body.offsetWidth;
+    body.classList.remove("memory-resizing");
+  }
+}
+window.addEventListener("resize", settleCapLayout);
+reducedCapMotion.addEventListener("change", () => {
+  if (reducedCapMotion.matches && capMotion) settleCapLayout();
+});
 
 function esc(s) {
   return String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
@@ -4670,7 +4788,16 @@ async function tick(supersede=false,current=()=>true) {
   const d = await r.json();
   if (!current() || paused) return;
   if (!d.ok || d.error) throw new Error(d.error || "The queue did not answer.");
-  render(d);
+  try {
+    render(d);
+  } finally {
+    const body = document.body;
+    if (body?.classList.contains("memory-first-paint")) {
+      // Apply the first label styles before enabling transitions.
+      void body.offsetWidth;
+      body.classList.remove("memory-first-paint");
+    }
+  }
   if (performance.now() >= nextKillRead && (!killRead || d.walk.some(row => row.kill_ref) || d.outside_queue?.some(row => row.kill_ref)
       || killInfo?.results.length || killItems.size)) void refreshKill();
   if (d.report_version !== reportVersion) await loadReport(d.report_version,current);

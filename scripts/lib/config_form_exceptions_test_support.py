@@ -240,6 +240,10 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
         "Read the last line of a month file from a fixed tail.",
     ),
     InternalLiteral(
+        "scripts/lib/python_startup/sitecustomize.py", "_DIRECT_TEST_MAX_CASES",
+        "A direct test run outside the queue runs one test function (List 286).",
+    ),
+    InternalLiteral(
         "scripts/lib/python_startup/sitecustomize.py", "_GATE_ANCESTOR_LIMIT",
         "Bound the gate ancestor scan during Python startup.",
     ),
@@ -276,6 +280,10 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
         "Copy command output in fixed chunks.",
     ),
     InternalLiteral(
+        "scripts/production/merge_checkpoint.py", "BATCH_RESUME_MAX_BYTES",
+        "Bound the bytes read from a saved batch record while the origin ledger is locked.",
+    ),
+    InternalLiteral(
         "scripts/review_links/new_item_dialog.py", "MAX_REQUEST_ID_LENGTH",
         "Bound the request ID that identifies a submission.",
     ),
@@ -306,6 +314,10 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
     InternalLiteral(
         "scripts/usage/context_economy_cache.py", "ANCHOR_BYTES",
         "Use a fixed sample to verify the cached scan position.",
+    ),
+    InternalLiteral(
+        "scripts/whoami/run_out.py", "ESTIMATE_STEP_LIMIT",
+        "Keep the one-decimal estimate one display step under the next whole reading.",
     ),
 )
 

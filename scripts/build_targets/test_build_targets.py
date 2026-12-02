@@ -1039,6 +1039,43 @@ class StepKindEligibilityTests(IsolatedBuildTargetTest):
                         self.assertEqual(mac.eligibility,
                                          placement.AllowedHost() if allowed else placement.FixedExclusion("linux_only"))
 
+    def test_constraints_list_the_mac_targets_that_need_a_natedev_followup(self) -> None:
+        _ = write_config_fixture(self.settings, "offload=on\nlinux_only.cargo-liner=cargo-tonnage\n", template="mac_test")
+        _ = (self.root / "Cargo.toml").write_text('[workspace]\nmembers=["crates/*"]\n')
+        _ = (self.root / "crates/excluded/Cargo.toml").write_text('[package]\nname="cargo-tonnage"\nversion="0.1.0"\n')
+        mirror = fixture_mac_mirror(self.root, "cargo-liner", "https://fixture.invalid/cargo-liner")
+        destination = self.root / "natedev-followup"
+        for kind, package, wants_followup, flags in (
+            ("check", "cargo-tonnage", True, ()), ("lint", "cargo-tonnage", True, ()),
+            ("doc", "cargo-tonnage", False, ()), ("test", "cargo-tonnage", False, ()),
+            ("check", "portable", False, ()), ("lint", "", True, ()),
+            ("check", "cargo-tonnage", False, ("--target", "mac")),
+            ("check", "cargo-tonnage", False, ("--local", "fixture")),
+        ):
+            with self.subTest(kind=kind, package=package, flags=flags):
+                output = io.StringIO()
+                with (mock.patch.object(claim_state, "mac_repository_identity", return_value=mirror),
+                      mock.patch.object(sys, "argv", ["build_targets.py", "constraints", "--repo-root", str(self.root),
+                                                     "--kind", kind, "--package", package,
+                                                     "--natedev-followup-file", str(destination), *flags]),
+                      redirect_stdout(output)):
+                    self.assertEqual(build_targets.main(), 0)
+                self.assertEqual(destination.read_text(), "mac\n" if wants_followup else "")
+                if wants_followup:
+                    self.assertEqual(output.getvalue().splitlines()[0], "any_target")
+                    self.assertIn("mac\teligible\t", output.getvalue())
+
+    def test_linux_only_final_has_no_natedev_followup_target(self) -> None:
+        destination = self.root / "natedev-followup"
+        output = io.StringIO()
+        with (mock.patch.object(sys, "argv", ["build_targets.py", "constraints", "--repo-root", str(self.root),
+                                              "--kind", "final", "--package", "linux-part",
+                                              "--natedev-followup-file", str(destination)]),
+              redirect_stdout(output)):
+            self.assertEqual(build_targets.main(), 0)
+        self.assertEqual(destination.read_text(), "")
+        self.assertEqual(output.getvalue().splitlines()[0], "natedev_only full gate runs on natedev")
+
     def test_mac_run_bypasses_repository_policy_without_cargo_manifest(self) -> None:
         repo = self.root / "repositories" / ".claude"
         repo.mkdir(parents=True)

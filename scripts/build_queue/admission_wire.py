@@ -200,6 +200,8 @@ class Identity:
     job: StepJob | GateJobNotRecorded = GATE_JOB_NOT_RECORDED
     what: str = field(default="", kw_only=True)
     gate_targets: placement.GateTargets | None = field(default=None, kw_only=True)
+    # The waiting runs of the unit that this new run replaces; it takes the earliest of their places (List 590).
+    replaces: tuple[RunIdentity, ...] = field(default=(), kw_only=True)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -414,6 +416,22 @@ class KeptPlaceEndRequest(CallerCode):
 
 
 @dataclass(frozen=True)
+class ServiceReloadRequest(CallerCode):
+    """A producer or a showrunner reloads the service in place; the service records who and why (List 1066)."""
+    request_id: str
+    session: str
+    words: str
+
+
+@dataclass(frozen=True)
+class RunWithdrawRequest(CallerCode):
+    """A unit removes one of its own waiting runs from the line (List 590)."""
+    request_id: str
+    run: RunIdentity
+    unit: str
+
+
+@dataclass(frozen=True)
 class QueueMoved:
     row_id: str
     line: records.QueueMoveLine
@@ -535,6 +553,8 @@ class Refused:
 
 PLACEMENT_REQUEST_MISSING_REASON = "placement request is missing"
 REPLACED_REASON = "a newer run of this unit took its place"
+# A withdrawn run records itself as the run that took its place, so this reason needs no saved field (List 590).
+WITHDRAWN_REASON = "its unit withdrew this waiting run"
 # A refusal under the List 845 rule starts with this text; the client prints it as a rule, not an outage.
 NAMED_MACHINES_RULE = "List 845: a named machine needs a showrunner."
 
@@ -716,6 +736,8 @@ class ExecutionReport(CallerCode):
     evidence: execution_identity.ExecutionEvidence
     outcome: placement.AttemptOutcome = field(default_factory=lambda: placement.AttemptOutcomeUnavailable("not supplied"))
     path: placement.DispatchPathState = field(default_factory=lambda: placement.DispatchPathPending("not confirmed"))
+    # True when the request or the tested tree is at fault, so the run ends. The name is kept for old trees.
+    aws_run_word_refused: bool = False
 
 
 @dataclass(frozen=True)
@@ -789,7 +811,8 @@ class DispatchStatus:
 Request = (VerifyRunSlotRequest | ServiceEstimateRequest | AdmitRequest | LaunchRequest
            | ReleaseRequest | WidthRequest | ParentGateTargets | ViewRequest
            | BuildHistoryRequest | ExplainRequest | MineRequest | PrioritySetRequest | PriorityClearRequest
-           | QueueMoveRequest | QueueUndoRequest | KeptPlaceEndRequest | TokenWaitRequest
+           | QueueMoveRequest | QueueUndoRequest | KeptPlaceEndRequest | ServiceReloadRequest | RunWithdrawRequest
+           | TokenWaitRequest
            | PlacementRequest | PlacementStatusRequest | ClaimFailure | ConsumePermission | ExecutionReport
            | SettlementRequest | PrerequisiteReport | CancelPlacement)
 
@@ -806,6 +829,7 @@ _REQUESTS: dict[str, type] = {
     "width": WidthRequest, "parent_gate_targets": ParentGateTargets, "view": ViewRequest, "explain": ExplainRequest,
     "build_history": BuildHistoryRequest, "mine": MineRequest,
     "queue_move": QueueMoveRequest, "queue_undo": QueueUndoRequest, "kept_place_end": KeptPlaceEndRequest,
+    "service_reload": ServiceReloadRequest, "run_withdraw": RunWithdrawRequest,
     "priority_set": PrioritySetRequest, "priority_clear": PriorityClearRequest, "token_wait": TokenWaitRequest,
     "placement": PlacementRequest, "placement_status": PlacementStatusRequest, "claim_failure": ClaimFailure,
     "consume_permission": ConsumePermission, "execution_report": ExecutionReport, "settlement": SettlementRequest,

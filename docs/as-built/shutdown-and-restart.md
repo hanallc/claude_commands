@@ -276,7 +276,11 @@ If the arguments stay unreadable after that period, the next scan reports unknow
 The notes timer delegates account moves to this detached batch before any stop.
 The refusal part and the quota part both do this, so a part time limit never ends a move.
 A move stops each session at once, even during a build step, a queued run, a verify call, or a Bash tool shell.
-The resumed session must do its interrupted work again.
+The stop ends each command in the session's Bash tool shells.
+A `copies.py run` or `verify.sh` call that a staff session types detaches first (List 1079).
+`detached_runs.py` runs it outside the session, so it keeps running and keeps its queue place.
+Its result reaches the resumed session as a message.
+The resumed session must do its other interrupted work again.
 A later group account selection applies to the next stop attempt.
 The batch writes its output to its move log.
 The supervisor needs a restart request; an exited child alone does not cause a restart.
@@ -425,6 +429,10 @@ An early exit or failed resume uses the existing showrunner failure report.
 Retirement, checkout moves, running-session attach, and nix-shell healing use this API.
 Retirement reads process facts on the worktree host.
 Active retirement saves the pane address and terminal ID in a cleanup journal before it removes the staff rows.
+Before active unit retirement removes the staff rows, it moves the unit's List items in every state to its showrunner.
+The move keeps each item in its List and adds one `agents retire` log entry.
+Retirement also moves the unit's change-review rows to its showrunner before staff removal.
+It changes the Producer cell in both review tables and makes both moves on natedev.
 A retry uses the journal to finish checkout and pane cleanup.
 Cleanup excludes the proved idle shell from the process check.
 It closes the idle pane as the last step on the pane's machine.
@@ -478,8 +486,8 @@ Cleanup clears the receipt after it removes the restart entries and update timer
 Retry with the showrunner's staff ID to continue cleanup on its session host.
 The command keeps the production document, merge branch, and conversation files.
 
-Unit rename closes the unit's own pane after its ownership checks.
-A pane already gone counts as closed.
+Unit rename retains the director pane and the worker panes.
+Copies with a saved snapshot retain their build queue place and finish in their copy.
 Checkout moves stop before moving files and resume afterward.
 The checkout coordinator excludes only its own pid from cwd holders.
 Other holders still refuse.
@@ -1156,6 +1164,8 @@ The record saves the command's process group.
 The supervisor uses default TERM, INT, and HUP dispositions.
 It installs no signal handler.
 `detached_runs.py stop` checks the supervisor and the command identity before it signals the command group.
+`stop` takes the record path or a bare run id. It finds a bare id in the `detached_runs` folder of each open run in the staff file.
+When no record matches, it names each folder it searched.
 The supervisor stays alive to record the exit status and deliver the result.
 A worker that stops its own run keeps its pass active.
 A stop from another caller can end the pass and notify the director.

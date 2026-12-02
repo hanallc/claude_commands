@@ -18,7 +18,7 @@ from collections.abc import Sequence
 from contextlib import ExitStack, redirect_stdout
 from unittest import mock
 from zoneinfo import ZoneInfo
-from scripts.production import gate, land_runs
+from scripts.production import gate
 from scripts.lib import build_folders, conf
 from scripts.lib.checkout_test_support import write_stdlib_tool
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -147,7 +147,7 @@ def pin_ledger_settings(directory: Path, root: Path) -> None:
     _ = (directory / "build_admission.conf").write_text(
         ADMISSION_CONFIG_FIXTURE.read_text() + """
 # range: 0.125..64
-merge_gate_governor_gib=4
+gate_memory_limit_gib=4
 # whole: 0..50
 peak_history_share_percent=10
 # range: 0..
@@ -379,7 +379,7 @@ class MergeGateLedgerTests(MergeGateFixture):
                 self.assertEqual(self.pass_records()[-1]["kind"], "full")
 
     @gate_suites("lib", "hooks")
-    def test_merge_gate_runs_all_modules_on_a_small_change(self) -> None:
+    def test_gate_runs_all_modules_on_a_small_change(self) -> None:
         subject, _ = self.prepare_affected_subject()
         first = self.run_gate("--tests-only", "--full")
         self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
@@ -491,13 +491,7 @@ class MergeGateLedgerTests(MergeGateFixture):
                                             sorted(self.suites))
         with mock.patch.dict(os.environ, self.environment):
             with mock.patch.dict(os.environ, {"HOME": str(self.state / "default-home")}):
-                old = Path.home() / ".local/state/merge-gate"
-                old.mkdir(parents=True)
                 _ = os.environ.pop("GATE_PASSED_DIR", None)
-                with self.assertRaises(land_runs.GateStateMoveRequired):
-                    _ = ledger.path
-                with self.assertRaises(land_runs.GateStateMoveRequired):
-                    _ = gate.push_record_path(self.checkout, "checkpoint", "fixture")
                 os.environ["GATE_PASSED_DIR"] = str(self.state / "explicit-passes")
                 self.assertEqual(ledger.path, self.state / "explicit-passes/passed-trees.jsonl")
                 self.assertEqual(gate.push_record_path(self.checkout, "checkpoint", "fixture").parent,

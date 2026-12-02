@@ -52,15 +52,15 @@ from scripts.production.staff_test_support import fixture_member
 from scripts.production import change_review, change_routing, footer_counts, investigation, investigation_items, next_item, proposal_issue, record_store, staff, the_list, update_registration
 from scripts.review_links import answer_sources, change_browser, change_page, console, for_you, page_frame, record_table, review_items, review_page
 from scripts.review_links import image_store, page_version, question_path, question_record, reply_proofs, review_link
-from scripts.review_links import decision_items, list_page, send_hold, staff_names, test_change_page
-from scripts.review_links import efficiency_reviews, new_item_dialog, reply_tokens, review_actions, review_events, review_later, review_submissions
+from scripts.review_links import decision_items, list_page, send_hold, test_change_page
+from scripts.review_links import efficiency_reviews, new_item_dialog, reply_tokens, review_actions, review_events, review_later, review_save_bug, review_submissions
 from scripts.review_links.browser_test_support import (
     FIREFOX_TEST_PREFS, UNDO_ACTION_SCRIPT, assert_status_states, firefox_probe_results, newer_script_reload_results,
     shared_firefox,
 )
 from scripts.review_links.test_record_table import save_notice_failures
 from scripts.review_links.test_review_submissions import PNG
-from scripts.statusline import counts_row, rebuild_row
+from scripts.statusline import counts_row
 
 
 def unpack_index(payload: str) -> list[review_page.ReviewIndexEntry]:
@@ -2161,6 +2161,17 @@ function installCardTransport(view){
                 details = snapshot.body(key).decode()
                 self.assertIn(f'Owner: {owner_html} · Source: {unit_html}</p>', details)
 
+    def test_each_worker_build_writes_one_report_line_with_its_count_seconds_and_cause(self) -> None:
+        lines: list[str] = []
+        cache = review_page.ReviewSnapshotCache(self.root, report=lines.append)
+        self.addCleanup(cache.close)
+        _ = cache.get()
+        built = len(lines)
+        cache.invalidate()
+        cache.synchronize()
+        self.assertEqual(len(lines), built + 1)
+        self.assertRegex(lines[built], rf'^Review build {built + 1}: \d+\.\d\d s, CPU \d+\.\d\d s \(asked\)$')
+
     def test_send_rejects_a_snapshot_built_before_publication(self) -> None:
         owner = self.ready_submission_recipient()
         cache = review_page.ReviewSnapshotCache(self.root)
@@ -3016,6 +3027,229 @@ function installCardTransport(view){
         self.assertEqual(review_page.source_stamp(doc), doc_stamp)
         self.assertIn(current, cache.get().records)
         self.assertIn(key, cache.get().records)
+
+    def prepare_list_handoff(self, *changes: str) -> staff.StaffId:
+        keeper = fixture_member('producer', name='morty').id
+        seed = the_list.add(keeper, 'Keep the existing List open', owner=self.fixture.unit.id,
+                            source='test', changes={})
+        with patch.object(change_review, '_commit'):
+            for change in changes:
+                change_review.record_review_log(self.fixture.review_list, change, f'moved to List item {seed.number + 1}',
+                                                self.fixture.production)
+        return keeper
+
+    def file_list_handoff(self, keeper: staff.StaffId) -> Path:
+        report = the_list.ListReport(the_list.ReportKind.CHANGE, 'page-owner/C1', 'Check the moved change.')
+        saved = the_list.file_report(keeper, report, 'Check the moved change', owner=self.fixture.unit.id,
+                                     producer=keeper, unit='', source='test')
+        return the_list.folder(keeper) / f'L{saved.number}.md'
+
+    def test_snapshot_worker_updates_review_for_new_changed_and_removed_list_handoffs(self) -> None:
+        keeper = self.prepare_list_handoff('C1', 'C2')
+        reported = threading.Event()
+        reports: list[str] = []
+
+        def report(line: str) -> None:
+            reports.append(line)
+            reported.set()
+
+        cache = review_page.ReviewSnapshotCache(self.root, start_worker=False, interval=0.02, report=report)
+        self.addCleanup(cache.close)
+        build = review_page.build_snapshot
+        previous = cache.get()
+        self.assertIn('page-owner/C1', {entry['key'] for entry in previous.entries})
+        cache.start()
+        path = the_list.folder(keeper) / 'L2.md'
+
+        def change_handoff() -> None:
+            atomic_file.write_bytes_atomic(path, path.read_bytes().replace(b'page-owner/C1', b'page-owner/C2'))
+
+        updates = (('new', lambda: self.file_list_handoff(keeper), {'page-owner/C2', 'page-owner/C3'}),
+                   ('changed', change_handoff, {'page-owner/C1', 'page-owner/C3'}),
+                   ('removed', path.unlink, {'page-owner/C1', 'page-owner/C2', 'page-owner/C3'}))
+        with patch.object(review_page, 'build_snapshot', wraps=build) as full:
+            for operation, write, visible in updates:
+                with self.subTest(operation=operation):
+                    reported.clear()
+                    _ = write()
+                    stamp = review_page.source_stamp(path)
+                    deadline = time.monotonic() + TEST_HANG_GUARD_SECS
+                    # A report can describe an earlier write.
+                    while True:
+                        remaining = deadline - time.monotonic()
+                        self.assertTrue(remaining > 0 and reported.wait(remaining),
+                                        f'The worker did not publish the {operation} List handoff.')
+                        reported.clear()
+                        cache.synchronize()
+                        current = cache.get()
+                        full.assert_not_called()
+                        if current.source_stamps.get(path) == stamp:
+                            break
+                    self.assertIn('(list handoffs:', reports[-1])
+                    expected = build(self.root)
+                    self.assertEqual(current.version, expected.version)
+                    self.assertNotEqual(current.version, previous.version)
+                    self.assertEqual(current.records, expected.records)
+                    self.assertEqual(current.entries, expected.entries)
+                    self.assertIs(current.assets, previous.assets)
+                    self.assertEqual(current.assets, expected.assets)
+                    self.assertIs(current.records['page-owner/C3'], previous.records['page-owner/C3'])
+                    self.assertEqual({entry['key'] for entry in current.entries}, visible)
+                    self.assertEqual(json.loads(current.index_response())['index'],
+                                     json.loads(expected.index_response())['index'])
+                    previous = current
+
+    def test_snapshot_worker_rebuilds_after_a_mixed_or_failed_list_read(self) -> None:
+        keeper = self.prepare_list_handoff('C1')
+        reported = threading.Event()
+        cache = review_page.ReviewSnapshotCache(self.root, start_worker=False, interval=0.02,
+                                                report=lambda _line: reported.set())
+        self.addCleanup(cache.close)
+        path = self.file_list_handoff(keeper)
+        key = self.question('A second source changed?')
+        with (patch.object(review_page, 'build_snapshot', wraps=review_page.build_snapshot) as full,
+              patch.object(review_page, 'refresh_list_handoffs', side_effect=OSError('Fixture handoff read failed.')) as cheap):
+            cache.start()
+            self.assertTrue(reported.wait(TEST_HANG_GUARD_SECS))
+            cache.synchronize()
+            cheap.assert_not_called()
+            full.assert_called_once_with(self.root)
+            self.assertIn(key, cache.get().records)
+            self.assertNotIn('page-owner/C1', {entry['key'] for entry in cache.get().entries})
+
+            full.reset_mock()
+            reported.clear()
+            path.unlink()
+            self.assertTrue(reported.wait(TEST_HANG_GUARD_SECS))
+            cache.synchronize()
+            cheap.assert_called()
+            full.assert_called()
+            self.assertIn('page-owner/C1', {entry['key'] for entry in cache.get().entries})
+
+    def assert_list_scan_failure_rebuilds_snapshot(self, *, unreadable_folder: bool) -> None:
+        keeper = self.prepare_list_handoff('C1')
+        path = self.file_list_handoff(keeper)
+        unknown_folder = the_list.folder(staff.StaffId('unindexed-list-keeper'))
+        unknown_folder.mkdir(parents=True)
+        reported = threading.Event()
+        cache = review_page.ReviewSnapshotCache(self.root, start_worker=False, interval=0.02,
+                                                report=lambda _line: reported.set())
+        self.addCleanup(cache.close)
+        previous = cache.get()
+        self.assertEqual(previous.notices, ())
+        self.assertNotIn('page-owner/C1', {entry['key'] for entry in previous.entries})
+        index = the_list.handoff_index_path()
+        good_index = index.read_bytes()
+        stamps = index.with_suffix('.stamps')
+        good_stamps = stamps.read_bytes()
+        iterdir = Path.iterdir
+
+        def read_folder(folder: Path) -> Iterator[Path]:
+            if folder == unknown_folder or (unreadable_folder and folder == path.parent):
+                raise PermissionError('The fixture List folder is unreadable.')
+            return iterdir(folder)
+
+        if unreadable_folder:
+            (path.parent / 'changed').touch()
+        else:
+            atomic_file.write_bytes_atomic(path, b'This List record has no frontmatter.')
+        failed = path.parent if unreadable_folder else path
+        with (patch.object(Path, 'iterdir', autospec=True, side_effect=read_folder),
+              patch.object(review_save_bug, 'file_source_failure') as file_bug,
+              patch.object(review_page, 'build_snapshot', wraps=review_page.build_snapshot) as full,
+              self.assertLogs(review_page.__name__, level='WARNING') as log):
+            cache.start()
+            self.assertTrue(reported.wait(TEST_HANG_GUARD_SECS))
+            cache.synchronize()
+            cache.close()
+            full.assert_called_once_with(self.root)
+        current = cache.get()
+        self.assertIn(f'Could not load {failed}.', current.notices)
+        self.assertIn(f'Could not load {unknown_folder}.', current.notices)
+        self.assertIn('page-owner/C2', current.records)
+        file_bug.assert_called_once()
+        self.assertEqual(file_bug.call_args.args[0], str(failed))
+        self.assertEqual(index.read_bytes(), good_index)
+        self.assertEqual(stamps.read_bytes(), good_stamps)
+        line, = log.output
+        self.assertIn('Review List handoff update (', line)
+        self.assertIn('A List handoff source could not be read.', line)
+
+    def test_snapshot_worker_reports_an_unreadable_list_folder_after_index_rebuild(self) -> None:
+        self.assert_list_scan_failure_rebuilds_snapshot(unreadable_folder=True)
+
+    def test_snapshot_worker_reports_an_unreadable_list_row_after_index_rebuild(self) -> None:
+        self.assert_list_scan_failure_rebuilds_snapshot(unreadable_folder=False)
+
+    def test_snapshot_reports_an_unreadable_list_row_without_a_saved_index(self) -> None:
+        keeper = fixture_member("producer", name="morty").id
+        native = investigation.file(self.fixture.unit.id, "Check the menu", "The last entry clips.",
+                                    waiting_why="The owner checks the menu.", kind=investigation.InvestigationKind.BUG)
+        path = the_list.folder(keeper) / "L9.md"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _ = path.write_text("Invalid row.")
+        self.assertFalse(the_list.handoff_index_path().exists())
+
+        with self.assertLogs(review_items.__name__, level="WARNING") as log:
+            snapshot = review_page.build_snapshot(self.root)
+        self.assertIn(f"Could not load {path}.", snapshot.notices)
+        self.assertIs(snapshot.list_handoffs, review_page.NoSnapshotListHandoffs.UNAVAILABLE)
+        self.assertIn(review_items.investigation_record_key(native), snapshot.records)
+        self.assertEqual(investigation.records(keeper), [])
+        line, = log.output
+        self.assertIn(f"Could not load {path}:", line)
+
+    def test_snapshot_worker_keeps_the_snapshot_when_moved_sources_read_the_same(self) -> None:
+        doc = self.fixture.production
+        self.enterContext(patch.dict(os.environ, fixture_git_environment(doc.parent), clear=True))
+
+        def git(*arguments: str) -> str:
+            return subprocess.run(['git', '-C', str(doc.parent), '-c', 'user.name=Fixture',
+                                   '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false', *arguments],
+                                  check=True, capture_output=True, text=True,
+                                  timeout=TEST_HANG_GUARD_SECS).stdout.strip()
+
+        _ = git('add', doc.name)
+        _ = git('commit', '-m', 'Set the current proposals folder.')
+        cache = review_page.ReviewSnapshotCache(self.root, interval=0.02)
+        self.addCleanup(cache.close)
+        before = cache.get()
+        folder = doc.parent
+        self.assertIn(folder, before.source_checks.entries)
+        builds = Mock(wraps=review_page.build_snapshot)
+
+        def changes_seen(paths: Sequence[Path]) -> None:
+            deadline = time.monotonic() + TEST_HANG_GUARD_SECS
+            while any(cache.get().source_stamps[path] != review_page.source_stamp(path) for path in paths):
+                self.assertLess(time.monotonic(), deadline, 'The worker did not take the new stamps.')
+                time.sleep(0.02)
+            cache.synchronize()
+
+        with patch.object(review_page, 'build_snapshot', builds):
+            # A file made and removed leaves the folder entries the same.
+            temporary = folder / 'probe.tmp'
+            _ = temporary.write_text('{}\n')
+            temporary.unlink()
+            changes_seen([folder])
+            # A new ref and a commit that does not change the document leave its history the same.
+            heads = doc.parent / '.git/refs/heads'
+            _ = git('branch', 'side')
+            _ = git('switch', 'side')
+            _ = git('commit', '--allow-empty', '-m', 'Change no file.')
+            _ = git('switch', 'main')
+            changes_seen([heads, doc.parent / '.git/HEAD'])
+            builds.assert_not_called()
+            self.assertEqual(cache.get().version, before.version)
+            # A commit that changes the document needs a new snapshot.
+            _ = git('switch', 'side')
+            _ = doc.write_text(doc.read_text() + '\n')
+            _ = git('commit', '-am', 'Change the document.')
+            _ = git('switch', 'main')
+            deadline = time.monotonic() + TEST_HANG_GUARD_SECS
+            while not builds.called:
+                self.assertLess(time.monotonic(), deadline, 'A history change did not rebuild the snapshot.')
+                time.sleep(0.02)
+            cache.synchronize()
 
     def test_snapshot_worker_keeps_the_last_snapshot_after_an_unexpected_error(self) -> None:
         cache = review_page.ReviewSnapshotCache(self.root, interval=0.02)
@@ -5849,7 +6083,7 @@ return (Math.max(ink, fill) + 0.05) / (Math.min(ink, fill) + 0.05);
         ):
             with (self.subTest(case=case),
                   staff.supplied_snapshot(staff.StaffSnapshot((*members.all_rows, same_name, service_name))),
-                  patch.object(for_you, 'read', return_value=for_you.ForYouSnapshot((), ()))):
+                  patch.object(for_you, 'read', return_value=for_you.ForYouSnapshot((), (), members=staff.snapshot()))):
                 page, initial = self.browser_snapshot([
                     replace(action_item, owner=staff.StaffId(selected), source_unit=staff.StaffId(selected))])
                 _, fresh = self.browser_snapshot([
@@ -5867,7 +6101,7 @@ return (Math.max(ink, fill) + 0.05) / (Math.min(ink, fill) + 0.05);
         manual = replace(automatic, key=f'action/{uuid4()}', completion='manual')
         rebuild = replace(automatic, key='rebuild/natedev', kind='rebuild')
         done_button = b'<button data-send-receiver="" name="outcome" value="done"'
-        with patch.object(for_you, 'read', return_value=for_you.ForYouSnapshot((automatic, manual, rebuild), ())):
+        with patch.object(for_you, 'read', return_value=for_you.ForYouSnapshot((automatic, manual, rebuild), (), members=staff.snapshot())):
             snapshot = review_page.build_snapshot(self.root)
             markup = snapshot.body(automatic.key)
             self.assertIn(b'<dt>Completion</dt><dd>Automatic</dd>', markup)
@@ -5893,7 +6127,7 @@ return (Math.max(ink, fill) + 0.05) / (Math.min(ink, fill) + 0.05);
         withdrawn = replace(opened, key=f'action/{uuid4()}', title='Withdrawn action', status='withdrawn')
         rebuild = replace(opened, key='rebuild/natedev', kind='rebuild', title='Rebuild natedev', completion='automatic')
         unavailable = for_you.UnavailableSource('action bad.json', 'The record is unreadable.', partial=True)
-        actions = for_you.ForYouSnapshot((opened, completed, withdrawn, rebuild), (unavailable,))
+        actions = for_you.ForYouSnapshot((opened, completed, withdrawn, rebuild), (unavailable,), members=staff.snapshot())
         with patch.object(for_you, 'read', return_value=actions):
             payload = console.for_you_payload()
             snapshot = review_page.build_snapshot(self.root)
@@ -7251,7 +7485,7 @@ window.fetch=async(url,options)=>{
                    if item.key == other_question or item.type == review_items.ReviewType.CHANGE else item
                    for item in review_items.read(self.root)]
         with (patch.object(review_items, 'read', return_value=records),
-              patch.object(for_you, 'read', return_value=for_you.ForYouSnapshot((opened, completed), ()))):
+              patch.object(for_you, 'read', return_value=for_you.ForYouSnapshot((opened, completed), (), members=staff.snapshot()))):
             markup = browser_markup(self.root, show='all')
         probe = r'''<script>
 (async()=>{
@@ -7544,6 +7778,18 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
             self.assertEqual(investigation.load(owner.id, old.id), done)
 
     def test_legacy_bug_move_keeps_review_visible_until_the_native_save(self) -> None:
+        for index_state in ("missing", "stale"):
+            with self.subTest(index=index_state), patch.dict(os.environ, {
+                "SHOWRUNNER_STATE_DIR": str(self.fixture.temporary / f"list-move-{index_state}"),
+            }):
+                if index_state == "stale":
+                    index = the_list.handoff_index_path()
+                    index.parent.mkdir()
+                    _ = index.write_text(json.dumps({"version": the_list.HANDOFF_INDEX_VERSION, "rows": {}}))
+                    _ = index.with_suffix(".stamps").write_text("{}")
+                self.assert_interrupted_legacy_bug_move()
+
+    def assert_interrupted_legacy_bug_move(self) -> None:
         keeper = fixture_member("producer", name="morty")
         native = investigation.file(self.fixture.unit.id, "Check the menu", "The last entry clips.",
                                     waiting_why="The owner checks the menu.", kind=investigation.InvestigationKind.BUG)
@@ -7564,7 +7810,9 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
             _ = the_list.move_review_bugs(members)
         pending = investigation.PendingListMove(investigation.ListFilingMode.MOVE_BUG)
         self.assertEqual(investigation.load(native.owner, native.id), replace(native, list_move=pending))
-        self.assertIn(key, {item["key"] for item in review_page.build_snapshot(self.root).entries})
+        snapshot = review_page.build_snapshot(self.root)
+        self.assertIn(key, {item["key"] for item in snapshot.entries})
+        self.assertIn(f"Could not load {invalid}.", snapshot.notices)
         invalid.unlink()
 
         with patch.object(the_list, "_save", side_effect=OSError("The List write stopped.")):
@@ -7573,6 +7821,7 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
         destination = investigation.ListDestination(keeper.id, 1)
         self.assertEqual(investigation.load(native.owner, native.id),
                          replace(native, list_move=replace(pending, destination=destination)))
+        self.assertEqual(investigation.records(keeper.id), [])
         self.assertEqual(the_list.records(keeper.id), [])
         extra = the_list.add(keeper.id, "Keep another row", owner=native.owner, source="nate", changes={})
         self.assertEqual(extra.number, 2)
@@ -7637,12 +7886,27 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
         # The unreadable row filed one Review source Bug, which the same move puts on the List (L592).
         extra, = (found for found in moved if found != destination)
         rows = the_list.records(keeper.id)
-        self.assertEqual([found.title for found in rows if found.number == extra.number], ["Review save failed"])
+        self.assertEqual([found.title for found in rows if found.number == extra.number], [review_submissions.REVIEW_LOAD_BUG_TITLE])
         self.assertEqual([found for found in rows if found.number != extra.number], [row])
         closed = investigation.load(native.owner, native.id)
         self.assertIs(closed.list_move, investigation.NoListMove.ABSENT)
         self.assertIs(closed.state, investigation.InvestigationState.READ)
         self.assertEqual([event.words for event in closed.log if review_items.list_move_event(event)], ["moved to List item 1"])
+
+    def test_one_git_history_fault_files_one_review_source_bug(self) -> None:
+        keeper = fixture_member("producer", name="morty")
+        repository = self.root / "repository"
+        sources = review_items.ReviewSourceStamps(review_save_bug.file_source_failure)
+        detail = "fatal: bad object refs/heads/gone"
+        with self.assertLogs(review_items.__name__, level="WARNING"):
+            for name in ("one", "two", "three"):
+                doc = repository / f"{name}.md"
+                sources.skipped(doc, f"docs/{name}", record_store.GitHistoryUnreadable(doc, repository, detail))
+        # List 1133: each document keeps its notice, and the repository fault files one Bug with its own title.
+        self.assertEqual(len(sources.notices), 3)
+        bug, = investigation.records(keeper.id)
+        self.assertEqual(bug.title, review_submissions.REVIEW_LOAD_BUG_TITLE)
+        self.assertIn(f"Could not read the Git history in {repository}: {detail}", bug.question)
 
     def test_pending_bug_move_keeps_the_card_and_hides_receipted_reply_copies(self) -> None:
         from scripts.review_links import answer_sources
@@ -8547,7 +8811,7 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
             questions = counts_row.question_counts(owner, user_zone(), identities, None)
             queues = [next_item.read_queue(kind, self.fixture.production)
                       for kind in ('question', 'change', 'investigation', 'proposal', 'efficiency')]
-            return counts, questions, queues, list_page.counts_strip(members, staff_names.StaffNames(members))
+            return counts, questions, queues, list_page.counts_strip()
 
         with patch.object(review_items, 'read_kind', side_effect=all_states):
             before = results()
@@ -8905,10 +9169,6 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
         identities = update_registration.QuestionStaff.for_record(members)
         self.assertIn(key, {item.key for item in review_items.read_open(self.root)})
         self.assertEqual(counts_row.question_counts(owner, user_zone(), identities, None), (1, ''))
-        with patch.object(rebuild_row, 'read', return_value=Mock(machines=())):
-            chips = list_page.counts_strip(members, staff_names.StaffNames(members))
-        self.assertIn('<b>1</b> question', chips)
-        self.assertNotIn('<b>2</b> questions', chips)
 
     def test_response_to_nate_stays_on_review_without_a_footer_count(self) -> None:
         producer = fixture_member('producer', name='bob')

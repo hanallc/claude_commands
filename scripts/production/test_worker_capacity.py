@@ -31,6 +31,7 @@ from scripts.whoami import quota_alert, quota_state
 FAULTS_TO = "fault-reader"
 HEADING = "Codex workers have no capacity. This is the stop report for your Codex workers."
 FAULT_HEADING = "Codex worker stop is incomplete. A Codex worker that still runs can spend credits."
+DEAD_PANE = worker_panes.CloseEndedPane.STOPPED_AWAITING_DONE
 
 
 def setUpModule() -> None:
@@ -266,7 +267,7 @@ class WorkerCapacityTests(StaffTestCase):
                 self.assertEqual(self.stop([opened, self.open_worker(self.claude)], opened, stopped), 0)
                 self.assertEqual([call.args[0] for call in self.stop_row.call_args_list], [self.codex])
                 self.cancel.assert_called_with(self.run_dir, self.codex.id)
-                self.close.assert_called_once_with(self.parent.id, staff.WorkerName("implementer"), lock=self.lock)
+                self.close.assert_called_once_with(self.parent.id, staff.WorkerName("implementer"), lock=self.lock, park=DEAD_PANE)
                 self.assertEqual(self.sent, [(str(self.parent.id), worker_capacity.SENDER, "\n".join([
                     HEADING, "Stopped: implementer.",
                     "Passes ended as canceled: implementer. Continue that work yourself from the worktree."]))])
@@ -278,6 +279,26 @@ class WorkerCapacityTests(StaffTestCase):
         self.assertEqual(self.stop_row.call_count, 2)
         self.close.assert_not_called()
         self.assertIn("Stopped: implementer.", self.sent[0][2])
+
+    def test_a_dead_worker_pane_that_waits_only_for_its_done_closes_unless_a_detached_run_is_live(self) -> None:
+        stopped = worker_panes.StoppedWorker(self.codex, "p1", "t1")
+        waiting = worker.CompletionRecovery.WAITING_ON_REPLY
+        run = f"run-7: result {self.run_dir / detached_runs.DETACHED_RUNS_DIR / 'run-7.json'}; log /logs/run-7.log"
+        canceled = "Passes ended as canceled: implementer. Continue that work yourself from the worktree."
+        with mock.patch.object(turn_end, "recover_stopped_in_run", return_value=waiting):
+            self.assertEqual(self.stop([stopped], stopped), 0)
+            self.close.assert_called_once_with(self.parent.id, staff.WorkerName("implementer"), lock=self.lock, park=DEAD_PANE)
+            self.assertEqual(self.sent, [(str(self.parent.id), worker_capacity.SENDER, "\n".join([HEADING, canceled]))])
+            self.sent.clear()
+            self.close.reset_mock()
+            self.live_runs.return_value = [{"run_id": "run-7", "log": "/logs/run-7.log"}]
+            self.assertEqual(self.stop([stopped], stopped), 1)
+        self.close.assert_not_called()
+        line = f"Pane stays open: implementer: {waiting.value}; it closes when its detached run ends"
+        self.assertEqual(self.sent, [
+            (str(self.parent.id), worker_capacity.SENDER, "\n".join([
+                HEADING, canceled, f"Detached run of implementer continues: {run}.", line + "."])),
+            (FAULTS_TO, worker_capacity.SENDER, "\n".join([FAULT_HEADING, f"capacity-unit: {line}"]))])
 
     def test_account_cleanup_cancels_only_that_accounts_pass_without_signals(self) -> None:
         home = self.root / "codex"
@@ -415,7 +436,7 @@ class WorkerCapacityTests(StaffTestCase):
                 self.stop_row.assert_not_called()
                 if change in ("none", "unknown backend", "owned pane unknown"):
                     self.cancel.assert_called_once_with(self.run_dir, self.codex.id)
-                    self.close.assert_called_once_with(self.parent.id, staff.WorkerName("implementer"), lock=self.lock)
+                    self.close.assert_called_once_with(self.parent.id, staff.WorkerName("implementer"), lock=self.lock, park=DEAD_PANE)
                     self.assertEqual(self.sent, [(str(self.parent.id), worker_capacity.SENDER, "\n".join([
                         HEADING, "Passes ended as canceled: implementer. Continue that work yourself from the worktree."]))])
                 elif killed_pane_recovers:
@@ -449,8 +470,10 @@ class WorkerCapacityTests(StaffTestCase):
         self.assertEqual(shutdown_record.read(), [str(self.parent.id)])
 
     def test_a_claude_worker_and_an_idle_closed_codex_worker_get_no_stop_and_no_report(self) -> None:
+        atomic_file.write_text_atomic(self.run_dir / unit_runs.STATE_FILE, json.dumps({"owner_staff_id": self.parent.id}))
+        _ = staff.set_run(self.parent.id, staff.OpenRun(self.run_dir))
         self.assertEqual(self.stop([self.open_worker(self.claude), worker_panes.ClosedWorker(self.codex)]), 0)
-        self.active.assert_called_once_with(self.codex.id, self.run_dir)
+        self.active.assert_called_once_with(self.codex.id, self.run_dir, record=mock.ANY, read=mock.ANY)
         self.stop_row.assert_not_called()
         self.cancel.assert_not_called()
         self.assertEqual(self.sent, [])
@@ -464,6 +487,26 @@ class WorkerCapacityTests(StaffTestCase):
         self.assertEqual(self.sent, [(str(self.parent.id), worker_capacity.SENDER, "\n".join([
             HEADING, "Passes ended as canceled: implementer. Continue that work yourself from the worktree."]))])
 
+    def test_unreadable_runs_of_one_parent_fault_only_the_closed_workers_of_that_parent(self) -> None:
+        parent, row = self.second_parent()
+        pass_runs = worker_panes.PassRuns
+
+        def read(record: staff.StaffSnapshot, *, scanned: dict[str, list[str]] | None = None) -> worker_panes.PassRuns:
+            if record.by_id(self.codex.id) is not None:
+                raise ValueError("run state is unreadable")
+            return pass_runs(record, scanned=scanned)
+
+        with (mock.patch.object(worker_panes, "observe_parents", return_value={
+                  self.parent.id: [worker_panes.ClosedWorker(self.codex)], parent.id: [worker_panes.ClosedWorker(row)]}),
+              mock.patch.object(worker_panes, "PassRuns", side_effect=read)):
+            self.assertEqual(self.stop([]), 1)
+        self.stop_row.assert_not_called()
+        self.assertEqual(self.sent, [
+            (str(self.parent.id), worker_capacity.SENDER, "\n".join([
+                HEADING, "Not proved stopped: implementer: run state is unreadable. Send it no work."])),
+            (FAULTS_TO, worker_capacity.SENDER, "\n".join([
+                FAULT_HEADING, "capacity-unit: implementer: not proved stopped: run state is unreadable"]))])
+
     def test_a_closed_codex_worker_with_an_older_open_pass_gets_its_pass_canceled(self) -> None:
         older = self.root / "older-run"
         atomic_file.write_text_atomic(older / unit_runs.STATE_FILE, json.dumps({
@@ -471,7 +514,8 @@ class WorkerCapacityTests(StaffTestCase):
             "pass": {self.codex.name: {"worker_id": self.codex.id, "instance_id": "older", "status": "active"}},
         }))
 
-        def active(_identity: staff.StaffId, run: Path) -> progress_history.ActiveDispatch | progress_history.NoActiveDispatch:
+        def active(_identity: staff.StaffId, run: Path, **_options: object
+                   ) -> progress_history.ActiveDispatch | progress_history.NoActiveDispatch:
             return (progress_history.ActiveDispatch("older", ("launcher",)) if run == older
                     else progress_history.NoActiveDispatch())
 
@@ -593,7 +637,7 @@ class WorkerCapacityTests(StaffTestCase):
                     self.close.return_value = closed
                 self.live_runs.return_value = [{"run_id": "run-7", "log": "/logs/run-7.log"}] if held else []
                 self.assertEqual(self.stop([opened], opened, stopped), 1)
-                self.close.assert_called_once_with(self.parent.id, staff.WorkerName("implementer"), lock=self.lock)
+                self.close.assert_called_once_with(self.parent.id, staff.WorkerName("implementer"), lock=self.lock, park=DEAD_PANE)
                 self.assertEqual(self.sent, [
                     (str(self.parent.id), worker_capacity.SENDER, "\n".join([
                         HEADING, "Stopped: implementer.",
@@ -814,6 +858,9 @@ class CanceledWorkerAssignmentTests(unittest.TestCase):
             atomic_file.write_text_atomic(status, "running\n")
             self.assertEqual(assign(following), (0, "submitted\n", ""))
             self.assertNotEqual(worker_panes.worker_pass(row, case.run_dir)["instance_id"], instance)
+            # The closed pane stays closed; the next assignment goes to a new pane.
+            self.assertNotEqual(case.agent.submitted[-1][0], pane)
+            self.assertIn(case.agent.submitted[-1][0], case.fixture.world.locations)
 
 
 if __name__ == "__main__":

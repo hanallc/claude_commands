@@ -25,7 +25,7 @@ import sys
 import time
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from contextlib import ExitStack, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 from pathlib import Path
 from subprocess import run as run_message_command
@@ -33,6 +33,7 @@ from threading import Event, Lock
 from typing import Literal, cast
 
 from scripts.agents import detached_runs, restart
+from scripts.alerts import switch
 from scripts.direct import progress_history, recorder_state
 from scripts.herdr import herdr, herdr_types, turn_end, worker_panes
 from scripts.lib import atomic_file, conf, file_lock
@@ -76,6 +77,13 @@ class WorkerStopped:
 @dataclass(frozen=True)
 class WorkerNotStopped:
     name: str
+    reason: str
+
+
+@dataclass(frozen=True)
+class WorkerRunsUnread:
+    """The runs of a parent could not be read, so no closed worker of that parent is proved idle."""
+
     reason: str
 
 
@@ -280,13 +288,17 @@ def stop_worker(parent: staff.StaffRow, row: staff.StaffRow, client: herdr.Herdr
                 recovery = turn_end.recover_stopped_in_run(run, row.id, hold=hold)
         except (herdr_types.HerdrFailure, OSError, ValueError, staff.StaffRefused, recorder_state.OldRecorderState) as error:
             return WorkerStopped(row.name, process, canceled, detached, PaneOpen("uncertain", str(error)))
+        # A dead worker sends no DONE. With no live detached run its pane closes, and the result record stays.
+        dead_reply = (recovery is worker.CompletionRecovery.WAITING_ON_REPLY
+                      and isinstance(state, worker_panes.StoppedWorker) and not detached)
         if recovery in (worker.CompletionRecovery.PENDING_CLOSE, worker.CompletionRecovery.WAITING_ON_REPLY,
-                        worker.CompletionRecovery.WAITING_ON_RUNS):
+                        worker.CompletionRecovery.WAITING_ON_RUNS) and not dead_reply:
             return WorkerStopped(row.name, process, canceled, detached, PaneOpen("kept", recovery.value))
-        if recovery is worker.CompletionRecovery.NO_PENDING_NOTICE and isinstance(state, worker_panes.StoppedWorker):
+        if isinstance(state, worker_panes.StoppedWorker) and (recovery is worker.CompletionRecovery.NO_PENDING_NOTICE or dead_reply):
             # The stop is complete here. The pane closes only when the close checks permit it.
             try:
-                closed = worker_panes.close(parent.id, name, lock=hold)
+                closed = worker_panes.close(parent.id, name, lock=hold,
+                                            park=worker_panes.CloseEndedPane.STOPPED_AWAITING_DONE)
             except (herdr_types.HerdrFailure, OSError, ValueError, recorder_state.OldRecorderState) as error:
                 closed = worker_panes.UncertainWorker(row, " ".join(str(error).split()))
             if isinstance(closed, worker_panes.Kept):
@@ -335,7 +347,14 @@ def _fault_lines(parent: staff.StaffRow, outcomes: list[WorkerStopped | WorkerNo
             + [f"{parent.name}: {_pane_line(item, item.pane)}" for item in stopped if item.pane is not None])
 
 
+# The Codex capacity end row on the Alerts page (scripts/alerts/registry.py).
+CAPACITY_ALERT = 36
+
+
 def _send(recipient: str, text: str, *options: str) -> bool:
+    """Send one stop report. A switched-off alert counts as delivered."""
+    if not switch.allowed(CAPACITY_ALERT):
+        return True
     failure = broadcast.send(recipient, SENDER, text, *options)
     if failure:
         with _PANE_RECOVERY:
@@ -375,15 +394,25 @@ class SentReports:
             print(f"worker-capacity: report record failed: {' '.join(str(error).split())}", file=sys.stderr, flush=True)
 
 
-def _stop_observed(parent: staff.StaffRow, state: worker_panes.WorkerPane, record: staff.StaffSnapshot,
-                   scanned: dict[str, list[str]], client: herdr.Herdr, sweep: StopSweep,
+def _parent_pass_runs(states: list[worker_panes.WorkerPane], record: staff.StaffSnapshot,
+                      scanned: dict[str, list[str]]) -> worker_panes.PassRuns | WorkerRunsUnread:
+    """Read each run of one parent once for all its workers; a read per worker cost a minute in an empty pass."""
+    ids = {state.row.id for state in states}
+    try:
+        return worker_panes.PassRuns(
+            replace(record, rows=tuple(row for row in record.rows if row.kind != "worker" or row.id in ids)), scanned=scanned)
+    except (OSError, ValueError, recorder_state.OldRecorderState) as error:
+        return WorkerRunsUnread(" ".join(str(error).split()))
+
+
+def _stop_observed(parent: staff.StaffRow, state: worker_panes.WorkerPane,
+                   pass_runs: worker_panes.PassRuns | WorkerRunsUnread, client: herdr.Herdr, sweep: StopSweep,
                    ) -> WorkerStopped | WorkerNotStopped | StopSkipped:
     try:
         if isinstance(state, worker_panes.ClosedWorker):
-            primary = worker_panes.worker_run(state.row, record=record, scanned=scanned)
-            runs = worker_panes.worker_pass_runs(state.row, primary, record, scanned=scanned)
-            if all(isinstance(progress_history.active_dispatch(state.row.id, run), progress_history.NoActiveDispatch)
-                   for run in runs):
+            if isinstance(pass_runs, WorkerRunsUnread):
+                return WorkerNotStopped(state.row.name, pass_runs.reason)
+            if all(isinstance(dispatch, progress_history.NoActiveDispatch) for dispatch in pass_runs.dispatches(state.row)):
                 return StopSkipped.NO_OPEN_WORK
         if not sweep.active():
             return StopSkipped.MODE_ENDED
@@ -412,6 +441,10 @@ def stop(*, repeat: bool = False) -> int:
     if not targets:
         sent.save()
         return 0
+    by_parent_states: dict[staff.StaffId, list[worker_panes.WorkerPane]] = {}
+    for parent, state in targets:
+        by_parent_states.setdefault(parent.id, []).append(state)
+    pass_runs = {parent_id: _parent_pass_runs(states, record, scanned) for parent_id, states in by_parent_states.items()}
     delivered = True
     faults: list[str] = []
     # Too many stops at once slow the Herdr reads past each stop deadline, and then no stop is proved.
@@ -419,7 +452,7 @@ def stop(*, repeat: bool = False) -> int:
         pending: dict[Future[WorkerStopped | WorkerNotStopped | StopSkipped], staff.StaffRow] = {}
         by_parent: dict[staff.StaffId, list[Future[WorkerStopped | WorkerNotStopped | StopSkipped]]] = {}
         for parent, state in targets:
-            future = pool.submit(_stop_observed, parent, state, record, scanned, client, sweep)
+            future = pool.submit(_stop_observed, parent, state, pass_runs[parent.id], client, sweep)
             pending[future] = parent
             by_parent.setdefault(parent.id, []).append(future)
         for future in as_completed(pending):

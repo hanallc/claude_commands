@@ -16,10 +16,11 @@ from typing import cast, override
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
+from scripts.agents.remote import local_machine
 from scripts.console_text.test_support import accepting_console_text
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.lib import conf
-from scripts.production import investigation, record_store, staff
+from scripts.production import investigation, producer_map, record_store, staff
 from scripts.review_links import (console_theme, new_item_dialog, page_frame, reply_proofs, reply_tokens, review_page,
                                   review_submissions)
 from scripts.review_links.browser_test_support import firefox_probe_results, firefox_until_complete
@@ -1051,8 +1052,10 @@ ROW_EVIDENCE_PROBE = r"""
    observer.observe(dialog, {attributes: true, childList: true, subtree: true, characterData: true});
   });
   const selected = () => dialog.querySelector('[name="recipient_id"]:checked')?.value;
+  const reason = () => field('[data-owner-reason]');
+  const hasProducer = __HAS_PRODUCER__;
   async function openRow(trigger, data) {
-   dialog = window.reviewNewItem.open({trigger, recipientName: 'builds', evidence: data});
+   dialog = window.reviewNewItem.open({trigger, recipientPage: 'builds', evidence: data});
    await until(() => loading().hidden);
   }
   async function save(id, trigger) {
@@ -1068,7 +1071,14 @@ ROW_EVIDENCE_PROBE = r"""
   check(window.reviewNewItem.evidenceLimits.tipEntries === 64, 'The launcher API exposes the evidence limits.');
   await openRow(first, capture);
   check(dialog.querySelector('[name="kind"]:checked').value === 'question', 'A row opens a Question.');
-  check(selected() === 'builds-staff', 'A row selects builds by name.');
+  check(selected() === (hasProducer ? 'bob-staff' : undefined), 'The row selects the page owner’s producer when present.');
+  check(hasProducer
+    ? !reason().hidden && reason().firstElementChild.textContent ===
+      '(why bob? because bob is the producer of builds, and builds owns the Builds page)'
+    : reason().hidden, 'The reason appears above the choices when the page owner has a producer.');
+  field('[name="recipient_id"][value="cargo-liner"]').click();
+  check(selected() === 'cargo-liner' && reason().hidden, 'The user can select another producer.');
+  field('[name="recipient_id"][value="bob-staff"]').click();
   check(!evidence().hidden && evidence().querySelector('h4').textContent === 'hana nextest', 'The row evidence shows.');
   const memory = evidence().querySelector('.new-item-memory');
   check(memory.querySelector('strong').textContent === '17.9 GiB' &&
@@ -1092,6 +1102,7 @@ ROW_EVIDENCE_PROBE = r"""
   check(error().textContent === 'Fixture rejected the first send.' && words().value, 'A failed send keeps the draft.');
   await save('I1', first);
   await openRow(second, other);
+  if (!hasProducer) field('[name="recipient_id"][value="bob-staff"]').click();
   type('What does this step run?');
   await save('Q1', second);
   document.querySelector('[data-owner-new]').click();
@@ -1107,7 +1118,7 @@ ROW_EVIDENCE_PROBE = r"""
 """
 
 
-def row_evidence_page() -> bytes:
+def row_evidence_page(*, has_producer: bool) -> bytes:
     captured = asdict(EVIDENCE)
     captured["memory"] = {
         "free_for_next_gib": EVIDENCE.memory.free_for_next_gib, "queue_cap_gib": EVIDENCE.memory.queue_cap_gib,
@@ -1115,7 +1126,9 @@ def row_evidence_page() -> bytes:
         "segments": [{**asdict(segment), "text": text} for segment, text in zip(
             EVIDENCE.memory.segments, ("9.9 GiB", "30.0 GiB", "2.0 GiB", "8.0 GiB", "29.0 GiB"), strict=True)],
     }
-    return fixture_page(1440, photo=False, script=ROW_EVIDENCE_PROBE.replace("__CAPTURE__", json.dumps(captured)))
+    script = (ROW_EVIDENCE_PROBE.replace("__CAPTURE__", json.dumps(captured))
+              .replace("__HAS_PRODUCER__", json.dumps(has_producer)))
+    return fixture_page(1440, photo=False, script=script)
 
 
 CAPTURE_TEXT = r"""
@@ -1201,7 +1214,11 @@ const send = async () => {
 };
 (async () => {
  try {
-  history.replaceState(null, '', location.pathname + location.search + '&view=queue#show=open&owner=builds');
+  const url = new URL(location.href);
+  url.searchParams.set('view', 'queue');
+  url.searchParams.set('detail', 'long-address-'.repeat(48));
+  url.hash = 'show=open&owner=builds';
+  history.replaceState(null, '', url);
   if (!__PHOTO__) {
    for (let index=0; index<21; index++) dispatchEvent(new ErrorEvent('error', {
     message:'Error '+index,filename:location.origin+'/review.js',lineno:9,colno:3}));
@@ -1220,8 +1237,13 @@ const send = async () => {
   check(dialog.querySelector('[data-kind="proposal"]').getClientRects().length > 0,
         'The owner dialog displays Proposal.');
   check(state.textContent.includes('Type All · Show Open · Owner builds'), 'The dialog shows the selected filters.');
-  const address = term('Address');
-  check(address?.nextElementSibling.textContent === location.href, 'The Address row shows the full address.');
+  const address = term('Address').nextElementSibling;
+  const addressStyle = getComputedStyle(address);
+  check(address.textContent === location.href && address.title === location.href,
+        'The Address cell keeps the full address in its text and title.');
+  check(addressStyle.whiteSpace === 'nowrap' && addressStyle.overflowX === 'hidden' &&
+        addressStyle.textOverflow === 'ellipsis' && address.scrollWidth > address.clientWidth,
+        'The long Address stays on one line with an ellipsis.');
   check(state.querySelector('[data-visible-text]').textContent === 'Page data and visible text',
         'The Bug block lists page data and visible text.');
   check(state.textContent.includes('2.40 s') && state.textContent.includes('Could not load …/brain.'),
@@ -2295,6 +2317,7 @@ class DialogFixture:
     retire_recipient_on_restart: bool = False
     owner_reason: str = ""
     list_row_saved: bool = True
+    route_from_staff: bool = False
 
     def __post_init__(self) -> None:
         self.root.mkdir(parents=True, exist_ok=True)
@@ -2370,6 +2393,13 @@ def capture_dialogs(fixtures: dict[int, DialogFixture], *, pages: dict[int, byte
                         self.response(200, "image/png", image.png)
                         return
                 fixture.recipient_reads += 1
+                if fixture.route_from_staff:
+                    with patch.dict(os.environ, fixture.environment()):
+                        page = fields.get("page", [""])[0]
+                        routing = review_submissions.new_item_routing(
+                            page, conf.read(fixture.root / "config" / "console.conf"), staff.snapshot())
+                    self.send_json(200, {"token": fixture.token, **routing})
+                    return
                 recipients = RECIPIENTS
                 if fixture.retire_recipient_on_restart and fixture.token == RESTARTED_TOKEN:
                     recipients = [row for row in RECIPIENTS if row["id"] != OTHER_RECIPIENT]
@@ -2684,7 +2714,6 @@ const separate = dialog.querySelector('[data-later-draft]');
 const assignees = () => [...menu.querySelectorAll('[name="assignee_id"]')];
 const checked = () => assignees().find(input => input.checked);
 const routeEnd = () => route.querySelector('[data-route-assignee]').textContent;
-const shown = () => route.querySelector('[data-route-producer]').textContent + ' > ' + routeEnd();
 const posts = [];
 const hold = 'a'.repeat(24), toast = () => window.top.document.querySelector('[data-send-undo] button');
 const check = (ok, message) => { if (!ok) throw new Error(message); };
@@ -2757,7 +2786,7 @@ const chooseChip = id => {
   if (recovering) {
    check(send.textContent === 'Retry' && words.readOnly, 'The submitted draft did not recover.');
    check(checked() === none && none.value === '', 'Recovery must select None even if the page default changes.');
-   check(shown() === 'dwight > dwight assigns it', 'Recovery must show the saved route.');
+   check(routeEnd() === 'dwight assigns it', 'Recovery must show the saved route.');
   } else {
    check(menu.hidden && assignees().every(input => !input.getClientRects().length),
          'The assignee options must start hidden.');
@@ -2766,8 +2795,7 @@ const chooseChip = id => {
    check(none.value === '' && none.labels[0].textContent === 'None',
          'The first menu choice must offer None.');
    check(checked() === builds && builds.value === 'builds', 'Builds must stay selected at open.');
-   const producer = scenario === 'menu-grow' ? 'Bo' : 'dwight';
-   check(shown() === producer + ' > ' + builds.labels[0].textContent,
+   check(routeEnd() === builds.labels[0].textContent,
          'The route must show the page default.');
    if (scenario === 'other-menu') {
     const labels = [...menu.querySelectorAll('label,button')].filter(row => row.getClientRects().length);
@@ -2872,7 +2900,7 @@ const chooseChip = id => {
     }
     chips[3].click();
     check(personnel.hidden && menu.hidden && dialog.open && document.activeElement === change &&
-          shown() === 'dwight > release',
+          routeEnd() === 'release',
           'One click must select release and return to the New item dialog.');
     change.click();
     check(!menu.hidden && !checked() && document.activeElement === other,
@@ -2912,6 +2940,7 @@ const chooseChip = id => {
    }
    if (scenario === 'menu-grow') {
     const body = dialog.querySelector('.new-item-body'), assignment = change.parentElement;
+    assignment.style.maxWidth = '180px';
     choose(none);
     change.click();
     const menuHeight = menu.getBoundingClientRect().height;
@@ -3017,12 +3046,12 @@ const chooseChip = id => {
    if (scenario === 'none') chooseChip('tests');
    if (!['default', 'other-selection', 'other-enter'].includes(scenario)) {
     choose(none);
-    check(checked() === none && shown() === 'dwight > dwight assigns it',
+    check(checked() === none && routeEnd() === 'dwight assigns it',
           'None must clear the assignee and show the producer route.');
    }
    if (scenario === 'producer') {
     dialog.querySelector('[name="recipient_id"][value="release"]').click();
-    check(checked() === none && shown() === 'release > release assigns it',
+    check(checked() === none && routeEnd() === 'release assigns it',
           'The new producer must keep None.');
    }
    const include = dialog.querySelector('[name="include_page"]');
@@ -3116,9 +3145,15 @@ window.fetch = (path, options) => {
   words.dispatchEvent(new Event('input', {bubbles:true}));
   check([...dialog.querySelectorAll('[data-recipients] input')].map(input => input.value).join() === 'bob,dwight',
         'To shows only producers.');
+  const steps = route.querySelector('.route-steps');
+  check(!steps.querySelector('[data-route-producer]') && !steps.textContent.includes('tracks it'),
+        'The route omits the producer step and its label.');
+  check(steps.children.length === 3 && steps.firstElementChild.textContent === 'You' &&
+        steps.children[1].matches('svg') && steps.lastElementChild.contains(change),
+        'The route has one arrow from You to the assignee and Change.');
   if (list) {
    dialog.querySelector('[data-kind="investigation"] input').click();
-   check(text('producer') === 'a producer' && text('assignee') === 'The producer assigns it', 'The List has no default route.');
+   check(text('assignee') === 'The producer assigns it', 'The List has no default route.');
    check(send.disabled && !hint.hidden && hint.textContent === 'Pick a producer', 'The List requires a producer.');
    send.click();
    check(posts.length === 0, 'A disabled Send makes no request.');
@@ -3135,7 +3170,8 @@ window.fetch = (path, options) => {
    document.activeElement.dispatchEvent(new KeyboardEvent('keydown', {key:'Escape',bubbles:true,cancelable:true}));
    check(menu.hidden && text('assignee') === 'dwight assigns it', 'Escape keeps the List assignee empty.');
   } else {
-   check(text('producer') === 'dwight' && text('assignee') === 'spacetime', 'The page sets the producer and assignee.');
+   check(dialog.querySelector('[name="recipient_id"]:checked').value === 'dwight' && text('assignee') === 'spacetime',
+         'The page sets the producer and assignee.');
    check(!route.querySelector('p'), 'Where it goes shows no sentence below the route.');
    const mockup = dialog.querySelector('[data-mockup]'), hint = mockup.querySelector('p');
    check(!mockup.hidden && dialog.querySelector('[name="mockup"]:checked').value === 'first' &&
@@ -3875,19 +3911,37 @@ window.fetch = (path, options = {}) => {
                 self.assertIn(new_item_dialog.MOCKUP_FIRST, record.question)
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
-    def test_builds_row_sends_its_evidence_to_builds_without_the_page(self) -> None:
+    def test_builds_row_selects_its_page_producer_and_sends_only_row_evidence(self) -> None:
         temporary = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        recipient = staff.StaffRow(OWNER, "producer", "builds", staff.StaffRoot(), current_session=OWNER)
-        _ = self.enterContext(patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((recipient,))))
-        fixture = DialogFixture(temporary / "row")
-        (fixture.root / "config").mkdir(parents=True)
-        capture_dialogs({1440: fixture}, pages={1440: row_evidence_page()})
+        document = temporary / "builds.md"
+        _ = document.write_text("> **Status: PRODUCTION — running.**\n")
+        owner = staff.StaffRow(OWNER, "showrunner", "builds", staff.StaffRoot(), current_session=OWNER,
+                               doc=staff.LiveDoc(local_machine(), document))
+        producer_id = staff.StaffId("bob-staff")
+        producer = staff.StaffRow(producer_id, "producer", "bob", staff.StaffRoot(), current_session=producer_id)
+        alternate = replace(producer, id=OTHER_RECIPIENT, name="cargo-liner", current_session=OTHER_RECIPIENT)
+        _ = self.enterContext(patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((owner, producer, alternate))))
+        cases = {1440: True, 900: False}
+        fixtures = {width: DialogFixture(temporary / str(width), route_from_staff=True) for width in cases}
+        for width, has_producer in cases.items():
+            configuration = fixtures[width].root / "config"
+            configuration.mkdir()
+            _ = (configuration / "console.conf").write_text(f"page.builds.owner={OWNER}\npage.builds.label=Builds\n")
+            mapping = f"{OWNER}={producer_id}\n" if has_producer else ""
+            _ = (configuration / f"{producer_map.STEM}.conf").write_text(mapping)
+        capture_dialogs(fixtures, pages={width: row_evidence_page(has_producer=value) for width, value in cases.items()})
+        for width, fixture in fixtures.items():
+            with self.subTest(has_producer=cases[width]):
+                self.check_row_evidence(fixture, producer_id)
+
+    def check_row_evidence(self, fixture: DialogFixture, producer_id: staff.StaffId) -> None:
         self.assertEqual(fixture.results, [])
         rejected, request, other = fixture.posts
         self.assertEqual(rejected, request)
         self.assertEqual((request.kind, request.recipient_id, request.page), (
-            review_submissions.SubmissionKind.INVESTIGATION, OWNER, ""))
-        self.assertEqual((other.kind, other.recipient_id, other.page), (review_submissions.SubmissionKind.QUESTION, OWNER, ""))
+            review_submissions.SubmissionKind.INVESTIGATION, producer_id, ""))
+        self.assertEqual((other.kind, other.recipient_id, other.page),
+                         (review_submissions.SubmissionKind.QUESTION, producer_id, ""))
         self.assertNotEqual(other.request_id, request.request_id)
         assert isinstance(other.evidence, new_item_dialog.BuildStepEvidence)
         self.assertEqual(other.evidence.step_id, "other-step")
@@ -3897,7 +3951,7 @@ window.fetch = (path, options = {}) => {
         assert isinstance(request.evidence, new_item_dialog.BuildStepEvidence)
         self.assertEqual((request.evidence.step_id, request.evidence.memory.free_text), ("build-step-50", "17.9 GiB"))
         with patch.dict(os.environ, fixture.environment()):
-            saved, = investigation.records(OWNER)
+            saved, = investigation.records(producer_id)
         assert isinstance(saved.submission, new_item_dialog.ReviewSubmission)
         card = review_page.submission_assets("investigation/fixture/I1", saved.submission)
         self.assertIn("17.9 GiB free for the next step · Queue cap 27.9 GiB", card)
