@@ -353,6 +353,8 @@ The account daily limit remains USD 35.
 The Hana daily budget includes Hana compute and storage within that account limit.
 Open compute exposure remains reserved after permit expiry until a lifecycle observation confirms `stopped` or `terminated`.
 Storage remains reserved after stop and termination until volume deletion is confirmed.
+A down run confirms the deletion. The hourly job also confirms it when AWS reports the data disk in `setup.json` absent (`hana_disk_check()` in `aws_target.py`, List 1041).
+The hourly check reads the disk only while a storage row is open and no compute row is open.
 Storage estimates use a 30-day month.
 The ledger reserves the remaining storage cost for every day that a permit reaches.
 With Hana off, a record at rest gets no AWS call, a record that is not at rest (starting, stopping, interrupted, a claim, a stop duty or open compute) is still observed and stopped unless `key_refused.json` holds the calls, and a start from outside the controller is not seen.
