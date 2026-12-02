@@ -107,7 +107,8 @@ class MigrateGateWordsTests(unittest.TestCase):
                                         datetime.fromtimestamp(3, UTC), "us-east-2")
             return [run.mode for run in report.runs]
 
-        self.assertCountEqual(run_modes(), ["gate", "test-affected"])
+        self.assertCountEqual([row["mode"] for row in store.locked_rows(launches)],
+                              [old_gate, old_gate, old_affected, old_affected])
         original = contents()
         preview = self.run_migration(case, "--dry-run")
         self.assertEqual(contents(), original)
