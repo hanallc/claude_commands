@@ -2267,6 +2267,8 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
     placed = isinstance(local_grant, LocalGateAssignment)
     under_parent = shared and named and not placed and isinstance(outer_reservation(match_cpu_pool=True), OuterReservation)
     needs_shared_slots = shared and not under_parent
+    # The named whole-machine path for a local checkout is the verified landing path.
+    needs_reservation = needs_shared_slots or (not shared and named and isinstance(suite_location, CheckoutTestRuns))
     if under_parent:
         max_running_jobs = 1
     try:
@@ -2469,7 +2471,7 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
           gate_temporary(recovery, folder_tool, gate_parent) as temporary,
           ExitStack() as module_folders,
           (nullcontext(local_grant.suite_place()) if placed else
-           gate_reservation(repo, temporary, hold_check, type_dirs=type_dirs, mode=mode) if needs_shared_slots
+           gate_reservation(repo, temporary, hold_check, type_dirs=type_dirs, mode=mode) if needs_reservation
            else nullcontext(None)) as reservation,
           (cpu_pool_scope() if needs_shared_slots else nullcontext(NoSharedCPU())) as cpu_pool):
         # The wall time and the time limit start here, after the queue admits the gate.

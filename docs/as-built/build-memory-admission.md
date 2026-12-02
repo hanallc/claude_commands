@@ -2786,7 +2786,8 @@ The service saves the land's PID and start time when it admits this test.
 A later request from the same land keeps its normal place.
 A landing test waits behind any waiter that reached the pass limit.
 Admission counts one pass for each waiter that the landing test moved ahead of.
-The count includes steps held for the landing test.
+Admission also counts a pass for each earlier step that waits under the landing hold.
+This includes landing tests that start through `StartsAlone` in queue order.
 A step at the pass limit can start on natedev while the landing hold is active.
 The count uses the waiter's PID, process start time, and original queue arrival.
 The count stays with that wait through a reconnect.
@@ -2811,12 +2812,14 @@ The report excludes older sessions because the staff record retains only current
 The hold starts when a verified landing test needs or holds a local reservation.
 The hold ends when the test releases its reservation or no longer needs a local place.
 An AWS run does not hold local steps.
-An AWS candidate with all slots full does not prevent the local hold.
+The queue applies the local hold when another placement takes the last AWS slot.
 The queue keeps the waiter in its original place and shows the reason in Builds.
 The placement preview applies landing priority before it checks whether natedev can start the test.
 
 A standalone named landing test on natedev uses the whole machine.
-It must have live land proof. A named test with a parent reservation uses that reservation.
+It must have live land proof.
+It keeps a local reservation until it ends.
+A named test with a parent reservation uses that reservation.
 
 `natedev_reroute_seconds` sets the interval for a fresh check of other eligible gate targets.
 The queue keeps the same request and original arrival during the check.

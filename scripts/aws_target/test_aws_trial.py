@@ -30,7 +30,7 @@ import unittest
 from unittest import mock
 from urllib.parse import parse_qs, urlsplit
 
-from scripts.aws_target import admin_secrets, aws_trial as trial, cloud_gate, gate_box, gate_source, ledger
+from scripts.aws_target import admin_secrets, aws_trial as trial, cloud_gate, gate_box, gate_source, hana_render, ledger
 from scripts.aws_target.ledger_test_support import CostFixture, install_aws_fixture_settings, override_fixture_settings, text_setting
 from scripts.aws_target.aws_target import AwsCli
 from scripts.build_queue.admission_jobs import StepJob
@@ -421,12 +421,8 @@ class PairedTrialTests(CostFixture):
         for args in (('init', '-q'), ('config', 'user.name', 'Fixture'), ('config', 'user.email', 'fixture@example.invalid')):
             _ = trial.checked_git(self.repo, *args)
         copy_test_runner(self.repo)
-        for relative in ('scripts/aws_target/__init__.py', 'scripts/aws_target/gate_box.py',
-                         'scripts/build_queue/admission_jobs.py', 'scripts/build_queue/snapshot_codec.py',
-                         'scripts/buildlog/parse.py', 'scripts/lib/build_steps.py',
-                         'scripts/lib/proc_text.py', 'scripts/lib/process_group.py',
-                         'scripts/production/gate_modules.py', 'scripts/production/gate_routes.py',
-                         'scripts/test_times/gate_record.py'):
+        runtime = (shipped / hana_render.RUNTIME_FILE_LIST).read_text(encoding='utf-8').splitlines()
+        for relative in (*runtime, 'scripts/aws_target/gate_box.py', 'scripts/production/gate_routes.py'):
             path = self.repo / relative
             path.parent.mkdir(parents=True, exist_ok=True)
             _ = path.write_bytes((shipped / relative).read_bytes())

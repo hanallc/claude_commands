@@ -3819,17 +3819,8 @@ class AdmissionServer:
         if limit:
             preceding: list[tuple[int, WaiterPlace]] = []
             destination = 0
-            for index, (_, row) in enumerate(inputs.ordered):
-                if not gate.can_use_natedev(row):
-                    continue
+            for index, row, place in self._landing_waiter_places(inputs):
                 owner = records.waiter_owner(row)
-                if (isinstance(gate.waiter_state(row), records.TokenWaitingWaiter)
-                        and owner not in inputs.pending_remote_starts):
-                    continue
-                key = _place_key(wire.Owner(row["pid"], row["start_time"]), row["since"])
-                place = self.places.get(key)
-                if place is None:
-                    continue
                 waiting = landings.get(owner)
                 if waiting is not None and isinstance(waiting.landing, LandingTest):
                     passed = tuple(place for position, place in preceding if position >= destination)
@@ -3851,14 +3842,56 @@ class AdmissionServer:
                             claim = LandingFirstPlace(land, waiting.request.episode)
                             return trial_inputs, trial, LandingAdmission(claim, passed, destination == 0)
                 preceding.append((index, place))
-                count = self.landing_pass_counts.get(key)
+                count = self.landing_pass_counts.get(_place_key(place.owner, place.since))
                 if count is not None and count.count >= limit:
                     destination = index + 1
         return inputs, gate.admission_pass(inputs, inputs.now, policy), NO_LANDING_ADMISSION
 
+    def _landing_waiter_places(self, inputs: records.QueueInputs) -> Generator[tuple[int, records.Waiter, WaiterPlace]]:
+        """Read the queue places that can take part in landing priority."""
+        for index, (_, row) in enumerate(inputs.ordered):
+            if (not gate.can_use_natedev(row)
+                    or isinstance(gate.waiter_state(row), records.TokenWaitingWaiter)
+                    and records.waiter_owner(row) not in inputs.pending_remote_starts):
+                continue
+            key = _place_key(wire.Owner(row["pid"], row["start_time"]), row["since"])
+            if (place := self.places.get(key)) is not None:
+                yield index, row, place
+
+    def _landing_admissions(self, inputs: records.QueueInputs, starts: Sequence[gate.PassRow],
+                            promotion: LandingAdmission | NoLandingAdmission) -> dict[str, LandingAdmission]:
+        """Find who each granted landing passes in the original local order."""
+        admissions: dict[str, LandingAdmission] = {}
+        if isinstance(promotion, LandingAdmission):
+            admissions[promotion.claim.episode] = promotion
+        if not starts or not inputs.steps_held_for_landing or not landing_pass_limit():
+            return admissions
+        started = {row.owner for row in starts}
+        landings = {records.waiter_owner(waiting.row): waiting for waiting in self.waiters.values()
+                    if isinstance(waiting.landing, LandingTest)}
+        preceding: list[WaiterPlace] = []
+        held: set[str] = set()
+        for _, row, place in self._landing_waiter_places(inputs):
+            owner = records.waiter_owner(row)
+            waiting = landings.get(owner)
+            if held and owner in started and waiting is not None and isinstance(waiting.landing, LandingTest):
+                episode = waiting.request.episode
+                claim = LandingFirstPlace(waiting.landing.land, episode)
+                promoted = admissions.get(episode)
+                passed = held.copy()
+                if promoted is not None:
+                    passed.update(earlier.episode for earlier in promoted.passed)
+                admissions[episode] = LandingAdmission(
+                    claim, tuple(earlier for earlier in preceding if earlier.episode in passed),
+                    preceding[0].episode in passed or (promoted is not None and promoted.passed_head))
+            if owner in inputs.steps_held_for_landing and owner not in inputs.pending_remote_starts:
+                held.add(place.episode)
+            preceding.append(place)
+        return admissions
+
     def _record_landing_admission(self, admission: LandingAdmission, now: float) -> None:
         claim = admission.claim
-        self.landing_first_places[records.run_owner(claim.land.pid, claim.land.start_time)] = claim
+        _ = self.landing_first_places.setdefault(records.run_owner(claim.land.pid, claim.land.start_time), claim)
         for place in admission.passed:
             key = _place_key(place.owner, place.since)
             count = self.landing_pass_counts.get(key)
@@ -4638,6 +4671,7 @@ class AdmissionServer:
     def _hold_for_landing_test(self, inputs: records.QueueInputs) -> records.QueueInputs:
         """Hold new local steps while a landing test needs or holds a local place."""
         local_owners = inputs.waiter_orders.keys() - inputs.pending_remote_starts
+        cloud_full = self._cloud_slots_full()
         landings = {records.waiter_owner(waiting.row) for episode, waiting in self.waiters.items()
                     if isinstance(waiting.landing, LandingTest)
                     and isinstance(waiting.request, wire.AdmitRequest)
@@ -4648,10 +4682,12 @@ class AdmissionServer:
                         candidate.destination.provider == "local"
                         or isinstance(candidate.eligibility, placement.FixedExclusion)
                         or candidate.eligibility == CLOUD_SLOTS_FULL
+                        or (cloud_full and candidate.destination.provider == "scaler"
+                            and isinstance(candidate.eligibility, placement.AllowedHost))
                         for candidate in self.placement_eligibility.get(episode, ())))}
         if not landings and not any(record.landing_merge and isinstance(record.place, wire.LocalPlace)
                                     for record in self.reservations.values()):
-            return inputs
+            return replace(inputs, steps_held_for_landing=frozenset()) if inputs.steps_held_for_landing else inputs
         limit = landing_pass_limit()
         protected = {key for key, count in self.landing_pass_counts.items() if limit and count.count >= limit}
         return replace(inputs, steps_held_for_landing=frozenset(
@@ -5012,6 +5048,7 @@ class AdmissionServer:
                                                 evidence_keys)
         inputs, returned = with_guest_claim_returns(without_owners(inputs, held_owners),
                                                     captured.queue_order, deferred, policy)
+        unpromoted_inputs = inputs
         inputs, result, landing_admission = self._landing_order(inputs, policy)
         if returned:
             result = replace(result, policy=replace(result.policy, returned_claims=result.policy.returned_claims | returned))
@@ -5030,6 +5067,7 @@ class AdmissionServer:
                       if isinstance(head, gate.QueuedHead) else "")
         head_need = head.waiter["need"] if isinstance(head, gate.QueuedHead) else 0
         starts = [row for row in result.rows if isinstance(row.admission, gate.ProposedAdmission)]
+        landing_admissions = self._landing_admissions(unpromoted_inputs, starts, landing_admission)
         # Each decision records room before its start. The loan comes from runs active before the pass.
         loan = None
         if self.host == "natedev" and starts and isinstance(room := result.policy.room, records.MemoryRoom):
@@ -5056,8 +5094,7 @@ class AdmissionServer:
                             del self.slots[slot_key]
             proposed = cast(gate.ProposedAdmission, decision.admission)
             self.spacing = proposed.spacing
-            landing = (landing_admission if isinstance(landing_admission, LandingAdmission)
-                       and landing_admission.claim.episode == episode else NO_LANDING_ADMISSION)
+            landing = landing_admissions.get(episode, NO_LANDING_ADMISSION)
             self._admit([waiting], config, self.configuration.peak_history_share_percent,
                         cargo_folder=cargo_folder, verify_slots=verify_slots,
                         room=decision.decision.room.room if loan is not None else None, loan=loan, landing=landing)
@@ -7959,13 +7996,20 @@ done
         queued = [request for _, row in ordered if (request := owners.get(records.waiter_owner(row))) is not None]
         shared_free_at = self._newer_remote_free_readings(queued)
         local_occupied = inputs.occupied_cargo_folders
-        choices = {owner: self._placement_choices(request) for owner, request in owners.items()}
-        preview_inputs, deferred = self._placement_preview_inputs(inputs, owners, choices)
-        local_starts: set[str] = set()
-        if preview_inputs.ordered:
-            preview_with_returns, _ = with_guest_claim_returns(preview_inputs, ordered, deferred, policy)
-            _, preview, _ = self._landing_order(preview_with_returns, policy)
-            local_starts = {row.owner for row in preview.rows if isinstance(row.admission, gate.ProposedAdmission)}
+
+        def preview_local(current: records.QueueInputs, choices: dict[str, tuple[placement.CandidateEligibility, ...]]
+                          ) -> tuple[records.QueueInputs, set[str], set[str]]:
+            preview_inputs, deferred = self._placement_preview_inputs(current, owners, choices)
+            starts: set[str] = set()
+            if preview_inputs.ordered:
+                with_returns, _ = with_guest_claim_returns(preview_inputs, ordered, deferred, policy)
+                _, preview, _ = self._landing_order(with_returns, policy)
+                starts = {row.owner for row in preview.rows if isinstance(row.admission, gate.ProposedAdmission)}
+            return preview_inputs, deferred, starts
+
+        choices: dict[str, tuple[placement.CandidateEligibility, ...]] = {
+            owner: self._placement_choices(request) for owner, request in owners.items()}
+        preview_inputs, deferred, local_starts = preview_local(inputs, choices)
         copies = tuple(request for request in owners.values() if isinstance(request.purpose, placement.SpeculativeCopy))
         held_copy_destinations = [saved.assignment.destination
             for episode, key in self.current_assignments.items()
@@ -8090,6 +8134,15 @@ done
                     if isinstance(request.purpose, placement.NormalStep):
                         self._release_unclaimed_remote_slots(request)
                     removed.add(owner)
+                if (destination.provider == "scaler" and self.host == "natedev"
+                        and isinstance(self.configuration, gate.UsableAdmissionConfiguration)
+                        and self.configuration.hold_for_landing_test and self._cloud_slots_full()):
+                    inputs = self._hold_for_landing_test(replace(inputs,
+                        pending_remote_starts=frozenset(pending_remote_starts), cargo_folders=cargo_folders,
+                        slots=tuple(self.slots.values())))
+                    choices = {owner: self._placement_choices(request) for owner, request in owners.items()
+                               if owner not in removed}
+                    preview_inputs, deferred, local_starts = preview_local(without_owners(inputs, removed), choices)
                 break
             else:
                 for mac_busy_hold in waiting_for_mac_busy:

@@ -13,7 +13,7 @@ from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE, admission
 
 from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from concurrent.futures import Future
-from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout, suppress
+from contextlib import ExitStack, contextmanager, nullcontext, redirect_stderr, redirect_stdout, suppress
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 import hashlib
@@ -57,10 +57,12 @@ from scripts.lib import atomic_file, conf
 from scripts.lib import process_start as process_identity
 from scripts.lib import inotify, test_hang_guard
 from scripts.build_queue.admission_jobs import GateJobNotRecorded, StepJob
+from scripts.build_queue.queue_place import HeldReservation, QueuePlace
 from scripts.lib.user_zone import user_zone
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.message import session_send
-from scripts.production import land_runs, staff
+from scripts.production import gate as gate_runner, land_runs, staff
+from scripts.production.gate_modules import GateRefused
 from scripts.message.session_send_test_support import forbid_real_sender
 from scripts.message.roster import UnitLabels
 from scripts.lint.build_shape import build_shape
@@ -2619,6 +2621,57 @@ class LandingWaitTests(unittest.TestCase):
             _ = only_admitted(fixture.server.handle_request(self.gate_request(fixture)))
 
     def test_fallback_holds_local_steps_from_queue_entry_until_reservation_release(self) -> None:
+        with self.subTest(standalone_named=False):
+            self.check_fallback_holds_local_steps()
+        with self.subTest(standalone_named=True):
+            self.check_standalone_named_hold()
+
+    def check_standalone_named_hold(self) -> None:
+        with AdmissionFixture() as fixture:
+            self.configure_wait(fixture)
+            merge = self.gate_request(fixture, self.LANDING_TEST)
+            ordinary = self.gate_request(fixture)
+            module = "fixture/test_sample.py"
+            path = fixture.root / "scripts" / module
+            path.parent.mkdir(parents=True)
+            path.touch()
+
+            @contextmanager
+            def reserve(*_args: object, **_kwargs: object) -> Generator[QueuePlace]:
+                grant = only_admitted(fixture.server.handle_request(merge))
+                try:
+                    configuration = fixture.server.configuration
+                    assert isinstance(configuration, gate.UsableAdmissionConfiguration)
+                    yield QueuePlace(Path(grant.max_path).with_suffix(""), fixture.root / "sidecar",
+                        configuration=configuration.config, reservation=HeldReservation(grant))
+                finally:
+                    fixture.release(grant)
+
+            def before_modules(_repo: Path) -> None:
+                self.assertIn(merge.episode, fixture.server.reservations)
+                fixture.allow_next_start()
+                reply, = fixture.server.handle_request(ordinary)
+                assert isinstance(reply, wire.Wait)
+                self.assertEqual(reply.text, records.LANDING_WAIT_TEXT)
+                raise GateRefused("Fixture stops before the named modules start")
+
+            with (mock.patch.object(gate_runner, "module_runner", return_value=path),
+                  mock.patch.object(gate_runner, "python_shim", return_value=path),
+                  mock.patch.object(gate_runner, "checked_git", return_value="fixture-commit\nfixture-branch"),
+                  mock.patch.object(gate_runner, "gate_suite_parent", return_value=fixture.root),
+                  mock.patch.object(gate_runner, "private_gate_recovery", return_value=suppress()),
+                  mock.patch.object(gate_runner, "gate_temporary", return_value=nullcontext(fixture.root)),
+                  mock.patch.object(gate_runner, "queue_place", side_effect=reserve) as reservation,
+                  mock.patch.object(gate_runner, "compile_bytecode", side_effect=before_modules),
+                  self.assertRaisesRegex(GateRefused, "Fixture stops before the named modules start")):
+                _ = gate_runner.run_gate_suites(fixture.root, named=(module,), target=gate_runner.NamedLandingOnNatedev())
+            reservation.assert_called_once()
+            self.assertNotIn(merge.episode, fixture.server.reservations)
+            fixture.allow_next_start()
+            _ = fixture.run_pass()
+            self.assertIn(ordinary.episode, fixture.server.reservations)
+
+    def check_fallback_holds_local_steps(self) -> None:
         with AdmissionFixture() as fixture:
             self.configure_wait(fixture)
             remote = replace(self.gate_request(fixture, self.LANDING_TEST), place=wire.CloudPlace("aws"))
@@ -2675,6 +2728,8 @@ class LandingWaitTests(unittest.TestCase):
         for full in (True, False):
             with self.subTest(landing=True, aws_slots_full=full):
                 self.check_local_landing_placement(aws_slots_full=full)
+        with self.subTest(landing=True, aws_slot_fills_in_pass=True):
+            self.check_local_landing_placement(aws_slots_full=True, fills_in_pass=True)
 
     def check_ordinary_aws_placement(self) -> None:
         with PlacementFixture() as fixture:
@@ -2697,9 +2752,10 @@ class LandingWaitTests(unittest.TestCase):
                 assert isinstance(reply, wire.Assignment), reply
                 self.assertEqual(reply.assignment.destination, aws.destination)
 
-    def check_local_landing_placement(self, *, aws_slots_full: bool) -> None:
-        with PlacementFixture() as fixture, mock.patch.dict(os.environ, {
-                "BUILD_TARGETS_STATE_DIR": str(fixture.root / "queue-target-state")}):
+    def check_local_landing_placement(self, *, aws_slots_full: bool, fills_in_pass: bool = False) -> None:
+        with (PlacementFixture() as fixture, mock.patch.dict(os.environ, {
+                "BUILD_TARGETS_STATE_DIR": str(fixture.root / "queue-target-state")}),
+              mock.patch.object(service.AdmissionServer, "_aws_gate_spending", return_value=None) as spending):
             self.configure_wait(fixture, enabled=aws_slots_full)
             first = "off" if aws_slots_full else "on"
             _ = write_config_fixture(fixture.root / "build_admission.conf",
@@ -2707,7 +2763,14 @@ class LandingWaitTests(unittest.TestCase):
                 + f"landing_merge_first={first}\n"
                 + "# whole: 0..\nlanding_merge_max_passes=2\ncloud_gate_slots=1\n")
             _ = fixture.occupy_host()
-            if aws_slots_full:
+            blocker_episode = ""
+            if fills_in_pass:
+                blocker = aws_gate_request(fixture)
+                blocker_episode = blocker.episode
+                _ = read_aws_gate_evidence(fixture, blocker)
+                self.assertIsInstance(fixture.server.handle_request(blocker)[0], wire.PlacementWait)
+                fixture.clock.advance(0.25)
+            elif aws_slots_full:
                 blocker = replace(self.gate_request(fixture), place=wire.CloudPlace("aws"))
                 _ = only_admitted(fixture.server.handle_request(blocker))
             fixture.free(0)
@@ -2725,15 +2788,19 @@ class LandingWaitTests(unittest.TestCase):
             evidence_request = replace(request, constraints=replace(request.constraints, candidates=(aws,)))
             _ = read_aws_gate_evidence(fixture, evidence_request)
             land = wire.Owner(request.owner.pid, request.owner.start_time)
+            if blocker_episode:
+                self.assertNotIn(blocker_episode, fixture.server.current_assignments)
             fixture.free(60 * GIB)
             fixture.allow_next_start()
+            spending.return_value = placement.AllowedHost()
             with (mock.patch.object(service, "landing_test", return_value=service.LandingTest(land)),
                   mock.patch.object(land_runs, "natemerge_land",
-                                    return_value=build_hold.ProcessIdentity(land.pid, land.start_time)),
-                  mock.patch.object(fixture.server, "_aws_gate_spending", return_value=placement.AllowedHost())):
+                                    return_value=build_hold.ProcessIdentity(land.pid, land.start_time))):
                 reply, = fixture.server.handle_request(request)
             self.assertIsInstance(reply, wire.LocalPlacementGranted, reply)
             self.assertNotIn(ordinary.episode, fixture.caller_reservations())
+            if blocker_episode:
+                self.assertIn(blocker_episode, fixture.server.current_assignments)
 
     def test_route_refresh_keeps_the_same_wait_and_does_not_recheck_an_assigned_gate(self) -> None:
         from scripts.build_queue.placement_test_support import PlacementFixture, local_candidate, placement_request

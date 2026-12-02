@@ -353,16 +353,32 @@ class LandingMergeOrderTests(unittest.TestCase):
             self.check_pass_limit()
         with self.subTest(hold=True), self.landing_fixture(hold=True):
             self.check_pass_limit(repository="claude_commands")
+        with self.subTest(hold=True, starts_alone=True), self.landing_fixture(hold=True):
+            self.check_pass_limit(repository="claude_commands", starts_alone=True)
 
-    def check_pass_limit(self, *, repository: str = "fixture") -> None:
+    def check_pass_limit(self, *, repository: str = "fixture", starts_alone: bool = False) -> None:
         _ = self.submit(100, repository=repository)
         for land, gate_pid in ((10, 101), (11, 102)):
+            if starts_alone:
+                self.fixture.hold_starts()
             self.land_record(land)
-            _ = self.submit(gate_pid, step="gate", parent=land)
+            _ = self.submit(gate_pid, step="gate", parent=land, need=(61 if starts_alone else 8) * GIB)
+            if starts_alone and land == 10:
+                scenery, = self.fixture.server.reservations.values()
+                assert isinstance(scenery.run, wire.RunIdentity)
+                self.fixture.end_run(scenery.run)
+                self.fixture.release(self.host_grant)
             self.fixture.free(60 * GIB)
-            _ = self.fixture.run_pass()
-            self.assertEqual(self.fixture.queue_pids(), [gate_pid, 100])
+            result = self.fixture.run_pass()
+            if starts_alone:
+                granted, = (row for row in result.rows if isinstance(row.admission, gate.ProposedAdmission))
+                self.assertEqual(granted.owner, f"{gate_pid}-{gate_pid}")
+                self.assertIsInstance(granted.decision.room.basis, records.StartsAlone)
+            else:
+                self.assertEqual(self.fixture.queue_pids(), [gate_pid, 100])
             self.fixture.free(0)
+            if starts_alone:
+                self.fixture.hold_starts()
             self.fixture.end_fixture_owner(gate_pid)
             self.fixture.allow_next_start()
         self.land_record(12)
@@ -400,7 +416,7 @@ class LandingMergeOrderTests(unittest.TestCase):
         now = self.fixture.clock.now()
         self.assertIsInstance(head_stall.current_stall(paths, now), head_stall.HeadStall)
         times = self.fixture.state_dir / "queue_times.jsonl"
-        last_positive_start = head_stall.last_admission(times, conf.read("build_admission"))
+        last_positive_start = head_stall.last_admission(times, conf.read(self.config))
         self.land_record(10)
         _ = self.submit(101, step="gate", parent=10, need=0)
         self.assertIsInstance(head_stall.current_stall(paths, now), head_stall.HeadStall)
@@ -409,7 +425,7 @@ class LandingMergeOrderTests(unittest.TestCase):
         self.fixture.free(0)
         self.fixture.end_fixture_owner(101)
         _ = self.fixture.run_pass()
-        self.assertEqual(head_stall.last_admission(times, conf.read("build_admission")), last_positive_start)
+        self.assertEqual(head_stall.last_admission(times, conf.read(self.config)), last_positive_start)
         events = tuple(step_estimator.anonymous_history_rows(times))
         self.assertEqual([event.get("need") for event in events
                           if event["kind"] == "admitted" and event.get("pid") == 101], [0])
