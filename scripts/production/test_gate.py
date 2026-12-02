@@ -234,6 +234,7 @@ class GateFolderGuardTests(unittest.TestCase):
             ("scripts/lint/test_sweep.py",
              "# Each subtest removes its folder at its end. Kept, the fallocate files of all subtests fill "
              + memory + "."),
+            ("scripts/production/test_gate_default_placement.py", "MEMORY_ROOT = '" + memory + "'"),
         }
         # bob, List 542 choice c: the AWS gate box keeps its suites in memory until nate answers.
         aws_box = {
