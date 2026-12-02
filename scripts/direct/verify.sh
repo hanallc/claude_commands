@@ -3837,7 +3837,7 @@ route_test() {
             if [[ "$PLACEMENT_PROVIDER" == ssh && "$STEP_ASSIGNED_PLATFORM" == linux &&
                     ( "$CMD" != doc || "$VERIFY_COPY_SOURCE" == "${COPIES_STEP_SOURCE:-}" ) ]]; then
                 doc_checkout "$VERIFY_COPY_SOURCE" "$VERIFY_COPY_TREE" "${COPIES_STEP_REPOSITORY:-$VERIFY_COPY_SOURCE}" \
-                    "${COPIES_STEP_GIT_DIR:-}" || return $?
+                    ${COPIES_STEP_GIT_DIR:+"$COPIES_STEP_GIT_DIR"} || return $?
                 STEP_REMOTE_REPO_ROOT=$MAC_SOURCE_ROOT
             elif [[ "$CMD" != doc && "$VERIFY_COPY_TREE" != "$VERIFY_COPY_HEAD" ]]; then
                 doc_checkout "$VERIFY_COPY_SOURCE" "$VERIFY_COPY_TREE" || return $?

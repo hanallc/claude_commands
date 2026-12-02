@@ -42,7 +42,7 @@ from scripts.lib.cargo_output_test_support import fake_cargo_output_roots
 from scripts.lib.cargo_output import CargoOutputRoots
 from scripts.message import sessions
 from scripts.production.cli_fixture import ImmutableGitSeed, invoke_cli
-from scripts.lib import removal_guard
+from scripts.lib import process_supervisor, removal_guard
 from scripts.production import nightly_run, staff
 from scripts.production.staff_test_support import isolated_staff_file, fixture_member, fixture_worker
 
@@ -684,31 +684,28 @@ source_check_seconds=1
                        "UNIT_DETACHED_RECORD": str(record_path), "BUILDLOG_OWNER_STAFF_ID": self.owner_id}
         command = [sys.executable, str(driver), "run", "--repo", str(old), "--commit", "HEAD", "--",
                    sys.executable, str(verifier), str(output), str(checkout)]
-        with errors.open("w+") as logs, subprocess.Popen(command, cwd=old, env=environment, text=True,
-                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=logs, start_new_session=True) as child:
+        with errors.open("w+") as logs, process_supervisor.launch(command, cwd=old, env=environment, text=True,
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=logs) as child:
             assert child.stdout is not None and child.stdin is not None
             output_pipe = cast(TextIO, child.stdout)
-            try:
-                self.assertTrue(select.select([output_pipe], [], [], TEST_HANG_GUARD_SECS)[0],
-                                "Verify did not reach its snapshot.")
-                self.assertEqual(output_pipe.readline().strip(), "Snapshot ready", errors.read_text())
-                with self.subTest(check="source lease"):
-                    with build_folders.folder_removal_lease(storage, create=True, wait=False) as lease:
-                        self.assertIsInstance(lease, build_folders.HeldFolderRemovalLease)
-                with self.subTest(check="release record"):
-                    released = cast(dict[str, object], json.loads(record_path.read_text()))
-                    self.assertIs(released.get("copies_source_released"), True)
-                if sys.platform == "linux":
-                    cwd = Path(os.readlink(f"/proc/{child.pid}/cwd"))
-                    self.assertFalse(cwd.is_relative_to(old), cwd)
-                _ = self.git(storage, "worktree", "move", str(old), str(moved))
-                _ = (moved / "tracked.txt").write_text("Later edit.\n")
-                _, _ = child.communicate("continue\n", timeout=TEST_HANG_GUARD_SECS)
-                self.assertEqual(child.returncode, 0, errors.read_text())
-            finally:
-                if child.poll() is None:
-                    child.stdin.close()
-                    _ = child.wait(timeout=TEST_HANG_GUARD_SECS)
+            self.assertTrue(select.select([output_pipe], [], [], TEST_HANG_GUARD_SECS)[0],
+                            "Verify did not reach its snapshot.")
+            self.assertEqual(output_pipe.readline().strip(), "Snapshot ready", errors.read_text())
+            with self.subTest(check="source lease"):
+                with build_folders.folder_removal_lease(storage, create=True, wait=False) as lease:
+                    self.assertIsInstance(lease, build_folders.HeldFolderRemovalLease)
+            with self.subTest(check="release record"):
+                released = cast(dict[str, object], json.loads(record_path.read_text()))
+                self.assertIs(released.get("copies_source_released"), True)
+            if sys.platform == "linux":
+                cwd = Path(os.readlink(f"/proc/{child.pid}/cwd"))
+                self.assertFalse(cwd.is_relative_to(old), cwd)
+            _ = self.git(storage, "worktree", "move", str(old), str(moved))
+            _ = (moved / "tracked.txt").write_text("Later edit.\n")
+            _ = child.stdin.write("continue\n")
+            child.stdin.flush()
+            _ = child.communicate(timeout=TEST_HANG_GUARD_SECS)
+            self.assertEqual(child.returncode, 0, errors.read_text())
         result = cast(dict[str, str], json.loads(output.read_text()))
         self.assertEqual((result["file"], result["source"], result["commit"]), ("Saved source.\n", str(moved), head))
         self.assertNotEqual(Path(result["snapshot"]), moved)
