@@ -17,6 +17,8 @@ import unittest
 from unittest import mock
 from zoneinfo import ZoneInfo
 
+from scripts.aws_target.daily_limit import (COUNTED_IN_DAILY_LIMIT, OUTSIDE_DAILY_LIMIT_FLAG, OutsideDailyLimit,
+                                           command_daily_limit)
 from scripts.build_queue import (
     admission_client, admission_protocol, admission_records, admission_service, admission_wire, execution_identity,
     first_step, placement,
@@ -96,7 +98,22 @@ class CheckpointGateTests(unittest.TestCase):
         self.assertEqual(checkpoint_gate.red_names(command, output), names)
         self.assertEqual(checkpoint_gate.only_tests(command, names), [*command, "--module", "lib/test_gate.py"])
 
-    def test_merge_gate_uses_the_committed_copy_for_the_initial_run_and_flake_retry(self) -> None:
+    def test_batch_probe_keeps_the_outside_daily_limit_words(self) -> None:
+        words = "nate: linus merge runs may break the cap"
+        gate = ["env", "HERDR_BIN=/nonexistent/herdr", *GATE[:2], "--checkout", ".", "--tests-only"]
+        folder = Path("/fixture")
+        module = "lib/test_gate.py"
+        for command, scope in ((gate, COUNTED_IN_DAILY_LIMIT),
+                               ([*gate, OUTSIDE_DAILY_LIMIT_FLAG, words], OutsideDailyLimit(words))):
+            with self.subTest(command=command):
+                step = checkpoint_gate.CheckpointTestStep("merge test 1", command, folder)
+                probe = checkpoint_gate.batch_module_command(checkpoint_gate.RedStep(step, frozenset({module})),
+                                                             folder, folder)
+                self.assertEqual(probe, [*command, "--module", module])
+                assert probe is not None
+                self.assertEqual(command_daily_limit(probe), scope)
+
+    def test_gate_uses_the_committed_copy_for_the_initial_run_and_flake_retry(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             folder = Path(temporary).resolve()
             production = ProductionDocument(folder / "production.md", "fixture", "merge", folder,

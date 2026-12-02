@@ -46,7 +46,7 @@ from scripts.lib.file_lock import LockResult, exclusive
 from scripts.lib.user_zone import shown_time, user_zone, zone_label
 from scripts.message import send_budget, send_result, session_send
 from scripts.production import issues, list_exchange, new_item_answer
-from scripts.production import delivery_state, goal, investigation, record_store, repeat_rule, session_pane, staff
+from scripts.production import delivery_state, goal, investigation, queue_order, record_store, repeat_rule, session_pane, staff
 from scripts.review_links import list_draft, new_item_dialog, page_frame, question_path, question_record
 from scripts.review_links.review_items import LegacyValidationLog, ValidationLogStart
 
@@ -89,6 +89,8 @@ _NO_CURRENT_PRODUCER_ROW = "The producer has no current producer staff row."
 
 class ItemState(StrEnum):
     NEW = "New"
+    # List 1103: the item has an owner and a place in that owner's queue.
+    QUEUED = "Queued"
     WORKING = "Working"
     ANSWERED = "Answered"
     SCHEDULED = "Scheduled"
@@ -108,6 +110,7 @@ class ReportKind(StrEnum):
     QUESTION = "Question"
     PROPOSAL = "Proposal"
     EFFICIENCY = "Efficiency"
+    TASK = "Task"
 
 
 class ListDecision(StrEnum):
@@ -143,7 +146,8 @@ class NoItemType(Enum):
 TYPE_BY_REPORT = {ReportKind.BUG: ItemType.BUG, ReportKind.ENHANCEMENT: ItemType.ENHANCEMENT,
                   ReportKind.INVESTIGATION: ItemType.INVESTIGATION, ReportKind.CHANGE: ItemType.BUG,
                   ReportKind.VALIDATION: ItemType.TASK, ReportKind.QUESTION: ItemType.QUESTION,
-                  ReportKind.PROPOSAL: ItemType.PROPOSAL, ReportKind.EFFICIENCY: ItemType.PROPOSAL}
+                  ReportKind.PROPOSAL: ItemType.PROPOSAL, ReportKind.EFFICIENCY: ItemType.PROPOSAL,
+                  ReportKind.TASK: ItemType.TASK}
 
 
 class NoReportScope(StrEnum):
@@ -326,8 +330,8 @@ class PageRequest:
 
     request: str
     action: Literal["tell", "remove", "park", "unpark", "read", "question", "scheduled-assignee", "action-words",
-                    "unlink-item", "undo-unlink-item", "link-order", "edit-title", "edit-description",
-                    ReportVerdict.WORKS, ReportVerdict.NOT_FIXED]
+                    "unlink-item", "undo-unlink-item", "link-order", "link-item", "start-delay", "edit-title",
+                    "edit-description", ReportVerdict.WORKS, ReportVerdict.NOT_FIXED]
     words: str
     form_words: str = ""
     parked_until: Parking = NoTimestamp.UNSET
@@ -1014,14 +1018,21 @@ class ListItem:
     # The one thing nate does before a Needs me item can go on.
     needs_me_sentence: str = ""
     description: str = ""
+    # List 1103: the tip branch of a Working item; items in one tip share it.
+    work_group: str = ""
+    # List 1126: an item with After links starts this many hours after the items before it are complete; 0 is at once.
+    start_delay_hours: int = 0
 
     @property
     def question_kind(self) -> QuestionItemKind | NoQuestionItem:
+        """Question rules follow the current type: a work type keeps the question record but drops its rules."""
+        if work_type(self):
+            return NoQuestionItem.ORDINARY
         return self.native_question.kind if isinstance(self.native_question, NativeQuestionItem) else self.native_question
 
     @property
     def unread_at(self) -> Timestamp:
-        if isinstance(self.native_question, NativeQuestionItem) and self.unread_since is NoTimestamp.UNSET:
+        if isinstance(self.question_kind, QuestionItemKind) and self.unread_since is NoTimestamp.UNSET:
             return max((change.time for change in _unread_question_replies(self)), default=NoTimestamp.UNSET)
         return self.unread_since
 
@@ -1189,6 +1200,8 @@ class ItemFieldChanges(TypedDict, total=False):
     item_type: ItemType
     needs_me_sentence: str
     description: str
+    work_group: str
+    start_delay_hours: int
 
 
 class ItemChanges(ItemFieldChanges, total=False):
@@ -1367,7 +1380,7 @@ def folder(keeper: staff.StaffId) -> Path:
 
 
 def list_folder_identity(keeper: staff.StaffId) -> Path:
-    return folder(keeper).resolve()
+    return record_store.folder_identity(folder(keeper))
 
 
 def destination_key(destination: investigation.ListDestination) -> tuple[Path, int]:
@@ -2063,6 +2076,9 @@ def _validate(item: ListItem) -> None:
     _ = _item_state(item.state)
     if item.needs_me_sentence:
         _line(item.needs_me_sentence, "Needs me sentence")
+    if item.work_group:
+        _line(item.work_group, "work group")
+    _ = _start_delay(item.start_delay_hours)
     if (item.state is ItemState.ANSWERED and item.native_question is NoQuestionItem.ORDINARY
             and item.keyless_question_kind is NoQuestionItem.ORDINARY):
         raise ListError("Only a question can be Answered.")
@@ -2177,6 +2193,11 @@ def _review_keys(value: object) -> tuple[str, ...]:
     if any(not isinstance(entry, str) for entry in entries):
         raise ListError("reviews must be a list of keys")
     return tuple(cast(list[str], entries))
+
+
+def work_type(item: ListItem) -> bool:
+    """Check if a producer gave the item a work type; then question rules do not apply."""
+    return isinstance(item.item_type, ItemType) and item.item_type is not ItemType.QUESTION
 
 
 def item_type(item: ListItem) -> ItemType | NoItemType:
@@ -2322,6 +2343,8 @@ def _read_log_fields(raw: object, number: int, read_schedule: Callable[[object],
             related = _related(value)
             _validate_related(related, number)
             values[field] = related
+        elif field == "start_delay_hours":
+            values[field] = _start_delay(value)
         else:
             text = _field_text(value, field)
             match field:
@@ -2341,7 +2364,7 @@ def _read_log_fields(raw: object, number: int, read_schedule: Callable[[object],
                 case "parked_until":
                     values[field] = parking_value(text)
                 case _:
-                    if field == "title" or field == "needs_me_sentence" and text:
+                    if field == "title" or field in ("needs_me_sentence", "work_group") and text:
                         _line(text, field)
                     elif field == "unit":
                         _validate_unit(text)
@@ -2679,10 +2702,61 @@ def _read_log_line(line: str, number: int, read_schedule: Callable[[object], Sch
     return ItemChange(_required_time(date + "T" + clock), _read_legacy_note(note, source, number, read_schedule), source)
 
 
+@dataclass(frozen=True)
+class _DecodedItem:
+    """An item with the saved text and the user zone that it was decoded in."""
+    text: str
+    zone: ZoneInfo
+    item: ListItem
+
+
+# The process keeps each item it reads, so a page read decodes only the files that changed.
+_decoded_items: dict[Path, _DecodedItem] = {}
+
+
+class _AllowanceRead:
+    """Note when a legacy repeat takes its run allowance from the settings."""
+
+    def __init__(self) -> None:
+        self.read: bool = False
+
+    def __call__(self) -> int:
+        self.read = True
+        return series_run_limit()
+
+
+def _kept_zone() -> ZoneInfo | None:
+    """The user zone that a kept item needs, or None when the setting cannot be read.
+
+    Only some items read the zone, so an unreadable setting stops the keeping and not the read.
+    A decode that reads the zone gives the warning, so this read gives none.
+    """
+    with conf.diagnostics(report=False):
+        try:
+            return user_zone()
+        except ValueError:
+            return None
+
+
 def load(keeper: staff.StaffId, identity: str, *, sources: list[Path] | None = None) -> ListItem:
-    store = _store(keeper)
-    fields, body = store.read(identity, sources=sources)
-    return _read_item(store, identity, fields, body)
+    return _load(_store(keeper), identity, _kept_zone(), sources=sources)
+
+
+def _load(store: record_store.NumberedRecords, identity: str, zone: ZoneInfo | None, *,
+          sources: list[Path] | None = None) -> ListItem:
+    """Decode a saved item again only when its text or the user zone changed."""
+    path = store.path(identity)
+    text = store.text(identity, sources=sources, path=path)
+    kept = _decoded_items.get(path)
+    if zone is not None and kept is not None and kept.text == text and kept.zone == zone:
+        return kept.item
+    fields, body = store.parse_text(identity, text)
+    allowance = _AllowanceRead()
+    item = _read_item(store, identity, fields, body, allowance=allowance)
+    # The settings can change the allowance with no change to the text, so that item is not kept.
+    if zone is not None and not allowance.read:
+        _decoded_items[path] = _DecodedItem(text, zone, item)
+    return item
 
 
 def _read_report(value: str, review_key: str = "") -> ListReport | NoListReport:
@@ -2762,11 +2836,12 @@ def _item_sections(fields: dict[str, str], body: str) -> tuple[list[str], str]:
 
 def _decode_item(store: record_store.NumberedRecords, fields: dict[str, str], body: str,
                  exchanges: tuple[list_exchange.FiledExchange, ...],
-                 origin: NativeQuestionItem | NoQuestionItem) -> ListItem:
+                 origin: NativeQuestionItem | NoQuestionItem, *,
+                 allowance: Callable[[], int] | None = None) -> ListItem:
     texts, body = _item_sections(fields, body)
     log_lines = body.removesuffix("\n").split("\n") if body else []
     number = int(fields["number"])
-    legacy_allowance = cache(series_run_limit)
+    legacy_allowance = cache(series_run_limit if allowance is None else allowance)
     schedule = _read_schedule(cast(object, json.loads(fields.get("schedule", "null"))), legacy_allowance)
 
     def read_log_schedule(raw: object) -> Schedule:
@@ -2795,7 +2870,9 @@ def _decode_item(store: record_store.NumberedRecords, fields: dict[str, str], bo
                     _read_report(fields.get("report", ""), fields.get("report_review_key", "")),
                     exchanges, origin, _read_legacy_reply_marks(fields.get("legacy_read_replies", "[]")), tags=tags,
                     item_type=_read_item_type(fields["item_type"]) if "item_type" in fields else NoItemType.ABSENT,
-                    needs_me_sentence=fields.get("needs_me_sentence", ""), description=fields.get("description", ""))
+                    needs_me_sentence=fields.get("needs_me_sentence", ""), description=fields.get("description", ""),
+                    work_group=fields.get("work_group", ""),
+                    start_delay_hours=_start_delay(int(fields.get("start_delay_hours", "0"))))
 
 
 def _checked_item(identity: str, item: ListItem) -> ListItem:
@@ -2805,13 +2882,14 @@ def _checked_item(identity: str, item: ListItem) -> ListItem:
     return item
 
 
-def _read_item(store: record_store.NumberedRecords, identity: str, fields: dict[str, str], body: str) -> ListItem:
+def _read_item(store: record_store.NumberedRecords, identity: str, fields: dict[str, str], body: str, *,
+               allowance: Callable[[], int] | None = None) -> ListItem:
     try:
         if "question_kind" in fields and "question_source_key" not in fields:
-            return _read_keyless_question(store, identity, fields, body).item
+            return _read_keyless_question(store, identity, fields, body, allowance=allowance).item
         exchanges = list_exchange.decode(fields.get("filed_exchanges", "[]"))
         origin = _read_native_question(fields, exchanges)
-        return _checked_item(identity, _decode_item(store, fields, body, exchanges, origin))
+        return _checked_item(identity, _decode_item(store, fields, body, exchanges, origin, allowance=allowance))
     except (ValueError, KeyError, TypeError) as error:
         raise store.invalid(identity, error) from None
 
@@ -2887,6 +2965,10 @@ def _save(store: record_store.NumberedRecords, item: ListItem, *, previous_produ
         fields["asks"] = json.dumps([_stored_ask(ask) for ask in item.asks], ensure_ascii=False)
     if isinstance(item.item_type, ItemType):
         fields["item_type"] = item.item_type.value
+    if item.work_group:
+        fields["work_group"] = item.work_group
+    if item.start_delay_hours:
+        fields["start_delay_hours"] = str(item.start_delay_hours)
     if item.needs_me_sentence and item.state is ItemState.NEEDS_ME:
         # An item that leaves Needs me drops its sentence, so a later move needs a new one.
         fields["needs_me_sentence"] = item.needs_me_sentence
@@ -2914,10 +2996,11 @@ def records(keeper: staff.StaffId, *, include_closed: bool = False,
             on_read_error: Callable[[Path, Exception], None] | None = None) -> list[ListItem]:
     """Read the available rows for display."""
     store = _store(keeper)
+    zone = _kept_zone()
 
     def read(identity: str) -> ListItem | None:
         try:
-            return load(keeper, identity)
+            return _load(store, identity, zone)
         except (OSError, ListError) as error:
             if on_read_error is not None:
                 on_read_error(store.folder() / f"{identity}.md", error)
@@ -3268,6 +3351,26 @@ def scan_list_records(*, skip_unreadable: Callable[[staff.StaffId, str], bool] |
     return tuple(rows)
 
 
+def rename_unit_references(identity: staff.StaffId, old: str, new: str, *, unique: bool) -> bool:
+    """Change unit names and convert legacy owners to the fixed staff ID."""
+    changed = False
+    for row in scan_list_records():
+        if row.item.owner != old and row.item.unit != old:
+            continue
+        store = _store(row.keeper)
+        with store.locked():
+            fields, body = store.read(row.item.id)
+            updated = fields.copy()
+            if unique and fields["owner"] == old:
+                updated["owner"] = identity
+            if fields["unit"] == old and (unique or updated["owner"] == identity):
+                updated["unit"] = new
+            if updated != fields:
+                store.write(row.item.id, updated, body)
+                changed = True
+    return changed
+
+
 def tag_counts(items: Iterable[ListItem]) -> dict[Tag, int]:
     """Count the open items for each tag."""
     counts: dict[Tag, int] = {}
@@ -3430,6 +3533,7 @@ class StateRules(Enum):
 
 _FROM_WORKING_ONLY = frozenset({ItemState.NEEDS_ME, ItemState.BLOCKED, ItemState.PAUSED})
 ONLY_FROM_WORKING = "Only a Working item can go to Needs me, Blocked or Paused."
+QUEUE_COMMAND = "Use the_list.py queue to put an item in its owner's queue."
 NEEDS_ME_SENTENCE = "A Needs me item needs one sentence that says what nate does. Set --needs-me-sentence."
 BLOCKED_NUMBERS = "A Blocked item needs the numbers of the items it waits for. Set --blocked-by."
 WORKING_FIELDS = "A Working item needs an owner and an ETA. Set --owner and --eta."
@@ -3446,6 +3550,8 @@ def working_without_person(item: ListItem) -> bool:
 def _require_model_state(before: ItemState, item: ListItem, fields: Collection[str]) -> None:
     """Refuse a command write that breaks the item model's state rules."""
     moved = item.state is not before
+    if moved and item.state is ItemState.QUEUED:
+        raise ListError(QUEUE_COMMAND)
     if moved and item.state in _FROM_WORKING_ONLY and before is not ItemState.WORKING:
         raise ListError(ONLY_FROM_WORKING)
     if (item.state is ItemState.NEEDS_ME and (moved or "needs_me_sentence" in fields)
@@ -3495,6 +3601,10 @@ def add(keeper: staff.StaffId, title: str, *, owner: ItemOwner, source: str,
             raise ListError(f"{identity}: the next available number is L{next_number}")
         item = _new_item(chosen, title, owner, keeper, source, changes, requested_by=requested_by,
                          new_item_draft_id=new_item_draft_id)
+        # Item 753 (nate, 12-01): no new item is without a type. The title type word or the likely type fills it.
+        if isinstance(item_type(item), NoItemType):
+            item = _new_item(chosen, title, owner, keeper, source, {**changes, "item_type": likely_type(title)},
+                             requested_by=requested_by, new_item_draft_id=new_item_draft_id)
         if state_rules is StateRules.MODEL:
             _require_model_state(ItemState.NEW, item, changes)
         if isinstance(assignee_copy, ScheduledAssigneeCopy):
@@ -3830,7 +3940,7 @@ def _acknowledged_replies(item: ListItem) -> frozenset[UnreadAnswerId]:
 
 def _file_question_kind(item: ListItem, before: ListItem, filing: QuestionFiling,
                         origin: NativeQuestionItem | NoQuestionItem) -> ListItem:
-    if not isinstance(origin, NativeQuestionItem):
+    if not isinstance(origin, NativeQuestionItem) or work_type(item):
         return item
     marks = _acknowledged_replies(before)
     item = replace(item, native_question=origin, legacy_read_replies=marks, keyless_question_kind=NoQuestionItem.ORDINARY)
@@ -3860,6 +3970,8 @@ def project_question_migration(item: ListItem, exchanges: tuple[list_exchange.Fi
                 and isinstance(submission_question, NativeQuestionItem)
                 and submission_question in native_question_origins(item.filed_exchanges)):
             return _file_question_kind(item, item, QuestionFiling.HISTORY, submission_question)
+        return item
+    if work_type(item):
         return item
     if (origin.kind is QuestionItemKind.FROM_NATE and item.state is ItemState.CLOSED
             and any(isinstance(answer, str) or answer.source_key == origin.source_key for answer in unread_answer_ids(item))):
@@ -3895,6 +4007,8 @@ def _with_filed_exchanges(item: ListItem, exchanges: tuple[list_exchange.FiledEx
     origin = item.native_question
     if origin is NoQuestionItem.ORDINARY:
         return _file_question_kind(changed, item, filing, submission_question)
+    if work_type(item):
+        return changed
     native = question_item_exchanges(changed)
     if not any(exchange.source_key == origin.source_key for exchange in exchanges):
         return changed
@@ -4299,10 +4413,10 @@ class KeylessQuestionItem:
 
 
 def _read_keyless_question(store: record_store.NumberedRecords, identity: str, fields: dict[str, str],
-                           body: str) -> KeylessQuestionItem:
+                           body: str, *, allowance: Callable[[], int] | None = None) -> KeylessQuestionItem:
     exchanges = list_exchange.decode(fields.get("filed_exchanges", "[]"))
     kind = QuestionItemKind(fields["question_kind"])
-    item = _decode_item(store, fields, body, exchanges, NoQuestionItem.ORDINARY)
+    item = _decode_item(store, fields, body, exchanges, NoQuestionItem.ORDINARY, allowance=allowance)
     return KeylessQuestionItem(_checked_item(identity, replace(item, keyless_question_kind=kind)))
 
 
@@ -4343,6 +4457,8 @@ def investigation_report_kind(record: investigation.Investigation) -> ReportKind
             return ReportKind.BUG
         case investigation.InvestigationPurpose.ENHANCEMENT:
             return ReportKind.ENHANCEMENT
+        case investigation.InvestigationPurpose.TASK:
+            return ReportKind.TASK
         case investigation.InvestigationPurpose.LIST_INVESTIGATION:
             return ReportKind.INVESTIGATION
         case investigation.InvestigationPurpose.INVESTIGATE:
@@ -4682,7 +4798,7 @@ def file_report(keeper: staff.StaffId, report: ListReport, title: str, *, owner:
             changes: ItemChanges = {}
             if report.kind is ReportKind.VALIDATION and previous.owner != owner:
                 changes['owner'] = owner
-            if previous.state not in (ItemState.NEW, ItemState.WORKING, ItemState.CLOSED):
+            if previous.state not in (ItemState.NEW, ItemState.QUEUED, ItemState.WORKING, ItemState.CLOSED):
                 changes['state'] = ItemState.WORKING
             item = replace(previous, report=report, reviews=reviews, **changes)
             if changes:
@@ -4774,7 +4890,7 @@ def _change_locked(keeper: staff.StaffId, identity: str, edit: Callable[[ListIte
             changed = _settle_run_confirmations(changed, moment)
         entries: list[ItemChange] = []
         schedule_changed = _schedule_fields(item.schedule) != _schedule_fields(changed.schedule)
-        reads_question = question_move is QuestionMove.READ and isinstance(item.native_question, NativeQuestionItem)
+        reads_question = question_move is QuestionMove.READ and isinstance(item.question_kind, QuestionItemKind)
         if changed != item or schedule_changed or reads_question:
             tags_changed = changed.tags != item.tags
             tags_only = tags_changed and not schedule_changed and not reads_question and replace(changed, tags=item.tags) == item
@@ -4797,7 +4913,7 @@ def _change_locked(keeper: staff.StaffId, identity: str, edit: Callable[[ListIte
             stays_unread = unread(changed) if callable(unread) else unread
             # A question made a work item drops its unread mark with its question kind.
             keep_reply_update = (not reads_question and question_move is not QuestionMove.MAKE_WORK_ITEM
-                                 and isinstance(item.native_question, NativeQuestionItem)
+                                 and isinstance(item.question_kind, QuestionItemKind)
                                  and bool(unread_answer_ids(item)))
             unread_since = (item.unread_since if tags_only or type_only or keep_reply_update and not stays_unread
                             else moment if stays_unread else NoTimestamp.UNSET)
@@ -5929,8 +6045,49 @@ def _done_before(keeper: staff.StaffId, number: int) -> bool:
         return False
 
 
+def _start_delay(value: object) -> int:
+    """Read a start delay in whole hours. A Custom wait has no upper limit."""
+    if type(value) is not int or value < 0:
+        raise ListError("the start delay must be a whole number of hours, 0 or more")
+    return value
+
+
+def follow_start(item: ListItem, moment: datetime) -> ListItem:
+    """Start a follower whose items before are done (List 1126).
+
+    With no start delay it is Working at once. With a delay it is Scheduled to start that many hours later.
+    A parked item or an item with a series keeps the start at once, because a schedule cannot replace either.
+    """
+    if (not item.start_delay_hours or item.parked_until is not NoTimestamp.UNSET
+            or item.schedule is not NoSchedule.UNSET):
+        return replace(item, state=ItemState.WORKING)
+    run = ScheduledRun(moment + timedelta(hours=item.start_delay_hours), item.next_step.strip() or item.title)
+    return replace(item, state=ItemState.SCHEDULED, schedule=run)
+
+
+def follow_scheduled(item: ListItem) -> ScheduledRun | None:
+    """Give the run that the After clock set, while the item is still Scheduled by it.
+
+    The clock moved the state when the last state change came from the List or from a link edit.
+    """
+    if item.state is not ItemState.SCHEDULED or not isinstance(item.schedule, ScheduledRun):
+        return None
+    moved = next((change for change in reversed(item.log)
+                  if isinstance(change.what, FieldChange) and "state" in change.what.fields), None)
+    if moved is None or not isinstance(moved.what, FieldChange):
+        return None
+    return item.schedule if moved.source == FOLLOW_SOURCE or "blocked_by" in moved.what.fields else None
+
+
+def _start_event(changed: ListItem) -> ListEvent:
+    fields: LogFields = {"state": changed.state}
+    if changed.state is ItemState.SCHEDULED:
+        fields["schedule"] = changed.schedule
+    return FieldChange("Updated", fields)
+
+
 def _start_followers(keeper: staff.StaffId, done: ListItem) -> None:
-    """Move each Blocked item that follows only done items to Working. The After index names the followers."""
+    """Start each Blocked item that follows only done items. The After index names the followers."""
     for number, befores in after_links(keeper).items():
         if done.number not in befores:
             continue
@@ -5940,12 +6097,40 @@ def _start_followers(keeper: staff.StaffId, done: ListItem) -> None:
             continue
         if (follower.state is ItemState.BLOCKED and len(befores) == len(follower.blocked_by)
                 and all(_done_before(keeper, before) for before in befores)):
-            _ = _change(keeper, follower.id, _start_follower, FieldChange("Updated", {"state": ItemState.WORKING}),
-                        FOLLOW_SOURCE)
+            started = _change(keeper, follower.id, _start_follower, _start_event, FOLLOW_SOURCE)
+            if (isinstance(started, SavedEdit) and started.before.state is ItemState.BLOCKED
+                    and started.item.state is not ItemState.BLOCKED):
+                _notify_started_follower(keeper, started.item, befores)
 
 
-def _start_follower(item: ListItem, _moment: datetime) -> ListItem:
-    return replace(item, state=ItemState.WORKING) if item.state is ItemState.BLOCKED else item
+def _start_follower(item: ListItem, moment: datetime) -> ListItem:
+    return follow_start(item, moment) if item.state is ItemState.BLOCKED else item
+
+
+def _notify_started_follower(keeper: staff.StaffId, item: ListItem, befores: Iterable[int]) -> None:
+    """List 1114, nate Dec 1: "notify". The owner gets one message when its waiting item starts."""
+    if isinstance(item.owner, UnassignedOwner):
+        return
+
+    def before_text(number: int) -> str:
+        try:
+            return f"item {number} ({load(keeper, f'L{number}').title})"
+        except (OSError, ListError):
+            return f"item {number}"
+
+    try:
+        owner = staff.snapshot().by_id(item.owner)
+        if owner is None:
+            raise ListError("the owner has no staff row")
+        done = ", ".join(before_text(number) for number in sorted(befores))
+        run = follow_scheduled(item)
+        when = ("The item is Working now." if run is None
+                else f"The item starts at {shown_time(run.start, labeled=True)}.")
+        _send_assignment_notice(owner, f"Item {item.number} can start: {item.title}\n"
+                                + f"The items before it are done: {done}. {when}")
+    except (ListError, OSError, ValueError, staff.StaffRefused, subprocess.SubprocessError) as error:
+        details = " ".join(str(error).splitlines())
+        print(f"the_list: {item.id} started. The notice to its owner {item.owner} failed. {details}", file=sys.stderr)
 
 
 @dataclass(frozen=True)
@@ -6105,7 +6290,9 @@ def _drop_after(keeper: staff.StaffId, item: ListItem, number: int) -> ListItem:
     held = item.state is ItemState.BLOCKED and not _done_before(keeper, number)
     befores = tuple(link.number for link in blocked if link.condition == AFTER_CONDITION)
     starts = held and len(befores) == len(blocked) and all(_done_before(keeper, link) for link in befores)
-    return replace(item, blocked_by=blocked, state=ItemState.WORKING if starts else item.state)
+    # The start delay belongs to the After links: it goes with the last one.
+    item = replace(item, blocked_by=blocked, start_delay_hours=item.start_delay_hours if befores else 0)
+    return follow_start(item, now()) if starts else item
 
 
 def _link_edit(edit: Callable[[ListItem], ListItem]) -> tuple[Callable[[ListItem, datetime], ListItem],
@@ -6123,6 +6310,10 @@ def _link_edit(edit: Callable[[ListItem], ListItem]) -> tuple[Callable[[ListItem
             fields["blocked_by"] = changed.blocked_by
         if seen and changed.state is not seen[-1].state:
             fields["state"] = changed.state
+        if seen and changed.schedule != seen[-1].schedule:
+            fields["schedule"] = changed.schedule
+        if seen and changed.start_delay_hours != seen[-1].start_delay_hours:
+            fields["start_delay_hours"] = changed.start_delay_hours
         return FieldChange("Updated", fields)
 
     return change, event
@@ -6151,6 +6342,45 @@ def save_link_order(keeper: staff.StaffId, identity: str, request: PageRequest) 
     return _change(keeper, identity, change, event, PAGE_SOURCE, page_action=request).item
 
 
+def save_start_delay(keeper: staff.StaffId, identity: str, request: PageRequest) -> ListItem:
+    """List 1126: set how many hours after the items before it are complete the item starts; 0 is at once.
+
+    The words are the shown delay and the new delay. A clock that runs moves its start by the change.
+    """
+    values = cast(object, json.loads(request.words))
+    hours = cast(list[object], values) if isinstance(values, list) else []
+    if len(hours) != 2 or any(type(value) is not int or value < 0 for value in hours):
+        raise ListError("Use the wait shown on this page.")
+    shown, wait = (cast(int, value) for value in hours)
+
+    def edit(item: ListItem, moment: datetime) -> ListItem:
+        if not after_numbers(item):
+            raise ListError("Link an item with Order After first.")
+        if item.start_delay_hours != shown:
+            raise ListError("The wait changed. Open the item again.")
+        changed = replace(item, start_delay_hours=wait)
+        if (run := follow_scheduled(item)) is not None:
+            try:
+                start = max(run.start + timedelta(hours=wait - shown), moment)
+            except OverflowError:
+                raise ListError("That wait is too long.") from None
+            changed = replace(changed, schedule=replace(run, start=start))
+        else:
+            try:
+                _ = moment + timedelta(hours=wait)
+            except OverflowError:
+                raise ListError("That wait is too long.") from None
+        return changed
+
+    def event(changed: ListItem) -> ListEvent:
+        fields: LogFields = {"start_delay_hours": changed.start_delay_hours}
+        if follow_scheduled(changed) is not None:
+            fields["schedule"] = changed.schedule
+        return FieldChange("Updated", fields)
+
+    return _change(keeper, identity, edit, event, PAGE_SOURCE, page_action=request).item
+
+
 def save_related_item_action(keeper: staff.StaffId, identity: str, request: PageRequest) -> ListItem:
     """Remove a link at the shown revision or restore it from its removal receipt.
 
@@ -6176,6 +6406,34 @@ def save_related_item_action(keeper: staff.StaffId, identity: str, request: Page
         if item.related_to != expected:
             raise ListError("The linked items changed. Open the item again.")
         return replace(item, related_to=related)
+
+    change, event = _link_edit(edit)
+    return _change(keeper, identity, change, event, PAGE_SOURCE, page_action=request).item
+
+
+def save_link_item(keeper: staff.StaffId, identity: str, request: PageRequest) -> ListItem:
+    """Item 1089: link another item from the linked items table, as Related or After.
+
+    The words name the item number and the order.
+    """
+    number, rest = _shown_link(request.words)
+    shown_order = rest[0] if len(rest) == 1 else None
+    if not isinstance(shown_order, str) or shown_order not in tuple(LinkOrder):
+        raise ListError("Choose Related or After.")
+    order = LinkOrder(shown_order)
+    try:
+        _ = load(keeper, f"L{number}")
+    except (ListError, OSError):
+        raise ListError(f"Item {number} does not exist.") from None
+
+    def edit(item: ListItem) -> ListItem:
+        if number == item.number:
+            raise ListError("An item cannot link to itself.")
+        if number in item.related_to or number in after_numbers(item):
+            raise ListError(f"Item {number} is already linked.")
+        if order is LinkOrder.AFTER:
+            return _wait_after(keeper, item, number)
+        return replace(item, related_to=(*item.related_to, number))
 
     change, event = _link_edit(edit)
     return _change(keeper, identity, change, event, PAGE_SOURCE, page_action=request).item
@@ -6282,8 +6540,13 @@ def _update(keeper: staff.StaffId, identity: str, changes: ItemChanges, *, sourc
     def require_related(number: int) -> None:
         _ = read_reference(number)
 
+    # A type is a label, not work: a Closed item takes a new type and stays Closed (morty, 12-01).
+    type_only = (set(changes) == {"item_type"} and not schedule_edits and not add_evidence
+                 and isinstance(page_edit, NoPageRequest))
+
     def edit(item: ListItem, moment: datetime) -> ListItem:
-        _open(item)
+        if not type_only:
+            _open(item)
         if isinstance(page_edit, PageRequest):
             if page_edit.action == "edit-description":
                 if item_description(item) != page_edit.form_words:
@@ -6291,7 +6554,7 @@ def _update(keeper: staff.StaffId, identity: str, changes: ItemChanges, *, sourc
             elif item.title != page_edit.form_words:
                 raise ListError("The title changed. Check the current title before saving.")
         state = changes.get("state", item.state)
-        if state is ItemState.CLOSED:
+        if state is ItemState.CLOSED and not type_only:
             raise ListError("use close to record closing words and a time")
         if delivery is DeliveryRule.SCRIPTED and item.state is ItemState.DELIVERED:
             raise ListError(FIXED_DELIVERY)
@@ -6806,6 +7069,121 @@ def reopen(keeper: staff.StaffId, identity: str, *, source: str,
     return _change(keeper, identity, edit, Reopened(), source, assigned_to=assigned_to).item
 
 
+# List 1103: each owner has one queue in one order. queue_order keeps the order; the item keeps its state.
+_QUEUE_FROM = frozenset({ItemState.NEW, ItemState.QUEUED, ItemState.WORKING})
+# The old wait states stay until the marks phase. The read shows each one in Working, with its word as the mark.
+_WAIT_MARKS = frozenset({ItemState.NEEDS_ME, ItemState.BLOCKED, ItemState.PAUSED})
+
+
+def _queue_owner(item: ListItem) -> staff.StaffId:
+    if isinstance(item.owner, UnassignedOwner):
+        raise ListError(f"{item.id} has no owner. Set the owner first.")
+    return item.owner
+
+
+def queue_item(keeper: staff.StaffId, identity: str, *, top: bool, source: str) -> ListItem:
+    """Put a New, Queued or Working item at the bottom, or the top, of its owner's queue."""
+    owner = _queue_owner(load(keeper, identity))
+
+    def edit(item: ListItem, _: datetime) -> ListItem:
+        _open(item)
+        if item.state not in _QUEUE_FROM:
+            raise ListError(f"Only a New, Queued or Working item can go to a queue. {item.id} is {item.state}.")
+        if _queue_owner(item) != owner:
+            raise ListError(f"The owner of {item.id} changed. Try again.")
+        return replace(item, state=ItemState.QUEUED, work_group="")
+
+    with queue_order.locked(owner):
+        queued = _change(keeper, identity, edit, lambda item: FieldChange("Updated", {"state": item.state}), source,
+                         unread=False).item
+        queue_order.write(owner, queue_order.placed(queue_order.read(owner), identity, top=top))
+    return queued
+
+
+def move_before(keeper: staff.StaffId, identity: str, target: str) -> None:
+    """Move a Queued item to just before another Queued item of the same owner."""
+    item, other = load(keeper, identity), load(keeper, target)
+    owner = _queue_owner(item)
+    for row in (item, other):
+        if row.state is not ItemState.QUEUED or _queue_owner(row) != owner:
+            raise ListError(f"Both items must be Queued for {owner}. {row.id} is {row.state} for {row.owner}.")
+    with queue_order.locked(owner):
+        queue_order.write(owner, queue_order.before(queue_order.read(owner), identity, target))
+
+
+def start_item(keeper: staff.StaffId, identity: str, changes: ItemChanges, *, source: str) -> ListItem:
+    """Start a New or Queued item: it goes to Working, with its ETA and work group."""
+    fields: ItemChanges = {**changes, "state": ItemState.WORKING}
+
+    def edit(item: ListItem, _: datetime) -> ListItem:
+        _open(item)
+        if item.state not in _QUEUE_FROM:
+            raise ListError(f"Only a New, Queued or Working item can start. {item.id} is {item.state}.")
+        changed = replace(item, **fields)
+        # The queue starts an item with no date ETA as No time yet (List 1103, morty 12-01). Update keeps its rule.
+        if changed.eta is not EtaStatus.NO_TIME_YET or changed.owner is UnassignedOwner.NOT_RECORDED:
+            _require_model_state(item.state, changed, fields)
+        _validate(changed)
+        return changed
+
+    started = _change(keeper, identity, edit, FieldChange("Updated", {**fields}), source).item
+    if isinstance(owner := started.owner, UnassignedOwner):
+        return started
+    with queue_order.locked(owner):
+        order = queue_order.read(owner)
+        if identity in order:
+            queue_order.write(owner, tuple(entry for entry in order if entry != identity))
+    return started
+
+
+@dataclass(frozen=True)
+class QueueRow:
+    """One item of an owner's queue read: its part, its place in the Queued part and its mark."""
+
+    item: ListItem
+    part: ItemState
+    place: int | None
+    mark: str | None
+    top: bool
+
+
+def owner_queue(owner: staff.StaffId, items: Iterable[ListItem], members: staff.StaffSnapshot) -> tuple[QueueRow, ...]:
+    """Read the owner's Working, Queued and New items in that order (List 1103).
+
+    A Question item has no work, so the queue and its counts leave it out (morty, 12-01).
+    """
+    mine = {item.id: item for item in items if item.owner == owner and item_type(item) is not ItemType.QUESTION}
+    order = {identity: index for index, identity in enumerate(queue_order.read(owner))}
+
+    def top(item: ListItem) -> bool:
+        producer = members.by_id(item.producer)
+        return producer is not None and isinstance(producer.top_item, staff.TopItem) and producer.top_item.number == item.number
+
+    def rows(state: ItemState) -> list[ListItem]:
+        return sorted((item for item in mine.values() if item.state is state
+                       or state is ItemState.WORKING and item.state in _WAIT_MARKS), key=lambda item: item.number)
+
+    queued = sorted(rows(ItemState.QUEUED), key=lambda item: (order.get(item.id, len(order)), item.number))
+    return (*(QueueRow(item, ItemState.WORKING, None, item.state.value if item.state in _WAIT_MARKS else None, top(item))
+              for item in rows(ItemState.WORKING)),
+            *(QueueRow(item, ItemState.QUEUED, place, None, top(item)) for place, item in enumerate(queued, start=1)),
+            *(QueueRow(item, ItemState.NEW, None, None, top(item)) for item in rows(ItemState.NEW)))
+
+
+def queue_json(owner: staff.StaffId, rows: Iterable[QueueRow]) -> str:
+    """The fixed read format of the plan: the view and the org chart counts read it."""
+    return json.dumps({"owner": owner, "items": [
+        {"id": row.item.id, "title": row.item.title, "state": row.part.value, "place": row.place,
+         "work_group": row.item.work_group or None, "mark": row.mark, "top": row.top} for row in rows]},
+        ensure_ascii=False)
+
+
+def queue_text(rows: Iterable[QueueRow]) -> str:
+    lines = ["\t".join((row.part.value, str(row.place or ""), row.item.id, row.mark or "", row.item.work_group,
+                        row.item.title)) for row in rows]
+    return "\n".join(lines) + "\n" if lines else "The queue is empty.\n"
+
+
 def _unread_log_content(content: LogContent) -> str | dict[str, object]:
     if isinstance(content, LegacyFieldChange):
         return content.note
@@ -6899,7 +7277,7 @@ def _unread_question_replies(item: ListItem) -> Iterator[ItemChange]:
 
 def unread_answer_ids(item: ListItem, *, linked_answers: Iterable[UnreadAnswerId] = ()) -> frozenset[UnreadAnswerId]:
     """Find replies that still need acknowledgment."""
-    question = isinstance(item.native_question, NativeQuestionItem)
+    question = isinstance(item.question_kind, QuestionItemKind)
     read_times: list[datetime] = []
     answers = set(linked_answers)
     changes = _unread_question_replies(item) if question else _unread_changes(item, include_park_receipts=True)
@@ -7070,7 +7448,7 @@ def give_go(keeper: staff.StaffId, identity: str, ask_id: str, go_id: str, *, so
 
     def stays_unread(changed: ListItem) -> bool:
         # Another open ask or an unread change other than an ask or a Go keeps the item unread.
-        if isinstance(changed.native_question, NativeQuestionItem) and unread_answer_ids(changed):
+        if isinstance(changed.question_kind, QuestionItemKind) and unread_answer_ids(changed):
             return True
         return bool(answerable_asks(changed, staff.snapshot())) or any(
             not isinstance(change.what, (AskOpened, GoGiven, GoStateChanged)) for change in _unread_changes(changed))
@@ -7323,7 +7701,8 @@ def _read_page_activity(fields: dict[str, object], source: str, *, receipt: bool
         if action == ReportVerdict.NOT_FIXED and request.startswith('change-verdict:list-') and not (words or form_words):
             return PageRequest(request, ReportVerdict.NOT_FIXED, '')
         if action not in ("read", "remove", "park", "unpark", "question", "works", "unlink-item",
-                          "undo-unlink-item", "link-order", "edit-title", "edit-description"):
+                          "undo-unlink-item", "link-order", "link-item", "start-delay", "edit-title",
+                          "edit-description"):
             raise ListError("invalid List request receipt")
         if action not in ("read", ReportVerdict.WORKS) and not words.strip():
             raise ListError("invalid List request receipt")
@@ -8190,6 +8569,11 @@ def _cli_state(value: str) -> str:
     return ItemState.SCHEDULED.value if value == "scheduled" else value
 
 
+# List 1114: nate, Dec 1: "tasks should be able to have anyone as their owner". The Studio already takes these kinds.
+OWNER_KINDS: tuple[staff.Kind, ...] = ("showrunner", "unit", "producer")
+OWNER_REFUSAL = "owner must name a showrunner, unit or producer staff id"
+
+
 def _cli_changes(args: argparse.Namespace, members: staff.StaffSnapshot, add_evidence: str | None) -> ItemChanges:
     options = cast(dict[str, object], vars(args))
     changes: ItemChanges = {}
@@ -8206,8 +8590,8 @@ def _cli_changes(args: argparse.Namespace, members: staff.StaffSnapshot, add_evi
             changes["owner"] = UnassignedOwner(owner_id)
         else:
             owner = members.by_id(staff.StaffId(owner_id))
-            if owner is None or owner.kind != "showrunner":
-                raise ListError("owner must name a showrunner staff id")
+            if owner is None or owner.kind not in OWNER_KINDS:
+                raise ListError(OWNER_REFUSAL)
             changes["owner"] = owner.id
     producer = options.get("producer")
     if isinstance(producer, str):
@@ -8256,6 +8640,37 @@ def _cli_schedule_edits(args: argparse.Namespace) -> ScheduleChanges:
         edits["repeat"] = repeat_rule.parse(rule) if rule else RemoveRepeat.KEEP_ONE_RUN
     return edits
 
+def _skip_unreadable(_keeper: staff.StaffId, _identity: str) -> bool:
+    return True
+
+
+def _cli_queue(args: argparse.Namespace, record: staff.StaffSnapshot, caller: staff.StaffRow) -> int:
+    """Run queue, move or start for any staff session; the log names the caller."""
+    list_keeper = record_store.list_keeper(conf.read_or_repository("console"), record)
+    if list_keeper is None:
+        raise ListError("The List keeper is unavailable.")
+    identity = _cli_item_id(cast(str, args.id))
+    keeper = _record_keeper(list_keeper.id, caller.id, identity, cast(staff.StaffId | None, args.keeper),
+                            policy=_KeeperRouting.UPDATE)
+    command = cast(str, args.command)
+    if command == "queue":
+        item = queue_item(keeper, identity, top=cast(bool, args.top), source=caller.name)
+        print(f"{identity} Queued for {item.owner}")
+    elif command == "move":
+        target = _cli_item_id(cast(str, args.before))
+        move_before(keeper, identity, target)
+        print(f"{identity} before {target}")
+    else:
+        changes: ItemChanges = {}
+        if (eta := cast(str | None, args.eta)) is not None:
+            changes["eta"] = _cli_eta(eta)
+        if (group := cast(str | None, args.work_group)) is not None:
+            changes["work_group"] = group
+        item = start_item(keeper, identity, changes, source=caller.name)
+        print(f"{identity} {item.state.value}")
+    return 0
+
+
 def _cli_item_id(text: str) -> str:
     """Accept an item number with or without its L prefix."""
     return f"L{text}" if text.isascii() and text.isdecimal() else text
@@ -8283,9 +8698,11 @@ def notify_producer_assignment(item: ListItem, previous_producer: staff.StaffId,
         unsent = "The producer and showrunner notices were" if notify_producer else "The showrunner notice was"
         raise ListError(f"{item.id} was saved. {unsent} not sent. {error}") from error
     producer = next((row for row in staff.active(members, "producer") if row.id == item.producer), None)
-    owner = next((row for row in staff.active(members, "showrunner") if row.id == item.owner), None)
+    owner = next((row for kind in ("showrunner", "unit") for row in staff.active(members, kind) if row.id == item.owner),
+                 None)
     producer_owner = any(row.id == item.owner for row in staff.active(members, "producer"))
-    showrunner = f"Its showrunner is {owner.name}." if owner is not None else "The item has no assigned showrunner."
+    showrunner = ("The item has no assigned showrunner." if owner is None
+                  else f"Its showrunner is {owner.name}." if owner.kind == "showrunner" else f"Its owner is {owner.name}.")
     item_text = f"item {item.number}: {item.title}"
     options = PRODUCER_SCHEDULE_UPDATE_OPTIONS if item.state is ItemState.SCHEDULED else _PRODUCER_UPDATE_OPTIONS
     update_options = ", ".join(f"`{option}`" for option in options)
@@ -8309,7 +8726,7 @@ def notify_producer_assignment(item: ListItem, previous_producer: staff.StaffId,
                     raise ListError(_NO_CURRENT_PRODUCER_ROW)
                 if isinstance(reference, UnassignedOwner):
                     raise ListError("the item has no assigned showrunner")
-                raise ListError("the owner has no current showrunner staff row")
+                raise ListError("the owner has no current showrunner or unit staff row")
             _send_assignment_notice(recipient, message)
         except (ListError, OSError, subprocess.SubprocessError, UnicodeError) as error:
             details = " ".join(str(error).splitlines())
@@ -8481,6 +8898,20 @@ def _parser(prog: str) -> argparse.ArgumentParser:
     _ = tag_action.add_argument("--add")
     _ = tag_action.add_argument("--remove")
     _ = commands.add_parser("tags", help="list tags and open item counts")
+    queue = commands.add_parser("queue", help="put an item in its owner's queue, or read an owner's queue")
+    _ = queue.add_argument("id", nargs="?", help="the List item ID; omit it with --owner")
+    _ = queue.add_argument("--top", action="store_true", help="put the item at the top of the queue")
+    _ = queue.add_argument("--owner", type=staff.StaffId, help="read this owner's Working, Queued and New items")
+    _ = queue.add_argument("--json", action="store_true", help="print the read as JSON")
+    move = commands.add_parser("move", help="move a Queued item before another item in the same queue")
+    _ = move.add_argument("id")
+    _ = move.add_argument("--before", required=True, help="the Queued item that comes after it")
+    start = commands.add_parser("start", help="start a New or Queued item: it goes to Working")
+    _ = start.add_argument("id")
+    _ = start.add_argument("--eta", help="the ETA, if the item has none")
+    _ = start.add_argument("--work-group", help="the tip branch; items in one tip share it")
+    for command in (queue, move, start):
+        _ = command.add_argument("--keeper", type=staff.StaffId, help=_KEEPER_HELP + " (defaults to morty's)")
     for name in ("add", "update", "deliver", "not-fixed", "park", "unpark", "close", "reopen", "mark-read",
                  "clean-evidence", "link", "unlink", "list"):
         command = commands.add_parser(name)
@@ -8506,7 +8937,7 @@ def _parser(prog: str) -> argparse.ArgumentParser:
                                           + "Working as live, not proved yet")
         if name in ("add", "update"):
             _ = command.add_argument("--title", required=name == "add")
-            _ = command.add_argument("--owner", required=name == "add")
+            _ = command.add_argument("--owner", required=name == "add", help="a showrunner, unit or producer staff ID")
             _ = command.add_argument("--producer")
             for key in ("unit", "next-check", "eta", "next-step", "latest-status", "evidence", "add-evidence", "done-when"):
                 _ = command.add_argument("--" + key)
@@ -8587,6 +9018,18 @@ def main(argv: list[str] | None = None) -> int:
             fire_scheduled(timedelta(seconds=cast(float, args.interval_seconds)))
             return 0
         record = staff.snapshot()
+        if name == "queue":
+            owner, item_id, as_json = (cast(staff.StaffId | None, args.owner), cast(str | None, args.id),
+                                       cast(bool, args.json))
+            if owner is not None:
+                if item_id is not None or cast(bool, args.top):
+                    parser.error("queue --owner reads a queue; it takes no item and no --top")
+                rows = owner_queue(owner, (row.item for row in scan_list_records(skip_unreadable=_skip_unreadable)),
+                                   record)
+                print(queue_json(owner, rows) if as_json else queue_text(rows), end="\n" if as_json else "")
+                return 0
+            if item_id is None or as_json:
+                parser.error("queue takes an item ID, or --owner to read a queue")
         session = staff.runtime_id() if name == "withdraw-ask" else staff.caller_identity()
         caller = record.by_current_session(session) if session or name != "withdraw-ask" else None
         if caller is None:
@@ -8597,6 +9040,8 @@ def main(argv: list[str] | None = None) -> int:
             confirm_scheduled(keeper, identity, caller, run_key=cast(str, args.run))
             print(f"confirmed {identity}")
             return 0
+        if name in ("queue", "move", "start"):
+            return _cli_queue(args, record, caller)
         if caller.kind != "producer" and name not in ("ask", "close", "go-result", "go-close-in-tab"):
             raise ListError("the current session must be a producer")
         if name == "answer":
@@ -8810,7 +9255,7 @@ def main(argv: list[str] | None = None) -> int:
                 changes["evidence"] = _append_evidence(changes.get("evidence", ""), add_evidence)
             owner = changes.get("owner")
             if owner is None:
-                raise ListError("owner must name a showrunner staff id")
+                raise ListError(OWNER_REFUSAL)
             schedule_edits = _cli_schedule_edits(args)
             if schedule_edits or changes.get("state") is ItemState.SCHEDULED:
                 if changes.get("state") is not ItemState.SCHEDULED:

@@ -18,7 +18,7 @@ from scripts.herdr import herdr, pane_launch, side_pane, worker_panes
 from scripts.herdr import herdr_types
 from scripts.herdr.test_herdr import ClaudeForegroundSocket, codex_foreground_cases
 from scripts.herdr.test_worker_panes import PaneWorld
-from scripts.lib import conf
+from scripts.lib import conf, limit_stops
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.production import staff
 from scripts.production.staff_test_support import StaffTestCase, fixture_member, fixture_runtime_id
@@ -585,10 +585,12 @@ class SidePaneTests(StaffTestCase):
             self.world.activate(fixture_runtime_id("other-work"), result.pane, "claude")
 
         write_text_atomic(self.root / "conf/shutdown.conf", "# range: 0..300\nstop_grace_seconds=0\n")
-        with patch.object(os, "kill", side_effect=busy):
+        with patch.object(os, "kill", side_effect=busy), patch.object(limit_stops, "record") as stop:
             code, _, errors = self.command("close", "consultation")
         self.assertEqual(code, 8)
         self.assertIn("agent has not ended", errors)
+        stop.assert_called_once_with(limit_stops.ConfigLimit("shutdown", "stop_grace_seconds"), 0.0,
+            f"side pane {result.pane} close: agent pid {pid} still ran after SIGTERM")
         self.assertEqual(self.world.closed, [])
         self.assertEqual(self.signals, [(pid, signal.SIGTERM)])
 

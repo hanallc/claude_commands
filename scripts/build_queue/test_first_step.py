@@ -501,7 +501,7 @@ class FirstStepTests(unittest.TestCase):
             _ = write_config_fixture(fixture.root / "cloud_gate.conf", "enabled=off\n")
             targets = first_step.gate_targets(GATE_COMMAND, source, requested="natedev,claude-aws")
             owner = fixture.fixture_owner(os.getpid(), "123")
-            def check_request(request: wire.PlacementRequest, _reason: str) -> wire.Assignment:
+            def check_request(request: wire.PlacementRequest, _reason: str, **_options: object) -> wire.Assignment:
                 scaler = next(candidate for candidate in request.constraints.candidates
                               if candidate.destination.provider == "scaler")
                 affected = (placement.CandidateEligibility(scaler.destination, scaler.eligibility),)
@@ -526,7 +526,7 @@ class FirstStepTests(unittest.TestCase):
             _ = write_config_fixture(fixture.root / "cloud_gate.conf", "enabled=on\n")
             owner = fixture.fixture_owner(os.getpid(), "123")
 
-            def grant(request: wire.PlacementRequest, _reason: str) -> wire.Assignment:
+            def grant(request: wire.PlacementRequest, _reason: str, **_options: object) -> wire.Assignment:
                 candidate, = request.constraints.candidates
                 self.assertEqual(candidate.destination.target, "claude-aws")
                 self.assertEqual(candidate.destination.provider, "scaler")

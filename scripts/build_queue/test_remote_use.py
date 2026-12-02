@@ -46,6 +46,16 @@ class RemoteUseTests(unittest.TestCase):
         _ = remote_use.use_path(sidecar).write_text(json.dumps(record))
         self.assertEqual(remote_use.read(sidecar), remote_use.RemoteUse(8, 3 << 30, 4242, 10.0))
 
+    def test_a_box_cpu_reads_back_and_an_older_record_reads_as_cpu_not_reported(self) -> None:
+        sidecar = self.sidecar()
+        use = remote_use.RemoteUse(32, 3 << 30, 4242, 10.0, region="us-east-2", cpu=remote_use.BoxCpu(88.5, 63.25))
+        remote_use.publish(sidecar, use)
+        self.assertEqual(remote_use.read(sidecar), use)
+        record = cast(dict[str, object], json.loads(remote_use.use_path(sidecar).read_text()))
+        del record["cpu"]
+        _ = remote_use.use_path(sidecar).write_text(json.dumps(record))
+        self.assertEqual(remote_use.read(sidecar), remote_use.RemoteUse(32, 3 << 30, 4242, 10.0, region="us-east-2"))
+
     def test_a_missing_or_unreadable_record_reads_as_no_use_with_its_reason(self) -> None:
         sidecar = self.sidecar()
         self.assertEqual(remote_use.read(sidecar), remote_use.NoRemoteUse("the remote run has not reported its use"))

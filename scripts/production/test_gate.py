@@ -63,6 +63,36 @@ from scripts.test_times.gate_record import GateTimeLimit
 
 
 class GateFolderGuardTests(unittest.TestCase):
+    def test_gate_makes_the_test_runs_parent_again_after_a_prune(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        build = root / "build"
+        checkout = build / "claude/verify/2"
+        guest_checkout = build / "claude/guest/2"
+        checkout.mkdir(parents=True)
+        guest_checkout.mkdir(parents=True)
+        parent = build / "test-runs/claude/verify/2"
+        guest_parent = build / "test-runs/claude/guest/2"
+        parents = {parent, guest_parent}
+        mkdir = os.mkdir
+        pruned: set[Path] = set()
+
+        def mkdir_during_prune(path: str | bytes | os.PathLike[str] | os.PathLike[bytes],
+                               mode: int = 0o777, *, dir_fd: int | None = None) -> None:
+            target = Path(os.fsdecode(path))
+            if target in parents and target not in pruned and target.parent.is_dir():
+                target.parent.rmdir()
+                pruned.add(target)
+            mkdir(path, mode, dir_fd=dir_fd)
+
+        with (build_folders.use_build_root(build),
+              mock.patch.object(build_folders, "configured_target_gate_root", return_value=build),
+              mock.patch.object(os, "mkdir", side_effect=mkdir_during_prune)):
+            self.assertEqual(gate.gate_suite_parent(checkout, gate.CHECKOUT_TEST_RUNS), parent)
+            self.assertEqual(mac_linux.prepare_guest_gate_parent(guest_checkout, root / "home"), guest_parent)
+        self.assertEqual(pruned, parents)
+        self.assertTrue(parent.is_dir())
+        self.assertTrue(guest_parent.is_dir())
+
     def test_gate_test_folders_are_outside_git_working_trees(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         build = root / "build"
@@ -234,6 +264,7 @@ class GateFolderGuardTests(unittest.TestCase):
             ("scripts/lint/test_sweep.py",
              "# Each subtest removes its folder at its end. Kept, the fallocate files of all subtests fill "
              + memory + "."),
+            ("scripts/production/test_gate_default_placement.py", "MEMORY_ROOT = '" + memory + "'"),
         }
         # bob, List 542 choice c: the AWS gate box keeps its suites in memory until nate answers.
         aws_box = {
@@ -250,6 +281,8 @@ class GateFolderGuardTests(unittest.TestCase):
                    | main_fixtures | memory_mentions | aws_box | chrome_mentions)
         checkout = Path(__file__).resolve().parents[2]
         excluded = {".git", "__pycache__", "docs", "node_modules", "target", "test-runs", "typecheck-venv"}
+        # The /tune order record names each tuned key with its order number. It reads no root.
+        order_record = Path("config/settings-orders.json")
         source_suffixes = {".bash", ".conf", ".js", ".json", ".mjs", ".nix", ".py", ".rs", ".sh", ".toml",
                            ".ts", ".yaml", ".yml", ".zsh"}
         found: list[tuple[str, str]] = []
@@ -260,7 +293,7 @@ class GateFolderGuardTests(unittest.TestCase):
                 relative = path.relative_to(checkout)
                 is_source = (path.suffix in source_suffixes or relative.parts[0] == "config"
                              or not path.suffix and os.access(path, os.X_OK))
-                if path.is_symlink() or not is_source:
+                if path.is_symlink() or not is_source or relative == order_record:
                     continue
                 for line in path.read_text(errors="replace").splitlines():
                     if memory in line or gate_key in line or root_reader in line:
@@ -515,7 +548,8 @@ class DirectGatePlacementTests(unittest.TestCase):
                     @contextmanager
                     def admit(_command: Sequence[str], checkout: Path, *,
                               targets: placement.GateTargets,
-                              place_unnamed_gate: bool = True) -> Generator[first_step.FirstStepAdmission]:
+                              place_unnamed_gate: bool = True,
+                              **_options: object) -> Generator[first_step.FirstStepAdmission]:
                         self.assertEqual(checkout, source)
                         self.assertEqual(targets.names, ("mac-linux",))
                         self.assertTrue(place_unnamed_gate)
@@ -877,7 +911,7 @@ Path({str(marker)!r}).write_text(merge)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(observed, ["fixture"])
 
-    def test_the_merge_gate_and_a_tests_only_run_name_an_owner_with_no_session(self) -> None:
+    def test_the_gate_and_a_tests_only_run_name_an_owner_with_no_session(self) -> None:
         # A gate under systemd, or with no session, still names who started its queue requests.
         observed: list[dict[str, str]] = []
 

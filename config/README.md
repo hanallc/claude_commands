@@ -84,11 +84,36 @@ Recovery prefers a value that also passes the current setting's limit.
 With no usable value, it raises `conf.Unusable`.
 `ConfigRead.origin(key, convert)` distinguishes a usable live value, a recovered value and an unavailable value without a warning.
 
+`conf.py` splits and trims lines with ASCII whitespace, as `conf.sh` does.
+It removes the text from a `#` that follows white space, so a value cannot hold ` #`.
+A `<key>.<short-host>` row uses the limit line directly above it.
+
+In a hook, an alert or a `finally` path, catch `conf.Unusable` at use, so the other results still go out.
+`conf.diagnostics(report=False)` collects the warnings of a read for the caller to print.
+
+A limit that guards saved or accepted work reads `ConfigRead.whole_upper_bound(key)`.
+That is the upper bound of the key's `# whole:` line, and it recovers like the value.
+A new request reads the live value.
+A key whose value goes to a file seek or read converts with `conf.file_byte_count`, which refuses a value above `sys.maxsize`.
+
 `/tune` and `/zone` make an approved value live on both machines at once.
 They do not push. The row waits for main: the next merge push adds it under
 the main push lock that the merge holds, and pulls main on the Mac. When no
 merge runs, the notes timer adds it. Main never moves under a running merge
 because of a Save.
+
+## Checks
+
+`scripts/lib/test_config_form.py` checks the rules above on `git ls-files config/` and on the code under `scripts/`.
+It checks the row format, the key form, section lines, comments and limits, and blank lines.
+It finds a config read outside the one reader and a `*_CONFIG` or `*_CONFIG_FILE` environment variable.
+It finds a module-level number literal with a tunable name, such as `MAX_*` or `*_BYTES`.
+It reports a `.json` or `.lock` file in `config/` that Git does not track.
+The typed allow lists are in `scripts/lib/config_form_exceptions_test_support.py`.
+Each row states its reason and its lifetime. The test fails on a stale row.
+
+`scripts/production/fixture_conf_keys.py` lists the config key reads that a branch breaks.
+It refuses a branch that removes a key that the same source on main still reads.
 
 ## accounts.conf
 
@@ -207,13 +232,11 @@ Both callers read the value when they use it.
 
 ## gate.conf
 
-`merge_gate.conf` links to `gate.conf`.
-
 `nightly_result_push=on` sends the nightly result or the reason that the checks did not run.
 `off` disables both pushes. The user can remove this push later.
 `nightly_result_modules=8` limits the failed test modules named in a result push.
 Both values are read at use. The module limit must be a whole number of at least one.
-`memory_stop_reruns=1` sets the reruns alone after a module exceeds `merge_gate_governor_gib` from `build_admission.conf`.
+`memory_stop_reruns=1` sets the reruns alone after a module exceeds `gate_memory_limit_gib` from `build_admission.conf`.
 The gate reads the retry count at use. It must be a whole number of at least zero.
 Each memory stop sends sdlc the module, peak, limit, gate, and next action.
 An exhausted retry count fails the gate. A failed message does not change the result.
@@ -514,7 +537,7 @@ A read past the cap is refused, and gate starts use the last good costs.
 The read that reaches the cap sends one notice to `cost_explorer_change_recipient`.
 `cost_explorer_change_recipient=bob` names the session that receives notices of changes to settled amounts.
 
-Both the controller and the gate worker use one Cost Explorer reader.
+Only the hourly account refresh reads Cost Explorer. A gate start and a trial use the saved bills and make no paid read.
 It requests daily `UnblendedCost` and `UsageQuantity` for the account, grouped by `USAGE_TYPE`, and reads every page.
 It excludes `Credit` and `Refund` records, so the amounts show usage before credits.
 It uses no tag filter and needs no tag activation or deployment change.

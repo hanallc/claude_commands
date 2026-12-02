@@ -307,7 +307,7 @@ cpu_started = None
 try:
     repo = root / 'repo'
     from scripts.production import gate as gate_runner
-    from scripts.lib import build_folders, cancellation
+    from scripts.lib import build_folders, cancellation, conf
     timings = {}
     if 'module_seconds' in links:
         get('module_seconds', root / 'module_seconds.json')
@@ -331,11 +331,17 @@ try:
     with log.open('w') as output, contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
         cpu_started = busy_cpu_seconds()
         result['gate_started_at'] = time.time()
+        settings_path = repo / 'config' / 'cloud_gate.conf'
+        settings = conf.read(settings_path)
+        # A size trial can use a checkout without cloud gate settings.
+        memory_stop_setting = (gate_runner.BoxModuleMemoryStop(settings.number('gate_box_module_memory_gib'))
+                               if links.get('production') or settings_path.exists()
+                               else gate_runner.NoBoxModuleMemoryStop.DISABLED)
+        machine = gate_runner.WholeMachine(timings, module_memory_stop=memory_stop_setting)
         if links.get('production'):
             # The gate stops before the box life ends, so a hung module gives a red result that names it.
             # The margin comes from the tested checkout, so the controller of an older main sends no new link.
-            from scripts.lib import conf
-            margin_s = conf.read(repo / 'config' / 'cloud_gate.conf').number('result_margin_s')
+            margin_s = settings.number('result_margin_s')
             life_s = max(0.0, float(links['expires']) - time.time() - margin_s)
             history_s = float(links.get('gate_time_limit_s', 0))
             recording = gate_request.get('record_used_reads') is True
@@ -344,7 +350,7 @@ try:
                 os.environ[RECORD_USED_READS] = '1'
             gate = gate_runner.run_suites(repo, gate_runner.box_type_dirs(gate_request.get('type_dirs', ()),
                                                                           gate_request.get('type_checker', '')),
-                                        full=gate_request.get('full', False), machine=gate_runner.WholeMachine(timings),
+                                        full=gate_request.get('full', False), machine=machine,
                                         suite_location=suite_location,
                                         time_limit=gate_runner.gate_record.GateTimeLimit(min(history_s, life_s) if history_s > 0 else life_s),
                                         module_time_limit_s=links['module_time_limit_s'],
@@ -355,7 +361,7 @@ try:
                 print(f"used reads: recorded for {sum('used_reads' in times for times in measured)} "
                       + f'of {len(measured)} modules', flush=True)
         else:
-            gate = gate_runner.run_suites(repo, full=True, machine=gate_runner.WholeMachine(timings),
+            gate = gate_runner.run_suites(repo, full=True, machine=machine,
                                         suite_location=suite_location,
                                         module_time_limit_s=links['module_time_limit_s'])
         if links.get('production'):
@@ -667,6 +673,8 @@ def log_upload(*, retry: bool = True) -> str:
 
 # The box memory use in bytes, as the guest measures it: MemTotal minus MemAvailable.
 MEMORY_USED_AWK = '/^MemTotal:/ {total=$2} /^MemAvailable:/ {available=$2} END {printf "%.0f", (total-available)*1024}'
+# The share of the last 10 s in which a task waited for disk; a box made from a snapshot reads each block from S3 at first use.
+IO_WAIT_AWK = '/^some / {sub(/^avg10=/, "", $2); print $2; exit}'
 
 
 # AWS gives a Spot box a notice two minutes before it ends the box. The log push writes the notice once,
@@ -705,7 +713,7 @@ def log_push_loop(links: dict[str, str], interval_s: float) -> str:
         {lock_start}        set -- $(cpu_ticks)
         busy=$(awk -v total="$(($1-previous_total))" -v idle="$(($2-previous_idle))" 'BEGIN {{printf "%.2f", (total>0 ? 100*(total-idle)/total : 0)}}')
         previous_total=$1 previous_idle=$2
-        printf '%s loadavg=%s %s processes=%s cpu_busy_percent=%s memory_used_bytes=%s\\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$(cat /proc/loadavg)" "$(awk '/^MemAvailable:/' /proc/meminfo)" "$(ps -e --no-headers | wc -l)" "$busy" "$(awk {shlex.quote(MEMORY_USED_AWK)} /proc/meminfo)" >> "${{box_dir:-/var/lib/gate-trial}}/timeline.log" || :
+        printf '%s loadavg=%s %s processes=%s io_some_avg10=%s cpu_busy_percent=%s memory_used_bytes=%s\\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$(cat /proc/loadavg)" "$(awk '/^MemAvailable:/' /proc/meminfo)" "$(ps -e --no-headers | wc -l)" "$(awk {shlex.quote(IO_WAIT_AWK)} /proc/pressure/io 2>/dev/null || echo -)" "$busy" "$(awk {shlex.quote(MEMORY_USED_AWK)} /proc/meminfo)" >> "${{box_dir:-/var/lib/gate-trial}}/timeline.log" || :
         {'read_spot_notice' + chr(10) + '        ' if notice else ''}{upload}
         {lock_end}
     done

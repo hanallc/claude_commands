@@ -79,6 +79,9 @@
 # --local "<reason>" runs on natedev for a test that cannot pass on macOS.
 # --target <name> selects one configured target, including natedev.
 # The command waits for that target without a fallback.
+# With --target hana-gpu, --box-type <type> and --region <region> pin the box,
+# and --outside-daily-limit "<nate's words>" puts the run outside
+# daily_limit_usd.
 #
 # A manual run without a worker session always runs the tests.
 # UNIT_RUN_DIR, UNIT_SESSION_DIR or --session-dir enables saved results.
@@ -259,6 +262,7 @@ parse_routing_arguments() {
     MAC_FETCH=""
     MAC_FETCH_GIVEN=0
     PINNED_TARGET=""
+    GPU_RUN_FLAGS=()
     ARGS=()
     while [[ $# -gt 0 ]]; do
         case "$1" in
@@ -268,6 +272,14 @@ parse_routing_arguments() {
                     exit 2
                 fi
                 PINNED_TARGET=$2
+                shift 2
+                ;;
+            --box-type|--region|--outside-daily-limit)
+                if [[ $# -lt 2 || "${2:-}" =~ ^[[:space:]]*$ || "${2:-}" == --* ]]; then
+                    printf 'verify.sh: %s needs a value.\n' "$1" >&2
+                    exit 2
+                fi
+                GPU_RUN_FLAGS+=("$1" "$2")
                 shift 2
                 ;;
             --no-cache)
@@ -369,6 +381,10 @@ parse_routing_arguments() {
             printf 'verify.sh: --fetch %s: git does not ignore it; name a folder the tests write, such as one under target/.\n' "$MAC_FETCH" >&2
             exit 2
         fi
+    fi
+    if [[ ${#GPU_RUN_FLAGS[@]} -gt 0 && "$PINNED_TARGET" != hana-gpu ]]; then
+        echo 'verify.sh: --box-type, --region and --outside-daily-limit need --target hana-gpu.' >&2
+        exit 2
     fi
     if [[ -n "$PINNED_TARGET" ]]; then
         if [[ "$LOCAL_ONLY" == 1 || "$MAC_ONLY" == 1 ]]; then
@@ -1245,6 +1261,9 @@ lint_code_key() {
     printf '%s\n' "$hash"
 }
 LINT_LOADED_CODE_KEY="$(lint_code_key)"
+# Read the live runner before invoke.sh: its memory_gate.sh sets BUILD_TARGETS_SCRIPT to the script copy.
+# The script copy has no config/ folder, so a runner in the copy cannot read copies.conf.
+LIVE_BUILD_TARGETS_SCRIPT="${BUILD_TARGETS_SCRIPT:-$VERIFY_LIVE_HELPER_ROOT/build_targets/build_targets.py}"
 
 # The single bottom layer: run(), lint.conf gating, fmt_cargo, run_nextest,
 # invoke_clippy_fix, invoke_clippy, and sandbox-failure detection come from here.
@@ -1255,7 +1274,6 @@ source "$BUILD_HELPER_ROOT/lint/invoke.sh" || {
 }
 # The queue selects the host before the local hold check.
 LINT_QUEUE_PLACEMENT=1
-LIVE_BUILD_TARGETS_SCRIPT="${BUILD_TARGETS_SCRIPT:-$VERIFY_LIVE_HELPER_ROOT/build_targets/build_targets.py}"
 BUILD_TARGETS_SCRIPT="${BUILD_TARGETS_SCRIPT:-$BUILD_HELPER_ROOT/build_targets/build_targets.py}"
 LOCAL_RELEASE_WAIT_SCRIPT="${VERIFY_LOCAL_RELEASE_WAIT_SCRIPT:-$BUILD_HELPER_ROOT/direct/local_release_wait.py}"
 STEP_RECORD_SCRIPT="$BUILD_HELPER_ROOT/direct/step_record.py"
@@ -1901,13 +1919,20 @@ take_build_args() {
 
 # One `binary: <path>` line per binary the build made, for the caller to launch.
 print_built_binaries() {
-    local binary path
+    local binary path target=$BUILD_TARGET_DIR copy=0
+    # The Hana GPU box ends with its step, so no binary path stays to print.
+    if [[ "${STEP_ASSIGNED_TARGET:-}" == hana-gpu ]]; then return 0; fi
+    # A step in a numbered copy builds in the copy's own target folder.
+    if [[ -s "$STEP_COPY_TARGET_FILE" ]]; then target="$(< "$STEP_COPY_TARGET_FILE")" copy=1; fi
     for binary in "${BUILD_BINARIES[@]}"; do
-        path="${BUILD_TARGET_DIR}/${BUILD_PROFILE_DIR}/${binary}"
+        path="${target}/${BUILD_PROFILE_DIR}/${binary}"
         if [[ "$STEP_RAN_ON_MAC" == 1 ]]; then
             printf 'binary: %s:%s/%s/%s\n' "$BUILDLOG_TARGET" "$REMOTE_BUILD_TARGET_DIR" "$BUILD_PROFILE_DIR" "$binary"
         elif [[ -x "$path" ]]; then
             echo "binary: $path"
+            if [[ "$copy" == 1 ]]; then
+                echo "verify.sh: ${path} is in a numbered copy; the next build in that copy can replace it." >&2
+            fi
         else
             echo "verify.sh: cargo build passed but made no ${path}" >&2
             exit 1
@@ -2065,10 +2090,14 @@ case "$CMD" in
 esac
 
 # A native worker's command dies with its turn, and a worker that waits on
-# one spends a model call per wait. So a worker's call detaches: detached_runs.py
-# runs this same call under a supervisor outside the worker's process group,
-# returns at once, and sends the result to the worker as its next message.
-# Exit 3 means the caller is not a registered worker; this call then runs attached.
+# one spends a model call per wait. A session stop (a move, a restart) ends
+# every command in a Claude session's shell. So a call detaches: detached_runs.py
+# runs this same call under a supervisor outside the caller's process group,
+# returns at once, and sends the result to the caller as its next message (List 1079).
+# A Claude call detaches only when its session typed it (--session-call); a call
+# from another program, such as a Python gate, runs attached.
+# Exit 3 means the caller is not a worker, unit director or showrunner, or the
+# Claude session did not type the call; this call then runs attached.
 # Exit 4 refuses the run at its live-run limit; never run that command attached.
 # The detached run sets UNIT_DETACHED_RUN, so it does not detach again.
 # A build call with --attached does not detach: its caller reads the binary line inline.
@@ -2086,11 +2115,11 @@ finish_verify_detach() {
     esac
 }
 verify_helper --start
-if [[ -z "${UNIT_DETACHED_RUN:-}" && -n "${CODEX_THREAD_ID:-}" && " ${*:2} " != *" --attached "* ]]; then
+if [[ -z "${UNIT_DETACHED_RUN:-}" && -n "${CODEX_THREAD_ID:-}${CLAUDE_CODE_SESSION_ID:-}" && " ${*:2} " != *" --attached "* ]]; then
     VERIFY_SELF="$VERIFY_START_DIR/${BASH_SOURCE[0]##*/}"
     if [[ -n "${VERIFY_SCRIPT_REPO:-}" ]]; then VERIFY_SELF="$VERIFY_SCRIPT_REPO/scripts/direct/verify.sh"; fi
     DETACH_STATUS=0
-    verify_helper "$DETACHED_RUNS_SCRIPT" start --label "verify.sh ${VERIFY_ORIGINAL_ARGS[*]-}" -- \
+    verify_helper "$DETACHED_RUNS_SCRIPT" start --session-call "$$" --label "verify.sh ${VERIFY_ORIGINAL_ARGS[*]-}" -- \
         bash "$VERIFY_SELF" ${VERIFY_ORIGINAL_ARGS[@]+"${VERIFY_ORIGINAL_ARGS[@]}"} || DETACH_STATUS=$?
     finish_verify_detach "$DETACH_STATUS"
 fi
@@ -2497,6 +2526,8 @@ VERDICT_KEY=""
 VERDICT_TREE_KEY=""
 CLIPPY_FIX_LIMIT_REACHED=0
 LINT_FIX_INCOMPLETE=0
+# The machine where a held clippy failed; only a pass there clears the failure.
+LINT_HELD_CLIPPY_TARGET=""
 LINT_USED_REMOTE_MEND=0
 PLACEMENT_FAILED=0
 RUN_STARTED=0
@@ -2707,7 +2738,7 @@ doc_tree() {
 }
 
 doc_checkout() {
-    local top=$1 tree=$2 ssh_caller=${3:-} writer reader status=0 lease_fd
+    local top=$1 tree=$2 ssh_caller=${3:-} ssh_git_dir=${4:-} writer reader status=0 lease_fd
     local ssh_source_py='
 from pathlib import Path
 import sys
@@ -2718,7 +2749,9 @@ from scripts.mac_test.offload import trusted_linux_source
 
 trust = copies.SshSourceTrust(trusted_caller=trusted_linux_source, trusted_root=nix_env.trusted_root,
                              registered_worktree=nix_env.registered_worktree)
-with copies.remote_step_source(Path(sys.argv[2]), sys.argv[3], Path(sys.argv[4]), trust) as checkout:
+git_dir = Path(sys.argv[5]) if sys.argv[5] else None
+with copies.remote_step_source(Path(sys.argv[2]), sys.argv[3], Path(sys.argv[4]), trust,
+                               caller_git_dir=git_dir) as checkout:
     print(checkout, flush=True)
     sys.stdin.read(1)
 '
@@ -2726,7 +2759,7 @@ with copies.remote_step_source(Path(sys.argv[2]), sys.argv[3], Path(sys.argv[4])
         [[ -z "${VERIFY_EXIT_STDERR_FD:-}" ]] || close_verify_exit_stderr
         if [[ -n "$ssh_caller" ]]; then
             VERIFY_PY_HELPER=SSH_SOURCE_PY exec_verify_live_python -c "$ssh_source_py" \
-                "$VERIFY_LIVE_SCRIPTS/copies/copies.py" "$top" "$tree" "$ssh_caller"
+                "$VERIFY_LIVE_SCRIPTS/copies/copies.py" "$top" "$tree" "$ssh_caller" "$ssh_git_dir"
         fi
         exec "$PY" "$STEP_COPIES_SCRIPT" hold --repo "$top" --tree "$tree" --scratch
     }
@@ -2976,7 +3009,8 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         runner="${LIVE_BUILD_TARGETS_SCRIPT:-$BUILD_TARGETS_SCRIPT}"
         runner_args=(run-hana-gpu --assignment-file "$PLACEMENT_ASSIGNMENT_FILE"
             --repo-root "$runner_root" --package "$PKG"
-            --result-file "$MAC_RESULT_FILE" -- "${PLACEMENT_COMMAND[@]}")
+            --result-file "$MAC_RESULT_FILE" --kind "$remote_kind"
+            ${GPU_RUN_FLAGS[@]+"${GPU_RUN_FLAGS[@]}"} -- "${PLACEMENT_COMMAND[@]}")
     fi
     MAC_RUNNER_PRIOR_JOB=${!:-}
     MAC_RUNNER_LAUNCHING=1
@@ -3730,7 +3764,13 @@ route_test() {
     # A placement wait holds no cargo token, also after an earlier step; a local grant takes it again.
     release_token || return $?
     while :; do
-        local placement_status=0 admission=0 placement_wait_folder=""
+        local placement_status=0 admission=0 placement_wait_folder="" group_signal=""
+        # The helper writes each group signal it gets to this marker. Bash 5.3 can drop a trapped
+        # signal (6 of 55 group TERMs in a placement wait), so each pass sends the signal again.
+        if [[ -n "${VERIFY_HELPER_LOCK:-}" && -s "$VERIFY_HELPER_LOCK.signal" ]] \
+                && read -r group_signal < "$VERIFY_HELPER_LOCK.signal"; then
+            kill -n "$group_signal" "${BASHPID:-$$}"
+        fi
         check_routing_hold || admission=$?
         (( admission == 0 || admission == 10 )) || return "$admission"
         placement_once "$refresh_source" placement_wait_folder || placement_status=$?
@@ -3802,7 +3842,8 @@ route_test() {
         if [[ -n "${VERIFY_COPY_SOURCE:-}" && ( "$STEP_ASSIGNED_TARGET" == hana-gpu || -f "$MAC_RUNNER" ) ]]; then
             if [[ "$PLACEMENT_PROVIDER" == ssh && "$STEP_ASSIGNED_PLATFORM" == linux &&
                     ( "$CMD" != doc || "$VERIFY_COPY_SOURCE" == "${COPIES_STEP_SOURCE:-}" ) ]]; then
-                doc_checkout "$VERIFY_COPY_SOURCE" "$VERIFY_COPY_TREE" "${COPIES_STEP_REPOSITORY:-$VERIFY_COPY_SOURCE}" || return $?
+                doc_checkout "$VERIFY_COPY_SOURCE" "$VERIFY_COPY_TREE" "${COPIES_STEP_REPOSITORY:-$VERIFY_COPY_SOURCE}" \
+                    ${COPIES_STEP_GIT_DIR:+"$COPIES_STEP_GIT_DIR"} || return $?
                 STEP_REMOTE_REPO_ROOT=$MAC_SOURCE_ROOT
             elif [[ "$CMD" != doc && "$VERIFY_COPY_TREE" != "$VERIFY_COPY_HEAD" ]]; then
                 doc_checkout "$VERIFY_COPY_SOURCE" "$VERIFY_COPY_TREE" || return $?
@@ -4212,6 +4253,8 @@ if [[ "$CMD" == test && -z "${GATE_METADATA}" ]]; then
 fi
 
 HOLD_WAIT_DIR="$(verify_helper "$BUILD_FOLDERS_SCRIPT" tool --tool verify --owner-pid "$$")"
+# A compiling step in a numbered copy names the copy's Cargo target folder here.
+STEP_COPY_TARGET_FILE="$HOLD_WAIT_DIR/step-copy-target"
 if [[ "$CMD" == lint ]]; then
     # The call owns these files. Cleanup removes them with the wait directory.
     export VERIFY_LINT_VERSIONS_FILE="$HOLD_WAIT_DIR/lint-versions"
@@ -4737,8 +4780,14 @@ stop_token_renewer() {
 
 buildlog_exec() {
     if [[ -n "${VERIFY_COPY_SOURCE:-}" ]] && buildlog_step_compiles "$@"; then
+        local copy_words=()
+        # A build reads its binary from the copy's target folder (print_built_binaries).
+        if [[ "$CMD" == build ]]; then
+            rm -f -- "$STEP_COPY_TARGET_FILE"
+            copy_words=(--target-file "$STEP_COPY_TARGET_FILE")
+        fi
         set -- "$PY" "$STEP_COPIES_SCRIPT" hold --repo "$VERIFY_COPY_SOURCE" --tree "$VERIFY_COPY_TREE" \
-            --step "$CMD" -- "$@"
+            --step "$CMD" ${copy_words[@]+"${copy_words[@]}"} -- "$@"
     fi
     if [[ "${TOKEN_HELD}" -eq 1 ]]; then
         local TOKEN_RENEWER_PID="" step_status=0
@@ -5253,6 +5302,23 @@ lint_fix_tree_key() {
     (cd "$LINT_COPY_TREE" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum) 2>/dev/null || true
 }
 
+# Each machine compiles only its own cfg code, so a clippy failure is cleared
+# only by a pass on the machine that found it.
+invoke_judging_clippy() {
+    local LOCAL_ONLY=${LOCAL_ONLY:-0} LOCAL_REASON=${LOCAL_REASON:-} STEP_FORCE_MAC=${STEP_FORCE_MAC:-0} status=0
+    case "$LINT_HELD_CLIPPY_TARGET" in
+        natedev) LOCAL_ONLY=1 LOCAL_REASON='clippy failed on natedev before the lint repair' STEP_FORCE_MAC=0 ;;
+        mac) STEP_FORCE_MAC=1 ;;
+    esac
+    invoke_clippy "$@" || status=$?
+    if (( status == 0 )) && [[ -n "$LINT_HELD_CLIPPY_TARGET" && "${BUILDLOG_TARGET:-}" != "$LINT_HELD_CLIPPY_TARGET" ]]; then
+        printf 'verify.sh: clippy failed on %s, but the next clippy ran on %s; the lint fails.\n' \
+            "$LINT_HELD_CLIPPY_TARGET" "${BUILDLOG_TARGET:-an unknown machine}" >&2
+        return 1
+    fi
+    return "$status"
+}
+
 run_lint_judgment() {
     if lint_config_enabled clippy; then
         [[ -n "$PKG" ]] || echo 'style-lint: clippy start'
@@ -5263,7 +5329,7 @@ run_lint_judgment() {
         clippy_status=0
         # Use the existing tee to record diagnostics.
         # Keep wait and cancellation messages visible.
-        if invoke_clippy --workspace --all-targets --all-features --keep-going; then
+        if invoke_judging_clippy --workspace --all-targets --all-features --keep-going; then
             :
         else
             clippy_status=$?
@@ -5301,7 +5367,7 @@ run_lint_judgment() {
             lint_copy_return || exit 1
             start_tree_watch
             clippy_status=0
-            invoke_clippy --workspace --all-targets --all-features --keep-going || clippy_status=$?
+            invoke_judging_clippy --workspace --all-targets --all-features --keep-going || clippy_status=$?
             finish_tree_watch
         fi
         (( clippy_status == 0 )) || exit "$clippy_status"
@@ -5373,8 +5439,10 @@ run_lint_held_sequence() {
     fi
     if lint_config_enabled clippy; then
         start_tree_watch
-        if ! invoke_clippy --workspace --all-targets --all-features; then
+        if ! invoke_judging_clippy --workspace --all-targets --all-features; then
             if (( lint_status == 0 )); then LINT_HELD_CLIPPY_FAILED=1; fi
+            # Keep the first failure's machine, also when mend already failed.
+            [[ -n "$LINT_HELD_CLIPPY_TARGET" ]] || LINT_HELD_CLIPPY_TARGET=${BUILDLOG_TARGET:-unknown}
             lint_status=1
         fi
         finish_tree_watch

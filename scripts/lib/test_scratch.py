@@ -2,6 +2,7 @@
 """Tests for scratch.py: folders that belong to a task and go when it ends."""
 from __future__ import annotations
 
+from scripts.lib.git_test_support import NO_DETACHED_MAINTENANCE
 from scripts.lib.process_supervisor import launch as launch_process
 
 import errno
@@ -70,6 +71,7 @@ class ScratchTests(unittest.TestCase):
         self.enterContext(mock.patch.dict(os.environ, {
             **environment,
             **fixture,
+            **NO_DETACHED_MAINTENANCE,
             "HOME": str(self.base),
             copy_record.ROOT_ENV: str(self.base / "scratch"),
             scratch.HOLDS_ENV: str(self.base / "holds.json"), copy_record.COPIES_ENV: str(self.base / "copies"),
@@ -3450,6 +3452,35 @@ print(scratch.target('gate:proof', 'tree'))
         assert isinstance(kept, scratch.KeptFolder)
         self.assertIn("cannot check numbered copy source", kept.reason)
         self.assertTrue((source / ".git/objects").is_dir())
+
+    def test_a_copy_removed_during_the_scan_keeps_only_its_own_source(self) -> None:
+        source = self.numbered_copy_source()
+        other = self.base / "other"
+        other.mkdir()
+        self.git(other, "init", "-q")
+        self.git(other, "commit", "--allow-empty", "-qm", "other")
+        with build_copies.take_copy(source, "HEAD", showrunner="maker", unit="demo", work="test",
+                                   purpose="test lease") as copy:
+            pass
+        staged = copy.path.with_name(".removing-staged")
+        with ExitStack() as held:
+            # A remover holds the lock and has moved the folder away; the lease goes last.
+            lock = os.open(copy.path.with_name(copy.path.name + ".lock"), os.O_RDWR)
+            _ = held.callback(os.close, lock)
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            _ = copy.path.rename(staged)
+            _ = held.callback(staged.rename, copy.path)
+            self.assertIsInstance(build_folders.numbered_copy_record(copy.path),
+                                  build_folders.UnreadableNumberedCopySource)
+            self.assertEqual(scratch.numbered_source_lifetime(other),
+                             scratch.Ended("no copy borrows from it"))
+            self.assertEqual(scratch.numbered_source_lifetime(source),
+                             scratch.Live(f"borrowed: {copy.path} still uses its Git source"))
+            _ = copy.path.with_name(copy.path.name + ".lease.json").write_text("invalid")
+            unknown = scratch.numbered_source_lifetime(other)
+            self.assertIsInstance(unknown, scratch.Unknown)
+            assert isinstance(unknown, scratch.Unknown)
+            self.assertIn("cannot check numbered copy source", unknown.reason)
 
     def test_task_end_keeps_a_managed_checkout(self) -> None:
         workspace = build_folders.worktree_path("hana", "demo", "edit")

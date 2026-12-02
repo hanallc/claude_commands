@@ -10,7 +10,6 @@ except FileNotFoundError:
 import hashlib
 import json
 import os
-import subprocess
 import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, TypedDict, cast
@@ -18,6 +17,7 @@ from typing import TYPE_CHECKING, TypedDict, cast
 from scripts.hooks.hook_budget import print_hook_error, run_hook_with_budget
 
 if TYPE_CHECKING:
+    from scripts.hooks import conversation_pause
     from scripts.production import staff
 
 
@@ -26,6 +26,21 @@ class PromptPayload(TypedDict, total=False):
     prompt: str
     agent_id: str
     transcript_path: str
+
+
+TYPED_ACTIVITY = "UserTypedPrompt"
+
+
+def activity_name(source: conversation_pause.PromptSource, prompt: str) -> str:
+    """Name the prompt source the way auto_silence.py active takes it."""
+    from scripts.hooks import conversation_pause
+
+    if not prompt.strip():
+        return "UnknownPrompt"
+    return {conversation_pause.PromptSource.TYPED: TYPED_ACTIVITY,
+            conversation_pause.PromptSource.PEER: "PeerPrompt",
+            conversation_pause.PromptSource.SCHEDULED: "ScriptPrompt",
+            conversation_pause.PromptSource.NOTICE: "HarnessNotice"}[source]
 
 
 def _record_typed_prompt() -> None:
@@ -67,20 +82,36 @@ def _record_in_ledger(session_id: str, prompt: str, transcript: str) -> None:
         print(f"conversation-pause: prompt record: {type(error).__name__}: {detail}", file=sys.stderr)
 
 
+def _spawn_detached(command: list[str]) -> None:
+    """Start a command in its own session that outlives the hook.
+
+    No process object holds it, so a normal hook exit gives no ResourceWarning for a child still running.
+    """
+    devnull = os.open(os.devnull, os.O_RDWR)
+    try:
+        _ = os.posix_spawnp(command[0], command, os.environ,
+                            file_actions=[(os.POSIX_SPAWN_DUP2, devnull, stream) for stream in (0, 1, 2)], setsid=True)
+    finally:
+        os.close(devnull)
+
+
 def _record_activity(session_id: str, source: str, prompt: str, record: staff.StaffSnapshot) -> None:
-    """Send the session activity without blocking the prompt hook."""
+    """Send the session activity without blocking the prompt hook.
+
+    The user's typed prompt counts in every session; other sources only in a showrunner or unit director.
+    """
     try:
         from scripts.hooks import conversation_pause
 
-        if not conversation_pause.is_showrunner_or_unit_director(session_id, record=record):
+        if (source != TYPED_ACTIVITY
+                and not conversation_pause.is_showrunner_or_unit_director(session_id, record=record)):
             return
         override = os.environ.get("AUTO_SILENCE_COMMAND")
         script = Path(__file__).resolve().parent.parent / "notify" / "auto_silence.py"
         command = [override] if override else [sys.executable, str(script)]
         digest = hashlib.sha256(prompt.encode()).hexdigest()
-        _ = subprocess.Popen([*command, "active", "--source", source, "--session-id", session_id,
-                              "--pane-id", os.environ.get("HERDR_PANE_ID", ""), "--prompt-hash", digest], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                             stderr=subprocess.DEVNULL, start_new_session=True)
+        _spawn_detached([*command, "active", "--source", source, "--session-id", session_id,
+                         "--pane-id", os.environ.get("HERDR_PANE_ID", ""), "--prompt-hash", digest])
     except Exception as error:
         lines = str(error).splitlines()
         detail = lines[0] if lines else ""
@@ -165,12 +196,7 @@ def main(*, budgeted: bool = False) -> None:
             except (OSError, ValueError, KeyError, TypeError) as error:
                 print(f"producer batch: {error}", file=sys.stderr)
 
-        activity_source = {conversation_pause.PromptSource.TYPED: "UserTypedPrompt",
-                           conversation_pause.PromptSource.PEER: "PeerPrompt",
-                           conversation_pause.PromptSource.SCHEDULED: "ScriptPrompt",
-                           conversation_pause.PromptSource.NOTICE: "HarnessNotice"}[source]
-        if not prompt.strip():
-            activity_source = "UnknownPrompt"
+        activity_source = activity_name(source, prompt)
         _record_activity(session_id, activity_source, prompt, record)
         goal_context = goal_card.context(record, is_typed=lambda: typed)
         idle_context = _idle_update_context(session_id, typed, now, record)

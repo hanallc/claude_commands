@@ -743,6 +743,12 @@ The selection reads three record kinds from the caller's build log: config reads
 Each kind comes from the newest full, non-aborted gate that recorded it.
 The selection skips records from `mac-linux`.
 A changed config file selects each module that reads it in its source or in its config read record. A module with no record is selected.
+A folder scan that the source facts cannot resolve, such as an `os.walk` over a computed folder, matches every changed file.
+A module with both a folder scan record and a content read record uses those records in place of its unresolved scans.
+The newest full run with records must be inside `affected.record_max_age_hours` (`config/gate.conf`, 48 hours).
+With older records or no such full run, a tree with an unresolved scan runs the full suite.
+The reason is `read records are <h> h old; limit 48 h` or `no full run has read records`.
+A replay supplies its own records and always uses them.
 The targeted gate keeps the caller's build log, and it writes its own gate record there. Each test module has its own private build log.
 Only a direct test run (`start_test_run`) moves an unset `BUILDLOG_DIR` into its run folder.
 
@@ -756,6 +762,7 @@ Extraction time includes serial reads and extraction in both graphs.
 In pool mode, it includes the wall time of the pool phase once, from startup through worker exit.
 It also includes the wall time of serial reads before the pool and serial extraction for slices that need a retry.
 The lock result shows when selection publishes facts or reads the old snapshot with the lock busy.
+A live selection that read the record age prints `read records: newest full run <user-zone time>, <h> h old; limit 48 h`.
 It prints module names when ten or fewer modules are selected.
 A full run prints `full suite: <reason>` and repeats the reason in the final `Gate tests:` summary.
 An untouched suite prints `skipped (not affected)`.
@@ -984,6 +991,18 @@ The admission, scheduling caches, and rerun rules below apply to `SharedMachine`
   A Linux process with a user systemd manager moves into a `claude-direct-test-*` scope under its nearest slice, with the runtime limit and SIGKILL.
   The scope takes the lowest `memory.max`, `memory.high` and `memory.swap.max` of the cgroups between the process and that slice.
   Thus a memory limit of the caller, such as `systemd-run --scope -p MemoryMax=2G`, still holds for the test.
+
+  The direct test limit covers loading and running tests. Unittest checks each direct selection before it runs.
+  If a direct selection contains more than one case from gate discovery, it exits before the first case.
+  A direct run gives its folder to children after the selection passes the case limit.
+  A child skips the case-count check while the inherited folder lease is held.
+  A Linux child that has no enforced deadline starts its own runtime limit.
+  Use the gate for larger selections.
+  On Linux, `coverage_overlap.py` and `module_cost.py` request gate admission before they start the selected modules.
+  On macOS, `coverage_overlap.py` runs without a local reservation, as the Mac gate guest does.
+  `module_cost.py` requires Linux to count processes and execs.
+  They pass the gate parent proof to each measured child. A queue refusal reports `BLOCKED`.
+
   A Linux process without a user systemd manager uses a private folder and a watchdog process for the same deadline.
   Only a proven absence selects the watchdog: no user bus, a bus socket path that does not exist, or a bus where no process owns the systemd name.
   Any other failed manager check stops the test with status 1. The test starts only after the watchdog reports that it is ready; a watchdog that does not start also stops the test with status 1.
@@ -1054,7 +1073,7 @@ The admission, scheduling caches, and rerun rules below apply to `SharedMachine`
   Suite verdicts and `GateRun` use the final status.
   Suite wall times and total time include reruns.
 - **Runner governor** (`RecordedJobPeaks`, `SampledRSSAdmission`).
-  `run_suites` reads `merge_gate_governor_gib` when the gate starts; the initial value is 4 GiB.
+  `run_suites` reads `gate_memory_limit_gib` when the gate starts; the initial value is 4 GiB.
   The governor samples resident and swapped memory from `/proc` at intervals of at least 0.25 seconds.
   It measures the full job tree and each job's tree separately.
   Each job reserves its last recorded peak multiplied by `MEMORY_PEAK_MARGIN` (1.2), using records loaded before this run.
@@ -1336,10 +1355,12 @@ It releases the lock after the local main push and before the Mac pull.
 New files can be selected.
 `copies.standing` supplies an isolated checkout of `origin/main`.
 The command applies the patch with `git apply --3way`.
-It runs the direct tests for changed Python files and imports each changed module.
-The check uses `gate.test_module_environment` and its tripwires.
-An empty helper module can pass discovery; a failed package import cannot.
-The fast check uses no full gate run or queue admission.
+It sends the selected test modules to the queue in one `gate.py --tests-only` call.
+The gate runs the tests in the patch checkout and checks its tripwire markers.
+At the fast-track deadline, the gate gets 10 seconds to stop its jobs.
+Fast-track then uses gate recovery to stop any recorded groups that remain.
+An empty helper module can pass discovery. A failed package import stops the check.
+The fast check imports each changed Python module after the tests pass.
 `config/fast_track.conf` supplies the size, file, time, push-attempt, and refused-path limits.
 Imports of refused repository modules also refuse the fix, including indirect imports.
 
@@ -1454,7 +1475,7 @@ For script paths, the shim selects the script's checkout.
 For stdin, `-c`, and `-m`, it selects its own checkout and passes `-P` before other Python arguments.
 Outside the gate, it retains inherited Python paths after that root.
 It preserves the caller's working directory, interpreter cache, version floor, and `CLAUDE_PYTHON` override.
-`module_run.py` and `fast_track.py` load tests by package name.
+`module_run.py` loads gate tests by package name.
 The cloud guest bootstrap supplies its own root after a fresh clone.
 Blender uses its own interpreter and sets `PYTHONPATH` explicitly.
 
@@ -1529,7 +1550,7 @@ The status line reads assignments from staff rows instead of these environment n
 | Item | Value |
 |---|---|
 | Queue reservation | `program_first_peak_gib.gate=4`, with the progress window after admission |
-| Runner governor | `merge_gate_governor_gib=4`, read when the gate starts |
+| Runner governor | `gate_memory_limit_gib=4`, read when the gate starts |
 | Recorded job reservation | Last sampled peak × 1.2 (`MEMORY_PEAK_MARGIN`) |
 | Unrecorded module reservation | Largest recorded module peak × 1.2, or 640 MiB without module records |
 | Unrecorded types reservation | 3072 MiB |
@@ -1734,8 +1755,7 @@ Fixed sleeps and retries cannot replace these ordering checks.
 A group-signal test uses `scripts.lib.process_group.send_process_group`.
 
 `OffloadSettingsTests`, `OffloadCommandFixture`, and `RepositoryClaimTests` use `copies_environment` for private mirror leases.
-`COPIES_CONFIG` selects that root.
-`CONF_DIR` and a patched `Path.home` cannot replace `COPIES_CONFIG` for this purpose.
+The private `copies.conf` in their `CONF_DIR` selects that root.
 The Linux fake `df` selects units from option arguments only.
 A letter `G` in a mirror path must not select GiB output.
 `LinuxShellTests` need a usable rustup toolchain because they reach real rustc.

@@ -98,11 +98,10 @@ def charge_period_day(_settings: SpendingSettings, now: int) -> date:
     return ledger.charge_period_day(now)
 
 
-def read_charges(settings_path: Path, directory: Path, now: int, fetch: Callable[[int, int], Sequence[ChargeRead]], *,
-                 after_failure: ledger.AfterFailedRead = ledger.AfterFailedRead.REUSE_LAST_GOOD
-                 ) -> ChargeRead | MeasurementUnavailable:
+def read_charges(settings_path: Path, directory: Path, now: int,
+                 fetch: Callable[[int, int], Sequence[ChargeRead]]) -> ChargeRead | MeasurementUnavailable:
     """Read charges through the ledger's schedule and recovery lock."""
-    return ledger.CostLedger(directory).refresh_charges(settings_path, now, fetch, after_failure=after_failure)
+    return ledger.CostLedger(directory).refresh_charges(settings_path, now, fetch)
 
 
 def number(value: object) -> Decimal:

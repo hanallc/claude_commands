@@ -27,6 +27,7 @@ from functools import cached_property
 from typing import AnyStr, TextIO, cast, override
 from unittest import mock
 
+from scripts.lib.git_test_support import NO_DETACHED_MAINTENANCE
 from scripts.lint import tmp_sweep
 from scripts.mac_test import nextest_log
 from scripts.direct import recorder_state
@@ -59,7 +60,7 @@ def setUpModule() -> None:
 
 def clean_git_environment() -> dict[str, str]:
     environment = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
-    return environment | {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+    return environment | {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1", **NO_DETACHED_MAINTENANCE}
 
 
 def write(path: Path, text: str = "x" * 4096) -> Path:
@@ -2001,6 +2002,20 @@ class RunFolderTests(TmpSweepCase):
                 self.assertIn(str(run), [entry["path"] for entry in result.deleted])
 
 
+    def test_a_run_of_a_retired_owner_is_removed(self) -> None:
+        # A run unchanged for the removal age with no live owner goes; nothing reads its owner as an error.
+        self.now = time.time() + 9 * DAY
+        for root in (self.unit, self.delegate):
+            for name, fields in (("completed", {"status": "completed", "finished_at": 1.0}), ("unfinished", {})):
+                with self.subTest(root=root.name, run=name):
+                    run = write(root / f"retired-{name}" / "board.log").parent
+                    write_text_atomic(run / unit_runs.STATE_FILE, json.dumps(
+                        {unit_runs.OWNER_FIELD: "da82452f-3640-4dec-b6c5-0c783d77e79f", **fields}))
+                    result = self.sweep()
+                    self.assertIn(str(run), [entry["path"] for entry in result.deleted])
+                    self.assertNotIn(str(run), result.kept.get(tmp_sweep.RunKeepReason.UNREADABLE_RECORD.value, []))
+
+
 class HandCleanupTests(TmpSweepCase):
     def test_stopped_plan_write_can_be_planned_again(self) -> None:
         ended = self.ended_run("ended")
@@ -2542,7 +2557,7 @@ class PaneRunTests(TmpSweepCase):
         self.assertIn(worker.current_session, observed.threads)
         self.assertEqual(observed.unreadable_records, ())
 
-    def test_missing_run_member_keeps_the_folder_and_names_the_reference(self) -> None:
+    def test_a_recent_run_of_a_retired_owner_stays_without_a_line(self) -> None:
         payload = write(self.unit / "missing-member" / "payload")
         missing = fixture_runtime_id("absent-sweep-parent")
         write_text_atomic(payload.parent / unit_runs.STATE_FILE, json.dumps({unit_runs.OWNER_FIELD: missing}))
@@ -2550,8 +2565,8 @@ class PaneRunTests(TmpSweepCase):
         with redirect_stderr(error):
             result = self.sweep()
         self.assertTrue(payload.exists())
-        self.assertIn(missing, error.getvalue())
-        self.assertIn(str(payload.parent), result.kept[tmp_sweep.RunKeepReason.UNREADABLE_RECORD.value])
+        self.assertNotIn(missing, error.getvalue())
+        self.assertNotIn(str(payload.parent), result.kept.get(tmp_sweep.RunKeepReason.UNREADABLE_RECORD.value, []))
 
     def test_malformed_staff_keeps_the_folder_and_names_the_cause(self) -> None:
         payload = write(self.unit / "bad-record" / "payload")

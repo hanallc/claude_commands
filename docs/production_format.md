@@ -176,7 +176,7 @@ Direct units use `style_sync.py` for normal main merges; see `docs/style_product
 The Git top level of the staff document identifies the showrunner folder.
 Git in that folder supplies the repository's main checkout.
 For an enrolled production, the document is in the main checkout on `main`.
-`Merge checkout` names a separate integration worktree in the same repository.
+`Merge checkout` names an integration worktree in the same repository, or the main checkout.
 Git in the integration worktree supplies the branch that receives checkpoints.
 The integration worktree must have a checked out branch.
 The serving merge unit uses a separate staging worktree.
@@ -283,6 +283,16 @@ A run that stopped, failed, or waits on a decision has no finish in its record, 
    put it in front of the user (user, 2026-10-28). Go on with the work that
    does not wait on it, then end the turn on `— decision:`. The answer arrives
    beginning `From the user (via the showrunner):`.
+
+   An order typed into your session for work you do not run (your units,
+   another unit, the production) belongs to your showrunner. Do not act on
+   that order. When the words can also mean your own work (as "you can resume
+   your units" did for a unit), do only your own part. In the same turn, tell
+   the user in one line what you did, what you did not do, and where the rest
+   goes: "That order is for <showrunner name>. Type it in the <showrunner
+   name> tab." Then send the showrunner the user's words with `send.py
+   --urgent`, beginning `The user typed in the <unit> tab:`. That message is
+   news for the showrunner, not the user's go (List 1068, 2026-12-01).
 3. **Commit notices.** The checkpoint hash is mergeable at once. Also send a
    notice after each final-gate and as-built commit. Timing:
    `~/.claude/docs/direct/phase_end.md` → <PhaseEnd/>.

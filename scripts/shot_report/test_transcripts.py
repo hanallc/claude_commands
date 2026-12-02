@@ -589,6 +589,14 @@ class TranscriptTest(unittest.TestCase):
                 _codex_part(15, {"type": "function_call_output", "call_id": "shot",
                                  "output": "saved /tmp/front.png"}),
             ]
+            # The runner's temporary path can hold a hint ("chana/" holds "hana/"). Only the rows decide a candidate here.
+            ambient = directory + os.sep
+            claude_hints = tuple(hint for hint in transcripts.PREFILTER if hint not in ambient)
+            codex_hints = tuple(hint for hint in transcripts.CODEX_PREFILTER if hint not in ambient)
+            for name, hints in (("PREFILTER", claude_hints), ("CODEX_PREFILTER", codex_hints),
+                                ("CLAUDE_CANDIDATE_BYTES", tuple(hint.encode() for hint in claude_hints)),
+                                ("CODEX_CANDIDATE_BYTES", tuple(hint.encode() for hint in codex_hints))):
+                _ = self.enterContext(patch.object(transcripts, name, hints))
             for agent, rows, cuts in (("claude", claude_rows, (1, 3, 4, 5)),
                                       ("codex", codex_rows, (1, 4, 5, 6))):
                 with self.subTest(agent=agent):

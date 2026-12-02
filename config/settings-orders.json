@@ -11,7 +11,7 @@
   },
   "aws_target": {
     "accounting_zone": 8,
-    "daily_limit_usd": 48,
+    "daily_limit_usd": 70,
     "limit_reserve_usd": 56
   },
   "build_admission": {
@@ -19,6 +19,9 @@
     "head_stall_alert_minutes": 9,
     "max_runs.natedev.claude_commands": 52,
     "max_runs.natedev.hana": 51
+  },
+  "build_folders": {
+    "roots.gate.mac-linux": 67
   },
   "build_targets": {
     "enabled.mac-linux": 22,
@@ -58,6 +61,9 @@
     "account.claude6": 24,
     "account.claude7": 46,
     "role.worker": 12
+  },
+  "style_reader": {
+    "membership": 68
   },
   "user_zone": {
     "zone": 31

@@ -16,6 +16,7 @@ from typing import cast, override
 
 from scripts.build_queue.admission_test_support import caller_admission
 from scripts.direct import verify_lint_scope_test_support as support
+from scripts.lib.git_test_support import NO_DETACHED_MAINTENANCE
 from scripts.lib.shell_test_support import shell_functions
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
@@ -76,7 +77,7 @@ class VerifyLintBerthCopyTests(support.VerifyLintScopeFixture):
         for key in tuple(self.environment):
             if key.startswith("GIT_") or key == "BASH_ENV":
                 _ = self.environment.pop(key)
-        self.environment.update({"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"})
+        self.environment.update({"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1", **NO_DETACHED_MAINTENANCE})
         _ = caller_admission(self, self.root, self.environment)
         self.use_real_toml_tools()
         for name in ("foreign", "free"):

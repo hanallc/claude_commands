@@ -274,8 +274,13 @@ A layout scan retains a pane without a notice when a new Claude process in its f
 If the arguments stay unreadable after that period, the next scan reports unknown evidence once per scan run.
 
 The notes timer delegates account moves to this detached batch before any stop.
+The refusal part and the quota part both do this, so a part time limit never ends a move.
 A move stops each session at once, even during a build step, a queued run, a verify call, or a Bash tool shell.
-The resumed session must do its interrupted work again.
+The stop ends each command in the session's Bash tool shells.
+A `copies.py run` or `verify.sh` call that a staff session types detaches first (List 1079).
+`detached_runs.py` runs it outside the session, so it keeps running and keeps its queue place.
+Its result reaches the resumed session as a message.
+The resumed session must do its other interrupted work again.
 A later group account selection applies to the next stop attempt.
 The batch writes its output to its move log.
 The supervisor needs a restart request; an exited child alone does not cause a restart.
@@ -477,8 +482,8 @@ Cleanup clears the receipt after it removes the restart entries and update timer
 Retry with the showrunner's staff ID to continue cleanup on its session host.
 The command keeps the production document, merge branch, and conversation files.
 
-Unit rename closes the unit's own pane after its ownership checks.
-A pane already gone counts as closed.
+Unit rename retains the director pane and the worker panes.
+Copies with a saved snapshot retain their build queue place and finish in their copy.
 Checkout moves stop before moving files and resume afterward.
 The checkout coordinator excludes only its own pid from cwd holders.
 Other holders still refuse.
@@ -1073,6 +1078,8 @@ The record holds only rows that a restart starts:
 - `stop --all` and scoped `held-sessions` save no worker that `worker.restore` would not start.
 - `worker.not_restored` names that worker: a Codex worker in no-worker mode, or a worker with no active dispatch and no detached run.
 - `restart` removes a saved id with no staff row or a saved worker that `worker.not_restored` names.
+- A Code Mode unit never restarts, because a normal launch cannot resume it. `stop --all` saves no Code Mode unit, and `restart` removes its saved id, also for `--only`.
+- `restart --all` does not stop a Code Mode unit. It prints one anomaly line for the unit.
 - The report names the removed entry and gives the reason.
 - `restart --dry-run` prints the same line with `would leave the restart record` and changes nothing.
 - Staff removal, `worker_panes.close`, and the Codex worker stop in `worker_capacity.py` remove IDs with `shutdown_record.forget`.

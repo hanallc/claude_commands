@@ -14,7 +14,7 @@ import sys
 import time
 import unittest
 from collections.abc import Callable, Generator, Iterable
-from contextlib import ExitStack, contextmanager, nullcontext, redirect_stderr
+from contextlib import ExitStack, contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from functools import cached_property
 from pathlib import Path
@@ -22,8 +22,8 @@ from typing import Literal, cast, final, override
 from unittest import mock
 
 from scripts.accounts import accounts
-from scripts.message import sessions
-from scripts.production import production_admission, production_doc, session_staff, staff, unit_move
+from scripts.message import review_hold, send, sessions
+from scripts.production import fake_unit_host, production_admission, production_doc, session_staff, staff, the_list, unit_move, unit_queue
 from scripts.production.add_unit_test_support import AddUnitTestCase
 from scripts.production.cli_fixture import invoke_cli
 from scripts.production.rename_unit_test_support import FolderRenameFixture, FolderSessionFixture
@@ -32,7 +32,7 @@ from scripts.production.rename_rerun_test_support import file_versions, saved_fi
 from scripts.production.rename_test_support import RenameDisplays
 from scripts.production.staff_test_support import fixture_member, fixture_unit_saved_name, fixture_worker
 from scripts.agents import pane_record, restart, shutdown_record
-from scripts.lib import build_folders
+from scripts.lib import build_folders, limit_stops
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.herdr import herdr
@@ -1105,6 +1105,22 @@ class UnitFolderMoveTests(FolderRenameFixture):
             self.assertEqual((backend.stops, backend.starts, backend.live), ([], [], False))
             self.assert_finished_rerun(backend)
 
+    def test_a_stop_wait_at_its_limit_writes_one_stop_line(self) -> None:
+        _ = write_config_fixture(self.configuration, "rename_run_stop_wait_seconds=1\n")
+        backend = FolderSessionFixture(self.owner, live=True)
+        wait_for_rows = cast(Callable[..., bool], getattr(unit_move, "_wait_folder_rows"))
+
+        def stops_never_seen(observe: Callable[[], set[staff.StaffId]], wanted: set[staff.StaffId], *,
+                             running: bool) -> bool:
+            return wait_for_rows(observe, wanted, running=running) if running else False
+
+        with (backend.installed(), mock.patch.object(unit_move, "_wait_folder_rows", side_effect=stops_never_seen),
+              mock.patch.object(limit_stops, "record") as stop):
+            result = self.move_folder()
+        self.assertIn("stop is incomplete", result.stderr)
+        stop.assert_called_once_with(limit_stops.ConfigLimit("production", "rename_run_stop_wait_seconds"), 1.0,
+                                     f"folder move of {self.owner.name}: its sessions did not stop")
+
     def test_incomplete_stop_report_still_starts_a_director_that_has_exited(self) -> None:
         backend = FolderSessionFixture(self.owner, live=True)
         def incomplete(row: staff.StaffRow, client: object) -> bool:
@@ -2095,14 +2111,14 @@ class FolderBranchRecoveryTests(FolderRenameFixture):
         from scripts.agents import shutdown
 
         with saved_fixture(self.root) as restore:
-            for state in ("idle", "live detached run", "stale detached record"):
+            for state in ("idle", "live detached run", "stale detached record", "snapshot copy", "shell"):
                 with self.subTest(state=state), ExitStack() as scope:
                     restore()
                     _ = (self.source / "kept.txt").write_text("Keep the uncommitted edit.\n")
                     _ = (self.source / "draft.md").write_text("Keep the untracked draft.\n")
                     tip = self.git("rev-parse", "HEAD", cwd=self.source)
                     commands: list[subprocess.Popen[bytes]] = []
-                    if state != "idle":
+                    if state in {"live detached run", "stale detached record"}:
                         run = self.root / "run"
                         records = run / "detached_runs"
                         records.mkdir(parents=True)
@@ -2118,6 +2134,10 @@ class FolderBranchRecoveryTests(FolderRenameFixture):
                         _ = path.write_text(json.dumps({"status": "running", "pid": process.pid}))
                         if state == "stale detached record":
                             _ = process.communicate(timeout=TEST_HANG_GUARD_SECS)
+                    if state in {"snapshot copy", "shell"}:
+                        argv = ([sys.executable, "copies.py", "run", "--repo", str(self.source), "--", "true"]
+                                if state == "snapshot copy" else ["sh"])
+                        fake_unit_host.process(self.env, 998201, 1, argv, {}, cwd=self.source)
                     backend = FolderSessionFixture(self.owner, live=True)
                     with backend.installed(), mock.patch.object(shutdown, "rename_repair_displays", return_value=False):
                         result = self.command()
@@ -2129,11 +2149,87 @@ class FolderBranchRecoveryTests(FolderRenameFixture):
                             self.assertEqual((backend.starts, backend.stops), ([], []))
                             _ = commands[0].communicate(timeout=TEST_HANG_GUARD_SECS)
                             self.assertEqual(self.command().returncode, 0)
+                        if state in {"snapshot copy", "shell"}:
+                            self.assertIn("rerun rename when idle", result.stdout)
+                            self.assertEqual(staff.by_id(self.owner.id), replace(self.owner, name=self.new_name))
+                            self.assertEqual(self.git("branch", "--show-current", cwd=self.source), "cargo-liner-source")
+                            self.assertFalse(self.destination.exists())
+                            self.assertEqual((backend.starts, backend.stops), ([], []))
+                            shutil.rmtree(Path(self.env["HERDR_PROC"]) / "998201")
+                            retried = self.command()
+                            self.assertEqual(retried.returncode, 0, retried.stderr)
+                            self.assertNotIn("rerun rename when idle", retried.stdout)
                     self.assertEqual((self.destination / "kept.txt").read_text(), "Keep the uncommitted edit.\n")
                     self.assertEqual((self.destination / "draft.md").read_text(), "Keep the untracked draft.\n")
                     self.assertEqual(self.git("rev-parse", "HEAD", cwd=self.destination), tip)
                     self.assertEqual((backend.starts, backend.stops), ([], []))
                     self.assertTrue(backend.live)
+
+    def test_rename_moves_the_worktree_with_released_running_and_waiting_runs(self) -> None:
+        from scripts.agents import shutdown
+        from scripts.build_queue import admission_wire
+        from scripts.build_queue.admission_test_support import AdmissionFixture, only_admitted
+        from scripts.build_queue.test_place_take import run_since, unit_request, wait_in_line
+
+        run = self.root / "run"
+        records = run / "detached_runs"
+        records.mkdir(parents=True)
+        _ = (run / "progress_history_state.json").write_text(json.dumps({"owner_staff_id": self.owner.id}))
+        _ = staff.set_run(self.owner.id, staff.OpenRun(run))
+        script = run / "detached_runs.py"
+        _ = script.write_text("import sys\nsys.stdin.buffer.read()\n")
+        backend = FolderSessionFixture(self.owner, live=True)
+        branch = self.git("branch", "--show-current", cwd=self.source)
+        tip = self.git("rev-parse", "HEAD", cwd=self.source)
+        queue_root = self.root / "admission"
+        queue_root.mkdir()
+        rename_environment = dict(os.environ)
+        with ExitStack() as scope, AdmissionFixture(root=queue_root) as queue:
+            running_id = queue.run_owner()
+            running = unit_request(queue, running_id, unit=self.old_name)
+            grant = only_admitted(queue.server.handle_request(running))
+            queue.clock.advance(5)
+            waiting_id = queue.run_owner()
+            waiting = unit_request(queue, waiting_id, unit=self.old_name)
+            wait_in_line(queue, waiting)
+            self.assertEqual(queue.queue_pids(), [waiting.owner.pid])
+            waiting_since = run_since(queue, waiting_id)
+            saved: dict[Path, bytes] = {}
+            supervisors: list[subprocess.Popen[bytes]] = []
+            for label, identity in (("running gate", running_id), ("waiting gate", waiting_id)):
+                path = records / f"{label.replace(' ', '-')}.json"
+                supervisor = subprocess.Popen([sys.executable, str(script), "supervise", str(path)],
+                    cwd=self.checkout, stdin=subprocess.PIPE)
+                _ = scope.callback(supervisor.communicate, timeout=TEST_HANG_GUARD_SECS)
+                supervisors.append(supervisor)
+                _ = path.write_text(json.dumps({
+                    "status": "running", "pid": supervisor.pid, "label": label, "cwd": str(self.source),
+                    "command": [sys.executable, "copies.py", "run", "--repo", str(self.source), "--commit", tip],
+                    "staff_id": self.owner.id, "command_pid": identity.pid,
+                    "command_started": identity.start_time, "copies_source_released": True,
+                }))
+                saved[path] = path.read_bytes()
+            with (backend.installed(), mock.patch.object(shutdown, "rename_repair_displays", return_value=False),
+                  mock.patch.dict(os.environ, rename_environment, clear=True)):
+                result = self.command()
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertNotIn("rerun rename when idle", result.stdout)
+                row = staff.by_id(self.owner.id)
+                assert row is not None
+                self.assertEqual((row.name, row.worktree, row.run),
+                                 (self.new_name, staff.PresentWorktree(remote.local_machine(), self.destination),
+                                  staff.OpenRun(run)))
+                self.assertFalse(os.path.lexists(self.source))
+                self.assertEqual(self.git("branch", "--show-current", cwd=self.destination),
+                                 branch.removesuffix(self.old_name) + self.new_name)
+                self.assertEqual(self.git("rev-parse", "HEAD", cwd=self.destination), tip)
+                self.assertEqual((backend.starts, backend.stops), ([], []))
+                self.assertEqual({path: path.read_bytes() for path in saved}, saved)
+                self.assertEqual([child.poll() for child in supervisors], [None, None])
+            self.assertEqual(queue.queue_pids(), [waiting.owner.pid])
+            self.assertEqual(run_since(queue, waiting_id), waiting_since)
+            self.assertEqual(queue.server.handle_request(admission_wire.ReleaseRequest("result", grant.reservation, 0)),
+                             [admission_wire.Ok()])
 
     def test_existing_target_refuses_without_overwriting_any_file(self) -> None:
         from scripts.agents import shutdown
@@ -2173,6 +2269,9 @@ class FolderBranchRecoveryTests(FolderRenameFixture):
     def test_stopped_unit_moves_its_row_and_branch_and_stays_stopped(self) -> None:
         from scripts.agents import shutdown
 
+        old_branch = self.git("branch", "--show-current", cwd=self.source)
+        old_tip = self.git("rev-parse", "HEAD", cwd=self.source)
+        _ = self.git("push", "origin", old_branch)
         backend = FolderSessionFixture(self.owner, live=False)
         with backend.installed(), mock.patch.object(shutdown, "rename_repair_displays", return_value=False):
             result = self.command()
@@ -2182,12 +2281,71 @@ class FolderBranchRecoveryTests(FolderRenameFixture):
             self.assertEqual(staff.by_id(self.owner.id), replace(self.owner, name="destination",
                 worktree=staff.PresentWorktree(remote.local_machine(), self.destination)))
             self.assertEqual(self.git("branch", "--show-current", cwd=self.destination), "cargo-liner-destination")
+            self.assertEqual(self.git("ls-remote", "--heads", "origin", old_branch, "cargo-liner-destination").splitlines(),
+                             [f"{old_tip}\trefs/heads/cargo-liner-destination", f"{old_tip}\trefs/heads/{old_branch}"])
             before = file_versions(self.root)
             rerun = self.command()
             self.assertEqual((rerun.returncode, rerun.stdout, rerun.stderr), (0, "unchanged\n", ""))
             self.assertEqual(file_versions(self.root), before)
             self.assertEqual((backend.starts, backend.stops), ([], []))
             self.assertFalse(backend.live)
+
+    def test_rename_keeps_saved_messages_list_assignments_and_queue_dependencies(self) -> None:
+        from scripts.agents import shutdown
+
+        keeper = fixture_member("producer", name="morty")
+        peer = fixture_member("unit", name="peer", parent=self.owner.parent)
+        config = Path(self.env["CONF_DIR"])
+        state = self.root / "state"
+        with (mock.patch.dict(os.environ, {"SHOWRUNNER_STATE_DIR": str(self.root / "showrunner"),
+                                          "UNIT_QUEUE_STATE_DIR": str(self.root / "unit-queues"),
+                                          "XDG_STATE_HOME": str(state), "USER_ZONE": "UTC"}),
+              mock.patch.object(send, "STATE", state / "message")):
+            _ = write_config_fixture(config / "console.conf", f"page.list.owner={keeper.id}\n")
+            affected = the_list.add(keeper.id, "Check the result", owner=self.owner.id, source="fixture",
+                                    changes={"unit": self.old_name})
+            legacy = the_list.add(keeper.id, "Check the legacy assignment", owner=staff.StaffId(self.old_name),
+                                  source="fixture", changes={"unit": self.old_name})
+            unrelated = the_list.add(keeper.id, "Check the other result", owner=peer.id, source="fixture",
+                                     changes={"unit": peer.name})
+            for address, body in ((self.old_name, "Monitor the run."), (peer.name, "Keep this message.")):
+                send.enqueue(send.Message(address, "fixture", "", body, None), "offline", send.now())
+            hold = review_hold.DirectorPauseHold(self.owner.id, "fixture-pause", review_hold.PausedDirector())
+            at = send.now().timestamp()
+            held = review_hold.PauseHeldMessage.incoming(review_hold.ReviewMessage("fixture", at, "Held while paused."))
+            hold.keep((held,), at)
+            held_text = hold.path.read_text()
+            self.assertIn("Held while paused.", held_text)
+            dependencies = ("source/3", "source-extra/3", "abc1234")
+            for row, after_values in ((self.owner, dependencies), (peer, dependencies[:1])):
+                with (mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "", "CLAUDE_CODE_SESSION_ID": row.current_session}),
+                      redirect_stdout(io.StringIO())):
+                    for after in after_values:
+                        self.assertEqual(unit_queue.main(["add", "--text", "Check the result", "--after", after]), 0)
+
+            backend = FolderSessionFixture(self.owner, live=False)
+            with backend.installed(), mock.patch.object(shutdown, "rename_repair_displays", return_value=False):
+                renamed = self.command()
+                self.assertEqual(renamed.returncode, 0, renamed.stdout + renamed.stderr)
+                for item in (affected, legacy):
+                    with self.subTest(item=item.id):
+                        changed = the_list.load(keeper.id, item.id)
+                        self.assertEqual((changed.owner, changed.unit), (self.owner.id, self.new_name))
+                self.assertEqual(the_list.load(keeper.id, unrelated.id), unrelated)
+                messages = send.read_queue(send.queue_for(self.new_name))
+                self.assertEqual([entry["text"] for entry in messages], ["Monitor the run."])
+                self.assertIn(messages[0]["to"], (self.new_name, send.staff_queue_key(self.owner.id)))
+                self.assertEqual(hold.path.read_text(), held_text)
+                self.assertEqual([(entry["to"], entry["text"]) for entry in send.read_queue(send.queue_for(peer.name))],
+                                 [(peer.name, "Keep this message.")])
+                expected = [
+                    unit_queue.QueuedItem("Check the result", after)
+                    for after in ("destination/3", "source-extra/3", "abc1234")
+                ]
+                self.assertEqual(unit_queue.read_items(self.owner.id), expected)
+                self.assertEqual(unit_queue.read_items(peer.id), expected[:1])
+                repeated = self.command()
+                self.assertEqual((repeated.returncode, repeated.stdout, repeated.stderr), (0, "unchanged\n", ""))
 
 
 class FolderRenameConfigTests(FolderRenameFixture):

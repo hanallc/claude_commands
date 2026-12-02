@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Generator, Mapping
-from contextlib import ExitStack, contextmanager, nullcontext, redirect_stderr
+from contextlib import ExitStack, contextmanager, nullcontext, redirect_stderr, redirect_stdout
 import fcntl
 import io
 import json
@@ -25,11 +25,13 @@ from scripts.buildlog.store import host_name
 from scripts.copies import copies
 from scripts.copies.workspace_test_support import registered_workspace
 from scripts.build_queue import admission_client, first_step, placement, queue_wait
+from scripts.build_queue.admission_wire import RunIdentity
 from scripts.lib.build_steps import GATE_RESULT_UNKNOWN_STATUS, MAC_LINUX_PRELAUNCH_REFUSED_STATUS
+from scripts.lib.git_test_support import NO_DETACHED_MAINTENANCE
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.copies.test_remote_copies import expected_remote_lease_columns
 from scripts.accounts import accounts
-from scripts.lib import build_folders, conf, copy_record, nix_env, process_start, scratch, session_folder
+from scripts.lib import build_folders, conf, copy_record, nix_env, process_start, scratch, session_call, session_folder
 from scripts.lib.build_copies_test_support import private_copy_config
 from scripts.lib.fork_test_support import ForkChild, ForkChildren
 from scripts.lint import folder_audit, tmp_sweep
@@ -40,7 +42,7 @@ from scripts.lib.cargo_output_test_support import fake_cargo_output_roots
 from scripts.lib.cargo_output import CargoOutputRoots
 from scripts.message import sessions
 from scripts.production.cli_fixture import ImmutableGitSeed, invoke_cli
-from scripts.lib import removal_guard
+from scripts.lib import process_supervisor, removal_guard
 from scripts.production import nightly_run, staff
 from scripts.production.staff_test_support import isolated_staff_file, fixture_member, fixture_worker
 
@@ -75,6 +77,125 @@ class ImportTests(unittest.TestCase):
             capture_output=True, text=True, check=False,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
+
+
+class DetachRunTests(unittest.TestCase):
+    """List 1079: a run that a Claude session typed lives through a stop of the session."""
+
+    def detach(self, environment: dict[str, str], *, typed: bool = True,
+               status: int = 0) -> tuple[int | None, mock.MagicMock, str]:
+        base = {"UNIT_DETACHED_RUN": "", "CODEX_THREAD_ID": "", "CLAUDE_CODE_SESSION_ID": "claude-session"}
+        with (mock.patch.dict(os.environ, base | environment),
+              mock.patch.object(session_call, "typed_by_session", return_value=typed),
+              mock.patch.object(subprocess, "run",
+                                return_value=subprocess.CompletedProcess([], status)) as started,
+              redirect_stderr(io.StringIO()) as errors):
+            result = copies.detach_run(["run", "--commit", "abc", "--", "gate.py"])
+        return result, started, errors.getvalue()
+
+    def test_a_typed_claude_run_starts_under_detached_runs_and_ends_the_call(self) -> None:
+        result, started, _ = self.detach({})
+        self.assertEqual(result, 0)
+        arguments = cast(list[str], started.call_args.args[0])
+        self.assertTrue(arguments[1].endswith("scripts/agents/detached_runs.py"))
+        self.assertEqual(arguments[2:4], ["start", "--label"])
+        self.assertEqual(arguments[4], "copies.py run --commit abc -- gate.py")
+        separator = arguments.index("--", 5)
+        self.assertTrue(arguments[separator + 2].endswith("scripts/copies/copies.py"))
+        self.assertEqual(arguments[separator + 3:], ["run", "--commit", "abc", "--", "gate.py"])
+
+    def test_a_run_stays_attached_when_it_is_detached_codex_or_not_typed(self) -> None:
+        for name, environment, typed in (("already detached", {"UNIT_DETACHED_RUN": "1"}, True),
+                                         ("codex", {"CODEX_THREAD_ID": "thread"}, True),
+                                         ("no claude session", {"CLAUDE_CODE_SESSION_ID": ""}, True),
+                                         ("made by a program", {}, False)):
+            with self.subTest(name):
+                result, started, _ = self.detach(environment, typed=typed)
+                self.assertIsNone(result)
+                started.assert_not_called()
+
+    def test_the_detach_status_decides_the_call(self) -> None:
+        for status, expected, warned in ((4, 4, False), (125, 125, False), (3, None, False), (1, None, True)):
+            with self.subTest(status=status):
+                result, _, errors = self.detach({}, status=status)
+                self.assertEqual(result, expected)
+                self.assertEqual("running attached" in errors, warned)
+
+    def test_main_returns_the_detached_status_without_a_copy(self) -> None:
+        with (mock.patch.object(copies, "detach_run", return_value=0) as detached,
+              mock.patch.object(copies, "run_copy") as run_copy):
+            self.assertEqual(copies.main(["run", "--repo", ".", "--commit", "abc", "--", "true"]), 0)
+        detached.assert_called_once_with(["run", "--repo", ".", "--commit", "abc", "--", "true"])
+        run_copy.assert_not_called()
+
+
+class CopyRemoverTests(unittest.TestCase):
+    def test_the_current_showrunner_of_the_unit_may_remove_its_copy(self) -> None:
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        environment: dict[str, str] = {}
+        _ = self.enterContext(isolated_staff_file(folder / "staff.json", environment))
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, environment)))
+        showrunner = fixture_member("showrunner", name="current")
+        other = fixture_member("showrunner", name="other")
+        _ = fixture_member("unit", name="moved", parent=showrunner.id)
+        _ = fixture_member("unit", name="elsewhere", parent=other.id)
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
+            "CLAUDE_CODE_SESSION_ID": showrunner.current_session, "CODEX_THREAD_ID": ""})))
+        for fields, allowed in (({"unit": "moved", "showrunner": "old"}, True),
+                                ({"unit": "elsewhere", "showrunner": "current"}, True),
+                                ({"unit": "elsewhere", "showrunner": "old"}, False),
+                                ({"unit": "gone", "showrunner": "old"}, False)):
+            with self.subTest(fields=fields):
+                self.assertEqual(copies.caller_copy_owner().may_remove(fields), allowed)
+
+    def test_remove_copy_accepts_only_an_owned_empty_test_run_parent_of_a_removed_copy(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.enterContext(mock.patch.dict(os.environ, private_copy_config(root).environment))
+        build = build_folders.build_root()
+        unit = build / "test-runs/claude/queue"
+        orphaned, live, occupied, link = (unit / str(number) for number in (1, 2, 3, 4))
+        orphaned.mkdir(parents=True)
+        live.mkdir()
+        (build / "claude/queue/2").mkdir(parents=True)
+        marker = occupied / "run"
+        marker.mkdir(parents=True)
+        outside = root / "outside"
+        outside.mkdir()
+        link.symlink_to(outside, target_is_directory=True)
+        (unit.parent / "linked").symlink_to(unit, target_is_directory=True)
+
+        def remove(path: Path, owner: str) -> tuple[int, str, str]:
+            with (mock.patch.object(copies, "caller_copy_owner", return_value=copies.CopyRemover(owner, frozenset())),
+                  redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors):
+                status = copies.main(["remove", "--copy", str(path)])
+            return status, output.getvalue(), errors.getvalue()
+
+        status, _, error = remove(orphaned, "other")
+        self.assertNotEqual(status, 0)
+        self.assertIn("belongs to unit 'queue'", error)
+        self.assertTrue(orphaned.is_dir())
+        self.assertEqual(remove(orphaned, "queue"), (0, f"pruned {orphaned}\n", ""))
+        self.assertFalse(orphaned.exists())
+        self.assertTrue(unit.is_dir())
+        self.assertEqual(remove(occupied, "queue"),
+                         (0, f"kept {occupied}: the test-run copy parent is not empty\n", ""))
+        self.assertTrue(marker.is_dir())
+        status, _, error = remove(live, "queue")
+        self.assertNotEqual(status, 0)
+        self.assertIn("the numbered copy or its lock exists", error)
+        self.assertTrue(live.is_dir())
+        for path in (link, unit.parent / "linked" / occupied.name):
+            with self.subTest(path=path):
+                self.assertNotEqual(remove(path, "queue")[0], 0)
+        self.assertTrue(link.is_symlink())
+        self.assertTrue(outside.is_dir())
+        self.assertTrue(marker.is_dir())
+        sole = unit.with_name("sole") / "1"
+        sole.mkdir(parents=True)
+        self.assertEqual(remove(sole, "sole"), (0, f"pruned {sole}, {sole.parent}\n", ""))
+        self.assertFalse(sole.exists())
+        self.assertFalse(sole.parent.exists())
+        self.assertTrue(sole.parent.parent.is_dir())
 
 
 class RunCopyTests(unittest.TestCase):
@@ -151,6 +272,35 @@ class RunCopyTests(unittest.TestCase):
                 else:
                     self.assertEqual(targets, [placed])
                     self.assertEqual(result, MAC_LINUX_PRELAUNCH_REFUSED_STATUS)
+
+    def test_replace_gives_each_run_id_to_the_first_step_and_refuses_a_bad_id_or_a_verify_run(self) -> None:
+        tree = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        command = ["python3", "scripts/production/gate.py", "--affected"]
+        replaced: list[tuple[RunIdentity, ...]] = []
+        run_gate = mock.Mock(return_value=subprocess.CompletedProcess(command, MAC_LINUX_PRELAUNCH_REFUSED_STATUS))
+        admitted = mock.Mock(spec=first_step.FirstStepAdmission, run_gate=run_gate)
+
+        @contextmanager
+        def command_copy(*_: object, replaces: tuple[RunIdentity, ...], **_options: object
+                         ) -> Generator[copies.AdmittedCommandCopy]:
+            replaced.append(replaces)
+            yield copies.AdmittedCommandCopy(tree, admitted)
+
+        cases = ((("--replace", "11:22", "--replace", "33:44"), command, ""),
+                 (("--replace", "11",), command, "--replace 11 is not a run id"),
+                 (("--replace", "11:22"), ["verify.sh", "check"], "--replace takes a gate or program run"))
+        for options, run_command, refusal in cases:
+            with self.subTest(options=options, command=run_command[0]), redirect_stderr(io.StringIO()) as errors, \
+                 mock.patch.object(copies, "caller_owner", return_value="fixture"), \
+                 mock.patch.object(first_step, "gate_targets", return_value=placement.GateTargets(("mac-linux",), ())), \
+                 mock.patch.object(copies, "_command_copy", side_effect=command_copy):
+                result = copies.main(["run", "--repo", str(tree), "--commit", "HEAD", *options, "--", *run_command])
+            if refusal:
+                self.assertNotEqual(result, 0)
+                self.assertIn(refusal, errors.getvalue())
+            else:
+                self.assertEqual(result, MAC_LINUX_PRELAUNCH_REFUSED_STATUS)
+        self.assertEqual(replaced, [(RunIdentity(11, "22"), RunIdentity(33, "44"))])
 
 
 @final
@@ -321,7 +471,7 @@ class StandingTests(unittest.TestCase):
         environment = {key: value for key, value in os.environ.items()
                        if not key.startswith("GIT_") and key != "UNIT_RUN_DIR"}
         environment.update({
-            "HOME": str(home), "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
+            "HOME": str(home), "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1", **NO_DETACHED_MAINTENANCE,
             "GIT_TERMINAL_PROMPT": "0", "GIT_AUTHOR_NAME": "Gate Tests",
             "GIT_AUTHOR_EMAIL": "gate-tests@example.invalid", "GIT_COMMITTER_NAME": "Gate Tests",
             "GIT_COMMITTER_EMAIL": "gate-tests@example.invalid",
@@ -527,6 +677,108 @@ source_check_seconds=1
         self.assertEqual(next_run.returncode, 0, next_run.stderr)
         self.assertEqual(Path(location.read_text()), first)
 
+    def test_verify_releases_its_source_before_the_remote_step_uses_the_moved_worktree(self) -> None:
+        trusted = Path.home() / "rust"
+        trusted.mkdir()
+        _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "nix_env.conf", "trusted_home_folders=rust\n")
+        storage = self.base / "build/origin/source-store/1"
+        storage.mkdir(parents=True)
+        _ = self.git(storage, "init", "-qb", "main")
+        _ = (storage / "tracked.txt").write_text("Saved source.\n")
+        _ = self.git(storage, "add", ".")
+        _ = self.git(storage, "commit", "-qm", "Save the source")
+        old = trusted / "before"
+        moved = trusted / "after"
+        _ = self.git(storage, "worktree", "add", "-qb", "before", str(old))
+        head = self.git(old, "rev-parse", "HEAD")
+        record_path = self.base / "run.json"
+        driver = self.base / "copies.py"
+        _ = driver.write_text(dedent("""\
+            import json
+            import os
+            import sys
+            import time
+            from pathlib import Path
+
+            from scripts.copies import copies
+            from scripts.lib import process_start
+
+            pid = os.getpid()
+            started = process_start.process_start(pid)
+            assert isinstance(started, process_start.Started)
+            path = Path(os.environ["UNIT_DETACHED_RECORD"])
+            path.write_text(json.dumps({
+                "run_id": path.stem, "session_dir": str(path.parent), "worker": "copies-test",
+                "staff_id": os.environ["BUILDLOG_OWNER_STAFF_ID"], "label": "Verify fixture",
+                "log": str(path.with_suffix(".log")), "started_at": time.time(), "pid": os.getppid(),
+                "director_dir": "", "done_message_file": "",
+                "status": "running", "command_pid": pid, "command_group": os.getpgid(pid),
+                "command_started": started.start, "command": [sys.executable, *sys.argv],
+            }))
+            raise SystemExit(copies.main(sys.argv[1:]))
+            """))
+        verifier = self.base / "verify.sh"
+        _ = verifier.write_text(dedent("""\
+            import json
+            import os
+            import subprocess
+            import sys
+            from pathlib import Path
+
+            sys.path.insert(0, sys.argv[2])
+            from scripts.copies import copies
+            from scripts.lib import copy_record, nix_env
+            from scripts.mac_test.offload import trusted_linux_source
+
+            print("Snapshot ready", flush=True)
+            if sys.stdin.readline() != "continue\\n":
+                raise SystemExit(2)
+            source = Path(os.environ["COPIES_STEP_SOURCE"])
+            tree = subprocess.check_output(["git", "write-tree"], cwd=source, text=True).strip()
+            caller = Path(os.environ["COPIES_STEP_REPOSITORY"])
+            git_dir = Path(os.environ["COPIES_STEP_GIT_DIR"])
+            trust = copies.SshSourceTrust(trusted_linux_source, nix_env.trusted_root, nix_env.registered_worktree)
+            with copies.remote_step_source(source, tree, caller, trust, caller_git_dir=git_dir) as checkout:
+                saved = copy_record.read_record(checkout / copy_record.RECORD)
+                assert isinstance(saved, copy_record.Registered)
+                Path(sys.argv[1]).write_text(json.dumps({
+                    "snapshot": str(source), "file": (checkout / "tracked.txt").read_text(),
+                    "source": saved.fields.get("source_path"), "commit": saved.fields.get("source_commit"),
+                }))
+            """))
+        checkout = Path(copies.__file__).resolve().parents[2]
+        output = self.base / "verify-result.json"
+        errors = self.base / "verify-errors"
+        environment = {**os.environ, "PYTHONPATH": str(checkout), "UNIT_DETACHED_RUN": "1",
+                       "UNIT_DETACHED_RECORD": str(record_path), "BUILDLOG_OWNER_STAFF_ID": self.owner_id}
+        command = [sys.executable, str(driver), "run", "--repo", str(old), "--commit", "HEAD", "--",
+                   sys.executable, str(verifier), str(output), str(checkout)]
+        with errors.open("w+") as logs, process_supervisor.launch(command, cwd=old, env=environment, text=True,
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=logs) as child:
+            assert child.stdout is not None and child.stdin is not None
+            output_pipe = cast(TextIO, child.stdout)
+            self.assertTrue(select.select([output_pipe], [], [], TEST_HANG_GUARD_SECS)[0],
+                            "Verify did not reach its snapshot.")
+            self.assertEqual(output_pipe.readline().strip(), "Snapshot ready", errors.read_text())
+            with self.subTest(check="source lease"):
+                with build_folders.folder_removal_lease(storage, create=True, wait=False) as lease:
+                    self.assertIsInstance(lease, build_folders.HeldFolderRemovalLease)
+            with self.subTest(check="release record"):
+                released = cast(dict[str, object], json.loads(record_path.read_text()))
+                self.assertIs(released.get("copies_source_released"), True)
+            if sys.platform == "linux":
+                cwd = Path(os.readlink(f"/proc/{child.pid}/cwd"))
+                self.assertFalse(cwd.is_relative_to(old), cwd)
+            _ = self.git(storage, "worktree", "move", str(old), str(moved))
+            _ = (moved / "tracked.txt").write_text("Later edit.\n")
+            _ = child.stdin.write("continue\n")
+            child.stdin.flush()
+            _ = child.communicate(timeout=TEST_HANG_GUARD_SECS)
+            self.assertEqual(child.returncode, 0, errors.read_text())
+        result = cast(dict[str, str], json.loads(output.read_text()))
+        self.assertEqual((result["file"], result["source"], result["commit"]), ("Saved source.\n", str(moved), head))
+        self.assertNotEqual(Path(result["snapshot"]), moved)
+
     def test_claude_and_codex_workers_use_their_unit_owner(self) -> None:
         unit = next(row for row in staff.local_snapshot().rows if row.kind == "unit")
         worker = fixture_worker("builds-impl", unit.id)
@@ -551,7 +803,8 @@ source_check_seconds=1
                     self.assertEqual(self.lease(tree)["unit"], self.gates.name)
                 removed = self.cli("remove")
                 self.assertEqual(removed.returncode, 0, removed.stderr)
-                self.assertTrue(tree.exists())
+                self.assertEqual(removed.stdout, f"removed {tree}\n")
+                self.assertFalse(tree.exists())
 
         # The user, 11-16: a test or lint run showed as a gate of the base commit's subject.
         for step, merging, purpose in (("integrate", False, "integrate"), ("lint", True, "lint"), ("run", False, "run")):
@@ -3297,16 +3550,30 @@ with patch.object(subprocess, 'run', pause_clone):
             with copies.standing(self.owner_id, self.source, copies.CommittedSource(self.head)) as second:
                 result = self.cli('remove', '--repo', str(self.source))
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(result.stdout, '')
+                self.assertEqual([line.split(': ', 1)[0] for line in result.stdout.splitlines()],
+                                 [f'kept {first}', f'kept {second}'])
                 self.assertTrue(first.is_dir())
                 self.assertTrue(second.is_dir())
                 self.assertEqual(build_folders.build_folder_state(first), 'held')
                 self.assertEqual(build_folders.build_folder_state(second), 'held')
         result = self.cli('remove', '--repo', str(self.source))
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertTrue(first.exists())
-        self.assertTrue(second.exists())
-        self.assertEqual(self.cli('remove', '--repo', str(self.source)).returncode, 0)
+        self.assertEqual(result.stdout, f'removed {first}\nremoved {second}\n')
+        self.assertFalse(first.exists())
+        self.assertFalse(second.exists())
+        repeated = self.cli('remove', '--repo', str(self.source))
+        self.assertEqual((repeated.returncode, repeated.stdout), (0, ''))
+
+    def test_remove_writes_one_build_log_row_for_each_released_copy(self) -> None:
+        from scripts.buildlog import record
+
+        with copies.standing(self.owner_id, self.source, copies.CommittedSource(self.head)) as tree:
+            pass
+        with mock.patch.object(record, "sweep_trim") as sweep_trim, redirect_stdout(io.StringIO()) as output:
+            copies.release_unit_copies(tree.parent.name, self.source)
+        sweep_trim.assert_called_once_with(str(tree), mock.ANY, "whole", "copy release", mock.ANY)
+        self.assertEqual(output.getvalue(), f"removed {tree}\n")
+        self.assertFalse(tree.exists())
 
     def test_owner_removal_deletes_a_gate_while_its_workspace_is_live(self) -> None:
         with copies.standing(self.owner_id, self.source, copies.CommittedSource(self.head)) as gate:
@@ -3405,8 +3672,9 @@ with patch.object(subprocess, 'run', pause_clone):
             result = self.cli("remove")
             self.assertEqual(result.returncode, 2, result.stderr)
             self.assertIn(str(tree), result.stderr)
-            self.assertEqual(result.stdout, "")
-            self.assertTrue(gate.exists())
+            self.assertEqual(result.stdout, f"removed {gate}\n")
+            self.assertFalse(gate.exists())
+            self.assertFalse(build_folders.lease_path(gate).exists())
             self.assertEqual(self.git(tree, "rev-parse", "HEAD"), self.head)
 
     def test_owner_removal_reports_each_workspace_with_unsaved_work_on_a_separate_line(self) -> None:
@@ -3451,11 +3719,11 @@ with patch.object(subprocess, 'run', pause_clone):
             pass
         narrowed = self.cli("remove", "--repo", str(other))
         self.assertEqual(narrowed.returncode, 0, narrowed.stderr)
-        self.assertTrue(second.exists())
+        self.assertFalse(second.exists())
         self.assertTrue(first.exists())
         result = self.cli("remove")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertTrue(first.exists())
+        self.assertFalse(first.exists())
         self.assertFalse(worker.exists())
         self.assertFalse(legacy.exists())
         self.assertNotIn(str(legacy), scratch.holds())
@@ -3524,7 +3792,7 @@ with patch.object(subprocess, 'run', pause_clone):
         shutil.rmtree(other)
         result = self.cli("remove", "--repo", str(self.source))
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertTrue(tree.exists())
+        self.assertFalse(tree.exists())
         self.assertTrue(kept.exists())
 
     def test_explicit_repository_scopes_select_only_the_requested_repository(self) -> None:
