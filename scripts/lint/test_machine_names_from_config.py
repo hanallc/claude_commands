@@ -104,7 +104,6 @@ OPEN_FILES = frozenset((
     "scripts/hooks/pre-tool-use-build-hold-guard.py",
     "scripts/lib/build_steps.py",
     "scripts/lib/conf_fixture.py",
-    "scripts/lib/limit_stops.py",
     "scripts/lib/live_settings.py",
     "scripts/lib/live_state_tests.py",
     "scripts/lib/main_publish.py",
