@@ -356,14 +356,19 @@ function observeFirstCapPaint() {
     };
     let chartAnimations;
     const observer = new MutationObserver(() => {
-      if (!document.querySelector('.walk-bud')) return;
+      const status = document.querySelector('[data-page-status]');
+      const table = Boolean(document.querySelector('.walk-table'));
+      if (!reads || (!table && status?.dataset.state !== 'Failed')) return;
       const animations = document.getAnimations();
       chartAnimations ??= animations.filter(animation => animation.animationName !== 'page-status-turn')
         .map(animation => [animation.effect.target.className, animation.transitionProperty ?? animation.animationName]);
-      if (document.querySelector('[data-page-status]')?.dataset.state === 'Reading') return;
+      if (status?.dataset.state === 'Reading') return;
       observer.disconnect();
       window.fetch = fetchReading;
-      resolve({reads, chartAnimations, animations:animations.length});
+      resolve({reads, chartAnimations, animations:animations.length, table,
+        cap:Boolean(document.querySelector('.walk-bud')), status:status?.dataset.state,
+        reason:status?.querySelector('[data-status-reason]')?.textContent,
+        firstClass:document.body.classList.contains('memory-first-paint')});
     });
     observer.observe(document, {childList:true, subtree:true, attributes:true, attributeFilter:['data-state']});
   });
@@ -402,6 +407,19 @@ function capProofTools() {
   const between = (value, start, end) => value > Math.min(start, end) && value < Math.max(start, end);
   const allMatch = (first, second, names = Object.keys(second)) => names.every(key =>
     near(first[key].left, second[key].left) && near(first[key].width, second[key].width));
+  const clippedBar = (old, bar) => {
+    const track = bar.parentElement.getBoundingClientRect();
+    const left = Math.min(track.right, Math.max(track.left, old.left));
+    const right = Math.max(left, Math.min(track.right, old.left + old.width));
+    return {left, width:right - left};
+  };
+  const clippedBoxes = previous => {
+    const expected = {...previous};
+    for (const [key, part] of parts()) {
+      if (previous[key] && part.matches('.track .b')) expected[key] = clippedBar(previous[key], part);
+    }
+    return expected;
+  };
   const equalParts = (first, second) => first.length === second.length &&
     first.every(([top, bottom], index) => near(top, second[index][0]) && near(bottom, second[index][1]));
   const a = {...latest, waiters:latest.waiters.map((waiter, index) =>
@@ -424,12 +442,28 @@ function capProofTools() {
     render(first);
     await finish();
     render(second);
-    const animations = document.getAnimations();
+    const animations = document.getAnimations().filter(animation => !(animation instanceof CSSTransition));
     const middle = frame(animations, 300);
     return {animations, middle};
   };
-  const state = () => ({width:innerWidth, boxes:boxes(), gaps:lineParts(), count:document.getAnimations().length,
-    reduced:matchMedia('(prefers-reduced-motion: reduce)').matches});
+  let resizeLabel;
+  const prepareResize = async width => {
+    await pauseMove();
+    resizeLabel = [...document.querySelectorAll('#barwrap .lbl:not(.hide)')].find(label => label.textContent);
+    const rule = document.createElement('style');
+    rule.textContent = '@media (max-width: ' + width + 'px) { #' + resizeLabel.id + ' { padding-inline: 2000px; } }';
+    document.head.append(rule);
+    return state();
+  };
+  const state = () => {
+    const animations = document.getAnimations();
+    return {width:innerWidth, boxes:boxes(), gaps:lineParts(), count:animations.length,
+      transitions:animations.filter(animation => animation instanceof CSSTransition)
+        .map(animation => [animation.effect.target.id, animation.transitionProperty]),
+      label:resizeLabel ? {hidden:resizeLabel.classList.contains('hide'), opacity:getComputedStyle(resizeLabel).opacity,
+        transitions:getComputedStyle(resizeLabel).transitionProperty} : null,
+      reduced:matchMedia('(prefers-reduced-motion: reduce)').matches};
+  };
   const cancelState = () => {
     const settled = state();
     stopCapMotion();
@@ -445,6 +479,7 @@ function capProofTools() {
     const old = boxes(), oldParts = lineParts();
     render(b);
     const moves = document.getAnimations();
+    const expectedStart = clippedBoxes(old);
     const start = frame(moves, 0), middle = frame(moves, 300), end = frame(moves, 600);
     const movingParts = lineParts();
     const note = row(waitTip).querySelector('.wait-note').getBoundingClientRect();
@@ -455,8 +490,8 @@ function capProofTools() {
     await finish(moves);
     const final = boxes(), finalParts = lineParts();
     const fixed = ['walk cap', 'top cap', 'table'];
-    const bars = Object.keys(final).filter(key => old[key] && key.includes('/') &&
-      (Math.abs(final[key].left - old[key].left) >= 1 || Math.abs(final[key].width - old[key].width) >= 1));
+    const bars = Object.keys(final).filter(key => expectedStart[key] && key.includes('/') &&
+      (Math.abs(final[key].left - expectedStart[key].left) >= 1 || Math.abs(final[key].width - expectedStart[key].width) >= 1));
     const properties = (key, fields) => {
       const effect = targets.get(key), timing = effect?.getTiming();
       return timing?.duration === 600 && timing.easing === 'ease' &&
@@ -471,7 +506,7 @@ function capProofTools() {
       update();
       const resumed = document.getAnimations();
       const resumedStart = frame(resumed, 0);
-      const samePlace = allMatch(resumedStart, middle, [...fixed, ...bars]);
+      const samePlace = allMatch(resumedStart, clippedBoxes(middle), [...fixed, ...bars]);
       const continued = resumed.length > 0 && animations.every(animation => animation.playState === 'idle');
       await finish();
       return continued && samePlace;
@@ -491,32 +526,46 @@ function capProofTools() {
 
     const heldRun = a.walk.find(run => run.reserved > 0 && run.queued);
     const local = {...heldRun, key:'motion-step', run_key:'motion-run'};
-    const remote = {...heldRun, key:'motion-remote', kind:'mac-build', machine:'mac', reserved:0, used:a.total * 2};
+    const remote = {...heldRun, key:'motion-remote', kind:'mac-build', machine:'mac', name:'Mac',
+      title:{unit:'',step:'Mac'}, reserved:0, used:a.total * 2};
     const railStart = {...a, walk:[local, remote]};
     const ended = {...local, key:'motion-between', started_at:0, between_steps:true,
       title:{...local.title, step:'Retains memory between steps'}};
-    const railEnd = {...b, walk:[ended, remote]};
+    const railEnd = {...b, walk:[ended, {...remote, name:'Mac release validation across all packages', used:a.total / 2}]};
     render(railStart);
     await finish();
     const remoteBar = () => row('row:motion-remote').querySelector('.seg-remote');
     const from = remoteBar().getBoundingClientRect();
     const reserveFrom = box(row('row:motion-step').querySelector('.hatch'));
-    const oldTip = row('row:motion-step').dataset.tip;
+    const oldRow = row('row:motion-step');
+    const oldTip = oldRow.dataset.tip;
+    const oldLookup = document.querySelector('.wrow[data-run="motion-step"]') === oldRow;
     const oldTipText = JSON.stringify(tipText(oldTip, railStart));
     render(railEnd);
     const railMoves = document.getAnimations();
     frame(railMoves, 0);
     const bar = remoteBar(), track = bar.parentElement;
-    const trackRight = track.getBoundingClientRect().right;
-    const expectedRight = track.getBoundingClientRect().left + track.clientWidth;
+    const trackBounds = track.getBoundingClientRect();
     const now = bar.getBoundingClientRect();
-    const visibleRight = document.elementsFromPoint(from.right - 2, (now.top + now.bottom) / 2).includes(bar);
     const held = row('row:motion-between'), reserve = held.querySelector('.hatch');
-    const stableKey = held.dataset.run === 'motion-run' && held.dataset.tip !== oldTip &&
+    const stableKey = held.dataset.tip !== oldTip &&
       JSON.stringify(tipText(held.dataset.tip, railEnd)) !== oldTipText &&
       railMoves.some(animation => animation.effect.target === reserve) &&
-      allMatch({reserve:box(reserve)}, {reserve:reserveFrom});
-    await finish();
+      allMatch({reserve:box(reserve)}, {reserve:clippedBar(reserveFrom, reserve)});
+    const rowLookups = oldLookup && document.querySelector('.wrow[data-run="motion-between"]') === held;
+    const samples = [0, 1, 150, 300, 450, 600].map(time => {
+      frame(railMoves, time);
+      return [...document.querySelectorAll('#walk .track .b')].map(part => {
+        const box = part.getBoundingClientRect(), track = part.parentElement;
+        const {left, right} = track.getBoundingClientRect();
+        const y = (box.top + box.bottom) / 2;
+        const outside = [left - 1, right + 1].some(x => document.elementsFromPoint(x, y).includes(part));
+        return {left:box.left, right:box.right, contained:!outside && getComputedStyle(track).overflowX === 'hidden'};
+      });
+    });
+    const firstStep = samples[0].every((part, index) =>
+      Math.abs(part.left - samples[1][index].left) <= 1 && Math.abs(part.right - samples[1][index].right) <= 1);
+    await finish(railMoves);
     const railFinal = remoteBar().getBoundingClientRect();
 
     const moving = moves.length > 0;
@@ -524,8 +573,9 @@ function capProofTools() {
       'cap-and-table-midpoint': fixed.every(key => properties(key, ['transform']) &&
         near(start[key].left, old[key].left) && between(middle[key].left, old[key].left, final[key].left)),
       'bars-midpoint': bars.length > 0 && bars.every(key => properties(key, ['left', 'width']) &&
-        allMatch(start, old, [key]) && ['left', 'width'].every(field =>
-          near(old[key][field], final[key][field]) || between(middle[key][field], old[key][field], final[key][field]))),
+        allMatch(start, expectedStart, [key]) && ['left', 'width'].every(field =>
+          near(expectedStart[key][field], final[key][field]) ||
+          between(middle[key][field], expectedStart[key][field], final[key][field]))),
       'final-geometry': moving && allMatch(end, final),
       'text-gaps': moving && note.left < old['walk cap'].left && note.right > old['walk cap'].left &&
         coversNote(oldParts) && !coversNote(movingParts) && coversNote(finalParts) && !equalParts(movingParts, finalParts),
@@ -536,48 +586,67 @@ function capProofTools() {
       'queue-redraw-restarts': queueRestart,
       'label-layout-restarts': layoutRestart,
       'run-key-survives-tip-change': stableKey,
+      'run-keys-preserve-row-lookups': rowLookups,
       'track-narrowing-no-clip': railMoves.some(animation => animation.effect.target === bar) &&
-        from.right - trackRight > 3 && near(now.right, from.right) && visibleRight &&
-        near(railFinal.right, expectedRight) && getComputedStyle(track).overflowX === 'hidden',
+        from.right - trackBounds.right > 3 && trackBounds.left - from.left > 3 &&
+        near(now.left, trackBounds.left) && near(now.right, trackBounds.right) &&
+        firstStep && samples.every(parts => parts.every(part => part.contained)) &&
+        near(railFinal.width, trackBounds.width / 2),
     };
     return {checks, gaps:{oldParts, movingParts, finalParts, noteY, noteLeft:note.left, noteRight:note.right,
       oldCap:old['walk cap'].left, finalCap:final['walk cap'].left},
-      track:{from:from.right, to:expectedRight, start:now.right, final:railFinal.right, visibleRight}};
+      track:{from:[from.left, from.right], to:[trackBounds.left, trackBounds.right], start:[now.left, now.right],
+        final:railFinal.width, firstStep, contained:samples.map(parts => parts.every(part => part.contained))}};
   };
-  return {measure, state, cancelState, pauseMove, refreshWhileReduced};
+  return {measure, state, cancelState, pauseMove, prepareResize, refreshWhileReduced};
 }
 
-async function checkCapMotion(openPage, evaluate, call, desktopWidth) {
+async function checkCapMotion(openReading, evaluate, call, desktopWidth) {
   const media = value => call('Emulation.setEmulatedMedia', {features:[
     {name:'prefers-color-scheme',value:'dark'}, {name:'prefers-reduced-motion',value},
   ]});
   const viewport = width => call('Emulation.setDeviceMetricsOverride', {width,height:1200,deviceScaleFactor:1,mobile:false});
   await media('no-preference');
   const {identifier} = await call('Page.addScriptToEvaluateOnNewDocument', {source:`(${observeFirstCapPaint})()`});
+  let firstPaint, noCap, httpError, renderError;
   try {
-    await openPage('memory_live.html');
+    httpError = await openReading('http-error');
+    renderError = await openReading('render-error');
+    noCap = await openReading('no-cap');
+    firstPaint = await openReading('good');
   } finally {
     await call('Page.removeScriptToEvaluateOnNewDocument', {identifier});
   }
-  const firstPaint = await evaluate('window.firstCapPaint');
   await evaluate(`(async () => {
     const style = document.createElement('style');
+    style.id = 'cap-proof-transitions';
     style.textContent = '* { transition: none !important; }';
     document.head.append(style);
     await document.fonts.ready;
     window.capProof = (${capProofTools})();
   })()`);
   const {checks, ...measurements} = await evaluate('capProof.measure()');
-  checks['first-paint-still'] = firstPaint.reads === 1 && firstPaint.chartAnimations.length === 0 && firstPaint.animations === 0;
+  const still = paint => paint.reads === 1 && !paint.firstClass && paint.chartAnimations.length === 0 && paint.animations === 0;
+  checks['first-paint-still'] = firstPaint.cap && still(firstPaint);
+  checks['first-paint-no-cap'] = noCap.table && !noCap.cap && noCap.status !== 'Failed' && still(noCap);
+  checks['first-paint-http-error'] = httpError.reads === 1 && httpError.status === 'Failed' &&
+    httpError.reason === 'HTTP 503' && !httpError.table && !httpError.firstClass;
+  checks['first-paint-render-error'] = renderError.reads === 1 && renderError.status === 'Failed' &&
+    renderError.table && !renderError.firstClass;
   const begin = 'capProof.pauseMove().then(() => capProof.state())';
-  const beforeResize = await evaluate(begin);
+  await evaluate("document.querySelector('#cap-proof-transitions').remove()");
+  const narrowWidth = desktopWidth - 160;
+  const beforeResize = await evaluate(`capProof.prepareResize(${narrowWidth})`);
   let resize;
   try {
     await evaluate(`window.proofResize = new Promise(resolve => addEventListener('resize',
       () => resolve(capProof.cancelState()), {once:true})); void 0`);
-    await viewport(desktopWidth - 160);
+    await viewport(narrowWidth);
     resize = await evaluate('window.proofResize');
-    checks['resize-still'] = beforeResize.count > 0 && resize.width !== beforeResize.width && resize.count === 0 && resize.final;
+    checks['resize-still'] = beforeResize.count > 0 && resize.width !== beforeResize.width &&
+      beforeResize.label.transitions === 'opacity' && !beforeResize.label.hidden &&
+      resize.label.transitions === 'opacity' && resize.label.hidden && resize.label.opacity === '0' &&
+      resize.count === 0 && resize.final;
   } finally {
     await viewport(desktopWidth);
   }
@@ -594,8 +663,10 @@ async function checkCapMotion(openPage, evaluate, call, desktopWidth) {
   } finally {
     await media('no-preference');
   }
-  const outcomes = {resize:[beforeResize.count, resize.count, resize.final], reduced:[beforeReduce.count, reduced.count, reduced.final]};
-  assert.ok(Object.values(checks).every(Boolean), 'Cap motion: ' + JSON.stringify({checks, firstPaint, outcomes, ...measurements}));
+  const outcomes = {resize:[beforeResize.label, resize.label, resize.transitions, resize.final],
+    reduced:[beforeReduce.count, reduced.count, reduced.final]};
+  assert.ok(Object.values(checks).every(Boolean),
+    'Cap motion: ' + JSON.stringify({checks, firstPaint, noCap, httpError, renderError, outcomes, ...measurements}));
   return checks;
 }
 
@@ -762,6 +833,7 @@ try {
   }
 
   let servedReading = base;
+  let memoryReadStatus = 200;
   let currentFixture = base;
   const killTime = killProof ? execFileSync(process.env.PYTHON || 'python3', ['-c', [
     'from datetime import datetime',
@@ -977,7 +1049,8 @@ try {
       return;
     }
     const isData = req.url.startsWith('/memory.json'), isReport = req.url.startsWith('/report.json');
-    res.writeHead(200, {'Content-Type':isData || isReport ? 'application/json' : 'text/html; charset=utf-8'});
+    res.writeHead(isData ? memoryReadStatus : 200,
+      {'Content-Type':isData || isReport ? 'application/json' : 'text/html; charset=utf-8'});
     let reading = servedReading;
     if (isData && reading.move_revision?.startsWith('fixture')) {
       const move_line = fixtureMoveLine(reading);
@@ -1127,7 +1200,7 @@ try {
           document.head.append(style);
           await ${path === 'memory_live.html' ? 'pageRefresh.refresh(true)' : 'tick()'};
           window.proofTip = (kind, index) => kind + ':' + (kind === 'row' ? latest.walk : latest.waiters)[index].key;
-          window.proofRun = index => latest.walk[index].run_key ?? latest.walk[index].key;
+          window.proofRun = index => latest.walk[index].key;
           window.renderReading = render;
           window.proofData = structuredClone(latest);
           if (${freezeRender}) window.render = () => {};
@@ -1140,7 +1213,18 @@ try {
           })()`);
         };
         if (capMotionProof || gateMode && !focusedProof) {
-          const checks = await checkCapMotion(openPage, evaluate, call, desktopWidth);
+          const openReading = async mode => {
+            servedReading = mode === 'no-cap' ? readings.old_cap : mode === 'render-error' ? {...base, build_limits:{}} : base;
+            memoryReadStatus = mode === 'http-error' ? 503 : 200;
+            try {
+              await openPage('memory_live.html');
+              return await evaluate('window.firstCapPaint');
+            } finally {
+              servedReading = base;
+              memoryReadStatus = 200;
+            }
+          };
+          const checks = await checkCapMotion(openReading, evaluate, call, desktopWidth);
           if (capMotionProof) {
             console.log(JSON.stringify({pass:true,proof:'Cap motion',checks}));
             break browserProof;

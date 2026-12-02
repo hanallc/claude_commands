@@ -544,9 +544,9 @@ body.queue-unavailable .queue-error { display: flex; }
 body.queue-unavailable .card { display: none; }
 body.queue-unavailable [data-page-action^="builds-"] { display: none; }
 .track { position: relative; height: var(--track-height); margin-top: calc((var(--row-line) - var(--track-height)) / 2); cursor: help; overflow: hidden; }
-.track.cap-moving { overflow: visible; }
 .track .bud { position: absolute; top: -5px; bottom: -5px; margin-left: -1px; border-left: 2px dashed var(--cap); pointer-events: none; }
 .track .b { position: absolute; top: 0; bottom: 0; border-radius: 3px; overflow: hidden; display: flex; z-index: 1; transition: left var(--memory-motion), width var(--memory-motion); }
+.memory-resizing :is(.bar > div, .track .b, .lbl, .gauge .gf) { transition: none; }
 @media (prefers-reduced-motion: reduce) {
   .bar > div, .track .b, .lbl, .gauge .gf { transition: none; }
 }
@@ -2794,7 +2794,6 @@ function render(d) {
     throw new Error("The queue did not answer.");
   }
   const view = captureReportView();
-  const firstPaint = !latest;
   const movesCap = !queueDrag && !reducedCapMotion.matches && !document.body.classList.contains("queue-unavailable")
     && latest && hasCap(latest) && hasCap(d) && capEnd(latest) !== capEnd(d);
   const before = beginCapUpdate(movesCap);
@@ -2877,9 +2876,6 @@ function render(d) {
   placeOutsideKillDialog();
   restoreReportView(view);
   if (before) moveCap(before);
-  // Enable label transitions after the browser paints the first reading.
-  if (firstPaint) requestAnimationFrame(() => requestAnimationFrame(() =>
-    document.body.classList.remove("memory-first-paint")));
 }
 
 const buildLimitIcons = __BUILD_LIMIT_ICONS__;
@@ -4103,7 +4099,7 @@ function renderWalk(d) {
     cells(stageText(r), labels, r.started_at ? ago(r.started_at, d.read_at) : r.state || "",
       r.pid, target, r.vcpus, `row:${r.key}`, "", doneText(r), r.tokens, r.kind === "mac-unavailable" ? "" : r.name, r.kill_ref,
       cpuShareText(r.cpu_share), runningRowLook(r, d.read_at));
-    return `<div class="wrow${r.kind === "cloud" ? " cloud-work" : ""}" data-tip="row:${r.key}" data-run="${r.run_key ?? r.key}">${rowLabel(labels)}` +
+    return `<div class="wrow${r.kind === "cloud" ? " cloud-work" : ""}" data-tip="row:${r.key}" data-run="${r.key}" data-motion-key="${r.run_key ?? r.key}">${rowLabel(labels)}` +
       (r.kind === "cloud" ? cloudStatus(r, `row:${r.key}`) : rowMemory(`row:${r.key}`)) + `</div>`;
   });
   const notices = $("bump-notices");
@@ -4513,7 +4509,7 @@ function placeMemoryBars(d) {
   let usedAt = tools, reservedAt = reserveAt;
   const reserveScale = r.build_target_bytes > 0 ? reserved / (r.build_target_bytes / GIB) : 0;
   for (const row of document.querySelectorAll(".wrow[data-run]")) {
-    const run = stepRow(row.dataset.tip, d);
+    const run = d.walk.find(run => run.key === row.dataset.run);
     const amount = shown.stepReadings.get(run);
     let bars = "";
     const amounts = [];
@@ -4579,7 +4575,7 @@ const CAP_TEXT_GAP = 3;
 const reducedCapMotion = matchMedia("(prefers-reduced-motion: reduce)");
 let capMotion = null;
 
-function capMotionParts() {
+function capMotionParts(readTracks = false) {
   const walk = $("walk");
   const parts = [
     ["walk-cap", walk.querySelector(".walk-bud")], ["table", walk.querySelector(".walk-table")],
@@ -4588,16 +4584,19 @@ function capMotionParts() {
   for (const bar of walk.querySelectorAll(".track .b")) {
     // The first class after b names the bar. The other classes show its state.
     const row = bar.closest(".wrow")?.dataset;
-    const key = row?.run ? `run:${row.run}` : row?.tip ?? "room";
-    parts.push([`${key}/${bar.classList[1]}`, bar]);
+    const key = row?.motionKey ? `run:${row.motionKey}` : row?.tip ?? "room";
+    parts.push([`${key}/${bar.classList[1]}`, bar, bar.parentElement]);
   }
+  const tracks = new Map();
   return new Map(parts.filter(([, element]) => element && !element.hidden)
-    .map(([key, element]) => [key, {element, bounds:element.getBoundingClientRect()}]));
+    .map(([key, element, track]) => {
+      if (readTracks && track && !tracks.has(track)) tracks.set(track, track.getBoundingClientRect());
+      return [key, {element, bounds:element.getBoundingClientRect(), track:tracks.get(track)}];
+    }));
 }
 
 function clearCapMotion(motion) {
   capMotion = null;
-  for (const track of motion.tracks) track.classList.remove("cap-moving");
   motion.restoreLine?.();
 }
 
@@ -4616,21 +4615,21 @@ function beginCapUpdate(movesCap = false) {
 }
 
 function moveCap(before) {
-  const after = capMotionParts();
+  const after = capMotionParts(true);
   const [seconds, easing] = getComputedStyle(document.documentElement).getPropertyValue("--memory-motion").trim().split(/\s+/);
   const timing = {duration:parseFloat(seconds) * 1000, easing};
-  const motion = {animations:[], tracks:new Set(), restoreLine:null};
-  for (const [key, {element, bounds}] of after) {
+  const motion = {animations:[], restoreLine:null};
+  for (const [key, {element, bounds, track}] of after) {
     const old = before.get(key)?.bounds;
     if (!old) continue;
-    const offset = old.left - bounds.left;
-    const bar = element.classList.contains("b");
-    if (Math.abs(offset) < 1 && (!bar || Math.abs(old.width - bounds.width) < 1)) continue;
-    const frames = bar
-      ? [{left:`${parseFloat(element.style.left) + offset}px`, width:`${old.width}px`},
+    const startLeft = track ? Math.max(track.left, Math.min(track.right, old.left)) : old.left;
+    const startWidth = track ? Math.max(0, Math.min(track.right, old.right) - startLeft) : old.width;
+    const offset = startLeft - bounds.left;
+    if (Math.abs(offset) < 1 && (!track || Math.abs(startWidth - bounds.width) < 1)) continue;
+    const frames = track
+      ? [{left:`${parseFloat(element.style.left) + offset}px`, width:`${startWidth}px`},
          {left:element.style.left, width:element.style.width}]
       : [{transform:`translateX(${offset}px)`}, {transform:"translateX(0)"}];
-    if (bar) motion.tracks.add(element.parentElement);
     if (key === "walk-cap") {
       const finalParts = element.innerHTML;
       motion.restoreLine = () => { element.innerHTML = finalParts; };
@@ -4639,7 +4638,6 @@ function moveCap(before) {
     motion.animations.push(element.animate(frames, timing));
   }
   if (!motion.animations.length) return;
-  for (const track of motion.tracks) track.classList.add("cap-moving");
   capMotion = motion;
   Promise.all(motion.animations.map(animation => animation.finished)).then(() => {
     if (capMotion === motion) clearCapMotion(motion);
@@ -4739,7 +4737,15 @@ function fitLabels(before = beginCapUpdate()) {
 }
 function settleCapLayout() {
   stopCapMotion();
-  fitLabels();
+  const body = document.body;
+  body.classList.add("memory-resizing");
+  try {
+    fitLabels();
+  } finally {
+    // Apply the final styles before enabling transitions.
+    void body.offsetWidth;
+    body.classList.remove("memory-resizing");
+  }
 }
 window.addEventListener("resize", settleCapLayout);
 reducedCapMotion.addEventListener("change", () => {
@@ -4776,12 +4782,22 @@ addEventListener("keydown", event => {
 });
 async function tick(supersede=false,current=()=>true) {
   if (consoleHidden() || paused) return;
-  const r = await fetch("memory.json", { cache: "no-cache" });
-  if (!r.ok) throw new Error(`HTTP ${r.status}`);
-  const d = await r.json();
-  if (!current() || paused) return;
-  if (!d.ok || d.error) throw new Error(d.error || "The queue did not answer.");
-  render(d);
+  let d;
+  try {
+    const r = await fetch("memory.json", { cache: "no-cache" });
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    d = await r.json();
+    if (!current() || paused) return;
+    if (!d.ok || d.error) throw new Error(d.error || "The queue did not answer.");
+    render(d);
+  } finally {
+    const body = document.body;
+    if (current() && body.classList.contains("memory-first-paint")) {
+      // Apply the first label styles before enabling transitions.
+      void body.offsetWidth;
+      body.classList.remove("memory-first-paint");
+    }
+  }
   if (performance.now() >= nextKillRead && (!killRead || d.walk.some(row => row.kill_ref) || d.outside_queue?.some(row => row.kill_ref)
       || killInfo?.results.length || killItems.size)) void refreshKill();
   if (d.report_version !== reportVersion) await loadReport(d.report_version,current);
