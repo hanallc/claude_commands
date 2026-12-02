@@ -631,13 +631,24 @@ class AwsCombinedTableTests(PageCostFixture):
     def test_empty_price_table_names_the_region_filter_and_restores_all(self) -> None:
         self.run_browser_checks("", """
     const click = selector => document.querySelector(selector).click();
-    click("#regions button:last-child");
+    const toggle = document.querySelector("#region-toggle");
+    const popup = document.querySelector("#regions");
+    const summary = () => document.querySelector("#region-summary").textContent;
+    const count = () => document.querySelector("#region-count").textContent;
+    const open = () => !popup.hidden && toggle.getAttribute("aria-expanded") === "true";
+    check(popup.hidden && summary() === "All 4 regions", "The region button summarizes the default choice");
+    toggle.click();
+    check(open() && count() === "4 of 4 chosen", "The button opens the region popup with the count");
+    click("#region-actions button:last-child");
+    check(open() && summary() === "0 of 4 regions" && count() === "0 of 4 chosen",
+          "None updates the count and keeps the popup open");
     const table = () => document.querySelector("#price-table table");
     const empty = () => table().querySelector("[data-empty-result]");
     const message = () => empty().querySelector('[role="status"]').textContent;
     check(message() === "No item matches Regions: none.",
           "The empty table names the region filter");
     click("#show [data-measure='quota']");
+    check(popup.hidden && toggle.getAttribute("aria-expanded") === "false", "Outside clicks close the region popup");
     click("#runs-chips [data-scope='both']");
     check(message().includes("Show:") && message().includes("Runs: Both"),
           "The empty Standard table names the Show and Runs filters");
@@ -656,6 +667,17 @@ class AwsCombinedTableTests(PageCostFixture):
     check(params.get("show") === "spot,cost,quota", "Show all items restores all Show choices");
     check(params.get("types") === "standard", "Show all items restores Standard types");
     check(params.get("runs") === "gate", "Show all items restores the Gates run scope");
+    toggle.click();
+    const region = popup.querySelector("[data-region='us-east-1']");
+    region.focus();
+    region.click();
+    check(summary() === "3 of 4 regions" && count() === "3 of 4 chosen", "A region chip updates the count");
+    region.dispatchEvent(new KeyboardEvent("keydown", {key: "Escape", bubbles: true}));
+    check(popup.hidden && document.activeElement === toggle, "Escape closes the popup and focuses the region button");
+    toggle.click();
+    click("#region-actions button:first-child");
+    check(summary() === "All 4 regions" && table().tBodies[0].rows.length === 3,
+          "All in the popup restores the regions");
 """)
 
     def test_default_table_marks_and_shared_filters(self) -> None:
@@ -1269,6 +1291,9 @@ class Element {
 const launchState = new Element();
 launchState.append(new Element());
 ids.set("launch-state", launchState);
+const regions = new Element();
+ids.set("regions", regions);
+ids.set("region-chips", regions.appendChild(new Element()));
 function parse(html) {
   return {getElementById(id) {
     if (id === "quota-requests") {

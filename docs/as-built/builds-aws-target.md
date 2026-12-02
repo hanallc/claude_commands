@@ -1444,7 +1444,8 @@ After each push to main, `.claude/config/post_push.sh` publishes it again
 when the push changes the page code and the pushing checkout is at the pushed commit, as the promotion step's ~/.claude is.
 The Prices and quotas card follows the Spend card.
 The user approved the combined table on 2026-11-18.
-1. The sticky filter area shows Geography, Regions, Show, Types, Rows, and Runs in that order.
+1. The first row of the sticky filter area shows Geography, Regions, and Types.
+   The second row shows Show, Rows, and Runs.
    Show starts with Spot price, Cost per gate, and Quota on.
    Each Show chip toggles its columns.
    Types selects Standard or GPU, with Standard on the first view.
@@ -1493,10 +1494,13 @@ A region filter at the top of the page shows all regions by default; the user as
 When the filters hide every price row, the table names the filters.
 It names Runs only when the price table has run-cost columns.
 **Show all items** restores all regions and the default Show, Types and Runs choices.
-1. A chip for each region toggles it. `All` shows every region again.
-   The chips show the groups `us`, `eu`, `ap`, `ca` and `sa` in that order, each A to Z; a region outside them comes last.
-   `aws_page.region_filter_key` sets the order; the user asked for it on 2026-11-15 through sdlc and builds.
-   `None` at the end clears every region, so one click then shows only that region; the user asked for it on 2026-11-15 through builds.
+1. The Regions button shows the selection count and opens a popup with a chip for each region.
+   Each chip toggles its region.
+   Use Escape or click outside to close the popup.
+   The footer shows the live selection count.
+   **All** selects every region. **None** clears the selection.
+   `aws_page.region_filter_key` sorts the chips by group in the order `us`, `eu`, `ap`, `ca`, and `sa`.
+   It sorts each group from A to Z and puts other groups last.
    With no region chosen, the empty price table names Regions when the snapshot has price rows.
    Other tables with rows can still say `No region chosen.`
    A reload with no region saved shows every region.
