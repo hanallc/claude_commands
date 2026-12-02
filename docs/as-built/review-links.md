@@ -1934,7 +1934,12 @@ If the current state is unavailable, the row shows the last confirmed state.
 If a refresh removes an open item, its row closes.
 
 `/console/studio.html` reads the numbered List records when it renders.
-The live console keeps the rendered page and its gzip copy for each query (`studio_cache.py`).
+The live console keeps rendered pages and their gzip copies for up to 8 queries (`studio_cache.py`).
+This limit includes the start query, which stays in the cache.
+When the cache is full, a new query drops the query with the oldest read among the other queries without an active render.
+The cache can exceed the limit while renders run.
+When a render ends, the cache drops eligible queries until it reaches the limit or only protected queries remain.
+A later read of the dropped query renders a new page.
 Each render has an ETag in the HTML and the response headers.
 The first refresh reads a full page and retains its rows and ETag for later refreshes.
 An unchanged refresh sends that ETag and receives `304 Not Modified` with an empty body.
@@ -1955,7 +1960,7 @@ A read gets the kept page while each of these stays the same:
   A Review rebuild with no change keeps its version, so the kept page stays current.
 A Python audit hook records the file stamps on the render thread.
 Otherwise the read renders again, so a read after a write shows the write.
-Two reads of one query share one render.
+Reads of a retained query share one render.
 The page has no age limit for a read.
 A background worker keeps the start query (no filters) and each query read in the last `studio_cache_warm_minutes` warm:
 - At live console start, it renders the start query before the first read. A fixture server renders only the queries it reads.
