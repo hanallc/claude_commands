@@ -2000,7 +2000,7 @@ class LedgerTests(CostFixture):
         ))
 
     def test_a_failed_charge_read_keeps_the_last_good_bill_and_counts_its_fee(self) -> None:
-        """List 947: a failed read keeps the last good bill, and only the hourly refresh pays for a new read."""
+        """List 947: a failed read keeps the last good bill; List 950: only the hourly refresh pays for a read."""
         self.costs({'cost_explorer_lookback_days': '1', 'cost_explorer_watch_days': '1',
                     'cost_explorer_interval_seconds': '60'})
         start = self.start
@@ -2011,20 +2011,21 @@ class LedgerTests(CostFixture):
         self.write_complete_bill_fixture(bill)
         at = end + 61
         failing = mock.Mock(side_effect=ledger.ChargeReadError('Unit: expected nonempty text', Decimal('0.01')))
-        self.assertEqual(self.book.refresh_charges(self.settings, at, failing), bill)
+        with self.assertRaises(ledger.ChargeReadError):
+            _ = self.book.refresh_charges(self.settings, at, failing)
         failure = ledger.ChargeReadFailure(at, 'Unit: expected nonempty text', Decimal('0.01'))
         self.assertEqual(self.book.read_snapshot().charge_read_failures, [failure])
         costs = ledger.costs_from_evidence(self.book.read_snapshot(), config.read_settings(self.settings), at + 1)
         self.assertIn(ledger.ChargedInterval(at, at, Decimal('0.01'), 'failed Cost Explorer read', 'explorer'),
                       costs.intervals)
 
-        # A gate start after the failure makes no paid read.
-        self.assertEqual(self.book.refresh_charges(self.settings, at + 120, failing), bill)
+        # A gate start uses the saved bill and makes no paid read.
+        self.assertEqual(self.book.saved_charges(self.settings), bill)
         failing.assert_called_once()
 
-        # The hourly refresh reads again, and a good read ends the failure mark.
+        # The hourly refresh reads again when it is due.
         good = mock.Mock(return_value=(bill,))
-        _ = self.book.refresh_charges(self.settings, at + 180, good, after_failure=ledger.AfterFailedRead.READ_AGAIN)
+        _ = self.book.refresh_charges(self.settings, at + 180, good)
         _ = self.book.refresh_charges(self.settings, at + 300, good)
         self.assertEqual(good.call_count, 2)
         self.assertEqual(self.book.read_snapshot().charge_read_failures, [failure])
@@ -2045,10 +2046,8 @@ class LedgerTests(CostFixture):
         with mock.patch.object(ledger, 'send_read_limit_notice', return_value=True) as notice:
             for offset in (0, 5, 10):
                 with self.assertRaises(ledger.ChargeReadError):
-                    _ = self.book.refresh_charges(self.settings, at + offset, failing,
-                                                  after_failure=ledger.AfterFailedRead.READ_AGAIN)
-            self.assertEqual(self.book.refresh_charges(self.settings, at + 15, failing,
-                                                       after_failure=ledger.AfterFailedRead.READ_AGAIN), bill)
+                    _ = self.book.refresh_charges(self.settings, at + offset, failing)
+            self.assertEqual(self.book.refresh_charges(self.settings, at + 15, failing), bill)
         self.assertEqual(failing.call_count, 3)
         notice.assert_called_once_with(config.read_settings(self.settings), at + 10, 3, bill)
         self.assertEqual(self.book.read_snapshot().cost_explorer_reads, [at, at + 5, at + 10])
@@ -2056,7 +2055,7 @@ class LedgerTests(CostFixture):
         # A new UTC day counts from zero.
         tomorrow = at - at % 86400 + 86400
         good = mock.Mock(return_value=(bill,))
-        _ = self.book.refresh_charges(self.settings, tomorrow, good, after_failure=ledger.AfterFailedRead.READ_AGAIN)
+        _ = self.book.refresh_charges(self.settings, tomorrow, good)
         good.assert_called_once()
         self.assertEqual(self.book.read_snapshot().cost_explorer_reads, [tomorrow])
 

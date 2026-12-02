@@ -760,12 +760,6 @@ class ChargeReadError(ValueError):
         self.query_usd: Decimal = query_usd
 
 
-class AfterFailedRead(Enum):
-    """What a charge refresh does when the last Cost Explorer read failed."""
-    REUSE_LAST_GOOD = 'reuse last good'
-    READ_AGAIN = 'read again'
-
-
 class InvalidChargeFilePolicy(Enum):
     SKIP = 'skip'
     REJECT = 'reject'
@@ -3331,12 +3325,42 @@ class CostLedger:
         state.charge_refresh_at = max(state.charge_refresh_at, reading.at)
         self._save(state)
 
-    def refresh_charges(self, settings_path: Path, now: int, fetch: Callable[[int, int], Sequence[ChargeRead]], *,
-                        after_failure: AfterFailedRead = AfterFailedRead.REUSE_LAST_GOOD) -> ChargeRead | MeasurementUnavailable:
+    def _recover_saved_bills(self, state: LedgerEvidence,
+                             settings: SpendingSettings) -> tuple[ChargeRead | MeasurementUnavailable, bool]:
+        """Reconcile each day of the last query from its saved file; name the last good bill and if all days are saved."""
+        newest = max((self.directory / 'charges').glob('*.json'), default=None)
+        if newest is None:
+            return MeasurementUnavailable('No account bill was read'), False
+        previous = read_charge(newest)
+        if not previous.account_bill:
+            return MeasurementUnavailable('No account bill was read'), False
+        complete = True
+        for offset in range(settings.cost_explorer_lookback_days):
+            saved_day = date.fromisoformat(previous.day) - timedelta(days=offset)
+            path = self.directory / 'charges' / f'{saved_day.isoformat()}.json'
+            if path.exists():
+                reading = read_charge(path)
+                if reading.account_bill and reading.at == previous.at:
+                    self._reconcile_charge(state, reading)
+                else:
+                    complete = False
+            else:
+                complete = False
+        return previous, complete
+
+    def saved_charges(self, settings_path: Path) -> ChargeRead | MeasurementUnavailable:
+        """Reconcile the saved bills and make no paid read; only the hourly refresh reads Cost Explorer."""
+        settings = read_settings(conf.read(settings_path))
+        with self._locked() as state:
+            last_good, _complete = self._recover_saved_bills(state, settings)
+        return last_good
+
+    def refresh_charges(self, settings_path: Path, now: int,
+                        fetch: Callable[[int, int], Sequence[ChargeRead]]) -> ChargeRead | MeasurementUnavailable:
         """Refresh recent account bills through the shared schedule and recovery lock.
 
-        A failed read is saved with its fee. A REUSE_LAST_GOOD caller (a gate start) then gets the last good bill
-        and makes no paid read until a read succeeds. A READ_AGAIN caller (the account refresh) gets the error.
+        Only the hourly account refresh calls this. A failed read is saved with its fee, and the caller gets the error,
+        so a refused key still stops every later call. The saved bills stay the last good bill.
         """
         configuration = conf.read(settings_path)
         settings = read_settings(configuration)
@@ -3345,29 +3369,9 @@ class CostLedger:
         lookback_day = (day - timedelta(days=settings.cost_explorer_lookback_days - 1)).isoformat()
         start -= (settings.cost_explorer_watch_days - 1) * 86400
         with self._locked() as state:
-            newest = max((self.directory / 'charges').glob('*.json'), default=None)
-            last_good: ChargeRead | MeasurementUnavailable = MeasurementUnavailable('No account bill was read')
-            if newest is not None:
-                previous = read_charge(newest)
-                if previous.account_bill:
-                    last_good = previous
-                    # Recover every day from the last query before applying its schedule.
-                    complete = True
-                    for offset in range(settings.cost_explorer_lookback_days):
-                        saved_day = date.fromisoformat(previous.day) - timedelta(days=offset)
-                        path = self.directory / 'charges' / f'{saved_day.isoformat()}.json'
-                        if path.exists():
-                            reading = read_charge(path)
-                            if reading.account_bill and reading.at == previous.at:
-                                self._reconcile_charge(state, reading)
-                            else:
-                                complete = False
-                        else:
-                            complete = False
-                    if complete and now < previous.at + settings.cost_explorer_interval_seconds:
-                        return previous
-            failed_at = max((row.at for row in state.charge_read_failures), default=0)
-            if after_failure is AfterFailedRead.REUSE_LAST_GOOD and failed_at > state.charge_refresh_at:
+            # Recover every day from the last query before applying its schedule.
+            last_good, complete = self._recover_saved_bills(state, settings)
+            if complete and isinstance(last_good, ChargeRead) and now < last_good.at + settings.cost_explorer_interval_seconds:
                 return last_good
             # Each read today counts, good or failed, and a read past the daily limit is refused.
             state.cost_explorer_reads = [at for at in state.cost_explorer_reads if at >= now - now % 86400]
@@ -3388,11 +3392,8 @@ class CostLedger:
                 query_usd = error.query_usd if isinstance(error, ChargeReadError) else Decimal(0)
                 state.charge_read_failures.append(ChargeReadFailure(now, str(error) or type(error).__name__, query_usd))
                 self._save(state)
-                if after_failure is AfterFailedRead.READ_AGAIN:
-                    # The account refresh reports the error itself, so a refused key still stops every later call.
-                    raise
-                print(f'aws_target: Cost Explorer read failed: {error!r}', file=sys.stderr)
-                return last_good
+                # The account refresh reports the error itself, so a refused key still stops every later call.
+                raise
             estimate_state = replace(state)
             saved_recent = [self._save_account_charge(estimate_state, settings, now, reading)
                             for reading in readings if reading.day >= lookback_day]

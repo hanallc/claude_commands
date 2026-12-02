@@ -1427,10 +1427,9 @@ printf '%s\\n' "$TRIAL_SERVICE_STATE"
                     raise BrokenPipeError('The caller closed stderr')
                 return write_error(message)
 
-            def reserve_then_check_caller(worker: cloud_gate.GateWorker, requests: Sequence[dict[str, object]],
-                                          record_query: Callable[[Decimal], None], *,
+            def reserve_then_check_caller(worker: cloud_gate.GateWorker, requests: Sequence[dict[str, object]], *,
                                           check_workers: Callable[[], None]) -> None:
-                reserve(worker, requests, record_query, check_workers=check_workers)
+                reserve(worker, requests, check_workers=check_workers)
                 if caller_exit == 'after_reserve':
                     stop_caller()
 
@@ -1499,7 +1498,7 @@ printf '%s\\n' "$TRIAL_SERVICE_STATE"
                 if folder.name == 'second':
                     pipe_closed.set()
 
-        def charges(_record_query: Callable[[Decimal], None]) -> None:
+        def charges() -> None:
             cost_check.set()
             self.assertTrue(pipe_closed.wait(TEST_HANG_GUARD_SECS))
 
