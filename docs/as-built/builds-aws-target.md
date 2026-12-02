@@ -412,6 +412,9 @@ So a person sets `enabled=off` in both `cloud_gate.conf` and `hana_aws.conf`, ke
 An unusable `enabled` value does not count as off for this rule.
 An unreadable record holds the calls, as a refusal does.
 `scripts/aws_target/key_refusal.py` owns the record.
+
+When an install changes a loaded Python source, the serve loop exits with status 1 before the next tick.
+Systemd restarts the service with the new code.
 The supervisor continues after a failed or timed-out child.
 It releases all child-owned locks when the child exits.
 
