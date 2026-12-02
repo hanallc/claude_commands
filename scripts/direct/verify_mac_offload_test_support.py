@@ -1079,7 +1079,9 @@ class VerifyMacOffloadFixture(unittest.TestCase):
             _ = self.environment.pop("PYTHONDONTWRITEBYTECODE", None)
         else:
             # Standalone consumers own their fixture through doCleanups().
-            self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+            # The case folder keeps its sibling build root inside the private folder, as the class fixture does.
+            self.root = Path(self.enterContext(tempfile.TemporaryDirectory())) / "case"
+            self.root.mkdir()
             self.build_fixture()
         self.addCleanup(self.assert_nothing_outlives)
         admission = caller_admission(self, self.root, self.environment)

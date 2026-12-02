@@ -115,7 +115,7 @@ class OffloadCommandTests(SeededCleanupFixture):
             event for event in ssh
             if event["args"][-2] == "next-mac" and "\nprobe_status=$?\n" in event["args"][-1]
         ]
-        self.assertIn("free_gib=$(df", probe["args"][-1])
+        self.assertIn("\nfree_gib=$(awk ", probe["args"][-1])
         copy, = self.events_for("rsync")
         run, = [event for event in ssh if "lint nextest" in event["args"][-1]]
         settlement, = [event for event in ssh if event not in (cleanup, probe, run)]

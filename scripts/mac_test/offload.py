@@ -4823,6 +4823,8 @@ def leased_offload(controller: ProcessController, config: OffloadConfig, request
                    = claim_state.NO_SAVED_MAC_REPOSITORY,
                    retire_wait: bool = False,
                    cleanup_takeover: bool = True) -> MacOffloadResult | ClaimReleaseConfirmed:
+    from scripts.copies import copies
+
     claim = claim_for_run(controller, config, request, repository,
                           mac_repository=mac_repository, retire_wait=retire_wait)
     claim_from_wait = isinstance(request.admission, MacClaimFromWait)
@@ -4881,7 +4883,8 @@ def leased_offload(controller: ProcessController, config: OffloadConfig, request
                 deadline=CommandTimeLimit(config.leftover_timeout_s))
     if fixed:
         if controller.fixed_clearance is not FixedOffloadClearance.CONFIRMED:
-            if isinstance(result, MacCleanupUnconfirmed) and not controller.attempt_evidence.launch_authorized:
+            # These results already keep the claim with their own cause, such as a saved outage fence.
+            if isinstance(result, (MacCleanupUnconfirmed, MacRunOutage)):
                 return result
             if isinstance(result, (PassedOnMac, FailedOnMac)):
                 print("mac_test: the fixed build folder clearance is unconfirmed", file=sys.stderr, flush=True)

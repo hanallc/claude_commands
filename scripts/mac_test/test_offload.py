@@ -1875,7 +1875,7 @@ sys.exit(255 if {drop_clearance!r} else 0)
         legacy = home / FIXTURE_MIRROR_ROOT / self.mac_repository().mirror_name / "target"
         legacy.parent.mkdir(parents=True)
         _ = (legacy.parent / floor_claims.MIRROR_MARK).write_text("registered remote mirror\n")
-        return legacy, home / "build.fixture/hana/mac/target"
+        return legacy, self.build_root / "hana/mac/target"
 
     def test_fixed_mac_offload_moves_a_populated_legacy_target(self) -> None:
         legacy, fixed = self.legacy_target_paths()

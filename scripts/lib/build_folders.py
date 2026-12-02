@@ -1206,6 +1206,10 @@ def test_runs_parent(checkout: Path, *, placement: TestRunPlacement = TestRunPla
     if isinstance(parse_form(checkout), BuildCopy):
         if placement is TestRunPlacement.GATE or not target.is_symlink():
             output = target
+    elif (placement is TestRunPlacement.DIRECT and not target.is_symlink()
+          and _is_fixed_test_checkout(checkout.absolute(), build_root().resolve())):
+        # A fixed checkout keeps its direct test runs in its own output, as a numbered copy does.
+        output = target
     elif target.is_symlink():
         with suppress(OSError, RuntimeError):
             linked_output = target.resolve(strict=True)

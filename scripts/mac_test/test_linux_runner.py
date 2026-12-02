@@ -726,6 +726,8 @@ class LinuxShellTests(unittest.TestCase):
                 _ = (folder / "compiled").write_text("Cargo output")
         target = self.mirror / "custom-build"
         _ = root.rename(target)
+        # The runner reads the same private build root, never the live one.
+        self.environment.update(private.environment)
         self.environment["FAKE_FREE_GIB"] = "1"
 
         result = self.execute(self.request(words=("--target-dir", target.name)))
@@ -743,6 +745,8 @@ class LinuxShellTests(unittest.TestCase):
         _ = build_folders.lease_path(folder).write_text("{")
         target = self.mirror / "custom-build"
         _ = root.rename(target)
+        # The runner reads the same private build root, never the live one.
+        self.environment.update(private.environment)
         self.environment.update({"FAKE_FREE_GIB": "1", "FAKE_LINT_STATUS": "7"})
 
         result = self.execute(self.request(words=("--target-dir", target.name)))

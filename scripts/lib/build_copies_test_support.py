@@ -50,6 +50,7 @@ roots.workspace={root / 'workspaces'}
 roots.session={root / 'session'}
 roots.scratch={root / 'scratch'}
 roots.copies={root / 'workspaces'}
+roots.gate={root / 'gate'}
 patterns.tool={{purpose}}{{suffix}}
 patterns.named={{showrunner}}-{{unit}}/{{work}}-{{purpose}}
 patterns.legacy-unique={{purpose}}{{suffix}}

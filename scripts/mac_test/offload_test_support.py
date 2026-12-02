@@ -27,7 +27,8 @@ from scripts.lib import process_start as process_identity
 from scripts.copies.copies_test_support import copies_environment
 
 
-from scripts.lint.memory_test_support import UNREACHABLE_WAIT_LINES, stall_timeout_lines, write_config_fixture
+from scripts.lint.memory_test_support import (
+    UNREACHABLE_WAIT_LINES, stall_timeout_lines, write_config_fixture, write_private_build_roots)
 
 from scripts.mac_test import eligibility, offload, mac_test
 from scripts.buildlog import treekey
@@ -349,6 +350,7 @@ class OffloadCommandFixture(unittest.TestCase):
         self.unknown_directory: Path = Path()
         self.state_directory: Path = Path()
         self.claim_file: Path = Path()
+        self.build_root: Path = Path()
         self.stub_directory: Path = Path()
         self.bin_directory: Path = Path()
         self.config_path: Path = Path()
@@ -469,9 +471,8 @@ class OffloadCommandFixture(unittest.TestCase):
         self.sync_fixture()
         write_mac_target_registry(self.root, self.config_path.name)
         home = self.root / "home"
-        _ = write_config_fixture(self.root / "build_folders.conf",
-                                 "roots.build=~/build.fixture\nroots.build.natedev=~/build.fixture\n")
         copies = copies_environment(self.root, configuration=self.config_path.parent)
+        self.use_build_root(Path(copies["CONF_DIR"]) / "build_folders.conf", self.root / "build.fixture")
         _ = write_config_fixture(self.config_path.parent / "copies.conf", "owner.verify=verify\n")
         install_saved_folder_recovery(home)
         self.environment = {
@@ -863,8 +864,7 @@ raise SystemExit(offload.main())
     def fixed_selector_patterns(self, remote: str = "") -> tuple[str, str]:
         path = (self.stub_directory / "fixed-checkout").read_text().strip()
         self.assertTrue(Path(path).is_absolute())
-        home = Path(self.environment["HOME"]).resolve()
-        self.assertEqual(path, str(home / "build.fixture" / "hana" / "mac"))
+        self.assertEqual(path, str(self.build_root.resolve() / "hana" / "mac"))
         expected = re.escape(path)
         if not remote:
             remote = self.leftover_events()[-1]["args"][-1]
@@ -938,6 +938,11 @@ raise SystemExit(offload.main())
         if not isinstance(decoded, mac_test.NoRun):
             self.assertTrue(mac_test.run_is_live(decoded))
 
+    def use_build_root(self, settings: Path, root: Path) -> None:
+        """Point every build root at the folder; its dot proves that the leftover selectors escape it."""
+        write_private_build_roots(settings, root)
+        self.build_root = root
+
     def reset_leftover_case(self) -> None:
         """Give each case its own claim state and fixed build folder."""
         case = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="leftovers-", dir=self.root)))
@@ -950,6 +955,7 @@ raise SystemExit(offload.main())
         self.state_directory = state
         self.claim_file = Path(self.environment["MAC_TEST_FIXTURE_CLAIM_FILE"])
         self.environment.update(HOME=str(home), MAC_TEST_STATE_DIR=str(state))
+        self.use_build_root(Path(self.environment["CONF_DIR"]) / "build_folders.conf", case / "build.fixture")
         self.clear_events()
         for name in ("run-started", "cleanup-called", "selector-events.jsonl", "selector-answer", "fixed-checkout"):
             (self.stub_directory / name).unlink(missing_ok=True)

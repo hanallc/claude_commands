@@ -83,7 +83,8 @@ class MacRunTests(unittest.TestCase):
         copies_config = self.root / "copies.conf"
         _ = copies_config.write_text("# range: 5e-324..\ngit_timeout_seconds=5\n")
         _ = write_config_fixture(self.root / "build_folders.conf",
-                                 f"roots.build={self.root / 'build'}\nforms.build.mac=per-repository\n")
+                                 f"roots.build={self.root / 'build'}\nroots.build.natedev={self.root / 'build'}\n"
+                                 + "forms.build.mac=per-repository\n")
         self.enterContext(mock.patch.dict(os.environ, {
             "CONF_DIR": str(self.root),
             "USER_ZONE": "UTC",

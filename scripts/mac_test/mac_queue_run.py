@@ -118,6 +118,8 @@ def run_callback(script: str, phase: str, argv_file: Path, arguments: list[str],
 
 MAC_BUSY_STATUS = 78
 MAC_RUN_REFUSED_STATUS = 9
+# mac_run.sh status 4: setup or cleanup failed.
+MAC_RUN_SETUP_FAILED_STATUS = 4
 RUNS = ".local/state/mac-queue/runs"
 RECEIPTS = ".local/state/mac-queue/receipts"
 MAC_RUN_SCRIPT = Path("scripts/production/mac_run.sh")
@@ -311,6 +313,11 @@ class SmokeNotReady:
 
 
 @dataclass(frozen=True)
+class SmokeUploadFailed:
+    pass
+
+
+@dataclass(frozen=True)
 class SmokeConnectionLost:
     pass
 
@@ -336,7 +343,7 @@ class SmokeStatusReadTimedOut:
     seconds: float
 
 
-SmokeResult = (SmokeNotReady | SmokeConnectionLost | SmokeFinalStatus | SmokeMissingStatus
+SmokeResult = (SmokeNotReady | SmokeUploadFailed | SmokeConnectionLost | SmokeFinalStatus | SmokeMissingStatus
                | SmokeInvalidStatus | SmokeStatusReadTimedOut)
 
 
@@ -360,10 +367,10 @@ def read_smoke_ready(output: TextIO, control: TextIO, episode: str, upload: Call
     return False
 
 
-def read_smoke_result(placement: MacPlacement, ssh_status: int, *, ready: bool) -> SmokeResult:
+def read_smoke_result(placement: MacPlacement, ssh_status: int, *, ready: bool, upload_failed: bool) -> SmokeResult:
     """Read and remove the status file after the first SSH command ends."""
     if not ready:
-        return SmokeNotReady()
+        return SmokeUploadFailed() if upload_failed else SmokeNotReady()
     if ssh_status:
         return SmokeConnectionLost()
     command = ('exec "$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/mac_test/mac_queue_run.py"'
@@ -457,6 +464,7 @@ def run_attempt(
         mac_run = args.is_mac_run
         smoke: subprocess.Popen[str] | None = None
         smoke_ready = False
+        upload_failed = False
         smoke_retained = False
         cleaned = False
         try:
@@ -528,11 +536,13 @@ def run_attempt(
                             remote.state = RemoteState.LIVE
                             assert smoke.stdin is not None and smoke.stdout is not None
                             def upload() -> bool:
+                                nonlocal upload_failed
                                 upload_file = argv_file.with_suffix(".json.upload")
                                 if not upload_file.exists():
                                     return False
                                 if run_callback(args.lifecycle_script, "upload", argv_file, original_command,
                                                 callback_environment, interrupt_prepare=args.owned_close):
+                                    upload_failed = True
                                     return False
                                 upload_file.unlink()
                                 return True
@@ -583,7 +593,8 @@ def run_attempt(
                         smoke.stdin.close()
                     for line in cast(TextIO, smoke.stdout):
                         print(line, end="", flush=True)
-                    smoke_result = read_smoke_result(placement, smoke.wait(), ready=smoke_ready)
+                    smoke_result = read_smoke_result(placement, smoke.wait(), ready=smoke_ready,
+                                                     upload_failed=upload_failed)
                     match smoke_result:
                         case SmokeFinalStatus(remote_status, retained_folder):
                             smoke_retained = retained_folder
@@ -591,7 +602,11 @@ def run_attempt(
                             status = remote_status or status
                             safe = True
                         case _:
+                            failed_status = 255
                             match smoke_result:
+                                case SmokeUploadFailed():
+                                    detail = "the bundle upload to the Mac failed"
+                                    failed_status = MAC_RUN_SETUP_FAILED_STATUS
                                 case SmokeNotReady():
                                     detail = "the Mac returned no valid final status because the ready line is missing"
                                 case SmokeConnectionLost():
@@ -601,7 +616,7 @@ def run_attempt(
                                 case SmokeMissingStatus() | SmokeInvalidStatus():
                                     detail = "the Mac returned no valid final status"
                             print(f"mac queue: {detail}", file=sys.stderr)
-                            status = 255
+                            status = failed_status
                             safe = False
                 except (OSError, ValueError) as error:
                     print(f"mac queue: the Mac smoke session did not finish: {error}", file=sys.stderr)
