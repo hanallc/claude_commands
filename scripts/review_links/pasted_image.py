@@ -127,14 +127,18 @@ document.restorePastedImagePreviews = (root, previous) => {
 function showUploads(upload) {
  const {box, active, failed} = upload;
  const {status, errors} = partsOf(box);
- status.textContent = active ? 'Saving the image…' : '';
+ const firstFailure = failed[0];
+ const sharedRefusal = !active && firstFailure &&
+  failed.every(failure => !failure.canRetry && failure.reason === firstFailure.reason)
+  ? firstFailure.reason : '';
+ status.textContent = active ? 'Saving the image…' : sharedRefusal;
  errors.replaceChildren(...failed.map(failure => {
   const row = document.createElement('div');
   row.className = 'paste-image-error';
-  const reason = document.createElement('span');
-  reason.setAttribute('role', 'status');
-  reason.textContent = failure.file.name + ': ' + failure.reason;
-  row.append(reason);
+  const detail = document.createElement('span');
+  detail.setAttribute('role', 'status');
+  detail.textContent = sharedRefusal ? failure.file.name : failure.file.name + ': ' + failure.reason;
+  row.append(detail);
   if (box.readOnly || box.disabled) return row;
   const remove = document.createElement('button');
   remove.type = 'button';
