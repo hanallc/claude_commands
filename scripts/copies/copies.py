@@ -1942,8 +1942,8 @@ def remove_trees(owner: str, repo: RepositoryScope = ALL_REPOSITORIES, *,
         raise failure_type("\n".join(failures))
 
 
-def caller_copy_owner() -> str:
-    """Read the staff name of the caller's unit, or of the showrunner that the caller is."""
+def caller_may_remove_copy(fields: Mapping[str, object]) -> bool:
+    """Accept the copy's unit, the showrunner that its lease names, or the showrunner that the unit reports to now."""
     from scripts.production import staff
 
     try:
@@ -1953,7 +1953,11 @@ def caller_copy_owner() -> str:
     member = rows.owner_of(staff.caller_identity())
     if member is None:
         raise CopyError("calling session has no staff row or unit owner")
-    return member.name
+    unit = fields.get("unit")
+    if member.name in (unit, fields.get("showrunner")):
+        return True
+    # The lease keeps the showrunner name from the day the copy was made; a unit can move to another showrunner.
+    return any(row.kind == "unit" and row.name == unit and row.reports_to(member.id) for row in rows.rows)
 
 
 def remove_numbered_copy(path: Path) -> None:
@@ -1964,8 +1968,7 @@ def remove_numbered_copy(path: Path) -> None:
         fields = build_folders.folder_lease_fields(path)
     except (OSError, ValueError) as error:
         raise CopyError(f"{path}: cannot read the copy lease: {error}") from error
-    owner = caller_copy_owner()
-    if owner not in (fields.get("unit"), fields.get("showrunner")):
+    if not caller_may_remove_copy(fields):
         raise CopyError(f"{path}: the copy belongs to unit {fields.get('unit')!r}, not to the caller")
     try:
         removed = build_copies.remove_numbered_copy(path)
