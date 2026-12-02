@@ -561,13 +561,19 @@ def mark_test_run_folder(folder: Path) -> Generator[None]:
         _test_run_folder = previous
 
 
+def active_test_run_folder() -> Path | None:
+    """The private folder of the test run in this process or its parent; None outside a test run."""
+    if _test_run_folder is not None:
+        return _test_run_folder
+    inherited = os.environ.get(TEST_RUN_FOLDER_ENV)
+    return Path(inherited).resolve() if inherited else None
+
+
 def _refuse_live_root_in_test(root: Path, configured: str) -> None:
     """Refuse a fixture build root that keeps the template value and holds the test run folder: it is the live root."""
     if "CONF_DIR" not in os.environ:
         return
-    run = _test_run_folder
-    if run is None and (inherited := os.environ.get(TEST_RUN_FOLDER_ENV)):
-        run = Path(inherited).resolve()
+    run = active_test_run_folder()
     if run is None:
         return
     resolved = root.resolve()
