@@ -1088,6 +1088,8 @@ class GateDefaultPlacementTests(unittest.TestCase):
             with (self.subTest(returncode=returncode), TemporaryDirectory() as directory,
                   mock.patch.dict(os.environ, {'GATE_UV': 'fixture-uv', 'CONF_DIR': directory}),
                   mock.patch.object(gate, 'gate_state_dir', return_value=Path(directory))):
+                # A gate run on a guest exports its own GATE_BASEDPYRIGHT; the test reads only the one it installs.
+                _ = os.environ.pop('GATE_BASEDPYRIGHT', None)
                 _ = write_config_fixture(Path(directory) / 'gate.conf', 'type_checker_heap_mib=7168\n')
                 heap_option = f'--max-old-space-size={conf.read("gate").whole("type_checker_heap_mib")}'
                 # The fixture node prints its arguments, so the launcher shows what it starts.
