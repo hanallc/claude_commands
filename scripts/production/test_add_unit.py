@@ -209,7 +209,12 @@ class NativeClaudeUnitTests(StaffTestCase):
         current = staff.native_id(fixture_runtime_id("renamed-unit-current"))
         _ = staff.update_current_session(owner.current_session, current)
         _ = staff.rename(owner.id, "row-name")
-        _ = fixture_member("unit", name="saved-name", parent=runner.id, runtime_id=fixture_runtime_id("decoy"))
+        decoy = fixture_member("unit", name="decoy", parent=runner.id, runtime_id=fixture_runtime_id("decoy"))
+        # An older record can still have a row that uses this former name.
+        record = cast(dict[str, object], json.loads(self.staff_file.read_text()))
+        fields = next(row for row in cast(list[dict[str, object]], record["rows"]) if row["id"] == decoy.id)
+        fields["name"] = "saved-name"
+        self.write_json(self.staff_file, record)
         request = add_unit.UnitLaunch(
             production=read_production(runner.name), branch="kept", worktree=self.root,
             plan=add_unit.PlanGiven(Path("plan.md")), port=add_unit.OmittedCell(),
@@ -685,6 +690,23 @@ class AddUnitLaunchTests(AddUnitTestCase):
                 self.assertIn(f"unit name {name!r} is reserved", result.stderr)
         self.assertEqual(self.staff.staff_file.read_bytes(), before)
         self.assertEqual(self.herdr_calls(), [])
+
+    def test_former_unit_name_stops_before_admission(self) -> None:
+        production = staff.by_path(self.production_name)
+        assert production is not None
+        unit = fixture_member("unit", name="alpha", parent=production.id)
+        _ = staff.rename(unit.id, "beta")
+        before = self.staff.staff_file.read_bytes()
+        document = self.doc.read_text()
+        head = self.git("rev-parse", "HEAD")
+
+        result = self.cli("alpha", "--brief", "Read the cache.")
+
+        self.assert_no_launch_change(document, head)
+        self.assertEqual(self.herdr_calls(), [])
+        self.assertEqual(self.staff.staff_file.read_bytes(), before)
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("alpha: another staff row has this name", result.stderr)
 
     def test_new_launch_carries_the_ensured_staff_identity(self) -> None:
         _ = self.successful("alpha", "--standby")

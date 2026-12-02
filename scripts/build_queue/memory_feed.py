@@ -83,7 +83,7 @@ from scripts.herdr.herdr_types import HerdrFailure
 from scripts.lint import memory_admit as gate
 from scripts.message import sessions, unit_labels
 from scripts.production import staff
-from scripts.lib import agent_program, conf, process_start, waits
+from scripts.lib import agent_program, code_version, conf, process_start, waits
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.proc_text import read_proc_text
 from scripts.lib.user_zone import user_zone
@@ -116,12 +116,7 @@ def feed_code_paths() -> tuple[str, ...]:
     paths.update((*STARTUP_FILES, "scripts/build_queue/memory_live.html", "scripts/direct/verify.sh",
                   "config/memory_feed.conf"))
     paths.update(f"scripts/review_links/lucide/{icon}.svg" for icon in BUILD_LIMIT_ICONS.values())
-    for module in tuple(sys.modules.values()):
-        source = getattr(module, "__file__", None)
-        if isinstance(source, str) and source.endswith(".py"):
-            path = Path(source).resolve()
-            if path.is_relative_to(source_root):
-                paths.add(path.relative_to(source_root).as_posix())
+    paths.update(code_version.loaded_source_paths(source_root))
     return tuple(sorted(paths))
 
 
@@ -130,14 +125,7 @@ FEED_CODE_PATHS = feed_code_paths()
 
 def installed_feed_code_version(code_root: Path) -> str:
     """Hash the fixed feed sources and startup files in the installed copy."""
-    digest = hashlib.sha256()
-    for relative in FEED_CODE_PATHS:
-        try:
-            content = (code_root / relative).read_bytes()
-        except OSError:
-            return ""
-        digest.update(relative.encode() + b"\0" + content + b"\0")
-    return digest.hexdigest()
+    return code_version.source_version(code_root, FEED_CODE_PATHS)
 
 
 def loaded_feed_code_version(code_root: Path) -> str:
@@ -145,10 +133,7 @@ def loaded_feed_code_version(code_root: Path) -> str:
     if admission_code.admission_code_version(code_root / "scripts") != ADMISSION_VERSION_AT_IMPORT:
         return ""
     version = installed_feed_code_version(code_root)
-    try:
-        if any((code_root / relative).stat().st_mtime_ns > FEED_IMPORT_STARTED_AT_NS for relative in FEED_CODE_PATHS):
-            return ""
-    except OSError:
+    if code_version.changed_since(code_root, FEED_CODE_PATHS, FEED_IMPORT_STARTED_AT_NS):
         return ""
     return version
 
@@ -1029,9 +1014,13 @@ class CpuUse(TypedDict):
 
 
 class CpuShare(TypedDict):
-    """The percent of its whole machine's CPU that a running row uses now, and the mean over the run when known."""
+    """The latest percent of machine CPU and the run mean, when available."""
     now: float
     average: NotRequired[float]
+
+
+def box_cpu_share(cpu: remote_use.BoxCpu) -> CpuShare:
+    return {"now": cpu.now, "average": cpu.average}
 
 
 class MachineRun(TypedDict):
@@ -1335,6 +1324,7 @@ class MacBuildRow(RowQueueNotes, NamedQueueRow, RunFolderField):
     kind: Literal["mac-build"]
     row_owner: QueueRowName
     cpu: NotRequired[CpuUse]
+    cpu_share: NotRequired[CpuShare]
     row_step: str
     repository: str
     gate_label: str
@@ -2011,6 +2001,8 @@ def mac_work_row(build: queue_view.MacBuild, reading: queue_view.MacBuildReading
             row["because_parts"] = placement_notes["because_parts"]
     if isinstance(build.cpu_seconds, float):
         row["cpu"] = {"seconds": build.cpu_seconds}
+    if isinstance(cpu := reading.cpu.share_for(build.pid, build.started_at), remote_use.BoxCpu):
+        row["cpu_share"] = box_cpu_share(cpu)
     return row
 
 
@@ -4240,6 +4232,8 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                         and admission_records.guest_memory_fresh(sample.read_at, memory_now)):
                     remote_row["used"] = gib(sample.resident_bytes)
                     remote_row["read_at"] = sample.read_at
+                    if isinstance(sample.cpu, remote_use.BoxCpu):
+                        remote_row["cpu_share"] = box_cpu_share(sample.cpu)
                 if step.mac_placement:
                     guest_placements.add(step.mac_placement)
             elif scaler is not None:
@@ -4248,7 +4242,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                     remote_row["read_at"] = step.remote_use.at
                 if isinstance(step.remote_use, remote_use.RemoteUse) and isinstance(box_cpu := step.remote_use.cpu,
                                                                                   remote_use.BoxCpu):
-                    remote_row["cpu_share"] = {"now": box_cpu.now, "average": box_cpu.average}
+                    remote_row["cpu_share"] = box_cpu_share(box_cpu)
                 if placed is None:
                     scaler_only = RunsOn((scaler["target"],))
                     remote_row["runs_on"] = scaler_only.text()
@@ -4771,6 +4765,7 @@ def main(argv: Sequence[str]) -> int:
                             and not admission_records.guest_memory_fresh(row["read_at"], payload["error_at"])):
                         expired: RunRow = {**row, "used": admission_records.RunUseUnavailable("remote memory is unavailable")}
                         _ = expired.pop("read_at")
+                        _ = expired.pop("cpu_share", None)
                         payload["walk"][index] = expired
         write_text_atomic(target, page_json(payload), new_file_mode=0o644)
         if args.once:

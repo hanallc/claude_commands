@@ -14,7 +14,7 @@ import stat
 import subprocess
 import time
 from collections import deque
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Iterable
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from enum import Enum
@@ -483,9 +483,48 @@ class AlternateEvidence:
     unreadable: str
 
 
+def alternate_is_missing(path: Path) -> bool:
+    """Check that the alternate has no entry and has a reachable parent directory."""
+    if not isinstance(_entry_status(path), _AbsentGitEntry):
+        return False
+    for parent in path.parents:
+        status = _entry_status(parent)
+        if isinstance(status, _AbsentGitEntry):
+            continue
+        if stat.S_ISLNK(status.st_mode):
+            status = parent.stat()
+        return stat.S_ISDIR(status.st_mode)
+    return False
+
+
+def missing_alternate_removal_problem(paths: Iterable[Path], source: Path, *other_sources: Path) -> str:
+    """Check absolute alternate paths against the original locations of the removal trees."""
+    roots = (source, *other_sources)
+    for path in sorted(paths):
+        prefix = Path(os.sep)
+        try:
+            status = _entry_status(prefix)
+            for part in path.parts[1:]:
+                if isinstance(status, os.stat_result) and not stat.S_ISDIR(status.st_mode):
+                    return f"{path}: Git alternate ancestor {prefix} must be a real folder"
+                prefix = prefix.parent if part == ".." else prefix / part
+                status = _entry_status(prefix)
+        except UnreadableGitFiles as error:
+            return f"{path}: cannot verify that the Git alternate is still missing: {error}"
+        if isinstance(status, os.stat_result):
+            return f"{path}: a missing Git alternate appeared after the scan"
+        if any(prefix.is_relative_to(root) for root in roots):
+            return f"{path}: the Git alternate points inside the source at {prefix}"
+    return ""
+
+
 def object_stores(objects: Path, cache: dict[Path, AlternateEvidence], deadline: float, *,
-                  hold: Callable[[Path], None] | None = None) -> tuple[set[Path], set[Path], str]:
-    """Find object stores and the files that they need. Hold paths before opening the alternates file."""
+                  hold: Callable[[Path], None] | None = None,
+                  on_missing_alternate: Callable[[Path], None] = lambda _path: None) -> tuple[set[Path], set[Path], str]:
+    """Find object stores and the files that they need.
+
+    Hold paths before reading alternates. Report the lookup path and resolved path of each missing alternate.
+    """
     pending = [objects]
     visited: set[Path] = set()
     stores: set[Path] = set()
@@ -495,7 +534,8 @@ def object_stores(objects: Path, cache: dict[Path, AlternateEvidence], deadline:
         if time.monotonic() >= deadline:
             return stores, files, unreadable or "the borrowed object scan timed out"
         store = pending.pop()
-        stores.add(Path(os.path.abspath(store)))
+        absolute = Path(os.path.abspath(store))
+        stores.add(absolute)
         links: set[Path] = set()
         try:
             folder = _path_links(store, links.add)
@@ -508,6 +548,19 @@ def object_stores(objects: Path, cache: dict[Path, AlternateEvidence], deadline:
         if hold is not None:
             for path in (store, folder, *sorted(links)):
                 hold(path)
+        if store != objects:
+            try:
+                missing = alternate_is_missing(store) and (
+                    store == folder or isinstance(_entry_status(folder), _AbsentGitEntry))
+            except (OSError, UnreadableGitFiles) as error:
+                unreadable = unreadable or str(error)
+                continue
+            if missing:
+                lookup = store.absolute()
+                on_missing_alternate(lookup)
+                if folder != lookup:
+                    on_missing_alternate(folder)
+                continue
         if folder in visited:
             continue
         visited.add(folder)
