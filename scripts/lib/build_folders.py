@@ -1655,6 +1655,39 @@ def numbered_copy_record(path: Path) -> NumberedCopyRecord:
         return UnreadableNumberedCopySource(path, str(error))
 
 
+@dataclass(frozen=True)
+class AbsentCopyStores:
+    """The Git folders that the lease of a numbered copy with no folder records."""
+
+    path: Path
+    source: Path
+    common_directory: Path
+    git_directory: Path | None
+
+
+def absent_copy_stores(path: Path) -> AbsentCopyStores | None:
+    """Read the recorded Git folders of a numbered copy whose folder is gone.
+
+    A removal deletes the folder before its lease, and a failed removal can put the folder back.
+    Until the lease goes, the copy can use only the Git folders that its lease records.
+    Return None when the folder exists or the lease cannot prove its folders.
+    """
+    try:
+        form = _record_numbered_copy_path(path)
+        with build_folder_lock.folder_parent(path, build_root(), create=False) as directory:
+            if _folder_exists(path, directory):
+                return None
+            fields = _read_folder_lease(path, directory)
+            if (fields.get("unit") != form.unit or fields.get("repository") != form.repo
+                    or _recorded_path(fields, "copy_path") != path.absolute()):
+                return None
+            git_directory = _recorded_path(fields, "git_directory") if "git_directory" in fields else None
+            return AbsentCopyStores(path, _recorded_path(fields, "source_path"),
+                                    _recorded_path(fields, "common_directory"), git_directory)
+    except (OSError, ValueError, RuntimeError):
+        return None
+
+
 class NumberedCopyEnvrc(Enum):
     """The numbered copy requires byte proof for its envrc."""
 
