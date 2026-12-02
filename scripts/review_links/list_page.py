@@ -739,13 +739,14 @@ type SignedPriority = staff.PriorityRevision | staff.LegacyTopPriority | NoSigne
 NO_TYPE = "no-type"
 
 
-def type_icon(kind: the_list.ItemType | the_list.NoItemType) -> str:
-    """Show the one type of an item as its icon before the title. An item with no type shows no icon."""
+def type_icon(kind: the_list.ItemType | the_list.NoItemType, *,
+              draw_icon: Callable[[str], str] = page_frame.item_type_icon) -> str:
+    """Draw the icon before the title if the item has a type."""
     if isinstance(kind, the_list.NoItemType):
         return ""
     icon, color = page_frame.ITEM_TYPE_STYLES[kind.value.lower()]
     return (f'<span class="list-type" role="img" aria-label="{kind.value}" title="{kind.value}" '
-            + f'data-item-type="{kind.value.lower()}" style="color:{color}">' + page_frame.icon_svg(icon) + '</span>')
+            + f'data-item-type="{kind.value.lower()}" style="color:{color}">' + draw_icon(icon) + '</span>')
 
 
 def type_value(kind: the_list.ItemType | the_list.NoItemType) -> str:
@@ -762,7 +763,7 @@ def type_chips(counts: Counter[str], *, untyped: bool) -> list[record_table.Chip
     for kind in the_list.ItemType:
         value = type_value(kind)
         icon, color = page_frame.ITEM_TYPE_STYLES[value]
-        label = f'<span class="list-type-chip" style="color:{color}">' + page_frame.icon_svg(icon) + '</span>' + kind.value
+        label = f'<span class="list-type-chip" style="color:{color}">' + page_frame.item_type_icon(icon) + '</span>' + kind.value
         chips.append(record_table.Chip(value, label, counts[value]))
     if untyped:
         chips.append(record_table.Chip(NO_TYPE, "No type", counts[NO_TYPE]))
@@ -2505,7 +2506,8 @@ def row_tag_html(tag: str, *, pressed: bool) -> str:
 def tag_cell(item: the_list.ListItem, selected_tags: frozenset[str]) -> str:
     """List 1088: the Tags column holds the tags of the item and the field that adds one."""
     chips = ''.join(row_tag_html(tag.text, pressed=tag.text in selected_tags) for tag in item.tags)
-    return ('<div class="list-tag-cell" data-tag-editor><div class="list-row-tags" data-row-tags>' + chips + '</div>'
+    group = f'<div class="list-row-tags" data-row-tags>{chips}</div>' if chips else ''
+    return ('<div class="list-tag-cell" data-tag-editor>' + group
             + tag_field("Add tag") + '<p data-tag-pending role="status" hidden></p>'
             + '<p data-tag-error role="status" hidden></p></div>')
 
@@ -2689,19 +2691,14 @@ def description_section(entry: ListRecord, secret: str) -> str:
             f'<div class="description-box" data-description-text>{description_body_html(item)}</div>{editor}</section>')
 
 
-def title_controls(entry: ListRecord, secret: str, row_id: str) -> str:
-    if entry.item.state is the_list.ItemState.CLOSED:
-        return ''
-    request = secrets.token_hex(16)
-    token = signed_token(secret, entry.keeper, entry.item.id, request)
-    return ('<template data-list-title-template><div data-title-controls>'
-            f'<span data-title-line><button type="button" data-edit-title id="edit-title-{row_id}"'
-            f' aria-label="Edit title" title="Edit title">{TITLE_PENCIL}</button></span>'
-            f'<form data-title-editor data-request="{html.escape(request, quote=True)}" data-token="{token}" novalidate hidden>'
-            '<input type="text" name="title" aria-label="Item title" required>'
-            '<button type="submit">Save</button><button type="button" data-cancel-title>Cancel</button></form>'
-            '<p data-title-error role="status" hidden></p>'
-            '</div></template>')
+TITLE_EDITOR_TEMPLATE = (
+    '<template data-list-title-template><div data-title-controls>'
+    '<span data-title-line><button type="button" data-edit-title'
+    f' aria-label="Edit title" title="Edit title">{TITLE_PENCIL}</button></span>'
+    '<form data-title-editor novalidate hidden><input type="text" name="title" aria-label="Item title" required>'
+    '<button type="submit">Save</button><button type="button" data-cancel-title>Cancel</button></form>'
+    '<p data-title-error role="status" hidden></p></div></template>'
+)
 
 
 def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime, index: int, secret: str,
@@ -2736,14 +2733,26 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
     attributes = {
         "key": key, "number": str(item.number), "owner": str(item.owner), "producer": item.producer,
         "item-type": type_value(the_list.item_type(item)),
-        "keeper-produces": str(item.producer == entry.keeper).lower(), "state": item.state.value,
+        "state": item.state.value,
         "unread": str(unread).lower(), "parked": parking, "waiting-for-answer": str(waiting).lower(),
-        "open-question": str(open_question).lower(), "unread-delivery": str(the_list.unread_delivery(item)).lower(),
-        "open-followup": str(open_followup).lower(), "asked-after-park": str(asked_after_park).lower(),
-        "unread-answer": str(bool(unread_answers)).lower(), "open-ask": str(open_ask).lower(),
-        "title": search_text.title, "owner-name": search_text.owner, "request-words": search_text.request,
+        "open-question": str(open_question).lower(),
+        "unread-delivery": str(the_list.unread_delivery(item)).lower(),
+        "unread-answer": str(bool(unread_answers)).lower(),
+        "title": search_text.title, "owner-name": search_text.owner,
         "order": str(index), "sort-values": json.dumps(values, ensure_ascii=False),
     }
+    for name, active in (
+        ("keeper-produces", item.producer == entry.keeper), ("open-followup", open_followup),
+        ("asked-after-park", asked_after_park), ("open-ask", open_ask),
+    ):
+        if active:
+            attributes[name] = "true"
+    if search_text.request:
+        attributes["request-words"] = search_text.request
+    if item.state is not the_list.ItemState.CLOSED:
+        title_request = secrets.token_hex(16)
+        attributes["title-request"] = title_request
+        attributes["title-token"] = signed_token(secret, entry.keeper, item.id, title_request)
     if change_unread is not None:
         attributes["unread-change"] = "true"
         attributes["change-answer-time"] = str(change_unread.timestamp())
@@ -2764,8 +2773,7 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
     row_id = html.escape(key.replace("/", "-"))
     number = (f'<button type="button" class="list-toggle" aria-expanded="false" aria-controls="{panel}" '
               + f'aria-label="Show item {item.number}" id="list-toggle-{row_id}">'
-              + f'<span class="list-chevron" aria-hidden="true">›</span>{item.number}</button>'
-              + title_controls(entry, secret, row_id))
+              + f'<span class="list-chevron" aria-hidden="true">›</span>{item.number}</button>')
     title = type_icon(the_list.item_type(item)) + '<strong>' + html.escape(item.title) + '</strong>'
     if mark is TopPriorityMark.TOP_ITEM:
         title = TOP_ITEM_MARK + title
@@ -4449,7 +4457,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                        + record_table.words_box('list-search', 'Filter by number, owner, item or state', value=words)
                        + '<div data-list-count role="status" aria-live="polite"></div></div>')
     version_attr = ' data-version-item' if version_item is not None else ''
-    content = (STYLE + studio_page.STYLE
+    content = (STYLE + studio_page.STYLE + page_frame.item_type_symbols() + TITLE_EDITOR_TEMPLATE
                + '<p data-review-refresh-error role="status" hidden></p>'
                + f'<div data-list data-list-path="{studio_page.PAGE_PATH}"{version_attr} data-refresh-seconds="{seconds}"'
                + f' {SELECTED_PRODUCER}="{html.escape(producer_selected, quote=True)}"'
@@ -5481,9 +5489,17 @@ function updateListTags(item,tags,keepFocus){
  else delete item.dataset.tags;
  const editor=listTagEditor(item);
  if(!editor) return;
- const chips=editor.querySelector('[data-row-tags]');
- const refocus=keepFocus && chips.contains(document.activeElement);
- chips.replaceChildren(...tags.map(rowTag));
+ let chips=editor.querySelector('[data-row-tags]');
+ const refocus=keepFocus && chips?.contains(document.activeElement);
+ if(tags.length){
+  if(!chips){
+   chips=document.createElement('div');
+   chips.className='list-row-tags';
+   chips.dataset.rowTags='';
+   editor.prepend(chips);
+  }
+  chips.replaceChildren(...tags.map(rowTag));
+ }else chips?.remove();
  if(refocus) editor.querySelector('[data-tag-input]').focus({preventScroll:true});
 }
 function placeUndoNotices(){
@@ -8906,10 +8922,15 @@ function studioReviewCard(link,row){
 }
 const titleSaves=new Set();
 function mountTitleControls(item){
- const template=item?.querySelector('[data-list-title-template]');
- const cell=item?.querySelector('[data-label="Item"]');
- if(!template || cell.querySelector('[data-title-controls]')) return;
+ if(!item?.dataset.titleRequest) return;
+ const cell=item.querySelector('[data-label="Item"]');
+ if(cell.querySelector('[data-title-controls]')) return;
+ const template=document.querySelector('[data-list-title-template]');
  const controls=template.content.firstElementChild.cloneNode(true);
+ const pencil=controls.querySelector('[data-edit-title]'),form=controls.querySelector('[data-title-editor]');
+ pencil.id=item.querySelector('.list-toggle').id.replace(/^list-toggle-/,'edit-title-');
+ form.dataset.request=item.dataset.titleRequest;
+ form.dataset.token=item.dataset.titleToken;
  const title=cell.querySelector('strong');
  title.before(controls);
  controls.querySelector('[data-title-line]').prepend(title);
