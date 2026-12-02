@@ -2866,6 +2866,8 @@ def unit_copy_folders(unit: str, repo: Path | None) -> list[Path]:
 
 def release_unit_copies(unit: str, repo: Path | None) -> None:
     """Remove the unit's idle numbered copies under the pool locks. A busy copy stays."""
+    from scripts.lib import build_copies
+
     for folder in unit_copy_folders(unit, repo):
         for result in build_copies.release_unit_copies(folder):
             if isinstance(result, build_copies.KeptCopy):
