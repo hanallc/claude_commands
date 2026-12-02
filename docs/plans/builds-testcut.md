@@ -1156,3 +1156,16 @@ Sources: builds, 20:11, 20:18 and 21:00 EST Dec 1.
 **Gotchas:**
 - `StaffUnreadable` is an `OSError`. In `load` it was raised outside the session `try`, so it showed as "input: failed".
 - A probe of the worktree code must run through the worktree's own `scripts/lib/py`, or it imports the live `~/.claude` modules.
+
+### Phase 45 — List 643: base-red flake fix: the review launcher stub agent copies with a redirection  · status: done
+
+#### As-built
+Source: builds 22:59 EST Dec 1 (a linus flake order).
+
+- Fault: `test_broad_lenses_and_retry_keep_the_same_fast_fix_snapshot` failed once with "cp: cannot create regular file ... agent_prompt_received.txt: File exists" and passed alone.
+- Cause: the test runs two stub agents in one session at the same time. Phase 28 (53ec1e21d2) changed the stub agent from Python `write_text` to bash `cp`. GNU `cp` opens an absent target with `O_EXCL`, so the second of two parallel copies can fail.
+- Fix: the stub agent in `review_launcher_test_support.py` writes `agent_prompt_received.txt` and `prepared_at_dispatch.diff` with `cat -- <source> > <target>`. A redirection truncates and writes, as `write_text` did. A local probe of 300 parallel pairs: `cp` failed 22 times, `cat` 0 times.
+- Tip `testcut-promptcopy` eb7084d048, green --affected (310 modules, 0 Rerun alone).
+
+**Gotchas:**
+- A bash `cp` to a path that another process can write at the same time is a race. Use a redirection, or copy to a private name and `mv`.
