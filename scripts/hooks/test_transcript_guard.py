@@ -124,12 +124,8 @@ class TranscriptGuardTests(unittest.TestCase):
         self.assertEqual(transcript_guard.refusal("not json"), "")
 
     def test_hook_prints_a_deny_decision(self) -> None:
-        payload = json.dumps({"tool_name": "Write", "cwd": str(self.home),
-                              "tool_input": {"file_path": str(self.conversation), "content": "x"}})
-        result = subprocess.run([sys.executable, str(HOOK)], input=payload, capture_output=True, text=True,
-                                env={**os.environ, "HOME": str(self.home)}, timeout=TEST_HANG_GUARD_SECS, check=False)
-        self.assertEqual((result.returncode, result.stderr), (0, ""))
-        output = cast(dict[str, dict[str, str]], json.loads(result.stdout))
+        stdout, _ = self.run_hook("Write", "on", file_path=str(self.conversation), content="x")
+        output = cast(dict[str, dict[str, str]], json.loads(stdout))
         self.assertEqual(output["hookSpecificOutput"]["permissionDecision"], "deny")
 
     def run_hook(self, tool: str, switch: str | None, **tool_input: str) -> tuple[str, list[str]]:
@@ -158,7 +154,7 @@ class TranscriptGuardTests(unittest.TestCase):
         self.assertIn("Or copy the file out with cp, then work on the copy.", output)
         self.assertEqual(len(lines), 1)
         time, session, tool, reason = lines[0].split("\t")
-        self.assertRegex(time, r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[+-]\d{2}:\d{2}$")
+        self.assertRegex(time, r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+00:00$")
         self.assertEqual((session, tool), ("fixture-session", "Write"))
         self.assertEqual(reason, f"Write on conversation file {self.conversation}")
         self.assertNotIn("SECRET-CONTENT", lines[0])

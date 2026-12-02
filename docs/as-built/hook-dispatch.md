@@ -36,7 +36,7 @@ Edit and MultiEdit on such a file. In Bash it denies a redirection, `tee`, `rm`,
 writes while it names a projects folder. It also denies a move or removal of a folder that
 holds a conversation file. Reads and memory files stay allowed. The check reads command
 text, so a script that builds the path at run time gets past it.
-Each refusal appends one line to `~/.local/state/transcript-guard/refusals.log`: time, session name,
+Each refusal appends one line to `~/.local/state/transcript-guard/refusals.log`: UTC time, session name,
 tool and the refused form, with no file content. `config/transcript_guard.conf` `enabled=off`
 turns the hook off; it reads the switch only for a refusal, and any other value keeps it on.
 

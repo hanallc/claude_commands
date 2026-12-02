@@ -10,7 +10,7 @@ import json
 import os
 import re
 from collections.abc import Sequence
-from datetime import datetime
+from datetime import UTC, datetime
 from enum import Enum, auto
 from pathlib import Path
 from typing import TypedDict, cast
@@ -312,7 +312,7 @@ def record_refusal(raw: str, reason: str) -> str:
     """Append one line: time, session name, tool and the refused form, with no file content. Return a fault or ""."""
     try:
         payload = cast(HookInput, json.loads(raw))
-        fields = (datetime.now().astimezone().isoformat(timespec="seconds"), session_name(payload),
+        fields = (datetime.now(UTC).isoformat(timespec="seconds"), session_name(payload),
                   payload.get("tool_name", ""), reason)
         line = "\t".join(" ".join(str(field).split()) for field in fields) + "\n"
         path = record_path()
