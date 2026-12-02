@@ -29,7 +29,7 @@ from pathlib import Path
 from typing import cast, override
 from zoneinfo import ZoneInfo
 
-from scripts.agents import detached_run_record, detached_runs
+from scripts.agents import detached_run_process, detached_run_record
 from scripts.build_hold.build_hold_test_support import write_holder
 from scripts.buildlog.test_holds import write_mac_block
 from scripts.lib import unit_runs
@@ -2877,25 +2877,32 @@ runpy.run_path(str(script), run_name='__main__')
     def test_running_shell_or_worker_launcher_prevents_a_bump(self) -> None:
         director = next(row for row in staff.find(kind="unit")
                         if row.current_session == unit_session("unit-one"))
-        pane_worker = fixture_member("worker", name="test", parent=director.id)
-        live_records: dict[tuple[Path, str], list[detached_run_record.RunRecord]] = {}
+        supervisors: dict[int, list[str] | detached_run_process.ProcessArgumentsUnavailable] = {}
 
-        def read_live_runs(runs: Path, worker: str) -> list[detached_run_record.RunRecord]:
-            return live_records.get((runs, worker), [])
+        def process_args(pid: int) -> list[str] | detached_run_process.ProcessArgumentsUnavailable | detached_run_process.ProcessAbsent:
+            return supervisors.get(pid, detached_run_process.ProcessAbsent())
 
         cases = (
+            ("director run by name", "", herdr.AgentStatus.IDLE, "director name", False, "running"),
+            ("director run by ID", "", herdr.AgentStatus.IDLE, "director ID", False, "running"),
+            ("director name with another ID", "", herdr.AgentStatus.IDLE, "director other ID", False, "running"),
+            ("director run through a symlink", "", herdr.AgentStatus.IDLE, "director symlink", False, "running"),
+            ("unreadable supervisor arguments", "", herdr.AgentStatus.IDLE, "director unreadable", False, "running"),
             ("shell", "bash", herdr.AgentStatus.IDLE, "", False, "running"),
             ("launcher", "bash scripts/agents/agent_bg.sh", herdr.AgentStatus.IDLE, "", False, "running"),
             ("busy pane", "", herdr.AgentStatus.WORKING, "", False, "running"),
             ("idle pane", "", herdr.AgentStatus.IDLE, "", False, "idle bump requested"),
             ("live detached run", "", herdr.AgentStatus.IDLE, "running", False, "running"),
             ("finished detached run", "", herdr.AgentStatus.IDLE, "finished", False, "idle bump requested"),
+            ("malformed record beside a live run", "", herdr.AgentStatus.IDLE, "malformed", False, "idle bump requested"),
             ("live detached run outside the run roots", "", herdr.AgentStatus.IDLE, "running", True, "running"),
         )
-        for label, command, status, detached_status, outside_roots, decision in cases:
-            with (self.subTest(case=label),
-                  mock.patch.object(detached_runs, "live_runs", side_effect=read_live_runs)):
-                live_records.clear()
+        for pid, (label, command, status, detached_status, outside_roots, decision) in enumerate(cases, start=900001):
+            with (self.subTest(case=label), ExitStack() as cleanup,
+                  mock.patch.object(detached_run_process, "process_args", side_effect=process_args)):
+                supervisors.clear()
+                director_run = detached_status.startswith("director ")
+                pane_worker = None if director_run else fixture_member("worker", name="test", parent=director.id)
                 self.state.mkdir(exist_ok=True)
                 for path in self.state.glob("*.json"):
                     path.unlink()
@@ -2905,6 +2912,11 @@ runpy.run_path(str(script), run_name='__main__')
                 self.assertEqual(initial.returncode, 0, initial.stderr)
                 self.assertIn("inspected showrunner/unit-one: fresh", initial.stdout)
                 held_folder = self.root / "held" / "unit-one"
+                if detached_status == "director symlink":
+                    real_folder = held_folder.rename(self.root / "held-real")
+                    _ = cleanup.callback(real_folder.rename, held_folder)
+                    held_folder.symlink_to(real_folder, target_is_directory=True)
+                    _ = cleanup.callback(held_folder.unlink)
                 if outside_roots:
                     outside_folder = self.root / "outside" / "unit-one"
                     outside_folder.parent.mkdir()
@@ -2913,26 +2925,46 @@ runpy.run_path(str(script), run_name='__main__')
                     self.unheld_runs.add("unit-one")
                     _ = staff.set_run(director.id, staff.OpenRun(held_folder))
                 detached_folder = held_folder / "detached_runs"
+                malformed = detached_folder / "zz-malformed.json"
                 if detached_status:
                     detached_folder.mkdir(parents=True, exist_ok=True)
+                    owner = pane_worker or director
+                    run_id = "worker-test"
+                    owner_id = staff.StaffId("") if detached_status == "director name" else owner.id
+                    if detached_status == "director other ID":
+                        owner_id = staff.StaffId(fixture_runtime_id("other detached owner"))
+                        run_id = f"{run_id}@{owner_id}"
                     record: detached_run_record.RunRecord = {
-                        "run_id": "worker-test", "status": "running" if detached_status == "running" else "finished",
-                        "session_dir": str(detached_folder.parent), "worker": pane_worker.name,
-                        "staff_id": pane_worker.id, "label": "worker tests", "command": ["test"],
-                        "log": str(detached_folder / "worker-test.log"), "started_at": START,
-                        "pid": 900001, "director_dir": str(self.root), "done_message_file": "",
+                        "run_id": run_id, "status": "finished" if detached_status == "finished" else "running",
+                        "session_dir": str(detached_folder.parent),
+                        "worker": "old-director-name" if detached_status == "director ID" else owner.name,
+                        "staff_id": owner_id,
+                        "label": "worker tests", "command": ["test"],
+                        "log": str(detached_folder / f"{run_id}.log"), "started_at": START,
+                        "pid": pid, "director_dir": str(self.root), "done_message_file": "",
                     }
-                    _ = (detached_folder / "worker-test.json").write_text(json.dumps(record))
-                    live_records[(detached_folder, pane_worker.name)] = [record] if detached_status == "running" else []
+                    path = detached_folder / f"{run_id}.json"
+                    _ = path.write_text(json.dumps(record))
+                    if record["status"] == "running":
+                        supervisors[pid] = (detached_run_process.ProcessArgumentsUnavailable()
+                                            if detached_status == "director unreadable"
+                                            else ["detached_runs.py", "supervise", str(path.resolve())])
+                    if detached_status == "malformed":
+                        _ = malformed.write_text("{")
                 if command:
                     worker = subprocess.Popen(["sleep", str(TEST_HANG_GUARD_SECS)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                     self.children.append(worker)
                     claude_pid = self.unit_one_pid
                     self.process_rows.append(f"{worker.pid} {claude_pid} {command} running")
-                observed: dict[staff.StaffId, list[worker_panes.WorkerPane]] = {
-                    director.id: [worker_panes.OpenWorker(pane_worker, "w2:p1", "worker-terminal", status)]}
+                observed: dict[staff.StaffId, list[worker_panes.WorkerPane]] = {}
+                if pane_worker is not None:
+                    observed[director.id] = [worker_panes.OpenWorker(pane_worker, "w2:p1", "worker-terminal", status)]
                 with mock.patch.object(worker_panes, "observe_parents", return_value=observed):
                     result = self.tick(START + 300)
+                if detached_status == "malformed":
+                    malformed.unlink()
+                    self.assertIn(f"stall-watch: detached runs: {director.name}: {malformed}: worker state unreadable",
+                                  result.stderr)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertIn(f"inspected showrunner/unit-one: {decision}", result.stdout)
                 if command:
@@ -2941,7 +2973,7 @@ runpy.run_path(str(script), run_name='__main__')
                     self.assertEqual(self.sent(), [])
                     saved = cast(stall_watch.Stretch, json.loads(self.watches["unit-one"].stretch_path.read_text()))
                     self.assertEqual(saved["since"], START + 300)
-                    live_records.clear()
+                    supervisors.clear()
                     with mock.patch.object(worker_panes, "observe_parents", return_value={}):
                         fresh = self.tick(START + 301)
                     self.assertEqual(fresh.returncode, 0, fresh.stderr)
