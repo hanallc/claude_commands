@@ -5,6 +5,7 @@ import json
 import os
 import re
 import shutil
+import tempfile
 import threading
 import time
 import unittest
@@ -567,6 +568,9 @@ class ListPageFirefoxTests(ListPageFixture):
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
     def test_browser_studio_applies_the_latest_of_two_snapshot_replies(self) -> None:
         self.check_studio_snapshot_order()
+        with (self.subTest(response="delta"), tempfile.TemporaryDirectory(dir=self.root) as folder,
+              patch.dict(os.environ, {"SHOWRUNNER_STATE_DIR": folder})):
+            self.check_studio_delta_refresh("firefox")
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
     def test_browser_studio_save_invalidates_an_earlier_snapshot(self) -> None:

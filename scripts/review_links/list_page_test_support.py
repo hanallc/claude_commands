@@ -33,7 +33,7 @@ from scripts.lint.memory_test_support import write_config_fixture
 from scripts.review_links.test_page_question import question_outcome
 from scripts.production import (change_review, delivery_state, investigation, list_exchange, record_store, repeat_rule,
                                 staff, the_list, update_registration)
-from scripts.review_links import console, list_page, serve, settings_page, staff_names, studio_page
+from scripts.review_links import console, list_page, serve, settings_page, staff_names, studio_cache, studio_page
 from scripts.review_links import (answer_sources, change_browser, change_page, new_item_dialog, page_question,
                                   question_record)
 from scripts.review_links import review_actions, review_items, review_page, review_submissions, send_hold
@@ -289,6 +289,171 @@ class ListPageFixture(unittest.TestCase):
             self._test_chrome = browser
             self.addCleanup(browser.close_test_pages)
         return browser
+
+    def check_studio_delta_refresh(self, browser: Literal["chrome", "firefox"]) -> None:
+        for number in range(1, 25):
+            kind = the_list.ItemType.BUG if number == 12 else the_list.ItemType.TASK
+            _ = self.add(f"Studio item {number}", number=number, item_type=kind)
+        removed = the_list.folder(MORTY.id) / "L2.md"
+        results: list[object] = []
+        complete = threading.Event()
+        clock_due = threading.Event()
+        case = self
+        probe = r'''<script>
+(async()=>{
+ const failures=[],check=(ok,message)=>{if(!ok) failures.push(message);};
+ const row=number=>document.querySelector('[data-number="'+number+'"]');
+ const wait=test=>new Promise((resolve,reject)=>{
+  const observer=new MutationObserver(ready);
+  const timer=setTimeout(()=>{observer.disconnect();reject(new Error('Studio did not apply the refresh.'));},6000);
+  function ready(){if(test()){observer.disconnect();clearTimeout(timer);resolve();}}
+  observer.observe(document.body,{childList:true,subtree:true,attributes:true});ready();
+ });
+ const paint=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+ const refreshPage=()=>dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
+ const fetchPage=window.fetch;
+ let responseType,etag,requestedTag,change;
+ window.fetch=async(path,options)=>{
+  const response=await fetchPage(path,options);
+  if(path===location.pathname){
+   responseType=response.headers.get('Content-Type');
+   etag=response.headers.get('ETag');
+   requestedTag=new Headers(options.headers).get('If-None-Match');
+   change=responseType===DELTA_MEDIA ? await response.clone().json() : null;
+  }
+  return response;
+ };
+ try{
+  const card=()=>row(12),words=()=>recordDetails(card()).querySelector('textarea[name="words"]');
+  card().querySelector('.list-toggle').click();
+  await wait(words);
+  words().focus({preventScroll:true});words().value='Keep this Studio draft.';
+  words().dispatchEvent(new Event('input',{bubbles:true}));
+  const headTop=()=>card().querySelector('.list-row').getBoundingClientRect().top;
+  scrollTo({top:headTop()+scrollY-document.querySelector('.page-top').offsetHeight-55,behavior:'instant'});
+  await paint();
+  const top=headTop();
+  check(scrollY>0 && top>0 && top<innerHeight,'The open card is visible after scrolling.');
+  let shown=document.querySelector('[data-page-status]').dataset.studioEtag;
+  for(const [step,applied,number] of [
+   ['change',()=>row(3)?.querySelector('strong').textContent==='Studio item 3 changed',3],
+   ['add',()=>Boolean(row(25)),25],
+   ['remove',()=>!row(2),2],
+  ]){
+   const saved=await fetch('/fixture/'+step,{method:'POST'});
+   if(!saved.ok) throw new Error('The fixture could not '+step+' a row.');
+   refreshPage();
+   await wait(applied);
+   await paint();
+   check(responseType===DELTA_MEDIA && requestedTag===shown && change?.base===shown && etag!==shown,
+    step+' receives a delta from the displayed ETag.');
+   if(step==='remove') check(change?.removed.length===1 && change.removed[0].endsWith('/L'+number) && change.rows==='',
+    'The removed row is the only change.');
+   else check(change?.rows.match(/<tbody data-list-item/g)?.length===1 && change.rows.includes('data-number="'+number+'"'),
+    step+' sends only the changed row.');
+   check(step==='change' ? !change?.order : change?.order.length===(step==='add' ? 25 : 24),
+    step+' sends the order only when it changes.');
+   check(recordIsOpen(card()) && words()?.value==='Keep this Studio draft.' && document.activeElement===words(),
+    step+' keeps the open card, draft and focus.');
+   check(Math.abs(headTop()-top)<2,step+' keeps the open row at its scroll position.');
+   shown=etag;
+  }
+  const filter=value=>document.querySelector('[data-filter-row="type"] [data-filter-value="'+value+'"]');
+  filter('bug').click();
+  const onlyBugs=()=>filter('bug').getAttribute('aria-pressed')==='true' && !card().hidden && row(3).hidden;
+  check(onlyBugs(),'The Bug filter shows the bug and hides the task.');
+  const status=document.querySelector('[data-page-status]');
+  const readAt=Number(status.dataset.readAt);
+  const age=()=>status.querySelector('[data-status-age]').textContent;
+  Date.now=()=>(readAt+65)*1000;
+  await wait(()=>age()==='1 min ago');
+  const renewed=await fetch('/fixture/clock',{method:'POST'});
+  if(!renewed.ok) throw new Error('The fixture could not renew the data time.');
+  refreshPage();
+  await wait(()=>age()==='0 s ago');
+  check(responseType===DELTA_MEDIA && requestedTag===shown && change?.base===shown && etag!==shown,
+   'The clock refresh receives a delta from the displayed ETag.');
+  check(change?.rows==='' && change.removed.length===0 && !change.order,
+   'The clock refresh sends no changed rows.');
+  check(onlyBugs() && recordIsOpen(card()) && words()?.value==='Keep this Studio draft.',
+   'The clock refresh keeps the Bug filter and the open draft.');
+  filter('all').click();
+  check(!row(3).hidden && row(3).querySelector('strong').textContent==='Studio item 3 changed',
+   'The All filter restores the task with its updated title.');
+ }catch(error){failures.push(String(error));}
+ await fetch('/fixture/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>'''.replace("DELTA_MEDIA", json.dumps(studio_page.DELTA_MEDIA)).encode()
+
+        class Handler(serve.ReviewLinksHandler):
+            @override
+            def send_encoded_response(self, status: int, content: bytes, content_type: str,
+                                      headers: dict[str, str], prepared: bytes, *, cache_gzip: bool = False) -> None:
+                if (self.path == studio_page.PAGE_PATH and content_type.startswith("text/html")
+                        and not self.headers.get("If-None-Match")):
+                    content = content.replace(b'</body>', probe + b'</body>')
+                    prepared = b''
+                super().send_encoded_response(status, content, content_type, headers, prepared, cache_gzip=cache_gzip)
+
+            @override
+            def do_POST(self) -> None:
+                match self.path:
+                    case "/fixture/change":
+                        _ = the_list.update(MORTY.id, "L3", {"title": "Studio item 3 changed"}, source="morty")
+                    case "/fixture/add":
+                        _ = case.add("Studio item 25", number=25)
+                    case "/fixture/remove":
+                        removed.unlink()
+                    case "/fixture/clock":
+                        cache = cast(serve.ReviewLinksServer, self.server).studio_cache
+                        rendered = threading.Event()
+
+                        def report(line: str) -> None:
+                            if line.endswith("(clock)"):
+                                clock_due.clear()
+                                rendered.set()
+
+                        cache.report = report
+                        with patch.object(time, "time", return_value=NOW.timestamp() + 65):
+                            clock_due.set()
+                            if not rendered.wait(TEST_HANG_GUARD_SECS):
+                                self.send_error(503)
+                                return
+                            cache.close()
+                    case "/fixture/results":
+                        length = int(self.headers.get("Content-Length", "0"))
+                        results.append(cast(object, json.loads(self.rfile.read(length))))
+                        complete.set()
+                    case _:
+                        super().do_POST()
+                        return
+                self.send_response(204)
+                self.end_headers()
+
+        with (patch.object(serve, "ReviewLinksHandler", Handler),
+              patch.object(serve, "loaded_module_stamps", return_value={}),
+              patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(list_page, "recover_pending"),
+              patch.object(studio_cache, "clock_seconds", side_effect=lambda: 0.0 if clock_due.is_set() else 3600.0),
+              started_review_server(("127.0.0.1", 0), self.root / "reviews") as server):
+            thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+            thread.start()
+            destination = f"http://127.0.0.1:{server.server_port}{studio_page.PAGE_PATH}"
+            try:
+                if browser == "chrome":
+                    chrome = self.chrome()
+                    chrome.navigate(destination)
+                    try:
+                        self.assertTrue(complete.wait(20), "Chrome did not report the Studio refresh.")
+                    finally:
+                        chrome.navigate("about:blank")
+                else:
+                    with self.firefox().single_origin_page(destination, 1440, 960, reduced_motion=True):
+                        self.assertTrue(complete.wait(20), "Firefox did not report the Studio refresh.")
+            finally:
+                server.shutdown()
+                thread.join(TEST_HANG_GUARD_SECS)
+        self.assertEqual(results, [[]])
 
     @classmethod
     def firefox(cls) -> MarionetteFirefox:

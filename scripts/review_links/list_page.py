@@ -2793,8 +2793,8 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
         escaped = (record_table.identity_attribute(value) if name in ("key", "owner", "producer")
                    else html.escape(value, quote=True))
         attrs += f' data-{name}="{escaped}"'
-    panel = f'list-detail-{index}'
     row_id = html.escape(key.replace("/", "-"))
+    panel = f'list-detail-{row_id}'
     number = (f'<button type="button" class="list-toggle" aria-expanded="false" aria-controls="{panel}" '
               + f'aria-label="Show item {item.number}" id="list-toggle-{row_id}">'
               + f'<span class="list-chevron" aria-hidden="true">›</span>{item.number}</button>')
@@ -2857,7 +2857,8 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
     sequence = ItemSequence.of(item, links)
     version_data = (item, mark, visibility, parked, related_card_version(entry, linked_records, links, sequence),
                     linked_review_versions, change_read, change_versions)
-    card_version = hashlib.sha256(repr(version_data).encode()).hexdigest()[:24]
+    # A new signing key needs fresh forms even when the item stays the same.
+    card_version = hmac.new(secret.encode(), repr(version_data).encode(), hashlib.sha256).hexdigest()[:24]
     body = ''
     if embedded_detail:
         body = details(entry, today, secret, reviews, names, visibility, unread_answers, parking_label=parking_label,
@@ -4519,13 +4520,13 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                + f'<template data-top-item-mark><span {TOP_ITEM_MARK_LABEL}>' + TOP_FLAG + '</span></template>'
                + '<p data-missing-item role="status" hidden></p>'
                + '<template data-producer-answering-template>' + producer_answering_note(names) + '</template>'
-               + '<div class="list-table"><table aria-label="The List">' + columns + '<thead><tr>' + headers + '</tr></thead>'
+               + '<div class="list-table">' + studio_page.LIST_TABLE_START + columns + '<thead><tr>' + headers + '</tr></thead>'
                + ''.join(rows) + '</table>'
                + f'<p data-empty{hide_empty}>No items in this view.</p></div>'
                + f'<section data-linked-item{hide_link}><h2 id="list-linked-heading">Linked item outside filters</h2>'
                + '<div class="list-table"><table aria-labelledby="list-linked-heading">' + columns
                + '<thead><tr>' + linked_headers + '</tr></thead>' + linked_row + '</table></div></section>'
-               + counts + '</div>' + (studio_page.ORG_VIEW if version_item is None else '')
+               + counts + '</div>' + studio_page.LIST_END + (studio_page.ORG_VIEW if version_item is None else '')
                + DIALOGS + SCHEDULE_TEMPLATES + '<script>' + SCRIPT + '</script>')
     return page_frame.rendered(change_page.document(content, studio_page.TITLE), started, read_at)
 
@@ -5751,6 +5752,21 @@ function questionChipKept(show,type){
  return Boolean(button) && questionRuleHides(button,type);
 }
 let content=document.querySelector('[data-list]');
+const studioStatus=content.querySelector('[data-page-status]');
+const studioPath=''' + json.dumps(studio_page.PAGE_PATH) + r''';
+const studioDeltaHeader=''' + json.dumps(studio_page.DELTA_HEADER) + r''';
+const studioDeltaMedia=''' + json.dumps(studio_page.DELTA_MEDIA) + r''';
+let listSaveVersion=0,shownVersion;
+function studioTable(list){return list?.querySelector('table[aria-label="The List"]');}
+function readStudioRows(table){
+ return Array.from(table.tBodies,row=>[row.dataset.key,{row:document.importNode(row,true),order:Number(row.dataset.order)}]);
+}
+function studioRows(list,etag){
+ const table=etag && location.pathname===studioPath && studioTable(list);
+ return table ? new Map(readStudioRows(table)) : null;
+}
+function studioVersion(etag,facts,rows){return etag ? {etag,facts,rows,saveVersion:listSaveVersion} : null;}
+shownVersion=studioVersion(studioStatus.dataset.studioEtag,pageRefreshFacts(),studioRows(content,studioStatus.dataset.studioEtag));
 function hiddenListControl(control){
  return control.closest('[data-list-item][hidden],[data-list-item] [data-detail][hidden],[data-record-motion]');
 }
@@ -5779,7 +5795,8 @@ let closedPending=pendingClosedRows(content),closedRowsRead=null,closedRowsVersi
 // Item 713: the page reads the Closed rows only when one can show; the last table filter tells which.
 let closedRowsSelection=null,closedRowsLoaded=false,closedRowsEndSeen=false;
 function pendingClosedRows(list){
- return closedFilterRows(list).filter(row=>!rowIn(list,row.key)).map(dataset=>({dataset}));
+ const present=new Set(Array.from(list.querySelectorAll('[data-list-item]'),row=>row.dataset.key));
+ return closedFilterRows(list).filter(row=>!present.has(resolveListKey(list,row.key))).map(dataset=>({dataset}));
 }
 function firstContentfulPaint(){
  const painted=()=>performance.getEntriesByName('first-contentful-paint').length>0;
@@ -5879,10 +5896,12 @@ function watchClosedRowsEnd(){
 function keepClosedRows(fresh){
  const table=fresh.querySelector('.list-table table');
  const closed=new Set(closedFilterRows(fresh).map(row=>row.key));
+ const present=new Set(Array.from(fresh.querySelectorAll('[data-list-item]'),row=>row.dataset.key));
  for(const row of content.querySelectorAll('[data-list-item]')){
-  if(!closed.has(row.dataset.key) || rowIn(fresh,row.dataset.key)) continue;
+  if(!closed.has(row.dataset.key) || present.has(resolveListKey(fresh,row.dataset.key))) continue;
   row.dataset.closedRow='';
   table.append(row);
+  present.add(row.dataset.key);
  }
 }
 const clearsAwaitingSnapshot=new Set();
@@ -5890,7 +5909,7 @@ const prioritySaves=new Set();
 const signedClearButtons=new WeakSet();
 const knownPriorityButtons=new WeakSet();
 const closingListForms=new WeakSet();
-let saving=0,listSaveVersion=0,refreshNeeded=false;
+let saving=0,refreshNeeded=false;
 function listRequestSeconds(){
  return Number(content.dataset.requestTimeoutSeconds);
 }
@@ -8493,12 +8512,28 @@ function retainOpenStudioQuestion(item,next){
  offerStudioQuestionUpdate(item,latest);
  return true;
 }
-const studioStatus=document.querySelector('[data-page-status]');
-let shownVersion;
-function rememberShownVersion(etag,facts){
- shownVersion=etag ? {etag,facts,saveVersion:listSaveVersion} : null;
+function applyStudioDelta(list,shown,delta){
+ const table=studioTable(list);
+ if(!table || !shown?.rows || shown.etag!==delta.base) throw new Error('The Studio refresh has no matching page.');
+ table.insertAdjacentHTML('beforeend',delta.rows);
+ const rows=new Map(shown.rows);
+ for(const key of delta.removed) rows.delete(key);
+ for(const [key,row] of readStudioRows(table)) rows.set(key,row);
+ for(const row of [...table.tBodies]) row.remove();
+ const order=delta.order ?? Array.from(shown.rows,([key,row])=>[key,row.order]);
+ const next=new Map(),body=list.ownerDocument.createDocumentFragment();
+ for(const [key,index] of order){
+  const entry=rows.get(key);
+  if(!entry || next.has(key)) throw new Error('The Studio refresh has an invalid row order.');
+  next.set(key,{row:entry.row,order:index});
+  const row=list.ownerDocument.importNode(entry.row,true);
+  if(Number(row.dataset.order)!==index) row.dataset.order=index;
+  body.append(row);
+ }
+ if(next.size!==rows.size) throw new Error('The Studio refresh is missing a row.');
+ table.append(body);
+ return next;
 }
-rememberShownVersion(studioStatus.dataset.studioEtag,pageRefreshFacts());
 function finishListRefresh(){
  void loadListCounts();
  loadClosedRowsWhenShown();
@@ -8517,13 +8552,16 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
   shownVersion?.saveVersion===listSaveVersion ? shownVersion : null;
  const etag=shown?.etag;
  const headers=etag ? {'If-None-Match':etag} : undefined;
+ if(shown?.rows) headers[studioDeltaHeader]='1';
  const requestStarted=performance.now();
  const response=await fetch(location.pathname+query,{cache:'no-store',signal,headers});
  const unchanged=Boolean(etag && response.status===304 && response.headers.get('ETag')===etag);
  if(!response.ok && !unchanged) throw new Error('HTTP '+response.status);
  const answeredAt=Date.now()/1000;
  void linkedReviewSaveReports.flush();
- const markup=unchanged ? '' : await response.text();
+ const partial=response.headers?.get('Content-Type')===studioDeltaMedia;
+ const delta=partial ? await response.json() : null;
+ const markup=unchanged ? '' : delta ? delta.shell : await response.text();
  const beforeParse=pauseForTyping();
  if(beforeParse) await beforeParse;
  if(!current()) return;
@@ -8535,8 +8573,13 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
  if(!current()) return;
  const titleEditor=document.querySelector(':is([data-title-editor],[data-description-editor]):not([hidden])');
  const newer=reloadForNewScript(page ?? studioStatus.dataset.scriptVersion,()=>saving>0 || Boolean(titleEditor));
- if(fresh) decodeListKeys(fresh);
  if(newer || saving) return newer;
+ const freshEtag=page?.querySelector('[data-page-status]')?.dataset.studioEtag;
+ let rows;
+ try{
+  rows=delta ? applyStudioDelta(fresh,shown,delta) : studioRows(fresh,freshEtag);
+ }catch(error){refreshNeeded=true;throw error;}
+ if(fresh) decodeListKeys(fresh);
  if(listOverlayBlocksRefresh()){
   const {item,view}=activeListCard;
   const snapshot=fresh && item && rowIn(fresh,item.dataset.key);
@@ -8587,10 +8630,9 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
   if(!current() || held()) return newer;
  }
  const facts=pageRefreshFacts(page);
- const freshEtag=page.querySelector('[data-page-status]')?.dataset.studioEtag;
  refreshNeeded=false;
  keepRowBelowHeader(()=>applyListSnapshot(fresh));
- rememberShownVersion(freshEtag,facts);
+ shownVersion=studioVersion(freshEtag,facts,rows);
  finishListRefresh();
  if(delivery && response.headers?.get('X-Item-Delivery-Pending')==='false')
   tableView.finishDeliveryWindow(delivery);

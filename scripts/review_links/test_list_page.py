@@ -8,6 +8,7 @@ import os
 import re
 import shlex
 import shutil
+import tempfile
 import threading
 import time
 import unittest
@@ -1855,6 +1856,9 @@ window.fetch=()=>new Promise(resolve=>{
  check(requestedVersions.at(-1)==='W/"next"','The next refresh sends the version of the new rows.');
 '''.replace('DWIGHT', json.dumps(DWIGHT.id)).replace('FRESH_PAGE', json.dumps(fresh).replace('</', '<\\/'))
         self.browser_action_sequence(steps, add_item=False, markup=initial)
+        with (self.subTest(response="delta"), tempfile.TemporaryDirectory(dir=self.root) as folder,
+              patch.dict(os.environ, {"SHOWRUNNER_STATE_DIR": folder})):
+            self.check_studio_delta_refresh("chrome")
 
     def test_studio_marks_the_open_top_item_of_each_producer(self) -> None:
         items = self.fixture_items()

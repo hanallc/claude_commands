@@ -13999,6 +13999,8 @@ addEventListener('DOMContentLoaded', async () => {
 
     def test_studio_serves_the_list_rows_under_picture_tabs(self) -> None:
         keeper, item = self.list_keeper_item("Read the Studio page")
+        _, stable = self.list_keeper_item("Keep the second Studio row")
+        _ = the_list.update(keeper.id, item.id, {"item_type": the_list.ItemType.BUG}, source="morty")
         encoding = {"Accept-Encoding": "gzip"}
         response = self.request(studio_page.PAGE_PATH, headers=encoding)
         self.assertEqual(response.status, 200, response.body)
@@ -14011,6 +14013,8 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual(page.count(b'aria-label="Producer" data-filter-row="producer">'), 1)
         self.assertIn(f'data-list-path="{studio_page.PAGE_PATH}"'.encode(), page)
         etag = response.headers["etag"]
+        filtered_path = f"{studio_page.PAGE_PATH}?type=bug"
+        filtered_etag = self.request(filtered_path, headers=encoding).headers["etag"]
         self.assertIn(f'data-studio-etag="{html.escape(etag, quote=True)}"'.encode(), page)
         refresh_headers = {**encoding, "If-None-Match": etag}
         unchanged = self.request(studio_page.PAGE_PATH, headers=refresh_headers)
@@ -14019,10 +14023,15 @@ addEventListener('DOMContentLoaded', async () => {
             path = f"{studio_page.PAGE_PATH}?delivery={check}"
             delivery_etag = self.request(path, headers=encoding).headers["etag"]
             delivery = self.request(path, headers={**encoding, "If-None-Match": delivery_etag})
+            _ = settings_page.save_theme(self.server.store_folder, "dark")
+            changed_delivery = self.request(path, headers={
+                **encoding, "If-None-Match": delivery_etag, studio_page.DELTA_HEADER: "1"})
         self.assertEqual((delivery.status, delivery.headers["x-item-delivery-pending"]), (200, "true"))
         self.assertEqual(delivery.headers["etag"], delivery_etag)
         self.assertIn(item.title.encode(), gzip.decompress(delivery.body))
-        _ = settings_page.save_theme(self.server.store_folder, "dark")
+        self.assertEqual((changed_delivery.status, changed_delivery.content_type), (200, response.content_type))
+        self.assertNotEqual(changed_delivery.headers["etag"], delivery_etag)
+        self.assertIn(item.title.encode(), gzip.decompress(changed_delivery.body))
         themed = self.request(studio_page.PAGE_PATH, headers=refresh_headers)
         self.assertEqual(themed.status, 200)
         self.assertNotEqual(themed.headers["etag"], etag)
@@ -14034,6 +14043,38 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertNotEqual(changed.headers["etag"], etag)
         self.assertNotEqual(changed.headers["etag"], themed.headers["etag"])
         self.assertIn(b"Read the updated Studio page", gzip.decompress(changed.body))
+        delta_headers = {**refresh_headers, studio_page.DELTA_HEADER: "1"}
+        delta = self.request(studio_page.PAGE_PATH, headers=delta_headers)
+        self.assertEqual((delta.status, delta.content_type, delta.headers["etag"]),
+                         (200, studio_page.DELTA_MEDIA, changed.headers["etag"]))
+        difference = cast(studio_cache.StudioDeltaPayload, json.loads(gzip.decompress(delta.body)))
+        self.assertEqual(difference["base"], themed.headers["etag"])
+        self.assertEqual(difference["removed"], [])
+        self.assertNotIn("order", difference)
+        self.assertEqual(difference["rows"].count('<tbody data-list-item'), 1)
+        self.assertIn("Read the updated Studio page", difference["rows"])
+        self.assertNotIn(stable.title, difference["rows"])
+        self.assertIn(f'data-studio-etag="{html.escape(changed.headers["etag"], quote=True)}"', difference["shell"])
+        for validator in ('W/"unknown"', etag):
+            with self.subTest(validator=validator):
+                full = self.request(studio_page.PAGE_PATH, headers={**delta_headers, "If-None-Match": validator})
+                self.assertEqual((full.status, full.content_type, full.body), (200, changed.content_type, changed.body))
+        current = self.request(studio_page.PAGE_PATH, headers={**delta_headers, "If-None-Match": changed.headers["etag"]})
+        self.assertEqual((current.status, current.body, current.headers["etag"]), (304, b"", changed.headers["etag"]))
+        with self.subTest(query="type=bug"):
+            filtered_headers = {**delta_headers, "If-None-Match": filtered_etag}
+            delta = self.request(filtered_path, headers=filtered_headers)
+            self.assertEqual((delta.status, delta.content_type), (200, studio_page.DELTA_MEDIA))
+            difference = cast(studio_cache.StudioDeltaPayload, json.loads(gzip.decompress(delta.body)))
+            self.assertEqual(difference["base"], filtered_etag)
+            self.assertIn('id="filter-type-bug" data-filter-value="bug" aria-pressed="true"', difference["shell"])
+            self.assertEqual(difference["rows"].count('<tbody data-list-item'), 1)
+            self.assertIn("Read the updated Studio page", difference["rows"])
+            self.assertNotIn(stable.title, difference["rows"])
+            current = self.request(filtered_path, headers={**filtered_headers, "If-None-Match": delta.headers["etag"]})
+            self.assertEqual((current.status, current.body, current.headers["etag"]), (304, b"", delta.headers["etag"]))
+            other_query = self.request(studio_page.PAGE_PATH, headers=filtered_headers)
+            self.assertEqual((other_query.status, other_query.content_type), (200, changed.content_type))
         review = self.request(review_page.PAGE_PATH)
         self.assertEqual(review.status, 200)
         self.assertNotIn(b'<div data-page-top-controls>', review.body)

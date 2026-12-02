@@ -3294,7 +3294,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.html_response(200, page, delivery_pending=delivery)
 
     def studio_response(self, page: studio_cache.StudioPage, delivery: bool, *, conditional: bool) -> None:
-        """Send the current Studio page or confirm its ETag without a body."""
+        """Send the current Studio page, its changes, or an empty confirmation."""
         headers = {"ETag": page.etag, "X-Item-Delivery-Pending": str(delivery).lower()}
         if conditional and self.static_file_unchanged(page.etag.removeprefix("W/")):
             self.send_response(304)
@@ -3303,6 +3303,12 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             for name, value in headers.items():
                 self.send_header(name, value)
             self.end_headers()
+            return
+        if (conditional and self.headers.get(studio_page.DELTA_HEADER) == "1"
+                and isinstance(page.previous, studio_cache.PreviousStudioRender)
+                and self.headers.get("If-None-Match") == page.previous.etag
+                and isinstance(delta := page.delta, studio_cache.StudioDelta)):
+            self.send_encoded_response(200, delta.body, studio_page.DELTA_MEDIA, headers, delta.gzip_body)
             return
         self.send_encoded_response(200, page.body, "text/html; charset=utf-8", headers, page.gzip_body)
 

@@ -14,6 +14,10 @@ from scripts.review_links import change_page, page_frame, record_table
 
 PAGE_PATH = page_frame.STUDIO_PAGE_PATH
 TITLE = "The Studio"
+LIST_TABLE_START = '<table aria-label="The List">'
+LIST_END = '<!-- studio-list-end -->'
+DELTA_HEADER = "X-Studio-Delta"
+DELTA_MEDIA = "application/vnd.studio-delta+json"
 AVATAR_PATH = f"/{change_page.CONSOLE_FOLDER}/studio/avatars"
 # The All tab reads the folder "all"; each producer tab reads the folder named by its staff ID.
 FOLDER = re.compile(r"all|[0-9a-f-]{36}")
