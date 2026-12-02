@@ -146,7 +146,7 @@ __PAGE_TITLE__
   <p class="note" id="spend-note"></p>
   <div id="limit-notes"></div>
 </section>
-<nav class="regions" aria-label="AWS table filters">
+<nav class="regions" data-page-top-offset aria-label="AWS table filters">
   <span class="regions-label" id="geographies-label">Geography</span>
   <div class="chips" role="group" aria-labelledby="geographies-label" id="geographies"></div>
   <span class="regions-label" id="regions-label">Regions</span>
@@ -247,7 +247,6 @@ const SVG = "http://www.w3.org/2000/svg";
 const SHOW = [["spot", "Spot price", "Spot", "USD/h"], ["cost", costViewLabel(), "Gate", "USD"],
               ["quota", "Quota", "Fit", "boxes"]];
 const TYPES = [["standard", "Standard"], ["gpu", "GPU"]];
-const RUN_SCOPE_ALIASES = new Map([["merge-gate", "gate"], ["targeted-test", "test-affected"]]);
 const query = new URLSearchParams(location.search);
 let shown = new Set(data.regions);
 const measures = new Set(query.has("show") ? query.get("show").split(",") : SHOW.map(([key]) => key));
@@ -258,8 +257,7 @@ const QUOTA_AMOUNTS_PATH = "/console/aws/quota-amounts";
 let amountDrafts = null;
 // By default the price table hides a region with no Spot offer for any type.
 let offeredOnly = query.get("offers") !== "all";
-const savedScope = query.get("runs");
-let scope = RUN_SCOPE_ALIASES.get(savedScope) ?? savedScope;
+let scope = query.get("runs");
 
 function element(tag, text, className) {
   const node = document.createElement(tag);

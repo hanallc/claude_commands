@@ -1077,6 +1077,27 @@ def transcript_shows_turn_end_without_result(source: Path, identity: str, run_id
         return False
 
 
+def transcript_quiet_since(source: Path, identity: str, attempted_at: float) -> bool:
+    """Check that the transcript the send recorded has no entry after the attempt."""
+    if not source.is_absolute() or not identity:
+        return False
+    try:
+        if file_lock.device_key(source) != identity:
+            return False
+        records = worker_admission.transcript_records(
+            source, boundary=worker_admission.TranscriptRecordBoundary.COMPLETE_LINES_WITH_TAIL)
+        for fields in records:
+            if isinstance(fields, worker_admission.TornTranscriptRecord):
+                return False
+            # Entries without a time are session metadata, never input.
+            at = rollouts.parse_timestamp(fields.get("timestamp"))
+            if at is not None and at.timestamp() > attempted_at:
+                return False
+        return file_lock.device_key(source) == identity
+    except (OSError, ValueError, OverflowError, subprocess.SubprocessError):
+        return False
+
+
 def _transcript_messages(row: staff.StaffRow) -> list[str] | Kept:
     try:
         backend = staff.backend(row)
@@ -1348,6 +1369,7 @@ class ParkWaitingPass:
 
 class CloseEndedPane(Enum):
     CHECK = "use the normal closure rules"
+    STOPPED_AWAITING_DONE = "also close a stopped worker pane whose pass waits only for its DONE line"
 
 
 class LegacyPassCloseProof(Enum):
@@ -1377,6 +1399,10 @@ def can_close(worker: OpenWorker | StoppedWorker | ClosedWorker, *,
         return _idle_checks(worker.row, directory, lock)
     state = worker_dispatch_state(worker.row, directory, lock)
     if isinstance(state, DispatchHoldsWorker):
+        # The state reads live detached runs first, so this hold has no live run. A dead process sends no DONE.
+        if (park is CloseEndedPane.STOPPED_AWAITING_DONE and isinstance(worker, StoppedWorker)
+                and state.reason is CompletionRecovery.WAITING_ON_REPLY):
+            return CloseAllowed()
         return Kept(state.reason)
 
     working = isinstance(worker, OpenWorker) and worker.status == herdr.AgentStatus.WORKING
@@ -2446,8 +2472,7 @@ def close(parent: StaffId, name: WorkerName, *,
             if isinstance(observed, ProcessUnknownWorker):
                 return _uncertain(row, observed.reason)
             if isinstance(observed, (OpenWorker, StoppedWorker)):
-                permission = (can_close(observed, lock=held, park=park) if isinstance(park, ParkWaitingPass)
-                              else can_close(observed, lock=held))
+                permission = can_close(observed, lock=held, park=park)
                 if isinstance(permission, Kept):
                     return permission
                 if isinstance(park, ParkWaitingPass):

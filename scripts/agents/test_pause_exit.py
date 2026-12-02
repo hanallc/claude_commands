@@ -38,7 +38,8 @@ class PauseExitTests(StaffTestCase):
         _ = self.child, self.stop_workers, self.stop_director, self.start, self.send
         fixture_session(self.unit.current_session, staff.ClaudeBackend())
         _ = self.enterContext(mock.patch.object(staff, "runtime_id", return_value=str(self.owner.current_session)))
-        _ = self.enterContext(mock.patch.object(stop_resume, "_pane_environment", return_value=([], {})))
+        _ = self.enterContext(mock.patch.object(stop_resume, "_pane_environment",
+                                               return_value=([], {}, staff.NoCodeMode())))
         def tab(session: str) -> herdr.TabSession | stop_resume.SessionNotFound:
             return (herdr.TabSession("w1:p1", self.unit.name, "w1", self.unit.current_session)
                     if session == self.unit.name else stop_resume.SessionNotFound(session))

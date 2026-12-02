@@ -375,7 +375,7 @@ def batch_module_command(red: RedStep, checkout: Path, probe: Path) -> list[str]
     """Select the red modules. Keep the environment and a checkout of dot."""
     command = red.step.command
     program = parse_command_program(gate_command_words(command), keep_path=True)
-    if isinstance(program, OtherCommand) or Path(program[0]).name not in {"gate.py", "merge_gate.py"} or not red.names:
+    if isinstance(program, OtherCommand) or Path(program[0]).name != "gate.py" or not red.names:
         return None
     options = list(program[1])
     checkout_option: list[str] = []

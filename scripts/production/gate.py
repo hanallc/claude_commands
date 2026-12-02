@@ -81,6 +81,7 @@ import time
 from typing import TYPE_CHECKING, BinaryIO, Literal, NoReturn, Protocol, TextIO, cast
 
 from scripts.agents import remote
+from scripts.alerts import switch
 from scripts.aws_target.daily_limit import (COUNTED_IN_DAILY_LIMIT, OUTSIDE_DAILY_LIMIT_FLAG, DailyLimitScope,
                                            daily_limit_scope)
 from scripts.aws_target.gate_pin import BOX_TYPE_FLAG, NO_PIN, REGION_FLAG, GatePin, gate_pin
@@ -230,12 +231,22 @@ class HoldExemptNamedModuleMachine:
 
 
 @dataclass(frozen=True)
+class BoxModuleMemoryStop:
+    gib: float
+
+
+class NoBoxModuleMemoryStop(Enum):
+    DISABLED = auto()
+
+
+@dataclass(frozen=True)
 class WholeMachine:
     """Use every CPU without shared admission or holds. Allow failure reruns for all modules when enabled."""
     module_seconds: dict[str, float] = field(default_factory=dict[str, float])
     module_progress: Callable[[str], None] | None = None
     rerun_failed_modules: bool = False
     report_pending_jobs: bool = False
+    module_memory_stop: BoxModuleMemoryStop | NoBoxModuleMemoryStop = NoBoxModuleMemoryStop.DISABLED
 
 
 @dataclass(frozen=True)
@@ -526,11 +537,19 @@ def gate_memory_limit_gib() -> float:
     return value
 
 
+# The Gate memory stop, Gate time limit and Nightly build sweep rows on the Alerts page (scripts/alerts/registry.py).
+MEMORY_STOP_ALERT = 61
+GATE_TIME_ALERT = 62
+NIGHTLY_SWEEP_ALERT = 63
+
+
 def tell_memory_stop(repo: Path, job: RunningGateJob, limit_gib: float,
                      mode: SuiteMode, rerun: bool) -> None:
     """Report each memory stop without changing the gate result on delivery failure."""
     from scripts.message import send_budget, session_send
 
+    if not switch.allowed(MEMORY_STOP_ALERT):
+        return
     try:
         branch = checked_git(repo, "branch", "--show-current")
         checkpoint = checked_git(repo, "rev-parse", "--short", "HEAD")
@@ -689,9 +708,12 @@ def wait_for_release_lock(wait_s: float = RELEASE_LOCK_WAIT_S, poll_interval_s: 
 
 def swapped_kib(pid: int) -> int:
     try:
-        for line in Path(f"/proc/{pid}/status").read_text().splitlines():
-            if line.startswith("VmSwap:"):
-                return int(line.split()[1])
+        lines = Path(f"/proc/{pid}/status").read_text().splitlines()
+        with cancellation.deferred_stops():
+            for line in lines:
+                cancellation.check()
+                if line.startswith("VmSwap:"):
+                    return int(line.split()[1])
     except (OSError, ValueError, IndexError):
         pass
     return 0
@@ -1223,10 +1245,9 @@ def type_checker_requirement() -> str | None:
 
 
 def install_type_checker(requirement: str) -> Path | str:
-    """Install the requirement with uv on this AWS box and return its launcher; a failure is its reason.
+    """Install the type checker with uv. Return its launcher or the reason for failure.
 
-    The wheel's own node cannot start on the NixOS box, so uv installs no dependency and the launcher
-    runs basedpyright with the box node.
+    The wheel's node cannot start on NixOS. The launcher uses the target's node.
     """
     node, shell = shutil.which("node"), shutil.which("sh")
     if not node or not shell:
@@ -1236,6 +1257,7 @@ def install_type_checker(requirement: str) -> Path | str:
     launcher = folder / "basedpyright"
     started = time.monotonic()
     try:
+        heap_mib = conf.read("gate").whole("type_checker_heap_mib")
         shutil.rmtree(folder, ignore_errors=True)
         folder.mkdir(parents=True)
         built = subprocess.run([os.environ.get("GATE_UV", "uv"), "pip", "install", "--no-deps", "--target",
@@ -1244,10 +1266,11 @@ def install_type_checker(requirement: str) -> Path | str:
         if built.returncode:
             return failure_detail(built)
         # Real store paths, so the launcher needs no profile link inside the job sandbox.
-        script = shlex.join([os.path.realpath(node), str(packages / "basedpyright" / "index.js")])
+        script = shlex.join([os.path.realpath(node), f"--max-old-space-size={heap_mib}",
+                            str(packages / "basedpyright" / "index.js")])
         _ = launcher.write_text(f'#!{os.path.realpath(shell)}\nexec {script} "$@"\n')
         launcher.chmod(0o755)
-    except (OSError, subprocess.TimeoutExpired) as error:
+    except (conf.Unusable, OSError, subprocess.TimeoutExpired) as error:
         return str(error)
     print(f"Type checker installed: {requirement} in {time.monotonic() - started:.1f} s", flush=True)
     return launcher
@@ -1280,14 +1303,17 @@ def typecheck_python() -> Path | str:
         if python.exists() and stamp.exists() and stamp.read_text() == wanted:
             return python
         stamp.unlink(missing_ok=True)
-        for argv in ([uv, "venv", "--clear", str(venv)],
-                     [uv, "pip", "install", "--python", str(python), *TYPECHECK_REQUIREMENTS]):
-            try:
-                built = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=600)
-            except (OSError, subprocess.TimeoutExpired) as error:
-                return f"type-check venv missing: {error}; build it with: {command}"
-            if built.returncode:
-                return f"type-check venv missing: {failure_detail(built)}; build it with: {command}"
+        with cancellation.deferred_stops():
+            for argv in ([uv, "venv", "--clear", str(venv)],
+                         [uv, "pip", "install", "--python", str(python), *TYPECHECK_REQUIREMENTS]):
+                cancellation.check()
+                try:
+                    built = cancellation.interruptible(partial(
+                        subprocess.run, argv, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=600))
+                except (OSError, subprocess.TimeoutExpired) as error:
+                    return f"type-check venv missing: {error}; build it with: {command}"
+                if built.returncode:
+                    return f"type-check venv missing: {failure_detail(built)}; build it with: {command}"
         _ = stamp.write_text(wanted)
         print(f"Type-check venv built: {venv}", flush=True)
         return python
@@ -1816,15 +1842,18 @@ class PassedTreeLedger:
         if isinstance(self.tree, UnrecordableTestTree) or not matches_routed_gate_tree(self.repo, self.tree.tree):
             return False
         try:
-            for record in reversed(self.records()):
-                if (record.get("kind", "full") == "full"
-                        and record["tree"] == self.tree.tree and record["host"] == host_name()
-                        and record["suites"] == self.suites):
-                    if report:
-                        at = datetime.fromisoformat(cast(str, record["at"]))
-                        when = at.astimezone(user_zone()).strftime("%Y-%m-%d %H:%M:%S %Z")
-                        print(f"tests reused from {self.tree.tree[:12]} ({when}, {record['source']}, {record['checkout']})", flush=True)
-                    return True
+            records = reversed(self.records())
+            with cancellation.deferred_stops():
+                for record in records:
+                    cancellation.check()
+                    if (record.get("kind", "full") == "full"
+                            and record["tree"] == self.tree.tree and record["host"] == host_name()
+                            and record["suites"] == self.suites):
+                        if report:
+                            at = datetime.fromisoformat(cast(str, record["at"]))
+                            when = at.astimezone(user_zone()).strftime("%Y-%m-%d %H:%M:%S %Z")
+                            print(f"tests reused from {self.tree.tree[:12]} ({when}, {record['source']}, {record['checkout']})", flush=True)
+                        return True
         except (OSError, ValueError) as error:
             self.report_error(error)
         return False
@@ -1832,13 +1861,16 @@ class PassedTreeLedger:
     def certified_base(self) -> CertifiedBase | NoCertifiedBase:
         try:
             records = sorted(self.records(), key=lambda record: datetime.fromisoformat(cast(str, record["at"])), reverse=True)
-            for record in records:
-                if (record.get("kind", "full") != "full" or record["host"] != host_name()
-                        or record["suites"] != self.suites):
-                    continue
-                commit = cast(str, record["commit"])
-                if not git(self.repo, "merge-base", "--is-ancestor", commit, "HEAD").returncode:
-                    return CertifiedBase(commit, cast(str, record["at"]))
+            with cancellation.deferred_stops():
+                for record in records:
+                    cancellation.check()
+                    if (record.get("kind", "full") != "full" or record["host"] != host_name()
+                            or record["suites"] != self.suites):
+                        continue
+                    commit = cast(str, record["commit"])
+                    ancestry = cancellation.interruptible(partial(git, self.repo, "merge-base", "--is-ancestor", commit, "HEAD"))
+                    if not ancestry.returncode:
+                        return CertifiedBase(commit, cast(str, record["at"]))
         except (OSError, ValueError) as error:
             self.report_error(error)
         return NoCertifiedBase()
@@ -2100,7 +2132,7 @@ def gate_suite_parent(repo: Path, location: GateSuiteLocation) -> PreparedTestRu
         if build_folders.gate_parent_in_checkout(parent):
             raise GateRefused(f"{parent}: the gate folder is inside a Git checkout")
         if isinstance(location, (CheckoutTestRuns, MacLinuxGuestGateParent)):
-            parent.mkdir(parents=True, exist_ok=True)
+            build_folders.make_test_runs_parent(parent)
     except (OSError, RuntimeError, build_folders.InvalidFolderForm, git_files.GitFilesError) as error:
         raise GateRefused(f"cannot prepare the test-runs parent for {repo}: {error}") from error
     if not parent.is_dir() or not os.access(parent, os.W_OK):
@@ -2108,13 +2140,22 @@ def gate_suite_parent(repo: Path, location: GateSuiteLocation) -> PreparedTestRu
     return PreparedTestRunsParent(parent)
 
 
+_GATE_TEST_PARENT_NAME = "gate-tests"
+OLD_GATE_TEST_PARENT_NAME = "merge-gate-tests"
+
+
 def gate_test_parent(fixture_run: Path) -> Path:
     """Return the parent of the gate test fixtures."""
-    return fixture_run / "merge-gate-tests"
+    return fixture_run / _GATE_TEST_PARENT_NAME
 
 
 def report_retained_gate_test_folders(parent: Path) -> None:
-    for fixture_run in sorted(parent.glob("mg-*/merge-gate-tests")):
+    fixture_runs = sorted(
+        fixture_run
+        for name in (_GATE_TEST_PARENT_NAME, OLD_GATE_TEST_PARENT_NAME)
+        for fixture_run in parent.glob(f"mg-*/{name}")
+    )
+    for fixture_run in fixture_runs:
         if fixture_run.is_symlink() or fixture_run.parent.is_symlink():
             continue
         try:
@@ -2168,8 +2209,8 @@ def unwind_gate_on_sigterm() -> Generator[None]:
         _ = _GATE_RECEIVED_SIGTERM.set(stopped_by is signal.SIGTERM)
         interrupted_journal = _ACTIVE_GATE_FOLDER_JOURNAL.get()
         if handlers[stopped_by] is signal.default_int_handler:
-            raise KeyboardInterrupt
-        if stopped_by is not signal.SIGTERM and not (
+            request: SystemExit | KeyboardInterrupt = KeyboardInterrupt()
+        elif stopped_by is not signal.SIGTERM and not (
                 stopped_by is signal.SIGINT and _AWS_GATE_SETTLEMENT_REQUIRED.get()):
             # These signals keep the immediate exit.
             try:
@@ -2177,7 +2218,10 @@ def unwind_gate_on_sigterm() -> Generator[None]:
             finally:
                 _ = signal.signal(stopped_by, signal.SIG_DFL)
                 signal.raise_signal(stopped_by)
-        raise SystemExit(128 + number)
+            return
+        else:
+            request = SystemExit(128 + number)
+        cancellation.stop(request)
 
     def write_interrupted_end() -> None:
         if interrupted_journal is not None and not interrupted_journal.end_write_finished:
@@ -2245,6 +2289,14 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
     if shared:
         recover_gate_runs(repo)
     governor_gib = gate_memory_limit_gib() if shared else 0.0
+    box_memory_stop = (machine.module_memory_stop if isinstance(machine, WholeMachine)
+                       else NoBoxModuleMemoryStop.DISABLED)
+    if isinstance(box_memory_stop, BoxModuleMemoryStop):
+        module_memory_limit_mib = box_memory_stop.gib * 1024
+        module_memory_limit_text = f"the box module memory stop of {box_memory_stop.gib:g} GiB"
+    else:
+        module_memory_limit_mib = governor_gib * 1024
+        module_memory_limit_text = f"the memory limit of {governor_gib:g} GiB"
     report_pending_jobs = isinstance(machine, WholeMachine) and machine.report_pending_jobs
     if isinstance(machine, WholeMachine):
         max_running_jobs = os.cpu_count() or 1
@@ -2355,6 +2407,7 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
     suite_started: dict[str, float] = {}
     suite_finished: dict[str, float] = {}
     admission = SampledRSSAdmission(governor_gib * 1024) if shared else None
+    next_box_memory_sample_at = 0.0
     largest_module_peak_mib = 0.0
     largest_module = ""
     starting_load = one_minute_load()
@@ -2463,206 +2516,224 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
 
         publish_progress()
         try:
-            while pending or running:
-                for job in running[:]:
-                    reap_gate_job(job)
-                    status = job.process.returncode
-                    if status is None and not job.killed_for and time.monotonic() - job.started >= module_time_limit_s:
-                        job.killed_for = f"killed: still running after {module_time_limit_s:g} s, the module time limit"
-                        print(f"{job.suite}/{job.module} {job.killed_for}", flush=True)
-                        stop_gate_jobs([job])
+            with cancellation.deferred_stops():
+                while pending or running:
+                    cancellation.check()
+                    for job in running[:]:
+                        cancellation.check()
+                        reap_gate_job(job)
                         status = job.process.returncode
-                    if status is None:
-                        continue
-                    if rerunning and not time_limit_report:
-                        hold_seconds_now = hold.waited_s() - initial_hold_seconds if hold is not None else 0.0
-                        if time.monotonic() >= deadline + hold_seconds_now:
-                            # Keep the job for the time limit report below.
-                            break
-                    try:
-                        result = finish_gate_job(job, status)
-                        executions.append(result)
-                    finally:
-                        if isinstance(job.cpu_slot, SharedCPUSlot):
-                            job.cpu_slot.release()
-                    running.remove(job)
-                    if admission is not None:
-                        admission.release(job.process.pid)
-                    if result.memory_stopped:
-                        tell_memory_stop(repo, job, governor_gib, mode, can_retry_memory_stop(result))
-                    if not shared and result.returncode:
-                        print(f"--- {result.suite}/{result.module} exit={result.returncode} ---\n"
-                              + failure_log_tail(result.output) + "\n--- end module failure ---", flush=True)
-                    if not shared:
-                        print_module_record(f"{result.suite}/{result.module} exit={result.returncode}"
-                                            + f" seconds={result.seconds:.2f}"
-                                            + (" stopped" if result.killed_for else ""))
-                    cpu_key = f"{job.suite}/{result.module}"
-                    run_cpu[cpu_key] = run_cpu.get(cpu_key, 0.0) + result.cpu_seconds
-                    if status < 0 and not job.killed_for and not result.tripwire_tripped and hold is not None and not hold.admits():
-                        executions[-1] = replace(result, restart="hold")
-                        pending.appendleft(requests[(job.kind, job.suite, job.module)])
-                        print(f"{job.suite}/{result.module}: stopped during a natedev hold; queued again", flush=True)
-                        continue
-                    progress_done += 1
-                    publish_progress()
-                    # A rerun of the failed tests only does not measure the whole module.
-                    whole = isinstance(requests[(job.kind, job.suite, job.module)].tests, WholeModule)
-                    if not job.killed_for and whole:
-                        cpu_measures[cpu_key] = result.cpu_seconds
-                    if not job.killed_for and whole and job.peak_memory_mib:
-                        if job.kind is GateJobKind.TYPE_CHECK:
-                            types_peaks[types_key] = job.peak_memory_mib
-                        else:
-                            module_peaks[f"{job.suite}/{result.module}"] = job.peak_memory_mib
-                    if job.kind is GateJobKind.TEST_MODULE and not rerunning:
-                        key, seconds = f"{job.suite}/{result.module}", result.seconds
-                        past = history.get(key) or ([timings[key]] if key in timings else [])
-                        if past and slower_than_recorded(seconds, statistics.median(past)):
-                            slow_modules.append(f"{key} {seconds:.0f} s, median of the last {len(past)} runs "
-                                                + f"{statistics.median(past):.0f} s")
-                        history[key] = [*past, seconds][-MODULE_HISTORY_RUNS:]
-                        timings[key] = seconds
-                    if rerunning:
-                        first = first_runs[(result.suite, result.module)]
-                        position = next(index for index, previous in enumerate(results)
-                                        if (previous.suite, previous.module) == (result.suite, result.module)
-                                        and previous.kind is result.kind)
-                        results[position] = result
-                        if result.returncode == 0:
-                            print(f"Rerun alone: {result.suite}/{result.module} passed "
-                                  + f"(first run exit {first.returncode}, {first.seconds:.2f} s)", flush=True)
-                    else:
-                        results.append(result)
-                    if job.kind is GateJobKind.TEST_MODULE:
-                        suite_finished[job.suite] = job.started + result.seconds
-                now = time.monotonic()
-                hold_seconds_now = hold.waited_s() - initial_hold_seconds if hold is not None else 0.0
-                if (pending or running) and now >= deadline + hold_seconds_now and not time_limit_report:
-                    time_limit_report = stop_at_time_limit(running, results, began + hold_seconds_now,
-                                                           deadline + hold_seconds_now)
-                    reason = "time limit"
-                    for request in pending:
-                        result = GateJobResult(request.suite, request.module, 124, 0,
-                                               "did not start before the time limit", time_limit_report, kind=request.kind)
-                        position = next((i for i, previous in enumerate(results)
-                                         if (previous.kind, previous.suite, previous.module)
-                                         == (result.kind, result.suite, result.module)), len(results))
-                        if position == len(results):
-                            results.append(result)
-                        elif report_pending_jobs:
-                            print(f"--- {result.suite}/{result.module} rerun alone exit=124 ---\n{result.output}",
-                                  flush=True)
-                        executions.append(result)
-                    pending.clear()
-                if admission is not None and admission.sample_due(now):
-                    maximum_load = max(maximum_load, one_minute_load())
-                    sample = process_memory_mib({os.getpid(), *(job.process.pid for job in running)})
-                    admission.observe(time.monotonic(), sample.get(os.getpid(), 0.0),
-                                      {job.process.pid: sample.get(job.process.pid, 0.0) for job in running})
-                    if reservation is not None:
-                        reservation.observe(int(admission.peak_mib * (1 << 20)), int(admission.latest_mib * (1 << 20)))
-                    for job in running:
-                        measured = sample.get(job.process.pid, 0.0)
-                        job.peak_memory_mib = max(job.peak_memory_mib, measured)
-                        if job.kind is GateJobKind.TEST_MODULE and measured > largest_module_peak_mib:
-                            largest_module_peak_mib = measured
-                            largest_module = f"{job.suite}/{job.module}"
-                        if (job.kind is GateJobKind.TEST_MODULE and not job.killed_for
-                                and measured > admission.governor_mib):
-                            job.memory_stopped = True
-                            job.killed_for = (f"killed: peak memory {job.peak_memory_mib / 1024:.3f} GiB "
-                                              f"exceeds the memory limit of {governor_gib:g} GiB")
+                        if status is None and not job.killed_for and time.monotonic() - job.started >= module_time_limit_s:
+                            job.killed_for = f"killed: still running after {module_time_limit_s:g} s, the module time limit"
                             print(f"{job.suite}/{job.module} {job.killed_for}", flush=True)
                             stop_gate_jobs([job])
-                while (pending and len(running) < max_running_jobs
-                       and (admission is None or admission.admits(recorded_peaks.reservation_mib(pending[0])))
-                       and (not rerunning or not running)):
-                    if hold is not None and not hold.admits():
-                        if not running:
-                            hold.wait_until_free()
-                        break
-                    if isinstance(cpu_pool, SharedCPUPool):
-                        slot = cpu_pool.try_acquire()
-                        if isinstance(slot, WaitingForCPU):
-                            if running:
+                            status = job.process.returncode
+                        if status is None:
+                            continue
+                        if rerunning and not time_limit_report:
+                            hold_seconds_now = hold.waited_s() - initial_hold_seconds if hold is not None else 0.0
+                            if time.monotonic() >= deadline + hold_seconds_now:
+                                # Keep the job for the time limit report below.
                                 break
-                            cpu_pool.deadline = deadline + hold_seconds_now
-                            try:
-                                slot = cpu_pool.acquire()
-                            except TimeoutError:
-                                break
-                            if hold is not None and not hold.admits():
-                                slot.release()
-                                hold.wait_until_free()
-                                break
-                    else:
-                        slot = cpu_pool
-                    request = pending.popleft()
-                    suite, path = request.suite, request.path
-                    folder_cleanup = ExitStack()
-                    _ = module_folders.callback(folder_cleanup.close)
-                    # Each attempt gets a short name in this gate's private folder.
-                    module_number += 1
-                    module_folder = build_folders.BuildFolderSpec(
-                        kind="tool", parent=temporary, purpose=f"m{module_number:04x}", suffix_length=0)
-                    root = folder_cleanup.enter_context(build_folders.temporary_build_folder(module_folder))
-                    log = root / "output.log"
-                    job_environment = ({**environment, "TMPDIR": str(root)} if request.kind is GateJobKind.TYPE_CHECK
-                                       else test_module_environment(root, environment))
-                    if request.kind is GateJobKind.TYPE_CHECK:
-                        _ = job_environment.pop("BUILDLOG_LIVE_MEMORY_TRIPWIRE", None)
-                    argv = ([os.environ.get("GATE_BASEDPYRIGHT", "basedpyright"), "--pythonpath", str(types_python),
-                             *type_dirs]
-                            if request.kind is GateJobKind.TYPE_CHECK else
-                            [*scope_prefix, python, str(runner), str(path.parent), path.name,
-                             *(request.tests.names if isinstance(request.tests, FailedTests) else ())])
-                    with cancellation.defer_cleanup_signals():
-                        if request.kind is GateJobKind.TYPE_CHECK:
-                            job = start_gate_job(suite, path, argv, repo, job_environment, log, kind=request.kind)
-                        else:
-                            job = start_gate_job(suite, path, argv, repo, job_environment, log)
-                        job.folder_cleanup = folder_cleanup
-                        job.cpu_slot = slot
-                        running.append(job)
+                        try:
+                            result = finish_gate_job(job, status)
+                            executions.append(result)
+                        finally:
+                            if isinstance(job.cpu_slot, SharedCPUSlot):
+                                job.cpu_slot.release()
+                        running.remove(job)
+                        if admission is not None:
+                            admission.release(job.process.pid)
+                        if shared and result.memory_stopped:
+                            tell_memory_stop(repo, job, governor_gib, mode, can_retry_memory_stop(result))
+                        if not shared and result.returncode:
+                            print(f"--- {result.suite}/{result.module} exit={result.returncode} ---\n"
+                                  + failure_log_tail(result.output) + "\n--- end module failure ---", flush=True)
                         if not shared:
-                            print(f"Starting module: {job.suite}/{job.module}", flush=True)
-                        job_started = True
-                    if job.kind is GateJobKind.TEST_MODULE:
-                        _ = suite_started.setdefault(suite, job.started)
-                    if admission is not None:
-                        admission.reserve(job.process.pid, recorded_peaks.reservation_mib(request))
-                if rerun_failed_modules and not time_limit_report and not pending and not running:
-                    failed = [] if rerunning else [result for result in results
-                              if result.kind is GateJobKind.TEST_MODULE and result.returncode and not result.killed_for
-                              and not result.tripwire_tripped]
-                    if len(failed) > rerun_limit:
-                        print(f"{len(failed)} modules failed; this is a real breakage, not load; no ordinary reruns", flush=True)
-                        failed = []
-                    memory_failed = [result for result in results if can_retry_memory_stop(result)]
-                    for result in memory_failed:
-                        key = (result.suite, result.module)
-                        memory_reruns[key] = memory_reruns.get(key, 0) + 1
-                    rerunning = True
-                    for result in failed:
-                        request_key = (result.kind, result.suite, result.module)
-                        requests[request_key] = replace(requests[request_key], tests=rerun_scope(result))
-                    for result in [*failed, *memory_failed]:
-                        _ = first_runs.setdefault((result.suite, result.module), result)
-                        pending.append(requests[(result.kind, result.suite, result.module)])
-                    if pending and reservation is not None:
-                        progress_total = 0
-                        progress_profile.clear_counter(reservation.sidecar)
-                if running or pending:
-                    time.sleep(0.05)
+                            print_module_record(f"{result.suite}/{result.module} exit={result.returncode}"
+                                                + f" seconds={result.seconds:.2f}"
+                                                + (" stopped" if result.killed_for else ""))
+                        cpu_key = f"{job.suite}/{result.module}"
+                        run_cpu[cpu_key] = run_cpu.get(cpu_key, 0.0) + result.cpu_seconds
+                        if status < 0 and not job.killed_for and not result.tripwire_tripped and hold is not None and not hold.admits():
+                            executions[-1] = replace(result, restart="hold")
+                            pending.appendleft(requests[(job.kind, job.suite, job.module)])
+                            print(f"{job.suite}/{result.module}: stopped during a natedev hold; queued again", flush=True)
+                            continue
+                        progress_done += 1
+                        publish_progress()
+                        # A rerun of the failed tests only does not measure the whole module.
+                        whole = isinstance(requests[(job.kind, job.suite, job.module)].tests, WholeModule)
+                        if not job.killed_for and whole:
+                            cpu_measures[cpu_key] = result.cpu_seconds
+                        if not job.killed_for and whole and job.peak_memory_mib:
+                            if job.kind is GateJobKind.TYPE_CHECK:
+                                types_peaks[types_key] = job.peak_memory_mib
+                            else:
+                                module_peaks[f"{job.suite}/{result.module}"] = job.peak_memory_mib
+                        if job.kind is GateJobKind.TEST_MODULE and not rerunning:
+                            key, seconds = f"{job.suite}/{result.module}", result.seconds
+                            past = history.get(key) or ([timings[key]] if key in timings else [])
+                            if past and slower_than_recorded(seconds, statistics.median(past)):
+                                slow_modules.append(f"{key} {seconds:.0f} s, median of the last {len(past)} runs "
+                                                    + f"{statistics.median(past):.0f} s")
+                            history[key] = [*past, seconds][-MODULE_HISTORY_RUNS:]
+                            timings[key] = seconds
+                        if rerunning:
+                            first = first_runs[(result.suite, result.module)]
+                            position = next(index for index, previous in enumerate(results)
+                                            if (previous.suite, previous.module) == (result.suite, result.module)
+                                            and previous.kind is result.kind)
+                            results[position] = result
+                            if result.returncode == 0:
+                                print(f"Rerun alone: {result.suite}/{result.module} passed "
+                                      + f"(first run exit {first.returncode}, {first.seconds:.2f} s)", flush=True)
+                        else:
+                            results.append(result)
+                        if job.kind is GateJobKind.TEST_MODULE:
+                            suite_finished[job.suite] = job.started + result.seconds
+                    now = time.monotonic()
+                    hold_seconds_now = hold.waited_s() - initial_hold_seconds if hold is not None else 0.0
+                    if (pending or running) and now >= deadline + hold_seconds_now and not time_limit_report:
+                        time_limit_report = stop_at_time_limit(
+                            running, results, began + hold_seconds_now, deadline + hold_seconds_now)
+                        reason = "time limit"
+                        for request in pending:
+                            result = GateJobResult(request.suite, request.module, 124, 0,
+                                                   "did not start before the time limit", time_limit_report, kind=request.kind)
+                            position = next((i for i, previous in enumerate(results)
+                                             if (previous.kind, previous.suite, previous.module)
+                                             == (result.kind, result.suite, result.module)), len(results))
+                            if position == len(results):
+                                results.append(result)
+                            elif report_pending_jobs:
+                                print(f"--- {result.suite}/{result.module} rerun alone exit=124 ---\n{result.output}",
+                                      flush=True)
+                            executions.append(result)
+                        pending.clear()
+                    if ((admission is not None and admission.sample_due(now))
+                            or (isinstance(box_memory_stop, BoxModuleMemoryStop)
+                                and running and now >= next_box_memory_sample_at)):
+                        sampled_jobs = (running if admission is not None
+                                        else [job for job in running if job.kind is GateJobKind.TEST_MODULE])
+                        roots = {job.process.pid for job in sampled_jobs}
+                        if admission is not None:
+                            maximum_load = max(maximum_load, one_minute_load())
+                            roots.add(os.getpid())
+                        sample = process_memory_mib(roots) if roots else {}
+                        sampled_at = time.monotonic()
+                        if admission is not None:
+                            admission.observe(sampled_at, sample.get(os.getpid(), 0.0),
+                                              {job.process.pid: sample.get(job.process.pid, 0.0) for job in running})
+                            if reservation is not None:
+                                reservation.observe(int(admission.peak_mib * (1 << 20)), int(admission.latest_mib * (1 << 20)))
+                        else:
+                            next_box_memory_sample_at = sampled_at + MEMORY_SAMPLE_SECONDS
+                        for job in sampled_jobs:
+                            cancellation.check()
+                            measured = sample.get(job.process.pid, 0.0)
+                            job.peak_memory_mib = max(job.peak_memory_mib, measured)
+                            if job.kind is GateJobKind.TEST_MODULE and measured > largest_module_peak_mib:
+                                largest_module_peak_mib = measured
+                                largest_module = f"{job.suite}/{job.module}"
+                            if (job.kind is GateJobKind.TEST_MODULE and not job.killed_for
+                                    and measured > module_memory_limit_mib):
+                                job.memory_stopped = True
+                                job.killed_for = (f"killed: peak memory {job.peak_memory_mib / 1024:.3f} GiB "
+                                                  f"exceeds {module_memory_limit_text}")
+                                print(f"{job.suite}/{job.module} {job.killed_for}", flush=True)
+                                stop_gate_jobs([job])
+                    while (pending and len(running) < max_running_jobs
+                           and (admission is None or admission.admits(recorded_peaks.reservation_mib(pending[0])))
+                           and (not rerunning or not running)):
+                        cancellation.check()
+                        if hold is not None and not hold.admits():
+                            if not running:
+                                cancellation.interruptible(hold.wait_until_free)
+                            break
+                        if isinstance(cpu_pool, SharedCPUPool):
+                            slot = cpu_pool.try_acquire()
+                            if isinstance(slot, WaitingForCPU):
+                                if running:
+                                    break
+                                cpu_pool.deadline = deadline + hold_seconds_now
+                                try:
+                                    slot = cancellation.interruptible(cpu_pool.acquire)
+                                except TimeoutError:
+                                    break
+                                if hold is not None and not hold.admits():
+                                    slot.release()
+                                    cancellation.interruptible(hold.wait_until_free)
+                                    break
+                        else:
+                            slot = cpu_pool
+                        request = pending.popleft()
+                        suite, path = request.suite, request.path
+                        folder_cleanup = ExitStack()
+                        _ = module_folders.callback(folder_cleanup.close)
+                        # Each attempt gets a short name in this gate's private folder.
+                        module_number += 1
+                        module_folder = build_folders.BuildFolderSpec(
+                            kind="tool", parent=temporary, purpose=f"m{module_number:04x}", suffix_length=0)
+                        root = folder_cleanup.enter_context(build_folders.temporary_build_folder(module_folder))
+                        log = root / "output.log"
+                        job_environment = ({**environment, "TMPDIR": str(root)} if request.kind is GateJobKind.TYPE_CHECK
+                                           else test_module_environment(root, environment))
+                        if request.kind is GateJobKind.TYPE_CHECK:
+                            _ = job_environment.pop("BUILDLOG_LIVE_MEMORY_TRIPWIRE", None)
+                        argv = ([os.environ.get("GATE_BASEDPYRIGHT", "basedpyright"), "--pythonpath", str(types_python),
+                                 *type_dirs]
+                                if request.kind is GateJobKind.TYPE_CHECK else
+                                [*scope_prefix, python, str(runner), str(path.parent), path.name,
+                                 *(request.tests.names if isinstance(request.tests, FailedTests) else ())])
+                        with cancellation.defer_cleanup_signals():
+                            if request.kind is GateJobKind.TYPE_CHECK:
+                                job = start_gate_job(suite, path, argv, repo, job_environment, log, kind=request.kind)
+                            else:
+                                job = start_gate_job(suite, path, argv, repo, job_environment, log)
+                            job.folder_cleanup = folder_cleanup
+                            job.cpu_slot = slot
+                            running.append(job)
+                            if not shared:
+                                print(f"Starting module: {job.suite}/{job.module}", flush=True)
+                            job_started = True
+                        if job.kind is GateJobKind.TEST_MODULE:
+                            _ = suite_started.setdefault(suite, job.started)
+                        if admission is not None:
+                            admission.reserve(job.process.pid, recorded_peaks.reservation_mib(request))
+                    if rerun_failed_modules and not time_limit_report and not pending and not running:
+                        failed = [] if rerunning else [result for result in results
+                                  if result.kind is GateJobKind.TEST_MODULE and result.returncode and not result.killed_for
+                                  and not result.tripwire_tripped]
+                        if len(failed) > rerun_limit:
+                            print(f"{len(failed)} modules failed; this is a real breakage, not load; no ordinary reruns", flush=True)
+                            failed = []
+                        memory_failed = [result for result in results if can_retry_memory_stop(result)]
+                        for result in memory_failed:
+                            key = (result.suite, result.module)
+                            memory_reruns[key] = memory_reruns.get(key, 0) + 1
+                        rerunning = True
+                        for result in failed:
+                            request_key = (result.kind, result.suite, result.module)
+                            requests[request_key] = replace(requests[request_key], tests=rerun_scope(result))
+                        for result in [*failed, *memory_failed]:
+                            _ = first_runs.setdefault((result.suite, result.module), result)
+                            pending.append(requests[(result.kind, result.suite, result.module)])
+                        if pending and reservation is not None:
+                            progress_total = 0
+                            progress_profile.clear_counter(reservation.sidecar)
+                    if running or pending:
+                        time.sleep(0.05)
         finally:
             # Reap this runner's groups before the gate folder cleanup.
             with cancellation.defer_cleanup_signals():
                 stop_gate_jobs(running)
-                for job in running:
-                    job.output.close()
-                    if isinstance(job.cpu_slot, SharedCPUSlot):
-                        job.cpu_slot.release()
+                with cancellation.deferred_stops():
+                    for job in running:
+                        cancellation.check()
+                        job.output.close()
+                        if isinstance(job.cpu_slot, SharedCPUSlot):
+                            job.cpu_slot.release()
             if shared and not named:
                 save_measures(timings_path, timings)
                 save_measures(cpu_path, cpu_measures)
@@ -2775,8 +2846,6 @@ def live_file_refusal(repo: Path, target: str) -> str:
 def live_state_refusal(tree: Path, target: str) -> str:
     """Check that the target code can read live state."""
     settings = tree / "config" / "gate.conf"
-    if not settings.exists():
-        settings = tree / "config" / "merge_gate.conf"
     if not settings.exists():
         return ""
     # A target tree from before these checks names none.
@@ -3611,7 +3680,7 @@ def alert_nightly_unassigned(directory: Path, result: NightlyRedResult) -> bool:
     owner = nightly_owner_name(GateArguments(merge_branch=result.branch))
     minutes = int((now - datetime.fromisoformat(result.finished)).total_seconds() // 60)
     job = read_step_names().shown("test-nightly")
-    outcome = showrunners.tell(owner, f"merge-gate-nightly-unassigned:{result.id}",
+    outcome = showrunners.tell(owner, f"gate-nightly-unassigned:{result.id}",
         f"The {job} result {result.id} has no assigned fix after {minutes} minutes. "
         + f"{result.branch} tree {result.tree}. Type check: {result.types}. Full tests: {result.tests}. "
         + f"The user gets the result push only after assignment: gate.py nightly-assigned --result {result.id} --unit UNIT.")
@@ -3944,20 +4013,22 @@ def _nightly_merge_receipts() -> list[NightlyMergeReceipt]:
     receipts: list[NightlyMergeReceipt] = []
     try:
         with path.open(encoding="utf-8", errors="replace") as handle:
-            for line in handle:
-                try:
-                    raw = cast(object, json.loads(line))
-                except ValueError:
-                    continue
-                if not isinstance(raw, dict):
-                    continue
-                record = cast(dict[str, object], raw)
-                if record.get("event_type") != "merge_receipt":
-                    continue
-                source, merge, at = (record.get(key) for key in ("source_checkpoint", "merge_commit", "timestamp_epoch"))
-                issue = record.get("issue")
-                if isinstance(source, str) and isinstance(merge, str) and isinstance(at, (int, float)):
-                    receipts.append(NightlyMergeReceipt(source, merge, at, issue if isinstance(issue, str) else ""))
+            with cancellation.deferred_stops():
+                for line in handle:
+                    cancellation.check()
+                    try:
+                        raw = cast(object, json.loads(line))
+                    except ValueError:
+                        continue
+                    if not isinstance(raw, dict):
+                        continue
+                    record = cast(dict[str, object], raw)
+                    if record.get("event_type") != "merge_receipt":
+                        continue
+                    source, merge, at = (record.get(key) for key in ("source_checkpoint", "merge_commit", "timestamp_epoch"))
+                    issue = record.get("issue")
+                    if isinstance(source, str) and isinstance(merge, str) and isinstance(at, (int, float)):
+                        receipts.append(NightlyMergeReceipt(source, merge, at, issue if isinstance(issue, str) else ""))
     except FileNotFoundError:
         pass
     except (OSError, ValueError) as error:
@@ -4147,7 +4218,7 @@ def tell_nightly_red(args: GateArguments, tree: str, failed: Sequence[str], *,
             detail += f"\nAssign the fix, then run gate.py nightly-assigned --result {result_id} --unit UNIT."
         owner = nightly_owner_name(args)
         job = names.shown("test-nightly")
-        outcome = showrunners.tell(owner, f"merge-gate-nightly:{tree}",
+        outcome = showrunners.tell(owner, f"gate-nightly:{tree}",
                                    f"The {job} job failed on {args.merge_branch} at tree {tree}. " + detail)
         print(f"Nightly notice: {outcome}", flush=True)
         if outcome == f"told {owner}":
@@ -4871,6 +4942,8 @@ def tell_time_limit(owner: str, repo: Path, run: GateRun) -> None:
     """Use the failed gate owner message path for a stopped run."""
     from scripts.message import send_budget, session_send
 
+    if not switch.allowed(GATE_TIME_ALERT):
+        return
     try:
         # The text goes on stdin: an argument has a size limit that a long report passes.
         sent = subprocess.run(session_send.send_argv("--to", owner, "--from", "gate",
@@ -4962,6 +5035,8 @@ def _sweep_nightly_build_folders() -> None:
                 # The queue prints its refusal on stdout and the Mac queue prints its heading on stderr.
                 detail += " " + " ".join((cast(str, error.stderr or "") + cast(str, error.stdout or "")).splitlines())
             print(detail, flush=True)
+            if not switch.allowed(NIGHTLY_SWEEP_ALERT):
+                continue
             try:
                 _ = subprocess.run(session_send.send_argv("--to", "builds", "--from", "nightly", "--text", detail),
                                    check=True, capture_output=True, text=True, timeout=send_budget.seconds())
@@ -5107,11 +5182,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             command = ["run", "--repo", str(repo), "--commit", commit, "--",
                        "./scripts/lib/py", "scripts/production/gate.py"]
             remaining = iter(arguments)
-            for word in remaining:
-                if word in ("--repo", "--checkout"):
-                    _ = next(remaining)
-                elif not word.startswith(("--repo=", "--checkout=")):
-                    command.append(word)
+            with cancellation.deferred_stops():
+                for word in remaining:
+                    cancellation.check()
+                    if word in ("--repo", "--checkout"):
+                        _ = next(remaining)
+                    elif not word.startswith(("--repo=", "--checkout=")):
+                        command.append(word)
             # copies.py replaces {tree} with the prepared checkout path.
             command.extend(("--repo", "{tree}"))
             # Keep newlines in quoted arguments on one shell command line.

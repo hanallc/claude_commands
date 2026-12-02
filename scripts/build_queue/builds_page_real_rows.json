@@ -362,7 +362,7 @@
    ],
    "because": "mac-linux: the target is busy · aws: the daily spending limit is reached",
    "mac_text": "",
-   "call": "merge_gate.py --checkout . --tests-only",
+   "call": "gate.py --checkout . --tests-only",
    "about": "Runs every test module",
    "changes": "",
    "machine": "natedev",

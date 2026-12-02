@@ -19,6 +19,7 @@ import json
 import os
 import re
 import secrets
+import select
 import shutil
 import socket
 import subprocess
@@ -27,7 +28,7 @@ import tempfile
 import time
 import threading
 from collections.abc import Callable, Generator, Mapping
-from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext, suppress
 from enum import Enum, StrEnum
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
@@ -42,12 +43,12 @@ from scripts.accounts import moves
 from scripts.disks import disks_page, sessions
 from scripts.aws_target import aws_page, machines_page, quota_amounts
 from scripts.build_queue import admission_client, admission_protocol as admission, kill_action, memory_feed, memory_files
-from scripts.lib import atomic_file, conf, scratch, session_folder
+from scripts.lib import atomic_file, conf, scratch, session_folder, tailscale
 from scripts.lib.file_lock import exclusive
 from scripts.lib.process_group import run_process_group
 from scripts.lib.user_zone import user_zone
 from scripts.production import change_routing, change_review, investigation, record_store, staff, the_list, tidy_wrapped
-from scripts.review_links import accounts_page, branch_page, change_page, change_browser, console, for_you, image_store, images, investigations_page, list_page, review_items, review_page
+from scripts.review_links import accounts_page, alerts_page, branch_page, change_page, change_browser, console, for_you, image_store, images, investigations_page, list_page, review_items, review_page
 from scripts.review_links import console_tune, go_ledger, new_item, new_item_dialog, page_frame, pasted_image, placement_disk, question_record, reply_tokens, review_actions, review_link, review_save_bug, review_submissions, send_hold, settings_page, studio_cache, studio_page
 from scripts.review_links.review_link import private_name, tailscale_ip as tailscale_ip
 from scripts.review_links import org_chart, version_notice
@@ -136,7 +137,7 @@ def published_console_page(root: Path, path: str) -> str:
 
 
 CONSOLE_DOCUMENTS = {
-    accounts_page.PAGE_PATH: "accounts", images.PAGE_PATH: "images", list_page.PAGE_PATH: "list",
+    accounts_page.PAGE_PATH: "accounts", alerts_page.PAGE_PATH: "alerts", images.PAGE_PATH: "images", list_page.PAGE_PATH: "list",
     review_page.PAGE_PATH: "review", f"/console/{change_page.REBUILDS_NAME}": "rebuilds",
     placement_disk.PAGE_PATH: "placement_disk", settings_page.PAGE_PATH: "settings", studio_page.PAGE_PATH: "list",
 }
@@ -161,9 +162,14 @@ def capture_matches_page(root: Path, place: str, page: str) -> bool:
     return capture_page_key(root, place) == ("list" if new_item_dialog.is_list_submission_page(page) else page)
 
 
+def with_image_tools(content: bytes) -> bytes:
+    """Add image paste and zoom to a console document."""
+    return page_frame.with_zoom(pasted_image.with_assets(content))
+
+
 def owned_document(content: bytes, page: str, actions: tuple[str, ...] = ()) -> bytes:
     """Read the current owner when serving a console document."""
-    content = page_frame.with_zoom(pasted_image.with_assets(content))
+    content = with_image_tools(content)
     try:
         members = staff.local_snapshot()
         owner = console.page_owner_control(page, conf.read_or_repository("console"), members)
@@ -1540,6 +1546,37 @@ def restart(server: ReviewLinksServer) -> None:
     os.execve(sys.executable, sys.orig_argv, os.environ | {LISTEN_FD: str(descriptor)})
 
 
+def reap_children_from_previous_image() -> None:
+    """Take ownership of children whose waiters ended at exec."""
+    if sys.platform != "linux" or LISTEN_FD not in os.environ:
+        return
+    # Collect the exact children before the server starts any new work.
+    children = tuple(int(pid) for pid in Path("/proc/thread-self/children").read_text().split())
+    if not children:
+        return
+
+    def wait_for_children() -> None:
+        waiting = select.poll()
+        pending: dict[int, int] = {}
+        try:
+            for pid in children:
+                descriptor = os.pidfd_open(pid)
+                pending[descriptor] = pid
+                waiting.register(descriptor, select.POLLIN)
+            while pending:
+                for descriptor, _ in waiting.poll():
+                    with suppress(ChildProcessError):
+                        _ = os.waitpid(pending[descriptor], 0)
+                    waiting.unregister(descriptor)
+                    del pending[descriptor]
+                    os.close(descriptor)
+        finally:
+            for descriptor in pending:
+                os.close(descriptor)
+
+    threading.Thread(target=wait_for_children, name="review-restart-children", daemon=True).start()
+
+
 def sweep_snapshots(root: Path, now: float) -> int:
     """Expire flat snapshots and legacy session snapshots without following symlinks."""
     retention = conf.read("review_links").number("snapshot_retention_seconds")
@@ -1645,7 +1682,7 @@ def accepts_gzip(header: str) -> bool:
 def builds_operator(peer: tuple[str, int]) -> bool:
     """Authenticate the TCP peer through Tailscale."""
     def read(timeout: float, *args: str) -> dict[str, object]:
-        result = subprocess.run(["tailscale", *args], capture_output=True, text=True,
+        result = subprocess.run(tailscale.argv(*args), capture_output=True, text=True,
                                 timeout=timeout, check=True)
         return cast(dict[str, object], json.loads(result.stdout))
 
@@ -1764,6 +1801,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                     print(f"review-links accounts: {error}", file=sys.stderr)
                 except (OSError, ValueError):
                     print("review-links accounts: could not read the quota alerts", file=sys.stderr)
+                extra["alerts"] = alerts_page.nav_alert()
             try:
                 with server.staff_read_scope():
                     if route.query == "view=count":
@@ -1903,6 +1941,15 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 self.html_response(503, change_page.document("<p>The Mockups page is not available.</p>"))
                 return None
             self.html_response(200, owned_document(content, "images"))
+            return None
+        if route.path == alerts_page.PAGE_PATH:
+            try:
+                content = alerts_page.render()
+            except (OSError, ValueError) as error:
+                print(f"review-links alerts: {error}", file=sys.stderr)
+                self.html_response(503, change_page.document("<p>The Alerts page is not available.</p>", "Alerts"))
+                return None
+            self.html_response(200, owned_document(content, "alerts"))
             return None
         if route.path == placement_disk.PAGE_PATH:
             try:
@@ -2087,6 +2134,10 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             themed = settings_page.with_theme(content, settings_page.theme(cast(ReviewLinksServer, self.server).store_folder))
             if themed is not content:
                 content, prepared = themed, b""
+        self.send_encoded_response(status, content, content_type, headers, prepared, cache_gzip=cache_gzip)
+
+    def send_encoded_response(self, status: int, content: bytes, content_type: str,
+                              headers: dict[str, str], prepared: bytes, *, cache_gzip: bool = False) -> None:
         headers.update(self.gzip_headers())
         if "Content-Encoding" in headers:
             compress = _cached_gzip_content if cache_gzip else gzip_content
@@ -2155,7 +2206,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             return
         refusal = self.tailscale_refusal()
         if refusal:
-            if route.path in (console_tune.PAGE_PATH, settings_page.PAGE_PATH) or route.path.startswith(send_hold.HOLD_PATH + "/"):
+            if (route.path in (console_tune.PAGE_PATH, settings_page.PAGE_PATH, alerts_page.PAGE_PATH)
+                    or route.path.startswith(send_hold.HOLD_PATH + "/")):
                 self.json_response(403, {"reason": refusal})
             elif route.path == review_page.NEW_ITEM_PATH:
                 self.json_response(403, {"error": refusal})
@@ -2204,6 +2256,9 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             return
         if route.path == accounts_page.PAGE_PATH:
             self.accounts_post(route.query)
+            return
+        if route.path == alerts_page.PAGE_PATH:
+            self.alerts_post(route.query)
             return
         if route.path == QUOTA_AMOUNTS_PATH:
             self.quota_amounts_post(route.query)
@@ -3232,16 +3287,35 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                         self.version_list_document(query, fields.get("item", [""])[0], delivery,
                                                    detail_only=detail_only)
                         return
-                if server.mode is ServerMode.LIVE:
-                    page = server.studio_cache.read(query)
-                    content, prepared = page.body, page.gzip_body
-                else:
-                    content, prepared = server.studio_document(query), b""
+                page = (server.studio_cache.read(query) if server.mode is ServerMode.LIVE
+                        else server.studio_document(query))
         except (OSError, ValueError) as error:
             print(f"review-links studio: {error}", file=sys.stderr)
             self.html_response(503, change_page.document(f"<p>{studio_page.TITLE} page is not available.</p>"))
             return
-        self.html_response(200, content, delivery_pending=delivery, prepared=prepared, cache_gzip=bool(prepared))
+        if isinstance(page, studio_cache.StudioPage):
+            self.studio_response(page, delivery, conditional="delivery" not in fields)
+        else:
+            self.html_response(200, page, delivery_pending=delivery)
+
+    def studio_response(self, page: studio_cache.StudioPage, delivery: bool, *, conditional: bool) -> None:
+        """Send the current Studio page, its changes, or an empty confirmation."""
+        headers = {"ETag": page.etag, "X-Item-Delivery-Pending": str(delivery).lower()}
+        if conditional and self.static_file_unchanged(page.etag.removeprefix("W/")):
+            self.send_response(304)
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Vary", "Accept-Encoding")
+            for name, value in headers.items():
+                self.send_header(name, value)
+            self.end_headers()
+            return
+        if (conditional and self.headers.get(studio_page.DELTA_HEADER) == "1"
+                and isinstance(page.previous, studio_cache.PreviousStudioRender)
+                and self.headers.get("If-None-Match") == page.previous.etag
+                and isinstance(delta := page.delta, studio_cache.StudioDelta)):
+            self.send_encoded_response(200, delta.body, studio_page.DELTA_MEDIA, headers, delta.gzip_body)
+            return
+        self.send_encoded_response(200, page.body, "text/html; charset=utf-8", headers, page.gzip_body)
 
     def org_chart_document(self, fields: dict[str, list[str]]) -> None:
         """Serve the org chart of the Studio and the queue of the open person (List 1103)."""
@@ -3303,6 +3377,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         else:
             content = list_page.render(server.root, include_counts=False, status=server.delivery_status,
                                        query=query, review_records=reviews, version_item=entry)
+            content = with_image_tools(content)
         self.html_response(200, content, delivery_pending=delivery)
 
     def studio_avatar(self, relative: str) -> BinaryIO | None:
@@ -4008,6 +4083,31 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.browser_failure(503, "The Undo time could not be saved.", error)
         else:
             self.json_response(200, {**saved, "processing_seconds": time.monotonic() - started})
+
+    def alerts_post(self, query: str) -> None:
+        """Save one alert switch from the Alerts page."""
+        if not self.same_origin(required=True):
+            self.json_response(403, {"reason": "Open Alerts on this console."})
+            return
+        try:
+            if query or self.headers.get_content_type() != "application/x-www-form-urlencoded":
+                raise ValueError("Use the Alerts switch.")
+            length = int(self.headers.get("Content-Length", "0"))
+            if not 0 < length <= 64:
+                raise ValueError("Invalid Alerts request size.")
+            fields = parse_qs(self.rfile.read(length).decode("utf-8"), keep_blank_values=True)
+            if set(fields) != {"alert", "switch"} or any(len(values) != 1 for values in fields.values()):
+                raise ValueError("Use the Alerts switch.")
+        except ValueError as error:
+            self.json_response(400, {"reason": str(error)})
+            return
+        result = alerts_page.save_switch(fields["alert"][0], fields["switch"][0])
+        if isinstance(result, console_tune.Refused):
+            self.json_response(400, {"reason": result.reason})
+        elif isinstance(result, console_tune.SaveFailed):
+            self.json_response(503, {"reason": result.reason})
+        else:
+            self.json_response(200, {"switch": fields["switch"][0]})
 
     def accounts_post_failure(self, status: int, reason: str, response: dict[str, str]) -> None:
         print(f"review-links accounts POST: {reason}", file=sys.stderr)
@@ -5158,7 +5258,8 @@ class ReviewLinksServer(ThreadingHTTPServer):
 
     def studio_inputs(self) -> studio_cache.StudioInputs:
         with self.staff_read_scope():
-            return studio_cache.StudioInputs(staff.snapshot(), user_zone(), self.list_review_version())
+            return studio_cache.StudioInputs(staff.snapshot(), user_zone(), self.list_review_version(),
+                                             settings_page.theme(self.store_folder))
 
     def list_review_version(self) -> str:
         """Name the Review records that a Studio render reads; empty while it reads them from disk."""
@@ -5461,6 +5562,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
 
 
 def main(arguments: list[str]) -> int:
+    reap_children_from_previous_image()
     parser = argparse.ArgumentParser(description=__doc__)
     _ = parser.add_argument("--port", type=int, default=conf.read("review_links").whole("server_port"), help="override the configured server port")
     _ = parser.add_argument("--list-fixture", type=Path, help="serve a private List store and exit when its folder is removed")
@@ -5473,6 +5575,7 @@ def main(arguments: list[str]) -> int:
                 raise ValueError(f"List fixture folder is missing or is not a directory: {fixture}")
             fixture = fixture.resolve(strict=True)
         address = tailscale_ip(), cast(int, args.port)
+        change_routing.set_unrouted_alert_policy(change_routing.UnroutedAlertPolicy.LOG_ONLY)
         if fixture is None:
             root = change_routing.review_root()
             root.mkdir(parents=True, exist_ok=True)

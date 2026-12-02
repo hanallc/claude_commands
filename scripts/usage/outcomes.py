@@ -277,6 +277,8 @@ def save_reading(db: sqlite3.Connection, record: dict[str, object], *,
     at = parse_timestamp(record.get("at"))
     if not isinstance(account, str) or at is None:
         return 0
+    if "fable_remaining" in record and record.get("remaining") is None and record.get("credits") is None:
+        return 0
     reading = AccountReading(account, at, account_amount(record.get("remaining"), remaining=True),
                              account_amount(record.get("credits"), remaining=False))
     conflict = ("" if origin is ReadingOrigin.BASELINE else

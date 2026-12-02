@@ -50,12 +50,17 @@ class SessionRegistryFolderTests(unittest.TestCase):
 
     def test_retry_policy_reads_the_current_fixture_values(self) -> None:
         self.assertEqual(session_records.retry_policy(), session_records.SessionRetryPolicy(4, 0.1))
-        _ = write_config_fixture(self.retry_config, "registry_reads=1\nregistry_delay_seconds=0\n")
-        self.assertEqual(session_records.retry_policy(), session_records.SessionRetryPolicy(1, 0))
+        committed = self.retry_config.read_text()
+        for setting, expected in (("0.25", 0.25), ("typo", 0.1)):
+            with (self.subTest(setting=setting),
+                  patch.object(conf, "_committed_files", return_value=iter((committed,)))):
+                _ = write_config_fixture(self.retry_config, f"registry_reads=1\nregistry_delay_seconds={setting}\n")
+                self.assertEqual(session_records.retry_policy(), session_records.SessionRetryPolicy(1, expected))
 
     def test_retry_policy_refuses_values_outside_the_limits(self) -> None:
         for key, value in (("registry_reads", "0"), ("registry_reads", "2.5"),
-                           ("registry_delay_seconds", "-0.1"), ("registry_delay_seconds", "inf")):
+                           ("registry_delay_seconds", "0"), ("registry_delay_seconds", "-0.1"),
+                           ("registry_delay_seconds", "inf")):
             with self.subTest(key=key, value=value):
                 _ = write_config_fixture(self.retry_config, "registry_reads=4\nregistry_delay_seconds=0.1\n")
                 _ = write_config_fixture(self.retry_config, f"{key}={value}\n")

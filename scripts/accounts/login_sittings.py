@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Literal, TextIO, cast
 
 from scripts.accounts import accounts
+from scripts.alerts import switch
 from scripts.agents import remote
 from scripts.lib import conf
 from scripts.lib.atomic_file import AtomicDurabilityUnconfirmed, write_text_atomic
@@ -24,6 +25,8 @@ from scripts.whoami import agent_accounts, note_file
 from scripts.whoami.quota_alert import PushFailed, PushSent
 
 
+# The Login sitting row on the Alerts page (scripts/alerts/registry.py).
+ALERT = 35
 TEXT_ID = "accounts.login_sitting"
 SENDER = "accounts"
 REMINDER_STATE_FILE = ".local/state/accounts/login_sittings.json"
@@ -511,6 +514,8 @@ def reminder_push(ends: tuple[LoginEnd, ...]) -> push_texts.RenderedPush:
 
 
 def send_push(batch: ReminderBatch) -> PushSent | PushFailed:
+    if not switch.allowed(ALERT):
+        return PushSent()
     push = reminder_push(batch.ends)
     limit = review.user_send_seconds()
     try:

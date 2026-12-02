@@ -232,8 +232,6 @@ Both callers read the value when they use it.
 
 ## gate.conf
 
-`merge_gate.conf` links to `gate.conf`.
-
 `nightly_result_push=on` sends the nightly result or the reason that the checks did not run.
 `off` disables both pushes. The user can remove this push later.
 `nightly_result_modules=8` limits the failed test modules named in a result push.
@@ -1021,7 +1019,7 @@ Capacity refusals and unsupported types select the next variant.
 After all regions refuse, a normal gate can use natedev.
 All regions use the same daily and monthly spend caps.
 
-`deploy.py up --workload merge-gates --approve-resources` updates the home stack and the regional gate stack.
+`deploy.py up --workload gates --approve-resources` updates the home stack and the regional gate stack.
 The home stack keeps the bucket and the global instance profile.
 The regional stack uses the default VPC and contains only gate network, launch, policy, and expiry resources.
 The deployment resolves the pinned image by its Name and owner in each region.

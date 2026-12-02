@@ -410,7 +410,7 @@ class ProtocolTests(unittest.TestCase):
             assert isinstance(parsed, wire.ViewReply)
             room = parsed.reading.explanation.room
             assert isinstance(room, records.MemoryRoom)
-            self.assertEqual((room.room, room.kept, room.used, room.cap),
+            self.assertEqual((room.room, room.kept, room.used, room.build_cap_bytes(0)),
                              (3 * GIB, 4 * GIB, 2 * GIB, 9 * GIB))
             self.assertEqual(parsed.reading.view.running[0].measured, running.measured)
             self.assertIsInstance(parsed.reading.explanation.host, records.HostAvailable)

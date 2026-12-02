@@ -529,6 +529,21 @@ class OutcomeTests(OutcomeFixture):
         self.assertEqual(len(self.rows("SELECT * FROM account_readings")), 11)
         self.assertEqual(len(self.rows("SELECT * FROM account_role_changes")), 4)
 
+    def test_account_reading_import_skips_fable_only_samples(self) -> None:
+        _ = self.collect()
+        path = self.root / "readings.jsonl"
+        self.append_bytes(path, (
+            b'{"account":"fixture-fable","at":"2026-10-10T22:00:00Z","remaining":50,"fable_remaining":42}\n'
+            b'{"account":"fixture-fable","at":"2026-10-10T22:00:00Z","fable_remaining":41}\n'
+            b'{"account":"fixture-fable","at":"2026-10-10T22:01:00Z","fable_remaining":40}\n'
+        ))
+        output = self.collect()
+        self.assert_outcomes_added(output, "readings", 1)
+        rows = self.rows("SELECT * FROM account_readings WHERE account = 'fixture-fable'")
+        self.assertEqual(self.values(rows, "at", "remaining_state", "remaining"),
+                         [("2026-10-10T22:00:00+00:00", "read", 50)])
+        self.assertEqual(self.cursor_for(path), path.stat().st_size)
+
     def test_checkpoint_subjects_committer_times_and_latest_active_phase_mapping(self) -> None:
         self.append_bytes(self.history_path(), json.dumps({
             "event_id": "phase-restart", "event_type": "phase_started", "timestamp": "2026-10-10T21:30:00Z",

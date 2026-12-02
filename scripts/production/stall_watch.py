@@ -35,6 +35,7 @@ from uuid import uuid4
 
 
 from scripts.agents import detached_runs
+from scripts.alerts import switch
 from scripts.build_targets.target_config import pinned_target_names
 from scripts.build_targets.targets import (
     ConfigError, Held, LocalTarget, StateUnreadable, local_hold_states, read_targets, ssh_target_state,
@@ -85,6 +86,9 @@ BLOCKED = herdr.AgentStatus.BLOCKED
 # herdr states of a session that is not in a turn.
 AT_REST = (herdr.AgentStatus.IDLE, herdr.AgentStatus.DONE)
 PROMPT_TEXT_ID = "stall_watch.permission_prompt"
+# The Permission prompt and Idle director rows on the Alerts page (scripts/alerts/registry.py).
+PROMPT_ALERT = 37
+IDLE_ALERT = 38
 # The prompt alert's sender, which its retire names too.
 SENDER = "stall-watch"
 # The question of a Claude Code permission prompt: "Do you want to make this edit to panes.py?"
@@ -317,13 +321,18 @@ def processes(*, deadline: float, limits: SenderLimits | None = None) -> Process
 
 
 def descendants(root: int, rows: list[Process]) -> list[Process]:
+    """Read each descendant PID once, even when the snapshot has a cycle."""
     children: dict[int, list[Process]] = {}
     for row in rows:
         children.setdefault(row.parent, []).append(row)
     found: list[Process] = []
     queue = [root]
+    visited = {root}
     for parent in queue:
         for child in children.get(parent, []):
+            if child.pid in visited:
+                continue
+            visited.add(child.pid)
             found.append(child)
             queue.append(child.pid)
     return found
@@ -387,21 +396,14 @@ def read_busy_pane_worker_parents(parents: tuple[staff.StaffRow, ...], record: s
         if any(worker_panes.worker_state(observed) == "busy" for observed in workers)))
 
 
-def has_live_detached_worker_run(parent: staff.StaffRow, run: unit_lookup.HeldRun,
-                                record: staff.StaffSnapshot) -> bool:
-    """Check detached work for the director's staff workers in its unfinished run."""
-    workers = record.find(kind="worker", parent=parent.id)
-    if not workers:
-        return False
-    directory = run.folder / "detached_runs"
+def has_live_detached_run(parent: staff.StaffRow, run: unit_lookup.HeldRun,
+                          record: staff.StaffSnapshot) -> bool:
+    """Check detached work for the director and its workers in the unfinished run."""
+    owners = (parent, *record.find(kind="worker", parent=parent.id))
+    directory = run.folder / detached_runs.DETACHED_RUNS_DIR
     try:
-        try:
-            # Path.glob suppresses folder errors in live_runs.
-            with os.scandir(directory):
-                pass
-        except FileNotFoundError:
-            return False
-        return any(detached_runs.live_runs(directory, worker.name) for worker in workers)
+        return bool(detached_runs.live_runs_for_owners(
+            directory, frozenset(owner.name for owner in owners), frozenset(owner.id for owner in owners)))
     except (OSError, ValueError) as error:
         print(f"stall-watch: detached runs: {parent.name}: {' '.join(str(error).splitlines())}", file=sys.stderr)
     return False
@@ -1530,7 +1532,7 @@ def watch_pass(now: float, *, deadline: float, read_panes: Callable[[str], list[
                 save_prompt(waiting, prompt)
                 if prompt["retiring"]:
                     pending.append(retire_key(waiting, prompt["key"]))
-                elif not prompt["retiring"] and now - prompt["since"] >= alert_seconds:
+                elif not prompt["retiring"] and now - prompt["since"] >= alert_seconds and switch.allowed(PROMPT_ALERT):
                     if "told" not in prompt:
                         pending.append(prompt_owner(watch, showrunner_socket, pane, prompt, call))
                     if not prompt["alerted"] and now - prompt["since"] >= alert_seconds + grace:
@@ -1596,7 +1598,7 @@ def watch_pass(now: float, *, deadline: float, read_panes: Callable[[str], list[
                     busy_pane_workers = read_busy_pane_worker_parents(pane_worker_parents, record)
                 running_work = row.id in busy_pane_workers.ids
             if not running_work:
-                running_work = has_live_detached_worker_run(row, run, record)
+                running_work = has_live_detached_run(row, run, record)
             if running_work or (stretch["reported_status"] and last != stretch["reported_status"]):
                 stretch = Stretch(pane_hash=hashlib.sha256(pane.encode()).hexdigest(), since=now,
                                   bump_sent=False, tell_sent=False, reported_status="")
@@ -1613,6 +1615,9 @@ def watch_pass(now: float, *, deadline: float, read_panes: Callable[[str], list[
                 stretch["reported_status"] = last
                 save_stretch(path, stretch)
             report.decision = "holding" if holding else "idle already bumped"
+            if not switch.allowed(IDLE_ALERT):
+                report.decision = "idle alert switched off"
+                continue
             if not holding and socket and not stretch["bump_sent"]:
                 report.decision = "idle bump requested"
                 text = (f"stall-watch: you have been idle since {since_text} with nothing running. "

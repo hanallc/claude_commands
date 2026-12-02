@@ -173,7 +173,7 @@ A busy, blocked, off, or unreachable guest lets placement consider the next mach
 An eligible named machine can take the run while the guest is in backoff.
 The queue waits at most 30 seconds for the reading.
 The next queue pass uses the result or treats the guest as unreachable.
-If placement fails, the wrapper reports `Gate placement blocked`.
+If placement fails, the wrapper reports `Gate placement blocked.` and the reason.
 A confirmed test failure gives status 1.
 A gate command in Merge tests uses `copies.py run --commit <sha>` with the prepared merge commit.
 The command uses `{tree}` for its checkout or repository argument.
@@ -217,7 +217,8 @@ After natedev sends the command, only `GuestNotLocked` and `GuestRefusedCommand`
 `GuestCommand` uses the same commit snapshot, Git bundle, arm, run lock and end proof as the gate.
 Before the arm, natedev compares each checked file with its blob in the snapshot tree, and refuses a missing or different blob.
 The request also holds the checkout path of each file that natedev read for an argv word.
-After the checkout and clean of the numbered copy, `command_refusal` checks each argv word; a failed word ends the run before the start.
+`command_refusal` checks each argv word after it prepares the fixed checkout.
+A failed word ends the run before the start.
 The guest then prints a refused line with the attempt, and `wait_for_start` raises `GuestRefusedCommand`.
 A later word that names a `main_folder` fails: python runs a `__main__` file of that folder, such as `__main__.py` or `__main__.pyc`. Natedev uses the same `main_folder`.
 A word with a checked file passes. For another word with a slash, the path from the copy must have no `..` and no symbolic link in a part, and its last part must not exist.
@@ -229,7 +230,8 @@ The check reads PATH outside the limit; the limit `/tmp` and `/dev/shm` start em
 The guest prints a lock line with the attempt to stderr when it has taken the run lock.
 A failed lock step exits with `GUEST_NOT_LOCKED_STATUS`.
 The guest runs the argv under the read limit (`run_limited`), not in the gate sandbox.
-The limit binds the system folders, the shown guest PATH folders, the numbered copy, the Cargo folders of the program environment, and the run temp folder as `/tmp`.
+The limit binds the system folders, the guest PATH folders, the fixed checkout, and the Cargo folders.
+It binds the run temp folder as `/tmp`.
 The program environment puts the run home, `CARGO_HOME`, `RUSTUP_HOME` and `CARGO_TARGET_DIR` in the copy, so the rest of the guest home, the other numbered copies and the main checkout are hidden.
 The limit binds no path that holds the guest home (`Path.home()` of the runner).
 When `bwrap` is missing or does not set up the limit (`setup_failed`), the guest prints the cause and the refused line, so `wait_for_start` raises `GuestRefusedCommand` and the attempt ends as a refusal that names `bwrap`.
@@ -238,7 +240,7 @@ Natedev keeps the end of the guest output, and a cargo failure from offline mode
 `GuestCommand.start` returns at that line, and a stream that ends before it is a start failure with the guest output.
 A stream that ends before the lock line with `GUEST_NOT_LOCKED_STATUS` raises `GuestNotLocked`, and `finish` proves no end.
 The gate route still proves the end after a failed lock step.
-The guest runs the argv in its numbered copy and streams the output to the caller.
+The guest runs the argv in its fixed checkout and streams the output to the caller.
 The stream sends no byte count and no full bundle after a refused delta bundle.
 A current assignment to an unsupported target fails and reports the target.
 
@@ -306,7 +308,7 @@ A user systemd service uses the scaler profile and removes inherited AWS key, pr
 The user alone runs the administrator deployment command:
 
 ```sh
-python3 scripts/aws_target/deploy.py up --workload merge-gates --approve-resources
+python3 scripts/aws_target/deploy.py up --workload gates --approve-resources
 ```
 
 The existing Rust foundation stack must exist first.
@@ -561,6 +563,15 @@ Run this command from the `claude_commands` worktree root.
 `SuiteMode.TARGETED` enables selection and takes the `test-affected` admission step.
 `SuiteMode.GATE` runs all modules and takes the `gate` step.
 Both modes accept `--full` because existing repository callers use it.
+AWS and Mac Linux requests send the mode value, `gate` or `test-affected`.
+The live AWS worker checks the mode before any AWS call, including for named modules.
+The worker refuses any value that `SuiteMode` does not accept and tells the caller to merge main first.
+Before a launch, `cloud_gate.accepts_suite_mode` reads the candidate's `SuiteMode` source.
+A candidate without the value gets a final refusal from `cloud_gate.old_candidate_reason`, which ends "Merge main first."
+The queue treats both AWS refusals as final and gives the caller no replacement assignment.
+The caller receives the refusal while the queue retains the AWS claim for any pending cleanup.
+The worker prints the refusal to the caller's log before the controller stops.
+If the queue cannot read a worker result or parse it as JSON, it ends the run with the error.
 
 The queue model reads `config/build_steps.conf` once through `read_step_names()`.
 Its `StepNames` value supplies names without file reads during rendering.
@@ -828,10 +839,12 @@ The Mac Linux guest runs the type check itself when it has `basedpyright` and `u
 On AWS, only a types-only request names `type_dirs` and `type_checker`, which is natedev's `basedpyright --version` as a pip requirement.
 The box installs that version with `uv pip install --no-deps` into `type-checker` under the gate state folder and logs the install seconds.
 The wheel's own `node` cannot start on the NixOS box, so a launcher in that folder runs basedpyright with the box `node`.
+The launcher gives `node` the `type_checker_heap_mib` heap limit from `gate.conf`.
 A box with no `node` or `sh` installs nothing.
 The AWS result check accepts one type check job only when the request names `type_dirs`.
 Other AWS gate runs check types on natedev, as before.
-When a target returns no type check (no tools, a failed install, or an unread natedev version), natedev runs it after the target's result.
+When an AWS box returns no type check (no tools, a failed install, or an unread natedev version), natedev runs it after the box result.
+The Mac Linux guest refuses the run when it cannot install the type checker, for example when `type_checker_heap_mib` is not usable.
 A green run sends `nightly.result`, with the tests shown as `not part of this check`.
 A red run uses the nightly red path: each author unit gets its type diagnostics, and the production owner gets the notice.
 The notice says that the run checks types only. A types-only red does not write or remove the full-required marker.
@@ -863,7 +876,7 @@ An unassigned red result never sends a user push.
 `gate.py nightly-check` alerts the production owner when an unassigned result reaches its deadline.
 The alert repeats once in each later deadline window until the fix is assigned.
 `nightly_assign_minutes=30` sets that window in `config/gate.conf`.
-The alert uses the key `merge-gate-nightly-unassigned:<id>` and names the `nightly-assigned` command.
+The alert uses the key `gate-nightly-unassigned:<id>` and names the `nightly-assigned` command.
 A failed alert stays due, and the next check sends it again.
 The existing `scripts/maintenance/herdr_upkeep.py` job runs this check every 120 seconds.
 It checks results before it restores terminal sessions.
@@ -970,7 +983,7 @@ The admission, scheduling caches, and rerun rules below apply to `SharedMachine`
   Both gate modes use `<build root>/test-runs/<repo>/<unit>/<copy>` for numbered copies.
   Worktrees use their output name in place of the copy number.
   The main checkout uses `<build root>/test-runs/<repo>/main`.
-  The Mac Linux guest gate uses `/build/test-runs/<repo>/<unit>/<copy>`.
+  The Mac Linux guest gate uses `<guest gate root>/test-runs/<repo>/mac-linux`.
   The guest runner reads `roots.gate.mac-linux` by its exact key. Bubblewrap binds the parent at the same path.
   A gate without a modeled checkout uses `$TMPDIR/gate-test-runs`. Direct tests use `$TMPDIR/test-runs`.
   Both routes reuse the temporary root when `DEVTOOLS_TEST_RUN_FOLDER` matches a `TMPDIR` run directly under either parent.
@@ -1657,6 +1670,62 @@ Tree watcher scope coverage remains in `scripts/direct/test_tree_watch.py`, with
 
 2026-11-11: Dailies input, rendering, and their dedicated test fixtures were retired.
 Use [/showrunner:units](../../commands/showrunner/units.md) to read current unit status.
+
+## List 527 run word migration
+
+The migration changes `merge-gate` to `gate` and `targeted-test` to `test-affected` in the live AWS launch journal.
+The live migration ran on 2026-12-02 at 09:54 EST.
+The post-migration count was zero in the AWS launch journal and the other checked stores.
+Tip 2 removes the old aliases from the AWS cost report, the AWS prices page, and the queue.
+New gate test fixtures use `gate-tests` as their parent.
+Nightly notices use the `gate-nightly:`, `gate-nightly-unassigned:`, and `gate-nightly-not-run:` keys.
+A notice can repeat once at deployment.
+
+The AWS writer takes `cloud-gate-launches.lock` before it opens the journal.
+Buildlog appenders compare the locked inode with the current path.
+They reopen the file if a replacement changed the inode.
+The migration preserves the byte offsets of complete rows and the bytes of any incomplete tail.
+
+If set, use the queue service's absolute path for `BUILD_TARGETS_STATE_DIR`.
+
+1. Deploy Tip 1 with the writer changes and the reader aliases.
+2. Wait until every cloud gate worker and journal appender from before the deployment exits.
+3. Record the `AWS launch log` count from the preview in the deployed checkout on natedev.
+
+   ```sh
+   ./scripts/lib/py -m scripts.production.migrate_gate_words ~/.local/state --dry-run
+   ```
+
+4. Keep new AWS callers with older or unknown revisions idle until migration ends.
+   Check `ps -eo pid,lstart,args` for AWS callers, including `gate.py --types-only` and cloud gate workers.
+   Identify each caller's checkout from the script path or `/proc/<pid>/cwd`.
+   Wait for every caller whose revision is unknown or lacks Tip 1 to exit.
+5. Wait until no row in the queue view shows `waits for launch`.
+6. Run the migration on natedev.
+
+   ```sh
+   ./scripts/lib/py -m scripts.production.migrate_gate_words ~/.local/state
+   ```
+
+7. Check that the preview now reports zero old AWS launch rows.
+
+Keep the services running.
+A concurrent ranking read can detect the journal replacement and end its AWS attempt before launch.
+The queue can place the run on another machine if its request permits that machine.
+If the launch journal lock is busy, wait for it to clear and try again.
+If a run stops during replacement, the next run removes its staging file under the launch journal lock.
+
+A live preview also counts old words in the ledger, admission records, and buildlog.
+It reports retained fixture folders and unidentified profile hashes.
+If a writer holds `anon_peaks.jsonl`, the preview reports the skipped file.
+A live run writes only to the AWS launch journal and its migration files.
+A private state copy also supports changes to the cost ledger, admission records, buildlog, and retained fixtures.
+Use `--gate-parent PATH` to add a fixture parent in the copy.
+Use `--profile-keys PATH` to supply original affected-test profile keys as a JSON list.
+Each key has the host, repository identity, old step, shape, test scope, package, sorted filters, and requested width.
+Use the repository name if the reservation has no repository identity.
+Use `"unknown"` if the reservation has no requested width.
+The migration keeps records whose profile hashes it cannot identify.
 
 ## Cloud gate resource names
 

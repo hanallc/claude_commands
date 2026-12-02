@@ -142,12 +142,12 @@ An undelivered tick replaces the previous queued tick for that instance.
 | `remove <instance>` | Deletes the instance directory. Exits 0 when it is already gone. |
 | `status <instance>` | Target, interval, enabled or stopped, `next_due`, `last_sent`, `last_restart`, `last_tick`, last five `fire.log` lines. |
 | `status` | One line per instance (`<name> every N min next HH:MM enabled\|stopped`), then `last_tick`. |
-| `health <instance>` | Exit 1 if the instance is missing, the last tick is missing or older than 120 s, or the last two results failed. Print the reason. Otherwise exit 0 with `ok` or `ok: stopped`. |
+| `health <instance>` | Exit 1 if the instance is missing or the last tick is missing or older than 120 s. Print `ok: stopped` for a stopped instance. Check the results of an enabled instance as described below. |
 | `tick` | The job's verb. Always exits 0. |
 
-For a send job, health reports `failing: last two sends exit a, b` when both sends exit nonzero.
-For a run-only job, health reports both results, for example `failing: last two runs exit 3, timeout`.
-Health uses `run result` lines because older run logs omit successes.
+For a send job, health exits 1 with `failing: last two sends exit a, b` when the last two sends exit nonzero.
+For a run-only job, health uses the latest `run result` line. It exits 1 with `failing: last run exit <N>` for a nonzero exit or `failing: last run timeout` for a timeout.
+Health exits 0 with `ok` when the results pass these checks or a run-only job has no `run result` line.
 
 `restart`, `start`, `resume`, `interval`, `fire` and a fresh `new` print exactly one line `next_due=<epoch> (<YYYY-MM-DD HH:MM TZ>)`, in local time.
 

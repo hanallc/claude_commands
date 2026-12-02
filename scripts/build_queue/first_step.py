@@ -65,10 +65,6 @@ class FirstStepRefused(RuntimeError):
         self.exit_code: int = exit_code
 
 
-class PlacementExhausted(FirstStepRefused):
-    """The queue has no remaining candidate for this request."""
-
-
 @dataclass(frozen=True)
 class HandedOff:
     """The command now owns the next admission of this run."""
@@ -205,10 +201,7 @@ def _placement_grant(request: wire.PlacementRequest) -> wire.LocalPlacementGrant
     if isinstance(answer, client.LeftQueue):
         raise FirstStepRefused('the caller left before first-step admission', 75)
     if isinstance(answer, wire.DispatchStatus):
-        reason = answer.reason or 'the first placement ended before admission'
-        if isinstance(answer.assignment, placement.UnknownAssignment) and isinstance(answer.retry, placement.DoNotRetry):
-            raise PlacementExhausted(reason)
-        raise FirstStepRefused(reason)
+        raise FirstStepRefused(answer.reason or 'the first placement ended before admission')
     return answer
 
 
@@ -295,9 +288,11 @@ def run_gate_with_placement(
                 waiting_for_settlement = isinstance(settled.state, placement.CurrentAssignment) and (
                     destination.provider == 'scaler' or
                     (mac_linux and isinstance(settled.permission, placement.PermissionConsumed)))
+                # A final AWS decline closes only the AWS target; the next placement takes another machine or ends the run.
+                aws_closed = destination.provider == 'scaler' and isinstance(settled.retry, placement.DoNotRetry)
                 if (settled.assignment != refusal.assignment
                         or not isinstance(settled.permission, (placement.PermissionAvailable, placement.PermissionConsumed))
-                        or not isinstance(settled.retry, placement.RetryAt)
+                        or not isinstance(settled.retry, placement.RetryAt) and not aws_closed
                         or unconfirmed_start and (not mac_linux or settled.reason
                             or not isinstance(settled.permission, placement.PermissionConsumed))
                         or (settled.state != placement.ClosedAssignment(refusal.reason) and not waiting_for_settlement)):
@@ -330,10 +325,8 @@ def run_gate_with_placement(
                 return subprocess.CompletedProcess(request.constraints.command, result.returncode, result.stdout, stderr)
             if not isinstance(error, (OSError, ValueError, wire.AdmissionUnavailable, FirstStepRefused)):
                 raise
-            message = ('Gate placement blocked' if isinstance(error, PlacementExhausted)
-                       else f'Gate placement blocked. {error}')
             return subprocess.CompletedProcess(request.constraints.command, GATE_PRELAUNCH_REFUSED_STATUS, '',
-                                               message + '\n')
+                                               f'Gate placement blocked. {error}\n')
 
 
 def assignment_matches_request(assignment: placement.PlacementAssignment, request: wire.PlacementRequest) -> bool:

@@ -24,6 +24,7 @@ import time
 from typing import Generic, Literal, NotRequired, TypeVar, TypedDict, cast, final
 
 from scripts.agents import detached_run_process, detached_runs, worker_lifecycle
+from scripts.alerts import switch
 from scripts.build_queue import admission_client, admission_records, admission_wire, execution_identity
 from scripts.build_queue.admission_jobs import StepJob
 from scripts.build_queue.scope_activity import LiveBuildRun
@@ -996,6 +997,8 @@ class DeliveryState(StrEnum):
     SENT = "Message sent"
     QUEUED = "Message queued"
     FAILED = "Message failed"
+    # The Alerts page switched the Kill notice off.
+    OFF = "Message switched off"
 
 
 class KillOffer(TypedDict):
@@ -1014,7 +1017,7 @@ class KillResult(TypedDict):
     step: str
     pid: int
     stop: Literal[StopState.STOPPING, StopState.STOPPED, StopState.UNCONFIRMED, StopState.ALREADY_ENDED]
-    delivery: Literal[DeliveryState.PENDING, DeliveryState.SENT, DeliveryState.QUEUED, DeliveryState.FAILED]
+    delivery: Literal[DeliveryState.PENDING, DeliveryState.SENT, DeliveryState.QUEUED, DeliveryState.FAILED, DeliveryState.OFF]
     time: str
     recipient_name: str
     recipient_role: str
@@ -1146,9 +1149,15 @@ class RetryNotice:
     """The sender did not give a final delivery result."""
 
 
+# The Kill notice row on the Alerts page (scripts/alerts/registry.py).
+KILL_NOTICE_ALERT = 64
+
+
 def deliver(action: SavedKillAction) -> DeliveryState | RetryNotice:
     from scripts.review_links.change_page import review_send_options
 
+    if not switch.allowed(KILL_NOTICE_ALERT):
+        return DeliveryState.OFF
     options = review_send_options(f"builds-kill:{action.id}", f"staff:{action.recipient}")
     response = subprocess.run(session_send.send_argv("--to", f"staff:{action.recipient}", "--from", "nate",
                                                      *options, "--text", action.message),

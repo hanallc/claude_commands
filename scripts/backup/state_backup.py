@@ -29,6 +29,7 @@ from tempfile import TemporaryDirectory
 from typing import BinaryIO, Literal, NotRequired, TypedDict, cast
 import zlib
 
+from scripts.alerts import switch
 from scripts.build_targets import target_config
 from scripts.lib import conf, file_lock
 from scripts.lib.atomic_file import sync_folder, temporary_target
@@ -54,6 +55,8 @@ SECRET_PATTERNS = (
 SECRET_SCAN_OVERLAP = 20
 READ_BLOCK_SIZE = 1024 * 1024
 SHA256 = re.compile(r"[0-9a-f]{64}")
+# The State backup failed row on the Alerts page (scripts/alerts/registry.py).
+ALERT = 28
 ALERT_KEY = "state-backup:aws"
 ALERT_SENDER = "state-backup"
 
@@ -367,9 +370,10 @@ def run(state: Path) -> int:
             except OSError:
                 print("state_backup: cannot record the pending alert", file=sys.stderr)
                 reason += "\nA later successful run cannot retire this alert."
-            push = push_texts.render("alert.blocked", sender=ALERT_SENDER, title="AWS state backup failed",
-                                     action="Check the state backup service log on natedev.", body=reason)
-            _ = notify(push_texts.user_send_argv(push, key=ALERT_KEY, self_clearing=True, send_script=send_script))
+            if switch.allowed(ALERT):
+                push = push_texts.render("alert.blocked", sender=ALERT_SENDER, title="AWS state backup failed",
+                                         action="Check the state backup service log on natedev.", body=reason)
+                _ = notify(push_texts.user_send_argv(push, key=ALERT_KEY, self_clearing=True, send_script=send_script))
             return 1
         if not alert.is_symlink() and alert.is_file() and notify(session_send.send_argv(
                 "retire", "--to", "user", "--from", ALERT_SENDER, "--key", ALERT_KEY, send_script=send_script)):

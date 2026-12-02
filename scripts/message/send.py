@@ -143,6 +143,7 @@ from io import StringIO
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, NamedTuple, NoReturn, NotRequired, TextIO, TypedDict, cast, get_args, overload
 
+from scripts.alerts import registry, switch
 from scripts.herdr.place import HerdrPlace
 from scripts.agents import remote as machine_routes
 from scripts.herdr import herdr_types, message_proof as _message_proof
@@ -5315,6 +5316,8 @@ def user(message: Message, need: Need, action: UserAction, timeout: float, *, an
     if code == 4:
         return Result("held", err.removesuffix("\n") or out.removesuffix("\n"))
     if code == 0:
+        if out.startswith("pushover: skipped: "):
+            return Result("skipped", out.removeprefix("pushover: skipped: ").removesuffix("\n"))
         kept = next((line.removeprefix("pushover: kept: ") for line in out.splitlines()
                      if line.startswith("pushover: kept: ")), "")
         for line in out.splitlines():
@@ -6089,7 +6092,24 @@ def delivered_text(message: Message, entry_id: str) -> str:
                         "\n\n" + message.text, message.stamp, review_batch=message.review_batch)
 
 
+# The GitHub keys cold and Refused or needs go rows on the Alerts page (scripts/alerts/registry.py).
+KEYS_COLD_ALERT = 34
+REFUSED_ALERT = 41
+SWITCHED_TEXTS = {"github.keys_cold": KEYS_COLD_ALERT, AUTO_MODE_TEXT: REFUSED_ALERT, NEEDS_GO_TEXT: REFUSED_ALERT,
+                  **registry.NIXOS_ALERT_NUMBERS}
+
+
+def switched_off(options: Options) -> Result | None:
+    """The skip of a user push whose alert the Alerts page switched off, else None."""
+    number = SWITCHED_TEXTS.get(options.text_id) if options.to == USER else None
+    if number is None or switch.allowed(number):
+        return None
+    return Result("skipped", f"the Alerts page switched alert {number} off")
+
+
 def send(options: Options) -> Result:
+    if (off := switched_off(options)) is not None:
+        return off
     try:
         review_hold.sweep_legacy_reviews(staff.local_snapshot)
     except (OSError, ValueError, staff.StaffRefused) as error:

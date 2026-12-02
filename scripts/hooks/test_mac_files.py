@@ -121,6 +121,8 @@ class MacFilesTests(unittest.TestCase):
             mock.patch.object(conversation_pause, "consume_scheduled_prompt"),
             mock.patch.object(conversation_pause, "session_staff", return_value=staff.StaffSnapshot(())),
             mock.patch.object(conversation_pause, "is_showrunner_or_unit_director", return_value=False),
+            # A typed prompt records activity in every session: keep it off the live auto silence state.
+            mock.patch.object(os, "posix_spawnp"),
             mock.patch.object(unit_runs, "open_run", return_value=None),
             mock.patch.object(escalate, "typed"),
             mock.patch.object(conversation_pause, "message_arrived", new=pause),

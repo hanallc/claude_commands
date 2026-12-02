@@ -9,6 +9,7 @@ from enum import Enum
 from pathlib import Path
 import re
 
+from scripts.alerts import switch
 from scripts.build_hold.override_guard import SharedStateRefused, shared_state_access
 from scripts.build_queue import loan_starts
 from scripts.buildlog import memory, store
@@ -140,9 +141,16 @@ def queue_lines(directory: Path, stop_at: float) -> list[str]:
     return lines
 
 
+# The Memory stop row on the Alerts page (scripts/alerts/registry.py).
+MEMORY_STOP_ALERT = 60
+
+
 def send_stop(host: str, stop: MemoryStop, directory: Path, killed: list[str] | HistoryUnreadable) -> bool:
+    """Tell each recipient about one memory stop. A switched-off alert counts as sent."""
     from scripts.build_queue.admission_service import send_admission_alert
 
+    if not switch.allowed(MEMORY_STOP_ALERT):
+        return True
     entry = stop.entry
     text = [f"Memory stop on {host} at {store.utc_iso(entry.at.timestamp())}.",
             f"{stop.source} killed {display_field(stop.command)} (pid {stop.pid})."]

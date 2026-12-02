@@ -933,8 +933,8 @@ def review_present_record(record: WorktreeRecord, heads: OriginHeads | None = No
         return origin
     if local_branch_tip(repo, record.branch) != local:
         return Kept(path, "the local branch changed after the cleanup check")
-    if isinstance(record.layout, RecordedWorktreeOutput):
-        report_retained_folder(checked_output(record.layout), "the checkout landed")
+    if isinstance(record.layout, RecordedWorktreeOutput) and os.path.lexists(output := checked_output(record.layout)):
+        report_retained_folder(output, "the checkout landed")
     reason = "the checkout landed and requires manual review"
     report_retained_folder(path, reason)
     return Kept(path, reason)
@@ -1299,10 +1299,11 @@ def remove_git_checkout(path: Path, repository: Path, *, force: bool = False, re
         raise ValueError(f"{path}: cannot remove the main checkout")
     layout = worktree_output(path)
     reason = "the checkout is selected for removal"
-    output = checked_output(layout) if isinstance(layout, RecordedWorktreeOutput) else UnassignedOutput()
+    output = checked_output(layout) if isinstance(layout, RecordedWorktreeOutput) else None
+    present_output = output is not None and os.path.lexists(output)
 
     def report_output() -> None:
-        if isinstance(output, Path):
+        if output is not None and present_output:
             report_retained_folder(output, reason)
 
     registered = worktree_branches(repository)
@@ -1313,7 +1314,7 @@ def remove_git_checkout(path: Path, repository: Path, *, force: bool = False, re
     retain_checkout = os.path.lexists(path) or _is_registered_worktree(path, repository)
     if before_report is None:
         report_output()
-    if before_report is not None and (isinstance(output, Path) or retain_checkout):
+    if before_report is not None and (present_output or retain_checkout):
         before_report()
         report_output()
     if retain_checkout:
@@ -1511,7 +1512,8 @@ class UnitFolderRename:
         _review_rename_copies(old)
         if not new.is_dir():
             return
-        root = build_folders.build_root()
+        rules = build_folders.FixedFolderRemovalRules.read()
+        root = old.parent.parent
         with (build_folder_lock.folder_parent(old / "output", root, create=False) as old_fd,
               build_folder_lock.folder_parent(new / "output", root, create=False) as new_fd):
             for path in sorted(old.iterdir()):
@@ -1535,7 +1537,10 @@ class UnitFolderRename:
                     raise ValueError(f"{path}: the output lock changed. Rerun when idle")
                 if not build_folders.may_remove_folder_tree(path):
                     raise ValueError(f"{path}: a mount prevents the unit rename")
-                rename_exclusive(old_fd, path.name, new_fd, path.name)
+                with ExitStack() as children:
+                    if build_folders.hold_child_leases(path, children, rules=rules, wait=False) is not None:
+                        raise ValueError(f"{path}: a child build folder prevents the unit rename")
+                    rename_exclusive(old_fd, path.name, new_fd, path.name)
 
     def _publish_checkout(self, old: Path, new: Path) -> None:
         record = checkout_record(old) or checkout_record(new)
@@ -1776,8 +1781,8 @@ UNRESERVED_MOVE_NAME = build_folders.UnreservedRemovalFolder()
 
 
 @contextmanager
-def _unguarded_rename() -> Generator[Callable[[], None]]:
-    yield lambda: None
+def _check_direct_rename(path: Path) -> Generator[Callable[[], None]]:
+    yield lambda: build_folders.require_no_fixed_build_folders(path)
 
 
 def _source_signature(source: Path) -> dict[Path, tuple[int, int, int]]:
@@ -2638,6 +2643,10 @@ def _migration_build_keep(path: Path, folders: MigrationFolders) -> str:
             pass
         else:
             return "a build unit folder; the build folder model owns it"
+    try:
+        build_folders.require_no_fixed_build_folders(resolved)
+    except (OSError, ValueError) as error:
+        return str(error)
     return ""
 
 
@@ -3750,6 +3759,8 @@ def _hold_worktree_relocation(
             uses = _migration_processes(paths, ignored_fds=frozenset(fds))
             record_process_scan(uses)
             for member, source in current.items():
+                if reason := _migration_build_keep(source, folders):
+                    raise MigrationPlanChanged(reason)
                 if reason := _migration_process_use(source, uses, ignore_stopped_pane_shells=ignore_stopped_pane_shells):
                     if member != path and not reason.startswith("unreadable process "):
                         reason = f"linked worktree {member}: {reason}"
@@ -3763,7 +3774,7 @@ def _direct_move_guard(path: Path, journal: MoveJournal,
     if journal.copy_tag:
         return _hold_worktree_relocation(path, journal, MigrationLocations({}), MigrationFolders.configured(),
                                          source_lease=source_lease)
-    return _unguarded_rename()
+    return _check_direct_rename(path)
 
 
 @dataclass

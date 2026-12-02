@@ -151,7 +151,10 @@ wait() {
     os.close(1)
     os.close(2)
     observed.with_suffix(".group").write_text(str(os.getpgrp()))
-    observed.write_text(str(temporary))
+    observation = observed.with_suffix(".tmp")
+    observation.write_text(str(temporary))
+    # Publish by rename so the reader always sees the complete path.
+    os.replace(observation, observed)
     while True:
         signal.pause()
 """)

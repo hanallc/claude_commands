@@ -107,7 +107,10 @@ def decide(raw: str) -> int:
     except ValueError:
         # An unreadable recorder state gives no recorder list; check as before the recorder listed phases.
         phases = phase_reservation.held_phases(session_dir)
-    phases = phase_reservation.enrolled_phases(phases, root, session_id)
+    try:
+        phases = phase_reservation.enrolled_phases(phases, root, session_id)
+    except phase_reservation.StateRefused as error:
+        return _refuse(str(error))
     missing = phase_reservation.missing_record_phases(phases, scopes, root)
     if missing:
         commands = "; ".join(phase_reservation.repair_command(session_dir, phase.phase, root) for phase in missing)

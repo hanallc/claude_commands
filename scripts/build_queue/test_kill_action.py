@@ -882,7 +882,7 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
                  (replace(step, mac_placement="mac-attempt"), "natedev", False),
                  (replace(step, pid=18), "natedev", False),
                  (replace(step, step="test-affected"), "natedev", False),
-                 (replace(step, step="merge-gate"), "natedev", False),
+                 (replace(step, step="gate"), "natedev", False),
                  (replace(step, measured=records.UnownedSliceMemory(1, pid=17)), "natedev", False),
                  (replace(step, measured=records.CompilerServiceMemory(1, pid=17)), "natedev", False))
         for current, machine, ci in cases:
@@ -1058,11 +1058,18 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
 
         self.addCleanup(end_fixture)
         deadline = time.monotonic() + TEST_HANG_GUARD_SECS
+
+        def runs_sleep(pid: int, process: memory_admit.ProcessIdentity) -> bool:
+            # Until its exec, the fork of bash still shows "bash verify.sh" and reads as a second verify.sh.
+            arguments = live_process_arguments(kill_action.PROC / str(pid), process.start)
+            return isinstance(arguments, list) and bool(arguments) and Path(arguments[0]).name == "sleep"
+
         while True:
             processes = memory_admit.process_table(kill_action.PROC)
             started = [pid for pid, process in processes.items()
                        if process.parent == copies.pid and kill_action.program(pid, processes) == child]
-            if started and (child == "gate.py" or any(process.parent == started[0] for process in processes.values())):
+            if started and (child == "gate.py" or any(process.parent == started[0] and runs_sleep(pid, process)
+                                                      for pid, process in processes.items())):
                 return copies
             if time.monotonic() > deadline:
                 raise AssertionError(f"the {child} fixture did not start")

@@ -719,19 +719,20 @@ def recover_completion(row: staff.StaffRow, parent: staff.StaffRow, run: Path,
                 raise ValueError(recovered.reason)
             if recovered == StoppedReplyRecovery.WAITING_ON_RUNS:
                 return worker.CompletionRecovery.WAITING_ON_RUNS
+            # A closed or stopped pane sends no DONE, so its wait ends in every pane mode.
+            reply_ended = False
             if recovered is StoppedReplyRecovery.WAITING_ON_REPLY:
-                if not isinstance(pane, worker.ReuseCompletedPane):
-                    return worker.CompletionRecovery.WAITING_ON_REPLY
                 state = worker_panes.observe_worker(parent.id, row, record)
                 wait = _stopped_reply_wait(recovered, state, receipt, pane)
                 if isinstance(wait, worker.CompletionRecovery):
                     return wait
+                reply_ended = True
             if recovered == StoppedReplyRecovery.WAITING_ON_REAP:
                 return worker.CompletionRecovery.WAITING_ON_REAP
             completion = recovered if isinstance(recovered, progress_history.HookCompletion) else saved
             close = isinstance(pane, worker.CloseCompletedPane)
             _ = _stopped_notice(row, parent, run, passed, completion, defer_notice=not close).send_notice()
-            if close and isinstance(recovered, progress_history.HookCompletion):
+            if close and (reply_ended or isinstance(recovered, progress_history.HookCompletion)):
                 state = worker_panes.observe_worker(parent.id, row, record)
                 return _finalize_stopped(row, parent, run, instance, pass_recorder.dispatch_delivery(passed),
                                          receipt, completion, state, hold, pane)
@@ -977,7 +978,7 @@ def _record_stopped_reply(row: staff.StaffRow, parent: staff.StaffRow, run: Path
 
 def _stopped_reply_wait(recovery: StoppedReplyRecovery, state: worker_panes.WorkerPane | worker_panes.WorkerNotObserved,
                         receipt: progress_history.StoppedPassReceipt,
-                        pane: worker.CloseCompletedPane | worker.ReuseCompletedPane,
+                        pane: worker.CloseCompletedPane | worker.ReuseCompletedPane | worker.KeepCompletedPane,
                         ownership: StoppedPassPane = StoppedPassPane.CURRENT,
                         ) -> worker.CompletionRecovery | StoppedReplyCanEnd:
     if recovery == StoppedReplyRecovery.WAITING_ON_REAP:

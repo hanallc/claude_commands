@@ -442,7 +442,7 @@ class GateRouteSuitesTests(GateSuitesFixture):
         self.assertEqual((status, result.returncode), (0, 0), result.output)
         self.assertIn("[]", result.output.splitlines())
 
-    def test_a_merge_gate_leaves_an_unused_reservation_to_its_caller(self) -> None:
+    def test_a_gate_leaves_an_unused_reservation_to_its_caller(self) -> None:
         argv = ["--repo", str(self.checkout), "--merge-branch", "integration", "--unit-branch", "unit-phase",
                 "--checkpoint", "checkpoint", "--previous-checkpoint", "previous", "--unit", "fixture",
                 "--phase", "phase-2", "--production", "quiet"]
@@ -786,7 +786,7 @@ class GateRouteSuitesTests(GateSuitesFixture):
                 local.assert_not_called()
         self.assertNotIn("falls back", self.output.getvalue())
 
-    def test_merge_gate_cli_reports_the_mac_linux_refusal(self) -> None:
+    def test_gate_cli_reports_the_mac_linux_refusal(self) -> None:
         _ = write_config_fixture(Path(self.environment["CONF_DIR"]) / "build_targets.conf", "enabled.mac-linux=on\n")
         assignment = self.gate_assignment("mac-linux")
         path = self.write_gate_assignment(assignment)
@@ -928,7 +928,7 @@ class GateRouteSuitesTests(GateSuitesFixture):
         self.assertIn("Gate placement blocked. the request left the queue", result.stderr)
         guest.assert_called_once()
 
-    def test_merge_gate_cli_reports_failed_mac_linux_jobs(self) -> None:
+    def test_gate_cli_reports_failed_mac_linux_jobs(self) -> None:
         _ = write_config_fixture(Path(self.environment["CONF_DIR"]) / "build_targets.conf", "enabled.mac-linux=on\n")
         assignment = self.gate_assignment("mac-linux")
         path = self.write_gate_assignment(assignment)
@@ -954,7 +954,7 @@ class GateRouteSuitesTests(GateSuitesFixture):
         local.assert_not_called()
 
     @gate_suites("lib")
-    def test_unassigned_merge_gate_cli_runs_all_modules_locally(self) -> None:
+    def test_unassigned_gate_cli_runs_all_modules_locally(self) -> None:
         self.commit_one_affected_module(LIB_FIRST)
         script = str(gate.__file__)
         with (mock.patch.dict(os.environ, {"BUILDLOG_PREPARED_COPY": str(self.checkout)}),
@@ -981,7 +981,7 @@ class GateRouteSuitesTests(GateSuitesFixture):
         self.cloud_route.assert_not_called()
 
     @gate_suites("lib")
-    def test_merge_gate_cli_reports_a_cloud_decline_without_running_modules(self) -> None:
+    def test_gate_cli_reports_a_cloud_decline_without_running_modules(self) -> None:
         script = str(gate.__file__)
         assignment = self.aws_assignment().assignment
         path = self.write_gate_assignment(assignment)

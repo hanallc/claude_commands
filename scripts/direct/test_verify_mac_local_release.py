@@ -7,6 +7,7 @@ from pathlib import Path
 import subprocess
 from scripts.lib.process_supervisor import launch
 from typing import final
+from unittest import mock
 from scripts.lib.fixture_test_support import set_up_fixture
 from scripts.direct.verify_mac_offload_test_support import VerifyMacOffloadFixture
 from scripts.lib.shell_test_support import shell_functions
@@ -82,6 +83,37 @@ printf 'owned child stopped; inherited job kept\\n'
                 self.assertFalse((Path(fixture.environment["BUILD_HOLD_DIR"]) / "hana").exists())
                 fixture.assert_no_pending_calls(cycle)
                 self.assertEqual(fixture.routing_record()["target"], "natedev")
+
+    def test_mac_provider_excludes_retry_when_gate_opens_during_hold_read(self) -> None:
+        from scripts.build_hold import build_hold
+        from scripts.build_queue import placement
+        from scripts.build_queue.admission_test_support import caller_admission
+        from scripts.build_queue.placement_test_support import placement_request
+
+        _ = self.routing_fixture()
+        self.placement_policy["TEST_PROVIDER_ROUTE_POLL_GATES"] = "1"
+        refusal = self.runner_state / "placement-refusal.json"
+        _ = refusal.write_text('{"attempt": 1, "reason": "busy"}')
+        gate = self.runner_state / "continue-sleep"
+        read_holds = build_hold.home_holds
+
+        def release_during_hold_read(directory: Path) -> build_hold.HomeHolds:
+            holds = read_holds(directory)
+            self.assertTrue(holds.in_force)
+            (directory / "hana").unlink()
+            _ = gate.write_text("continue\n")
+            return holds
+
+        admission = caller_admission(self, self.root, self.environment)
+        with admission.loop_turn():
+            request = placement_request(admission)
+            key = admission.server.host_evidence_key(request, request.constraints.candidates[0].destination)
+            admission.server.host_requests[key] = request
+            with mock.patch.object(build_hold, "home_holds", side_effect=release_during_hold_read):
+                evidence = admission.server.host_probe(key)
+
+        assert isinstance(evidence, placement.FreshHostEvidence), evidence
+        self.assertEqual(evidence.eligibility, placement.TemporaryExclusion("busy"))
 
 
 if __name__ == "__main__":

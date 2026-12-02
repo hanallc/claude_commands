@@ -45,7 +45,27 @@ if TYPE_CHECKING:
 VERIFY = Path(__file__).with_name("verify.sh")
 
 
-_REACHABLE_SSH_STUB = b'#!/bin/sh\nprintf "free_gib=1000\\nhost=test-mac\\nrc=0\\n"\n'
+_REACHABLE_SSH_STUB = b'''#!/bin/sh
+for command do :; done
+case "$command" in
+    *'mac_queue_run.py hold-offload-folder '*) exec "${0%/*}/fixed-folder-holder" "$command" ;;
+esac
+printf "free_gib=1000\\nhost=test-mac\\nrc=0\\n"
+'''
+
+FIXED_FOLDER_HOLDER = '''
+from pathlib import Path
+import shlex
+import sys
+from unittest.mock import patch
+
+from scripts.agents import remote
+from scripts.mac_test import mac_queue_worker
+
+_, _, _, machine, repository, unit, record = shlex.split(sys.argv[1])
+with patch.object(remote, "this_machine", return_value="mac"):
+    sys.exit(mac_queue_worker.hold_offload_folder(machine, repository, unit, Path(record)))
+'''
 
 
 def drop_released_mac_claim(reader: service.HostEvidenceReader, claim: placement.ProviderClaimReference) -> None:
@@ -1058,6 +1078,7 @@ class VerifyMacOffloadFixture(unittest.TestCase):
         if "fixture_seed" in type(self).__dict__:
             self.root = self.fixture_root
             self.addCleanup(shutil.rmtree, self.root)
+            self.addCleanup(self.remove_build_root)
             _ = shutil.copytree(self.fixture_seed, self.root, symlinks=True)
             self.fixture_paths()
             self.environment = self.fixture_environment.copy()
@@ -1067,7 +1088,9 @@ class VerifyMacOffloadFixture(unittest.TestCase):
             _ = self.environment.pop("PYTHONDONTWRITEBYTECODE", None)
         else:
             # Standalone consumers own their fixture through doCleanups().
-            self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+            # The case folder keeps its sibling build root inside the private folder, as the class fixture does.
+            self.root = Path(self.enterContext(tempfile.TemporaryDirectory())) / "case"
+            self.root.mkdir()
             self.build_fixture()
         self.addCleanup(self.assert_nothing_outlives)
         admission = caller_admission(self, self.root, self.environment)
@@ -1107,11 +1130,13 @@ class VerifyMacOffloadFixture(unittest.TestCase):
                     attempt = cast(int, recorded["attempt"])
                     gate = (f"continue-sleep-{attempt}" if self.placement_policy.get("TEST_STEP_ROUTING_SLEEP") == "1"
                             else "continue-sleep")
+                    # A test that releases the hold removes it before it writes the gate.
+                    gate_open = (self.runner_state / gate).exists()
                     directory = Path(self.environment["BUILD_HOLD_DIR"])
                     request = admission.server.host_requests[key]
                     lineage = build_targets.read_caller_lineage(admission.proc.path, request.owner.pid, request.owner.start_time)
                     holding = build_targets.hold_waited_on(build_hold.home_holds(directory), key.session, directory, lineage)
-                    allow_runner_refusal = ((self.runner_state / gate).exists()
+                    allow_runner_refusal = (gate_open
                         and not isinstance(holding, build_targets.NoBlockingHold)
                         and self.placement_policy.get("TEST_RUNNER_BUSY_REASON") != "blocked")
                 if self.placement_policy.get("TEST_FREE_NOW_ONCE"):
@@ -1198,6 +1223,14 @@ class VerifyMacOffloadFixture(unittest.TestCase):
         self.cargo_events_path = self.root / "cargo-events.jsonl"
         self.runner = self.root / "runner.py"
 
+    @property
+    def build_root(self) -> Path:
+        return self.root.with_name(f"{self.root.name}-build")
+
+    def remove_build_root(self) -> None:
+        if self.build_root.is_dir():
+            shutil.rmtree(self.build_root)
+
     def build_fixture(self) -> None:
         from scripts.copies.copies_test_support import copies_environment
         from scripts.lib.helper_tree_test_support import VERIFY_HELPERS, copy_helpers, verify_test_environment
@@ -1205,6 +1238,7 @@ class VerifyMacOffloadFixture(unittest.TestCase):
                                                       write_config_fixture, write_pressure_reading)
 
         self.fixture_paths()
+        self.addCleanup(self.remove_build_root)
         self.home.mkdir()
         claude = self.home / ".claude"
         scripts = claude / "scripts"
@@ -1229,6 +1263,7 @@ class VerifyMacOffloadFixture(unittest.TestCase):
             self.write_executable(self.bin_directory / name, blocker)
         write_unconfigured_berth(self.bin_directory)
         self.write_executable(self.bin_directory / "ssh", _REACHABLE_SSH_STUB.decode("utf-8"))
+        self.write_executable(self.bin_directory / "fixed-folder-holder", FIXED_FOLDER_HOLDER)
         reader = self.root / "lint-config.sh"
         _ = reader.write_text(
             "lint_config_enabled() { return 1; }\n"
@@ -1348,10 +1383,14 @@ class VerifyMacOffloadFixture(unittest.TestCase):
         configuration = Path(self.environment["CONF_DIR"])
         settings_source = Path(private["CONF_DIR"]) / "build_folders.conf"
         _ = shutil.copy2(settings_source.with_name("copies.conf"), configuration / "copies.conf")
-        settings_lines = [
-            line for line in settings_source.read_text(encoding="utf-8").splitlines()
-            if (key := line.partition("=")[0].strip()) != "patterns.tool" and not key.startswith("patterns.tool.")
-        ]
+        settings_lines: list[str] = []
+        for line in settings_source.read_text(encoding="utf-8").splitlines():
+            key = line.partition("=")[0].strip()
+            if key == "patterns.tool" or key.startswith("patterns.tool."):
+                continue
+            if key == "roots.build" or key.startswith("roots.build."):
+                line = f"{key}={self.build_root}"
+            settings_lines.append(line)
         settings_lines.append("patterns.tool={purpose}{suffix}")
         _ = (configuration / settings_source.name).write_text("\n".join(settings_lines) + "\n", encoding="utf-8")
         self.environment.update({key: value for key, value in private.items() if key not in ("HOME", "CONF_DIR")})

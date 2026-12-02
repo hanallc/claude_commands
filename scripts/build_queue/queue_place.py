@@ -23,6 +23,7 @@ import time
 from typing import BinaryIO, TypedDict, Unpack
 
 from scripts.lib import build_folders, atomic_file, cancellation, conf
+from scripts.lib.descendants import reap_exited_children
 from scripts.buildlog import store
 from scripts.build_queue import admission_records
 from scripts.build_queue import program_start as startup
@@ -439,8 +440,16 @@ class QueuePlace:
             return
         program = self.program
         process = program.process
+
+        def poll_program() -> int | None:
+            status = process.poll()
+            if status is not None and self.purpose == ProgramPurpose.RUNNER:
+                # Cargo's Popen has its status. The CI front owns the adopted children.
+                reap_exited_children()
+            return status
+
         try:
-            completed = process.poll()
+            completed = poll_program()
             config = self.configuration
             deadline = time.monotonic() + config.program_stop_seconds
             if isinstance(program.tracking, ScopedProgram):
@@ -455,12 +464,14 @@ class QueuePlace:
                                 os.kill(pid, number)
                         except ProcessLookupError:
                             pass
-                    _ = process.poll()
+                    _ = poll_program()
                     time.sleep(min(config.program_sample_seconds,
                                    max(0, deadline - time.monotonic())) if number == signal.SIGTERM
                                else config.program_sample_seconds)
                     members = program_members(program.tracking, self.sidecar)
             _ = process.wait()
+            if self.purpose == ProgramPurpose.RUNNER:
+                reap_exited_children()
             if completed is not None and not failed:
                 self.status = completed
             program.record.unlink(missing_ok=True)

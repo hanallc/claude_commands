@@ -307,7 +307,7 @@ cpu_started = None
 try:
     repo = root / 'repo'
     from scripts.production import gate as gate_runner
-    from scripts.lib import build_folders, cancellation
+    from scripts.lib import build_folders, cancellation, conf
     timings = {}
     if 'module_seconds' in links:
         get('module_seconds', root / 'module_seconds.json')
@@ -331,11 +331,17 @@ try:
     with log.open('w') as output, contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
         cpu_started = busy_cpu_seconds()
         result['gate_started_at'] = time.time()
+        settings_path = repo / 'config' / 'cloud_gate.conf'
+        settings = conf.read(settings_path)
+        # A size trial can use a checkout without cloud gate settings.
+        memory_stop_setting = (gate_runner.BoxModuleMemoryStop(settings.number('gate_box_module_memory_gib'))
+                               if links.get('production') or settings_path.exists()
+                               else gate_runner.NoBoxModuleMemoryStop.DISABLED)
+        machine = gate_runner.WholeMachine(timings, module_memory_stop=memory_stop_setting)
         if links.get('production'):
             # The gate stops before the box life ends, so a hung module gives a red result that names it.
             # The margin comes from the tested checkout, so the controller of an older main sends no new link.
-            from scripts.lib import conf
-            margin_s = conf.read(repo / 'config' / 'cloud_gate.conf').number('result_margin_s')
+            margin_s = settings.number('result_margin_s')
             life_s = max(0.0, float(links['expires']) - time.time() - margin_s)
             history_s = float(links.get('gate_time_limit_s', 0))
             recording = gate_request.get('record_used_reads') is True
@@ -344,7 +350,7 @@ try:
                 os.environ[RECORD_USED_READS] = '1'
             gate = gate_runner.run_suites(repo, gate_runner.box_type_dirs(gate_request.get('type_dirs', ()),
                                                                           gate_request.get('type_checker', '')),
-                                        full=gate_request.get('full', False), machine=gate_runner.WholeMachine(timings),
+                                        full=gate_request.get('full', False), machine=machine,
                                         suite_location=suite_location,
                                         time_limit=gate_runner.gate_record.GateTimeLimit(min(history_s, life_s) if history_s > 0 else life_s),
                                         module_time_limit_s=links['module_time_limit_s'],
@@ -355,7 +361,7 @@ try:
                 print(f"used reads: recorded for {sum('used_reads' in times for times in measured)} "
                       + f'of {len(measured)} modules', flush=True)
         else:
-            gate = gate_runner.run_suites(repo, full=True, machine=gate_runner.WholeMachine(timings),
+            gate = gate_runner.run_suites(repo, full=True, machine=machine,
                                         suite_location=suite_location,
                                         module_time_limit_s=links['module_time_limit_s'])
         if links.get('production'):
@@ -994,7 +1000,7 @@ def completion_selection(mode: str, *, split: bool) -> Literal["full", "affected
     """Classify a record from the assignment."""
     if split:
         return "subset"
-    return "affected" if SuiteMode.step(mode) == SuiteMode.TARGETED.value else "full"
+    return "affected" if mode == SuiteMode.TARGETED.value else "full"
 
 
 def completion_record(value: object, attempt: str, commit: str, tree: str, host: str,
@@ -1017,7 +1023,7 @@ def completion_record(value: object, attempt: str, commit: str, tree: str, host:
             'reason': 'time limit' if value.time_limit_report else 'cloud gate',
             'vcpus': os.cpu_count() or 1, 'status': int(not value.passed), 'max_jobs': os.cpu_count() or 1,
             'peak_mib': value.peak_memory_mib, 'cap_mib': 0, 'checkout': '/var/lib/gate-trial/repo',
-            'branch': 'HEAD', 'sha': commit, 'tree': tree, 'source': store.CLOUD_GATE_SOURCE, 'step': SuiteMode.step(mode),
+            'branch': 'HEAD', 'sha': commit, 'tree': tree, 'source': store.CLOUD_GATE_SOURCE, 'step': mode,
             'aborted': False, 'dirty': False, 'dirty_paths': [], 'dirty_path_count': 0,
             'suites': suites, 'modules': modules, 'slow_test_s': gate_record.slow_test_s(),
             'tests_run': sum(module['tests_run'] for module in modules)}

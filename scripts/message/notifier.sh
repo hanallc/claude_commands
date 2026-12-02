@@ -411,7 +411,7 @@ cmd_status_all() {
 
 cmd_health() {
   local name=$1 dir last=0 line previous='' latest=''
-  local result_pattern='\| exit ([0-9]+) \|' failure_label='last two sends exit'
+  local result_pattern='\| exit ([0-9]+) \|'
   typeset -A conf state
   valid_name "$name"
   if ! require_instance "$name" 2>/dev/null; then
@@ -437,7 +437,6 @@ cmd_health() {
   if [[ -n ${conf[RUN]:-} ]]; then
     # Older run logs omitted successes.
     result_pattern='^[^|]+ \| run result (exit [0-9]+|timeout)$'
-    failure_label='last two runs'
   fi
   if [[ -r $dir/fire.log ]]; then
     while IFS= read -r line; do
@@ -447,8 +446,13 @@ cmd_health() {
       fi
     done < "$dir/fire.log"
   fi
-  if [[ -n $previous && ${previous#exit } != 0 && ${latest#exit } != 0 ]]; then
-    print -r -- "failing: $failure_label $previous, $latest"
+  if [[ -n ${conf[RUN]:-} ]]; then
+    if [[ -n $latest && $latest != 'exit 0' ]]; then
+      print -r -- "failing: last run $latest"
+      return 1
+    fi
+  elif [[ -n $previous && $previous != 0 && $latest != 0 ]]; then
+    print -r -- "failing: last two sends exit $previous, $latest"
     return 1
   fi
   print -r -- ok

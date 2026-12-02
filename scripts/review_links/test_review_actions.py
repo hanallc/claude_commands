@@ -35,7 +35,9 @@ class WaitingActionTests(unittest.TestCase):
         row = change_review.pending(fixture.review_list)[0] | {change_review.ITEM: ''}
         key = f"page-owner/{row['#']}"
         item = the_list.add(keeper, 'Existing change', owner=owner, source='test',
-                            changes={'state': the_list.ItemState.NEEDS_ME})
+                            changes={'state': the_list.ItemState.WORKING,
+                                     'marks': frozenset({the_list.ItemMark.NEEDS_ME}),
+                                     'needs_me_sentence': 'Check the change.'})
         item = the_list.link(keeper, item.id, (key,), source='test')
         assignment = change_routing.ChangeAssignment(
             change_routing.StaffRoutedChange(owner, fixture.showrunner_id, 'page-owner'), fixture.production)

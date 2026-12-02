@@ -102,10 +102,11 @@ def unrecorded_quotes(path: Path, quotes: set[str]) -> set[str]:
 def list_words(path: Path, keeper: staff.StaffId) -> Iterator[NateWords]:
     item = the_list.load(keeper, path.stem)
     for event in item.log:
-        feedback = event.what
-        if (the_list.is_page_source(event.source) and isinstance(feedback, the_list.PageFeedback)
-                and feedback.action == "tell" and feedback.state == "sent"):
-            yield NateWords(feedback.words, event.time)
+        if isinstance(event, the_list.ImageAnswerChange):
+            yield NateWords(event.what, event.time)
+        elif (the_list.is_page_source(event.source) and isinstance(event.what, the_list.PageFeedback)
+                and event.what.action == "tell" and event.what.state == "sent"):
+            yield NateWords(event.what.words, event.time)
     for question in item.questions:
         answer = question.answer
         if answer is None:

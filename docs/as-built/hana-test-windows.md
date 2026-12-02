@@ -70,7 +70,8 @@ uses the shorter unlabelled limit.
 
 Tests inject process files, environment reads, SSH output and signals. They
 never signal a real process or SSH to the Mac. Installation of the `hana-instances`
-wrapper and the scheduled sweep belongs to the director after checkpoint.
+wrapper belongs to the director after checkpoint. No timer runs the sweep: nate
+retired the request for a scheduled sweep on Dec 1, 2026 (List 1082).
 
 Capture limits come from `config/hana_shot.conf` through the same reader.
 The `window_frames` key sets the frame count after a window change.

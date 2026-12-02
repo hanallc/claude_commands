@@ -64,7 +64,6 @@ from scripts.build_queue.admission_records import (
     BetweenStepsSlot,
     CallerRun,
     CapNotRecorded,
-    CapUnavailable,
     CappedAtBudget,
     CompilerJob,
     CompilerServiceMemory,
@@ -676,12 +675,8 @@ def memory_room(host: HostMemory | ReadingUnavailable, runs: Sequence[RunMemory]
                   for run in runs)
     used = sum(run.use.bytes for run in runs if isinstance(run.use, AnonymousRunUse))
     kept = sum(run.bytes for run in holds)
-    unavailable = tuple(run for run in runs if isinstance(run.use, RunUseUnavailable))
-    # Reserve RAM for the measured swap-in burst while MemAvailable tracks current use.
-    cap: int | CapUnavailable = (CapUnavailable(unavailable) if unavailable
-                                 else max(0, used + ci_use + host.available - safety - agent_swap_demand))
     return MemoryRoom(host.available, safety, used, kept,
-                      host.available - safety - kept - agent_swap_demand, cap, holds, total=host.total,
+                      host.available - safety - kept - agent_swap_demand, holds, total=host.total,
                       ci_use=ci_use, agent_swap_demand=agent_swap_demand, returning_swap=returning_swap)
 
 
@@ -2172,7 +2167,8 @@ def inputs_room(inputs: QueueInputs, policy: AdmissionPolicy) -> MemoryRoom | Re
 
 def head_policy(inputs: QueueInputs, now: float, policy: AdmissionPolicy, next_start: NextStartAt) -> HeadPolicy:
     ordered = ranked_queue_waiters(inputs)
-    candidate = first_queued_waiter((row for _, row in ordered), inputs.pending_remote_starts)
+    candidate = first_queued_waiter((row for _, row in ordered if records.waiter_owner(row) not in inputs.stopped_clients),
+                                    inputs.pending_remote_starts)
     queued_head: QueuedHead | NoQueuedHead = QueuedHead(candidate.waiter) if isinstance(candidate, QueuedWaiter) else NoQueuedHead()
     safety = policy.safety_bytes
     returned_claims: set[str] = set()
@@ -2397,6 +2393,9 @@ def admission_walk(inputs: QueueInputs, ordered: list[tuple[Path, RankedWaiter]]
             if held_by_run_limit:
                 run_limit_waiters[owner] = repository
                 _ = first_held_by_run_limit.setdefault(repository, row)
+            elif owner in inputs.stopped_clients and not folder_busy:
+                # A row whose queue client stopped keeps its place, but the rows behind it may start (List 1188).
+                pass
             else:
                 memory_head_seen |= local
                 if isinstance(first_held, NoWaiter):

@@ -19,6 +19,7 @@ import subprocess
 import sys
 
 from scripts.lib import conf
+from scripts.whoami import github_unlock
 
 PAGE_PATH = "/console/tune"
 DECIMAL_VALUE = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)")
@@ -67,7 +68,10 @@ class TunableSetting:
         return number
 
 
-SETTINGS: dict[tuple[str, str], TunableSetting] = {}
+SETTINGS_PAGE = "settings"
+SETTINGS: dict[tuple[str, str], TunableSetting] = {
+    (SETTINGS_PAGE, github_unlock.UNLOCK_DAYS_KEY): TunableSetting("accounts", "Settings", Decimal(1), Decimal(90), Decimal(1)),
+}
 
 
 @dataclass(frozen=True)

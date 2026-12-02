@@ -36,7 +36,7 @@ from scripts.herdr import herdr  # noqa: E402
 from scripts.agents import pane_record, detached_run_process  # noqa: E402
 from scripts.lib.process_failure import failure_detail  # noqa: E402
 from scripts.lib.atomic_file import write_bytes_atomic, write_text_atomic
-from scripts.lib import build_folders, conf, copy_record, git_files, limit_stops, unit_runs  # noqa: E402
+from scripts.lib import build_folders, conf, copy_record, git_files, limit_stops, process_start, unit_runs  # noqa: E402
 from scripts.lib.file_lock import LockResult, exclusive
 from scripts.agents import worker_lifecycle  # noqa: E402
 from scripts.production import staff  # noqa: E402
@@ -515,6 +515,21 @@ def _finish_rename_push(record: staff.StaffSnapshot, row: staff.StaffRow,
         raise RenameRefused(f"branch {pending.branch}: push is unfinished: {detail}") from error
 
 
+def _report_stopped_members(members: Iterable[staff.StaffRow], live: set[staff.StaffId]) -> None:
+    """Report members that were not running before the move; the move starts and stops none."""
+    idle = 0
+    for member in members:
+        if member.id in live:
+            continue
+        if member.kind == "worker":
+            idle += 1
+        else:
+            print(f"info: {member.name}: was already stopped; agents restart --only {member.id}")
+    if idle:
+        noun = "worker" if idle == 1 else "workers"
+        print(f"info: {idle} idle {noun} not running; a dispatch resumes them")
+
+
 def _check_move_deadline() -> None:
     """Start no operation after the shared deadline."""
     if time.monotonic() >= worker_lifecycle.effective_deadline():
@@ -874,6 +889,8 @@ def running_work(row: staff.StaffRow, record: staff.StaffSnapshot, folder: Path,
 
     workers = record.find(kind="worker", parent=row.id)
     names: list[str] = []
+    released_launchers: set[int] = set()
+    processes = tuple(processes)
     members = {row.id, *(member.id for member in workers)}
     canonical = folder.resolve()
     spellings = [str(canonical)]
@@ -901,9 +918,17 @@ def running_work(row: staff.StaffRow, record: staff.StaffSnapshot, folder: Path,
                 and (path.parent.parent.resolve() in runs.unit_run_folders
                      or isinstance(member, str) and member in members or command_inside or cwd_inside)
                 and detached_run_process.supervises(pid, path)):
+            if fields.get("copies_source_released") is True:
+                released_launchers.add(pid)
+                command_pid = fields.get("command_pid")
+                if isinstance(command_pid, int) and command_pid in processes:
+                    started = process_start.process_start(command_pid)
+                    if isinstance(started, process_start.Started) and started.start == fields.get("command_started"):
+                        released_launchers.add(command_pid)
+                continue
             label = str(fields.get("label") or path.stem)
             names.append(" ".join(label.splitlines()))
-    names.extend(f"process {pid}" for pid in processes)
+    names.extend(f"process {pid}" for pid in processes if pid not in released_launchers)
     return tuple(names)
 
 
@@ -911,6 +936,21 @@ def worktree_busy(row: staff.StaffRow, record: staff.StaffSnapshot, folder: Path
     """Require live process evidence before a rename defers its move."""
     processes = move_processes_inside(row, folder, preserved_workers=record.find(kind="worker", parent=row.id))
     return bool(running_work(row, record, folder, folder_move_runs(row, record), processes))
+
+
+def hold_snapshot_inputs(paths: Iterable[Path], locks: ExitStack) -> bool:
+    """Keep new source snapshots out of the checkouts during a rename."""
+    held: set[Path] = set()
+    for path in paths:
+        if path.is_symlink() or not os.path.lexists(path / ".git"):
+            continue
+        git_dir = checkout_folders(path).git_dir
+        if git_dir in held:
+            continue
+        if not locks.enter_context(build_folders.checkout_snapshot_lock(git_dir, moving=True)):
+            return False
+        held.add(git_dir)
+    return True
 
 
 class AllocationLockScope(Enum):
@@ -960,7 +1000,10 @@ def move_idle_folder(
             scope = move_locks if isinstance(allocation_locks, AllocationLockScope) else allocation_locks
             _ = scope.enter_context(transaction.hold_copy_allocations())
         use_paths = (source.parent, destination.parent) if rename_unit else (folder,)
-        if any(worktree_busy(row, record, path) for path in use_paths):
+        inputs = (tuple(child for path in use_paths if path.is_dir() for child in path.iterdir())
+                  if rename_unit else use_paths)
+        if (not hold_snapshot_inputs(inputs, move_locks)
+                or any(worktree_busy(row, record, path) for path in use_paths)):
             print(f"{row.name}: folder and branch kept while work runs in the worktree; rerun rename when idle")
             return False
         if not isinstance(transaction, NoUnitFolderRename):
@@ -1007,9 +1050,7 @@ def move_idle_folder(
         live_members = cast(Callable[[Iterable[staff.StaffRow], staff.StaffSnapshot], list[staff.StaffRow]], restart.live_members)
         members = [row, *record.find(kind="worker", parent=row.id)]
         live = {member.id for member in live_members(members, record)}
-        for member in members:
-            if member.id not in live:
-                print(f"info: {member.name}: stopped; agents restart --only {member.id}")
+        _report_stopped_members(members, live)
         changed = rename_unit
         push_finished = False
         apply_move = (prepare_checkout_move(source, folder, destination, managed)
@@ -1400,9 +1441,7 @@ def _move_folder(unit: staff.StaffId, destination: Path, *, branch: str | KeepBr
         if workers := [member.name for member in members if member.kind == "worker" and member.id in live]:
             print(f"{row.name}: folder move deferred while {', '.join(workers)} runs; rerun when idle")
             return False
-        for member in members:
-            if member.id not in live:
-                print(f"info: {member.name}: stopped; agents restart --only {member.id}")
+        _report_stopped_members(members, live)
         if move_complete:
             if isinstance(branch, str):
                 _sync_and_push_moved_branch(folder, branch)

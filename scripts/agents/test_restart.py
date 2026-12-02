@@ -41,7 +41,7 @@ from unittest.mock import Mock, call, patch
 from scripts.agents import inventory
 from scripts.herdr import herdr, pane_launch, turn_end, worker_panes
 from scripts.message import sessions, session_records
-from scripts.agents import restart, shutdown
+from scripts.agents import code_mode, restart, shutdown
 from scripts.agents.unit_staff_test_support import unit_host
 from scripts.production import fake_unit_host, session_staff, staff, worker, worker_admission
 from scripts.production import test_holds, test_worker
@@ -3542,14 +3542,15 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
                     else:
                         role.assert_called_once_with("workers")
 
-    def test_start_row_with_a_saved_entry_uses_the_role_account(self) -> None:
+    def test_start_row_with_a_saved_entry_uses_the_role_account_model_and_effort(self) -> None:
         self.running.clear()
         row = self.rows[0]
         source, target = self.root / ".claude3", self.root / ".claude2"
         environment = claude_catalog_environment(source, {"fable": "claude-fable-source-fixture"})
         _ = claude_catalog_environment(target, {"fable": "claude-fable-selected-fixture"})
-        for saved_model, expected in (("", ""), ("fable", "claude-fable-selected-fixture"),
-                                      ("claude-fable-saved-fixture", "claude-fable-saved-fixture")):
+        _ = write_registry(Path(os.environ["CONF_DIR"]) / "models.conf",
+                           {"production.claude": {"director": "fable:max"}}, update=True)
+        for saved_model in ("", "sonnet", "claude-fable-saved-fixture"):
             arguments = ["claude", "--resume", str(row.current_session)]
             if saved_model:
                 arguments.extend(("--model", saved_model, "--effort", "high"))
@@ -3568,10 +3569,10 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
                   patch.object(herdr, "start_agent", return_value=herdr.PromptSubmissionNotRequired()) as launch):
                 self.assertEqual(restart.start_row(row, staff.StaffSnapshot(self.rows), herdr.Herdr("agents")), "w1:p0")
             self.assertEqual(prepare.call_args.args[2]["CLAUDE_CONFIG_DIR"], str(target))
-            if saved_model:
-                resumed = cast(list[str], launch.call_args.args[3])
-                self.assertEqual(resumed[resumed.index("--model") + 1], expected)
-                self.assertEqual(entry["model"], saved_model)
+            resumed = cast(list[str], launch.call_args.args[3])
+            self.assertEqual(resumed[resumed.index("--model") + 1], "claude-fable-selected-fixture")
+            self.assertEqual(resumed[resumed.index("--effort") + 1], "max")
+            self.assertEqual(entry["model"], saved_model)
 
     def test_start_row_uses_the_producer_account_unless_the_target_is_explicit(self) -> None:
         self.running.clear()
@@ -5380,22 +5381,49 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
         self.assertIn("unit-0: down: unit-0: the staff worktree is unavailable", output.getvalue().splitlines())
         self.assertEqual(shutdown_record.read(), [str(self.rows[0].id)])
 
-    def test_restart_leaves_a_code_mode_unit_alone(self) -> None:
+    def test_restart_resumes_a_code_mode_unit_in_code_mode(self) -> None:
         self.rows = (replace(self.rows[0], code_mode=staff.CodeMode()), *self.rows[1:])
         record = staff.StaffSnapshot(self.rows)
-        self.running.clear()
         marked = self.rows[0]
+        home = self.root / ".claude2"
+        entry = pane_record.launch("w1:p0", str(marked.current_session), str(self.root),
+            {"CLAUDE_CONFIG_DIR": str(home)}, ["claude", "-n", marked.name, "--remote-control", marked.name])
+        publication = pane_launch.LaunchPublication(pane_record.record_path("agents"), entry)
+
+        def saved(identity: str, **_options: object) -> pane_launch.LaunchPublication | None:
+            return publication if identity == marked.current_session else None
+
+        def launch(name: str, destination: herdr.NewTab | herdr.SplitPane | herdr.ExistingPane,
+                   prepared: herdr.PreparedAgentEnvironment, kind: str, arguments: list[str],
+                   opening: herdr.OpeningPrompt | herdr.NoOpeningPrompt, timeout: int, *, agent: str,
+                   reported_unknown: str, codex: herdr.CodexConversations | herdr.CodexLaunchRead,
+                   client: herdr.Herdr | herdr.LaunchClientSource) -> herdr.AgentLaunched:
+            if agent != marked.name:
+                return self.launch(name, destination, prepared, kind, arguments, opening, timeout,
+                                   agent=agent, reported_unknown=reported_unknown, codex=codex, client=client)
+            self.assertEqual(kind, "claude")
+            self.assertEqual(arguments[:4], ["--resume", marked.current_session, "-n", marked.name])
+            self.assertNotIn("--remote-control", arguments)
+            self.assertEqual(prepared.env[code_mode.CODE_MODE_ENV], "1")
+            settings = cast(dict[str, object], json.loads((home / ".claude.json").read_text()))
+            self.assertTrue(all(settings.get(key) is True for key in code_mode.START_SCREEN_KEYS))
+            self.launches.append((agent, destination))
+            self.running.add(marked.current_session)
+            return herdr.AgentLaunched("w1:p0", herdr.PromptSubmissionNotRequired())
+
         for only in ((), (str(marked.id),)):
             with self.subTest(only=only):
+                self.running.clear()
                 self.launches.clear()
                 shutdown_record.save([str(row.id) for row in self.rows])
                 with (patch.object(staff, "initial_snapshot", return_value=record),
+                      patch.object(pane_record, "publication_for_session", side_effect=saved),
+                      patch.object(herdr, "launch_prepared_agent", side_effect=launch),
                       redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors):
                     self.assertEqual(restart.restart(only=only), 0)
                 self.assertCountEqual([name for name, _ in self.launches],
-                                      [row.name for row in self.rows[1:]] if not only else [])
-                self.assertEqual(errors.getvalue(), f"{marked.name}: restart anomaly: {restart.CODE_MODE_REASON}; "
-                                 + "removed from the restart record\n")
+                                      [row.name for row in self.rows] if not only else [marked.name])
+                self.assertEqual(errors.getvalue(), "")
                 self.assertNotIn(str(marked.id), shutdown_record.read())
 
     def test_socketless_running_sessions_restart_or_print_and_unassigned_sessions_print_once(self) -> None:

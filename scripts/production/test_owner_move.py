@@ -152,15 +152,17 @@ class OwnerMoveTests(unittest.TestCase):
             _ = owner_move.write(MORTY.id, self.folder, MEMBERS, backup)
         self.assertEqual(str(refused.exception), f"The write changed no record.\n{backup} exists. Name a new backup file.")
         # A state that changed after the write stays; only the owner of that row goes back.
-        _ = the_list.update(MORTY.id, first.id, {"state": the_list.ItemState.NEEDS_ME, "needs_me_sentence": "Say go."},
+        _ = the_list.update(MORTY.id, first.id, {"state": the_list.ItemState.WORKING, "marks": frozenset({the_list.ItemMark.NEEDS_ME}),
+                             "needs_me_sentence": "Say go."},
                             source="morty")
         self.assertEqual(owner_move.restore(backup),
                          "2 rows read, 2 owners put back, 1 states put back, 2 queues put back, 1 states kept\n"
-                         + f"{first.id}: New at the backup, Needs me now: state kept\n")
+                         + f"{first.id}: New at the backup, Working now: state kept\n")
         restored = {item.id: the_list.load(MORTY.id, item.id) for item in (first, working)}
-        self.assertEqual({identity: (item.owner, item.state, item.work_group) for identity, item in restored.items()}, {
-            first.id: (RUNNER.id, the_list.ItemState.NEEDS_ME, ""),
-            working.id: (RUNNER.id, the_list.ItemState.WORKING, "tip-a")})
+        self.assertEqual({identity: (item.owner, item.state, item.work_group, item.marks)
+                          for identity, item in restored.items()}, {
+            first.id: (RUNNER.id, the_list.ItemState.WORKING, "", {the_list.ItemMark.NEEDS_ME}),
+            working.id: (RUNNER.id, the_list.ItemState.WORKING, "tip-a", set())})
         self.assertEqual((queue_order.read(OWNER.id), queue_order.read(RUNNER.id)), ((earlier.id,), ()))
 
 

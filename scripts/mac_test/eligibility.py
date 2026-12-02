@@ -54,9 +54,6 @@ NonBusyMacDeclineReason = Literal[
 ]
 
 
-LegacyMirrorName = NewType("LegacyMirrorName", str)
-
-
 RepositoryPolicyName = NewType("RepositoryPolicyName", str)
 
 
@@ -68,12 +65,8 @@ class KnownRepository:
     key: str = ""
 
     @property
-    def legacy_mirror_name(self) -> LegacyMirrorName:
-        return LegacyMirrorName(self.name)
-
-    @property
     def policy_name(self) -> RepositoryPolicyName:
-        if self.key and not self.key.startswith("git-root:"):
+        if self.key and not self.key.startswith(("git-root:", "git-dir:")):
             return RepositoryPolicyName(self.key.rsplit("/", 1)[-1])
         return RepositoryPolicyName(self.name)
 
@@ -508,19 +501,26 @@ def has_linux_only(repo_root: Path, package: str, excluded: set[str]) -> bool:
     return workspace_has_linux_only(repo_root, excluded)
 
 
-def linux_only_policy(config: OffloadConfig | conf.ConfigRead, repository: KnownRepository, repo_root: Path,
-                      package: str, kind: str) -> KnownRepository | IneligibleMacStep:
-    """Apply the repository's linux_only setting; an unset or unreadable setting refuses the step."""
+def linux_only_packages(config: OffloadConfig | conf.ConfigRead,
+                        repository: KnownRepository) -> set[str] | IneligibleMacStep:
+    """Read the packages named in the repository's linux_only setting."""
     key = f"linux_only.{repository.name}"
     missing = IneligibleMacStep("repo")
     values = (config.values.get(key, missing) if isinstance(config, OffloadConfig)
               else config.value(key, str, default=missing, allow_blank=True))
-    if isinstance(values, IneligibleMacStep):
-        return values
+    return values if isinstance(values, IneligibleMacStep) else comma_values(values)
+
+
+def linux_only_policy(config: OffloadConfig | conf.ConfigRead, repository: KnownRepository, repo_root: Path,
+                      package: str, kind: str) -> KnownRepository | IneligibleMacStep:
+    """Apply the repository's linux_only setting."""
+    excluded = linux_only_packages(config, repository)
+    if isinstance(excluded, IneligibleMacStep):
+        return excluded
     if not linux_only_applies(kind):
         return repository
     try:
-        if has_linux_only(repo_root, package, comma_values(values)):
+        if has_linux_only(repo_root, package, excluded):
             return IneligibleMacStep("linux_only")
     except (OSError, UnicodeError, ValueError):
         return IneligibleMacStep("repo")

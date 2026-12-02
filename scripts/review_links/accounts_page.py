@@ -404,7 +404,7 @@ MoveTarget = tuple[str, str, str, accounts.BoardTone, str, accounts.BoardTone, s
 
 def _reset_text(at: datetime, zone: tzinfo) -> str:
     """Show a weekly reset time in the user zone, as the move dialog and the Next cell show it."""
-    return at.astimezone(zone).strftime(next_moves.RESET_TIME_FORMAT)
+    return next_moves.reset_minute(at).astimezone(zone).strftime(next_moves.RESET_TIME_FORMAT)
 
 
 def _next_cell(row: accounts.BoardRow, move: NextMove,
@@ -762,11 +762,54 @@ def _claude_empty_forecast(row: accounts.StatusRow, weekly: run_out.RunOut, titl
     return ClaudeEmptyForecast(weekly, " ".join(filter(None, (title, continuation))))
 
 
+def _shown_weekly_left(row: accounts.StatusRow, current: run_out.Reading | run_out.WeeklyReadingUnavailable,
+                       reset: datetime | NoResetKnown, points_per_hour: float | None,
+                       readings: Sequence[run_out.Reading], now: datetime) -> float | None:
+    """Give the weekly percent left to show, estimated between whole readings when a rate is known."""
+    if not isinstance(row.weekly_left_percent, (int, float)):
+        return None
+    if points_per_hour is None or not run_out.is_current_weekly_reading(current, now, reset):
+        return float(row.weekly_left_percent)
+    return run_out.estimated_weekly_left(readings, current, points_per_hour, now)
+
+
+def _shown_fable_left(row: accounts.StatusRow, measured_left: float, inputs: accounts.AccountUsageRateInputs) -> int | float:
+    measured = round(measured_left)
+    observation = row.fable_observation_time
+    if not isinstance(observation, accounts.FableObservationTime) or not isinstance(observation.reset, datetime):
+        return measured
+    reset = observation.reset
+    current = run_out.Reading(observation.at, 100 - measured_left)
+    if not run_out.is_current_weekly_reading(current, inputs.now, reset):
+        return measured
+    history = [entry.reading for entry in inputs.history.fable.get(row.label, [])
+               if entry.reset == reset and entry.reading.at >= reset - run_out.WEEK]
+    rate = run_out.observed_quota_rate(history, current, inputs.now, lookback=inputs.lookback,
+                                      last_rise_reach=inputs.last_rise_reach)
+    if isinstance(rate, run_out.NoUsageRate):
+        return measured
+    estimated = run_out.estimated_weekly_left(history, current, rate.points_per_hour, inputs.now)
+    return round(estimated, 1)
+
+
+def _left_spans(spans: list[accounts.BoardSpan], weekly_left: float | None) -> list[accounts.BoardSpan]:
+    """Show the weekly percent left with one decimal place."""
+    if weekly_left is None:
+        return spans
+    first: accounts.BoardSpan = {**spans[0], "text": f"{weekly_left:.1f}%"}
+    return [first, *spans[1:]]
+
+
+FABLE_DIM_LEFT_KEY = "accounts_fable_dim_left_percent"
+FABLE_DIM_TITLE = "Dimmed: this account has {limit}% or less left."
+
+
 def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, list[accounts.BoardRow]],
                     labels: dict[str, accounts.BoardSpan], alerts: Mapping[str, QuotaAlert],
                     colors: Mapping[str, str],
                     role_arrivals: Sequence[run_out.RoleArrival]) -> str:
     settings = conf.read("accounts")
+    fable_dim_left = conf.read("review_links").whole(FABLE_DIM_LEFT_KEY)
     now = reading.checked_at
     rate_inputs = accounts.read_account_usage_rate_inputs(reading.rows, now, account_config=settings,
                                                          role_arrivals=role_arrivals)
@@ -784,16 +827,16 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
     for label, lines in rows_by_account.items():
         row, cells = facts[label], lines[0]["cells"]
         dot = "Current reading" if cells["dot"][0]["tone"] == "success" else "Reading unavailable or stale"
-        left_spans = cells["left"]
-        left_tone = left_spans[0]["tone"]
-        left = _spans(left_spans)
-        if alert := alerts.get(label):
-            left = _quota_button(label, alert) + left
+        left_tone = cells["left"][0]["tone"]
         fable = row.fable_left_percent if row.tool == "claude" and isinstance(row.fable_left_percent, (int, float)) else None
+        shown_fable = _shown_fable_left(row, fable, rate_inputs) if fable is not None else None
+        fable_left = f"{shown_fable}%" if shown_fable is not None else "—"
         fable_text = "" if row.tool == "codex" else DASH
         if fable is not None:
             fable_tone = "success" if fable > 0 else "error" if fable == 0 else "default"
-            fable_text = f'<span class="{fable_tone}">{round(fable)}%</span>'
+            dim = (isinstance(row.weekly_left_percent, (int, float)) and row.weekly_left_percent <= fable_dim_left)
+            fable_text = (f'<span class="{fable_tone} fable-dim" title="{FABLE_DIM_TITLE.format(limit=fable_dim_left)}">'
+                          if dim else f'<span class="{fable_tone}">') + f'{fable_left}</span>'
         reset_count = row.limit_reset_count if row.tool == "codex" and isinstance(row.limit_reset_count, int) else None
         reset_count_text = (
             '<span class="next-muted" title="Claude does not give this count to our tools.">—</span>'
@@ -824,6 +867,12 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
             empty, empty_title = claude_empty.empty, claude_empty.title
         empty_text = _empty_cell(empty, reading.zone, now, tone=left_tone, title=empty_title)
         rate_text = f"{rate:.1f}{rate_unit}" if rate is not None else _forecast_dash("No usage rate is available.")
+        weekly_left = _shown_weekly_left(row, current, reset, rate if rate_unit == "%" else None,
+                                         rate_inputs.history.weekly.get(label, []), now)
+        left_spans = _left_spans(cells["left"], weekly_left)
+        left = _spans(left_spans)
+        if alert := alerts.get(label):
+            left = _quota_button(label, alert) + left
         rate_title = _usage_rate_title(forecast, reading.zone)
         credit_sort = row.credits
         credit_use = row.use_credits
@@ -845,8 +894,8 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
             credits = _spans(cells["credits"])
         account_values: SortValues = {
             "account": label.casefold(),
-            "left": row.weekly_left_percent if isinstance(row.weekly_left_percent, (int, float)) else None,
-            "Fable left": fable, "used / hour": rate,
+            "left": weekly_left,
+            "Fable left": shown_fable, "used / hour": rate,
             "empty at": empty.at.timestamp() if isinstance(empty, run_out.RunOutAt) else None,
             "resets": reset.timestamp() if isinstance(reset, datetime) else None, "reset count": reset_count,
             "credits": float("inf") if credit_sort == "unlimited" else
@@ -858,7 +907,7 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
             weekly_reset = row.resets_at if isinstance(row.resets_at, datetime) and row.resets_at > now else None
             targets.append((label, "".join(span["text"] for span in left_spans),
                             color.css if isinstance(color, accounts.AccountColor) else "", left_tone,
-                            f"{round(fable)}%" if fable is not None else "—",
+                            fable_left,
                             accounts.weekly_left_tone(fable) if fable is not None else "default",
                             weekly_reset.isoformat() if weekly_reset else "",
                             _reset_text(weekly_reset, reading.zone) if weekly_reset else ""))
@@ -1763,6 +1812,7 @@ h2{margin:16px 0 4px}
 .mv-current+.mv-current,.mv-units{margin-top:10px;padding-top:10px;border-top:1px solid var(--line)}
 .mv-fault button,[data-read-logins]{margin-left:8px;border:0;border-radius:7px;padding:3px 12px;background:var(--filter-selected-bg);
 color:var(--filter-selected-ink);font:inherit;font-weight:600;cursor:pointer}
+.fable-dim{opacity:.4}
 .mv-fault button:disabled,[data-read-logins]:disabled{opacity:.5;cursor:default}
 .mv-card summary{width:fit-content;margin-left:-6px;padding:2px 6px;border-radius:4px;font-weight:700;cursor:pointer}
 .mv-card :focus-visible{outline:2px solid var(--accent);outline-offset:2px}

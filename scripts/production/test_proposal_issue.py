@@ -399,6 +399,26 @@ class ProposalIssueTests(unittest.TestCase):
             saved_body = destination.read_text().split("\n---\n", 1)[1]
             self.assertEqual(reviewed, "## new proposal\n\n" + saved_body)
             self.assertEqual(draft.read_text(), initial)
+            fields = frontmatter(destination)
+            self.assertEqual(fields["proposed_by"], [fixture_runtime_id("build-report")])
+            self.assertEqual(fields["production_id"], [fixture_runtime_id("hana")])
+
+    def test_number_refuses_a_draft_without_one_proposer(self) -> None:
+        draft = self.root / "draft.md"
+        destination = self.root / "new proposal.md"
+        members = staff.snapshot()
+        member = next(row for row in members.rows if row.name == "build-report")
+        duplicate_id = staff.StaffId(fixture_runtime_id("other-build-report"))
+        duplicate = replace(member, id=duplicate_id, current_session=duplicate_id)
+        with mock.patch.object(staff, "snapshot", return_value=replace(members, rows=(*members.rows, duplicate))):
+            for reference in ("", "absent", member.name):
+                with self.subTest(reference=reference):
+                    _ = draft.write_text(VAULT_ISSUE.replace('proposed_by: "build-report"', f'proposed_by: "{reference}"'))
+                    code, _, errors = self.run_cli("number", "--draft-file", str(draft), str(destination))
+                    self.assertEqual(code, 2)
+                    self.assertIn("proposed_by must identify one staff member", errors)
+                    self.assertFalse(destination.exists())
+        self.assertFalse((record_store.state_root() / "record-ids/proposal.water").exists())
 
     def test_native_proposal_reply_uses_the_named_state(self) -> None:
         today = date(2026, 11, 25)

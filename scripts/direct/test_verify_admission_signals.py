@@ -40,8 +40,7 @@ class VerifyAdmissionSignalsTests(VerifyDocFixture):
             grant = only_admitted(admission.server.handle_request(outer))
         self.environment["BUILDLOG_RESERVED_STEP"] = (
             f"{grant.reservation}\t{outer.owner.pid}\t{admission.state_dir.resolve()}")
-        result = subprocess.run(["bash", str(VERIFY), "doc"], cwd=self.repo,
-                                env=self.environment, capture_output=True, text=True, timeout=10)
+        result = self.verify()
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
         self.assertIn(f"{grant.reservation} (pid {outer.owner.pid})", result.stderr)
         self.assertNotIn("waiting for", result.stdout + result.stderr)

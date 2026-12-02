@@ -23,6 +23,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, cast
 
+from scripts.alerts import switch
 from scripts.buildlog import store
 from scripts.lib.display_text import display_field
 
@@ -263,6 +264,15 @@ def notify_showrunner(text: str, *, identity: OutageMessage | RepairMessage = RE
     return False
 
 
+# The Mac idle row on the Alerts page (scripts/alerts/registry.py).
+MAC_IDLE_ALERT = 3
+
+
+def notify_repair(call: VerifyCall, cause: str) -> bool:
+    """Send builds the repair message of one waiting call. A switched-off alert counts as sent."""
+    return not switch.allowed(MAC_IDLE_ALERT) or notify_showrunner(repair_message(call, cause))
+
+
 def repair_message(call: VerifyCall, cause: str) -> str:
     return (f"Mac idle watch: {cause}\nRepo {call.repo}; call {call.call_id}; "
             + f"verify.sh {call.kind} {call.package}, pid {call.pid}. The Mac has no claim for at least "
@@ -372,6 +382,8 @@ def notify_outage(paths: MacIdlePaths, saved: mac_idle_alert.SavedAlert, now: fl
                   admission: AdmissionWaiters | AdmissionQueryFailed) -> bool:
     from scripts.lib.user_zone import user_zone
 
+    if not switch.allowed(MAC_IDLE_ALERT):
+        return True
     line = mac_idle_alert.alert_line(paths.state / "alert.json", now, user_zone())
     waiters = admission.waiters if isinstance(admission, AdmissionWaiters) else []
     text = (line or "") + "".join(
@@ -382,10 +394,12 @@ def notify_outage(paths: MacIdlePaths, saved: mac_idle_alert.SavedAlert, now: fl
 
 
 def push_outage(saved: mac_idle_alert.SavedAlert, now: float) -> bool:
-    """Send the unreachable phone push. The machine watch decides when it goes."""
+    """Send the unreachable phone push. The machine watch decides when it goes. A switched-off alert counts as sent."""
     from scripts.notify import push_texts
     from scripts.notify.push_catalog import waiting_tests
 
+    if not switch.allowed(MAC_IDLE_ALERT):
+        return True
     rendered = push_texts.render("mac_idle.unreachable",
         minutes=str(int((now - saved["since"]) // 60)), tests=waiting_tests(saved["waiting"]))
     since = str(int(saved["since"]))
@@ -556,13 +570,13 @@ def watch_once(paths: MacIdlePaths, now: float) -> None:
                             for row in waiters) for child in children)
             cause, action = ("missing_leave_hook", "recorded") if no_hook else ("idle_with_waiter", "message_showrunner")
             if cases.get(cause) == "message_pending":
-                if notify_showrunner(repair_message(call, cause)):
+                if notify_repair(call, cause):
                     cases[cause] = "message_showrunner"
                     write_record(case_file, cases)
                 continue
             if cause in cases:
                 continue
-            if action == "message_showrunner" and not notify_showrunner(repair_message(call, cause)):
+            if action == "message_showrunner" and not notify_repair(call, cause):
                 action = "message_pending"
             record_case(call, cause, action, wait, now)
             cases[cause] = action

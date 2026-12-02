@@ -1,7 +1,8 @@
-"""Verify goal cards through the Claude and Codex prompt hooks."""
+"""Verify goal cards and auto silence activity through the Claude and Codex prompt hooks."""
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from collections.abc import Callable
@@ -21,6 +22,11 @@ from scripts.production.staff_test_support import StaffTestCase, fixture_member
 
 HOOK = import_module("scripts.hooks.user-prompt-submit-conversation-pause")
 WORDS = "What is the main goal?"
+# The first lines Claude Code types for a /loop timer (ScheduleWakeup and cron).
+LOOP_PROMPTS = (
+    "# Autonomous loop tick (dynamic pacing)\n\nRun the autonomous check using the loop instructions.",
+    "# Autonomous loop check\n\nYou're being invoked on a timer while the user is away or occupied.",
+)
 
 
 @final
@@ -35,6 +41,8 @@ class GoalCardPromptTests(StaffTestCase):
             "CONF_DIR": str(Path(__file__).resolve().parents[2] / "config"),
             "HERDR_PANE_ID": "goal-fixture-pane",
         })))
+        # A typed prompt records activity in every session: keep it off the live auto silence state.
+        _ = self.enterContext(cast(AbstractContextManager[object], patch.object(HOOK, "_record_activity")))
 
     @cached_property
     def producer(self) -> staff.StaffRow:
@@ -178,3 +186,64 @@ class GoalCardPromptTests(StaffTestCase):
             with self.subTest(codex=codex):
                 self.assert_context(self.run_prompt(self.producer.current_session, WORDS, codex=codex),
                                     "Card is stale: run goal.py card.")
+
+
+@final
+class ProducerActivityTests(StaffTestCase):
+    """nate's typed prompt in a producer tab reaches auto silence; other prompts there do not."""
+
+    spawned: list[list[str]] = []
+    session: str = ""
+
+    @override
+    def setUp(self) -> None:
+        super().setUp()
+        _ = self.enterContext(cast(AbstractContextManager[object], patch.dict(os.environ, {
+            "SHOWRUNNER_STATE_DIR": str(self.root / "state"),
+            "CONVERSATION_PAUSE_STATE_DIR": str(self.root / "pause"),
+            "NOTIFIER_STATE_DIR": str(self.root / "notifier"),
+            "CONVERSATION_PAUSE_NOW_EPOCH": "1000",
+            "CONF_DIR": str(Path(__file__).resolve().parents[2] / "config"),
+            "HERDR_PANE_ID": "w3:p2",
+            "AUTO_SILENCE_COMMAND": "auto-silence-fixture",
+        })))
+        self.session = fixture_member("producer", name="morty-fixture").current_session
+        self.spawned = []
+
+        def spawn(_path: str, command: list[str], _environment: object, **_options: object) -> int:
+            self.spawned.append(command)
+            return 0
+
+        _ = self.enterContext(cast(AbstractContextManager[object], patch("os.posix_spawnp", new=spawn)))
+
+    def activity(self, prompt: str) -> list[list[str]]:
+        self.spawned.clear()
+        with (patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": self.session}),
+              patch.object(HOOK, "_record_typed_prompt"),
+              patch("sys.stdin", StringIO(json.dumps({"session_id": self.session, "prompt": prompt}))),
+              redirect_stdout(StringIO())):
+            cast(Callable[[], None], getattr(HOOK, "main"))()
+        return [call for call in self.spawned if call[:1] == ["auto-silence-fixture"]]
+
+    def test_a_typed_prompt_in_a_producer_tab_records_user_activity(self) -> None:
+        self.assertFalse(conversation_pause.is_showrunner_or_unit_director(self.session))
+        self.assertEqual(self.activity("fix it"), [[
+            "auto-silence-fixture", "active", "--source", "UserTypedPrompt", "--session-id", self.session,
+            "--pane-id", "w3:p2", "--prompt-hash", hashlib.sha256(b"fix it").hexdigest()]])
+
+    def test_other_prompts_in_a_producer_tab_record_no_activity(self) -> None:
+        for prompt in ('<cross-session-message from="uds:/x" from-name="bob">go</cross-session-message>',
+                       "<task-notification>done</task-notification>", *LOOP_PROMPTS):
+            with self.subTest(prompt=prompt[:30]):
+                self.assertEqual(self.activity(prompt), [])
+
+    def test_the_loop_timer_prompts_are_script_prompts(self) -> None:
+        name = cast(Callable[[conversation_pause.PromptSource, str], str], getattr(HOOK, "activity_name"))
+        for prompt in LOOP_PROMPTS:
+            with self.subTest(prompt=prompt[:30]):
+                source = conversation_pause.prompt_source(prompt, frozenset, tuple, lambda _text: False)
+                self.assertIs(source, conversation_pause.PromptSource.SCHEDULED)
+                self.assertEqual(name(source, prompt), "ScriptPrompt")
+        quoted = f"Why does this say: {LOOP_PROMPTS[0]}"
+        self.assertIs(conversation_pause.prompt_source(quoted, frozenset, tuple, lambda _text: False),
+                      conversation_pause.PromptSource.TYPED)

@@ -403,9 +403,22 @@ def phase_directory(session_dir: Path, phase: str) -> Path:
     return session_dir / PHASES_DIR / phase_directory_name(phase)
 
 
+PHASE_SESSION_SUFFIX = ".phase-"
+
+
 def phase_session_id(session_id: str, phase: str) -> str:
-    """The berth session a phase checks under, so two open phases each hold a reservation of their own."""
-    return f"{session_id}.phase-{phase_directory_name(phase)}" if session_id else ""
+    """The berth session a phase checks under, so two open phases each hold a reservation of their own.
+
+    A session id that already holds the suffix is refused: a doubled id joins no claim group, so berth cannot release it.
+    """
+    if PHASE_SESSION_SUFFIX in session_id:
+        variable = next((name for name in ("CODEX_THREAD_ID", "CLAUDE_CODE_SESSION_ID")
+                         if os.environ.get(name) == session_id), "CLAUDE_CODE_SESSION_ID")
+        base = session_id.split(PHASE_SESSION_SUFFIX, 1)[0]
+        held = f"session id {session_id} already holds a {PHASE_SESSION_SUFFIX!r} suffix"
+        raise StateRefused(f"{held}, and each command adds the phase suffix itself; unset {variable}, "
+                           + f"or set it to the director's id {base}")
+    return f"{session_id}{PHASE_SESSION_SUFFIX}{phase_directory_name(phase)}" if session_id else ""
 
 
 def _unmapped_message(acquisition: Acquisition) -> str:
@@ -1529,9 +1542,13 @@ def main(argv: list[str]) -> int:
     command = cast(str, args.command)
     if command in ("enroll", "committed", "clear", "release-held"):
         return _state_command(command, args)
-    if command == "repair":
-        return _repair_command(args)
-    return _claim_command(args) if command == "claim" else _record_active_command(args)
+    try:
+        if command == "repair":
+            return _repair_command(args)
+        return _claim_command(args) if command == "claim" else _record_active_command(args)
+    except StateRefused as refused:
+        print(f"phase_reservation: {refused}", file=sys.stderr)
+        return 2
 
 
 def _state_command(command: str, args: argparse.Namespace) -> int:

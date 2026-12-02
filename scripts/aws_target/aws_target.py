@@ -1,6 +1,11 @@
 #!/usr/bin/env -S ${HOME}/.claude/scripts/lib/py
 """Reconcile Hana lifecycle state and refresh regional prices and account charges."""
 from __future__ import annotations
+
+import time
+
+SERVE_IMPORT_STARTED_AT_NS = time.time_ns()
+
 try:
     with open(__file__[:__file__.rfind("/") + 1] + "../lib/package_root.py") as _package_root: exec(_package_root.read(), {"__file__": _package_root.name})
 except FileNotFoundError:
@@ -20,11 +25,11 @@ import re
 import os
 import subprocess
 import sys
-import time
 from time import monotonic
 from typing import cast, final
 from uuid import uuid4
 
+from scripts.alerts import switch
 from scripts.aws_target import hana_spend, key_refusal, ledger, measurement, price_days, quota_requests, run_cost
 from scripts.aws_target.aws_cli import KEY_REFUSED_CODES, aws_error_code
 from scripts.aws_target.aws_cli import AwsCli as AwsCli, AwsExecutor as AwsExecutor, AwsUnavailable as AwsUnavailable, execute_command as execute_command
@@ -37,6 +42,7 @@ from scripts.message import send_budget, send_result
 from scripts.message.session_send import send_argv
 from scripts.notify import push_texts
 from scripts.lib.atomic_file import write_text_atomic
+from scripts.lib.code_version import changed_since, loaded_source_paths, source_version
 
 
 SNAPSHOT_ERROR_PATTERNS = (
@@ -51,6 +57,9 @@ SNAPSHOT_ERROR_PATTERNS = (
 SNAPSHOT_DUMP_LINE = re.compile(
     r'(?i)^(?:(?:request|response|headers?)\b|'
     + r'(?:[a-z0-9]+(?:-[a-z0-9]+)+|authorization|host|date|connection|cookie)\s*:|[{\[<])')
+# The Billed hours gap and Snapshot failed rows on the Alerts page (scripts/alerts/registry.py).
+HOURS_GAP_ALERT = 24
+SNAPSHOT_FAILED_ALERT = 27
 HOURS_GAP_RECIPIENT = 'staff:a898cb38-dbac-4751-b72b-d0b14ab9c38d'
 PRICE_READ_ACTION_KEY = 'aws-price-read'
 
@@ -126,7 +135,9 @@ def snapshot_failures(document: dict[str, object]) -> tuple[SnapshotFailure, ...
 
 
 def snapshot_failure_notice(key: str, push: push_texts.RenderedPush, timeout: float) -> bool:
-    """Send a keyed user notice through the existing message interface."""
+    """Send a keyed user notice through the existing message interface. A switched-off alert counts as sent."""
+    if not switch.allowed(SNAPSHOT_FAILED_ALERT):
+        return True
     try:
         result = subprocess.run(push_texts.user_send_argv(push, key=key),
                                 capture_output=True, text=True, check=False, timeout=timeout)
@@ -358,7 +369,9 @@ def hours_gap_message(day: str, size: str, region: str, check: run_cost.HoursChe
 
 
 def send_hours_gap(message: str, delivery_timeout: float) -> bool:
-    """Check whether send.py confirms delivery or accepts the message for bob's queue."""
+    """Check whether send.py confirms delivery or accepts the message for bob's queue. A switched-off alert counts as sent."""
+    if not switch.allowed(HOURS_GAP_ALERT):
+        return True
     command = send_argv('--to', HOURS_GAP_RECIPIENT, '--from', 'AWS hours check',
                         '--timeout', f'{delivery_timeout:g}', '--text', message)
     try:
@@ -780,10 +793,23 @@ def controller_tick(settings_path: Path, directory: Path, workload_path: Path, *
 
 def serve(settings_path: Path, directory: Path, workload_path: Path, *,
           run: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
-          pause: Callable[[float], None] = time.sleep, keep_running: Callable[[], bool] = lambda: True) -> int:
+          pause: Callable[[float], None] = time.sleep, keep_running: Callable[[], bool] = lambda: True,
+          code_version: Callable[[], str] | None = None) -> int:
     """Bound each tick in a child process and release all tick locks between attempts."""
     from scripts.aws_target.hana_box import read_settings as lifecycle_settings
+    if code_version is None:
+        source_root = Path(__file__).resolve().parents[2]
+        paths = loaded_source_paths(source_root)
+        code_version = partial(source_version, source_root, paths)
+        started_version = code_version()
+        if changed_since(source_root, paths, SERVE_IMPORT_STARTED_AT_NS):
+            started_version = 'source changed during import'
+    else:
+        started_version = code_version()
     while keep_running():
+        if code_version() != started_version:
+            print('aws_target: the installed code changed; exiting so systemd restarts the service', file=sys.stderr)
+            return 1
         settings = lifecycle_settings(conf.read(workload_path))
         try:
             _ = run([sys.executable, str(Path(__file__).resolve()), 'tick', '--settings', str(settings_path),

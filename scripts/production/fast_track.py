@@ -429,10 +429,7 @@ def check_command(command: list[str], repo: Path, environment: dict[str, str], d
         from scripts.production import land_runs
 
         selected = environment.get("GATE_STATE_DIR")
-        try:
-            state = (land_runs.default_state_dir() if selected is None else Path(selected).expanduser()).resolve()
-        except land_runs.GateStateMoveRequired as error:
-            raise Refused(str(error)) from error
+        state = (land_runs.default_state_dir() if selected is None else Path(selected).expanduser()).resolve()
         environment = {**environment, "GATE_STATE_DIR": str(state)}
         identity = hashlib.sha256(os.fsencode(repo.resolve())).hexdigest()
         recovery_directory = state / "active-runs" / identity

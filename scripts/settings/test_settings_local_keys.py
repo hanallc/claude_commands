@@ -92,7 +92,7 @@ class SettingsFilterTests(unittest.TestCase):
         self.root.mkdir()
         self.home.mkdir()
         self.env.update(interpreter_cache_environment(self.home / "cache"))
-        for folder in ("scripts/settings", "scripts/lib", "scripts/message", "config"):
+        for folder in ("scripts/settings", "scripts/lib", "scripts/message", "scripts/alerts", "config"):
             (self.root / folder).mkdir(parents=True)
         for source in KEYS.parent.glob("*.sh"):
             _ = shutil.copy2(source, self.root / "scripts/settings" / source.name)
@@ -103,6 +103,8 @@ class SettingsFilterTests(unittest.TestCase):
             _ = write_config_fixture(self.root / "config" / f"{name}.conf")
         _ = write_config_fixture(self.root / "config/settings.conf", "local_key_notice_to=fixture-owner\n")
         _ = shutil.copy2(KEYS.with_name("local_key_notices.py"), self.root / "scripts/settings/local_key_notices.py")
+        for name in ("__init__.py", "switch.py"):
+            _ = shutil.copy2(KEYS.parents[1] / "alerts" / name, self.root / "scripts/alerts" / name)
         for name in ("send_result.py", "send_budget.py", "session_send.py"):
             _ = shutil.copy2(KEYS.parents[1] / "message" / name, self.root / "scripts/message" / name)
         _ = (self.root / "scripts/message/send.py").write_text('''import json, sys

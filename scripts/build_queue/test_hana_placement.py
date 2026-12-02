@@ -895,14 +895,16 @@ class HanaGpuQueueTests(unittest.TestCase):
         from pathlib import Path
         import subprocess
 
-        from scripts.aws_target import gpu_size_trial
+        from scripts.aws_target import cloud_gate, gpu_size_trial
         from scripts.build_targets import build_targets
         from scripts.buildlog import treekey
         from scripts.copies import copies
         from scripts.direct.runner_result import UsableRunnerResult, read_result
         from scripts.direct.step_selection import Pinned
 
-        with PlacementFixture() as fixture:
+        with (mock.patch.object(cloud_gate, 'start_reconcile_service',
+                    side_effect=AssertionError('A settled claim does not need reconciliation')),
+                PlacementFixture() as fixture):
             settings = fixture.root / 'cloud_gate.conf'
             repository = 'https://github.com/fixture/hana'
             _ = settings.write_text('enabled=on\nexecution_transport=hana-gpu\nhana_gpu_route_enabled=on\n'

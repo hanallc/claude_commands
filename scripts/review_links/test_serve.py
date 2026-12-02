@@ -5,6 +5,7 @@ from scripts.console_text.test_support import accepting_console_text
 from scripts.lint.memory_test_support import copy_config_fixture, write_config_fixture
 
 import contextlib
+import errno
 import fcntl
 import base64
 import hashlib
@@ -55,11 +56,13 @@ from xml.etree import ElementTree
 
 from scripts.aws_target import aws_page, machines_page, quota_amounts
 from scripts.accounts import login_sittings, moves
+from scripts.alerts import switch
 from scripts.agents import remote
 from scripts.agents.remote import local_machine
 from scripts.build_queue import admission_wire, kill_action, memory_feed, memory_files
-from scripts.for_you.action import ActionStore
+from scripts.for_you.action import ActionStore, review_place
 from scripts.message import send_result, session_send
+from scripts.review_links.test_for_you import comparison_cache_details
 from scripts.review_links.test_page_question import question_outcome
 from scripts.review_links.browser_test_support import Chrome, Firefox, browser_stall_text, shared_chrome
 from scripts.review_links.server_test_support import started_review_server
@@ -70,14 +73,14 @@ from scripts.production import (
 )
 from scripts.production.issues import Issue
 from scripts.production.production_doc import read_new_production
-from scripts.production.staff_test_support import fixture_member
+from scripts.production.staff_test_support import fixture_member, production_staff_record
 from scripts.review_links import test_change_page, version_notice
 from scripts.review_links import (
     console_tune, go_check, go_ledger, new_item_dialog, page_frame, page_question, question_record, record_table,
     reply_proofs, reply_tokens, review_link, review_submissions, studio_cache,
 )
 from scripts.review_links import (
-    accounts_page, answer_sources, change_browser, change_page, console, for_you, image_store, images, investigations_page, list_page, new_item,
+    accounts_page, alerts_page, answer_sources, change_browser, change_page, console, for_you, image_store, images, investigations_page, list_page, new_item,
     placement_disk, review_actions, review_events, review_later, review_page, review_items, send_hold, serve, settings_page, studio_page, test_review_page,
 )
 from scripts.lib import atomic_file, conf, file_lock, process_group, process_start, scratch, session_folder
@@ -89,7 +92,7 @@ from scripts.lib.fsync_test_support import fsync_skipped
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.maintenance.schedule import IntervalHistory, locked_history
 from scripts.statusline import assignment, rebuild_row
-from scripts.whoami import agent_accounts, usage_store
+from scripts.whoami import agent_accounts, github_unlock, usage_store
 
 
 ROLE_COLOR_CONFIG = (
@@ -334,6 +337,8 @@ def setUpModule() -> None:
     _ = unittest.enterModuleContext(fsync_skipped())
     configuration = Path(unittest.enterModuleContext(tempfile.TemporaryDirectory()))
     _ = cast(object, unittest.enterModuleContext(patch.dict(os.environ, write_server_config(configuration))))
+    # The Settings page reads GitHub unlock state from the home folder; the server tests use none.
+    _ = unittest.enterModuleContext(patch.object(github_unlock, "read_all", return_value=()))
 
 
 class ServerConfigFolderTests(unittest.TestCase):
@@ -533,6 +538,7 @@ class ReviewLinksServerTests(unittest.TestCase):
 
     @override
     def setUp(self) -> None:
+        self.addCleanup(change_routing.set_unrouted_alert_policy, change_routing.unrouted_alert_policy)
         temporary = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="review-server-test-")))
         self.root = temporary / "root"
         self.root.mkdir()
@@ -1600,6 +1606,7 @@ addEventListener('DOMContentLoaded', async () => {
         document = change_page.document("<h1>Console page</h1>")
         pages = {
             "accounts": accounts_page.PAGE_PATH,
+            "alerts": alerts_page.PAGE_PATH,
             "aws": f"/aws_page/{aws_page.PAGE_NAME}",
             "aws_machines": f"/aws_page/{machines_page.PAGE_NAME}",
             "builds": f"/memory_feed/{memory_files.PAGE_NAME}",
@@ -1656,6 +1663,35 @@ addEventListener('DOMContentLoaded', async () => {
         for page, fixture in zip(pages, fixtures.values(), strict=True):
             with self.subTest(page=page):
                 self.assertEqual(fixture.results, [])
+
+    def test_alerts_page_serves_its_rows_and_saves_one_row_switch(self) -> None:
+        owner = fixture_member("producer", name="console-owner")
+        _ = write_config_fixture(conf.path("console"), f"page.alerts.owner={owner.id}\n")
+        _ = write_config_fixture(conf.path(switch.FILE), f"{switch.KEY}={switch.NONE}\n")
+        origin = f"http://127.0.0.1:{self.port}"
+        page = self.request(alerts_page.PAGE_PATH)
+        self.assertEqual(page.status, 200, page.body)
+        self.assertIn(b'data-page-owner="alerts"', page.body)
+        self.assertIn(b"data-alerts", page.body)
+        self.assertEqual(self.post(alerts_page.PAGE_PATH, "alert=4&switch=on", origin=origin)[0], 403)
+        _ = self.enterContext(patch.object(serve, "tailscale_ip", return_value="127.0.0.1"))
+        with patch.object(console_tune, "publish_setting", return_value=console_tune.Saved()) as publish:
+            self.assertEqual(self.post(alerts_page.PAGE_PATH, "alert=4&switch=on", origin=origin),
+                             (200, b'{"switch": "on"}'))
+            for body in ("alert=4&switch=maybe", "alert=4&switch=on&switch=off", "switch=on", "alert=9&switch=on"):
+                with self.subTest(body=body):
+                    self.assertEqual(self.post(alerts_page.PAGE_PATH, body, origin=origin)[0], 400)
+            self.assertEqual(self.post(alerts_page.PAGE_PATH, "alert=4&switch=off")[0], 403)
+        publish.assert_called_once()
+        self.assertEqual(publish.call_args.args, (switch.FILE, switch.KEY, "none"))
+        with patch.object(console_tune, "publish_setting", return_value=console_tune.SaveFailed("tune refused")):
+            self.assertEqual(self.post(alerts_page.PAGE_PATH, "alert=4&switch=off", origin=origin),
+                             (503, b'{"reason": "tune refused"}'))
+        mark = {"level": "urgent", "name": "1 alert active"}
+        with (patch.object(alerts_page, "nav_alert", return_value=mark),
+              patch.object(console, "for_you_payload", return_value={"available": True, "count": 0, "entries": []})):
+            reply = self.request("/console/for-you.json?view=console")
+        self.assertEqual(cast(dict[str, object], json.loads(reply.body))["alerts"], mark)
 
     def test_placement_disk_page_reads_its_file_on_each_request(self) -> None:
         owner = fixture_member("producer", name="console-owner")
@@ -8170,6 +8206,67 @@ addEventListener('DOMContentLoaded', async () => {
   banner(504).click();
   await until(()=>item(504),'The source item did not reopen after Close.');
   check(wordsBox(504).value===words,'Closing the overlay keeps the Tell draft.');
+
+  const studio=document.querySelector('iframe[data-console-page="studio"]');
+  studio.src=banner(504).href;
+  const studioWords=()=>studio.contentDocument?.querySelector('textarea[name="words"][id$="-L504"]');
+  await until(studioWords,'The Studio did not open the same item.');
+  const pasteImage=async box=>{
+   const win=box.ownerDocument.defaultView;
+   const canvas=box.ownerDocument.createElement('canvas');
+   canvas.width=canvas.height=4;
+   const png=await new Promise(resolve=>canvas.toBlob(resolve,'image/png'));
+   const clipboard=new win.DataTransfer();
+   clipboard.items.add(new win.File([png],'pasted.png',{type:'image/png'}));
+   const paste=new win.ClipboardEvent('paste',{bubbles:true,cancelable:true});
+   Object.defineProperty(paste,'clipboardData',{value:clipboard});
+   box.focus();
+   box.setSelectionRange(box.value.length,box.value.length);
+   box.dispatchEvent(paste);
+   return paste.defaultPrevented;
+  };
+  for (const [view,box] of [['Studio',studioWords()],['New version loaded',wordsBox(504)]]) {
+   check(await pasteImage(box),view+' did not handle the image paste.');
+   const preview=()=>box.nextElementSibling?.querySelector('img');
+   await until(preview,view+' did not show the pasted image preview.');
+   const saved=await fetch(preview().src);
+   const image=await createImageBitmap(await saved.blob());
+   check(saved.ok && box.value.includes('Image: ') && image.width===4,view+' did not add the saved image.');
+   image.close();
+  }
+
+  const uploading=frame(),realm=uploading.contentWindow,send=realm.fetch.bind(realm);
+  const savedImage=Promise.withResolvers(),releaseUpload=Promise.withResolvers();
+  realm.fetch=async (url,init)=>{
+   const response=await send(url,init);
+   if(url==='/console/pasted-image' && init?.method==='POST'){
+    savedImage.resolve(await response.clone().json());
+    await releaseUpload.promise;
+   }
+   return response;
+  };
+  const draft=wordsBox(504).value;
+  const close=uploading.contentDocument.querySelector('[data-version-list-dialog] [data-close]');
+  check(await pasteImage(wordsBox(504)),'The card did not handle the second image paste.');
+  await step('The image upload did not reach the server.');
+  const {path}=await savedImage.promise;
+  check(typeof path==='string','The server did not save the second image.');
+  try{
+   close.click();
+   const hidden=uploading.isConnected && uploading.hidden;
+   banner(504).click();
+   await until(()=>item(504) && !frame().hidden,'The card did not reopen during the image upload.');
+   check(hidden && frame()===uploading,'Close discarded the item while the image was uploading.');
+   close.click();
+  }finally{
+   releaseUpload.resolve();
+  }
+  await until(()=>!uploading.isConnected,'The hidden card did not close after the image upload.');
+  banner(504).click();
+  await until(()=>item(504),'The card did not reopen after the image upload.');
+  const restored=wordsBox(504).value;
+  check(restored.startsWith(draft) && restored.slice(draft.length).split('\n').includes('Image: '+path),
+        'Reopening the card did not restore the draft with the second image.');
 """), linked_items=True)
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the version notice.")
@@ -8903,6 +9000,7 @@ addEventListener('DOMContentLoaded', async () => {
         bind = serve.ReviewLinksServer.server_bind
 
         def check_bind(server: serve.ReviewLinksServer) -> None:
+            self.assertIs(change_routing.unrouted_alert_policy, change_routing.UnroutedAlertPolicy.LOG_ONLY)
             authority.assert_not_called()
             bind(server)
 
@@ -13583,6 +13681,41 @@ addEventListener('DOMContentLoaded', async () => {
         entry, = payload['entries']
         self.assertEqual((entry['key'], entry['title']), (action.key, action.title))
 
+    def test_for_you_review_index_updates_after_a_list_handoff(self) -> None:
+        case = self.review_fixture(changes=1)
+        keeper = case.prepare_list_handoff('C1')
+        action = ActionStore().add(title='Restore GitHub access', command='github-warmup', machine='natedev',
+                                   cwd='/fixture', requested_by=case.fixture.unit.id, reason='The login needs your browser.',
+                                   waits='The release check', concerns='admin-console', dedupe_key='github-access')
+        reported = threading.Event()
+        cache = review_page.ReviewSnapshotCache(case.root, start_worker=False, interval=0.02,
+                                                report=lambda _line: reported.set())
+        self.addCleanup(cache.close)
+        key = 'page-owner/C1'
+
+        def shown() -> set[str]:
+            page = self.request(review_place())
+            self.assertEqual(page.status, 200)
+            embedded = page.body.decode().split('data-review-index>', 1)[1].split('</script>', 1)[0]
+            cards = test_review_page.unpack_index(embedded)
+            self.assertEqual({(card['key'], card['title']) for card in cards
+                              if card['type'] == review_items.ReviewType.FOR_YOU}, {(action.key, action.title)})
+            reply = self.request(review_place() + '&index=1&for-you=1')
+            self.assertEqual(reply.status, 200)
+            payload = test_review_page.unpack_index(json.dumps(json.loads(reply.body)['index']))
+            keys = {entry['key'] for entry in payload}
+            self.assertEqual({card['key'] for card in cards}, keys, 'The For you page must use the current index.')
+            return keys
+
+        with patch.object(self.server, 'review_cache', cache):
+            before = shown()
+            self.assertTrue({key, action.key} <= before)
+            _ = case.file_list_handoff(keeper)
+            cache.start()
+            self.assertTrue(reported.wait(TEST_HANG_GUARD_SECS))
+            cache.synchronize()
+            self.assertEqual(shown(), before - {key})
+
     def test_for_you_json_reads_global_actions_without_caching_the_response(self) -> None:
         payload: console.ForYouPayload = {"available": True, "count": 0, "entries": []}
         with patch.object(console, "for_you_payload", return_value=payload) as read:
@@ -13618,17 +13751,167 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual(json.loads(body), {"available": False, "partial": True, "other_count": 1,
                                            "rebuild_machines": ["mac"], "rebuild_reasons": reasons})
 
+    def test_for_you_routes_keep_action_count_when_the_observed_needs_lock_path_is_invalid(self) -> None:
+        _ = write_config_fixture(conf.path("statusline"), "rebuild.cache=/\n")
+        for machine in rebuild_row.MACHINES:
+            with self.subTest(machine=machine):
+                with patch.dict(os.environ, {"FOR_YOU_ACTIONS_DIR": str(self.root.parent / f"actions-{machine}")}):
+                    action = ActionStore().add(
+                        title="Restore access", command="github-warmup", machine=machine, cwd="/fixture",
+                        requested_by="staff-fixture", reason="Access is required.", waits="Release",
+                        concerns="console", dedupe_key="restore-access")
+                    with redirect_stderr(StringIO()) as log:
+                        reply = self.request("/console/for-you.json")
+                        count = self.request("/console/for-you.json?view=count")
+                self.assertEqual((reply.status, count.status), (200, 200))
+                payload = cast(console.ForYouPayload, json.loads(reply.body))
+                self.assertIs(payload["available"], True)
+                assert payload["available"] is True
+                self.assertEqual((payload["count"], payload.get("partial")), (1, True))
+                self.assertEqual([entry["key"] for entry in payload["entries"]], [action.key])
+                self.assertEqual(json.loads(count.body),
+                                 {"available": True, "count": 1, "other_count": 1, "rebuild_machines": []})
+                self.assertIn("rebuild observed needs:", log.getvalue())
+
+    def test_for_you_routes_keep_the_other_machines_count_when_a_lock_close_fails(self) -> None:
+        config = conf.path("statusline")
+        cache = self.root.parent / "rebuild-cache"
+        _ = write_config_fixture(config, f"rebuild.cache={cache}\n")
+        expected = rebuild_row.ExpectedSystems("a" * 40, ("/etc/nixos", "main", "natedev", "MacBook-Pro"),
+                                               "/nix/store/expected-natedev", "/nix/store/expected-mac")
+        open_path = Path.open
+        for machine, other in (("mac", "natedev"), ("natedev", "mac")):
+            with self.subTest(machine=machine):
+                observed = {machine: expected.path_for(machine), other: f"/nix/store/older-{other}"}
+                details = comparison_cache_details(expected, observed, rebuild_row.RunningSystemProbes(True, True))
+                _ = cache.write_text(f"rebuild {other}\n9999999999\n{config}\n{details}\n", encoding="utf-8")
+                lock_path = rebuild_row.observed_need_path(cache, machine).with_suffix(".lock")
+                closed = 0
+
+                def open_with_close_error(path: Path, mode: str = "r", buffering: int = -1,
+                                          encoding: str | None = None, errors: str | None = None,
+                                          newline: str | None = None) -> IO[str]:
+                    stream = open_path(path, mode, buffering, encoding, errors, newline)
+                    if path == lock_path:
+                        close = stream.close
+
+                        def fail_close() -> None:
+                            nonlocal closed
+                            close()
+                            closed += 1
+                            raise OSError(errno.EIO, "Fixture lock close failed.")
+
+                        setattr(stream, "close", fail_close)
+                    return stream
+
+                with (patch.object(Path, "open", autospec=True, side_effect=open_with_close_error),
+                      redirect_stderr(StringIO()) as log):
+                    reply = self.request("/console/for-you.json")
+                    count = self.request("/console/for-you.json?view=count")
+                self.assertEqual(closed, 2)
+                self.assertEqual((reply.status, count.status), (200, 200))
+                payload = cast(console.ForYouPayload, json.loads(reply.body))
+                self.assertIs(payload["available"], True)
+                assert payload["available"] is True
+                self.assertEqual((payload["count"], payload.get("partial")), (1, True))
+                self.assertEqual([entry["key"] for entry in payload["entries"]], [f"rebuild/{other}"])
+                count_payload = cast(dict[str, object], json.loads(count.body))
+                self.assertEqual((count_payload["available"], count_payload["count"], count_payload["rebuild_machines"]),
+                                 (True, 1, [other]))
+                self.assertEqual(log.getvalue().count(f"{cache}: {machine}: [Errno 5] Fixture lock close failed."), 2)
+                self.assertNotIn(f"{cache}: {other}:", log.getvalue())
+
+    def test_for_you_route_reports_the_last_observed_mac_system(self) -> None:
+        config = conf.path("statusline")
+        cache = self.root.parent / "rebuild-cache"
+        _ = write_config_fixture(config, f"rebuild.cache={cache}\n")
+        expected = rebuild_row.ExpectedSystems("a" * 40, ("/etc/nixos", "main", "natedev", "MacBook-Pro"),
+                                               "/nix/store/current-natedev", "/nix/store/expected-mac")
+        details = comparison_cache_details(expected, {"natedev": expected.natedev},
+                                           rebuild_row.RunningSystemProbes(True, False))
+        saved = f"\n9999999999\n{config}\n{details}\n"
+        _ = cache.write_text(saved, encoding="utf-8")
+        mac = rebuild_row.ComparedChanges("/nix/store/older-mac", "b" * 40, "a" * 40, ())
+        _ = rebuild_row.changes_path(cache).write_text(json.dumps({"mac": asdict(mac)}), encoding="utf-8")
+        with (patch.object(subprocess, "run", side_effect=AssertionError("The count route ran a command.")),
+              redirect_stderr(StringIO()) as log):
+            reply = self.request("/console/for-you.json")
+            self.assertEqual(self.request("/console/for-you.json").body, reply.body)
+            status, _, body = self.head("/console/for-you.json?view=count")
+        self.assertNotIn("rebuild comparison", log.getvalue())
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body), {"available": True, "count": 1, "other_count": 0,
+                                           "rebuild_machines": ["mac"],
+                                           "rebuild_reasons": {"mac": rebuild_row.CHANGES_NOT_READ}})
+        self.assertEqual(cache.read_text(encoding="utf-8"), saved)
+        self.assertEqual(reply.status, 200)
+        payload = cast(dict[str, object], json.loads(reply.body))
+        self.assertEqual((payload.get("available"), payload.get("count"), payload.get("stale")), (True, 1, True))
+        entries = cast(list[dict[str, object]], payload["entries"])
+        self.assertEqual([entry["key"] for entry in entries], ["rebuild/mac"])
+
+    def test_review_has_the_rebuild_card_named_by_the_stale_for_you_route(self) -> None:
+        case = self.review_fixture()
+        config = conf.path("statusline")
+        cache = case.root.parent / "rebuild-comparison"
+        _ = write_config_fixture(config, f"rebuild.cache={cache}\n")
+        expected = rebuild_row.ExpectedSystems("a" * 40, ("/etc/nixos", "main", "natedev", "MacBook-Pro"),
+                                               "/nix/store/current-natedev", "/nix/store/expected-mac")
+        details = comparison_cache_details(expected, {"natedev": expected.natedev},
+                                           rebuild_row.RunningSystemProbes(True, False))
+        _ = cache.write_text(f"\n9999999999\n{config}\n{details}\n", encoding="utf-8")
+        mac = rebuild_row.ComparedChanges("/nix/store/older-mac", "b" * 40, "a" * 40, ())
+        _ = rebuild_row.changes_path(cache).write_text(json.dumps({"mac": asdict(mac)}), encoding="utf-8")
+        with patch.object(subprocess, "run", side_effect=AssertionError("The reader ran a command.")):
+            reply = self.request("/console/for-you.json")
+            snapshot = review_page.build_snapshot(case.root)
+        self.assertEqual(reply.status, 200)
+        payload = cast(dict[str, object], json.loads(reply.body))
+        entries = cast(list[dict[str, str]], payload["entries"])
+        key = entries[0]["key"]
+        self.assertEqual((key, payload["stale"]), ("rebuild/mac", True))
+        self.assertIn(key, snapshot.records)
+        self.assertIn(b"Rebuild mac", snapshot.body(key))
+
+    def test_review_and_notifier_keep_the_same_actions_when_staff_is_unreadable(self) -> None:
+        case = self.review_fixture()
+        config = conf.path("statusline")
+        cache = case.root.parent / "rebuild-comparison"
+        _ = write_config_fixture(config, f"rebuild.cache={cache}\n")
+        expected = rebuild_row.ExpectedSystems("a" * 40, ("/etc/nixos", "main", "natedev", "MacBook-Pro"),
+                                               "/nix/store/current-natedev", "/nix/store/expected-mac")
+        details = comparison_cache_details(expected, {"natedev": expected.natedev, "mac": "/nix/store/older-mac"},
+                                           rebuild_row.RunningSystemProbes(True, True))
+        _ = cache.write_text(f"rebuild mac\n9999999999\n{config}\n{details}\n", encoding="utf-8")
+        action = ActionStore().add(title="Restore access", command="github-warmup", machine="mac",
+                                   cwd="/fixture", requested_by="staff-fixture", reason="Access is required.",
+                                   waits="Release", concerns="console", dedupe_key="restore-access")
+        with (patch.object(staff, "snapshot", side_effect=staff.StaffUnreadable("Fixture staff failure.")),
+              patch.object(subprocess, "run", side_effect=AssertionError("The reader ran a command."))):
+            reply = self.request("/console/for-you.json")
+            snapshot = review_page.build_snapshot(case.root)
+        self.assertEqual(reply.status, 200)
+        payload = cast(dict[str, object], json.loads(reply.body))
+        entries = cast(list[dict[str, str]], payload["entries"])
+        keys = {entry["key"] for entry in entries}
+        self.assertEqual((payload["count"], keys), (2, {action.key, "rebuild/mac"}))
+        self.assertEqual({key for key, item in snapshot.records.items() if item.type == review_items.ReviewType.FOR_YOU},
+                         keys)
+        self.assertIn(b"Rebuild mac", snapshot.body("rebuild/mac"))
+        self.assertIn(b"Restore access", snapshot.body(action.key))
+        self.assertIn("staff: Fixture staff failure.", snapshot.action_notices)
+
     def test_mac_status_line_renders_the_cached_reason_from_the_count_route(self) -> None:
         configuration = conf.path("statusline")
         cache = self.root.parent / "rebuild-cache"
         _ = write_config_fixture(configuration, f"rebuild.cache={cache}\n")
         running = "/nix/store/running-mac"
         configured = "a" * 40
-        paths = {"natedev": "/nix/store/current-linux", "mac": "/nix/store/configured-mac"}
-        details = {"commit": configured, "source": ["/etc/nixos", "main", "natedev", "MacBook-Pro"], **paths,
-                   "running_system_probes": {"natedev": True, "mac": True},
-                   "running_system_paths": {**paths, "mac": running}}
-        _ = cache.write_text(f"rebuild mac\n9999999999\n{configuration}\n{json.dumps(details)}\n", encoding="utf-8")
+        systems = rebuild_row.ExpectedSystems(configured, ("/etc/nixos", "main", "natedev", "MacBook-Pro"),
+                                              "/nix/store/current-linux", "/nix/store/configured-mac")
+        details = comparison_cache_details(systems, {"natedev": systems.natedev, "mac": running},
+                                           rebuild_row.RunningSystemProbes(True, True))
+        _ = cache.write_text(f"rebuild mac\n9999999999\n{configuration}\n{details}\n", encoding="utf-8")
         at = "2026-11-21T12:00:00Z"
         subject = "Update the editor " + "x" * 65
         commits = (rebuild_row.Change(configured, at, subject, ""),
@@ -13813,7 +14096,9 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertIn(item.title.encode(), self.request(no_query.headers["location"]).body)
 
     def test_studio_serves_the_list_rows_under_picture_tabs(self) -> None:
-        _, item = self.list_keeper_item("Read the Studio page")
+        keeper, item = self.list_keeper_item("Read the Studio page")
+        _, stable = self.list_keeper_item("Keep the second Studio row")
+        _ = the_list.update(keeper.id, item.id, {"item_type": the_list.ItemType.BUG}, source="morty")
         encoding = {"Accept-Encoding": "gzip"}
         response = self.request(studio_page.PAGE_PATH, headers=encoding)
         self.assertEqual(response.status, 200, response.body)
@@ -13825,6 +14110,69 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertIn(item.title.encode(), page)
         self.assertEqual(page.count(b'aria-label="Producer" data-filter-row="producer">'), 1)
         self.assertIn(f'data-list-path="{studio_page.PAGE_PATH}"'.encode(), page)
+        etag = response.headers["etag"]
+        filtered_path = f"{studio_page.PAGE_PATH}?type=bug"
+        filtered_etag = self.request(filtered_path, headers=encoding).headers["etag"]
+        self.assertIn(f'data-studio-etag="{html.escape(etag, quote=True)}"'.encode(), page)
+        refresh_headers = {**encoding, "If-None-Match": etag}
+        unchanged = self.request(studio_page.PAGE_PATH, headers=refresh_headers)
+        self.assertEqual((unchanged.status, unchanged.body, unchanged.headers["etag"]), (304, b"", etag))
+        with self.server.item_delivery(True) as check:
+            path = f"{studio_page.PAGE_PATH}?delivery={check}"
+            delivery_etag = self.request(path, headers=encoding).headers["etag"]
+            delivery = self.request(path, headers={**encoding, "If-None-Match": delivery_etag})
+            _ = settings_page.save_theme(self.server.store_folder, "dark")
+            changed_delivery = self.request(path, headers={
+                **encoding, "If-None-Match": delivery_etag, studio_page.DELTA_HEADER: "1"})
+        self.assertEqual((delivery.status, delivery.headers["x-item-delivery-pending"]), (200, "true"))
+        self.assertEqual(delivery.headers["etag"], delivery_etag)
+        self.assertIn(item.title.encode(), gzip.decompress(delivery.body))
+        self.assertEqual((changed_delivery.status, changed_delivery.content_type), (200, response.content_type))
+        self.assertNotEqual(changed_delivery.headers["etag"], delivery_etag)
+        self.assertIn(item.title.encode(), gzip.decompress(changed_delivery.body))
+        themed = self.request(studio_page.PAGE_PATH, headers=refresh_headers)
+        self.assertEqual(themed.status, 200)
+        self.assertNotEqual(themed.headers["etag"], etag)
+        self.assertIn(b'<html data-theme="dark" lang="en">', gzip.decompress(themed.body))
+        refresh_headers = {**encoding, "If-None-Match": themed.headers["etag"]}
+        _ = the_list.update(keeper.id, item.id, {"title": "Read the updated Studio page"}, source="morty")
+        changed = self.request(studio_page.PAGE_PATH, headers=refresh_headers)
+        self.assertEqual(changed.status, 200)
+        self.assertNotEqual(changed.headers["etag"], etag)
+        self.assertNotEqual(changed.headers["etag"], themed.headers["etag"])
+        self.assertIn(b"Read the updated Studio page", gzip.decompress(changed.body))
+        delta_headers = {**refresh_headers, studio_page.DELTA_HEADER: "1"}
+        delta = self.request(studio_page.PAGE_PATH, headers=delta_headers)
+        self.assertEqual((delta.status, delta.content_type, delta.headers["etag"]),
+                         (200, studio_page.DELTA_MEDIA, changed.headers["etag"]))
+        difference = cast(studio_cache.StudioDeltaPayload, json.loads(gzip.decompress(delta.body)))
+        self.assertEqual(difference["base"], themed.headers["etag"])
+        self.assertEqual(difference["removed"], [])
+        self.assertNotIn("order", difference)
+        self.assertEqual(difference["rows"].count('<tbody data-list-item'), 1)
+        self.assertIn("Read the updated Studio page", difference["rows"])
+        self.assertNotIn(stable.title, difference["rows"])
+        self.assertIn(f'data-studio-etag="{html.escape(changed.headers["etag"], quote=True)}"', difference["shell"])
+        for validator in ('W/"unknown"', etag):
+            with self.subTest(validator=validator):
+                full = self.request(studio_page.PAGE_PATH, headers={**delta_headers, "If-None-Match": validator})
+                self.assertEqual((full.status, full.content_type, full.body), (200, changed.content_type, changed.body))
+        current = self.request(studio_page.PAGE_PATH, headers={**delta_headers, "If-None-Match": changed.headers["etag"]})
+        self.assertEqual((current.status, current.body, current.headers["etag"]), (304, b"", changed.headers["etag"]))
+        with self.subTest(query="type=bug"):
+            filtered_headers = {**delta_headers, "If-None-Match": filtered_etag}
+            delta = self.request(filtered_path, headers=filtered_headers)
+            self.assertEqual((delta.status, delta.content_type), (200, studio_page.DELTA_MEDIA))
+            difference = cast(studio_cache.StudioDeltaPayload, json.loads(gzip.decompress(delta.body)))
+            self.assertEqual(difference["base"], filtered_etag)
+            self.assertIn('id="filter-type-bug" data-filter-value="bug" aria-pressed="true"', difference["shell"])
+            self.assertEqual(difference["rows"].count('<tbody data-list-item'), 1)
+            self.assertIn("Read the updated Studio page", difference["rows"])
+            self.assertNotIn(stable.title, difference["rows"])
+            current = self.request(filtered_path, headers={**filtered_headers, "If-None-Match": delta.headers["etag"]})
+            self.assertEqual((current.status, current.body, current.headers["etag"]), (304, b"", delta.headers["etag"]))
+            other_query = self.request(studio_page.PAGE_PATH, headers=filtered_headers)
+            self.assertEqual((other_query.status, other_query.content_type), (200, changed.content_type))
         review = self.request(review_page.PAGE_PATH)
         self.assertEqual(review.status, 200)
         self.assertNotIn(b'<div data-page-top-controls>', review.body)
@@ -14286,8 +14634,7 @@ addEventListener('DOMContentLoaded', async () => {
 
         visible, chips = self.list_filter_markup("?q=parked")
         self.assertEqual(visible, ["1"])
-        # Item 941: an unread answer shows under Needs me, not under Parked.
-        self.assertEqual(chips["show", "needs-me"], ("false", "1"))
+        self.assertEqual(chips["show", "answered"], ("false", "1"))
         self.assertEqual(chips["show", "parked"], ("false", "0"))
 
     def test_list_drops_a_missing_linked_item_before_counting(self) -> None:
@@ -14310,6 +14657,76 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual(chips[group, "all"], ("true", "5"))
         self.assertEqual(chips["show", "parked"], ("false", "3"))
         self.assertEqual(chips["show", "new"], ("false", "2"))
+
+    def unrouted_change_fixture(self) -> test_review_page.ReviewPageTests:
+        case = self.review_fixture(changes=1)
+        listing = case.fixture.review_list
+        original = listing.read_text(encoding='utf-8')
+        replaced = original.replace(case.fixture.unit.id, 'unrouted-fixture-owner')
+        self.assertNotEqual(original, replaced)
+        _ = listing.write_text(replaced, encoding='utf-8')
+        return case
+
+    def test_change_page_logs_unrouted_rows_without_sending_an_alert(self) -> None:
+        change_routing.set_unrouted_alert_policy(change_routing.UnroutedAlertPolicy.LOG_ONLY)
+        case = self.unrouted_change_fixture()
+        listing = case.fixture.review_list
+        folder = case.root / 'z12345'
+        folder.mkdir()
+        manifest: change_page.PageManifest = {"review_list": str(listing), "production": str(case.fixture.production),
+                                              "rows": ["C1"], "token": "test-token"}
+        _ = (folder / change_page.MANIFEST).write_text(json.dumps(manifest), encoding='utf-8')
+        with (production_staff_record(), patch.object(self.server, 'root', case.root),
+              patch.object(self.server, 'delivery_status', case.status),
+              patch.object(change_routing, 'configured_lists_directory', return_value=listing.parent),
+              patch.object(unrouted_alert, 'notify') as notify, redirect_stderr(StringIO()) as errors):
+            response = self.request('/z12345/changes.html')
+            self.assertEqual(response.status, 200, response.body)
+            self.assertIn(b'unrouted/C1', response.body)
+            self.assertIn('no staff record for unrouted-fixture-owner (change page-owner/C1)', errors.getvalue())
+            notify.assert_not_called()
+
+    def test_review_build_logs_unrouted_rows_without_sending_an_alert(self) -> None:
+        change_routing.set_unrouted_alert_policy(change_routing.UnroutedAlertPolicy.LOG_ONLY)
+        case = self.unrouted_change_fixture()
+        listing = case.fixture.review_list
+        with (production_staff_record(),
+              patch.object(change_routing, 'configured_lists_directory', return_value=listing.parent),
+              patch.object(unrouted_alert, 'notify') as notify, redirect_stderr(StringIO()) as errors):
+            snapshot = review_page.build_snapshot(case.root)
+            self.assertIn('page-owner/C1', snapshot.records)
+            self.assertIn('no staff record for unrouted-fixture-owner (change page-owner/C1)', errors.getvalue())
+            notify.assert_not_called()
+
+    def test_studio_detail_logs_unrouted_rows_without_sending_an_alert(self) -> None:
+        change_routing.set_unrouted_alert_policy(change_routing.UnroutedAlertPolicy.LOG_ONLY)
+        case = self.unrouted_change_fixture()
+        listing = case.fixture.review_list
+        keeper = self.configure_list_keeper().id
+        item = the_list.add(keeper, 'Read the unrouted change', owner=the_list.UnassignedOwner.NATE,
+                            source='nate', changes={})
+        item = the_list.link(keeper, item.id, ('page-owner/C1',), source='nate')
+        with (production_staff_record(), patch.object(self.server, 'root', case.root),
+              patch.object(self.server, 'delivery_status', case.status),
+              patch.object(self.server, 'list_review_records', return_value={}),
+              patch.object(change_routing, 'configured_lists_directory', return_value=listing.parent),
+              patch.object(unrouted_alert, 'notify') as notify, redirect_stderr(StringIO()) as errors):
+            detail = self.studio_detail(keeper, item)
+            self.assertIn(b'>unrouted/C1</a>', detail.body)
+            self.assertIn('no staff record for unrouted-fixture-owner (change page-owner/C1)', errors.getvalue())
+            notify.assert_not_called()
+
+    def test_cli_default_sends_one_unrouted_row_alert(self) -> None:
+        case = self.unrouted_change_fixture()
+        listing = case.fixture.review_list
+        with (production_staff_record(),
+              patch.object(change_routing, 'configured_lists_directory', return_value=listing.parent),
+              patch.object(unrouted_alert, 'notify') as notify):
+            queue = change_review.change_queue(listing, change_review.WholeReviewList.ALL_ROWS)
+            self.assertEqual([entry.item['#'] for entry in queue.entries], ['unrouted/C1'])
+            notify.assert_called_once()
+            self.assertEqual(notify.call_args.args[1], 'page-owner')
+            self.assertEqual(notify.call_args.args[2]['#'], 'C1')
 
     def test_list_reads_a_change_missing_from_a_partial_review_snapshot(self) -> None:
         case = self.review_fixture(changes=1)
@@ -15248,7 +15665,7 @@ addEventListener('DOMContentLoaded', async () => {
         _ = self.enterContext(patch.object(staff, "snapshot", return_value=staff.StaffSnapshot(rows)))
         _ = self.enterContext(patch.object(serve, "tailscale_ip", return_value="127.0.0.1"))
         if waiting:
-            _ = the_list.update(morty.id, item.id, {"state": the_list.ItemState.NEEDS_ME}, source="morty")
+            _ = the_list.update(morty.id, item.id, {"marks": frozenset({the_list.ItemMark.NEEDS_ME})}, source="morty")
         if producer is not None:
             with patch.object(staff, "authority_snapshot", return_value=staff.StaffSnapshot(rows)):
                 _ = the_list.move_open_producer(morty.id, item.id, morty.id, producer.id, source="morty")
@@ -15395,13 +15812,13 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual(send.call_args_list, first_send.call_args_list)
         self.assertIs(the_list.load(morty.id, item.id).parked_until, the_list.NoTimestamp.UNSET)
 
-    def test_list_go_on_the_last_ask_of_a_waiting_item_sets_working_and_sends_the_producer_one_message(self) -> None:
+    def test_list_go_on_the_last_ask_of_a_waiting_item_clears_needs_me_and_sends_the_producer_one_message(self) -> None:
         morty, unit, item, _ask, body = self.go_fixture(waiting=True)
         self.assertEqual(item.producer, morty.id)
         code, reply, delivery = self.post_go(body)
         self.assertEqual(code, 200, reply)
         fields = cast(dict[str, str], json.loads(reply))
-        self.assertEqual((fields["item_state"], fields["open_ask"], fields["unread"]), ("Working", "false", "false"))
+        self.assertEqual((fields["item_state"], fields["open_ask"], fields["unread"]), (item.state.value, "false", "false"))
         self.assertIn('<button name="action" value="top">Make top priority</button>', fields["detail_html"])
         go_id = self.go_ledger_records()[0].stem
         command = f"update --id {item.id} --source morty --next-step"
@@ -15412,18 +15829,19 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertIn(command, to_producer)
         self.assertNotIn(command, to_target)
         saved = the_list.load(morty.id, item.id)
-        self.assertEqual(saved.state, the_list.ItemState.WORKING)
+        self.assertEqual((saved.state, saved.marks), (item.state, set()))
         self.assertNotIsInstance(saved.unread_since, datetime)
         notice = the_list.feedback_requests(saved)[the_list.go_next_step_request(go_id)]
         self.assertEqual((notice.recipient, notice.state), (morty.id, "sent"))
         self.assertEqual(go_ledger.read(self.root, go_id)["sent"], {unit.id: True, morty.id: True})
 
     def test_studio_go_keeps_make_top_priority_in_the_saved_panel(self) -> None:
-        _, _, _, _, body = self.go_fixture(waiting=True, page_path=studio_page.PAGE_PATH + "#show=needs-me")
+        _, _, item, _, body = self.go_fixture(waiting=True, page_path=studio_page.PAGE_PATH + "#show=needs-me")
         code, reply, _ = self.post_go(body)
         self.assertEqual(code, 200, reply)
         fields = cast(dict[str, str], json.loads(reply))
-        self.assertEqual((fields["item_state"], fields["open_ask"]), ("Working", "false"))
+        self.assertEqual((fields["item_state"], json.loads(fields["item_marks"]), fields["open_ask"]),
+                         (item.state.value, [], "false"))
         self.assertIn('<button name="action" value="top">Make top priority</button>', fields["detail_html"])
 
     def restart_and_recover_all(self, send: Callable[..., None] | None = None) -> list[tuple[str, str]]:
@@ -15574,7 +15992,7 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertIn(f"update --id {item.id} --source bob --next-step", to_producer)
         self.assertNotIn(go_id, to_producer)
         saved = the_list.load(morty.id, item.id)
-        self.assertEqual(saved.state, the_list.ItemState.WORKING)
+        self.assertEqual((saved.state, saved.marks), (item.state, set()))
         self.assertEqual(the_list.feedback_requests(saved)[the_list.go_next_step_request(go_id)].state, "sent")
 
     def test_list_go_from_natedev_counts(self) -> None:
@@ -16595,7 +17013,8 @@ addEventListener('DOMContentLoaded', async () => {
                     _ = state.write_bytes(contents)
                     reply = self.request(path)
                     self.assertEqual(reply.status, 200)
-                    self.assertEqual(json.loads(reply.body), {
+                    payload = cast(dict[str, object], json.loads(reply.body))
+                    self.assertEqual({key: value for key, value in payload.items() if key != "alerts"}, {
                         "available": True, "count": 0, "entries": [],
                         "accounts_quota": {"level": "none", "name": ""},
                     })
@@ -17143,12 +17562,17 @@ addEventListener('DOMContentLoaded', async () => {
         _ = write_config_fixture(settings / "review_links.conf", "operator_login=local-node-owner")
         _ = cast(object, self.enterContext(patch.dict(os.environ, {"CONF_DIR": str(settings)})))
         peer = ("100.64.0.17", 43210)
-        whois = ["tailscale", "whois", "--json", "--proto=tcp", "100.64.0.17:43210"]
-        status = ["tailscale", "status", "--json"]
-        for user, tags, local_tags, allowed in ((52, [], [], True), (53, [], [], False),
-                                               (52, ["tag:shared"], [], False),
-                                               (52, [], ["tag:shared"], False)):
-            with self.subTest(user=user, tags=tags, local_tags=local_tags):
+        for platform, prefix, user, tags, local_tags, allowed in (
+            ("linux", ["tailscale"], 52, (), (), True),
+            ("linux", ["tailscale"], 53, (), (), False),
+            ("linux", ["tailscale"], 52, ("tag:shared",), (), False),
+            ("linux", ["tailscale"], 52, (), ("tag:shared",), False),
+            ("darwin", ["tailscale", "--socket=/var/run/tailscaled.socket"], 52, (), (), True),
+        ):
+            with (self.subTest(platform=platform, user=user, tags=tags, local_tags=local_tags),
+                  patch.object(sys, "platform", platform)):
+                whois = [*prefix, "whois", "--json", "--proto=tcp", "100.64.0.17:43210"]
+                status = [*prefix, "status", "--json"]
                 remote = subprocess.CompletedProcess(whois, 0, json.dumps(
                     {"Node": {"Tags": tags}, "UserProfile": {"ID": user, "LoginName": "fixture"}}))
                 local = subprocess.CompletedProcess(status, 0, json.dumps(
@@ -17157,6 +17581,8 @@ addEventListener('DOMContentLoaded', async () => {
                     self.assertIs(serve.builds_operator(peer), allowed)
                 self.assertEqual(run.call_args_list[0].args[0], whois)
                 self.assertEqual(run.call_count, 1 if tags else 2)
+                if not tags:
+                    self.assertEqual(run.call_args_list[1].args[0], status)
 
     def test_console_tune_requires_the_origin_and_token(self) -> None:
         key = "faster_box_max_cost_ratio"
@@ -18070,6 +18496,7 @@ class ServerAddressHealthTests(unittest.TestCase):
 
     @override
     def setUp(self) -> None:
+        self.addCleanup(change_routing.set_unrouted_alert_policy, change_routing.unrouted_alert_policy)
         root = self.enterContext(tempfile.TemporaryDirectory(prefix="review-address-test-"))
         folder = Path(root)
         configuration = folder / "config"
@@ -18289,6 +18716,13 @@ class ServerCodeHealthTests(unittest.TestCase):
 
 class ServerCodeRestartTests(unittest.TestCase):
     def test_a_changed_module_restarts_the_same_process_and_answers_a_request_sent_during_the_restart(self) -> None:
+        self.check_code_restart(inherit_child=False)
+
+    @unittest.skipUnless(sys.platform == "linux", "The child exit check needs Linux pidfds.")
+    def test_code_restart_reaps_a_child_from_the_old_process_image(self) -> None:
+        self.check_code_restart(inherit_child=True)
+
+    def check_code_restart(self, *, inherit_child: bool) -> None:
         source = Path(__file__).resolve().parents[2]
         checkout = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="review-restart-test-")))
         server_file = checkout / "scripts/review_links/serve.py"
@@ -18306,7 +18740,9 @@ class ServerCodeRestartTests(unittest.TestCase):
         driver = checkout / "driver.py"
         _ = driver.write_text('''import importlib.util
 import os
+import subprocess
 import sys
+import threading
 import time
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -18330,11 +18766,21 @@ spec.loader.exec_module(module)
 class ObservedServer(serve.ReviewLinksServer):
     def __init__(self, address, root, *, initialize_review=False):
         super().__init__(address, root, initialize_review=initialize_review)
+        first_start = "REVIEW_TEST_PORT" not in os.environ
         os.environ["REVIEW_TEST_PORT"] = str(self.server_port)
         line = f"{os.getpid()} {module.VALUE} {self.server_port}"
         with (checkout / "starts.txt").open("a") as output:
             output.write(line + "\\n")
         print(line, file=sys.__stdout__, flush=True)
+        if first_start and os.environ['REVIEW_TEST_INHERIT_CHILD'] == '1':
+            sys.stdin.readline()
+            def run_child():
+                with subprocess.Popen([sys.executable, "-IS", "-c", "import sys; sys.stdin.read()"],
+                                      stdin=subprocess.PIPE) as child:
+                    print(f"child {child.pid}", file=sys.__stdout__, flush=True)
+                    child.wait()
+
+            threading.Thread(target=run_child, daemon=True).start()
 
 serve.ReviewLinksServer = ObservedServer
 with patch.object(record_store, "configured_review_vaults", return_value=()), redirect_stdout(sys.stderr):
@@ -18348,8 +18794,9 @@ with patch.object(record_store, "configured_review_vaults", return_value=()), re
             cwd=source, env={**os.environ, "CONF_DIR": str(checkout), "REVIEW_LINKS_ROOT": str(root),
                                "SHOWRUNNER_STATE_DIR": str(checkout / "state"),
                                "STAFF_FILE": str(checkout / "staff.json"),
+                               "REVIEW_TEST_INHERIT_CHILD": str(int(inherit_child)),
                                "CLAUDE_PYTHON": sys.executable},
-            stdout=subprocess.PIPE, stderr=errors, text=True,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors, text=True,
         )
 
         def stop_child() -> None:
@@ -18374,8 +18821,19 @@ with patch.object(record_store, "configured_review_vaults", return_value=()), re
         first = read_start()
         self.assertEqual(first[0], child.pid)
         self.assertEqual(first[1], "before")
-        _ = module_file.write_text("VALUE = 'after_code_change'\n")
         assert child.stdout is not None
+        poller = select.poll() if inherit_child else None
+        if poller is not None:
+            assert child.stdin is not None
+            _ = child.stdin.write("start child\n")
+            child.stdin.flush()
+            self.assertTrue(select.select([child.stdout], [], [], TEST_HANG_GUARD_SECS)[0])
+            label, pid = cast(str, child.stdout.readline()).split()
+            self.assertEqual(label, "child")
+            descriptor = os.pidfd_open(int(pid))
+            self.addCleanup(os.close, descriptor)
+            poller.register(descriptor, select.POLLHUP)
+        _ = module_file.write_text("VALUE = 'after_code_change'\n")
         ready, _, _ = select.select([child.stdout], [], [], TEST_HANG_GUARD_SECS)
         self.assertEqual(ready, [child.stdout], errors_path.read_text())
         self.assertEqual(cast(str, child.stdout.readline()).split(), ["restarting", str(first[0])])
@@ -18392,6 +18850,10 @@ with patch.object(record_store, "configured_review_vaults", return_value=()), re
             during.close()
         second = read_start()
         self.assertEqual(second, (first[0], "after_code_change", first[2]))
+        if poller is not None:
+            events = poller.poll(3000)
+            self.assertTrue(events and events[0][1] & select.POLLHUP,
+                            "the child from the old process image still belongs to the server")
         self.assertEqual((checkout / "starts.txt").read_text().splitlines(),
                          [f"{pid} {value} {port}" for pid, value, port in (first, second)])
         connection = HTTPConnection("127.0.0.1", second[2], timeout=TEST_HANG_GUARD_SECS)
@@ -18418,6 +18880,10 @@ class ServerStartupTests(unittest.TestCase):
         configuration = temporary / "config"
         _ = copy_config_fixture(checkout / "config", configuration)
         _ = write_config_fixture(configuration / "console.conf", f"page.list.owner={keeper}\n")
+        build_root = temporary / "build"
+        build_root.mkdir()
+        _ = write_config_fixture(configuration / "build_folders.conf",
+                                 f"roots.build={build_root}\nroots.build.natedev={build_root}\n")
         with patch.dict(os.environ, {"SHOWRUNNER_STATE_DIR": str(store / "records"),
                                      "STAFF_FILE": str(staff_file), "CONF_DIR": str(configuration)}):
             item = the_list.add(keeper, "Private List item", owner=the_list.UnassignedOwner.NATE,
@@ -18453,7 +18919,7 @@ class ServerStartupTests(unittest.TestCase):
                     response = connection.getresponse()
                     self.assertEqual(response.status, 404)
                     _ = response.read()
-                    connection.request("GET", studio_page.PAGE_PATH)
+                    connection.request("GET", studio_page.PAGE_PATH, headers={"If-None-Match": 'W/"prior-studio"'})
                     response = connection.getresponse()
                     self.assertEqual(response.status, 200)
                     page = response.read()
@@ -18489,7 +18955,8 @@ class ServerStartupTests(unittest.TestCase):
                     response = connection.getresponse()
                     self.assertEqual(response.status, 200)
                     self.assertIn(b'"item_state": "Closed"', response.read())
-                    with scratch.copy_record_lock(store):
+                    with (patch.dict(os.environ, {"CONF_DIR": str(configuration)}),
+                          scratch.copy_record_lock(store)):
                         console_folder = store / change_page.CONSOLE_FOLDER
                         shutil.rmtree(console_folder)
                         connection.request("GET", studio_page.PAGE_PATH)
@@ -18626,6 +19093,7 @@ class ReviewLinksConfigTests(unittest.TestCase):
             return subprocess.CompletedProcess(args, 0, json.dumps(output), "")
 
         with (patch.dict(os.environ, {"CONF_DIR": str(folder)}),
+              patch.object(sys, "platform", "linux"),
               patch.object(serve, "subprocess", Mock(wraps=subprocess, run=tailscale))):
             return serve.builds_operator(("127.0.0.1", 4242)), commands
 

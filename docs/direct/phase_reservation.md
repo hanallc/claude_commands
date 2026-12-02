@@ -146,7 +146,9 @@ Do not dispatch until this contract reaches one of its four persisted states.
    `apply_patch` runs `scripts/hooks/pre-tool-use-berth.py`, which gives each
    path to its open phase (the only one, else the one whose `files` list covers
    it, refusing a path no single list owns), checks as that phase's own berth
-   session, `<this session's id>.phase-<phase>`, and replaces that phase's
+   session, `<this session's id>.phase-<phase>` (each command adds the
+   suffix, so a session id that already holds `.phase-` is refused: never
+   export one), and replaces that phase's
    `EnrolledAwaitingFirstTouch` with `Active` from the returned facts. A path a
    sibling phase already holds is allowed and records nothing: the engine
    answers `left_unmapped` with the sibling's reservation. A Claude edit's hook

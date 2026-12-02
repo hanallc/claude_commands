@@ -2827,7 +2827,7 @@ class BuildAuditTests(IsolatedBuildHoldTest):
             self.assertEqual(build.stop_root.identity.pid, 20)
         self.assertEqual([row["pid"] for row in self.rows()], [30])
 
-    def test_merge_gate_stops_the_job_root_and_descendants_without_stopping_the_gate(self) -> None:
+    def test_gate_stops_the_job_root_and_descendants_without_stopping_the_gate(self) -> None:
         self.gate_job(("python3", "/scripts/production/gate.py", "--tests-only"))
         self.assert_gate_job_stopped()
 

@@ -21,6 +21,7 @@ COMMAND_TIMEOUT_SECONDS = 2
 SSH_TIMEOUT_SECONDS = 6
 CLOCK_SKEW = timedelta(seconds=60)
 CACHE_LIFETIME_OPTIONS = ("max-cache-ttl-ssh", "max-cache-ttl")
+UNLOCK_DAYS_KEY = "github_unlock_days"
 REMOTE_OBSERVE = (
     'PATH="$PATH:/run/current-system/sw/bin:/etc/profiles/per-user/$USER/bin:/opt/homebrew/bin:/usr/local/bin" '
     '"$HOME/.claude/scripts/lib/py" -m scripts.whoami.github_unlock observe'
@@ -55,6 +56,16 @@ class UnavailableUnlockTime(Enum):
 
 class UnavailableLifetime(Enum):
     UNKNOWN = "unknown"
+
+
+class Relock(Enum):
+    """The result of one relock check."""
+
+    NOT_DUE = "not due"
+    COLD = "already locked"
+    RELOCKED = "relocked"
+    NO_SETTING = "github_unlock_days is unusable"
+    FAILED = "gpg-agent reload failed"
 
 
 class SshCache(Enum):
@@ -103,6 +114,13 @@ def _run(*args: str, timeout: int = COMMAND_TIMEOUT_SECONDS) -> subprocess.Compl
                               text=True, timeout=timeout, check=False)
     except (OSError, subprocess.TimeoutExpired, UnicodeError):
         return CommandUnavailable.VALUE
+
+
+def _unlock_days() -> int | UnavailableLifetime:
+    try:
+        return conf.read("accounts").whole(UNLOCK_DAYS_KEY)
+    except (OSError, ValueError):
+        return UnavailableLifetime.UNKNOWN
 
 
 def _lifetime_seconds() -> int | UnavailableLifetime:
@@ -247,7 +265,7 @@ def publish() -> PublishResult | PeerReadFailed:
         return PublishResult.COMPLETE
 
 
-def _read(path: Path, now: datetime, max_age: timedelta) -> Warm | Locked | Unknown:
+def _read(path: Path, now: datetime, max_age: timedelta, days: int | UnavailableLifetime) -> Warm | Locked | Unknown:
     try:
         observation = _decode(path.read_text(encoding="utf-8"))
     except (OSError, ValueError, OverflowError, RecursionError):
@@ -260,10 +278,11 @@ def _read(path: Path, now: datetime, max_age: timedelta) -> Warm | Locked | Unkn
     if unlocked_at is UnavailableUnlockTime.MISSING or observation.ssh_key_cached is SshCache.COLD:
         return Locked()
     lifetime = observation.lifetime_seconds
-    if unlocked_at > observation.checked_at or not isinstance(lifetime, int):
+    if unlocked_at > observation.checked_at or not isinstance(lifetime, int) or isinstance(days, UnavailableLifetime):
         return Unknown()
     try:
-        ends_at = unlocked_at + timedelta(seconds=lifetime)
+        # The relock timer ends an unlock after github_unlock_days, before a longer agent cache lifetime.
+        ends_at = unlocked_at + min(timedelta(seconds=lifetime), timedelta(days=days))
     except OverflowError:
         return Unknown()
     if ends_at <= now:
@@ -282,15 +301,45 @@ def read_all(now: datetime) -> tuple[MachineUnlock, ...]:
         max_age = 3 * _remote_read_interval()
     except (OSError, ValueError):
         return tuple(MachineUnlock(machine, Unknown()) for machine in machines)
-    return tuple(MachineUnlock(machine, _read(folder / f"{machine}.json", now, max_age)) for machine in machines)
+    days = _unlock_days()
+    return tuple(MachineUnlock(machine, _read(folder / f"{machine}.json", now, max_age, days)) for machine in machines)
+
+
+def relock() -> Relock:
+    """Clear the gpg-agent cache when the unlock is older than github_unlock_days."""
+    unlocked_at = _unlock_time()
+    if not isinstance(unlocked_at, datetime):
+        return Relock.NOT_DUE
+    days = _unlock_days()
+    if isinstance(days, UnavailableLifetime):
+        return Relock.NO_SETTING
+    try:
+        ends_at = unlocked_at + timedelta(days=days)
+    except OverflowError:
+        return Relock.NO_SETTING
+    if datetime.now(timezone.utc) < ends_at:
+        return Relock.NOT_DUE
+    if _ssh_cache() is SshCache.COLD:
+        return Relock.COLD
+    result = _run("gpg-connect-agent", "--no-autostart", "RELOADAGENT", "/bye")
+    if (isinstance(result, CommandUnavailable) or result.returncode != 0
+            or any(line == "ERR" or line.startswith("ERR ") for line in result.stdout.splitlines())):
+        return Relock.FAILED
+    return Relock.RELOCKED
 
 
 def main() -> int:
-    if sys.argv[1:] != ["observe"]:
-        print("Usage: python3 -m scripts.whoami.github_unlock observe", file=sys.stderr)
-        return 2
-    print(observe().json_line(), end="")
-    return 0
+    match sys.argv[1:]:
+        case ["observe"]:
+            print(observe().json_line(), end="")
+            return 0
+        case ["relock"]:
+            result = relock()
+            print(result.value)
+            return 1 if result in (Relock.NO_SETTING, Relock.FAILED) else 0
+        case _:
+            print("Usage: python3 -m scripts.whoami.github_unlock (observe | relock)", file=sys.stderr)
+            return 2
 
 
 if __name__ == "__main__":

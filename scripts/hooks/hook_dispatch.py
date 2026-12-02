@@ -28,8 +28,8 @@ loaded entry point. Other children load their hooks as fresh __main__ modules
 through importlib's bytecode cache. Each child's streams, file descriptors,
 argv, environment, cwd and signals are isolated from later hooks.
 The parent enforces the hook deadline independently of alarms in the child.
-The settings.json timeout covers the largest sum of matching hook budgets
-plus 30 seconds of overhead.
+The settings.json timeout covers the largest sum of matching hook budgets.
+PreToolUse reserves part of its 30-second overhead for the procfd guard.
 """
 from __future__ import annotations
 try:
@@ -58,6 +58,8 @@ from typing import BinaryIO, NoReturn, TextIO, TypedDict, cast
 
 DISPATCH_OVERHEAD_SECONDS = 30
 HOOK_SETUP_SECONDS = DISPATCH_OVERHEAD_SECONDS / 3
+PROCFD_GUARD_TIMEOUT_SECONDS = 5
+PRE_TOOL_USE_OVERHEAD_SECONDS = DISPATCH_OVERHEAD_SECONDS - PROCFD_GUARD_TIMEOUT_SECONDS
 
 
 @dataclass(frozen=True)
@@ -130,6 +132,7 @@ class DispatchResult:
 PRE_TOOL_USE = (
     HookSpec("pre-tool-use-heredoc-guard.py", "Bash"),
     HookSpec("pre-tool-use-tool-output-read.py", "Bash"),
+    HookSpec("pre-tool-use-procfd-guard.py", "Bash", PROCFD_GUARD_TIMEOUT_SECONDS),
     HookSpec("pre-tool-use-showrunner-move-guard.py", "Bash"),
     HookSpec("pre-tool-use-change-review-gate.py", "Bash"),
     HookSpec("pre-tool-use-checkpoint-doc-gate.py", "Bash"),

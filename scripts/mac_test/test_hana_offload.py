@@ -10,10 +10,12 @@ from io import BytesIO, StringIO
 import json
 import os
 from pathlib import Path
+import select
 import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from typing import cast, final, override
 import unittest
@@ -482,7 +484,7 @@ route_test
         else:
             self.assertIsInstance(self.controller.hana_settlement, offload.NoHanaSettlement)
         self.assertEqual(self.fixture.objects.envelopes, [])
-        self.assertEqual(placement.retry_decision(self.fixture.assignment.destination, sent.outcome, 1000),
+        self.assertEqual(placement.retry_decision(self.fixture.assignment.destination, sent.outcome, 1000, 180),
                          placement.DoNotRetry(reason))
         result_path = self.root / 'result'
         with (mock.patch.dict(os.environ, {'BUILDLOG_PINNED_TARGET': self.request.target}),
@@ -845,6 +847,36 @@ route_test
             self.assert_result_transfer_loss(outcome, reason)
         publish.assert_not_called()
         loss.assert_called_once()
+
+    def test_sigterm_interrupts_the_result_download_and_records_cancellation(self) -> None:
+        result = hana_result.encode_result(self.fixture.command_result())
+        download_finished = False
+
+        def download(key: hana_result.HanaAttemptKey) -> bytes:
+            nonlocal download_finished
+            self.assertEqual(key, self.fixture.key)
+            stop = threading.Timer(0.01, signal.pthread_kill, (threading.get_ident(), signal.SIGTERM))
+            stop.start()
+            try:
+                _ = select.select([], [], [], 1.0)
+                download_finished = True
+                return result
+            finally:
+                stop.cancel()
+                stop.join(timeout=1.0)
+
+        with (self.context(), offload.interrupt_handlers(self.controller),
+              mock.patch.object(self.fixture.objects, 'execution_result', side_effect=download),
+              self.assertRaises(offload.OffloadInterrupted) as stopped):
+            _ = self.run_claimed()
+
+        self.assertEqual(stopped.exception.signal_number, signal.SIGTERM)
+        self.assertFalse(download_finished, 'The Hana download reached its deadline after SIGTERM.')
+        self.assertEqual(execution.replay_accepted_result(self.root, self.fixture.request),
+                         hana_result.RejectedHanaResult('The Hana dispatch has no accepted terminal result'))
+        settlement = self.controller.hana_settlement
+        assert isinstance(settlement, execution.HanaSettled), settlement
+        self.assertEqual(settlement.outcome, placement.AttemptCancelled('The user cancelled the Hana command'))
 
     def test_result_download_reserves_time_for_fence_settlement(self) -> None:
         reason = ('HanaResultDownloadWindowExpired: The control window cannot fit a result download of 83 s '

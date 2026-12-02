@@ -119,6 +119,10 @@ def wire_record(schema: type, record: dict[str, object], *, writing: bool) -> di
         if writing and schema.__name__ == "QueueInputs":
             # Pinned clients require this inactive field in the wire record.
             record = {**record, "override": {"kind": "NoHeadAdmissionOverride"}}
+        elif writing and schema.__name__ == "MemoryRoom":
+            # Pinned clients require the cap field with the value that they read before the display owned the cap.
+            # Remove when no pinned client of the older form is left.
+            record = {**record, "cap": pinned_client_cap(record)}
         elif not writing and schema.__name__ == "QueueInputs":
             record = recover_slot_callers(record)
         elif not writing and schema.__name__ == "BetweenStepsSlot":
@@ -154,6 +158,22 @@ def wire_record(schema: type, record: dict[str, object], *, writing: bool) -> di
         elif "running_with_remote" in record:
             return {**record, "running": record["running_with_remote"]}
     return record
+
+
+def pinned_client_cap(room: dict[str, object]) -> object:
+    """Return the cap that pinned clients read: the unread runs, or the number without other build tools."""
+    runs = room["runs"]
+    assert isinstance(runs, list)
+    unread: list[object] = []
+    for hold in cast(list[dict[str, object]], runs):
+        memory = cast(dict[str, object], hold["memory"])
+        if cast(dict[str, object], memory["use"])["kind"] == "RunUseUnavailable":
+            unread.append(memory)
+    if unread:
+        return {"kind": "CapUnavailable", "runs": unread}
+    used, ci_use, available, safety, demand = (cast(int, room[name]) for name in (
+        "used", "ci_use", "available", "safety", "agent_swap_demand"))
+    return max(0, used + ci_use + available - safety - demand)
 
 
 def ended_step_facts(value: object) -> object:

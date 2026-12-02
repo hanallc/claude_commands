@@ -486,8 +486,9 @@ def mirror_selector_script(mirror: str, *, require_boot_identity: bool = False) 
     code = ("import sys; from pathlib import Path; "
             + "from scripts.mac_test.linux_runner import print_slot_processes; "
             + f"sys.exit(print_slot_processes(Path(sys.argv[1]), require_boot_identity={require_boot_identity!r}))")
+    path = shlex.quote(mirror) if Path(mirror).is_absolute() else '"$HOME"/' + shlex.quote(mirror)
     return ('select_leftovers() {\n'
-            + f'    "$HOME/.claude/scripts/lib/py" -c {shlex.quote(code)} "$HOME"/{shlex.quote(mirror)}\n'
+            + f'    "$HOME/.claude/scripts/lib/py" -c {shlex.quote(code)} {path}\n'
             + '}\n')
 
 

@@ -14,6 +14,7 @@ import subprocess
 import sys
 from typing import Literal, cast
 
+from scripts.alerts import switch
 from scripts.lib import conf
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.message import send_result, send_budget, session_send
@@ -21,6 +22,8 @@ from scripts.message import send_result, send_budget, session_send
 NoticeStatus = Literal["pending", "accepted"]
 NoticeHistory = dict[str, dict[str, NoticeStatus]]
 LEDGER = "settings.local-key-notices.json"
+# The Local settings key row on the Alerts page (scripts/alerts/registry.py).
+LOCAL_KEY_ALERT = 45
 
 
 def read_history(path: Path) -> NoticeHistory:
@@ -75,18 +78,21 @@ def deliver(root: Path, machine: str) -> None:
     if not pending:
         return
     destination = conf.read("settings").text("local_key_notice_to")
+    # A switched-off alert counts as accepted, so it never sends later.
+    allowed = switch.allowed(LOCAL_KEY_ALERT)
     for key in pending:
         identity = hashlib.sha256(json.dumps([machine, key]).encode()).hexdigest()
         command = session_send.send_argv("--to", destination, "--from", "settings", "--key", "settings-local:" + identity,
                    "--repeat-minutes", str(timedelta.max.days * 1440),
                    "--text", f"Settings key {key} is local on {machine}.", python_interpreter=root / "scripts/lib/py")
-        accepted = False
+        accepted = not allowed
         try:
-            sent = subprocess.run(command, input="", text=True, capture_output=True,
-                                  check=False, timeout=send_budget.seconds())
-            outcome = send_result.send_outcome(sent.returncode, sent.stdout)
-            accepted = (isinstance(outcome, send_result.ConfirmedSendOutcome)
-                        and outcome.header.outcome in {"sent", "skipped", "queued", "kept"})
+            if allowed:
+                sent = subprocess.run(command, input="", text=True, capture_output=True,
+                                      check=False, timeout=send_budget.seconds())
+                outcome = send_result.send_outcome(sent.returncode, sent.stdout)
+                accepted = (isinstance(outcome, send_result.ConfirmedSendOutcome)
+                            and outcome.header.outcome in {"sent", "skipped", "queued", "kept"})
         except (OSError, subprocess.TimeoutExpired):
             pass
         if accepted:

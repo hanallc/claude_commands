@@ -142,6 +142,39 @@ GO_PROBE = r"""<script>
 </script>"""
 
 
+DAYS_PROBE = r"""<script>
+(async()=>{
+ const failures=[];
+ const check=(condition,message)=>{if(!condition) failures.push(message);};
+ const realFetch=window.fetch;
+ try{
+  const root=document.getElementById('days-go'),days=document.getElementById('days');
+  const slider=pageSettingControls.connectSlider(days);
+  const send=root.querySelector('[data-setting-go]'),confirm=root.querySelector('[data-setting-save]');
+  const summary=root.querySelector('[data-setting-summary]');
+  let posted;
+  window.fetch=(path,options)=>{
+   if(!options?.method) return Promise.resolve({ok:true,json:async()=>({token:'fixture-token'})});
+   posted=new URLSearchParams(options.body);
+   return Promise.resolve({ok:true,json:async()=>({state:'saved',live_value:posted.get('value')})});
+  };
+  pageSettingControls.connectGo(root,slider,null,()=>({
+   summary:'Change from '+slider.format(slider.live)+' to '+slider.format(slider.value)+' days.'
+  }));
+  slider.setValue(30);
+  send.click();
+  check(summary.textContent==='Change from 7 to 30 days.','Go without an Amount box shows the given summary.');
+  const saved=new Promise(resolve=>root.addEventListener('setting-saved',resolve,{once:true}));
+  confirm.click();
+  await saved;
+  check(posted.get('value')==='30' && slider.live===30,'Confirm saves the days and moves the live mark.');
+  check(!send.disabled && !slider.input.disabled,'Success restores the controls.');
+ }catch(error){failures.push(String(error));}
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>"""
+
+
 class SettingControlsTests(unittest.TestCase):
     def test_slider_renders_bounds_value_and_live_position(self) -> None:
         for choice, live, fill, mark in (("1.00", "3.00", "0%", "100%"), ("2.00", "2.00", "50%", "50%"),
@@ -179,4 +212,15 @@ class SettingControlsTests(unittest.TestCase):
             "AWS Machines", "aws_machines")
         self.assertEqual(markup.count(setting_controls.SCRIPT), 1)
         self.assertEqual(markup.count(setting_controls.STYLE), 1)
+        self.assertEqual(firefox_probe_results(markup.encode()), [[]])
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the shared controls.")
+    def test_go_without_an_amount_box_uses_the_given_summary(self) -> None:
+        days = setting_controls.slider("days", "Days", minimum=Decimal(1), maximum=Decimal(90), step=Decimal(1),
+                                       value=Decimal(7), live=Decimal(7), decimals=0)
+        go_days = setting_controls.go_button("days-go", "Go", page="settings", key="github_unlock_days")
+        markup = page_frame.template(
+            '<!doctype html><html lang="en"><head><meta charset="utf-8"><style>' + console_theme.TOKENS
+            + '</style>__PAGE_SETTING_CONTROLS__</head><body>' + days + go_days + DAYS_PROBE + '</body></html>',
+            "AWS Machines", "aws_machines")
         self.assertEqual(firefox_probe_results(markup.encode()), [[]])

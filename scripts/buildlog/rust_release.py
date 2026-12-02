@@ -16,6 +16,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import BinaryIO, Literal, TypedDict, cast
 
+from scripts.alerts import switch
 from scripts.buildlog import store
 from scripts.message import send_budget
 from scripts.lib import process_group
@@ -177,9 +178,16 @@ def cargo_building() -> bool:
     return bool(result.stdout.strip()) or result.returncode not in (0, 1)
 
 
+# The Rust release row on the Alerts page (scripts/alerts/registry.py).
+RUST_RELEASE_ALERT = 19
+
+
 def send_release_text(push: RenderedPush) -> bool:
+    """Push the release check result. A switched-off alert counts as sent."""
     from scripts.notify.push_texts import user_send_argv
 
+    if not switch.allowed(RUST_RELEASE_ALERT):
+        return True
     command = user_send_argv(push)
     result = subprocess.run(command, capture_output=True, text=True,
                             timeout=send_budget.user_seconds(review.user_send_seconds()), stdin=subprocess.DEVNULL)

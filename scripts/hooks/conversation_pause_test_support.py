@@ -4,12 +4,15 @@ from __future__ import annotations
 
 from scripts.agents import remote
 
-from collections.abc import Callable
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
 import io
 import json
 import os
 from pathlib import Path
+import select
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -26,6 +29,7 @@ from scripts.production import staff
 from scripts.production.staff_test_support import fixture_member, isolated_staff_file
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS, LauncherHangGuard
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
+from scripts.message.process_test_support import direct_children
 
 LIBRARY = Path(__file__).with_name("conversation_pause.py")
 PROMPT_HOOK = Path(__file__).with_name("user-prompt-submit-conversation-pause.py")
@@ -116,9 +120,49 @@ def retain_children[**Arguments](
     return launch
 
 
+def retain_spawns[**Arguments](spawn: Callable[Arguments, int], pids: list[int]) -> Callable[Arguments, int]:
+    """Keep each detached pid so the fixture reaps it before the hook call returns."""
+    def launch(*args: Arguments.args, **kwargs: Arguments.kwargs) -> int:
+        pid = spawn(*args, **kwargs)
+        pids.append(pid)
+        return pid
+
+    return launch
+
+
+REAL_POSIX_SPAWNP = os.posix_spawnp
+
+
+@contextmanager
+def reaped_spawns() -> Generator[None]:
+    """Reap every detached child that the block starts; an outer block reaps for a nested one."""
+    if os.posix_spawnp is not REAL_POSIX_SPAWNP:
+        yield
+        return
+    spawned: list[int] = []
+    try:
+        with patch.object(os, "posix_spawnp", retain_spawns(REAL_POSIX_SPAWNP, spawned)):
+            yield
+    finally:
+        for pid in spawned:
+            reap(pid)
+
+
+def reap(pid: int) -> None:
+    """Wait for a detached child, and end it when it outlives the hang guard."""
+    if sys.platform == "linux":
+        descriptor = os.pidfd_open(pid)
+        try:
+            ready, _, _ = select.select([descriptor], [], [], TEST_HANG_GUARD_SECS)
+            if not ready:
+                os.kill(pid, signal.SIGKILL)
+        finally:
+            os.close(descriptor)
+    _ = os.waitpid(pid, 0)
+
+
 class ConversationPauseFixture(unittest.TestCase):
     run_in_subprocess: ClassVar[bool] = False
-    fixture_root: ClassVar[Path]
     fixture_snapshot: ClassVar[Path]
     root: Path = Path()
     notifier_root: Path = Path()
@@ -141,22 +185,29 @@ class ConversationPauseFixture(unittest.TestCase):
     def setUpClass(cls) -> None:
         directory = tempfile.TemporaryDirectory(prefix="conversation-pause-test-")
         cls.addClassCleanup(directory.cleanup)
-        cls.fixture_root = Path(directory.name) / "case"
+        built = Path(directory.name) / "case"
         cls.fixture_snapshot = Path(directory.name) / "snapshot"
         builder = cls()
-        builder.root = cls.fixture_root
+        builder.root = built
         builder.build_fixture()
-        _ = shutil.copytree(cls.fixture_root, cls.fixture_snapshot)
-        shutil.rmtree(cls.fixture_root)
+        _ = shutil.copytree(built, cls.fixture_snapshot)
+        shutil.rmtree(built)
 
     @override
     def setUp(self) -> None:
-        _ = shutil.copytree(self.fixture_snapshot, self.fixture_root)
-        self.addCleanup(shutil.rmtree, self.fixture_root)
-        self.root = self.fixture_root
+        # Each test gets its own root: a detached hook child that outlives its test writes
+        # only into that test's root, never into the root of the next test.
+        self.root = Path(tempfile.mkdtemp(prefix="case-", dir=self.fixture_snapshot.parent))
+        self.addCleanup(shutil.rmtree, self.root)
+        self.addCleanup(self.assert_no_child_left, direct_children())
+        _ = shutil.copytree(self.fixture_snapshot, self.root, dirs_exist_ok=True)
         self.bind_environment()
         _ = self.enterContext(isolated_staff_file(self.root / "staff.json", self.environment))
         _ = self.showrunner_timer("demo")
+
+    def assert_no_child_left(self, before: set[int]) -> None:
+        """Before the root goes, prove that no child of this test still runs or waits to be reaped."""
+        self.assertEqual(direct_children() - before, set())
 
     def build_fixture(self) -> None:
         self.root.mkdir()
@@ -311,9 +362,8 @@ with open(os.environ["AUTO_SILENCE_LOG"], "a") as log:
             "SEND_LOG": str(self.send_log),
             "SESSION_SOCKET": str(self.socket_path),
             "SESSION_RUNNING": "1",
-            # The detached auto silence call outlives the hook, so a stub that writes could still
-            # be writing in the temp dir as it is removed. Only a test that waits for the log
-            # writes one (`record_activity`).
+            # The detached auto silence call outlives the hook. Only a test that reads the log
+            # writes one (`record_activity`); in-process scripts reap it before they return.
             "AUTO_SILENCE_COMMAND": shutil.which("true") or "/bin/true",
             "AUTO_SILENCE_LOG": str(self.activity_log),
         }
@@ -588,5 +638,5 @@ print("SENT: delivered")
 
         with patch.object(sys, "stdin", io.StringIO(stdin)), patch.object(
             escalate, "STATE", Path(environment["ESCALATE_STATE_DIR"]),
-        ), patch.dict(sys.modules, {"__main__": module}):
+        ), patch.dict(sys.modules, {"__main__": module}), reaped_spawns():
             return invoke_cli(module, main, arguments, environment, self.root)

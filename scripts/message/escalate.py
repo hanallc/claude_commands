@@ -34,6 +34,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, NamedTuple, NotRequired, TypedDict, cast
 
+from scripts.alerts import switch
 from scripts.lib.process_failure import failure_detail
 from scripts.production.showrunners import load_settings
 from scripts.production import staff
@@ -53,6 +54,8 @@ SEND = Path(os.environ.get("ESCALATE_SEND") or session_send.SEND_SCRIPT)
 NOTIFIER = Path(os.environ.get("ESCALATE_NOTIFIER") or Path(__file__).with_name("notifier.sh"))
 PY = Path(__file__).resolve().parent.parent / "lib" / "py"
 JOB = "escalate"
+# The Held news row on the Alerts page (scripts/alerts/registry.py).
+HELD_NEWS_ALERT = 47
 KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 USAGE = ("usage: escalate.py hold KEY --text-id ID --value KEY=VALUE ... "
          + "[--minutes N] [--question PATH] "
@@ -507,9 +510,14 @@ def reconcile_codex_holds(home: Path, login: str) -> None:
 
 
 def deliver(held: HeldMessage, key: str) -> str:
-    """Send one held message to the user; the empty string when sent, else send.py's own line."""
+    """Send one held message to the user; the empty string when sent, else send.py's own line.
+
+    A switched-off alert counts as sent.
+    """
     from scripts.notify import review
 
+    if not switch.allowed(HELD_NEWS_ALERT):
+        return ""
     if not isinstance(held, RegisteredHold):
         return "template revision required"
     rendered = push_texts.render(held.text_id, **dict(held.values))

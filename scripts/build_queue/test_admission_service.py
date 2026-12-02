@@ -2441,7 +2441,7 @@ def mac_cycle_probe_ok(_fixture: MacBackoffTestFixture) -> Callable[[Sequence[st
     from scripts.mac_test import offload
 
     return lambda _arguments: offload.CommandOutput(
-        0, "free_gib=60\nhost=fixture-mac\nrc=0\nmirror_setup=0\tready\n", "")
+        0, "free_gib=60\nhost=fixture-mac\nrc=0\n", "")
 
 
 @dataclass(frozen=True)
@@ -3409,7 +3409,7 @@ class LocalHoldPlacementTests(unittest.TestCase):
                 mac_test.write_json(paths.claims / "hana.json", cleanup)
                 mac_test.write_json(paths.claims / "replaced.json", {**replaced, "claim_id": "new"})
                 return offload.CommandOutput(0,
-                    "free_gib=60\nhost=fixture-mac\nrc=0\nmirror_setup=0\tready\n"
+                    "free_gib=60\nhost=fixture-mac\nrc=0\n"
                     + "mirror_process=0\t41\told-kept-start\nmirror_process=1\t42\told-replaced-start\n", "")
 
             return capture
@@ -3432,37 +3432,13 @@ class LocalHoldPlacementTests(unittest.TestCase):
             assert isinstance(reply, wire.Assignment)
             self.assertEqual(reply.assignment.destination, keys[0].destination)
 
-    def test_mac_cycle_applies_each_mirrors_setup_result(self) -> None:
-        from scripts.mac_test import floor_claims, offload
-
-        setup_reports: list[str] = []
-
-        def configure_probe(fixture: MacBackoffTestFixture) -> Callable[[Sequence[str]], offload.CommandOutput]:
-            root = fixture.admission.root
-            ready = root / offload.mac_mirror_root().relative / "hana"
-            ready.mkdir(parents=True)
-            (ready / floor_claims.MIRROR_MARK).touch()
-            runner = root / ".claude/scripts/lib/py"
-            runner.parent.mkdir(parents=True)
-            _ = runner.write_text("#!/bin/sh\nexit 1\n")
-            runner.chmod(0o700)
-            commands = "osascript() { printf '64424509440\\n'; }\nhostname() { printf 'fixture-mac\\n'; }\n"
-
-            def capture(arguments: Sequence[str]) -> offload.CommandOutput:
-                result = subprocess.run(["/bin/sh", "-c", commands + arguments[-1]], capture_output=True,
-                                        text=True, timeout=5, check=False)
-                setup_reports.extend(line for line in result.stdout.splitlines() if line.startswith("mirror_setup="))
-                return offload.CommandOutput(result.returncode, result.stdout, result.stderr)
-
-            return capture
-
-        with self.mac_cycle_fixture(keys=2, repositories=("hana", "other"),
-                                    configure_probe=configure_probe) as (fixture, keys):
-            evidence = [fixture.admission.server.host_evidence(key) for key in keys]
-            results = [reading.eligibility for reading in evidence if isinstance(reading, placement.FreshHostEvidence)]
-            self.assertEqual(results, [placement.AllowedHost(), placement.TemporaryExclusion("copy")])
+    def test_mac_cycle_allows_both_repositories_without_old_mirrors(self) -> None:
+        with self.mac_cycle_fixture(keys=2, repositories=("hana", "other")) as (fixture, keys):
+            for key in keys:
+                evidence = fixture.admission.server.host_evidence(key)
+                assert isinstance(evidence, placement.FreshHostEvidence), evidence
+                self.assertEqual(evidence.eligibility, placement.AllowedHost())
             self.assertEqual(fixture.probe.call_count, 1)
-            self.assertEqual(setup_reports, ["mirror_setup=0\tready", "mirror_setup=1\tfailed"])
 
     @contextmanager
     def mac_disk_sweep_fixture(self) -> Generator[MacDiskSweepFixture]:
@@ -3493,7 +3469,7 @@ class LocalHoldPlacementTests(unittest.TestCase):
                 disk_ready.set()
                 return offload.CommandOutput(0, "", "")
             free = 60 if disk_ready.is_set() else 59
-            return offload.CommandOutput(0, f"free_gib={free}\nhost=fixture-mac\nrc=0\nmirror_setup=0\tready\n", "")
+            return offload.CommandOutput(0, f"free_gib={free}\nhost=fixture-mac\nrc=0\n", "")
 
         def start_thread(thread: threading.Thread) -> None:
             start(thread)
@@ -3669,7 +3645,7 @@ class LocalHoldPlacementTests(unittest.TestCase):
                                      template="mac_test")
             low_floor = replace(fixture.other_key(), settings=placement.ExplicitProviderSettings(settings))
             server.host_requests[low_floor] = server.host_requests[fixture.other_key()]
-            fixture.probe.reply(offload.CommandOutput(0, "free_gib=45\nhost=fixture-mac\nrc=0\nmirror_setup=0\tready\n", ""))
+            fixture.probe.reply(offload.CommandOutput(0, "free_gib=45\nhost=fixture-mac\nrc=0\n", ""))
             _ = fixture.subscribe(low_floor)
             fresh = fixture.readings.get(timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
             assert isinstance(fresh, placement.FreshHostEvidence)
@@ -3924,6 +3900,29 @@ class LocalHoldPlacementTests(unittest.TestCase):
             released = replace(evidence, observed_at=fixture.clock.now(), cleanup_claims=(), executions=())
             self.assertEqual(server.retained_claim_eligibility(request.episode, destination, released, placement.AllowedHost()),
                              placement.AllowedHost())
+
+    def test_settled_guest_without_start_allows_an_earlier_claim_free_reading(self) -> None:
+        from scripts.build_queue.placement_test_support import mac_linux_candidate, placement_request
+
+        with AdmissionFixture() as fixture:
+            server = fixture.server
+            destination = mac_linux_candidate().destination
+            request = placement_request(fixture)
+            request = replace(request, constraints=replace(request.constraints,
+                candidates=(placement.PlacementCandidate(destination),)))
+            key = self.open_assignment(fixture, request, request.episode, destination)
+            saved = server.assignments[key]
+            claim = placement.assigned_claim_reference(saved.assignment)
+            allowed = placement.AllowedHost()
+            evidence = placement.FreshHostEvidence(server.host_evidence_key(request, destination),
+                fixture.clock.now(), "fixture-generation", allowed)
+            fixture.clock.advance(1)
+            outcome = service.GUEST_SETTLED_WITHOUT_START
+            report = placement.TerminalAttemptReport(outcome, placement.DispatchPathSettled(), fixture.clock.now())
+            server.assignments[key] = replace(saved, state=placement.ClosedAssignment(outcome.reason),
+                permission=placement.PermissionConsumed(evidence.observed_at), provider=claim, terminal_report=report)
+
+            self.assertEqual(server.retained_claim_eligibility(request.episode, destination, evidence, allowed), allowed)
 
     def test_a_reading_older_than_a_recovered_outage_starts_a_reader(self) -> None:
         from scripts.build_queue.placement_test_support import ManualEvidenceWorker
@@ -4417,14 +4416,14 @@ class SwapInReadingsTests(unittest.TestCase):
                 room = gate.inputs_room(snapshot.inputs, snapshot.policy)
                 assert isinstance(room, records.MemoryRoom)
                 self.assertEqual(room.agent_swap_demand, records.GIB)
-                self.assertEqual(room.cap, 16 * records.GIB)
+                self.assertEqual(room.build_cap_bytes(0), 16 * records.GIB)
                 _ = (root / "meminfo").write_text("MemAvailable: 10485760 kB\nMemTotal: 67108864 kB\n"
                                                    + "SwapTotal: 16777216 kB\nSwapFree: 8388608 kB\n")
                 with mock.patch.object(time, "monotonic", return_value=101):
                     current = reader.host()
                 room = gate.memory_room(current, (), policy)
                 assert isinstance(room, records.MemoryRoom)
-                self.assertEqual(room.cap, 6 * records.GIB)
+                self.assertEqual(room.build_cap_bytes(0), 6 * records.GIB)
 
     def test_system_readings_refuse_missing_and_unreadable_vmstat(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -5679,6 +5678,9 @@ class RunnerAuthorizationTests(unittest.TestCase):
                             self.assertEqual(service.read_state(fixture.state_dir).build_history_generation, 1)
                         elif operation == "finalization clear":
                             intents.clear(service.reservation_row(record))
+                            # clear changes memory only; the caller's next save writes the removal.
+                            self.assertIn(request.episode, service.read_state(fixture.state_dir).reservations)
+                            fixture.server.persist()
                             self.assertNotIn(request.episode, service.read_state(fixture.state_dir).reservations)
                         else:
                             with mock.patch.object(service, "SystemProc", return_value=fixture.proc):
@@ -8582,7 +8584,7 @@ class RoomAndSlotTests(unittest.TestCase):
             self.assertEqual(grant.need, 100 * GIB)
             self.assertEqual(set(fixture.server.reservations), {request.episode})
 
-    def test_the_1222_mend_head_starts_before_three_merge_gates(self) -> None:
+    def test_the_1222_mend_head_starts_before_three_gates(self) -> None:
         with AdmissionFixture() as fixture:
             fixture.hold_starts()
             mend = fixture.request(need=int(7.3 * GIB), step="mend")
@@ -8645,6 +8647,7 @@ class QueueLifecycleTests(unittest.TestCase):
             fixture.free(60 * GIB)
             _ = fixture.server.run_pass()
             granted = only_admitted([fixture.server.ledger[request.episode].reply])
+            self.assertEqual(fixture.server.reservations[request.episode].shape, gate.GATE_TESTS)
             rows = self.events(fixture, "admitted")
             self.assertEqual(len(rows), 1)
             row = rows[0]
@@ -9072,7 +9075,7 @@ class CiSliceAdmissionTests(unittest.TestCase):
                 self.assertEqual(room.available, 60 * GIB)
                 self.assertEqual(room.used, run_bytes * GIB)
                 self.assertEqual(room.ci_use, ci_bytes * GIB)
-                self.assertEqual(room.cap, (60 + ci_bytes + run_bytes - 3) * GIB)
+                self.assertEqual(room.build_cap_bytes(0), (60 + ci_bytes + run_bytes - 3) * GIB)
 
     def test_missing_ci_limit_does_not_block_grants_or_cleanup(self) -> None:
         with AdmissionFixture() as fixture:
@@ -9086,7 +9089,7 @@ class CiSliceAdmissionTests(unittest.TestCase):
 
 class ServiceTests(unittest.TestCase):
 
-    def test_merge_gate_keeps_the_explicit_unit_from_another_director(self) -> None:
+    def test_gate_keeps_the_explicit_unit_from_another_director(self) -> None:
         runner = staff.StaffRow(staff.StaffId("runner"), "showrunner", "fixture", staff.StaffRoot(),
                                 current_session=staff.StaffId("runner-session"))
         units = tuple(staff.StaffRow(staff.StaffId(f"director-{name}"), "unit", name, staff.ReportsTo(runner.id),
@@ -11097,6 +11100,53 @@ class ServiceTests(unittest.TestCase):
                 self.assertFalse(Path(record.path).exists())
                 self.assertFalse(Path(granted.max_path).exists())
                 self.assertFalse(fixture.server.reservations)
+
+    def test_release_writes_service_state_twice(self) -> None:
+        with AdmissionFixture() as fixture:
+            request = fixture.request()
+            request = replace(request, sidecar=str(fixture.scope(request.owner)))
+            granted = only_admitted(fixture.server.handle_request(request))
+            fixture.scoped_peak(granted)
+            # The grant stages a source refusal clear for the alert thread. Its end changes the saved outbox,
+            # so let it end and save before the count; under load it can end inside the release.
+            _ = fixture.server.alerts.submit(lambda: None).result(timeout=3)
+            fixture.server.persist()
+            fixture.fault.seen.clear()
+            self.assertEqual(fixture.server.handle_request(wire.ReleaseRequest("release-saves", granted.reservation, 0)),
+                             [wire.Ok()])
+            # One save holds the ending and the finalization intent; one holds the removal and the reply.
+            self.assertEqual(fixture.fault.seen.count("after_state_write"), 2)
+            self.assertEqual(len(fixture.history()), 1)
+            self.assertFalse(service.read_state(fixture.state_dir).reservations)
+
+    def test_release_stopped_before_its_intent_save_finishes_from_the_repeated_release(self) -> None:
+        with AdmissionFixture() as fixture:
+            request = fixture.request()
+            request = replace(request, sidecar=str(fixture.scope(request.owner)))
+            granted = only_admitted(fixture.server.handle_request(request))
+            fixture.scoped_peak(granted)
+            release = wire.ReleaseRequest("release-before-intent", granted.reservation, 3)
+            # The window: the service holds the ending in memory only, after the release arrives and
+            # before the finalization intent save. A stop there saves no ending and sends no reply.
+            # A stop runs no handler, so the fault is a BaseException that the release error path does not catch.
+            class StopBeforeIntent(BaseException):
+                pass
+
+            with mock.patch.object(service.StateIntents, "save", side_effect=StopBeforeIntent("before the intent save")):
+                with self.assertRaises(StopBeforeIntent):
+                    _ = fixture.server.handle_request(release)
+            saved = wire.parse_record(fixture.state_text(), service.ServiceState).reservations[request.episode]
+            self.assertIsInstance(saved.ending, service.NotEnding)
+            self.assertIsInstance(saved.finalization, service.NoFinalizationIntent)
+            self.assertFalse(fixture.history())
+            fixture.restart()
+            # The live caller repeats the same release, so its status reaches history.
+            self.assertEqual(fixture.server.handle_request(release), [wire.Ok()])
+            rows = fixture.history()
+            self.assertEqual(len(rows), 1)
+            self.assertEqual((rows[0]["reservation_id"], rows[0]["outcome"], rows[0]["status"]),
+                             (saved.reservation_id, "failed", 3))
+            self.assertFalse(fixture.server.reservations)
 
     def test_normal_release_appends_without_reading_history_rows(self) -> None:
         with AdmissionFixture() as fixture:

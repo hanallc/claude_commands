@@ -269,7 +269,7 @@ read -r command
         observation = self.observe_waits()
         process = self.start("test", "sample", "--local", "local admission test", "--filter", "smoke")
         _ = self.wait_for_call(process)
-        process.send_signal(signal.SIGTERM)
+        send_process_group(process.pid, signal.SIGTERM)
         code, output = self.finish(process)
         self.assertEqual(code, 143, output)
         self.assertEqual(self.fixture.local_runs(), [])
@@ -308,7 +308,7 @@ read -r command
         observation = self.observe_waits()
         process = self.start("final")
         _ = self.wait_for_call(process)
-        process.send_signal(signal.SIGTERM)
+        send_process_group(process.pid, signal.SIGTERM)
         code, output = self.finish(process)
         self.assertEqual(code, 143, output)
         self.assertEqual(self.fixture.local_runs(), [])
@@ -323,6 +323,31 @@ read -r command
         self.assertTrue(started)
         self.assertEqual({row["wait_id"] for row in started}, {row["wait_id"] for row in finished})
         self.assertTrue(all(cast(dict[str, object], row["wait_end"])["state"] == "Finished" for row in finished))
+
+    def test_group_signal_that_bash_drops_still_ends_the_step_wait(self) -> None:
+        # Bash 5.3 can drop a trapped group TERM. A TERM to the helper alone is that case: only the
+        # helper records it, and the next placement pass sends it to the shell again.
+        self.hold_after_first_step()
+        process = self.start("final")
+        _ = self.wait_for_call(process)
+        descriptor = open_descendant_pidfd(verify_helper_pid(process.pid))
+        try:
+            signal.pidfd_send_signal(descriptor, signal.SIGTERM)
+        finally:
+            os.close(descriptor)
+        code, output = self.finish(process)
+        self.assertEqual(code, 143, output)
+        self.assertEqual(self.fixture.local_runs(), [])
+        self.assertEqual(read_cycle_file(self.cycle_file)["entries"], [])
+
+
+def verify_helper_pid(shell: int) -> int:
+    """Return the pid of the verify_helper.py coprocess of a verify.sh shell."""
+    for child in Path(f"/proc/{shell}/task/{shell}/children").read_text().split():
+        with suppress(OSError):
+            if b"verify_helper.py" in Path(f"/proc/{child}/cmdline").read_bytes():
+                return int(child)
+    raise AssertionError(f"verify.sh {shell} has no helper process")
 
 
 class VerifyExitTests(unittest.TestCase):

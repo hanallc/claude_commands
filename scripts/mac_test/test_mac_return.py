@@ -22,7 +22,7 @@ from scripts.build_queue.admission_test_support import caller_admission
 from scripts.build_queue.placement_test_support import local_candidate, placement_request
 from scripts.mac_test import claim_state, eligibility, mac_test, offload
 from scripts.mac_test.offload_test_commands import SELECTOR_STUB, write_shell
-from scripts.mac_test.offload_test_support import OffloadCommandFixture, RemoteClaimRecord
+from scripts.mac_test.offload_test_support import OffloadCommandFixture, RemoteClaimRecord, hold_fixture_offload_folder
 
 
 class MacReturnTests(OffloadCommandFixture):
@@ -310,12 +310,14 @@ class MacReturnTests(OffloadCommandFixture):
             self.fail("The mirror fixture requires local rsync")
         mirror = self.root / "mirror"
         mirror.mkdir()
+        hold_fixture_offload_folder(self, mirror)
         _ = (self.repository / "copied").write_bytes(b"copied before cutoff")
         _ = (self.repository / "remaining").write_bytes(b"copied on retry")
         damaged = self.repository / "same-time"
         _ = damaged.write_bytes(b"good")
         _ = (mirror / "removed").write_bytes(b"absent from source")
         controller = offload.ProcessController()
+        controller.claim_identity = claim_state.ClaimIdentity("claim", "mirror-retry", "attempt")
         request = offload.OffloadRequest(self.repository, "hana", "mirror-retry",
                                          offload.NO_RESULT_FILE, (), owner="verify", holder_session="fixture")
         capture = controller.capture
@@ -351,6 +353,7 @@ class MacReturnTests(OffloadCommandFixture):
             self.assertTrue(offload.copy_tree(controller, config, request, repository))
 
         first, retry = destinations
+        self.assertEqual(first, f"{config.host}:{mirror}/")
         self.assertEqual(first, retry)
         self.assertEqual({path.name: path.read_bytes() for path in mirror.iterdir()},
                          {path.name: path.read_bytes() for path in self.repository.iterdir() if path.is_file()})

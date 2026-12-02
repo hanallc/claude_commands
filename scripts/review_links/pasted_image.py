@@ -9,16 +9,12 @@ PATH = "/console/pasted-image"
 ATTRIBUTE = "data-paste-image"
 LINE_PREFIX = "Image: "
 
-STYLE = """<style>
+STYLE = "<style>" + new_item_dialog.PASTE_IMAGE_PREVIEW_STYLE + """
 .paste-image-previews{display:flex;flex-wrap:wrap;gap:6px;margin:6px 0}
 .paste-image-previews[hidden]{display:none}
-.paste-image-preview{position:relative;display:block}
 .paste-image-preview a{display:block}
-.paste-image-preview img{display:block;height:56px;max-width:120px;object-fit:cover;
+.paste-image-preview a img{display:block;height:56px;max-width:120px;object-fit:cover;
  border:1px solid var(--line,#555);border-radius:6px}
-.paste-image-remove{position:absolute;top:3px;right:3px;width:20px;height:20px;padding:0;border:0;border-radius:50%;
- font:14px/20px system-ui,sans-serif;text-align:center;color:#fff;background:rgb(0 0 0/.65);cursor:pointer}
-.paste-image-remove:hover,.paste-image-remove:focus-visible{background:rgb(0 0 0/.85)}
 .paste-image-status{margin:4px 0;font-size:13px;color:var(--ink-2,inherit)}
 .paste-image-status:empty{display:none}
 </style>"""
@@ -30,6 +26,8 @@ const {path: PATH, prefix: PREFIX, imageBytes: LIMIT, types: TYPES} = __SETTINGS
 const NAME = /\/([0-9a-f]{20}\.(?:png|jpeg|gif|webp))$/;
 const parts = new WeakMap();
 const shown = new Set();
+let uploads = 0;
+document.hasPendingImagePaste = () => uploads > 0;
 function partsOf(box) {
  let found = parts.get(box);
  if (found?.previews.isConnected) return found;
@@ -126,6 +124,7 @@ document.addEventListener('paste', async event => {
   return;
  }
  status.textContent = 'Saving the image…';
+ uploads += 1;
  try {
   for (const file of files) {
    const response = await fetch(PATH, {method: 'POST', headers: {'Content-Type': 'application/json'},
@@ -137,8 +136,11 @@ document.addEventListener('paste', async event => {
   status.textContent = '';
  } catch (error) {
   status.textContent = error.message;
+ } finally {
+  preview(box);
+  uploads -= 1;
+  if (!uploads) document.dispatchEvent(new Event('paste-image-idle'));
  }
- preview(box);
 });
 })();</script>"""
 

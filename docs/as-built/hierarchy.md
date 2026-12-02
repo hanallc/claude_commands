@@ -167,6 +167,9 @@ The change queue uses the saved urgency and move-to-end time to order the row.
 The command refuses a row without a withdrawn verdict.
 If an older withdrawal lacks the saved urgency or check instructions, the command names the missing fields and refuses to reopen it.
 `correct-withdraw-who --row <id> --at <ISO timestamp> --who <staff name>` corrects one withdrawal event in either table.
+`change_review.py producer-move --from ID --to SHOWRUNNER` previews changes to Producer cells in both review tables.
+Use a removed staff ID and a live showrunner name or staff ID.
+Add `--write` to save the changes.
 Use the full timestamp from the log, with its offset. The correction keeps the other log entries.
 
 `record_verdict` returns `VerdictRecorded`, `VerdictAlreadyRecorded`, or `VerdictConflict`.

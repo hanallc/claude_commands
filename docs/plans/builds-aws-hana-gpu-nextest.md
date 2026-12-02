@@ -24,7 +24,7 @@ Start with one headless shader test on an 8-vCPU, 32 GiB box. Choose the lowest 
 **Setup on natedev.** Run this command in the commands checkout after the implementation lands.
 
 ```sh
-python3 scripts/aws_target/deploy.py up --workload merge-gates --approve-resources
+python3 scripts/aws_target/deploy.py up --workload gates --approve-resources
 ```
 
 After deployment, the command uses the worker's scaler profile to check GPU access in the home region.

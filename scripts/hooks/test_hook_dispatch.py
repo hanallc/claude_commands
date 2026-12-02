@@ -38,6 +38,7 @@ LEGACY: dict[str, tuple[tuple[str, str, float], ...]] = {
     "pre_tool_use": (
         ("pre-tool-use-heredoc-guard.py", "Bash", 600),
         ("pre-tool-use-tool-output-read.py", "Bash", 600),
+        ("pre-tool-use-procfd-guard.py", "Bash", 5),
         ("pre-tool-use-showrunner-move-guard.py", "Bash", 600),
         ("pre-tool-use-change-review-gate.py", "Bash", 600),
         ("pre-tool-use-checkpoint-doc-gate.py", "Bash", 600),
@@ -219,6 +220,7 @@ class RealHookEquivalenceTests(IsolatedHookTests):
             ("tool-output-read", {
                 "command": f"awk 'NR > 2' {self.home}/.claude/projects/project/tool-results/result.txt",
             }, "this awk read of saved tool output"),
+            ("procfd", {"command": "cat /proc/123/fd/4"}, "Refused cat on /proc/123/fd/4"),
             ("scratch", {"command": f"mkdir {self.home}/rust/loose"}, "new loose folder"),
             ("checkpoint", {"command": 'git commit -m "checkpoint(test): hooks"'}, "Change-Review"),
             ("git-guard", {"command": "cd /tmp && git push -q origin x"}, "run git push alone"),
@@ -639,7 +641,8 @@ class SettingsRegistrationTests(IsolatedHookTests):
             + "tools = ('Bash', 'Write', 'Edit', 'MultiEdit', 'NotebookEdit', 'PushNotification', '')\n"
             + "print(json.dumps({event: max(sum(spec.timeout for spec in table "
             + "if spec.matcher is None or re.fullmatch(spec.matcher, tool)) for tool in tools) "
-            + "+ dispatch.DISPATCH_OVERHEAD_SECONDS for event, table in dispatch.EVENTS.items()}))\n"
+            + "+ (dispatch.PRE_TOOL_USE_OVERHEAD_SECONDS if event == 'pre_tool_use' "
+            + "else dispatch.DISPATCH_OVERHEAD_SECONDS) for event, table in dispatch.EVENTS.items()}))\n"
         )
         result = self.run_python(["-c", driver], {})
         self.assertEqual((result.returncode, result.stderr), (0, ""))

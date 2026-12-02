@@ -96,7 +96,7 @@ from scripts.production.production_names import MERGE_CHECKOUT_FIELD, NOTES_DIRE
 from scripts.production.session_staff import production_merge_git
 from scripts.production.unit_move import RenameRefused, read_json, write_json
 from scripts.lib import merged_branch, origin_deletion, scratch, time_limit
-from scripts.lib.atomic_file import sync_folder, write_text_atomic
+from scripts.lib.atomic_file import sync_folder, write_bytes_atomic, write_text_atomic
 from scripts.worktree import worktree_records, worktrees
 from scripts.agents import (
     producer_lifecycle,
@@ -1008,6 +1008,19 @@ def main(argv: list[str] | None = None) -> int:
     if arguments[:1] == ["_retire-production"] and (
             len(arguments) == 2 or len(arguments) == 3 and arguments[2] == "--legacy"):
         return retirement_production_command(staff.StaffId(arguments[1]), legacy=len(arguments) == 3)
+    if len(arguments) == 3 and arguments[0] == "_retire-list-owner":
+        try:
+            identity, owner = map(staff.native_id, arguments[1:])
+            record = staff.authority_snapshot()
+            row = record.by_id(identity)
+            parent = record.parent_of(row) if row is not None else None
+            if row is None or row.kind != "unit" or parent is None or parent.kind != "showrunner" or parent.id != owner:
+                raise RetirementBeforeRemoval("The unit or its showrunner changed before the item and review row moves.")
+            retirement_move_list_items(identity, owner)
+            return 0
+        except (RetirementBeforeRemoval, *RETIREMENT_IO_ERRORS) as error:
+            print(error)
+            return 1
 
     if len(arguments) == 3 and arguments[0] == "_retired-origin-tip":
         try:
@@ -2918,6 +2931,24 @@ def retired_record_retry(row: staff.StaffRow, record: staff.StaffSnapshot) -> Re
     return journal
 
 
+def retirement_move_list_items(previous: staff.StaffId, owner: staff.StaffId) -> None:
+    """Move the retiring unit's List items and change-review rows on natedev."""
+    if sys.platform == "darwin":
+        status, output = run_remote(["_retire-list-owner", previous, owner])
+        if status:
+            raise RetirementBeforeRemoval(output.strip() or "Cannot move the unit's List items and review rows on natedev.")
+        return
+    from scripts.production import change_review, the_list
+
+    for entry in the_list.scan_list_records():
+        if entry.item.owner == previous:
+            _ = the_list.move_owner(entry.keeper, entry.item.id, previous, owner, source=producer_lifecycle.RETIRE_SOURCE)
+    try:
+        _ = change_review.move_producer(previous, owner, write=True)
+    except (change_review.ChangeReviewError, OSError, ValueError) as error:
+        raise RetirementBeforeRemoval(str(error)) from error
+
+
 def retire_local_unit(unit: RetiringUnit, *, settings: conf.ConfigRead,
                       record: staff.StaffSnapshot, saved: dict[str, object],
                       kept_work: str = "") -> RetirementResult:
@@ -2961,6 +2992,7 @@ def retire_local_unit(unit: RetiringUnit, *, settings: conf.ConfigRead,
     saved.update(cleanup_token=token, merge_branch=unit.production.merge_branch,
                  parent=parent.to_json(), workers=[worker.to_json() for worker in workers])
     save_retirement_completion(unit, saved)
+    retirement_move_list_items(row.id, parent.id)
     try:
         staff.remove_unit_for_retirement(row, parent, workers, token)
     except staff.StaffNotFound as error:
@@ -4398,9 +4430,12 @@ def rename_apply_unit(request: RenamePlan) -> RenamePlan:
                 if (destination != folder or renamed_branch is not None and renamed_branch != branch
                         or checkout.exists() and unit_move.move_locked(row.id, checkout)):
                     pending = unit_move.prepare_rename(row, destination, target_branch, request.name)
+        if changed:
+            _ = repair_unit_name_references(row, record)
         worker_names_changed = rename_qualified_workers(row) if not changed else False
         rename_prepare_notice(row, request.name)
         row = rename_owner(row, request.name)
+        changed = repair_unit_name_references(row, record) or changed
         try:
             changed = rename_repair_displays(row) or changed
         except (OSError, ValueError, herdr_types.HerdrFailure) as error:
@@ -4435,8 +4470,67 @@ def rename_prepare_notice(row: staff.StaffRow, name: str) -> None:
     path = rename_notice_path(row.id)
     record = staff.snapshot()
     members = [row, *record.find(kind="worker", parent=row.id)]
-    write_json(path, {"key": f"rename:{row.id}:{time.time_ns()}",
+    write_json(path, {"key": f"rename:{row.id}:{time.time_ns()}", "old_name": row.name, "name": name,
                       "pending": [str(member.id) for member in members]})
+
+
+def repair_unit_name_references(row: staff.StaffRow, record: staff.StaffSnapshot) -> bool:
+    """Repair saved unit names before clearing the rename notice."""
+    from scripts.production import the_list, unit_queue
+
+    path = rename_notice_path(row.id)
+    if not path.exists():
+        return False
+    fields = unit_move.json_object(read_json(path))
+    old = fields.get("old_name")
+    if not isinstance(old, str) or fields.get("name") != row.name:
+        return False
+    unique = not any(member.id != row.id and member.name == old for member in record.rows)
+    parent = record.parent_of(row)
+    names: set[str] = {f"{parent.name}/{old}"} if parent is not None else set()
+    if unique:
+        names.add(old)
+    rename_queued_unit_addresses(row.id, names, old)
+    _ = the_list.rename_unit_references(row.id, old, row.name, unique=unique)
+    if unique:
+        _ = unit_queue.rename_dependencies(row.id, old, row.name)
+    del fields["old_name"], fields["name"]
+    write_json(path, fields)
+    return True
+
+
+def rename_queued_unit_addresses(identity: staff.StaffId, names: set[str], old: str) -> None:
+    """Bind queued name addresses to the unit's fixed staff ID."""
+    from scripts.message import send
+
+    directory = review_hold.message_state_directory()
+    queues = directory / "queue"
+    if not queues.is_dir():
+        return
+    target = send.staff_queue_key(identity)
+    owned = queues / f"{send.file_name(target)}.jsonl"
+    paths = {owned, *(queues / f"{send.file_name(name)}.jsonl" for name in names)}
+    with review_hold.lock_message_state(directory):
+        for path in sorted(paths):
+            try:
+                before = path.read_bytes()
+            except FileNotFoundError:
+                continue
+            after: list[bytes] = []
+            for line in before.splitlines(keepends=True):
+                try:
+                    entry = send.as_dict(send.loads(line.decode("utf-8")))
+                except UnicodeError:
+                    after.append(line)
+                    continue
+                to = entry.get("to")
+                if (isinstance(to, str) and (to in names or path == owned and to == old)
+                        and "claude_recipient" not in entry and entry.get("stable_recipient", target) == target):
+                    entry["to"] = target
+                    line = (json.dumps(entry, ensure_ascii=False) + "\n").encode("utf-8")
+                after.append(line)
+            if (updated := b"".join(after)) != before:
+                write_bytes_atomic(path, updated)
 
 
 def rename_notify_unit(row: staff.StaffRow) -> bool:
@@ -4445,7 +4539,7 @@ def rename_notify_unit(row: staff.StaffRow) -> bool:
     if not path.exists():
         return False
     saved = unit_move.json_object(read_json(path))
-    fields = {key: saved[key] for key in ("key", "pending") if key in saved}
+    fields = {key: saved[key] for key in ("key", "pending", "old_name", "name") if key in saved}
     changed = fields != saved
     if changed:
         write_json(path, fields)

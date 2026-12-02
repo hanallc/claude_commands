@@ -390,7 +390,11 @@ class LedgerTests(CostFixture):
         published = spend.read_spend(self.settings, self.state, now, '2026-11-20')
         assert isinstance(published, spend.Spend)
         self.assertEqual([(day.day, day.usd) for day in published.days], [
-            ('2026-11-20', Decimal('1.18')), ('2026-11-19', Decimal('1.18')), ('2026-11-18', Decimal('7.73'))])
+            ('2026-11-20', Decimal('1.18')),
+            ('2026-11-19', Decimal('1.18')),
+            ('2026-11-18', Decimal('7.73')),
+            *((f'2026-11-{day:02d}', Decimal('1.71')) for day in range(17, 0, -1)),
+        ])
         self.assertEqual(published.days[0].runs, 0)
         accrued = self.book.accrued_cost(self.settings, now, window='day')
         self.assertEqual((accrued.cost, accrued.limit_count), (Decimal('1.18'), Decimal('1.18')))
@@ -633,9 +637,39 @@ class LedgerTests(CostFixture):
             '2026-01-17', now, third, now, Decimal(5), Decimal(0), Decimal(0)))
         published = spend.read_spend(self.settings, self.state, now, '2026-01-18')
         assert isinstance(published, spend.Spend)
-        # Base 740aae528 hides the gap on the page and counts the gap in the guard.
-        self.assertEqual(sum((day.usd for day in published.days if day.day < '2026-01-18'), Decimal(0)), Decimal(7))
+        self.assertEqual(sum((day.usd for day in published.days if day.day < '2026-01-18'), Decimal(0)),
+                         Decimal('83.449'))
+        self.assertEqual([day.usd for day in published.days if day.source == 'AWS bill'], [Decimal(5), Decimal(2)])
+        gap = next(day for day in published.days if day.day == '2026-01-16')
+        self.assertEqual(gap.source, 'estimated from the newest bill')
         self.assertEqual(self.book.accrued_cost(self.settings, now, window='month').cost, Decimal(10))
+
+    def test_month_keeps_an_unsettled_day_older_than_a_settled_day(self) -> None:
+        self.replace('cost_explorer_unchanged_reads', '1')
+        november_bill = instant('2026-11-29T00:00:00+00:00')
+        december_bill = instant('2026-12-02T00:00:00+00:00')
+        now = december_bill + 86400
+        self.inventory(november_bill)
+        self.observe(november_bill, 'terminated')
+        self.write_complete_bill_fixture(ledger.ChargeRead(
+            '2026-11-29', now, november_bill, november_bill + 86400, Decimal(3), Decimal(0), Decimal(0)))
+        self.write_complete_bill_fixture(ledger.ChargeRead(
+            '2026-12-02', now, december_bill, now, Decimal(5), Decimal(0), Decimal(0), (
+                ledger.UsageTypeCost('USE2-SpotUsage:m7a.8xlarge', Decimal(3), Decimal(1), 'Hrs'),
+                ledger.UsageTypeCost('USE2-EBS:VolumeUsage.gp3', Decimal(2)),
+            )))
+
+        published = spend.read_spend(self.settings, self.state, now, '2026-12-02')
+        assert isinstance(published, spend.Spend)
+        self.assertEqual([(day.day, day.source, day.usd) for day in published.days], [
+            ('2026-12-02', 'AWS bill', Decimal(5)),
+            ('2026-12-01', 'estimated from the newest bill', Decimal(2)),
+            ('2026-11-29', 'AWS bill', Decimal(3)),
+        ])
+        month = spend.month_spend(published.days, date(2026, 12, 2), pace_days=7)
+        assert month is not None
+        self.assertEqual(month.to_date, Decimal(7))
+        self.assertEqual((month.pace, month.billed_days), (Decimal(4), 2))
 
     def test_quota_refusal_without_saved_time_is_expired(self) -> None:
         pool = ledger.SpotQuotaPool('us-west-2', ledger.SpotQuotaClass.STANDARD)

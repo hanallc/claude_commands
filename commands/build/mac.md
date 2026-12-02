@@ -34,17 +34,17 @@ Run `block`, `unblock`, and `status` with the sandbox off; they write state, cal
 
 ## Run a command from natedev
 
-Use `mac_queue_run.py` for every Mac build, test, install, or run of built code from natedev.
+Use `mac_queue_run.py` or a queued build route for Mac work from natedev.
 The runner takes a queue placement and sends `MAC_PLACEMENT` with the command over SSH.
 The Mac cargo gate requires a live placement for agent and SSH calls. A separate Mac claim gives no permission to run.
 The runner returns the placement after the command ends or a signal stops it.
 `mac_run.sh` uses one placement for its builds and launch.
 The user's own Mac terminal needs no placement. The detector reports unplaced runs to builds.
 
-1. Build Hana for a shot:
+1. Build Hana for a shot in the fixed Mac checkout:
 
    ```sh
-   ~/.claude/scripts/lib/py ~/.claude/scripts/mac_test/mac_queue_run.py --what 'Hana camera shot' --kind shot --package hana --worktree ~/rust/hana --cwd /Users/natemccoy/.local/state/mac-test/mirror/hana -- /bin/zsh -c 'cargo build -p hana'
+   ~/.claude/scripts/lib/py ~/.claude/scripts/production/hand_made.py --why 'Build Hana for a camera shot' --machine mac --repo ~/rust/hana -- cargo build -p hana
    ```
 
 2. Install cargo-liner:

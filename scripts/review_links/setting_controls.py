@@ -157,9 +157,10 @@ const pageSettingControls=(()=>{
    }
   }
   go.addEventListener('click',()=>{
-   const {newValue,monthlyChange,liveNote}=describe();
-   chosen={value:slider.input.value,live:slider.live,amount:amount.value,liveNote};
-   summary.textContent='Change from '+slider.format(chosen.live)+' to '+newValue+'. The estimate changes by '+
+   // A control with no Amount box gives its own summary sentence.
+   const {newValue,monthlyChange,liveNote,summary:sentence}=describe();
+   chosen={value:slider.input.value,live:slider.live,amount:amount?.value,liveNote};
+   summary.textContent=sentence ?? 'Change from '+slider.format(chosen.live)+' to '+newValue+'. The estimate changes by '+
     currency.format(monthlyChange)+' a month.';
    error.textContent='';
    line.hidden=false;
@@ -171,15 +172,15 @@ const pageSettingControls=(()=>{
    if(event.key==='Escape'){event.preventDefault();cancelConfirmation();}
   });
   slider.input.addEventListener('input',cancelConfirmation);
-  amount.addEventListener('input',cancelConfirmation);
+  amount?.addEventListener('input',cancelConfirmation);
   confirm.addEventListener('click',async()=>{
    if(saving || line.hidden) return;
-   if(chosen.value!==slider.input.value || chosen.live!==slider.live || chosen.amount!==amount.value){
+   if(chosen.value!==slider.input.value || chosen.live!==slider.live || chosen.amount!==amount?.value){
     cancelConfirmation();
     return;
    }
    saving=true;
-   const controls=[go,confirm,cancel,slider.input,amount];
+   const controls=[go,confirm,cancel,slider.input,amount].filter(Boolean);
    const disabled=controls.map(control=>control.disabled);
    controls.forEach(control=>control.disabled=true);
    let saved=false;

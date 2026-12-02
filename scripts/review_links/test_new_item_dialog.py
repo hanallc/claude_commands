@@ -1214,7 +1214,11 @@ const send = async () => {
 };
 (async () => {
  try {
-  history.replaceState(null, '', location.pathname + location.search + '&view=queue#show=open&owner=builds');
+  const url = new URL(location.href);
+  url.searchParams.set('view', 'queue');
+  url.searchParams.set('detail', 'long-address-'.repeat(48));
+  url.hash = 'show=open&owner=builds';
+  history.replaceState(null, '', url);
   if (!__PHOTO__) {
    for (let index=0; index<21; index++) dispatchEvent(new ErrorEvent('error', {
     message:'Error '+index,filename:location.origin+'/review.js',lineno:9,colno:3}));
@@ -1233,8 +1237,13 @@ const send = async () => {
   check(dialog.querySelector('[data-kind="proposal"]').getClientRects().length > 0,
         'The owner dialog displays Proposal.');
   check(state.textContent.includes('Type All · Show Open · Owner builds'), 'The dialog shows the selected filters.');
-  const address = term('Address');
-  check(address?.nextElementSibling.textContent === location.href, 'The Address row shows the full address.');
+  const address = term('Address').nextElementSibling;
+  const addressStyle = getComputedStyle(address);
+  check(address.textContent === location.href && address.title === location.href,
+        'The Address cell keeps the full address in its text and title.');
+  check(addressStyle.whiteSpace === 'nowrap' && addressStyle.overflowX === 'hidden' &&
+        addressStyle.textOverflow === 'ellipsis' && address.scrollWidth > address.clientWidth,
+        'The long Address stays on one line with an ellipsis.');
   check(state.querySelector('[data-visible-text]').textContent === 'Page data and visible text',
         'The Bug block lists page data and visible text.');
   check(state.textContent.includes('2.40 s') && state.textContent.includes('Could not load …/brain.'),
@@ -2705,7 +2714,6 @@ const separate = dialog.querySelector('[data-later-draft]');
 const assignees = () => [...menu.querySelectorAll('[name="assignee_id"]')];
 const checked = () => assignees().find(input => input.checked);
 const routeEnd = () => route.querySelector('[data-route-assignee]').textContent;
-const shown = () => route.querySelector('[data-route-producer]').textContent + ' > ' + routeEnd();
 const posts = [];
 const hold = 'a'.repeat(24), toast = () => window.top.document.querySelector('[data-send-undo] button');
 const check = (ok, message) => { if (!ok) throw new Error(message); };
@@ -2778,7 +2786,7 @@ const chooseChip = id => {
   if (recovering) {
    check(send.textContent === 'Retry' && words.readOnly, 'The submitted draft did not recover.');
    check(checked() === none && none.value === '', 'Recovery must select None even if the page default changes.');
-   check(shown() === 'dwight > dwight assigns it', 'Recovery must show the saved route.');
+   check(routeEnd() === 'dwight assigns it', 'Recovery must show the saved route.');
   } else {
    check(menu.hidden && assignees().every(input => !input.getClientRects().length),
          'The assignee options must start hidden.');
@@ -2787,8 +2795,7 @@ const chooseChip = id => {
    check(none.value === '' && none.labels[0].textContent === 'None',
          'The first menu choice must offer None.');
    check(checked() === builds && builds.value === 'builds', 'Builds must stay selected at open.');
-   const producer = scenario === 'menu-grow' ? 'Bo' : 'dwight';
-   check(shown() === producer + ' > ' + builds.labels[0].textContent,
+   check(routeEnd() === builds.labels[0].textContent,
          'The route must show the page default.');
    if (scenario === 'other-menu') {
     const labels = [...menu.querySelectorAll('label,button')].filter(row => row.getClientRects().length);
@@ -2893,7 +2900,7 @@ const chooseChip = id => {
     }
     chips[3].click();
     check(personnel.hidden && menu.hidden && dialog.open && document.activeElement === change &&
-          shown() === 'dwight > release',
+          routeEnd() === 'release',
           'One click must select release and return to the New item dialog.');
     change.click();
     check(!menu.hidden && !checked() && document.activeElement === other,
@@ -2933,6 +2940,7 @@ const chooseChip = id => {
    }
    if (scenario === 'menu-grow') {
     const body = dialog.querySelector('.new-item-body'), assignment = change.parentElement;
+    assignment.style.maxWidth = '180px';
     choose(none);
     change.click();
     const menuHeight = menu.getBoundingClientRect().height;
@@ -3038,12 +3046,12 @@ const chooseChip = id => {
    if (scenario === 'none') chooseChip('tests');
    if (!['default', 'other-selection', 'other-enter'].includes(scenario)) {
     choose(none);
-    check(checked() === none && shown() === 'dwight > dwight assigns it',
+    check(checked() === none && routeEnd() === 'dwight assigns it',
           'None must clear the assignee and show the producer route.');
    }
    if (scenario === 'producer') {
     dialog.querySelector('[name="recipient_id"][value="release"]').click();
-    check(checked() === none && shown() === 'release > release assigns it',
+    check(checked() === none && routeEnd() === 'release assigns it',
           'The new producer must keep None.');
    }
    const include = dialog.querySelector('[name="include_page"]');
@@ -3137,9 +3145,15 @@ window.fetch = (path, options) => {
   words.dispatchEvent(new Event('input', {bubbles:true}));
   check([...dialog.querySelectorAll('[data-recipients] input')].map(input => input.value).join() === 'bob,dwight',
         'To shows only producers.');
+  const steps = route.querySelector('.route-steps');
+  check(!steps.querySelector('[data-route-producer]') && !steps.textContent.includes('tracks it'),
+        'The route omits the producer step and its label.');
+  check(steps.children.length === 3 && steps.firstElementChild.textContent === 'You' &&
+        steps.children[1].matches('svg') && steps.lastElementChild.contains(change),
+        'The route has one arrow from You to the assignee and Change.');
   if (list) {
    dialog.querySelector('[data-kind="investigation"] input').click();
-   check(text('producer') === 'a producer' && text('assignee') === 'The producer assigns it', 'The List has no default route.');
+   check(text('assignee') === 'The producer assigns it', 'The List has no default route.');
    check(send.disabled && !hint.hidden && hint.textContent === 'Pick a producer', 'The List requires a producer.');
    send.click();
    check(posts.length === 0, 'A disabled Send makes no request.');
@@ -3156,7 +3170,8 @@ window.fetch = (path, options) => {
    document.activeElement.dispatchEvent(new KeyboardEvent('keydown', {key:'Escape',bubbles:true,cancelable:true}));
    check(menu.hidden && text('assignee') === 'dwight assigns it', 'Escape keeps the List assignee empty.');
   } else {
-   check(text('producer') === 'dwight' && text('assignee') === 'spacetime', 'The page sets the producer and assignee.');
+   check(dialog.querySelector('[name="recipient_id"]:checked').value === 'dwight' && text('assignee') === 'spacetime',
+         'The page sets the producer and assignee.');
    check(!route.querySelector('p'), 'Where it goes shows no sentence below the route.');
    const mockup = dialog.querySelector('[data-mockup]'), hint = mockup.querySelector('p');
    check(!mockup.hidden && dialog.querySelector('[name="mockup"]:checked').value === 'first' &&
@@ -3994,7 +4009,7 @@ window.fetch = (path, options = {}) => {
             self.assertEqual([item.id for item in investigation.records(OWNER)], [saved.id])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
-    def test_enhancement_fits_a_desktop_window_and_keeps_three_lines_in_a_short_one(self) -> None:
+    def test_enhancement_text_box_keeps_its_place_when_the_body_scrolls(self) -> None:
         probe = r"""
 const nativeFetch = window.fetch;
 const dialog = document.querySelector('#review-new-item');
@@ -4015,15 +4030,43 @@ window.fetch = (path, options) => {
  await Promise.all(document.getAnimations().map(animation => animation.finished));
  await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
  const words = dialog.querySelector('textarea'), body = dialog.querySelector('.new-item-body');
- const box = words.getBoundingClientRect(), view = body.getBoundingClientRect();
+ const mockup = dialog.querySelector('[data-mockup]');
+ const box = words.getBoundingClientRect();
  const style = getComputedStyle(words), line = parseFloat(style.lineHeight);
- const shown = Math.min(box.bottom, view.bottom) - Math.max(box.top, view.top)
-   - parseFloat(style.paddingTop) - parseFloat(style.paddingBottom) - 2;
+ const insets = parseFloat(style.paddingTop) + parseFloat(style.paddingBottom)
+   + parseFloat(style.borderTopWidth) + parseFloat(style.borderBottomWidth);
  const short = __SHORT__, overflow = body.scrollHeight - body.clientHeight;
- if (short && overflow <= 0) failures.push('The window must be short enough to scroll the body.');
- if (!short && overflow > 0) failures.push('The window scrolls by ' + overflow + ' px at 1440 by 900.');
- if (shown + 0.5 < 3 * line) failures.push('The text box shows ' + (shown / line).toFixed(2) + ' lines.');
- if (dialog.querySelector('[data-mockup]').hidden) failures.push('An Enhancement shows the Mockup line.');
+ if (mockup.hidden) failures.push('An Enhancement shows the Mockup line.');
+ if (short) {
+  if (overflow <= 0) failures.push('The body scrolls in a short window.');
+  if (box.height - insets + 0.5 < 3 * line) failures.push('The text box has room for three lines.');
+  if (style.position !== 'static') failures.push('The text box has a static position.');
+  body.scrollTop = body.scrollHeight;
+  await new Promise(resolve => requestAnimationFrame(resolve));
+  if (body.scrollTop <= 0 || Math.abs(body.scrollTop - overflow) > 1)
+   failures.push('The body scrolls to its end.');
+  const scrolled = words.getBoundingClientRect();
+  if (mockup.getBoundingClientRect().bottom > scrolled.top)
+   failures.push('The text box stays below the Mockup line.');
+  for (let section = words.nextElementSibling; section; section = section.nextElementSibling) {
+   const bounds = section.getBoundingClientRect();
+   if (bounds.height > 0 && bounds.top < scrolled.bottom)
+    failures.push('The text box stays above ' + section.tagName + '.');
+  }
+  const windowBounds = dialog.getBoundingClientRect();
+  const bodyEnd = body.getBoundingClientRect().bottom;
+  for (const button of dialog.querySelectorAll('[data-cancel], button[type="submit"]')) {
+   const bounds = button.getBoundingClientRect();
+   if (bounds.height <= 0 || bounds.top < bodyEnd || bounds.bottom > windowBounds.bottom
+       || bounds.left < windowBounds.left || bounds.right > windowBounds.right)
+    failures.push(button.textContent + ' stays at the bottom of the window.');
+  }
+ } else {
+  const view = body.getBoundingClientRect();
+  const shown = Math.min(box.bottom, view.bottom) - Math.max(box.top, view.top) - insets;
+  if (overflow > 0) failures.push('The body scrolls by ' + overflow + ' px at ' + innerWidth + ' by ' + innerHeight + '.');
+  if (shown + 0.5 < 3 * line) failures.push('The text box shows ' + (shown / line).toFixed(2) + ' lines.');
+ }
  await nativeFetch('/results', {method:'POST', body:JSON.stringify(failures)});
 })();
 """

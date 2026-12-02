@@ -10,6 +10,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import cast
 
+from scripts.alerts import switch
 from scripts.lib import atomic_file, conf, file_lock
 from scripts.message import send_result, session_send
 
@@ -40,9 +41,15 @@ def message_outcome(recipient: str, sender: str, message: str, *options: str
     return send_result.send_outcome(result.returncode, result.stdout), error
 
 
+# The Unrouted review row on the Alerts page (scripts/alerts/registry.py).
+UNROUTED_ALERT = 42
+
+
 def notify(root: Path, listing: str, row: dict[str, str], reason: str, candidates: tuple[str, ...], *,
            still_unrouted: Callable[[], bool], instruction: str = "") -> None:
-    """Try one alert without waiting for another render's lock."""
+    """Try one alert without waiting for another render's lock. A switched-off alert sends nothing."""
+    if not switch.allowed(UNROUTED_ALERT):
+        return
     try:
         _notify(root, listing, row, reason, candidates, still_unrouted, instruction)
     except (OSError, RuntimeError, subprocess.SubprocessError, conf.Unusable) as error:

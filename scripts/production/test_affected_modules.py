@@ -717,7 +717,7 @@ FILES = collect(Path(__file__).parent)
             row["content_reads"] = (["scripts/lib/sitecustomize.py", "scripts/aws_target/gate_box.py"]
                                     if row["module"] == "test_gate_box.py" else [])
         _ = log.write_text(json.dumps(run) + "\n")
-        self.write("scripts/lib/sitecustomize.py", "NAME = 'merge_gate'\n")
+        self.write("scripts/lib/sitecustomize.py", "NAME = 'changed'\n")
         _ = self.commit()
         self.assertEqual(self.selection().modules, (self.repo / "scripts/aws_target/test_gate_box.py",))
 

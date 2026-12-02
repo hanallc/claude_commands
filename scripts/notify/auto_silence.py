@@ -33,6 +33,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import NotRequired, TypedDict, cast
 
+from scripts.alerts import switch  # noqa: E402
 from scripts.notify import push_texts  # noqa: E402
 from scripts.notify import silence  # noqa: E402
 from scripts.notify.silence import Deliver, Run  # noqa: E402
@@ -42,6 +43,8 @@ from scripts.lib.prompt_activity import PromptActivity, UserTypedPrompt, Unknown
 from scripts.lib.session_paths import sessions_directory
 
 SENDER = "natedev"
+# The Phone silence row on the Alerts page (scripts/alerts/registry.py).
+SILENCE_ALERT = 48
 JOB = "auto-silence"
 NOTIFIER = Path.home() / ".claude/scripts/message/notifier.sh"
 SCRIPT = Path.home() / ".claude/scripts/notify/auto_silence.py"
@@ -99,6 +102,9 @@ def send(argv: Sequence[str]) -> int:
 
 
 def tell(text_id: str, sender: Send, *, session_name: str = SENDER, **values: str) -> int:
+    """Push one silence change to nate. A switched-off alert counts as sent."""
+    if not switch.allowed(SILENCE_ALERT):
+        return 0
     rendered = push_texts.render(text_id, sender=session_name, **values)
     code = sender(push_texts.user_send_argv(rendered))
     if code != 0:

@@ -36,10 +36,6 @@ from scripts.lib import cancellation, conf
 from scripts.lib.terminal_cells import print_table, seconds
 from scripts.buildlog import treekey
 from scripts.production.gate_modules import discover_test_modules
-from scripts.production.gate import (
-    SUITE_BOOTSTRAP, RunningGateJob, kill_job_group, stop_gate_jobs, test_module_environment, unwind_gate_on_sigterm,
-)
-from scripts.test_times.measurement_gate import MeasurementBlocked, measurement_child, measurement_place
 from scripts.test_times.module_run import (
     RunnerFolderOwner, TimedResult, TimedRunner, run_with_descendant_cleanup, runner_folder_owner, timed_outcomes,
 )
@@ -339,6 +335,12 @@ def main(argv: list[str]) -> int:
         with ExitStack() as cleanup:
             run_with_descendant_cleanup(runner_folder_owner(folder), cleanup, run)
         return 0
+
+    from scripts.production.gate import (
+        SUITE_BOOTSTRAP, RunningGateJob, kill_job_group, stop_gate_jobs, test_module_environment, unwind_gate_on_sigterm,
+    )
+    from scripts.test_times.measurement_gate import MeasurementBlocked, measurement_child, measurement_place
+
     try:
         with (unwind_gate_on_sigterm(),
               build_folders.tool_folder("natest-coverage") as root,

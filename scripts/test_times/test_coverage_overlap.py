@@ -27,7 +27,6 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.git_test_support import commit_repository
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.test_times import coverage_overlap
-from scripts.test_times.measurement_gate import MeasurementBlocked
 from scripts.test_times.coverage_overlap import TestCoverage, select_candidates
 
 if TYPE_CHECKING:
@@ -273,7 +272,10 @@ class CoverageOverlapTests(unittest.TestCase):
             yield result, output
 
     def test_admission_refusal_reports_blocked_before_coverage_starts(self) -> None:
-        with (patch.object(coverage_overlap, "measurement_place", side_effect=MeasurementBlocked("queue refused")),
+        from scripts.test_times import measurement_gate
+
+        with (patch.object(measurement_gate, "measurement_place",
+                           side_effect=measurement_gate.MeasurementBlocked("queue refused")),
               redirect_stderr(io.StringIO()) as stderr):
             status = coverage_overlap.main([str(TOOL.parent), Path(__file__).name])
         self.assertEqual(status, 2)

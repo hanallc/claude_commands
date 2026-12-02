@@ -1113,9 +1113,25 @@ class HanaBoxTests(CostFixture):
         settings = hana_box.read_settings(conf.read(self.workload_path))
         with mock.patch.object(sys, 'stderr', StringIO()):
             self.assertEqual(aws_target.serve(self.settings, self.state, self.workload_path, run=run,
-                pause=pauses.append, keep_running=lambda: len(calls) < 2), 0)
+                pause=pauses.append, keep_running=lambda: len(calls) < 2, code_version=lambda: 'unchanged'), 0)
         self.assertEqual(calls, [settings.controller_tick_timeout_s] * 2)
         self.assertEqual(pauses, [settings.tick_interval_s] * 2)
+
+    def test_supervisor_exits_between_ticks_after_install(self) -> None:
+        run = mock.Mock(return_value=subprocess.CompletedProcess(['tick'], 0))
+        pauses: list[float] = []
+        settings = hana_box.read_settings(conf.read(self.workload_path))
+        error = StringIO()
+        with redirect_stderr(error):
+            result = aws_target.serve(self.settings, self.state, self.workload_path, run=run,
+                pause=pauses.append, keep_running=lambda: run.call_count < 2,
+                code_version=lambda: 'installed' if run.call_count else 'loaded')
+
+        self.assertEqual(result, 1)
+        run.assert_called_once()
+        self.assertEqual(pauses, [settings.tick_interval_s])
+        self.assertEqual(error.getvalue(),
+            'aws_target: the installed code changed; exiting so systemd restarts the service\n')
 
     def test_serve_cli_dispatches_to_bounded_supervisor(self) -> None:
         with mock.patch.object(sys, 'argv', ['aws_target.py', 'serve', '--settings', str(self.settings),

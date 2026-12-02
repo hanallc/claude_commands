@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import cast
 
 
+from scripts.alerts import switch
 from scripts.usage import collect, outcomes, usage_report, weights
 from scripts.usage.agents_log import state_dir
 from scripts.usage.usage_report import UnitWorktree
@@ -48,6 +49,8 @@ WORKER_ROLES = frozenset({"impl", "test", "fix", "review", "worker"})
 ALERT_INTERVAL = timedelta(hours=6)
 WORST_THREADS = 3
 SENDER = "usage-waste-watch"
+# The Waste watch row on the Alerts page (scripts/alerts/registry.py).
+WASTE_ALERT = 39
 
 
 def state_file() -> Path:
@@ -353,7 +356,12 @@ class NotSent:
 
 
 def send(address: str, text: str) -> Delivered | NotSent:
-    """send.py exit 0 is delivered and exit 1 is queued for the session; both count as delivered."""
+    """send.py exit 0 is delivered and exit 1 is queued for the session; both count as delivered.
+
+    A switched-off alert counts as delivered.
+    """
+    if not switch.allowed(WASTE_ALERT):
+        return Delivered()
     try:
         result = subprocess.run(session_send.send_argv("--to", address, "--from", SENDER, "--text", text,
                                  send_script=Path(os.environ.get("WASTE_WATCH_SEND") or session_send.SEND_SCRIPT)),

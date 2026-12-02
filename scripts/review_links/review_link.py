@@ -22,7 +22,7 @@ from string import Template
 from typing import Literal, cast
 from urllib.parse import quote
 
-from scripts.lib import atomic_file, conf
+from scripts.lib import atomic_file, conf, tailscale
 
 
 SNAPSHOT_ERRORS = (OSError, ValueError, subprocess.SubprocessError)
@@ -43,7 +43,7 @@ def review_root() -> Path:
 
 def tailscale_ip(version: Literal[4, 6] = 4) -> str:
     """Read the local Tailscale address for one IP version."""
-    result = subprocess.run(["tailscale", "ip", f"-{version}"], capture_output=True, text=True,
+    result = subprocess.run(tailscale.argv("ip", f"-{version}"), capture_output=True, text=True,
                             check=True, timeout=conf.read("review_links").number("tailscale_timeout_seconds"))
     address = ipaddress.ip_address(result.stdout.strip())
     if address.version != version:

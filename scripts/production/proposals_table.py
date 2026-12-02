@@ -40,8 +40,8 @@ from scripts.lib import conf
 from scripts.production import showrunners, staff
 from scripts.production.production_doc import Refusal
 from scripts.production.issues import ALL_FIELDS, Issue
-from scripts.production.proposal_issue import AwaitingApproval, InProgress, ProposalProgress, proposal_progress, staff_name
-from scripts.production.proposals_folder import ledger, owners, proposal_issues, proposer, scope_docs
+from scripts.production.proposal_issue import AwaitingApproval, InProgress, ProposalProgress, proposal_progress, proposal_proposer, staff_name
+from scripts.production.proposals_folder import ledger, owners, proposal_issues, scope_docs
 
 from scripts.direct import plan_history
 
@@ -217,7 +217,8 @@ def issue_row(issue: Issue, record: staff.StaffSnapshot, *, sources: list[Path] 
     progress = proposal_progress(issue)
     level = issue_urgency(issue, sources=sources) if isinstance(progress, AwaitingApproval) else urgency.Urgency()
     shown = urgency.cell(level)
-    row = Row(staff_name(issue.value("proposed_by"), record) if issue.value("proposed_by") else NONE, f"{issue.value('proposal_id')} {issue.path.stem}".lstrip(),
+    proposer = proposal_proposer(issue, record)
+    row = Row(staff_name(proposer, record) if proposer else NONE, f"{issue.value('proposal_id')} {issue.path.stem}".lstrip(),
               issue.value("date_created") or NONE,
               issue_state(issue, progress) + (f" · {shown}" if shown else ""))
     waits = isinstance(progress, AwaitingApproval)
@@ -341,14 +342,18 @@ def queue(doc: Path, *, record: staff.StaffSnapshot | None = None) -> str:
 
 
 def scope_issues(doc: Path, below: bool = False, *, sources: list[Path] | None = None,
-                 select: Callable[[Issue], bool] | None = None, keys: frozenset[str] = ALL_FIELDS) -> list[Issue]:
+                 select: Callable[[Issue], bool] | None = None, keys: frozenset[str] = ALL_FIELDS,
+                 record: staff.StaffSnapshot | None = None) -> list[Issue]:
     """The open proposal issues of the production, and with `below` of each one below it, from each one's folder."""
     found: dict[Path, Issue] = {}
-    for each in scope_docs(doc, below):
-        for issue in proposal_issues(each, sources=sources, select=select, keys=keys):
+    for each in scope_docs(doc, below, record=record):
+        for issue in proposal_issues(each, sources=sources, select=select, keys=keys, record=record):
             _ = found.setdefault(issue.path, issue)
-    names = owners(doc, below) if found else frozenset[str]()
-    return [issue for issue in found.values() if proposer(issue) in names]
+    if not found:
+        return []
+    record = staff.snapshot() if record is None else record
+    names = owners(doc, below, record=record)
+    return [issue for issue in found.values() if proposal_proposer(issue, record) in names]
 
 
 def improvement_ledgers(doc: Path, below: bool = False) -> list[Path]:
@@ -370,7 +375,7 @@ def waiting_entries(doc: Path, below: bool = False, *, sources: list[Path] | Non
     proposer field gives to one of them, and the lines of the Improvement queue ledgers their docs name.
     A caller that already holds the `scope_issues` result gives it as `issues`, so the folder is read once.
     """
-    scoped = scope_issues(doc, below, sources=sources) if issues is None else issues
+    scoped = scope_issues(doc, below, sources=sources, record=record) if issues is None else issues
     waiting, in_progress = issue_entries(scoped, sources=sources, record=record)
     rest = list(in_progress)
     for found in improvement_ledgers(doc, below):

@@ -69,7 +69,9 @@ class LimitStopsTests(unittest.TestCase):
     def test_this_machine_is_the_configured_alias_of_this_platform_read_with_no_warning(self) -> None:
         config = self.root / "config"
         _ = write_config_fixture(config / "machines.conf",
-                                 "aliases=desk laptop\ndesk.platform=linux\nlaptop.platform=darwin\n")
+                                 "aliases=desk laptop\n"
+                                 + "desk.platform=linux\ndesk.hosts=desk\n"
+                                 + "laptop.platform=darwin\nlaptop.hosts=laptop\n")
         errors = io.StringIO()
         with (patch.dict(os.environ, {"CONF_DIR": str(config)}), redirect_stderr(errors),
               patch.object(limit_stops, "_this_machine", new=LIVE_THIS_MACHINE)):
