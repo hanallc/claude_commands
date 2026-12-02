@@ -434,7 +434,8 @@ class AwsCombinedTableTests(PageCostFixture):
         return aws_page.publish(self.state, now, self.root / 'page', settings_path=self.settings)
 
     def run_browser_checks(self, query: str, checks: str, *, blocked: bool = False,
-                           quota_history: tuple[dict[str, object], ...] = (), no_offer: str = '') -> None:
+                           quota_history: tuple[dict[str, object], ...] = (), no_offer: str = '',
+                           window_size: tuple[int, int] = (760, 1000)) -> None:
         page = self.fixture_page(blocked=blocked, quota_history=quota_history, no_offer=no_offer)
         probe = """<script>
 (async () => {
@@ -451,7 +452,7 @@ class AwsCombinedTableTests(PageCostFixture):
 })();
 </script>"""
         _ = page.write_text(page.read_text().replace('</body>', probe + '</body>', 1))
-        result = chrome_page_dom('google-chrome', page.as_uri() + query, (760, 1000),
+        result = chrome_page_dom('google-chrome', page.as_uri() + query, window_size,
                                  arguments=('--no-first-run', '--host-resolver-rules=MAP * ~NOTFOUND'))
         result.check_returncode()
         marker = re.search(r'<p id="table-checks">(.*?)</p>', result.stdout)
@@ -678,6 +679,66 @@ class AwsCombinedTableTests(PageCostFixture):
     click("#region-actions button:first-child");
     check(summary() === "All 4 regions" && table().tBodies[0].rows.length === 3,
           "All in the popup restores the regions");
+    region.focus();
+    const none = document.querySelector("#region-actions button:last-child");
+    none.focus();
+    check(open() && document.activeElement === none, "The popup stays open as focus moves inside it");
+    const outside = document.querySelector("#types button");
+    outside.focus();
+    check(popup.hidden && toggle.getAttribute("aria-expanded") === "false" && document.activeElement === outside,
+          "Focus moving outside closes the popup and stays on the next control");
+""")
+
+    def test_region_popup_scrolls_the_chips_and_keeps_the_footer_in_view(self) -> None:
+        self.run_browser_checks("", """
+    const payload = document.getElementById("aws-gate-time-data");
+    const refreshed = JSON.parse(payload.textContent);
+    refreshed.regions.push("us-west-2", "eu-central-1", "eu-north-1", "eu-south-1", "eu-south-2", "eu-west-2",
+      "eu-west-3", "ap-northeast-1", "ap-northeast-2", "ap-northeast-3", "ap-south-1",
+      "ap-southeast-1", "ap-southeast-2", "ca-central-1", "sa-east-1");
+    payload.textContent = JSON.stringify(refreshed);
+    window.fetch = async () => ({ok: true, text: async () => document.documentElement.outerHTML});
+    await loadAws();
+    document.querySelector("nav.regions").scrollIntoView();
+    document.getElementById("region-toggle").click();
+    const popup = document.getElementById("regions");
+    const chips = document.getElementById("region-chips");
+    const footer = document.querySelector(".region-footer");
+    const last = chips.lastElementChild;
+    const bottom = element => element.getBoundingClientRect().bottom;
+    const viewportBottom = document.documentElement.clientHeight;
+    const footerBottom = bottom(footer);
+    check(bottom(popup) <= viewportBottom && footerBottom <= viewportBottom,
+          "The popup and footer fit in the short viewport");
+    check(chips.scrollHeight > chips.clientHeight && bottom(last) > bottom(chips),
+          "The last chip starts below the scroll area");
+    check(chips.scrollWidth === chips.clientWidth, "The chips fit without horizontal scrolling");
+    chips.scrollTop = chips.scrollHeight;
+    check(chips.scrollTop > 0 && bottom(last) <= bottom(chips) + 1 && bottom(footer) === footerBottom,
+          "Scrolling reaches the last chip while the footer stays in place");
+""", window_size=(390, 330))
+
+    def test_region_refresh_keeps_focus_in_the_open_popup(self) -> None:
+        self.run_browser_checks("", """
+    const toggle = document.getElementById("region-toggle");
+    const popup = document.getElementById("regions");
+    const region = () => popup.querySelector("[data-region='us-east-1']");
+    const payload = document.getElementById("aws-gate-time-data");
+    const refreshed = JSON.parse(payload.textContent);
+    const refresh = async regions => {
+      payload.textContent = JSON.stringify({...refreshed, regions});
+      window.fetch = async () => ({ok: true, text: async () => document.documentElement.outerHTML});
+      await loadAws();
+    };
+    toggle.click();
+    const original = region();
+    original.focus();
+    await refresh([...refreshed.regions, "us-west-2"]);
+    check(!popup.hidden && !original.isConnected && document.activeElement === region(),
+          "Refresh focuses the replacement for the same region");
+    await refresh(refreshed.regions.filter(name => name !== "us-east-1"));
+    check(!popup.hidden && toggle.getAttribute("aria-expanded") === "true" && document.activeElement === popup,
+          "Refresh focuses the open popup when the region disappears");
 """)
 
     def test_default_table_marks_and_shared_filters(self) -> None:
@@ -1292,6 +1353,7 @@ const launchState = new Element();
 launchState.append(new Element());
 ids.set("launch-state", launchState);
 const regions = new Element();
+regions.hidden = true;
 ids.set("regions", regions);
 ids.set("region-chips", regions.appendChild(new Element()));
 function parse(html) {

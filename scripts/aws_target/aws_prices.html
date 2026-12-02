@@ -105,17 +105,20 @@ td.dearest, tbody tr:hover td.dearest { background: var(--dearest); color: var(-
 .region-toggle { font: inherit; font-size: 0.84rem; color: var(--ink); background: var(--card);
   border: 1px solid var(--accent); border-radius: 999px; padding: 3px 12px; cursor: pointer; white-space: nowrap; }
 .region-caret { color: var(--ink-2); margin-inline-start: 6px; }
-.region-popup { position: absolute; inset-block-start: calc(100% + 6px); inset-inline-start: 0; z-index: 4;
-  display: flex; flex-direction: column; gap: 10px; width: max-content; padding: 12px 14px;
+.region-popup { --region-popup-gap: 6px; position: absolute; inset-block-start: calc(100% + var(--region-popup-gap));
+  inset-inline-start: 0; z-index: 4; display: flex; flex-direction: column; gap: 10px; width: max-content;
+  max-block-size: calc(var(--region-popup-room, 100dvh) - var(--region-popup-gap)); padding: 12px 14px;
   background: var(--card); border: 1px solid var(--line); border-radius: 10px; box-shadow: 0 10px 30px rgb(0 0 0 / 0.45); }
+.region-popup.above { inset-block-start: auto; inset-block-end: calc(100% + var(--region-popup-gap)); }
 .region-popup[hidden] { display: none; }
-.region-popup h3 { margin: 0; font-size: 0.78rem; font-weight: 600; color: var(--ink-2); }
-.region-footer { display: flex; justify-content: space-between; align-items: center; border-top: 1px solid var(--line);
+.region-popup h3 { flex: none; margin: 0; font-size: 0.78rem; font-weight: 600; color: var(--ink-2); }
+.region-footer { flex: none; display: flex; justify-content: space-between; align-items: center; border-top: 1px solid var(--line);
   padding-top: 8px; font-size: 0.8rem; color: var(--ink-2); }
 .region-footer button { font: inherit; color: var(--accent); background: none; border: 0; padding: 0 4px; cursor: pointer; }
 .region-toggle:focus-visible, .region-footer button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .chips { display: flex; flex-wrap: wrap; gap: 4px; }
-.region-popup .chips { display: grid; grid-template-columns: repeat(4, max-content); gap: 5px; }
+.region-popup .chips { display: grid; grid-template-columns: repeat(4, max-content); gap: 5px;
+  min-block-size: 0; overflow-y: auto; }
 @media (max-width: 920px) {
   .filter-row { position: relative; }
   .region-picker { position: static; }
@@ -128,6 +131,7 @@ td.dearest, tbody tr:hover td.dearest { background: var(--dearest); color: var(-
 /* A geography with some of its regions chosen. */
 .chips button[aria-pressed="mixed"] { background: color-mix(in srgb, var(--accent) 22%, var(--card)); border-color: var(--accent); color: var(--ink); }
 .chips button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.region-popup .chips button:focus-visible { outline-offset: -2px; }
 .chips .all { font-weight: 600; }
 /* The spend tiles sit in one row, and stack on a narrow screen. */
 .tiles { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin: 10px 0 0; }
@@ -179,7 +183,7 @@ __PAGE_TITLE__
       <div class="region-picker" id="region-picker">
         <button class="region-toggle" id="region-toggle" type="button" aria-controls="regions" aria-expanded="false"
                 aria-labelledby="regions-label region-summary"><span id="region-summary"></span><span class="region-caret" aria-hidden="true">▾</span></button>
-        <div class="region-popup" id="regions" role="group" aria-labelledby="regions-heading" hidden>
+        <div class="region-popup" id="regions" role="group" aria-labelledby="regions-heading" tabindex="-1" hidden>
           <h3 id="regions-heading">Regions</h3>
           <div class="chips" id="region-chips"></div>
           <div class="region-footer">
@@ -1031,11 +1035,28 @@ for (const group of scopeFilters) {
 const regionPicker = document.getElementById("region-picker");
 const regionToggle = document.getElementById("region-toggle");
 const regionPopup = document.getElementById("regions");
+const regionChips = document.getElementById("region-chips");
+function fitRegionPopup() {
+  if (regionPopup.hidden) return;
+  const anchor = regionPopup.offsetParent.getBoundingClientRect();
+  const below = document.documentElement.clientHeight - anchor.bottom;
+  const above = anchor.top;
+  const fullHeight = regionPopup.offsetHeight + regionChips.scrollHeight - regionChips.clientHeight;
+  const openAbove = below < fullHeight && above > below;
+  regionPopup.classList.toggle("above", openAbove);
+  regionPopup.style.setProperty("--region-popup-room", `${Math.max(0, openAbove ? above : below)}px`);
+}
 function setRegionPopup(open) {
   regionPopup.hidden = !open;
   regionToggle.setAttribute("aria-expanded", String(open));
+  if (open) fitRegionPopup();
 }
 regionToggle.addEventListener("click", () => setRegionPopup(regionPopup.hidden));
+regionPicker.addEventListener("focusout", event => {
+  if (!regionPopup.hidden && event.relatedTarget && !regionPicker.contains(event.relatedTarget)) setRegionPopup(false);
+});
+addEventListener("resize", fitRegionPopup);
+addEventListener("scroll", fitRegionPopup);
 addEventListener("click", event => {
   if (!regionPopup.hidden && !regionPicker.contains(event.target)) setRegionPopup(false);
 });
@@ -1132,9 +1153,15 @@ async function loadAws(supersede = false, current = () => true) {
   const regionsChanged = next.regions.join() !== data.regions.join();
   data = next;
   if (regionsChanged) {
+    const focusedRegion = document.activeElement?.dataset.region;
     shown = new Set(allShown ? data.regions : data.regions.filter(region => shown.has(region)));
     markRegions = configureRegionFilter();
     markRegions();
+    fitRegionPopup();
+    if (!regionPopup.hidden && focusedRegion !== undefined) {
+      const chip = regionChips.querySelector(`[data-region="${CSS.escape(focusedRegion)}"]`);
+      (chip ?? regionPopup).focus();
+    }
   }
   const requests = page.getElementById("quota-requests");
   const displayed = document.getElementById("quota-requests");

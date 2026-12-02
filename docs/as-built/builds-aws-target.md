@@ -1497,6 +1497,8 @@ It names Runs only when the price table has run-cost columns.
 1. The Regions button shows the selection count and opens a popup with a chip for each region.
    Each chip toggles its region.
    Use Escape or click outside to close the popup.
+   The popup also closes when focus leaves both the Regions button and popup.
+   In a short window, scroll the chips to reach more regions.
    The footer shows the live selection count.
    **All** selects every region. **None** clears the selection.
    `aws_page.region_filter_key` sorts the chips by group in the order `us`, `eu`, `ap`, `ca`, and `sa`.
