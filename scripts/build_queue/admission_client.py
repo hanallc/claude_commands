@@ -1070,6 +1070,12 @@ def _control_reply(request: wire.Request, retry: AcquisitionRetry,
     def deadline_reply(expired: DeadlineStop = AcquisitionDeadline.LAUNCH) -> wire.Refused:
         if expired is AcquisitionDeadline.UNREACHABLE:
             assert not isinstance(configuration, wire.CleanupTiming)
+            if isinstance(configuration, records.MemoryConfig):
+                from scripts.lib import limit_stops
+
+                work = request.identity.step if isinstance(request, wire.PlacementRequest) else ""
+                limit_stops.record(limit_stops.ConfigLimit("build_admission", "unreachable_limit_seconds"),
+                                   configuration.unreachable_limit_seconds, work or type(request).__name__)
             raise _unreachable(configuration, holds_step=not placement_control)
         return wire.Refused(LAUNCH_WAIT_LIMIT_REASON) if generation_query else refuse(LAUNCH_WAIT_LIMIT_REASON, checker=True)
 
@@ -1271,6 +1277,14 @@ def _acquire(request: AdmissionRequest, on_wait: Callable[[wire.Wait], None],
     if cause is AcquisitionDeadline.LAUNCH:
         return refuse(LAUNCH_WAIT_LIMIT_REASON, checker=True)
     if cause is AcquisitionDeadline.UNREACHABLE:
+        from scripts.build_queue import admission_records as records
+
+        if isinstance(configuration, records.MemoryConfig):
+            from scripts.lib import limit_stops
+
+            work = request.job if isinstance(request, wire.ServiceEstimateRequest) else request.identity.step
+            limit_stops.record(limit_stops.ConfigLimit("build_admission", "unreachable_limit_seconds"),
+                               configuration.unreachable_limit_seconds, work or type(request).__name__)
         raise _unreachable(configuration, holds_step=True)
     if isinstance(cause, _QueueUnreachable):
         raise cause

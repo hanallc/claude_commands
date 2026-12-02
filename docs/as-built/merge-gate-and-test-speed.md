@@ -601,6 +601,11 @@ The first module without a sample ends the history read and disables the limit.
 The full gate limit uses passing full gates at the same vCPU count and job count.
 Its partial index includes only runs that ran test modules and recorded a positive wall time.
 Both limits multiply the calculation by `gate_time_limit_factor`.
+The gate writes one line to the shared limit record when this deadline stops work.
+A CPU-slot wait that reaches the deadline uses the same stop.
+For AWS, the controller on natedev records the stop when it accepts the box result or creates a deadline result.
+A request that expires before launch uses the cloud request lifetime limit.
+The build queue client writes one line when its configured `unreachable_limit_seconds` stops or refuses work.
 
 ### The gate script
 
