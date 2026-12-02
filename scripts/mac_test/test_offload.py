@@ -1461,70 +1461,119 @@ class FixedFolderRouteTests(unittest.TestCase):
         proc = self.root / "proc"
         process = proc / "200"
         descriptors = process / "fd"
-        descriptors.mkdir(parents=True)
         boot = proc / "sys/kernel/random/boot_id"
         boot.parent.mkdir(parents=True)
         _ = boot.write_text("fixture-boot\n")
         marker = self.checkout / ".linux-run.json"
         fd = descriptors / "4"
-        fd.symlink_to(self.checkout / "output")
         owner = os.getuid()
         read_text = Path.read_text
+        read_bytes = Path.read_bytes
         read_dir = Path.iterdir
         read_link = os.readlink
+        unresolved = linux_runner.SLOT_PROCESSES_UNRESOLVED
+        skipped_one = "Linux clearance scan skipped 1 processes"
+        skipped_none = "Linux clearance scan skipped 0 processes"
+        incomplete = "process 200 has an incomplete file inventory"
         for uid, unreadable, error_code, expected, detail in (
-            (owner, "fd", errno.EACCES, 0, "Linux clearance scan skipped 1 processes"),
-            (owner + 1, "fd", errno.EPERM, 0, "Linux clearance scan skipped 1 processes"),
-            (owner, "status", errno.EPERM, 0, "Linux clearance scan skipped 1 processes"),
-            (owner + 1, "status", errno.EACCES, 0, "Linux clearance scan skipped 1 processes"),
-            (owner, "fd", errno.ESRCH, 0, "Linux clearance scan skipped 1 processes"),
-            (owner, "fd", errno.ENOENT, 0, "Linux clearance scan skipped 1 processes"),
-            (owner, "link", errno.ENOENT, 0, "Linux clearance scan skipped 0 processes"),
-            (owner + 1, "", 0, linux_runner.SLOT_PROCESSES_UNRESOLVED, "a process has a checkout file open"),
+            (owner, "fd", errno.EACCES, 0, skipped_one),
+            (owner + 1, "fd", errno.EPERM, 0, skipped_one),
+            (owner, "status", errno.EPERM, 0, skipped_one),
+            (owner + 1, "status", errno.EACCES, 0, skipped_one),
+            *((owner, field, code, 0, skipped_one)
+              for field in ("stat", "cmdline", "environ", "cwd", "link")
+              for code in (errno.EACCES, errno.EPERM)),
+            (owner, "token-then-denied-cwd", errno.EACCES, 0, skipped_one),
+            (owner, "denied-cmdline-and-cwd", errno.EPERM, 0, skipped_one),
+            (owner, "exited-during-fd-list", errno.ESRCH, 0, skipped_one),
+            (owner, "exited-during-fd-list", errno.ENOENT, 0, skipped_one),
+            (owner, "fd", errno.ESRCH, unresolved, incomplete),
+            (owner, "exited-during-environ", errno.ESRCH, 0, skipped_one),
+            (owner, "exited-during-environ", errno.ENOENT, 0, skipped_one),
+            (owner, "environ", errno.ESRCH, unresolved, incomplete),
+            (owner, "cwd", errno.ENOENT, unresolved, incomplete),
+            (owner, "closed-link", errno.ENOENT, 0, skipped_none),
+            (owner, "retry-link", errno.ENOENT, 0, skipped_none),
+            (owner, "link", errno.ENOENT, unresolved, "a live file descriptor is unreadable"),
+            (owner, "link", errno.ESRCH, unresolved, incomplete),
+            (owner, "link", errno.EIO, 1, os.strerror(errno.EIO)),
+            (owner + 1, "open-file", 0, unresolved, "a process has a checkout file open"),
             (owner, "fd", errno.EIO, 1, os.strerror(errno.EIO)),
+            (owner, "environ", errno.EIO, 1, os.strerror(errno.EIO)),
             (owner, "proc", errno.EACCES, 1, os.strerror(errno.EACCES)),
+            (owner, "proc", errno.ENOENT, 1, os.strerror(errno.ENOENT)),
         ):
             with self.subTest(uid=uid, unreadable=unreadable, error_code=error_code):
+                if process.exists():
+                    shutil.rmtree(process)
+                descriptors.mkdir(parents=True)
+                fd.symlink_to(self.checkout / "output" if unreadable == "open-file" else self.root / "output")
                 fields = ["S", "1", "200", *(["0"] * 16), "230"]
                 _ = (process / "stat").write_text("200 (fixture) " + " ".join(fields) + "\n")
                 _ = marker.write_text(json.dumps({"pid": 100, "process_group": 100, "start_time": 189,
                                                   "token": "old", "boot_id": "fixture-boot"}))
                 _ = (process / "status").write_text(f"Uid:\t{uid}\t{uid}\t{uid}\t{uid}\n")
                 _ = (process / "cmdline").write_bytes(b"fixture\0")
-                _ = (process / "environ").write_bytes(b"")
+                owns_slot = unreadable == "token-then-denied-cwd"
+                _ = (process / "environ").write_bytes(b"BUILD_TARGET_RUN_TOKEN=old\0" if owns_slot else b"")
                 cwd = process / "cwd"
-                if not cwd.is_symlink():
-                    cwd.symlink_to(self.root)
+                cwd.symlink_to(self.root / "deleted-directory")
+                link_reads = 0
+
+                def read_error(path: Path) -> OSError:
+                    return OSError(error_code, os.strerror(error_code), path)
 
                 def read(path: Path) -> str:
-                    if unreadable == "status" and path == process / "status":
-                        raise OSError(error_code, os.strerror(error_code), path)
+                    if path.parent == process and path.name == unreadable:
+                        raise read_error(path)
                     return read_text(path)
 
+                def read_evidence(path: Path) -> bytes:
+                    if path == process / "environ" and unreadable == "exited-during-environ":
+                        shutil.rmtree(process)
+                        raise read_error(path)
+                    if path.parent == process and (path.name == unreadable
+                            or path.name == "cmdline" and unreadable == "denied-cmdline-and-cwd"):
+                        raise read_error(path)
+                    return read_bytes(path)
+
                 def iterdir(path: Path) -> Iterator[Path]:
+                    if unreadable == "exited-during-fd-list" and path == descriptors:
+                        shutil.rmtree(process)
+                        raise read_error(path)
                     if (unreadable == "fd" and path == descriptors) or (unreadable == "proc" and path == proc):
-                        if error_code == errno.ENOENT:
-                            shutil.rmtree(process)
-                        raise OSError(error_code, os.strerror(error_code), path)
+                        raise read_error(path)
                     return read_dir(path)
 
                 def readlink(path: Path) -> str:
-                    if unreadable == "link" and path == fd:
-                        raise OSError(error_code, os.strerror(error_code), path)
+                    nonlocal link_reads
+                    if path == cwd and unreadable in ("cwd", "token-then-denied-cwd", "denied-cmdline-and-cwd"):
+                        raise read_error(path)
+                    if path == fd:
+                        link_reads += 1
+                        if unreadable == "closed-link":
+                            fd.unlink()
+                            raise read_error(path)
+                        if unreadable == "link" or unreadable == "retry-link" and link_reads == 1:
+                            raise read_error(path)
                     return read_link(path)
 
                 with (mock.patch.object(Path, "read_text", read),
+                      mock.patch.object(Path, "read_bytes", read_evidence),
                       mock.patch.object(Path, "iterdir", iterdir),
                       mock.patch.object(os, "readlink", readlink),
                       mock.patch.object(linux_runner, "PROC_ROOT", proc),
-                      redirect_stderr(io.StringIO()) as diagnostics):
+                      redirect_stderr(io.StringIO()) as diagnostics,
+                      redirect_stdout(io.StringIO()) as selected):
                     self.assertEqual(linux_runner.print_slot_processes(
                         self.checkout, include_open_files=True), expected, diagnostics.getvalue())
                 self.assertIn(detail, diagnostics.getvalue())
-                self.assertEqual(marker.exists(), expected != 0)
-                if not process.exists():
-                    descriptors.mkdir(parents=True)
-                    fd.symlink_to(self.checkout / "output")
+                self.assertEqual(selected.getvalue(), "200\n" if owns_slot else "")
+                self.assertEqual(marker.exists(), expected != 0 or owns_slot)
+                if unreadable == "closed-link":
+                    self.assertEqual(link_reads, 1)
+                if unreadable == "retry-link" or unreadable == "link" and error_code == errno.ENOENT:
+                    self.assertEqual(link_reads, 2)
 
     def test_stale_fixed_folder_keeps_a_checkout_with_an_open_file(self) -> None:
         _ = self.enterContext(mock.patch.object(offload, "HOST_PLATFORM", "darwin"))

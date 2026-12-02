@@ -325,11 +325,42 @@ def read_process_identity(pid: int, proc_root: Path, uid: int) -> ProcessIdentit
     return ProcessIdentity(uid, int(fields[1]), int(fields[2]), int(fields[19]), fields[0])
 
 
+def confirm_clearance_process_exit(process: Path, error: OSError) -> None:
+    try:
+        _ = process.lstat()
+    except (FileNotFoundError, ProcessLookupError):
+        return
+    raise SlotProcessesUnresolved(f'process {process.name} has an incomplete file inventory') from error
+
+
+@contextmanager
+def read_slot_evidence(pid: int, unavailable: set[int], *, clearance: bool) -> Generator[None, None, None]:
+    try:
+        yield
+    except PermissionError:
+        unavailable.add(pid)
+    except (FileNotFoundError, ProcessLookupError):
+        if clearance:
+            raise
+        unavailable.add(pid)
+
+
 def select_slot_processes(mirror: Path, proc_root: Path = PROC_ROOT, *,
                           require_boot_identity: bool = False,
                           include_open_files: bool = False) -> SlotProcessSelection:
     """Read each ownership source independently before deciding uncertainty."""
-    identities = check_open_checkout_files(mirror, proc_root) if include_open_files else {}
+    skipped: set[int] = set()
+    try:
+        return _select_slot_processes(mirror, proc_root, skipped,
+                                      require_boot_identity=require_boot_identity, include_open_files=include_open_files)
+    finally:
+        if include_open_files:
+            print(f'Linux clearance scan skipped {len(skipped)} processes', file=sys.stderr)
+
+
+def _select_slot_processes(mirror: Path, proc_root: Path, skipped: set[int], *,
+                           require_boot_identity: bool, include_open_files: bool) -> SlotProcessSelection:
+    identities = check_open_checkout_files(mirror, proc_root, skipped) if include_open_files else {}
     lease = read_slot_run(mirror / '.linux-run.json')
     if not isinstance(lease, UnmarkedSlot):
         current_boot = boot_identity(proc_root) if 'boot_id' in lease or require_boot_identity else ''
@@ -338,6 +369,7 @@ def select_slot_processes(mirror: Path, proc_root: Path = PROC_ROOT, *,
     selected: set[int] = set()
     parents: dict[int, int] = {}
     uncertain: set[int] = set()
+    unavailable = skipped if include_open_files else set[int]()
     root = mirror.resolve()
     own_pid = os.getpid()
     own_uid = os.getuid()
@@ -380,36 +412,38 @@ def select_slot_processes(mirror: Path, proc_root: Path = PROC_ROOT, *,
             continue
         parents[pid] = identity.parent
         process = proc_root / str(pid)
-        denied = False
         try:
-            command = (process / 'cmdline').read_bytes().split(b'\0')
-        except (PermissionError, FileNotFoundError, ProcessLookupError):
-            command = []
-            denied = True
-        runner = any(word.endswith(b'/linux_runner.py') for word in command)
-        if runner and b'--mirror' in command:
-            index = command.index(b'--mirror') + 1
-            if index < len(command):
-                path = Path(os.fsdecode(command[index]))
-                invocation_root = path if path.is_absolute() else Path.home() / path
-                if invocation_root.resolve() == root:
+            command: list[bytes] = []
+            with read_slot_evidence(pid, unavailable, clearance=include_open_files):
+                command = (process / 'cmdline').read_bytes().split(b'\0')
+            runner = any(word.endswith(b'/linux_runner.py') for word in command)
+            if runner and b'--mirror' in command:
+                index = command.index(b'--mirror') + 1
+                if index < len(command):
+                    path = Path(os.fsdecode(command[index]))
+                    invocation_root = path if path.is_absolute() else Path.home() / path
+                    if invocation_root.resolve() == root:
+                        selected.add(pid)
+            if not isinstance(lease, UnmarkedSlot):
+                with read_slot_evidence(pid, unavailable, clearance=include_open_files):
+                    environment = (process / 'environ').read_bytes().split(b'\0')
+                    token = f"BUILD_TARGET_RUN_TOKEN={lease['token']}".encode()
+                    if token in environment:
+                        selected.add(pid)
+            with read_slot_evidence(pid, unavailable, clearance=include_open_files):
+                link = process / 'cwd'
+                cwd = (Path(os.readlink(link).removesuffix(' (deleted)')) if include_open_files
+                       else link.resolve(strict=True))
+                if cwd.is_relative_to(root):
                     selected.add(pid)
-        if not isinstance(lease, UnmarkedSlot):
-            try:
-                environment = (process / 'environ').read_bytes().split(b'\0')
-                token = f"BUILD_TARGET_RUN_TOKEN={lease['token']}".encode()
-                if token in environment:
-                    selected.add(pid)
-            except (PermissionError, FileNotFoundError, ProcessLookupError):
-                denied = True
-        try:
-            cwd = (process / 'cwd').resolve(strict=True)
-            if cwd == root or root in cwd.parents:
-                selected.add(pid)
-        except (PermissionError, FileNotFoundError, ProcessLookupError):
-            denied = True
-        if denied and pid not in selected and not isinstance(lease, UnmarkedSlot):
-            # Check if the process ended before the read.
+        except (FileNotFoundError, ProcessLookupError) as error:
+            confirm_clearance_process_exit(process, error)
+            skipped.add(pid)
+            selected.discard(pid)
+            del parents[pid]
+            continue
+        if not include_open_files and pid in unavailable and pid not in selected and not isinstance(lease, UnmarkedSlot):
+            # Ownership selection checks for exit before it reports uncertainty.
             try:
                 if process_stat.process_fields(pid, proc_root)[0] in ('Z', 'X'):
                     continue
@@ -445,49 +479,43 @@ def slot_processes(mirror: Path, proc_root: Path = PROC_ROOT, *,
 def check_process_open_files(descriptors: Sequence[Path], checkout: Path) -> None:
     for fd in descriptors:
         try:
-            target = Path(os.readlink(fd).removesuffix(' (deleted)'))
+            link = os.readlink(fd)
         except FileNotFoundError:
-            continue
+            try:
+                _ = fd.lstat()
+            except FileNotFoundError:
+                continue
+            try:
+                link = os.readlink(fd)
+            except FileNotFoundError as error:
+                raise SlotProcessesUnresolved(f'{fd}: a live file descriptor is unreadable') from error
+        target = Path(link.removesuffix(' (deleted)'))
         if target.is_absolute() and target.is_relative_to(checkout):
             raise SlotProcessesUnresolved('a process has a checkout file open')
 
 
-def check_open_checkout_files(checkout: Path, proc_root: Path) -> dict[int, ProcessIdentity]:
-    """Check open files and return the identities of readable live processes."""
+def check_open_checkout_files(checkout: Path, proc_root: Path, skipped: set[int]) -> dict[int, ProcessIdentity]:
+    """Find checkout use among processes the scanner can read. Skip and count a denied process."""
     root = checkout.resolve()
     identities: dict[int, ProcessIdentity] = {}
-    skipped = 0
     for process in proc_root.iterdir():
         if not process.name.isdecimal():
             continue
+        pid = int(process.name)
         try:
-            try:
-                descriptors = tuple((process / 'fd').iterdir())
-                uid = process_real_uid(process)
-            except PermissionError:
-                skipped += 1
-                continue
-            pid = int(process.name)
+            descriptors = tuple((process / 'fd').iterdir())
+            uid = process_real_uid(process)
             identity = read_process_identity(pid, proc_root, uid)
             if identity.state in ('Z', 'X'):
                 continue
-            try:
-                check_process_open_files(descriptors, root)
-            except PermissionError:
-                skipped += 1
-                continue
-        except ProcessLookupError:
-            skipped += 1
-            continue
-        except FileNotFoundError as error:
-            try:
-                _ = process.stat()
-            except (FileNotFoundError, ProcessLookupError):
-                skipped += 1
-                continue
-            raise SlotProcessesUnresolved(f'process {process.name} has an incomplete file inventory') from error
-        identities[pid] = identity
-    print(f'Linux clearance scan skipped {skipped} processes', file=sys.stderr)
+            identities[pid] = identity
+            check_process_open_files(descriptors, root)
+        except PermissionError:
+            skipped.add(pid)
+        except (FileNotFoundError, ProcessLookupError) as error:
+            confirm_clearance_process_exit(process, error)
+            skipped.add(pid)
+            _ = identities.pop(pid, None)
     return identities
 
 

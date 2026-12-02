@@ -350,7 +350,7 @@ class LinuxProcessTests(unittest.TestCase):
         self.assertTrue(marker.is_file())
         handle.unlink()
         handle.symlink_to(self.mirror.with_name("10") / "artifact")
-        _ = linux_runner.check_open_checkout_files(self.mirror, self.proc)
+        _ = linux_runner.check_open_checkout_files(self.mirror, self.proc, set())
         with mock.patch.object(linux_runner, "PROC_ROOT", self.proc):
             self.assertEqual(linux_runner.print_slot_processes(self.mirror, include_open_files=True), 0)
         self.assertFalse(marker.exists())
