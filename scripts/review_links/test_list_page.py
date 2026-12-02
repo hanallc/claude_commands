@@ -1406,6 +1406,80 @@ new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve
         saved = the_list.load(MORTY.id, source.id)
         self.assertEqual((saved.state, saved.related_to, saved.blocked_by), (the_list.ItemState.WORKING, (2,), ()))
 
+    def test_task_notifications_hold_each_kind_once_and_add_offers_only_unused_kinds(self) -> None:
+        task = self.add("Send the totals", number=1)
+        every = self.add("Tell every way", number=2)
+        silent = self.add("Tell nobody", number=3)
+        bug = self.add("Fix the totals", number=4, item_type=the_list.ItemType.BUG)
+        for item, kinds in ((every, tuple(the_list.NotificationKind)), (silent, ())):
+            _ = the_list.save_notifications(MORTY.id, item.id, the_list.PageRequest(
+                uuid4().hex, "notifications", json.dumps([list(item.notifications), list(kinds)])))
+
+        def section(item: the_list.ListItem) -> str:
+            return list_page.notifications_html(list_page.ListRecord(MORTY.id, the_list.load(MORTY.id, item.id)),
+                                                "secret", staff.snapshot())
+
+        def rows(markup: str) -> list[tuple[str, list[str]]]:
+            selects = cast(list[tuple[str, str]],
+                           re.findall(r'<select data-notify-kind="([^"]+)"[^>]*>(.*?)</select>', markup))
+            return [(name, cast(list[str], re.findall(r'<option value="([^"]+)"', options))) for name, options in selects]
+
+        def menu(markup: str) -> list[str]:
+            return cast(list[str], re.findall(r'data-notify-add-kind="([^"]+)"', markup))
+
+        default = section(task)
+        self.assertEqual(rows(default), [("needs-me", ["needs-me", "producer", "phone"]),
+                                         ("owner", ["owner", "producer", "phone"])])
+        self.assertEqual(menu(default), ["producer", "phone"])
+        self.assertEqual(default.count('<span class="notify-default">Default</span>'), 2)
+        self.assertIn(f"Message to the owner ({staff.snapshot().page_name(OWNER.id)})", default)
+        full = section(every)
+        self.assertEqual(rows(full), [(name, [name]) for name in ("needs-me", "owner", "producer", "phone")])
+        self.assertNotIn("data-notify-add", full)
+        empty = section(silent)
+        self.assertEqual((rows(empty), menu(empty)), ([], ["needs-me", "owner", "producer", "phone"]))
+        self.assertIn('data-notifications="[]"', empty)
+        self.assertEqual(section(bug), "")
+        markup = self.render_card_fixture(self.root / "reviews", include_counts=False).decode()
+        panel = markup.split('data-number="1"', 1)[1].split('</tbody>', 1)[0]
+        self.assertEqual(panel.count('<section class="item-notify"'), 1)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_notifications_add_change_and_remove_each_kind_once(self) -> None:
+        task = self.add("Send the totals", number=2)
+
+        self.check_list_browser_actions(r'''
+ const section=()=>recordDetails(row()).querySelector('[data-notifications]');
+ const kinds=()=>[...section().querySelectorAll('[data-notify-kind]')].map(select=>select.value).join();
+ const offered=()=>[...section().querySelectorAll('[data-notify-add-kind]')].map(button=>button.dataset.notifyAddKind).join();
+ const idle=()=>section() && !section().querySelector(':disabled');
+ const add=kind=>{section().querySelector('[data-notify-add-toggle]').click();
+  section().querySelector('[data-notify-add-kind="'+kind+'"]').click();};
+ check(kinds()==='needs-me,owner' && offered()==='producer,phone','A task starts with the two default kinds.');
+ const toggle=section().querySelector('[data-notify-add-toggle]'),menu=section().querySelector('[role=menu]');
+ toggle.click();
+ check(!menu.hidden && toggle.getAttribute('aria-expanded')==='true','Add notification opens its menu.');
+ const escape=new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true});
+ toggle.dispatchEvent(escape);
+ check(menu.hidden && escape.defaultPrevented && document.activeElement===toggle,'Escape closes only the menu.');
+ add('phone');
+ await wait(()=>idle() && kinds()==='needs-me,owner,phone');
+ check(offered()==='producer','The menu offers only the unused kind.');
+ const owner=section().querySelector('[data-notify-kind="owner"]');
+ check([...owner.options].map(option=>option.value).join()==='owner,producer','A row offers its kind and the unused kind.');
+ owner.value='producer';owner.dispatchEvent(new Event('change',{bubbles:true}));
+ await wait(()=>idle() && kinds()==='needs-me,producer,phone');
+ add('owner');
+ await wait(()=>idle() && kinds()==='needs-me,owner,producer,phone');
+ check(!section().querySelector('[data-notify-add]'),'Add notification is hidden when all four kinds are rows.');
+ for(const kind of ['needs-me','owner','producer','phone']){
+  section().querySelector('[data-notify-remove="'+kind+'"]').click();
+  await wait(()=>idle() && !kinds().split(',').includes(kind));
+ }
+ check(!section().querySelector('.notify-rows') && offered()==='needs-me,owner,producer,phone','With no rows, the menu offers all four kinds.');
+''', open_number=task.number)
+        self.assertEqual(the_list.load(MORTY.id, task.id).notifications, ())
+
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_snapshot_removes_the_last_link_after_an_action(self) -> None:
         target = self.add("Check the linked item", number=1)

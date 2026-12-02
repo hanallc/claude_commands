@@ -15879,6 +15879,35 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual(action(undo, "undo-unlink-item", request)[0], 200)
             self.assertEqual(the_list.load(keeper.id, item.id), restored)
 
+    def test_studio_saves_task_notifications_once_and_refuses_a_changed_list(self) -> None:
+        keeper, item = self.list_keeper_item("Send the totals")
+        item = the_list.update(keeper.id, item.id, {"item_type": the_list.ItemType.TASK}, source="morty")
+
+        def action(request: str, words: str) -> tuple[int, dict[str, object]]:
+            token = list_page.request_token(self.root, keeper.id, item.id, request)
+            status, body = self.post(studio_page.PAGE_PATH, urlencode({
+                "keeper": keeper.id, "id": item.id, "request": request, "token": token,
+                "action": "notifications", "words": words, "until": "",
+            }))
+            return status, cast(dict[str, object], json.loads(body))
+
+        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((keeper,)))):
+            request = uuid4().hex
+            words = json.dumps([["needs-me", "owner"], ["phone", "needs-me"]])
+            status, saved = action(request, words)
+            self.assertEqual(status, 200, saved)
+            section = str(saved["notifications_html"])
+            self.assertIn('data-notifications="[&quot;needs-me&quot;, &quot;phone&quot;]"', section)
+            self.assertEqual(re.findall(r'data-notify-add-kind="([^"]+)"', section), ["owner", "producer"])
+            kinds = (the_list.NotificationKind.NEEDS_ME, the_list.NotificationKind.PHONE)
+            changed = the_list.load(keeper.id, item.id)
+            self.assertEqual(changed.notifications, kinds)
+            self.assertEqual(action(request, words)[0], 200)
+            self.assertEqual(the_list.load(keeper.id, item.id), changed)
+            self.assertEqual(action(uuid4().hex, words)[0], 400)
+            self.assertEqual(the_list.load(keeper.id, item.id), changed)
+
     def test_signed_list_tag_actions_use_the_record_writers(self) -> None:
         morty, item = self.list_keeper_item("Tag this item")
         with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),

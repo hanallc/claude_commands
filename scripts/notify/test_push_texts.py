@@ -191,6 +191,15 @@ class PushTextTests(unittest.TestCase):
         self.assertEqual(push.action, ActionRequired("Unlock the Mac."))
         self.assertEqual(push.body, "The screenshot starts when the Mac is ready. This alert stops on its own.")
 
+    def test_task_started_push_names_the_item_and_drops_the_task_prefix(self) -> None:
+        entry = next(entry for entry in push_texts.catalog() if entry.id == "list.task_started")
+        push = push_texts.render_entry(entry, {"sender": "the List", "item": "7", "title": "Task: send the totals"})
+        self.assertEqual((push.need, push.title), ("note", "Work started on List item 7"))
+        self.assertEqual(push.body, "Work has started on List item 7: send the totals. You asked for this push when it "
+                         + "started. The items it waited for are done.")
+        with self.assertRaises(ValueError):
+            _ = push_texts.render_entry(entry, {"sender": "the List", "item": "7"})
+
     def test_every_catalog_example_has_current_approval(self) -> None:
         entries = push_texts.catalog()
         self.assertTrue(entries, "push_catalog.ENTRIES must include script and nixos pushes")

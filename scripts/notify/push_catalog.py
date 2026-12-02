@@ -18,6 +18,14 @@ from scripts.production import nightly_schedule
 PAID_CREDIT_ACTION_PREFIX = "To stop it, run in a natedev Claude session: /tune accounts codex_credit_accounts "
 
 
+def task_started_values(given: dict[str, str]) -> TemplateValues:
+    """List 1115: show the task title without its type word."""
+    if not {"item", "title"} <= given.keys():
+        raise ValueError("list.task_started: supply item and title")
+    title = re.sub(r"^task:\s*", "", given["title"], flags=re.IGNORECASE)
+    return TemplateValues({**given, "title": title}, dict(given))
+
+
 def waiting_tests(count: int) -> str:
     """Name the tests that wait for the Mac."""
     return "1 test waits" if count == 1 else f"{count} tests wait"
@@ -672,6 +680,13 @@ ENTRIES = (
             "what": "delete the herdr-panes worktree and its branch"})),
         purpose="A session waits for your Go on a List item.",
         session=SessionTemplate("{session}")),
+    # List 1115: the List sends it when a task that waited for other items starts, if its list holds this push.
+    PushText("list.task_started", "{sender}", "note", "Work started on List item {item}", NoActionNeeded(),
+        "Work has started on List item {item}: {title}. You asked for this push when it started. The items it waited for are done.",
+        (PushExample("typical", {"sender": "the List", "item": "1113",
+            "title": "Task: tell nate that units can be renamed at will, and that he wants to rename admin-console to console"}),),
+        purpose="A task that waited for other items started, and you chose a push for it.",
+        expand_values=task_started_values),
     # Auto silence (user spec, 2026-10-20: "a very compact format"): auto_silence.py sends one when the
     # user goes idle, before silence starts, and one when their next prompt ends it.
     PushText("silence.auto_on", "{sender}", "note", "Auto silence on after {minutes} min idle", NoActionNeeded(),

@@ -4,7 +4,12 @@ The List tracks work that needs more than one action.
 Each item has a number, owner, producer, and state.
 The owner is a showrunner, a unit or a producer (List 1114).
 A Blocked item that waits only on After links goes to Working when those items are done.
-The List then sends its owner one message with the done items (List 1114). A failed send keeps the item Working.
+The notifications of the item name who hears of the start (List 1115). The defaults are the Needs me mark and a message to the owner.
+In the item details, an open Task with no schedule can add a message to the producer or a push to your phone, and remove any kind.
+Each kind is in the list one time. A row select offers its own kind and the unused kinds. Add notification offers only unused kinds.
+Other item types keep the defaults. A schedule sends its own notices, so a scheduled task shows no notifications.
+With no notifications, the item goes to Working, and nobody gets a message, a push or a Needs me mark.
+Each message names the done items (List 1114). A failed message or push keeps the item Working.
 
 Bug, Enhancement, Investigation, Change, and Validation use one report workflow.
 The report type names the work in the List details.

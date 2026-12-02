@@ -279,6 +279,94 @@ class TheListTests(unittest.TestCase):
         self.assertEqual(errors.getvalue(), f"the_list: {follower.id} started. The notice to its owner {RUNNER.id} "
                          + "failed. no delivery\n")
 
+    def notify(self, item: the_list.ListItem, *kinds: the_list.NotificationKind) -> the_list.ListItem:
+        words = json.dumps([list(item.notifications), list(kinds)])
+        return the_list.save_notifications(MORTY.id, item.id, the_list.PageRequest(uuid4().hex, "notifications", words))
+
+    def test_notifications_save_in_page_order_and_only_a_changed_list_is_stored(self) -> None:
+        task = self.add("Send the totals", changes={"item_type": the_list.ItemType.TASK})
+        path = the_list.folder(MORTY.id) / f"{task.id}.md"
+        self.assertEqual(task.notifications, (the_list.NotificationKind.NEEDS_ME, the_list.NotificationKind.OWNER))
+        self.assertNotIn("\nnotifications:", path.read_text())
+        phone, needs_me = the_list.NotificationKind.PHONE, the_list.NotificationKind.NEEDS_ME
+        saved = self.notify(task, phone, needs_me)
+        self.assertEqual(saved.notifications, (needs_me, phone))
+        self.assertIn('notifications: "[\\"needs-me\\", \\"phone\\"]"', path.read_text())
+        self.assertEqual(saved.log[-1].what, the_list.FieldChange("Updated", {"notifications": (needs_me, phone)}))
+        self.assertEqual(the_list.load(MORTY.id, task.id).notifications, (needs_me, phone))
+        self.assertEqual(self.notify(saved).notifications, ())
+        self.assertEqual(the_list.load(MORTY.id, task.id).notifications, ())
+        reverted = self.notify(the_list.load(MORTY.id, task.id), *the_list.DEFAULT_NOTIFICATIONS)
+        self.assertEqual(reverted.notifications, the_list.DEFAULT_NOTIFICATIONS)
+        self.assertNotIn("\nnotifications:", path.read_text())
+
+    def test_notifications_refuse_a_changed_list_a_repeated_kind_and_an_item_that_is_not_an_open_task(self) -> None:
+        task = self.add("Send the totals", changes={"item_type": the_list.ItemType.TASK})
+        bug = self.add("Fix the totals", changes={"item_type": the_list.ItemType.BUG})
+        scheduled = the_list.add(MORTY.id, "Check the predictions", owner=RUNNER.id, source="nate", changes={
+            "item_type": the_list.ItemType.TASK, "state": the_list.ItemState.SCHEDULED,
+            "schedule": the_list.ScheduledRun(START + timedelta(days=1), "Read the figures.")})
+        closed = the_list.close(MORTY.id, self.add("Old task", changes={"item_type": the_list.ItemType.TASK}).id,
+                                "Done.", source="morty")
+        phone = the_list.NotificationKind.PHONE
+
+        def refused(item: the_list.ListItem, words: str) -> str:
+            with self.assertRaises(the_list.ListError) as caught:
+                _ = the_list.save_notifications(MORTY.id, item.id, the_list.PageRequest(uuid4().hex, "notifications", words))
+            return str(caught.exception)
+
+        shown = list(the_list.DEFAULT_NOTIFICATIONS)
+        self.assertEqual(refused(task, json.dumps([[], [phone]])), "The notifications changed. Open the item again.")
+        self.assertEqual(refused(task, json.dumps([shown, [phone, phone]])), "Notifications must name each kind one time.")
+        self.assertEqual(refused(task, json.dumps([shown, ["email"]])), "Notifications must name each kind one time.")
+        self.assertEqual(refused(task, json.dumps([shown])), "Use the notifications shown on this page.")
+        self.assertEqual(refused(task, "not json"), "Use the notifications shown on this page.")
+        for item in (bug, scheduled, closed):
+            with self.subTest(item=item.title):
+                self.assertEqual(refused(item, json.dumps([shown, [phone]])),
+                                 "Only an open task with no schedule has notifications.")
+        self.assertEqual(the_list.load(MORTY.id, task.id).notifications, the_list.DEFAULT_NOTIFICATIONS)
+
+    def test_a_started_task_tells_only_the_notifications_it_holds(self) -> None:
+        kind = the_list.NotificationKind
+        cases: tuple[tuple[tuple[the_list.NotificationKind, ...], staff.StaffId, list[staff.StaffId], bool], ...] = (
+            (the_list.DEFAULT_NOTIFICATIONS, RUNNER.id, [RUNNER.id], False),
+            ((kind.OWNER, kind.PRODUCER, kind.PHONE), RUNNER.id, [RUNNER.id, MORTY.id], True),
+            ((kind.OWNER, kind.PRODUCER), MORTY.id, [MORTY.id], False),
+            ((), RUNNER.id, [], False),
+        )
+        for kinds, owner, told, pushed in cases:
+            with self.subTest(kinds=kinds, owner=owner):
+                self.notices.clear()
+                pushes: list[list[str]] = []
+                first = self.add("First item", changes={"state": the_list.ItemState.WORKING})
+                follower = the_list.add(MORTY.id, "Task: send the totals", owner=owner, source="nate", changes={
+                    "item_type": the_list.ItemType.TASK, "state": the_list.ItemState.BLOCKED,
+                    "blocked_by": (the_list.ItemDependency(first.number, the_list.AFTER_CONDITION),)})
+                follower = self.notify(follower, *kinds)
+                _ = the_list.mark_read(MORTY.id, follower.id, source="nate")
+                with patch.object(the_list, "_run_send", side_effect=pushes.append):
+                    _ = the_list.close(MORTY.id, first.id, "Done.", source="morty")
+                started = the_list.load(MORTY.id, follower.id)
+                self.assertIs(started.state, the_list.ItemState.WORKING)
+                self.assertEqual([recipient for recipient, _text in self.notices], told)
+                self.assertEqual(isinstance(started.unread_since, datetime), kind.NEEDS_ME in kinds)
+                self.assertEqual([command[command.index("--to"):] for command in pushes], [[
+                    "--to", "user", "--from", "the List", "--text-id", the_list.TASK_STARTED_PUSH,
+                    "--value", f"item={follower.number}", "--value", "title=Task: send the totals"]] if pushed else [])
+
+    def test_a_failed_phone_push_keeps_the_started_task(self) -> None:
+        first = self.add("First item", changes={"state": the_list.ItemState.WORKING})
+        follower = self.add("Waits", changes={"item_type": the_list.ItemType.TASK, "state": the_list.ItemState.BLOCKED,
+            "blocked_by": (the_list.ItemDependency(first.number, the_list.AFTER_CONDITION),)})
+        follower = self.notify(follower, the_list.NotificationKind.PHONE)
+        errors = io.StringIO()
+        with patch.object(the_list, "_run_send", side_effect=OSError("no delivery")), redirect_stderr(errors):
+            _ = the_list.close(MORTY.id, first.id, "Done.", source="morty")
+        self.assertIs(the_list.load(MORTY.id, follower.id).state, the_list.ItemState.WORKING)
+        self.assertEqual(errors.getvalue(), f"the_list: {follower.id} started. The push to your phone failed. no delivery\n")
+        self.assertEqual(self.notices, [])
+
     def test_sequence_steps_put_the_items_before_one_item_in_its_step_before(self) -> None:
         def after(*numbers: int) -> the_list.ItemChanges:
             return {"blocked_by": tuple(the_list.ItemDependency(number, the_list.AFTER_CONDITION) for number in numbers)}

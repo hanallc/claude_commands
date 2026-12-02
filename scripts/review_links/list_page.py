@@ -54,7 +54,7 @@ FIELD_LABELS = {
     "requested_by": "Requested by", "next_step": "Next step", "latest_status": "Latest status",
     "evidence": "Evidence", "done_when": "Done when", "parked_until": "Parked until",
     "closing_words": "Closing words", "needs_me_sentence": "Needs me", "description": "Description",
-    "item_type": "Type", "work_group": "Work group",
+    "item_type": "Type", "work_group": "Work group", "notifications": "Notifications",
 }
 HEADERS = ("#", FIELD_LABELS["owner"], FIELD_LABELS["producer"], "Item",
            *(FIELD_LABELS[field] for field in ("state", "next_step", "eta")), "Tags")
@@ -557,6 +557,8 @@ def log_field_html(field: str, value: object, today: datetime, names: staff_name
     if field == "related_to":
         return ", ".join(f'<a data-list-linked-card aria-haspopup="dialog" href="{html.escape(item_link(keeper, number))}">'
                          + f'#{number}</a>' for number in cast(tuple[int, ...], value)) or "None"
+    if field == "notifications":
+        return ", ".join(NOTIFICATION_WORDS[kind] for kind in cast(tuple[the_list.NotificationKind, ...], value)) or "None"
     if field == "evidence":
         text = item_text_html(cast(str, value)) or "Not recorded"
         return f'<details class="log-evidence"><summary id="{evidence_id}">Details</summary><div>{text}</div></details>'
@@ -1847,6 +1849,58 @@ def linked_items_html(entry: ListRecord, linked_records: Mapping[tuple[Path, int
             + '<p data-unlink-error="" role="status" hidden="hidden"></p></section>')
 
 
+# List 1115: the words of each notification kind. The owner and producer kinds add the name in the select.
+NOTIFICATION_WORDS = {the_list.NotificationKind.NEEDS_ME: "Needs me mark",
+                      the_list.NotificationKind.OWNER: "Message to the owner",
+                      the_list.NotificationKind.PRODUCER: "Message to the producer",
+                      the_list.NotificationKind.PHONE: "Push to your phone"}
+PLUS_ICON = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>'
+
+
+def notification_label(kind: the_list.NotificationKind, item: the_list.ListItem, members: staff.StaffSnapshot) -> str:
+    words = NOTIFICATION_WORDS[kind]
+    if kind is the_list.NotificationKind.OWNER:
+        return f"{words} ({owner_name(members, item.owner)})"
+    if kind is the_list.NotificationKind.PRODUCER:
+        return f"{words} ({owner_name(members, item.producer)})"
+    return words
+
+
+def notifications_html(entry: ListRecord, secret: str, members: staff.StaffSnapshot) -> str:
+    """List 1115: show who hears of the start of a task, one row for each kind.
+
+    A row select holds its own kind and the kinds that no row uses. Add notification holds only unused kinds.
+    """
+    item = entry.item
+    if not the_list.takes_notifications(item):
+        return ''
+    chosen = item.notifications
+    unused = tuple(kind for kind in the_list.NotificationKind if kind not in chosen)
+    labels = {kind: html.escape(notification_label(kind, item, members)) for kind in the_list.NotificationKind}
+
+    def row(kind: the_list.NotificationKind) -> str:
+        options = ''.join(f'<option value="{choice.value}"{' selected="selected"' if choice is kind else ''}>'
+                          + f'{labels[choice]}</option>'
+                          for choice in the_list.NotificationKind if choice is kind or choice in unused)
+        default = '<span class="notify-default">Default</span>' if kind in the_list.DEFAULT_NOTIFICATIONS else ''
+        return (f'<li><select data-notify-kind="{kind.value}" aria-label="Notification">{options}</select>'
+                + f'<button type="button" data-notify-remove="{kind.value}" title="Remove"'
+                + f' aria-label="Remove notification: {labels[kind]}">{KILL_ICON}</button>{default}</li>')
+
+    add = ''
+    if unused:
+        choices = ''.join(f'<button type="button" role="menuitem" data-notify-add-kind="{kind.value}">{labels[kind]}</button>'
+                          for kind in unused)
+        add = ('<div class="notify-add" data-notify-add><button type="button" aria-haspopup="menu" aria-expanded="false"'
+               + f' data-notify-add-toggle>{PLUS_ICON}Add notification</button><div role="menu" hidden>{choices}</div></div>')
+    request, token = signed_item_request(entry, secret)
+    rows = f'<ul class="notify-rows">{"".join(row(kind) for kind in chosen)}</ul>' if chosen else ''
+    shown = html.escape(json.dumps([kind.value for kind in chosen]), quote=True)
+    return (f'<section class="item-notify" data-notifications="{shown}" data-notify-request="{html.escape(request, quote=True)}"'
+            + f' data-notify-token="{token}"><h3>Notifications <span>· When this task starts</span></h3>' + rows + add
+            + '<p data-notify-error="" role="status" hidden="hidden"></p></section>')
+
+
 def single_linked_items_html(entry: ListRecord, secret: str, links: ListLinks | None = None) -> str:
     """Show the links of one item that the page reads alone."""
     return linked_items_html(entry, related_records(entry), secret,
@@ -2087,7 +2141,7 @@ def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff
                  unread_answers: frozenset[the_list.UnreadAnswerId], progress: ListProgress, asks: str = "",
                  *, schedule: DisplayedSchedule = the_list.NoSchedule.UNSET, linked_items: str = "",
                  changes_html: str = '', change_keys: frozenset[str] = NO_CHANGE_KEYS, description: str = '',
-                 links: ListLinks | None = None) -> str:
+                 links: ListLinks | None = None, notifications: str = '') -> str:
     """Show one column: the newest status or question first, the fields, the buttons, then the folded log.
 
     Items 1029-1031, 1084 and 1087: the body shows no State and no ETA; the row shows them.
@@ -2144,7 +2198,7 @@ def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff
     return ('<div class="list-panel list-panel-column"><div>' + needs_me_html(item) + done + report + asks
             + '<div class="list-lead-cards">' + lead + '</div>'
             + '<div class="list-item-fields">' + description + from_question_html(entry, links, today, names) + fields
-            + '</div>' + changes_html + linked_items + item_links
+            + '</div>' + notifications + changes_html + linked_items + item_links
             + f'<div data-list-item-content{fingerprint}>' + sections + '</div>'
             + log_toggle_html(log_id, count)
             + f'<div class="list-log-fold" id="{log_id}-panel" hidden>' + record_table.log_panel(log_id, log.markup) + '</div>'
@@ -2509,7 +2563,8 @@ def details(entry: ListRecord, today: datetime, secret: str, reviews: ReviewDisp
     return detail_panel(
         entry, sections + questions + form + saved_words_retry_source(entry, secret), today, names, unread_answers, progress, ask_boxes(entry, secret, names),
         schedule=schedule, linked_items=linked_items, changes_html=changes_html, change_keys=change_keys,
-        description=description_section(entry, secret), links=links)
+        description=description_section(entry, secret), links=links,
+        notifications=notifications_html(entry, secret, names.members))
 
 
 def closed_detail(entry: ListRecord, today: datetime, secret: str, names: staff_names.StaffNames,
@@ -2890,6 +2945,7 @@ class SavedActionState(TypedDict):
     tags: NotRequired[list[str]]
     removed_tags: NotRequired[list[str]]
     linked_items_html: NotRequired[str]
+    notifications_html: NotRequired[str]
     title: NotRequired[str]
     title_sort: NotRequired[str]
     description: NotRequired[str]
@@ -3332,6 +3388,7 @@ def save_action(root: Path, body: str, status: change_page.DeliveryStatus | None
     edits_links = action in ("unlink-item", "undo-unlink-item", "link-order", "link-item")
     edits_title = action == "edit-title"
     edits_description = action == "edit-description"
+    edits_notifications = action == "notifications"
     if action in {"schedule", "unschedule", "start-now", "remove", "park"}:
         submitted = SchedulePageAction.parse(fields)
     else:
@@ -3378,6 +3435,9 @@ def save_action(root: Path, body: str, status: change_page.DeliveryStatus | None
     elif action == "link-item":
         changed_item = the_list.save_link_item(keeper, identity, the_list.PageRequest(request, action, words))
         delivery = change_page.NoMessageDelivery()
+    elif edits_notifications:
+        changed_item = the_list.save_notifications(keeper, identity, the_list.PageRequest(request, action, words))
+        delivery = change_page.NoMessageDelivery()
     elif (kind := work_item_kind(action)) is not None:
         changed_item = the_list.make_work_item(keeper, identity, kind, source=the_list.PAGE_SOURCE)
         delivery = change_page.NoMessageDelivery()
@@ -3397,7 +3457,8 @@ def save_action(root: Path, body: str, status: change_page.DeliveryStatus | None
         item = changed_item if changed_item is not None else the_list.load(keeper, identity)
         state = action_state(keeper, item, status=status, review_records=review_records,
                              not_fixed_request=request if action == the_list.ReportVerdict.NOT_FIXED else "",
-                             include_detail=not (edits_tags or edits_links or edits_title or edits_description),
+                             include_detail=not (edits_tags or edits_links or edits_title or edits_description
+                                                 or edits_notifications),
                              top_priority=top_priority,
                              include_top_band=action == "top" and delivery is not RefusedPriorityWords.NOT_SAVED)
         if edits_tags:
@@ -3411,6 +3472,8 @@ def save_action(root: Path, body: str, status: change_page.DeliveryStatus | None
             state["description_html"] = description_body_html(item)
         if edits_links:
             state["linked_items_html"] = single_linked_items_html(ListRecord(keeper, item), form_secret(root))
+        if edits_notifications:
+            state["notifications_html"] = notifications_html(ListRecord(keeper, item), form_secret(root), staff.snapshot())
     except Exception as error:
         print(f"review-links List saved {identity}: {error}", file=sys.stderr)
         return delivery, None
@@ -4695,13 +4758,33 @@ font-weight:600;letter-spacing:.04em;text-transform:uppercase;color:var(--ink-3)
 .link-table .not-yet{color:var(--ink-3)}
 .link-table .list-state{font-size:11px;padding:1px 7px}
 .link-table>li>:last-child{justify-self:end}
-[data-unlink-item]{display:inline-grid;place-items:center;width:26px;height:26px;margin:0;padding:0;border:0;
+[data-unlink-item],[data-notify-remove]{display:inline-grid;place-items:center;width:26px;height:26px;margin:0;padding:0;border:0;
 background:none;color:var(--ink-3);cursor:pointer}
-[data-unlink-item] svg{width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
-[data-unlink-item]:hover{color:#e5675c}
+:is([data-unlink-item],[data-notify-remove]) svg{width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:2;
+stroke-linecap:round;stroke-linejoin:round}
+:is([data-unlink-item],[data-notify-remove]):hover{color:#e5675c}
 .link-table>li.link-undo{display:block;grid-column:1/-1;padding:6px 0;color:var(--ink-2)}
 .link-undo .list-tag-notice{padding:0;min-height:0;border:0;background:none;box-shadow:none}
-[data-unlink-error]{color:var(--error);font-size:13px}
+[data-unlink-error],[data-notify-error]{color:var(--error);font-size:13px}
+/* List 1115: the notifications of a task, one row for each kind. */
+.item-notify{margin-block:16px}
+.item-notify h3>span{font-weight:400;color:var(--ink-3)}
+.notify-rows{display:grid;gap:6px;margin:2px 0 0;padding:0;list-style:none}
+.notify-rows>li{display:grid;grid-template-columns:272px 28px auto;justify-content:start;align-items:center;column-gap:6px}
+.notify-rows select{width:100%;height:32px;margin:0;padding:0 8px 0 11px;border:1px solid var(--line);border-radius:8px;
+background:var(--card);color:var(--ink);font:inherit;font-size:14px;cursor:pointer}
+.notify-rows :is(select,button):disabled,[data-notify-add-toggle]:disabled{cursor:default;opacity:.6}
+.notify-default{margin-left:4px;font-size:12px;color:var(--ink-3)}
+.notify-add{position:relative;display:inline-flex;margin-top:8px}
+[data-notify-add-toggle]{display:inline-flex;align-items:center;gap:6px;height:30px;padding:0 11px 0 8px;border:1px solid var(--line);
+border-radius:6px;background:var(--card);color:var(--ink);font:inherit;font-size:13px;cursor:pointer}
+[data-notify-add-toggle] svg{width:14px;height:14px;fill:none;stroke:currentColor;stroke-width:2.2;stroke-linecap:round}
+.notify-add>[role=menu]{position:absolute;left:0;top:calc(100% + 3px);z-index:4;min-width:100%;padding:4px;
+border:1px solid var(--line);border-radius:9px;background:var(--card);box-shadow:0 10px 24px rgb(0 0 0 / .5)}
+.notify-add [role=menuitem]{display:flex;align-items:center;width:100%;height:30px;padding:0 12px;border:0;border-radius:6px;
+background:none;color:var(--ink);font:inherit;font-size:14px;white-space:nowrap;text-align:left;cursor:pointer}
+.notify-add [role=menuitem]:is(:hover,:focus-visible){background:color-mix(in srgb,var(--accent) 18%,transparent)}
+@media(max-width:640px){.notify-rows>li{grid-template-columns:minmax(0,1fr) 28px auto}}
 .link-add{display:flex;align-items:center;gap:8px;margin:0 0 16px}
 .link-add-field{position:relative;flex:1;min-width:0}
 .link-add input{box-sizing:border-box;width:100%;min-height:30px;padding:4px 10px;border:1px solid var(--line);border-radius:6px;
@@ -4777,7 +4860,7 @@ background:var(--card);color:var(--ink);font:inherit;font-size:12px;cursor:point
 .change-verdicts button:disabled{cursor:default;opacity:.5}
 .change-verdicts [aria-pressed=true][data-change-verdict=works]{color:light-dark(#067847,#34bd91)}
 .change-verdicts [aria-pressed=true][data-change-verdict="not works"]{color:light-dark(#b5222b,#ff747b)}
-@media(pointer:coarse){[data-unlink-item],.link-order,.change-verdicts button{min-height:44px}}
+@media(pointer:coarse){[data-unlink-item],[data-notify-remove],.link-order,.change-verdicts button{min-height:44px}}
 @media(max-width:640px){.item-links .link-table,.list-changes .link-table{grid-template-columns:minmax(0,1fr) auto auto}
  .link-table>li>:is(.link-main,.link-eta),.link-table>li.link-head>:is(:nth-child(2),:nth-child(3)){display:none}}
 .studio-change-card{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:16px;min-width:0}
@@ -9017,7 +9100,7 @@ document.addEventListener('keydown',event=>{
  if(!form.elements.description.disabled){resetDescriptionEditor(form,true);refreshAfterListSave(false);}
 });
 
-const linkedItemSaves=new Set();
+const itemPartSaves=new Set();
 async function postListEdit(body,failure,refused){
  const post=async()=>{
   const response=await fetch(actionPath,{method:'POST',body,signal:listRequestSignal()});
@@ -9032,34 +9115,97 @@ async function postListEdit(body,failure,refused){
  }
  return result;
 }
-async function saveLinkedItem(key,signed,action,words,request,showError){
- if(linkedItemSaves.has(key)) return false;
+// A part of the open item that one save replaces: the Linked items or the Notifications (List 1115).
+const LINKED_PART={field:'linked_items_html',failure:'The link could not be saved.',
+ unshown:'The saved links could not be displayed.',
+ place(detail,content){
+  detail.querySelector('[data-sequence]')?.remove();
+  const current=detail.querySelector('[data-linked-items]');
+  if(current) current.replaceWith(...content.childNodes);
+  else (detail.querySelector('[data-notifications]') ?? detail.querySelector('.list-item-fields'))?.after(content);
+ }};
+const NOTIFY_PART={field:'notifications_html',failure:'The notifications could not be saved.',
+ unshown:'The saved notifications could not be displayed.',
+ place(detail,content){detail.querySelector('[data-notifications]')?.replaceWith(content);}};
+function saveLinkedItem(key,signed,action,words,request,showError){
+ return saveItemPart(key,signed,action,words,request,showError,LINKED_PART);
+}
+async function saveItemPart(key,signed,action,words,request,showError,part){
+ if(itemPartSaves.has(key)) return false;
  const view=activeListCard?.item?.dataset.key===key ? activeListCard.view : tableView;
  const reading=view.openItem?.dataset.key===key ? view.startItemRequest(key) : null;
  const [keeper,id]=key.split('/');
  const body=new URLSearchParams({keeper,id,request,token:signed.token,action,words,until:''});
- linkedItemSaves.add(key);
+ itemPartSaves.add(key);
  startListSave();
  let saved=false;
  try{
-  const result=await postListEdit(body,'The link could not be saved.');
-  if(typeof result.linked_items_html!=='string') throw new Error('The saved links could not be displayed.');
+  const result=await postListEdit(body,part.failure);
+  const markup=result[part.field];
+  if(typeof markup!=='string') throw new Error(part.unshown);
   saved=true;
   if(reading && view.currentItemRequest(reading)) view.updateItemDetail(view.openItem,detail=>{
-   detail.querySelector('[data-sequence]')?.remove();
-   const current=detail.querySelector('[data-linked-items]');
-   const template=document.createElement('template');template.innerHTML=result.linked_items_html;
-   if(current) current.replaceWith(...template.content.childNodes);
-   else detail.querySelector('.list-item-fields')?.after(template.content);
+   const template=document.createElement('template');template.innerHTML=markup;
+   part.place(detail,template.content);
   });
  }catch(error){showError?.(error.message);}
  finally{
-  linkedItemSaves.delete(key);
+  itemPartSaves.delete(key);
   saving--;
   refreshAfterListSave(saved);
  }
  return saved;
 }
+/** List 1115: a change to the notifications of a task saves at once. The server sends back the section. */
+const NOTIFY_ORDER=['needs-me','owner','producer','phone'];
+async function saveNotifications(section,change,undo){
+ const key=recordFromDetail(section)?.dataset.key,error=section.querySelector('[data-notify-error]');
+ const shown=JSON.parse(section.dataset.notifications || '[]');
+ const wanted=NOTIFY_ORDER.filter(kind=>change(shown).includes(kind));
+ if(!key || itemPartSaves.has(key)){undo?.();return;}
+ const controls=[...section.querySelectorAll('select,button')];
+ error.hidden=true;
+ for(const control of controls) control.disabled=true;
+ const signed={request:section.dataset.notifyRequest,token:section.dataset.notifyToken};
+ await saveItemPart(key,signed,'notifications',JSON.stringify([shown,wanted]),freshListRequest(signed.request),message=>{
+  undo?.();error.textContent=message;error.hidden=false;
+ },NOTIFY_PART);
+ for(const control of controls) if(control.isConnected) control.disabled=false;
+}
+function setNotifyMenu(add,open){
+ add.querySelector('[data-notify-add-toggle]').setAttribute('aria-expanded',String(open));
+ add.querySelector('[role=menu]').hidden=!open;
+}
+document.addEventListener('change',event=>{
+ const select=event.target instanceof Element && event.target.closest('[data-notify-kind]');
+ if(!(select instanceof HTMLSelectElement)) return;
+ const previous=select.dataset.notifyKind,next=select.value;
+ void saveNotifications(select.closest('[data-notifications]'),shown=>shown.map(kind=>kind===previous ? next : kind),
+  ()=>{select.value=previous;});
+});
+document.addEventListener('click',event=>{
+ const target=event.target instanceof Element ? event.target : null;
+ const toggle=target?.closest('[data-notify-add-toggle]');
+ for(const add of document.querySelectorAll('[data-notify-add]'))
+  if(!toggle || !add.contains(toggle)) setNotifyMenu(add,false);
+ if(toggle){setNotifyMenu(toggle.closest('[data-notify-add]'),toggle.getAttribute('aria-expanded')!=='true');return;}
+ const remove=target?.closest('[data-notify-remove]');
+ if(remove && event.button===0){
+  void saveNotifications(remove.closest('[data-notifications]'),shown=>shown.filter(kind=>kind!==remove.dataset.notifyRemove));
+  return;
+ }
+ const added=target?.closest('[data-notify-add-kind]');
+ if(added && event.button===0)
+  void saveNotifications(added.closest('[data-notifications]'),shown=>[...shown,added.dataset.notifyAddKind]);
+});
+// The capture phase runs first, and the stop keeps the card open: Escape closes only the menu.
+document.addEventListener('keydown',event=>{
+ const add=event.target instanceof Element && event.target.closest('[data-notify-add]');
+ if(!add || event.key!=='Escape' || add.querySelector('[role=menu]').hidden) return;
+ event.preventDefault();event.stopPropagation();
+ setNotifyMenu(add,false);
+ add.querySelector('[data-notify-add-toggle]').focus();
+},true);
 /** Item 1084: the log is folded under the buttons; one click opens or folds it. */
 const openLogs=new Set();
 function showItemLog(button,open){
@@ -9084,7 +9230,7 @@ function keepOpenLogs(root){
 async function unlinkListItem(button){
  const item=recordFromDetail(button);
  const key=item?.dataset.key,section=button.closest('[data-linked-items]');
- if(!key || linkedItemSaves.has(key)) return;
+ if(!key || itemPartSaves.has(key)) return;
  const list=section.querySelector('ul'),line=button.closest('li'),number=Number(button.dataset.unlinkItem);
  const signed={request:list.dataset.unlinkRequest,token:list.dataset.unlinkToken};
  const related=JSON.parse(list.dataset.relatedTo);
@@ -9161,7 +9307,7 @@ async function linkListItem(add,picked=null){
  const section=add.closest('[data-linked-items]'),error=section.querySelector('[data-unlink-error]');
  if(!number){error.textContent='Type an item number or choose a match.';error.hidden=false;return;}
  const key=recordFromDetail(add)?.dataset.key;
- if(!key || linkedItemSaves.has(key)) return;
+ if(!key || itemPartSaves.has(key)) return;
  const table=section.querySelector('ul.link-table');
  const signed={request:table.dataset.unlinkRequest,token:table.dataset.unlinkToken};
  const order=add.querySelector('[data-link-add-order]').value;
@@ -9195,7 +9341,7 @@ async function orderLinkedItem(select){
  const item=recordFromDetail(select),line=select.closest('li');
  const key=item?.dataset.key,section=select.closest('[data-linked-items]');
  const previous=line.dataset.linkAfter==='true' ? 'after' : 'related';
- if(!key || linkedItemSaves.has(key)){select.value=previous;return;}
+ if(!key || itemPartSaves.has(key)){select.value=previous;return;}
  const list=section.querySelector('ul'),error=section.querySelector('[data-unlink-error]');
  const signed={request:list.dataset.unlinkRequest,token:list.dataset.unlinkToken};
  const words=JSON.stringify([Number(select.dataset.linkOrder),select.value]);

@@ -136,6 +136,19 @@ class ItemType(StrEnum):
     TASK = "Task"
 
 
+class NotificationKind(StrEnum):
+    """List 1115: one way the List tells of a task that starts. The page shows the kinds in this order."""
+
+    NEEDS_ME = "needs-me"
+    OWNER = "owner"
+    PRODUCER = "producer"
+    PHONE = "phone"
+
+
+# A record with no notifications field has these. An empty list has none.
+DEFAULT_NOTIFICATIONS = (NotificationKind.NEEDS_ME, NotificationKind.OWNER)
+
+
 class NoItemType(Enum):
     """Item 941: an item from before the type field shows no type until its producer picks one."""
 
@@ -331,7 +344,7 @@ class PageRequest:
     request: str
     action: Literal["tell", "remove", "park", "unpark", "read", "question", "scheduled-assignee", "action-words",
                     "unlink-item", "undo-unlink-item", "link-order", "link-item", "edit-title", "edit-description",
-                    ReportVerdict.WORKS, ReportVerdict.NOT_FIXED]
+                    "notifications", ReportVerdict.WORKS, ReportVerdict.NOT_FIXED]
     words: str
     form_words: str = ""
     parked_until: Parking = NoTimestamp.UNSET
@@ -1020,6 +1033,8 @@ class ListItem:
     description: str = ""
     # List 1103: the tip branch of a Working item; items in one tip share it.
     work_group: str = ""
+    # List 1115: who hears of the start of a Blocked task, in the order of NotificationKind.
+    notifications: tuple[NotificationKind, ...] = DEFAULT_NOTIFICATIONS
 
     @property
     def question_kind(self) -> QuestionItemKind | NoQuestionItem:
@@ -1208,6 +1223,7 @@ class ItemChanges(ItemFieldChanges, total=False):
 class LogFields(ItemFieldChanges, total=False):
     parked_until: Parking
     closing_words: str
+    notifications: tuple[NotificationKind, ...]
 
 
 @dataclass(frozen=True)
@@ -2339,6 +2355,8 @@ def _read_log_fields(raw: object, number: int, read_schedule: Callable[[object],
             related = _related(value)
             _validate_related(related, number)
             values[field] = related
+        elif field == "notifications":
+            values[field] = read_notifications(value)
         else:
             text = _field_text(value, field)
             match field:
@@ -2579,7 +2597,8 @@ def _read_field_change(action: Literal["Added", "Updated", "Parked", "Closed"], 
             valid = valid and fields.keys() <= ItemFieldChanges.__annotations__.keys()
         case "Updated":
             allowed = ItemFieldChanges.__annotations__.keys() | ({"parked_until"} if "schedule" in fields else set[str]())
-            valid = bool(fields) and fields.keys() <= allowed
+            # List 1115: a page change of the notifications is an Updated entry of its own.
+            valid = bool(fields) and (fields.keys() <= allowed or fields.keys() == {"notifications"})
         case "Parked":
             valid = fields.keys() in ({"parked_until"}, {"parked_until", "schedule", "state"})
         case "Closed":
@@ -2865,7 +2884,9 @@ def _decode_item(store: record_store.NumberedRecords, fields: dict[str, str], bo
                     exchanges, origin, _read_legacy_reply_marks(fields.get("legacy_read_replies", "[]")), tags=tags,
                     item_type=_read_item_type(fields["item_type"]) if "item_type" in fields else NoItemType.ABSENT,
                     needs_me_sentence=fields.get("needs_me_sentence", ""), description=fields.get("description", ""),
-                    work_group=fields.get("work_group", ""))
+                    work_group=fields.get("work_group", ""),
+                    notifications=(read_notifications(cast(object, json.loads(fields["notifications"])))
+                                   if "notifications" in fields else DEFAULT_NOTIFICATIONS))
 
 
 def _checked_item(identity: str, item: ListItem) -> ListItem:
@@ -2960,6 +2981,8 @@ def _save(store: record_store.NumberedRecords, item: ListItem, *, previous_produ
         fields["item_type"] = item.item_type.value
     if item.work_group:
         fields["work_group"] = item.work_group
+    if item.notifications != DEFAULT_NOTIFICATIONS:
+        fields["notifications"] = json.dumps(item.notifications)
     if item.needs_me_sentence and item.state is ItemState.NEEDS_ME:
         # An item that leaves Needs me drops its sentence, so a later move needs a new one.
         fields["needs_me_sentence"] = item.needs_me_sentence
@@ -6017,7 +6040,10 @@ def _done_before(keeper: staff.StaffId, number: int) -> bool:
 
 
 def _start_followers(keeper: staff.StaffId, done: ListItem) -> None:
-    """Move each Blocked item that follows only done items to Working. The After index names the followers."""
+    """Move each Blocked item that follows only done items to Working. The After index names the followers.
+
+    The Needs me mark of the start comes only when the item's notifications hold it (List 1115).
+    """
     for number, befores in after_links(keeper).items():
         if done.number not in befores:
             continue
@@ -6027,8 +6053,10 @@ def _start_followers(keeper: staff.StaffId, done: ListItem) -> None:
             continue
         if (follower.state is ItemState.BLOCKED and len(befores) == len(follower.blocked_by)
                 and all(_done_before(keeper, before) for before in befores)):
+            marks = NotificationKind.NEEDS_ME in follower.notifications
             started = _change(keeper, follower.id, _start_follower,
-                              FieldChange("Updated", {"state": ItemState.WORKING}), FOLLOW_SOURCE)
+                              FieldChange("Updated", {"state": ItemState.WORKING}), FOLLOW_SOURCE,
+                              unread=True if marks else _keeps_unread_mark)
             if (isinstance(started, SavedEdit) and started.before.state is ItemState.BLOCKED
                     and started.item.state is ItemState.WORKING):
                 _notify_started_follower(keeper, started.item, befores)
@@ -6038,27 +6066,56 @@ def _start_follower(item: ListItem, _moment: datetime) -> ListItem:
     return replace(item, state=ItemState.WORKING) if item.state is ItemState.BLOCKED else item
 
 
-def _notify_started_follower(keeper: staff.StaffId, item: ListItem, befores: Iterable[int]) -> None:
-    """List 1114, nate Dec 1: "notify". The owner gets one message when its waiting item starts."""
-    if isinstance(item.owner, UnassignedOwner):
-        return
+def _keeps_unread_mark(item: ListItem) -> bool:
+    """A start with no Needs me mark leaves an item read or unread, as it was."""
+    return isinstance(item.unread_since, datetime)
 
+
+# The List sends this registered push when a started task holds "Push to your phone" (List 1115).
+TASK_STARTED_PUSH = "list.task_started"
+_NOTICE_FAILURES = (ListError, OSError, ValueError, staff.StaffRefused, subprocess.SubprocessError)
+
+
+def _notify_started_follower(keeper: staff.StaffId, item: ListItem, befores: Iterable[int]) -> None:
+    """List 1114 and 1115: each chosen recipient gets one message when a waiting item starts.
+
+    The owner and the producer get the same message, one time each. A failed send does not undo the start.
+    """
+    roles = {"owner": NotificationKind.OWNER, "producer": NotificationKind.PRODUCER}
+    recipients: dict[staff.StaffId, str] = {}
+    for role, recipient in (("owner", item.owner), ("producer", item.producer)):
+        if roles[role] in item.notifications and not isinstance(recipient, UnassignedOwner):
+            _ = recipients.setdefault(recipient, role)
+    if recipients:
+        _send_start_messages(keeper, item, befores, recipients)
+    if NotificationKind.PHONE in item.notifications:
+        try:
+            _run_send(session_send.send_argv("--to", "user", "--from", "the List", "--text-id", TASK_STARTED_PUSH,
+                                             "--value", f"item={item.number}", "--value", f"title={item.title}"))
+        except _NOTICE_FAILURES as error:
+            details = " ".join(str(error).splitlines())
+            print(f"the_list: {item.id} started. The push to your phone failed. {details}", file=sys.stderr)
+
+
+def _send_start_messages(keeper: staff.StaffId, item: ListItem, befores: Iterable[int],
+                         recipients: Mapping[staff.StaffId, str]) -> None:
     def before_text(number: int) -> str:
         try:
             return f"item {number} ({load(keeper, f'L{number}').title})"
         except (OSError, ListError):
             return f"item {number}"
 
-    try:
-        owner = staff.snapshot().by_id(item.owner)
-        if owner is None:
-            raise ListError("the owner has no staff row")
-        done = ", ".join(before_text(number) for number in sorted(befores))
-        _send_assignment_notice(owner, f"Item {item.number} can start: {item.title}\n"
-                                + f"The items before it are done: {done}. The item is Working now.")
-    except (ListError, OSError, ValueError, staff.StaffRefused, subprocess.SubprocessError) as error:
-        details = " ".join(str(error).splitlines())
-        print(f"the_list: {item.id} started. The notice to its owner {item.owner} failed. {details}", file=sys.stderr)
+    done = ", ".join(before_text(number) for number in sorted(befores))
+    text = f"Item {item.number} can start: {item.title}\nThe items before it are done: {done}. The item is Working now."
+    for recipient, role in recipients.items():
+        try:
+            row = staff.snapshot().by_id(recipient)
+            if row is None:
+                raise ListError(f"the {role} has no staff row")
+            _send_assignment_notice(row, text)
+        except _NOTICE_FAILURES as error:
+            details = " ".join(str(error).splitlines())
+            print(f"the_list: {item.id} started. The notice to its {role} {recipient} failed. {details}", file=sys.stderr)
 
 
 @dataclass(frozen=True)
@@ -6239,6 +6296,44 @@ def _link_edit(edit: Callable[[ListItem], ListItem]) -> tuple[Callable[[ListItem
         return FieldChange("Updated", fields)
 
     return change, event
+
+
+def takes_notifications(item: ListItem) -> bool:
+    """List 1115: an open task with no schedule names who hears of its start. A schedule sends its own notices."""
+    return item.state is not ItemState.CLOSED and item_type(item) is ItemType.TASK and item.schedule is NoSchedule.UNSET
+
+
+def read_notifications(raw: object) -> tuple[NotificationKind, ...]:
+    """Read a list of notification kinds. Each kind is in the list one time, and the list keeps the page order."""
+    if not isinstance(raw, list):
+        raise ListError("Notifications must be a list.")
+    texts = cast(list[object], raw)
+    kinds = {NotificationKind(text) for text in texts if isinstance(text, str) and text in NotificationKind}
+    if len(kinds) != len(texts):
+        raise ListError("Notifications must name each kind one time.")
+    return tuple(kind for kind in NotificationKind if kind in kinds)
+
+
+def save_notifications(keeper: staff.StaffId, identity: str, request: PageRequest) -> ListItem:
+    """List 1115: save the notifications of a task. The words hold the shown list, then the new list."""
+    try:
+        words = cast(object, json.loads(request.words))
+    except ValueError as error:
+        raise ListError("Use the notifications shown on this page.") from error
+    lists = cast(list[object], words) if isinstance(words, list) else []
+    if len(lists) != 2:
+        raise ListError("Use the notifications shown on this page.")
+    before, after = read_notifications(lists[0]), read_notifications(lists[1])
+
+    def edit(item: ListItem, _moment: datetime) -> ListItem:
+        if not takes_notifications(item):
+            raise ListError("Only an open task with no schedule has notifications.")
+        if item.notifications != before:
+            raise ListError("The notifications changed. Open the item again.")
+        return replace(item, notifications=after)
+
+    return _change(keeper, identity, edit, FieldChange("Updated", {"notifications": after}), PAGE_SOURCE,
+                   page_action=request).item
 
 
 def save_link_order(keeper: staff.StaffId, identity: str, request: PageRequest) -> ListItem:
@@ -7584,7 +7679,8 @@ def _read_page_activity(fields: dict[str, object], source: str, *, receipt: bool
         if action == ReportVerdict.NOT_FIXED and request.startswith('change-verdict:list-') and not (words or form_words):
             return PageRequest(request, ReportVerdict.NOT_FIXED, '')
         if action not in ("read", "remove", "park", "unpark", "question", "works", "unlink-item",
-                          "undo-unlink-item", "link-order", "link-item", "edit-title", "edit-description"):
+                          "undo-unlink-item", "link-order", "link-item", "edit-title", "edit-description",
+                          "notifications"):
             raise ListError("invalid List request receipt")
         if action not in ("read", ReportVerdict.WORKS) and not words.strip():
             raise ListError("invalid List request receipt")
@@ -8560,8 +8656,11 @@ def _cli_item_id(text: str) -> str:
 
 def _send_assignment_notice(recipient: staff.StaffRow, text: str, *, urgent: bool = False) -> None:
     """An urgent notice passes the recipient's review hold at once."""
-    command = session_send.send_argv("--to", recipient.id, "--recipient-kind", recipient.kind,
-                                     "--from", "morty", "--text", text, *(("--urgent",) if urgent else ()))
+    _run_send(session_send.send_argv("--to", recipient.id, "--recipient-kind", recipient.kind,
+                                     "--from", "morty", "--text", text, *(("--urgent",) if urgent else ())))
+
+
+def _run_send(command: list[str]) -> None:
     result = subprocess.run(command, capture_output=True, text=True, check=False)
     if send_result.delivered_or_kept(result.returncode, result.stdout, accept_skipped=True):
         return
