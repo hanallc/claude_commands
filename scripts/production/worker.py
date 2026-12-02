@@ -4276,6 +4276,8 @@ def main(arguments: list[str] | None = None) -> int:
         if owner is None or owner.kind not in ("unit", "showrunner"):
             print("staff: caller: not opened: caller is not a unit or showrunner", file=sys.stderr)
             return ExitCode.REFUSED
+        if args.name and (named := worker_admission.find_worker(record, owner.id, args.name)) is not None:
+            args.name = named.name  # A staff id names the same worker as its name, under the same lock (List 354).
         if args.command == "list":
             return _print_workers(list_workers(owner.id, record, as_json=args.json, selection=args.selection), args.json, record)
         if args.command == "check":

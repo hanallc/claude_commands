@@ -4788,6 +4788,17 @@ class WorkerCommandTests(unittest.TestCase):
             self.assertEqual(self.command("end", row.name), (0, "done\n", ""))
         self.assertIsNone(staff.by_id(row.id))
 
+    def test_end_takes_a_worker_staff_id_in_place_of_its_name(self) -> None:
+        # List 354: `end <staff id>` failed with "worker lock does not own this worker".
+        self.assertIs(self.dispatch(), worker.DispatchSubmission.SUBMITTED)
+        pane = self.agent.submitted[-1][0]
+        row = self.agent.row(pane)
+        self.agent.complete(pane)
+        with (patch.object(sessions, "session_liveness", return_value=sessions.SessionNotLive()),
+              patch("scripts.production.staff_sources.require_worker_stopped")):
+            self.assertEqual(self.command("end", row.id), (0, "done\n", ""))
+        self.assertIsNone(staff.by_id(row.id))
+
     def test_answer_forwards_results_that_block_assignment_after_the_pass_ends(self) -> None:
         self.assertIs(self.dispatch(), worker.DispatchSubmission.SUBMITTED)
         pane, _ = self.agent.submitted[-1]
