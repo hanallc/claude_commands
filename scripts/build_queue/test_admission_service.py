@@ -13048,7 +13048,8 @@ class RunPlaceTests(unittest.TestCase):
             self.assertEqual(place.repository, "fixture")
             baseline = fixture.root / "baseline"
             baseline.mkdir()
-            for name in ("admission_protocol.py", "admission_wire.py", "admission_service.py", "snapshot_codec.py"):
+            for name in ("admission_protocol.py", "admission_records.py", "admission_wire.py", "admission_service.py",
+                         "snapshot_codec.py"):
                 source = subprocess.check_output(
                     ("git", "-C", str(repository), "show", f"892cb2d74f:scripts/build_queue/{name}"),
                     timeout=5)
