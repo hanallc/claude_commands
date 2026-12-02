@@ -5407,9 +5407,15 @@ class StopResumeTests(unittest.TestCase):
         identity = self.entry["session_id"]
         unreadable = sessions.sessions_dir() / "4242.json"
         reason = f"session registry unreadable: {unreadable}"
-        _ = write_config_fixture(self.root / "configuration/shutdown.conf", "start_seconds=0.625\nstop_grace_seconds=2\n")
         read_text = Path.read_text
-        for poll_first, registry_reads in ((False, 1), (False, 4), (True, 1), (True, 4)):
+        for poll_first, registry_reads, deadline, retry_delay, read_seconds in (
+                (False, 1, 0.625, 0.75, 0.0),
+                (False, 4, 0.625, 0.75, 0.0),
+                (True, 1, 0.625, 0.75, 0.0),
+                (True, 4, 0.625, 0.75, 0.0),
+                (False, 1, 0.4, 0.1, 0.3)):
+            _ = write_config_fixture(self.root / "configuration/shutdown.conf",
+                                     f"start_seconds={deadline}\nstop_grace_seconds=2\n")
             self.clock.elapsed = 0
             self.launched.clear()
             unreadable.unlink(missing_ok=True)
@@ -5429,11 +5435,12 @@ class StopResumeTests(unittest.TestCase):
                 nonlocal reads
                 if path == unreadable:
                     reads += 1
+                    self.advance(read_seconds)
                 return read_text(path, encoding=encoding, errors=errors)
 
             self.start.side_effect = start
-            policy = sessions.SessionRetryPolicy(registry_reads, 0.75)
-            with (self.subTest(poll_first=poll_first, registry_reads=registry_reads),
+            policy = sessions.SessionRetryPolicy(registry_reads, retry_delay)
+            with (self.subTest(poll_first=poll_first, registry_reads=registry_reads, deadline=deadline),
                   patch.object(time, "monotonic", lambda: self.clock.elapsed),
                   patch.object(time, "sleep", side_effect=sleep),
                   patch.object(Path, "read_text", read),
@@ -5444,7 +5451,7 @@ class StopResumeTests(unittest.TestCase):
                 result = stop_resume.resume("alpha")
                 self.assertEqual(result, stop_resume.ResumeFailed(identity, reason))
                 self.assertEqual(reads, 1)
-                self.assertEqual(self.clock.elapsed, 0.5 if poll_first else 0)
+                self.assertEqual(self.clock.elapsed, 0.5 if poll_first else read_seconds)
                 retry.assert_not_called()
 
     def test_resume_reports_identity_failure_once_at_the_deadline(self) -> None:
@@ -5676,6 +5683,42 @@ class StopResumeTests(unittest.TestCase):
         self.assertEqual(json.loads(settings.read_text(encoding="utf-8")),
                          {**original, "codeModeCaveatsAcceptedV1": True,
                           "codeModeAutoModeCaveatAcceptedV1": True})
+
+    def test_resume_checks_the_new_session_after_a_code_mode_takeover(self) -> None:
+        source = self.entry["session_id"]
+        fresh = staff.native_id(fixture_runtime_id("resumed-code-mode-takeover"))
+        account_home = self.root / ".claude3"
+        transcript = account_home / "projects" / "fixture" / f"{source}.jsonl"
+        _ = transcript.write_text('{"type":"repl-mode","replMode":false}\n', encoding="utf-8")
+        _ = subprocess.run(["git", "init", "-q", str(self.root)], check=True, capture_output=True)
+        document = self.root / "production.md"
+        _ = document.write_text("# Fixture production\n")
+        stored = fixture_member("showrunner", name="alpha", runtime_id=source,
+                                doc=staff.LiveDoc(remote.local_machine(), document))
+        _ = staff.set_home(stored.id, staff.SessionHome(account_home))
+
+        marked = staff.set_code_mode(stored.id)
+
+        def start(row: staff.StaffRow, _record: staff.StaffSnapshot, _client: herdr.Herdr, *,
+                  source_switch: code_mode.CodeModeSwitch, **_options: object) -> str:
+            self.assertEqual(row, marked)
+            self.assertEqual(source_switch.transcript, transcript)
+            _ = staff.update_current_session(staff.native_id(source), fresh)
+            return "w1:p9"
+
+        def running(identity: str, pane: str, *, kind: str) -> stop_resume.ClaudeUp | sessions.SessionNotLive:
+            self.assertEqual(kind, "claude")
+            if identity == source:
+                return sessions.SessionNotLive()
+            self.assertEqual((identity, pane), (fresh, "w1:p9"))
+            return stop_resume.ClaudeUp(identity, pane, "claude3")
+
+        with (patch.object(restart, "start_row", side_effect=start) as started,
+              patch.object(stop_resume, "running_on_account", side_effect=running)):
+            result = stop_resume.resume("alpha", keep_workers=True)
+            self.assertEqual(result, stop_resume.ClaudeUp(fresh, "w1:p9", "claude3"), repr(result))
+        started.assert_called_once()
+        self.start.assert_not_called()
 
     def test_resume_in_normal_mode_clears_the_key_and_keeps_remote_control(self) -> None:
         account_home = self.root / ".claude3"
