@@ -2140,13 +2140,22 @@ def gate_suite_parent(repo: Path, location: GateSuiteLocation) -> PreparedTestRu
     return PreparedTestRunsParent(parent)
 
 
+_GATE_TEST_PARENT_NAME = "gate-tests"
+OLD_GATE_TEST_PARENT_NAME = "merge-gate-tests"
+
+
 def gate_test_parent(fixture_run: Path) -> Path:
     """Return the parent of the gate test fixtures."""
-    return fixture_run / "gate-tests"
+    return fixture_run / _GATE_TEST_PARENT_NAME
 
 
 def report_retained_gate_test_folders(parent: Path) -> None:
-    for fixture_run in sorted(parent.glob("mg-*/gate-tests")):
+    fixture_runs = sorted(
+        fixture_run
+        for name in (_GATE_TEST_PARENT_NAME, OLD_GATE_TEST_PARENT_NAME)
+        for fixture_run in parent.glob(f"mg-*/{name}")
+    )
+    for fixture_run in fixture_runs:
         if fixture_run.is_symlink() or fixture_run.parent.is_symlink():
             continue
         try:
