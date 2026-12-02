@@ -8,13 +8,15 @@ import os
 import re
 import shlex
 import shutil
+import tempfile
 import threading
 import time
 import unittest
 from collections.abc import Callable, Generator
-from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from contextlib import closing, contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
+from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import cast, override
@@ -36,11 +38,11 @@ from scripts.production import (change_review, change_routing, delivery_state, i
                                 session_pane, session_staff, staff, the_list, unrouted_alert, update_registration)
 from scripts.production.staff_test_support import legacy_producer_fixture
 from scripts.production.update_registration import QuestionStaff
-from scripts.review_links import (console, go_ledger, image_store, list_page, page_frame, serve, settings_page,
+from scripts.review_links import (console, go_ledger, image_store, list_page, org_chart, page_frame, serve, settings_page,
                                   staff_names, studio_page)
 from scripts.review_links import answer_sources, change_browser, change_page, images, new_item_dialog, page_question, page_version, question_record
 from scripts.review_links import review_actions, review_items, review_link, review_page, review_submissions
-from scripts.review_links.browser_test_support import Chrome, assert_status_states
+from scripts.review_links.browser_test_support import Chrome, assert_status_states, firefox_probe_results
 from scripts.review_links.server_test_support import started_review_server
 from scripts.review_links.test_staff_names import without_role_colors
 from scripts.review_links.list_page_test_support import (ListPageFixture, MORTY, OWNER, OTHER, DWIGHT, NOW,
@@ -62,6 +64,51 @@ class ListPageTests(ListPageFixture):
             self.assertIs(self.chrome(), replacement)
 
         close.assert_called_once_with()
+
+    def test_studio_question_card_closes_after_its_list_handoff_is_removed(self) -> None:
+        item = self.studio_team_question()
+        source, = item.filed_exchanges
+        query = urlencode({'body': source.source_key, 'view': 'studio-inline', 'item': f'{MORTY.id}/{item.id}'})
+        root = self.root / 'reviews'
+        published = threading.Event()
+
+        def report(line: str) -> None:
+            if '(list handoffs:' in line:
+                published.set()
+
+        with (patch.object(serve, 'loaded_module_stamps', return_value={}),
+              patch.object(serve, 'tailscale_ip', return_value='127.0.0.1'),
+              patch.object(change_page, 'recover_pending'), patch.object(list_page, 'recover_pending'),
+              started_review_server(('127.0.0.1', 0), root, initialize_review=True) as server):
+            worker = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': 0.01}, daemon=True)
+            worker.start()
+            try:
+                server.review_cache.synchronize()
+                with closing(HTTPConnection('127.0.0.1', server.server_port, timeout=TEST_HANG_GUARD_SECS)) as connection:
+                    row = f'data-key="{MORTY.id}/{item.id}"'.encode()
+                    connection.request('GET', studio_page.PAGE_PATH)
+                    reply = connection.getresponse()
+                    self.assertEqual(reply.status, 200)
+                    self.assertIn(row, reply.read())
+                    connection.request('GET', review_page.PAGE_PATH + '?' + query)
+                    reply = connection.getresponse()
+                    self.assertEqual(reply.status, 200)
+                    self.assertIn(b'Which layout should the Review page use?', reply.read())
+                    with patch.object(server.review_cache, 'report', report):
+                        (the_list.folder(MORTY.id) / f'{item.id}.md').unlink()
+                        self.assertTrue(published.wait(TEST_HANG_GUARD_SECS))
+                        server.review_cache.synchronize()
+                    connection.request('GET', studio_page.PAGE_PATH)
+                    reply = connection.getresponse()
+                    self.assertEqual(reply.status, 200)
+                    self.assertNotIn(row, reply.read())
+                    connection.request('GET', review_page.PAGE_PATH + '?' + query)
+                    reply = connection.getresponse()
+                    self.assertEqual(reply.status, 404)
+                    self.assertIn(b'This question is no longer open.', reply.read())
+            finally:
+                server.shutdown()
+                worker.join(TEST_HANG_GUARD_SECS)
 
     def test_review_links_use_the_card_body_for_every_state(self) -> None:
         source = review_items.ProposalLedgerSource(self.root / "proposals.md")
@@ -662,6 +709,66 @@ if(example.filterOn){
         self.assertIn(f'src="{studio_page.AVATAR_PATH}/{DWIGHT.id}/01-128.webp"', tab)
         self.assertIn('<span class="studio-name">dwight</span> <b>2</b>', tab)
 
+    @unittest.skipUnless(shutil.which("google-chrome") or shutil.which("firefox"),
+                         "Chrome or Firefox is required to check the Studio view.")
+    def test_browser_studio_restores_and_switches_the_org_chart_view(self) -> None:
+        item = self.add("Check the Studio view", number=41)
+        root = self.root / "reviews"
+        markup = self.render_card_fixture(root, include_counts=False).decode()
+        org_markup = org_chart.fragment(root, OWNER.id)
+        setup = '''<script>
+localStorage.setItem('studio-view','org-chart');
+const studioTestFetch=window.fetch.bind(window);
+window.fetch=(path,options)=>new URL(path,location.href).searchParams.has('org-chart')
+ ? Promise.resolve({ok:true,text:async()=>ORG_MARKUP})
+ : studioTestFetch(path,options);
+</script>'''.replace('ORG_MARKUP', json.dumps(org_markup).replace('<', r'\u003c'))
+        probe = r'''<script>
+(async()=>{
+ const failures=[];
+ const check=(ok,message)=>{if(!ok) failures.push(message);};
+ const button=view=>document.querySelector('[data-studio-view-button="'+view+'"]');
+ const chart=document.querySelector('[data-org-view]');
+ const parts=[...document.querySelectorAll('[data-list]>:not(.page-top),[data-page-top-controls]')]
+  .filter(node=>node.matches('[data-page-top-controls],[data-record-filters],.list-table'));
+ const hidden=node=>getComputedStyle(node).display==='none';
+ const shown=view=>button(view).getAttribute('aria-pressed')==='true';
+ const checkActiveView=view=>check(document.body.dataset.studioActiveView===view,
+  'The body names the active view '+view+'.');
+ try{
+  check(parts.length===3 && parts.every(hidden) && !hidden(chart) && !hidden(button('org-chart')) &&
+   shown('org-chart') && !shown('list'),'The saved Org chart hides the List and keeps the switch visible.');
+  button('list').click();
+  check(parts.every(node=>!hidden(node)) && hidden(chart) && shown('list') && !shown('org-chart'),
+   'List restores the rows and controls.');
+  checkActiveView('list');
+  button('org-chart').click();
+  await new Promise(resolve=>setTimeout(resolve,0));
+  check(parts.every(hidden) && !hidden(chart) && localStorage.getItem('studio-view')==='org-chart',
+   'Org chart hides the rows and saves the view.');
+  checkActiveView('org-chart');
+  chart.querySelector('.org-num').click();
+  check(parts.every(node=>!hidden(node)) && hidden(chart) && shown('list') &&
+   localStorage.getItem('studio-view')==='list','An Org chart item link restores the List view.');
+  checkActiveView('list');
+  const row=document.querySelector('[data-list-item][data-key='+CSS.escape(ITEM_KEY)+']');
+  for(let tries=0;tries<40 && !recordIsOpen(row);tries++) await new Promise(resolve=>setTimeout(resolve,25));
+  check(recordIsOpen(row) && row.getClientRects().length>0,'The linked item is open and visible in the List.');
+ }catch(error){failures.push(String(error));}
+ if(location.protocol==='file:'){
+  const result=parent.document.createElement('p');result.id='probe-results';
+  result.textContent=JSON.stringify(failures);parent.document.body.append(result);
+ }else await studioTestFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>'''.replace('ITEM_KEY', json.dumps(list_page.ListRecord(MORTY.id, item).key))
+        if shutil.which("google-chrome"):
+            with self.subTest(browser="Chrome"):
+                self.browser_actions(markup, setup, probe)
+        if shutil.which("firefox"):
+            with self.subTest(browser="Firefox"):
+                page = markup.replace('<head>', '<head>' + setup, 1).replace('</body>', probe + '</body>')
+                self.assertEqual(firefox_probe_results(page.encode()), [[]])
+
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required to check refresh position.")
     def test_browser_studio_refresh_keeps_open_row_below_the_grown_header(self) -> None:
         root = self.root / "reviews"
@@ -977,8 +1084,15 @@ if(example.filterOn){
   detail().querySelector('.list-log') && row(1).querySelector('.list-row [data-tag-editor]') &&
   !detail().querySelector('[data-tag-editor]'),
   'Retry shows fields, log and the form; the tag field stays in the row.');
+ const draft=detail().querySelector('textarea[name="words"]');
+ draft.focus();draft.value='My unsent draft.';draft.dispatchEvent(new Event('input',{bubbles:true}));
+ const initial=document.querySelector('[data-list]');
+ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
+ await wait(()=>studioResponse===200 && !initial.isConnected);
  const words=detail().querySelector('textarea[name="words"]');
- words.focus();words.value='My unsent draft.';words.dispatchEvent(new Event('input',{bubbles:true}));
+ check(words?.value==='My unsent draft.' && reads===2,
+  'The first refresh keeps the draft without another detail read.');
+ studioResponse=undefined;
  const original=detail().firstElementChild;
  const before=document.querySelector('[data-list]');
  const status=document.querySelector('[data-page-status]');
@@ -1812,7 +1926,7 @@ window.fetch=()=>new Promise(resolve=>{
   'The first render counts one item.');
  const fetchPage=window.fetch;
  const requestedVersions=[];
- let unchanged=true;
+ let unchanged=false;
  window.fetch=(path,options)=>{
   if(path===location.pathname){
    const tag=new Headers(options.headers).get('If-None-Match');
@@ -1821,16 +1935,20 @@ window.fetch=()=>new Promise(resolve=>{
   }
   return fetchPage(path,options);
  };
- const originalTable=document.querySelector('[data-list]');
- Date.now=()=>Number(status.dataset.readAt)*1000+65000;
  const refreshPage=async()=>{
   dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
   await flush();
   await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
  };
+ refreshMarkup=INITIAL_PAGE;
  await refreshPage();
- check(requestedVersions[0]==='W/"first"','The first refresh sends the version from the page.');
- check(originalTable===document.querySelector('[data-list]') && document.querySelector('[data-number="1"]')===row,
+ check(requestedVersions[0]===null,'The first refresh requests a full page.');
+ const originalTable=document.querySelector('[data-list]'),originalRow=originalTable.querySelector('[data-number="1"]');
+ Date.now=()=>Number(status.dataset.readAt)*1000+65000;
+ unchanged=true;
+ await refreshPage();
+ check(requestedVersions[1]==='W/"first"','The next refresh sends the version of the full response.');
+ check(originalTable===document.querySelector('[data-list]') && document.querySelector('[data-number="1"]')===originalRow,
   'An unchanged refresh keeps the displayed rows.');
  check(status.dataset.state==='Live' && status.querySelector('[data-status-age]').textContent==='1 min ago' &&
   renderTime.textContent==='render 0.20 s','The successful read keeps the original data time and the status live.');
@@ -1853,8 +1971,12 @@ window.fetch=()=>new Promise(resolve=>{
  unchanged=true;
  await refreshPage();
  check(requestedVersions.at(-1)==='W/"next"','The next refresh sends the version of the new rows.');
-'''.replace('DWIGHT', json.dumps(DWIGHT.id)).replace('FRESH_PAGE', json.dumps(fresh).replace('</', '<\\/'))
+'''.replace('DWIGHT', json.dumps(DWIGHT.id)).replace('INITIAL_PAGE', json.dumps(initial).replace('</', '<\\/')).replace(
+            'FRESH_PAGE', json.dumps(fresh).replace('</', '<\\/'))
         self.browser_action_sequence(steps, add_item=False, markup=initial)
+        with (self.subTest(response="delta"), tempfile.TemporaryDirectory(dir=self.root) as folder,
+              patch.dict(os.environ, {"SHOWRUNNER_STATE_DIR": folder})):
+            self.check_studio_delta_refresh("chrome")
 
     def test_studio_marks_the_open_top_item_of_each_producer(self) -> None:
         items = self.fixture_items()
@@ -10178,6 +10300,13 @@ document.body.append(result);
  show('all');await settle();
  check(closedRowReads===0,'All reads no Closed rows before the reader reaches the end.');
  const failFirst=FAIL_FIRST;
+ if(failFirst){
+  refreshMarkup=FIRST_PAGE;
+  const initial=document.querySelector('[data-list]');
+  dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
+  for(let tries=0;tries<50 && initial.isConnected;tries++) await new Promise(resolve=>setTimeout(resolve,20));
+  check(!initial.isConnected,'The full refresh sets the baseline for the unchanged read.');
+ }
  const rows=closedRowsMarkup;
  if(failFirst) closedRowsMarkup=undefined;
  document.querySelector('[data-closed-rows-end]').scrollIntoView();
@@ -10207,8 +10336,9 @@ document.body.append(result);
 '''
         for fail_first in (False, True):
             with self.subTest(fail_first=fail_first):
-                self.browser_action_sequence(steps.replace("FAIL_FIRST", json.dumps(fail_first)),
-                                             add_item=False, markup=markup, closed_rows=closed_rows)
+                self.browser_action_sequence(steps.replace("FAIL_FIRST", json.dumps(fail_first)).replace(
+                    "FIRST_PAGE", json.dumps(markup).replace("</", "<\\/")),
+                    add_item=False, markup=markup, closed_rows=closed_rows)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
     def test_browser_park_refusal_restores_unread_after_a_lost_remove(self) -> None:

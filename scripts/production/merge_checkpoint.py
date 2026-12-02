@@ -236,13 +236,14 @@ def report_pushed_worktrees(production: ProductionDocument, *, present: bool) ->
 
 
 def git(checkout: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    """Allow a stop during the Git process wait in a deferred loop."""
     command = ["git", "-C", str(checkout), *args]
     if args[:1] == ("merge",):
-        result = subprocess.run(command, capture_output=True, check=False)
+        result = cancellation.interruptible(lambda: subprocess.run(command, capture_output=True, check=False))
         return subprocess.CompletedProcess(command, result.returncode,
                                            result.stdout.decode(errors="replace"),
                                            result.stderr.decode(errors="replace"))
-    return subprocess.run(command, capture_output=True, text=True, check=False)
+    return cancellation.interruptible(lambda: subprocess.run(command, capture_output=True, text=True, check=False))
 
 
 def good(result: subprocess.CompletedProcess[str], step: str) -> str:
@@ -687,12 +688,14 @@ def check_closing_ancestry(request: MergeRequest) -> None:
     commit = pending[0][0]
     try:
         target = git_merge_tree.prepare_target(run_git, main_tip)
-        for commit, *parents in pending:
-            if not parents or not git_merge_tree.leaves_target_unchanged(
-                    run_git, commit, target, merge_base=parents[0]):
-                break
-        else:
-            return
+        with cancellation.deferred_stops():
+            for commit, *parents in pending:
+                cancellation.check()
+                if not parents or not git_merge_tree.leaves_target_unchanged(
+                        run_git, commit, target, merge_base=parents[0]):
+                    break
+            else:
+                return
     except OSError as error:
         raise checkpoint_gate.Stop("ancestry", "failed", f"{commit} against origin/main ({main_tip}): {error}",
                                    "the showrunner will inspect the failed command") from error
@@ -743,22 +746,24 @@ def checkpoint_work_branch(request: MergeRequest, *, already_merged: bool) -> st
                                                      f"p{request.phase}")
             trees = (phase_tree, request.unit.worktree)
         repo = worktree_records.main_checkout(checkout)
-        for tree in trees:
-            record = worktree_records.checkout_record(tree)
-            if (record is None or record.stage is not worktree_records.MakeStage.DONE
-                    or record.owner != request.unit.name or Path(record.repo).resolve() != repo):
-                continue
-            ref = f"refs/heads/{record.branch}"
-            if run("check-ref-format", ref).returncode:
-                return ""
-            tip = merged_branch.origin_tip(run, ref)
-            if not tip:
-                continue
-            merged_branch.require_commit(run, tip)
-            if merged_branch.is_ancestor(run, request.commit, tip):
-                path.parent.mkdir(parents=True, exist_ok=True)
-                write_text_atomic(path, record.branch + "\n")
-                return record.branch
+        with cancellation.deferred_stops():
+            for tree in trees:
+                cancellation.check()
+                record = cancellation.interruptible(partial(worktree_records.checkout_record, tree))
+                if (record is None or record.stage is not worktree_records.MakeStage.DONE
+                        or record.owner != request.unit.name or Path(record.repo).resolve() != repo):
+                    continue
+                ref = f"refs/heads/{record.branch}"
+                if run("check-ref-format", ref).returncode:
+                    return ""
+                tip = merged_branch.origin_tip(run, ref)
+                if not tip:
+                    continue
+                merged_branch.require_commit(run, tip)
+                if merged_branch.is_ancestor(run, request.commit, tip):
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    write_text_atomic(path, record.branch + "\n")
+                    return record.branch
     except (checkpoint_gate.Stop, OSError, ValueError, conf.Unusable, worktree_records.Refused,
             subprocess.SubprocessError):
         pass
@@ -1445,21 +1450,23 @@ def tested_main_push(production: ProductionDocument, tested_tip: str,
         published = fetch_gate_base(production, "push")
         if isinstance(batch_checkout, BatchGateRun):
             batch_checkout.published_tip = published
-        while follow_main:
-            _ = good(git(checkout, "fetch", "origin", "+refs/heads/main:refs/remotes/origin/main"), "push")
-            main_commit = good(git(checkout, "rev-parse", "refs/remotes/origin/main"), "push")
-            if batch_ancestor(checkout, main_commit, tested_tip):
-                break
-            _ = require_tested_tip(production, expected_tip)
-            settings_only_merge = expected_tip == tested_tip and settings_commits_only(checkout, main_commit, tested_tip)
-            merge_main_commit(production, main_commit, batch_checkout=batch_checkout)
-            tip = good(git(checkout, "rev-parse", "HEAD"), "test")
-            if settings_only_merge:
-                checkpoint_gate.report("test", "ok", f"main moved only by settings commits; merged at {tip} with no retest")
-            else:
-                paths = tuple(good(git(checkout, "diff", "--name-only", tested_tip, tip), "test").splitlines())
-                retest(paths, tip)
-            tested_tip = expected_tip = tip
+        with cancellation.deferred_stops():
+            while follow_main:
+                cancellation.check()
+                _ = good(git(checkout, "fetch", "origin", "+refs/heads/main:refs/remotes/origin/main"), "push")
+                main_commit = good(git(checkout, "rev-parse", "refs/remotes/origin/main"), "push")
+                if batch_ancestor(checkout, main_commit, tested_tip):
+                    break
+                _ = require_tested_tip(production, expected_tip)
+                settings_only_merge = expected_tip == tested_tip and settings_commits_only(checkout, main_commit, tested_tip)
+                merge_main_commit(production, main_commit, batch_checkout=batch_checkout)
+                tip = good(git(checkout, "rev-parse", "HEAD"), "test")
+                if settings_only_merge:
+                    checkpoint_gate.report("test", "ok", f"main moved only by settings commits; merged at {tip} with no retest")
+                else:
+                    paths = tuple(good(git(checkout, "diff", "--name-only", tested_tip, tip), "test").splitlines())
+                    cancellation.interruptible(partial(retest, paths, tip))
+                tested_tip = expected_tip = tip
         _ = require_tested_tip(production, expected_tip)
         require_closed_merge(checkout)
         if isinstance(batch_checkout, BatchGateRun):
@@ -1500,10 +1507,12 @@ def validate_checkpoint_copy(production: ProductionDocument, base: str, command:
     checkout = production.checkout
     try:
         with copies.requested_source(checkout, copies.CommittedSource(base), copies.NO_MERGE) as copy:
-            for key in ("user.name", "user.email"):
-                identity = git(checkout, "config", "--get", key)
-                if identity.returncode == 0:
-                    _ = good(git(copy, "config", "--local", key, identity.stdout.strip()), "push")
+            with cancellation.deferred_stops():
+                for key in ("user.name", "user.email"):
+                    cancellation.check()
+                    identity = git(checkout, "config", "--get", key)
+                    if identity.returncode == 0:
+                        _ = good(git(copy, "config", "--local", key, identity.stdout.strip()), "push")
             environment = {**os.environ, "CARGO_TARGET_DIR": str(copy / "target")}
             try:
                 _ = run_validation_push([*command, "--validate-only"], copy, log, environment,
@@ -2625,7 +2634,7 @@ def checkpoint_stop_signal() -> Generator[None]:
         nonlocal stopped
         if not stopped and not CHECKPOINT_PUBLISHED.get():
             stopped = True
-            raise BatchStopped
+            cancellation.stop(BatchStopped())
 
     published = CHECKPOINT_PUBLISHED.set(False)
     previous = signal.signal(signal.SIGTERM, stop)

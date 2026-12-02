@@ -277,6 +277,9 @@ class GateFolderGuardTests(unittest.TestCase):
         }
         # List 806: the test reads the shared memory files of test Chrome; it names no gate root.
         chrome_mentions = {("scripts/review_links/test_browser_test_support.py", 'DEV_SHM = "' + memory + '/"')}
+        # The List 527 migration reads the configured root to find retained gate fixtures.
+        word_migration = {("scripts/production/migrate_gate_words.py",
+                           f'temporary = {{build_folders.{root_reader}().resolve(), Path("/tmp").resolve()}}')}
         # L365: the fixed build folder fixtures and the scratch root list name the gate root.
         fixed_folders = {
             ("scripts/build_queue/test_mac_run.py",
@@ -302,7 +305,8 @@ class GateFolderGuardTests(unittest.TestCase):
              '+ f"' + gate_key + '={self.root / \'gate\'}\\n"'),
         }
         allowed = (move_worker | guest_parent | guest_isolation | removal_isolation | move_fixtures
-                   | main_fixtures | memory_mentions | aws_box | chrome_mentions | fixed_folders)
+                   | main_fixtures | memory_mentions | aws_box | chrome_mentions | fixed_folders
+                   | word_migration)
         checkout = Path(__file__).resolve().parents[2]
         excluded = {".git", "__pycache__", "docs", "node_modules", "target", "test-runs", "typecheck-venv"}
         # The /tune order record names each tuned key with its order number. It reads no root.
@@ -1860,6 +1864,80 @@ class GateRecoveryTests(MergeGateFixture):
         self.assertFalse(recovery.path.exists())
         self.assertEqual(os.read(descriptor, 2), b"t")
 
+    @gate_suites("hooks", "lib")
+    def test_tests_only_sigterm_at_job_loop_back_jumps(self) -> None:
+        lifeline = self.state / "held-module-lifeline"
+        self.enterContext(process_group.fixture_process_lifeline(lifeline))
+        runner = self.bin / "held-module"
+        self.write(runner, f"#!{sys.executable}\nfrom pathlib import Path\nPath({str(lifeline)!r}).read_bytes()\n")
+        runner.chmod(0o700)
+        environment = {**self.environment, "GATE_PYTHON": str(runner)}
+        with mock.patch.dict(os.environ, environment):
+            records = gate.gate_run_directory(self.checkout)
+
+        for sig, has_pending in ((signal.SIGTERM, False), (signal.SIGTERM, True), (signal.SIGHUP, False)):
+            with self.subTest(sig=sig, has_pending=has_pending):
+                folder_file = self.state / "signal-gate-folder"
+                folder_file.unlink(missing_ok=True)
+                preamble = dedent(f'''\
+                    import dis
+                    import inspect
+
+                    run_suites = gate.run_suites
+                    stop_jobs = gate.stop_gate_jobs
+                    loop = gate._run_suites
+                    lines, first = inspect.getsourcelines(loop)
+                    line = first + next(i for i, text in enumerate(lines) if text.strip() == "while pending or running:")
+                    jumps = [i.offset for i in dis.get_instructions(loop)
+                             if i.positions.lineno == line and "JUMP" in i.opname
+                             and isinstance(i.argval, int) and i.argval < i.offset]
+                    assert 1 <= len(jumps) <= 2, jumps
+                    target = jumps[0] if {has_pending} else jumps[-1]
+
+                    def run_one_job_at_a_time(*args, **options):
+                        return run_suites(*args, max_running_jobs=1, **options)
+
+                    def report_stop(jobs):
+                        print(f"stop_gate_jobs ran with {{len(jobs)}} job", flush=True)
+                        stop_jobs(jobs)
+
+                    def trace(frame, event, _argument):
+                        if frame.f_code is not loop.__code__:
+                            return None
+                        frame.f_trace_opcodes = True
+                        if event == "opcode" and frame.f_lasti == target and frame.f_locals["running"]:
+                            assert bool(frame.f_locals["pending"]) == {has_pending}
+                            Path({str(folder_file)!r}).write_text(str(frame.f_locals["temporary"]))
+                            sys.settrace(None)
+                            print(f"{sig.name} at loop back jump {{target}}", flush=True)
+                            signal.raise_signal(signal.{sig.name})
+                        return trace
+
+                    gate.run_suites = run_one_job_at_a_time
+                    gate.stop_gate_jobs = report_stop
+                    sys.settrace(trace)
+                ''')
+                command = [*self.gate_command(preamble=preamble), "--tests-only", "--repo", str(self.checkout),
+                           "--module", "hooks/test_first.py"]
+                if has_pending:
+                    command.extend(("--module", "lib/test_first.py"))
+                with subprocess.Popen(command, cwd=self.root, env=environment, stdin=subprocess.DEVNULL,
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as process:
+                    try:
+                        output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
+                    finally:
+                        if process.poll() is None:
+                            process.kill()
+                            _ = process.communicate(timeout=TEST_HANG_GUARD_SECS)
+                self.assertIn(f"{sig.name} at loop back jump", output, output + errors)
+                self.assertEqual(process.returncode, -sig, output + errors)
+                if sig is signal.SIGHUP:
+                    self.assertNotIn("stop_gate_jobs ran", output, output + errors)
+                    continue
+                self.assertIn("stop_gate_jobs ran with 1 job", output, output + errors)
+                self.assertEqual(list(records.glob(f"{process.pid}-*.json")), [])
+                self.assertFalse(Path(folder_file.read_text()).exists(), output + errors)
+
     def test_tests_only_sigterm_closes_the_active_record(self) -> None:
         self.write(self.state / "hold-module", "hold")
         ready = self.state / "module-held"
@@ -1871,6 +1949,7 @@ class GateRecoveryTests(MergeGateFixture):
         cases = ("normal", "leader wait")
         if sys.platform == "linux":
             cases += ("live member", "live thread")
+        cases += ("log collection",)
         for case in cases:
             with self.subTest(case=case):
                 ready.unlink(missing_ok=True)
@@ -2004,15 +2083,51 @@ class GateRecoveryTests(MergeGateFixture):
                         gate.stop_gate_jobs = stop_jobs
                         gate.confirm_gate_groups_stopped = confirm_groups
                     ''')
+                elif case == "log collection":
+                    (self.state / "hold-module").unlink()
+                    preamble = dedent('''\
+                        finish_job = gate.finish_gate_job
+                        read_text = Path.read_text
+                        stop_jobs = gate.stop_gate_jobs
+                        signal_group = gate.signal_gate_group
+                        retired_group = None
+
+                        def interrupt_log_read(path, *args, **options):
+                            global retired_group
+                            caller = sys._getframe(1)
+                            if caller.f_code is finish_job.__code__:
+                                job = caller.f_locals["job"]
+                                if path == job.log:
+                                    assert job.process.returncode == 0
+                                    retired_group = job.process.pid
+                                    print("SIGTERM during log collection", flush=True)
+                                    signal.raise_signal(signal.SIGTERM)
+                            return read_text(path, *args, **options)
+
+                        def report_cleanup(jobs):
+                            print(f"Cleanup groups: {[job.process.pid for job in jobs]}", flush=True)
+                            stop_jobs(jobs)
+
+                        def report_signal(group, number):
+                            if group == retired_group:
+                                print(f"Cleanup tried to send {number.name} to retired group {group}", flush=True)
+                                return
+                            signal_group(group, number)
+
+                        Path.read_text = interrupt_log_read
+                        gate.stop_gate_jobs = report_cleanup
+                        gate.signal_gate_group = report_signal
+                    ''')
                 command = [*self.gate_command(preamble=preamble), "--tests-only", "--repo", str(self.checkout),
                            "--module", "hooks/test_first.py"]
                 with subprocess.Popen(command, cwd=self.root, env=environment, stdin=subprocess.DEVNULL,
                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as process:
                     member_fd = -1
                     try:
-                        wait_until(lambda: ready.exists() or process.poll() is not None, self.state, processes=(process,))
-                        self.assertTrue(ready.is_file())
-                        self.assertEqual(len(list(records.glob(f"{process.pid}-*.json"))), 1)
+                        if case != "log collection":
+                            wait_until(lambda: ready.exists() or process.poll() is not None, self.state, processes=(process,))
+                            self.assertTrue(ready.is_file())
+                            self.assertEqual(len(list(records.glob(f"{process.pid}-*.json"))), 1)
                         if case in ("live member", "live thread"):
                             member = int(member_file.read_text())
                             leader = int(ready.read_text())
@@ -2038,7 +2153,7 @@ class GateRecoveryTests(MergeGateFixture):
                             signal.pidfd_send_signal(member_fd, signal.SIGKILL)
                             self.assertTrue(select.select([member_fd], [], [], TEST_HANG_GUARD_SECS)[0])
                             confirmed.touch()
-                        else:
+                        elif case != "log collection":
                             process.send_signal(signal.SIGTERM)
                         output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
                         self.assertEqual(process.returncode, -signal.SIGTERM, output + errors)
@@ -2050,7 +2165,11 @@ class GateRecoveryTests(MergeGateFixture):
                             self.assertIn(leader, cast(dict[str, str], saved["groups"]))
                             path.unlink()
                         else:
-                            self.assertEqual(list(records.glob("*.json")), [])
+                            self.assertEqual(list(records.glob(f"{process.pid}-*.json")), [])
+                        if case == "log collection":
+                            self.assertIn("SIGTERM during log collection", output, output + errors)
+                            self.assertIn("Cleanup groups: []", output, output + errors)
+                            self.assertNotIn("to retired group", output, output + errors)
                     finally:
                         if member_fd >= 0:
                             with suppress(ProcessLookupError):

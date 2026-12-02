@@ -43,7 +43,7 @@ from scripts.accounts import moves
 from scripts.disks import disks_page, sessions
 from scripts.aws_target import aws_page, machines_page, quota_amounts
 from scripts.build_queue import admission_client, admission_protocol as admission, kill_action, memory_feed, memory_files
-from scripts.lib import atomic_file, conf, scratch, session_folder
+from scripts.lib import atomic_file, conf, scratch, session_folder, tailscale
 from scripts.lib.file_lock import exclusive
 from scripts.lib.process_group import run_process_group
 from scripts.lib.user_zone import user_zone
@@ -1677,7 +1677,7 @@ def accepts_gzip(header: str) -> bool:
 def builds_operator(peer: tuple[str, int]) -> bool:
     """Authenticate the TCP peer through Tailscale."""
     def read(timeout: float, *args: str) -> dict[str, object]:
-        result = subprocess.run(["tailscale", *args], capture_output=True, text=True,
+        result = subprocess.run(tailscale.argv(*args), capture_output=True, text=True,
                                 timeout=timeout, check=True)
         return cast(dict[str, object], json.loads(result.stdout))
 
@@ -3294,7 +3294,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.html_response(200, page, delivery_pending=delivery)
 
     def studio_response(self, page: studio_cache.StudioPage, delivery: bool, *, conditional: bool) -> None:
-        """Send the current Studio page or confirm its ETag without a body."""
+        """Send the current Studio page, its changes, or an empty confirmation."""
         headers = {"ETag": page.etag, "X-Item-Delivery-Pending": str(delivery).lower()}
         if conditional and self.static_file_unchanged(page.etag.removeprefix("W/")):
             self.send_response(304)
@@ -3303,6 +3303,12 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             for name, value in headers.items():
                 self.send_header(name, value)
             self.end_headers()
+            return
+        if (conditional and self.headers.get(studio_page.DELTA_HEADER) == "1"
+                and isinstance(page.previous, studio_cache.PreviousStudioRender)
+                and self.headers.get("If-None-Match") == page.previous.etag
+                and isinstance(delta := page.delta, studio_cache.StudioDelta)):
+            self.send_encoded_response(200, delta.body, studio_page.DELTA_MEDIA, headers, delta.gzip_body)
             return
         self.send_encoded_response(200, page.body, "text/html; charset=utf-8", headers, page.gzip_body)
 

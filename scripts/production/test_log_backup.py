@@ -8,8 +8,10 @@ import os
 import shlex
 import shutil
 import signal
+import socket
 from dataclasses import replace
 from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
 from pathlib import Path, PurePosixPath
 from types import FrameType
 import subprocess
@@ -25,7 +27,11 @@ from scripts.agents import remote
 from scripts.copies import copies
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.lib import conf
+from scripts.lib.conf_fixture import write_session_retries_fixture
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment
+from scripts.lib.socket_test_support import short_socket_directory
+from scripts.message import send
+from scripts.message.relay_identity import publish_relay_identity
 from scripts.production import log_backup, record_store, staff, tidy_wrapped
 from scripts.production.production_doc import Production, production_backup_checkout, production_backup_root, read_production
 from scripts.production.production_names import BACKUP_DOCUMENT_DIRECTORY, LEGACY_COPIES
@@ -412,3 +418,48 @@ class MirrorSetupTests(unittest.TestCase):
                 if alerts:
                     self.assertEqual(sent[0][2:], log_backup.failure_alert())
                     self.assertTrue(sent[0][1].endswith("scripts/message/send.py"))
+
+    def test_hourly_failures_share_the_alert_repeat_window(self) -> None:
+        with short_socket_directory() as folder, socket.socket(socket.AF_UNIX) as listener:
+            root = Path(folder)
+            socket_path = root / "cc-socks" / f"{os.getpid()}.sock"
+            socket_path.parent.mkdir()
+            listener.bind(str(socket_path))
+            recipient = f"uds:{socket_path}"
+            state = root / "state"
+            message_state = state / "message"
+            publish_relay_identity(os.getpid(), "backup-fixture", message_state / "relay_senders")
+            sessions = root / "sessions"
+            sessions.mkdir()
+            staff_file = root / "staff.json"
+            _ = staff_file.write_text('{"schema": 2, "rows": []}\n', encoding="utf-8")
+            environment = {"HOME": str(root), "XDG_STATE_HOME": str(state), "CONF_DIR": str(root / "conf"),
+                           "NOTIFIER_SESSIONS_DIR": str(sessions), "NOTIFY_STATE_DIR": str(state / "notify"),
+                           "CLAUDE_CODE_SESSION_ID": "", "CODEX_THREAD_ID": "", "CODEX_HOME": str(root / "codex")}
+            _ = write_config_fixture(root / "conf/production_backup.conf",
+                                     f"failure_alert_recipient={recipient}\nfailure_alert_repeat_minutes=1440\n")
+            write_session_retries_fixture(root / "conf")
+            for name in ("codex_daemon", "machines", "send", "send_repeat_guard", "user_zone"):
+                _ = write_config_fixture(root / f"conf/{name}.conf")
+            outcomes: list[send.Outcome] = []
+
+            def send_alert(arguments: tuple[str, ...]) -> subprocess.CompletedProcess[str]:
+                self.assertEqual(Path(arguments[1]).resolve(), Path(send.__file__).resolve())
+                options = send.parse([*arguments[2:], "--here"])
+                self.assertEqual(options.to, recipient)
+                result = send.send(options)
+                self.assertIn(result.outcome, ("sent", "skipped"), result.detail)
+                outcomes.append(result.outcome)
+                return subprocess.CompletedProcess(arguments, send.EXIT[result.outcome], result.detail, "")
+
+            start = datetime(2026, 1, 1, tzinfo=UTC)
+            with (patch.dict(os.environ, environment), isolated_staff_file(staff_file, environment),
+                  patch.object(send, "STATE", message_state), patch.object(send, "SESSIONS", sessions),
+                  patch.object(send, "relay", return_value=send.Result("sent", "fixture recipient")) as delivered,
+                  patch.object(log_backup, "production_backup_root", side_effect=OSError("fixture backup failure")),
+                  patch.object(log_backup, "limited", side_effect=send_alert), redirect_stderr(io.StringIO()) as errors):
+                for minutes, deliveries in ((0, 1), (60, 1), (1441, 2)):
+                    with self.subTest(minutes=minutes), patch.object(send, "now", return_value=start + timedelta(minutes=minutes)):
+                        self.assertEqual(log_backup.main(["--hourly"]), 1)
+                        self.assertEqual(delivered.call_count, deliveries, errors.getvalue())
+            self.assertEqual(outcomes, ["sent", "skipped", "sent"])

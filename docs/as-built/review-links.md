@@ -48,6 +48,7 @@ The `server_port` setting starts at 8765.
 For example, a rendered link is `http://192.0.2.254:8765/k3x9qa/herdr-issue-draft.html`.
 The URL of a `.md` input names its rendered `<stem>.html`.
 The host comes from `tailscale ip -4`, parsed as IPv4.
+Every tailscale command is built by `scripts/lib/tailscale.py`. On macOS it adds `--socket=/var/run/tailscaled.socket`, so the command asks the nix-darwin `tailscaled` and not the Tailscale app.
 The `tailscale_timeout_seconds` setting starts at 10.
 Empty output, an IPv6 address, a host name, or a nonzero exit refuses the run.
 
@@ -347,6 +348,9 @@ The script puts the actions beside the title when they fit on one line.
 When they do not fit, the actions stay above the title.
 The frame measures the frozen top when its size changes.
 It uses this height as the page scroll padding for anchor jumps and focused rows.
+The root height property does not inherit.
+The frame also sets the height on elements with `data-page-top-offset`.
+The AWS region filter and the image group index use this height to stay below the frozen top.
 A page can add action buttons between the owner name and New item.
 `page_frame.page_action_button(action, icon, label, dialog_id)` makes one button, and pages pass it through `actions`.
 `owner_control()` and `with_owner()` take `actions`. The names `new-item` and `owner` are reserved.
@@ -356,7 +360,7 @@ When the dialog closes, focus goes back to the button that opened it, and the pa
 A press on the copy of the button inside its own open dialog moves the focus to the first control of the dialog.
 The AWS region filter sticks directly below the frozen top.
 The page gives targets below the filter a scroll margin equal to the filter height.
-The Mockups group index sticks 16 px below the frozen top.
+The Mockups group index uses the measured height on the index itself. It sticks 16 px below the frozen top.
 
 The stacking order is as follows, from lowest to highest.
 
@@ -1224,7 +1228,11 @@ A moved timestamp starts a build only when a read can change (List 1104).
 A moved folder with the same entry names and inodes reads the same, so the worker keeps the snapshot with the new timestamp.
 A moved Git ref reads the same when the commits that it adds or drops do not change the document.
 Another moved Git input runs the history read again, and a changed result starts a build.
-Each other moved timestamp starts a build.
+When only List handoff inputs change, the worker reads the handoff index and its List records.
+The worker compares those links with the last read and applies the shared handoff rules to affected Review cards.
+It keeps the other Review records and their assets. It prepares the same index and version as a full build.
+The timing line includes `list handoffs` for this update.
+A change to another source or a failed handoff read starts a full build.
 A complete update replaces the current snapshot.
 Requests retain the current snapshot during an update.
 The server starts recovery before the snapshot worker.
@@ -1865,6 +1873,14 @@ Codex workers keep their own moves; the menu shows no Codex account.
 - The problems follow the table.
 - The page reads the stored usage only, as `accounts.py status --stored` does.
 
+On the Mac, the page shows the data of the Mac:
+
+- **left** and the dot come from the Mac usage store. Each machine reads usage with its own login token.
+  When the Mac token of an account has expired, the Mac keeps its last good reading and the dot shows it as stale.
+- **used / hour** and **empty at** show a dash. The rate reads `~/.local/state/agent-notes/readings.jsonl`, and only the natedev notes job writes that file.
+- Each **next** cell shows `unavailable`, with the title **First targets require the role-map host.** Natedev owns the role map.
+- The Roles and Models counts are local, as on natedev. With no Claude session on the Mac, they show 0.
+
 The page reads its color tokens and base type from `console_theme.py`, and its main column and title from `page_frame.STYLE`.
 It refreshes every 15 seconds through `page_refresh_seconds` while the page is visible.
 It also refreshes when the console shows it again and when the tab becomes visible.
@@ -1912,11 +1928,18 @@ If a refresh removes an open item, its row closes.
 `/console/studio.html` reads the numbered List records when it renders.
 The live console keeps the rendered page and its gzip copy for each query (`studio_cache.py`).
 Each render has an ETag in the HTML and the response headers.
+The first refresh reads a full page and retains its rows and ETag for later refreshes.
 An unchanged refresh sends that ETag and receives `304 Not Modified` with an empty body.
 Studio keeps the displayed rows and their data time.
 The successful read keeps the status live.
 Studio refreshes the counts from other pages and retries eligible Closed rows.
-A new render sends the full page with a new ETag.
+The cache also keeps the preceding render of each query, including queries with filters.
+For a Studio refresh with that ETag and `X-Studio-Delta: 1`, the server sends a JSON delta with the new ETag.
+The delta includes changed and added rows, removed keys, and the new order if it changed.
+It also includes the list markup outside the rows, including the status, filters, counts, and top band.
+The comparison ignores the random title request and its signature.
+Studio builds the new list from the delta and the retained rows, then applies it through the full refresh path.
+The server sends the full page if the delta is unavailable or the request has no eligible ETag.
 Requests for a delivery or version card still read the full response.
 A read gets the kept page while each of these stays the same:
 - every file and folder that the render opened for reading or listed, by its file stamp before the read;
@@ -3132,6 +3155,7 @@ The Studio uses the List status age limit and has no `status.studio` key.
 The Studio has two views: **List** and **Org chart** (List 1103). The switch sits at the right end of the Live status row (morty, Dec 1), so the frozen top stays short. On a phone, it has its own row under the status.
 The browser keeps the view and the open person in `localStorage` (`studio-view`, `studio-org-person`).
 In the Org chart view, the page hides the List filters and rows. A List refresh keeps the switch and the chart.
+The body holds the current view. The switch updates the pressed state of both buttons.
 `org_chart.py` builds the chart. The browser reads it from `/console/studio.html?org-chart=1&person=<staff id>`.
 The chart fragment includes inline type icons so it also works in a Studio tab without the shared SVG symbols.
 It reads the chart again at each Studio refresh, but not while a drag or a save is in progress.
@@ -4473,7 +4497,7 @@ Before you give a link, fetch it on the machine that printed it:
 curl -s -o /dev/null -w '%{http_code}' '<URL>'
 ```
 
-Give the link only if the result is `200`. To see the page title too, run `curl -s '<URL>' | grep -o '<title>[^<]*</title>'`. To check from the other machine, run the same `curl` there, for example from natedev: `ssh mac "curl -s -o /dev/null -w '%{http_code}' '<URL>'"`. If a link fails, compare the URL host with `tailscale ip -4`, and check that the service is active.
+Give the link only if the result is `200`. To see the page title too, run `curl -s '<URL>' | grep -o '<title>[^<]*</title>'`. To check from the other machine, run the same `curl` there, for example from natedev: `ssh mac "curl -s -o /dev/null -w '%{http_code}' '<URL>'"`. If a link fails, compare the URL host with `tailscale ip -4` (on the Mac, `tailscale --socket=/var/run/tailscaled.socket ip -4`), and check that the service is active.
 
 
 ## Configuration

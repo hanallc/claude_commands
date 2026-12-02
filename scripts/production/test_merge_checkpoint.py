@@ -16,6 +16,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -1637,6 +1638,37 @@ raise SystemExit(1)
     def test_blocked_retest_keeps_an_operator_commit(self) -> None:
         self.assert_moved_merge_tip_cancels_publication(move_during_retest=True,
                                                        retest_status=os.EX_TEMPFAIL)
+
+    def test_sigterm_interrupts_the_main_retest_before_publication(self) -> None:
+        self.production_doc(merge_tests_line="- **Merge tests:** `python3 scripts/production/gate.py "
+                            + "--checkout . --tests-only`")
+        checkpoint = self.checkpoint()
+        original_main = self.git("rev-parse", "main", cwd=self.origin)
+        new_main = self.push_main_change("main-retest.txt", "new main\n")
+        _ = self.git("update-ref", "refs/heads/main", original_main, cwd=self.origin)
+        showrunner = self.showrunner_state()
+        published = self.git("rev-parse", "production", cwd=self.origin)
+        tested: list[str] = []
+
+        def run(command: list[str], **_options: object) -> subprocess.CompletedProcess[str]:
+            tested.append(command[command.index("--commit") + 1])
+            if len(tested) == 1:
+                _ = self.git("update-ref", "refs/heads/main", new_main, cwd=self.origin)
+                return subprocess.CompletedProcess(command, 0, "", "")
+            handler = signal.getsignal(signal.SIGTERM)
+            if not callable(handler):
+                self.fail("the checkpoint has no stop handler")
+            handler(signal.SIGTERM, None)
+            self.fail("the retest continued after SIGTERM")
+
+        with mock.patch.object(checkpoint_gate, "subprocess", mock.Mock(run=run)):
+            result = self.run_checkpoint(checkpoint).process
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("merge: stopped", result.stdout)
+        self.assertEqual(len(tested), 2)
+        self.assertNotEqual(tested[0], tested[1])
+        self.assertEqual(self.showrunner_state(), showrunner)
+        self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), published)
 
     def gate_words(self, checkpoint: str, *arguments: str,
                    red: bool = False) -> tuple[subprocess.CompletedProcess[str], list[list[str]]]:

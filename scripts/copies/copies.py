@@ -33,7 +33,7 @@ import sys
 import tempfile
 import time
 from types import MappingProxyType
-from typing import TYPE_CHECKING, NoReturn, TextIO, cast, override
+from typing import TYPE_CHECKING, NoReturn, Protocol, TextIO, cast, override
 from urllib.parse import unquote, urlsplit
 
 
@@ -66,6 +66,7 @@ from scripts.lib.process_failure import failure_detail
 from scripts.lib.atomic_file import write_text_atomic
 if TYPE_CHECKING:
     from scripts.build_queue import admission_wire, first_step, placement
+    from scripts.lib import removal_guard
     from scripts.lint import tmp_sweep
     from scripts.mac_test import floor_claims
     from scripts.production import staff
@@ -276,10 +277,13 @@ def staged_tree(source: Path, *, include_worktree: bool = False,
         if include_worktree:
             head_links = {row.split(b"\t", 1)[1] for row in git(source, "ls-tree", "-rz", "HEAD").split(b"\0")
                           if row.startswith(b"160000 ")}
-            for row in git(source, "ls-tree", "-rz", tree).split(b"\0"):
-                if row.startswith(b"160000 ") and row.split(b"\t", 1)[1] not in head_links:
-                    path = os.fsdecode(row.split(b"\t", 1)[1])
-                    raise NestedRepository(f"NestedRepository: {path}: new Git links cannot supply working files")
+            rows = git(source, "ls-tree", "-rz", tree).split(b"\0")
+            with cancellation.deferred_stops():
+                for row in rows:
+                    cancellation.check()
+                    if row.startswith(b"160000 ") and row.split(b"\t", 1)[1] not in head_links:
+                        path = os.fsdecode(row.split(b"\t", 1)[1])
+                        raise NestedRepository(f"NestedRepository: {path}: new Git links cannot supply working files")
         return tree
 
 
@@ -826,12 +830,15 @@ def apply_changes(tree: Path, worktree: Path, base: str) -> EnvrcReference:
     try:
         changed = [os.fsdecode(name) for name in git(worktree, "diff", "--name-only", "-z", "HEAD").split(b"\0")
                    if name]
-        for name in git(worktree, "ls-files", "--others", "--exclude-standard", "-z").split(b"\0"):
-            if not name:
-                continue
-            changed.append(os.fsdecode(name))
-            if Path(os.fsdecode(name)).parts[0] in (scratch.BUSY, ".git", CLONE_STAGE):
-                raise CopyError(f"{os.fsdecode(name)}: path conflicts with gate metadata")
+        untracked = git(worktree, "ls-files", "--others", "--exclude-standard", "-z").split(b"\0")
+        with cancellation.deferred_stops():
+            for name in untracked:
+                cancellation.check()
+                if not name:
+                    continue
+                changed.append(os.fsdecode(name))
+                if Path(os.fsdecode(name)).parts[0] in (scratch.BUSY, ".git", CLONE_STAGE):
+                    raise CopyError(f"{os.fsdecode(name)}: path conflicts with gate metadata")
         snapshot = staged_tree(worktree, include_worktree=True)
         envrc_changed = git(worktree, "diff", "--name-only", "-z", "HEAD", snapshot, "--", ".envrc")
         diff = git(worktree, "diff", "--binary", "HEAD", snapshot, "--")
@@ -1104,10 +1111,12 @@ def end_workspaces(task: str, paths: list[Path], *,
     selected = {str(path.resolve()) for path in paths}
     with scratch.locked_holds() as holds:
         changed = False
-        for path, hold in holds.items():
-            if path in selected and hold["task"] == task and not hold["ended"]:
-                hold["ended"] = moment
-                changed = True
+        with cancellation.deferred_stops():
+            for path, hold in holds.items():
+                cancellation.check()
+                if path in selected and hold["task"] == task and not hold["ended"]:
+                    hold["ended"] = moment
+                    changed = True
         if changed:
             scratch.write_holds(holds)
 
@@ -1502,11 +1511,11 @@ def standing(owner: str, repo: str | Path, policy: SourcePolicy, *,
             _ = source_scope.enter_context(_git_source_use(source_path))
         source = source_path.resolve()
         base = source_commit(source, policy)
-        for active in reversed(ACTIVE_GATES.get()):
-            if (source == active.tree and active.owner == owner and commit_at(source, "HEAD") == base
-                    and isinstance(policy, CommittedSource) and isinstance(merge, NoMerge)):
-                yield source
-                return
+        if any(source == active.tree and active.owner == owner and commit_at(source, "HEAD") == base
+               and isinstance(policy, CommittedSource) and isinstance(merge, NoMerge)
+               for active in reversed(ACTIVE_GATES.get())):
+            yield source
+            return
         with _copy_preparation():
             canonical = copy_source(source)
             if source != canonical:
@@ -2042,11 +2051,63 @@ def caller_copy_owner() -> CopyRemover:
                                               if row.kind == "unit" and row.reports_to(member.id)))
 
 
+def require_gone_unit_showrunner(parent: build_folders.BuildUnitParent) -> str:
+    """Return the staff name of the showrunner allowed to remove the locks."""
+    from scripts.production import staff
+
+    unit = parent.unit
+    prefix = f"{parent.path}: kept: "
+    try:
+        record = staff.snapshot()
+    except (OSError, UnicodeError, conf.Unusable, staff.StaffRefused, staff.StaffNotFound) as error:
+        raise CopyError(prefix + f"cannot read staff: {error}") from error
+    rows = [row for row in record.rows if row.kind == "unit" and row.name.casefold() == unit.casefold()]
+    if any(not isinstance(row.worktree, staff.RemovedWorktree) for row in rows):
+        raise CopyError(prefix + f"an active staff row names {unit}")
+    caller = record.by_member_reference(staff.caller_identity())
+    if caller is None or caller.kind != "showrunner":
+        raise CopyError(prefix + "the caller is not a showrunner")
+    if rows and (len(rows) != 1 or not rows[0].reports_to(caller.id)):
+        raise CopyError(prefix + f"the caller is not the showrunner of {unit}")
+    return caller.name
+
+
+def record_unit_lock_removal(path: Path, caller: str) -> None:
+    """Sync the caller record before removal of one lock file."""
+    from scripts.buildlog import record, store
+
+    host = store.host_name()
+    at = time.time()
+    try:
+        store.append_line(store.host_file(host, at), {
+            "kind": "unit_lock_removal", "v": record.RECORD_VERSION,
+            "id": f"{host}-{time.time_ns()}", "host": host, "at": store.utc_iso(at),
+            "path": str(path), "caller": caller,
+        })
+    except OSError as error:
+        raise CopyError(f"{path}: kept: could not sync the build log record: {error}") from error
+
+
+class _FinishedOutputRemoval(Protocol):
+    def remove_finished_output(self, path: Path) -> removal_guard.Removed | removal_guard.Kept: ...
+
+
 def remove_numbered_copy(path: Path) -> None:
     """Remove an owned copy, leftover folder pair or test run folder."""
-    from scripts.lib import build_copies
+    from scripts.lib import build_copies, removal_guard
 
     pair = build_folders.leftover_pair(path)
+    if isinstance(pair, build_folders.BuildUnitParent) and not os.path.lexists(path):
+        try:
+            removed_locks = build_folders.remove_gone_unit_locks(
+                pair, require_authority=lambda: require_gone_unit_showrunner(pair),
+                record_removal=record_unit_lock_removal,
+            )
+        except (OSError, ValueError) as error:
+            raise CopyError(f"{path}: kept: {error}") from error
+        if removed_locks:
+            print(f"removed {path}: locks of a gone unit")
+        return
     if pair is None and not isinstance(build_folders.parse_form(path), build_folders.BuildCopy):
         raise CopyError(f"{path}: expected a numbered copy, a named folder pair, a test run folder or its copy parent")
     try:
@@ -2063,7 +2124,24 @@ def remove_numbered_copy(path: Path) -> None:
     if not caller_copy_owner().may_remove(fields):
         raise CopyError(f"{path}: the copy belongs to unit {fields.get('unit')!r}, not to the caller")
     try:
-        removed = build_copies.remove_numbered_copy(path) if pair is None else build_copies.remove_leftover(pair)
+        if pair is None:
+            removed = build_copies.remove_numbered_copy(path)
+        elif isinstance(pair, build_folders.NamedFolderPair) and os.path.lexists(pair.path):
+            # The Hana guest runs numbered copies without the host's finished output remover.
+            module_name = "scripts.lib.finished_output"
+            try:
+                remover = cast(_FinishedOutputRemoval, cast(object, import_module(module_name)))
+            except ModuleNotFoundError as error:
+                if error.name != module_name:
+                    raise
+                raise build_copies.BuildFolderInUse("the folder exists; the finished output remover is unavailable") from error
+            result = remover.remove_finished_output(pair.path)
+            if isinstance(result, removal_guard.Kept):
+                raise build_copies.BuildFolderInUse(result.reason)
+            description = "finished worktree output"
+            removed = build_copies.CopyRemoval(f"{description}. {result.detail}" if result.detail else description)
+        else:
+            removed = build_copies.remove_leftover(pair)
     except (build_copies.BuildFolderInUse, build_copies.CopyGitFailure, OSError, ValueError,
             subprocess.SubprocessError) as error:
         raise CopyError(f"{path}: kept: {error}") from error
@@ -2886,10 +2964,12 @@ def mirror_lease_set(mirrors: set[Path]) -> Generator[frozenset[Path]]:
             else:
                 candidates[mirror] = lock
         processes = scan_mirror_processes(tuple(candidates))
-        for mirror, lock in candidates.items():
-            if mirror_has_process(mirror, processes):
-                lock.close()
-                protected.add(mirror)
+        with cancellation.deferred_stops():
+            for mirror, lock in candidates.items():
+                cancellation.check()
+                if mirror_has_process(mirror, processes):
+                    lock.close()
+                    protected.add(mirror)
         yield frozenset(protected)
 
 
@@ -3288,7 +3368,7 @@ def term_ends_run() -> Generator[None]:
         if stop.child is not None or stop.starting:
             stop.forward()
             return
-        raise RunTerminated
+        cancellation.stop(RunTerminated())
 
     token = RUN_STOP.set(stop)
     previous = signal.signal(signal.SIGTERM, terminate)

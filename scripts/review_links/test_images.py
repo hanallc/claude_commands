@@ -397,7 +397,7 @@ class ImagesTests(ImagesFixture):
         self.assertIn('data-card-fade-out-ms="365" data-card-fade-in-ms="725"', source)
         self.assertIn("prefers-reduced-motion: reduce", source)
         self.assertLess(source.index(older["id"]), source.index(newer["id"]))
-        self.assertIn('<nav data-image-groups aria-label="Image groups"></nav>', source)
+        self.assertIn('<nav data-image-groups data-page-top-offset aria-label="Image groups"></nav>', source)
         self.assertIn("last.owner === card.dataset.owner", source)
         self.assertIn("link.href = '#' + row.card.id;", source)
         self.assertIn("document.getElementById('image-' + start.get('image'))", source)
@@ -2775,6 +2775,15 @@ class ImagePairTests(ImagesFixture):
   }
   if(groups.getBoundingClientRect().top<top.bottom+15.5){
    failures.push('The image group index stays 16 px or more below the frozen top.');
+  }
+  const extra=document.createElement('div');
+  extra.style.height='40px';
+  frozen.append(extra);
+  await painted();
+  const groupStyle=getComputedStyle(groups), height=frozen.getBoundingClientRect().height;
+  if(height<=top.height || Math.abs(parseFloat(groupStyle.top)-height-16)>0.5 ||
+     Math.abs(parseFloat(groupStyle.maxHeight)-(innerHeight-32-height))>0.5){
+   failures.push('The group index uses the new header height for its position and maximum height.');
   }
  }catch(error){failures.push(String(error));}
  await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
