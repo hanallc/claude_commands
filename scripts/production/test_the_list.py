@@ -279,6 +279,72 @@ class TheListTests(unittest.TestCase):
         self.assertEqual(errors.getvalue(), f"the_list: {follower.id} started. The notice to its owner {RUNNER.id} "
                          + "failed. no delivery\n")
 
+    def test_a_start_delay_schedules_the_follower_and_a_new_wait_moves_its_start(self) -> None:
+        """List 1126: the clock starts when the items before are complete; the item starts the wait later."""
+        first = self.add("First item", changes={"state": the_list.ItemState.WORKING})
+        follower = self.add("Review", changes={
+            "state": the_list.ItemState.BLOCKED, "next_step": "Show nate the record.",
+            "blocked_by": (the_list.ItemDependency(first.number, the_list.AFTER_CONDITION),)})
+        lone = self.add("No After link")
+        scheduled = the_list.ItemState.SCHEDULED
+
+        def wait(identity: str, shown: int, hours: int) -> the_list.ListItem:
+            request = the_list.PageRequest(uuid4().hex, "start-delay", json.dumps([shown, hours]))
+            return the_list.save_start_delay(MORTY.id, identity, request)
+
+        refusals = ((lone.id, 0, 48, "Link an item with Order After first."),
+                    (follower.id, 24, 48, "The wait changed. Open the item again."),
+                    (follower.id, 0, -1, "Use the wait shown on this page."))
+        for identity, shown, hours, message in refusals:
+            with self.subTest(message=message), self.assertRaisesRegex(the_list.ListError, re.escape(message)):
+                _ = wait(identity, shown, hours)
+        blocked = wait(follower.id, 0, 48)
+        self.assertEqual((blocked.state, blocked.start_delay_hours, blocked.schedule),
+                         (the_list.ItemState.BLOCKED, 48, the_list.NoSchedule.UNSET))
+        self.assertEqual(blocked.log[-1].what, the_list.FieldChange("Updated", {"start_delay_hours": 48}))
+        _ = the_list.update(MORTY.id, first.id, {"state": the_list.ItemState.DELIVERED}, source="morty")
+        started = the_list.load(MORTY.id, follower.id)
+        run = the_list.ScheduledRun(START + timedelta(hours=48), "Show nate the record.")
+        self.assertEqual((started.state, started.start_delay_hours, started.schedule, the_list.follow_scheduled(started)),
+                         (scheduled, 48, run, run))
+        self.assertEqual((started.log[-1].source, started.log[-1].what), (
+            the_list.FOLLOW_SOURCE, the_list.FieldChange("Updated", {"state": scheduled, "schedule": run})))
+        self.assertEqual(self.notices, [(RUNNER.id, f"Item {follower.number} can start: Review\n"
+                                         + f"The items before it are done: item {first.number} (First item). "
+                                         + "The item starts at Nov 18, 2026, 13:00 EST.")])
+        sooner = wait(follower.id, 48, 1)
+        self.assertEqual((sooner.state, sooner.schedule), (scheduled, replace(run, start=START + timedelta(hours=1))))
+        self.assertEqual(sooner.log[-1].what, the_list.FieldChange("Updated", {
+            "start_delay_hours": 1, "schedule": sooner.schedule}))
+        at_once = wait(follower.id, 1, 0)
+        self.assertEqual((at_once.state, at_once.schedule), (scheduled, replace(run, start=START)))
+        self.assertEqual(the_list.load(MORTY.id, follower.id), at_once)
+
+    def test_an_unlink_starts_the_clock_of_a_waiting_item_or_clears_its_wait(self) -> None:
+        done = self.add("Done item", changes={"state": the_list.ItemState.DELIVERED})
+        open_item = self.add("Open item", changes={"state": the_list.ItemState.WORKING})
+        after = the_list.ItemDependency
+        both = self.add("Waits for both", changes={
+            "state": the_list.ItemState.BLOCKED, "start_delay_hours": 24, "blocked_by": (
+                after(done.number, the_list.AFTER_CONDITION), after(open_item.number, the_list.AFTER_CONDITION))})
+        one = self.add("Waits for one", changes={
+            "state": the_list.ItemState.BLOCKED, "start_delay_hours": 24,
+            "blocked_by": (after(open_item.number, the_list.AFTER_CONDITION),)})
+
+        def unlink(identity: str) -> the_list.ListItem:
+            request = the_list.PageRequest(uuid4().hex, "unlink-item", json.dumps([open_item.number, [], "after"]))
+            return the_list.save_related_item_action(MORTY.id, identity, request)
+
+        clock = unlink(both.id)
+        run = the_list.ScheduledRun(START + timedelta(hours=24), "Waits for both")
+        self.assertEqual((clock.state, clock.schedule, the_list.follow_scheduled(clock)),
+                         (the_list.ItemState.SCHEDULED, run, run))
+        cleared = unlink(one.id)
+        self.assertEqual((cleared.state, cleared.start_delay_hours, cleared.schedule),
+                         (the_list.ItemState.WORKING, 0, the_list.NoSchedule.UNSET))
+        self.assertEqual(cleared.log[-1].what, the_list.FieldChange("Updated", {
+            "related_to": (), "blocked_by": (), "state": the_list.ItemState.WORKING, "start_delay_hours": 0}))
+
     def test_sequence_steps_put_the_items_before_one_item_in_its_step_before(self) -> None:
         def after(*numbers: int) -> the_list.ItemChanges:
             return {"blocked_by": tuple(the_list.ItemDependency(number, the_list.AFTER_CONDITION) for number in numbers)}
@@ -4849,6 +4915,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
             ("needs_me_sentence", "first\nsecond", "first\nsecond"),
             ("item_type", "Unknown", "Unknown"),
             ("work_group", "first\nsecond", "first\nsecond"),
+            ("start_delay_hours", -1, -1),
         )
         self.assertEqual({field for field, _, _ in cases}, set(the_list.LogFields.__annotations__))
         for field, native, stored in cases:

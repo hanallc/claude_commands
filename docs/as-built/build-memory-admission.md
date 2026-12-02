@@ -331,13 +331,15 @@ The feed adds the guest setup allowance and `query_timeout_seconds` to `started_
 Before the deadline, an unconfirmed row shows `starting`.
 At or after the deadline, it shows `not confirmed`.
 The Builds page shows both attempts in Running with the recorded job, unit, and caller.
-The Machine cell shows one bright Tux icon with a small Apple badge.
-The Apple badge has a white fill and a black outline in light and dark modes.
+The Machine cell shows one bright Apple icon with a small Tux badge.
 The cell shows the unconfirmed state next to the icon. A confirmed row shows the icon alone.
 The tooltip shows `Runs on` and `Targets`.
 The tooltip keeps label and title words intact. Long values wrap or clip in the value column.
 On a viewport 900 px or wider, a step tooltip with a Folder can grow to 36rem, so each label and the title use one line.
-A step tooltip with program memory charts is as wide as its longest text line, up to 36rem (List 1086).
+A step tooltip with a Folder or program memory charts is as wide as its longest line, up to 36rem (List 1086).
+The longest line is the larger of the title with its status and the widest label plus the widest value.
+The title spans the label and value columns, so a long title does not widen the label column.
+The title and each label stay on one line in this tooltip.
 The charts draw again at the measured width, so their text keeps its size. The caption and long lines wrap inside it.
 The Free label sets a floor for the chart label column, so a change to the waiting rows does not move the table columns.
 The tooltip has no `Program memory` line; `Past run` starts the chart group.
@@ -1873,6 +1875,7 @@ After a local step starts, the run keeps its natedev slot until the outer Verify
 The run keeps the slot between steps and during later Mac or AWS steps.
 Later local steps of the run reuse the slot.
 A child Verify uses a live ancestor Verify's slot for the same repository.
+A `doc` step takes the slot like each other step. In a step list, it uses its list's slot.
 The service verifies each process in that chain by PID, start time, and parent PID.
 A run that never receives a local grant takes no natedev slot.
 The exempt unit takes no natedev slot.
@@ -2886,7 +2889,7 @@ On 2026-11-23, Nate approved the machine icons proposal of bob (List item 260): 
 
 - `natedev` uses a drawing of the full Tux figure.
 - `mac` uses the Apple silhouette.
-- `mac-linux` uses Tux with a small Apple badge.
+- `mac-linux` uses the Apple silhouette with a small Tux badge (List 1038).
 - `aws` and `claude-aws` use the cloud with a small Tux badge.
 - `hana-aws` uses the cloud with a 🌸 badge.
 - `hana-gpu` uses the cloud with a ⚡ badge.
@@ -3099,11 +3102,11 @@ Without history, they use `program_first_peak_gib.gate` from `config/build_admis
 Matching progress profiles still determine the running need.
 
 The GPU trial preparation is a `build` row of its repository, such as `hana`.
-A step skips the natedev line only when its run goes to a different target (List 1142 part c).
-The preparation of a run that holds a live `hana-gpu` assignment sends that claim in `held_place`.
-On each pass, the service checks the claim against its saved assignment.
-The assignment must be current and consumed, and the step's own process must hold the claim.
-Only then does the waiter row get `held_place: "hana-gpu"`; the mark ends when the assignment closes.
+A step skips the natedev line only when its own process holds a live Hana GPU claim (List 1142 part c).
+The request carries no field for this; the service finds the claim by itself on each pass.
+It looks for a saved `ssh` assignment that is current and consumed, with a `HanaGpuNextestTransport` target.
+The assignment's holder must be the step's own process on this host.
+Only then does the waiter row get `gpu_claim: "hana-gpu"`; the mark ends when the assignment closes.
 Such a step skips head order, memory room, pressure, start spacing, the run limit, GPU slots and folder waits.
 It still waits during a `/build:hold` drain or a disk hold, and it holds back no row.
 When it starts, its need reduces the room for rows behind it.

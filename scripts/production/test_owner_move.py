@@ -111,7 +111,7 @@ class OwnerMoveTests(unittest.TestCase):
                        (working, "dwight", "Working"), (back, "show/example", "Queued"), (later, "show/example", "Working"),
                        dry_run={later.id: "Working"})
         kept_line = f"{later.id}: Working at the dry run, Delivered now: state kept\n"
-        self.assertEqual(owner_move.write(MORTY.id, self.folder, MEMBERS),
+        self.assertEqual(owner_move.write(MORTY.id, self.folder, MEMBERS, self.folder / "backup1.json"),
                          "6 rows read, 5 owners changed, 3 items queued, 1 states kept\n" + kept_line)
         saved = {item.id: the_list.load(MORTY.id, item.id) for item in (first, second, kept, working, back, later)}
         self.assertEqual({identity: (item.owner, item.state) for identity, item in saved.items()}, {
@@ -121,7 +121,7 @@ class OwnerMoveTests(unittest.TestCase):
         self.assertEqual(queue_order.read(OWNER.id), (first.id, second.id, back.id))
         # The write changes no producer field: morty changes each one on a producer's word.
         self.assertEqual({item.producer for item in saved.values()}, {first.producer})
-        self.assertEqual(owner_move.write(MORTY.id, self.folder, MEMBERS),
+        self.assertEqual(owner_move.write(MORTY.id, self.folder, MEMBERS, self.folder / "backup2.json"),
                          "6 rows read, 0 owners changed, 0 items queued, 1 states kept\n" + kept_line)
         self.assertEqual([len(the_list.load(MORTY.id, identity).log) for identity in saved],
                          [len(item.log) for item in saved.values()])
@@ -130,12 +130,38 @@ class OwnerMoveTests(unittest.TestCase):
         good, bad, working = self.add("Good"), self.add("Bad"), self.add("Working", state=the_list.ItemState.WORKING)
         self.corrected((good, "show/example", "Queued"), (bad, "nobody", "Queued"), (working, "show", "New"))
         with self.assertRaises(owner_move.OwnerMoveRefused) as refused:
-            _ = owner_move.write(MORTY.id, self.folder, MEMBERS)
+            _ = owner_move.write(MORTY.id, self.folder, MEMBERS, self.folder / "backup.json")
+        self.assertFalse((self.folder / "backup.json").exists())
         self.assertEqual(str(refused.exception).splitlines(), [
             "The write changed no record.",
             f"show.md: {bad.id}: nobody: no active unit or showrunner or producer has this name or staff id.",
             f"show.md: {working.id}: Working cannot become New in the move"])
         self.assertEqual(the_list.load(MORTY.id, good.id).owner, RUNNER.id)
+
+    def test_the_backup_puts_back_each_owner_state_and_queue(self) -> None:
+        earlier = self.add("Earlier in the queue", owner=OWNER.id)
+        _ = the_list.queue_item(MORTY.id, earlier.id, top=False, source="morty")
+        first = self.add("First")
+        working = the_list.update(MORTY.id, self.add("Working", state=the_list.ItemState.WORKING).id,
+                                  {"work_group": "tip-a"}, source="morty")
+        self.corrected((first, "show/example", "Queued"), (working, "show/example", "Queued"))
+        backup = self.folder / "backup.json"
+        _ = owner_move.write(MORTY.id, self.folder, MEMBERS, backup)
+        self.assertEqual(queue_order.read(OWNER.id), (earlier.id, first.id, working.id))
+        with self.assertRaises(owner_move.OwnerMoveRefused) as refused:
+            _ = owner_move.write(MORTY.id, self.folder, MEMBERS, backup)
+        self.assertEqual(str(refused.exception), f"The write changed no record.\n{backup} exists. Name a new backup file.")
+        # A state that changed after the write stays; only the owner of that row goes back.
+        _ = the_list.update(MORTY.id, first.id, {"state": the_list.ItemState.NEEDS_ME, "needs_me_sentence": "Say go."},
+                            source="morty")
+        self.assertEqual(owner_move.restore(backup),
+                         "2 rows read, 2 owners put back, 1 states put back, 2 queues put back, 1 states kept\n"
+                         + f"{first.id}: New at the backup, Needs me now: state kept\n")
+        restored = {item.id: the_list.load(MORTY.id, item.id) for item in (first, working)}
+        self.assertEqual({identity: (item.owner, item.state, item.work_group) for identity, item in restored.items()}, {
+            first.id: (RUNNER.id, the_list.ItemState.NEEDS_ME, ""),
+            working.id: (RUNNER.id, the_list.ItemState.WORKING, "tip-a")})
+        self.assertEqual((queue_order.read(OWNER.id), queue_order.read(RUNNER.id)), ((earlier.id,), ()))
 
 
 if __name__ == "__main__":

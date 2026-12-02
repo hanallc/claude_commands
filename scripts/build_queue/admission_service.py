@@ -3723,8 +3723,7 @@ class AdmissionServer:
             row, request = waiting.row, waiting.request
             owner = records.waiter_owner(row)
             if (owner not in inputs.waiter_orders or not isinstance(request, wire.AdmitRequest)
-                    or not isinstance(request.place, wire.LocalPlace) or "verify" not in row
-                    or request.profile.step == "doc"):
+                    or not isinstance(request.place, wire.LocalPlace) or "verify" not in row):
                 continue
             if limits.exempt_unit and (row.get("unit") == limits.exempt_unit or owner in inputs.run_limit_exempt_owners):
                 continue
@@ -3770,27 +3769,29 @@ class AdmissionServer:
             waiting.continuation_claim = claim
             claimed.add(owner)
 
-    def _holds_live_place(self, request: wire.AdmitRequest, place: placement.ProviderClaimReference) -> bool:
-        """Check that the step's own process holds this current, consumed claim on another target."""
-        saved = self.assignments.get(execution_identity.attempt_key(place.episode, place.attempt))
-        if saved is None or place.provider == "local":
-            return False
-        holder = saved.holder
-        return (saved.assignment.destination.target == place.target and saved.provider == place
-                and isinstance(saved.state, placement.CurrentAssignment)
-                and isinstance(saved.permission, placement.PermissionConsumed)
-                and isinstance(holder, placement.ClaimHolderIdentity) and holder.host == self.host
-                and (holder.pid, holder.start_time) == (request.owner.pid, request.owner.start_time))
+    def _gpu_claim_holders(self) -> dict[tuple[int, str], str]:
+        """Map each process on this host that holds a current, consumed Hana GPU claim to the claim's target."""
+        holders: dict[tuple[int, str], str] = {}
+        for saved in self.assignments.values():
+            holder = saved.holder
+            if (saved.assignment.destination.provider == "ssh" and isinstance(saved.state, placement.CurrentAssignment)
+                    and isinstance(saved.permission, placement.PermissionConsumed)
+                    and isinstance(holder, placement.ClaimHolderIdentity) and holder.host == self.host
+                    and isinstance(self._ssh_transport(saved), HanaGpuNextestTransport)):
+                holders[(holder.pid, holder.start_time)] = saved.assignment.destination.target
+        return holders
 
-    def _mark_held_places(self) -> None:
-        """Mark each step whose run holds a live place on another target; the mark ends with the place (List 1142)."""
+    def _mark_gpu_claims(self) -> None:
+        """Mark each step whose own process holds a live Hana GPU claim; the mark ends with the claim (List 1142)."""
+        holders = self._gpu_claim_holders() if self.waiters else {}
         for waiting in self.waiters.values():
             request = waiting.request
-            if (isinstance(request, wire.AdmitRequest) and isinstance(place := request.held_place, placement.ProviderClaimReference)
-                    and self._holds_live_place(request, place)):
-                waiting.row["held_place"] = place.target
+            target = (holders.get((request.owner.pid, request.owner.start_time))
+                      if isinstance(request, wire.AdmitRequest) else None)
+            if target is not None:
+                waiting.row["gpu_claim"] = target
             else:
-                _ = waiting.row.pop("held_place", None)
+                _ = waiting.row.pop("gpu_claim", None)
 
     def _held_owners(self) -> set[str]:
         return {records.waiter_owner(self.waiters[episode].row) for episode in self.local_holds if episode in self.waiters}
@@ -4669,7 +4670,7 @@ class AdmissionServer:
         self._prepare_placements(evidence_keys, remote_start_hold_seconds)
         self.local_holds = local_holds = self._local_hold_reasons()
         held_owners = self._held_owners()
-        self._mark_held_places()
+        self._mark_gpu_claims()
         captured = self._inputs(config, self.configuration.progress_profile_rank, self.configuration.peak_history_share_percent,
                                 self.configuration.progress_profile_sweep_seconds)
         inputs = replace(captured.local, verify_run_owners=self._verify_run_owners())

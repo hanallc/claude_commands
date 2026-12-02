@@ -452,7 +452,7 @@ class WorkerCapacityTests(StaffTestCase):
         atomic_file.write_text_atomic(self.run_dir / unit_runs.STATE_FILE, json.dumps({"owner_staff_id": self.parent.id}))
         _ = staff.set_run(self.parent.id, staff.OpenRun(self.run_dir))
         self.assertEqual(self.stop([self.open_worker(self.claude), worker_panes.ClosedWorker(self.codex)]), 0)
-        self.active.assert_called_once_with(self.codex.id, self.run_dir)
+        self.active.assert_called_once_with(self.codex.id, self.run_dir, record=mock.ANY, read=mock.ANY)
         self.stop_row.assert_not_called()
         self.cancel.assert_not_called()
         self.assertEqual(self.sent, [])
@@ -493,7 +493,8 @@ class WorkerCapacityTests(StaffTestCase):
             "pass": {self.codex.name: {"worker_id": self.codex.id, "instance_id": "older", "status": "active"}},
         }))
 
-        def active(_identity: staff.StaffId, run: Path) -> progress_history.ActiveDispatch | progress_history.NoActiveDispatch:
+        def active(_identity: staff.StaffId, run: Path, **_options: object
+                   ) -> progress_history.ActiveDispatch | progress_history.NoActiveDispatch:
             return (progress_history.ActiveDispatch("older", ("launcher",)) if run == older
                     else progress_history.NoActiveDispatch())
 

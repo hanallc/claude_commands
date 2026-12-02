@@ -291,7 +291,8 @@ esac
                                 env=verify_test_environment(), capture_output=True, text=True, check=True)
         for line in result.stdout.splitlines():
             parts = line.split()
-            if len(parts) != 3 or parts[2].startswith("Z"):
+            # A zombie shows Z, then X for a short time while its parent reaps it. Neither runs.
+            if len(parts) != 3 or parts[2][:1] in ("Z", "X"):
                 continue
             pid = int(parts[0])
             if int(parts[1]) == group or self.session_of(pid) == group:
