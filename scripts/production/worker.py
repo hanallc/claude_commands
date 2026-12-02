@@ -3938,7 +3938,7 @@ def _recorded_worker_dispatches(record: staff.StaffSnapshot, *,
             unit_runs.report_anomaly(f"anomaly: {error}")
             continue
         try:
-            owner = unit_runs.run_owner(state, record)
+            owner = unit_runs.recorded_run_owner(state, record)
         except staff.StaffUnreadable as error:
             unit_runs.report_anomaly(f"anomaly: {run}: {error}")
             continue
