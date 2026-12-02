@@ -1643,6 +1643,7 @@ class GateWorker:
         row: dict[str, object] = {}
         interruption_code = ''
         interruption_confirmed = False
+        result_ready = False
         result_seen_at: int | ledger.GateResultNotReceived = ledger.GATE_RESULT_NOT_RECEIVED
         try:
             step = self._cli_timing.step
@@ -1701,7 +1702,6 @@ class GateWorker:
             log_key = prefix + 'gate.log'
             boot_error_key = prefix + 'boot-error.json'
             result_key = prefix + 'result.json'
-            result_ready = False
             try:
                 launch = read(folder / 'launch.json')
                 arguments = ledger.mapping(launch['arguments'])
@@ -1829,12 +1829,12 @@ class GateWorker:
                                        'The instance expired without a final result')
                     record_lifetime_stop(request, 'box stopped without a final result')
                     raise ValueError('The instance expired without a final result')
+                result_ready = True
                 factor = launch.get('gate_time_limit_factor')
                 if (limit > 0 and request.get('task') != 'paired' and row.get('history_limit_stopped') is True
                         and isinstance(factor, float) and factor > 0):
                     work = f"{ledger.text(request, 'mode')} {ledger.text(request, 'commit')[:12]}"
                     limit_stops.record(limit_stops.ConfigLimit('gate', 'gate_time_limit_factor'), factor, work)
-                result_ready = True
             finally:
                 with cancellation.defer_cleanup_signals():
                     try:
@@ -1854,6 +1854,8 @@ class GateWorker:
                 with suppress(ledger.GateCleanupInProgress):
                     self.book.resolve_gate(attempt, ledger.GateAbsent(int(self.clock())))
             if row and request.get('task') != 'paired' and not gate_box.decode_run(row['gate']).passed:
+                if result_ready:
+                    return {'status': 'complete', 'instance': ledger.text(launch, 'instance'), 'result_file': RESULT_FILE}
                 return {'status': 'complete', 'result_file': RESULT_FILE}
             if interruption_confirmed:
                 return {'status': 'interrupted', 'reason': str(error), 'interruption_code': interruption_code}

@@ -1227,7 +1227,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         confirmed_charge = Decimal(0)
         for attempt in ('time-limit', 'spot-deadline', 'list-timeout', 'spot-list-timeout',
                         'spot-during-list', 'spot-boot-log-timeout', 'ec2-recovered',
-                        'time-limit-confirmed-later', 'time-limit-unconfirmed'):
+                        'time-limit-confirmed-later', 'time-limit-unconfirmed', 'time-limit-stop-record-failed'):
             with self.subTest(attempt=attempt):
                 folder = self.root / attempt
                 folder.mkdir()
@@ -1237,7 +1237,8 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                 fake = FakeGateAws()
                 fake.has_result = False
                 confirm_later = attempt == 'time-limit-confirmed-later'
-                reconcile_later = attempt == 'time-limit-unconfirmed'
+                record_fails = attempt == 'time-limit-stop-record-failed'
+                reconcile_later = attempt == 'time-limit-unconfirmed' or record_fails
                 fake.confirm_termination = not (confirm_later or reconcile_later)
                 fake.log = log
                 stopped = attempt in ('spot-deadline', 'spot-list-timeout', 'spot-boot-log-timeout')
@@ -1287,7 +1288,8 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                     self.book, self.settings, folder / 'reservation.cgroup', clock=lambda: self.now, pause=advance_to_deadline)
                 with (mock.patch.object(time, 'monotonic', side_effect=lambda: self.now),
                       mock.patch.object(cloud_gate, 'start_reconcile_service') as reconcile,
-                      mock.patch.object(limit_stops, 'record', wraps=limit_stops.record) as stop,
+                      mock.patch.object(limit_stops, 'record', wraps=limit_stops.record,
+                                        side_effect=ValueError('I/O operation on closed file') if record_fails else None) as stop,
                       redirect_stdout(StringIO()) as output):
                     self.assertEqual(cloud_gate.execute_gate_worker(folder, lambda: worker), 0)
                 outcome = cloud_gate.read(folder / 'outcome.json')
