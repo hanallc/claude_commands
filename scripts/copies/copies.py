@@ -1900,8 +1900,8 @@ def remove_trees(owner: str, repo: RepositoryScope = ALL_REPOSITORIES, *,
         raise failure_type("\n".join(failures))
 
 
-def caller_copy_names() -> frozenset[str]:
-    """Read the names that numbered copy leases record for the caller: its unit and its showrunner."""
+def caller_copy_owner() -> str:
+    """Read the staff name of the caller's unit, or of the showrunner that the caller is."""
     from scripts.production import staff
 
     try:
@@ -1911,8 +1911,7 @@ def caller_copy_names() -> frozenset[str]:
     member = rows.owner_of(staff.caller_identity())
     if member is None:
         raise CopyError("calling session has no staff row or unit owner")
-    parent = rows.parent_of(member)
-    return frozenset({member.name} if parent is None else {member.name, parent.name})
+    return member.name
 
 
 def remove_numbered_copy(path: Path) -> None:
@@ -1921,8 +1920,8 @@ def remove_numbered_copy(path: Path) -> None:
         fields = build_folders.folder_lease_fields(path)
     except (OSError, ValueError) as error:
         raise CopyError(f"{path}: cannot read the copy lease: {error}") from error
-    names = caller_copy_names()
-    if fields.get("unit") not in names and fields.get("showrunner") not in names:
+    owner = caller_copy_owner()
+    if owner not in (fields.get("unit"), fields.get("showrunner")):
         raise CopyError(f"{path}: the copy belongs to unit {fields.get('unit')!r}, not to the caller")
     try:
         removed = build_copies.remove_numbered_copy(path)

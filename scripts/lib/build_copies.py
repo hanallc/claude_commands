@@ -511,7 +511,7 @@ def remove_numbered_copy(path: Path) -> str:
     if not os.path.lexists(path):
         if build_folders.remove_copy_pair(path):
             return "lock and lease pair of a removed copy"
-        raise BuildFolderInUse(f"{path}: the copy folder is gone, but its lock is held")
+        raise BuildFolderInUse(f"{path}: the copy folder is gone, but its lock is held or its removal is pending")
     with claim_unused_build_folder(path):
         copy = _copy_source(path)
         if not build_folders.remove_build_folder(path, wait=False):

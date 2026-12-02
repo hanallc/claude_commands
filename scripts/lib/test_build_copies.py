@@ -305,11 +305,12 @@ class BuildCopiesTests(unittest.TestCase):
     def test_copies_remove_copy_refuses_another_units_copy(self) -> None:
         with self.take_queue_copy() as copy:
             path = copy.path
-        with mock.patch.object(copies, "caller_copy_names", return_value=frozenset({"other", "other-showrunner"})):
-            with self.assertRaisesRegex(copies.CopyError, "belongs to unit 'queue'"):
-                copies.remove_numbered_copy(path)
+        for sibling in ("other", "resources"):
+            with self.subTest(caller=sibling), mock.patch.object(copies, "caller_copy_owner", return_value=sibling):
+                with self.assertRaisesRegex(copies.CopyError, "belongs to unit 'queue'"):
+                    copies.remove_numbered_copy(path)
         self.assertTrue(path.is_dir())
-        with (mock.patch.object(copies, "caller_copy_names", return_value=frozenset({"builds"})),
+        with (mock.patch.object(copies, "caller_copy_owner", return_value="builds"),
               redirect_stdout(io.StringIO()) as printed):
             copies.remove_numbered_copy(path)
         self.assertEqual(printed.getvalue(), f"removed {path}: numbered copy\n")
