@@ -667,6 +667,17 @@ def code_failures(draft: Draft) -> list[RuleFailure]:
 
 type ConsoleQuoteScope = Literal["draft"] | int
 
+# A reviewer can cite lines from several parts in one quote, joined by "; " or a line break.
+_QUOTE_JOIN = re.compile(r"; |\n")
+
+
+def quote_pieces(quote: str, text: str) -> tuple[str, ...]:
+    """Give the pieces of a quote that are each in the text, or no pieces when one is absent."""
+    if quote and quote in text:
+        return (quote,)
+    pieces = tuple(_QUOTE_JOIN.split(quote))
+    return pieces if len(pieces) > 1 and all(piece.strip() and piece in text for piece in pieces) else ()
+
 
 class UnmatchedConsoleQuote(ValueError):
     """A Console review cites text absent from the checked scope."""
@@ -691,7 +702,7 @@ def supported_failures(value: object, draft: Draft, *, reply: bool = False,
         rule, quote = _text(record, "rule"), _text(record, "quote")
         if console and not rule.strip():
             raise ValueError("A failed rule needs a name.")
-        matched = bool(quote) and any(quote in text for text in original)
+        matched = any(quote_pieces(quote, text) for text in original)
         if console and not matched:
             raise UnmatchedConsoleQuote(rule, quote, scope)
         if rule in CODE_RULES:
@@ -953,7 +964,7 @@ def console_questions(value: object, body: str, scope: ConsoleQuoteScope = "draf
         text, quote = _text(record, "text"), _text(record, "quote")
         if record.keys() != {"text", "quote"} or not text.strip() or not quote.strip():
             raise ValueError("A Console question needs text and a quote.")
-        if quote not in body:
+        if not quote_pieces(quote, body):
             raise UnmatchedConsoleQuote("question", quote, scope)
         questions.append(ConsoleReviewQuestion(text, quote))
     return tuple(questions)
@@ -1066,11 +1077,12 @@ def line_occurrences(lines: Sequence[str]) -> Generator[tuple[str, int]]:
 
 def quoted_lines(body: str, lines: Sequence[ConsoleDraftLine], quote: str) -> set[int]:
     overlap: set[int] = set()
-    start = body.find(quote)
-    while start >= 0:
-        end = start + len(quote)
-        overlap.update(index for index, line in enumerate(lines) if line.start < end and start < line.end)
-        start = body.find(quote, start + 1)
+    for piece in quote_pieces(quote, body):
+        start = body.find(piece)
+        while start >= 0:
+            end = start + len(piece)
+            overlap.update(index for index, line in enumerate(lines) if line.start < end and start < line.end)
+            start = body.find(piece, start + 1)
     return overlap
 
 
@@ -1274,7 +1286,8 @@ def review_console(draft: Draft, context: QuestionReview, system_prompt: str, pa
             if held_draft_questions:
                 record["draft_question_parts"] = sorted(
                     fingerprints[number] for number, part in pending.items()
-                    if any(item.quote in part["text"] for item in held_draft_questions))
+                    if any(piece in part["text"] for item in held_draft_questions
+                           for piece in quote_pieces(item.quote, draft.body)))
             if question and isinstance(combined, Approved):
                 record["approved_draft"] = draft_fingerprint
             write_text_atomic(path, json.dumps(record) + "\n", new_file_mode=0o600)
