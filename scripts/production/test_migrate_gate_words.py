@@ -1,16 +1,17 @@
 """Check the one-time migration against an isolated copy of the stores."""
 from __future__ import annotations
 
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import dataclass
 from datetime import UTC, datetime
 import fcntl
 from io import StringIO
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
-from typing import cast
+from typing import BinaryIO, cast
 import unittest
 from unittest import mock
 
@@ -18,7 +19,7 @@ from scripts.aws_target import cloud_gate, ledger, run_cost
 from scripts.buildlog import record, store
 from scripts.build_queue.admission_jobs import GATE_JOB_NOT_RECORDED
 from scripts.build_queue.progress_profile import profile_key
-from scripts.lib import file_lock
+from scripts.lib import build_folders, file_lock
 from scripts.lib.testing_folders import test_run_folder
 from scripts.production import migrate_gate_words as migration
 
@@ -232,6 +233,65 @@ class MigrateGateWordsTests(unittest.TestCase):
                 self.assertNotIn(current, output)
                 self.assertEqual(old_record.read_text(), "old profile")
                 self.assertEqual(new_record.read_text(), "current profile")
+
+    def test_dry_run_skips_locked_peak_history_and_continues(self) -> None:
+        case = StateCopy(self.enterContext(test_run_folder()).resolve())
+        old_step = migration.OLD_AFFECTED
+        key = ("fixture", "fixture-repo", old_step, "", "full", "", ["module"], 2)
+        profile = case.save(case.admission / "progress_profiles" / profile_key(key) / "run.json", "profile")
+        row = json.dumps({"repo": "fixture-repo", "step": old_step, "filters": ["module"], "test_threads": 2}) + "\n"
+        peaks = case.save(case.admission / migration.PEAK_JOURNAL, row)
+        times = case.save(case.admission / "queue_times.jsonl", row)
+        month = case.save(case.buildlog / "fixture" / "2026-01.jsonl", row)
+        errors = StringIO()
+        flock = fcntl.flock
+
+        def require_nonblocking(fd: int | BinaryIO, operation: int) -> None:
+            self.assertTrue(operation & fcntl.LOCK_NB)
+            flock(fd, operation)
+
+        with peaks.open("rb") as writer:
+            flock(writer, fcntl.LOCK_EX)
+            with mock.patch.object(fcntl, "flock", side_effect=require_nonblocking), redirect_stderr(errors):
+                output = self.run_migration(case, "--dry-run")
+        self.assertIn(f"A writer holds {peaks}.", errors.getvalue())
+        self.assertIn("Admission progress profiles: would rewrite 0 records", output)
+        self.assertIn("Admission journals: would rewrite 1 records", output)
+        self.assertIn("Buildlog call and step history: would rewrite 1 records", output)
+        for path in (peaks, times, month):
+            self.assertEqual(path.read_text(), row)
+        self.assertEqual(profile.read_text(), "profile")
+
+        output = self.run_migration(case, "--dry-run")
+        self.assertIn("Admission progress profiles: would rewrite 1 records", output)
+        self.assertIn("Admission journals: would rewrite 2 records", output)
+        with mock.patch.object(fcntl, "flock", wraps=flock) as locks:
+            output = self.run_migration(case)
+        locks.assert_any_call(mock.ANY, fcntl.LOCK_SH)
+        self.assertIn("Admission progress profiles: rewrote 1 records", output)
+
+    def test_live_scan_finds_gate_test_runs_under_each_temporary_root(self) -> None:
+        case = StateCopy(self.enterContext(test_run_folder()).resolve())
+        system_tmp = case.root / "system-tmp"
+        configured = case.root / "configured"
+        environment = {name: str(case.root / name) for name in ("TMPDIR", "TEMP", "TMP")}
+        temporary = (system_tmp, configured, *(Path(value) for value in environment.values()))
+        suites = [parent / "gate-test-runs" / "nested" / "mg-case" for parent in temporary]
+        for suite in suites:
+            _ = case.save(suite / migration.OLD_FIXTURE_FOLDER / "result", "retained")
+
+        def fixture_path(value: str) -> Path:
+            return system_tmp if value == "/tmp" else Path(value)
+
+        with (mock.patch.object(migration, "LIVE_ROOT", case.root),
+              mock.patch.object(migration, "Path", new=fixture_path),
+              mock.patch.object(build_folders, "configured_" + "gate_root", return_value=configured),
+              mock.patch.object(build_folders, "build_root", return_value=case.root / "build"),
+              mock.patch.dict(os.environ, environment, clear=True)):
+            self.assertEqual(migration.migrate_gate_folders(case.root, (), dry_run=False), len(suites))
+        for suite in suites:
+            self.assertFalse((suite / migration.OLD_FIXTURE_FOLDER).exists())
+            self.assertEqual((suite / "gate-tests" / "result").read_text(), "retained")
 
     def test_finds_nested_gate_fixtures_only_in_retained_suite_folders(self) -> None:
         case = StateCopy(self.enterContext(test_run_folder()).resolve())

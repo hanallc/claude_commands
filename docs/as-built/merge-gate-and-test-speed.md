@@ -1681,16 +1681,18 @@ The AWS prices page reads the `runs` URL parameter and uses its default scope fo
 
 1. Block new builds and gates on natedev and the Mac.
 2. Let active builds, AWS workers, and buildlog writers finish.
-3. Pause `buildlog sync` on both hosts. Let active transfers finish.
-4. On natedev, stop `build-admission.socket` and `build-admission.service`.
-5. Stop the natedev user units `aws-target.service`, `buildlog.timer`, and `buildlog.service`.
-6. Run `./scripts/lib/py -m scripts.production.migrate_gate_words ~/.local/state` from the new checkout on each host.
-7. Run `buildlog reindex` on each host whose history changed.
-8. Install the new readers and writers on both hosts.
-9. Resume `buildlog sync` on both hosts, restart the units, and release the build hold.
+3. Keep all buildlog writers idle until migration ends, including manual commands such as `buildlog backfill-verify`.
+4. Pause `buildlog sync` on both hosts. Let active transfers finish.
+5. On natedev, stop `build-admission.socket` and `build-admission.service`.
+6. Stop the natedev user units `aws-target.service`, `buildlog.timer`, and `buildlog.service`.
+7. Run `./scripts/lib/py -m scripts.production.migrate_gate_words ~/.local/state` from the new checkout on each host.
+8. Run `buildlog reindex` on each host whose history changed.
+9. Install the new readers and writers on both hosts.
+10. Resume `buildlog sync` on both hosts, restart the units, and release the build hold.
 
-Drain the buildlog writers for this deploy because the installed writers still use the old append code.
+The installed buildlog writers still use the old append code.
 Use `--dry-run` to preview any root, including a state copy.
+If a writer holds `anon_peaks.jsonl`, the preview reports the lock and skips that file.
 Name any custom gate fixture parents with `--gate-parent PATH`.
 
 The migration gets affected-test profile keys from saved reservations or peak history.

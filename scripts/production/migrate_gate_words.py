@@ -42,7 +42,8 @@ AWS_LAUNCH_LOG = "cloud-gate-launches.jsonl"
 AWS_COST_LEDGER = "cost-ledger.json"
 ADMISSION_SNAPSHOTS = ("state.json", "view.json", "queue.json", "queue_priority.json")
 ADMISSION_SIDECARS = ("*.reservation", "*.waiting", "*.token-wait")
-ADMISSION_JOURNALS = ("anon_peaks.jsonl", "queue_times.jsonl", "mac_grants.jsonl")
+PEAK_JOURNAL = "anon_peaks.jsonl"
+ADMISSION_JOURNALS = (PEAK_JOURNAL, "queue_times.jsonl", "mac_grants.jsonl")
 
 
 def require_stopped(*units: str, user: bool = False) -> None:
@@ -81,8 +82,12 @@ def locked_log(path: Path, *, dry_run: bool) -> Generator[BinaryIO | None]:
         try:
             fcntl.flock(source, (fcntl.LOCK_SH if dry_run else fcntl.LOCK_EX) | fcntl.LOCK_NB)
         except BlockingIOError as error:
-            raise ValueError(f"A writer holds {path}. Stop the writer before migration.") from error
-        yield source
+            if not dry_run or path.name != PEAK_JOURNAL:
+                raise ValueError(f"A writer holds {path}. Stop the writer before migration.") from error
+            print(f"A writer holds {path}. The dry run skips its journal count.", file=sys.stderr)
+            yield None
+        else:
+            yield source
 
 
 @contextmanager
@@ -311,7 +316,7 @@ def profile_parts(row: dict[str, object], host: str) -> tuple[object, ...] | Non
             sorted(step_estimator.history_arguments(row.get("filters"))), width if type(width) is int else "unknown")
 
 
-def profile_source_rows(admission: Path) -> Iterator[dict[str, object]]:
+def profile_source_rows(admission: Path, *, dry_run: bool) -> Iterator[dict[str, object]]:
     for source in (admission / "state.json", *sorted(admission.glob("*.reservation"))):
         check_path(source)
         try:
@@ -331,18 +336,23 @@ def profile_source_rows(admission: Path) -> Iterator[dict[str, object]]:
                     yield cast(dict[str, object], value)
         else:
             yield row
-    peaks = admission / "anon_peaks.jsonl"
+    peaks = admission / PEAK_JOURNAL
     check_path(peaks)
-    yield from store.streamed_rows(peaks)
+    try:
+        yield from store.streamed_rows(peaks, blocking=not dry_run)
+    except BlockingIOError:
+        if not dry_run:
+            raise
+        print(f"A writer holds {peaks}. The dry run skips peak history for the profile count.", file=sys.stderr)
 
 
 def profile_directories(admission: Path, host: str,
-                        saved_keys: Sequence[tuple[object, ...]]) -> tuple[dict[str, str], set[str]]:
+                        saved_keys: Sequence[tuple[object, ...]], *, dry_run: bool) -> tuple[dict[str, str], set[str]]:
     """Find renamed and current hashes from the recorded keys."""
     key = progress_profile.profile_key
     pairs = {key((host, OLD_GATE, shape)): key((host, WORDS[OLD_GATE], shape)) for shape in ("tests", "types")}
     current: set[str] = set()
-    for row in profile_source_rows(admission):
+    for row in profile_source_rows(admission, dry_run=dry_run):
         parts = profile_parts(row, host)
         if parts is None:
             continue
@@ -385,7 +395,7 @@ def migrate_profiles(admission: Path, host: str, saved_keys: Sequence[tuple[obje
     if not folder.is_dir():
         return 0, []
     count = 0
-    pairs, current = profile_directories(admission, host, saved_keys)
+    pairs, current = profile_directories(admission, host, saved_keys, dry_run=dry_run)
     for old, new in pairs.items():
         source, destination = folder / old, folder / new
         check_path(source)
@@ -425,7 +435,9 @@ def retained_gate_folders(root: Path, parents: Sequence[Path]) -> set[Path]:
     suite_prefixes = ("mg-", "g-", "t-", f"{OLD_GATE}-", f"{OLD_AFFECTED}-", "gate-", "test-affected-")
     for parent in candidates:
         if parent.is_dir() and parent.resolve() == parent:
-            trees.update(path for path in parent.iterdir() if path.name.startswith(suite_prefixes)
+            trees.add(parent / build_folders.GATE_TEST_RUNS_NAME)
+            trees.update(path for path in parent.iterdir() if path.name != build_folders.GATE_TEST_RUNS_NAME
+                         and path.name.startswith(suite_prefixes)
                          and path.is_dir() and not path.is_symlink())
     folders: set[Path] = set()
     for tree in trees:
