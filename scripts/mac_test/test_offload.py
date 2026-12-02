@@ -302,6 +302,26 @@ def fixture_ssh_process(stdout: bytes, stderr: bytes, status: int) -> Generator[
 
 
 class RunnerCompletionTests(unittest.TestCase):
+    def test_capture_stops_the_child_when_sigint_arrives_before_registration(self) -> None:
+        controller = offload.ProcessController()
+        command = [sys.executable, "-c", "import signal; signal.pause()"]
+        with START_SUBPROCESS(command, start_new_session=True) as child:
+            def interrupt_launch(*_args: object, **_options: object) -> subprocess.Popen[bytes]:
+                self.assertIs(controller.active, offload.IDLE_PROCESS)
+                signal.raise_signal(signal.SIGINT)
+                return child
+
+            try:
+                with (mock.patch.object(subprocess, "Popen", side_effect=interrupt_launch),
+                      offload.interrupt_handlers(controller), controller.own_captures()):
+                    with self.assertRaises(offload.OffloadInterrupted) as stopped:
+                        _ = controller.capture(command)
+                self.assertEqual(stopped.exception.signal_number, signal.SIGINT)
+                self.assertEqual(child.returncode, -signal.SIGKILL)
+                self.assertIs(controller.active, offload.IDLE_PROCESS)
+            finally:
+                child.kill()
+
     def test_missing_stdout_preserves_the_published_result(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

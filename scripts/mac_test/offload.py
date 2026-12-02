@@ -28,7 +28,7 @@ import signal
 import subprocess
 import sys
 import tempfile
-from threading import Event, Lock
+from threading import Event, Lock, current_thread, main_thread
 import time
 import traceback
 import uuid
@@ -53,7 +53,7 @@ else:
             return cast(object, getattr(import_module("scripts.build_queue.placement"), name))
 
     placement = _DeferredPlacement()
-from scripts.lib import process_group
+from scripts.lib import cancellation, process_group
 from scripts.lib import process_start as process_identity
 from scripts.mac_test.abandoned_sessions import removal_script
 from scripts.mac_test import fix_return
@@ -1436,6 +1436,40 @@ def run_probe_ssh(arguments: Sequence[str], timeout: float, environment: Mapping
     return subprocess.CompletedProcess(arguments, reply.status, reply.stdout, reply.stderr)
 
 
+@contextmanager
+def defer_capture_interrupts(owner: ProcessController) -> Generator[None]:
+    """Delay signal handlers until launch registers the child."""
+    if current_thread() is not main_thread():
+        yield
+        return
+
+    handlers = {number: handler for number in cancellation.CANCELLATION_SIGNALS
+                if (handler := signal.getsignal(number)) not in (None, signal.SIG_IGN)}
+    pending: list[tuple[signal.Signals, FrameType | None]] = []
+
+    def defer(number: int, frame: FrameType | None) -> None:
+        pending.append((signal.Signals(number), frame))
+
+    try:
+        for number in handlers:
+            _ = signal.signal(number, defer)
+        yield
+    finally:
+        for number, handler in handlers.items():
+            _ = signal.signal(number, handler)
+        for number, frame in pending:
+            handler = handlers[number]
+            if callable(handler):
+                try:
+                    handler(number, frame)
+                except BaseException:
+                    owner.stop()
+                    raise
+            else:
+                owner.stop()
+                signal.raise_signal(number)
+
+
 class ProcessController:
     """Starts one child at a time and exposes it to signal cleanup."""
 
@@ -1622,22 +1656,25 @@ class ProcessController:
         background = _CAPTURE_OWNER.get()
         owner = background if background is not None else self
         group = background is not None or isinstance(deadline, ClaimReleaseDeadline)
-        with owner._capture_lock, owner._launch_gate.starting() if owner._launch_gate is not None else nullcontext():
-            if owner._capture_closed:
-                raise CaptureStopped
-            try:
-                process = subprocess.Popen(
-                    arguments,
-                    stdin=stdin,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    start_new_session=group,
-                    env=environment,
-                )
-            except OSError:
-                return COMMAND_COULD_NOT_START
-            active = RunningProcessGroup(process) if group else RunningProcess(process)
-            owner.active = active
+        # Release the launch locks before the deferred handlers run.
+        with ExitStack() as launch:
+            with owner._capture_lock, owner._launch_gate.starting() if owner._launch_gate is not None else nullcontext():
+                if owner._capture_closed:
+                    raise CaptureStopped
+                launch.enter_context(defer_capture_interrupts(owner))
+                try:
+                    process = subprocess.Popen(
+                        arguments,
+                        stdin=stdin,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        start_new_session=group,
+                        env=environment,
+                    )
+                except OSError:
+                    return COMMAND_COULD_NOT_START
+                active = RunningProcessGroup(process) if group else RunningProcess(process)
+                owner.active = active
         try:
             try:
                 timeout = (deadline.remaining() if isinstance(deadline, ClaimReleaseDeadline)
