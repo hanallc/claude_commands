@@ -22,10 +22,11 @@ import unittest
 from unittest import mock
 
 from scripts.copies import copies
-from scripts.lib import build_copies, build_folder_lock, build_folders, conf, copy_record, file_lock, git_files, git_rescue, scratch, session_folder
+from scripts.lib import build_copies, build_folder_lock, build_folders, conf, copy_record, file_lock, finished_output, git_files, git_rescue, scratch, session_folder
 from scripts.lib.build_copies_test_support import fixed_registration_snapshot, private_copy_config
 from scripts.lib.descendants import adopt_descendants
 from scripts.lib.git_test_support import commit_repository
+from scripts.lint import sweep
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.lib.process_group import send_process_group
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -429,6 +430,40 @@ class BuildCopiesTests(unittest.TestCase):
             with self.assertRaises(build_copies.BuildFolderInUse):
                 _ = build_copies.remove_numbered_copy(copy.path)
             self.assertTrue(copy.path.is_dir())
+
+    def test_sweep_notices_distinguish_copy_guard_refusals_from_a_held_lease(self) -> None:
+        cases = (
+            ("protected mount", "may_remove_folder_tree", "the folder or a mount is protected"),
+            ("guarded removal", "remove_build_folder", "the guarded removal kept the copy"),
+            ("held lease", None, "a lease lock is active"),
+        )
+        for number, (case, check, reason) in enumerate(cases, 1):
+            with (self.subTest(case=case), mock.patch.dict(os.environ, {"HOME": str(self.root)}),
+                  ExitStack() as stack):
+                with build_copies.take_copy(self.source, self.base, showrunner="builds", unit="queue",
+                                            work="sweep", purpose="test",
+                                            selection=build_copies.ExactCopyRequest(number)) as copy:
+                    path = copy.path
+                cutoff = (path / build_folders.COPY_USE_STAMP).stat().st_mtime + 1
+                if check is not None:
+                    _ = stack.enter_context(mock.patch.object(build_folders, check, return_value=False))
+                else:
+                    _ = stack.enter_context(build_folders.folder_removal_lease(path))
+                send = stack.enter_context(mock.patch.object(sweep, "send_sweep_keep"))
+                for expected in (0, int(check is not None)):
+                    notices = sweep.SweepNotices(observed={path})
+                    with redirect_stdout(io.StringIO()) as printed:
+                        self.assertEqual(finished_output.remove_finished_numbered_copy(
+                            finished_output.FinishedNumberedCopy(path), cutoff=cutoff,
+                            on_failure=notices.record_failure), 1)
+                    self.assertIn(reason, printed.getvalue())
+                    notices.publish()
+                    self.assertEqual(send.call_count, expected)
+                if check is not None:
+                    assert send.call_args is not None
+                    self.assertEqual(send.call_args.args[0], path)
+                    self.assertEqual(send.call_args.args[2], f"{path}: {reason}")
+                self.assertTrue(path.is_dir())
 
     def test_copies_remove_copy_refuses_another_units_copy(self) -> None:
         with self.take_queue_copy() as copy:

@@ -1137,9 +1137,12 @@ def remove_finished_numbered_copy(row: FinishedNumberedCopy, *, cutoff: float,
         print(f"kept {path!r}: {error}")
         return 0
     except (build_copies.BuildFolderInUse, OSError, subprocess.SubprocessError) as error:
-        print(f"kept {path!r}: {removal_guard.single_line(error)}")
-        if not isinstance(error, build_copies.BuildFolderInUse):
-            on_failure(row.path, SweepFailure(SweepFailureKind.INCOMPLETE_REMOVAL, removal_guard.single_line(error)))
+        detail = removal_guard.single_line(error)
+        print(f"kept {path!r}: {detail}")
+        if isinstance(error, build_copies.BuildFolderGuardRefusal):
+            on_failure(row.path, SweepFailure(SweepFailureKind.GUARD_REFUSAL, detail))
+        elif not isinstance(error, build_copies.BuildFolderInUse):
+            on_failure(row.path, SweepFailure(SweepFailureKind.INCOMPLETE_REMOVAL, detail))
         return 1
     print(f"removed numbered copy {path!r}")
     return status if record_sweep_removal(path, "copy release", size, "whole", time.time()) else 1

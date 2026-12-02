@@ -375,6 +375,10 @@ class BuildFolderInUse(RuntimeError):
     """The folder is busy or the claim cannot verify that it is free."""
 
 
+class BuildFolderGuardRefusal(BuildFolderInUse):
+    """A removal guard kept the folder or a protected mount."""
+
+
 class CopyNoLongerExpired(BuildFolderInUse):
     """The copy no longer meets the expiry cutoff."""
 
@@ -505,7 +509,7 @@ def _check_unused_folder(path: Path, root: Path, *, numbered: bool, snapshot: Bo
         copy = _copy_source(path) if numbered else None
         roots = (path, copy.git_directory) if copy is not None else (path,)
         if not build_folders.may_remove_build_path(path) or not build_folders.may_remove_folder_tree(*roots):
-            raise BuildFolderInUse(f"{path}: the folder or a mount is protected")
+            raise BuildFolderGuardRefusal(f"{path}: the folder or a mount is protected")
         inspect = _busy_mark_check(path, copy, probes)
         rules = build_folders.FixedFolderRemovalRules.read()
         child = build_folders.hold_child_leases(path, probes, rules=rules, wait=False, check_owners=True,
@@ -692,7 +696,7 @@ def remove_numbered_copy(path: Path, *, unused_before: float | Literal["any age"
             raise CopyNoLongerExpired("the numbered copy no longer meets the expiry cutoff")
         copy = _copy_source(path)
         if not build_folders.remove_build_folder(path, wait=False):
-            raise BuildFolderInUse(f"{path}: the guarded removal kept the copy")
+            raise BuildFolderGuardRefusal(f"{path}: the guarded removal kept the copy")
     try:
         _ = _git(copy.source, "worktree", "prune")
     except OSError as error:

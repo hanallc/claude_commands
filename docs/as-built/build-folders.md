@@ -354,6 +354,7 @@ With `removal.mode=report`, the sweep publishes the list and keeps every folder.
 The sweep sends bob one keyed notice per folder that needs a person. It sends notices in report mode too.
 A finished worktree with changes or a retiring worktree with unpublished commits needs a person.
 A guard refusal or an incomplete removal needs a person when the next sweep finds the same failure for the folder.
+The sweep counts a protected mount as a guard refusal. It also counts a guarded removal that keeps a numbered copy.
 The sweep records those failures in `~/.local/state/removal-lists/sweep-keeps`.
 Unit homes, unstarted worktrees, active use, and work that awaits publication stay without a notice.
 Dry-run prints the assessment without publishing a list or sending a notice.
