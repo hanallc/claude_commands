@@ -2126,8 +2126,14 @@ def write_shell_grant(path: Path, grant: wire.Admitted | wire.LaunchAdmitted, el
     _ = path.write_text("".join(f"{key}={shlex.quote(value)}\n" for key, value in values.items()))
 
 
+# The Queue service down row on the Alerts page (scripts/alerts/registry.py).
+DOWN_ALERT = 15
+
+
 def down_alert() -> int:
+    """Tell builds, then the phone, that the queue service does not answer. A switched-off alert sends nothing."""
     from scripts.accounts import outage_alerts
+    from scripts.alerts import switch
     from scripts.build_queue import admission_records as records
     from scripts.message import send_budget, send_result
     from scripts.message.session_send import session_send_argv
@@ -2141,6 +2147,8 @@ def down_alert() -> int:
             if CLOCK.monotonic() - started >= configuration.silence_seconds:
                 break
             CLOCK.sleep(configuration.reconnect_seconds)
+    if not switch.allowed(DOWN_ALERT):
+        return 0
     settings = conf.read("lint")
     claimed = outage_alerts.claim("build-admission")
     if not isinstance(claimed, outage_alerts.AlertClaim):

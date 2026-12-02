@@ -612,6 +612,8 @@ Both stops use the unit name `codex-worker-stop`, so only one stop runs at a tim
 A repeat stop sends a report to a director or to the fault reader only when the text changed in this flag episode.
 A repeat stop whose faults did not change exits 0, so systemd records no failed unit each pass.
 `worker-stop-reports.json` beside the quota state holds a digest of each sent report.
+A stopped worker whose pass waits only for its DONE line, with no live detached run, loses its pane.
+A dead process sends no DONE. The pass and its result records stay.
 At weekly zero with credits off, the quota pass first checks if it can move the workers to an account with room.
 The quota pass checks every Codex account at weekly zero with credits off.
 The quota pass holds the workers move run lock through each stop.

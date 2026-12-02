@@ -47,7 +47,7 @@ from scripts.lib.file_lock import exclusive
 from scripts.lib.process_group import run_process_group
 from scripts.lib.user_zone import user_zone
 from scripts.production import change_routing, change_review, investigation, record_store, staff, the_list, tidy_wrapped
-from scripts.review_links import accounts_page, branch_page, change_page, change_browser, console, for_you, image_store, images, investigations_page, list_page, review_items, review_page
+from scripts.review_links import accounts_page, alerts_page, branch_page, change_page, change_browser, console, for_you, image_store, images, investigations_page, list_page, review_items, review_page
 from scripts.review_links import console_tune, go_ledger, new_item, new_item_dialog, page_frame, pasted_image, placement_disk, question_record, reply_tokens, review_actions, review_link, review_save_bug, review_submissions, send_hold, settings_page, studio_cache, studio_page
 from scripts.review_links.review_link import private_name, tailscale_ip as tailscale_ip
 from scripts.review_links import org_chart, version_notice
@@ -136,7 +136,7 @@ def published_console_page(root: Path, path: str) -> str:
 
 
 CONSOLE_DOCUMENTS = {
-    accounts_page.PAGE_PATH: "accounts", images.PAGE_PATH: "images", list_page.PAGE_PATH: "list",
+    accounts_page.PAGE_PATH: "accounts", alerts_page.PAGE_PATH: "alerts", images.PAGE_PATH: "images", list_page.PAGE_PATH: "list",
     review_page.PAGE_PATH: "review", f"/console/{change_page.REBUILDS_NAME}": "rebuilds",
     placement_disk.PAGE_PATH: "placement_disk", settings_page.PAGE_PATH: "settings", studio_page.PAGE_PATH: "list",
 }
@@ -1764,6 +1764,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                     print(f"review-links accounts: {error}", file=sys.stderr)
                 except (OSError, ValueError):
                     print("review-links accounts: could not read the quota alerts", file=sys.stderr)
+                extra["alerts"] = alerts_page.nav_alert()
             try:
                 with server.staff_read_scope():
                     if route.query == "view=count":
@@ -1903,6 +1904,15 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 self.html_response(503, change_page.document("<p>The Mockups page is not available.</p>"))
                 return None
             self.html_response(200, owned_document(content, "images"))
+            return None
+        if route.path == alerts_page.PAGE_PATH:
+            try:
+                content = alerts_page.render()
+            except (OSError, ValueError) as error:
+                print(f"review-links alerts: {error}", file=sys.stderr)
+                self.html_response(503, change_page.document("<p>The Alerts page is not available.</p>", "Alerts"))
+                return None
+            self.html_response(200, owned_document(content, "alerts"))
             return None
         if route.path == placement_disk.PAGE_PATH:
             try:
@@ -2155,7 +2165,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             return
         refusal = self.tailscale_refusal()
         if refusal:
-            if route.path in (console_tune.PAGE_PATH, settings_page.PAGE_PATH) or route.path.startswith(send_hold.HOLD_PATH + "/"):
+            if (route.path in (console_tune.PAGE_PATH, settings_page.PAGE_PATH, alerts_page.PAGE_PATH)
+                    or route.path.startswith(send_hold.HOLD_PATH + "/")):
                 self.json_response(403, {"reason": refusal})
             elif route.path == review_page.NEW_ITEM_PATH:
                 self.json_response(403, {"error": refusal})
@@ -2204,6 +2215,9 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             return
         if route.path == accounts_page.PAGE_PATH:
             self.accounts_post(route.query)
+            return
+        if route.path == alerts_page.PAGE_PATH:
+            self.alerts_post(route.query)
             return
         if route.path == QUOTA_AMOUNTS_PATH:
             self.quota_amounts_post(route.query)
@@ -4008,6 +4022,31 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.browser_failure(503, "The Undo time could not be saved.", error)
         else:
             self.json_response(200, {**saved, "processing_seconds": time.monotonic() - started})
+
+    def alerts_post(self, query: str) -> None:
+        """Save one alert switch from the Alerts page."""
+        if not self.same_origin(required=True):
+            self.json_response(403, {"reason": "Open Alerts on this console."})
+            return
+        try:
+            if query or self.headers.get_content_type() != "application/x-www-form-urlencoded":
+                raise ValueError("Use the Alerts switch.")
+            length = int(self.headers.get("Content-Length", "0"))
+            if not 0 < length <= 64:
+                raise ValueError("Invalid Alerts request size.")
+            fields = parse_qs(self.rfile.read(length).decode("utf-8"), keep_blank_values=True)
+            if set(fields) != {"alert", "switch"} or any(len(values) != 1 for values in fields.values()):
+                raise ValueError("Use the Alerts switch.")
+        except ValueError as error:
+            self.json_response(400, {"reason": str(error)})
+            return
+        result = alerts_page.save_switch(fields["alert"][0], fields["switch"][0])
+        if isinstance(result, console_tune.Refused):
+            self.json_response(400, {"reason": result.reason})
+        elif isinstance(result, console_tune.SaveFailed):
+            self.json_response(503, {"reason": result.reason})
+        else:
+            self.json_response(200, {"switch": fields["switch"][0]})
 
     def accounts_post_failure(self, status: int, reason: str, response: dict[str, str]) -> None:
         print(f"review-links accounts POST: {reason}", file=sys.stderr)

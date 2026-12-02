@@ -2467,9 +2467,17 @@ def _send_move_push(push: RenderedPush, key: str) -> bool:
     return True
 
 
+# The Restart failed row on the Alerts page (scripts/alerts/registry.py).
+RESTART_FAILED_ALERT = 40
+
+
 def send_restart_failure(identity: str, notice: RestartFailureNotice) -> bool:
+    """Push the failed restart to nate. A switched-off alert counts as sent."""
+    from scripts.alerts import switch
     from scripts.notify.push_texts import render
 
+    if not switch.allowed(RESTART_FAILED_ALERT):
+        return True
     account = notice["account"]
     generation = notice["generation"]
     key = sha256(f"{identity}\0{account}\0{generation}".encode()).hexdigest()
