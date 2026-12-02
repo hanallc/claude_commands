@@ -868,8 +868,8 @@ def head_room(check: admission_records.RoomCheck,
     """Record the first waiter's memory arithmetic without a note."""
     if isinstance(room, admission_records.ReadingUnavailable):
         return {"unavailable": room.reason, "rows": []}
-    if isinstance(room.cap, admission_records.CapUnavailable):
-        return {"unavailable": cap_unavailable_reason(room.cap), "rows": []}
+    if missing := room.unavailable_runs:
+        return {"unavailable": cap_unavailable_reason(admission_records.CapUnavailable(missing)), "rows": []}
     free = max(0, check.room)
     earlier = max(0, ram["room_bytes"] - free)
     rows: list[RoomRow] = [
@@ -2763,6 +2763,11 @@ class BuildToolRam:
     python_tests: int = 0
     waiting_runs: int = 0
 
+    @property
+    def bytes(self) -> int:
+        """Return tool memory before the saved CI charge."""
+        return self.rust_analyzer + self.sccache + self.other + self.python_tests + self.waiting_runs
+
 
 def python_test_command(command: tuple[str, ...]) -> bool:
     """Identify a Python test runner from its command line."""
@@ -3712,7 +3717,7 @@ def split_tool_groups(builds: Path, outside: set[Path], excluded: set[Path], cha
     return result
 
 
-def build_tool_ram(running: Sequence[admission_records.ExplainedRunningStep], queued_use: int,
+def build_tool_ram(running: Sequence[admission_records.RunningStep], queued_use: int,
                    waiters: Sequence[admission_records.RankedWaiter] = ()) -> BuildToolRam:
     """Split the existing tool budget after the queue and service charges."""
     builds = gate.builds_slice_cgroup()
@@ -3720,9 +3725,9 @@ def build_tool_ram(running: Sequence[admission_records.ExplainedRunningStep], qu
     outside: dict[Path, int] = {}
     excluded = {builds / "sccache.service"}
     charged: set[int] = set()
-    for entry in running:
-        memory = entry.step.measured
-        if isinstance(memory, admission_records.MeasuredMemory) and gate.running_has_reservation(entry.step):
+    for step in running:
+        memory = step.measured
+        if isinstance(memory, admission_records.MeasuredMemory) and gate.running_has_reservation(step):
             source = memory.anonymous_source
             if isinstance(source, admission_records.ScopeSource):
                 excluded.add(source.directory)
@@ -3752,7 +3757,7 @@ def build_tool_ram(running: Sequence[admission_records.ExplainedRunningStep], qu
             jobs = sum(job.use.bytes for job in memory.jobs if isinstance(job.use, admission_records.AnonymousRunUse))
             amount = max(0, amount - jobs)
             sccache += amount
-        elif entry.step.step == SWAP_NAMES["between"]:
+        elif step.step == SWAP_NAMES["between"]:
             # The queued hold counts the run between steps.
             excluded.add(path)
         elif isinstance(memory.activity, ScopeProcesses) and memory.activity.program == RUST_ANALYZER:
@@ -3786,6 +3791,20 @@ def build_tool_ram(running: Sequence[admission_records.ExplainedRunningStep], qu
     return BuildToolRam(rust_analyzer, sccache, other - python_tests - waiting_runs, python_tests, waiting_runs)
 
 
+def queue_tool_ram(room: admission_records.MemoryRoom, inputs: admission_records.QueueInputs,
+                   waiters: Sequence[admission_records.RankedWaiter]) -> BuildToolRam:
+    """Read build tools with the queued charges from the same pass."""
+    running = inputs.running
+    reserved = (step for step in running if gate.running_has_reservation(step))
+    steps = {gate.reservation_owner(reservation, step): (step, reservation)
+             for step, reservation in zip(reserved, inputs.reservations, strict=True)}
+    ci = gate.ci_readings(step.measured for step in running)
+    ci_owners = external_ci_owners(ci, steps, gate.builds_slice_cgroup())
+    queued_ci = sum(hold.memory.use.bytes for hold in room.runs if hold.memory.owner in ci_owners
+                    and isinstance(hold.memory.use, admission_records.AnonymousRunUse))
+    return build_tool_ram(running, room.used - queued_ci, waiters)
+
+
 def known_bytes(value: RamReading) -> int:
     return value if isinstance(value, int) else 0
 
@@ -3797,9 +3816,9 @@ def ram_blocks(room: admission_records.MemoryRoom, tools: BuildToolRam, capture_
     Build tools, queued builds, reserved memory and free memory add to the queue cap.
     """
     available, safety, swap, build = room.available, room.safety, room.agent_swap_demand, room.kept
-    safety_covered = min(safety, available)
-    swap_covered = min(swap, max(0, available - safety))
-    build_covered = min(build, max(0, available - safety - swap))
+    safety_covered = room.safety_covered
+    swap_covered = room.swap_covered
+    build_covered = room.build_covered
     agents = slice_program_bytes(gate.agents_memory())
     desktop = slice_program_bytes(gate.desktop_memory())
     values = meminfo_bytes()
@@ -3810,7 +3829,7 @@ def ram_blocks(room: admission_records.MemoryRoom, tools: BuildToolRam, capture_
     other_programs_bytes = sum(amount for _, amount in ranked)
     service_shares, unassigned_ci = ci_service_shares(ci_services, room.ci_use)
     other_tools = tools.other + unassigned_ci
-    build_tools = tools.rust_analyzer + tools.sccache + tools.python_tests + tools.waiting_runs + tools.other + room.ci_use
+    build_tools = tools.bytes + room.ci_use
     total: RamReading = (room.total if isinstance(room.total, int)
                          else admission_records.ReadingUnavailable("total RAM is not recorded"))
     named = (room.used + build_tools + known_bytes(agents) + known_bytes(desktop) + other_programs_bytes
@@ -3831,7 +3850,7 @@ def ram_blocks(room: admission_records.MemoryRoom, tools: BuildToolRam, capture_
         "queued_builds_bytes": room.used, "build_tools_bytes": build_tools, "rust_analyzer_bytes": tools.rust_analyzer,
         "sccache_bytes": tools.sccache, "python_tests_bytes": tools.python_tests, "waiting_runs_bytes": tools.waiting_runs,
         "other_build_tools_bytes": other_tools, "ci_services": service_shares,
-        "cap_bytes": room.used + build_tools + build_covered + room.room,
+        "cap_bytes": room.build_cap_bytes(tools.bytes),
         "agents_bytes": agents, "desktop_bytes": desktop, "desktop_protection_bytes": gate.desktop_guarantee(),
         "programs": [{"id": name.lower(), "name": name, "bytes": amount} for name, amount in ranked[:program_rows]],
         "other_programs_bytes": other_programs_bytes,
@@ -4033,13 +4052,11 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
         steps_by_owner.setdefault(owner, []).append(entry.step)
         if program_memory is not None:
             trace_reservations.setdefault(owner, []).append((reservation, entry))
-    ci_owners = external_ci_owners(ci_readings, by_owner, gate.builds_slice_cgroup())
-    queued_ci = sum(hold.memory.use.bytes for hold in captured.runs if hold.memory.owner in ci_owners
-                    and isinstance(hold.memory.use, admission_records.AnonymousRunUse))
     ci_services = ci_runner_service_ram(ci_units, reservations, ci_history)
-    tools = build_tool_ram(explanation.running, captured.used - queued_ci, explanation.ordered)
+    tools = queue_tool_ram(captured, explanation.decided_from, explanation.ordered)
     ram = ram_blocks(captured, tools, explanation.now, configuration.other_rows, ci_services)
-    cap = gib(ram["cap_bytes"]) if isinstance(captured.cap, int) else captured.cap
+    missing = captured.unavailable_runs
+    cap = admission_records.CapUnavailable(missing) if missing else gib(ram["cap_bytes"])
     safety = gib(captured.safety)
     used = gib(captured.used)
     total = gib(host.total) if isinstance(host.total, int) else used + gib(captured.available)
@@ -4625,7 +4642,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
     if limit_source is not None:
         page["build_limits"] = limits_view.build_limits(parsed, snapshots, visible_waits, limit_cloud_names,
             {session: identity.owner_text for session, identity in labels.items()}, limit_source(parsed), zone, mac=mac,
-            facts=machine_facts.read_facts(machine_facts.state_path()))
+            facts=machine_facts.read_facts(machine_facts.state_path()), cap_bytes=None if missing else ram["cap_bytes"])
     shown_move_ids = {row["move"].row_id for row in waiting_rows if "move" in row}
     if (any(move_members[row_id].movable for row_id in shown_move_ids)
             and matched_move_ids == move_members.keys()

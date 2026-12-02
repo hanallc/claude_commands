@@ -10,6 +10,7 @@ import json
 import os
 import subprocess
 import tempfile
+import time
 import unittest
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -152,6 +153,31 @@ class MemoryWindowTests(unittest.TestCase):
             older = memory.window_report(connection, start - timedelta(days=2), start - timedelta(days=1))
         self.assertNotIn("Cap 27.0 GiB", older)
         self.assertIn("Cap: no recorded admission pass in this window", older)
+
+    def test_window_report_reads_the_saved_pass_with_a_fresh_view_present(self) -> None:
+        from scripts.build_queue import admission_protocol as wire, admission_records as records, queue_snapshot
+        from scripts.lint import memory_admit as gate
+
+        self.stub_journal(early=[], kernel=[])
+        start, end = datetime.fromisoformat(START_UTC), datetime.fromisoformat(END_UTC)
+        captured = start.timestamp()
+        policy = records.read_memory_config().policy
+        inputs = records.QueueInputs([], (), (), records.HostMemory(30 * GIB, 60 * GIB),
+            records.NoPressureHold(), records.ReadyToStart(), captured)
+        directory = self.root / "admission"
+        directory.mkdir(parents=True)
+        queue_snapshot.write_queue_snapshot(directory, inputs, policy)
+        reading = gate.queue_read_from(inputs, policy)
+        reply = wire.encode_reply(wire.ViewReply(reading)).encode()
+        queue_snapshot.write_view_snapshot(directory, captured, captured + 10, reply)
+        _ = index.update()
+        with (
+            patch.object(time, "time", return_value=captured + 1),
+            patch.object(queue_snapshot, "read_view_snapshot", side_effect=AssertionError),
+            contextlib.closing(index.read_only()) as connection,
+        ):
+            text = memory.window_report(connection, start, end)
+        self.assertIn("Cap 27.0 GiB; anonymous use 0.0 GiB + free 30.0 GiB", text)
 
     def env(self, **extra: str) -> dict[str, str]:
         return {
