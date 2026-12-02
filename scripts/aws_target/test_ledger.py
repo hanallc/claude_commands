@@ -100,6 +100,8 @@ class LedgerTests(CostFixture):
         self.assertGreater(len(decisions), 1)
 
     def test_spending_memory_follows_bill_changes_launch_appends_and_shorter_replacements(self) -> None:
+        # Keep sender writes out of the spending checks.
+        _ = self.enterContext(mock.patch.object(self.book, 'start_limit_notice_delivery'))
         start = self.start
         today = start + 86400
         now = today + 7200
