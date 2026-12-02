@@ -84,7 +84,11 @@ if (( agent_call )); then
         if ! parse_answer "$answer_text" "$check_status"; then
             (( ! timer_fired )) || refuse "no answer in ${limit}s" ''
             if (( check_status == 255 )); then
-                print -u2 -r -- "mac cargo gate: cannot reach natedev (ssh status 255)${error_text:+: ${error_text##*$newline}}"
+                placement_host=$("${gate_source:h}/../../lib/py" -c '
+from scripts.lib import machines
+print(next(machine.alias for machine in machines.workstations() if machine.platform == "linux"))
+' 2>/dev/null) || placement_host='the placement host'
+                print -u2 -r -- "mac cargo gate: cannot reach $placement_host (ssh status 255)${error_text:+: ${error_text##*$newline}}"
                 exit 75
             fi
             (( check_status > 1 )) || refuse 'invalid placement answer' ''

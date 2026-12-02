@@ -48,7 +48,7 @@ if mode == "race":
 if mode == "broken":
     print("not a tab record")
 elif mode == "ssh-failure":
-    print("ssh: Could not resolve hostname natedev", file=sys.stderr)
+    print("ssh: Could not resolve hostname queue-fixture", file=sys.stderr)
     raise SystemExit(255)
 elif mode in ("unreachable", "silent-failure"):
     if mode == "unreachable":
@@ -104,7 +104,7 @@ class CargoGateTests(unittest.TestCase):
                        if key not in ("CLAUDECODE", "CODEX_HOME", "SSH_CONNECTION", "SSH_CLIENT", "MAC_PLACEMENT", "MAC_GATE_RECORD")}
         environment.update(config_environment(root / "config"))
         environment.update(fixture_zsh_environment())
-        environment.update(HOME=str(root), GATE_TEST_ROOT=str(root), GATE_TEST_BIN=str(GATE),
+        environment.update(HOME=str(root), GATE_TEST_ROOT=str(root), GATE_TEST_BIN=str(GATE), CLAUDE_PYTHON=sys.executable,
             PATH=os.pathsep.join((str(GATE), str(fake), str(real), "/usr/bin", "/bin")))
         return environment
 
@@ -198,7 +198,8 @@ class CargoGateTests(unittest.TestCase):
         cases += [("SSH_CONNECTION", value, "current", 125, "mac cargo gate refused: no placement" + route) for value in
                   ("episode/a;touch injected", "e$(id)/a", "episode/a/b", "episode/a b")]
         cases.append(("SSH_CONNECTION", "episode/attempt", "ssh-failure", 75,
-                      "mac cargo gate: cannot reach natedev (ssh status 255): ssh: Could not resolve hostname natedev"))
+                      "mac cargo gate: cannot reach queue-fixture (ssh status 255): "
+                      + "ssh: Could not resolve hostname queue-fixture"))
         configured_cases = [(125, *case) for case in cases]
         configured_cases += [(75, "SSH_CONNECTION", "episode/attempt", mode, status, message)
                              for mode, status, message in (
@@ -211,6 +212,9 @@ class CargoGateTests(unittest.TestCase):
                   tempfile.TemporaryDirectory() as temporary):
                 root = Path(temporary)
                 environment = {**self.fixture(root), marker: "1", "MAC_PLACEMENT": placement, "CHECK_MODE": mode}
+                if mode == "ssh-failure":
+                    _ = (root / "config/machines.conf").write_text(
+                        "aliases=queue-fixture\nqueue-fixture.platform=linux\nqueue-fixture.hosts=queue-fixture\n")
                 if refusal_code != 125:
                     settings = root / "config/mac_gate.conf"
                     _ = settings.write_text(settings.read_text().replace("refusal_exit_code=125", "refusal_exit_code=75"))

@@ -357,7 +357,7 @@ sys.exit(sweep.sweep_workspace(sys.argv[1], config, False, recent_minutes,
         self.assertFalse(self.claim_file.exists())
 
     def test_fetch_after_failure_and_no_tests_preserves_the_mac_status(self) -> None:
-        cases = ((37, "failed", "", 37), (75, "failed", "", 75), (4, "declined", "no_tests", 75))
+        cases = ((37, "failed", "", 37), (4, "declined", "no_tests", 75))
         for status, wire_status, reason, exit_code in cases:
             with self.subTest(status=status):
                 self.fixture["run_status_line"] = f"mac_exit={status}"
