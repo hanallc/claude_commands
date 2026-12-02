@@ -35,6 +35,7 @@ from uuid import uuid4
 
 
 from scripts.agents import detached_runs
+from scripts.alerts import switch
 from scripts.build_targets.target_config import pinned_target_names
 from scripts.build_targets.targets import (
     ConfigError, Held, LocalTarget, StateUnreadable, local_hold_states, read_targets, ssh_target_state,
@@ -85,6 +86,9 @@ BLOCKED = herdr.AgentStatus.BLOCKED
 # herdr states of a session that is not in a turn.
 AT_REST = (herdr.AgentStatus.IDLE, herdr.AgentStatus.DONE)
 PROMPT_TEXT_ID = "stall_watch.permission_prompt"
+# The Permission prompt and Idle director rows on the Alerts page (scripts/alerts/registry.py).
+PROMPT_ALERT = 37
+IDLE_ALERT = 38
 # The prompt alert's sender, which its retire names too.
 SENDER = "stall-watch"
 # The question of a Claude Code permission prompt: "Do you want to make this edit to panes.py?"
@@ -1535,7 +1539,7 @@ def watch_pass(now: float, *, deadline: float, read_panes: Callable[[str], list[
                 save_prompt(waiting, prompt)
                 if prompt["retiring"]:
                     pending.append(retire_key(waiting, prompt["key"]))
-                elif not prompt["retiring"] and now - prompt["since"] >= alert_seconds:
+                elif not prompt["retiring"] and now - prompt["since"] >= alert_seconds and switch.allowed(PROMPT_ALERT):
                     if "told" not in prompt:
                         pending.append(prompt_owner(watch, showrunner_socket, pane, prompt, call))
                     if not prompt["alerted"] and now - prompt["since"] >= alert_seconds + grace:
@@ -1618,6 +1622,9 @@ def watch_pass(now: float, *, deadline: float, read_panes: Callable[[str], list[
                 stretch["reported_status"] = last
                 save_stretch(path, stretch)
             report.decision = "holding" if holding else "idle already bumped"
+            if not switch.allowed(IDLE_ALERT):
+                report.decision = "idle alert switched off"
+                continue
             if not holding and socket and not stretch["bump_sent"]:
                 report.decision = "idle bump requested"
                 text = (f"stall-watch: you have been idle since {since_text} with nothing running. "
