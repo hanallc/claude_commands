@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from scripts.agents import remote
 
-from collections.abc import Callable
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
 import io
 import json
 import os
@@ -127,6 +128,24 @@ def retain_spawns[**Arguments](spawn: Callable[Arguments, int], pids: list[int])
         return pid
 
     return launch
+
+
+REAL_POSIX_SPAWNP = os.posix_spawnp
+
+
+@contextmanager
+def reaped_spawns() -> Generator[None]:
+    """Reap every detached child that the block starts; an outer block reaps for a nested one."""
+    if os.posix_spawnp is not REAL_POSIX_SPAWNP:
+        yield
+        return
+    spawned: list[int] = []
+    try:
+        with patch.object(os, "posix_spawnp", retain_spawns(REAL_POSIX_SPAWNP, spawned)):
+            yield
+    finally:
+        for pid in spawned:
+            reap(pid)
 
 
 def reap(pid: int) -> None:
@@ -344,7 +363,7 @@ with open(os.environ["AUTO_SILENCE_LOG"], "a") as log:
             "SESSION_SOCKET": str(self.socket_path),
             "SESSION_RUNNING": "1",
             # The detached auto silence call outlives the hook. Only a test that reads the log
-            # writes one (`record_activity`); in-process calls reap it before they return.
+            # writes one (`record_activity`); in-process scripts reap it before they return.
             "AUTO_SILENCE_COMMAND": shutil.which("true") or "/bin/true",
             "AUTO_SILENCE_LOG": str(self.activity_log),
         }
@@ -592,19 +611,16 @@ print("SENT: delivered")
                             check=check, timeout=timeout)
 
         children: list[subprocess.Popen[str] | subprocess.Popen[bytes]] = []
-        spawned: list[int] = []
         try:
             with LauncherHangGuard("conversation-pause fixture").protect(), patch.object(
                 subprocess, "run", run_child,
             ), patch.object(
                 subprocess, "Popen", retain_children(subprocess.Popen, children),
-            ), patch.object(os, "posix_spawnp", retain_spawns(os.posix_spawnp, spawned)):
+            ):
                 return self.execute_script(Path(command[1]), command[2:], env, input)
         finally:
             for child in children:
                 _ = child.wait(timeout=TEST_HANG_GUARD_SECS)
-            for pid in spawned:
-                reap(pid)
 
     def execute_script(self, script: Path, arguments: list[str], environment: dict[str, str],
                        stdin: str = "") -> subprocess.CompletedProcess[str]:
@@ -622,5 +638,5 @@ print("SENT: delivered")
 
         with patch.object(sys, "stdin", io.StringIO(stdin)), patch.object(
             escalate, "STATE", Path(environment["ESCALATE_STATE_DIR"]),
-        ), patch.dict(sys.modules, {"__main__": module}):
+        ), patch.dict(sys.modules, {"__main__": module}), reaped_spawns():
             return invoke_cli(module, main, arguments, environment, self.root)
