@@ -311,6 +311,9 @@ A worktree is finished when all of these are true:
 1. It is not a unit home in staff, and it belongs to the unit.
 2. HEAD is on `origin/main`, and the worktree is clean, untracked files included.
 3. No process has its working folder in it.
+   On Linux the scan reads each thread's cwd link in `/proc`. A thread in exit has no cwd link.
+   The scan skips that thread only when a second read of its stat proves the exit: the entry is gone, the state is Z or X, or the flags have `PF_EXITING`.
+   With no proof, the scan cannot prove the worktree free, and the sweep keeps every finished worktree for that round.
 4. The sweep only: a commit was made in it. Its HEAD reflog has a commit, cherry-pick, revert, rebase pick or merge commit.
    This keeps a worktree that a unit made for its next work, also after a fast-forward to main.
 

@@ -393,6 +393,7 @@ Titles use the current staff placement and assignment role.
 ### Staff identity and admission
 
 A worker has one fixed staff id, name, parent and worktree.
+`worker.py` takes the staff id in place of the name. It changes the id to the name before it takes the worker lock.
 Its `role` records its last dispatch. Its `home` records the absolute account folder.
 `KnownWorkerRole | WorkerRoleUnknown` and `SessionHome | HomeUnknown` represent these values.
 Missing keys mean unknown. Serialization omits missing values.

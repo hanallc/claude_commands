@@ -106,8 +106,7 @@ An install that removes nothing makes no extra app-server calls for cleanup. A s
 
 The user retired the reply footer, its `Waiting on:` block, and `/showrunner:footer` on 2026-10-18.
 The user retired the question Stop hook on 2026-10-19.
-The user reads counts in the status line.
-The remaining readers supply production questions for that line.
+The status line shows no production counts since List 1096 (nate 2026-12-01).
 
 Files: `scripts/hooks/showrunner_footer.py`, `scripts/production/footer_counts.py`, the Open-questions list and The hook bullets of `commands/showrunner/produce.md`. The Stop hook that checked a showrunner's reply is gone (2026-10-19).
 
@@ -120,7 +119,6 @@ The router reads the fixed staff id in each row's Producer cell.
 It follows the unit's staff parents to its showrunner.
 An empty Producer cell belongs to the list's showrunner.
 An unknown id or a broken parent chain counts under `unrouted`.
-The status line shows that count as a separate item.
 This global count includes the same lists as the page across independent production roots.
 The page, footer, and `/next` use the same typed waiting rule.
 The status count watches staff, lists, and delivery records.
@@ -136,7 +134,6 @@ An unreadable source contributes zero.
 `counts_line` prints `For you: 1 question, 2 changes, 130 efficiency, 1 proposal` and omits zero counts.
 It returns `None` when all counts are zero.
 Every kind is available through `/next`.
-The status line includes open questions from `open_questions` through `showrunner_footer.counts_line`.
 Replies carry no count line.
 - **Old state.** Switch files left in `~/.local/state/showrunner/footers-off/` are not read; `tidy_wrapped.py` deletes a production's file at wrap. Pause records still load. Their footer keys have no effect. Shutdown restart keeps only staff row IDs.
 

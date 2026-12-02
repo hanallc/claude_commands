@@ -234,6 +234,7 @@ class GateFolderGuardTests(unittest.TestCase):
             ("scripts/lint/test_sweep.py",
              "# Each subtest removes its folder at its end. Kept, the fallocate files of all subtests fill "
              + memory + "."),
+            ("scripts/production/test_gate_default_placement.py", "MEMORY_ROOT = '" + memory + "'"),
         }
         # bob, List 542 choice c: the AWS gate box keeps its suites in memory until nate answers.
         aws_box = {
@@ -250,6 +251,8 @@ class GateFolderGuardTests(unittest.TestCase):
                    | main_fixtures | memory_mentions | aws_box | chrome_mentions)
         checkout = Path(__file__).resolve().parents[2]
         excluded = {".git", "__pycache__", "docs", "node_modules", "target", "test-runs", "typecheck-venv"}
+        # The /tune order record names each tuned key with its order number. It reads no root.
+        order_record = Path("config/settings-orders.json")
         source_suffixes = {".bash", ".conf", ".js", ".json", ".mjs", ".nix", ".py", ".rs", ".sh", ".toml",
                            ".ts", ".yaml", ".yml", ".zsh"}
         found: list[tuple[str, str]] = []
@@ -260,7 +263,7 @@ class GateFolderGuardTests(unittest.TestCase):
                 relative = path.relative_to(checkout)
                 is_source = (path.suffix in source_suffixes or relative.parts[0] == "config"
                              or not path.suffix and os.access(path, os.X_OK))
-                if path.is_symlink() or not is_source:
+                if path.is_symlink() or not is_source or relative == order_record:
                     continue
                 for line in path.read_text(errors="replace").splitlines():
                     if memory in line or gate_key in line or root_reader in line:
@@ -515,7 +518,8 @@ class DirectGatePlacementTests(unittest.TestCase):
                     @contextmanager
                     def admit(_command: Sequence[str], checkout: Path, *,
                               targets: placement.GateTargets,
-                              place_unnamed_gate: bool = True) -> Generator[first_step.FirstStepAdmission]:
+                              place_unnamed_gate: bool = True,
+                              **_options: object) -> Generator[first_step.FirstStepAdmission]:
                         self.assertEqual(checkout, source)
                         self.assertEqual(targets.names, ("mac-linux",))
                         self.assertTrue(place_unnamed_gate)

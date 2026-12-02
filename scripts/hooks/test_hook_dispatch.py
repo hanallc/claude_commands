@@ -7,11 +7,15 @@ import os
 import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 import textwrap
 import unittest
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
+from unittest import mock
+from scripts.hooks import hook_dispatch
+from scripts.lib.in_process_test_support import call_main
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.lib.py_floor_test_support import interpreter_cache_environment
 from scripts.production import staff
@@ -164,6 +168,18 @@ class IsolatedHookTests(unittest.TestCase):
                               text=True, capture_output=True, check=False, timeout=TEST_HANG_GUARD_SECS,
                               env=self.environment, cwd=self.root)
 
+    def call_dispatch(self, event: str, hooks: Sequence[hook_dispatch.HookSpec],
+                      payload: dict[str, object]) -> subprocess.CompletedProcess[str]:
+        """Run the dispatcher main in this process with `hooks` as the event table.
+
+        The result is the result of a child start. Hook bytecode goes to the module bytecode folder,
+        as in a child start.
+        """
+        with (mock.patch.dict(hook_dispatch.EVENTS, {event: tuple(hooks)}),
+              mock.patch.object(sys, "pycache_prefix", BYTECODE.name)):
+            return call_main(hook_dispatch.main, [DISPATCH, event], env=self.environment, cwd=self.root,
+                             input=json.dumps(payload))
+
     def event_outcome(self, result: subprocess.CompletedProcess[str]) -> EventOutcome:
         return EventOutcome(result.returncode, parsed_output(result.stdout), result.stderr)
 
@@ -305,15 +321,9 @@ class FakeHookTests(IsolatedHookTests):
         return rows
 
     def run_fakes(self, event: str, hooks: Sequence[FakeHook], tool: str = "Bash") -> EventOutcome:
-        rows = self.fake_files(hooks)
-        driver = (
-            "import sys\n"
-            + "from scripts.hooks import hook_dispatch as dispatch\n"
-            + f"dispatch.EVENTS[{event!r}] = tuple(dispatch.HookSpec(filename, matcher or None, timeout) "
-            + f"for filename, matcher, timeout in {rows!r})\n"
-            + f"sys.argv = [{str(DISPATCH)!r}, {event!r}]\ndispatch.main()\n"
-        )
-        result = self.run_python(["-c", driver], {"tool_name": tool})
+        specs = [hook_dispatch.HookSpec(filename, matcher or None, timeout)
+                 for filename, matcher, timeout in self.fake_files(hooks)]
+        result = self.call_dispatch(event, specs, {"tool_name": tool})
         outcome = self.event_outcome(result)
         if outcome.code == 0 and not outcome.output:
             self.assertEqual(result.stdout, "")
@@ -608,27 +618,19 @@ class SettingsRegistrationTests(IsolatedHookTests):
                 self.assertIs(document["restored"], True)
 
     def test_push_delivery_hook_runs_only_for_push_notifications(self) -> None:
-        driver = (
-            "import sys, json\n"
-            + "from scripts.hooks import hook_dispatch as dispatch\n"
-            + "calls = []\n"
-            + "from pathlib import Path\n"
-            + "def run_hook(path: Path, payload: str, timeout: float) -> dispatch.HookResult:\n"
-            + "    calls.append(path.name)\n"
-            + "    return dispatch.HookResult(path.name, 0, '', '')\n"
-            + "dispatch.run_hook = run_hook\n"
-            + "sys.argv = ['hook_dispatch.py', 'post_tool_use']\n"
-            + "try: dispatch.main()\n"
-            + "except SystemExit as result: assert result.code == 0\n"
-            + "print(json.dumps({'calls': calls}))\n"
-        )
+        calls: list[str] = []
+
+        def run_hook(path: Path, _payload: str, _timeout: float | Callable[[], float]) -> hook_dispatch.HookResult:
+            calls.append(path.name)
+            return hook_dispatch.HookResult(path.name, 0, "", "")
+
         for tool, expected in (("PushNotification", 1), ("Bash", 0)):
-            with self.subTest(tool=tool):
-                result = self.run_python(["-c", driver], {"tool_name": tool})
+            calls.clear()
+            with self.subTest(tool=tool), mock.patch.object(hook_dispatch, "run_hook", run_hook):
+                result = self.call_dispatch("post_tool_use", hook_dispatch.POST_TOOL_USE, {"tool_name": tool})
                 self.assertEqual((result.returncode, result.stderr), (0, ""))
-                calls = parsed_output(result.stdout)["calls"]
                 self.assertIsInstance(calls, list)
-                self.assertEqual(cast(list[object], calls).count("post-tool-use-push-delivered.py"), expected)
+                self.assertEqual(calls.count("post-tool-use-push-delivered.py"), expected)
 
     def test_dispatcher_outer_timeouts_cover_all_hooks_and_overhead(self) -> None:
         driver = (
@@ -759,19 +761,12 @@ class SettingsRegistrationTests(IsolatedHookTests):
 
 class DispatcherRepairTests(IsolatedHookTests):
     def run_repair_fakes(self, event: str, hooks: Sequence[FakeHook]) -> EventOutcome:
-        rows: list[tuple[str, float]] = []
+        specs: list[hook_dispatch.HookSpec] = []
         for index, hook in enumerate(hooks):
             path = self.root / f"repair-{index}.py"
             _ = path.write_text(hook.source + "\n", encoding="utf-8")
-            rows.append((str(path), hook.timeout))
-        driver = (
-            "import sys\n"
-            + "from scripts.hooks import hook_dispatch as dispatch\n"
-            + f"dispatch.EVENTS[{event!r}] = tuple(dispatch.HookSpec(filename, None, timeout) "
-            + f"for filename, timeout in {rows!r})\n"
-            + f"sys.argv = [{str(DISPATCH)!r}, {event!r}]\ndispatch.main()\n"
-        )
-        return self.event_outcome(self.run_python(["-c", driver], {}))
+            specs.append(hook_dispatch.HookSpec(str(path), None, hook.timeout))
+        return self.event_outcome(self.call_dispatch(event, specs, {}))
 
     def test_f001_malformed_common_fields_cannot_erase_valid_block(self) -> None:
         malformed: tuple[dict[str, object], ...] = (

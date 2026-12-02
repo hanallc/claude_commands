@@ -304,7 +304,9 @@ calls run in the foreground. Unqualified worker script names below resolve
 under that directory. This avoids half-applied durable-state writes.
 
 - Run pane assignments in the foreground. They return after submission.
-- Run `verify.sh final` through its detached verification path.
+- A typed `verify.sh` call or `copies.py run` detaches by itself (List 1079).
+  It returns at once, and its result arrives as your next message.
+  A stop or move of your session does not end it. Never wrap it in another program; that call runs attached.
 - Each folder or file you make on another machine (the Mac) needs automatic removal. Use a `with` block or a `scratch.py` task with an end. Never use a fixed path such as `~/.cache`.
 - Saved run output (traces, captures, logs) stays under a few GB: read each run
   and delete it before the next. No job frees disk space automatically;
@@ -391,11 +393,10 @@ Read `~/.claude/docs/direct/codex_dispatch_wait.md` in full when the director is
 Run every `verify.sh` call as one plain command,
 `bash ~/.claude/scripts/direct/verify.sh --session-dir "${SESSION_DIR}" <command> [<package>] [flags]`,
 with no env prefix, redirect or trailing command: the settings allow rule
-matches only that shape, and the task notification already carries its exit
-code. For `verify.sh final`, launch under <ToolingContract/> so `verify.sh`
-opens its own progress window, and tell the user what is running. Claude ends
-the turn and resumes from a task message; Codex applies
-<CodexDispatchWait/>.
+matches only that shape. The call detaches under <ToolingContract/>, and its
+result message carries the exit code. For `verify.sh final`, `verify.sh` opens
+its own progress window; tell the user what is running. Claude ends the turn
+and resumes from the result message; Codex applies <CodexDispatchWait/>.
 </BackgroundVerificationContract>
 
 
