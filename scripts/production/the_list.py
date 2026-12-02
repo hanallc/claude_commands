@@ -2691,7 +2691,7 @@ def _read_log_line(line: str, number: int, read_schedule: Callable[[object], Sch
 
 @dataclass(frozen=True)
 class _DecodedItem:
-    """An item with the saved text and the user zone that it was read from."""
+    """An item with the saved text and the user zone that it was decoded in."""
     text: str
     zone: ZoneInfo
     item: ListItem
@@ -2712,23 +2712,36 @@ class _AllowanceRead:
         return series_run_limit()
 
 
+def _kept_zone() -> ZoneInfo | None:
+    """The user zone that a kept item needs, or None when the setting cannot be read.
+
+    Only some items read the zone, so an unreadable setting stops the keeping and not the read.
+    A decode that reads the zone gives the warning, so this read gives none.
+    """
+    with conf.diagnostics(report=False):
+        try:
+            return user_zone()
+        except ValueError:
+            return None
+
+
 def load(keeper: staff.StaffId, identity: str, *, sources: list[Path] | None = None) -> ListItem:
-    return _load(_store(keeper), identity, user_zone(), sources=sources)
+    return _load(_store(keeper), identity, _kept_zone(), sources=sources)
 
 
-def _load(store: record_store.NumberedRecords, identity: str, zone: ZoneInfo, *,
+def _load(store: record_store.NumberedRecords, identity: str, zone: ZoneInfo | None, *,
           sources: list[Path] | None = None) -> ListItem:
     """Decode a saved item again only when its text or the user zone changed."""
     path = store.path(identity)
     text = store.text(identity, sources=sources, path=path)
     kept = _decoded_items.get(path)
-    if kept is not None and kept.text == text and kept.zone == zone:
+    if zone is not None and kept is not None and kept.text == text and kept.zone == zone:
         return kept.item
     fields, body = store.parse_text(identity, text)
     allowance = _AllowanceRead()
     item = _read_item(store, identity, fields, body, allowance=allowance)
     # The settings can change the allowance with no change to the text, so that item is not kept.
-    if not allowance.read:
+    if zone is not None and not allowance.read:
         _decoded_items[path] = _DecodedItem(text, zone, item)
     return item
 
@@ -2964,7 +2977,7 @@ def records(keeper: staff.StaffId, *, include_closed: bool = False,
             on_read_error: Callable[[Path, Exception], None] | None = None) -> list[ListItem]:
     """Read the available rows for display."""
     store = _store(keeper)
-    zone = user_zone()
+    zone = _kept_zone()
 
     def read(identity: str) -> ListItem | None:
         try:

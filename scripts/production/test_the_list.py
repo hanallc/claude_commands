@@ -5429,6 +5429,15 @@ the_list.fire_scheduled(timedelta(minutes=2))
               self.assertRaisesRegex(AssertionError, "decoded again")):
             _ = the_list.load(MORTY.id, item.id)
 
+    def test_load_reads_an_item_when_the_zone_setting_cannot_be_read(self) -> None:
+        item = self.add("Read without a zone")
+        unusable = conf.Unusable("user_zone.conf: zone='<missing>'")
+        with patch.object(the_list, "user_zone", side_effect=unusable):
+            first = the_list.load(MORTY.id, item.id)
+            self.assertEqual(first.title, "Read without a zone")
+            # With no zone to compare, the item is not kept, so each load decodes it again.
+            self.assertIsNot(the_list.load(MORTY.id, item.id), first)
+
     def test_legacy_repeat_reads_its_allowance_at_each_load(self) -> None:
         code, output, errors = self.add_scheduled(datetime(2026, 11, 30, 17, tzinfo=UTC).isoformat(),
                                                   "--repeat", "FREQ=DAILY;COUNT=4")
