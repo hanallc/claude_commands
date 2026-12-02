@@ -63,7 +63,7 @@ LEGACY_DRAFT_BINDING = re.compile(r"(r2-[0-9a-f]{32})-.+")
 BROWSER_DRAFT_BINDING = re.compile(r"(r6-[0-9a-f]{32})-.+")
 PAGE_SCREENSHOT = ImageReference("000000000000", "image.png")
 REVIEW_SAVE_BUG_TITLE = "Review save failed"
-REVIEW_SOURCE_BUG_TITLE = "Review could not load a source"
+REVIEW_LOAD_BUG_TITLE = "Review could not load a file"
 
 
 def is_draft_id(value: object) -> bool:

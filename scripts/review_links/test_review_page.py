@@ -7637,7 +7637,7 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
         # The unreadable row filed one Review source Bug, which the same move puts on the List (L592).
         extra, = (found for found in moved if found != destination)
         rows = the_list.records(keeper.id)
-        self.assertEqual([found.title for found in rows if found.number == extra.number], [review_submissions.REVIEW_SOURCE_BUG_TITLE])
+        self.assertEqual([found.title for found in rows if found.number == extra.number], [review_submissions.REVIEW_LOAD_BUG_TITLE])
         self.assertEqual([found for found in rows if found.number != extra.number], [row])
         closed = investigation.load(native.owner, native.id)
         self.assertIs(closed.list_move, investigation.NoListMove.ABSENT)
@@ -7656,7 +7656,7 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
         # List 1133: each document keeps its notice, and the repository fault files one Bug with its own title.
         self.assertEqual(len(sources.notices), 3)
         bug, = investigation.records(keeper.id)
-        self.assertEqual(bug.title, review_submissions.REVIEW_SOURCE_BUG_TITLE)
+        self.assertEqual(bug.title, review_submissions.REVIEW_LOAD_BUG_TITLE)
         self.assertIn(f"Could not read the Git history in {repository}: {detail}", bug.question)
 
     def test_pending_bug_move_keeps_the_card_and_hides_receipted_reply_copies(self) -> None:

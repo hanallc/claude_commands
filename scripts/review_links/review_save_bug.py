@@ -119,6 +119,6 @@ def _file_source_failure(store: Path, label: str, reason: str) -> None:
     keeper = the_list.producer_id(members, 'morty')
     attempt = hashlib.sha256(repr((store, label, reason)).encode()).hexdigest()[:32]
     failure = review_submissions.ReviewSaveFailure('/console/review.html', label, reason, '', attempt,
-                                                   title=review_submissions.REVIEW_SOURCE_BUG_TITLE)
+                                                   title=review_submissions.REVIEW_LOAD_BUG_TITLE)
     with staff.supplied_snapshot(members):
         _ = file_review_save_bug(failure, keeper, members)
