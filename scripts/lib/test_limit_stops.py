@@ -85,22 +85,33 @@ class LimitStopsTests(unittest.TestCase):
         limit = limit_stops.ConfigLimit("shutdown", "stop_grace_seconds")
         with (patch.dict(os.environ, {**environment, "HOME": str(home)}, clear=True),
               patch.object(limit_stops, "_account_home", return_value=home)):
-            with (build_folders.mark_test_run_folder(self.root),
-                  self.assertRaisesRegex(limit_stops.LiveRecordInTest, "Give the test its own XDG_STATE_HOME")):
+            errors = io.StringIO()
+            with build_folders.mark_test_run_folder(self.root), redirect_stderr(errors):
+                with self.assertRaisesRegex(limit_stops.LiveRecordInTest, "Give the test its own XDG_STATE_HOME"):
+                    _ = limit_stops.record_path()
                 limit_stops.record(limit, 2, "session a still ran")
             self.assertFalse(home.exists())
+            self.assertEqual(len(errors.getvalue().splitlines()), 1)
+            self.assertIn("Give the test its own XDG_STATE_HOME", errors.getvalue())
             with patch.object(build_folders, "active_test_run_folder", return_value=None):
                 limit_stops.record(limit, 2, "session a still ran")
         self.assertTrue((home / ".local/state" / limit_stops.RECORD_NAME).is_file())
 
     def test_a_failed_write_prints_one_anomaly_and_returns(self) -> None:
-        _ = (self.root / "state").write_text("not a folder", encoding="utf-8")
-        errors = io.StringIO()
-        with redirect_stderr(errors):
-            limit_stops.record(limit_stops.ConfigLimit("accounts", "role_map_timeout_seconds"), 20, "accounts list on mac")
-        self.assertEqual(len(errors.getvalue().splitlines()), 1)
-        self.assertTrue(errors.getvalue().startswith(
-            "limit stop not recorded: accounts.conf role_map_timeout_seconds: accounts list on mac: "))
+        state = self.root / "state"
+        _ = state.write_text("not a folder", encoding="utf-8")
+        limit = limit_stops.ConfigLimit("accounts", "role_map_timeout_seconds")
+        for closed in (False, True):
+            with self.subTest(stderr_closed=closed), io.StringIO() as errors:
+                if closed:
+                    errors.close()
+                with redirect_stderr(errors):
+                    limit_stops.record(limit, 20, "accounts list on mac")
+                self.assertFalse((state / limit_stops.RECORD_NAME).exists())
+                if not closed:
+                    self.assertEqual(len(errors.getvalue().splitlines()), 1)
+                    self.assertTrue(errors.getvalue().startswith(
+                        "limit stop not recorded: accounts.conf role_map_timeout_seconds: accounts list on mac: "))
 
     def test_print_shows_the_stops_of_both_machines_since_the_time_in_time_order(self) -> None:
         path = self.root / "state" / limit_stops.RECORD_NAME

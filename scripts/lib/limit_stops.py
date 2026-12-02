@@ -3,8 +3,8 @@
 
 A caller at a limit calls `record` with the limit, its value and the work it stopped.
 The line holds the time with its zone, the machine, the limit, the value, the work and a count.
-It holds no email, token or file content. A failed write prints one anomaly line and never
-changes what the caller does. A test run that reaches the live record gets LiveRecordInTest.
+It holds no email, token or file content. A failed write tries to print one anomaly line.
+The recorder returns even if it cannot print the line. A test run cannot write to the live record.
 
 Usage: limit_stops.py --since 2026-12-01T09:00   the stops of each workstation since then
        limit_stops.py --since ... --here --json  the stops in this machine's record, as JSON lines
@@ -102,10 +102,12 @@ def _this_machine() -> str:
 
 def record(limit: Limit, value: float, work: str, *, machine: str = "", count: int = 1) -> None:
     """Append one line for `count` stops of `work` by `limit` on `machine` (default: this machine)."""
+    name = "unknown limit"
     try:
+        name = limit.name()
         moment = datetime.now().astimezone()
         line: StopLine = {"time": moment.isoformat(timespec="seconds"), "zone": moment.strftime("%Z"),
-                          "machine": machine or _this_machine(), "limit": limit.name(), "value": value,
+                          "machine": machine or _this_machine(), "limit": name, "value": value,
                           "work": work, "count": count}
         path = record_path()
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -114,8 +116,13 @@ def record(limit: Limit, value: float, work: str, *, machine: str = "", count: i
             _ = os.write(descriptor, (json.dumps(line) + "\n").encode())
         finally:
             os.close(descriptor)
-    except (OSError, ValueError) as error:
-        print(f"limit stop not recorded: {limit.name()}: {work}: {error}", file=sys.stderr)
+    except Exception as error:
+        try:
+            stderr = sys.stderr
+            if stderr is not None:
+                print(f"limit stop not recorded: {name}: {work}: {error}", file=stderr)
+        except Exception:
+            pass
 
 
 def record_spent(limit: Limit, value: float, allowed: float, elapsed: float, work: str) -> None:
