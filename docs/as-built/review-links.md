@@ -1975,7 +1975,8 @@ It also includes the list markup outside the rows, including the status, filters
 The comparison ignores the random title request and its signature.
 Studio builds the new list from the delta and the retained rows, then applies it through the full refresh path.
 The server sends the full page if the delta is unavailable or the request has no eligible ETag.
-Requests for a delivery or version card still read the full response.
+Requests for a delivery still read the full response.
+Studio reads individual item details with the `detail=1` query.
 A read gets the kept page while each of these stays the same:
 - every file and folder that the render opened for reading or listed, by its file stamp before the read;
 - the staff snapshot, the user zone, the saved theme and the version of the published Review records.
@@ -4299,20 +4300,24 @@ The page adds bottom scroll space and scroll padding from the top of the stack t
 A linked Review card reduces its height by the same amount.
 The card body scrolls when it has enough space between the header and footer.
 The full card scrolls when the body cannot fit between them.
-A link in the New version loaded notice opens its List item inside the notice, under its row.
-The item shows whole, down to its buttons, with no scroll bar of its own.
-While an item is open, the notice has no height limit, and the console page moves down below it.
-The page scrolls to show the item down to its buttons, and it keeps the row of the item in view.
-A click on another row opens that item under its row.
-Escape, Close or the Clear button of the row closes the item. The item also closes when its row goes away.
-The item frame does not move in the page, because a move loads its page again. The flex order puts it under its row.
-A held action on a List item from the New version loaded notice hides the item and its notice row when the Undo toast appears.
-Unpark, Unschedule and the priority buttons do not hide them.
-The notice hides when no row stays visible.
-Undo or a failed save shows the item and its row again.
-A confirmed save closes the item and clears its row, as the row's Clear button does.
-Closing the List item from the notice hides its frame while a save finishes.
-Close and Escape both return focus to the notice link.
+Delivered appears between Builds and Disks. Morty owns the page.
+It reads the List rows named by uncleared changes in the version record.
+It sorts the rows by the last transition into Delivered.
+The rows show the Studio type icon, item number, title and delivery time.
+Each time shows the day and time in the user zone, including today.
+The time column has one width and aligns the text to the right.
+The header shows the total and new counts.
+It shows a count with the Studio icon and color for each type with rows.
+The counts follow the Studio type order.
+The console news record supplies the sparkle marks for the page and its new rows.
+The navigation hides its mark while Delivered is open.
+Delivered records the displayed keys after the focused page shows the rows.
+The navigation reads the current version record for the Delivered mark.
+The item number opens Studio at the item in the console shell.
+Clear and Clear all use the Settings Undo time and the version record's clear endpoint.
+The server checks the clear form before it accepts a hold.
+After a restart, the server releases that hold if the revision still matches.
+Delivered updates the rows and counts in place on refresh and when the server confirms a clear.
 The server releases an accepted hold when its timer expires, even after a reload.
 The page removes the scroll space from frames that close or when no toast is visible.
 The toast uses the console colors.
