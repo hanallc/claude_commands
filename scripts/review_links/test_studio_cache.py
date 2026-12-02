@@ -233,8 +233,9 @@ class StudioPageCacheTests(unittest.TestCase):
             _ = case.cache.read("")
             _ = case.cache.read("")
             _ = case.cache.read("show=answered")
-            case.cache.start()
+            # Write before the worker starts, so that its first pass finds both queries changed.
             write(case.record, "second")
+            case.cache.start()
             self.assertTrue(changed.wait(10))
             case.cache.close()
         shown = [re.sub(r"\d+\.\d\d s", "N s", line) for line in lines[:3]]
