@@ -828,6 +828,7 @@ The Mac Linux guest runs the type check itself when it has `basedpyright` and `u
 On AWS, only a types-only request names `type_dirs` and `type_checker`, which is natedev's `basedpyright --version` as a pip requirement.
 The box installs that version with `uv pip install --no-deps` into `type-checker` under the gate state folder and logs the install seconds.
 The wheel's own `node` cannot start on the NixOS box, so a launcher in that folder runs basedpyright with the box `node`.
+The launcher gives `node` the `type_checker_heap_mib` heap limit from `gate.conf`.
 A box with no `node` or `sh` installs nothing.
 The AWS result check accepts one type check job only when the request names `type_dirs`.
 Other AWS gate runs check types on natedev, as before.

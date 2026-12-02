@@ -1233,10 +1233,9 @@ def type_checker_requirement() -> str | None:
 
 
 def install_type_checker(requirement: str) -> Path | str:
-    """Install the requirement with uv on this AWS box and return its launcher; a failure is its reason.
+    """Install the type checker with uv. Return its launcher or the reason for failure.
 
-    The wheel's own node cannot start on the NixOS box, so uv installs no dependency and the launcher
-    runs basedpyright with the box node.
+    The wheel's node cannot start on NixOS. The launcher uses the target's node.
     """
     node, shell = shutil.which("node"), shutil.which("sh")
     if not node or not shell:
@@ -1246,6 +1245,7 @@ def install_type_checker(requirement: str) -> Path | str:
     launcher = folder / "basedpyright"
     started = time.monotonic()
     try:
+        heap_mib = conf.read("gate").whole("type_checker_heap_mib")
         shutil.rmtree(folder, ignore_errors=True)
         folder.mkdir(parents=True)
         built = subprocess.run([os.environ.get("GATE_UV", "uv"), "pip", "install", "--no-deps", "--target",
@@ -1254,10 +1254,11 @@ def install_type_checker(requirement: str) -> Path | str:
         if built.returncode:
             return failure_detail(built)
         # Real store paths, so the launcher needs no profile link inside the job sandbox.
-        script = shlex.join([os.path.realpath(node), str(packages / "basedpyright" / "index.js")])
+        script = shlex.join([os.path.realpath(node), f"--max-old-space-size={heap_mib}",
+                            str(packages / "basedpyright" / "index.js")])
         _ = launcher.write_text(f'#!{os.path.realpath(shell)}\nexec {script} "$@"\n')
         launcher.chmod(0o755)
-    except (OSError, subprocess.TimeoutExpired) as error:
+    except (conf.Unusable, OSError, subprocess.TimeoutExpired) as error:
         return str(error)
     print(f"Type checker installed: {requirement} in {time.monotonic() - started:.1f} s", flush=True)
     return launcher
