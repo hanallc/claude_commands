@@ -1403,10 +1403,13 @@ class GateWorker:
                 break
             seconds = budget.seconds if isinstance(budget, gate_record.GateTimeLimit) else 0.0
             latest_launch = float('inf')
-            if seconds > 0:
+            factor = 0.0
+            if isinstance(budget, gate_record.GateTimeLimit) and seconds > 0:
+                assert isinstance(budget.history_factor, float)
+                factor = budget.history_factor
                 startup = startup_seconds()
                 startup_s = 0.0 if isinstance(startup, GateStartupUnmeasured) else startup
-                expected_run_s = seconds / conf.read('gate').number('gate_time_limit_factor')
+                expected_run_s = seconds / factor
                 latest_launch = expires - settings().number('result_margin_s') - self.api.timeout_s - expected_run_s - startup_s
                 if self.clock() > latest_launch:
                     skipped_for_time = True
@@ -1450,7 +1453,7 @@ class GateWorker:
             if regional.get('image'):
                 arguments['ImageId'] = ledger.text(regional, 'image')
             launch = {**saved_order, 'variant': offset, 'region': self.box_region, 'zone': zone, 'gate_time_limit_s': seconds,
-                      'arguments': {'ClientToken': arguments['ClientToken'], 'InstanceType': size}}
+                      'gate_time_limit_factor': factor, 'arguments': {'ClientToken': arguments['ClientToken'], 'InstanceType': size}}
             api = self.regional_api(self.box_region)
             self.book.gate_region(attempt, self.box_region)
             self.size_vcpus = vcpus
@@ -1680,12 +1683,13 @@ class GateWorker:
             boot_error_key = prefix + 'boot-error.json'
             result_key = prefix + 'result.json'
             try:
-                arguments = ledger.mapping(read(folder / 'launch.json')['arguments'])
+                launch = read(folder / 'launch.json')
+                arguments = ledger.mapping(launch['arguments'])
                 self.size_vcpus = int(ledger.text(arguments, 'InstanceType').split('.')[1].removesuffix('xlarge')) * 4
                 cloud_progress.publish(self.sidecar, cloud_progress.CloudProgress('requesting', self.size_vcpus, 0, self.clock(),
                     stage='launch', region=self.box_region, zone=self.box_zone))
                 self.publish_use()
-                limit = float(str(read(folder / 'launch.json').get('gate_time_limit_s', 0)))
+                limit = float(str(launch.get('gate_time_limit_s', 0)))
                 if not limit and request.get('task') != 'paired':
                     print(f'Gate time limit disabled: no passing history for {self.size_vcpus} vCPUs', flush=True)
                 began = 0.0
@@ -1805,6 +1809,11 @@ class GateWorker:
                                        'The instance expired without a final result')
                     record_lifetime_stop(request, 'box stopped without a final result')
                     raise ValueError('The instance expired without a final result')
+                factor = launch.get('gate_time_limit_factor')
+                if (limit > 0 and request.get('task') != 'paired' and row.get('history_limit_stopped') is True
+                        and isinstance(factor, float) and factor > 0):
+                    work = f"{ledger.text(request, 'mode')} {ledger.text(request, 'commit')[:12]}"
+                    limit_stops.record(limit_stops.ConfigLimit('gate', 'gate_time_limit_factor'), factor, work)
             finally:
                 with cancellation.defer_cleanup_signals():
                     self.terminate(attempt, instance, owner, result_seen_at=result_seen_at)
@@ -1858,7 +1867,7 @@ def time_limit_result(request: dict[str, object], text: str, elapsed: float,
     record['max_jobs'] = vcpus
     return {'attempt': request['attempt'], 'commit': request['commit'], 'tree': request['tree'],
             'host': record['host'], 'verdict': 'fail', 'gate': gate_box.encode_run(run),
-            'record': record, 'gate_s': elapsed}
+            'record': record, 'gate_s': elapsed, 'history_limit_stopped': True}
 
 
 def outcome_result(folder: Path, outcome: dict[str, object]) -> dict[str, object]:
