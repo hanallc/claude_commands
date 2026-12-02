@@ -1115,7 +1115,7 @@ class GateWorker:
                       outside_daily_limit: bool = False) -> list[GateLaunchVariant]:
         """Prefer available capacity, then a type with few runs, then the lowest Spot USD per hour, then the type order.
 
-        A type with fewer than min_runs_per_type finished runs of this kind in run_cost_days comes first, so
+        A type with fewer than min_runs_per_instance_type finished runs of this kind in run_cost_days comes first, so
         each type gets run evidence. A run outside the daily limit keeps the price order.
         Skip variants with a latest expiry or a median box time above max_gate_minutes."""
         values = settings()
@@ -1142,7 +1142,7 @@ class GateWorker:
             snapshot = ledger.LedgerEvidence()
         quotas = gate_quota_capacity(self.book.directory, snapshot, now,
                                      max_age=max_age, cooldown=cooldown)
-        min_runs = 0 if outside_daily_limit else values.whole('min_runs_per_type')
+        min_runs = 0 if outside_daily_limit else values.whole('min_runs_per_instance_type')
         type_runs = run_cost.finished_runs_by_type(history.run_history, mode)
         def capacity_order(variant: GateLaunchVariant) -> tuple[bool, bool, bool, bool]:
             key = (variant.region, variant.instance_type, variant.zone)
@@ -1160,7 +1160,7 @@ class GateWorker:
                   else sorted(eligibility.variants, key=capacity_order))
         if ranked and type_runs[first := ranked[0].instance_type] < min_runs:
             print(f'Cloud gate places this run on {first}: it has {type_runs[first]} finished {mode} runs '
-                  + f'in run_cost_days; min_runs_per_type={min_runs}.', flush=True)
+                  + f'in run_cost_days; min_runs_per_instance_type={min_runs}.', flush=True)
         return ranked
 
     def launch_switch(self, request: dict[str, object]) -> AwsOn | CloudDeclined:
