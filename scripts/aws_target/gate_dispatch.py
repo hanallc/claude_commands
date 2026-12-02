@@ -11,7 +11,7 @@ from typing import Literal, cast
 
 from scripts.aws_target.ledger import (
     CostLedger, GateAbsent, GateLaunchPending, GateTerminated, LedgerLockBusy, LedgerLockDeadline, LedgerUnavailable,
-    gate_is_open, mapping,
+    gate_is_open, mapping, text,
 )
 from scripts.build_queue import placement, snapshot_codec
 from scripts.lib import conf
@@ -60,16 +60,23 @@ GateDispatchSettlement = Literal["no launch", "launch ended"]
 RUN_WORD_REFUSED = "run word refused"
 
 
-def worker_run_word_refusal(folder: Path) -> placement.AttemptCancelled | None:
-    """Read the final refusal that the worker saved before any AWS call."""
+@dataclass(frozen=True)
+class NoWorkerRunWordRefusal:
+    """The worker result has no run word refusal, or the result file is absent."""
+
+
+def worker_run_word_refusal(folder: Path) -> placement.AttemptCancelled | placement.DispatchPathPending | NoWorkerRunWordRefusal:
+    """Read the worker result for a run word refusal."""
+    path = folder / 'outcome.json'
     try:
-        outcome = mapping(cast(object, json.loads((folder / 'outcome.json').read_text())))
-    except (OSError, ValueError):
-        return None
-    reason = outcome.get('reason')
-    if outcome.get('status') == RUN_WORD_REFUSED and isinstance(reason, str) and reason:
-        return placement.AttemptCancelled(reason)
-    return None
+        outcome = mapping(cast(object, json.loads(path.read_text())))
+        if text(outcome, 'status') == RUN_WORD_REFUSED:
+            return placement.AttemptCancelled(text(outcome, 'reason'))
+    except FileNotFoundError:
+        return NoWorkerRunWordRefusal()
+    except (OSError, ValueError, RecursionError) as error:
+        return placement.DispatchPathPending(f'The AWS worker result at {path} is unavailable. {error}')
+    return NoWorkerRunWordRefusal()
 
 
 @dataclass(frozen=True)

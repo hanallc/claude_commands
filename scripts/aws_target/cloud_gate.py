@@ -2892,6 +2892,7 @@ def execute_gate_worker(folder: Path, worker: Callable[[], GateWorker]) -> int:
     except ValueError:
         reason = f"The tested commit sends the run word '{word}', which main does not read. Merge main first."
         save(folder / 'outcome.json', {'status': gate_dispatch.RUN_WORD_REFUSED, 'reason': reason})
+        print(reason, file=sys.stderr, flush=True)
         return 0
     outcome: dict[str, object]
     if (request.get('source_form') == gate_source.SOURCE_FORM and not (folder / 'launch.json').exists()

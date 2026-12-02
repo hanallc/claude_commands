@@ -821,6 +821,57 @@ class AwsGatePlacementTests(unittest.TestCase):
             self.assertEqual(journal.read().state, "no launch")
             self.assertNotIn(assignment.episode, fixture.server.current_assignments)
 
+    def test_aws_gate_keeps_an_unreadable_worker_result_pending(self) -> None:
+        for result in ("missing", "read error", "invalid JSON", "missing status", "missing refusal reason"):
+            with (self.subTest(result=result), PlacementFixture() as fixture,
+                  mock.patch.dict(os.environ, {"BUILD_TARGETS_STATE_DIR": str(fixture.root / "queue-target-state")})):
+                request, assignment, binding = self.assigned_gate(fixture, ("--affected",))
+                holder = coordinator_holder(assignment)
+                journal = gate_dispatch.GateDispatchJournal(binding.journal)
+                journal.begin(binding, holder)
+                authorized, = fixture.server.handle_request(wire.ConsumePermission("consume", assignment, binding.claim, holder))
+                self.assertEqual(authorized, wire.FirstAuthorization(assignment, binding.claim))
+                folder = fixture.root / "worker"
+                folder.mkdir()
+                journal.register(binding.claim, holder, folder)
+                path = folder / "outcome.json"
+                if result == "read error":
+                    path.mkdir()
+                elif result == "invalid JSON":
+                    _ = path.write_text("{")
+                elif result == "missing status":
+                    cloud_gate.save(path, {})
+                elif result == "missing refusal reason":
+                    cloud_gate.save(path, {"status": gate_dispatch.RUN_WORD_REFUSED})
+
+                old_reason = "AWS gate took no run. The scaler service has no final result"
+                report = wire.ExecutionReport("legacy report", assignment, binding.claim,
+                    execution_identity.ExecutionNotStarted(), placement.PrelaunchRefused(old_reason),
+                    placement.DispatchPathSettled())
+                reply, = fixture.server.handle_request(report)
+                assert isinstance(reply, wire.DispatchStatus), reply
+                self.assertEqual(journal.read().state, "no launch")
+                if result == "missing":
+                    self.assertEqual(reply.state, placement.ClosedAssignment(old_reason))
+                    self.assertIsInstance(reply.retry, placement.RetryAt)
+                    continue
+
+                self.assertEqual(reply.state, placement.CurrentAssignment())
+                claim, = fixture.server.handle_request(wire.ClaimFailure("retry", assignment, old_reason, binding.claim))
+                assert isinstance(claim, wire.DispatchStatus), claim
+                self.assertIsInstance(claim.retry, placement.DoNotRetry)
+                waiting, = fixture.server.handle_request(request)
+                self.assertIsInstance(waiting, wire.PlacementWait)
+                self.assertIn(request.episode, fixture.server.current_assignments)
+                if result == "read error":
+                    path.rmdir()
+                reason = "The tested commit sends the run word 'targeted-test', which main does not read. Merge main first."
+                cloud_gate.save(path, {"status": gate_dispatch.RUN_WORD_REFUSED, "reason": reason})
+                replay, = fixture.server.handle_request(request)
+                assert isinstance(replay, wire.DispatchStatus), replay
+                self.assertEqual((replay.assignment, replay.state, replay.reason, replay.retry),
+                    (assignment, placement.ClosedAssignment("cancelled"), reason, placement.DoNotRetry(reason)))
+
     def test_cancelled_aws_gate_without_a_launch_keeps_the_final_reason(self) -> None:
         with (PlacementFixture() as fixture,
               mock.patch.dict(os.environ, {"BUILD_TARGETS_STATE_DIR": str(fixture.root / "queue-target-state")})):

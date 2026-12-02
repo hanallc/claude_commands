@@ -568,6 +568,8 @@ Before a launch, `cloud_gate.accepts_suite_mode` reads the candidate's `SuiteMod
 A candidate without the value gets a final refusal from `cloud_gate.old_candidate_reason`, which ends "Merge main first."
 The queue treats both AWS refusals as final and gives the caller no replacement assignment.
 The caller receives the refusal while the queue retains the AWS claim for any pending cleanup.
+The worker prints the refusal to the caller's log before the controller stops.
+If the queue cannot read a saved worker result, it retains the claim and gives no retry permission.
 
 The queue model reads `config/build_steps.conf` once through `read_step_names()`.
 Its `StepNames` value supplies names without file reads during rendering.

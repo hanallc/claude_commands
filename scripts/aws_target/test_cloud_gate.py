@@ -4803,6 +4803,26 @@ wait_for_watchdog()
 
 
 class GateDispatchJournalTests(unittest.TestCase):
+    def test_worker_logs_the_run_word_refusal_before_a_controller_stop_error(self) -> None:
+        with TemporaryDirectory() as directory, redirect_stderr(StringIO()) as errors:
+            folder = Path(directory)
+            request: dict[str, object] = {'mode': 'targeted-test'}
+            cloud_gate.save(folder / 'request.json', request)
+            worker = mock.Mock(side_effect=AssertionError('The worker must make no AWS call'))
+            stop_error = 'The fixture controller did not stop'
+
+            def service(_command: Sequence[str]) -> int:
+                self.assertEqual(cloud_gate.execute_gate_worker(folder, worker), 0)
+                raise process_stop.GateControllerStopFailed(stop_error)
+
+            with self.assertRaisesRegex(GateRefused, cloud_gate.NO_SCALER_RESULT):
+                _ = cloud_gate.run_service(folder, folder, request, ('fixture-service',), service, ledger.CostLedger(folder))
+            reason = "The tested commit sends the run word 'targeted-test', which main does not read. Merge main first."
+            self.assertEqual(errors.getvalue().splitlines(), [reason, stop_error])
+            self.assertEqual(cloud_gate.read(folder / 'outcome.json'),
+                             {'status': gate_dispatch.RUN_WORD_REFUSED, 'reason': reason})
+            worker.assert_not_called()
+
     def test_assigned_route_preserves_a_verdict_with_open_settlement(self) -> None:
         assignment = aws_gate_assignment().assignment
         claim = placement.assigned_claim_reference(assignment)

@@ -8163,20 +8163,22 @@ done
                 return False
             if (record.binding, record.holder, record.state) != (binding, holder, settlement):
                 return False
-        refusal = None
+        refusal = gate_dispatch.NoWorkerRunWordRefusal()
         if record.folders and (isinstance(report, placement.NoTerminalReport)
                                or not isinstance(report.outcome, placement.AttemptCompleted)):
             refusal = gate_dispatch.worker_run_word_refusal(record.folders[-1])
-        if refusal is not None:
+        key = execution_identity.attempt_key(assignment.episode, assignment.attempt)
+        if isinstance(refusal, placement.AttemptCancelled):
             # An old caller reports this worker refusal as retryable. Keep the worker's disposition.
             report = (replace(report, outcome=refusal) if isinstance(report, placement.TerminalAttemptReport)
                       else placement.TerminalAttemptReport(refusal,
                           placement.DispatchPathPending("launch settlement is pending"), self.clock.now()))
             saved = replace(saved, terminal_report=report, retry=placement.DoNotRetry(refusal.reason))
+            self.assignments[key] = saved
+        elif isinstance(refusal, placement.DispatchPathPending) and isinstance(saved.retry, placement.RetryAt):
+            saved = replace(saved, retry=placement.DoNotRetry(refusal.reason))
+            self.assignments[key] = saved
         if isinstance(settlement, placement.DispatchPathPending):
-            key = execution_identity.attempt_key(assignment.episode, assignment.attempt)
-            if refusal is not None:
-                self.assignments[key] = saved
             settled_holder = holder
 
             def read_dispatch() -> placement.DispatchPathState:
@@ -8192,9 +8194,11 @@ done
             if probe is not None:
                 _ = probe[0].dispatch_pending(probe[1])
             return False
+        if isinstance(refusal, placement.DispatchPathPending):
+            return False
         path = placement.DispatchPathSettled()
         if (isinstance(report, placement.TerminalAttemptReport)
-                and (refusal is not None or isinstance(report.outcome, placement.AttemptCompleted)
+                and (isinstance(refusal, placement.AttemptCancelled) or isinstance(report.outcome, placement.AttemptCompleted)
                      or settlement == "no launch" and isinstance(report.outcome, placement.PrelaunchRefused)
                      or settlement == "no launch" and isinstance(report.outcome, placement.AttemptCancelled)
                      and (isinstance(report.path, placement.DispatchPathSettled)
