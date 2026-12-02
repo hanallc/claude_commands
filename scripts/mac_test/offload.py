@@ -2326,12 +2326,12 @@ def remote_fixed_folder(controller: ProcessController, config: OffloadConfig, re
                 with suppress(BrokenPipeError):
                     holder.stdin.close()
                 try:
-                    holder_status = holder.wait(timeout=config.leftover_timeout_s)
-                    holder_reported_held = (holder_status in (0, os.EX_TEMPFAIL)
-                                            and reports_held_build_folder(reply))
+                    _ = holder.wait(timeout=config.leftover_timeout_s)
                 except subprocess.TimeoutExpired:
                     holder.kill()
                     _ = holder.wait()
+                else:
+                    holder_reported_held = reports_held_build_folder(reply)
             finally:
                 if cleared:
                     controller.fixed_clearance = FixedOffloadClearance.CONFIRMED

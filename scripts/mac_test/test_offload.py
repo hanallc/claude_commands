@@ -1460,10 +1460,11 @@ class FixedFolderRouteTests(unittest.TestCase):
             (b'build_folder_held="  "\n', 0, False),
             (b"", 143, False),
             (b"", 137, False),
-            (held, 1, False),
-            (held, 143, False),
-            (held, -signal.SIGKILL, False),
-            (held, 255, False),
+            (held, 1, True),
+            (held, 143, True),
+            (held, 137, True),
+            (held, -signal.SIGKILL, True),
+            (held, 255, True),
             (held, timeout, False),
         ):
             with self.subTest(reply=reply, status=status):
