@@ -114,6 +114,27 @@ class RemovalGuardTests(unittest.TestCase):
             with self.subTest(path=output), guard.check(output) as checked:
                 self.assertIs(checked.form, form)
 
+    def test_guard_matches_a_former_unit_name(self) -> None:
+        staff_file = self.fixture / "staff.json"
+        self.enterContext(mock.patch.dict(os.environ, {"STAFF_FILE": str(staff_file)}))
+        showrunner = "33333333-3333-4333-8333-333333333333"
+        rows: list[dict[str, object]] = [
+            {"id": showrunner, "parent": None, "kind": "showrunner", "name": "tools"},
+            {"id": "22222222-2222-4222-8222-222222222222", "parent": showrunner,
+             "kind": "unit", "name": "aws", "former_names": ["aws-unit"],
+             "worktree": {"machine": "natedev", "path": str(self.home / "aws"), "state": "present"}},
+        ]
+        _ = staff_file.write_text(json.dumps({"schema": 2, "rows": rows}), encoding="utf-8")
+        with (mock.patch.object(removal_guard, "git_common_dir", return_value=str(self.home / ".git")),
+              mock.patch.object(removal_guard, "word_from_git_directory", return_value="sample")):
+            names = removal_guard.known_names()
+        self.assertIn("aws-unit", names.units)
+        output = self.root / "sample/aws-unit/l1192abd"
+        output.mkdir(parents=True)
+        guard = removal_guard.read(mount_reader=lambda: (Path("/"), self.root), build_top=self.root, names=names)
+        with guard.check(output) as checked:
+            self.assertIs(checked.form, removal_guard.Form.SHORT)
+
     def test_whole_folder_removal_keeps_symlink_targets(self) -> None:
         keep = self.home / "keep"
         _ = keep.write_text("outside")

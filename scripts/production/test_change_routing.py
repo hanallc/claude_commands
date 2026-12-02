@@ -135,7 +135,7 @@ class StaffRoutingTests(unittest.TestCase):
         row = {"#": "C1", "Production": self.unit.id}
         _ = staff.rename(self.unit.id, "renamed")
         _ = staff.move(self.unit.id, staff.ReportsTo(self.top.id))
-        _ = fixture_member("unit", name="builder", parent=self.child.id,
+        _ = fixture_member("unit", name="replacement-builder", parent=self.child.id,
                            runtime_id=fixture_runtime_id("replacement-builder"))
         self.assertEqual(self.router().owner(row, self.root / "change-review - child.md"),
                          change_routing.StaffRoutedChange(self.unit.id, self.top.id, "top"))
