@@ -1,7 +1,10 @@
 """Land commits and retry hooks against a private local origin."""
 from __future__ import annotations
 
+from collections.abc import Callable
+from contextlib import redirect_stderr
 from datetime import datetime, timezone
+import io
 import os
 from pathlib import Path
 import subprocess
@@ -9,9 +12,10 @@ import sys
 from typing import cast, override
 from unittest import mock
 
-from scripts.lib import land_main, main_push_lock, unit_runs
+from scripts.lib import finished_output, land_main, main_push_lock, unit_runs
 from scripts.lib.rerun_test_support import SCRIPTS, ScriptRepositoryTestCase
 from scripts.production import behavior_check
+from scripts.worktree import worktree_records
 
 
 class LandMainTests(ScriptRepositoryTestCase):
@@ -92,6 +96,33 @@ if [ -f "$TEST_HOOK_FAIL" ]; then exit 9; fi
                 expected.append(f"{self.repo}|{commit}|{branch}")
                 self.assertEqual(self.hook_runs(), expected)
                 self.assertEqual(self.completion().read_text(), commit + "\n")
+
+    def test_a_main_push_from_a_linked_worktree_submits_the_sweep(self) -> None:
+        commit = self.next_commit()
+        linked = self.root / "linked"
+        _ = self.git("worktree", "add", "--detach", str(linked), commit)
+        run_git = cast(Callable[..., subprocess.CompletedProcess[str]], subprocess.run)
+        submissions: list[list[str]] = []
+
+        def submit_or_run(argv: list[str], **keywords: object) -> subprocess.CompletedProcess[str]:
+            if argv[0] == "systemd-run":
+                submissions.append(argv)
+                raise subprocess.CalledProcessError(1, argv)
+            return run_git(argv, **keywords)
+
+        with (mock.patch.object(worktree_records, "main_checkout_path", return_value=self.repo),
+              mock.patch.object(sys, "platform", "linux"),
+              mock.patch.object(subprocess, "run", side_effect=submit_or_run),
+              redirect_stderr(io.StringIO()) as errors):
+            result = land_main.land(linked, commit, retry_source=self.repo)
+            self.assertIsInstance(land_main.land(linked, commit).push, land_main.AlreadyLanded)
+            finished_output.submit_unused_folder_sweep(finished_output.RetiringUnitSweep(linked, "fixture"))
+        self.assertIsInstance(result.push, land_main.Pushed)
+        self.assertEqual(self.git("ls-remote", "origin", "refs/heads/main").stdout.split()[0], commit)
+        command = ["systemd-run", "--user", "--collect", "--no-block", "--quiet", "--",
+                   sys.executable, "-u", str(SCRIPTS / "lint/sweep.py"), "--unused-folders", "--repo", str(self.repo)]
+        self.assertEqual(submissions, [command, [*command, "--unit", "fixture"]])
+        self.assertIn("lint sweep: submission failed:", errors.getvalue())
 
     def test_an_unchanged_tip_with_a_completion_record_skips_the_push_and_hook(self) -> None:
         self.install_hook()

@@ -28,7 +28,7 @@ import subprocess
 import sys
 import tempfile
 
-from scripts.lib import main_push_lock
+from scripts.lib import finished_output, main_push_lock
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.production import behavior_check
 
@@ -270,6 +270,8 @@ def land(checkout: Path, commit: str, branch: str = "main", *,
         if needs_push:
             _ = checked("push", "origin", f"{sha}:{ref}")
             pushed = Pushed()
+            if branch == "main":
+                finished_output.submit_unused_folder_sweep(finished_output.RepositorySweep(retry_source or checkout))
         if branch != remote_default:
             return Landed(sha, branch, pushed, HookSkipped())
         top, common = checked("rev-parse", "--show-toplevel", "--path-format=absolute", "--git-common-dir").splitlines()

@@ -57,6 +57,8 @@ from scripts.buildlog.step_outputs_test_support import create_step_index, record
 from scripts.buildlog import index as build_index
 from scripts.buildlog import repository
 from scripts.copies.copies_test_support import copies_environment
+from scripts.production import staff
+from scripts.worktree import finished_worktrees, worktree_records
 if TYPE_CHECKING:
     from scripts.copies import copies
     from scripts.production.cli_fixture import ImmutableGitSeed
@@ -500,6 +502,70 @@ class DepInfoTests(SweepCase):
 
 
 class SweepTests(SweepCase):
+    def test_unused_folder_report_keeps_the_paths_and_sends_keyed_notices(self) -> None:
+        workspace = self.output_root / "worktrees"
+        source = self.output_root / "source"
+        unit = workspace / "fixture/unit"
+        repo_output = self.output_root / "build"
+        canary = write(repo_output / "fixture/unit/old-output/file")
+        finished = write(unit / "landed/file").parent
+        kept = finished_worktrees.WorktreeKeepReason
+        rows = tuple(finished_worktrees.KeptWorktree(write(unit / name / "file").parent, reason)
+                     for name, reason in (("dirty", kept.DIRTY), ("ahead", kept.AWAITING_MAIN),
+                                          ("held", kept.IN_USE), ("fresh", kept.UNSTARTED), ("home", kept.UNIT_HOME)))
+        _ = write_config_fixture(conf.path("build_folders"), "removal.mode=report\n")
+        with (mock.patch.object(build_folders, "build_root", return_value=repo_output),
+              mock.patch.object(copy_record, "worktree_root", return_value=workspace),
+              mock.patch.object(build_folders, "repo_word", return_value="fixture"),
+              mock.patch.object(worktree_records, "main_checkout_for_word", return_value=source),
+              mock.patch.object(staff, "snapshot", return_value=staff.StaffSnapshot(())),
+              mock.patch.object(finished_worktrees, "assess_unit_worktrees",
+                                return_value=(finished_worktrees.FinishedWorktree(finished), *rows)) as assess,
+              mock.patch.object(finished_output, "finished_build_folders",
+                                return_value=finished_output.FinishedBuildFolders(
+                                    (canary.parent,), (finished_output.FinishedNumberedCopy(canary.parent),))) as assess_outputs,
+              mock.patch.object(removal_guard, "remove_list") as remove_output,
+              mock.patch.object(sweep, "remove_finished_worktree") as remove_checkout,
+              mock.patch.object(finished_output, "remove_finished_numbered_copy") as remove_copy,
+              mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as send,
+              redirect_stdout(io.StringIO()) as printed):
+            args = ["--unused-folders", "--repo", str(source), "--unit", "unit"]
+            self.assertEqual(sweep.main(args), 0, printed.getvalue())
+            self.assertEqual(sweep.main(args), 0, printed.getvalue())
+        self.assertEqual(assess.call_count, 2)
+        assert assess.call_args is not None
+        self.assertEqual(assess.call_args.args[:3], (source, unit, "unit"))
+        assert assess_outputs.call_args is not None
+        self.assertEqual(assess_outputs.call_args.kwargs["scope_root"], repo_output / "fixture/unit")
+        for remove in (remove_output, remove_checkout, remove_copy):
+            remove.assert_not_called()
+        for path in (canary, finished / "file", *(row.path / "file" for row in rows)):
+            self.assertTrue(path.is_file(), path)
+        self.assertIn(f"kept for a manual removal list: {finished}", printed.getvalue())
+        commands = [cast(list[str], entry.args[0]) for entry in send.call_args_list]
+        self.assertEqual(len(commands), 4)
+        self.assertEqual(commands[:2], commands[2:])
+        for command, row in zip(commands[:2], sorted(rows[:2], key=lambda row: row.path), strict=True):
+            self.assertEqual(command[command.index("--to") + 1], "bob")
+            self.assertIn("--once-per-key", command)
+            self.assertEqual(command[command.index("--text") + 1],
+                             f"{row.path} kept: {row.reason.value}. It needs a person before removal.")
+        self.assertNotEqual(commands[0][-2], commands[1][-2])
+
+    def test_sweep_notices_require_a_second_guard_refusal(self) -> None:
+        path = write(self.output_root / "refused/file").parent
+        refusal = finished_output.SweepFailure(finished_output.SweepFailureKind.GUARD_REFUSAL, "fixture refusal")
+        with mock.patch.object(sweep, "send_sweep_keep") as send:
+            for failures, expected in ((True, 0), (False, 0), (True, 0), (True, 1)):
+                notices = sweep.SweepNotices(observed={path})
+                if failures:
+                    notices.record_failure(path, refusal)
+                notices.publish()
+                self.assertEqual(send.call_count, expected)
+        assert send.call_args is not None
+        self.assertEqual(send.call_args.args[0], path)
+        self.assertEqual(send.call_args.args[2], "fixture refusal")
+
     def test_budget_requires_a_recent_window_before_it_can_remove_output(self) -> None:
         target = self.target()
         roots, trees = [str(target.root)], [str(target.tree)]

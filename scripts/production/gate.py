@@ -89,7 +89,7 @@ from scripts.lib import process_group
 from scripts.lib.process_start import Started, Unreadable, Zombie, process_start
 from scripts.copies import copies
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
-from scripts.lib import build_folders, cancellation, conf, git_files, unit_runs
+from scripts.lib import build_folders, cancellation, conf, finished_output, git_files, unit_runs
 from scripts.lib.atomic_file import create_text_atomic, write_text_atomic
 from scripts.lib.build_steps import (
     CLAIM_FAILURE_SUFFIX, gate_job_for_command, gate_job_from_process, gate_natedev_only_flag,
@@ -3322,6 +3322,7 @@ def merge_checkpoint(args: GateArguments, target: GateTarget) -> int:
         recovery.save()
     if args.legacy_direct_main:
         _ = checked_git(repo, "push", "origin", "main")
+        finished_output.submit_unused_folder_sweep(finished_output.RepositorySweep(repo))
     else:
         from scripts.production.checkpoint_gate import Stop
         try:
