@@ -899,6 +899,7 @@ class ChargeReadNoticePending:
 @dataclass(frozen=True)
 class ChargeReadNoticeDelivered:
     at: int
+    sent_to: str = ''
 
 
 ChargeReadNotice = NoChargeReadNotice | ChargeReadNoticePending | ChargeReadNoticeDelivered
@@ -1375,7 +1376,8 @@ def _decode(row: dict[str, object], *, reuse: _LedgerRows | None = None) -> Ledg
             at = instant(notice, 'at')
             delivery = text(notice, 'delivery')
             if delivery == 'delivered':
-                evidence.charge_read_notice = ChargeReadNoticeDelivered(at)
+                sent_to = text(notice, 'sent_to') if 'sent_to' in notice else ''
+                evidence.charge_read_notice = ChargeReadNoticeDelivered(at, sent_to)
             elif delivery in ('pending', 'expired'):
                 # Retry an expired legacy notice with its original key.
                 evidence.charge_read_notice = ChargeReadNoticePending(at)
@@ -1482,7 +1484,8 @@ def _encode(state: LedgerEvidence) -> dict[str, object]:
                                      for row in state.charge_read_failures]}
            if state.charge_read_failures else {}),
         **({'charge_read_notice': None if isinstance(notice, NoChargeReadNotice) else {
-            'at': notice.at, 'delivery': 'pending' if isinstance(notice, ChargeReadNoticePending) else 'delivered'}}
+            'at': notice.at, 'delivery': 'pending' if isinstance(notice, ChargeReadNoticePending) else 'delivered',
+            **({'sent_to': notice.sent_to} if isinstance(notice, ChargeReadNoticeDelivered) and notice.sent_to else {})}}
            if state.charge_read_failures else {}),
         **({'charge_read_limit_notices': [
             {'at': cap.at, 'delivery': 'pending', 'limit': cap.limit} if isinstance(cap, ChargeReadLimitPending)
@@ -2041,7 +2044,8 @@ def send_read_limit_notice(settings: SpendingSettings, now: int, reads: int,
 
 
 def send_read_failure_notice(settings: SpendingSettings, failed_at: int, error: str,
-                             last_good: ChargeRead | MeasurementUnavailable) -> bool:
+                             last_good: ChargeRead | MeasurementUnavailable, *,
+                             on_sent: Callable[[str], None] | None = None) -> bool:
     """Send the notice of the failed read that starts a failure streak; a good read ends the streak (List 947).
 
     A switched-off alert counts as sent."""
@@ -2055,10 +2059,11 @@ def send_read_failure_notice(settings: SpendingSettings, failed_at: int, error: 
     if isinstance(last_good, ChargeRead):
         message += f' Gate starts use the costs read at {datetime.fromtimestamp(last_good.at, zone):%H:%M %Z}.'
     message += ' The hourly refresh tries again.'
-    return _send_cost_notice(settings, f'aws-cost-read-failed:{failed_at}', message)
+    return _send_cost_notice(settings, f'aws-cost-read-failed:{failed_at}', message, on_sent=on_sent)
 
 
-def _send_cost_notice(settings: SpendingSettings, key: str, message: str) -> bool:
+def _send_cost_notice(settings: SpendingSettings, key: str, message: str, *,
+                      on_sent: Callable[[str], None] | None = None) -> bool:
     """Send one Cost Explorer notice for this key."""
     try:
         result = subprocess.run(session_send.send_argv(
@@ -2067,10 +2072,14 @@ def _send_cost_notice(settings: SpendingSettings, key: str, message: str) -> boo
             capture_output=True, text=True, timeout=settings.notification_timeout_s, check=False)
     except (OSError, subprocess.SubprocessError):
         return False
-    if send_result.delivered_or_kept(result.returncode, result.stdout, accept_skipped=True):
-        return True
     outcome = send_result.send_outcome(result.returncode, result.stdout)
-    if isinstance(outcome, send_result.ConfirmedSendOutcome) and outcome.header.outcome == 'queued':
+    if isinstance(outcome, send_result.UnconfirmedSendOutcome):
+        return False
+    if outcome.header.outcome in ('sent', 'kept', 'skipped'):
+        if on_sent is not None and outcome.header.outcome == 'sent':
+            on_sent(settings.cost_explorer_change_recipient)
+        return True
+    if outcome.header.outcome == 'queued':
         from scripts.message.send import once_accepted
 
         return once_accepted(key)
@@ -3856,27 +3865,35 @@ class CostLedger:
                 state.charge_read_notice = notice
             self._save(state)
             _ = self._write_cost_read_status(state)
+        sent_to = notice.sent_to if isinstance(notice, ChargeReadNoticeDelivered) else ''
+
+        def mark_sent(recipient: str) -> None:
+            nonlocal sent_to
+            sent_to = recipient
+
         try:
-            active.record(COST_READ_FAILED_ALERT, active.ActiveAlert(
-                happened='A paid Cost Explorer read failed.', since=notice.at,
-                action='Wait for the next hourly refresh.',
-                notice='AWS costs cannot be read. The hourly refresh tries again.',
-                sent_to=settings.cost_explorer_change_recipient, clears='The next Cost Explorer read succeeds.'))
-        except OSError as write_error:
-            print(f'ledger: cannot record the cost read alert: {write_error}', file=sys.stderr)
-        if isinstance(notice, ChargeReadNoticeDelivered):
-            return
-        first = next(failure for failure in state.charge_read_failures if failure.at == notice.at)
-        try:
-            delivered = send_read_failure_notice(settings, notice.at, first.reason, last_good)
-        except Exception:
-            delivered = False
-        if delivered:
-            with self._locked() as state:
-                state.charge_read_notice = ChargeReadNoticeDelivered(notice.at)
-                self._save(state)
-        else:
-            print('aws_target: the Cost Explorer read failure notice remains pending', file=sys.stderr)
+            if isinstance(notice, ChargeReadNoticeDelivered):
+                return
+            first = next(failure for failure in state.charge_read_failures if failure.at == notice.at)
+            try:
+                accepted = send_read_failure_notice(settings, notice.at, first.reason, last_good, on_sent=mark_sent)
+            except Exception:
+                accepted = False
+            if accepted:
+                with self._locked() as state:
+                    state.charge_read_notice = ChargeReadNoticeDelivered(notice.at, sent_to)
+                    self._save(state)
+            else:
+                print('aws_target: the Cost Explorer read failure notice remains pending', file=sys.stderr)
+        finally:
+            try:
+                active.record(COST_READ_FAILED_ALERT, active.ActiveAlert(
+                    happened='A paid Cost Explorer read failed.', since=notice.at,
+                    action='Wait for the next hourly refresh.',
+                    notice='AWS costs cannot be read. The hourly refresh tries again.',
+                    sent_to=sent_to, clears='The next Cost Explorer read succeeds.'))
+            except OSError as write_error:
+                print(f'ledger: cannot record the cost read alert: {write_error}', file=sys.stderr)
 
     def _count_read(self, state: LedgerEvidence, settings: SpendingSettings, now: int) -> bool:
         """Save the daily count before the read. Refuse a read past the daily limit."""

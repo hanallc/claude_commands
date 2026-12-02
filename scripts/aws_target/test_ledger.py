@@ -2221,12 +2221,14 @@ class LedgerTests(CostFixture):
                                 side_effect=[subprocess.TimeoutExpired('send', 1), sent, sent]) as sender,
               mock.patch.object(switch, 'allowed', return_value=True),
               mock.patch.object(user_zone, 'user_zone', return_value=ZoneInfo('UTC'))):
-            for offset, delivery in ((0, ledger.ChargeReadNoticePending(at)), (60, ledger.ChargeReadNoticeDelivered(at)),
-                                     (120, ledger.ChargeReadNoticeDelivered(at))):
+            sent_to = conf.read(self.settings).text('cost_explorer_change_recipient')
+            delivered = ledger.ChargeReadNoticeDelivered(at, sent_to)
+            for offset, delivery in ((0, ledger.ChargeReadNoticePending(at)), (60, delivered), (120, delivered)):
                 with self.assertRaises(ledger.ChargeReadError):
                     _ = ledger.CostLedger(self.state).refresh_charges(self.settings, at + offset, failing)
                 self.assertEqual(self.book.read_snapshot().charge_read_notice, delivery)
                 self.assertEqual(active.active(now=at + offset)[68].since, at)
+                self.assertEqual(active.active(now=at + offset)[68].sent_to, sent_to if offset else '')
             self.assertEqual(sender.call_count, 2)
 
             _ = self.book.refresh_charges(self.settings, at + 180, good)
@@ -2267,6 +2269,27 @@ class LedgerTests(CostFixture):
 
         self.book.probe_charges(self.settings, lambda: at + 180, mock.Mock(return_value=()))
         self.assertNotIn(68, active.active(now=at + 180))
+
+    def test_cost_read_alert_names_the_recipient_after_delivery(self) -> None:
+        at = self.start + 60
+        recipient = conf.read(self.settings).text('cost_explorer_change_recipient')
+        failure = mock.Mock(side_effect=ledger.ChargeReadError('The read failed', Decimal(0)))
+        for allowed, status, output, sent_to in (
+                (True, 3, 'FAILED: fixture', ''),
+                (False, 0, 'SENT: fixture', ''),
+                (True, 0, 'KEPT: fixture', ''),
+                (True, 0, 'SENT: fixture', recipient)):
+            with self.subTest(allowed=allowed, output=output):
+                result = subprocess.CompletedProcess[str]([], status, output, '')
+                with (mock.patch.object(switch, 'allowed', return_value=allowed),
+                      mock.patch.object(subprocess, 'run', return_value=result) as sender,
+                      self.assertRaises(ledger.ChargeReadError)):
+                    self.book.probe_charges(self.settings, lambda: at, failure)
+                recorded = active.active(now=at)[68].sent_to
+                self.book.probe_charges(self.settings, lambda: at + 1, lambda _start, _end, _at, _fee: ())
+                self.assertEqual(sender.call_count, int(allowed))
+                self.assertEqual(recorded, sent_to)
+            at += 60
 
     def test_notice_error_preserves_the_aws_error_and_credential_hold(self) -> None:
         at = self.start + 60
@@ -2403,7 +2426,8 @@ class LedgerTests(CostFixture):
               self.assertRaises(ledger.ChargeReadError)):
             _ = self.book.refresh_charges(self.settings, at + 60, fetch)
         sender.assert_called_once_with(config.read_settings(self.settings), at, 'First failure',
-                                       measurement.MeasurementUnavailable('No account bill was read'))
+                                       measurement.MeasurementUnavailable('No account bill was read'),
+                                       on_sent=mock.ANY)
         self.assertEqual(self.book.read_snapshot().charge_read_notice, ledger.ChargeReadNoticeDelivered(at))
 
     def test_setup_read_and_both_cost_notices_release_the_ledger_lock(self) -> None:
@@ -3438,6 +3462,11 @@ class LedgerTests(CostFixture):
 
 
 class SettledChargeWatchTests(CostFixture):
+    @override
+    def setUp(self) -> None:
+        super().setUp()
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {'XDG_STATE_HOME': str(self.state)})))
+
     def test_wider_watch_keeps_the_daily_query_interval_after_nine_days_of_reads(self) -> None:
         self.costs({'cost_explorer_lookback_days': '7', 'cost_explorer_watch_days': '7'})
         book = ledger.CostLedger(self.state)

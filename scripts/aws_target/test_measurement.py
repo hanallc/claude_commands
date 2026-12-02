@@ -12,7 +12,7 @@ from pathlib import Path
 import re
 import time
 import subprocess
-from typing import cast
+from typing import cast, override
 from unittest import mock
 import unittest
 
@@ -37,6 +37,11 @@ def fail_reconciliation_write(book: ledger.CostLedger, message: str) -> Generato
 
 
 class MeasurementTests(MeasurementFixture):
+    @override
+    def setUp(self) -> None:
+        super().setUp()
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {'XDG_STATE_HOME': str(self.state)})))
+
     def test_missing_charge_tag_refuses_the_guard_before_any_fetch(self) -> None:
         self.seed_cost()
         self.remove("cost_explorer_tag_key")
