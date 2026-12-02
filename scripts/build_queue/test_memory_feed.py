@@ -4120,6 +4120,14 @@ const refresh = createPageRefresh(tick);
                 first = fixture.request(run=run, step="gate", need=6 * admission_records.GIB)
                 first = replace(first, identity=replace(first.identity, name="caller with no staff record"))
                 grant = only_admitted(fixture.server.handle_request(first))
+                _ = fixture.run_pass()
+                running, = fixture.server.handle_request(wire.ViewRequest())
+                assert isinstance(running, wire.ViewReply)
+                with mock.patch.object(queue_snapshot, "read_view_snapshot",
+                                       return_value=fixture_published_view(running.reading)):
+                    running_row, = memory_feed.reading()["walk"]
+                running_key = running_row.get("run_key")
+                self.assertIsInstance(running_key, str, running_row)
                 if continuation:
                     fixture.free(0)
                     _ = fixture.server.handle_request(fixture.request(run=run, need=8 * admission_records.GIB))
@@ -4138,6 +4146,8 @@ const refresh = createPageRefresh(tick);
                         row, = [row for row in page["walk"] if row.get("between_steps")]
                         self.assertEqual(row["name"], first.identity.name)
                         self.assertEqual(row.get("caller"), first.identity.name)
+                        self.assertEqual(row.get("run_key"), running_key)
+                        self.assertNotEqual(row.get("key"), running_row.get("key"))
 
     def test_legacy_gate_holds_recover_the_fixed_staff_caller(self) -> None:
         inputs = captured_reading().explanation.decided_from

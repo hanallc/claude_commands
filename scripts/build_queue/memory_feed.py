@@ -1043,6 +1043,7 @@ class MachineRun(TypedDict):
 
 
 class RunRow(RowQueueNotes, NamedQueueRow, RunFolderField):
+    run_key: NotRequired[str]
     machine_runs: NotRequired[list[MachineRun]]
     kill_ref: NotRequired[str]
     cpu: NotRequired[CpuUse]
@@ -4096,6 +4097,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
         step_host = admission_records.execution_host(step, machine) if step is not None else machine
         step_home = run_homes.get(step_host, "")
         walk.append({**row_labels,
+                     "run_key": hashlib.sha256(hold.memory.owner.encode()).hexdigest()[:24],
                      "name_parts": parts if staff_names.parts_text(parts) == display_name else staff_names.text_parts(display_name),
                      **owner.fields(ci_label=ci_label), "between_steps": step is None,
                      "state": "", "pid": pid, "detail": detail, "used": use,
