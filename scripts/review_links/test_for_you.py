@@ -610,10 +610,16 @@ class ForYouTests(unittest.TestCase):
 
         with patch.object(subprocess, "run", side_effect=find_checkout):
             snapshot = self.read()
+            payload = console.for_you_payload()
         self.assertEqual(snapshot.rows[0].status, "open")
         self.assertEqual(snapshot.rows[0].cwd, "")
         self.assertEqual(snapshot.open_count, for_you.PartialOpenCount(1, (for_you.ForYouCountPart.REBUILD_COMPARISON,)))
-        self.assertEqual(snapshot.unavailable, ())
+        # The badge shows the number and no state word (morty, Nov 27).
+        self.assertEqual((payload["available"], payload.get("count"), payload.get("unavailable")),
+                         (True, 1, ["rebuild comparison"]))
+        # The panel names the missing configuration; the count stays partial.
+        self.assertEqual([(source.source, source.partial) for source in snapshot.unavailable],
+                         [("rebuild comparison", False)])
 
     def test_open_count_counts_each_machine_and_each_action_once(self) -> None:
         _ = self.add_action()
