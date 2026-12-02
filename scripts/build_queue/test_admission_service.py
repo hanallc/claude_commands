@@ -38,7 +38,7 @@ import time
 import types
 import subprocess
 import unittest
-from typing import ClassVar, TYPE_CHECKING, TextIO, cast, override
+from typing import ClassVar, Literal, TYPE_CHECKING, TextIO, cast, override
 from unittest import mock
 
 if TYPE_CHECKING:
@@ -76,7 +76,7 @@ from scripts.build_queue.admission_test_support import (
     AdmissionFixture, FixedSystemReader, GIB, InjectedCrash, SocketPeer, caller_admission, only_admitted,
 )
 from scripts.build_queue.placement_test_support import (
-    PlacementFixture, aws_gate_request, local_candidate, read_aws_gate_evidence,
+    PlacementFixture, aws_gate_request, local_candidate, placement_request, read_aws_gate_evidence,
 )
 from scripts.build_targets.target_config import ANY_ELIGIBLE_TARGET
 
@@ -2729,7 +2729,11 @@ class LandingWaitTests(unittest.TestCase):
             with self.subTest(landing=True, aws_slots_full=full):
                 self.check_local_landing_placement(aws_slots_full=full)
         with self.subTest(landing=True, aws_slot_fills_in_pass=True):
-            self.check_local_landing_placement(aws_slots_full=True, fills_in_pass=True)
+            self.check_local_landing_placement(aws_slots_full=True, fills_in_pass="placement")
+        with self.subTest(landing=True, aws_evidence_needed=True):
+            self.check_local_landing_placement(aws_slots_full=True, fills_in_pass="placement_without_evidence")
+        with self.subTest(landing=True, direct_cloud_grant=True):
+            self.check_local_landing_placement(aws_slots_full=True, fills_in_pass="direct")
 
     def check_ordinary_aws_placement(self) -> None:
         with PlacementFixture() as fixture:
@@ -2752,7 +2756,9 @@ class LandingWaitTests(unittest.TestCase):
                 assert isinstance(reply, wire.Assignment), reply
                 self.assertEqual(reply.assignment.destination, aws.destination)
 
-    def check_local_landing_placement(self, *, aws_slots_full: bool, fills_in_pass: bool = False) -> None:
+    def check_local_landing_placement(self, *, aws_slots_full: bool,
+                                      fills_in_pass: Literal["placement", "placement_without_evidence", "direct", "none"] = "none"
+                                      ) -> None:
         with (PlacementFixture() as fixture, mock.patch.dict(os.environ, {
                 "BUILD_TARGETS_STATE_DIR": str(fixture.root / "queue-target-state")}),
               mock.patch.object(service.AdmissionServer, "_aws_gate_spending", return_value=None) as spending):
@@ -2764,7 +2770,9 @@ class LandingWaitTests(unittest.TestCase):
                 + "# whole: 0..\nlanding_merge_max_passes=2\ncloud_gate_slots=1\n")
             _ = fixture.occupy_host()
             blocker_episode = ""
-            if fills_in_pass:
+            first_cloud: wire.Admitted | None = None
+            next_cloud_episode = ""
+            if fills_in_pass in ("placement", "placement_without_evidence"):
                 blocker = aws_gate_request(fixture)
                 blocker_episode = blocker.episode
                 _ = read_aws_gate_evidence(fixture, blocker)
@@ -2772,7 +2780,11 @@ class LandingWaitTests(unittest.TestCase):
                 fixture.clock.advance(0.25)
             elif aws_slots_full:
                 blocker = replace(self.gate_request(fixture), place=wire.CloudPlace("aws"))
-                _ = only_admitted(fixture.server.handle_request(blocker))
+                first_cloud = only_admitted(fixture.server.handle_request(blocker))
+                if fills_in_pass == "direct":
+                    next_cloud = replace(self.gate_request(fixture), place=wire.CloudPlace("aws"))
+                    next_cloud_episode = next_cloud.episode
+                    self.assertIsInstance(fixture.server.handle_request(next_cloud)[0], wire.Wait)
             fixture.free(0)
             ordinary = self.gate_request(fixture)
             self.assertIsInstance(fixture.server.handle_request(ordinary)[0], wire.Wait)
@@ -2785,14 +2797,19 @@ class LandingWaitTests(unittest.TestCase):
                 identity=replace(request.identity, step="gate", job=self.ALL_TESTS),
                 profile=replace(request.profile, repo="claude_commands", step="gate"),
                 constraints=replace(request.constraints, candidates=(local, aws)))
-            evidence_request = replace(request, constraints=replace(request.constraints, candidates=(aws,)))
-            _ = read_aws_gate_evidence(fixture, evidence_request)
+            if fills_in_pass != "placement_without_evidence":
+                evidence_request = replace(request, constraints=replace(request.constraints, candidates=(aws,)))
+                _ = read_aws_gate_evidence(fixture, evidence_request)
             land = wire.Owner(request.owner.pid, request.owner.start_time)
             if blocker_episode:
                 self.assertNotIn(blocker_episode, fixture.server.current_assignments)
             fixture.free(60 * GIB)
             fixture.allow_next_start()
-            spending.return_value = placement.AllowedHost()
+            if fills_in_pass == "direct":
+                assert first_cloud is not None
+                fixture.release(first_cloud)
+            else:
+                spending.return_value = placement.AllowedHost()
             with (mock.patch.object(service, "landing_test", return_value=service.LandingTest(land)),
                   mock.patch.object(land_runs, "natemerge_land",
                                     return_value=build_hold.ProcessIdentity(land.pid, land.start_time))):
@@ -2801,10 +2818,10 @@ class LandingWaitTests(unittest.TestCase):
             self.assertNotIn(ordinary.episode, fixture.caller_reservations())
             if blocker_episode:
                 self.assertIn(blocker_episode, fixture.server.current_assignments)
+            if fills_in_pass == "direct":
+                self.assertIn(next_cloud_episode, fixture.caller_reservations())
 
     def test_route_refresh_keeps_the_same_wait_and_does_not_recheck_an_assigned_gate(self) -> None:
-        from scripts.build_queue.placement_test_support import PlacementFixture, local_candidate, placement_request
-
         with PlacementFixture() as fixture, fixture.loop_turn():
             server = fixture.server
             server.host = "natedev"

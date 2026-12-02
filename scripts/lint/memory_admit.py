@@ -7,6 +7,7 @@ try:
 except FileNotFoundError:
     pass
 
+import argparse
 import errno
 from contextlib import closing
 import importlib
@@ -1575,6 +1576,15 @@ class WaiterAdmission:
     run_limit_line: HeldByRunLimit | NotHeldByRunLimit = NotHeldByRunLimit()
 
 
+@dataclass(frozen=True)
+class LandingPassBudget:
+    """Track the passes that a local admission walk can spend."""
+    passed_by_landing: Mapping[str, tuple[Waiter, ...]] = field(default_factory=dict[str, tuple[Waiter, ...]])
+    passes_left: Mapping[str, int] = field(default_factory=dict[str, int])
+
+
+NO_LANDING_PASS_BUDGET = LandingPassBudget()
+
 
 
 def queue_life_identity(row: Waiter) -> QueueLifeIdentity:
@@ -2207,7 +2217,8 @@ class ContinuationClaimPolicy(Enum):
 
 
 def head_policy(inputs: QueueInputs, now: float, policy: AdmissionPolicy, next_start: NextStartAt, *,
-                claim_policy: ContinuationClaimPolicy = ContinuationClaimPolicy.RELEASE_FOR_EARLIER_WAITER
+                claim_policy: ContinuationClaimPolicy = ContinuationClaimPolicy.RELEASE_FOR_EARLIER_WAITER,
+                landing_passes: LandingPassBudget = NO_LANDING_PASS_BUDGET
                 ) -> HeadPolicy:
     ordered = ranked_queue_waiters(inputs)
     candidate = first_queued_waiter((row for _, row in ordered if records.waiter_owner(row) not in inputs.stopped_clients),
@@ -2219,7 +2230,7 @@ def head_policy(inputs: QueueInputs, now: float, policy: AdmissionPolicy, next_s
         room = inputs_room(inputs, policy)
         kept, used = (room.kept, room.used) if isinstance(room, MemoryRoom) else (0, 0)
         admissions = admission_walk(inputs, ordered, room, now, policy, kept, used, safety, next_start,
-                                    claim_policy=claim_policy)
+                                    claim_policy=claim_policy, landing_passes=landing_passes)
         if claim_policy is ContinuationClaimPolicy.KEEP_FOR_OWNER or not inputs.slots:
             break
         held_owners = {records.waiter_owner(entry.waiter) for entry in admissions
@@ -2291,7 +2302,8 @@ def admission_walk(inputs: QueueInputs, ordered: list[tuple[Path, RankedWaiter]]
                    room: MemoryRoom | ReadingUnavailable,
                    now: float, policy: AdmissionPolicy, kept: int, used: int, safety: int,
                    next_start: NextStartAt, *,
-                   claim_policy: ContinuationClaimPolicy = ContinuationClaimPolicy.RELEASE_FOR_EARLIER_WAITER
+                   claim_policy: ContinuationClaimPolicy = ContinuationClaimPolicy.RELEASE_FOR_EARLIER_WAITER,
+                   landing_passes: LandingPassBudget = NO_LANDING_PASS_BUDGET
                    ) -> list[WaiterAdmission]:
     """Admit local steps in order and name the first local step that waits."""
     if isinstance(room, MemoryRoom):
@@ -2300,6 +2312,14 @@ def admission_walk(inputs: QueueInputs, ordered: list[tuple[Path, RankedWaiter]]
         remaining, readable = 0, False
     claims = {slot.owner: slot for slot in inputs.slots if isinstance(slot, ContinuationSlot)}
     decisions: list[WaiterAdmission] = []
+    passes_left = dict(landing_passes.passes_left)
+
+    def record_decision(entry: WaiterAdmission, passed_waiters: tuple[Waiter, ...]) -> None:
+        decisions.append(entry)
+        if entry.decision.state == "admit":
+            for passed in passed_waiters:
+                passes_left[records.waiter_owner(passed)] -= 1
+
     clear = isinstance(inputs.pressure, NoPressureHold)
     disk_allows_start = isinstance(inputs.build_space, records.NoBuildSpaceHold)
     due = not isinstance(inputs.spacing, NextStartAt) or now >= inputs.spacing.at
@@ -2332,6 +2352,9 @@ def admission_walk(inputs: QueueInputs, ordered: list[tuple[Path, RankedWaiter]]
                  if limits.by_machine_and_repository else {})
     for _, row in ordered:
         owner = records.waiter_owner(row)
+        passed_waiters = landing_passes.passed_by_landing.get(owner, ())
+        protected = (next((earlier for earlier in passed_waiters
+                           if passes_left[records.waiter_owner(earlier)] <= 0), None) if passed_waiters else None)
         claim = claims.get(owner)
         held = claim.slot.bytes if claim is not None else 0
         need = row["need"]
@@ -2347,12 +2370,13 @@ def admission_walk(inputs: QueueInputs, ordered: list[tuple[Path, RankedWaiter]]
         wait = inputs.local_waits.get(owner)
         # The step of a process that holds a live Hana GPU claim skips the line (List 1142).
         if "gpu_claim" in row:
-            can_start = local and not remote_start_pending and disk_allows_start and wait is None
+            can_start = local and not remote_start_pending and disk_allows_start and wait is None and protected is None
             fits = readable and extra <= remaining
             decision = AdmissionDecision("admit" if can_start else "hold",
                 extra + kept + safety, kept, safety, used, charged=used + kept, reused_slot=reused,
+                order_hold=NoOrderHold() if protected is None else HeldBehindHead(protected),
                 room=RoomCheck(extra, remaining, fits, basis=Fits() if fits else DoesNotFit()))
-            decisions.append(WaiterAdmission(row, decision, state))
+            record_decision(WaiterAdmission(row, decision, state), passed_waiters)
             if can_start:
                 memory_head_seen = True
                 remaining += held - need
@@ -2412,6 +2436,8 @@ def admission_walk(inputs: QueueInputs, ordered: list[tuple[Path, RankedWaiter]]
             order_hold = HeldBehindHead(first_folder_wait)
         elif ready and not isinstance(earlier, NoWaiter):
             order_hold = HeldBehindHead(earlier)
+        if local and protected is not None and isinstance(order_hold, NoOrderHold):
+            order_hold = HeldBehindHead(protected)
         if folder is not None and isinstance(earlier, NoWaiter):
             first_for_folder[folder] = records.stored_waiter(row)
         can_start = (ready and not folder_busy and isinstance(gpu_wait, GpuSlotFree)
@@ -2432,7 +2458,7 @@ def admission_walk(inputs: QueueInputs, ordered: list[tuple[Path, RankedWaiter]]
             records.waiter_owner(order_hold.waiter) in run_limit_waiters
             if isinstance(order_hold, HeldBehindHead) else isinstance(run_wait, records.RunLimitWait)))
         run_limit_line: HeldByRunLimit | NotHeldByRunLimit = HeldByRunLimit() if held_by_run_limit else NotHeldByRunLimit()
-        decisions.append(WaiterAdmission(row, decision, state, cargo_folder, run_limit_line))
+        record_decision(WaiterAdmission(row, decision, state, cargo_folder, run_limit_line), passed_waiters)
         if can_start:
             memory_head_seen = True
             remaining += held + released - need
@@ -2531,10 +2557,11 @@ def admission_wait_holder(decision: AdmissionDecision, reason: WaitReason,
 
 
 def admission_pass(inputs: QueueInputs, now: float, policy: AdmissionPolicy, *,
-                   claim_policy: ContinuationClaimPolicy = ContinuationClaimPolicy.RELEASE_FOR_EARLIER_WAITER
+                   claim_policy: ContinuationClaimPolicy = ContinuationClaimPolicy.RELEASE_FOR_EARLIER_WAITER,
+                   landing_passes: LandingPassBudget = NO_LANDING_PASS_BUDGET
                    ) -> PassResult:
     next_start = start_spacing_after(now, policy)
-    resolved = head_policy(inputs, now, policy, next_start, claim_policy=claim_policy)
+    resolved = head_policy(inputs, now, policy, next_start, claim_policy=claim_policy, landing_passes=landing_passes)
     candidate = resolved.queued_head
     head_owner = records.waiter_owner(candidate.waiter) if isinstance(candidate, QueuedHead) else ""
     available = inputs.host.available if isinstance(inputs.host, HostMemory) else 0
@@ -2560,8 +2587,10 @@ def admission_pass(inputs: QueueInputs, now: float, policy: AdmissionPolicy, *,
             holds_place = "gpu_claim" in row
             expired = not holds_place and estimate_expired(row, now, policy)
             if holds_place:
-                if remote_start_pending:
-                    cause: HeadCause = BehindHead("remote startup", row["since"], "")
+                if isinstance(decision.order_hold, HeldBehindHead):
+                    cause: HeadCause = queue_order_reason(decision, RecordedQueueIdentities())
+                elif remote_start_pending:
+                    cause = BehindHead("remote startup", row["since"], "")
                 elif can_use_natedev(row) and isinstance(inputs.build_space, records.BuildSpaceHold):
                     cause = inputs.build_space
                 elif isinstance(local_wait, placement.EvidenceNeeded):
@@ -2613,7 +2642,7 @@ def admission_pass(inputs: QueueInputs, now: float, policy: AdmissionPolicy, *,
                 and not landing_held):
             if not endings:
                 endings = tuple(admission_pass(inputs_after_steps_end(inputs, frozenset((ended,)), policy),
-                                    now, policy, claim_policy=claim_policy)
+                                    now, policy, claim_policy=claim_policy, landing_passes=landing_passes)
                                 for ended in range(len(inputs.running)))
             blocker = blocking_index(owner, endings)
         rows.append(PassRow(owner, decision, reason, blocker, proposal,
@@ -3101,8 +3130,6 @@ def main() -> None:
         if len(sys.argv) == 3 and sys.argv[1] == "tripwire":
             check_memory_reading(Path(sys.argv[2]))
         elif sys.argv[1:2] == ["landing-waits"]:
-            import argparse
-
             class Arguments(argparse.Namespace):
                 since: float = 0.0
 

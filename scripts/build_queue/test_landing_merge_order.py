@@ -24,9 +24,7 @@ from scripts.build_queue.scope_activity import LiveBuildRun
 from scripts.lib import conf
 from scripts.lint import memory_admit as gate
 from scripts.production import staff
-
-
-MERGE_STAFF_ID = staff.StaffId("506b6872-03cb-4a1a-9465-fbd9cf88975e")
+from scripts.production.land_runs import NATEMERGE_STAFF_ID
 
 
 class LandingMergeOrderTests(unittest.TestCase):
@@ -64,9 +62,9 @@ class LandingMergeOrderTests(unittest.TestCase):
             "GATE_STATE_DIR": str(self.merge_state), "VERIFY_PROC_ROOT": str(self.fixture.proc.path),
         }))
         members = staff.StaffSnapshot((
-            staff.StaffRow(MERGE_STAFF_ID, "producer", "natemerge", staff.StaffRoot(),
+            staff.StaffRow(NATEMERGE_STAFF_ID, "producer", "natemerge", staff.StaffRoot(),
                            current_session=staff.StaffId("merge-session")),
-            staff.StaffRow(staff.StaffId("gate"), "worker", "gate", staff.ReportsTo(MERGE_STAFF_ID),
+            staff.StaffRow(staff.StaffId("gate"), "worker", "gate", staff.ReportsTo(NATEMERGE_STAFF_ID),
                            current_session=staff.StaffId("gate-session")),
             staff.StaffRow(staff.StaffId("trial"), "producer", "natemerge", staff.StaffRoot(),
                            current_session=staff.StaffId("trial-session")),
@@ -355,6 +353,32 @@ class LandingMergeOrderTests(unittest.TestCase):
             self.check_pass_limit(repository="claude_commands")
         with self.subTest(hold=True, starts_alone=True), self.landing_fixture(hold=True):
             self.check_pass_limit(repository="claude_commands", starts_alone=True)
+        with self.subTest(hold=True, two_continuations=True), self.landing_fixture(hold=True):
+            self.check_one_pass_left_for_two_continuations()
+
+    def check_one_pass_left_for_two_continuations(self) -> None:
+        _ = self.config.write_text(self.config.read_text().replace("landing_merge_max_passes=2",
+                                                                  "landing_merge_max_passes=1"))
+        ordinary = self.submit(100, repository="claude_commands")
+        self.land_record(10)
+        first = self.submit(101, step="gate", parent=10)
+        self.land_record(11)
+        second = self.submit(102, step="gate", parent=11)
+        with self.fixture.loop_turn():
+            for request in (first, second):
+                owner = records.run_owner(request.owner.pid, request.owner.start_time)
+                run = self.fixture.run_owner()
+                now = self.fixture.clock.now()
+                slot = records.BetweenStepsSlot(LiveBuildRun(run.pid, run.start_time, now),
+                    f"previous-{owner}", 8 * GIB, now + 60, records.HoldPredatesStepFacts())
+                self.fixture.server.slots[slot.reservation] = records.ContinuationSlot(slot, owner)
+            self.fixture.free(60 * GIB)
+            _ = self.fixture.run_pass()
+            self.assertEqual(set(self.fixture.caller_reservations()), {first.episode})
+            self.assertEqual([count.count for count in self.fixture.server.landing_pass_counts.values()], [1])
+            self.fixture.allow_next_start()
+            _ = self.fixture.run_pass()
+            self.assertIn(ordinary.episode, self.fixture.caller_reservations())
 
     def check_pass_limit(self, *, repository: str = "fixture", starts_alone: bool = False) -> None:
         _ = self.submit(100, repository=repository)
