@@ -20,15 +20,19 @@ import tempfile
 import threading
 import time
 import unittest
-from typing import Never, cast, override
+from typing import Never, cast, final, override
 from unittest import mock
 from contextlib import AbstractContextManager, chdir, nullcontext, redirect_stdout
 
+from scripts.lib.process_supervisor import launch
+from scripts.lib.sigint_test_support import with_default_sigint
+from scripts.buildlog.store import host_name
 from scripts.lib import build_folder_lock, build_folders as folders, conf, copy_record, git_files, scratch, unit_runs, process_group
+from scripts.lib.build_copies_test_support import write_private_build_roots
 from scripts.lib.boot_identity import boot_identity
 from scripts.lib.process_start import Started, process_start
 from scripts.lint.memory_test_support import ADMISSION_CONFIG_FIXTURE, FixtureConfigValues, config_environment, write_config_fixture
-from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS, LauncherHangGuard
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment
 
 
@@ -56,17 +60,16 @@ class FolderFormTests(unittest.TestCase):
         })))
         _ = cast(object, self.enterContext(mock.patch("socket.gethostname", return_value="natedev")))
         self.write_config()
-        _ = (self.root / "copies.conf").write_text("# range: 5e-324..\ngit_timeout_seconds=10\n")
-        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
-            "COPIES_CONFIG": str(self.root / "copies.conf"),
-        })))
+        _ = write_config_fixture(self.root / "copies.conf", "git_timeout_seconds=10\n")
 
     def write_config(self, *, alias: str = "claude", machine_root: str = "disk") -> None:
         _ = self.config.write_text(
-            "roots.workspace=~/worktrees\nroots.build=~/build\n"
+            "roots.workspace=~/worktrees\nroots.build=~/build\nroots.session=~/session\nroots.session.natedev=~/session\n"
             + f"roots.build.natedev=~/{machine_root}\nrepo_word.claude_commands={alias}\n"
+            + "forms.build.natedev=per-unit\nforms.build.mac=per-repository\n"
             + "# whole: 1..\nfolders.unused_days=2\n# range: 0..60\nlocks.probe_wait_seconds=0.25\n"
-            + "# range: 0.001..1\nlocks.probe_retry_seconds=0.005\n",
+            + "# range: 0.001..1\nlocks.probe_retry_seconds=0.005\n"
+            + "# one of: report, remove\nremoval.mode=report\n",
             encoding="utf-8",
         )
 
@@ -90,6 +93,7 @@ class FolderFormTests(unittest.TestCase):
             ("git@[::1]:example/cargo-liner.git", "cargo-liner"),
             ("file:///source/local.git", "local"),
             ("/source/repo.with.dots.git", "repo.with.dots"),
+            ("git@example.invalid:example/MixedCase.git", "MixedCase"),
         ):
             with self.subTest(url=url):
                 self.set_origin(url)
@@ -101,7 +105,7 @@ class FolderFormTests(unittest.TestCase):
 
     def test_repo_word_refuses_missing_or_invalid_names(self) -> None:
         self.init_repository()
-        with self.assertRaises(folders.InvalidFolderForm):
+        with self.assertRaisesRegex(folders.InvalidFolderForm, "Git could not read the origin URL: .*origin"):
             _ = folders.repo_word(self.root)
         self.set_origin("https://example.invalid/")
         with self.assertRaises(folders.InvalidFolderForm):
@@ -116,6 +120,23 @@ class FolderFormTests(unittest.TestCase):
                 [], 0, stdout="git@example.invalid:team/widget.git\n")) as git:
             self.assertEqual(folders.repo_word(self.root), "widget")
         self.assertEqual(git.call_args.kwargs["timeout"], 10)
+        _ = write_config_fixture(self.root / ".claude/config/copies.conf", "git_timeout_seconds=15\n")
+        with mock.patch.dict(os.environ, {"HOME": str(self.root)}):
+            del os.environ["CONF_DIR"]
+            self.assertEqual(folders.repository_git_timeout(), 15)
+
+    def test_repo_word_reports_git_timeout_and_invalid_timeout_setting(self) -> None:
+        timeout = subprocess.TimeoutExpired("git", 10, stderr=b"waiting for Git config\n")
+        with (mock.patch.object(subprocess, "run", side_effect=timeout),
+              self.assertRaisesRegex(folders.InvalidFolderForm,
+                                     "Git timed out after 10 s while reading the origin URL: waiting for Git config")):
+            _ = folders.repo_word(self.root)
+        with (mock.patch("scripts.buildlog.repository.repository_git_timeout",
+                         side_effect=ValueError("invalid git_timeout_seconds")),
+              mock.patch.object(subprocess, "run") as git,
+              self.assertRaisesRegex(folders.InvalidFolderForm, "Git timeout setting.*invalid git_timeout_seconds")):
+            _ = folders.repo_word(self.root)
+        git.assert_not_called()
 
     def test_held_copy_reports_kernel_identity_and_missing_or_partial_lease(self) -> None:
         from scripts.lib import build_copies, process_start
@@ -171,6 +192,29 @@ class FolderFormTests(unittest.TestCase):
                 self.assertIsInstance(state, folders.UnknownFolderLease)
                 self.assertEqual(state.path, copy.path)
                 settings.assert_called_once()
+
+    def test_lease_inventory_checks_the_lock_when_the_copy_folder_is_absent(self) -> None:
+        path = folders.copy_path("claude", "proof", 1)
+        path.parent.mkdir(parents=True)
+        sidecar = folders.lease_path(path)
+        now = datetime.now(timezone.utc)
+        started = process_start(os.getpid())
+        assert isinstance(started, Started)
+        owner = folders.KnownFolderLease(path, os.getpid(), started.start, now, "proof", "claude", "a" * 40, now)
+        _ = sidecar.write_text(json.dumps({
+            "pid": owner.pid, "process_start": owner.process_start, "start_time": now.isoformat(),
+            "last_use": now.isoformat(), "unit": owner.unit, "repository": owner.repository,
+            "commit": owner.commit, "released": False, "ready": False,
+        }))
+        lock = path.with_suffix(".lock")
+        with lock.open("xb") as descriptor:
+            fcntl.flock(descriptor, fcntl.LOCK_EX)
+            with self.subTest(lock="held"):
+                self.assertEqual(list(folders.held_folder_leases()), [owner])
+        with self.subTest(lock="free"):
+            self.assertEqual(list(folders.held_folder_leases()), [])
+        self.assertTrue(lock.is_file())
+        self.assertTrue(sidecar.is_file())
 
     def test_reuse_retains_a_copy_with_a_changed_git_back_pointer(self) -> None:
         from scripts.lib import build_copies
@@ -821,6 +865,168 @@ class FolderFormTests(unittest.TestCase):
         self.assertEqual(folders.unit_folder("hana", "demo"), self.root / "new-disk/hana/demo")
         self.assertIsInstance(folders.parse_form(self.root / "disk/hana/demo/try-2"), folders.OutsideFolderLayout)
 
+    def test_gate_root_uses_the_exact_target_key(self) -> None:
+        key = "roots." + "gate"
+        root = self.root / "guest-gates"
+        _ = self.config.write_text(f"{key}=/unused\n{key}.nixos=/other\n"
+                                   + f"{key}.mac-linux={root}\n{key}.mac-linux.nixos=/wrong\n")
+        with mock.patch("socket.gethostname", return_value="nixos"):
+            self.assertEqual(folders.configured_target_gate_root("mac-linux"), root)
+
+    def test_gate_root_refuses_a_missing_target_key(self) -> None:
+        key = "roots." + "gate"
+        _ = self.config.write_text(f"{key}=/unused\n{key}.nixos=/other\n"
+                                   + f"{key}.mac-linux.nixos=/wrong\n")
+        with (mock.patch("socket.gethostname", return_value="nixos"),
+              self.assertRaisesRegex(conf.Unusable, rf"{key}\.mac-linux=.*missing")):
+            _ = folders.configured_target_gate_root("mac-linux")
+
+    def test_build_folder_form_reads_the_named_machine(self) -> None:
+        self.assertIsInstance(folders.build_folder_form("natedev"), folders.PerUnitBuildFolders)
+        self.assertEqual(folders.build_folder_form("mac"), folders.FixedRepositoryBuildFolders("mac"))
+
+    def test_fixed_repository_allocator_refuses_an_unknown_form(self) -> None:
+        _ = self.config.write_text(self.config.read_text().replace("per-repository", "pooled"), encoding="utf-8")
+        with self.assertRaisesRegex(folders.InvalidFolderForm, "forms.build.mac.*pooled"):
+            with folders.fixed_repository_build_folder("hana", machine="mac", unit="demo"):
+                self.fail("The allocator accepted an unknown form.")
+        self.assertFalse((self.root / "disk").exists())
+
+    def test_fixed_repository_allocator_refuses_a_missing_machine(self) -> None:
+        _ = self.config.write_text(self.config.read_text().replace("forms.build.mac=per-repository\n", ""),
+                                   encoding="utf-8")
+        with self.assertRaisesRegex(folders.InvalidFolderForm, "forms.build.mac.*missing"):
+            with folders.fixed_repository_build_folder("hana", machine="mac", unit="demo"):
+                self.fail("The allocator accepted a missing machine.")
+        self.assertFalse((self.root / "disk").exists())
+
+    def test_generic_allocator_refuses_a_raw_fixed_repository_spec(self) -> None:
+        _ = self.config.write_text(self.config.read_text().replace("per-repository", "pooled"), encoding="utf-8")
+        spec = folders.BuildFolderSpec(kind="fixed-repository", parent=self.root / "disk",
+                                       repository="hana", machine="mac", suffix_length=0)
+        with self.assertRaisesRegex(folders.InvalidFolderForm, "configured build folder form"):
+            _ = folders.create_build_folder(spec)
+        self.assertFalse(spec.parent.exists())
+
+    def test_fixed_repository_allocator_refuses_an_unlinked_lock(self) -> None:
+        with mock.patch.object(build_folder_lock, "lock_current", return_value=False) as current:
+            with self.assertRaisesRegex(BlockingIOError, "lock changed"):
+                with folders.fixed_repository_build_folder("hana", machine="mac", unit="demo"):
+                    self.fail("The allocator accepted a stale descriptor.")
+        current.assert_called_once()
+        self.assertFalse((self.root / "disk/hana/mac").exists())
+
+    def test_fixed_repository_allocator_holds_and_reuses_the_mac_folder(self) -> None:
+        with mock.patch("socket.gethostname", return_value="Nates-MacBook-Pro-2023.local"):
+            with folders.fixed_repository_build_folder("hana", machine="mac", unit="demo") as path:
+                self.assertEqual(path, self.root / "build/hana/mac")
+                self.assertTrue(path.is_dir())
+                self.assertEqual(build_folder_lock.probe(path, path.parent, lambda: build_folder_lock.NO_WAIT), "held")
+                fields = folders.folder_lease_fields(path)
+                self.assertEqual((fields["machine"], fields["repository"], fields["unit"]), ("mac", "hana", "demo"))
+                with self.assertRaises(BlockingIOError):
+                    with folders.fixed_repository_build_folder("hana", machine="mac", unit="verify"):
+                        self.fail("A second unit acquired the held folder.")
+                _ = (path / "proof").write_text("saved", encoding="utf-8")
+            self.assertEqual(folders.build_folder_state(path), "free")
+            with folders.fixed_repository_build_folder("hana", machine="mac", unit="verify") as reused:
+                self.assertEqual(reused, path)
+                self.assertEqual((reused / "proof").read_text(encoding="utf-8"), "saved")
+                self.assertEqual(folders.folder_lease_fields(reused)["unit"], "verify")
+
+    def test_fixed_build_root_refuses_a_checkout_ancestor(self) -> None:
+        checkout = self.root / "checkout"
+        _ = subprocess.run(["git", "init", "-q", str(checkout)], check=True, capture_output=True)
+        self.write_config(machine_root="checkout/build")
+        with self.assertRaisesRegex(folders.InvalidFolderForm, "inside a Git checkout"):
+            _ = folders.build_root(form=folders.FixedRepositoryBuildFolders("mac"))
+        with self.assertRaisesRegex(folders.InvalidFolderForm, "inside a Git checkout"):
+            with folders.fixed_repository_build_folder("hana", machine="mac", unit="demo"):
+                self.fail("The allocator accepted a build root inside a checkout.")
+        with (mock.patch.object(folders, "build_root", return_value=checkout / "build"),
+              self.assertRaisesRegex(folders.InvalidFolderForm, "inside a Git checkout")):
+            with folders.fixed_repository_build_folder("hana", machine="mac", unit="demo"):
+                self.fail("The allocator accepted an unchecked build root.")
+        self.assertFalse((checkout / "build").exists())
+
+    def test_fixed_build_root_refuses_a_cargo_output_ancestor(self) -> None:
+        output = self.root / "cargo-output"
+        output.mkdir()
+        self.write_config(machine_root="cargo-output/build")
+        with (mock.patch.dict(os.environ, {"CARGO_TARGET_DIR": str(output)}),
+              self.assertRaisesRegex(folders.InvalidFolderForm, "inside a Cargo target directory")):
+            with folders.fixed_repository_build_folder("hana", machine="mac", unit="demo"):
+                self.fail("The allocator accepted a build root inside a Cargo target directory.")
+        self.assertFalse((output / "build").exists())
+
+    def test_f1_placement_refuses_a_git_checkout_at_the_fixed_path(self) -> None:
+        checkout = folders.build_root() / "hana/mac"
+        _ = subprocess.run(["git", "init", "-q", str(checkout)], check=True, capture_output=True)
+        with self.assertRaisesRegex(folders.InvalidFixedBuildRoot, "inside a Git checkout"):
+            with folders.fixed_repository_build_folder("hana", machine="mac", unit="demo"):
+                self.fail("The allocator accepted an unrelated Git checkout")
+        self.assertFalse(folders.lease_path(checkout).exists())
+        self.assertTrue((checkout / ".git/HEAD").is_file())
+
+    def test_f7_placement_uses_the_volume_case_rule(self) -> None:
+        root = folders.build_root()
+        root.mkdir()
+        with self.config.open("a") as output:
+            _ = output.write(f"roots.copies={root.with_name(root.name.upper()) / 'copies'}\n")
+        with (mock.patch.object(sys, "platform", "darwin"),
+              mock.patch.object(os, "pathconf", return_value=0),
+              self.assertRaisesRegex(folders.InvalidFixedBuildRoot, "contains a scratch root")):
+            _ = folders.build_root(form=folders.FixedRepositoryBuildFolders("mac"))
+        with (mock.patch.object(sys, "platform", "darwin"),
+              mock.patch.object(os, "pathconf", return_value=1)):
+            self.assertEqual(folders.build_root(form=folders.FixedRepositoryBuildFolders("mac")), root)
+
+    def test_f7_cargo_target_name_uses_the_volume_case_rule(self) -> None:
+        self.write_config(machine_root="TARGET/build")
+        form = folders.FixedRepositoryBuildFolders("mac")
+        with (mock.patch.object(sys, "platform", "darwin"),
+              mock.patch.object(os, "pathconf", return_value=0),
+              self.assertRaisesRegex(folders.InvalidFixedBuildRoot, "inside a Cargo target directory")):
+            _ = folders.build_root(form=form)
+        with (mock.patch.object(sys, "platform", "darwin"),
+              mock.patch.object(os, "pathconf", return_value=1)):
+            self.assertEqual(folders.build_root(form=form), self.root / "TARGET/build")
+
+    def test_placement_refuses_overlap_with_each_configured_root(self) -> None:
+        root = folders.build_root()
+        initial = self.config.read_text()
+        for key in ("scratch", "session", "copies", "workspace", "temporary", "gate"):
+            for location in (root.parent, root / key):
+                with self.subTest(key=key, location=location):
+                    values = [line for line in initial.splitlines() if not line.startswith(f"roots.{key}")]
+                    _ = self.config.write_text("\n".join([*values, f"roots.{key}={location}", ""]))
+                    with (mock.patch.dict(os.environ, {"SESSION_TEMP_ROOT": ""}),
+                          self.assertRaisesRegex(folders.InvalidFixedBuildRoot, "scratch root")):
+                        _ = folders.build_root(form=folders.FixedRepositoryBuildFolders("mac"))
+
+    def test_rows_198_199_temporary_sweep_keeps_former_fixed_folders(self) -> None:
+        for staged in (False, True):
+            with self.subTest(staged=staged):
+                former = self.root / f"former-{staged}"
+                with mock.patch.object(folders, "build_root", return_value=former):
+                    with folders.fixed_repository_build_folder("hana", machine="mac", unit="demo") as fixed:
+                        _ = (fixed / "proof").write_text("fixed output")
+                sweep_root = self.root / f"sweep-{staged}"
+                sweep_root.mkdir()
+                name = ".removing-123-0123456789abcdef" if staged else "output"
+                outer = sweep_root / name
+                _ = former.rename(outer)
+                with build_folder_lock.folder_parent(outer, sweep_root, create=False) as parent:
+                    descriptor = build_folder_lock.open_lock(outer, parent, create=True)
+                    try:
+                        build_folder_lock.mark_lock(descriptor)
+                    finally:
+                        os.close(descriptor)
+
+                folders.sweep_temporary_build_folders(sweep_root, wait=False)
+
+                self.assertEqual((outer / fixed.relative_to(former) / "proof").read_text(), "fixed output")
+
     def test_mac_uses_the_common_build_root(self) -> None:
         with mock.patch("socket.gethostname", return_value="Nates-MacBook-Pro-2023.local"):
             path = folders.output_path("hana", "demo", "mac")
@@ -925,7 +1131,6 @@ class BuildFolderTests(unittest.TestCase):
         self.root.mkdir()
         config = Path(self.enterContext(tempfile.TemporaryDirectory(dir=private)))
         environment = fixture_git_environment(private)
-        _ = environment.pop("STAFF_CONFIG", None)
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
             **environment,
             **config_environment(config), "TMPDIR": str(self.root), copy_record.ROOT_ENV: str(self.root / "scratch"),
@@ -942,6 +1147,7 @@ class BuildFolderTests(unittest.TestCase):
             + "patterns.legacy-stable={purpose}\nnames.repository_key_length=8\n"
             + "patterns.tool={purpose}{suffix}\npatterns.named={showrunner}-{unit}/{work}-{purpose}\n"
             + "prefixes.verify-hold=verify-hold.{owner}.\nprefixes.admit-test=admit-test-\n")
+        write_private_build_roots(config / "build_folders.conf", private, host_name())
         _ = write_config_fixture(config / "scratch.conf", "suffix_length=6\n")
 
     def command(self, *arguments: str) -> subprocess.CompletedProcess[str]:
@@ -1003,13 +1209,15 @@ class BuildFolderTests(unittest.TestCase):
 
     @unittest.skipUnless(hasattr(os, "fork"), "fork is unavailable")
     def test_editable_git_children_do_not_inherit_the_lease(self) -> None:
+        from scripts.lib.process_group import fixture_process_lifeline
+
         source, tip, bare = self.editable_source()
         real_git = shutil.which("git")
         assert real_git is not None
         commands = self.root / "commands"
         commands.mkdir()
         fake_git = commands / "git"
-        _ = fake_git.write_text(f"#!{sys.executable}\n" + """import os, pathlib, signal, sys
+        _ = fake_git.write_text(f"#!{sys.executable}\n" + """import os, pathlib, sys
 arguments = sys.argv[1:]
 if arguments[:1] == ['clone'] or arguments[2:4] == ['worktree', 'add']:
     child = os.fork()
@@ -1018,7 +1226,8 @@ if arguments[:1] == ['clone'] or arguments[2:4] == ['worktree', 'add']:
         for descriptor in (0, 1, 2):
             os.dup2(sink, descriptor)
         os.close(sink)
-        signal.pause()
+        with open(os.environ['EDITABLE_GIT_LIFELINE'], 'rb') as control:
+            control.read(1)
         os._exit(0)
     pathlib.Path(os.environ['EDITABLE_GIT_CHILD_PID']).write_text(str(child))
 os.execv(os.environ['EDITABLE_REAL_GIT'], [os.environ['EDITABLE_REAL_GIT'], *arguments])
@@ -1028,25 +1237,36 @@ os.execv(os.environ['EDITABLE_REAL_GIT'], [os.environ['EDITABLE_REAL_GIT'], *arg
             with self.subTest(remote=remote):
                 path = self.root / f"editable-child-{remote}"
                 pid_file = self.root / f"git-child-{remote}.pid"
+                lifeline = self.root / f"git-child-{remote}.fifo"
                 request: folders.EditableRepositoryRequest = (
                     folders.RemoteEditableRepository(path, bare.as_uri(), "main", 1) if remote else
                     folders.LinkedEditableRepository(path, source, folders.NewWorktreeBranch("child-lease", tip)))
-                try:
+                with fixture_process_lifeline(lifeline):
                     with mock.patch.dict(os.environ, {
                         "PATH": str(commands) + os.pathsep + os.environ["PATH"],
                         "EDITABLE_REAL_GIT": real_git, "EDITABLE_GIT_CHILD_PID": str(pid_file),
+                        "EDITABLE_GIT_LIFELINE": str(lifeline),
                     }):
                         self.assertEqual(folders.create_build_folder(request), path)
                     self.assertTrue(pid_file.is_file())
                     os.kill(int(pid_file.read_text()), 0)
                     self.assertEqual((path / "source.txt").read_text(), "committed source\n")
                     self.assertEqual(folders.build_folder_state(path), "free")
-                finally:
-                    if pid_file.exists():
-                        try:
-                            os.kill(int(pid_file.read_text()), signal.SIGKILL)
-                        except ProcessLookupError:
-                            pass
+
+    def test_editable_repository_releases_the_lease_while_its_creator_is_alive(self) -> None:
+        source, tip, _ = self.editable_source()
+        path = self.root / "editable"
+        request = folders.LinkedEditableRepository(path, source, folders.NewWorktreeBranch("editable", tip))
+        self.assertEqual(folders.create_build_folder(request), path)
+
+        fields = folders.gate_folder_lease_fields(path, path.parent)
+        self.assertEqual(fields["pid"], os.getpid())
+        self.assertIs(fields["released"], True)
+        with folders.hold_move_name(path, self.root) as lease:
+            assert isinstance(lease, folders.HeldFolderRemovalLease)
+            self.assertIs(lease.owner_state(), folders.LeaseOwnerState.ACTIVE)
+            self.assertIs(lease.owner_state(allow_released=True), folders.LeaseOwnerState.ENDED)
+            self.assertEqual(set(lease.idle_sidecars()), {path.name + ".lease.json", path.name + ".lock"})
 
     def test_new_worktree_request_keeps_a_branch_created_by_another_request(self) -> None:
         source, tip, _ = self.editable_source()
@@ -1213,11 +1433,10 @@ os.execv(os.environ['EDITABLE_REAL_GIT'], [os.environ['EDITABLE_REAL_GIT'], *arg
 
     def test_configured_scratch_root_reads_a_changed_file_at_use(self) -> None:
         settings = Path(os.environ["CONF_DIR"]) / "build_folders.conf"
-        lines = [line for line in settings.read_text(encoding="utf-8").splitlines()
-                 if not line.startswith("roots.scratch")]
+        lines = settings.read_text(encoding="utf-8").splitlines()
 
         def configure(root: Path) -> None:
-            text = "\n".join(f"{line}\nroots.scratch={root}" if line == "[roots]" else line for line in lines)
+            text = "\n".join(f"roots.scratch={root}" if line.startswith("roots.scratch=") else line for line in lines)
             _ = settings.write_text(text + "\n", encoding="utf-8")
 
         with mock.patch.dict(os.environ):
@@ -1590,10 +1809,18 @@ os.execv(os.environ['EDITABLE_REAL_GIT'], [os.environ['EDITABLE_REAL_GIT'], *arg
             self.assertEqual(folders.build_folder_state(path), "free")
         self.assertGreaterEqual(len(attempts), 2)
 
+    def run_lock_probe(self, probe: str, event: str, *arguments: str) -> subprocess.CompletedProcess[str]:
+        try:
+            return process_group.run_process_group([sys.executable, "-c", probe, *arguments],
+                                                   timeout=TEST_HANG_GUARD_SECS)
+        except subprocess.TimeoutExpired:
+            self.fail(f"The lock probe did not finish {event}.")
+
     @unittest.skipUnless(hasattr(os, "fork"), "fork is unavailable")
     def test_fork_inside_nested_contexts_keeps_each_inherited_lock(self) -> None:
         probe = """import os, pathlib, signal
 from scripts.lib import build_folders as f
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 root = pathlib.Path(os.environ['TMPDIR'])
 read, write = os.pipe()
 outer_spec = f.BuildFolderSpec(kind='target', parent=root, suffix_length=0, purpose='outer')
@@ -1604,7 +1831,8 @@ with f.temporary_build_folder(outer_spec) as outer:
             assert shared == outer
         child = os.fork()
         if child == 0:
-            signal.alarm(3)
+            os.close(write)
+            signal.alarm(TEST_HANG_GUARD_SECS)
             assert os.read(read, 1) == b'x'
             assert outer.is_dir() and inner.is_dir()
             assert f.build_folder_state(outer) == f.build_folder_state(inner) == 'held'
@@ -1618,12 +1846,12 @@ assert outer.is_dir() and inner.is_dir()
 assert f.build_folder_state(outer) == f.build_folder_state(inner) == 'held'
 os.write(write, b'x')
 _, status = os.waitpid(child, 0)
-assert os.waitstatus_to_exitcode(status) == 0, status
+assert os.waitstatus_to_exitcode(status) == 0, ('nested lock child exit', status)
 assert not outer.exists() and not inner.exists()
 assert f.build_folder_state(outer) == f.build_folder_state(inner) == 'free'
 print('nested')
 """
-        result = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, timeout=6)
+        result = self.run_lock_probe(probe, "after releasing both nested locks")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, "nested\n")
 
@@ -1660,8 +1888,8 @@ def mkdir_step(name, mode=0o777, *, dir_fd=None):
         interrupt()
         return result
     return mkdir(name, mode, dir_fd=dir_fd)
-def lease_step(*args):
-    lease(*args)
+def lease_step(*args, **kwargs):
+    lease(*args, **kwargs)
     interrupt()
 def fstat_step(fd):
     inode = fstat(fd)
@@ -1724,7 +1952,7 @@ print('free')
 """
         for stage in ("lock", "fstat", "lease", "mkdir", "publish", "removal", "folder_removed", "lease_removed", "lock_removed"):
             with self.subTest(stage=stage):
-                result = subprocess.run([sys.executable, "-c", probe, stage], capture_output=True, text=True, timeout=4)
+                result = self.run_lock_probe(probe, f"after interrupting allocation at {stage}", stage)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(result.stdout, "free\n")
 
@@ -1745,6 +1973,7 @@ print('free')
         probe = """import fcntl, os, pathlib, signal
 from unittest import mock
 from scripts.lib import build_folders as f
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 root = pathlib.Path(os.environ['TMPDIR'])
 path = root / 'fork-lock'
 read, write = os.pipe()
@@ -1755,7 +1984,8 @@ def fork_after_lock(fd, mode):
     if not child and mode == fcntl.LOCK_SH | fcntl.LOCK_NB:
         pid = os.fork()
         if pid == 0:
-            signal.alarm(3)
+            os.close(write)
+            signal.alarm(TEST_HANG_GUARD_SECS)
             assert os.read(read, 1) == b'x'
             assert path.is_dir() and f.build_folder_state(path) == 'held'
             os.close(fd)
@@ -1769,11 +1999,11 @@ getattr(f, '_release_build_folder')(path)
 assert path.is_dir() and f.build_folder_state(path) == 'held'
 os.write(write, b'x')
 _, status = os.waitpid(child[0], 0)
-assert os.waitstatus_to_exitcode(status) == 0, status
+assert os.waitstatus_to_exitcode(status) == 0, ('inherited lock child exit', status)
 assert path.is_dir() and f.build_folder_state(path) == 'free'
 print('inherited')
 """
-        result = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, timeout=6)
+        result = self.run_lock_probe(probe, "after releasing the inherited lock")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, "inherited\n")
 
@@ -1782,6 +2012,7 @@ print('inherited')
         probe = """import fcntl, os, pathlib, signal, threading
 from unittest import mock
 from scripts.lib import build_folders as f
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 root = pathlib.Path(os.environ['TMPDIR'])
 path = root / 'main-allocation'
 reached, resume = threading.Event(), threading.Event()
@@ -1797,13 +2028,14 @@ def pause_mkdir(name, mode=0o777, *, dir_fd=None):
     result = mkdir(name, mode, dir_fd=dir_fd)
     if name == path.name and dir_fd is not None:
         reached.set()
-        assert resume.wait(4)
+        assert resume.wait(TEST_HANG_GUARD_SECS), 'the fork worker did not release allocation'
     return result
 def fork_from_worker():
-    assert reached.wait(2)
+    assert reached.wait(TEST_HANG_GUARD_SECS), 'the allocator did not create the folder'
     child = os.fork()
     if child == 0:
-        signal.alarm(3)
+        os.close(write)
+        signal.alarm(TEST_HANG_GUARD_SECS)
         assert signal.getsignal(signal.SIGINT) == signal.default_int_handler
         try:
             os.kill(os.getpid(), signal.SIGINT)
@@ -1825,12 +2057,13 @@ with mock.patch.object(fcntl, 'flock', side_effect=record_lock), mock.patch.obje
     assert f.create_build_folder(f.StableOwnerFolder(path.name, f.ExplicitBuildParent(root))) == path
 getattr(f, '_release_build_folder')(path)
 os.write(write, b'x')
-worker.join(4)
-assert not worker.is_alive() and status == [0], status
+worker.join(TEST_HANG_GUARD_SECS)
+assert not worker.is_alive(), 'the fork worker did not return the child exit status'
+assert status == [0], status
 assert path.is_dir() and f.build_folder_state(path) == 'free'
 print('signals')
 """
-        result = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, timeout=6)
+        result = self.run_lock_probe(probe, "after checking the fork child's signal handler")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, "signals\n")
 
@@ -1853,14 +2086,14 @@ print('signals')
                         raise
                     if threading.current_thread().name.startswith("probe") and mode == fcntl.LOCK_EX | fcntl.LOCK_NB:
                         reached.set()
-                        if not release.wait(3):
-                            raise AssertionError("the maker did not meet the query")
+                        if not release.wait(TEST_HANG_GUARD_SECS):
+                            raise AssertionError(f"The {operation} did not release the lock query.")
 
                 with ThreadPoolExecutor(max_workers=1, thread_name_prefix="probe") as workers:
                     with mock.patch("fcntl.flock", side_effect=pause_probe):
                         query = workers.submit(folders.build_folder_state, path)
                         try:
-                            self.assertTrue(reached.wait(3))
+                            self.assertTrue(reached.wait(TEST_HANG_GUARD_SECS), "The lock query did not start.")
                             if operation == "maker":
                                 made = folders.create_build_folder(folders.StableOwnerFolder(path.name, folders.ExplicitBuildParent(self.root)))
                                 self.assertEqual(made, path)
@@ -1872,7 +2105,8 @@ print('signals')
                                 self.assertFalse(path.with_name(path.name + ".lease.json").exists())
                         finally:
                             release.set()
-                        self.assertEqual(query.result(timeout=3), "free")
+                        guard = LauncherHangGuard("The build folder state query")
+                        self.assertEqual(guard.result(query), "free")
 
     def test_hard_linked_lock_and_lease_keep_the_unrelated_file_intact(self) -> None:
         for suffix in (".lock", ".lease.json"):
@@ -2131,6 +2365,25 @@ locks.probe_retry_seconds=0.005
                 contents = "replacement\n" if action == "replace-lock" else "original\n"
                 self.assertEqual(lock.read_text(), contents)
 
+    def test_move_name_cleanup_keeps_a_replacement_lease(self) -> None:
+        old = self.root / "old"
+        old.mkdir()
+        lease_path = folders.lease_path(old)
+        _ = lease_path.write_text(json.dumps({"pid": os.getpid(), "released": True}))
+        replacement = self.root / "replacement"
+        contents = json.dumps({"pid": os.getpid()})
+        _ = replacement.write_text(contents)
+
+        with folders.hold_move_name(old, self.root) as lease:
+            assert isinstance(lease, folders.HeldFolderRemovalLease)
+            expected = lease.idle_sidecars()
+            _ = old.rename(self.root / "new")
+            _ = replacement.replace(lease_path)
+            with self.assertRaisesRegex(ValueError, "the build folder lock is held. Rerun when idle"):
+                lease.release_moved_sidecars(expected)
+
+        self.assertEqual(lease_path.read_text(), contents)
+
     def test_explicit_names_and_attribution_do_not_use_session_names(self) -> None:
         spec = folders.BuildFolderSpec(kind="temporary", parent=self.root, suffix_length=8,
                                        showrunner="builds", unit="queue", work="bf1", purpose="proof")
@@ -2292,13 +2545,6 @@ assert not loaded, loaded
         self.assertEqual(result.stdout, "")
         self.assertEqual(result.stderr, "")
 
-    def test_tmpfs_parent_uses_only_inherited_tmpfs_paths(self) -> None:
-        _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "build_folders.conf", "roots.gate=/dev/shm\n")
-        for value, expected in (("/dev/shm/outer/module", Path("/dev/shm/outer/module")),
-                                ("/dev/shm-other", Path("/dev/shm"))):
-            with self.subTest(value=value), mock.patch.dict(os.environ, {"TMPDIR": value}):
-                self.assertEqual(folders.tmpfs_temporary_parent(), expected)
-
     def test_inherited_parent_changes_between_allocations(self) -> None:
         first = folders.create_build_folder(folders.UniqueBuildFolder("merge-gate-"))
         other = self.root / "inherited parent with spaces"
@@ -2318,6 +2564,7 @@ assert not loaded, loaded
         path = folders.create_build_folder(folders.UniqueBuildFolder(
             "bump-gate-", folders.ExplicitBuildParent(parent)))
         self.assertEqual(path.parent, parent)
+        self.assertEqual(path.stat().st_dev, parent.stat().st_dev)
         self.assertTrue(path.name.startswith("bump-gate-"))
         self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o700)
         self.assertFalse((path / copy_record.RECORD).exists())
@@ -2375,19 +2622,6 @@ assert not loaded, loaded
         finally:
             self.root.chmod(0o700)
         self.assertEqual(list(self.root.iterdir()), [])
-
-    @unittest.skipUnless(Path("/dev/shm").is_dir() and os.access("/dev/shm", os.W_OK),
-                         "the memory filesystem is unavailable")
-    def test_explicit_parent_allocates_under_a_private_dev_shm_parent(self) -> None:
-        with tempfile.TemporaryDirectory(dir="/dev/shm") as temporary:
-            parent = Path(temporary)
-            with folders.temporary_build_folder(folders.UniqueBuildFolder(
-                    "merge-gate-", folders.ExplicitBuildParent(parent))) as name:
-                path = Path(name)
-                self.assertEqual(path.parent, parent)
-                self.assertTrue(path.is_dir())
-                self.assertEqual(path.stat().st_dev, parent.stat().st_dev)
-            self.assertFalse(path.exists())
 
     def test_context_removes_build_output_after_completion_and_interruption(self) -> None:
         for interrupted in (False, True):
@@ -2721,14 +2955,18 @@ assert not loaded, loaded
         config = copied / "build_folders.conf"
         config.unlink()
         environment = config_environment(config.parent, values=FixtureConfigValues.EXACT)
-        self.assertEqual(environment, {"CONF_DIR": str(config.parent),
-                                       "BUILD_TARGETS_CONFIG": str(config.parent / "build_targets.conf")})
+        self.assertEqual(environment, {"CONF_DIR": str(config.parent), "MODELS_CONFIG_FILE": ""})
         sources = Path(__file__).resolve().parents[2] / "config"
         admission = config.parent / ADMISSION_CONFIG_FIXTURE.name
         self.assertEqual(conf.read(admission).values(), conf.read(ADMISSION_CONFIG_FIXTURE).values())
         for source in sources.glob("*.conf"):
             if source.name != ADMISSION_CONFIG_FIXTURE.name:
-                self.assertEqual((config.parent / source.name).read_bytes(), source.read_bytes())
+                expected = source.read_bytes()
+                if source.name == config.name:
+                    private = os.fsencode(copied.resolve() / "build")
+                    expected = expected.replace(b"roots.build=~/build", b"roots.build=" + private)
+                    expected = expected.replace(b"roots.build.natedev=/build", b"roots.build.natedev=" + private)
+                self.assertEqual((config.parent / source.name).read_bytes(), expected)
         _ = write_config_fixture(config, "prefixes.admit-test=admit-test-\nroots.system=/tmp\n")
         original = config.read_text()
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, environment)))
@@ -2761,6 +2999,7 @@ assert not loaded, loaded
         original = config.read_text()
         fallback = self.root / "fallback/build_folders.conf"
         _ = write_config_fixture(fallback, "prefixes.verify-hold=verify-hold.{owner}.\n", template="build_folders")
+        write_private_build_roots(fallback, self.root.parent, host_name())
         config.unlink()
         original_path = cast(Callable[[str], Path], getattr(conf, "_repository_path"))
 
@@ -2777,13 +3016,130 @@ assert not loaded, loaded
                                                "prefixes.verify-hold=private.{owner}."))
         self.assertEqual(folders.FOLDER_PREFIXES["verify-hold"], "private.{owner}.")
 
+    def test_fixture_build_root_that_keeps_the_live_value_is_refused(self) -> None:
+        template = self.root / "template"
+        _ = write_config_fixture(template / "build_folders.conf")
+        live = Path(conf.read(template / "build_folders.conf").text("roots.build")).expanduser()
+        run = live / folders.TEST_RUNS_NAME / "r1"
+        outside = Path(os.sep) / "outside-test-run"
+        with mock.patch.dict(os.environ, {"CONF_DIR": str(template)}):
+            with folders.mark_test_run_folder(run), self.assertRaisesRegex(folders.LiveBuildRootInTest, "private build root"):
+                _ = folders.build_root()
+            with (mock.patch.object(folders, "_test_run_folder", None),
+                  mock.patch.dict(os.environ, {folders.TEST_RUN_FOLDER_ENV: str(run)}),
+                  self.assertRaises(folders.LiveBuildRootInTest)):
+                _ = folders.build_root()
+            with folders.mark_test_run_folder(outside):
+                self.assertEqual(folders.build_root(), live)
+
+    def test_fixture_with_the_live_root_may_use_a_folder_outside_it(self) -> None:
+        # A test socket folder sits under roots.system, outside the build root (List 431 base red on natedev).
+        template = self.root / "template"
+        write_private_build_roots(template / "build_folders.conf", self.root / "live", host_name())
+        live = folders.build_root(settings=conf.read(template / "build_folders.conf"))
+        run = live / folders.TEST_RUNS_NAME / "r1"
+        outside, inside = self.root / "sockets", live / "inside"
+        outside.mkdir()
+        inside.mkdir(parents=True)
+        with (mock.patch.dict(os.environ, {"CONF_DIR": str(template)}),
+              mock.patch.object(folders, "_template_build_root", return_value=str(live)),
+              folders.mark_test_run_folder(run)):
+            with folders.temporary_build_folder(folders.UniqueBuildFolder("probe-", folders.ExplicitBuildParent(outside))) as path:
+                self.assertTrue(path.is_dir())
+            self.assertFalse(path.exists())
+            with (self.assertRaisesRegex(folders.LiveBuildRootInTest, "private build root"),
+                  folders.temporary_build_folder(folders.UniqueBuildFolder("probe-", folders.ExplicitBuildParent(inside)))):
+                pass
+
+    def test_fixture_with_the_live_root_may_use_a_folder_in_the_test_run_folder(self) -> None:
+        # A direct run on natedev keeps its run folder and TMPDIR under /build (List 431 direct-run fault, 12-01).
+        template = self.root / "template"
+        write_private_build_roots(template / "build_folders.conf", self.root / "live", host_name())
+        live = folders.build_root(settings=conf.read(template / "build_folders.conf"))
+        run = live / folders.TEST_RUNS_NAME / "r1"
+        temporary = run / "tmp" / "builds"
+        temporary.mkdir(parents=True)
+        def check() -> None:
+            with folders.temporary_build_folder(
+                    folders.UniqueBuildFolder("probe-", folders.ExplicitBuildParent(temporary))) as path:
+                self.assertTrue(path.is_dir())
+                self.assertTrue(path.is_relative_to(run))
+            self.assertFalse(path.exists())
+            with (self.assertRaisesRegex(folders.LiveBuildRootInTest, "private build root"),
+                  folders.temporary_build_folder(folders.UniqueBuildFolder("probe-", folders.ExplicitBuildParent(live)))):
+                pass
+
+        with (mock.patch.dict(os.environ, {"CONF_DIR": str(template)}),
+              mock.patch.object(folders, "_template_build_root", return_value=str(live))):
+            with self.subTest(marked="process"), folders.mark_test_run_folder(run):
+                check()
+            with (self.subTest(marked="environment"), mock.patch.object(folders, "_test_run_folder", None),
+                  mock.patch.dict(os.environ, {folders.TEST_RUN_FOLDER_ENV: str(run)})):
+                check()
+
+    def test_fixture_with_the_live_root_may_use_a_folder_in_the_gate_module_folder(self) -> None:
+        # A natedev queue run gives each module a TMPDIR beside the run folder, both under /build (List 431, 12-02).
+        template = self.root / "template"
+        write_private_build_roots(template / "build_folders.conf", self.root / "live", host_name())
+        live = folders.build_root(settings=conf.read(template / "build_folders.conf"))
+        run = live / folders.TEST_RUNS_NAME / "r1"
+        module = live / folders.TEST_RUNS_NAME / "t1" / "m0001"
+        run.mkdir(parents=True)
+        module.mkdir(parents=True)
+        inner = module / "fixture"
+        inner.mkdir()
+
+        def probe(parent: Path) -> AbstractContextManager[Path]:
+            return folders.temporary_build_folder(folders.UniqueBuildFolder("probe-", folders.ExplicitBuildParent(parent)))
+
+        with (mock.patch.dict(os.environ, {"CONF_DIR": str(template), folders.TEST_RUN_FOLDER_ENV: str(run),
+                                           folders.GATE_MODULE_FOLDER_ENV: str(module)}),
+              mock.patch.object(folders, "_test_run_folder", None),
+              mock.patch.object(folders, "_template_build_root", return_value=str(live))):
+            with self.subTest(path="in the module folder"):
+                with probe(module) as path:
+                    self.assertTrue(path.is_dir())
+                    self.assertTrue(path.is_relative_to(module))
+                self.assertFalse(path.exists())
+            with (self.subTest(path="outside both folders"),
+                  self.assertRaisesRegex(folders.LiveBuildRootInTest, "private build root"), probe(live)):
+                pass
+            # A fixture root in the module folder is not the module's live root, so it gets no exception.
+            with (self.subTest(path="module folder holds the fixture root"),
+                  mock.patch.dict(os.environ, {folders.TEST_RUN_FOLDER_ENV: str(inner / folders.TEST_RUNS_NAME / "r2")}),
+                  mock.patch.object(folders, "_template_build_root", return_value=str(inner)),
+                  mock.patch.object(folders, "_configured_build_root", return_value=(inner, str(inner))),
+                  self.assertRaisesRegex(folders.LiveBuildRootInTest, "private build root"), probe(inner)):
+                pass
+
+    def test_private_fixture_build_root_that_holds_the_test_run_folder_is_used(self) -> None:
+        private = self.root / "private" / "build"
+        run = private / folders.TEST_RUNS_NAME / "r1"
+        run.mkdir(parents=True)
+        write_private_build_roots(Path(os.environ["CONF_DIR"]) / "build_folders.conf", private.parent, host_name())
+        with folders.mark_test_run_folder(run):
+            self.assertEqual(folders.build_root(), private)
+        with (mock.patch.object(folders, "_test_run_folder", None),
+              mock.patch.dict(os.environ, {folders.TEST_RUN_FOLDER_ENV: str(run)})):
+            self.assertEqual(folders.build_root(), private)
+
+    def test_build_root_without_a_fixture_configuration_is_not_checked(self) -> None:
+        live = self.root / "live" / "build"
+        run = live / folders.TEST_RUNS_NAME / "r1"
+        run.mkdir(parents=True)
+        write_private_build_roots(Path(os.environ["CONF_DIR"]) / "build_folders.conf", live.parent, host_name())
+        settings = conf.read_or_repository("build_folders")
+        with folders.mark_test_run_folder(run), mock.patch.dict(os.environ):
+            del os.environ["CONF_DIR"]
+            self.assertEqual(folders.build_root(settings=settings), live)
+
     def test_folder_rules_keep_the_live_config_reader_without_a_private_override(self) -> None:
-        settings = conf.read(Path(__file__).resolve().parents[2] / "config" / "build_folders.conf")
-        with mock.patch.dict(os.environ):
+        home = self.root / "home"
+        _ = write_config_fixture(home / ".claude/config/build_folders.conf",
+                                 "prefixes.verify-hold=private.{owner}.\n")
+        with mock.patch.dict(os.environ, {"HOME": str(home)}):
             _ = os.environ.pop("CONF_DIR", None)
-            with mock.patch.object(conf, "read", return_value=settings) as read:
-                self.assertTrue(folders.FOLDER_PREFIXES["verify-hold"])
-            read.assert_called_once_with("build_folders")
+            self.assertEqual(folders.FOLDER_PREFIXES["verify-hold"], "private.{owner}.")
 
     def test_naming_reads_changed_configuration_at_use(self) -> None:
         config = Path(os.environ["CONF_DIR"]) / "build_folders.conf"
@@ -2829,14 +3185,31 @@ os._exit(0)
 
     def test_run_group_stop_leaves_only_free_recorded_residue(self) -> None:
         probe = "import os, pathlib, signal; print(str(pathlib.Path.cwd()), os.getpid(), flush=True); signal.pause()"
+
         for number in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT, signal.SIGKILL):
             with self.subTest(signal=number):
-                process: subprocess.Popen[str] = subprocess.Popen([sys.executable, str(Path(folders.__file__)), "run", "--owner", "unit",
-                                            "--name", "proof", "--", sys.executable, "-c", probe],
-                                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+                process = self.enterContext(launch(
+                    with_default_sigint([sys.executable, str(Path(folders.__file__)), "run", "--owner", "unit",
+                                         "--name", "proof", "--", sys.executable, "-c", probe]),
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True))
                 try:
                     assert process.stdout is not None
-                    path, child_pid = cast(str, process.stdout.readline()).split()
+                    descriptor = process.stdout.fileno()
+                    deadline = time.monotonic() + 10
+                    ready = bytearray()
+                    while b"\n" not in ready:
+                        remaining = deadline - time.monotonic()
+                        self.assertTrue(
+                            remaining > 0 and select.select([descriptor], [], [], remaining)[0],
+                            "The child did not write a readiness line within 10 seconds",
+                        )
+                        chunk = os.read(descriptor, select.PIPE_BUF)
+                        if not chunk:
+                            break
+                        ready.extend(chunk)
+                    line, newline, _ = ready.partition(b"\n")
+                    self.assertTrue(newline, "The child closed stdout before writing a complete readiness line")
+                    path, child_pid = os.fsdecode(bytes(line)).split()
                     process_group.send_process_group(process.pid, number)
                     stdout, stderr = process.communicate(timeout=10)
                     self.assertEqual(process.returncode, -number, stdout + stderr)
@@ -2861,9 +3234,7 @@ os._exit(0)
                     self.assertFalse(folder.with_name(folder.name + ".lease.json").exists())
                     self.assertFalse(folder.with_name(folder.name + ".lock").exists())
                 finally:
-                    if process.poll() is None:
-                        process.kill()
-                    _ = process.communicate(timeout=10)
+                    process.close()
 
     def test_a_sweep_without_wait_tries_a_held_lock_once(self) -> None:
         held = folders.create_build_folder(folders.UniqueBuildFolder("sweep-held-"))
@@ -2898,7 +3269,7 @@ os._exit(0)
                 parent.mkdir(exist_ok=True)
                 child = parent / ("sync" if nested else "late-child")
                 request = folders.StableOwnerFolder(child.name, folders.ExplicitBuildParent(parent))
-                scan = cast(Callable[..., object], getattr(folders, "_hold_child_leases"))
+                scan = cast(Callable[..., object], folders.hold_child_leases_at)
 
                 def allocate_after_scan(path: Path, *args: object, **kwargs: object) -> object:
                     result = scan(path, *args, **kwargs)
@@ -2907,7 +3278,7 @@ os._exit(0)
                         self.addCleanup(_release_folder, made)
                     return result
 
-                with mock.patch.object(folders, "_hold_child_leases", side_effect=allocate_after_scan):
+                with mock.patch.object(folders, "hold_child_leases_at", side_effect=allocate_after_scan):
                     folders.sweep_temporary_build_folders(self.root, wait=False)
                 self.assertTrue(outer.is_dir())
                 self.assertTrue(child.is_dir())
@@ -2917,7 +3288,7 @@ os._exit(0)
     def test_staging_prevents_allocation_from_a_relative_temporary_parent(self) -> None:
         target = folders.create_build_folder(folders.UniqueBuildFolder("outer-"))
         _release_folder(target)
-        scan = cast(Callable[..., object], getattr(folders, "_hold_child_leases"))
+        scan = cast(Callable[..., object], folders.hold_child_leases_at)
         allocated: list[Path] = []
         attempts: list[Path] = []
 
@@ -2936,7 +3307,7 @@ os._exit(0)
             return result
 
         with (chdir(target), mock.patch.dict(os.environ, {"TMPDIR": "."}),
-              mock.patch.object(folders, "_hold_child_leases", side_effect=allocate_after_scan)):
+              mock.patch.object(folders, "hold_child_leases_at", side_effect=allocate_after_scan)):
             folders.sweep_temporary_build_folders(self.root, wait=False)
 
         self.assertEqual(len(attempts), 1)
@@ -2981,7 +3352,7 @@ os._exit(0)
         _release_folder(target)
         request = folders.StableOwnerFolder("sibling", folders.ExplicitBuildParent(self.root))
         sibling = self.root / "sibling"
-        scan = cast(Callable[..., object], getattr(folders, "_hold_child_leases"))
+        scan = cast(Callable[..., object], folders.hold_child_leases_at)
 
         def allocate_sibling(path: Path, *args: object, **kwargs: object) -> object:
             result = scan(path, *args, **kwargs)
@@ -2994,7 +3365,7 @@ os._exit(0)
                     self.addCleanup(_release_folder, child)
             return result
 
-        with mock.patch.object(folders, "_hold_child_leases", side_effect=allocate_sibling):
+        with mock.patch.object(folders, "hold_child_leases_at", side_effect=allocate_sibling):
             folders.sweep_temporary_build_folders(self.root, wait=False)
         self.assertTrue(sibling.is_dir())
         self.assertEqual(folders.build_folder_state(sibling), "held")
@@ -3004,7 +3375,7 @@ os._exit(0)
     def test_a_sweep_keeps_the_hidden_tree_when_the_original_path_is_taken(self) -> None:
         target = folders.create_build_folder(folders.UniqueBuildFolder("occupied-"))
         _release_folder(target)
-        scan = cast(Callable[..., object], getattr(folders, "_hold_child_leases"))
+        scan = cast(Callable[..., object], folders.hold_child_leases_at)
 
         def fill_original_path(path: Path, *args: object, **kwargs: object) -> object:
             if path != target:
@@ -3022,7 +3393,7 @@ os._exit(0)
                 build_folder_lock.mark_lock(lock)
             return result
 
-        with (mock.patch.object(folders, "_hold_child_leases", side_effect=reserve_late_child),
+        with (mock.patch.object(folders, "hold_child_leases_at", side_effect=reserve_late_child),
               mock.patch("sys.stderr", new_callable=io.StringIO) as report):
             folders.sweep_temporary_build_folders(self.root, wait=False)
         hidden_trees = [item for item in self.root.glob(".removing-*") if item.is_dir()]
@@ -3203,7 +3574,7 @@ os._exit(0)
             scratch.STYLE_TARGET_NAME, folders.ExplicitBuildParent(path)))
         _release_folder(target)
         (target / scratch.STYLE_LOCK_NAME).touch()
-        scan = cast(Callable[..., object], getattr(folders, "_hold_child_leases"))
+        scan = cast(Callable[..., object], folders.hold_child_leases_at)
         child = target / "late"
 
         def allocate_after_scan(folder: Path, *args: object, **kwargs: object) -> object:
@@ -3219,7 +3590,7 @@ os._exit(0)
             if not isinstance(locks, sweep.TargetLocksAcquired):
                 self.fail(f"the style lock was held: {locks}")
             self.addCleanup(sweep.release, locks.held)
-        with mock.patch.object(folders, "_hold_child_leases", side_effect=allocate_after_scan):
+        with mock.patch.object(folders, "hold_child_leases_at", side_effect=allocate_after_scan):
             folders.sweep_temporary_build_folders(path, wait=False)
         self.assertTrue(child.is_dir())
         _release_folder(child)
@@ -3410,6 +3781,44 @@ os._exit(0)
         removed = self.command("remove", str(parent / "verify"))
         self.assertEqual(removed.returncode, 0, removed.stderr)
         self.assertEqual(list(parent.iterdir()), [])
+
+
+@final
+class MacMirrorHoldTests(unittest.TestCase):
+    """Every Mac mirror lease goes through build_folders.mac_mirror_hold."""
+
+    def test_a_path_outside_every_mirror_takes_no_lease(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            outside = Path(directory) / "work" / "repository"
+            outside.mkdir(parents=True)
+            root = Path(directory) / "mirror"
+            with folders.mac_mirror_hold(outside, folders.MacMirrorHold.EXCLUSIVE, root=root) as held:
+                self.assertIsInstance(held, folders.NotInMacMirror)
+            self.assertEqual(sorted(path.name for path in outside.parent.iterdir()), ["repository"])
+
+    def test_a_shared_user_blocks_the_exclusive_hold_of_the_same_folder(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            mirror = Path(directory) / "mirror" / "repository"
+            mirror.mkdir(parents=True)
+            with mock.patch.object(folders, "mac_mirror_folder", return_value=mirror):
+                with folders.mac_mirror_hold(mirror / "target" / "debug", folders.MacMirrorHold.SHARED) as held:
+                    self.assertIsInstance(held, int)
+                    with self.assertRaises(BlockingIOError):
+                        with folders.mac_mirror_hold(mirror, folders.MacMirrorHold.EXCLUSIVE):
+                            pass
+                with folders.mac_mirror_hold(mirror, folders.MacMirrorHold.EXCLUSIVE) as held:
+                    self.assertIsInstance(held, int)
+
+    def test_upgrade_without_the_shared_hold_of_the_caller_is_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            mirror = Path(directory) / "mirror" / "repository"
+            mirror.mkdir(parents=True)
+            with (mock.patch.object(folders, "mac_mirror_folder", return_value=mirror),
+                  mock.patch.dict(os.environ, {"COPIES_MIRROR_LEASE_FDS": ""})):
+                with self.assertRaisesRegex(OSError, "^no inherited Mac floor lease: ") as missing:
+                    with folders.mac_mirror_hold(mirror, folders.MacMirrorHold.UPGRADE):
+                        pass
+                self.assertEqual(str(missing.exception), f"no inherited Mac floor lease: {mirror}")
 
 
 if __name__ == "__main__":

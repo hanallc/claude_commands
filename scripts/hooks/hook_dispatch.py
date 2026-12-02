@@ -28,8 +28,8 @@ loaded entry point. Other children load their hooks as fresh __main__ modules
 through importlib's bytecode cache. Each child's streams, file descriptors,
 argv, environment, cwd and signals are isolated from later hooks.
 The parent enforces the hook deadline independently of alarms in the child.
-The settings.json timeout covers the largest sum of matching hook budgets
-plus 30 seconds of overhead.
+The settings.json timeout covers the largest sum of matching hook budgets.
+PreToolUse reserves part of its 30-second overhead for the procfd guard.
 """
 from __future__ import annotations
 try:
@@ -58,6 +58,8 @@ from typing import BinaryIO, NoReturn, TextIO, TypedDict, cast
 
 DISPATCH_OVERHEAD_SECONDS = 30
 HOOK_SETUP_SECONDS = DISPATCH_OVERHEAD_SECONDS / 3
+PROCFD_GUARD_TIMEOUT_SECONDS = 5
+PRE_TOOL_USE_OVERHEAD_SECONDS = DISPATCH_OVERHEAD_SECONDS - PROCFD_GUARD_TIMEOUT_SECONDS
 
 
 @dataclass(frozen=True)
@@ -81,6 +83,38 @@ class CopyPolicyHook:
 
 
 @dataclass(frozen=True)
+class ShowrunnerGuardHook:
+    """The dispatcher gives the guard time to report its own policy deadline."""
+
+    filename: str = "showrunner_guard.py"
+    matcher: str = "Bash|Edit|Write|NotebookEdit|MultiEdit|Agent"
+
+    @property
+    def timeout(self) -> float:
+        from scripts.hooks.showrunner_guard import hook_timeout
+
+        return hook_timeout()
+
+
+SHOWRUNNER_GUARD = ShowrunnerGuardHook()
+
+
+@dataclass(frozen=True)
+class ShowrunnerGuardPostHook:
+    filename: str = "showrunner_guard_writes.py"
+    matcher: str = SHOWRUNNER_GUARD.matcher
+
+    @property
+    def timeout(self) -> float:
+        from scripts.hooks.showrunner_guard import post_hook_timeout
+
+        return post_hook_timeout()
+
+
+SHOWRUNNER_GUARD_POST = ShowrunnerGuardPostHook()
+
+
+@dataclass(frozen=True)
 class HookResult:
     filename: str
     exit_code: int
@@ -98,10 +132,11 @@ class DispatchResult:
 PRE_TOOL_USE = (
     HookSpec("pre-tool-use-heredoc-guard.py", "Bash"),
     HookSpec("pre-tool-use-tool-output-read.py", "Bash"),
+    HookSpec("pre-tool-use-procfd-guard.py", "Bash", PROCFD_GUARD_TIMEOUT_SECONDS),
     HookSpec("pre-tool-use-showrunner-move-guard.py", "Bash"),
     HookSpec("pre-tool-use-change-review-gate.py", "Bash"),
     HookSpec("pre-tool-use-checkpoint-doc-gate.py", "Bash"),
-    HookSpec("pre-tool-use-push-alone.py", "Bash", 10),
+    HookSpec("pre-tool-use-git-guard.py", "Bash", 10),
     CopyPolicyHook(),
 )
 POST_TOOL_USE = (
@@ -120,6 +155,7 @@ STOP = (
 EVENTS = {"pre_tool_use": PRE_TOOL_USE, "post_tool_use": POST_TOOL_USE, "stop": STOP}
 HOOKS = Path(__file__).resolve().parent
 COPY_POLICY_PATH = (HOOKS / CopyPolicyHook.filename).resolve()
+SHOWRUNNER_GUARD_POST_PATH = (HOOKS / SHOWRUNNER_GUARD_POST.filename).resolve()
 
 
 class ToolEventPayload(TypedDict, total=False):
@@ -159,6 +195,11 @@ def _execute(path: Path) -> None:
     if path == COPY_POLICY_PATH:
         from scripts.copies.copy_guard import main as copy_policy_main
         copy_policy_main()
+        return
+    if path == SHOWRUNNER_GUARD_POST_PATH:
+        from scripts.hooks.showrunner_guard import post_tool_front
+
+        _ = post_tool_front(sys.stdin.read())
         return
     specification = importlib.util.spec_from_file_location("__main__", path)
     if specification is None or specification.loader is None:
@@ -357,12 +398,18 @@ def _merge_permissions(specifics: Sequence[dict[str, object]], merged: dict[str,
 
 def combine_results(event: str, results: Sequence[HookResult]) -> DispatchResult:
     """Combine script outcomes using the explicit policy in this module's docstring."""
+    guard_reports = [
+        line for result in results
+        if result.filename in (SHOWRUNNER_GUARD.filename, SHOWRUNNER_GUARD_POST.filename) and result.exit_code == 0
+        for line in result.stderr.splitlines()
+        if line.startswith(("showrunner guard: unknown ", "showrunner guard report: "))
+    ]
     refusals = [result.stderr.rstrip("\n") for result in results if result.exit_code == 2]
     if refusals:
-        return DispatchResult(2, "", "\n\n".join(refusals))
+        return DispatchResult(2, "", "\n\n".join((*refusals, *guard_reports)))
     documents: list[dict[str, object]] = []
     names: list[str] = []
-    debug: list[str] = []
+    debug = guard_reports
     for result in results:
         invalid = False
         document: dict[str, object] = {}
@@ -416,7 +463,7 @@ def _shared_dependencies(hooks: Sequence[HookSpec | CopyPolicyHook]) -> list[str
     modules: list[str] = []
     if CopyPolicyHook.filename in filenames:
         modules.extend(("scripts.copies.copy_guard", "scripts.copies.copies"))
-    if filenames >= {"pre-tool-use-change-review-gate.py", "pre-tool-use-push-alone.py"}:
+    if filenames >= {"pre-tool-use-change-review-gate.py", "pre-tool-use-git-guard.py"}:
         modules.append("scripts.hooks.checkpoint_gate")
     if filenames >= {"stop-context-deferral.py", "herdr_tab_title.py"}:
         modules.append("scripts.lib.conf")

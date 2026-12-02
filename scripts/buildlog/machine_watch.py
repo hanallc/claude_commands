@@ -24,13 +24,16 @@ from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, TypedDict, cast
 
+from scripts.alerts import switch
 from scripts.buildlog import mac_idle, mac_idle_alert, store
 from scripts.lib import conf
 from scripts.lib.display_text import display_field
 
 if TYPE_CHECKING:
+    from scripts.aws_target.aws_page import LaunchesRefused, LaunchesWorking, NoLaunchEvidence
+    from scripts.build_queue.placement import CandidateEligibility
     from scripts.build_targets.execution_transport import ExecutionTransport
-    from scripts.build_targets.target_config import Target
+    from scripts.build_targets.target_config import RegisteredTarget, ScalerTarget, Target
     from scripts.direct.step_record import StepRecord
     from scripts.mac_test.claim_state import ActiveMacBlock, PendingMacBlock, Showrunner
 
@@ -133,6 +136,15 @@ class LocalMachine:
 LOCAL_MACHINE = LocalMachine()
 
 
+@dataclass(frozen=True)
+class ScalerMachine:
+    """The cloud gate starts a new box for each run, so no transport reaches it. Bob repairs it."""
+
+
+SCALER_MACHINE = ScalerMachine()
+type Transport = ExecutionTransport | LocalMachine | ScalerMachine
+
+
 class NoticeKind(StrEnum):
     """How a notice goes. A change of kind starts a new outage, so its receivers get their own notice."""
 
@@ -188,12 +200,13 @@ def notice_seconds(machine: str, settings: conf.ConfigRead) -> float:
                           host_override=ignored)
 
 
-def machines() -> tuple[Target, ...]:
-    """Every registered target, the pinned targets included."""
+def machines() -> tuple[RegisteredTarget, ...]:
+    """Every registered target, the pinned targets and the cloud gate scaler included (List 948)."""
     from scripts.build_targets import target_config
 
     configuration = conf.read("build_targets")
-    found = list(target_config.read_targets(purpose=target_config.RegistryRead.PLACEMENT, configuration=configuration))
+    found: list[RegisteredTarget] = list(target_config.read_registered_targets(
+        purpose=target_config.RegistryRead.PLACEMENT, configuration=configuration))
     for name in target_config.pinned_target_names(configuration):
         if all(target.name != name for target in found):
             found.extend(target_config.read_targets(selected=name, purpose=target_config.RegistryRead.PLACEMENT,
@@ -201,18 +214,28 @@ def machines() -> tuple[Target, ...]:
     return tuple(found)
 
 
-def transport_for(target: Target) -> ExecutionTransport | LocalMachine:
+def transport_for(target: RegisteredTarget) -> Transport:
     from scripts.aws_target import hana_placement
-    from scripts.build_targets.target_config import SshTarget
+    from scripts.build_targets.target_config import ScalerTarget, SshTarget
 
+    if isinstance(target, ScalerTarget):
+        return SCALER_MACHINE
     return hana_placement.read_execution_transport(target) if isinstance(target, SshTarget) else LOCAL_MACHINE
 
 
-def nate_repairs(transport: ExecutionTransport | LocalMachine) -> bool:
-    """Nate repairs a local or plain SSH machine that does not answer. Bob repairs a Hana machine."""
+def nate_repairs(transport: Transport) -> bool:
+    """Nate repairs a local or plain SSH machine that does not answer. Bob repairs a Hana or cloud gate machine."""
     from scripts.build_targets.execution_transport import HanaControlTransport, HanaGpuNextestTransport
 
-    return not isinstance(transport, HanaControlTransport | HanaGpuNextestTransport)
+    return not isinstance(transport, HanaControlTransport | HanaGpuNextestTransport | ScalerMachine)
+
+
+def launch_evidence() -> NoLaunchEvidence | LaunchesWorking | LaunchesRefused:
+    """Read the AWS launch evidence as the AWS page does. The read takes every row, about 90 ms on natedev."""
+    from scripts.aws_target import aws_page, ledger
+    from scripts.build_targets.target_config import ssh_target_state_directory
+
+    return aws_page.launch_evidence(ledger.all_gate_launches(ssh_target_state_directory("aws")))
 
 
 def refused_credential() -> Outage | Usable:
@@ -221,18 +244,17 @@ def refused_credential() -> Outage | Usable:
     The run of refusals starts at its oldest refusal after the newest good launch, so a run that is older than the
     notice time sends its notice at once. Only a credential code or BLOCKED counts as the newest refusal: another
     code, such as a service error, can end by itself. The read takes every row, as the page does, because a fallback
-    row counts only when no row anywhere requested its attempt. On natedev this costs about 90 ms each minute.
+    row counts only when no row anywhere requested its attempt.
     """
-    from scripts.aws_target import aws_page, ledger
-    from scripts.build_targets.target_config import ssh_target_state_directory
+    from scripts.aws_target import aws_page
 
-    evidence = aws_page.launch_evidence(ledger.all_gate_launches(ssh_target_state_directory("aws")))
+    evidence = launch_evidence()
     if evidence["kind"] != "refused" or evidence["code"] not in aws_page.LAUNCH_REFUSAL_REASONS:
         return USABLE
     return Outage(Unusable(evidence["reason"]), evidence["first_at"])
 
 
-def unusable(target: Target, transport: ExecutionTransport | LocalMachine) -> Outage | Usable:
+def unusable(target: Target, transport: Transport) -> Outage | Usable:
     """Only a fixed cause counts. A busy, starting or unprovisioned Hana box is a temporary state."""
     from scripts.aws_target import hana_box, hana_placement
     from scripts.build_targets import targets
@@ -311,10 +333,50 @@ def mac_reading(paths: WatchPaths, now: float) -> Reading:
     return NO_OUTAGE
 
 
-def read_machine(target: Target, transport: ExecutionTransport | LocalMachine, paths: WatchPaths,
-                 now: float) -> Reading:
-    from scripts.build_targets.target_config import SshTarget, uses_legacy_mac_layout
+def newest_good_start() -> float:
+    """The time of the newest good AWS launch. 0 means none."""
+    evidence = launch_evidence()
+    if evidence["kind"] == "working":
+        return evidence["last_good_at"]
+    return evidence.get("last_good_at", 0.0) if evidence["kind"] == "refused" else 0.0
 
+
+def waits_for_scaler(candidates: tuple[CandidateEligibility, ...], name: str) -> bool:
+    """A step waits for the scaler when the scaler is a candidate and no fixed cause excludes it."""
+    from scripts.build_queue.placement import FixedExclusion
+
+    return any(candidate.destination.target == name and not isinstance(candidate.eligibility, FixedExclusion)
+               for candidate in candidates)
+
+
+def scaler_reading(target: ScalerTarget, now: float) -> Reading:
+    """Read the published queue view, the same read as the Builds page (List 948).
+
+    A step that runs on the scaler ends the outage. The outage starts at the later of the oldest wait and the newest
+    good launch, so a launch refusal does not move it. A stale view proves nothing, so the saved state stays.
+    """
+    from scripts.build_queue import admission_protocol, queue_snapshot
+
+    try:
+        published = queue_snapshot.read_view_snapshot(store.root() / "admission")
+    except admission_protocol.AdmissionUnavailable:
+        return NO_CHANGE
+    if published.fresh_until < now:
+        return NO_CHANGE
+    view = published.reading.view
+    if any(step.assignment_target == target.name for step in view.running):
+        return NO_OUTAGE
+    starts = [step.since for step in view.waiting if waits_for_scaler(step.placement_candidates, target.name)]
+    if not starts:
+        return NO_OUTAGE
+    return Outage(StepsWait(len(starts)), max(min(starts), newest_good_start()))
+
+
+def read_machine(target: RegisteredTarget, transport: Transport, paths: WatchPaths, now: float) -> Reading:
+    from scripts.build_targets.target_config import ScalerTarget, SshTarget, uses_legacy_mac_layout
+
+    if isinstance(target, ScalerTarget):
+        return scaler_reading(target, now)
     if isinstance(target, SshTarget) and uses_legacy_mac_layout(target.platform):
         return mac_reading(paths, now)
     broken = unusable(target, transport)
@@ -365,7 +427,7 @@ def push_to_nate(machine: str, since: float, now: float) -> bool:
         clears_when=f"{SCRIPTS}/lib/py {SCRIPTS}/buildlog/machine_watch.py cleared --machine {machine} --since {start}")
 
 
-def notice_kind(transport: ExecutionTransport | LocalMachine,
+def notice_kind(transport: Transport,
                 cause: Unusable | StepsWait | UnreachableMacAlert) -> NoticeKind:
     """A push goes only for an action that only nate can take. A machine that takes no work is ours to repair."""
     if isinstance(cause, UnreachableMacAlert) or isinstance(cause, Unusable) and nate_repairs(transport):
@@ -373,8 +435,20 @@ def notice_kind(transport: ExecutionTransport | LocalMachine,
     return NoticeKind.MESSAGE
 
 
+# The Mac held but idle and AWS machine watch rows on the Alerts page (scripts/alerts/registry.py).
+# The Machine down row switches with notices.<machine>.
+HELD_IDLE_ALERT = 2
+AWS_ALERT = 66
+
+
 def send_notice(machine: str, kind: NoticeKind, cause: Unusable | StepsWait | UnreachableMacAlert,
-                since: float, now: float) -> bool:
+                since: float, now: float, settings: conf.ConfigRead) -> bool:
+    if machine == "aws" and not switch.allowed(AWS_ALERT):
+        return True
+    if kind is NoticeKind.PUSH and not settings.value(
+            f"notices.{machine}", conf.on_off, default=True, recover_invalid=False,
+            host_override=conf.HostOverride.IGNORED):
+        return False
     if isinstance(cause, UnreachableMacAlert):
         return mac_idle.push_outage(cause.alert, now)
     if kind is NoticeKind.PUSH:
@@ -415,6 +489,8 @@ def watch_idle_block(machine: str, paths: WatchPaths, now: float, notice: float)
     """
     from scripts.mac_test import mac_test
 
+    if not switch.allowed(HELD_IDLE_ALERT):
+        return
     path = paths.state / f"{machine}-block.json"
     saved = fresh_alert(paths, now)
     if isinstance(saved, NoFreshAlert) or (saved["state"], saved["cause"]) != ("idle", "blocked"):
@@ -448,7 +524,7 @@ def watch_idle_block(machine: str, paths: WatchPaths, now: float, notice: float)
             mac_idle.write_record(path, notice_row)
 
 
-def watch_machine(target: Target, paths: WatchPaths, now: float, settings: conf.ConfigRead) -> None:
+def watch_machine(target: RegisteredTarget, paths: WatchPaths, now: float, settings: conf.ConfigRead) -> None:
     """Apply the one rule to one machine."""
     from scripts.build_targets.target_config import SshTarget, uses_legacy_mac_layout
     from scripts.mac_test import mac_test
@@ -483,7 +559,7 @@ def watch_machine(target: Target, paths: WatchPaths, now: float, settings: conf.
         since = reading.since
     sent = not isinstance(kept, NoSavedNotice) and int(kept["since"]) == int(since) and kept["sent"]
     if not sent and now - since >= notice:
-        sent = send_notice(target.name, kind, reading.cause, since, now)
+        sent = send_notice(target.name, kind, reading.cause, since, now, settings)
     mac_idle.write_record(path, SavedNotice(since=since, sent=sent, kind=kind))
 
 

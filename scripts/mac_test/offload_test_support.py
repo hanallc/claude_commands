@@ -5,10 +5,12 @@ from __future__ import annotations
 from scripts.build_queue import execution_identity
 from scripts.lib.checkout_test_support import copy_runtime, write_python_tool
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, timezone
+import faulthandler
 import json
 import os
+import re
 import select
 import shlex
 import signal
@@ -25,17 +27,20 @@ from scripts.lib import process_start as process_identity
 from scripts.copies.copies_test_support import copies_environment
 
 
-from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE, write_config_fixture, config_environment
+from scripts.lint.memory_test_support import (
+    UNREACHABLE_WAIT_LINES, stall_timeout_lines, write_config_fixture, write_private_build_roots)
 
 from scripts.mac_test import eligibility, offload, mac_test
 from scripts.buildlog import treekey
 from scripts.buildlog import sync as buildlog_sync
-from scripts.mac_test.offload_test_commands import COMMAND_STUB, write_shell
+from scripts.mac_test.offload_test_commands import COMMAND_STUB, install_saved_folder_recovery, write_shell
 from scripts.lib import test_hang_guard
+from scripts.lib.fork_test_support import forked_main
+from scripts.lib.process_supervisor import ManagedProcess, launch
 from scripts.lib.process_group import send_process_group
 from scripts.lib.shell_test_support import fixture_zsh_environment
 from scripts.production.cli_fixture import invoke_cli
-from scripts.build_queue.admission_test_support import caller_admission, private_provider_evidence
+from scripts.build_queue.admission_test_support import AdmissionFixture, caller_admission, private_provider_evidence
 from scripts.build_queue import admission_protocol as wire, placement
 from scripts.build_hold import owning_session as session_owner
 from scripts.mac_test import claim_state
@@ -49,13 +54,54 @@ FILTER = "package(hana) & (test(a) | test(b))"
 WORKING_TREE_SOURCE = offload.RepositoryWorkingTree()
 
 
-def write_mac_target_registry(directory: Path, settings_name: str) -> None:
+def hold_fixture_offload_folder(case: unittest.TestCase, path: Path) -> None:
+    token = offload.offload_fixed_folder.set(offload.HeldOffloadFolder(path))
+    case.addCleanup(offload.offload_fixed_folder.reset, token)
+
+
+FIXED_FOLDER_HOLDER = r'''
+import os
+from pathlib import Path
+import shlex
+import sys
+from unittest.mock import patch
+
+from scripts.agents import remote
+from scripts.mac_test import mac_queue_worker
+
+_, _, _, machine, repository, unit, record_name = shlex.split(sys.argv[1])
+record = Path(record_name)
+fixture = Path(os.environ["MAC_TEST_STUB_DIR"])
+write_text_atomic = mac_queue_worker.write_text_atomic
+
+def record_checkout(path, text, **kwargs):
+    write_text_atomic(path, text, **kwargs)
+    if path == Path.home() / record:
+        (fixture / "fixed-checkout").write_text(text)
+
+with patch.object(remote, "this_machine", return_value=machine), \
+     patch.object(mac_queue_worker, "write_text_atomic", side_effect=record_checkout):
+    sys.exit(mac_queue_worker.hold_offload_folder(machine, repository, unit, record))
+'''
+
+SETTLE_FENCE_STUB = """        python3 - "$claim_file" <<'SETTLE_FENCE'"""
+OFFLOAD_COMMAND_STUB = r'''
+if [[ ${0##*/} == ssh && ${!#} == *'mac_queue_run.py hold-offload-folder '* ]]; then
+    exec "$MAC_TEST_STUB_DIR/fixed-folder-holder" "${!#}"
+fi
+''' + COMMAND_STUB.replace(SETTLE_FENCE_STUB, r'''        # The fixed folder holder retires its own fence.
+        if [[ $remote == *$'\ntest -f "$HOME"/'*'.folder || exit 75'* ]]; then exit "$run_ssh_status"; fi
+''' + SETTLE_FENCE_STUB, 1)
+
+
+def write_mac_target_registry(directory: Path, settings_name: str, *, stall_timeout_seconds: int = 120) -> None:
     _ = (directory / "build_targets.conf").write_text(
         "targets=mac\n"
         + "kind.mac=ssh\n"
         + "platform.mac=macos\n"
         + f"settings.mac={settings_name}\n"
-        + UNREACHABLE_WAIT_FIXTURE,
+        + UNREACHABLE_WAIT_LINES
+        + stall_timeout_lines(stall_timeout_seconds),
         encoding="utf-8",
     )
 
@@ -77,7 +123,7 @@ def assigned_adapter_main() -> int:
 
 
 class RemoteLine(TypedDict):
-    stream: Literal["stdout", "stderr"]
+    stream: Literal["stdout", "stderr", "ssh_stderr"]
     text: str
 
 
@@ -122,6 +168,8 @@ def mirror_use_payload(case: unittest.TestCase, argv: Sequence[str]) -> list[str
     elif "\n)\nprobe_status=$?\n" in remote:
         case.assertTrue(remote.startswith("(\n"))
         remote = remote.removeprefix("(\n").split("\n)\nprobe_status=$?\n", 1)[0]
+    elif remote.startswith("(\n") and remote.endswith("\n) 2>&1"):
+        remote = remote.removeprefix("(\n").removesuffix("\n) 2>&1")
     words = shlex.split(remote)
     if "mirror-use" not in words:
         return [*argv[:-1], remote]
@@ -140,6 +188,12 @@ def split_mac_run_command(remote: str) -> tuple[list[str], str]:
         invocation, separator, cleanup = remote.rpartition(status)
         if separator:
             return shlex.split(invocation), cleanup
+    reporter = ' "$HOME/.claude/scripts/lib/py" -B -c ' + shlex.quote(offload.MAC_VERDICT_REPORTER) + " "
+    invocation, separator, report_and_cleanup = remote.rpartition(reporter)
+    if separator:
+        _, boundary, cleanup = report_and_cleanup.partition(";")
+        if boundary:
+            return shlex.split(invocation.removesuffix(" ||").removesuffix(";")), boundary + cleanup
     raise AssertionError(f"Missing Mac status command in {remote!r}")
 
 
@@ -175,9 +229,11 @@ HANA = eligibility.KnownRepository("hana")
 
 FIXTURE_MIRROR_ROOT = ".local/state/mac-test/test-mirror"
 
-HANA_COMMAND_PATTERN = offload.extended_regex_literal(FIXTURE_MIRROR_ROOT) + "/hana([/'\"[:space:]]|$)"
+FIXTURE_MIRROR_PATTERN = "[.]local/state/mac-test/test-mirror"
 
-HANA_CWD_PATTERN = "^n.*/" + offload.extended_regex_literal(FIXTURE_MIRROR_ROOT) + "/hana(/|$)"
+HANA_COMMAND_PATTERN = FIXTURE_MIRROR_PATTERN + "/hana([/'\"[:space:]]|$)"
+
+HANA_CWD_PATTERN = "^n.*/" + FIXTURE_MIRROR_PATTERN + "/hana(/|$)"
 
 CLAIM_STUB = r'''
 from __future__ import annotations
@@ -266,6 +322,20 @@ exec(compile(Path(__file__).read_text(), __file__, "exec"), globals())
 '''
 
 
+def forked_cli(main: Callable[[], int], arguments: list[str], environment: Mapping[str, str], cwd: Path, *,
+               combined_output: bool, timeout: float, admission: AdmissionFixture) -> subprocess.CompletedProcess[str]:
+    """Run the launcher as `lib/py offload.py` would, in a forked child without its cold imports.
+
+    The child has its own pid and exits, so a claim it holds outlives its launcher.
+    The fork happens in a turn of the private admission loop, so the loop thread holds no lock at the fork.
+    """
+    startup = str(SCRIPT.resolve().parents[1] / "lib/python_startup")
+    child_environment = {**environment, "PYTHONPATH": startup + (
+        ":" + environment["PYTHONPATH"] if "PYTHONPATH" in environment else "")}
+    return forked_main(main, [str(SCRIPT), *arguments], child_environment, cwd,
+                       timeout=timeout, combined_output=combined_output, fork_guard=admission.loop_turn())
+
+
 class OffloadCommandFixture(unittest.TestCase):
     tools_root: ClassVar[Path | None] = None
 
@@ -286,6 +356,7 @@ class OffloadCommandFixture(unittest.TestCase):
         self.unknown_directory: Path = Path()
         self.state_directory: Path = Path()
         self.claim_file: Path = Path()
+        self.build_root: Path = Path()
         self.stub_directory: Path = Path()
         self.bin_directory: Path = Path()
         self.config_path: Path = Path()
@@ -347,7 +418,9 @@ class OffloadCommandFixture(unittest.TestCase):
         self.claim_file = paths.claims / repository.claim_file
         legacy_claim_file = mac_test.claim_path(paths, claim_state.RepositoryScope(repository.mirror_name))
         stub = self.bin_directory / "command-stub"
-        write_shell(stub, COMMAND_STUB)
+        write_shell(stub, OFFLOAD_COMMAND_STUB)
+        (self.stub_directory / "scripts").symlink_to(SCRIPT.resolve().parent.parent, target_is_directory=True)
+        self.write_executable(self.stub_directory / "fixed-folder-holder", FIXED_FOLDER_HOLDER)
         for name in ("ssh", "rsync", "gh", "systemd-run"):
             (self.bin_directory / name).symlink_to(stub)
         self.config = {
@@ -358,6 +431,8 @@ class OffloadCommandFixture(unittest.TestCase):
             "connect_timeout_s": "6",
             "probe_timeout_s": "300",
             "leftover_timeout_s": "300",
+            # A fixture run trims after its verdict; keep the trim time short so a held cleanup ends soon.
+            "floor_sweep_timeout_s": "1",
             "unreachable_backoff_s": "300",
             "free_floor_gib": "60",
             "abandoned_session_minutes": "9",
@@ -401,18 +476,21 @@ class OffloadCommandFixture(unittest.TestCase):
         self.sync_config()
         self.sync_fixture()
         write_mac_target_registry(self.root, self.config_path.name)
-        _ = write_config_fixture(self.root / "config/copies.conf", "owner.verify=verify\n")
+        home = self.root / "home"
+        copies = copies_environment(self.root, configuration=self.config_path.parent)
+        self.use_build_root(Path(copies["CONF_DIR"]) / "build_folders.conf", home / "build.fixture")
+        _ = write_config_fixture(self.config_path.parent / "copies.conf", "owner.verify=verify\n")
+        install_saved_folder_recovery(home)
         self.environment = {
             **os.environ, **interpreter_cache_environment(self.root / "cache"),
-            **config_environment(self.root),
-            **copies_environment(self.root),
+            **copies,
             **fixture_zsh_environment(),
-            "HOME": str(self.root / "home"),
+            "HOME": str(home),
             "PATH": f"{self.bin_directory}{os.pathsep}{os.environ['PATH']}",
             "MAC_TEST_STATE_DIR": str(self.state_directory),
             "MAC_TEST_FIXTURE_CLAIM_FILE": str(self.claim_file),
             "MAC_TEST_FIXTURE_LEGACY_CLAIM_FILE": str(legacy_claim_file),
-            "MAC_TEST_CONFIG": str(self.config_path), "CONF_DIR": str(Path(self.config_path).parent),
+            "MAC_TEST_CONFIG": str(self.config_path),
             "MAC_TEST_STUB_DIR": str(self.stub_directory),
             "MAC_TEST_REAL_STATE": str(STATE_SCRIPT),
             "BUILD_HOLD_DIR": str(self.root / "holders"),
@@ -471,18 +549,43 @@ class OffloadCommandFixture(unittest.TestCase):
             (placement.PlacementCandidate(destination),), placement.PinnedHost(target))
         request = wire.PlacementRequest(local.episode, placement.SubmittingOwner(admission.server.host, owner.pid, owner.start_time),
             local.since, local.profile, constraints, identity=local.identity, code_version=local.code_version)
-        deadline = time.monotonic() + 10
+        # A Mac grant waits until an earlier placement of the same scope closes (List 519).
+        # The fixture ends its own unused grants, so a long wait is a fault (List 737).
+        deadline = time.monotonic() + 60
         while True:
+            self.end_fixture_placements(keep=local.episode)
             with admission.loop_turn():
                 reply, = admission.server.handle_request(request)
             if not isinstance(reply, wire.PlacementWait) or time.monotonic() >= deadline:
                 break
             time.sleep(0.01)
         if not isinstance(reply, wire.Assignment):
+            # Name the waiting site and each thread, so the next hang names its cause (List 737).
+            faulthandler.dump_traceback(all_threads=True)
             self.fail(f"The command fixture could not obtain its assigned destination: {reply!r}")
         assignment_file = self.root / f"assignment-{local.episode}.json"
         _ = assignment_file.write_text(wire.encode_reply(reply))
         return ["--assignment-file", str(assignment_file)]
+
+    def end_fixture_placements(self, *, keep: str = "") -> None:
+        """End each unused grant of this test process, except the grant of episode keep.
+
+        Every in-process command has this process as its coordinator, and this process stays alive.
+        The service keeps one grant per Mac scope current (List 519), so an unused grant that never
+        ends makes the next grant for its scope wait for ever (List 737). A coordinator exit ends it.
+        A grant can also come after its command ended, for example after a busy attempt. So a
+        command that asks for a new grant ends the earlier grants first, and while it waits.
+        """
+        admission = caller_admission(self, self.root, self.environment)
+        with admission.loop_turn():
+            unused = [saved for key in admission.server.current_assignments.values()
+                      if (saved := admission.server.assignments.get(key)) is not None
+                      and saved.assignment.owner.pid == os.getpid() and saved.assignment.episode != keep
+                      and isinstance(saved.state, placement.CurrentAssignment)
+                      and isinstance(saved.permission, placement.PermissionAvailable)]
+            for saved in unused:
+                _ = admission.server.handle_request(wire.CancelPlacement(
+                    uuid.uuid4().hex, saved.assignment.episode, saved.assignment.owner, "the command ended"))
 
     def write_executable(self, path: Path, source: str) -> None:
         write_python_tool(path, source)
@@ -529,6 +632,9 @@ class OffloadCommandFixture(unittest.TestCase):
         direct_placement: bool = False,
         assigned_adapter: bool = False,
     ) -> subprocess.CompletedProcess[str]:
+        if direct_placement and "--assignment-file" not in runner_options:
+            # The command asks the service for its own grant.
+            self.end_fixture_placements()
         self.result_path.unlink(missing_ok=True)
         arguments = [
             str(SCRIPT.resolve().parents[1] / "lib/py"),
@@ -552,37 +658,30 @@ class OffloadCommandFixture(unittest.TestCase):
             arguments.extend(["--settings", str(settings)])
         if last_decline:
             arguments.extend(["--last-decline", last_decline])
-        assignment_options = (() if direct_placement or assigned_adapter else self.assignment_options(
+        assignment_options = ([] if direct_placement or assigned_adapter else self.assignment_options(
             self.repository if repository is None else repository, verb, settings, runner_options, source=source))
         arguments.extend(["--result", str(self.result_path), *runner_options, *assignment_options, "--"])
         arguments.extend(nextest_arguments)
-        if assigned_adapter:
-            if not subprocess_cli:
-                return invoke_cli(offload, assigned_adapter_main, arguments[2:], self.environment, self.root,
-                                  combined_output=not separate_stderr,
-                                  environment_lock=caller_admission(self, self.root, self.environment).loop_access)
-            entry = self.root / "assigned-adapter.py"
-            _ = entry.write_text(
-                f"import sys\nsys.path.insert(0, {str(SCRIPT.resolve().parents[2])!r})\n"
-                + "from scripts.mac_test.offload_test_support import assigned_adapter_main\n"
-                + "raise SystemExit(assigned_adapter_main())\n")
-            arguments[1] = str(entry)
+        main = assigned_adapter_main if assigned_adapter else offload.main
         if subprocess_cli:
-            return subprocess.run(arguments, cwd=self.root, env=self.environment, stdout=subprocess.PIPE,
-                                  stderr=subprocess.PIPE if separate_stderr else subprocess.STDOUT,
-                                  text=True, check=False, timeout=timeout)
-        return invoke_cli(offload, offload.main, arguments[2:], self.environment, self.root,
-                          combined_output=not separate_stderr,
-                          environment_lock=caller_admission(self, self.root, self.environment).loop_access)
+            return forked_cli(main, arguments[2:], self.environment, self.root,
+                              combined_output=not separate_stderr, timeout=timeout,
+                              admission=caller_admission(self, self.root, self.environment))
+        result = invoke_cli(offload, main, arguments[2:], self.environment, self.root,
+                            combined_output=not separate_stderr,
+                            environment_lock=caller_admission(self, self.root, self.environment).loop_access)
+        self.end_fixture_placements()
+        return result
 
     def process_command(self, *arguments: str, separate_stderr: bool = False,
                         last_decline: str = "", assigned_adapter: bool = False,
                         runner_options: tuple[str, ...] = ()) -> subprocess.CompletedProcess[str]:
         # These cases inspect a claim owned by an exited launcher. Its lifetime
-        # is part of the assertion, so use a real child rather than this process.
+        # is part of the assertion, so use a child process rather than this process.
+        # The child asks for its own placement, so the placement owner ends with it, as a real coordinator does.
         return self.command(*arguments, separate_stderr=separate_stderr,
                             last_decline=last_decline, subprocess_cli=True, assigned_adapter=assigned_adapter,
-                            runner_options=runner_options)
+                            runner_options=runner_options, direct_placement=True)
 
     def command_with_cleanup_clock(self, *, separate_stderr: bool = False) -> subprocess.CompletedProcess[str]:
         # Keep elapsed_seconds real; advance its underlying clock at work boundaries.
@@ -591,7 +690,8 @@ import subprocess
 import sys
 from scripts.mac_test import eligibility, offload
 
-clock = [100.0]
+start = offload.time.monotonic()
+clock = [start]
 offload.time.monotonic = lambda: clock[0]
 real_capture = offload.ProcessController.capture
 real_stream = offload.ProcessController.stream_mac_run
@@ -600,26 +700,30 @@ real_run = subprocess.run
 def capture(self, arguments, *args, **kwargs):
     answer = real_capture(self, arguments, *args, **kwargs)
     if arguments[0] == "ssh":
-        clock[0] = 101.0
+        clock[0] = start + 1
     elif arguments[0] == "rsync":
-        clock[0] = 102.0
+        clock[0] = start + 2
     return answer
 
-def stream(self, arguments, *args, **kwargs):
-    answer = real_stream(self, arguments, *args, **kwargs)
-    clock[0] = 103.0
+def stream(self, arguments, cleanup_limit=offload.NO_COMMAND_TIME_LIMIT):
+    # The launcher hang guard bounds this wait for the fixture SSH stream to close.
+    # The leftover check still uses its configured deadline.
+    if isinstance(cleanup_limit, offload.CleanupAfterVerdict):
+        cleanup_limit = offload.NO_COMMAND_TIME_LIMIT
+    answer = real_stream(self, arguments, cleanup_limit)
+    clock[0] = start + 3
     return answer
 
 def run(arguments, **kwargs):
     if arguments[0] != "ssh" or "select_leftovers()" not in arguments[-1]:
         return real_run(arguments, **kwargs)
-    clock[0] = 105.0
+    clock[0] = start + 5
     try:
         answer = real_run(arguments, **kwargs)
     except subprocess.TimeoutExpired:
-        clock[0] = 113.0
+        clock[0] = start + 13
         raise
-    clock[0] = 108.0
+    clock[0] = start + 8
     return answer
 
 offload.ProcessController.capture = capture
@@ -627,14 +731,16 @@ offload.ProcessController.stream_mac_run = stream
 subprocess.run = run
 raise SystemExit(offload.main())
 '''
-        return subprocess.run(
-            [str(SCRIPT.resolve().parents[1] / "lib/py"), "-c", program, "run",
-             "--repo-root", str(self.repository), "--package", "hana",
-             "--call-id", "call-17", "--result", str(self.result_path), "--"],
-            cwd=Path(__file__).resolve().parents[2], env=self.environment, stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE if separate_stderr else subprocess.STDOUT,
-            text=True, check=False, timeout=test_hang_guard.TEST_HANG_GUARD_SECS,
-        )
+
+        def clocked() -> int:
+            exec(compile(program, "<string>", "exec"), {"__name__": "__main__"})
+            return 0
+
+        return forked_cli(clocked, ["run", "--repo-root", str(self.repository), "--package", "hana",
+                                    "--call-id", "call-17", "--result", str(self.result_path), "--"],
+                          self.environment, Path(__file__).resolve().parents[2],
+                          combined_output=not separate_stderr, timeout=test_hang_guard.TEST_HANG_GUARD_SECS,
+                          admission=caller_admission(self, self.root, self.environment))
 
     def start_command(
         self,
@@ -642,10 +748,11 @@ raise SystemExit(offload.main())
         script: Path = SCRIPT,
         extra: dict[str, str] | None = None,
         ignore_interrupt: bool = False,
-        start_new_session: bool = False,
         runner_options: tuple[str, ...] = (),
         call_id: str = "call-signal",
-    ) -> subprocess.Popen[str]:
+        direct_placement: bool = False,
+    ) -> ManagedProcess[str]:
+        """Start a command; with direct_placement the child asks for its own placement and its owner ends with it."""
         self.result_path.unlink(missing_ok=True)
         arguments = [
             str(SCRIPT.resolve().parents[1] / "lib/py"),
@@ -660,8 +767,9 @@ raise SystemExit(offload.main())
             "--result",
             str(self.result_path),
             *runner_options,
-            *self.assignment_options(self.repository, "nextest", eligibility.DEFAULT_MAC_SETTINGS, runner_options,
-                                     environment={**self.environment, **(extra or {})}),
+            *(() if direct_placement else self.assignment_options(
+                self.repository, "nextest", eligibility.DEFAULT_MAC_SETTINGS, runner_options,
+                environment={**self.environment, **(extra or {})})),
             "--",
             *nextest_arguments,
         ]
@@ -673,15 +781,14 @@ raise SystemExit(offload.main())
                 "offload-with-ignored-interrupt",
                 *arguments,
             ]
-        return subprocess.Popen(
+        return self.enterContext(launch(
             arguments,
             cwd=self.root,
             env={**self.environment, **(extra or {})},
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
-            start_new_session=start_new_session,
-        )
+        ))
 
     def claim_stub_runner(self) -> Path:
         tools = self.private_tools()
@@ -723,6 +830,11 @@ raise SystemExit(offload.main())
     def events_for(self, command: str) -> list[CommandEvent]:
         return [event for event in self.events() if event["command"] == command]
 
+    def remote_lint_event(self) -> CommandEvent:
+        event, = (event for event in self.events_for("ssh")
+                  if "~/.claude/scripts/lint/lint " in event["args"][-1])
+        return {**event, "args": mirror_use_payload(self, event["args"])}
+
     def clear_events(self) -> None:
         (self.stub_directory / "events.jsonl").unlink(missing_ok=True)
 
@@ -760,15 +872,43 @@ raise SystemExit(offload.main())
     def leftover_events(self) -> list[CommandEvent]:
         return [event for event in self.events_for("ssh") if "select_leftovers()" in event["args"][-1]]
 
+    def fixed_selector_patterns(self, remote: str = "") -> tuple[str, str]:
+        path = (self.stub_directory / "fixed-checkout").read_text().strip()
+        self.assertTrue(Path(path).is_absolute())
+        self.assertEqual(path, str(self.build_root.resolve() / "hana" / "mac"))
+        expected = re.escape(path)
+        if not remote:
+            remote = self.leftover_events()[-1]["args"][-1]
+        assignments = {match[1]: match[2] for match in
+                       re.finditer(r"^mirror_(command|cwd)_pattern=(.+)$", remote, re.MULTILINE)}
+        command, = shlex.split(assignments["command"])
+        cwd, = shlex.split(assignments["cwd"])
+        self.assertIn("build[.]fixture", command)
+
+        def normalize(pattern: str) -> str:
+            # Python also escapes a hyphen outside brackets.
+            return re.sub(r"\[(.)\]|-", lambda match: re.escape(match[1] or match[0]), pattern)
+
+        ending = "([/'\"[:space:]]|$)"
+        self.assertTrue(command.startswith("[/]") and command.endswith(ending), command)
+        self.assertEqual(normalize(command.removesuffix(ending)), expected)
+        self.assertTrue(cwd.startswith("^n[/]") and cwd.endswith("(/|$)"), cwd)
+        self.assertEqual(normalize(cwd.removeprefix("^n").removesuffix("(/|$)")), expected)
+        return command, cwd
+
     def assert_leftover_selectors(self, remote: str) -> None:
-        self.assertIn(f"mirror_command_pattern={shlex.quote(HANA_COMMAND_PATTERN)}\n", remote)
-        self.assertIn(f"mirror_cwd_pattern={shlex.quote(HANA_CWD_PATTERN)}\n", remote)
+        if (self.stub_directory / "fixed-checkout").exists() and "recover_fixed_offload_folder" not in remote:
+            command, cwd = self.fixed_selector_patterns(remote)
+        else:
+            command, cwd = HANA_COMMAND_PATTERN, HANA_CWD_PATTERN
+        self.assertIn(f"mirror_command_pattern={shlex.quote(command)}\n", remote)
+        self.assertIn(f"mirror_cwd_pattern={shlex.quote(cwd)}\n", remote)
         self.assertIn('pgrep -u "$(id -u)" -f "$mirror_command_pattern"', remote)
         self.assertIn('lsof -a -u "$(id -u)" -d cwd -Fpn', remote)
         self.assertIn("awk -v pattern=\"$mirror_cwd_pattern\" '/^p/ { pid = substr($0, 2) } $0 ~ pattern { print pid }'", remote)
         self.assertNotIn("pkill", remote)
         self.assertNotIn("PIPESTATUS", remote)
-        self.assertNotIn(FIXTURE_MIRROR_ROOT + "/", remote.replace(offload.extended_regex_literal(FIXTURE_MIRROR_ROOT) + "/", ""))
+        self.assertNotIn(FIXTURE_MIRROR_ROOT + "/", remote.replace(FIXTURE_MIRROR_PATTERN + "/", ""))
 
     def remote_claim(self) -> RemoteClaimRecord:
         return cast(RemoteClaimRecord, json.loads(self.claim_file.read_text()))
@@ -809,12 +949,26 @@ raise SystemExit(offload.main())
         if not isinstance(decoded, mac_test.NoRun):
             self.assertTrue(mac_test.run_is_live(decoded))
 
+    def use_build_root(self, settings: Path, root: Path) -> None:
+        """Point every build root at the folder under HOME; its dot proves that the leftover selectors escape it."""
+        write_private_build_roots(settings, root)
+        self.build_root = root
+
     def reset_leftover_case(self) -> None:
-        self.clear_events()
-        self.claim_file.unlink(missing_ok=True)
+        """Give each case its own claim state and fixed build folder."""
+        case =Path(self.enterContext(tempfile.TemporaryDirectory(prefix="leftovers-", dir=self.root)))
+        home = case / "home"
+        install_saved_folder_recovery(home)
+        state = case / "state"
+        for key in ("MAC_TEST_FIXTURE_CLAIM_FILE", "MAC_TEST_FIXTURE_LEGACY_CLAIM_FILE"):
+            relative = Path(self.environment[key]).relative_to(self.state_directory)
+            self.environment[key] = str(state / relative)
+        self.state_directory = state
         self.claim_file = Path(self.environment["MAC_TEST_FIXTURE_CLAIM_FILE"])
-        (self.state_directory / "unreachable_until").unlink(missing_ok=True)
-        for name in ("run-started", "cleanup-called", "selector-events.jsonl", "selector-answer"):
+        self.environment.update(HOME=str(home), MAC_TEST_STATE_DIR=str(state))
+        self.use_build_root(Path(self.environment["CONF_DIR"]) / "build_folders.conf", home / "build.fixture")
+        self.clear_events()
+        for name in ("run-started", "cleanup-called", "selector-events.jsonl", "selector-answer", "fixed-checkout"):
             (self.stub_directory / name).unlink(missing_ok=True)
 
     def set_leftover_answer(self, outcome: str) -> None:
@@ -858,7 +1012,7 @@ raise SystemExit(offload.main())
         self.fail(f"timed out waiting for {path}")
 
     def read_until_output(
-        self, process: subprocess.Popen[str], expected: str
+        self, process: ManagedProcess[str], expected: str
     ) -> str:
         output = process.stdout
         if output is None:
@@ -886,7 +1040,9 @@ raise SystemExit(offload.main())
     ) -> str:
         runner = self.claim_stub_runner()
         if after_takeover:
-            first = self.start_command(script=runner, extra={"MAC_TEST_TAKEOVER_FIRST": "1"})
+            # Each command places itself, so the first placement ends with its owner (List 519).
+            first = self.start_command(script=runner, extra={"MAC_TEST_TAKEOVER_FIRST": "1"},
+                                       direct_placement=True)
             try:
                 _ = first.communicate(timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
             finally:
@@ -898,7 +1054,7 @@ raise SystemExit(offload.main())
             extra={"MAC_TEST_HELD_TAKEOVER": "1" if takeover else "0",
                    "MAC_TEST_TAKEOVER_FIRST": "0",
                    "MAC_TEST_TAKEOVER_REPLY": reply_host},
-            start_new_session=signal_group, runner_options=runner_options,
+            runner_options=runner_options, direct_placement=after_takeover,
         )
         try:
             self.wait_for_path(self.stub_directory / "claim-started")
@@ -919,7 +1075,7 @@ raise SystemExit(offload.main())
         self.assertFalse((self.state_directory / "unreachable_until").exists())
         return output
 
-    def wait_for_ignored_signals(self, process: subprocess.Popen[str]) -> None:
+    def wait_for_ignored_signals(self, process: ManagedProcess[str]) -> None:
         expected = sum(1 << (number - 1) for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP))
         deadline = time.monotonic() + test_hang_guard.TEST_HANG_GUARD_SECS
         while time.monotonic() < deadline:
@@ -1054,8 +1210,9 @@ raise SystemExit(offload.main())
 
     def sent_command_words(self) -> list[str]:
         self.assertEqual(len(self.events_for("rsync")), 1)
-        remote = self.events_for("ssh")[-1]["args"][-1]
-        self.assertIn("lint nextest", remote)
+        launches = [event["args"][-1] for event in self.events_for("ssh") if "lint nextest" in event["args"][-1]]
+        self.assertEqual(len(launches), 1, self.events())
+        remote, = launches
         words, _ = split_mac_run_command(remote)
         return words
 

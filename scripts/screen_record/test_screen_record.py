@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+from scripts.lib.process_supervisor import launch as launch_process
+
 import json
 import os
-import signal
 import shutil
 import subprocess
 import sys
@@ -15,7 +16,6 @@ from pathlib import Path
 from typing import cast, override
 
 
-from scripts.lib.process_group import send_process_group
 from scripts.lint.memory_test_support import write_config_fixture
 SCRIPT = Path(__file__).with_name("screen_record.py")
 REAL_TIMEOUT = shutil.which("timeout")
@@ -80,6 +80,21 @@ elif name == "timeout":
     executable = settings["real_timeout"]
     os.execv(executable, [executable, *args])
 '''
+# A shell xprop for the default window. It starts no Python process for each poll.
+# It gives the same output and call log as STUB_BODY.
+SHELL_XPROP = r'''#!/bin/sh
+log='{"tool": "xprop", "args": ['
+separator=''
+for argument do
+    log="$log$separator\"$argument\""
+    separator=', '
+done
+printf '%s]}\n' "$log" >> "$SCREEN_RECORD_TEST_ROOT/calls.jsonl"
+case $1 in
+    -root) printf '%s\n' '_NET_CLIENT_LIST(WINDOW): window id # 0x2600006' ;;
+    *) printf '%s\n' 'WM_NAME(UTF8_STRING) = "hana debug 15731"' ;;
+esac
+'''
 
 
 class ScreenRecordTests(unittest.TestCase):
@@ -120,24 +135,21 @@ class ScreenRecordTests(unittest.TestCase):
 
     def run_script(self, *arguments: str, deadline: float = 20) -> subprocess.CompletedProcess[str]:
         _ = (self.root / "settings.json").write_text(json.dumps(self.settings))
-        process = subprocess.Popen(
+        with launch_process(
             [sys.executable, str(SCRIPT), *arguments],
             env=self.environment,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
-            start_new_session=True,
-        )
-        try:
-            stdout, stderr = process.communicate(timeout=deadline)
-        except subprocess.TimeoutExpired:
-            send_process_group(process.pid, signal.SIGKILL)
-            _ = process.communicate()
-            self.fail(f"screen recorder exceeded the {deadline} s test deadline")
-        exit_code = process.returncode
-        if exit_code is None:
-            self.fail("screen recorder has no exit status")
-        return subprocess.CompletedProcess(process.args, exit_code, stdout, stderr)
+        ) as process:
+            try:
+                stdout, stderr = process.communicate(timeout=deadline)
+            except subprocess.TimeoutExpired:
+                self.fail(f"screen recorder exceeded the {deadline} s test deadline")
+            exit_code = process.returncode
+            if exit_code is None:
+                self.fail("screen recorder has no exit status")
+            return subprocess.CompletedProcess(process.args, exit_code, stdout, stderr)
 
     def calls_for(self, tool: str) -> list[list[str]]:
         path = self.root / "calls.jsonl"
@@ -380,6 +392,8 @@ xwininfo: Window id: 0x50d (the root window) (has no name)
         self.assertEqual(self.calls_for("ffmpeg"), [])
 
     def test_no_matching_title_reports_titles_after_ten_seconds(self) -> None:
+        # This lookup polls xprop for ten seconds, so a shell xprop saves hundreds of starts.
+        _ = (self.stubs / "xprop").write_text(SHELL_XPROP)
         start = time.monotonic()
         result = self.run_script("--window", "absent title", "--seconds", "2")
         elapsed = time.monotonic() - start

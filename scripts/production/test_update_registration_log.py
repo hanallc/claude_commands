@@ -3,17 +3,24 @@
 from __future__ import annotations
 
 import json
-import re
 import unittest
+from contextlib import redirect_stdout
+from io import StringIO
+from pathlib import Path
+from unittest import mock
 
-from scripts.production import staff
-from scripts.production.staff_test_support import fixture_member
+from scripts.production import staff, waiting
+from scripts.production.production_doc import read_production
 from scripts.production.update_registration_test_support import RegistrationFixture
 
 from scripts.production.update_registration_test_support import setUpModule as setUpModule
 
 
 class RegistrationTests(RegistrationFixture):
+    @property
+    def log(self) -> Path:
+        return self.checkout / "production.log"
+
     def test_time_converts_midnight_and_daylight_change_to_document_zone(self) -> None:
         midnight = self.run_command("time", "2026-10-07T06:30:00+00:00")
         self.assertEqual(midnight.returncode, 0, midnight.stdout + midnight.stderr)
@@ -28,54 +35,108 @@ class RegistrationTests(RegistrationFixture):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertRegex(result.stdout, r"^time: ok — 09:05 P[DS]T\n$")
 
-    def test_tenth_log_event_lists_every_doc_unit_without_state(self) -> None:
-        alpha = next(row for row in staff.snapshot().find(kind="unit") if row.name == "alpha")
-        beta = self.root / "beta"
-        beta.mkdir()
-        _ = (beta / ".git").write_text("gitdir: elsewhere\n", encoding="utf-8")
-        _ = fixture_member("unit", name="beta", parent=alpha.parent, worktree=staff.PresentWorktree("natedev", beta))
-        for number in range(1, 11):
-            result = self.run_command("log", f"event {number}")
-            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        log = (self.checkout / "production.log").read_text(encoding="utf-8")
-        self.assertEqual(log.count("### STATE "), 1)
-        self.assertEqual(len(re.findall(r"^- \d{2}:\d{2} [A-Z]{3}: event \d+$", log, re.MULTILINE)), 10)
-        self.assertIn("alpha: not stated; last merged none; waits on not stated", log)
-        self.assertIn("beta: not stated; last merged none; waits on not stated", log)
-
-    def test_state_block_reports_recorded_checkpoint_after_the_branch_is_deleted(self) -> None:
-        alpha = self.root / "alpha"
-        (alpha / ".git").unlink()
-        alpha.rmdir()
-        _ = self.git("worktree", "add", "-b", "alpha-branch", str(alpha))
-        _ = self.git("commit", "--allow-empty", "-m", "Integrate completed work")
-        commit = self.git("rev-parse", "alpha-branch")
-        merged = commit[:7]
-        history = self.root / "history/runs/alpha.jsonl"
-        history.parent.mkdir(parents=True)
-        _ = history.write_text(json.dumps({"schema_version": 1, "event_type": "checkpoint", "phase_id": "2",
-                                          "working_dir": str(alpha), "checkpoint_commit": commit}) + "\n")
-        self.env["UNIT_HISTORY_DIR"] = str(history.parent.parent)
-        _ = self.git("worktree", "remove", str(alpha))
-        _ = self.git("branch", "-D", "alpha-branch")
-        outstanding = self.outstanding()
-        _ = outstanding.write_text(json.dumps([{"since": "2026-10-04T10:00", "text": "review colors"}]) + "\n",
-                                   encoding="utf-8")
+    def test_log_replaces_state_and_retains_the_footer(self) -> None:
+        _ = self.outstanding().write_text(json.dumps([
+            {"since": "2026-10-04T10:00", "text": "review colors"},
+        ]))
         state = self.root / "judgment.json"
-        _ = state.write_text(json.dumps({"units": [{"unit": self.fixture_staff_id("alpha"), "phase": "Phase 2 of 3: panels",
-                                                    "wait": "review"}],
-                                           "merges_held": ["alpha phase 2"],
-                                           "open_for_user": ["stale state item"],
-                                           "next": ["merge alpha phase 2 when its gate is green",
-                                                    "send the restarts plan at 03:30"]}), encoding="utf-8")
-        before = self.run_command("log", "compacting", "--state", str(state), "--before-compaction")
-        self.assertEqual(before.returncode, 0, before.stdout + before.stderr)
-        log = (self.checkout / "production.log").read_text(encoding="utf-8")
-        self.assertIn(f"alpha: Phase 2 of 3: panels; last merged phase 2 ({merged}); waits on review", log)
-        self.assertIn("Merges accepted but held: alpha phase 2", log)
-        self.assertIn("Open for the user: review colors", log)
-        self.assertNotIn("stale state item", log)
-        self.assertIn("Next: merge alpha phase 2 when its gate is green; send the restarts plan at 03:30", log)
+        _ = state.write_text(json.dumps({
+            "units": [{"unit": self.fixture_staff_id("alpha"), "phase": "Phase 2", "wait": "review"}],
+            "merges_held": ["alpha phase 2"],
+            "open_for_user": ["stale state item"],
+            "next": ["check the gate"],
+        }))
+        for number in range(1, 12):
+            result = self.run_command("log", f"sdlc: event {number}", "--state", str(state))
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn(f"event {number}", result.stdout)
+            self.assertEqual("with STATE" in result.stdout, number == 10)
+        history, _, footer = self.log.read_text().partition("### STATE ")
+        self.assertEqual(footer.splitlines()[1:], [
+            "Merges accepted but held: alpha phase 2",
+            "Open for the user: review colors",
+            "Next: check the gate",
+        ])
+        self.assertEqual(sum("sdlc: event " in line for line in history.splitlines()), 11)
+
+        _ = state.write_text(json.dumps({"next": ["send the result"]}))
+        result = self.run_command("log", "sdlc: compaction", "--state", str(state), "--before-compaction")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        text = self.log.read_text()
+        self.assertTrue(text.startswith(history))
+        self.assertEqual(text.count("### STATE "), 1)
+        self.assertNotIn("check the gate", text)
+        self.assertTrue(text.endswith("Next: send the result\n"))
+
+    def test_log_refuses_one_character_over_the_configured_limit(self) -> None:
+        _ = (self.config.parent / "production.conf").write_text("# whole: 1..\nlog_event_max_chars=30\n")
+        event = "a: " + "x" * 14
+        accepted = self.run_command("log", event)
+        self.assertEqual(accepted.returncode, 0, accepted.stdout + accepted.stderr)
+        original = self.log.read_bytes()
+        self.assertEqual(len(original.splitlines()[-1]), 30)
+        for invalid in (event + "x", "a: multi\rline"):
+            with self.subTest(invalid=invalid):
+                result = self.run_command("log", invalid)
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertIn("Use one line of at most 30 characters for one event.", result.stdout)
+                self.assertIn("Include the time and the actor.", result.stdout)
+                self.assertEqual(self.log.read_bytes(), original)
+
+    def test_compact_preserves_events_and_the_wait_hold_and_defect_counts(self) -> None:
+        original = (
+            "# Production log\r\n\r\n"
+            "- 08:00 PST: sdlc held alpha phase 2.\r\n"
+            "### STATE 08:00 PST\r\n"
+            "alpha: Phase 2; last merged none; waits on review\r\n"
+            "Merges accepted but held: alpha phase 2\r\n"
+            "Open for the user: none\r\n"
+            "Next: review the output\r\n"
+            "- 08:01 PST: sdlc found a merge defect in alpha phase 2.\r\n"
+            "- 08:02 PST: sdlc found a merge defect in alpha phase 2.\r\n"
+            "- 08:03 PST: block: alpha on beta (code: api), clears ~10:00\r\n"
+            "### STATE 08:04 PST\r\n"
+            "alpha: Phase 2; last merged none; waits on beta\r\n"
+            "Merges accepted but held: none\r\n"
+            "Open for the user: review colors\r\n"
+            "Next: check beta\r\n"
+            "- 08:05 PST: block: beta on gamma (code: tests), clears ~10:30\r\n"
+            "- 08:06 PST: block cleared: beta on gamma\r\n"
+            "- 08:07 PST: sdlc merged alpha phase 2."
+        ).encode()
+        _ = self.log.write_bytes(original)
+        production = read_production("example")
+
+        def count_waits() -> str:
+            output = StringIO()
+            with (mock.patch.object(waiting, "run_command"),
+                  mock.patch.object(waiting, "berth_board", return_value=waiting.BerthNotConfigured()),
+                  redirect_stdout(output)):
+                waiting.waits(production)
+            return output.getvalue().splitlines()[0]
+
+        waits = count_waits()
+        self.assertIn("1 open", waits)
+        result = self.run_command("log-compact")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        backup = self.log.with_name(self.log.name + ".before-764")
+        self.assertIn(str(backup), result.stdout)
+        self.assertEqual(backup.read_bytes(), original)
+        compacted = self.log.read_bytes()
+        self.assertEqual(compacted.count(b"### STATE "), 1)
+        self.assertTrue(compacted.endswith(
+            b"### STATE 08:04 PST\nMerges accepted but held: none\nOpen for the user: review colors\nNext: check beta\n"
+        ))
+        before_events = [line for line in original.splitlines() if line.startswith(b"- ")]
+        after_events = [line for line in compacted.splitlines() if line.startswith(b"- ")]
+        self.assertEqual(before_events, after_events)
+        self.assertEqual(sum(b"sdlc held " in line for line in after_events), 1)
+        self.assertEqual(sum(b"found a merge defect" in line for line in after_events), 2)
+        self.assertEqual(count_waits(), waits)
+        result = self.run_command("log-compact")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(backup.read_bytes(), original)
+        self.assertEqual(self.log.read_bytes(), compacted)
 
     def test_the_first_call_moves_the_scratchpad_state_without_rewriting_a_legacy_prompt(self) -> None:
         owner = staff.by_id(self.fixture_staff_id())

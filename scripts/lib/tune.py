@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Make one approved configuration value live at once, then publish it to main and the Mac."""
+"""Make one approved configuration value live at once; the next merge or the notes timer adds it to main."""
 from __future__ import annotations
 try:
     with open(__file__[:__file__.rfind("/") + 1] + "../lib/package_root.py") as _package_root: exec(_package_root.read(), {"__file__": _package_root.name})
@@ -25,6 +25,7 @@ class RequestedValueChange(argparse.Namespace):
     value: str = ""
     why: str = ""
     user_words: str = ""
+    credit_use_for: str | None = None
 
 
 def _one_line(name: str, value: str) -> None:
@@ -33,20 +34,29 @@ def _one_line(name: str, value: str) -> None:
 
 
 def change(args: RequestedValueChange) -> int:
-    """Make the value live here and on the Mac at once; main and the Mac pull follow."""
+    """Make the value live on both machines and put its row on the waiting list for main."""
     source = conf.path(args.file).resolve()
-    checkout = main_publish.checkout_of(source)
+    _ = main_publish.checkout_of(source)  # The row reaches main later, so the file must be in a checkout now.
 
-    def describe(old: str) -> str:
-        return (f"{SUBJECT}{args.file}): {args.key} {old} -> {args.value}\n\n"
+    def describe(old: str, value: str) -> str:
+        return (f"{SUBJECT}{args.file}): {args.key} {old} -> {value}\n\n"
                 + f"{args.why}\n\nUser-Approved: {args.user_words}")
 
-    saved = live_settings.stage_save(live_settings.WaitingChange(args.file, args.key, args.value, ""),
-                                     describe=describe)
-    if isinstance(saved, live_settings.UnchangedSave):
-        print(f"already {args.key}={args.value}")
+    value = args.value
+    display_key = args.key
+    if args.credit_use_for is None:
+        saved = live_settings.stage_save(live_settings.WaitingChange(args.file, args.key, value, ""),
+                                         describe=lambda old: describe(old, args.value))
     else:
-        print(f"live now: {args.key}={args.value}")
+        saved = live_settings.stage_credit_use(args.credit_use_for, value == "on", describe=describe)
+        if isinstance(saved, live_settings.UnchangedSave):
+            display_key = f"{args.credit_use_for} credit use"
+        else:
+            value = saved.value
+    if isinstance(saved, live_settings.UnchangedSave):
+        print(f"already {display_key}={value}")
+    else:
+        print(f"live now: {args.key}={value}")
         if args.file in ("hana_aws", "build_targets", "build_folders"):
             from scripts.aws_target import hana_render
 
@@ -54,17 +64,9 @@ def change(args: RequestedValueChange) -> int:
                 print("The Hana image is now stale. Build and register a current Hana image.")
         for line in live_settings.start_readers(args.file):
             print(line)
-        print(live_settings.write_mac(args.file, args.key, args.value, order=saved.order))
-    try:
-        lines = live_settings.publish(checkout, wait=True) or []
-    except (main_publish.Refusal, OSError) as error:
-        print(f"tune: {' '.join(str(error).split())}", file=sys.stderr)
-        print(f"tune: {args.key}={args.value} stays live; main does not have it; the notes timer tries again",
-              file=sys.stderr)
-        return 2
-    for line in lines:
-        if isinstance(saved, live_settings.StagedSave) or line.startswith("mac: queued"):
-            print(line)
+        print(live_settings.write_mac(args.file, args.key, value, order=saved.order))
+    if not isinstance(saved, live_settings.UnchangedSave):
+        print("main: waiting; the next merge or the notes timer adds this row")
     return 0
 
 
@@ -76,6 +78,7 @@ def main(arguments: list[str] | None = None) -> int:
         _ = parser.add_argument(name)
     _ = parser.add_argument("--why", required=True)
     _ = parser.add_argument("--user-words", required=True)
+    _ = parser.add_argument("--credit-use-for", metavar="CODEX_LABEL", help="Set credit use on or off for this account.")
     try:
         args = parser.parse_args(argv, namespace=RequestedValueChange())
         _one_line("--why", args.why)
@@ -85,6 +88,10 @@ def main(arguments: list[str] | None = None) -> int:
         live_settings.check_value_line(args.file, args.key, args.value)
         if re.search(r"\s#", args.value) or args.value != args.value.strip():
             raise main_publish.Refusal("value must have no whitespace comment marker or outer whitespace")
+        if args.credit_use_for is not None:
+            if ((args.file, args.key) != (live_settings.CREDIT_USE_STEM, live_settings.CREDIT_USE_KEY)
+                    or args.value not in ("on", "off") or not live_settings.is_codex_credit_label(args.credit_use_for)):
+                raise main_publish.Refusal("Use --credit-use-for with accounts codex_credit_accounts on|off and a codexN label.")
         if platform.system() == "Darwin":
             return main_publish.forward("lib/tune.py", argv, label="tune", ssh_program=os.environ.get("ZONE_SSH") or "ssh")
         return change(args)

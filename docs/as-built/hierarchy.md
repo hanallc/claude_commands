@@ -133,7 +133,7 @@ A run whose owner has no staff row goes at once.
 | --- | --- |
 | Session discovery | `scripts/message/roster.py` reads local and peer evidence. |
 | One recipient | `scripts/message/send.py` resolves staff identity before selecting transport. |
-| Groups | `scripts/production/broadcast.py` selects roles, a production's unit directors, or a unit's workers. |
+| Groups | `scripts/production/broadcast.py` selects roles, a production's unit directors, or a unit's workers. It skips workers without an open session. |
 | Assignment status | `scripts/direct/board.sh` records worker status for the director. |
 | Native completion | `scripts/herdr/turn_end.py` saves the reply and sends its result notice. |
 | User question | `scripts/production/update_registration.py` records the question and its asker. |
@@ -167,6 +167,9 @@ The change queue uses the saved urgency and move-to-end time to order the row.
 The command refuses a row without a withdrawn verdict.
 If an older withdrawal lacks the saved urgency or check instructions, the command names the missing fields and refuses to reopen it.
 `correct-withdraw-who --row <id> --at <ISO timestamp> --who <staff name>` corrects one withdrawal event in either table.
+`change_review.py producer-move --from ID --to SHOWRUNNER` previews changes to Producer cells in both review tables.
+Use a removed staff ID and a live showrunner name or staff ID.
+Add `--write` to save the changes.
 Use the full timestamp from the log, with its offset. The correction keeps the other log entries.
 
 `record_verdict` returns `VerdictRecorded`, `VerdictAlreadyRecorded`, or `VerdictConflict`.

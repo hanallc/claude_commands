@@ -2,6 +2,9 @@
 """Tests for scratch.py: folders that belong to a task and go when it ends."""
 from __future__ import annotations
 
+from scripts.lib.git_test_support import NO_DETACHED_MAINTENANCE
+from scripts.lib.process_supervisor import launch as launch_process
+
 import errno
 import itertools
 import json
@@ -32,6 +35,7 @@ from scripts.lib import build_folders, build_copies, cargo_output, copy_record, 
 from scripts.lint import sweep
 
 from scripts.lib import conf
+from scripts.lib.socket_test_support import short_socket_directory
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.message import sessions
 from scripts.production import staff
@@ -59,7 +63,7 @@ class ScratchTests(unittest.TestCase):
     def setUp(self) -> None:
         self.base = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         environment = {key: value for key, value in os.environ.items()
-                       if not key.startswith("GIT_") and key not in ("BASH_ENV", "STAFF_CONFIG")}
+                       if not key.startswith("GIT_") and key != "BASH_ENV"}
         fixture = copies_environment(self.base)
         _ = write_config_fixture(Path(fixture["CONF_DIR"]) / "build_folders.conf",
             f"roots.build={self.base / 'build'}\nroots.build.natedev={self.base / 'build'}\n"
@@ -67,6 +71,7 @@ class ScratchTests(unittest.TestCase):
         self.enterContext(mock.patch.dict(os.environ, {
             **environment,
             **fixture,
+            **NO_DETACHED_MAINTENANCE,
             "HOME": str(self.base),
             copy_record.ROOT_ENV: str(self.base / "scratch"),
             scratch.HOLDS_ENV: str(self.base / "holds.json"), copy_record.COPIES_ENV: str(self.base / "copies"),
@@ -566,7 +571,7 @@ class ScratchTests(unittest.TestCase):
         task = "gate:remote-timeout"
         path, _ = self.copy_with_published_head("remote-timeout", task)
         self.git(path, "update-ref", "-d", "refs/remotes/origin/main")
-        address = self.base / "remote.sock"
+        address = Path(self.enterContext(short_socket_directory())) / "remote.sock"
         self.stall_remote_advertisement(path, address)
         previous_objects = self.git_object_files(path)
         with (socket.socket(socket.AF_UNIX) as server,
@@ -726,7 +731,7 @@ class ScratchTests(unittest.TestCase):
         task = "gate:stopped-remote"
         path, _ = self.copy_with_published_head("stopped-remote", task)
         self.git(path, "update-ref", "-d", "refs/remotes/origin/main")
-        address = self.base / "stopped.sock"
+        address = Path(self.enterContext(short_socket_directory())) / "stopped.sock"
         self.stall_remote_advertisement(path, address)
         scratch.busy_path(path).touch()
         previous_files = set(path.rglob("*"))
@@ -750,7 +755,7 @@ scratch.remove_task_copy(Path(sys.argv[1]), sys.argv[2], time.time())
             server.bind(str(address))
             server.listen()
             server.settimeout(5)
-            with subprocess.Popen(command, env=env, start_new_session=True, stderr=subprocess.PIPE) as removal:
+            with launch_process(command, env=env, stderr=subprocess.PIPE) as removal:
                 try:
                     with server.accept()[0] as conn:
                         conn.settimeout(7)
@@ -2768,6 +2773,36 @@ print(scratch.target('gate:proof', 'tree'))
         with self.assertRaises(scratch.ScratchError):
             scratch.hand_over(path, "next-unit", "row:invalid")
         self.assertEqual((path / copy_record.RECORD).read_bytes(), before)
+        with self.subTest(task="valid task for a retired owner"):
+            owner = fixture_runtime_id("retired-scratch-owner")
+            with self.assertRaisesRegex(scratch.ScratchError, "copy owner is absent from staff"):
+                scratch.hand_over(path, owner, "gate:retired-owner")
+            self.assertEqual((path / copy_record.RECORD).read_bytes(), before)
+        with self.subTest(task="owner moves before hand-over publication"):
+            from scripts.agents import remote
+
+            parent = fixture_member("showrunner", name="scratch-owner-parent")
+            owner = fixture_member("unit", name="scratch-owner", parent=parent.id,
+                                   worktree=staff.PresentWorktree("natedev", self.base / "owner"))
+            task_of = scratch.task_of
+            moved = False
+
+            def read_copy(copy: Path, *, scratch_settings: conf.ConfigRead) -> (
+                    copy_record.Registered | copy_record.NotRegistered | copy_record.UnreadableRecord):
+                nonlocal moved
+                if not moved:
+                    moved = True
+                    _ = staff.set_worktree(owner.id, staff.PresentWorktree("mac", self.base / "peer"),
+                                           expected=owner.worktree)
+                return task_of(copy, scratch_settings=scratch_settings)
+
+            with (mock.patch.object(remote, "local_machine", return_value="natedev"),
+                  mock.patch.object(scratch, "task_of", side_effect=read_copy)):
+                scratch.hand_over(path, owner.id, "gate:move-during-transfer")
+            record = scratch.task_of(path)
+            assert isinstance(record, copy_record.Registered)
+            self.assertEqual(record.task, "gate:move-during-transfer")
+            self.assertEqual(record.fields["owner_unit"], owner.id)
 
     def test_lifetime_judgment_does_not_create_a_busy_mark(self) -> None:
         path = self.copy()
@@ -3418,6 +3453,35 @@ print(scratch.target('gate:proof', 'tree'))
         self.assertIn("cannot check numbered copy source", kept.reason)
         self.assertTrue((source / ".git/objects").is_dir())
 
+    def test_a_copy_removed_during_the_scan_keeps_only_its_own_source(self) -> None:
+        source = self.numbered_copy_source()
+        other = self.base / "other"
+        other.mkdir()
+        self.git(other, "init", "-q")
+        self.git(other, "commit", "--allow-empty", "-qm", "other")
+        with build_copies.take_copy(source, "HEAD", showrunner="maker", unit="demo", work="test",
+                                   purpose="test lease") as copy:
+            pass
+        staged = copy.path.with_name(".removing-staged")
+        with ExitStack() as held:
+            # A remover holds the lock and has moved the folder away; the lease goes last.
+            lock = os.open(copy.path.with_name(copy.path.name + ".lock"), os.O_RDWR)
+            _ = held.callback(os.close, lock)
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            _ = copy.path.rename(staged)
+            _ = held.callback(staged.rename, copy.path)
+            self.assertIsInstance(build_folders.numbered_copy_record(copy.path),
+                                  build_folders.UnreadableNumberedCopySource)
+            self.assertEqual(scratch.numbered_source_lifetime(other),
+                             scratch.Ended("no copy borrows from it"))
+            self.assertEqual(scratch.numbered_source_lifetime(source),
+                             scratch.Live(f"borrowed: {copy.path} still uses its Git source"))
+            _ = copy.path.with_name(copy.path.name + ".lease.json").write_text("invalid")
+            unknown = scratch.numbered_source_lifetime(other)
+            self.assertIsInstance(unknown, scratch.Unknown)
+            assert isinstance(unknown, scratch.Unknown)
+            self.assertIn("cannot check numbered copy source", unknown.reason)
+
     def test_task_end_keeps_a_managed_checkout(self) -> None:
         workspace = build_folders.worktree_path("hana", "demo", "edit")
         workspace.mkdir(parents=True)
@@ -3438,6 +3502,23 @@ print(scratch.target('gate:proof', 'tree'))
         self.assertIsInstance(record, copy_record.Registered)
         assert isinstance(record, copy_record.Registered)
         self.assertEqual(record.task, ROW)
+
+    def test_adopt_refuses_build_roots_and_former_fixed_folders(self) -> None:
+        root = build_folders.build_root()
+        with (self.subTest(source="configured build root ancestor"),
+              mock.patch.object(shutil, "move", side_effect=AssertionError("Adopt tried to move the build root")),
+              self.assertRaisesRegex(scratch.ScratchError, "configured build root")):
+            _ = scratch.adopt(self.base, ROW)
+
+        with build_folders.fixed_repository_build_folder("hana", machine="mac", unit="demo") as folder:
+            _ = (folder / "output").write_text("Keep this output\n")
+        former = self.base / "former-build"
+        _ = root.rename(former)
+        with (self.subTest(source="former fixed folder ancestor"),
+              mock.patch.object(shutil, "move", side_effect=AssertionError("Adopt tried to move a fixed folder")),
+              self.assertRaisesRegex(scratch.ScratchError, "fixed build folder")):
+            _ = scratch.adopt(former, ROW)
+        self.assertEqual((former / folder.relative_to(root) / "output").read_text(), "Keep this output\n")
 
     def test_renew_moves_the_records_time(self) -> None:
         path = scratch.new(RUN)

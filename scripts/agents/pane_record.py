@@ -45,12 +45,15 @@ from scripts.lib.transcripts import open_transcript, transcript_paths, transcrip
 from scripts.message import sessions
 from scripts.herdr.pane_launch import PaneLaunch as PaneLaunch
 from scripts.herdr.pane_launch import (
-    CLAUDE_VALUE_FLAGS as CLAUDE_VALUE_FLAGS,
     KEPT_NAMES as KEPT_NAMES,
     MODEL_FLAGS as MODEL_FLAGS,
     NAME_FLAGS as NAME_FLAGS,
+)
+from scripts.lib.claude_flags import (
+    CLAUDE_VALUE_FLAGS as CLAUDE_VALUE_FLAGS,
     RESUME_FLAGS as RESUME_FLAGS,
     ClaudeArguments as ClaudeArguments,
+    LaunchArguments,
     parse_claude_arguments as parse_claude_arguments,
     parse_claude_flags as parse_claude_flags,
 )
@@ -110,7 +113,7 @@ def resume_launch(entry: PaneLaunch) -> pane_launch.CurrentLaunch:
 
 
 def launch(pane_id: str, session_id: str, cwd: str, environment: Mapping[str, str],
-           arguments: pane_launch.LaunchArguments, *, kind: Literal["claude", "codex"] = "claude") -> pane_launch.CurrentLaunch:
+           arguments: LaunchArguments, *, kind: Literal["claude", "codex"] = "claude") -> pane_launch.CurrentLaunch:
     """Retain plugin paths only in the shutdown restore record."""
     entry = pane_launch.launch(pane_id, session_id, cwd, legacy_identity.without_legacy_identity(environment), arguments, kind=kind)
     if kind == "claude":
@@ -274,6 +277,8 @@ def claude_conversation_arguments(session: str, name: str, settings: ClaudeResum
                                   plugins: Sequence[str], *, remote_control: bool, fork: bool = False,
                                   compact_window: Sequence[str] = ()) -> list[str]:
     """Build the common Claude arguments for resume and fork."""
+    from scripts.worktree.worktree_records import resolve_saved_path
+
     arguments = ["--resume", session]
     if fork:
         arguments.append("--fork-session")
@@ -284,7 +289,7 @@ def claude_conversation_arguments(session: str, name: str, settings: ClaudeResum
     arguments.extend(settings.arguments())
     arguments.extend(compact_window)
     for directory in plugins:
-        arguments.extend(("--plugin-dir", directory))
+        arguments.extend(("--plugin-dir", str(resolve_saved_path(Path(directory)))))
     arguments.extend(("--settings", '{"disableAgentView": true}'))
     return arguments
 
@@ -294,21 +299,18 @@ def configured_resume_arguments(entry: PaneLaunch, identity: str, name: str,
                                 configuration: models_registry.LaunchModelConfiguration) -> list[str]:
     """Apply a producer's current model settings and compact window; retain the saved resume options."""
     current = resume_launch(entry) if "session_id" not in entry else cast(pane_launch.CurrentLaunch, entry.copy())
-    current.update(kind=settings.kind, session_id=identity, name=name, model=settings.model)
     if settings.kind == "codex":
-        policy = ["-c", f'model_reasoning_effort="{settings.effort}"']
-        if settings.service_tier:
-            policy.extend(("-c", f'service_tier="{settings.service_tier}"'))
+        arguments = ["resume", identity, *models_registry.codex_model_arguments(settings)]
         saved = iter(entry.get("codex_policy", []))
         for option in saved:
             value = next(saved, "")
             if option == "-c" and value.partition("=")[0].strip() in ("model_reasoning_effort", "service_tier"):
                 continue
-            policy.extend((option, value))
-        current["codex_policy"] = policy
+            arguments.extend((option, value))
+        return arguments
+    current.update(kind=settings.kind, session_id=identity, name=name, model=settings.model)
     arguments = _resume_arguments(current, claude_settings=ClaudeResumeSettings(model=settings.model))
-    if settings.kind == "claude":
-        arguments.extend(("--effort", settings.effort, *models_registry.compact_window_arguments("producer", configuration=configuration)))
+    arguments.extend(("--effort", settings.effort, *models_registry.compact_window_arguments("producer", configuration=configuration)))
     return arguments
 
 
@@ -342,7 +344,8 @@ def retained_environment(launch: PaneLaunch, history: Sequence[PaneLaunch]) -> d
             same_conversation = previous["session_id"] == launch["session_id"]
         if same_conversation:
             environment.update({key: value for key, value in previous["environment"].items()
-                                if key in herdr_types.NATIVE_ID_MARKS or _needed(key)})
+                                if key != pane_launch.BERTH_SESSION_ENV
+                                and (key in herdr_types.NATIVE_ID_MARKS or _needed(key))})
     environment.update(launch["environment"])
     current = launch.copy()
     current["environment"] = environment
@@ -387,7 +390,11 @@ def _set_ended(session: str, pane_id: str, session_id: str, ended: bool,
             return
         if entry.get("ended", False) != ended:
             entry["ended"] = ended
-            save(session, entries)
+            if ended:
+                with pane_launch.stop_publication_edit(pane_id, pane_launch.StopPublicationAction.END):
+                    save(session, entries)
+            else:
+                save(session, entries)
 
 
 def forget_unit(unit_id: str) -> list[str]:
@@ -563,7 +570,8 @@ def seed(session: str, *, select: Callable[[herdr.PaneIdentity], bool] | None = 
         cwd = owner.cwd if isinstance(owner.cwd, str) else ""
         entry = launch(pane_id, session_id, cwd, environment, owner.arguments, kind=owner.kind)
         entry.update(pid=owner.pid, proc_start=started)
-        write(session, entry)
+        with pane_launch.stop_publication_edit(pane_id, pane_launch.StopPublicationAction.SEED):
+            write(session, entry)
         print(f"{pane_id}: {pane.get('label') or ''} {session_id}")
     return 0
 

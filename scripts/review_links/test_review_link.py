@@ -40,7 +40,9 @@ def setUpModule() -> None:
         "server_port=8765\nsnapshot_allocation_tries=10\n")
     _ = write_config_fixture(configuration / "change_review.conf",
         "review_links_directory=~/.local/share/review-links\n")
-    _ = cast(object, unittest.enterModuleContext(patch.dict(os.environ, {"CONF_DIR": str(configuration)})))
+    # A private showrunner state root keeps server startup recovery off the live List.
+    _ = cast(object, unittest.enterModuleContext(patch.dict(os.environ, {
+        "CONF_DIR": str(configuration), "SHOWRUNNER_STATE_DIR": str(configuration / "showrunner-state")})))
 
 
 class ReviewPage(HTMLParser):
@@ -124,11 +126,14 @@ class ReviewLinkTests(unittest.TestCase):
         bin_dir = self.root / "bin"
         bin_dir.mkdir()
         tailscale = bin_dir / "tailscale"
+        ip_command = ["ip", "-4"]
+        if sys.platform == "darwin":
+            ip_command.insert(0, "--socket=/var/run/tailscaled.socket")
         _ = tailscale.write_text(
             "\n".join([
                 f"#!{sys.executable}",
                 "import sys",
-                "if sys.argv[1:] != ['ip', '-4']:",
+                f"if sys.argv[1:] != {ip_command!r}:",
                 "    raise SystemExit('unexpected tailscale command: ' + repr(sys.argv[1:]))",
                 f"print({TAILSCALE_IP!r})",
                 "",
@@ -245,13 +250,23 @@ class ReviewLinkTests(unittest.TestCase):
         _ = write_config_fixture(configuration / "review_links.conf", f"tailscale_timeout_seconds={timeout}\n")
         addresses: dict[Literal[4, 6], str] = {4: TAILSCALE_IP, 6: "2001:db8::1"}
         with patch.dict(os.environ, {"CONF_DIR": str(configuration)}):
-            for version, output in addresses.items():
-                with self.subTest(version=version):
-                    argv = ["tailscale", "ip", f"-{version}"]
-                    response = subprocess.CompletedProcess(argv, 0, stdout=output + "\n")
-                    with patch.object(subprocess, "run", return_value=response) as command:
+            for platform, prefix, warning in (
+                ("linux", ["tailscale"], ""),
+                ("darwin", ["tailscale", "--socket=/var/run/tailscaled.socket"],
+                 "Warning: client and server versions differ\n"),
+            ):
+                for version, output in addresses.items():
+                    argv = [*prefix, "ip", f"-{version}"]
+
+                    def run(command: list[str], **options: object) -> subprocess.CompletedProcess[str]:
+                        self.assertEqual(command, argv)
+                        self.assertEqual(options, {"capture_output": True, "text": True, "check": True, "timeout": timeout})
+                        return subprocess.CompletedProcess(command, 0, stdout=output + "\n", stderr=warning)
+
+                    with (self.subTest(platform=platform, version=version), patch.object(sys, "platform", platform),
+                          patch.object(subprocess, "run", side_effect=run) as call):
                         self.assertEqual(review_link.tailscale_ip(version), output)
-                    command.assert_called_once_with(argv, capture_output=True, text=True, check=True, timeout=timeout)
+                        call.assert_called_once()
 
     def test_tailscale_reader_rejects_missing_or_wrong_version_ipv6(self) -> None:
         argv = ["tailscale", "ip", "-6"]

@@ -5,10 +5,11 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import shlex
 import subprocess
 import sys
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from enum import Enum
 from functools import cached_property
@@ -23,14 +24,20 @@ from scripts.production.production_doc import Refusal, production_field
 
 PREFIX = "change-review - "
 PRODUCER = "Producer"
+DELIVERY_PREFIX = ".review-link-delivery-"
+CONSOLE_FOLDER = "console"
+SEEN_NAME = ".review-link-seen.json"
+SEEN_LOCK = ".review-link-seen.lock"
+UNROUTED_FOLDER = ".review-link-unrouted"
 
 
 def routing_setting(file: str, key: str, *, sources: list[Path] | None = None) -> str:
     """Read a routing setting. A collector rejects recovery from an unreadable or invalid source."""
+    if sources is not None:
+        sources.append(conf.path(file))
     settings = conf.read(file)
     if sources is None:
         return settings.text(key)
-    sources.append(settings.source)
     result = settings.origin(key, str)
     if isinstance(result, conf.UsableLiveValue):
         return result.value
@@ -48,6 +55,17 @@ def lists_directory(*, sources: list[Path] | None = None) -> Path:
     if override:
         return Path(override)
     return configured_lists_directory() if sources is None else configured_lists_directory(sources=sources)
+
+
+def lists_directory_if_configured() -> Path | None:
+    """Read the list folder only when the installation configures one."""
+    if override := os.environ.get("CHANGE_REVIEW_DIR"):
+        return Path(override)
+    settings = conf.read("change_review")
+    if not settings.source.exists():
+        return None
+    folder = settings.value("lists_directory", str, default="", allow_blank=True)
+    return Path(folder).expanduser() if folder else None
 
 
 def _is_real_list(review_list: Path, configured_folder: Path) -> bool:
@@ -96,7 +114,7 @@ ChangeOwner = StaffRoutedChange | ShowrunnerOwnChange | UnroutedChange
 def producer_row(record: staff.StaffSnapshot, identity: staff.StaffId) -> staff.StaffRow | UnroutedChange:
     """Find the unit or showrunner that a Producer cell names.
 
-    The staff record keeps retired producers, so a retired unit still gives its row.
+    An old row with a removed worktree still gives its parent.
     """
     producer = record.by_id(identity)
     if producer is None:
@@ -204,6 +222,20 @@ def _remote_document_route(document: staff.LiveDoc | staff.WrappedDoc, *,
             else ReviewDocumentRoute.REMOTE_LEGACY)
 
 
+class UnroutedAlertPolicy(Enum):
+    SEND_WHEN_UNTRACKED = "send alerts when routing does not track sources"
+    LOG_ONLY = "log without sending alerts"
+
+
+unrouted_alert_policy: UnroutedAlertPolicy = UnroutedAlertPolicy.SEND_WHEN_UNTRACKED
+
+
+def set_unrouted_alert_policy(policy: UnroutedAlertPolicy) -> None:
+    """Set the alert policy for this process."""
+    global unrouted_alert_policy
+    unrouted_alert_policy = policy
+
+
 class StaffRouting:
     """Read fixed producer identities and staff parent edges."""
 
@@ -269,11 +301,11 @@ class StaffRouting:
 
     @cached_property
     def _configured_folder(self) -> Path:
-        return configured_lists_directory().resolve()
+        return configured_lists_directory(sources=self.sources).resolve()
 
     @cached_property
     def _review_root(self) -> Path:
-        return review_root()
+        return review_root(sources=self.sources)
 
     @cached_property
     def _root(self) -> staff.StaffRow | None:
@@ -365,7 +397,9 @@ class StaffRouting:
     def unrouted(self, review_list: Path, row: dict[str, str], note: str, producer: str) -> UnroutedChange:
         list_owner = self.list_owner(review_list)
         print(f"staff: {note[0].lower() + note[1:]} (change {list_owner}/{row['#']})", file=sys.stderr)
-        if self.sources is None and not row.get("Verdict") and _is_real_list(review_list, self._configured_folder) and self.record.production:
+        if (unrouted_alert_policy is UnroutedAlertPolicy.SEND_WHEN_UNTRACKED and self.sources is None
+                and not row.get("Verdict") and _is_real_list(review_list, self._configured_folder)
+                and self.record.production):
             root = self._review_root
             if not waits_for_user(review_list, row, root):
                 return UnroutedChange(note + "; no message goes out")
@@ -387,11 +421,193 @@ class StaffRouting:
 def delivery_name(resolved_list: Path, row: str) -> str:
     """Name one row record from its resolved list path."""
     identity = json.dumps([str(resolved_list), row]).encode("utf-8")
-    return ".review-link-delivery-" + hashlib.sha256(identity).hexdigest()
+    return DELIVERY_PREFIX + hashlib.sha256(identity).hexdigest()
 
 
 def delivery_path(root: Path, review_list: Path, row: str) -> Path:
     return root / delivery_name(review_list.resolve(), row)
+
+
+@dataclass(frozen=True)
+class ListRowRemap:
+    """Map the rows from two list namespaces to the joined list."""
+
+    destination: Path
+    rows: Mapping[Path, Mapping[str, str]]
+    producers: Mapping[Path, Mapping[str, str]]
+
+    @property
+    def destination_key(self) -> str:
+        return self.destination.stem.removeprefix(PREFIX) + "/"
+
+    def key(self, key: str, *, local: Path | None = None) -> str:
+        name, separator, row = key.rpartition("/")
+        if separator:
+            local = self.destination.with_name(f"{PREFIX}{name}.md") if name and "/" not in name else None
+        if local is not None and (moved := self.rows.get(local, {}).get(row)) is not None:
+            return self.destination_key + moved
+        return key
+
+
+def remap_review_link_files(root: Path, names: ListRowRemap, report: list[str]) -> dict[Path, bytes | None]:
+    """Plan changes to the review links that name a moved list or row."""
+    updates: dict[Path, bytes | None] = {}
+    if not root.is_dir():
+        return updates
+    entries = {path.name: path for path in root.iterdir()}
+    receipts: dict[str, list[Path]] = {}
+    for path in entries.values():
+        if match := re.fullmatch(r"\.review-link-saved-([0-9a-f]{64})(?:-[0-9a-f]{64})?", path.name):
+            receipts.setdefault(match[1], []).append(path)
+    moved_files: dict[Path, bytes] = {}
+    row_fields: dict[Path, dict[str, object]] = {}
+    originals: set[Path] = set()
+    for source, rows in names.rows.items():
+        for row, moved in rows.items():
+            previous = delivery_name(source, row).removeprefix(DELIVERY_PREFIX)
+            current = delivery_name(names.destination, moved).removeprefix(DELIVERY_PREFIX)
+            candidates = [*receipts.get(previous, ())]
+            for name in (DELIVERY_PREFIX + previous,
+                         ".review-link-closeout-alert-" + previous + ".json",
+                         ".review-link-scratch-" + previous):
+                if name in entries:
+                    candidates.append(entries[name])
+            for original in candidates:
+                originals.add(original)
+                target = original.with_name(original.name.replace(previous, current, 1))
+                if original.name.startswith(".review-link-saved-"):
+                    content = original.read_bytes()
+                    if target in moved_files and moved_files[target] != content:
+                        raise ValueError(f"{target}: conflicting review save receipts")
+                    moved_files[target] = content
+                else:
+                    fields = delivery_state.read_fields(original)
+                    _remap_row_fields(fields, source, row, names.destination, moved)
+                    if target in row_fields:
+                        fields = _join_row_state(target, row_fields[target], fields)
+                    row_fields[target] = fields
+                if original != target:
+                    updates[original] = None
+                    report.append(f"remap {original} -> {target}")
+    moved_files.update((path, (json.dumps(fields) + "\n").encode()) for path, fields in row_fields.items())
+    for path, content in moved_files.items():
+        if path.name in entries and path not in originals:
+            raise ValueError(f"{path}: review state exists for a row outside the join")
+        if path not in updates and path.exists() and path.read_bytes() == content:
+            continue
+        updates[path] = content
+
+    old_rows = next(iter(names.rows.values()))
+    reused_numbers = any(row in old_rows and row != moved for row, moved in names.rows[names.destination].items())
+    for folder in entries.values():
+        if folder.is_symlink() or not folder.is_dir() or not (folder.name == CONSOLE_FOLDER
+                                                              or re.fullmatch(r"[a-z0-9]{6}", folder.name)):
+            continue
+        listing = folder / ".review-link-changes.json"
+        if listing.is_file():
+            fields = delivery_state.read_fields(listing)
+            source_text = fields.get("review_list")
+            if isinstance(source_text, str) and (rows := names.rows.get(Path(source_text).resolve())) is not None:
+                allowed = fields.get("rows")
+                if not isinstance(allowed, list) or not all(isinstance(row, str) for row in cast(list[object], allowed)):
+                    raise ValueError(f"{listing}: missing review row list")
+                fields["rows"] = list(dict.fromkeys(rows[row] for row in cast(list[str], allowed) if row in rows))
+                fields["review_list"] = str(names.destination)
+                if fields["rows"] != allowed:
+                    fields["token"] = secrets.token_urlsafe()
+                report.append(f"remap {listing} list {source_text} -> {names.destination}")
+                updates[listing] = (json.dumps(fields) + "\n").encode()
+        browser = folder / ".review-link-browser.json"
+        if browser.is_file():
+            fields = delivery_state.read_fields(browser)
+            initial = fields.get("initial")
+            if isinstance(initial, str):
+                fields["initial"] = names.key(initial)
+                if fields["initial"] != initial:
+                    report.append(f"remap {browser} {initial} -> {fields['initial']}")
+            if reused_numbers:
+                fields["token"] = secrets.token_urlsafe()
+            if fields.get("initial") != initial or reused_numbers:
+                updates[browser] = (json.dumps(fields) + "\n").encode()
+    seen = root / CONSOLE_FOLDER / SEEN_NAME
+    if seen.is_file():
+        before = delivery_state.read_fields(seen)
+        after = dict(before)
+        for page, keys in before.items():
+            if not isinstance(keys, list) or not all(isinstance(key, str) for key in cast(list[object], keys)):
+                continue
+            mapped: dict[str, None] = {}
+            for key in cast(list[str], keys):
+                target = names.key(key)
+                if target != key:
+                    report.append(f"remap {seen} {page} {key} -> {target}")
+                mapped[target] = None
+            after[page] = list(mapped)
+        if after != before:
+            updates[seen] = (json.dumps(after) + "\n").encode()
+    updates.update(_remap_unrouted_alerts(root / UNROUTED_FOLDER, names, report))
+    return updates
+
+
+def _remap_unrouted_alerts(folder: Path, names: ListRowRemap, report: list[str]) -> dict[Path, bytes | None]:
+    """Move receipts that suppress repeated alerts for the same routing failure."""
+    if not folder.is_dir():
+        return {}
+    entries = {path.name for path in folder.glob("*.json")}
+    updates: dict[Path, bytes | None] = {}
+    receipts: dict[Path, dict[str, object]] = {}
+    destination = names.destination.stem.removeprefix(PREFIX)
+    for source, rows in names.rows.items():
+        owner = source.stem.removeprefix(PREFIX)
+        for row, producer in names.producers[source].items():
+            moved = rows[row]
+            for reason in (f"No staff record for {producer}", f"Producer {producer} is not a staff unit or showrunner",
+                           f"No staff showrunner for {producer}"):
+                current = hashlib.sha256(json.dumps([owner, row, reason]).encode()).hexdigest() + ".json"
+                if current not in entries:
+                    continue
+                target = hashlib.sha256(json.dumps([destination, moved, reason]).encode()).hexdigest() + ".json"
+                original = folder / current
+                path = folder / target
+                value = delivery_state.read_fields(original)
+                previous = receipts.get(path)
+                if previous is None or value.get("sent") is True:
+                    receipts[path] = value
+                if path != original:
+                    updates[original] = None
+                    report.append(f"remap {original} -> {path}")
+    for path, fields in receipts.items():
+        if path in updates or not path.exists() or delivery_state.read_fields(path) != fields:
+            updates[path] = (json.dumps(fields) + "\n").encode()
+    return updates
+
+
+def _remap_row_fields(fields: dict[str, object], source: Path, row: str, destination: Path, moved: str) -> None:
+    """Update exact identity fields without changing message or verdict text."""
+    for field in ("list", "review_list", "source"):
+        value = fields.get(field)
+        if isinstance(value, str) and Path(value).resolve() == source:
+            fields[field] = str(destination)
+    if fields.get("row") == row:
+        fields["row"] = moved
+    for field in ("failed_delivery", "review_message"):
+        value = fields.get(field)
+        if isinstance(value, dict):
+            _remap_row_fields(cast(dict[str, object], value), source, row, destination, moved)
+
+
+def _join_row_state(path: Path, base: dict[str, object], duplicate: dict[str, object]) -> dict[str, object]:
+    """Keep both rows' compatible state and reject conflicting delivery intents."""
+    for field, value in duplicate.items():
+        before = base.setdefault(field, value)
+        if before == value or field in {"handed_at", "answered_at", "waiting_why"}:
+            continue
+        if field in {"messages", "pending_alerts"} and isinstance(before, list) and isinstance(value, list):
+            saved = cast(list[object], before)
+            saved.extend(item for item in cast(list[object], value) if item not in saved)
+        else:
+            raise ValueError(f"{path}: conflicting {field} for duplicate review rows")
+    return base
 
 
 def review_root(*, sources: list[Path] | None = None) -> Path:

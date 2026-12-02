@@ -14,6 +14,7 @@ export HOME="$TEST_DIR/home"
 mkdir -p "$HOME"
 
 AGENTS="$TEST_DIR/models.conf"
+unset MODELS_CONFIG_FILE
 export MODELS_CONFIG_PUBLISH=0
 CODEX_CONFIG="$TEST_DIR/config.toml"
 MODELS_CACHE="$TEST_DIR/models_cache.json"
@@ -45,7 +46,7 @@ fail() {
 
 run_sync() {
     PATH="$FAKE_BIN:$PATH" \
-    MODELS_CONFIG_FILE="$AGENTS" \
+    CONF_DIR="$(dirname "$AGENTS")" \
     CODEX_CONFIG_FILE="$CODEX_CONFIG" \
     CODEX_MODELS_CACHE_FILE="$MODELS_CACHE" \
     CODEX_CATALOG_SYNC_STATE_FILE="${SYNC_STATE_OVERRIDE:-$SYNC_STATE}" \
@@ -62,8 +63,44 @@ effective_registry() {
 }
 
 
+test_repository_comments() (
+    AGENTS="$TEST_DIR/repository/models.conf"
+    CODEX_CONFIG="$TEST_DIR/repository.toml"
+    MODELS_CACHE="$TEST_DIR/repository.json"
+    SYNC_STATE="$TEST_DIR/repository-state/last_success"
+    mkdir -p "$(dirname "$AGENTS")"
+    cp "$SCRIPT_DIR/../../config/models.conf" "$AGENTS"
+    printf '%s\n' 'model = "gpt-6.2-sol"' > "$CODEX_CONFIG"
+    "$SCRIPT_DIR/../lib/py" - "$AGENTS" "$MODELS_CACHE" <<'PYTHON'
+import json
+import sys
+from pathlib import Path
+from scripts.lib import registry_rows
+sections = registry_rows.parse_registry(Path(sys.argv[1]).read_text(encoding="utf-8"))
+agents = {**sections["codex.agents"], "gpt-6.3-sol": "low,medium,high"}
+models = [{"slug": slug, "visibility": "list",
+           "supported_reasoning_levels": [{"effort": effort} for effort in efforts.split(",")]}
+          for slug, efforts in agents.items()]
+Path(sys.argv[2]).write_text(json.dumps({"models": models}), encoding="utf-8")
+PYTHON
+    run_sync >/dev/null 2>"$STDERR_FILE" || fail "sync failed on the repository registry: $(<"$STDERR_FILE")"
+    grep -q '^gpt-6.3-sol=low,medium,high$' "$AGENTS" \
+        || fail "sync did not add the new model to the repository registry"
+    "$SCRIPT_DIR/../lib/py" - "$AGENTS" <<'PYTHON' || fail "sync left a registry row outside a comment block"
+import sys
+from pathlib import Path
+from scripts.lib.test_config_form import check_comment_limits
+path = Path(sys.argv[1])
+violations = check_comment_limits(path.parent, [Path(path.name)])
+for violation in violations:
+    print(violation.diagnostic(), file=sys.stderr)
+raise SystemExit(1 if violations else 0)
+PYTHON
+)
+test_repository_comments
+
 test_model_families() (
-    AGENTS="$TEST_DIR/families.conf"
+    AGENTS="$TEST_DIR/families/models.conf"
     CODEX_CONFIG="$TEST_DIR/families.toml"
     MODELS_CACHE="$TEST_DIR/families.json"
     SYNC_STATE="$TEST_DIR/family-state/last_success"
@@ -176,7 +213,7 @@ EOF
 test_model_families
 
 test_family_repairs() (
-    AGENTS="$TEST_DIR/family-repairs.conf"
+    AGENTS="$TEST_DIR/family-repairs/models.conf"
     CODEX_CONFIG="$TEST_DIR/family-repairs.toml"
     MODELS_CACHE="$TEST_DIR/family-repairs.json"
     SYNC_STATE="$TEST_DIR/family-repairs-state/last_success"

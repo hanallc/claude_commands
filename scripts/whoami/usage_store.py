@@ -17,11 +17,13 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Literal, TypedDict, cast
+from typing import Literal, NotRequired, TypedDict, cast
 
 
 from scripts.whoami.agent_accounts import AccountSourceUnspecified, ClaudeDirectorySource, CodexHomeSource, KnownUsageLogin, NoWeeklyReadSkip, Quota, Report, StaleTokenSkip, UsageReadOutcome, UsageReadClaim, UsageReadHeld
 from scripts.whoami.agent_accounts import FABLE_WEEKLY_QUOTA_LABEL, LoginEndUnknown, login_end_from_iso, login_end_iso
+from scripts.whoami.agent_accounts import ClaudeCreditAmountUnavailable, ClaudeCreditUsage, ClaudeProviderCreditUse, NoClaudeCreditReading, claude_usd_number
+from scripts.whoami.agent_accounts import ClaudeCreditsCanPay
 from scripts.whoami.note_file import canonical_label
 
 
@@ -41,6 +43,15 @@ class StoredCredits(TypedDict):
     at: str
 
 
+class StoredClaudeCredits(TypedDict):
+    provider_use: ClaudeProviderCreditUse
+    credits_can_pay: ClaudeCreditsCanPay
+    at: str
+    balance_usd: NotRequired[float]
+    spent_usd: NotRequired[float]
+    limit_usd: NotRequired[float]
+
+
 class StoredUsage(TypedDict, total=False):
     # Claude only: the server login time limit in UTC. Absent when unknown.
     login_ends_at: str
@@ -51,6 +62,7 @@ class StoredUsage(TypedDict, total=False):
     weekly_fable: StoredWindow
     # Codex only: the credits that carry work once an allowance is used up.
     credits: StoredCredits
+    claude_credits: StoredClaudeCredits
     # The latest attempt skipped this login; successful reading timestamps stay unchanged.
     weekly_read_skip: Literal["stale_token"]
     # Identifies a later failed attempt even when authentication returns no login.
@@ -152,6 +164,7 @@ def save_timer_usage(signature: str, reports: list[Report], at: datetime) -> Non
             usage["weekly_fable"] = window
         if report.credit_balance is not None:
             usage["credits"] = StoredCredits(balance=report.credit_balance, at=at.isoformat())
+        _ = _merge_claude_credits(usage, report, at)
         usage["read_outcome"] = report.usage_read_outcome
         directory = (str(report.source.directory) if isinstance(report.source, ClaudeDirectorySource)
                      else str(report.source.home) if isinstance(report.source, CodexHomeSource) else "")
@@ -215,6 +228,8 @@ def recent_timer_usage(signature: str, now: datetime) -> RecentTimerUsage | Time
                         report.weekly_fable = Quota(FABLE_WEEKLY_QUOTA_LABEL, 100 - fable["left"], reset)
             credits = _credits(entry["usage"].get("credits"))
             report.credit_balance = credits["balance"] if credits is not None else None
+            if report.tool == "Claude" and (claude_credits := _claude_credits(entry["usage"].get("claude_credits"))) is not None:
+                report.claude_credits = stored_claude_credit_usage(claude_credits)
             reports.append(report)
         return RecentTimerUsage(reports, at)
     except (OSError, ValueError, TypeError, KeyError, OverflowError):
@@ -309,6 +324,53 @@ def _credits(value: object) -> StoredCredits | None:
     return StoredCredits(balance=balance, at=at)
 
 
+def _store_claude_credits(credits: ClaudeCreditUsage, at: str) -> StoredClaudeCredits:
+    stored = StoredClaudeCredits(provider_use=credits.provider_use, credits_can_pay=credits.credits_can_pay, at=at)
+    if not isinstance(credits.balance_usd, ClaudeCreditAmountUnavailable):
+        stored["balance_usd"] = credits.balance_usd
+    if not isinstance(credits.spent_usd, ClaudeCreditAmountUnavailable):
+        stored["spent_usd"] = credits.spent_usd
+    if not isinstance(credits.limit_usd, ClaudeCreditAmountUnavailable):
+        stored["limit_usd"] = credits.limit_usd
+    return stored
+
+
+def stored_claude_credit_usage(held: StoredClaudeCredits) -> ClaudeCreditUsage:
+    return ClaudeCreditUsage(held["provider_use"], claude_usd_number(held.get("balance_usd")),
+                             claude_usd_number(held.get("spent_usd")), claude_usd_number(held.get("limit_usd")),
+                             credits_can_pay=held["credits_can_pay"])
+
+
+def _claude_credits(value: object) -> StoredClaudeCredits | None:
+    if not isinstance(value, dict):
+        return None
+    held = cast(dict[str, object], value)
+    at = held.get("at")
+    if not isinstance(at, str):
+        return None
+    try:
+        provider_use = ClaudeProviderCreditUse(held.get("provider_use"))
+    except ValueError:
+        provider_use = ClaudeProviderCreditUse.UNKNOWN
+    return _store_claude_credits(ClaudeCreditUsage(provider_use, claude_usd_number(held.get("balance_usd")),
+        claude_usd_number(held.get("spent_usd")), claude_usd_number(held.get("limit_usd")),
+        credits_can_pay=ClaudeCreditsCanPay.decode(held.get("credits_can_pay"))), at)
+
+
+def _merge_claude_credits(usage: StoredUsage, report: Report, at: datetime) -> bool:
+    if report.tool != "Claude" or isinstance(report.claude_credits, NoClaudeCreditReading):
+        return False
+    current = usage.get("claude_credits")
+    if current is not None:
+        try:
+            if at < datetime.fromisoformat(current["at"]):
+                return False
+        except (TypeError, ValueError):
+            pass
+    usage["claude_credits"] = _store_claude_credits(report.claude_credits, at.isoformat())
+    return True
+
+
 def load() -> UsageReadings:
     """Every login's stored readings, keyed by `key`. Empty when the file cannot be read."""
     try:
@@ -337,6 +399,8 @@ def load() -> UsageReadings:
             usage["weekly_fable"] = fable
         if (credits := _credits(held.get("credits"))) is not None:
             usage["credits"] = credits
+        if not login.startswith("codex:") and (claude_credits := _claude_credits(held.get("claude_credits"))) is not None:
+            usage["claude_credits"] = claude_credits
         if held.get("weekly_read_skip") == "stale_token":
             usage["weekly_read_skip"] = "stale_token"
             directory = held.get("weekly_read_skip_directory")
@@ -422,6 +486,7 @@ def merge(stored: UsageReadings, reports: list[Report], checked_at: datetime) ->
             continue
         usage = stored.setdefault(login, StoredUsage())
         changed = _merge_login_end(usage, report) or changed
+        changed = _merge_claude_credits(usage, report, read_at) or changed
         if isinstance(report.weekly_read_skip, StaleTokenSkip):
             usage = stored.setdefault(login, StoredUsage())
             if "weekly_read_skip" not in usage:

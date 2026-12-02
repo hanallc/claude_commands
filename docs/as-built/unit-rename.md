@@ -51,11 +51,12 @@ It repeats the same explanation for an unresolved row and prints `unchanged` whe
 
 A new-name rename changes the staff name and sets the displays.
 It reads the folder from staff and the branch from Git.
-It uses `unit_names.swap_stem` for each name independently.
-It replaces the trailing `-<old name>` with `-<new name>`.
-The folder keeps its parent folder.
-A name without the suffix stays unchanged and prints one `anomaly:` line.
-The other name still changes when its suffix matches.
+The bare branch `<old name>` becomes `<new name>`.
+In the managed layout, the checkout keeps its short name under the new unit folder.
+The matching branch `<old name>-<short name>` becomes `<new name>-<short name>`.
+In the legacy layout, the command checks the folder and branch names separately.
+It replaces a trailing `-<old name>` with `-<new name>` and keeps the parent folder.
+An unmatched legacy name stays unchanged and prints one `anomaly:` line.
 
 A rename never stops or restarts the director, its workers, or their commands.
 It sends the director and each worker one message with the new director name.
@@ -81,25 +82,61 @@ A label repair, tab restore, or title hook keeps the saved position.
 A saved marker lets a rerun finish the sort after an interruption or a layout save failure.
 The command removes the marker only after it saves the new order.
 
-The folder and branch move only when the worktree is idle.
-The command reads live process working directories, including child folders.
-It also checks detached runs and verifies that each supervisor still owns its run record.
-A saved run record alone does not defer the move.
-When work runs, the command keeps the folder and branch and prints one line that explains the delay.
+The folder and branch move while copies run or wait in the build queue.
+A copies run releases the source checkout after it saves its snapshot.
+The rename uses the release record for detached copies.
+The command keeps the folder and branch while a copy takes its snapshot.
+Other live processes and detached runs still defer the move.
+The command verifies the supervisor for each detached run that it checks.
+It prints one line when it defers the move.
 The pending move remains saved.
 A rerun after the work ends moves the folder and branch and writes the staff location.
+The new branch goes to origin at the selected tip.
+The old branch stays on origin for pending merge work.
+A waiting build keeps its queue place.
+A running build finishes in its copy and reports its result.
+Numbered copies retain their paths.
 A stopped session stays stopped.
 A retry reports stopped rows and keeps them stopped.
+A director that was not running gets one `was already stopped` line with its `agents restart --only` command.
+Idle workers get one count line: `<n> idle workers not running; a dispatch resumes them`.
 Git command limits come from `config/production.conf` at use.
 A finished rerun prints one `unchanged` line.
 
+The rename updates saved List unit names and unit queue phase references.
+List owners retain their fixed staff IDs.
+The rename converts a legacy owner name to the fixed staff ID when the name identifies one row.
+It also converts queued name addresses to the fixed staff ID.
+Held messages keep their staff ID or conversation ID.
+The rename notice record retains the old name until the saved references are repaired.
+
 Use `unit_move.py move-folder --unit <staff id> --to <path>` to move only the folder.
-An explicit folder move retains its stop, move, and resume behavior, including when a rename remains pending.
-The command refuses an existing destination or a concurrent row operation.
-An open phase does not prevent a folder move.
-Staff remains the folder source for runs, panes, recovery, and resume.
-Claude transcripts and Codex threads retain their native ids and existing transcript locations.
-The shared restart path can resume a previously live unit without an older launch record.
+The command stops the live unit, moves the worktree, updates staff, and resumes the same session.
+The command refuses an occupied destination unless it can verify the checkout there as the unit's checkout.
+A pending rename or a concurrent row operation prevents a folder move.
+An open phase can continue after the move if its run records are outside the checkout.
+The managed move removes the old checkout, lease, and lock names.
+It also clears the old build output name when it can move or remove the output.
+It reports the path of a nonempty output that it must keep.
+Staff supplies the new folder for runs, panes, recovery, and resume.
+The managed move record supplies the new path for a saved launch folder.
+Claude transcripts and Codex threads keep their native IDs.
+The managed move renames Claude transcript and session temp folders to the project name for the new checkout.
+The temp roots are `<session root>/<shown name>/claude-<uid>` and `/tmp/claude-<uid>`.
+Each temp folder retains its session IDs, scratchpads, and task output.
+A unit rename keeps the session temp root for the shown name at its original path.
+Before the first rename, the move checks all destinations and checks for live sessions that can use the folders.
+It also checks for a working directory or an open file in an old temp folder.
+For a process that uses an old temp folder, the refusal gives the PID and path.
+The move refuses a real folder at the destination and replaces a destination link to the source.
+Earlier links at the source stay in place.
+A root with no old project folder needs no move.
+A failed rename reports the path and restores earlier renames and replaced links in reverse order.
+The shared restart path can resume a live unit without an older launch record.
+
+For a showrunner folder move, staff supplies the document path and Git supplies its checkout.
+The move updates the staff document path and preserves the production document and the showrunner state folder.
+See `production-rename.md` for the showrunner move steps.
 
 ## Tests
 

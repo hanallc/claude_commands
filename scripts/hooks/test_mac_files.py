@@ -18,7 +18,8 @@ from scripts.agents import remote
 from scripts.hooks import compaction_marker, conversation_pause, mac_files
 from scripts.lib import unit_runs
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.message import escalate, review_hold
+from scripts.message import escalate
+from scripts.production import staff
 
 
 class MacFilesTests(unittest.TestCase):
@@ -28,7 +29,9 @@ class MacFilesTests(unittest.TestCase):
     def setUp(self) -> None:
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         _ = write_config_fixture(self.root / "production.conf", "mac_run_host=fixture@mac\n")
-        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"CONF_DIR": str(self.root)})))
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
+            "CONF_DIR": str(self.root), "HOME": str(self.root), "XDG_STATE_HOME": str(self.root / "state"),
+        })))
         _ = self.enterContext(mock.patch.object(sys, "platform", "linux"))
         _ = self.enterContext(mock.patch.object(remote, "local_machine", return_value="natedev"))
 
@@ -94,7 +97,6 @@ class MacFilesTests(unittest.TestCase):
         self, source: conversation_pause.PromptSource, *,
         prompt: str = "Open /Users/fixture/shot.png.",
         reply: conversation_pause.HookReply = conversation_pause.NoReply.NOTHING,
-        record_prompt: Callable[[Callable[[str], None]], None] = lambda _emit: None,
         log_event: Callable[[str], None] = lambda _event: None,
     ) -> str:
         hook = Path(__file__).with_name("user-prompt-submit-conversation-pause.py")
@@ -110,23 +112,19 @@ class MacFilesTests(unittest.TestCase):
             log_event("pause")
             return reply
 
-        def record(_session: str, _at: float, emit: Callable[[str], None], **_options: object) -> None:
-            log_event("record")
-            record_prompt(emit)
-
         with (
             mock.patch.object(sys, "stdin", stdin),
             redirect_stdout(output),
             mock.patch.object(compaction_marker, "clear"),
             mock.patch.object(conversation_pause, "prompt_source", return_value=source),
             mock.patch.object(conversation_pause, "now_epoch", new=timestamp),
-            mock.patch.object(conversation_pause, "keep_native_review_prompt", return_value=False),
             mock.patch.object(conversation_pause, "consume_scheduled_prompt"),
-            mock.patch.object(conversation_pause, "session_staff"),
+            mock.patch.object(conversation_pause, "session_staff", return_value=staff.StaffSnapshot(())),
             mock.patch.object(conversation_pause, "is_showrunner_or_unit_director", return_value=False),
+            # A typed prompt records activity in every session: keep it off the live auto silence state.
+            mock.patch.object(os, "posix_spawnp"),
             mock.patch.object(unit_runs, "open_run", return_value=None),
             mock.patch.object(escalate, "typed"),
-            mock.patch.object(review_hold, "record_user_prompt", new=record),
             mock.patch.object(conversation_pause, "message_arrived", new=pause),
         ):
             main()
@@ -152,7 +150,7 @@ class MacFilesTests(unittest.TestCase):
             self.assertIn("scp ", self.run_hook(
                 conversation_pause.PromptSource.TYPED, log_event=events.append,
             ))
-        self.assertEqual(events, ["timestamp", "pause", "route", "record"])
+        self.assertEqual(events, ["timestamp", "pause", "route"])
 
     def test_typed_prompt_emits_file_context_with_or_without_a_pause_reply(self) -> None:
         line = ("The Mac file /Users/fixture/shot.png is on the Mac. Copy it into your scratch folder with: "
@@ -172,18 +170,14 @@ class MacFilesTests(unittest.TestCase):
     def test_emit_uses_the_prepared_context_without_reading_config(self) -> None:
         mac_context = mac_files.context("Open /Users/fixture/shot.png.")
 
-        def record(emit: Callable[[str], None]) -> None:
-            with mock.patch.object(Path, "read_text", side_effect=AssertionError("unexpected read during emit")):
-                emit("Held message.")
-
-        self.assertEqual(self.run_hook(
-            conversation_pause.PromptSource.TYPED,
-            reply=conversation_pause.ContextOnly("Reports paused."),
-            record_prompt=record,
-        ), json.dumps({
+        with (mock.patch.object(mac_files, "context", return_value=mac_context),
+              mock.patch.object(Path, "read_text", side_effect=AssertionError("unexpected read during emit"))):
+            result = self.run_hook(conversation_pause.PromptSource.TYPED,
+                                   reply=conversation_pause.ContextOnly("Reports paused."))
+        self.assertEqual(result, json.dumps({
             "hookSpecificOutput": {
                 "hookEventName": "UserPromptSubmit",
-                "additionalContext": f"Reports paused.\n\nHeld message.\n\n{mac_context}",
+                "additionalContext": f"Reports paused.\n\n{mac_context}",
             },
         }) + "\n")
 

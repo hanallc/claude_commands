@@ -24,7 +24,7 @@ from scripts.herdr.herdr import HerdrPlace
 from scripts.agents.test_support import ShutdownTestCase
 
 
-from scripts.production.add_unit_test_support import AddUnitTestCase, configure_test_zone, SCRIPT
+from scripts.production.add_unit_test_support import AddUnitTestCase, configure_test_zone, fixture_claude_pane_launch, SCRIPT
 from scripts.production.staff_test_support import fixture_runtime_id, unit_membership
 
 
@@ -76,7 +76,7 @@ class AddUnitResumeTests(AddUnitTestCase):
         self.assertIn("StaffUnreadable", result.stderr)
         closed.assert_not_called()
         self.assertEqual((self.doc.read_bytes(), self.git("rev-parse", "HEAD"), self.staff.staff_file.read_bytes()), before)
-        self.assertFalse(any(row[2:4] == ["agent", "start"] for row in self.herdr_calls()))
+        self.assertFalse(any(fixture_claude_pane_launch(row) for row in self.herdr_calls()))
 
     def test_new_row_resume_closes_the_stopped_marked_tab_then_launches(self) -> None:
         prior = self.root / "prior-session"
@@ -111,7 +111,7 @@ class AddUnitResumeTests(AddUnitTestCase):
         self.assertEqual(row.worktree, staff.PresentWorktree("natedev", self.unit_tree("alpha")))
         self.assertEqual(self.git("rev-parse", "build-followups"), old_head)
         self.assertTrue((self.unit_tree("alpha")).is_dir())
-        self.assertEqual(self.git("rev-parse", "alpha-worktree"),
+        self.assertEqual(self.git("rev-parse", "alpha"),
                          self.git("rev-parse", "build-followups"))
         self.assertEqual(self.opened()[7], str(prior))
         arguments = self.agent_arguments()
@@ -138,15 +138,13 @@ class AddUnitResumeTests(AddUnitTestCase):
         self.write_resume_registry_record(started)
         document = self.doc.read_text()
         head = self.git("rev-parse", "HEAD")
-        for mode in ([], ["--check"]):
-            with self.subTest(mode=mode):
-                result = self.cli("alpha", "--permanent", "--resume", "62ccbd64-f22e-5647-b20e-7899aa39d766", "--cwd", str(prior), *mode)
-                self.assertEqual(result.returncode, 2, (result.stdout, result.stderr))
-                self.assertEqual(result.stderr, f"add_unit: session 62ccbd64-f22e-5647-b20e-7899aa39d766 already runs as pid {os.getpid()}; "
-                                 + "to make it this unit, run add_unit with --attach 62ccbd64-f22e-5647-b20e-7899aa39d766\n")
-                self.assert_no_launch_change(document, head)
-                self.assertEqual([row for row in self.herdr_calls() if row[2:4] not in (["session", "list"], ["pane", "list"], ["pane", "process-info"])], [])
-                self.assertNotIn("alpha-worktree", self.git("branch", "--list"))
+        result = self.cli("alpha", "--permanent", "--resume", "62ccbd64-f22e-5647-b20e-7899aa39d766", "--cwd", str(prior))
+        self.assertEqual(result.returncode, 2, (result.stdout, result.stderr))
+        self.assertEqual(result.stderr, f"add_unit: session 62ccbd64-f22e-5647-b20e-7899aa39d766 already runs as pid {os.getpid()}; "
+                         + "to make it this unit, run add_unit with --attach 62ccbd64-f22e-5647-b20e-7899aa39d766\n")
+        self.assert_no_launch_change(document, head)
+        self.assertEqual([row for row in self.herdr_calls() if row[2:4] not in (["session", "list"], ["pane", "list"], ["pane", "process-info"])], [])
+        self.assertEqual(self.git("branch", "--list", "alpha", "alpha-worktree"), "")
         # Brief launches must refuse before their stub is written too.
         result = self.cli("alpha", "--brief", "Repair the unit", "--resume", "62ccbd64-f22e-5647-b20e-7899aa39d766", "--cwd", str(prior))
         self.assertEqual(result.returncode, 2, (result.stdout, result.stderr))
@@ -178,7 +176,7 @@ class AddUnitResumeTests(AddUnitTestCase):
         arguments = self.agent_arguments()
         self.assertEqual(arguments[arguments.index("--resume") + 1], "62ccbd64-f22e-5647-b20e-7899aa39d766")
         self.assertIn(str(prior), self.opened())
-        starts = [row for row in self.herdr_calls() if row[2:4] == ["agent", "start"]]
+        starts = [row for row in self.herdr_calls() if fixture_claude_pane_launch(row)]
         self.assertEqual(len(starts), 1)
 
     def test_attach_stops_then_launches_once_with_staff_marks_and_finishes(self) -> None:
@@ -198,7 +196,7 @@ class AddUnitResumeTests(AddUnitTestCase):
             result = self.successful("alpha", "--unit-type", "merge", "--permanent", "--attach",
                                      identity, "--cwd", str(prior))
         self.assertEqual(trace, ["stop", "launch"])
-        starts = [row for row in self.herdr_calls() if row[2:4] == ["agent", "start"]]
+        starts = [row for row in self.herdr_calls() if fixture_claude_pane_launch(row)]
         self.assertEqual(len(starts), 1)
         arguments = self.agent_arguments()
         self.assertEqual(arguments[arguments.index("--resume") + 1], "62ccbd64-f22e-5647-b20e-7899aa39d766")
@@ -228,11 +226,6 @@ class AddUnitResumeTests(AddUnitTestCase):
                 self.assertIn(message, result.stderr)
                 self.assert_no_launch_change(document, head)
 
-    def test_attach_check_validates_without_stopping(self) -> None:
-        prior, trace = self.prepare_attach()
-        _ = self.successful("alpha", "--standby", "--attach", "62ccbd64-f22e-5647-b20e-7899aa39d766", "--cwd", str(prior), "--check")
-        self.assertEqual(trace, [])
-
     def test_attach_refuses_absent_and_unknown_sessions_before_writes(self) -> None:
         prior = self.root / "prior-session"
         prior.mkdir()
@@ -246,7 +239,6 @@ class AddUnitResumeTests(AddUnitTestCase):
                 self.assertIn(reason, result.stderr)
                 shutdown.assert_not_called()
                 self.assert_no_launch_change(document, head)
-
 
     def test_attach_refuses_process_still_registered_after_stop(self) -> None:
         prior, trace = self.prepare_attach(after_stop=(303,))
@@ -263,7 +255,6 @@ class AddUnitResumeTests(AddUnitTestCase):
         self.assertIn(f"pids found: [{os.getpid()}]", result.stderr)
         self.assertEqual(trace, ["stop"])
 
-
     def test_attach_reports_duplicate_processes_after_launch_without_touching_them(self) -> None:
         prior, trace = self.prepare_attach(after_launch=(202, 303))
         result = self.cli("alpha", "--plan", "docs/plans/given.md", "--attach", "62ccbd64-f22e-5647-b20e-7899aa39d766", "--cwd", str(prior))
@@ -272,7 +263,7 @@ class AddUnitResumeTests(AddUnitTestCase):
         self.assertIn("ATTACH UNPROVEN", result.stderr)
         self.assertIn("pids found: [202, 303]", result.stderr)
         self.assertNotIn("attached 62ccbd64-f22e-5647-b20e-7899aa39d766 as", result.stdout)
-        self.assertEqual(len([row for row in self.herdr_calls() if row[2:4] == ["agent", "start"]]), 1)
+        self.assertEqual(len([row for row in self.herdr_calls() if fixture_claude_pane_launch(row)]), 1)
         self.assertEqual([row for row in self.herdr_calls() if row[2:4] in (["agent", "stop"], ["server", "stop"])], [])
 
     def test_a_resume_in_its_row_worktree_off_the_naming_pattern_launches_there(self) -> None:
@@ -297,7 +288,7 @@ class AddUnitResumeTests(AddUnitTestCase):
                          f"add_unit: unit trunk resumes in {elsewhere.resolve()}; its staff row names {recorded}\n")
         self.assert_no_launch_change(document, head)
 
-    def test_retired_plan_resume_cannot_bypass_the_retained_row_restore(self) -> None:
+    def test_retired_plan_resume_refuses_admission(self) -> None:
         prior = self.root / "prior-session"
         prior.mkdir()
         row = unit_membership("build-followups", "alpha")
@@ -311,10 +302,9 @@ class AddUnitResumeTests(AddUnitTestCase):
                               "--cwd", str(prior))
 
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
-        self.assertEqual(result.stderr, "add_unit: unit alpha is retired; resume that unit, "
-                         + "or remove it for good to free the name\n")
+        self.assertEqual(result.stderr, f"add_unit: unit alpha has a removed worktree. Use agents retire {row.id} to free the name.\n")
         worktree_step.assert_not_called()
-        starts = [row for row in self.herdr_calls() if row[2:4] == ["agent", "start"]]
+        starts = [row for row in self.herdr_calls() if fixture_claude_pane_launch(row)]
         self.assertEqual(starts, [])
         self.assertEqual(staff.by_id(row.id), row)
         self.assertEqual(self.repository_state(), before)
@@ -333,9 +323,8 @@ class AddUnitResumeTests(AddUnitTestCase):
         result = self.cli("alpha", "--permanent", "--resume", "62ccbd64-f22e-5647-b20e-7899aa39d766", "--cwd", str(prior))
 
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
-        self.assertEqual(result.stderr, "add_unit: unit alpha is retired; resume that unit, "
-                         + "or remove it for good to free the name\n")
-        self.assertFalse(any(call[2:4] == ["agent", "start"] for call in self.herdr_calls()))
+        self.assertEqual(result.stderr, f"add_unit: unit alpha has a removed worktree. Use agents retire {row.id} to free the name.\n")
+        self.assertFalse(any(fixture_claude_pane_launch(call) for call in self.herdr_calls()))
         self.assertEqual(staff.by_id(row.id), row)
         self.assertEqual(self.repository_state(), before)
         self.assertFalse((self.unit_tree("alpha")).exists())
@@ -354,37 +343,38 @@ class AddUnitResumeTests(AddUnitTestCase):
 
         _ = self.successful("alpha", "--plan", plan, "--resume", "62ccbd64-f22e-5647-b20e-7899aa39d766", "--cwd", str(worktree))
 
-        starts = [row for row in self.herdr_calls() if row[2:4] == ["agent", "start"]]
+        starts = [row for row in self.herdr_calls() if fixture_claude_pane_launch(row)]
         self.assertEqual(len(starts), 1)
-        self.assertEqual(starts[0][starts[0].index("--resume") + 1], "62ccbd64-f22e-5647-b20e-7899aa39d766")
+        arguments = self.agent_arguments()
+        self.assertEqual(arguments[arguments.index("--resume") + 1], "62ccbd64-f22e-5647-b20e-7899aa39d766")
         self.assertEqual(self.opened()[self.opened().index("--cwd") + 1], str(worktree))
         self.assertEqual(self.doc.read_bytes(), document)
 
-    def test_active_as_built_plan_resume_check_accepts_its_recorded_plan_without_a_header(self) -> None:
+    def test_active_as_built_plan_resume_accepts_its_recorded_plan_without_a_header(self) -> None:
         plan = "docs/as-built/alpha.md"
         path = self.checkout / plan
         path.parent.mkdir(parents=True)
         _ = path.write_text("# Alpha as built\n", encoding="utf-8")
         _ = self.git("add", plan)
+        _ = self.git("commit", "-q", "-m", "record the as-built plan")
         worktree = self.unit_tree("alpha")
         _ = self.prepare_restored_worktree("alpha", worktree, plan=plan)
         before = self.repository_state()
 
-        _ = self.successful("alpha", "--plan", plan, "--resume", "62ccbd64-f22e-5647-b20e-7899aa39d766",
-                            "--cwd", str(worktree), "--check")
-
-        self.assertEqual(self.repository_state(), before)
-        self.assertEqual([call for call in self.herdr_calls()
-                          if call[2:4] not in (["session", "list"], ["pane", "list"], ["pane", "process-info"])], [])
-
         changed_plan = "docs/as-built/other.md"
         result = self.cli("alpha", "--plan", changed_plan, "--resume", "62ccbd64-f22e-5647-b20e-7899aa39d766",
-                          "--cwd", str(worktree), "--check")
+                          "--cwd", str(worktree))
         self.assertEqual(result.returncode, 2, (result.stdout, result.stderr))
         self.assertIn(f"unit alpha Plan is {plan!r}; expected {changed_plan!r}", result.stderr)
         self.assertEqual(self.repository_state(), before)
         self.assertEqual([call for call in self.herdr_calls()
                           if call[2:4] not in (["session", "list"], ["pane", "list"], ["pane", "process-info"])], [])
+
+        _ = self.successful("alpha", "--plan", plan, "--resume", "62ccbd64-f22e-5647-b20e-7899aa39d766",
+                            "--cwd", str(worktree))
+
+        self.assertEqual(self.repository_state(), before)
+        self.assertEqual(len([call for call in self.herdr_calls() if fixture_claude_pane_launch(call)]), 1)
 
     def test_retired_plan_resume_reuses_its_worktree_after_a_failed_launch(self) -> None:
         worktree = self.unit_tree("alpha")
@@ -395,9 +385,10 @@ class AddUnitResumeTests(AddUnitTestCase):
                             "--cwd", str(worktree))
 
         self.assertEqual(self.repository_state(), before)
-        starts = [row for row in self.herdr_calls() if row[2:4] == ["agent", "start"]]
+        starts = [row for row in self.herdr_calls() if fixture_claude_pane_launch(row)]
         self.assertEqual(len(starts), 1)
-        self.assertEqual(starts[0][starts[0].index("--resume") + 1], "62ccbd64-f22e-5647-b20e-7899aa39d766")
+        arguments = self.agent_arguments()
+        self.assertEqual(arguments[arguments.index("--resume") + 1], "62ccbd64-f22e-5647-b20e-7899aa39d766")
         self.assertEqual(self.opened()[self.opened().index("--cwd") + 1], str(worktree))
 
     def test_rerun_keeps_marked_herdr_and_prints_its_herdr_attach_command(self) -> None:
@@ -415,16 +406,6 @@ class AddUnitResumeTests(AddUnitTestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("--resume requires --plan, --standby, or --permanent", result.stdout + result.stderr)
 
-    def test_check_resume_preflights_without_any_launch_side_effect(self) -> None:
-        document = self.doc.read_text()
-        head = self.git("rev-parse", "HEAD")
-        result = self.cli("alpha", "--plan", "docs/plans/given.md", "--resume", "62ccbd64-f22e-5647-b20e-7899aa39d766",
-                          "--cwd", str(self.root / "prior-session"), "--check", "--config-dir", str(Path(self.env["HOME"]) / ".claude2"))
-        self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
-        self.assertEqual(result.stdout, "")
-        self.assertEqual(result.stderr, "")
-        self.assert_no_launch_change(document, head)
-
     def test_resume_uses_session_id_cwd_and_promote_prompt(self) -> None:
         self.write_agent_config(director="sonnet:high")
         identity = "62ccbd64-f22e-5647-b20e-7899aa39d766"
@@ -440,15 +421,11 @@ class AddUnitResumeTests(AddUnitTestCase):
             pane_record.write("recorded-herdr", pane_record.launch("w1:p1", identity, str(prior),
                 {"CLAUDE_CONFIG_DIR": str(source)}, ["claude", "-n", "alpha", "--model", "sonnet"]))
         corrupt = Path(self.env["HERDR_PANE_RECORD_DIR"]) / "unrelated-herdr.json"
-        for unreadable in (False, True):
-            with self.subTest(unreadable_launch=unreadable):
-                if unreadable:
-                    write_text_atomic(corrupt, "{broken\n")
-                _ = self.successful("alpha", "--plan", "docs/plans/given.md", "--resume", identity,
-                                    "--cwd", str(prior), "--unit-type", "style", "--account", "claude2", "--check")
-        corrupt.unlink()
+        # An unreadable launch record of another pane does not stop the resume.
+        write_text_atomic(corrupt, "{broken\n")
         _ = self.successful("alpha", "--plan", "docs/plans/given.md", "--resume", identity,
                             "--cwd", str(prior), "--unit-type", "style", "--config-dir", str(target))
+        corrupt.unlink()
         self.assertEqual(self.opened()[7], str(prior))
         self.assertEqual(self.pane_environment()["CLAUDE_CONFIG_DIR"], str(Path(self.env["HOME"]) / ".claude2"))
         self.assertEqual(self.agent_arguments(), [
@@ -478,7 +455,7 @@ class AddUnitResumeTests(AddUnitTestCase):
         refusal = f"plan {plan} is missing on build-followups"
 
         with self.subTest(plan="untracked but not excluded"):
-            result = self.cli("alpha", "--plan", plan.as_posix(), "--check")
+            result = self.cli("alpha", "--plan", plan.as_posix())
             self.assertEqual(result.returncode, 2, (result.stdout, result.stderr))
             self.assertIn(refusal, result.stderr)
             self.assertEqual(self.repository_state(), initial)
@@ -487,14 +464,12 @@ class AddUnitResumeTests(AddUnitTestCase):
         _ = exclude.write_text(exclude.read_text() + "\n/docs/style-production/\n", encoding="utf-8")
         _ = source.write_text(header, encoding="utf-8")
         with self.subTest(plan="excluded without Standing header"):
-            result = self.cli("alpha", "--plan", plan.as_posix(), "--check")
+            result = self.cli("alpha", "--plan", plan.as_posix())
             self.assertEqual(result.returncode, 2, (result.stdout, result.stderr))
             self.assertIn(refusal, result.stderr)
             self.assertEqual(self.repository_state(), initial)
 
         _ = source.write_text(standing, encoding="utf-8")
-        _ = self.successful("alpha", "--plan", plan.as_posix(), "--check")
-        self.assertEqual(self.repository_state(), initial)
         _ = self.successful("alpha", "--plan", plan.as_posix())
         worktree = self.unit_tree("alpha")
         copied = worktree / plan
@@ -514,19 +489,10 @@ class AddUnitResumeTests(AddUnitTestCase):
             _ = self.git("commit", "-q", "-m", "commit the unit plan", cwd=worktree)
             write_text_atomic(source, header)
             row = unit_membership("build-followups", "alpha")
-            state = self.repository_state()
-            for flag, observed in (("--resume", sessions.SessionNotLive()),
-                                   ("--attach", sessions.LiveSessionProcess(os.getpid()))):
-                with (self.subTest(flag=flag),
-                      patch.object(sessions, "session_liveness", return_value=observed),
-                      patch.object(add_unit, "attach_source", return_value=add_unit.RunningSessionHandoff(
-                          row.current_session, os.getpid(), "fixture-start", "fixture-login")),
-                      patch.object(add_unit, "stop_for_attach") as stopped):
-                    _ = self.successful("alpha", "--plan", plan.as_posix(), flag, row.current_session,
-                                        "--cwd", str(worktree), "--check")
-                    stopped.assert_not_called()
-                    self.assertEqual(self.repository_state(), state)
-                    self.assertEqual(copied.read_text(encoding="utf-8"), progress)
+            with patch.object(sessions, "session_liveness", return_value=sessions.SessionNotLive()):
+                _ = self.successful("alpha", "--plan", plan.as_posix(), "--resume", row.current_session,
+                                    "--cwd", str(worktree))
+            self.assertEqual(copied.read_text(encoding="utf-8"), progress)
 
     def test_transcript_model_reads_latest_turn_and_crosses_chunk_boundaries(self) -> None:
         root = Path(self.env["HOME"]) / ".claude/projects"

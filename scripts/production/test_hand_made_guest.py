@@ -23,9 +23,9 @@ from scripts.mac_test import eligibility
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.notify import review
 from scripts.production import gate, hand_made, hand_made_guest, hand_made_limit
-from scripts.production.hand_made_route import Machine
-from scripts.production.test_hand_made import (REGISTRY_TEXT, SCRIPT, YES, FakeLine, envelope, local_grant, no_envrc,
-                                               remote, same_model)
+from scripts.production.test_hand_made import (EARLY_OFFLINE_OUTPUT, OUTPUT_TAIL_FIXTURE_BYTES, SCRIPT, YES, FakeLine,
+                                               envelope, local_grant, no_envrc, remote, same_model,
+                                               write_hand_made_fixture)
 
 REPOSITORY = Path(__file__).resolve().parents[2]
 SNAPSHOT = mac_linux.checkout_source
@@ -146,7 +146,7 @@ class GuestRouteTests(unittest.TestCase):
     def setUp(self) -> None:
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.config = self.root / "config"
-        self.config.mkdir()
+        _ = write_hand_made_fixture(self.config)
         self.switch("on")
         _ = (self.config / "mac_linux.conf").write_text(
             "ssh.hops=fixture-mac fixture-guest\nguest.user=fixture\ntest.jobs=2\nrun.time_limit_seconds=7\n"
@@ -155,7 +155,7 @@ class GuestRouteTests(unittest.TestCase):
         (self.root / "tmp").mkdir()
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
             "BUILDLOG_DIR": str(self.root / "buildlog"), "BUILDLOG_TARGET": "natedev", "BUILDLOG_UNIT": "aws-unit",
-            "CONF_DIR": str(self.config), "TMPDIR": str(self.root / "tmp"),
+            "CONF_DIR": str(self.config), "MODELS_CONFIG_FILE": "", "TMPDIR": str(self.root / "tmp"),
             "BUILD_TARGETS_STATE_DIR": str(self.root / "target-state"),
             "MAC_TEST_STATE_DIR": str(self.root / "mac-state"),
             "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
@@ -201,8 +201,7 @@ class GuestRouteTests(unittest.TestCase):
     def attempt(self, argv: tuple[str, ...] = COMMAND, repo: Path | None = None,
                 machines: tuple[str, ...] = (hand_made_guest.MACHINE,)) -> tuple[int, str]:
         request = hand_made.Request("trial of the guest route", machines, repo or self.repo, argv)
-        services = hand_made.Services(registry_text=lambda: REGISTRY_TEXT, runner=self.runner, line=self.line,
-                                      output=lambda: self.output)
+        services = hand_made.Services(runner=self.runner, line=self.line, output=lambda: self.output)
         errors = io.StringIO()
         with redirect_stderr(errors), self.guest.installed():
             status = hand_made.attempt(request, services)
@@ -237,8 +236,8 @@ class GuestRouteTests(unittest.TestCase):
                          (cause, None, "mac-linux", ["mac-linux"]))
 
     def test_the_guest_route_is_the_mac_linux_entry_of_the_route_table(self) -> None:
-        self.assertEqual(hand_made.ROUTES["mac-linux"],
-                         Machine(hand_made_guest.guest_route, hand_made_guest.guest_refusal))
+        routes = hand_made.machine_routes(OUTPUT_TAIL_FIXTURE_BYTES)
+        self.assertIs(routes["mac-linux"].refusal, hand_made_guest.guest_refusal)
         registry = (REPOSITORY / "config/build_targets.conf").read_text()
         self.assertIn(f"kind.{hand_made_guest.MACHINE}=ssh", registry)
 
@@ -395,6 +394,18 @@ class GuestRouteTests(unittest.TestCase):
         self.assertTrue(self.output.getvalue().endswith(self.guest.output.encode()))
         self.assertEqual(self.guest.events[-2:], ["prove True", "refs removed"])
         self.assertEqual((self.only_row()["refusal"], self.only_row()["status"]), (hand_made_limit.NO_NETWORK, None))
+
+    def test_guest_uses_the_configured_output_limit(self) -> None:
+        self.guest.status, self.guest.output = 101, EARLY_OFFLINE_OUTPUT
+        cargo = self.repo / "cargo"
+        _ = cargo.write_text("#!/bin/sh\nexit 101\n", encoding="utf-8")
+        cargo.chmod(0o755)
+
+        status, errors = self.attempt(("./cargo", "build"))
+
+        self.assertEqual(status, 101, errors)
+        self.assertTrue(self.output.getvalue().endswith(EARLY_OFFLINE_OUTPUT.encode()))
+        self.assertEqual((self.only_row()["refusal"], self.only_row()["status"]), (None, 101))
 
     def test_a_folder_word_that_the_check_refuses_at_the_run_start_takes_no_guest_run(self) -> None:
         (self.repo / "out").mkdir()

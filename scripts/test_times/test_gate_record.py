@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from contextlib import redirect_stderr, redirect_stdout
+from collections.abc import Mapping, Sequence
+from contextlib import closing, redirect_stderr, redirect_stdout
 from datetime import UTC, datetime
 import fcntl
 import gzip
@@ -11,12 +11,14 @@ import io
 import json
 import os
 import sqlite3
+import statistics
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
 from typing import BinaryIO, cast, override
 import unittest
 from unittest import mock
+from zoneinfo import ZoneInfo
 
 
 from scripts.test_times import gate_record
@@ -49,7 +51,7 @@ class GateRecordTests(unittest.TestCase):
 
     def test_time_limits_use_passing_history_on_the_same_vcpu_count(self) -> None:
         _ = write_config_fixture(self.config / "gate.conf", "gate_time_limit_factor=2")
-        _ = write_config_fixture(self.config / "test_times.conf", "top_runs=3")
+        _ = write_config_fixture(self.config / "test_times.conf", "slowest.claude_commands.runs=3")
         connection = sqlite3.connect(":memory:")
         self.addCleanup(connection.close)
         index.create_schema(connection)
@@ -70,8 +72,8 @@ class GateRecordTests(unittest.TestCase):
                 ("c", "lib", "test_a.py", 8, 0), ("c", "lib", "test_b.py", 7, 0),
                 ("c", "lib", "nested/test_c.py", 6, 0), ("e", "lib", "test_b.py", 999, 0),
                 ("d", "lib", "test_b.py", 999, 0), ("c", "lib", "test_bad.py", 999, 1)):
-            connection.execute("""INSERT INTO gate_modules (run_id, suite, module, attempt, wall_s, status, restart)
-                                VALUES (?, ?, ?, 1, ?, ?, '')""", (run, suite, module, seconds, status)).close()
+            connection.execute("""INSERT INTO gate_modules (run_id, started_at, suite, module, attempt, wall_s, status, restart)
+                                VALUES (?, ?, ?, ?, 1, ?, ?, '')""", (run, run, suite, module, seconds, status)).close()
         modules = ["scripts/lib/test_a.py", "scripts/lib/test_b.py", "scripts/lib/nested/test_c.py"]
         self.assertEqual(gate_record.history_time_limit(connection, 8, modules, 2, True), gate_record.GateTimeLimit(21))
         self.assertEqual(gate_record.history_time_limit(connection, 8, modules, 8, True), gate_record.GateTimeLimit(16))
@@ -82,13 +84,105 @@ class GateRecordTests(unittest.TestCase):
                                       gate_record.NoGateTimeLimit)
         _ = write_config_fixture(self.config / "gate.conf", "gate_time_limit_factor=3")
         self.assertEqual(gate_record.history_time_limit(connection, 8, (), 2, False), gate_record.GateTimeLimit(60))
-        _ = write_config_fixture(self.config / "test_times.conf", "top_runs=1")
+        _ = write_config_fixture(self.config / "test_times.conf", "slowest.claude_commands.runs=1")
         self.assertEqual(gate_record.history_time_limit(connection, 8, (), 2, False), gate_record.GateTimeLimit(90))
+
+    def test_targeted_time_limit_batches_the_same_samples_as_the_per_module_read(self) -> None:
+        _ = write_config_fixture(self.config / "gate.conf", "gate_time_limit_factor=1")
+        _ = write_config_fixture(self.config / "buildlog.conf", "index_spill_pages=256")
+        path = self.root / "history.sqlite"
+        with closing(index.open_for_update(path)) as writer:
+            writer.executemany("""INSERT INTO gate_runs (id, started_at, vcpus, status, aborted, selection)
+                VALUES (?, ?, ?, ?, ?, ?)""", [
+                ("old", "1", 8, 0, 0, "full"),
+                ("a", "2", 8, 0, 0, "full"),
+                ("b", "2", 8, 0, 0, "affected"),
+                ("failed", "3", 8, 1, 0, "full"),
+                ("aborted", "3", 8, 0, 1, "full"),
+                ("reused", "3", 8, 0, 0, "reused"),
+                ("other-cpus", "3", 16, 0, 0, "full"),
+            ]).close()
+            writer.executemany("""INSERT INTO gate_modules
+                (run_id, started_at, suite, module, attempt, wall_s, status, restart)
+                SELECT id, started_at, 'lib', ?, ?, ?, ?, ? FROM gate_runs WHERE id = ?""", [
+                ("test_a.py", 1, 1, 0, "", "old"),
+                ("test_a.py", 1, 4, 0, "", "a"),
+                ("test_a.py", 1, 5, 0, "", "b"),
+                ("test_a.py", 2, 7.000000000000001, 0, "", "b"),
+                ("test_a.py", 3, 100, 0, "hold", "b"),
+                ("test_a.py", 4, 100, 1, "", "b"),
+                ("test_a.py", 5, 0, 0, "", "b"),
+                ("test_a.py", 1, 100, 0, "", "failed"),
+                ("test_a.py", 1, 100, 0, "", "aborted"),
+                ("test_a.py", 1, 100, 0, "", "reused"),
+                ("test_a.py", 1, 100, 0, "", "other-cpus"),
+                ("nested/test_b.py", 1, 2, 0, "", "old"),
+                ("nested/test_b.py", 1, 3, 0, "", "b"),
+            ]).close()
+        connection = self.enterContext(closing(sqlite3.connect(index.read_only_path_uri(path), uri=True)))
+
+        def old_limit(modules: Sequence[str], jobs: int, count: int) -> gate_record.GateTimeLimit | gate_record.NoGateTimeLimit:
+            medians: list[float] = []
+            for path in modules:
+                name = path.removeprefix("scripts/")
+                suite, module = name.split("/", 1)
+                rows = cast(list[tuple[float]], connection.execute(
+                    """SELECT m.wall_s FROM gate_modules m JOIN gate_runs r ON r.id = m.run_id
+                       WHERE r.vcpus = 8 AND r.status = 0 AND r.aborted = 0
+                         AND r.selection != 'reused' AND m.status = 0 AND m.restart = ''
+                         AND m.suite = ? AND m.module = ? AND m.wall_s > 0
+                       ORDER BY r.started_at DESC, r.id DESC, m.attempt DESC LIMIT ?""",
+                    (suite, module, count)).fetchall())
+                if not rows:
+                    return gate_record.NoGateTimeLimit(f"no passing module history for {name} on 8 vCPUs")
+                medians.append(statistics.median([wall for wall, in rows]))
+            return gate_record.GateTimeLimit(max(max(medians), sum(medians) / jobs))
+
+        selected = ("scripts/lib/nested/test_b.py", "lib/test_a.py", "lib/test_a.py")
+        for modules, jobs, count in (
+                (selected, 8, 1), (selected, 8, 2), (selected, 1, 3),
+                ((*selected, "lib/test_z_missing.py", "lib/test_a_missing.py"), 2, 2)):
+            with self.subTest(modules=modules, jobs=jobs, count=count):
+                _ = write_config_fixture(self.config / "test_times.conf", f"slowest.claude_commands.runs={count}")
+                expected = old_limit(modules, jobs, count)
+                queries: list[str] = []
+                connection.set_trace_callback(queries.append)
+                try:
+                    self.assertEqual(gate_record.history_time_limit(connection, 8, modules, jobs, True), expected)
+                finally:
+                    connection.set_trace_callback(None)
+                self.assertEqual(len(queries), 1)
+
+    def test_targeted_time_limit_stops_reading_after_the_first_missing_module(self) -> None:
+        _ = write_config_fixture(self.config / "gate.conf", "gate_time_limit_factor=2")
+        _ = write_config_fixture(self.config / "test_times.conf", "slowest.claude_commands.runs=3")
+        connection = self.enterContext(closing(sqlite3.connect(":memory:")))
+        index.create_schema(connection)
+        connection.execute("""INSERT INTO gate_runs (id, started_at, vcpus, status, aborted, selection)
+            VALUES ('run', '1', 8, 0, 0, 'full')""").close()
+        connection.executemany("""INSERT INTO gate_modules
+            (run_id, started_at, suite, module, attempt, wall_s, status, restart)
+            VALUES ('run', '1', 'lib', ?, 1, 10, 0, '')""", [("test_first.py",), ("test_later.py",)]).close()
+        reads: set[str] = set()
+
+        def record_wall_read(module: str, wall_s: float) -> float:
+            reads.add(module)
+            return wall_s
+
+        connection.create_function("record_wall_read", 2, record_wall_read)
+        connection.execute("""CREATE TEMP VIEW gate_modules AS
+            SELECT run_id, started_at, suite, module, attempt, status, restart, record_wall_read(module, wall_s) AS wall_s
+            FROM main.gate_modules""").close()
+
+        modules = ("lib/test_first.py", "lib/test_missing.py", "lib/test_later.py")
+        self.assertEqual(gate_record.history_time_limit(connection, 8, modules, 2, True),
+                         gate_record.NoGateTimeLimit("no passing module history for lib/test_missing.py on 8 vCPUs"))
+        self.assertEqual(reads, {"test_first.py"})
 
     def test_full_time_limit_uses_only_runs_with_the_same_job_count(self) -> None:
         """A 16-job run on natedev never takes its limit from 32-job cloud runs on the same vCPU count."""
         _ = write_config_fixture(self.config / "gate.conf", "gate_time_limit_factor=1.5")
-        _ = write_config_fixture(self.config / "test_times.conf", "top_runs=5")
+        _ = write_config_fixture(self.config / "test_times.conf", "slowest.claude_commands.runs=5")
         connection = sqlite3.connect(":memory:")
         self.addCleanup(connection.close)
         index.create_schema(connection)
@@ -105,10 +199,29 @@ class GateRecordTests(unittest.TestCase):
             VALUES ('d', 'd', 'gate', 32, 0, 0, 'full', 420, 16, 790)""").close()
         self.assertEqual(gate_record.history_time_limit(connection, 32, (), 16, False), gate_record.GateTimeLimit(630))
 
+    def test_an_aws_gate_records_used_reads_until_the_first_green_one_of_the_day(self) -> None:
+        connection = sqlite3.connect(":memory:")
+        self.addCleanup(connection.close)
+        index.create_schema(connection)
+        day_start = datetime(2026, 12, 1, tzinfo=ZoneInfo("America/New_York"))
+        cloud = store.CLOUD_GATE_SOURCE
+        for identity, started, source, step, selection, status, modules in (
+                ("yesterday", "2026-12-01T04:59:59+00:00", cloud, "gate", "full", 0, 978),
+                ("red", "2026-12-01T05:10:00+00:00", cloud, "gate", "full", 1, 978),
+                ("affected", "2026-12-01T05:20:00+00:00", cloud, "test-affected", "affected", 0, 900),
+                ("natedev", "2026-12-01T05:30:00+00:00", "tests-only", "gate", "full", 0, 978),
+                ("types", "2026-12-01T05:40:00+00:00", cloud, "gate", "full", 0, 0)):
+            connection.execute("""INSERT INTO gate_runs (id, started_at, source, step, selection, status, aborted, modules_run)
+                VALUES (?, ?, ?, ?, ?, ?, 0, ?)""", (identity, started, source, step, selection, status, modules)).close()
+        self.assertTrue(gate_record.used_reads_due(connection, day_start))
+        connection.execute("""INSERT INTO gate_runs (id, started_at, source, step, selection, status, aborted, modules_run)
+            VALUES ('green', '2026-12-01T06:00:00+00:00', ?, 'gate', 'full', 0, 0, 978)""", (cloud,)).close()
+        self.assertFalse(gate_record.used_reads_due(connection, day_start))
+
     def test_full_time_limit_skips_runs_of_the_type_check_alone(self) -> None:
         """Five passing --full runs of the type check alone set a 175 s limit that cut the 11-15 nightly."""
         _ = write_config_fixture(self.config / "gate.conf", "gate_time_limit_factor=1.5")
-        _ = write_config_fixture(self.config / "test_times.conf", "top_runs=5")
+        _ = write_config_fixture(self.config / "test_times.conf", "slowest.claude_commands.runs=5")
         connection = sqlite3.connect(":memory:")
         self.addCleanup(connection.close)
         index.create_schema(connection)
@@ -121,6 +234,16 @@ class GateRecordTests(unittest.TestCase):
         connection.execute("DELETE FROM gate_runs WHERE id = 'a'").close()
         self.assertEqual(gate_record.history_time_limit(connection, 32, (), 16, False), gate_record.NoGateTimeLimit(
             "no passing full gate history for 32 vCPUs at 16 jobs"))
+
+    def test_used_reads_are_a_kept_read_set(self) -> None:
+        module: dict[str, object] = {"suite": "fixture", "module": "test_one.py",
+                                     "used_reads": ["scripts/b.py", "scripts/a.py", "scripts/b.py"]}
+        kept = gate_record.kept_read_sets(module, self.root)
+        self.assertNotIn("used_reads", kept)
+        self.assertEqual(gate_record.kept_read_set_text(self.root, "used_reads", kept["used_reads_set"]),
+                         '["scripts/a.py", "scripts/b.py"]')
+        # A list that is not of paths stays in the row.
+        self.assertEqual(gate_record.kept_read_sets({"used_reads": [1]}, self.root), {"used_reads": [1]})
 
     def write_json(self, value: object) -> None:
         _ = self.timing_path.write_text(json.dumps(value), encoding="utf-8")

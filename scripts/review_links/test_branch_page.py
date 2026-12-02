@@ -88,8 +88,10 @@ class ScratchBranches:
 def scratch_branches() -> Generator[ScratchBranches, None, None]:
     with tempfile.TemporaryDirectory(prefix="branch-page-test-") as temporary, ExitStack() as stack:
         root = Path(temporary)
+        # A private showrunner state root keeps server startup recovery off the live List.
         stack.enter_context(patch.dict(os.environ, {
             **fixture_git_environment(root), "GIT_ALLOW_PROTOCOL": "file",
+            "SHOWRUNNER_STATE_DIR": str(root / "showrunner-state"),
         }, clear=True))
         repository, origin = root / "repository", root / "origin.git"
         repository.mkdir()
@@ -114,8 +116,9 @@ def scratch_branches() -> Generator[ScratchBranches, None, None]:
         _ = fixture.command("-C", str(foreign), "commit", "--allow-empty", "-m", "Other repository")
         _ = fixture.command("-C", str(foreign), "branch", "TEST-foreign-record")
         _ = fixture.command("-C", str(foreign), "branch", "TEST-foreign-owner")
-        document = root / "production.md"
-        production_id = staff.StaffId(str(uuid5(NAMESPACE_URL, str(document))))
+        integration = root / "integration"
+        document = integration / "production.md"
+        production_id = publisher
         rows: list[staff.StaffRow] = []
         for name, kind, machine, evidence in (
             ("TEST-merged", "unit", "natedev", "fixed"),
@@ -133,6 +136,7 @@ def scratch_branches() -> Generator[ScratchBranches, None, None]:
             ("TEST-foreign-owner", "unit", "natedev", "foreign-fallback"),
             ("TEST-owner-fallback", "unit", "natedev", "owner-fallback"),
             ("TEST-unknown-repository", "unit", "natedev", "unknown"),
+            ("TEST-parked", "unit", "natedev", "parked"),
             ("TEST-history-only", "unit", "natedev", "history"),
         ):
             _ = fixture.command("checkout", "-b", name, initial)
@@ -144,10 +148,19 @@ def scratch_branches() -> Generator[ScratchBranches, None, None]:
             if evidence == "none":
                 continue
             identity = staff.StaffId(str(uuid5(NAMESPACE_URL, str(root / name))))
-            tree = (staff.PresentWorktree(machine, fixture.live_worktree) if name == "TEST-live"
-                    else staff.PresentWorktree(machine, root / "active") if name == "TEST-active<&"
-                    else staff.RemovedWorktree(machine, foreign if evidence == "foreign-fallback"
-                                              else repository if evidence in ("foreign", "owner-fallback") else root / "removed" / name))
+            tree: staff.PresentWorktree | staff.RemovedWorktree
+            if name == "TEST-live":
+                tree = staff.PresentWorktree(machine, fixture.live_worktree)
+            elif name == "TEST-active<&":
+                tree = staff.PresentWorktree(machine, root / "active")
+            elif evidence == "parked":
+                tree = staff.RemovedWorktree(machine, root / "removed" / name, staff.ParkedBranch(name))
+            elif evidence == "foreign-fallback":
+                tree = staff.RemovedWorktree(machine, foreign, staff.ParkedBranch(name))
+            elif evidence in ("foreign", "owner-fallback"):
+                tree = staff.RemovedWorktree(machine, repository)
+            else:
+                tree = staff.RemovedWorktree(machine, root / "removed" / name)
             row = staff.StaffRow(identity, "showrunner" if kind == "showrunner" else "unit", name,
                                  staff.STAFF_ROOT if kind == "showrunner" else staff.ReportsTo(production_id),
                                  unit_type=staff.NotUnit() if kind == "showrunner" else staff.UnitDetails("direct"),
@@ -155,6 +168,8 @@ def scratch_branches() -> Generator[ScratchBranches, None, None]:
                                  worktree=staff.WorktreeUnfilled() if kind == "showrunner" else tree)
             if evidence != "history":
                 rows.append(row)
+            if evidence == "parked":
+                continue
             event: dict[str, object] = {"event_type": "run_started", "skill": "unit-history", "branch": name,
                                         "working_dir": str(foreign if evidence == "foreign"
                                                            else root / "removed" / name if evidence == "history" else repository),
@@ -165,23 +180,16 @@ def scratch_branches() -> Generator[ScratchBranches, None, None]:
             if evidence == "legacy":
                 event["skill"] = "plan-delegate"
             _ = (history / "runs" / f"{identity}.jsonl").write_text(json.dumps(event) + "\n", encoding="utf-8")
-        _ = document.write_text("- **Merge branch:** `TEST-production`\n", encoding="utf-8")
+        _ = fixture.command("worktree", "add", str(integration), "TEST-production")
+        _ = document.write_text("# Production\n", encoding="utf-8")
         rows.append(staff.StaffRow(production_id, "showrunner", "production", staff.STAFF_ROOT, current_session=production_id,
-                                   doc=staff.LiveDoc("natedev", document)))
+                                   doc=staff.LiveDoc("natedev", document),
+                                   showrunner_log=staff.ShowrunnerLog(Path("production.log"))))
         # A producer's launch folder is not a checkout; the listing reads no branch from it.
         producer_id = staff.StaffId(str(uuid5(NAMESPACE_URL, str(root / "producer-folder"))))
         (root / "producer-folder").mkdir()
         rows.append(staff.StaffRow(producer_id, "producer", "TEST-producer", staff.STAFF_ROOT, current_session=producer_id,
                                    worktree=staff.PresentWorktree("natedev", root / "producer-folder")))
-        history_document = repository / "docs/plans/former-production.md"
-        history_document.parent.mkdir(parents=True)
-        _ = history_document.write_text(
-            f"- **Repository:** `{repository}`\n\n## Units\n\n"
-            + "| Unit | Worktree | Branch |\n| --- | --- | --- |\n"
-            + f"| TEST-history-only | `{root / 'removed/TEST-history-only'}` | `TEST-history-only` |\n",
-            encoding="utf-8")
-        _ = fixture.command("add", "docs/plans/former-production.md")
-        _ = fixture.command("commit", "-m", "Retain former unit rows")
         _ = fixture.staff_file.write_text(json.dumps({"schema": 2, "rows": [row.to_json() for row in rows]}), encoding="utf-8")
         _ = fixture.command("worktree", "add", str(fixture.live_worktree), "TEST-live")
         _ = fixture.command("worktree", "add", "-b", "TEST-current<&", str(root / "active"), "main")
@@ -284,18 +292,10 @@ class BranchPageTests(unittest.TestCase):
                     fixture.merges["TEST-merged"] = fixture.command("-C", str(clone), "rev-parse", "HEAD")
                     _ = fixture.command("-C", str(clone), "push", "origin", "main", "TEST-merged")
                 if live_directory == "enrolled":
-                    integration = fixture.root / "integration"
-                    _ = fixture.command("worktree", "add", str(integration), "TEST-production")
-                    pointer = fixture.repository / "docs/plans/former-production.md"
-                    live_doc = pointer.with_name("former-production-live.md")
-                    unit_table = pointer.read_text(encoding="utf-8").split("## Units", 1)[1]
+                    live_doc = fixture.repository / "docs/plans/production-live.md"
+                    live_doc.parent.mkdir(parents=True)
                     _ = live_doc.write_text(
-                        f"- **Repository:** `{fixture.repository}`\n- **Merge branch:** `TEST-production`\n"
-                        + f"- **Merge checkout:** `{fixture.repository}`\n- **Showrunner checkout:** `{integration}`\n"
-                        + f"- **Log:** `production.log`\n\n## Units{unit_table}", encoding="utf-8")
-                    _ = pointer.write_text(f"Moved to staff {fixture.publisher}.\n", encoding="utf-8")
-                    _ = fixture.command("commit", "-am", "Point to the live production")
-                    _ = fixture.command("push", "origin", "main")
+                        f"- **Merge checkout:** `{fixture.root / 'integration'}`\n", encoding="utf-8")
                     rows = [replace(row, doc=staff.LiveDoc("natedev", live_doc)) if row.id == fixture.publisher else row
                             for row in staff.snapshot().rows]
                     _ = fixture.staff_file.write_text(json.dumps({"schema": 2, "rows": [row.to_json() for row in rows]}),
@@ -304,7 +304,7 @@ class BranchPageTests(unittest.TestCase):
                     self.assertNotIn("TEST-production", {row.name for row in fixture.listing().rows})
                 rows = fixture.rows()
                 expected = {"TEST-merged", "TEST-keep", "TEST-rejected", "TEST-legacy", "TEST-owner-fallback",
-                            "TEST-history-only", "TEST-active<&"}
+                            "TEST-parked", "TEST-active<&"}
                 self.assertEqual({row.name for row in rows}, expected)
                 page = branch_page.BranchPage(fixture.repository, rows, "test-token", fixture.publisher, fixture.root)
                 form = BranchForm()
@@ -384,8 +384,10 @@ class BranchPageTests(unittest.TestCase):
                     _ = fixture.command("commit", "--allow-empty", "-m", "New work after publication")
                     _ = fixture.command("push", "origin", "TEST-merged")
                 if state == "registered after page":
-                    document = fixture.root / "late-production.md"
-                    _ = document.write_text("- **Merge branch:** TEST-merged\n")
+                    checkout = fixture.root / "late-production"
+                    _ = fixture.command("worktree", "add", str(checkout), "TEST-merged")
+                    document = checkout / "late-production.md"
+                    _ = document.write_text("# Late production\n")
                     _ = fixture_member("showrunner", name="late-production",
                                        doc=staff.LiveDoc(remote.local_machine(), document))
                 before = fixture.remote_names()
@@ -467,6 +469,13 @@ class BranchPageTests(unittest.TestCase):
                         else:
                             del manifest["publisher"]
                         _ = manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+                        if defect in ("unknown section", "extra row field"):
+                            # One bad row shows as unavailable; the page keeps the other rows (L595).
+                            position = 1 if defect == "unknown section" else len(manifest_rows)
+                            shown = branch_page.page_at(root, path)
+                            self.assertEqual([row.position for row in shown.unavailable], [position])
+                            self.assertEqual(len(shown.rows), len(manifest_rows) - 1)
+                            continue
                         with self.assertRaises(ValueError):
                             _ = branch_page.page_at(root, path)
                 with patch.dict(os.environ, {"CODEX_THREAD_ID": str(uuid5(NAMESPACE_URL, "unrecorded publisher"))}):

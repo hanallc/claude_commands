@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import cast
 
 
+from scripts.alerts import switch
 from scripts.usage import collect, outcomes, usage_report, weights
 from scripts.usage.agents_log import state_dir
 from scripts.usage.usage_report import UnitWorktree
@@ -48,6 +49,8 @@ WORKER_ROLES = frozenset({"impl", "test", "fix", "review", "worker"})
 ALERT_INTERVAL = timedelta(hours=6)
 WORST_THREADS = 3
 SENDER = "usage-waste-watch"
+# The Waste watch row on the Alerts page (scripts/alerts/registry.py).
+WASTE_ALERT = 39
 
 
 def state_file() -> Path:
@@ -206,7 +209,7 @@ ShowrunnerLookup = ShowrunnersFound | ShowrunnerLookupFailed
 
 
 def registered_showrunners(*, resolver: session_staff.RowResolver | None = None) -> ShowrunnerLookup:
-    """Every registered showrunner with its production doc's units, as the production tooling finds them."""
+    """Read registered showrunners and their unit rows from staff."""
     from scripts.message import unit_labels
 
     try:
@@ -353,7 +356,12 @@ class NotSent:
 
 
 def send(address: str, text: str) -> Delivered | NotSent:
-    """send.py exit 0 is delivered and exit 1 is queued for the session; both count as delivered."""
+    """send.py exit 0 is delivered and exit 1 is queued for the session; both count as delivered.
+
+    A switched-off alert counts as delivered.
+    """
+    if not switch.allowed(WASTE_ALERT):
+        return Delivered()
     try:
         result = subprocess.run(session_send.send_argv("--to", address, "--from", SENDER, "--text", text,
                                  send_script=Path(os.environ.get("WASTE_WATCH_SEND") or session_send.SEND_SCRIPT)),
@@ -370,7 +378,8 @@ def default_store(db: Path) -> bool:
     return db.absolute() == collect.store_path().absolute()
 
 
-def watch(db: Path, production_docs: Path, *, now: datetime | None = None, dry_run: bool | None = None) -> None:
+def watch(db: Path, production_docs: outcomes.ProductionScope, *,
+          now: datetime | None = None, dry_run: bool | None = None) -> None:
     """Alert each unit over a threshold in the last 2 hours, at most once per unit per 6 hours.
 
     `dry_run` None sends only for the default store; dry runs print, write no state and ignore the 6 hours.

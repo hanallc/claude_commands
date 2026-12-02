@@ -14,6 +14,7 @@ from typing import cast, override
 
 from scripts.accounts.home_test_support import scratch_account_home
 from scripts.accounts import accounts, refusals
+from scripts.lib import conf
 from scripts.whoami import usage_store
 
 
@@ -235,8 +236,7 @@ class AccountRefusalTests(unittest.TestCase):
 
     def test_claude_families_are_the_registry_family_keys(self) -> None:
         self.assertEqual(refusals.claude_families(), frozenset())
-        registry = self.home / ".claude/config/models.conf"
-        registry.parent.mkdir(parents=True)
+        registry = conf.path("models")
         _ = registry.write_text("[claude.families]\nfable=fable\nOpus=opus\n\n[producers]\nbrain=claude:fable:high\n")
         self.assertEqual(refusals.claude_families(), frozenset({"fable", "opus"}))
         self.assertEqual(refusals.model_family("claude-sonnet-5-5", refusals.claude_families()), refusals.UNKNOWN_FAMILY)

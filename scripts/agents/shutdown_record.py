@@ -29,23 +29,31 @@ from scripts.agents import worker_lifecycle
 from scripts.agents.stop_results import shutdown_state_root
 
 
+def launch_folder(row: staff.StaffRow, record: staff.StaffSnapshot, *,
+                  resolver: session_staff.RowResolver | None = None) -> tuple[str, Path]:
+    """Return where the row's pane starts; a removed worktree starts no pane."""
+    if not isinstance(row.launch_folder, staff.SessionLaunchFolder):
+        tree = _row_worktree(row, record, resolver)
+        if isinstance(tree, staff.RemovedWorktree):
+            raise ValueError(f"{row.name}: the worktree {tree.path} was removed; no pane starts")
+    return row_folder(row, record, resolver=resolver)
+
+
 def row_folder(row: staff.StaffRow, record: staff.StaffSnapshot, *,
                resolver: session_staff.RowResolver | None = None) -> tuple[str, Path]:
     if isinstance(row.launch_folder, staff.SessionLaunchFolder):
-        return row.launch_folder.machine, row.launch_folder.path
+        return row.launch_folder.machine, _saved_launch_folder(row.launch_folder.machine, row.launch_folder.path)
     facts = session_staff.RowResolver(record) if resolver is None else resolver
-    # A recorded worker folder remains valid for older stopped worker rows.
-    tree = row.worktree if isinstance(row.worktree, (staff.PresentWorktree, staff.RemovedWorktree)) else facts.unit_worktree(row)
+    tree = _row_worktree(row, record, facts)
     if isinstance(tree, (staff.PresentWorktree, staff.RemovedWorktree)):
-        return tree.machine, tree.path
+        return tree.machine, _saved_launch_folder(tree.machine, tree.path)
     if row.kind == "unit":
         raise ValueError(f"{row.name}: the staff worktree is unavailable")
     if isinstance(row.doc, (staff.LiveDoc, staff.WrappedDoc)):
         if row.kind == "showrunner" and isinstance(row.doc, staff.LiveDoc):
             document = facts.production_doc(row)
             if isinstance(document, session_staff.ProductionDoc):
-                return document.machine, session_staff.enrolled_launch_directory(
-                    document.text.splitlines(), document.path.parent)
+                return document.machine, facts.production_launch_directory(document)
             if row.doc.path.name.endswith(LIVE_DOCUMENT_SUFFIX):
                 raise ValueError(f"{row.name}: {document.reason}")
         return row.doc.machine, row.doc.path.parent
@@ -55,8 +63,23 @@ def row_folder(row: staff.StaffRow, record: staff.StaffSnapshot, *,
         return remote.local_machine(), Path.home()
     document = facts.production_doc(row)
     if isinstance(document, session_staff.ProductionDoc):
-        return document.machine, session_staff.enrolled_launch_directory(document.text.splitlines(), document.path.parent)
+        return document.machine, facts.production_launch_directory(document)
     raise ValueError(f"{row.name}: {document.reason}")
+
+
+def _row_worktree(row: staff.StaffRow, record: staff.StaffSnapshot, resolver: session_staff.RowResolver | None
+                  ) -> staff.PresentWorktree | staff.RemovedWorktree | staff.WorktreeUnfilled:
+    # A recorded worker folder remains valid for older stopped worker rows.
+    if isinstance(row.worktree, (staff.PresentWorktree, staff.RemovedWorktree)):
+        return row.worktree
+    return (session_staff.RowResolver(record) if resolver is None else resolver).unit_worktree(row)
+
+
+def _saved_launch_folder(machine: str, folder: Path) -> Path:
+    from scripts.agents import remote
+    from scripts.worktree.worktree_records import resolve_saved_path
+
+    return resolve_saved_path(folder) if machine == remote.local_machine() else folder
 
 
 def record_path() -> Path:

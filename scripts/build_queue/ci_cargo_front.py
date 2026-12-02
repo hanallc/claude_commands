@@ -31,7 +31,7 @@ from scripts.build_queue import queue_place
 from scripts.build_queue import step_estimator
 from scripts.buildlog import parse
 from scripts.lib import cancellation, process_stat
-from scripts.lib.descendants import adopt_descendants
+from scripts.lib.descendants import adopt_descendants, reap_exited_children
 
 
 PR_SET_PDEATHSIG = 1
@@ -96,7 +96,7 @@ def capture_progress(stream: int, sidecar: Path) -> None:
 
 def cancel(number: int, frame: object) -> None:
     del frame
-    raise SystemExit(128 + number)
+    cancellation.stop(SystemExit(128 + number))
 
 
 def end_with_front(front_pid: int) -> None:
@@ -179,9 +179,18 @@ def run_cargo(command: str, arguments: Sequence[str], child_path: str, shared_fo
                 if stream is None:
                     raise RuntimeError("cargo progress pipe is unavailable")
                 reader = threading.Thread(target=capture_progress, args=(stream.fileno(), sidecar), daemon=True)
-                reader.start()
+                cancellation.start_masked_thread(reader)
                 _ = cleanup.callback(stream.close)
                 _ = cleanup.callback(reader.join)
+                # Popen owns Cargo's exit status. All other children at this point are adopted.
+                with cancellation.deferred_stops():
+                    while process.returncode is None:
+                        cancellation.check()
+                        exited = cancellation.interruptible(partial(os.waitid, os.P_ALL, 0, os.WEXITED | os.WNOWAIT))
+                        assert exited is not None
+                        if exited.si_pid == process.pid:
+                            break
+                        _ = cancellation.interruptible(partial(os.waitpid, exited.si_pid, 0))
                 status = process.wait()
             except SystemExit as error:
                 status = error.code if isinstance(error.code, int) else 1
@@ -195,10 +204,7 @@ def run_cargo(command: str, arguments: Sequence[str], child_path: str, shared_fo
                             cleanup.close()
                         finally:
                             try:
-                                while os.waitpid(-1, os.WNOHANG)[0]:
-                                    pass
-                            except ChildProcessError:
-                                pass
+                                reap_exited_children()
                             finally:
                                 held.status = status
         return status if status >= 0 else 128 - status

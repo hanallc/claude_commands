@@ -46,7 +46,12 @@ from scripts.mac_test import eligibility, offload
 parsed = offload.parser().parse_args(namespace=offload.CliArguments())
 request = offload.request_from_arguments(parsed)
 config = eligibility.read_config(Path(parsed.settings))
-command = offload.remote_test_command(config, request, eligibility.KnownRepository("hana"))
+folder = offload.HeldOffloadFolder(Path(os.environ["TEST_RUNNER_STATE"]) / "build/hana/mac")
+token = offload.offload_fixed_folder.set(folder)
+try:
+    command = offload.remote_test_command(config, request, eligibility.KnownRepository("hana"))
+finally:
+    offload.offload_fixed_folder.reset(token)
 Path(os.environ["TEST_RUNNER_STATE"], "remote-command").write_text(command)
 '''
         self.write_executable(self.runner, RUNNER_STUB.replace(
@@ -123,10 +128,11 @@ Path(os.environ["TEST_RUNNER_STATE"], "remote-command").write_text(command)
             self.assertNotIn(name + "=caller", words)
 
     def test_ssh_route_carries_result_values_and_fixed_terminal_values(self) -> None:
-        settings = self.root / "linux.conf"
-        _ = write_config_fixture(settings, "offload=on\nhost=fake-linux\nkinds=test,check,doc\n", template="mac_test")
+        settings = self.root / "peer.conf"
+        _ = write_config_fixture(settings, "offload=on\nhost=fake-peer\nlinux_only.case=\nlinux_only.hana=\n",
+                                 template="mac_test")
         _ = (self.root / "build_targets.conf").write_text(
-            "targets=peer,natedev\nkind.peer=ssh\nplatform.peer=linux\nsettings.peer=linux.conf\n"
+            "targets=peer,natedev\nkind.peer=ssh\nplatform.peer=macos\nsettings.peer=peer.conf\n"
             + "kind.natedev=local\nplatform.natedev=linux\n" + UNREACHABLE_WAIT_FIXTURE)
         result = self.verify("test", "sample", "--target", "peer", extra={
             "NO_COLOR": "1", **{name: "caller" for name in FIXED_ENVIRONMENT},

@@ -2,12 +2,12 @@
 from __future__ import annotations
 
 from collections.abc import Generator, Iterator, Mapping
-from dataclasses import dataclass
 import os
 from contextlib import contextmanager
+from functools import lru_cache
 import re
 from threading import local
-from typing import final, override
+from typing import NamedTuple, final, override
 
 _open = os.open
 _write = os.write
@@ -84,8 +84,8 @@ def record_shift(filename: str, key: str, original: str, shifted: str) -> None:
         pass
 
 
-@dataclass(frozen=True)
-class ShiftedValue:
+# NamedTuple, not a dataclass: each registry read starts this module, and dataclasses costs about 10 ms.
+class ShiftedValue(NamedTuple):
     """A marker links the current value to its committed value."""
 
     key: str
@@ -94,18 +94,21 @@ class ShiftedValue:
     line: int
 
 
-def shifted_values(contents: str) -> Iterator[ShiftedValue]:
-    """Find marked settings whose current value agrees with the marker."""
+@lru_cache(maxsize=256)
+def shifted_values(contents: str) -> tuple[ShiftedValue, ...]:
+    """Find marked settings whose current value agrees with the marker; traced reads repeat the same texts."""
     if SHIFT_MARK not in contents:
-        return
+        return ()
+    shifts: list[ShiftedValue] = []
     previous = before_limit = ""
     for index, line in enumerate(contents.splitlines()):
         if previous.startswith(("# whole:", "# range:")) and before_limit.startswith(SHIFT_MARK):
             key, separator, value = line.partition("=")
             value = re.split(r"\s+#", value, maxsplit=1)[0].strip()
             if separator and (original := shifted_original(before_limit, value)):
-                yield ShiftedValue(key.strip(), original, value, index)
+                shifts.append(ShiftedValue(key.strip(), original, value, index))
         before_limit, previous = previous, line.strip()
+    return tuple(shifts)
 
 
 def shift_reads_enabled() -> bool:
@@ -117,8 +120,7 @@ def shift_child_environment() -> dict[str, str]:
     return {CONF_SHIFT_READ_LOG: _shift_read_log} if _shift_read_log else {}
 
 
-@dataclass(frozen=True)
-class ShiftedConfigKey:
+class ShiftedConfigKey(NamedTuple):
     """The marked value and the filename that supplied it."""
 
     filename: str

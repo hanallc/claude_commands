@@ -17,11 +17,11 @@ from dataclasses import FrozenInstanceError
 from datetime import UTC, date, datetime, timedelta
 from io import StringIO
 from pathlib import Path
-from typing import cast, override
+from typing import ClassVar, cast, override
 from unittest import mock
 from zipfile import ZipFile, Path as ZipPath
 
-from scripts.aws_target.ledger_test_support import install_cost_settings
+from scripts.aws_target.ledger_test_support import account_fixture_path, install_cost_settings
 from scripts.buildlog.mac_natedev_test_support import mac_natedev_environment
 from scripts.buildlog.cli_probe_test_support import measure_cli_work
 
@@ -79,10 +79,9 @@ class ReportSpeedTests(unittest.TestCase):
         temporary = Path(self.enterContext(tempfile.TemporaryDirectory()))
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {name: str(temporary / name) for name in COORDINATION_VARIABLES})))
         configuration = temporary / "config"
-        account_settings = configuration / "aws_target.conf"
-        install_cost_settings(account_settings)
+        install_cost_settings(account_fixture_path(temporary))
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
-            **mac_natedev_environment(configuration), "AWS_TARGET_CONFIG": str(account_settings),
+            **mac_natedev_environment(configuration), "HOME": str(temporary),
         })))
         write_edited_crate_maximum(configuration, 3)
 
@@ -128,6 +127,9 @@ class ReportSpeedTests(unittest.TestCase):
         self.assertIn("buildlog: USER_ZONE: 'Mars/Phobos' is not a zone name", result.stderr)
 
     def test_report_cli_work_grows_near_linearly_at_the_live_index_size(self) -> None:
+        call_count = 29_138
+        step_count = 36_462
+        stride = 4
         self.addCleanup(time.tzset)
         with tempfile.TemporaryDirectory(prefix="buildlog-report-") as temporary:
             root = Path(temporary) / "buildlog"
@@ -138,45 +140,54 @@ class ReportSpeedTests(unittest.TestCase):
                 time.tzset()
                 midnight = datetime.combine(datetime.now().date(), datetime.min.time()).astimezone(UTC)
                 path = root / "natedev" / "timing.jsonl"
+                quarter_path = Path(temporary) / "quarter.jsonl"
                 path.parent.mkdir(parents=True)
-                with path.open("wb") as output:
-                    for number in range(29_138):
+                timestamps: list[tuple[str, str]] = []
+                # Write both fixtures in one pass. Keep the quarter log outside the index root.
+                with path.open("wb") as full_log, quarter_path.open("wb") as quarter_log:
+                    for number in range(call_count):
                         at = midnight + timedelta(seconds=number * 2)
-                        stamp = at.isoformat(timespec="milliseconds").replace("+00:00", "Z")
-                        record = call(f"call-{number}", started_at=stamp,
-                                      ended_at=(at + timedelta(seconds=1)).isoformat().replace("+00:00", "Z"),
+                        started_at = at.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+                        ended_at = (at + timedelta(seconds=1)).isoformat().replace("+00:00", "Z")
+                        timestamps.append((started_at, ended_at))
+                        record = call(f"call-{number}", started_at=started_at, ended_at=ended_at,
                                       wall_s=1, package=f"package-{number % 20}",
                                       unit_session=f"session-{number % 20}", worker="writer",
                                       target="natedev", hold_wait_s=0.4 if number % 100 == 0 else 0,
                                       token_wait_s=0, build_s=1)
                         if number % 100 == 0:
                             record.update(mac="passed", mac_reason="", mac_s=1)
-                        _ = output.write(encode(record))
-                    for number in range(36_462):
-                        call_number = number % 29_138
-                        at = midnight + timedelta(seconds=call_number * 2)
-                        _ = output.write(encode(step(
+                        row = encode(record)
+                        _ = full_log.write(row)
+                        if number % stride == 0:
+                            _ = quarter_log.write(row)
+                    for number in range(step_count):
+                        call_number = number % call_count
+                        started_at, ended_at = timestamps[call_number]
+                        row = encode(step(
                             f"step-{number}", call_id=f"call-{call_number}",
-                            started_at=at.isoformat(timespec="milliseconds").replace("+00:00", "Z"),
-                            ended_at=(at + timedelta(seconds=1)).isoformat().replace("+00:00", "Z"),
+                            started_at=started_at, ended_at=ended_at,
                             caller="verify", step=report.KIND_ORDER[number % len(report.KIND_ORDER)],
                             tree_key=f"tree-{call_number // 100}", duration_s=1, finished_s=0.5,
                             crates_compiled=1, mem_wait_s=0, tests_flaky=0,
                             mem_stall_some_s=0.2 if number % 100 == 0 else 0,
-                        )))
+                        ))
+                        _ = full_log.write(row)
+                        if number % stride == 0:
+                            _ = quarter_log.write(row)
                     hold_rows = timed_hold_events(midnight, datetime.now(UTC))
                     for hold_row in hold_rows:
-                        _ = output.write(encode(hold_row))
-                self.assertEqual(index.update(), 29_138 + 36_462 + len(hold_rows))
-                full_rows = path.read_bytes().splitlines(keepends=True)
-                # Preserve the distribution of timestamps, kinds and Mac results.
-                quarter_rows = full_rows[:29_138:4] + full_rows[29_138:65_600:4] + full_rows[65_600:]
-                # The full index is current, so only the quarter rows need a new index.
-                full_runs = [measure_cli_work("report", environment, len(full_rows)) for _ in range(3)]
-                _ = path.write_bytes(b"".join(quarter_rows))
+                        row = encode(hold_row)
+                        _ = full_log.write(row)
+                        _ = quarter_log.write(row)
+                quarter_size = len(range(0, call_count, stride)) + len(range(0, step_count, stride)) + len(hold_rows)
+                full_size = call_count + step_count + len(hold_rows)
+                self.assertEqual(index.update(), full_size)
+                full_runs = [measure_cli_work("report", environment, full_size) for _ in range(3)]
+                _ = quarter_path.replace(path)
                 _ = index.reindex()
-                runs = [[measure_cli_work("report", environment, len(quarter_rows)) for _ in range(3)], full_runs]
-                for size, measurements in zip((len(quarter_rows), len(full_rows)), runs, strict=True):
+                quarter_runs = [measure_cli_work("report", environment, quarter_size) for _ in range(3)]
+                for size, measurements in ((quarter_size, quarter_runs), (full_size, full_runs)):
                     for measured in measurements:
                         result = measured.result
                         self.assertEqual(result.returncode, 0, result.stderr)
@@ -187,8 +198,8 @@ class ReportSpeedTests(unittest.TestCase):
                         self.assertEqual(measured.work["launch_collections"], 1)
                         self.assertLessEqual(measured.work["statements"], 100)
                         self.assertLessEqual(measured.work["instructions"], size * 500)
-                baseline = min(run.work["cpu_seconds"] for run in runs[0])
-                full = min(run.work["cpu_seconds"] for run in runs[1])
+                baseline = min(run.work["cpu_seconds"] for run in quarter_runs)
+                full = min(run.work["cpu_seconds"] for run in full_runs)
                 self.assertLessEqual(full, baseline * 8, f"CLI CPU grew from {baseline} to {full} for four times the rows")
         time.tzset()
 
@@ -212,19 +223,34 @@ def token_holder(record_id: str, acquired_at: str, released_at: str, worker: str
 
 
 class ReportTests(unittest.TestCase):
+    initial_config: ClassVar[dict[str, bytes]]
     root: Path  # pyright: ignore[reportUninitializedInstanceVariable]
     records: list[Record]  # pyright: ignore[reportUninitializedInstanceVariable]
+
+    @classmethod
+    @override
+    def setUpClass(cls) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            config = Path(temporary)
+            _ = mac_natedev_environment(config)
+            write_edited_crate_maximum(config, 3)
+            cls.initial_config = {path.name: path.read_bytes() for path in config.glob("*.conf")}
 
     @override
     def setUp(self) -> None:
         temporary = self.enterContext(tempfile.TemporaryDirectory())
         self.root = Path(temporary) / "buildlog"
+        config = self.root.parent / "config"
+        config.mkdir()
+        for name, contents in self.initial_config.items():
+            _ = (config / name).write_bytes(contents)
         _ = self.enterContext(mock.patch.object(store, "host_name", side_effect=configured_local_host))
         point_root_at(self, self.root)
         for host in ("natedev", "Mac"):
             _ = refresh_machine_health(self, host, self.root, self.root)
-        self.enterContext(mock.patch.dict(os.environ, {"HOME": temporary, **mac_natedev_environment(Path(temporary))}))
-        write_edited_crate_maximum(Path(temporary), 3)
+        self.enterContext(mock.patch.dict(os.environ, {
+            "HOME": temporary, "BUILD_TARGETS_STATE_DIR": str(self.root.parent / "build-targets"),
+        }))
         _ = self.enterContext(mock.patch.object(subprocess, "run"))
         _ = self.enterContext(mock.patch.object(ci, "gh_get"))
         self.records = []
@@ -3222,6 +3248,31 @@ class ReportTests(unittest.TestCase):
 
         self.assertIn("| other | 0.0 GiB |", lines)
         self.assertNotIn("| other | -20.0 GiB |", lines)
+
+    def test_disk_fallback_counts_top_level_rows_and_keeps_walk_order(self) -> None:
+        gibibyte = 1 << 30
+        snapshot: disk.DiskSnapshot = {
+            "measured_at": "2026-10-04T16:14:00+00:00",
+            "host": "natedev",
+            "rows": [
+                {"label": "/build/hana", "bytes": 8 * gibibyte},
+                {"label": "/build/hana/research", "bytes": 6 * gibibyte, "within": "/build/hana"},
+                {"label": "/build/hana/research/b4check", "bytes": 5 * gibibyte, "within": "/build/hana/research"},
+                {"label": "/build/sccache", "bytes": 3 * gibibyte},
+            ],
+            "used": 15 * gibibyte, "free": 2 * gibibyte, "floor": None,
+        }
+
+        with mock.patch.object(disk, "read_snapshot", return_value=snapshot):
+            lines = report.disk_section()
+
+        self.assertEqual([line for line in lines if line.startswith(("| /build/", "| other"))], [
+            "| /build/hana | 8.0 GiB |",
+            "| /build/hana/research | 6.0 GiB |",
+            "| /build/hana/research/b4check | 5.0 GiB |",
+            "| /build/sccache | 3.0 GiB |",
+            "| other | 4.0 GiB |",
+        ])
 
     def test_disk_table_reads_old_and_new_snapshot_shapes(self) -> None:
         base: disk.DiskSnapshot = {

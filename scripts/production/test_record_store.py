@@ -7,10 +7,13 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from typing import cast
 from unittest.mock import patch
 
 from scripts.agents.remote import local_machine
-from scripts.production import record_store, staff
+from scripts.lint.memory_test_support import write_config_fixture
+from scripts.production import issues, record_store, staff
+from scripts.production.issues import Issue
 
 
 class NumberedRecordsTests(unittest.TestCase):
@@ -69,7 +72,10 @@ class NumberedRecordsTests(unittest.TestCase):
 
     def git_history_fixture(self) -> Path:
         directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        self.enterContext(patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}))
+        settings = directory / "config"
+        _ = write_config_fixture(settings / "production.conf", "record_store.history_cache_entries=128\n")
+        self.enterContext(patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
+                                                 "CONF_DIR": str(settings)}))
         _ = self.git(directory, "init", "-b", "main")
         return directory / "production.md"
 
@@ -94,6 +100,24 @@ class NumberedRecordsTests(unittest.TestCase):
             git.assert_called_once()
         _ = self.commit_folder(doc, new)
         self.assertEqual(set(record_store.historical_issue_folders(doc)), {old, new})
+
+    def test_history_tracks_git_sources_without_a_usable_cache_limit(self) -> None:
+        doc = self.git_history_fixture()
+        folder = doc.parent / "proposals"
+        _ = self.commit_folder(doc, folder)
+        settings = Path(os.environ["CONF_DIR"]) / "production.conf"
+
+        _ = write_config_fixture(settings, "record_store.history_cache_entries=0\n")
+        uncached_sources: list[Path] = []
+        self.assertEqual(tuple(record_store.historical_issue_folders(doc, sources=uncached_sources)), (folder,))
+
+        _ = write_config_fixture(settings, "record_store.history_cache_entries=128\n")
+        cached_sources: list[Path] = []
+        with patch.object(subprocess, "run", wraps=subprocess.run) as git:
+            self.assertEqual(tuple(record_store.historical_issue_folders(doc, sources=cached_sources)), (folder,))
+            git.assert_called_once()
+        self.assertIn(doc.parent / ".git/refs/heads/main", cached_sources)
+        self.assertCountEqual(uncached_sources, cached_sources)
 
     def test_history_follows_branches_and_detached_worktree_heads(self) -> None:
         doc = self.git_history_fixture()
@@ -148,6 +172,24 @@ class NumberedRecordsTests(unittest.TestCase):
             self.assertEqual(tuple(record_store.historical_issue_folders(doc)), (folder,))
             self.assertEqual(tuple(record_store.historical_issue_folders(doc)), (folder,))
             git.assert_called_once()
+
+    def test_history_skips_refs_to_missing_objects(self) -> None:
+        doc = self.git_history_fixture()
+        folder = doc.parent / "proposals"
+        commit = self.commit_folder(doc, folder)
+        # A Git cleanup can leave a ref whose object is gone for a moment.
+        for name in ("aws-unit-gone", "aws-unit-also-gone"):
+            _ = (doc.parent / ".git/refs/heads" / name).write_text("1" * 40 + "\n")
+        self.assertEqual(tuple(record_store.historical_issue_folders(doc)), (folder,))
+        _ = (doc.parent / ".git/refs/heads/aws-unit-good").write_text(commit + "\n")
+        self.assertEqual(tuple(record_store.historical_issue_folders(doc)), (folder,))
+        # Another Git fault names the repository and is not a fault of the document.
+        failed = subprocess.CompletedProcess(["git"], 128, stdout="", stderr="fatal: bad object HEAD")
+        with patch.object(subprocess, "run", return_value=failed), \
+                self.assertRaises(record_store.GitHistoryUnreadable) as raised:
+            _ = tuple(record_store.historical_issue_folders(doc.parent / "other.md"))
+        self.assertEqual((raised.exception.repository, raised.exception.detail),
+                         (doc.parent, "fatal: bad object HEAD"))
 
     def test_producer_question_folders_do_not_read_the_producer_directory(self) -> None:
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {"SHOWRUNNER_STATE_DIR": directory}):
@@ -204,3 +246,136 @@ class NumberedRecordsTests(unittest.TestCase):
             self.assertIn(text.encode("utf-8"), store.path("R1").read_bytes())
             self.assertEqual(store.read("R1"), record_store.RecordText(fields, body))
             self.assertEqual(store.field("R1", "description"), text)
+
+    def test_shared_record_folders_read_the_state_root_and_each_link_once(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        first, second = root / "first", root / "second"
+        (first / "keeper" / "list").mkdir(parents=True)
+        (first / "alias").symlink_to(first / "keeper")
+        self.enterContext(patch.dict(os.environ, {"SHOWRUNNER_STATE_DIR": str(first)}))
+        keeper = record_store.NumberedRecords(staff.StaffId("keeper"), "list", "L", "list item", ValueError)
+        alias = record_store.NumberedRecords(staff.StaffId("alias"), "list", "L", "list item", ValueError)
+        invalid = record_store.NumberedRecords(staff.StaffId(".."), "list", "L", "list item", ValueError)
+        expected = (keeper.folder(), alias.folder(), record_store.folder_identity(alias.folder()))
+        self.assertEqual(expected[2], (first / "keeper" / "list").resolve())
+        with record_store.shared_record_folders():
+            os.environ["SHOWRUNNER_STATE_DIR"] = str(second)
+            self.assertEqual((keeper.folder(), alias.folder(), record_store.folder_identity(alias.folder())), expected)
+            with patch.object(Path, "resolve", side_effect=AssertionError("resolve")):
+                self.assertEqual(record_store.folder_identity(alias.folder()), expected[2])
+            with self.assertRaisesRegex(ValueError, "invalid owner staff id"):
+                _ = invalid.folder()
+        self.assertEqual(keeper.folder(), second / "keeper" / "list")
+        self.assertEqual(record_store.folder_identity(alias.folder()), (second / "alias" / "list").resolve())
+
+    def test_shared_record_headers_match_uncached_reads_until_a_file_changes(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.dict(os.environ, {"SHOWRUNNER_STATE_DIR": str(root / "state")}))
+        archive = root / "archive"
+        archive.mkdir()
+        record = root / "P1.md"
+        _ = record.write_text("---\nstatus: open\ntags:\n  - a\n  - b\nstatus: closed\nowner: x\n---\nBody\n")
+        filed = archive / "P2.md"
+        _ = filed.write_text("---\nstatus: open\nowner: y\n---\n")
+        unclosed = root / "P3.md"
+        _ = unclosed.write_text("---\nstatus: open\n")
+        missing = root / "P4.md"
+        keys = frozenset({"status", "tags"})
+
+        def closed(issue: Issue) -> bool:
+            return issue.value("status") == "closed"
+
+        def reads() -> list[object]:
+            results: list[object] = []
+            for path in (record, filed, unclosed, missing):
+                for read in (lambda: record_store.read_header(path),
+                             lambda: record_store.read_header(path, keys=keys),
+                             lambda: record_store.read_header(path, keys=keys, select=closed),
+                             lambda: record_store.read_header(path, strict=True),
+                             lambda: record_store.read_header(path, strict=True, keys=keys, select=closed),
+                             lambda: record_store.read_header(path, sources=[]),
+                             lambda: record_store.read_header(path, sources=[], keys=keys)):
+                    try:
+                        results.append(read())
+                    except (OSError, ValueError) as error:
+                        results.append(type(error))
+            return results
+
+        expected = reads()
+        with record_store.shared_record_headers():
+            self.assertEqual(reads(), expected)
+            self.assertEqual(reads(), expected)
+            record_store.read_header(record)["status"].append("changed")
+            self.assertEqual(reads(), expected)
+        saved = root / "state" / "counts" / "record-headers.json"
+        entries = cast(dict[str, dict[str, object]], json.loads(saved.read_text()))["entries"]
+        self.assertEqual(len(entries), 3)
+        with patch.object(issues, "read_issue_header", side_effect=AssertionError("read")), \
+                patch.object(issues, "issue_text_header", side_effect=AssertionError("read")), \
+                record_store.shared_record_headers():
+            self.assertEqual(record_store.read_header(record, keys=keys), {"status": ["closed"], "tags": ["a", "b"]})
+            self.assertEqual(record_store.read_header(filed, strict=True), {"status": ["open"], "owner": ["y"]})
+        _ = record.write_text("---\nstatus: open\nowner: z\n---\n")
+        with record_store.shared_record_headers():
+            self.assertEqual(record_store.read_header(record), {"status": ["open"], "owner": ["z"]})
+
+
+class SourceChecksTests(unittest.TestCase):
+    def folder(self) -> Path:
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        _ = (folder / "record.md").write_text("first\n")
+        return folder
+
+    @staticmethod
+    def checks(folder: Path) -> tuple[record_store.SourceChecks, dict[Path, record_store.FileStamp]]:
+        sources = record_store.DerivedSources()
+        stamp = record_store.file_stamp(folder)
+        sources.note_folder(folder, stamp)
+        return sources.checks(), {folder: stamp}
+
+    @staticmethod
+    def moved(stamps: dict[Path, record_store.FileStamp]) -> dict[Path, record_store.FileStamp]:
+        return {path: now for path, stamp in stamps.items() if (now := record_store.file_stamp(path)) != stamp}
+
+    def test_a_folder_with_the_same_entries_reads_the_same(self) -> None:
+        folder = self.folder()
+        checks, stamps = self.checks(folder)
+        temporary = folder / "record.md.tmp"
+        _ = temporary.write_text("draft\n")
+        temporary.unlink()
+        moved = self.moved(stamps)
+        self.assertEqual(moved.keys(), {folder})
+        self.assertTrue(checks.same_read(moved))
+
+    def test_a_new_or_replaced_entry_needs_a_full_read(self) -> None:
+        for change in ("new", "replaced"):
+            with self.subTest(change=change):
+                folder = self.folder()
+                checks, stamps = self.checks(folder)
+                if change == "new":
+                    _ = (folder / "second.md").write_text("second\n")
+                else:
+                    replacement = folder / "record.md.tmp"
+                    _ = replacement.write_text("changed\n")
+                    _ = replacement.replace(folder / "record.md")
+                self.assertFalse(checks.same_read(self.moved(stamps)))
+
+    def test_a_derived_result_decides_for_its_paths(self) -> None:
+        folder = self.folder()
+        ref = folder / "HEAD"
+        _ = ref.write_text("one\n")
+        for expected in (True, False):
+            sources = record_store.DerivedSources()
+            sources.derive([ref], lambda _moved, result=expected: result)
+            self.assertEqual(sources.checks().same_read({ref: record_store.MISSING_STAMP}), expected)
+
+        def fail(_moved: frozenset[Path]) -> bool:
+            raise OSError("Git cannot read the refs.")
+        sources = record_store.DerivedSources()
+        sources.derive([ref], fail)
+        self.assertFalse(sources.checks().same_read({ref: record_store.MISSING_STAMP}))
+        # A moved path that no check covers always needs a full read.
+        sources = record_store.DerivedSources()
+        sources.derive([ref], lambda _moved: True)
+        self.assertFalse(sources.checks().same_read({ref: record_store.MISSING_STAMP,
+                                                     folder / "record.md": record_store.MISSING_STAMP}))

@@ -37,6 +37,9 @@
 6. **Comments and limits.** Put a comment above each key to describe what it controls.
    Put `# whole: A..B` or `# range: A..B` directly above each numeric key.
    Use `# one of: a, b` for a closed text choice.
+   Use `# agent: claude` or `# agent: codex` to check an `agent[:effort]` value against that family in `config/models.conf`.
+   Use `# text: <form>` to state the form of a text value. Its reader checks the form; `conf.py` does not.
+   A text value that looks like a number, such as a color or an account ID, needs this line directly above it.
 7. **One reader.** Use `conf.read(stem)` in Python and `conf_value` in shell.
    Read values at use on each pass.
    Keep cached values within the pass and define defaults in config.
@@ -56,6 +59,7 @@
     Keep runtime state outside `config/`.
 11. **Model registry.** Keep the sections, parser, and `/default_models` for `config/models.conf`.
     The catalog sync and the publisher use the sections.
+    The CLI task rows live in `config/cli.conf`.
 12. **Blank lines.** Put one blank line between a key row and the next comment or `[section]` line.
 
 ## Live values
@@ -80,10 +84,43 @@ Recovery prefers a value that also passes the current setting's limit.
 With no usable value, it raises `conf.Unusable`.
 `ConfigRead.origin(key, convert)` distinguishes a usable live value, a recovered value and an unavailable value without a warning.
 
-`/tune` makes an approved value live on both machines.
-It commits the value on main and pulls main on the Mac.
+`conf.py` splits and trims lines with ASCII whitespace, as `conf.sh` does.
+It removes the text from a `#` that follows white space, so a value cannot hold ` #`.
+A `<key>.<short-host>` row uses the limit line directly above it.
+
+In a hook, an alert or a `finally` path, catch `conf.Unusable` at use, so the other results still go out.
+`conf.diagnostics(report=False)` collects the warnings of a read for the caller to print.
+
+A limit that guards saved or accepted work reads `ConfigRead.whole_upper_bound(key)`.
+That is the upper bound of the key's `# whole:` line, and it recovers like the value.
+A new request reads the live value.
+A key whose value goes to a file seek or read converts with `conf.file_byte_count`, which refuses a value above `sys.maxsize`.
+
+`/tune` and `/zone` make an approved value live on both machines at once.
+They do not push. The row waits for main: the next merge push adds it under
+the main push lock that the merge holds, and pulls main on the Mac. When no
+merge runs, the notes timer adds it. Main never moves under a running merge
+because of a Save.
+
+## Checks
+
+`scripts/lib/test_config_form.py` checks the rules above on `git ls-files config/` and on the code under `scripts/`.
+It checks the row format, the key form, section lines, comments and limits, and blank lines.
+It finds a config read outside the one reader and a `*_CONFIG` or `*_CONFIG_FILE` environment variable.
+It finds a module-level number literal with a tunable name, such as `MAX_*` or `*_BYTES`.
+It reports a `.json` or `.lock` file in `config/` that Git does not track.
+The typed allow lists are in `scripts/lib/config_form_exceptions_test_support.py`.
+Each row states its reason and its lifetime. The test fails on a stale row.
+
+`scripts/production/fixture_conf_keys.py` lists the config key reads that a branch breaks.
+It refuses a branch that removes a key that the same source on main still reads.
 
 ## accounts.conf
+
+`trust.folders` lists the folders to trust in Claude homes.
+`accounts.py` reads the list before a trust or setup operation.
+Separate paths with a colon. Use absolute paths or paths that start with `~`.
+Leave the value empty for no folders.
 
 `login_sitting_first` sets the first sitting and its time zone offset.
 `login_sitting_interval_days` sets the number of days between sittings.
@@ -91,6 +128,39 @@ Each sitting selects the account with the earliest unreported login end.
 `login_safety_margin_days` sets the number of days before a login end that requires a safety reminder.
 Only the safety reminder can name more than one account.
 `login_card.error_days` and `login_card.warning_days` set the Logins card color limits.
+
+## session_retries.conf
+
+`registry_reads` counts the initial read and all retries.
+`registry_delay_seconds` sets the delay between reads.
+`scripts/message/session_records.py` reads both keys for each registry operation.
+
+## agent_notes.conf
+
+`job.interval_seconds` records the job interval. The systemd timer sets the schedule.
+`job.timeout_seconds` limits each job pass.
+The `parts.<part>.interval_seconds` and `parts.<part>.timeout_seconds` keys set each part's interval and time limit.
+The `mac_usage` keys set the Mac usage intervals.
+The `vault` and `watchdog` keys control the work inside those parts.
+The job reads the current settings on each pass.
+
+## herdr_upkeep.conf
+
+`job.interval_seconds` sets the minimum time after a successful run before the next run.
+`job.timeout_seconds` limits one upkeep run.
+`scripts/maintenance/herdr_upkeep.py` reads both keys on each pass.
+
+## waits.conf
+
+Use `scripts/lib/waits.py` to read wait limits from `waits.conf`.
+Choose a kind or a size from the file.
+Use a key in the `# own` group only when its comment explains the separate limit.
+
+## design_roles.conf
+
+`host` selects the authority for design identities and checkout mappings.
+Both the request router and the local authority check ignore host overrides for this key.
+`new_open` accepts `true` or `false` and controls new role opens and adoptions.
 
 ## machines.conf
 
@@ -112,10 +182,15 @@ an agent family; `[<function>.<family>]` maps each subtask to an
 `agent[:effort]` row; and `[<family>.agents]` catalogs each valid agent and its
 allowed efforts. Omit `:effort` to use the agent CLI's default.
 
+Each `[section]` line comes before the comment of its first key block.
+A registry write adds the first row of a section below that comment.
+
 `config/models.conf` is the shared registry on both machines; there is no
 local override file. `/default_models` and `/showrunner:effort` write the edit live at once,
 then publish a `config(models): …` commit containing only this path to origin.
-A publication that fails keeps the edit live; the notes timer publishes it later.
+While a merge runs, the edit does not publish: the merge push adds it to main.
+A publication that fails keeps the edit live; the notes timer publishes it later
+when no merge runs.
 The publisher fetches and fast-forwards, and replays all pending
 local row changes on a newer remote tip if a push races another writer (three
 tries). Repeating an interrupted edit finishes its publication, even when the
@@ -142,6 +217,14 @@ Use a finite positive window in tokens. The hook skips windows that it cannot pa
 The hooks and stall watcher check the Claude process for an explicit window.
 The per-call message uses `context_usage.conf`.
 
+## cli.conf
+
+Use `<tool>.<family>.<field>` for family settings and `<tool>.<setting>` for shared settings.
+Copy a block and change `<tool>` to add a CLI tool. Add a `.role` row only when its code reads one.
+`[assignments]` in `models.conf` selects the active family.
+`/default_models` puts CLI rows on the `/tune` waiting list; the next merge push or the notes timer adds them to main.
+Each CLI Codex task can have a `.codex.service_tier` row. Select `inherit` to remove it.
+
 ## codex_daemon.conf
 
 `agents_slice` selects the systemd slice for agent panes and Codex app-server processes.
@@ -149,16 +232,20 @@ Both callers read the value when they use it.
 
 ## gate.conf
 
-`merge_gate.conf` links to `gate.conf` for running gates; chunk 6 removes the link.
-
 `nightly_result_push=on` sends the nightly result or the reason that the checks did not run.
 `off` disables both pushes. The user can remove this push later.
 `nightly_result_modules=8` limits the failed test modules named in a result push.
 Both values are read at use. The module limit must be a whole number of at least one.
-`memory_stop_reruns=1` sets the reruns alone after a module exceeds `merge_gate_governor_gib` from `build_admission.conf`.
+`memory_stop_reruns=1` sets the reruns alone after a module exceeds `gate_memory_limit_gib` from `build_admission.conf`.
 The gate reads the retry count at use. It must be a whole number of at least zero.
 Each memory stop sends sdlc the module, peak, limit, gate, and next action.
 An exhausted retry count fails the gate. A failed message does not change the result.
+
+## behavior_check.conf
+
+`enabled = false` skips the required review of changed tests and stops new reviewer launches.
+`enabled = true` enables both operations.
+The check reads the setting on each call. `find` and `status` ignore the setting.
 
 ## context_usage.conf
 
@@ -169,27 +256,34 @@ The hook reads the file on each call through `scripts.lib.conf`.
 The hook uses `transcript.tail_bytes` for the first scan.
 If this value is unusable, the hook scans once with the 4 MiB retry limit.
 Tests select a temporary config folder with `CONF_DIR`.
-The hook still reads the transcript and writes its debug log.
+The hook still reads the transcript.
+It writes a debug log only when `CLAUDE_CONTEXT_HOOK_DEBUG=1`, in the session folder.
 Compaction runs by itself during work.
 
 ## context_deferral.conf
 
-The current hook still reads `kind: value` rows.
-`#` starts a comment.
 `window` sets the maximum region length in characters, after whitespace is collapsed.
-`action`, `marker`, `state`, `later`, and `exclude` hold case-insensitive regular expressions.
+The hook reads the positive whole number through `conf.read` at each stop.
+`context_deferral_patterns.txt` contains `kind: expression` rows.
+`#` starts a comment in the data file.
+The kinds are `action`, `marker`, `state`, `later`, and `exclude`.
+The regular expressions are case-insensitive.
 The hook joins the expressions of each kind with `|`.
 It blocks an `action` with a `marker`, or an `action` with both a `state` and a `later` phrase.
 Each region must fit the window and contain no `exclude` match.
-`window`, `action`, and `exclude` are required; absent `marker`, `state`, or `later` entries disable their rule.
-`stop-context-deferral.py` reads this file at each stop through the same `CONF_DIR` folder selection.
+`action` and `exclude` are required.
+A missing `marker`, `state`, or `later` entry disables its rule.
+Tests select the folder for both files with `CONF_DIR`.
 The hook removes code, paired quotations, and block quotes, including continuation lines, before it collapses whitespace.
 It blocks once with exit 2 and permits a stop with `stop_hook_active` set.
-A missing file, invalid entry, or hook error permits the stop without output.
+The hook uses a valid `window` recovered by the common reader.
+A repeated `window` row uses the first value, as in every `.conf` file.
+An unusable `window` permits the stop without output.
+A missing or invalid pattern file or a hook error permits the stop without output.
 
 ## lint.conf
 
-The current file still groups the lint switches under `[operations]`.
+The `# operations` group lists the lint switches.
 The switches are `cache`, `mend`, `style_review`, `clippy`, `doc`, and `fmt`.
 Each switch accepts `on` or `off`.
 The current reader uses `on` if the file or key is missing.
@@ -349,7 +443,7 @@ Linux-only packages, and Mac nextest exclusions. A repository needs a
 `linux_only.<repo>` key, even when its value is empty, before tests can run on
 the Mac. An empty `ci_repo` disables CI calls. `CONF_DIR` selects the fixture folder in tests.
 
-`abandoned_session_minutes` sets the minimum age for removing abandoned compiler sessions before builds on Mac and Linux targets.
+`abandoned_session_minutes` sets the minimum age for removing abandoned compiler sessions before builds on the Mac.
 
 The Mac floor sweep reads `sweep_floor_gib=150` from this file.
 The value must meet `free_floor_gib`. A missing or lower floor refuses the pass.
@@ -375,37 +469,34 @@ Cloud gates use `cloud_gate.conf` and `gate-deployment.json`; they do not depend
 `host=aws-build` names the Tailscale SSH host. `region` selects the AWS region.
 The controller reads the instance ID from `deployment.json`.
 `credentials_profile=build-scaler` names the user's AWS CLI profile. This file contains no credential.
-`kinds=test,check,doc,lint,example,build` permits tests, checks, docs, lint judgments, examples, and builds.
-A build or final uses AWS only when a flag pins the command.
 An empty `ci_repo` disables GitHub calls.
 
 `monthly_limit_usd` and `daily_limit_usd` are the user's spending limits. `aws_target.conf` holds each value on one line.
 The AWS Budget must read `monthly_limit_usd`. Code must never raise either limit.
-The spending reserve and maximum drain time come from `limit_reserve_usd` and `drain_max_minutes`.
-Each repository budget stays within the 32 GiB build budget.
+The maximum drain time comes from `drain_max_minutes`. No reserve sits below a limit: work runs until the count reaches the limit.
 The fixed and hourly costs are estimates from the design's queue replay.
 
 Cloud gates use `~/.claude/config/aws_target.conf` for the account money check, regardless of the checkout's `CONF_DIR`.
 The route passes this path to the installed worker through `--settings`.
 The worker uses this path for billing reads and ledger reservations.
 The ledger guard also accepts this explicit path.
-`AWS_TARGET_CONFIG` supplies an explicit account config path for fixtures.
+Tests set `HOME` to a private folder and place the account file at `.claude/config/aws_target.conf`.
 Tests can also pass their own file through `--settings` or the `GateWorker` constructor.
 Reports use the same account config path for money calculations.
 The older builder's SSH eligibility guard retains its target settings.
 
 The installed account file supplies these settings:
 
-- Limits: `daily_limit_usd`, `monthly_limit_usd`, `limit_reserve_usd`, `limit_action`, and `accounting_zone`.
+- Limits: `daily_limit_usd`, `monthly_limit_usd`, `limit_action`, and `accounting_zone`.
 - Estimates: `fallback_usd_per_hour`, `fixed_usd_per_month`, `retained_storage_usd_per_month`, `root_storage_usd_per_month`, and `ipv4_usd_per_month`.
 - Other estimates: `gp3_iops_usd_per_month`, `gp3_throughput_usd_per_month`, `instance_type`, `spot_max_usd_per_hour`, and `box_minimum_seconds`.
-- Evidence: `price_refresh_seconds`, `price_max_age_seconds`, `observation_max_age_seconds`, `cost_explorer_interval_seconds`, `cost_explorer_lookback_days`, `cost_explorer_watch_days`, and `cost_explorer_read_usd`.
+- Evidence: `price_refresh_seconds`, `price_max_age_seconds`, `observation_max_age_seconds`, `cost_explorer_interval_seconds`, `cost_explorer_lookback_days`, `cost_explorer_watch_days`, `cost_explorer_read_usd`, and `paid_calls.cost_explorer.daily_limit`.
 - Notices: `notification_recipient`, `notification_timeout_s`, and `notification_retry_s`.
 - AWS access and tags: `credentials_profile`, `region`, `cost_explorer_tag_key`, and `cost_explorer_tag_value`.
 
 The checkout retains its source, module selection, build settings, and settings from `cloud_gate.conf`.
 These include `instance_types`, `clone_url`, `lifetime_minutes`, `module_time_limit_s`, `spot_max_usd_per_hour`, and `attempt_allowance_usd`.
-They also include `log_push_s`, `result_poll_s`, `launch_reply_tries`, `api_timeout_s`, `termination_timeout_s`, and `credential_file`.
+They also include `log_push_s`, `result_poll_s`, `result_margin_s`, `launch_reply_tries`, `api_timeout_s`, `termination_timeout_s`, and `credential_file`.
 `spot_quota_request_vcpus=136` requests capacity through `deploy.py quota-request`.
 This covers four 32-vCPU gates and one 8-vCPU Hana box.
 The gate records its own bid and allowance in each reservation.
@@ -421,7 +512,7 @@ The installed account limits decide whether that reservation fits.
 
 The spending guard requires usable live spending settings through `ConfigRead.origin`.
 A missing or malformed live limit refuses spending, even when committed history supplies a usable value.
-`daily_limit_usd` and `monthly_limit_usd` include `limit_reserve_usd` when the guard compares costs.
+The guard compares the counted cost with `daily_limit_usd` and `monthly_limit_usd` directly. The count includes the fixed costs of the day and the reserve of the run that starts.
 Equality refuses deployment, starts and new admission. `limit_action=drain` rejects new work.
 `offload=off` disables ordinary builder accounting and controller AWS calls when no external activation record overrides it.
 Cloud gates still read account charges and enforce the spending caps.
@@ -441,9 +532,12 @@ The reader makes one scheduled query each day.
 AWS charges USD 0.01 for each page of the answer.
 The 45-day answer can take more than one page.
 The ledger records the actual fee for each read.
+`paid_calls.cost_explorer.daily_limit=24` caps the Cost Explorer reads in one UTC day, good or failed.
+A read past the cap is refused, and gate starts use the last good costs.
+The read that reaches the cap sends one notice to `cost_explorer_change_recipient`.
 `cost_explorer_change_recipient=bob` names the session that receives notices of changes to settled amounts.
 
-Both the controller and the gate worker use one Cost Explorer reader.
+Only the hourly account refresh reads Cost Explorer. A gate start and a trial use the saved bills and make no paid read.
 It requests daily `UnblendedCost` and `UsageQuantity` for the account, grouped by `USAGE_TYPE`, and reads every page.
 It excludes `Credit` and `Refund` records, so the amounts show usage before credits.
 It uses no tag filter and needs no tag activation or deployment change.
@@ -564,7 +658,7 @@ A corrupt or unreadable ledger refuses spending and remains unchanged.
 `notification_recipient` selects the showrunner through the existing message interface.
 `notification_timeout_s` bounds each delivery attempt.
 Each limit event stores a pending or delivered state.
-The guard sends pending events after releasing the ledger lock.
+The guard, a refused gate booking and a refused Hana start send pending events after releasing the ledger lock.
 Each pending event stores its retry deadline and delivery owner.
 `notification_retry_s=300` sets the minimum interval between delivery attempts.
 A separate delivery lock prevents concurrent sends.
@@ -592,12 +686,11 @@ A retained `.linux-run.json` marker includes boot identity. Recovery preserves n
 
 Commands read the SSH, retry, storage, hold and claim settings from this file.
 Block and claim settings use the same units as `mac_test.conf`.
-`build_budget_gib`, `target_budget_gib` and `free_floor_gib` use GiB.
-`target_budget_gib.<repo>` sets the storage budget for one repository.
+`free_floor_gib` uses GiB.
 
 Configured SSH targets use `~/.local/state/build-targets/<target>/` for claims, locks, blocks and retry records.
 The Mac retains `~/.local/state/mac-test/` and its existing fixture overrides.
-Checkout tests use a temporary `HOME` for other targets and `BUILD_TARGETS_CONFIG` for their settings paths.
+Checkout tests set a temporary `HOME` for other targets and put `build_targets.conf` under `CONF_DIR`.
 `mac_test.py <command> --target <name>` selects a configured SSH target.
 Explicit target status reads local records without probes or cleanup.
 
@@ -608,7 +701,6 @@ The origin name does not change legacy Mac mirror or claim paths.
 Origins with the same repository name take turns on the Mac.
 Each SSH target permits one claim per repository.
 Mac and mac-linux work share this limit.
-Linux runs use the first mirror and its `target` folder.
 Cleanup uses the saved mirror for each old numbered claim.
 Takeover retries require cleanup until the owner releases the claim.
 Another worktree of the same repository can take over a lost run.
@@ -619,6 +711,13 @@ The configured platform selects the mirror layout.
 `targets` lists active targets in routing order. The AWS target remains inactive before the user gate.
 Each SSH target names its platform and settings file.
 Natedev reads the SSH host from each active target's settings file before each record exchange.
+
+`notices.<machine>` controls the phone push when that machine does not answer.
+Set `notices.mac=off` to disable the Mac push.
+The allowed values are `on` and `off`.
+The default is `on`.
+`off` stops a new push only. A push that was already sent can repeat until its alert clears.
+The machine watch ignores keys for machines outside its target list.
 
 `unreachable_wait_seconds` is one value for every machine that the queue sends a run to.
 A run on a machine that does not answer for this many seconds ends as failed with the reason `unreachable`.
@@ -699,7 +798,10 @@ The scan runs in series if the setting is unusable.
 `slow_test_s` sets the minimum gate test time retained in the build log.
 `nextest_slow_test_s` sets the recording threshold for nextest rows.
 Failed tests, errors, and unexpected successes remain in the log at every duration.
-`top_runs` sets the number of recent gate runs used to rank each module by its median CPU time.
+`slowest.claude_commands.runs` limits the runs used to rank each gate module.
+`slowest.claude_commands.showrunner` names the staff showrunner whose checkout supplies the gate history.
+`slowest.claude_commands.aws_checkout` selects the checkout for `top --host aws`.
+`slowest.nextest.max_age_days` limits the age of runs in the rankings.
 `module_cost.max_output_replay_bytes` limits the bytes replayed from each module cost output stream.
 Callers read these settings through `scripts/lib/conf.py` at each use.
 `CONF_DIR` selects a fixture folder for tests.
@@ -798,51 +900,14 @@ List of crate names to exclude from `cargo fmt` checks. Used when running format
 
 MCP server definitions for reference when setting up Claude Code on a new machine. Copy these entries into `~/.claude.json` under the `mcpServers` key.
 
+## orphans.conf
+
+`corpus.max_file_bytes` sets the largest file that `/orphans` reads for references.
+The command reads this setting at the start of each scan.
+
 ## orphans_expected.json
 
 Files that the `/orphans` command should ignore when checking for unreferenced scripts and configs. Lists scripts and config files that are intentionally not referenced by any command.
-
-## Linux development shells
-
-Linux SSH targets use the admission repository name for `devshell.<repo>`, `skip.<repo>`, and `target_budget_gib.<repo>`.
-The source directory name still selects the legacy Mac mirror and claim.
-`kinds=test,check,doc,lint,example,build` permits tests, checks, docs, lint judgments, examples, and builds on Linux targets.
-
-`devshell` selects the default shell. `devshell.hana=ci` selects Hana's CI shell.
-`shell_cache` gives the cache path relative to the remote home.
-`shell_timeout_s` bounds shell evaluation.
-The Linux probe first checks SSH within `probe_timeout_s`.
-Its shell probe then permits `shell_timeout_s` plus `probe_timeout_s` for evaluation and the probe reply.
-The SSH connection still uses `connect_timeout_s`.
-This adds one short SSH call per Linux probe.
-The runner hashes `flake.nix`, `flake.lock`, `nix/` paths, file contents, and the selector.
-It evaluates only this small copy. It publishes exports after successful evaluation.
-An unchanged shell key reuses exports while their referenced Nix store paths exist.
-Missing store paths force a new evaluation. Each claimed slot retains its own warm build folder.
-
-`parity.rustc`, `parity.nextest`, `parity.mend`, and `parity.scripts_commit` can pin the public tool versions and script commit.
-An empty pin uses the sender's version. A mismatch prevents execution.
-`aws_target.conf` sets `version_pin_file=nixos hosts/aws-build.nix`.
-A version refusal names each mismatched tool, both versions, and this file.
-The verify output and the step attempt record keep this reason.
-The sender transfers every tracked file under `scripts/` and `config/` before the probe.
-It checks their contents and commit before and after transfer. A dirty script set prevents execution.
-Source transfers include untracked files and omit ignored paths, Git metadata, and the target folder.
-Directory transfers delete removed source files from warm mirrors.
-The probe checks disk capacity, the script commit, and tool versions inside the selected shell.
-The runner checks tool versions again before execution. A mismatch permits local fallback without a test result.
-The local trust rules must permit shell evaluation before the sender claims Linux capacity.
-`build_budget_gib` bounds the repository build folder budgets on disk.
-After each step, the runner uses the existing lint budget sweep on the selected build folder.
-The sweep removes the least recently used output and keeps the remaining output warm.
-Only a disk floor violation removes the whole folder.
-The runner adds no size scan beside the sweep. Explicit build folders must remain inside the claimed slot.
-The `.linux-run.json` marker identifies the runner and its process group before shell evaluation starts.
-Cleanup checks the runner's process start time and the token inherited by its children.
-Cleanup ignores zombies and retains ownership when it cannot inspect a live process.
-Remaining children report `mac_cleanup=unconfirmed`. The sender confirms their termination before it releases the claim.
-Disk cleanup failures retain the separate `mac_cleanup=1` result.
-`leftover_timeout_s` bounds cleanup confirmation. Failed confirmation retains the claim.
 
 ## dev_shell.conf
 

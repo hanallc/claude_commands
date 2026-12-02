@@ -58,6 +58,11 @@ The kept board answer and baselines stay unchanged.
 The repair log and board post name the released reservation and its board status.
 The reset writes the new state only after the log append and board post succeed.
 If either fails, the record stays unchanged and repair prints no `claim` command.
+`repair --to <reservation>` replaces the record with that active reservation of the same coordination run.
+Its scopes must cover the phase's files list.
+When `--repo` names the reservation's worktree and not the phase worktree, the phase moves to that worktree.
+That worktree must be a model worktree of the unit, and the phase baseline must be a commit in it.
+The worktree change is written just before the record.
 Repair prints the phase's `claim` command and returns 0 when the board post succeeds.
 Run that command with `--repo` set to a model worktree.
 Each checkout, including the unit's home, must have a completed worktree record.
@@ -141,7 +146,9 @@ Do not dispatch until this contract reaches one of its four persisted states.
    `apply_patch` runs `scripts/hooks/pre-tool-use-berth.py`, which gives each
    path to its open phase (the only one, else the one whose `files` list covers
    it, refusing a path no single list owns), checks as that phase's own berth
-   session, `<this session's id>.phase-<phase>`, and replaces that phase's
+   session, `<this session's id>.phase-<phase>` (each command adds the
+   suffix, so a session id that already holds `.phase-` is refused: never
+   export one), and replaces that phase's
    `EnrolledAwaitingFirstTouch` with `Active` from the returned facts. A path a
    sibling phase already holds is allowed and records nothing: the engine
    answers `left_unmapped` with the sibling's reservation. A Claude edit's hook

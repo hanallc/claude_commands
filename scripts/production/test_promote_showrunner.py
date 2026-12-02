@@ -26,6 +26,7 @@ from unittest import mock
 from scripts.production import add_showrunner
 from scripts.production import production_doc, promote_showrunner
 from scripts.production import showrunners, worker
+from scripts.lint.memory_test_support import write_config_fixture
 from scripts.agents import stop_resume
 from scripts.production import showrunner_tree
 from scripts.production import unit_effort
@@ -63,11 +64,9 @@ def setUpModule() -> None:
     unittest.enterModuleContext(mock.patch.dict(os.environ, {"USER_ZONE": "America/Los_Angeles"}))
 
 
-def doc_text(checkout: Path) -> str:
+def doc_text() -> str:
     return ("# Production\n\n"
-            + "- **Merge branch:** main\n"
-            + f"- **Showrunner checkout:** {checkout}\n"
-            + "- **Log:** log.md\n")
+            + "- **Merge branch:** main\n")
 
 
 def repo(path: Path) -> Path:
@@ -256,14 +255,16 @@ class PromoteShowrunnerTests(unittest.TestCase):
         self.staff = StaffTestCase()
         self.staff.setUp()
         self.addCleanup(self.staff.doCleanups)
+        configuration = Path(os.environ["CONF_DIR"])
+        _ = write_config_fixture(configuration / "showrunners.conf", "faults_to=fixture\nalways=\n")
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
             **fixture_git_environment(self.root), "GIT_CONFIG_SYSTEM": os.devnull,
+            "CONF_DIR": str(configuration),
         }, clear=True)))
         for name, path in {
             "NOTIFIER_STATE_DIR": self.root / "notifier",
             "SHOWRUNNER_STATE_DIR": self.root / "showrunner-state",
-            "CONFIG": self.root / "showrunners.json",
         }.items():
             _ = self.enterContext(mock.patch.object(showrunners, name, path))
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
@@ -274,7 +275,7 @@ class PromoteShowrunnerTests(unittest.TestCase):
         _ = self.staff.production("parent")
         parent = repo(self.root / "parent")
         self.parent_doc = parent / "parent-production.md"
-        _ = self.parent_doc.write_text(doc_text(parent))
+        _ = self.parent_doc.write_text(doc_text())
         _ = (parent / "log.md").write_text("log\n")
         commit_all(parent)
         self.worktree = repo(self.root / "demo")
@@ -461,10 +462,10 @@ class PromoteShowrunnerTests(unittest.TestCase):
             before = self.staff.staff_file.read_bytes()
 
             def interrupted(identity: staff.StaffId, *, name: str, parent: staff.StaffId,
-                            doc: staff.LiveDoc) -> staff.StaffRow:
+                            doc: staff.LiveDoc, showrunner_log: staff.ShowrunnerLog) -> staff.StaffRow:
                 self.assertEqual(identity, unit.id)
                 if after:
-                    _ = original(identity, name=name, parent=parent, doc=doc)
+                    _ = original(identity, name=name, parent=parent, doc=doc, showrunner_log=showrunner_log)
                 raise RuntimeError("stopped at native promotion")
 
             with mock.patch.object(staff, "promote_unit", side_effect=interrupted):
@@ -663,10 +664,12 @@ class PromoteShowrunnerTests(unittest.TestCase):
                 self.assert_nothing_stopped()
 
     def write_child_doc(self, path: Path) -> None:
-        write_text_atomic(path, doc_text(self.child_integration).replace("**Merge branch:** main", "**Merge branch:** child")
-                          + f"- **Repository:** {self.worktree}\n- **{MERGE_CHECKOUT_FIELD}:** {self.worktree}\n")
+        write_text_atomic(path, doc_text().replace("- **Merge branch:** main\n", "")
+                          + f"- **{MERGE_CHECKOUT_FIELD}:** {self.child_integration}\n")
         with (self.worktree / ".git/info/exclude").open("a", encoding="utf-8") as excluded:
-            _ = excluded.write(f"\n/{path.relative_to(self.worktree).as_posix()}\n/log.md\n")
+            relative = path.relative_to(self.worktree)
+            for name in (relative, relative.with_name("child-log.md"), relative.with_name("demo-log.md")):
+                _ = excluded.write(f"\n/{name.as_posix()}\n")
 
     def test_a_tracked_child_live_doc_is_refused(self) -> None:
         _ = subprocess.run(["git", "-C", str(self.worktree), "add", "-f", str(self.child_doc)],
@@ -693,12 +696,12 @@ class PromoteShowrunnerTests(unittest.TestCase):
         self.write_child_doc(first)
         for ignored in (".git/ignored.md", "target/ignored.md", "docs/incomplete-production.md"):
             write_text_atomic(self.worktree / ignored,
-                "- **Showrunner checkout:** invalid\n" if "incomplete" in ignored else doc_text(self.worktree))
+                "# Incomplete production\n" if "incomplete" in ignored else doc_text())
         second = self.worktree / "other.md"
         for count in (1, 2):
             with self.subTest(documents=count):
                 if count == 2:
-                    write_text_atomic(second, doc_text(self.worktree))
+                    write_text_atomic(second, doc_text())
                 commit_all(self.worktree)
                 with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors:
                     code = promote_showrunner.main(["demo", "--model", "opus", "--effort", "high", "--check"])
@@ -725,7 +728,7 @@ class PromoteShowrunnerTests(unittest.TestCase):
         _ = unit_config.write(self.worktree, config)
         for another_document in (False, True):
             if another_document:
-                write_text_atomic(self.worktree / "other-production.md", doc_text(self.worktree))
+                write_text_atomic(self.worktree / "other-production.md", doc_text())
                 commit_all(self.worktree)
             with (self.subTest(another_document=another_document),
                   redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors):

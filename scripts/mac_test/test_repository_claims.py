@@ -9,7 +9,6 @@ import io
 import json
 import os
 from pathlib import Path, PurePosixPath
-import shlex
 import shutil
 import subprocess
 import sys
@@ -33,7 +32,7 @@ from unittest import mock
 SCRIPTS = Path(__file__).resolve().parents[1]
 
 from scripts.mac_test import eligibility, claim_state, mac_test, offload
-from scripts.mac_test.offload_test_support import split_mac_run_command
+from scripts.mac_test.offload_test_support import hold_fixture_offload_folder, split_mac_run_command
 from scripts.build_hold import owning_session as session_owner
 from scripts.build_targets import targets
 from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE, config_environment, write_config_fixture
@@ -158,8 +157,9 @@ class RepositoryClaimTests(unittest.TestCase):
             **config_environment(self.root),
             **private,
             "CONF_DIR": str(self.root),
-            "HOME": str(self.root), "BUILD_TARGETS_CONFIG": str(registry),
+            "HOME": str(self.root),
             "MAC_TEST_STATE_DIR": str(self.root / "mac-state"),
+            "BUILD_TARGETS_STATE_DIR": str(self.root / ".local/state/build-targets"),
             "BUILDLOG_DIR": str(self.root / "buildlog"),
             "BUILD_HOLD_DIR": str(self.root / "holders"),
             "NOTIFIER_SESSIONS_DIR": str(self.root / "sessions"),
@@ -464,16 +464,6 @@ class RepositoryClaimTests(unittest.TestCase):
             self.assertEqual(len(path.parts), 6)
             self.assertEqual(path.name, f"linux-s{slot}")
             self.assertNotIn("..", path.parts)
-        self.assertEqual(offload.remote_mirror(first_id), ".local/state/mac-test/test-mirror/project")
-        config = eligibility.read_config(self.root / "linux.conf")
-        request = offload.OffloadRequest(first, "project", "call", offload.NO_RESULT_FILE, (), owner="verify", target="linux", slot=2, holder_session="fixture-session")
-
-        command = offload.remote_test_command(config, request, first_id)
-
-        self.assertIn(mirrors[1], command)
-        words = shlex.split(command)
-        self.assertEqual(words[words.index("--mirror") + 1], mirrors[1])
-        self.assertNotIn(mirrors[0], words)
 
     def test_invalid_legacy_numbers_never_confirm_a_claim(self) -> None:
         for output in ("claimed\nslot: 0\n", "claimed\nslot: -1\n", "claimed\nslot: x\n",
@@ -491,7 +481,9 @@ class RepositoryClaimTests(unittest.TestCase):
             self.fail("The repository must have a known identity")
         self.assertEqual(identity.name, ".claude")
         self.assertEqual(identity.key, "https://github.com/nate/claude_commands")
-        self.assertEqual(offload.remote_mirror(identity), ".local/state/mac-test/test-mirror/.claude")
+        saved = claim_state.mac_repository_identity(str(root))
+        assert isinstance(saved, claim_state.MacMirrorIdentity)
+        self.assertEqual(saved.mirror_name, ".claude")
         paths = mac_test.state_paths("mac")
         path = paths.claims / ".claude.json"
         path.parent.mkdir(parents=True)
@@ -531,7 +523,8 @@ class RepositoryClaimTests(unittest.TestCase):
         identity = eligibility.repository_identity(root)
         if not isinstance(identity, eligibility.KnownRepository):
             self.fail("The repository must have a known identity")
-        self.assertEqual(offload.remote_mirror(identity, "darwin"), ".local/state/mac-test/test-mirror/project")
+        with self.assertRaisesRegex(ValueError, "needs a fixed folder holder"):
+            _ = offload.remote_mirror(identity, "darwin")
         self.assertEqual(self.claim("darwin", root, 101)[0], 0)
         self.assertEqual(self.claim("darwin", root, 102)[0], 11)
         saved = claim_state.mac_repository_identity(str(root))
@@ -560,6 +553,7 @@ class RepositoryClaimTests(unittest.TestCase):
             self.assertEqual(len(state.jobs), 2)
 
     def test_mac_skip_keeps_legacy_filters_when_linux_filter_support_expands(self) -> None:
+        hold_fixture_offload_folder(self, self.root / "build/hana/mac")
         identity = eligibility.KnownRepository("hana", "https://github.com/nate/hana")
         settings = self.root / "mac.conf"
         _ = write_config_fixture(settings, settings.read_text() + "mac_skip.hana=test(gpu)\n",

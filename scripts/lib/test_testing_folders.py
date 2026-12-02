@@ -6,6 +6,7 @@ from collections.abc import Callable
 import json
 import os
 from pathlib import Path
+import pwd
 import selectors
 import signal
 import subprocess
@@ -15,7 +16,7 @@ import unittest
 from typing import cast, override
 from unittest import mock
 
-from scripts.lib import build_folders, session_folder, testing_folders, unit_runs
+from scripts.lib import build_folders, session_folder, showrunner_state, testing_folders, unit_runs
 from scripts.lib.checkout_test_support import (STANDALONE_TEST_STARTUP, copy_test_runner,
                                               direct_test_fixture_environment, run_gate_test_fixture,
                                               without_user_test_manager)
@@ -39,7 +40,6 @@ class Fixture(unittest.TestCase):
     def test_folder(self):
         print('TMPDIR=' + os.environ['TMPDIR'], flush=True)
         self.assertNotIn('GATE_PARENT_PID', os.environ)
-        self.assertNotIn('MERGE_GATE_PARENT_PID', os.environ)
         for name in ('CONF_READ_LOG', 'SCRATCH_ROOT', 'ASTRA_REVIEW_DIR'):
             self.assertEqual(Path(os.environ[name]).parent.parent, Path(os.environ['TMPDIR']))
 """
@@ -210,7 +210,8 @@ class Bytecode(unittest.TestCase):
             with self.subTest(number=number):
                 stopped, folder, child, pid = self.start()
                 self.assertTrue(live_child.is_dir())
-                os.kill(pid, number)
+                self.assertEqual(pid, stopped.pid)
+                stopped.send_signal(number)
                 _ = stopped.communicate(timeout=TEST_HANG_GUARD_SECS)
                 self.assertEqual(stopped.returncode, -number)
                 self.assertTrue(child.is_dir())
@@ -296,6 +297,21 @@ class Child(unittest.TestCase):
                     self.assertEqual(os.environ["SESSION_TEMP_ROOT"], str(path / "session"))
                     self.assertFalse((path / "session").exists())
                 self.assertEqual(os.environ.get("SESSION_TEMP_ROOT"), caller or None)
+
+    def test_a_run_has_an_absent_showrunner_state_root_and_restores_the_callers(self) -> None:
+        for caller in ("", str(self.root / "caller-state")):
+            with self.subTest(caller=caller), mock.patch.dict(os.environ, self.environment()):
+                _ = os.environ.pop(showrunner_state.STATE_ROOT_ENV, None)
+                if caller:
+                    os.environ[showrunner_state.STATE_ROOT_ENV] = caller
+                with testing_folders.test_run_folder() as path:
+                    self.assertEqual(showrunner_state.state_root(), path / "showrunner-state")
+                    self.assertFalse((path / "showrunner-state").exists())
+                self.assertEqual(os.environ.get(showrunner_state.STATE_ROOT_ENV), caller or None)
+
+    def test_this_test_process_cannot_see_the_live_showrunner_state_root(self) -> None:
+        live = Path(pwd.getpwuid(os.getuid()).pw_dir) / ".local/state/showrunner"
+        self.assertNotEqual(showrunner_state.state_root().absolute(), live)
 
     def test_the_context_resets_tempfile_and_restores_the_callers_environment(self) -> None:
         with mock.patch.dict(os.environ, self.environment()), mock.patch.object(tempfile, "tempdir", str(self.root)):

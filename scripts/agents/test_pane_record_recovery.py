@@ -141,8 +141,11 @@ class FakeClient(herdr.Herdr):
 
     @override
     def start_agent(self, name: str, pane: str, kind: str, agent_arguments: list[str],
-                    opening: herdr.OpeningPrompt | herdr.NoOpeningPrompt, timeout_ms: int) -> herdr.PromptSubmissionNotRequired:
-        _ = (kind, opening, timeout_ms)
+                    opening: herdr.OpeningPrompt | herdr.NoOpeningPrompt, timeout_ms: int, *,
+                    publication: herdr.LaunchPublicationTiming = herdr.LaunchPublicationTiming.ON_START,
+                    claude_pane: herdr.ClaudePaneLaunch | herdr.ClaudePaneData = herdr.ClaudePaneData.LOOK_UP_MEMBER,
+                    ) -> herdr.PromptSubmissionNotRequired:
+        _ = (kind, opening, timeout_ms, publication, claude_pane)
         if not any(row["pane_id"] == pane for row in self.rows):
             self.rows.append({"pane_id": pane, "label": name, "workspace_id": "w1",
                               "terminal_id": pane + "-terminal"})
@@ -164,8 +167,8 @@ class FakeClient(herdr.Herdr):
         return herdr.PromptSubmissionNotRequired()
 
     @override
-    def run_in_pane(self, pane: str, command: list[str], *, terminal: str = "") -> None:
-        _ = pane, command, terminal
+    def run_in_pane(self, pane: str, command: list[str], *, terminal: str = "", exit_marker: str = "") -> None:
+        _ = pane, command, terminal, exit_marker
 
     @override
     def native_session(self, pane: str, kind: str, timeout: float, *,
@@ -236,7 +239,7 @@ class PaneRecordRecoveryTests(unittest.TestCase):
         write_machine_config(configuration)
         _ = write_config_fixture(configuration / "staff.conf", "producer_workspace=producers\n")
         registry = write_registry(configuration / "models.conf", {"producers": {"alpha": "claude:opus:max"}})
-        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry)})))
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"CONF_DIR": str(registry.parent)})))
         for pid in (123, 4242):
             self.native_processes[pid] = herdr.NativeAgentProcess(herdr.EnvironmentThread(self.row.current_session),
                 "fixture-generation", {"HERDR_SESSION": "agents", "HERDR_PANE_ID": "w1:p2",
@@ -390,9 +393,9 @@ class PaneMoveRecoveryTests(FolderMoveFixture):
         configuration.mkdir()
         for source in (Path(__file__).resolve().parents[2] / "config").glob("*.conf"):
             _ = write_config_fixture(configuration / source.name)
-        registry = write_registry(configuration / "models.conf")
+        _ = write_registry(configuration / "models.conf")
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
-            "CONF_DIR": str(configuration), "MODELS_CONFIG_FILE": str(registry), "MODELS_CONFIG_PUBLISH": "0",
+            "CONF_DIR": str(configuration), "MODELS_CONFIG_PUBLISH": "0",
         })))
         _ = self.enterContext(mock.patch.object(herdr.Herdr, "remember_row_tab"))
 

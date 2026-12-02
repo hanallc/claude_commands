@@ -5,6 +5,7 @@ from collections.abc import Generator, Iterable
 from contextlib import contextmanager
 from pathlib import Path
 import os
+import pwd
 import re
 import subprocess
 import tempfile
@@ -71,6 +72,14 @@ def distinct_files(paths: Iterable[Path]) -> list[Path]:
     return sorted({path.resolve() for path in paths})
 
 
+def in_account_projects(source: Path) -> bool:
+    """Whether a resolved transcript is in a project folder of a Claude account in the password-file home."""
+    projects = source.parent.parent
+    account = projects.parent
+    home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
+    return projects.name == "projects" and account.name.startswith(".claude") and account.parent == home
+
+
 def transcript_source(path: Path) -> Path:
     if path.suffix != ".zst" and not path.exists():
         compressed = path.with_suffix(path.suffix + ".zst")
@@ -110,6 +119,19 @@ def compressed_transcript_lines(path: Path) -> Generator[bytes]:
             yield from decoder.stdout
         if status := decoder.wait():
             raise subprocess.CalledProcessError(status, command)
+
+
+def transcript_lines(path: Path) -> Generator[bytes]:
+    """Yield plain or compressed transcript lines without writing a file."""
+    source = transcript_source(path)
+    if source.suffix == ".zst":
+        try:
+            yield from compressed_transcript_lines(source)
+        except subprocess.CalledProcessError as error:
+            raise OSError(f"Cannot decompress transcript {source}: {error}") from error
+        return
+    with source.open("rb") as stream:
+        yield from stream
 
 
 def compress_transcript(path: Path, output: BinaryIO) -> int:

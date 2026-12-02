@@ -144,8 +144,8 @@ class StatusBoardTests(unittest.TestCase):
                          {"aLpha": "success", "beta": "error", "Charlie": "success", "Delta": "success", "Echo": "error",
                           "Foxtrot": "success", "Gamma": "success"})
         self.assertEqual({label: line["cells"]["left"][0]["tone"] for label, line in rows.items() if line["cells"]["left"]},
-                         {"aLpha": "default", "beta": "warning", "Charlie": "error", "Delta": "default", "Echo": "default",
-                          "Foxtrot": "default", "Gamma": "default"})
+                         {"aLpha": "success", "beta": "warning", "Charlie": "error", "Delta": "success", "Echo": "default",
+                          "Foxtrot": "success", "Gamma": "success"})
         self.assertEqual(rows["total"]["cells"]["label"], [accounts.BoardSpan(text="total", tone="default", kind="bold")])
 
     def test_quota_boundaries_color_the_left_cell_and_keep_the_dot(self) -> None:
@@ -153,7 +153,7 @@ class StatusBoardTests(unittest.TestCase):
         board = accounts.status_board(accounts.StatusReading(rows, (), (), ZONE, NOW))
         cells = [line["cells"] for line in board["rows"][:-1]]
         self.assertEqual([(text(cell["left"]), cell["left"][0]["tone"]) for cell in cells],
-                         [("9%", "error"), ("10%", "warning"), ("24%", "warning"), ("25%", "default")])
+                         [("9%", "error"), ("10%", "warning"), ("24%", "warning"), ("25%", "success")])
         self.assertEqual({cell["dot"][0]["tone"] for cell in cells}, {"success"})
 
     def test_reset_text_is_the_clock_the_weekday_or_the_date_in_the_zone(self) -> None:
@@ -282,7 +282,7 @@ class StatusBoardTests(unittest.TestCase):
 
     def test_model_aliases_use_the_catalog_and_missing_evidence_stays_unknown(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        registry = root / "models.conf"
+        registry = Path(os.environ["CONF_DIR"]) / "models.conf"
         _ = registry.write_text("[claude.families]\nopus=opus\n[codex.families]\nastra=gpt-6.2-astra\n")
         catalog = root / "cache/model-catalog"
         catalog.mkdir(parents=True)
@@ -299,7 +299,6 @@ class StatusBoardTests(unittest.TestCase):
             ("codex", "short-unknown", "high", accounts.SessionModelUnknown()),
         ):
             with (self.subTest(family=family, model=model, effort=effort),
-                  patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry)}),
                   patch.object(accounts, "_model_process_options", return_value=accounts.SessionModelOptions(model, effort))):
                 thread = UUID(int=(int(NOW.timestamp() * 1000) << 80) | (7 << 76) | (2 << 62))
                 result = (read.claude(root, "fixture", pid=1) if family == "claude"

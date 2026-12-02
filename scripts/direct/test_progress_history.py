@@ -11,6 +11,7 @@ from scripts.lib.stop_injection_test_support import InjectedStop, stop_once
 
 from scripts.lib.test_models_registry import write_registry
 from scripts.lib import atomic_file, conf_reads, git_files, models_registry
+from scripts.lib.conf_fixture import write_session_retries_fixture
 from scripts.lib import unit_runs
 from scripts.usage.agents_log import Assignment
 
@@ -53,6 +54,7 @@ from scripts.lib.git_test_support import commit_repository, fixture_git_environm
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.shell_test_support import shell_functions
 from scripts.lib.py_floor_test_support import seed_interpreter_cache
+from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production.cli_fixture import invoke_cli
 
 
@@ -65,6 +67,14 @@ BOARD = Path(__file__).with_name("board.sh")
 # points apart drew four ETAs hours apart.
 SWING_REPORTS: tuple[tuple[int, int], ...] = ((86, 15), (82, 20), (78, 40), (84, 55))
 SUMMARY_HEADER = ["Scope", "%", "Elapsed", "ETA", "Unchanged", "ETA low", "ETA high"]
+DIRECT_DISPLAY_SETTINGS = "plan_history.max_rate_factor=2.0\nboard.max_note_chars=72\n"
+
+
+def setUpModule() -> None:
+    """Remove the runner's own session: a dispatch would read its live transcript for the director model."""
+    unittest.enterModuleContext(patch.dict(os.environ))
+    for key in ("CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID"):
+        _ = os.environ.pop(key, None)
 
 
 def recorder_parser() -> argparse.ArgumentParser:
@@ -123,6 +133,7 @@ class ProgressHistoryTests(unittest.TestCase):
         # renders from the machine's own direct.conf and local offset, and the
         # expected header would differ per machine.
         self.config_file = self.root / "direct.conf"
+        write_session_retries_fixture(self.config_file.parent)
         self.write_interval(180)
         # The temporary home's registry path. Named so the digest hashes a file
         # the test controls rather than the machine's own models.conf, which
@@ -130,7 +141,7 @@ class ProgressHistoryTests(unittest.TestCase):
         # writes to this same path: one file, so arm-review resolves the agent
         # the test wrote instead of reading an empty one beside it.
         self.team_slot = ""
-        self.models_config_file = self.root / ".claude" / "config" / "models.conf"
+        self.models_config_file = self.root / "models.conf"
         _ = write_registry(self.models_config_file)
         run_process = cast(Callable[..., subprocess.CompletedProcess[str]], subprocess.run)
 
@@ -204,19 +215,20 @@ class ProgressHistoryTests(unittest.TestCase):
         _ = script.write_text(f"#!{sys.executable}\nfrom pathlib import Path\nPath({str(log)!r}).touch()\n")
         script.chmod(0o755)
         reads = self.root / "config-reads"
+        registry = settings / "models.conf"
         original = self.models_config_file.read_text()
-        configuration = models_registry.LaunchModelConfiguration(self.models_config_file, original, ())
+        configuration = models_registry.LaunchModelConfiguration(registry, original, ())
         for inherited in (False, True):
             _ = reads.write_text("")
             with self.subTest(inherited=inherited), patch.object(pass_recorder, "inherited_registry_text", wraps=pass_recorder.inherited_registry_text) as launches, patch.object(models_registry, "__file__", str(script.parent.parent / "lib/models_registry.py")), patch.dict(os.environ, {
-                "HOME": str(self.root), "CONF_DIR": str(settings), "MODELS_CONFIG_FILE": str(self.models_config_file),
+                "HOME": str(self.root), "CONF_DIR": str(settings),
                 "MODELS_CONFIG_TIER_ONLY": "0", "CODEX_CATALOG_SYNC_STATE_FILE": str(self.root / "missing-sync-state"),
                 "MODELS_LAUNCH_CONFIGURATION": configuration.environment({})["MODELS_LAUNCH_CONFIGURATION"] if inherited else "",
             }):
                 # The two subtests call the digest in one process with a changed environment and file,
                 # as verify_helper.py does in two calls.
-                _ = self.models_config_file.write_text(original + "# later edit\n")
-                text = original if inherited else self.models_config_file.read_text()
+                _ = registry.write_text(original + "# later edit\n")
+                text = original if inherited else registry.read_text()
                 with conf_reads.record_reads(reads):
                     self.assertEqual(pass_recorder.config_digest(),
                                      hashlib.sha256(text.encode() + b"fixture=1\n").hexdigest()[:12])
@@ -337,9 +349,10 @@ class ProgressHistoryTests(unittest.TestCase):
             history.unlink()
 
     def write_interval(self, seconds: object) -> None:
-        _ = self.config_file.write_text(
-            f"unit_progress_interval_seconds={seconds}\nrouting_from_round=4\nastra_after_failed_fixes=2\n",
-            encoding="utf-8",
+        _ = write_config_fixture(
+            self.config_file,
+            f"unit_progress_interval_seconds={seconds}\nrouting_from_round=4\nastra_after_failed_fixes=2\n"
+            + DIRECT_DISPLAY_SETTINGS,
         )
 
     def test_cold_recorder_calls_use_each_home_and_restore_the_callers_configuration(self) -> None:
@@ -350,12 +363,10 @@ from pathlib import Path
 from unittest.mock import patch
 from scripts.direct.recorder_fixture import invoke_recorder
 from scripts.direct import progress_history
-from scripts.direct import pass_record as pass_recorder
 from scripts.lib import conf
 
 root, working = map(Path, sys.argv[1:])
 caller = (os.environ.copy(), Path.cwd(), sys.argv.copy(), sys.path.copy(),
-          pass_recorder.DEFAULT_MODELS_CONFIG_PATH,
           conf.path('user_zone'), {sig: signal.getsignal(sig) for sig in
                           (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT)})
 plan = working / 'cold-plan.md'
@@ -371,7 +382,7 @@ for number in (1, 2):
     environment = {**os.environ, 'HOME': str(home), 'USER_ZONE': 'UTC',
                    'UNIT_SYNC_WRITES': '0', 'UNIT_PASS_OWNER': 'launcher',
                    'UNIT_NOW_EPOCH': '1000'}
-    for key in ('CONF_DIR', 'MODELS_CONFIG_FILE', 'UNIT_HISTORY_DIR',
+    for key in ('CONF_DIR', 'UNIT_HISTORY_DIR',
                 'CODEX_THREAD_ID', 'CLAUDE_CODE_SESSION_ID'):
         environment.pop(key, None)
     session = home / 'session'
@@ -394,8 +405,7 @@ for number in (1, 2):
     started, = [event for event in events if event['event_type'] == 'pass_started']
     assert started['config_digest'] == hashlib.sha256(registry.read_bytes() + settings.read_bytes()).hexdigest()[:12]
     restored = (os.environ.copy(), Path.cwd(), sys.argv.copy(), sys.path.copy(),
-                pass_recorder.DEFAULT_MODELS_CONFIG_PATH,
-                conf.path('user_zone'), {sig: signal.getsignal(sig) for sig in caller[-1]})
+                      conf.path('user_zone'), {sig: signal.getsignal(sig) for sig in caller[-1]})
     assert restored == caller, (restored, caller)
 print('two homes isolated; recorder lock retained; caller restored')
 '''
@@ -453,7 +463,6 @@ print('two homes isolated; recorder lock retained; caller restored')
         environment = os.environ.copy()
         environment["UNIT_HISTORY_DIR"] = str(self.history_dir)
         environment["CONF_DIR"] = str(Path(self.config_file).parent)
-        environment["MODELS_CONFIG_FILE"] = str(self.models_config_file)
         environment["TZ"] = zone
         environment["USER_ZONE"] = zone
         environment["UNIT_NOW_EPOCH"] = str(at)
@@ -482,7 +491,6 @@ print('two homes isolated; recorder lock retained; caller restored')
         environment = os.environ.copy()
         environment["UNIT_HISTORY_DIR"] = str(self.history_dir)
         environment["CONF_DIR"] = str(Path(self.config_file).parent)
-        environment["MODELS_CONFIG_FILE"] = str(self.models_config_file)
         environment["TZ"] = zone
         environment["USER_ZONE"] = zone
         environment["UNIT_NOW_EPOCH"] = str(at)
@@ -510,7 +518,6 @@ print('two homes isolated; recorder lock retained; caller restored')
         environment = os.environ.copy()
         environment["UNIT_HISTORY_DIR"] = str(self.history_dir)
         environment["CONF_DIR"] = str(Path(self.config_file).parent)
-        environment["MODELS_CONFIG_FILE"] = str(self.models_config_file)
         environment["UNIT_NOW_EPOCH"] = str(at)
         environment["UNIT_PASS_OWNER"] = "launcher"
         environment["TZ"] = "UTC"
@@ -3105,7 +3112,7 @@ print('two homes isolated; recorder lock retained; caller restored')
         commit = self.fixture_commit("external interleave")
         _ = self.run_command("checkpoint", "--session-dir", str(session), "--phase", "6", "--commit", commit, at=1015)
         environment = {**os.environ, "UNIT_HISTORY_DIR": str(self.history_dir), "UNIT_NOW_EPOCH": "1030",
-                       "CONF_DIR": str(Path(self.config_file).parent), "MODELS_CONFIG_FILE": str(self.models_config_file)}
+                       "CONF_DIR": str(Path(self.config_file).parent)}
         self.isolate_recorder_roots(environment)
         self.isolate_identity(environment)
         finish_program = '''import sys
@@ -4056,7 +4063,6 @@ with patch.object(fcntl, "flock", admission):
         environment = os.environ.copy()
         environment["UNIT_HISTORY_DIR"] = str(self.history_dir)
         environment["CONF_DIR"] = str(Path(self.config_file).parent)
-        environment["MODELS_CONFIG_FILE"] = str(self.models_config_file)
         environment["TZ"] = "UTC"
         environment["USER_ZONE"] = "UTC"
         environment["UNIT_NOW_EPOCH"] = str(at)
@@ -4216,6 +4222,12 @@ with patch.object(fcntl, "flock", admission):
     def test_finish_pass_outside_a_launcher_only_cancels_an_orphan(self) -> None:
         session_dir = self.start_run("orphan", 20_000)
         self.start_phase_and_pass(session_dir, 20_010)
+        slot, passed = next(iter(self.pass_slots(session_dir).items()))
+        status = session_dir / f"{slot}_status"
+        atomic_file.write_text_atomic(status, "running\n")
+        instance = str(passed["instance_id"])
+        progress_history.save_dispatch_delivery(session_dir, instance, pass_recorder.DispatchDelivery("", instance, "",
+            actions=pass_recorder.CompletionActions(status_file=str(status))))
         unowned = self.run_unowned_command(
             "finish-pass", "--session-dir", str(session_dir), "--status", "completed", at=20_030
         )
@@ -4232,6 +4244,7 @@ with patch.object(fcntl, "flock", admission):
         )
         self.assertNotEqual(wrong_status.returncode, 0)
         self.assertIn("--status canceled", wrong_status.stderr)
+        self.assertEqual(status.read_text(), "running\n")
         canceled = self.run_unowned_command(
             "finish-pass",
             "--session-dir",
@@ -4242,6 +4255,7 @@ with patch.object(fcntl, "flock", admission):
             at=20_050,
         )
         self.assertEqual(canceled.returncode, 0, canceled.stderr)
+        self.assertEqual(status.read_text(), "error\n")
         history = (self.history_dir / "runs" / "orphan.jsonl").read_text(encoding="utf-8")
         self.assertIn('"status":"canceled"', history.replace(" ", ""))
         repeated = self.run_unowned_command(
@@ -4612,13 +4626,39 @@ with patch.object(fcntl, "flock", admission):
         self.start_phase(session, 41_010)
         self.start_slot_pass(session, "impl", "impl", 41_020, worker_name="implementer")
         self.start_slot_pass(session, "review", "review", 41_030, worker_name="review2")
+        status = session / "impl_status"
+        atomic_file.write_text_atomic(status, "running\n")
+        instance = str(self.pass_slots(session)["impl"]["instance_id"])
         with patch.dict(os.environ, {"HOME": str(self.root)}):
+            progress_history.save_dispatch_delivery(session, instance, pass_recorder.DispatchDelivery(
+                "", "", "", actions=pass_recorder.CompletionActions(status_file=str(status))))
             self.assertEqual(progress_history.cancel_worker_passes(session, stopped.id), 1)
             self.assertEqual(progress_history.cancel_worker_passes(session, stopped.id), 0)
+        self.assertEqual(status.read_text(), "error\n")
         self.assertEqual(self.pass_slots(session)["impl"]["status"], "canceled")
         self.assertEqual(self.pass_slots(session)["review"]["status"], "active")
         finished = self.pass_events("canceled-pass", "pass_finished")
         self.assertEqual([event["status"] for event in finished], ["canceled"])
+
+    def test_detached_run_stop_finalizes_the_assignment_status(self) -> None:
+        session = self.start_run("stopped-detached-pass", 41_000, staff_owned=True)
+        owner = unit_runs.run_owner(self.read_state(session), staff.local_snapshot())
+        assert isinstance(owner, staff.StaffRow)
+        stopped = fixture_worker("implementer", owner.id)
+        self.start_phase(session, 41_010)
+        prompt = session / "impl_prompt.txt"
+        atomic_file.write_text_atomic(prompt, "Review the changes.\n")
+        status = session / "impl_status"
+        with patch.dict(os.environ, {"HOME": str(self.root), progress_history.ASSIGN_STATUS_FILE_ENV: str(status)}):
+            instance = progress_history.begin_dispatch(session, slot="impl", phase="3", role="impl",
+                worker_name=stopped.name, worker_id=stopped.id, launcher_command=["assign.sh"],
+                prompt=prompt, kind="assign", lens="")
+            self.assertEqual(status.read_text(), "running\n")
+            notice = progress_history.stop_dispatch(session, "impl", instance, stopped, owner.id,
+                run_id="detached-1", reason="The supervisor ended before the command.")
+        self.assertIsInstance(notice, progress_history.StoppedPassNotice)
+        self.assertEqual(self.pass_slots(session)["impl"]["status"], "canceled")
+        self.assertEqual(status.read_text(), "error\n")
 
     def test_invalid_launcher_arguments_leave_the_active_pass_unchanged(self) -> None:
         session = self.start_run("invalid-launcher", 41_000)
@@ -4681,7 +4721,7 @@ with patch.object(fcntl, "flock", admission):
         _ = prompt.write_text("Phase 3 — Retry handling\nRead the requested files.\n")
         command = ["bash", "assign.sh", "impl", str(prompt)]
         with patch.dict(os.environ, {"HOME": str(self.root), "CONF_DIR": str(self.root),
-                                     "MODELS_CONFIG_FILE": str(self.models_config_file), "UNIT_NOW_EPOCH": "41020"}):
+                                     "UNIT_NOW_EPOCH": "41020"}):
             first = progress_history.begin_dispatch(
                 session, slot="impl2", phase="3", role="review", worker_name="impl2",
                 worker_id=member.id,
@@ -4751,7 +4791,7 @@ with patch.object(fcntl, "flock", admission):
                 prompt=prompt, kind="impl", lens="")
 
         with patch.dict(os.environ, {"HOME": str(self.root), "CONF_DIR": str(self.root),
-                                     "MODELS_CONFIG_FILE": str(self.models_config_file), "UNIT_NOW_EPOCH": "41020"}):
+                                     "UNIT_NOW_EPOCH": "41020"}):
             predecessor = begin()
             progress_history.complete_dispatch(session, "impl", predecessor, status="error")
             failed_pass = self.pass_slots(session)["impl"]
@@ -4838,7 +4878,7 @@ with patch.object(fcntl, "flock", admission):
         _ = prompt.write_text("Phase 3 — Retry handling\nRead the requested files.\n")
         command = ["bash", "assign.sh", "review", str(prompt)]
         with patch.dict(os.environ, {"HOME": str(self.root), "CONF_DIR": str(self.root),
-                                     "MODELS_CONFIG_FILE": str(self.models_config_file), "UNIT_NOW_EPOCH": "41020"}):
+                                     "UNIT_NOW_EPOCH": "41020"}):
             instance = progress_history.begin_dispatch(
                 session, slot="test", phase="3", role="review", worker_name="impl2",
                 worker_id=member.id,
@@ -4892,7 +4932,7 @@ with patch.object(fcntl, "flock", admission):
         _ = prompt.write_text("Phase 3 — Retry handling\nRepair the failed gate.\n")
         command = ["bash", "assign.sh", "--role", "fix", "--prompt", str(prompt)]
         with patch.dict(os.environ, {"HOME": str(self.root), "CONF_DIR": str(self.root),
-                                     "MODELS_CONFIG_FILE": str(self.models_config_file), "UNIT_NOW_EPOCH": "41020"}):
+                                     "UNIT_NOW_EPOCH": "41020"}):
             with self.assertRaisesRegex(SystemExit, "Fix launch has no ledger round"):
                 _ = progress_history.begin_dispatch(
                     session, slot="test", phase="3", role="fix", worker_name="fix",
@@ -5706,7 +5746,8 @@ with patch.object(fcntl, "flock", admission):
 
     def write_full_config(self) -> None:
         """findings.py refuses every convergence limit it cannot read."""
-        _ = self.config_file.write_text(
+        _ = write_config_fixture(
+            self.config_file,
             "\n".join(
                 (
                     "# whole: 1..", "unit_progress_interval_seconds=180",
@@ -5722,8 +5763,7 @@ with patch.object(fcntl, "flock", admission):
                     "# whole: 1..", "astra_after_failed_fixes=2",
                     "",
                 )
-            ),
-            encoding="utf-8",
+            ) + DIRECT_DISPLAY_SETTINGS,
         )
 
     def run_findings(self, session_dir: Path, *arguments: str, at: int) -> str:
@@ -5912,6 +5952,22 @@ with patch.object(fcntl, "flock", admission):
         # words in the table do not.
         self.assertIn("- **Agent 1** (impl) gpt-called high · 3m ago · rerunning the scoped test", header)
         self.assertIn("- **Agent 2** (test) · 4m ago · writing the token race test", header)
+
+    def test_board_note_reads_the_character_limit_on_each_report(self) -> None:
+        session = self.start_run("note-limit", 63_000)
+        self.start_phase(session, 63_000)
+        self.run_board(session, "post", "test", "register", "up", at=63_001)
+        self.start_slot_pass(session, "impl", "impl", 63_002)
+        self.team_slot = ""
+        message = "a" * 73
+        self.run_board(session, "post", "test", "status", message, at=63_003)
+
+        for limit, expected in ((72, "a" * 71 + "…"), (9, "a" * 8 + "…"), (901, "status")):
+            with self.subTest(limit=limit):
+                _ = write_config_fixture(self.config_file, f"board.max_note_chars={limit}\n")
+                header = self.run_progress(session, 63_030)
+                note = next(line for line in header.splitlines() if "(test)" in line and "ago" in line)
+                self.assertEqual(note.rsplit(" · ", 1)[-1], expected)
 
     def test_a_finished_worker_keeps_its_own_last_words_under_the_launcher_done(self) -> None:
         """The launcher's exit post names the kind; the worker's narration names the work."""
@@ -8512,8 +8568,6 @@ with patch.object(fcntl, "flock", admission):
                     "# Example production",
                     "",
                     "- **Merge branch:** main",
-                    f"- **Showrunner checkout:** {self.working_dir}",
-                    "- **Log:** logs/showrunner.md",
                     "- **User zone:** UTC",
                     "",
                 )
@@ -8592,8 +8646,6 @@ with patch.object(fcntl, "flock", admission):
                     "# Example production",
                     "",
                     "- **Merge branch:** main",
-                    f"- **Showrunner checkout:** {self.working_dir}",
-                    "- **Log:** logs/showrunner.md",
                     "- **User zone:** UTC",
                     "",
                 )
@@ -9628,9 +9680,27 @@ class PublicPhaseHelperTests(unittest.TestCase):
         )
 
     def test_eta_band_seconds_exposes_the_existing_projection_math(self) -> None:
+        config = self.root / "eta-configuration"
+        self.enterContext(patch.dict(os.environ, {"CONF_DIR": str(config)}))
+        settings = config / "direct.conf"
+        _ = write_config_fixture(settings, "plan_history.max_rate_factor=2.0\n")
         self.assertEqual(
             plan_history.eta_band_seconds(50, 100, 10.0),
             plan_history.EtaBand(remaining=100, earliest=66, latest=150),
+        )
+        self.assertEqual(
+            plan_history.eta_band_seconds(20, 100, 100.0),
+            plan_history.EtaBand(remaining=400, earliest=150, latest=900),
+        )
+        _ = write_config_fixture(settings, "plan_history.max_rate_factor=1.0\n")
+        self.assertEqual(
+            plan_history.eta_band_seconds(20, 100, 100.0),
+            plan_history.EtaBand(remaining=400, earliest=400, latest=400),
+        )
+        _ = write_config_fixture(settings, "plan_history.max_rate_factor=0.5\n")
+        self.assertIsInstance(
+            plan_history.eta_band_seconds(20, 100, 100.0),
+            plan_history.EtaProjectionUnavailable,
         )
         self.assertIsInstance(
             plan_history.eta_band_seconds(0, 100, 10.0),
@@ -9665,6 +9735,76 @@ class PublicPhaseHelperTests(unittest.TestCase):
             {"UNIT_HISTORY_DIR": str(self.root / "history")},
         ):
             self.assertEqual(plan_history.plan_runs(plan), [older, newer])
+
+    def test_plan_runs_reads_past_a_run_of_a_retired_unit(self) -> None:
+        working_dir = self.root / "worktree"
+        plan = working_dir / "docs" / "plan.md"
+        plan.parent.mkdir(parents=True)
+        _ = plan.write_text("# Plan\n", encoding="utf-8")
+        runs_dir = self.root / "history" / "runs"
+        runs_dir.mkdir(parents=True)
+        retired = runs_dir / "retired.jsonl"
+        _ = retired.write_text(json.dumps({"event_type": "run_started", "working_dir": str(self.root / "other"),
+                                           "plan_doc": "docs/other.md", "run_started_at": 50,
+                                           unit_runs.OWNER_FIELD: "da82452f-3640-4dec-b6c5-0c783d77e79f"}) + "\n",
+                               encoding="utf-8")
+        mine = runs_dir / "mine.jsonl"
+        _ = mine.write_text(json.dumps({"event_type": "run_started", "working_dir": str(working_dir),
+                                        "plan_doc": "docs/plan.md", "run_started_at": 100}) + "\n", encoding="utf-8")
+        with patch.dict(os.environ, {"UNIT_HISTORY_DIR": str(self.root / "history")}):
+            self.assertEqual(plan_history.plan_runs(plan, record=staff.StaffSnapshot(())), [mine])
+
+    def test_checkpoint_readers_read_past_a_run_of_a_retired_unit(self) -> None:
+        retired: dict[str, object] = {unit_runs.OWNER_FIELD: "da82452f-3640-4dec-b6c5-0c783d77e79f",
+                                      "run_id": "run", "phase_id": "1"}
+        checkpoint = {**retired, "event_type": "checkpoint", "checkpoint_commit": "a" * 40}
+        with (patch.object(progress_history, "load_events", return_value=([checkpoint], 0)),
+              patch.object(staff, "initial_snapshot", return_value=staff.StaffSnapshot(()))):
+            self.assertEqual(progress_history.events_for_worktrees((self.root,), frozenset({"checkpoint"})), [])
+        self.assertEqual(pass_recorder.staff_directory(dict(retired), staff.StaffSnapshot(())), retired)
+
+    def test_plan_runs_matches_a_plan_saved_under_the_former_worktree(self) -> None:
+        from scripts.worktree import worktree_records
+
+        old = self.root / "former"
+        new = self.root / "current"
+        former_plan = old / "docs/plan.md"
+        current_plan = new / "docs/plan.md"
+        current_plan.parent.mkdir(parents=True)
+        _ = current_plan.write_text("# Plan\n")
+        history = self.root / "run.jsonl"
+        start = {"working_dir": str(old), "plan_doc": "docs/plan.md"}
+
+        def translate(path: Path) -> Path:
+            return current_plan if path == former_plan else path
+
+        with (patch.object(worktree_records, "resolve_saved_path", side_effect=translate),
+              patch.object(plan_history, "run_starts", return_value=[(history, start)])):
+            self.assertEqual(plan_history.resolve_plan_path(old, "docs/plan.md"), current_plan)
+            self.assertEqual(plan_history.plan_runs(current_plan, record=staff.StaffSnapshot(())), [history])
+            self.assertEqual(plan_history.plan_runs(former_plan, record=staff.StaffSnapshot(())), [history])
+
+    def test_checkpoint_readers_match_history_under_the_former_worktree(self) -> None:
+        from scripts.worktree import worktree_records
+
+        old = self.root / "former"
+        new = self.root / "current"
+        new.mkdir()
+        fields = {"working_dir": str(old), "run_id": "run", "phase_id": "1", "phase_instance_id": "instance"}
+        commit = "a" * 40
+        phase: dict[str, object] = {**fields, "event_type": "phase_started"}
+        checkpoint: dict[str, object] = {**fields, "event_type": "checkpoint", "checkpoint_commit": commit}
+
+        def translate(path: Path) -> Path:
+            return new if path == old else path
+
+        with (patch.object(worktree_records, "resolve_saved_path", side_effect=translate),
+              patch.object(progress_history, "load_events", return_value=([phase, checkpoint], 0))):
+            events = progress_history.events_for_worktrees((new,), frozenset({"phase_started", "checkpoint"}))
+            self.assertEqual(events, [{**event, "working_dir": str(new)} for event in (phase, checkpoint)])
+            self.assertEqual(progress_history.resolve_checkpoint(commit, new, "1"),
+                             progress_history.ResolvedCheckpointPhase(checkpoint))
+        self.assertEqual(checkpoint["working_dir"], str(old))
 
     def test_plan_runs_ignores_project_plan_inherited_without_a_run_plan(self) -> None:
         working_dir = self.root / "worktree"
@@ -9765,7 +9905,9 @@ class EtaWorkClockTests(unittest.TestCase):
         # supply the Project chain. Only the phase retains that projection.
         project = {"percent": 90, "elapsed": 10 * 3600, "unchanged": 0}
         phase = {"percent": 20, "elapsed": 3600, "unchanged": 0}
-        with patch.dict(os.environ, {"USER_ZONE": "UTC"}):
+        config = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        _ = write_config_fixture(config / "direct.conf", "plan_history.max_rate_factor=2.0\n")
+        with patch.dict(os.environ, {"USER_ZONE": "UTC", "CONF_DIR": str(config)}):
             rows = [
                 [cell.strip() for cell in line.strip("|").split("|")]
                 for line in summary_table("7", project, phase, {}, 10.0, 0.0, 0.0, {})
@@ -9945,6 +10087,19 @@ class LastDispatchTests(StaffTestCase):
 
 
 class StaffProgressHistoryTests(StaffTestCase):
+    def test_run_end_recovery_lists_open_runs_from_the_retained_record(self) -> None:
+        run = self.root / "run"
+        row = replace(fixture_member("showrunner", name="recover"), run=staff.OpenRun(run))
+        recover = cast(Callable[[argparse.Namespace], None], getattr(progress_history, "_recover_run_ends"))
+        for retained in (staff.StaffSnapshot((row,)), staff.StaffAbsent("no retained record")):
+            with self.subTest(retained=type(retained).__name__), \
+                 patch.object(staff, "local_snapshot", side_effect=[retained]), \
+                 patch.object(staff, "initial_snapshot", return_value=staff.StaffSnapshot((row,))) as authority, \
+                 patch.object(progress_history, "end_run", return_value=progress_history.RunEndSettled.OPEN) as ended:
+                recover(argparse.Namespace(root=""))
+            ended.assert_called_once_with(run, progress_history.RetryRunEnd.RECOVER)
+            self.assertEqual(authority.call_count, int(isinstance(retained, staff.StaffAbsent)))
+
     def test_selected_events_follow_staff_for_multiple_worktrees_without_parsing_other_events(self) -> None:
         owner = fixture_member("showrunner", name="records")
         first, second = self.root / "first", self.root / "second"

@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import cast, final, override
 from scripts.lib.py_floor_test_support import interpreter_cache_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
-from scripts.lib.checkout_test_support import copy_runtime
+from scripts.lib.checkout_test_support import copy_startup
 
 KEYS = Path(__file__).with_name("settings_local_keys.sh")
 BASH = shutil.which("bash") or "/bin/bash"
@@ -92,36 +92,35 @@ class SettingsFilterTests(unittest.TestCase):
         self.root.mkdir()
         self.home.mkdir()
         self.env.update(interpreter_cache_environment(self.home / "cache"))
-        for folder in ("scripts/settings", "scripts/lib", "scripts/message", "config"):
+        for folder in ("scripts/settings", "scripts/lib", "scripts/message", "scripts/alerts", "config"):
             (self.root / folder).mkdir(parents=True)
         for source in KEYS.parent.glob("*.sh"):
             _ = shutil.copy2(source, self.root / "scripts/settings" / source.name)
-        for name in ("conf.sh", "conf_record.sh", "conf.py", "conf_reads.py", "atomic_file.py", "py"):
+        copy_startup(self.root)
+        for name in ("conf.sh", "conf_record.sh", "conf.py", "conf_reads.py", "conf_fixture.py", "atomic_file.py"):
             _ = shutil.copy2(KEYS.parents[1] / "lib" / name, self.root / "scripts/lib" / name)
         for name in ("send", "postmaster", "codex_daemon"):
             _ = write_config_fixture(self.root / "config" / f"{name}.conf")
         _ = write_config_fixture(self.root / "config/settings.conf", "local_key_notice_to=fixture-owner\n")
         _ = shutil.copy2(KEYS.with_name("local_key_notices.py"), self.root / "scripts/settings/local_key_notices.py")
+        for name in ("__init__.py", "switch.py"):
+            _ = shutil.copy2(KEYS.parents[1] / "alerts" / name, self.root / "scripts/alerts" / name)
         for name in ("send_result.py", "send_budget.py", "session_send.py"):
             _ = shutil.copy2(KEYS.parents[1] / "message" / name, self.root / "scripts/message" / name)
-        _ = (self.root / "scripts/message/send.py").write_text('''import json, sys, runpy
+        _ = (self.root / "scripts/message/send.py").write_text('''import json, sys
 from pathlib import Path
-if __name__ != "__main__":
-    protocol = runpy.run_path(REAL_SENDER)
-    delivery_timeout = protocol["delivery_timeout"]
-else:
-    root = Path(__file__).resolve().parents[2]
-    with (root / "sent.jsonl").open("a") as output:
-        output.write(json.dumps(sys.argv[1:]) + "\\n")
-    if (root / "fail-send").exists():
-        print("FAILED: fixture")
-        raise SystemExit(3)
-    if (root / "queue-send").exists():
-        print("QUEUED: fixture")
-        raise SystemExit(1)
-    print("SENT: fixture")
-'''.replace("REAL_SENDER", repr(str(KEYS.parents[1] / "message/send.py"))))
-        copy_runtime(self.root, configuration=False)
+
+root = Path(__file__).resolve().parents[2]
+with (root / "sent.jsonl").open("a") as output:
+    output.write(json.dumps(sys.argv[1:]) + "\\n")
+if (root / "fail-send").exists():
+    print("FAILED: fixture")
+    raise SystemExit(3)
+if (root / "queue-send").exists():
+    print("QUEUED: fixture")
+    raise SystemExit(1)
+print("SENT: fixture")
+''')
         self.write_settings({"shared": 1})
         _ = (self.root / ".gitattributes").write_text("settings.json filter=claude-settings\n")
         _ = self.git("init", "-qb", "baseline")

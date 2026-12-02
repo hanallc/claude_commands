@@ -9,8 +9,10 @@ except FileNotFoundError:
 from collections.abc import Callable, Generator, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
+from functools import lru_cache
+from importlib import import_module
 import math
 import os
 from pathlib import Path
@@ -18,7 +20,7 @@ import re
 import socket
 import sys
 from threading import Lock
-from typing import TYPE_CHECKING, TypeVar
+from typing import TYPE_CHECKING, Literal, Protocol, TypeVar, cast
 
 from scripts.lib import conf_reads
 
@@ -208,17 +210,17 @@ class ConfigRead:
                  recover_invalid: bool = True, use_file_limits: bool = True,
                  host_override: HostOverride = HostOverride.APPLIES
                  ) -> UsableLiveValue[Result] | RecoveredValue[Result] | UnavailableValue:
-        def read_value(setting: Setting) -> Result:
+        def read_value(selected_key: str, setting: Setting) -> Result:
             if not use_file_limits:
                 return convert(setting.value)
             if allow_blank and not setting.value and not setting.limit.startswith(_LIMIT_PREFIXES):
                 return convert("")
-            return _converted(setting, convert, self.source, key)
+            return _converted(setting, convert, self.source, key, require_whole_limit=selected_key == key)
 
         return self._resolve_setting(key, read_value, warn=warn, default=default, recover_invalid=recover_invalid,
                                      use_file_limits=use_file_limits, host_override=host_override)
 
-    def _resolve_setting(self, key: str, convert: Callable[[Setting], Result], *, warn: bool,
+    def _resolve_setting(self, key: str, convert: Callable[[str, Setting], Result], *, warn: bool,
                          default: Result | UseConfiguredValue = UseConfiguredValue.CURRENT,
                          recover_invalid: bool = True, use_file_limits: bool = True,
                          host_override: HostOverride
@@ -228,8 +230,10 @@ class ConfigRead:
 
         def read_key(settings: dict[str, Setting]) -> tuple[Result, str | None]:
             nonlocal bad
+            selected_key = (_effective_key(settings, key, local_host_key_name())
+                            if host_override is HostOverride.APPLIES else key)
             try:
-                setting = _setting(settings, key, host_override)
+                setting = _setting(settings, selected_key, HostOverride.IGNORED)
             except _MissingKey:
                 if isinstance(default, UseConfiguredValue):
                     raise
@@ -237,7 +241,7 @@ class ConfigRead:
             if isinstance(setting, _ShiftedSetting):
                 setting.origin.record()
             bad = setting.value
-            return convert(setting), setting.value
+            return convert(selected_key, setting), setting.value
 
         repository_allowed = False
         try:
@@ -255,8 +259,12 @@ class ConfigRead:
             repository = _repository_path(self.file)
             if repository != self.source:
                 try:
-                    value, _ = read_key(_read_settings(repository.read_text(encoding="utf-8"), repository))
+                    settings, _ = _read_repository(self.file, repository)
+                    value, _ = read_key(settings)
                     return RecoveredValue(value, reason)
+                except _MissingKey as error:
+                    if conf_reads.shift_reads_enabled():
+                        reason = f"{repository}: {key}='<missing>': {error}"
                 except (OSError, UnicodeError, ValueError, ArithmeticError):
                     pass
         if warn:
@@ -267,9 +275,9 @@ class ConfigRead:
             if current is not None and current.limit.startswith(_LIMIT_PREFIXES):
                 current_limit = current.limit
         fallback: RecoveredValue[Result] | None = None
-        for committed in _committed_files(self.source):
+        for settings in _committed_settings(self.source):
             try:
-                value, raw_value = read_key(_read_settings(committed, self.source))
+                value, raw_value = read_key(settings)
             except (ValueError, ArithmeticError):
                 continue
             if not current_limit:
@@ -319,13 +327,17 @@ class ConfigRead:
         return self.value(key, _whole)
 
     def whole_upper_bound(self, key: str) -> int:
-        """Read the upper bound of the base key's whole-number limit."""
-        def read_bound(setting: Setting) -> int:
+        """Read the effective upper bound. Use the machine value if its limit has no upper bound."""
+        def read_bound(selected_key: str, setting: Setting) -> int:
             limit = setting.limit
             if not limit.startswith("# whole:"):
+                if selected_key != key:
+                    return _whole(setting.value)
                 raise ValueError("expected a # whole: limit")
             low, high = _range_bounds(limit, "# whole:")
             if not high:
+                if selected_key != key:
+                    return _converted(setting, _whole, self.source, selected_key)
                 raise ValueError("expected an upper bound")
             upper = _whole(high)
             if low and upper < _whole(low):
@@ -333,13 +345,20 @@ class ConfigRead:
             return upper
 
         result = self._resolve_setting(key, read_bound, warn=True, use_file_limits=False,
-                                       host_override=HostOverride.IGNORED)
+                                       host_override=HostOverride.APPLIES)
         if isinstance(result, UnavailableValue):
             raise Unusable(f"{result.reason}; no usable whole-number upper bound")
         return result.value
 
     def words(self, key: str) -> tuple[str, ...]:
         return self.value(key, lambda value: tuple(value.split()))
+
+    def keys(self) -> tuple[str, ...]:
+        """Return the key names, from the recovered file when the live file is unreadable. No value is checked."""
+        settings = self.settings
+        if isinstance(settings, _UnreadableFile):
+            settings = self._recover_file(settings)
+        return tuple(settings)
 
     def values(self, *keys: str, host_only_prefix: str = "") -> dict[str, str]:
         """Return all values when no keys are given. Add base keys for host overrides that match the prefix."""
@@ -377,12 +396,13 @@ class ConfigRead:
         if fault.missing and self.repository_allowed and isinstance(self.file, str):
             try:
                 repository = _repository_path(self.file)
-                return _read_settings(repository.read_text(encoding="utf-8"), repository)
+                settings, _ = _read_repository(self.file, repository)
+                return settings.copy()
             except (OSError, UnicodeError):
                 pass
-        for contents in _committed_files(self.source):
+        for settings in _committed_settings(self.source):
             _warning(f"warning: {self.source}: keys: {fault.reason}")
-            return _read_settings(contents, self.source)
+            return settings
         _warning(f"warning: {self.source}: keys: {fault.reason}")
         raise Unusable(f"{self.source}: keys: {fault.reason}; no usable committed file")
 
@@ -416,11 +436,17 @@ def _live_stem(file: str | Path) -> str | Path:
 
 def read(file: str | Path, *, load: Callable[[Path], ConfigurationBytes] | None = None) -> ConfigRead:
     """Read and parse the live file once; resolve faults when a setting is used."""
-    source = path(file)
-    file = _live_stem(file)
+    return _read_file(_live_stem(file), path(file), load=load)
+
+
+def _read_file(file: str | Path, source: Path, *, load: Callable[[Path], ConfigurationBytes] | None = None,
+               fixture_stem: str | None = None) -> ConfigRead:
     repository_allowed = "CONF_DIR" not in os.environ
     stamp: ConfigurationStamp | UnstampedConfiguration = UnstampedConfiguration.UNSTAMPED
     try:
+        if fixture_stem is not None:
+            settings, stamp = _read_repository(fixture_stem, source)
+            return ConfigRead(file, source, settings.copy(), repository_allowed, stamp)
         if load is not None:
             snapshot = load(source)
             stamp = snapshot.stamp
@@ -434,14 +460,20 @@ def read(file: str | Path, *, load: Callable[[Path], ConfigurationBytes] | None 
         else:
             contents = source.read_text(encoding="utf-8")
     except (OSError, UnicodeError) as error:
-        return ConfigRead(file, source, _UnreadableFile(str(error), isinstance(error, FileNotFoundError)),
+        return ConfigRead(file, source, _UnreadableFile(str(error), isinstance(error, (FileNotFoundError, NotADirectoryError))),
                           repository_allowed, stamp)
     return ConfigRead(file, source, _read_settings(contents, source), repository_allowed, stamp)
 
 
-def read_or_repository(stem: str) -> ConfigRead:
-    """Use the repository file when the fixture has no copy."""
-    return read(_repository_override(stem))
+def read_or_repository(stem: str, *, missing_keys_from_repository: bool = False) -> ConfigRead:
+    """Use the repository file when the fixture has no copy.
+
+    Allow callers to use repository values for missing fixture keys.
+    """
+    source = _repository_override(stem)
+    fixture_stem = stem if isinstance(source, Path) and conf_reads.shift_reads_enabled() else None
+    config = _read_file(source, path(source), fixture_stem=fixture_stem)
+    return replace(config, repository_allowed=True) if missing_keys_from_repository else config
 
 
 def _repository_override(stem: str) -> str | Path:
@@ -464,24 +496,42 @@ def path(file: str | Path) -> Path:
     return directory() / f"{file}.conf"
 
 
+def repository_root() -> Path:
+    """Find live repository data for the selected scripts."""
+    code_root = Path(__file__).resolve().parents[2]
+    if os.environ.get("VERIFY_SCRIPT_PIN") == str(code_root) and (repository := os.environ.get("VERIFY_SCRIPT_REPO")):
+        return Path(repository)
+    return code_root
+
+
 def _repository_path(stem: str) -> Path:
     """Return the repository configuration file for a validated stem."""
     conf_reads.record(stem)
-    return Path(__file__).resolve().parents[2] / "config" / f"{stem}.conf"
+    return repository_root() / "config" / f"{stem}.conf"
+
+
+# A comment starts with "#" at the start of a line or after white space.
+_COMMENT = re.compile(r"(?:^|\s)#", flags=re.ASCII)
 
 
 def _parse(source: str) -> dict[str, Setting]:
+    return dict(_parsed(source))
+
+
+@lru_cache(maxsize=256)
+def _parsed(source: str) -> tuple[tuple[str, Setting], ...]:
+    """Parse each config text one time; the service and the tests read the same files again and again."""
     settings: dict[str, Setting] = {}
     previous = ""
     for index, raw in enumerate(source.splitlines()):
-        line = re.split(r"(?:^|\s)#", raw, maxsplit=1, flags=re.ASCII)[0].strip(_CONF_WHITESPACE)
+        line = (_COMMENT.split(raw, maxsplit=1)[0] if "#" in raw else raw).strip(_CONF_WHITESPACE)
         if line and not line.startswith("["):
             key, separator, value = line.partition("=")
             if separator:
                 _ = settings.setdefault(key.strip(_CONF_WHITESPACE),
                                         Setting(value.strip(_CONF_WHITESPACE), previous, index))
         previous = raw.strip(_CONF_WHITESPACE)
-    return settings
+    return tuple(settings.items())
 
 
 def _read_settings(contents: str, source: Path) -> dict[str, Setting]:
@@ -494,6 +544,35 @@ def _read_settings(contents: str, source: Path) -> dict[str, Setting]:
                 origin = conf_reads.ShiftedConfigKey(source.name, shift)
                 settings[shift.key] = _ShiftedSetting(setting.value, setting.limit, setting.line, origin)
     return settings
+
+
+_repository_fixtures: dict[tuple[str, Path, ConfigurationStamp], dict[str, Setting]] = {}
+_repository_fixtures_lock = Lock()
+
+
+# Implicit fallbacks use fixture rules in tests. Explicit reads use the stored file.
+def _read_repository(stem: str, source: Path) -> tuple[dict[str, Setting], ConfigurationStamp | UnstampedConfiguration]:
+    if not conf_reads.shift_reads_enabled():
+        return _read_settings(source.read_text(encoding="utf-8"), source), UnstampedConfiguration.UNSTAMPED
+    with source.open(encoding="utf-8") as stream:
+        stamp = _file_stamp(stream.fileno())
+        key = (stem, source, stamp)
+        if (cached := _repository_fixtures.get(key)) is not None:
+            return cached, stamp
+        contents = stream.read()
+    parsed = _fixture_settings(stem, source, contents)
+    with _repository_fixtures_lock:
+        _repository_fixtures[key] = parsed
+        if len(_repository_fixtures) > 128:
+            _ = _repository_fixtures.pop(next(iter(_repository_fixtures)))
+    return parsed, stamp
+
+
+def _fixture_settings(stem: str, source: Path, contents: str) -> dict[str, Setting]:
+    from scripts.lib import conf_fixture
+
+    lines = conf_fixture.config_lines(f"{stem}.conf", contents, settings=settings, decimal=decimal)
+    return _read_settings("\n".join(lines), source)
 
 
 def settings(source: str) -> dict[str, Setting]:
@@ -557,13 +636,17 @@ def _limits(limit: str, value: str, source: Path, key: str) -> None:
             raise ValueError(f"outside range {low}..{high}")
 
 
+class _AgentValueCheck(Protocol):
+    def check_agent_value(self, registry: Path, context: str, family: Literal["claude", "codex"],
+                          value: str) -> None: ...
+
+
 def _agent_limit(family: str, value: str, source: Path, key: str) -> None:
     if family not in ("claude", "codex"):
         raise ValueError(f"unknown agent family {family!r}")
 
     # The registry imports the configuration reader through build_folders.
-    from scripts.lib import models_registry
-
+    models_registry = cast(_AgentValueCheck, cast(object, import_module("scripts.lib.models_registry")))
     registry = path(_repository_override("models"))
     try:
         models_registry.check_agent_value(registry, f"{source.stem}.{key}", family, value)
@@ -597,6 +680,14 @@ def _whole(value: str) -> int:
     if not re.fullmatch(r"[+-]?[0-9]+", value):
         raise ValueError("expected a whole number")
     return int(value)
+
+
+def file_byte_count(value: str) -> int:
+    """Check a whole number against the platform limit for a file read."""
+    result = _whole(value)
+    if result > sys.maxsize:
+        raise ValueError(f"exceeds the file byte count limit of {sys.maxsize}")
+    return result
 
 
 def positive_whole(value: str) -> int:
@@ -635,9 +726,21 @@ def _committed_files(source: Path) -> Iterator[str]:
             yield committed.stdout
 
 
-def _converted(setting: Setting, convert: Callable[[str], Result], source: Path, key: str) -> Result:
+def _committed_settings(source: Path) -> Iterator[dict[str, Setting]]:
+    stem = source.stem
+    use_fixture_rules = (conf_reads.shift_reads_enabled()
+                         and source.resolve() == _repository_path(stem).resolve())
+    for contents in _committed_files(source):
+        if use_fixture_rules:
+            yield _fixture_settings(stem, source, contents)
+        else:
+            yield _read_settings(contents, source)
+
+
+def _converted(setting: Setting, convert: Callable[[str], Result], source: Path, key: str, *,
+               require_whole_limit: bool = True) -> Result:
     whole = convert is _whole or convert is positive_whole or convert is positive_whole_seconds
-    if whole and not setting.limit.startswith("# whole:"):
+    if whole and require_whole_limit and not setting.limit.startswith("# whole:"):
         raise ValueError("expected a # whole: limit")
     if convert is _number and not setting.limit.startswith("# range:"):
         raise ValueError("expected a # range: limit")
@@ -663,7 +766,7 @@ def known_host_names() -> frozenset[str]:
     try:
         machines = _parse(source.read_text(encoding="utf-8"))
     except FileNotFoundError:
-        machines = _parse(_repository_path("machines").read_text(encoding="utf-8"))
+        machines, _ = _read_repository("machines", _repository_path("machines"))
     aliases = machines.get("aliases")
     hosts = {local_host_key_name()}
     if aliases is not None:

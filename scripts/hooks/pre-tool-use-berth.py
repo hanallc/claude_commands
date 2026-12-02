@@ -46,7 +46,6 @@ from typing import cast
 
 from scripts.direct import phase_reservation  # noqa: E402
 from scripts.lib import unit_runs  # noqa: E402
-from scripts.astra import design_roles  # noqa: E402
 
 
 def _seat_session_dir() -> Path | None:
@@ -89,6 +88,8 @@ def decide(raw: str) -> int:
     paths = phase_reservation.patch_paths(patch)
     held = os.environ.get("HELD_DESIGN_ID", "")
     if held:
+        # Only a held design needs this import, and it is the largest one of the hook.
+        from scripts.astra import design_roles
         try:
             binding = design_roles.check_patch(held, int(os.environ.get("DESIGN_BINDING_GENERATION", "0")), Path(cwd), paths)
             session_dir = Path(binding.run_directory)
@@ -106,7 +107,10 @@ def decide(raw: str) -> int:
     except ValueError:
         # An unreadable recorder state gives no recorder list; check as before the recorder listed phases.
         phases = phase_reservation.held_phases(session_dir)
-    phases = phase_reservation.enrolled_phases(phases, root, session_id)
+    try:
+        phases = phase_reservation.enrolled_phases(phases, root, session_id)
+    except phase_reservation.StateRefused as error:
+        return _refuse(str(error))
     missing = phase_reservation.missing_record_phases(phases, scopes, root)
     if missing:
         commands = "; ".join(phase_reservation.repair_command(session_dir, phase.phase, root) for phase in missing)

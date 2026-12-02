@@ -2,20 +2,36 @@
 
 from __future__ import annotations
 
+from contextlib import redirect_stderr
+import io
 import os
+import shlex
+import shutil
+import signal
+import socket
 from dataclasses import replace
-from pathlib import Path
+from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
+from pathlib import Path, PurePosixPath
+from types import FrameType
 import subprocess
 
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from tempfile import TemporaryDirectory
 import tarfile
+import time
 import unittest
 from unittest.mock import patch
 
 from scripts.agents import remote
 from scripts.copies import copies
-from scripts.lib.git_test_support import fixture_git_environment
+from scripts.lint.memory_test_support import write_config_fixture
+from scripts.lib import conf
+from scripts.lib.conf_fixture import write_session_retries_fixture
+from scripts.lib.git_test_support import commit_repository, fixture_git_environment
+from scripts.lib.socket_test_support import short_socket_directory
+from scripts.message import send
+from scripts.message.relay_identity import publish_relay_identity
 from scripts.production import log_backup, record_store, staff, tidy_wrapped
 from scripts.production.production_doc import Production, production_backup_checkout, production_backup_root, read_production
 from scripts.production.production_names import BACKUP_DOCUMENT_DIRECTORY, LEGACY_COPIES
@@ -28,6 +44,7 @@ class LogBackupTests(unittest.TestCase):
         with (TemporaryDirectory() as folder,
               patch.dict(os.environ, fixture_git_environment(Path(folder)), clear=True)):
             root = Path(folder)
+            _ = log_backup.git(root, "init", "-q", "--initial-branch=integration")
             document = root / "production.md"
             check = Path(__file__).with_name("production_check.sh")
             state = root / "state"
@@ -35,7 +52,8 @@ class LogBackupTests(unittest.TestCase):
             with (isolated_staff_file(root / "staff.json", {}),
                   patch.dict(os.environ, {"HOME": str(root), "SHOWRUNNER_STATE_DIR": str(state)})):
                 owner = fixture_member("showrunner", name="backup-owner",
-                                       doc=staff.LiveDoc(remote.local_machine(), document))
+                                       doc=staff.LiveDoc(remote.local_machine(), document),
+                                       showrunner_log=staff.ShowrunnerLog(log.relative_to(document.parent)))
                 legacy = state / owner.id / LEGACY_COPIES
                 backup_root = production_backup_root()
                 migrated = backup_root / owner.id / LEGACY_COPIES
@@ -49,8 +67,7 @@ class LogBackupTests(unittest.TestCase):
                          ("after wrap", "wrapped", 2, 2),
                          ("while paused", "paused", 1, 2))
                 with self.subTest(stage="wrap while the first copy holds the lock"):
-                    _ = document.write_text(f"- **Showrunner checkout:** `{root}`\n"
-                                            + "- **Merge branch:** `integration`\n- **Log:** `LOG.md`\n")
+                    _ = document.write_text("- **Merge branch:** `integration`\n")
                     _ = log.write_bytes(b"LOG during wrap\n")
                     state_file = state / owner.id / "state.json"
                     state_file.parent.mkdir(parents=True)
@@ -94,8 +111,7 @@ class LogBackupTests(unittest.TestCase):
                             expected = {path.name: path.read_bytes() for path in legacy.iterdir()}
                             self.assertEqual({path.name: path.read_bytes() for path in migrated.iterdir()}, expected)
                         _ = document.write_text(f"> **Status: PRODUCTION — {status}.**\n"
-                                                + f"- **Showrunner checkout:** `{root}`\n"
-                                                + "- **Merge branch:** `integration`\n- **Log:** `LOG.md`\n")
+                                                + "- **Merge branch:** `integration`\n")
                         _ = log.write_text(stage)
                         result = subprocess.run(["zsh", str(check), owner.id], capture_output=True, text=True,
                                                 env={**os.environ, "XDG_STATE_HOME": str(root)},
@@ -111,12 +127,12 @@ class LogBackupTests(unittest.TestCase):
             state = root / "staff-state"
             checkout = root / "worktree"
             checkout.mkdir()
+            _ = log_backup.git(checkout, "init", "-q", "--initial-branch=integration")
             document = checkout / "demo-production.md"
             log = checkout / "LOG.md"
             notes = root / "staged-notes"
             notes.mkdir()
-            document_bytes = (f"- **Showrunner checkout:** `{checkout}`\r\n"
-                              "- **Merge branch:** `integration`\r\n- **Log:** `LOG.md`\r\n").encode()
+            document_bytes = b"- **Merge branch:** `integration`\r\n"
             _ = document.write_bytes(document_bytes)
             _ = log.write_bytes(b"First entry\r\n")
             note = notes / "review.txt"
@@ -133,11 +149,12 @@ class LogBackupTests(unittest.TestCase):
 
             def destination(identity: staff.StaffId) -> log_backup.BackupMirror:
                 self.assertEqual(identity, owner.id)
-                return log_backup.BackupMirror(str(mirror), measure)
+                return log_backup.BackupMirror(str(mirror), measure, lambda: None)
 
             with isolated_staff_file(root / "staff.json", {}), patch.dict(os.environ, {"HOME": str(root)}):
                 owner = fixture_member("showrunner", name="backup-owner",
-                                       doc=staff.LiveDoc(remote.local_machine(), document))
+                                       doc=staff.LiveDoc(remote.local_machine(), document),
+                                       showrunner_log=staff.ShowrunnerLog(log.relative_to(document.parent)))
                 live = staff.local_snapshot()
                 legacy = state / owner.id / LEGACY_COPIES
                 legacy.mkdir(parents=True)
@@ -205,3 +222,244 @@ class LogBackupTests(unittest.TestCase):
                                                  set(expected))
                                 for name, data in expected.items():
                                     self.assertEqual((destination_folder / name).read_bytes(), data)
+
+
+class MirrorSetupTests(unittest.TestCase):
+    def test_mirror_setup_makes_a_private_mirror_that_refuses_rewrites_and_deletes(self) -> None:
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            environment = fixture_git_environment(root)
+            backups = root / "state" / "backups"
+            identity = staff.StaffId("backup-owner")
+            mirror = backups / identity / "backup.git"
+
+            def setup(home: Path, relative: str = "state/backups") -> subprocess.CompletedProcess[str]:
+                script = log_backup.mirror_setup(shlex.quote(str(home)), PurePosixPath(relative), identity)
+                return subprocess.run(("sh", "-c", script), env=environment, capture_output=True, text=True, check=False)
+
+            def push(*arguments: str) -> subprocess.CompletedProcess[str]:
+                return subprocess.run(("git", "-C", str(work), "push", "--quiet", str(mirror), *arguments),
+                                      env=environment, capture_output=True, text=True, check=False)
+
+            for attempt in ("first", "again"):
+                with self.subTest(setup=attempt):
+                    self.assertEqual(setup(root).returncode, 0)
+                    for path in (backups, backups / identity, mirror):
+                        self.assertEqual(path.stat().st_mode & 0o777, 0o700)
+                    settings = {name: log_backup.git(mirror, "config", "--get", name)
+                                for name in ("receive.denyNonFastForwards", "receive.denyDeletes",
+                                             "receive.autogc", "gc.auto")}
+                    self.assertEqual(settings, {"receive.denyNonFastForwards": "true",
+                                                "receive.denyDeletes": "true",
+                                                "receive.autogc": "false", "gc.auto": "0"})
+            work = root / "work"
+            _ = subprocess.run(("git", "init", "--quiet", "--initial-branch=main", str(work)),
+                               env=environment, check=True)
+            first = commit_repository(work, "First", allow_empty=True, env=environment)
+            self.assertEqual(push(f"{first}:refs/heads/main").returncode, 0)
+            second = commit_repository(work, "Second", allow_empty=True, env=environment)
+            self.assertEqual(push(f"{second}:refs/heads/main").returncode, 0)
+            with self.subTest(push="rewrite"):
+                self.assertNotEqual(push("--force", f"{first}:refs/heads/main").returncode, 0)
+            with self.subTest(push="delete"):
+                self.assertNotEqual(push("--delete", "refs/heads/main").returncode, 0)
+            self.assertEqual(log_backup.git(mirror, "rev-parse", "refs/heads/main"), second)
+            for name, linked_part in (("symbolic link", "backups/backup-owner"), ("linked parent", "state")):
+                with self.subTest(setup=name):
+                    home = root / f"home-{linked_part.replace('/', '-')}"
+                    target = home.with_name(home.name + "-elsewhere")
+                    target.mkdir()
+                    link = home / "state" / linked_part if linked_part != "state" else home / "state"
+                    link.parent.mkdir(parents=True)
+                    link.symlink_to(target, target_is_directory=True)
+                    result = setup(home)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("is a symbolic link", result.stderr)
+                    self.assertEqual(list(target.iterdir()), [])
+
+    def test_mirror_setup_passes_no_dashes_to_a_chmod_that_reads_them_as_paths(self) -> None:
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            shims = root / "bin"
+            shims.mkdir()
+            real = shutil.which("chmod")
+            assert real is not None
+            # The Mac's chmod reads each word after the mode as a path, so "--" fails there.
+            chmod = shims / "chmod"
+            _ = chmod.write_text(f'#!/bin/sh\nfor word; do [ "$word" != -- ] || exit 1; done\nexec {real} "$@"\n')
+            chmod.chmod(0o755)
+            environment = {**fixture_git_environment(root), "PATH": f"{shims}:{os.environ['PATH']}"}
+            identity = staff.StaffId("backup-owner")
+            script = log_backup.mirror_setup(shlex.quote(str(root)), PurePosixPath("state/backups"), identity)
+            result = subprocess.run(("sh", "-c", script), env=environment, capture_output=True, text=True, check=False)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue((root / "state/backups" / identity / "backup.git/HEAD").is_file())
+
+    def test_a_peer_script_fails_on_its_own_status_while_ssh_exits_zero(self) -> None:
+        def peer(arguments: tuple[str, ...], env: object = None) -> subprocess.CompletedProcess[str]:
+            del env
+            # Run the script here and exit 0, as ssh to the Mac does for every command.
+            ran = subprocess.run(("sh", "-c", arguments[-1]), capture_output=True, text=True, check=False)
+            return subprocess.CompletedProcess(arguments, 0, ran.stdout, ran.stderr)
+
+        with patch.object(log_backup, "limited", side_effect=peer):
+            self.assertEqual(log_backup.on_peer("mac", "echo 12 mirror"), "12 mirror")
+            with self.assertRaisesRegex(OSError, "chmod failed"):
+                _ = log_backup.on_peer("mac", "set -eu\necho chmod failed >&2\nfalse\necho unreachable")
+            with self.assertRaisesRegex(OSError, "log_backup-status=1"):
+                _ = log_backup.on_peer("mac", "test -d /no/such/folder && du -sk /")
+
+    def test_publish_prepares_the_mirror_before_the_push(self) -> None:
+        events: list[str] = []
+
+        def git(_repository: Path, *arguments: str) -> str:
+            if arguments[:1] == ("log",):
+                return "tip"
+            if arguments[:1] == ("rev-list",):
+                return "1"
+            if "push" in arguments:
+                events.append("push")
+            return ""
+
+        with TemporaryDirectory() as folder:
+            repository = Path(folder)
+            (repository / ".git").mkdir()
+            mirror = log_backup.BackupMirror("mac:backup.git", lambda _repack: "1\tmirror",
+                                             lambda: events.append("prepare"))
+            with (patch.object(log_backup, "_check_backup_checkout"), patch.object(log_backup, "git", side_effect=git),
+                  patch.object(log_backup, "command", return_value="1\tlocal"), patch("builtins.print")):
+                log_backup.publish(repository, mirror, 1000)
+        self.assertEqual(events, ["prepare", "push"])
+
+    def test_a_late_hourly_run_alerts_once_and_finishes(self) -> None:
+        finished: list[int] = []
+
+        def late(_arguments: list[str]) -> int:
+            os.kill(os.getpid(), signal.SIGTERM)
+            os.kill(os.getpid(), signal.SIGTERM)
+            finished.append(status)
+            return status
+
+        before = signal.getsignal(signal.SIGTERM)
+        for status in (0, 1):
+            finished.clear()
+            with (self.subTest(status=status), patch.object(log_backup, "run", side_effect=late),
+                  patch.object(log_backup, "alert_failure") as alert, redirect_stderr(io.StringIO()) as stderr):
+                self.assertEqual(log_backup.main(["--hourly"]), 1)
+                alert.assert_called_once_with()
+                self.assertEqual(finished, [status])
+                self.assertEqual(signal.getsignal(signal.SIGTERM), before)
+                self.assertEqual(stderr.getvalue(), "log_backup: the run passed the notifier time limit\n")
+
+    def test_a_step_past_its_limit_fails_and_ends_its_children(self) -> None:
+        with TemporaryDirectory() as folder:
+            marker = Path(folder) / "child"
+            with (patch.object(log_backup, "step_timeout", return_value=0.2),
+                  self.assertRaisesRegex(OSError, "sh passed its 0.2 s limit")):
+                _ = log_backup.command("sh", "-c", f"(sleep 0.5; touch {shlex.quote(str(marker))}) & wait")
+            time.sleep(0.7)
+            self.assertFalse(marker.exists())
+
+    def test_a_term_after_the_run_is_ignored(self) -> None:
+        handlers: list[str] = []
+        original = signal.signal
+
+        def record(number: int, handler: Callable[[int, FrameType | None], object] | int | None) -> object:
+            handlers.append("ignore" if handler == signal.SIG_IGN else "handler")
+            return original(number, handler)
+
+        before = signal.getsignal(signal.SIGTERM)
+        with (patch.object(log_backup, "run", return_value=0), patch.object(log_backup, "alert_failure") as alert,
+              patch("signal.signal", side_effect=record)):
+            self.assertEqual(log_backup.main(["--hourly"]), 0)
+        alert.assert_not_called()
+        self.assertEqual(handlers, ["handler", "ignore", "handler"])
+        self.assertEqual(signal.getsignal(signal.SIGTERM), before)
+
+    def test_a_term_during_the_failure_alert_keeps_the_alert(self) -> None:
+        reached: list[str] = []
+
+        def alert() -> None:
+            os.kill(os.getpid(), signal.SIGTERM)
+            reached.append("after TERM")
+
+        with patch.object(log_backup, "run", return_value=1), patch.object(log_backup, "alert_failure", side_effect=alert):
+            self.assertEqual(log_backup.main(["--hourly"]), 1)
+        self.assertEqual(reached, ["after TERM"])
+
+    def test_the_failure_alert_follows_the_config_and_a_config_fault_keeps_the_failure(self) -> None:
+        with TemporaryDirectory() as folder, patch.dict(os.environ, {"CONF_DIR": folder}):
+            _ = write_config_fixture(conf.path("production_backup"),
+                                     "failure_alert_recipient=fixture-runner\nfailure_alert_repeat_minutes=7\n")
+            arguments = log_backup.failure_alert()
+        self.assertEqual(arguments[arguments.index("--to") + 1], "fixture-runner")
+        self.assertEqual(arguments[arguments.index("--repeat-minutes") + 1], "7")
+        with (patch.object(log_backup, "run", return_value=1),
+              patch.object(conf, "read", side_effect=ValueError("no production_backup.conf")),
+              patch.object(log_backup, "limited") as send, redirect_stderr(io.StringIO()) as errors):
+            self.assertEqual(log_backup.main(["--hourly"]), 1)
+        send.assert_not_called()
+        self.assertIn("no production_backup.conf", errors.getvalue())
+
+    def test_failed_hourly_run_alerts_the_configured_session(self) -> None:
+        sent: list[tuple[str, ...]] = []
+
+        def send(arguments: tuple[str, ...]) -> subprocess.CompletedProcess[str]:
+            sent.append(arguments)
+            return subprocess.CompletedProcess(arguments, 0, "", "")
+
+        for arguments, status, alerts in ((["--hourly"], 1, 1), (["--hourly"], 0, 0), (["demo"], 1, 0)):
+            with (self.subTest(arguments=arguments, status=status),
+                  patch.object(log_backup, "run", return_value=status),
+                  patch.object(log_backup, "limited", side_effect=send)):
+                sent.clear()
+                self.assertEqual(log_backup.main(arguments), status)
+                self.assertEqual(len(sent), alerts)
+                if alerts:
+                    self.assertEqual(sent[0][2:], log_backup.failure_alert())
+                    self.assertTrue(sent[0][1].endswith("scripts/message/send.py"))
+
+    def test_hourly_failures_share_the_alert_repeat_window(self) -> None:
+        with short_socket_directory() as folder, socket.socket(socket.AF_UNIX) as listener:
+            root = Path(folder)
+            socket_path = root / "cc-socks" / f"{os.getpid()}.sock"
+            socket_path.parent.mkdir()
+            listener.bind(str(socket_path))
+            recipient = f"uds:{socket_path}"
+            state = root / "state"
+            message_state = state / "message"
+            publish_relay_identity(os.getpid(), "backup-fixture", message_state / "relay_senders")
+            sessions = root / "sessions"
+            sessions.mkdir()
+            staff_file = root / "staff.json"
+            _ = staff_file.write_text('{"schema": 2, "rows": []}\n', encoding="utf-8")
+            environment = {"HOME": str(root), "XDG_STATE_HOME": str(state), "CONF_DIR": str(root / "conf"),
+                           "NOTIFIER_SESSIONS_DIR": str(sessions), "NOTIFY_STATE_DIR": str(state / "notify"),
+                           "CLAUDE_CODE_SESSION_ID": "", "CODEX_THREAD_ID": "", "CODEX_HOME": str(root / "codex")}
+            _ = write_config_fixture(root / "conf/production_backup.conf",
+                                     f"failure_alert_recipient={recipient}\nfailure_alert_repeat_minutes=1440\n")
+            write_session_retries_fixture(root / "conf")
+            for name in ("codex_daemon", "machines", "send", "send_repeat_guard", "user_zone"):
+                _ = write_config_fixture(root / f"conf/{name}.conf")
+            outcomes: list[send.Outcome] = []
+
+            def send_alert(arguments: tuple[str, ...]) -> subprocess.CompletedProcess[str]:
+                self.assertEqual(Path(arguments[1]).resolve(), Path(send.__file__).resolve())
+                options = send.parse([*arguments[2:], "--here"])
+                self.assertEqual(options.to, recipient)
+                result = send.send(options)
+                self.assertIn(result.outcome, ("sent", "skipped"), result.detail)
+                outcomes.append(result.outcome)
+                return subprocess.CompletedProcess(arguments, send.EXIT[result.outcome], result.detail, "")
+
+            start = datetime(2026, 1, 1, tzinfo=UTC)
+            with (patch.dict(os.environ, environment), isolated_staff_file(staff_file, environment),
+                  patch.object(send, "STATE", message_state), patch.object(send, "SESSIONS", sessions),
+                  patch.object(send, "relay", return_value=send.Result("sent", "fixture recipient")) as delivered,
+                  patch.object(log_backup, "production_backup_root", side_effect=OSError("fixture backup failure")),
+                  patch.object(log_backup, "limited", side_effect=send_alert), redirect_stderr(io.StringIO()) as errors):
+                for minutes, deliveries in ((0, 1), (60, 1), (1441, 2)):
+                    with self.subTest(minutes=minutes), patch.object(send, "now", return_value=start + timedelta(minutes=minutes)):
+                        self.assertEqual(log_backup.main(["--hourly"]), 1)
+                        self.assertEqual(delivered.call_count, deliveries, errors.getvalue())
+            self.assertEqual(outcomes, ["sent", "skipped", "sent"])

@@ -35,23 +35,25 @@ def ci_amount(value: int) -> str:
     return f"{value * 1024 / admission_records.GIB:.0f} MiB" if value < admission_records.GIB // 10 else gib(value)
 
 
-def room_text(room: admission_records.MemoryRoom | admission_records.ReadingUnavailable) -> str:
-    """Show the calculation from the last admission pass."""
+def room_text(room: admission_records.MemoryRoom | admission_records.ReadingUnavailable, *,
+              tool_use: int = 0) -> str:
+    """Show the cap and room from the saved admission reading."""
     if isinstance(room, admission_records.ReadingUnavailable):
         return "Cap unavailable: " + room.reason
-    if isinstance(room.cap, int):
-        ci_use = f" + CI use {ci_amount(room.ci_use)}" if room.ci_use else ""
-        calculation = f"Cap {gib(room.cap)}; anonymous use {gib(room.used)}{ci_use} + free {gib(room.available)}"
-    else:
-        missing = "; ".join(f"{run.owner}: {run.use.reason}" for run in room.cap.runs
+    safety, swap = room.safety, room.agent_swap_demand
+    if unavailable := room.unavailable_runs:
+        missing = "; ".join(f"{run.owner}: {run.use.reason}" for run in unavailable
                             if isinstance(run.use, admission_records.RunUseUnavailable))
-        calculation = "Cap unavailable"
-        if missing:
-            calculation += f": swap-backed use unavailable for {missing}"
-        calculation += f"; free {gib(room.available)}"
-    swapped = f" − {gib(room.agent_swap_demand)} swap coming back" if room.agent_swap_demand else ""
+        calculation = f"Cap unavailable: swap-backed use unavailable for {missing}; free {gib(room.available)}"
+    else:
+        cap = gib(room.build_cap_bytes(tool_use))
+        ci_use = f" + CI use {ci_amount(room.ci_use)}" if room.ci_use else ""
+        tools = f" + other build tools {ci_amount(tool_use)}" if tool_use else ""
+        calculation = f"Cap {cap}; anonymous use {gib(room.used)}{ci_use}{tools} + free {gib(room.available)}"
+        safety, swap = room.safety_covered, room.swap_covered
+    swapped = f" − {gib(swap)} swap coming back" if room.agent_swap_demand else ""
     text = (f"{calculation} "
-            f"− safety {gib(room.safety)}{swapped}; kept aside {gib(room.kept)}; room {gib(room.room)}")
+            f"− safety {gib(safety)}{swapped}; kept aside {gib(room.kept)}; room {gib(room.room)}")
     if room.shortfall:
         text += f"; shortfall {gib(room.shortfall)}"
     return text

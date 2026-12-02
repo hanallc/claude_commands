@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from scripts.lib.process_supervisor import ManagedProcess, launch as launch_process
+
 import json
 import os
 from pathlib import Path
@@ -19,6 +21,7 @@ from unittest.mock import patch
 # Hang guards allow for load 136 on natedev (2026-10-29).
 
 from scripts.lib.process_group import send_process_group
+from scripts.lib.sigint_test_support import with_default_sigint
 from scripts.agents.test_support import ShutdownTestCase
 from scripts.lib import relaunch
 from scripts.lib.state_home_test_support import isolate_state_home
@@ -27,6 +30,7 @@ from scripts.production import staff, worker
 from scripts.production.staff_test_support import StaffTestCase, fixture_member, fixture_runtime_id
 from scripts.lib.resume_message import AccountMove, ResumeWorkers, resume_message
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
+from scripts.worktree import worktree_records
 
 SUPERVISOR = Path(__file__).with_name("relaunch.py")
 
@@ -111,26 +115,27 @@ class RelaunchTests(ShutdownTestCase):
         self.state = self.root / "state"
         (self.state / "relaunch").mkdir(parents=True)
 
-    def start(self, child: str) -> subprocess.Popen[str]:
-        process = subprocess.Popen(
-            [sys.executable, str(SUPERVISOR), "run", "--", sys.executable, "-c", child],
+    def start(self, child: str) -> ManagedProcess[str]:
+        process = self.enterContext(launch_process(
+            with_default_sigint([sys.executable, str(SUPERVISOR), "run", "--", sys.executable, "-c", child]),
             cwd=self.root, env={"PATH": os.defpath, "HOME": str(self.root),
                 "SHUTDOWN_STATE_DIR": str(self.state), "REMOVE_ON_RELAUNCH": "old"},
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            text=True, start_new_session=True, restore_signals=False,
-        )
+            text=True,
+        ))
         self.addCleanup(self.reap, process)
         return process
 
-    def reap(self, process: subprocess.Popen[str]) -> None:
+    def reap(self, process: ManagedProcess[str]) -> None:
         try:
             send_process_group(process.pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
         _ = process.communicate(timeout=TEST_HANG_GUARD_SECS)
 
-    def wait_for_file(self, path: Path, process: subprocess.Popen[str]) -> None:
-        deadline = time.monotonic() + TEST_HANG_GUARD_SECS
+    def wait_for_file(self, path: Path, process: ManagedProcess[str], *, deadline: float | None = None) -> None:
+        if deadline is None:
+            deadline = time.monotonic() + TEST_HANG_GUARD_SECS
         while not path.exists():
             self.assertIsNone(process.poll(), "supervisor exited before its child became ready")
             if time.monotonic() >= deadline:
@@ -171,8 +176,9 @@ class RelaunchTests(ShutdownTestCase):
             "note": "restarting fixture on its target account"}), encoding="utf-8")
         return request
 
-    def assert_relaunched(self, process: subprocess.Popen[str], request: Path) -> None:
-        stdout, stderr = process.communicate(timeout=TEST_HANG_GUARD_SECS)
+    def assert_relaunched(self, process: ManagedProcess[str], request: Path, *, deadline: float | None = None) -> None:
+        timeout = TEST_HANG_GUARD_SECS if deadline is None else max(0, deadline - time.monotonic())
+        stdout, stderr = process.communicate(timeout=timeout)
         self.assertEqual(process.returncode, 11, stderr)
         observed = cast(RelaunchObservation, json.loads((self.root / "observation.json").read_text()))
         self.assertEqual(observed["parent"], process.pid)
@@ -273,8 +279,11 @@ class RelaunchTests(ShutdownTestCase):
         program.parent.mkdir(parents=True)
         _ = program.write_text("#!/bin/sh\nexit 99\n")
         program.chmod(0o700)
+        session_root = self.root / "session"
+        session_root.mkdir(exist_ok=True)
         with (patch.dict(os.environ, {"HOME": str(self.root),
-                  "SHUTDOWN_STATE_DIR": str(self.state), "PRESERVED_MARKER": "keep"}, clear=True),
+                  "SHUTDOWN_STATE_DIR": str(self.state), "PRESERVED_MARKER": "keep",
+                  "SESSION_TEMP_ROOT": str(session_root)}, clear=True),
               patch.object(subprocess, "Popen", return_value=FinishedChild()) as launch):
             self.assertEqual(relaunch.run(["claude", "--resume", "conversation-id"]), 23)
             self.assertNotIn("RELAUNCH_SUPERVISED", os.environ)
@@ -283,6 +292,10 @@ class RelaunchTests(ShutdownTestCase):
         environment = cast(dict[str, str], launch.call_args.kwargs["env"])
         self.assertEqual(environment["RELAUNCH_SUPERVISED"], "1")
         self.assertEqual(environment["PRESERVED_MARKER"], "keep")
+        folder = session_root / Path.cwd().name
+        self.assertEqual(environment["TMPDIR"], str(folder))
+        self.assertEqual(environment["CLAUDE_SESSION_FOLDER"], folder.name)
+        self.assertEqual(os.readlink(session_root / ".id" / "conversation-id"), folder.name)
 
     def test_agent_launch_inside_a_staff_operation_removes_its_descriptor(self) -> None:
         from scripts.production import staff
@@ -447,6 +460,30 @@ class RelaunchTests(ShutdownTestCase):
         _ = (self.root / "release").touch()
         self.assert_relaunched(process, request)
 
+    def test_staged_request_relaunches_in_the_worktrees_new_folder(self) -> None:
+        process = self.start(self.waiting_child())
+        self.wait_for_file(self.root / "ready", process)
+        request = self.request(process.pid)
+        old = self.root / "next cwd"
+        new = self.root / "moved cwd"
+        identity = worktree_records.FolderIdentity.read(old)
+        _ = old.rename(new)
+        move = worktree_records.WorktreeMove(old, new, "fixture", "unit", "edit",
+                                             worktree_records.MoveOutput.LIVE_UNIT)
+        journal = worktree_records.MoveJournal(move, identity, identity, "", Path(".git"), (),
+                                               worktree_records.MoveStage.FINISHED)
+        state = self.root / ".local/state/worktrees"
+        with patch.dict(os.environ, {"WORKTREES_STATE_DIR": str(state)}):
+            worktree_records.write_move(journal)
+        self.assertFalse(os.path.lexists(old))
+        _ = (self.root / "release").touch()
+        _, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
+        self.assertEqual(process.returncode, 11, errors)
+        observed = cast(RelaunchObservation, json.loads((self.root / "observation.json").read_text()))
+        self.assertEqual(observed["cwd"], str(new))
+        self.assertFalse(request.exists())
+        self.assertFalse(os.path.lexists(old))
+
     def test_hold_keeps_supervisor_alive_until_a_late_request_arrives(self) -> None:
         process = self.start(self.waiting_child())
         self.wait_for_file(self.root / "ready", process)
@@ -523,12 +560,14 @@ class RelaunchTests(ShutdownTestCase):
             "except KeyboardInterrupt:\n"
             " Path('interrupted').write_text(str(signal.SIGINT)); raise SystemExit(17)\n"
         )
+        # Leave time for cleanup before the 60-second watchdog stops the test.
+        deadline = time.monotonic() + 30
         process = self.start(child)
-        self.wait_for_file(self.root / "ready", process)
+        self.wait_for_file(self.root / "ready", process, deadline=deadline)
         self.assertEqual(int((self.root / "ready").read_text()), process.pid)
         request = self.request(process.pid)
         send_process_group(process.pid, signal.SIGINT)
-        self.assert_relaunched(process, request)
+        self.assert_relaunched(process, request, deadline=deadline)
         self.assertEqual((self.root / "interrupted").read_text(), str(signal.SIGINT))
 
     def test_resume_message_keeps_busy_and_idle_claude_children(self) -> None:

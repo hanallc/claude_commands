@@ -2,12 +2,16 @@
 
 from collections.abc import Iterator
 import json
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import time
 import unittest
-from typing import final
+from typing import cast, final, override
 from unittest.mock import patch
 
+from scripts.lib import conf
+from scripts.lint.memory_test_support import write_config_fixture
 from scripts.message import session_records
 
 
@@ -33,6 +37,31 @@ class TranscriptScanTests(unittest.TestCase):
 
 @final
 class SessionRegistryFolderTests(unittest.TestCase):
+    def __init__(self, methodName: str = "runTest") -> None:
+        super().__init__(methodName)
+        self.retry_config = Path()
+
+    @override
+    def setUp(self) -> None:
+        config = Path(self.enterContext(TemporaryDirectory()))
+        self.retry_config = config / "session_retries.conf"
+        _ = write_config_fixture(self.retry_config, "registry_reads=4\nregistry_delay_seconds=0.1\n")
+        _ = cast(object, self.enterContext(patch.dict(os.environ, {"CONF_DIR": str(config)})))
+
+    def test_retry_policy_reads_the_current_fixture_values(self) -> None:
+        self.assertEqual(session_records.retry_policy(), session_records.SessionRetryPolicy(4, 0.1))
+        _ = write_config_fixture(self.retry_config, "registry_reads=1\nregistry_delay_seconds=0\n")
+        self.assertEqual(session_records.retry_policy(), session_records.SessionRetryPolicy(1, 0))
+
+    def test_retry_policy_refuses_values_outside_the_limits(self) -> None:
+        for key, value in (("registry_reads", "0"), ("registry_reads", "2.5"),
+                           ("registry_delay_seconds", "-0.1"), ("registry_delay_seconds", "inf")):
+            with self.subTest(key=key, value=value):
+                _ = write_config_fixture(self.retry_config, "registry_reads=4\nregistry_delay_seconds=0.1\n")
+                _ = write_config_fixture(self.retry_config, f"{key}={value}\n")
+                with self.assertRaisesRegex(conf.Unusable, key):
+                    _ = session_records.retry_policy()
+
     def test_missing_registry_preserves_unknown_evidence(self) -> None:
         directory = Path(self.enterContext(TemporaryDirectory())) / "sessions"
         with patch.object(session_records, "sessions_dir", return_value=directory):
@@ -69,6 +98,25 @@ class SessionRegistryFolderTests(unittest.TestCase):
                 with self.subTest(identity=identity):
                     self.assertEqual(session_records.session_processes(identity), unknown)
 
+    def test_a_starting_record_of_another_conversation_leaves_liveness_known(self) -> None:
+        directory = Path(self.enterContext(TemporaryDirectory()))
+        other = "0b7f5bc1-0fd4-4c0a-9c38-6f0f4a5c3d21"
+        # A Claude process writes its name and socket after its first record.
+        _ = (directory / "4242.json").write_text(json.dumps({"pid": 4242, "sessionId": other, "procStart": "77"}))
+        _ = (directory / "123.json").write_text(json.dumps({
+            "pid": 123, "sessionId": "known", "name": "fixture", "messagingSocketPath": "", "updatedAt": 1,
+        }))
+        with (patch.object(session_records, "sessions_dir", return_value=directory),
+              patch.object(session_records, "retry_policy", return_value=session_records.SessionRetryPolicy(2, 0)),
+              patch.object(session_records, "process_start", return_value="77"),
+              patch.object(os, "kill"),
+              patch.object(session_records, "running_session", return_value=True)):
+            self.assertEqual(session_records.session_liveness("known"), session_records.LiveSessionProcess(123))
+            self.assertEqual(session_records.session_liveness("absent"), session_records.SessionNotLive())
+            self.assertEqual(session_records.session_processes("known"), session_records.SessionProcesses((123,)))
+            unknown = session_records.session_liveness(other)
+        self.assertIsInstance(unknown, session_records.SessionLivenessUnknown)
+
     def test_unreadable_registry_preserves_unknown_evidence(self) -> None:
         directory = Path(self.enterContext(TemporaryDirectory()))
         with (patch.object(session_records, "sessions_dir", return_value=directory),
@@ -77,3 +125,42 @@ class SessionRegistryFolderTests(unittest.TestCase):
             self.assertEqual(registry, session_records.RegistryRead((), (directory,)))
             self.assertEqual(session_records.session_liveness("absent", registry),
                              session_records.SessionLivenessUnknown(f"session registry unreadable: {directory}"))
+
+    def test_liveness_keeps_the_target_record_when_a_later_retry_cannot_start(self) -> None:
+        directory = Path(self.enterContext(TemporaryDirectory()))
+        target, unreadable = directory / "123.json", directory / "other.json"
+        _ = target.write_text(json.dumps({
+            "pid": 123, "sessionId": "known", "name": "fixture", "messagingSocketPath": "", "updatedAt": 1,
+        }))
+        _ = unreadable.write_text("{")
+        with (patch.object(session_records, "sessions_dir", return_value=directory),
+              patch.object(Path, "iterdir", return_value=iter((target, unreadable))),
+              patch.object(session_records, "retry_policy", return_value=session_records.SessionRetryPolicy(2, 0.5)),
+              patch.object(session_records, "running_session", return_value=True),
+              patch.object(time, "monotonic", return_value=0.5),
+              patch.object(time, "sleep") as sleep):
+            self.assertEqual(session_records.session_liveness("known", deadline=0.75),
+                             session_records.LiveSessionProcess(123))
+            sleep.assert_not_called()
+
+    def test_liveness_reports_the_unreadable_path_when_the_last_read_finishes_late(self) -> None:
+        directory = Path(self.enterContext(TemporaryDirectory()))
+        unreadable = directory / "unfinished.json"
+        now = 0.25
+
+        def read() -> str:
+            nonlocal now
+            now = 0.5
+            return "{"
+
+        with (patch.object(session_records, "sessions_dir", return_value=directory),
+              patch.object(Path, "iterdir", return_value=iter((unreadable,))),
+              patch.object(Path, "read_text", side_effect=read) as read_text,
+              patch.object(session_records, "retry_policy", return_value=session_records.SessionRetryPolicy(1, 0.125)),
+              patch.object(time, "monotonic", lambda: now)):
+            result = session_records.session_liveness("known", deadline=0.375)
+        self.assertIsInstance(result, session_records.SessionLivenessUnknown)
+        assert isinstance(result, session_records.SessionLivenessUnknown)
+        self.assertEqual(result.reason, f"session registry unreadable: {unreadable}")
+        self.assertEqual(result.unreadable_registry, (unreadable,))
+        read_text.assert_called_once_with()

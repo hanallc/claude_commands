@@ -9,7 +9,7 @@ Local fake tests do not prove live quota, capacity, or deployment state.
 
 ## Removed builder: 2026-11-10
 
-`builder-removal.json` records the removal. Commit `1b1fa1842` removed the target on 2026-11-10.
+`builder-removal.json` records the removal. Commit `1b1fa1842a` removed the permanent Linux AWS builder on 2026-11-10.
 The persistent `aws-build` instance, Tailscale device, and data volumes were removed.
 `routing.json` records `enabled: false`.
 The ledger and teardown retain historical records for the former builder.
@@ -46,6 +46,18 @@ It removes a plain administrator profile after encryption succeeds.
 It preserves the scaler profile and unrelated profiles.
 Enter retains a stored value during replacement.
 A process without a terminal cannot decrypt through this helper.
+
+To export CloudTrail event history, run the dry run first at your terminal.
+
+```sh
+python3 scripts/aws_target/deploy.py cloudtrail-export --dry-run
+python3 scripts/aws_target/deploy.py cloudtrail-export
+```
+
+The dry run checks the encrypted file and the terminal without an AWS call or a passphrase prompt.
+The export prompts once and reads the last 90 days in the configured gate regions and the account region.
+The command writes `cloudtrail/summary.tsv` under the AWS target state directory.
+The file contains counts by region, username, event source, and event name.
 
 Deployment uses the encrypted administrator key for resource changes and quota requests.
 Gate services use the private scaler profile from `credentials_profile` in `aws_target.conf`.

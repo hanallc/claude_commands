@@ -84,6 +84,7 @@ except FileNotFoundError:
     pass
 
 
+import ctypes
 import json
 from importlib import import_module
 import os
@@ -99,6 +100,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime
 from enum import Enum
 from errno import EACCES, ENOENT
+from functools import cache
 from itertools import chain
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, TypedDict, cast
@@ -130,8 +132,7 @@ RUN_INTERVAL_SECONDS = HOUR_SECONDS
 LOG_KEEP_SECONDS = 7 * 24 * HOUR_SECONDS
 TMP_ROOT = "/tmp/claude"
 SYSTEM_TEMP_ROOT = "/tmp"
-# Each Claude session's TMPDIR is SESSION_TEMP_ROOT/<session id> (hooks/session-start-temp-root.py),
-# and each run's is <run folder>/RUN_TEMP_NAME; the entries in both are judged with the 4 h rule.
+# The hook can use the former session root. A run uses its RUN_TEMP_NAME folder.
 class SessionTemporaryRoot(Protocol):
     ROOT: str
 
@@ -141,7 +142,7 @@ class SessionTemporaryRoot(Protocol):
 _session_temp = cast(SessionTemporaryRoot, cast(object, import_module("scripts.hooks.session-start-temp-root")))
 SESSION_TEMP_ROOT = _session_temp.ROOT
 RUN_TEMP_NAME = unit_runs.RUN_TEMP_NAME
-# Claude Code keeps each session's scratch in /tmp/claude-<uid>/<project>/<session id>/.
+# Older starts left scratch in /tmp/claude-<uid>/<project>/<session id>/.
 SESSION_SCRATCH_PREFIX = "claude-"
 PROC_DIR = "/proc"
 NO_IGNORED_FDS: frozenset[int] = frozenset()
@@ -628,13 +629,12 @@ def _user_task(path: str, user: int) -> UserTask | UserProcessStatus:
         return UserProcessStatus.UNREADABLE
 
 
-def _surviving_tasks(leader: UserTask, user: int) -> Iterator[UserTask | UserProcessStatus]:
-    pid = os.path.basename(leader.path)
+def _thread_entries(leader: os.DirEntry[str]) -> Iterator[os.DirEntry[str] | UserProcessStatus]:
     try:
         with os.scandir(os.path.join(leader.path, "task")) as entries:
             for entry in entries:
-                if entry.name.isdecimal() and entry.name != pid:
-                    yield _user_task(entry.path, user)
+                if entry.name.isdecimal() and entry.name != leader.name:
+                    yield entry
     except (FileNotFoundError, ProcessLookupError):
         if _task_still_exists(leader.path):
             yield UserProcessStatus.UNREADABLE
@@ -670,9 +670,12 @@ class MissingProcessData(Enum):
     TASK_LINK = "a task's working directory or root could not be read"
 
 
+PATH_ESCAPE = b"\\012"
+
+
 def proc_path_candidates(text: bytes) -> tuple[bytes, ...] | MissingProcessData:
     """Keep each possible spelling of one path from /proc."""
-    escape = b"\\012"
+    escape = PATH_ESCAPE
     escape_count = text.count(escape)
     if escape_count > 4:
         return MissingProcessData.PATH_VARIANTS
@@ -700,6 +703,33 @@ class NoWorkerDescriptors(Enum):
     NONE = "no worker descriptors"
 
 
+KCMP_FILES = 2
+KCMP_FS = 3
+
+
+@cache
+def _kcmp_syscall() -> tuple[int, Callable[[int, int, int, int, int, int], int]] | None:
+    number = {"x86_64": 312, "aarch64": 272}.get(os.uname().machine)
+    if number is None:
+        return None
+    try:
+        syscall = ctypes.CDLL(None, use_errno=True).syscall
+    except (OSError, AttributeError):
+        return None
+    syscall.argtypes = [ctypes.c_long, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong]
+    syscall.restype = ctypes.c_long
+    return number, cast(Callable[[int, int, int, int, int, int], int], syscall)
+
+
+def _shares_leader_paths(pid: int, tid: int) -> bool:
+    """Check whether the leader and thread share the descriptor table and filesystem state."""
+    kcmp = _kcmp_syscall()
+    if kcmp is None:
+        return False
+    number, syscall = kcmp
+    return syscall(number, pid, tid, KCMP_FILES, 0, 0) == 0 and syscall(number, pid, tid, KCMP_FS, 0, 0) == 0
+
+
 def _read_process_paths(path: str, pid: int, prefix: tuple[bytes, ...], *, strict: bool,
                         ignored_fds: frozenset[int], found: list[tuple[str, int, str]],
                         unreadable: set[int], read_shared_paths: bool = True,
@@ -708,8 +738,14 @@ def _read_process_paths(path: str, pid: int, prefix: tuple[bytes, ...], *, stric
     process = os.fsencode(path)
     first_match = len(found)
     match_prefix = tuple(root.rstrip(b"/") + b"/" for root in prefix) if stop_after_first_use else prefix
+    # A spelling that differs from the text has a newline in place of an escape, so a prefix with no
+    # newline matches a spelling only when it starts the text itself. Most text then needs one check.
+    plain_prefix = not any(b"\n" in root for root in prefix)
+    find_prefix = re.compile(b"|".join(map(re.escape, prefix))).search
 
     def matching_paths(text: bytes) -> Iterator[str]:
+        if plain_prefix and not text.startswith(prefix) and PATH_ESCAPE not in text:
+            return
         candidates = proc_path_candidates(text)
         if isinstance(candidates, MissingProcessData):
             read_errors.add(candidates)
@@ -781,13 +817,18 @@ def _read_process_paths(path: str, pid: int, prefix: tuple[bytes, ...], *, stric
         return read_errors
     try:
         with open(os.path.join(path, "maps"), "rb") as handle:
-            for line in handle:
-                parts = line.removesuffix(b"\n").split(maxsplit=5)
-                if len(parts) != 6:
-                    continue
-                found.extend((target, pid, MAPS_FILE) for target in matching_paths(parts[5]))
-                if stop_after_first_use and len(found) > first_match:
-                    return read_errors
+            maps = handle.read()
+        # One search of the whole file skips the line scan when no line can name a prefix.
+        skip_maps = plain_prefix and PATH_ESCAPE not in maps and find_prefix(maps) is None
+        for line in () if skip_maps else maps.split(b"\n"):
+            if plain_prefix and PATH_ESCAPE not in line and find_prefix(line) is None:
+                continue
+            parts = line.split(maxsplit=5)
+            if len(parts) != 6:
+                continue
+            found.extend((target, pid, MAPS_FILE) for target in matching_paths(parts[5]))
+            if stop_after_first_use and len(found) > first_match:
+                return read_errors
     except FileNotFoundError:
         read_errors.add(ENOENT)
     except OSError as error:
@@ -815,8 +856,9 @@ def process_paths(proc: str, prefix: str | tuple[str, ...], *,
                   worker_fds: WorkerRemovalDescriptors | NoWorkerDescriptors = NoWorkerDescriptors.NONE,
                   stop_after_first_use: bool = False,
                   ) -> ProcessUsesKnown | ProcessUsesUnavailable:
-    """Read matching paths from all live threads and report incomplete reads.
+    """Read matching paths from live processes and report incomplete reads.
 
+    Read the leader before comparing its threads or reading their status.
     Ignore processes that end during the scan.
     Stop at the first confirmed use per process when the caller checks one folder.
     """
@@ -831,6 +873,10 @@ def process_paths(proc: str, prefix: str | tuple[str, ...], *,
             processes = list(entries)
     except OSError:
         return ProcessUsesIncomplete()
+    live_proc = False
+    if sys.platform == "linux" and proc.rstrip("/") == "/proc":
+        with suppress(OSError):
+            live_proc = os.readlink(os.path.join(proc, "self")) == str(os.getpid())
     strict = require_readable_user_processes
     caller_capabilities = 0
     if strict:
@@ -860,9 +906,14 @@ def process_paths(proc: str, prefix: str | tuple[str, ...], *,
         if not isinstance(leader, UserTask) or (strict and not leader.owned_by_user):
             continue
         threaded = leader.has_other_threads()
-        other_tasks = _surviving_tasks(leader, user) if threaded else ()
+        threads = _thread_entries(entry) if threaded else ()
         read_shared_paths = True
-        for task in chain((leader,), other_tasks):
+        compare_threads = False
+        for task in chain((leader,), threads):
+            if isinstance(task, os.DirEntry):
+                if compare_threads and _shares_leader_paths(pid, int(task.name)):
+                    continue
+                task = _user_task(task.path, user)
             if task is UserProcessStatus.UNREADABLE:
                 incomplete.add(pid)
             if not isinstance(task, UserTask) or task.exited or (strict and not task.owned_by_user):
@@ -876,6 +927,8 @@ def process_paths(proc: str, prefix: str | tuple[str, ...], *,
             read_errors = _read_process_paths(task.path, pid, path_prefix, strict=strict, ignored_fds=task_ignored_fds,
                                              found=found, unreadable=unreadable, read_shared_paths=read_shared_paths,
                                              stop_after_first_use=stop_after_first_use)
+            if task is leader:
+                compare_threads = live_proc and not read_errors and not ignored_fds
             read_shared_paths = False
             if (start_ticks >= 0 and not read_errors and len(found) == first_path + 1
                     and found[first_path][2] == WORKS_IN):
@@ -891,10 +944,11 @@ def process_paths(proc: str, prefix: str | tuple[str, ...], *,
                 if not _task_still_exists(task.path):
                     read_errors.difference_update(missing)
             if read_errors:
+                # A thread can hold a capability that its leader lacks, so the kernel can hide one thread alone.
                 access = (_kernel_hidden_process(task.path, pid, task.status, user, caller_capabilities)
-                          if strict and task is leader and read_errors == {EACCES} else UserProcessStatus.UNREADABLE)
+                          if strict and read_errors == {EACCES} else UserProcessStatus.UNREADABLE)
                 if isinstance(access, KernelHiddenProcess):
-                    kernel_hidden[pid] = access
+                    _ = kernel_hidden.setdefault(pid, access)
                 elif access is UserProcessStatus.UNREADABLE:
                     incomplete.add(pid)
             if stop_after_first_use and len(found) > first_path:
@@ -1122,11 +1176,11 @@ def pane_run_use() -> PaneRunUse:
     return PaneRunUse(record, frozenset(row.id for row in parents), frozenset(active), threads, frozenset(ended))
 
 
-def run_pane_owner(folder: Path, use: PaneRunUse) -> staff.StaffRow | unit_runs.RunOwnerUnrecorded:
+def run_pane_owner(folder: Path, use: PaneRunUse) -> staff.StaffRow | unit_runs.RunOwnerUnrecorded | unit_runs.RunOwnerRetired:
     from scripts.production import staff
 
     state = record_object(folder / unit_runs.STATE_FILE)
-    owner = unit_runs.run_owner(state, use.record) if isinstance(state, dict) else unit_runs.RunOwnerUnrecorded("run has no unit staff owner")
+    owner = unit_runs.recorded_run_owner(state, use.record) if isinstance(state, dict) else unit_runs.RunOwnerUnrecorded("run has no unit staff owner")
     if isinstance(owner, staff.StaffRow):
         location = owner.worktree
         if isinstance(location, (staff.PresentWorktree, staff.RemovedWorktree)) and location.machine != remote.local_machine():
@@ -1158,7 +1212,7 @@ def run_folder_guards(roots: Roots, live: frozenset[str] | None,
             state = record_object(Path(folder) / unit_runs.STATE_FILE)
             if not isinstance(state, MissingRecord):
                 if state.get(unit_runs.OWNER_FIELD):
-                    owner = unit_runs.run_owner(state, workers.record)
+                    owner = unit_runs.recorded_run_owner(state, workers.record)
                     if isinstance(owner, staff.StaffRow) and isinstance(owner.worktree, staff.PresentWorktree):
                         state = {**state, "working_dir": str(owner.worktree.path)}
                 working = state.get("working_dir", "")

@@ -35,6 +35,7 @@ from uuid import uuid4
 
 
 from scripts.agents import detached_runs
+from scripts.alerts import switch
 from scripts.build_targets.target_config import pinned_target_names
 from scripts.build_targets.targets import (
     ConfigError, Held, LocalTarget, StateUnreadable, local_hold_states, read_targets, ssh_target_state,
@@ -48,6 +49,7 @@ from scripts.lib.process_group import send_process_group
 from scripts.production import showrunners, staff, session_staff
 from scripts.production import unit_lookup
 from scripts.production.session_pane import HerdrFailure, agent_status, read_place
+from scripts.production.stall_watch_config import watch_config as watch_config
 from scripts.whoami import account, usage_store
 
 from scripts.hooks import context_usage  # noqa: E402
@@ -81,7 +83,12 @@ HOLD_TIME = re.compile(r"\b(?:(?:(?P<year>\d{4})-)?(?P<month>\d{2})-(?P<day>\d{2
                        + r"(?P<hour>\d{1,2}):(?P<minute>\d{2})\b(?:\s+(?P<utc>UTC|GMT)\b)?")
 WORK = {"zsh", "bash", "sh", "review.sh", "verify.sh"}
 BLOCKED = herdr.AgentStatus.BLOCKED
+# herdr states of a session that is not in a turn.
+AT_REST = (herdr.AgentStatus.IDLE, herdr.AgentStatus.DONE)
 PROMPT_TEXT_ID = "stall_watch.permission_prompt"
+# The Permission prompt and Idle director rows on the Alerts page (scripts/alerts/registry.py).
+PROMPT_ALERT = 37
+IDLE_ALERT = 38
 # The prompt alert's sender, which its retire names too.
 SENDER = "stall-watch"
 # The question of a Claude Code permission prompt: "Do you want to make this edit to panes.py?"
@@ -314,13 +321,18 @@ def processes(*, deadline: float, limits: SenderLimits | None = None) -> Process
 
 
 def descendants(root: int, rows: list[Process]) -> list[Process]:
+    """Read each descendant PID once, even when the snapshot has a cycle."""
     children: dict[int, list[Process]] = {}
     for row in rows:
         children.setdefault(row.parent, []).append(row)
     found: list[Process] = []
     queue = [root]
+    visited = {root}
     for parent in queue:
         for child in children.get(parent, []):
+            if child.pid in visited:
+                continue
+            visited.add(child.pid)
             found.append(child)
             queue.append(child.pid)
     return found
@@ -566,6 +578,18 @@ def pending_tool(session_id: str) -> PendingTool | None:
     return max(calls, key=lambda call: call.started, default=None)
 
 
+def own_call_waits(session_id: str) -> bool:
+    """Whether the session's own transcript ends with a tool call that has no result.
+
+    A helper's call is left out: a helper in the background runs its tools while the session is idle.
+    """
+    try:
+        main = sessions.latest_transcript(session_id, PROJECTS_DIR)
+    except OSError:
+        return False
+    return main is not None and transcript_pending(main) is not None
+
+
 def transcript_pending(transcript: Path) -> PendingTool | None:
     """The tool call that ends the transcript and has no result yet.
 
@@ -651,18 +675,6 @@ def watched_staff_unit(production_name: str, unit: str, row: staff.StaffRow) -> 
 
 def prompt_alert_seconds() -> float:
     return tunables.read("production").number("prompt_alert_seconds")
-
-
-def watch_config(*, status_defaults: bool = False) -> dict[str, str]:
-    """Read the current watch settings and recover missing status patterns when requested."""
-    settings = tunables.read("stall_watch")
-    fields = settings.values()
-    if status_defaults:
-        for key in ("paused_status_pattern", "external_wait_pattern", "external_owner_pattern",
-                    "holding_party_pattern", "login_limit_pattern"):
-            if key not in fields:
-                fields[key] = settings.text(key)
-    return fields
 
 
 def name_spans(text: str, name: str) -> list[tuple[int, int]]:
@@ -1494,6 +1506,7 @@ def watch_pass(now: float, *, deadline: float, read_panes: Callable[[str], list[
             blocked: bool | None
             if not pane_budget_left(name, inspection_deadline):
                 continue
+            state = herdr.AgentStatus.UNKNOWN
             try:
                 state = agent_status(unit.place, deadline=inspection_deadline)
                 blocked = None if state == herdr.AgentStatus.UNKNOWN else state == BLOCKED
@@ -1504,6 +1517,10 @@ def watch_pass(now: float, *, deadline: float, read_panes: Callable[[str], list[
                 blocked = None
             # herdr's state can miss a prompt for hours while the pane shows it: the screen decides too.
             if prompt_on_screen(pane):
+                blocked = True
+            # A full-screen view that is scrolled up hides the dialog from the screen, and herdr reads
+            # the pane idle. An idle session whose own last tool call has no result waits at the dialog.
+            elif state in AT_REST and own_call_waits(session_id):
                 blocked = True
             if not pane_budget_left(name, inspection_deadline):
                 continue
@@ -1522,7 +1539,7 @@ def watch_pass(now: float, *, deadline: float, read_panes: Callable[[str], list[
                 save_prompt(waiting, prompt)
                 if prompt["retiring"]:
                     pending.append(retire_key(waiting, prompt["key"]))
-                elif not prompt["retiring"] and now - prompt["since"] >= alert_seconds:
+                elif not prompt["retiring"] and now - prompt["since"] >= alert_seconds and switch.allowed(PROMPT_ALERT):
                     if "told" not in prompt:
                         pending.append(prompt_owner(watch, showrunner_socket, pane, prompt, call))
                     if not prompt["alerted"] and now - prompt["since"] >= alert_seconds + grace:
@@ -1605,6 +1622,9 @@ def watch_pass(now: float, *, deadline: float, read_panes: Callable[[str], list[
                 stretch["reported_status"] = last
                 save_stretch(path, stretch)
             report.decision = "holding" if holding else "idle already bumped"
+            if not switch.allowed(IDLE_ALERT):
+                report.decision = "idle alert switched off"
+                continue
             if not holding and socket and not stretch["bump_sent"]:
                 report.decision = "idle bump requested"
                 text = (f"stall-watch: you have been idle since {since_text} with nothing running. "

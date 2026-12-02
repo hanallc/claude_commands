@@ -1,9 +1,22 @@
-"""Parse and replay the rows of the model registry text; no files and no git."""
+"""Resolve the model registry path. Parse and replay its rows."""
 from __future__ import annotations
 
+import os
 import re
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Mapping
+from pathlib import Path
 from typing import NamedTuple
+
+
+def registry_path(environment: Mapping[str, str] | None = None) -> Path:
+    """Resolve the worker's registry path or the current configuration folder."""
+    settings = os.environ if environment is None else environment
+    if worker_registry := settings.get("MODELS_CONFIG_FILE"):
+        return Path(worker_registry)
+    if configured := settings.get("CONF_DIR"):
+        return Path(configured).expanduser() / "models.conf"
+    home = Path(settings.get("HOME") or Path.home())
+    return home / ".claude/config/models.conf"
 
 
 class RegistryRow(NamedTuple):
@@ -109,6 +122,13 @@ def space_groups(text: str) -> str:
     return "".join(lines)
 
 
+def _after_comments(lines: list[str], index: int) -> int:
+    """Give the last comment line directly below a section line, so a first row joins its comment block."""
+    while index + 1 < len(lines) and lines[index + 1].lstrip().startswith("#"):
+        index += 1
+    return index
+
+
 def replay(text: str, edits: list[RowChange], additive_catalog: bool) -> str:
     source = text.splitlines()
     current: dict[tuple[str, str], RegistryRow] = {}
@@ -120,7 +140,7 @@ def replay(text: str, edits: list[RowChange], additive_catalog: bool) -> str:
             current[address] = row
             addresses[index] = address
         elif not row.key and row.line.lstrip().startswith("["):
-            insert_after[row.section] = index
+            insert_after[row.section] = _after_comments(source, index)
     replacements = {(change.section, change.key):
                     additive_line(change, current) if additive_catalog and change.section in (
                         "codex.agents", "codex.families") else change.replacement

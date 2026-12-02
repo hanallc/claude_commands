@@ -17,8 +17,9 @@ from typing import cast, override
 import unittest
 from unittest import mock
 
-from scripts.lib import conf, live_settings, main_publish, main_sync, waiting_rows
+from scripts.lib import conf, conf_reads, live_settings, main_publish, main_sync, waiting_rows
 from scripts.lib.atomic_file import write_text_atomic
+from scripts.lib.git_test_support import NO_DETACHED_MAINTENANCE
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.test_main_publish import pending_rows
 from scripts.lint.memory_test_support import write_config_fixture
@@ -45,7 +46,9 @@ class WaitingRowsTests(unittest.TestCase):
                            GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_SYSTEM=os.devnull,
                            GIT_TERMINAL_PROMPT="0", GIT_AUTHOR_NAME="Rows Test", GIT_AUTHOR_EMAIL="rows@example.invalid",
                            GIT_COMMITTER_NAME="Rows Test", GIT_COMMITTER_EMAIL="rows@example.invalid")
+        environment.update(NO_DETACHED_MAINTENANCE)
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, environment, clear=True)))
+        _ = os.environ.pop("MODELS_CONFIG_FILE", None)
         self.enterContext(isolated_staff_file(self.root / "staff.json", {}))
         origin = self.root / "origin.git"
         self.run_git(self.root, "init", "-q", "--bare", "-b", "main", str(origin))
@@ -94,15 +97,41 @@ class WaitingRowsTests(unittest.TestCase):
         _ = (self.peer / waiting_rows.ORDER_PATH).write_text(json.dumps({stem: {key: order}}) + "\n")
         self.run_git(self.peer, "add", waiting_rows.ORDER_PATH)
 
+    def test_cli_tier_creation_and_removal_survive_a_checkout_move(self) -> None:
+        path = "config/cli.conf"
+        cli = self.checkout / path
+        _ = write_config_fixture(cli,
+            "merge_branch.codex.model=gpt-a:high\ninteractive.codex.model=gpt-a:high\nhand_made.claude.role=units")
+        removed = "interactive.codex.service_tier"
+        created = "merge_branch.codex.service_tier"
+        _ = cli.write_text(waiting_rows.cli_tier_text(cli.read_text(), removed, "fast", waiting_rows.SaveAction.SET))
+        self.run_git(self.checkout, "add", path)
+        self.run_git(self.checkout, "commit", "-qm", "Add the CLI configuration")
+        self.run_git(self.checkout, "push", "-q", "origin", "main")
+        self.run_git(self.peer, "pull", "-q", "--ff-only")
+        _ = live_settings.stage_save(waiting_rows.WaitingChange("cli", created, "flex", "tune(cli): Create a tier"))
+        _ = live_settings.stage_save(waiting_rows.WaitingChange(
+            "cli", removed, "", "tune(cli): Remove a tier", action=waiting_rows.SaveAction.INHERIT))
+        tip = self.peer_change(path, "hand_made.claude.role=units", "hand_made.claude.role=producers")
+        waiting_rows.move_to(self.checkout, tip, fast_forward=True)
+        text = cli.read_text()
+        self.assertIn(f"{created}=flex", text)
+        self.assertNotIn(removed, text)
+        self.assertIn("hand_made.claude.role=producers", text)
+        with mock.patch.object(live_settings, "pull_mac", return_value="mac: pulled"):
+            _ = live_settings.publish(self.checkout, wait=True)
+        self.assertEqual(self.output("show", f"origin/main:{path}"), text)
+
     def test_a_checkout_move_keeps_an_ignored_live_log_on_incoming_conflict(self) -> None:
         integration = self.root / "integration"
         self.run_git(self.checkout, "worktree", "add", "-qb", "integration", str(integration))
         doc = self.checkout / "fixture-production-live.md"
-        enrolled_document(doc, self.checkout, integration, "integration", log="live.log")
+        enrolled_document(doc, integration)
         log = self.checkout / "live.log"
         _ = log.write_text("live log\n")
         _ = (self.checkout / ".git/info/exclude").write_text("/live.log\n")
-        _ = fixture_member("showrunner", name="fixture", doc=staff.LiveDoc(remote.local_machine(), doc))
+        _ = fixture_member("showrunner", name="fixture", doc=staff.LiveDoc(remote.local_machine(), doc),
+                           showrunner_log=staff.ShowrunnerLog(Path("live.log")))
         _ = (self.peer / "live.log").write_text("incoming log\n")
         self.run_git(self.peer, "add", "live.log")
         self.run_git(self.peer, "commit", "-qm", "Incoming log")
@@ -222,40 +251,6 @@ class WaitingRowsTests(unittest.TestCase):
         self.assertEqual(self.output("rev-parse", "HEAD").strip(), target)
         self.assertEqual((self.checkout / "config/example.conf").read_text(), SETTINGS.replace("amount=2", "amount=4"))
 
-    def test_an_old_gate_save_uses_the_current_file_and_order(self) -> None:
-        config = self.checkout / "config"
-        gate = config / "gate.conf"
-        legacy_gate = config / "merge_gate.conf"
-        original = "gate_time_limit_factor=2\nother=4\n"
-        _ = gate.write_text(original)
-        legacy_gate.symlink_to("gate.conf")
-        orders = self.checkout / waiting_rows.ORDER_PATH
-        journal = waiting_rows.journal_path()
-        journal.parent.mkdir(parents=True, exist_ok=True)
-        for published_order, expected in ((2, "3"), (5, "2")):
-            with self.subTest(published_order=published_order):
-                _ = gate.write_text(original)
-                _ = orders.write_text(json.dumps({"gate": {"gate_time_limit_factor": published_order}}))
-                self.run_git(self.checkout, "add", "config/gate.conf", "config/merge_gate.conf", waiting_rows.ORDER_PATH)
-                self.run_git(self.checkout, "commit", "-qm", f"Published order {published_order}")
-                _ = journal.write_text(json.dumps({
-                    "last_order": 3,
-                    "register": {"merge_gate": {"GATE_TIME_LIMIT_FACTOR": {"order": 3, "value": "3"}}},
-                    "changes": [{"stem": "merge_gate", "key": "GATE_TIME_LIMIT_FACTOR", "value": "3",
-                                 "message": "tune(gate): Save time limit", "save_order": 3}],
-                }))
-                legacy_gate.unlink()
-                _ = legacy_gate.write_text(original.replace("gate_time_limit_factor=2", "GATE_TIME_LIMIT_FACTOR=3 # local note"))
-                waiting_rows.restore_live(self.checkout)
-                self.assertTrue(legacy_gate.is_symlink())
-                self.assertEqual(legacy_gate.readlink(), Path("gate.conf"))
-                self.assertEqual(gate.read_text(), original.replace("factor=2", f"factor={expected} # local note"))
-                with waiting_rows.locked_journal(journal) as pending:
-                    self.assertEqual(pending.order("gate", "gate_time_limit_factor"), max(3, published_order))
-                    self.assertEqual(pending.changes[0].stem, "gate")
-                    self.assertEqual(pending.changes[0].key, "gate_time_limit_factor")
-                    self.assertNotIn("merge_gate", pending.accepted)
-
     def test_publication_recovers_the_legacy_row_appended_during_the_rename(self) -> None:
         relative = "config/example.conf"
         path = self.checkout / relative
@@ -363,6 +358,21 @@ class WaitingRowsTests(unittest.TestCase):
         waiting_rows.move_to(self.checkout, target)
         with pending_rows() as changes:
             self.assertEqual(changes, [])
+
+    def test_model_color_uses_the_selected_registry(self) -> None:
+        registry = self.checkout / "config/models.conf"
+        _ = registry.write_text("[codex.agents]\ngpt-6.2-sol=high\n")
+        with mock.patch.object(conf_reads, "read_text", wraps=conf_reads.read_text) as read:
+            self.assertTrue(waiting_rows.model_color_key("statusline", "model.gpt-6.2-sol"))
+            read.assert_called_once_with(registry)
+            read.reset_mock()
+            registry.unlink()
+            _ = waiting_rows.model_color_key("statusline", "model.gpt-6.2-sol")
+            read.assert_called_once_with(Path(waiting_rows.__file__).resolve().parents[2] / "config/models.conf")
+            read.reset_mock()
+            with mock.patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry)}):
+                self.assertFalse(waiting_rows.model_color_key("statusline", "model.gpt-6.2-sol"))
+            read.assert_called_once_with(registry)
 
     def test_new_model_colors_stay_live_through_a_main_change_to_statusline(self) -> None:
         catalog = self.root / ".claude/cache/model-catalog/fixture-cc.json"

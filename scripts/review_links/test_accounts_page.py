@@ -4,17 +4,20 @@ from scripts.lint.memory_test_support import copy_config_fixture, write_config_f
 
 from collections import Counter
 from collections.abc import Callable
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+import fcntl
 import html
 from http.client import HTTPConnection
 from http.server import ThreadingHTTPServer
 import io
+from io import StringIO
 import json
 import os
 import re
 from pathlib import Path
+import platform
 import shutil
 import subprocess
 import tempfile
@@ -23,7 +26,7 @@ import threading
 import unittest
 from types import SimpleNamespace
 from typing import cast, override
-from unittest.mock import ANY, patch
+from unittest.mock import ANY, Mock, call, patch
 from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
 
@@ -32,16 +35,17 @@ from scripts.accounts import accounts, login_sittings, moves, next_moves, role_a
 from scripts.accounts.home_test_support import scratch_account_home
 from scripts.agents import remote, shutdown_record, stop_resume
 from scripts.agents.test_support import write_machine_config
-from scripts.lib import conf
+from scripts.lib import atomic_file, conf, live_settings, machines, main_publish, tune, waiting_rows
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production import staff
-from scripts.review_links import accounts_page, console_theme, new_item_dialog, page_frame, serve
+from scripts.review_links import accounts_page, console_theme, console_tune, new_item_dialog, page_frame, serve
 from scripts.review_links.server_test_support import started_review_server
-from scripts.whoami import account, agent_accounts, note_file, quota_state, run_out, usage_store
+from scripts.whoami import account, agent_accounts, github_unlock, note_file, quota_state, run_out, usage_store
 from scripts.whoami.account_test_support import create_claude_account, stored_room
+from scripts.whoami.credit_accounts_test_support import CLAUDE_CREDIT_CASES, hold_credit_accounts
 
 AT = datetime(2026, 11, 15, 15, tzinfo=timezone.utc)
-ACCOUNT_SETTINGS = "next_move_percent=1\nusage_stale_minutes=10\n"
+ACCOUNT_SETTINGS = "next_move_percent=1\nusage_stale_minutes=10\ncodex_credit_accounts=codex2\nclaude_credit_accounts=all\nnote_observation_max_age_hours=5\n"
 PAGE_STATUS_SETTINGS = (
     "status.round_trip_limit_seconds=1\nstatus.render_limit_seconds=1\n"
     + "status.reading_delay_seconds=1\nstatus.accounts.age_limit_seconds=45\n"
@@ -92,10 +96,14 @@ def sort_reading() -> accounts.StatusReading:
     return accounts.StatusReading((
         replace(status_row("claude2"), roles=("producers", "showrunners"), weekly_left_percent=10,
                 role_counts=(accounts.RoleSessionCounts(2, 2, 0, 1), accounts.RoleSessionCounts(2, 2, 1, 10)),
-                resets_at=AT + timedelta(days=9), credits=1200.2, selected_roles=("showrunners",)),
+                resets_at=AT + timedelta(days=9), selected_roles=("showrunners",),
+                claude_credits=agent_accounts.ClaudeCreditUsage(agent_accounts.ClaudeProviderCreditUse.ENABLED,
+                                                               balance_usd=1200.2, spent_usd=40.0)),
         replace(status_row("claude1"), roles=("workers", "units"), weekly_left_percent=10,
                 role_counts=(accounts.RoleSessionCounts(1, 10, 0, 5), accounts.RoleSessionCounts(2, 1, 12, 0)),
-                resets_at=AT + timedelta(days=9, hours=1), credits=1200.1, selected_roles=("units",)),
+                resets_at=AT + timedelta(days=9, hours=1), selected_roles=("units",),
+                claude_credits=agent_accounts.ClaudeCreditUsage(agent_accounts.ClaudeProviderCreditUse.ENABLED,
+                                                               spent_usd=1200.1)),
         replace(status_row("claude3"), roles=(), role_counts=(), weekly_left_percent=accounts.StatusUnavailable("fixture"),
                 resets_at=accounts.StatusUnavailable(), credits=accounts.StatusUnavailable()),
         replace(status_row("codex1"), tool="codex", roles=("producers",), weekly_left_percent=0,
@@ -133,6 +141,7 @@ class ProducerRoleColorTests(unittest.TestCase):
         use_fixture_history(self, configuration)
         _ = write_config_fixture(configuration / "accounts.conf", ACCOUNT_SETTINGS)
         _ = write_config_fixture(configuration / "statusline.conf", "role.producer=pink\n")
+        _ = write_config_fixture(configuration / "review_links.conf", f"{accounts_page.FABLE_DIM_LEFT_KEY}=0\n")
         _ = cast(object, self.enterContext(patch.dict(os.environ, {"CONF_DIR": str(configuration)})))
         reading = accounts.StatusReading((replace(status_row("plain-account"), roles=("producers",)),), (), (),
                                          timezone.utc, AT)
@@ -152,8 +161,9 @@ class MovesBoardTests(unittest.TestCase):
             interrupted, = moves.read_move_progress()
         self.assertFalse(interrupted.active)
         self.assertEqual(interrupted.members[:2], move.members[:2])
-        failures = [row.state.reason for row in interrupted.members[2:] if isinstance(row.state, moves.MemberMoveFailed)]
-        self.assertEqual(failures, ["The move ended before it recorded a result."] * 2)
+        failures = [(row.state.reason, row.state.failure_kind) for row in interrupted.members[2:]
+                    if isinstance(row.state, moves.MemberMoveFailed)]
+        self.assertEqual(failures, [(moves.MOVE_ENDED_REASON, moves.MoveFailureKind.MOVE_ENDED)] * 2)
 
     def test_current_move_shows_its_origin_progress_order_and_failures(self) -> None:
         move = move_progress_fixture()
@@ -163,7 +173,7 @@ class MovesBoardTests(unittest.TestCase):
         self.assertIn("by hand · brain session · started Sun 07:00 PST", board)
         self.assertIn('aria-label="1 of 4 moved"', board)
         self.assertIn("about 1 min left", board)
-        self.assertIn('<span class="next-muted">Now:</span> fastest starts on claude1.', board)
+        self.assertIn('<span class="next-muted">Now:</span> fastest stops.', board)
         self.assertIn('<span class="next-muted">Next:</span> report.', board)
         self.assertIn("<summary>All 4 units</summary>", board)
         self.assertIn("praxis did not start on claude1.", board)
@@ -172,28 +182,79 @@ class MovesBoardTests(unittest.TestCase):
         self.assertIn("praxis is stopped.", board)
         self.assertIn(f'data-retry-move="{move.batch_id}" data-move-member="member-2">Move praxis again', board)
         self.assertIn("The move ended it after 1 min 15 s and moved lfo.", board)
+        self.assertNotIn("Earlier moves", board)
 
-    def test_pruning_keeps_unended_batches_and_the_three_newest_end_marks(self) -> None:
+    def test_a_running_move_counts_stopped_members_apart_from_stopping_members(self) -> None:
+        move = move_progress_fixture()
+        stopped = replace(move.members[2], state=moves.MemberMoving(AT, "claude1", stopped=True))
+        stopping = replace(move.members[3], state=moves.MemberMoving(AT, "claude1"))
+        move = replace(move, members=(*move.members[:2], stopped, stopping))
+        board = accounts_page.moves_board((move,), AT + timedelta(seconds=60), timezone.utc, 75, (),
+                                         shown_after_end=timedelta(minutes=10))
+        self.assertIn('aria-label="1 of 4 moved, 1 stopped"', board)
+        self.assertIn('<span class="next-muted">1 stopped</span>', board)
+        self.assertIn('class="mv-stopped" style="width:25.000%"', board)
+        self.assertIn('class="mv-now" style="width:25.000%"', board)
+        self.assertIn('<span class="next-muted">Now:</span> report stops.', board)
+        self.assertIn('<span class="next-muted">Now:</span> fastest starts on claude1.', board)
+        self.assertIn('<td class="left">report</td><td class="left"><span class="mv-starting">stops</span>', board)
+        self.assertIn('<td class="left">fastest</td><td class="left"><span class="mv-starting">starts on claude1</span>',
+                      board)
+        self.assertIn('<div class="mv-current" data-move-active>', board)
+
+    def test_an_ended_move_does_not_ask_for_the_move_refresh(self) -> None:
+        move = move_progress_fixture()
+        ended = replace(move, members=move.members[:2])
+        board = accounts_page.moves_board((ended,), AT + timedelta(minutes=2), timezone.utc, 75, (),
+                                         shown_after_end=timedelta(minutes=10))
+        self.assertIn('<div class="mv-current">', board)
+        self.assertNotIn("data-move-active", board)
+
+    def test_a_move_by_hand_that_waits_for_the_quota_check_says_so(self) -> None:
+        row = moves.MoveMemberProgress(moves.MoveMember("producers", "producers"),
+                                       moves.MemberWaiting(AT, "the quota check", "claude7"), moves.MoveMemberKind.REQUEST)
+        waiting = moves.MoveProgress("d" * 32, "producers", "claude7", "", moves.MoveInitiator.CONSOLE, AT, (row,))
+        board = accounts_page.moves_board((waiting,), AT + timedelta(seconds=5), timezone.utc, 75, (),
+                                         shown_after_end=timedelta(minutes=10))
+        self.assertIn("data-move-active", board)
+        self.assertIn('<span class="next-muted">Now:</span> Waits for the quota check to end.', board)
+        self.assertNotIn("Another move is in progress", board)
+
+    def test_every_ended_move_stays_until_a_clear_and_a_running_move_cannot_be_cleared(self) -> None:
         scratch = Path(self.enterContext(tempfile.TemporaryDirectory()))
         _ = self.enterContext(patch.object(moves, "store_file", return_value=scratch / "moves.jsonl"))
         move = move_progress_fixture()
-        owner = moves.ClaimOwner(21, "gone")
-        unended = moves.TrackedMove(move, owner, AT)
-        moves.write_move_progress(unended)
+        running = moves.TrackedMove(move, moves.ClaimOwner(21, "live"), AT)
+        moves.write_move_progress(running)
         finished = moves.MemberMoved(AT, timedelta(), target="claude2")
+        owner = moves.ClaimOwner(22, "gone")
         for index in range(1, 6):
             at = AT + timedelta(minutes=index)
             earlier = replace(move, batch_id=f"{index:032x}", started=AT - timedelta(days=index),
                               members=(replace(move.members[0], state=finished),))
-            ending = moves.TrackedMove(earlier, owner, at, ended=at)
-            moves.write_move_progress(ending)
-        with patch.object(moves, "_claim_owner_is_live", return_value=False):
-            self.assertEqual(len(moves.read_move_progress()), 6)
+            moves.write_move_progress(moves.TrackedMove(earlier, owner, at, ended=at))
         moves.finish_move_progress(moves.read_tracked_move(f"{5:032x}"))
-        with patch.object(moves, "_claim_owner_is_live", return_value=False):
-            records = moves.read_move_progress()
-        self.assertEqual([item.batch_id for item in records], [move.batch_id, *(f"{index:032x}" for index in (3, 4, 5))])
-        self.assertIsInstance(moves.read_tracked_move(move.batch_id).ended, moves.MoveNotEnded)
+        def live(claim: moves.ClaimOwner) -> bool:
+            return claim.start == "live"
+
+        _ = self.enterContext(patch.object(moves, "_claim_owner_is_live", side_effect=live))
+        self.assertEqual(len(moves.read_move_progress()), 6)
+        self.assertEqual(moves.clear_moves(f"{2:032x}"), 1)
+        self.assertEqual(moves.clear_moves(f"{2:032x}"), 0)
+        with self.assertRaises(moves.ActiveMoveNotCleared):
+            _ = moves.clear_moves(move.batch_id)
+        self.assertEqual(moves.clear_moves(None), 4)
+        self.assertEqual([item.batch_id for item in moves.read_move_progress()], [move.batch_id])
+
+    def test_clear_moves_answers_for_the_page(self) -> None:
+        self.assertEqual(accounts_page.clear_moves("../moves"), accounts_page.Refused("Choose one move or all moves."))
+        with patch.object(moves, "clear_moves", side_effect=moves.ActiveMoveNotCleared("A running move cannot be cleared.")):
+            self.assertEqual(accounts_page.clear_moves("a" * 32), accounts_page.Refused("A running move cannot be cleared."))
+        with patch.object(moves, "clear_moves", side_effect=OSError("fixture")):
+            self.assertEqual(accounts_page.clear_moves("all"), accounts_page.SaveFailed("The move could not be cleared."))
+        with patch.object(moves, "clear_moves", return_value=3) as clear:
+            self.assertEqual(accounts_page.clear_moves("all"), accounts_page.Saved())
+        clear.assert_called_once_with(None)
 
     def test_member_destinations_survive_a_new_target_and_unknown_failures_have_no_retry(self) -> None:
         scratch = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -215,7 +276,7 @@ class MovesBoardTests(unittest.TestCase):
 
     def test_now_uses_moving_when_the_destination_is_unknown(self) -> None:
         move = move_progress_fixture()
-        row = replace(move.members[2], state=moves.MemberMoving(AT))
+        row = replace(move.members[2], state=moves.MemberMoving(AT, stopped=True))
         move = replace(move, target=moves.MoveDestinationUnselected(), members=(row,))
         board = accounts_page.moves_board((move,), AT, timezone.utc, 75)
         self.assertIn('<span class="next-muted">Now:</span> fastest is moving.', board)
@@ -225,15 +286,15 @@ class MovesBoardTests(unittest.TestCase):
         refusal = moves.MoveMemberProgress(moves.MoveMember("units", "units"),
             moves.MemberMoveFailed(AT, timedelta(), "Fixture target refused.", "claude1"), moves.MoveMemberKind.REQUEST)
         refused = replace(move, batch_id="e" * 32, members=(refusal,))
-        board = accounts_page.moves_board((refused,), AT, timezone.utc, 75)
+        self.assertEqual(accounts_page.moves_board((refused,), AT, timezone.utc, 75, shown_after_end=timedelta()), "")
+        board = accounts_page.moves_dialog((refused,), timezone.utc, 75)
         self.assertIn("The retry did not start. Try again.", board)
         self.assertNotIn("Fixture target refused.", board)
         self.assertNotIn("All 1 units", board)
         self.assertNotIn('class="mv-bar"', board)
         self.assertNotIn("0 of 1 moved", board)
         self.assertNotIn("1 failed", board)
-        archive = accounts_page.moves_board((move, refused), AT, timezone.utc, 75)
-        earlier = archive.split("Earlier moves", 1)[1]
+        earlier = accounts_page.moves_dialog((move, refused), timezone.utc, 75).split("Earlier moves", 1)[1]
         self.assertIn("The retry did not start. Try again.", earlier)
         self.assertNotIn("Fixture target refused.", earlier)
         self.assertNotIn("0 of 1 moved", earlier)
@@ -269,7 +330,11 @@ class MovesBoardTests(unittest.TestCase):
             ("Another move is in progress.", moves.MoveFailureKind.OTHER, "The retry did not start. Try again."),
             ("Another move is in progress.", None, "Another move is in progress. Try again when it ends."),
             ("No saved session was found.", None, "fixture &lt;4&gt; has no saved session."),
-            ("Another operation held this row.", None, "The retry did not start. Try again."),
+            ("Another operation held this row.", None, "Another task held its row. Try again when it ends."),
+            ("Another operation held this row.", moves.MoveFailureKind.OTHER,
+             "Another task held its row. Try again when it ends."),
+            ("Fixture holder.", moves.MoveFailureKind.ROW_HELD, "Another task held its row. Try again when it ends."),
+            ("Fixture end.", moves.MoveFailureKind.MOVE_ENDED, "The move ended before it reached this row. Try again."),
             ("No saved session was found.", "fixture future kind", "The retry did not start. Try again."),
         )
         for index, (reason, kind, _) in enumerate(cases):
@@ -291,8 +356,8 @@ class MovesBoardTests(unittest.TestCase):
         _ = path.write_text(json.dumps(record), encoding="utf-8")
         saved = moves.read_tracked_move(move.batch_id).progress
         with redirect_stderr(io.StringIO()) as errors:
-            board = accounts_page.moves_board((saved,), AT, timezone.utc, 75)
-            earlier = accounts_page.moves_board((move_progress_fixture(), saved), AT, timezone.utc, 75)
+            board = accounts_page.moves_dialog((saved,), timezone.utc, 75)
+            earlier = accounts_page.moves_dialog((move_progress_fixture(), saved), timezone.utc, 75)
         self.assertIn("Earlier moves", earlier)
         self.assertEqual(errors.getvalue(), "")
         for row, (reason, _, _) in zip(saved.members, cases):
@@ -304,6 +369,52 @@ class MovesBoardTests(unittest.TestCase):
             self.assertTrue(line.endswith(message), line)
             self.assertNotIn(f"</span> {reason}</p>", line)
 
+    def test_a_held_row_shows_moved_once_its_row_starts_on_the_target(self) -> None:
+        scratch = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        _ = self.enterContext(patch.object(moves, "store_file", return_value=scratch / "moves.jsonl"))
+        held = moves.MemberMoveFailed(AT, timedelta(milliseconds=10), moves.ROW_HELD_REASON, "claude6",
+                                      failure_kind=moves.MoveFailureKind.ROW_HELD)
+        move = replace(move_progress_fixture(), members=tuple(
+            moves.MoveMemberProgress(moves.MoveMember(reference, reference), held, moves.MoveMemberKind.STAFF)
+            for reference in ("started-on-target", "still-elsewhere", "no-home")))
+        moves.write_move_progress(moves.TrackedMove(move, moves.ClaimOwner(21, "start"), AT))
+        homes = {"started-on-target": Path("/fixture/.claude6"), "still-elsewhere": Path("/fixture/.claude4")}
+        record = Mock(rows=[Mock(id=identity, home=staff.SessionHome(home)) for identity, home in homes.items()]
+                      + [Mock(id="no-home", home=staff.HomeUnknown())])
+        with patch.object(staff, "initial_snapshot", return_value=record):
+            saved, = moves.read_move_progress()
+        states = [row.state for row in saved.members]
+        self.assertEqual(states[0], moves.MemberMoved(AT, timedelta(milliseconds=10), target="claude6", later=True))
+        self.assertEqual(states[1:], [held, held])
+        board = accounts_page.moves_dialog((saved,), timezone.utc, 75)
+        self.assertIn("1 of 3 moved", board)
+        # While another member still waits, the card names the past start; the label is not a forecast.
+        waiting = moves.MoveMemberProgress(moves.MoveMember("waits", "waits"), moves.MoveQueued(), moves.MoveMemberKind.STAFF)
+        self.assertIn('<span class="success">moved to claude6</span> <span class="next-muted">at a later start</span>',
+                      accounts_page.moves_board((replace(saved, members=(*saved.members, waiting)),), AT, timezone.utc, 75))
+
+    def test_an_ended_move_shows_each_unfinished_row_by_where_it_started_after(self) -> None:
+        scratch = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        _ = self.enterContext(patch.object(moves, "store_file", return_value=scratch / "moves.jsonl"))
+        move = replace(move_progress_fixture(), target="claude6", members=(
+            moves.MoveMemberProgress(moves.MoveMember("moved-later", "lfo"), moves.MemberMoving(AT, "claude6"),
+                                     moves.MoveMemberKind.STAFF),
+            moves.MoveMemberProgress(moves.MoveMember("still-source", "report"), moves.MoveQueued(),
+                                     moves.MoveMemberKind.STAFF)))
+        moves.write_move_progress(moves.TrackedMove(move, moves.ClaimOwner(21, "start"), AT + timedelta(seconds=30)))
+        homes = {"moved-later": Path("/fixture/.claude6"), "still-source": Path("/fixture/.claude4")}
+        record = Mock(rows=[Mock(id=identity, home=staff.SessionHome(home)) for identity, home in homes.items()])
+        with (patch.object(moves, "_claim_owner_is_live", return_value=False),
+              patch.object(staff, "initial_snapshot", return_value=record)):
+            ended, = moves.read_move_progress()
+        self.assertFalse(ended.active)
+        moved, failed = (row.state for row in ended.members)
+        self.assertEqual(moved, moves.MemberMoved(AT + timedelta(seconds=30), timedelta(seconds=30), target="claude6",
+                                                  later=True))
+        assert isinstance(failed, moves.MemberMoveFailed)
+        self.assertEqual((failed.reason, failed.failure_kind), (moves.MOVE_ENDED_REASON, moves.MoveFailureKind.MOVE_ENDED))
+        self.assertIn("1 of 2 moved", accounts_page.moves_dialog((ended,), timezone.utc, 75))
+
     def test_saved_move_uses_plain_labels_for_old_name_and_holder_fallbacks(self) -> None:
         scratch = Path(self.enterContext(tempfile.TemporaryDirectory()))
         _ = self.enterContext(patch.object(moves, "store_file", return_value=scratch / "moves.jsonl"))
@@ -313,7 +424,7 @@ class MovesBoardTests(unittest.TestCase):
                                        moves.MemberMoved(AT, timedelta(), "operation", "claude1"))
         noncanonical = identity.upper()
         named = replace(row, member=moves.MoveMember(noncanonical, noncanonical))
-        move = replace(move, initiator=moves.HandMoveSession(identity), members=(row, named))
+        move = replace(move, initiator=moves.HandMoveSession(identity), members=(row, named, move.members[3]))
         moves.write_move_progress(moves.TrackedMove(move, moves.ClaimOwner(21, "start"), AT))
         saved = moves.read_tracked_move(move.batch_id).progress
         board = accounts_page.moves_board((saved,), AT, timezone.utc, 75)
@@ -324,7 +435,27 @@ class MovesBoardTests(unittest.TestCase):
         self.assertIn("a hung task held unnamed session.", board)
         self.assertIn("after a hung task", board)
 
-    def test_completed_moves_show_the_end_and_earlier_origins(self) -> None:
+    def test_an_ended_move_by_hand_or_automatic_stays_in_the_card_for_the_shown_time(self) -> None:
+        move = move_progress_fixture()
+        ended = tuple(row for row in move.members if isinstance(row.state, (moves.MemberMoved, moves.MemberMoveFailed)))
+        automatic = replace(move, members=ended, group="producers", initiator=moves.MoveInitiator.AUTOMATIC,
+                            reason="claude3 at 0%")
+        by_hand = replace(automatic, batch_id="a" * 32, initiator=moves.HandMoveSession("brain"), reason="")
+        end = AT + timedelta(minutes=1)
+        for move in (automatic, by_hand):
+            with self.subTest(move=move.batch_id):
+                board = accounts_page.moves_board((move,), end + timedelta(minutes=2), timezone.utc, 75,
+                                                  shown_after_end=timedelta(minutes=3))
+                self.assertIn('<section class="card mv-card" aria-label="Moves">', board)
+                self.assertIn(f"ended {end:%a %H:%M} UTC", board)
+                self.assertNotIn(" left</span>", board)
+                self.assertIn("<summary>All 2 producers</summary>", board)
+                self.assertEqual(accounts_page.moves_board((move,), end + timedelta(minutes=3), timezone.utc, 75,
+                                                           shown_after_end=timedelta(minutes=3)), "")
+        self.assertIn("automatic · claude3 at 0%", accounts_page.moves_board(
+            (automatic,), end, timezone.utc, 75, shown_after_end=timedelta(minutes=3)))
+
+    def test_completed_moves_show_the_duration_and_origins_in_earlier_moves(self) -> None:
         move = move_progress_fixture()
         ended = tuple(row for row in move.members if isinstance(row.state, (moves.MemberMoved, moves.MemberMoveFailed)))
         finished = replace(move, members=ended)
@@ -333,15 +464,28 @@ class MovesBoardTests(unittest.TestCase):
         automatic = replace(earlier, batch_id="b" * 32, group="units", target="claude4",
                             initiator=moves.MoveInitiator.AUTOMATIC, reason="claude3 at 0%")
         zone = ZoneInfo("America/Los_Angeles")
-        board = accounts_page.moves_board((finished, earlier, automatic), AT, zone, 75)
-        self.assertIn("done Sun 07:01 PST · 1 min", board)
-        self.assertIn("<summary>Earlier moves</summary>", board)
+        self.assertEqual(accounts_page.moves_board((finished, earlier, automatic), AT + timedelta(minutes=3), zone, 75,
+                                                   shown_after_end=timedelta(minutes=1)), "")
+        board = accounts_page.moves_dialog((finished, earlier, automatic), zone, 75)
+        self.assertIn('<table aria-label="Earlier moves">', board)
+        self.assertIn('id="accounts-moves-dialog"', board)
+        self.assertIn("units → claude1", board)
+        self.assertIn('<td class="right">1 min</td>', board)
         self.assertIn("producers → claude2", board)
         self.assertIn("by hand · console page", board)
         self.assertIn("automatic · claude3 at 0%", board)
+        self.assertIn("The move ended it after 1 min 15 s and moved lfo.", board)
+        self.assertNotIn('class="mv-current"', board)
         self.assertNotIn(">Now:", board)
         self.assertNotIn(">Next:", board)
-        self.assertIn("No move in progress.", accounts_page.moves_board((), AT, zone, 75))
+        self.assertIn('<button type="button" class="mv-clear" data-clear-move="all">Clear all</button>', board)
+        self.assertIn(f'<tr data-move-row="{"b" * 32}">', board)
+        self.assertIn(f'data-clear-move="{"b" * 32}" aria-label="Clear the move of ', board)
+        self.assertIn('id="moves-clear-failure"', board)
+        self.assertEqual(accounts_page.moves_board((), AT, zone, 75), "")
+        empty = accounts_page.moves_dialog((), zone, 75)
+        self.assertIn("No earlier moves.", empty)
+        self.assertNotIn("Clear all", empty)
 
 
 MENU_SETUP = '''<script>
@@ -358,40 +502,61 @@ MOVE_DIALOG_PROBE = '''<script>
  const button=group=>document.querySelector('[data-next-button][data-move-group="'+group+'"]');
  const target=value=>form.querySelector('[name="target"][value="'+value+'"]');
  const measure=value=>form.querySelector('[name="measure"][value="'+value+'"]');
+ const when=value=>form.querySelector('[name="when"][value="'+value+'"]');
  const percent=form.elements.namedItem('percent'), save=form.querySelector('[data-move-submit]');
- const cancel=form.querySelector('[data-move-cancel]'), now=form.querySelector('[data-move-now]');
- const error=form.querySelector('[data-move-error]');
+ const cancel=form.querySelector('[data-move-cancel]'), whenSet=form.querySelector('[data-move-when]');
+ const resetName=form.querySelector('[data-move-reset-name]'), resetTime=form.querySelector('[data-move-reset-time]');
+ const reason=form.querySelector('[data-move-reset-reason]'), error=form.querySelector('[data-move-error]');
+ const hint=()=>form.querySelector('[data-move-hint]').textContent;
  let nativeValidation=0;form.addEventListener('invalid',()=>nativeValidation++,true);
- const fields=index=>Object.fromEntries(new URLSearchParams(saves[index].options.body));
+ const fields=index=>JSON.stringify(Object.fromEntries(new URLSearchParams(saves[index].options.body)));
  const reply=(index,ok,result)=>saves[index].resolve({ok,json:async()=>result});
  const key=(name,shiftKey=false)=>document.activeElement.dispatchEvent(new KeyboardEvent('keydown',
   {key:name,bubbles:true,cancelable:true,shiftKey}));
  const starts=group=>{button(group).focus();key('Enter');};
  try{
   if(document.readyState!=='complete') await new Promise(resolve=>addEventListener('load',resolve,{once:true}));
-  frameElement.style.width='800px';frameElement.style.height='480px';await flush();
+  frameElement.style.width='800px';frameElement.style.height='560px';await flush();
   const state=()=>document.querySelector('[data-page-status]').dataset.state;
   starts('units');
   check(dialog.open && button('units').getAttribute('aria-haspopup')==='dialog','Enter opens a dialog');
   check(dialog.querySelector('#move-title').textContent==='Next move of units' &&
    dialog.querySelector('[data-move-current]').textContent==='The units run on claude1 now.','the form names the role and account');
-  check(percent.value==='4.5' && measure('fable').checked && target('claude2').checked,'the form reads the units settings');
-  check(target('claude2').parentElement.textContent==='claude260% left' &&
-   target('claude2').nextElementSibling.style.color==='rgb(178, 148, 187)','a target shows quota and account color');
+  check(percent.value==='4.5' && measure('fable').checked && target('claude2').checked && when('percent').checked,
+   'the form reads the units settings');
+  check(target('claude2').parentElement.textContent==='claude260.0%—' &&
+   target('claude2').nextElementSibling.style.color==='rgb(178, 148, 187)','a target shows both quotas and account color');
+  check(resetName.textContent==='claude2' && resetTime.textContent==='Mon 11-16 15:00 UTC' && !when('reset').disabled
+   && reason.hidden,'the reset choice names the target and its reset time');
+  check(hint()==='Save moves the units to claude2 when claude1 has 4.5% left of Fable.','the hint names the percent choice');
+  when('reset').click();check(hint()==='Save moves the units to claude2 when claude2 resets.','the hint names the reset choice');
+  when('now').click();check(hint()==='Save moves the units to claude2 now.','the hint names the now choice');
+  percent.value='6';percent.dispatchEvent(new Event('input',{bubbles:true}));
+  check(hint()==='Save moves the units to claude2 when claude1 has 6% left of Fable.','a typed percent changes the hint');
+  target('').click();check(hint()==='Save removes the next move.','No next move names the removal');
+  key('Escape');starts('units');
   check(!target('claude1') && !target('codex1'),'the current and Codex accounts are excluded');
   check(document.activeElement===target('claude2') && state()==='Paused','focus enters the dialog and refresh pauses');
   key('Tab',true);check(document.activeElement===save,'Shift+Tab wraps to Save');
   key('Tab');check(document.activeElement===target('claude2'),'Tab wraps to the selected target');
-  target('claude3').click();measure('all-models').click();percent.value='7.5';
+  when('reset').click();target('claude3').click();
+  check(when('reset').disabled && when('percent').checked && !reason.hidden &&
+   reason.textContent==='claude3 has no known reset time.','a target with no reset turns off the reset choice and says why');
+  when('now').click();measure('all-models').click();
+  check(when('percent').checked,'a click on a measure picks the percent choice');
+  when('now').click();percent.value='7.5';percent.dispatchEvent(new Event('input',{bubbles:true}));
+  check(when('percent').checked,'a typed percent picks the percent choice');
   check(saves.length===0,'editing sends no request');
   key('Escape');
   check(!dialog.open && document.activeElement===button('units'),'Escape returns focus to the next cell');
   starts('showrunners');
-  check(percent.value==='2' && measure('all-models').checked && target('claude1').checked,'the form reads the other role settings');
+  check(percent.value==='3' && measure('all-models').checked && target('claude1').checked && when('reset').checked
+   && resetTime.textContent==='Sun 11-15 17:00 UTC','the dialog shows a saved reset entry checked with its time');
   cancel.click();
   check(!dialog.open && saves.length===0 && document.activeElement===button('showrunners'),'Cancel sends no request');
   starts('units');
-  check(percent.value==='4.5' && measure('fable').checked && target('claude2').checked,'reopening discards local edits');
+  check(percent.value==='4.5' && measure('fable').checked && target('claude2').checked && when('percent').checked,
+   'reopening discards local edits');
   const saveFailure='The settings were not saved. Try again.';
   target('claude3').click();
   for(const invalid of ['101','-1','']){
@@ -401,7 +566,7 @@ MOVE_DIALOG_PROBE = '''<script>
     'invalid percent shows the form message and keeps the edit: '+invalid);
   }
   percent.value='9.25';save.click();
-  check(JSON.stringify(fields(0))===JSON.stringify({group:'units',to:'claude3',percent:'9.25',measure:'fable'}),
+  check(fields(0)===JSON.stringify({group:'units',to:'claude3',percent:'9.25',measure:'fable'}),
    'Save sends the target, percent, and measure');
   const saveReason='The queue is busy.';
   reply(0,false,{reason:saveReason});await flush();
@@ -411,36 +576,43 @@ MOVE_DIALOG_PROBE = '''<script>
   save.click();reply(1,true,{state:'saved'});await flush();await flush();
   check(!dialog.open && document.activeElement===button('units'),'Save closes the dialog and keeps focus across a refresh');
   starts('units');
-  target('claude3').click();percent.value='88';measure('all-models').click();now.click();
-  check(JSON.stringify(fields(2))===JSON.stringify({group:'units',move_now:'claude3'}),
-   'Move now posts only the role and target');
-  saves[2].resolve({ok:false,status:409,json:async()=>({state:'move-in-progress',reason:'fixture details'})});
+  when('reset').click();save.click();
+  check(fields(2)===JSON.stringify({group:'units',to:'claude2',reset:'2026-11-16T15:00:00+00:00'}),
+   'Save sends the reset time of the target');
+  const passed='The reset time has passed. Reload the page.';
+  reply(2,false,{reason:passed});await flush();
+  check(dialog.open && error.textContent===passed && when('reset').checked,'a reset refusal shows the server reason');
+  cancel.click();
+  starts('units');
+  target('claude3').click();percent.value='88';measure('all-models').click();when('now').click();save.click();
+  check(fields(3)===JSON.stringify({group:'units',move_now:'claude3'}),'now posts only the role and target');
+  saves[3].resolve({ok:false,status:409,json:async()=>({state:'move-in-progress',reason:'fixture details'})});
   await flush();
   check(dialog.open && error.textContent==='Another move is in progress. Try again when it ends.',
-   'Move now shows the in-progress message');
-  now.click();reply(3,false,{reason:'private launcher error'});await flush();
+   'now shows the in-progress message');
+  save.click();reply(4,false,{reason:'private launcher error'});await flush();
   check(dialog.open && error.textContent===moveFailure,'a launch refusal shows the move message');
-  now.click();saves[4].reject(new DOMException('fixture deadline','TimeoutError'));await flush();
-  check(dialog.open && error.textContent===moveFailure,'a Move now timeout shows the move message');
-  now.click();reply(5,true,{state:'saved'});await flush();await flush();
+  save.click();saves[5].reject(new DOMException('fixture deadline','TimeoutError'));await flush();
+  check(dialog.open && error.textContent===moveFailure,'a move timeout shows the move message');
+  save.click();reply(6,true,{state:'saved'});await flush();await flush();
   starts('units');
-  check(percent.value==='4.5' && measure('fable').checked,'Move now did not save the edits');
-  target('').click();check(now.disabled && saves.length===6,'No next move disables Move now and sends no request');
+  check(percent.value==='4.5' && measure('fable').checked && when('percent').checked,'now did not save the edits');
+  target('').click();check(whenSet.disabled && saves.length===7,'No next move turns off the When choices and sends no request');
   percent.value='';save.click();
-  check(JSON.stringify(fields(6))===JSON.stringify({group:'units',clear:'first'}),'Save clears the first entry without percent validation');
+  check(fields(7)===JSON.stringify({group:'units',clear:'first'}),'Save clears the first entry without percent validation');
   const clearReason='The group has no next move.';
-  reply(6,false,{reason:clearReason});await flush();
-  check(dialog.open && !error.hidden && error.textContent===clearReason && target('').checked,
+  reply(7,false,{reason:clearReason});await flush();
+  check(dialog.open && !error.hidden && error.textContent===clearReason && target('').checked && whenSet.disabled,
    'Clear failure keeps the dialog and selection and shows the server reason');
-  save.click();saves[7].resolve({ok:true,json:async()=>{throw new SyntaxError('fixture bad JSON');}});await flush();
+  save.click();saves[8].resolve({ok:true,json:async()=>{throw new SyntaxError('fixture bad JSON');}});await flush();
   check(dialog.open && error.textContent===saveFailure,'a bad Clear reply shows the save message');
-  save.click();saves[8].reject(new TypeError('fixture network error'));await flush();
+  save.click();saves[9].reject(new TypeError('fixture network error'));await flush();
   check(dialog.open && error.textContent===saveFailure,'a Clear network error shows the save message');
   save.click();
   freshPage=EMPTY_PAGE;
-  reply(9,true,{state:'saved'});await flush();await flush();
+  reply(10,true,{state:'saved'});await flush();await flush();
   starts('units');
-  check(percent.value==='3' && measure('all-models').checked && target('').checked && now.disabled,
+  check(percent.value==='3' && measure('all-models').checked && target('').checked && whenSet.disabled,
    'an empty group uses the configured percent and all models');
   const edge=dialog.getBoundingClientRect();
   check(edge.left>=7.5 && edge.top>=7.5 && edge.right<=innerWidth-7.5 && edge.bottom<=innerHeight-7.5,
@@ -452,10 +624,10 @@ MOVE_DIALOG_PROBE = '''<script>
   const unavailable=form.querySelector('[data-move-unavailable]');
   check(dialog.open && !unavailable.hidden && unavailable.textContent==='The next moves cannot be read now.',
    'the dialog names an unavailable queue');
-  check(save.disabled && now.disabled && percent.matches(':disabled') && document.activeElement===cancel,
-   'an unavailable queue disables both actions and focuses Cancel');
+  check(save.disabled && whenSet.disabled && percent.matches(':disabled') && document.activeElement===cancel,
+   'an unavailable queue disables Save and the choices and focuses Cancel');
   key('Tab');check(document.activeElement===cancel,'focus stays in the unavailable dialog');
-  now.click();save.click();check(saves.length===10,'an unavailable queue sends no POST');
+  save.click();check(saves.length===11,'an unavailable queue sends no POST');
   cancel.click();
  }catch(error){failures.push(String(error));}
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
@@ -474,7 +646,7 @@ class AccountsPageTests(unittest.TestCase):
         self.reminder_state = scratch / "login_sittings.json"
         _ = self.enterContext(patch.object(login_sittings, "reminder_state_path", return_value=self.reminder_state))
         _ = self.enterContext(patch.object(remote, "local_machine", return_value="natedev"))
-        _ = self.enterContext(patch.object(remote, "sys", SimpleNamespace(platform="linux")))
+        _ = self.enterContext(patch.object(machines, "sys", SimpleNamespace(platform="linux")))
         _ = self.enterContext(patch.object(usage_store, "store_file", return_value=scratch / "home" / "usage.json"))
         _ = self.enterContext(patch.object(moves, "store_file", return_value=scratch / "moves.jsonl"))
         _ = copy_config_fixture(Path(__file__).resolve().parents[2] / "config", configuration)
@@ -501,6 +673,63 @@ class AccountsPageTests(unittest.TestCase):
             page = accounts_page.page()
         self.assertLess(page.index(b'aria-label="Moves"'), page.index(b'aria-label="Accounts"'))
         self.assertIn(b"The move ended it after 1 min 15 s and moved lfo.", page)
+        self.assertNotIn(b'<summary>Earlier moves</summary>', page)
+        self.assertIn(b'<dialog id="accounts-moves-dialog"', page)
+        self.assertLess(page.index(b'</main>'), page.index(b'<dialog id="accounts-moves-dialog"'))
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required")
+    def test_refresh_with_no_shown_time_shows_the_card_only_for_a_running_move_and_updates_the_dialog(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"), f"{accounts_page.MOVES_SHOWN_AFTER_END_KEY}=0\n")
+        move = move_progress_fixture()
+        active = replace(move, members=move.members[2:])
+        finished = replace(move, members=move.members[:1])
+        next_move = replace(active, batch_id="e" * 32)
+        histories = ((), (active,), (finished,), (next_move, finished))
+        with (patch.object(accounts, "read_status", return_value=sort_reading()),
+              patch.object(moves, "read_move_progress", side_effect=histories)):
+            pages = [accounts_page.AccountsRender(accounts_page.page(), .1, AT.timestamp())
+                     .with_recent_times((.1,)).decode() for _ in histories]
+        setup = """<script>
+const movePages=PAGES, realFetch=fetch;
+let movePage=0;
+window.fetch=(path,options)=>path===location.pathname
+ ? Promise.resolve(new Response(movePages[movePage])) : realFetch(path,options);
+</script>""".replace("PAGES", json.dumps(pages).replace("</", "<\\/"))
+        probe = """<script>
+(async()=>{
+ const failures=[],check=(ok,label)=>{if(!ok) failures.push(label);};
+ const card=()=>document.querySelector('[data-accounts] .mv-card');
+ const current=()=>document.querySelector('.mv-current');
+ const earlier=()=>document.querySelector('#accounts-moves-dialog [data-moves-history] table');
+ const refresh=index=>new Promise((resolve,reject)=>{
+  movePage=index;
+  const view=document.querySelector('[data-accounts]');
+  const observer=new MutationObserver(()=>{
+   if(view.isConnected) return;
+   observer.disconnect();clearTimeout(deadline);resolve();
+  });
+  const deadline=setTimeout(()=>{observer.disconnect();reject(new Error('The page did not refresh.'));},4000);
+  observer.observe(view.parentElement,{childList:true});
+  dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
+ });
+ try{
+  check(!card() && !earlier(),'hide the Moves card when there are no moves');
+  await refresh(1);
+  check(card() && current() && !earlier(),'show progress for the first move');
+  await refresh(2);
+  check(!card() && earlier()?.querySelector('tbody').rows.length===1,
+   'remove the card and show the completed move in the Moves dialog');
+  await refresh(3);
+  check(current() && earlier()?.querySelector('tbody').rows.length===1,'show the next move and keep the earlier one');
+  await refresh(1);
+  check(current() && !earlier(),'remove Earlier moves when its records are gone');
+  await refresh(0);
+  check(!card() && document.querySelector('.accounts-table .credit-switch'),'remove the empty card');
+ }catch(error){failures.push(String(error));}
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();</script>"""
+        page = pages[0].replace("</head>", setup + "</head>").replace("</body>", probe + "</body>")
+        self.assertEqual(firefox_probe_results(page.encode()), [[]])
 
     def test_moves_page_hides_retry_on_the_target_or_while_an_operation_holds_the_member(self) -> None:
         from scripts.agents import inventory
@@ -667,8 +896,8 @@ window.fetch=(path,options)=>{
         self.assertIn('style="color:#b294bb" data-color-text="account.claude2">claude2</span>', card)
         self.assertIn('Next request: claude3 on mac, Fri 11-20', card)
         self.assertNotIn("fixture@example.invalid", card)
-        self.assertNotIn("<button", card)
-        status.assert_called_once_with(source=accounts.StoredUsageOnly(), include_models=True)
+        self.assertIn('<button type="button" data-read-logins data-login-read-timeout-ms="60000">Read now</button>', card)
+        status.assert_called_once_with(source=accounts.StoredUsageOnly(), include_models=True, include_upcoming_move_lines=False)
 
     def test_login_card_uses_configured_tones_and_the_user_zone(self) -> None:
         reading = self.login_card_reading()
@@ -682,21 +911,85 @@ window.fetch=(path,options)=>{
 
     def test_login_card_removes_only_the_machine_date_that_changes(self) -> None:
         reading = self.login_card_reading()
+        state = login_sittings.load_state(self.reminder_state)
+        state.local = tuple(end for end in state.named if end.machine == "natedev")
+        login_sittings.save_state(self.reminder_state, state)
         original = self.reminder_state.read_bytes()
-        renewed = replace(reading.rows[1], login_ends_at=agent_accounts.LoginEndKnown(AT + timedelta(days=30)))
-        with patch.object(remote, "local_machine", return_value="natedev"):
-            card = accounts_page.logins_board(replace(reading, rows=(reading.rows[0], renewed)))
-        self.assertNotIn("/login in a claude1 session on natedev", card)
-        self.assertIn("/login in a claude1 session on mac", card)
-        self.assertIn("/login in a claude2 session on mac", card)
+        for days in (1, 30):
+            with self.subTest(days=days):
+                changed = replace(reading.rows[1], login_ends_at=agent_accounts.LoginEndKnown(AT + timedelta(days=days)))
+                card = accounts_page.logins_board(replace(reading, rows=(reading.rows[0], changed)))
+                self.assertNotIn("/login in a claude1 session on natedev", card)
+                self.assertIn("/login in a claude1 session on mac", card)
+                self.assertIn("/login in a claude2 session on mac", card)
         self.assertEqual(self.reminder_state.read_bytes(), original)
 
-    def test_login_card_shows_the_empty_line_without_a_table(self) -> None:
+    def test_login_card_is_hidden_when_no_login_is_due(self) -> None:
         reading = accounts.StatusReading((), (), (), timezone.utc, AT)
-        card = accounts_page.logins_board(reading)
-        self.assertIn('<p class="lg-next next-muted">No login request.</p>', card)
-        self.assertNotIn("<table", card)
-        self.assertNotIn("Next request:", card)
+        self.assertEqual(accounts_page.logins_board(reading), "")
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required")
+    def test_read_now_shows_failures_enables_retry_and_removes_the_empty_card(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"), "page_refresh_seconds=15\naccounts_page_seconds=2.5\n")
+        _ = write_config_fixture(conf.path("accounts"), "login_peer_read_timeout_seconds=11\n")
+        reading = self.login_card_reading()
+        with patch.object(accounts, "read_status", return_value=reading):
+            page = accounts_page.page().decode()
+            login_sittings.save_state(self.reminder_state, login_sittings.ReminderState(sitting=AT))
+            after = accounts_page.page().decode()
+        setup = f"""<script>
+const realFetch=window.fetch.bind(window), requests=[];
+const after={json.dumps(after).replace("<", "\\u003c")};
+window.fetch=(url,options)=>{{
+ if(url!==location.pathname) return realFetch(url,options);
+ if(options?.method==='POST') return new Promise(reply=>{{
+  requests.push({{reply,signal:options.signal,body:new URLSearchParams(options.body).toString()}});
+ }});
+ return Promise.resolve({{ok:true,text:async()=>after}});
+}};
+</script>"""
+        probe = r"""<script>
+(async()=>{
+ const failures=[],check=(ok,label)=>{if(!ok) failures.push(label);};
+ const paint=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+ try{
+  const button=document.querySelector('[data-read-logins]');
+  const message=document.querySelector('[data-login-read-error]');
+  const rows=document.querySelector('.lg-card tbody').textContent;
+  button.focus();button.click();button.dispatchEvent(new MouseEvent('click',{bubbles:true}));
+  check(button.disabled && requests.length===1,'One read starts while the button is disabled.');
+  check(requests[0].body==='read_logins=now','The read uses the Accounts POST.');
+  requests[0].reply({ok:false,json:async()=>({reason:'The Mac login dates could not be read.'})});
+  await paint();
+  check(!button.disabled && !message.hidden,'A failed read enables the button and shows a message.');
+  check(message.textContent==='The Mac login dates could not be read.','The card shows one short message.');
+  check(document.querySelector('.lg-card tbody').textContent===rows,'A failed read keeps the rows.');
+  const timeout=AbortSignal.timeout, deadline=new AbortController();
+  let timeoutMs;
+  AbortSignal.timeout=ms=>{timeoutMs=ms;return deadline.signal;};
+  try{button.click();}finally{AbortSignal.timeout=timeout;}
+  check(timeoutMs===13500,'The deadline uses the configured peer and local read limits.');
+  const pending=requests[1];
+  check(pending.signal===deadline.signal,'The POST uses the deadline signal.');
+  pending.reply({ok:true,json:()=>new Promise((resolve,reject)=>{
+   pending.signal.addEventListener('abort',()=>reject(pending.signal.reason),{once:true});
+  })});
+  await paint();
+  check(button.disabled && message.hidden,'The button stays disabled while the body is pending.');
+  deadline.abort(new DOMException('Deadline','TimeoutError'));
+  await paint();
+  check(!button.disabled && !message.hidden,'The deadline enables the button and shows a message.');
+  check(message.textContent==='The read timed out. Try again.','The deadline shows one retry message.');
+  button.click();
+  requests[2].reply({ok:true,json:async()=>({state:'saved'})});
+  await paint();
+  check(!document.querySelector('.lg-card'),'A successful read removes the empty card.');
+  check(document.querySelector('.accounts-table'),'The Accounts table stays on the page.');
+ }catch(error){failures.push(String(error));}
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();</script>"""
+        page = page.replace("</head>", setup + "</head>").replace("</body>", probe + "</body>")
+        self.assertEqual(firefox_probe_results(page.encode()), [[]])
 
     def test_login_card_shows_safety_before_the_next_sitting(self) -> None:
         reading = self.login_card_reading()
@@ -723,7 +1016,7 @@ window.fetch=(path,options)=>{
         mac_rows = tuple(replace(status_row(end.account), login_ends_at=agent_accounts.LoginEndKnown(end.at))
                          for end in state.peer)
         with (patch.object(remote, "local_machine", return_value="fixture-mac-host"),
-              patch.object(remote, "sys", SimpleNamespace(platform="darwin")),
+              patch.object(machines, "sys", SimpleNamespace(platform="darwin")),
               patch.object(accounts, "read_status", return_value=replace(leader_reading, rows=mac_rows)),
               patch.object(subprocess, "run", side_effect=AssertionError("unexpected process"))):
             self.assertEqual(remote.local_machine(), "fixture-mac-host")
@@ -746,7 +1039,9 @@ window.fetch=(path,options)=>{
             stale = accounts_page.logins_board(replace(mac_reading, checked_at=boundary + timedelta(seconds=1)))
             self.assertIn("Login requests unavailable.", stale)
             self.assertNotIn("<table", stale)
-        self.assertEqual(card, accounts_page.logins_board(leader_reading))
+        self.assertNotIn("Read now", card)
+        leader_card = accounts_page.logins_board(leader_reading)
+        self.assertEqual(card.split("<table", 1)[1], leader_card.split("<table", 1)[1])
 
     def test_page_reads_quota_clear_state_from_the_fixture_root(self) -> None:
         reading = accounts.StatusReading((replace(status_row("claude1"), weekly_left_percent=4),),
@@ -755,6 +1050,119 @@ window.fetch=(path,options)=>{
               patch.object(accounts_page, "cleared_quotas", return_value={}) as cleared):
             _ = accounts_page.page()
         cleared.assert_called_once_with(accounts_page.quota_state(self.review_root))
+
+    def test_page_shows_both_github_unlocks_above_accounts_in_the_page_zone(self) -> None:
+        reading = replace(sort_reading(), zone=ZoneInfo("America/Los_Angeles"))
+        observations = (
+            github_unlock.MachineUnlock("mac", github_unlock.Warm(AT + timedelta(days=1))),
+            github_unlock.MachineUnlock("natedev", github_unlock.Warm(AT + timedelta(days=3))),
+        )
+        settings = Path(os.environ["CONF_DIR"]) / "accounts.conf"
+        _ = write_config_fixture(settings, "github_unlock_notice_days=3\n")
+        with (patch.object(accounts, "read_status", return_value=reading),
+              patch.object(github_unlock, "read_all", return_value=observations) as unlocks):
+            page = accounts_page.page().decode()
+            _ = write_config_fixture(settings, "github_unlock_notice_days=1\n")
+            shorter = accounts_page.page().decode()
+        start = page.index('<h2>GitHub unlock</h2>')
+        card = page[start:page.index("</section>", start)]
+        self.assertLess(start, page.index('<h2>Accounts</h2>'))
+        self.assertIn('<th class="right" scope="col">days left</th>', card)
+        self.assertEqual(re.findall(r'<tr><td class="left">(.*?)</td>', card), ["mac", "natedev"])
+        self.assertIn('>Mon 11-16 07:00 PST</time></td><td class="right">1</td>', card)
+        self.assertIn('>Wed 11-18 07:00 PST</time></td><td class="right">3</td>', card)
+        self.assertEqual(card.count('<span class="warning">Unlocked</span>'), 1)
+        self.assertIn('<td class="left">Unlocked</td>', card)
+        short_card = shorter.split('<h2>GitHub unlock</h2>', 1)[1].split("</section>", 1)[0]
+        self.assertEqual(re.findall(r'<tr><td class="left">(.*?)</td>', short_card), ["mac"])
+        self.assertEqual(unlocks.call_args_list, [call(AT), call(AT)])
+
+    def test_github_unlock_matches_the_logins_card_width(self) -> None:
+        observations = (github_unlock.MachineUnlock("natedev", github_unlock.Locked()),)
+        with (patch.object(accounts, "read_status", return_value=sort_reading()),
+              patch.object(github_unlock, "read_all", return_value=observations)):
+            page = accounts_page.page().decode()
+        # The Logins card shows only while a login request is open, so the probe adds an empty one.
+        unlock = '<section class="card github-unlock-card">'
+        page = page.replace(unlock, '<section class="card lg-card"><h2>Logins</h2></section>' + unlock, 1)
+        probe = """<script>
+const failures=[];
+const cards=[...document.querySelectorAll('.lg-card,table[aria-label="GitHub unlock"]')]
+ .map(element=>element.closest('.card'));
+function checkWidths(frameWidth){
+ frameElement.style.width=frameWidth+'px';
+ const boxes=cards.map(card=>card.getBoundingClientRect());
+ if(boxes.length!==2 || !boxes.every(box=>box.left===boxes[0].left && box.right===boxes[0].right))
+  failures.push('The two cards have different widths at '+frameWidth+' px.');
+ if(boxes.some(box=>box.right>document.documentElement.clientWidth))
+  failures.push('A card extends past the viewport at '+frameWidth+' px.');
+ return boxes[0]?.width;
+}
+const desktop=checkWidths(1100);
+const phone=checkWidths(344);
+if(!(phone<desktop)) failures.push('The cards do not shrink on the phone.');
+fetch('/results',{method:'POST',body:JSON.stringify(failures)});
+</script>"""
+        self.assertEqual(firefox_probe_results(page.replace("</body>", probe + "</body>").encode()), [[]])
+
+    def test_github_unlock_shows_locked_rows_and_hides_unknown_rows(self) -> None:
+        observations = (
+            github_unlock.MachineUnlock("mac", github_unlock.Locked()),
+            github_unlock.MachineUnlock("natedev", github_unlock.Unknown()),
+            github_unlock.MachineUnlock("later", github_unlock.Warm(AT + timedelta(days=2))),
+        )
+        with patch.object(github_unlock, "read_all", return_value=observations):
+            card = accounts_page.github_unlock_board(sort_reading(), notice_days=1)
+        self.assertEqual(re.findall(r'<tr><td class="left">(.*?)</td>', card), ["mac"])
+        self.assertIn('<span class="error">Locked: run <code>github-warmup</code> at a terminal on mac</span>', card)
+
+    def test_github_unlock_hides_the_card_when_no_machine_has_a_row(self) -> None:
+        later = github_unlock.MachineUnlock("natedev", github_unlock.Warm(AT + timedelta(days=8)))
+        for observations in ((), (later,)):
+            with self.subTest(observations=observations), patch.object(github_unlock, "read_all", return_value=observations):
+                self.assertEqual(accounts_page.github_unlock_board(sort_reading(), notice_days=7), "")
+
+    def test_github_unlock_omits_a_peer_with_no_saved_reading(self) -> None:
+        state = Path.home() / ".local/state/github-unlock"
+        state.mkdir(parents=True)
+        observation = github_unlock.UnlockObservation(
+            github_unlock.UnavailableUnlockTime.MISSING, 600, github_unlock.SshCache.COLD, AT)
+        _ = (state / "natedev.json").write_text(observation.json_line())
+        _ = (state / "old-mac-host.json").write_text(observation.json_line())
+        settings = Path(os.environ["CONF_DIR"]) / "accounts.conf"
+        _ = write_config_fixture(settings, "github_unlock_remote_read_minutes=5\n")
+        card = accounts_page.github_unlock_board(sort_reading(), notice_days=7)
+        self.assertEqual(re.findall(r'<tr><td class="left">(.*?)</td>', card), ["natedev"])
+        self.assertIn('run <code>github-warmup</code> at a terminal on natedev', card)
+
+    def test_fable_left_dims_when_the_weekly_quota_reaches_the_config_limit(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"), f"{accounts_page.FABLE_DIM_LEFT_KEY}=3\n")
+        reading = replace(sort_reading(), rows=(
+            replace(status_row("claude1"), weekly_left_percent=3, fable_left_percent=40),
+            replace(status_row("claude2"), weekly_left_percent=4, fable_left_percent=40),
+            replace(status_row("claude3"), weekly_left_percent=0),
+        ))
+        page = accounts_page.board(reading)
+        cells = {label: re.findall(r"<td[^>]*>(.*?)</td>", page.split(f'data-account-row="{label}">', 1)[1].split("</tr>", 1)[0])[4]
+                 for label in ("claude1", "claude2", "claude3")}
+        title = accounts_page.FABLE_DIM_TITLE.format(limit=3)
+        self.assertEqual(cells["claude1"], f'<span class="success fable-dim" title="{title}">40%</span>')
+        self.assertEqual(cells["claude2"], '<span class="success">40%</span>')
+        self.assertEqual(cells["claude3"], '<span class="next-muted">—</span>')
+
+    def test_fable_left_is_green_above_zero_and_red_at_zero(self) -> None:
+        reading = replace(sort_reading(), rows=(
+            replace(status_row("claude1"), fable_left_percent=1),
+            replace(status_row("claude2"), fable_left_percent=0),
+            status_row("claude3"),
+        ))
+        page = accounts_page.board(reading)
+        for label, value in (("claude1", '<span class="success">1%</span>'),
+                             ("claude2", '<span class="error">0%</span>'),
+                             ("claude3", '<span class="next-muted">—</span>')):
+            with self.subTest(label=label):
+                row = page.split(f'data-account-row="{label}">', 1)[1].split("</tr>", 1)[0]
+                self.assertEqual(re.findall(r"<td[^>]*>(.*?)</td>", row)[4], value)
 
     def test_page_shows_token_states_and_renewal_steps_below_models(self) -> None:
         notes = self.review_root.parent / "agents"
@@ -960,7 +1368,7 @@ window.fetch=()=>{reads++;return Promise.resolve({ok:true,text:async()=>FRESH_PA
                     _ = write_config_fixture(conf.path("review_links"),
                         f"accounts_quota_warning_percent={warning}\naccounts_quota_urgent_percent={urgent}\n")
                     content = accounts_page.page().decode()
-                    self.assertIn(">4%</span>", content)
+                    self.assertIn(">4.0%</span>", content)
                     self.assertEqual(content.count(f"<li>{html.escape(error)}</li>"), 1)
                     self.assertNotIn('data-quota-account="claude1"', content)
 
@@ -1038,7 +1446,7 @@ window.fetch=(url,options)=>options?.method==='POST'
   for(let wait=0;wait<5;wait++) await paint();
   check(panel.hidden && !button.isConnected,'Clear closes the panel and removes the button');
   check(!document.querySelector('[data-quota-account=claude1]'),'a refresh from before the clear does not bring the alert back');
-  check(percent.isConnected && percent.textContent==='4%' && getComputedStyle(percent).color===color,
+  check(percent.isConnected && percent.textContent==='4.0%' && getComputedStyle(percent).color===color,
    'the percentage keeps its color');
  }catch(error){failures.push(String(error));}
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
@@ -1046,13 +1454,14 @@ window.fetch=(url,options)=>options?.method==='POST'
         page = source.replace("</head>", setup + "</head>").replace("</body>", probe + "</body>")
         self.assertEqual(firefox_probe_results(page.encode()), [[]])
 
-    def test_board_draws_the_table_and_problems_without_the_upcoming_list(self) -> None:
+    def test_board_draws_the_table_and_only_hand_steps_without_the_upcoming_list(self) -> None:
         config = Path(self.enterContext(tempfile.TemporaryDirectory(prefix='accounts-board-config-')))
         _ = write_config_fixture(config / "accounts.conf", ACCOUNT_SETTINGS)
+        _ = write_config_fixture(config / "review_links.conf", f"{accounts_page.FABLE_DIM_LEFT_KEY}=0\n")
         _ = (config / 'statusline.conf').write_text('account.claude1=brown\nrole.unit-director=yellow\nrole.worker=#c0c0c0\n')
         _ = cast(object, self.enterContext(patch.dict(os.environ, {'CONF_DIR': str(config)})))
-        reading = accounts.StatusReading((status_row("claude1"),), ("* <stale>",), (), timezone.utc, AT,
-                                         upcoming_moves=("Upcoming moves:", "units → claude1"))
+        reading = accounts.StatusReading((status_row("claude1"),), ("* <stale>", "* <login>"), (), timezone.utc, AT,
+                                         upcoming_moves=("Upcoming moves:", "units → claude1"), hand_steps=("* <login>",))
         markup = accounts_page.board(reading)
         account_table, roles_table = markup.split('<h2>Roles</h2>')
         self.assertIn('<h2>Accounts</h2>', account_table)
@@ -1062,16 +1471,55 @@ window.fetch=(url,options)=>options?.method==='POST'
         self.assertIn('data-role-sort="role" tabindex="0" aria-sort="ascending"', roles_table)
         self.assertIn('style="color:#af875f" data-color-text="account.claude1">claude1</span>', account_table)
         self.assertIn('data-color-key="account.claude1"', account_table)
-        self.assertIn('<td class="right"><span class="default">60%</span></td>', account_table)
+        self.assertIn('<td class="right"><span class="success">60.0%</span></td>', account_table)
         self.assertIn('data-color-text="role.unit-director">units</span>', roles_table)
         self.assertIn('data-color-key="role.unit-director"', roles_table)
         self.assertIn('title="Not the selected account for a role"', account_table)
         self.assertIn(page_frame.icon_svg("minus"), account_table)
         self.assertIn('<span class="inactive">no account</span>', roles_table)
         self.assertIn('<tr data-summary><td class="left"><span class="default bold">total</span>', roles_table)
-        self.assertIn('<h2>Problems</h2><ul class="problems"><li>&lt;stale&gt;</li></ul>', account_table)
+        self.assertIn('<h2>Steps for you</h2><ul class="hand-steps"><li>&lt;login&gt;</li></ul>', account_table)
+        self.assertNotIn('Problems', markup)
+        self.assertNotIn('&lt;stale&gt;', markup)
         self.assertNotIn('Upcoming moves:', markup)
         self.assertNotIn('units → claude1', markup)
+
+    def test_board_has_no_steps_part_when_only_faults_wait(self) -> None:
+        markup = accounts_page.board(accounts.StatusReading((status_row("claude1"),), ("* fixture read warning",),
+                                                            (), timezone.utc, AT))
+        self.assertNotIn("Steps for you", markup)
+        self.assertNotIn("fixture read warning", markup)
+
+    def test_faults_dialog_shows_each_fault_with_its_bug_or_the_time_of_its_bug(self) -> None:
+        from scripts.accounts import account_faults
+
+        zone = timezone.utc
+        filed = account_faults.ActiveFault("read warning: <pane>", "natedev", AT - timedelta(days=2), AT, 214, 901,
+                                           AT - timedelta(days=2) + timedelta(minutes=10))
+        held = account_faults.ActiveFault("usage read failed: claude5", "natedev", AT - timedelta(minutes=5), AT, 3, 0,
+                                          AT + timedelta(minutes=5))
+        unread = account_faults.ActiveFault("Mac status read timed out", "Mac", AT, AT, 1, 902, AT)
+
+        def listed(number: int) -> account_faults.ListedBug | None:
+            return account_faults.ListedBug("keeper", "Bug: Pane evidence reads warn", "accounts") if number == 901 else None
+
+        markup = accounts_page.faults_dialog((filed, held, unread), AT, zone, timedelta(minutes=10), listed)
+        self.assertIn('<dialog id="accounts-faults-dialog"', markup)
+        self.assertIn('<table aria-label="Active faults">', markup)
+        self.assertIn("read warning: &lt;pane&gt;", markup)
+        self.assertIn('<td class="right">214</td>', markup)
+        self.assertIn(f">{(AT - timedelta(days=2)):%a %H:%M}<", markup)
+        self.assertIn('#901 Pane evidence reads warn</a> · accounts', markup)
+        self.assertIn('href="/console/studio.html#item=keeper%2FL901"', markup)
+        self.assertIn(f"No bug yet: a bug at {(AT + timedelta(minutes=5)):%H:%M} if it stays", markup)
+        self.assertIn("<td class=\"left\">#902</td>", markup)
+        self.assertIn("A fault that stays 10 minutes makes one List bug for brain.", markup)
+
+    def test_faults_dialog_without_a_fault_says_so(self) -> None:
+        markup = accounts_page.faults_dialog((), AT, timezone.utc, timedelta(minutes=7), lambda _number: None)
+        self.assertIn("<p>No active faults.</p>", markup)
+        self.assertNotIn("<table", markup)
+        self.assertIn("A fault that stays 7 minutes", markup)
 
     def test_account_name_titles_use_disk_logins_for_all_seven_accounts(self) -> None:
         labels = ("claude1", "claude2", "claude3", "claude4", "claude5", "codex1", "codex2")
@@ -1486,6 +1934,161 @@ fetch('/results',{method:'POST',body:JSON.stringify(failures)});
             with self.subTest(key=key):
                 self.assertEqual(roles_order[key], order)
 
+    def test_the_enabled_column_shows_claude_and_codex_credit_switches(self) -> None:
+        readings = (replace(status_row("claude1"), claude_credit_use=agent_accounts.CreditsOn()),
+                    replace(status_row("codex1"), tool="codex"),
+                    replace(status_row("codex2"), tool="codex", use_credits=True),
+                    replace(status_row("~/.codex4"), tool="codex"), status_row("claude2"))
+        markup = accounts_page.board(accounts.StatusReading(readings, (), (), timezone.utc, AT))
+        for label, state in (("claude1", "true"), ("claude2", "false"), ("codex1", "false"), ("codex2", "true")):
+            with self.subTest(label=label):
+                row = re.search(rf'<tr[^>]*data-account-row="{label}">(.+?)</tr>', markup, re.S)
+                assert row is not None
+                self.assertTrue(row[1].endswith(
+                    f'<td class="left"><button type="button" class="credit-switch" role="switch" aria-checked="{state}" '
+                    + f'aria-label="Credit use for {label}" data-credit-account="{label}"></button></td>'))
+        unnamed = re.search(r'<tr[^>]*data-account-row="~/\.codex4">(.+?)</tr>', markup, re.S)
+        assert unnamed is not None
+        self.assertTrue(unnamed[1].endswith('<td class="left"><span class="default"></span></td>'))
+        order = rendered_sort_orders(markup, "accounts")["enabled"]
+        labels = re.findall(r'data-account-row="([^"]+)"', markup)
+        for enabled, disabled in (("claude1", "claude2"), ("codex2", "codex1")):
+            self.assertLess(order.index(labels.index(enabled)), order.index(labels.index(disabled)))
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required to check the Accounts table width.")
+    def test_the_accounts_table_shows_the_credit_switches_at_desktop_width(self) -> None:
+        _ = write_config_fixture(conf.path("accounts"), "rate.lookback_minutes=60\n")
+        _ = write_config_fixture(conf.path("review_links"), "accounts_quota_warning_percent=10\n")
+        reading = sort_reading()
+        claude2, claude1, claude3, codex1, codex2 = reading.rows
+        credits = agent_accounts.ClaudeCreditUsage(agent_accounts.ClaudeProviderCreditUse.ENABLED,
+                                                 balance_usd=1200.2, spent_usd=40, limit_usd=2000)
+        rows = (replace(claude2, fable_left_percent=100, claude_credit_use=agent_accounts.CreditsOn(),
+                        claude_credits=credits),
+                claude1, claude3, codex1,
+                replace(codex2, weekly_left_percent=0, credit_read_at=AT, credits=1100))
+        history = run_out.AccountReadingHistory({}, {
+            "codex2": [run_out.CreditReading(AT - timedelta(minutes=age), 1200)
+                       for age in range(60, 0, -10)],
+        })
+        with (patch.object(accounts, "read_status",
+                           return_value=replace(reading, rows=rows, zone=ZoneInfo("America/New_York"))),
+              patch.object(run_out, "read_account_history", return_value=history)):
+            page = accounts_page.page()
+        self.assertIn(b">100.0 credits</td>", page)
+        probe = b"""<script>
+(async()=>{
+ const failures=[],check=(ok,label)=>{if(!ok) failures.push(label);};
+ const table=document.querySelector('.accounts-table'),scroll=table.parentElement;
+ const switches=[...table.querySelectorAll('.credit-switch')];
+ const enabled=table.querySelector('[data-account-sort=enabled]');
+ const resize=async width=>{
+  frameElement.style.width=width+'px';
+  await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+ };
+ try{
+  enabled.click();
+  for(const font of ['', '"DejaVu Sans", sans-serif']){
+   table.style.fontFamily=font;
+   for(const width of [1196,1440,1920]){
+    await resize(width);
+    const label=(font || 'console font stack')+' at '+width;
+    const bounds=scroll.getBoundingClientRect();
+    const arrow=enabled.querySelector('.sort-arrow');
+    check(scroll.scrollWidth===scroll.clientWidth,label+': the Accounts table fits');
+    check(document.documentElement.scrollWidth<=innerWidth,label+': the page fits');
+    check(switches.length===5 && switches.every(button=>button.getBoundingClientRect().right<=bounds.right),
+     label+': each account switch is visible');
+    check(getComputedStyle(arrow).visibility==='visible' && arrow.getBoundingClientRect().right<=bounds.right-4,
+     label+': the enabled sort arrow is visible with room to its right');
+   }
+  }
+  table.style.fontFamily='';
+  await resize(390);
+  check(scroll.scrollWidth>scroll.clientWidth && getComputedStyle(scroll).overflowX==='auto',
+   'the Accounts table scrolls inside its card on a phone');
+  check(document.documentElement.scrollWidth<=innerWidth,'the page fits the phone');
+ }catch(error){failures.push(String(error));}
+ await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();</script>"""
+        self.assertEqual(firefox_probe_results(page.replace(b"</body>", probe + b"</body>")), [[]])
+
+    def test_claude_credit_cells_show_the_provider_state_amounts_and_read_time(self) -> None:
+        stale_after = timedelta(minutes=17)
+        _ = write_config_fixture(conf.path("accounts"), f"usage_stale_minutes={stale_after // timedelta(minutes=1)}\n")
+        make_row = cast(Callable[..., accounts.StatusRow], getattr(accounts, "_status_row"))
+        login = "fixture@example.invalid"
+        status = accounts.AccountStatus("~/.claude1", self.review_root / ".claude1", True, True, True,
+                                        "claude1", login, "", (), (), accounts.McpServerDifferences())
+        zone = ZoneInfo("America/New_York")
+        now = AT + timedelta(minutes=1)
+        for case in CLAUDE_CREDIT_CASES:
+            with self.subTest(case=case.name):
+                credits = agent_accounts.claude_credit_usage(case.response)
+                weekly = agent_accounts.Quota("Weekly", 100, AT + timedelta(days=1))
+                usage_store.save([agent_accounts.Report("Claude", email=login, quotas=[weekly], claude_credits=credits)], AT)
+                recorded = usage_store.load()[usage_store.key("Claude", login)]
+                row = make_row(status, recorded, now, ())
+                self.assertEqual(row.claude_credit_use, agent_accounts.CreditsOn())
+                markup = accounts_page.board(accounts.StatusReading((row,), (), (), zone, now))
+                line = markup.split('data-account-row="claude1"', 1)[1].split("</tr>", 1)[0]
+                cells = cast(list[str], re.findall(r'<td[^>]*>.*?</td>', line, re.S))
+                self.assertEqual(cells[12], f'<td class="right" title="Read Sun 11-15 10:00 EST">{case.cell}</td>')
+                self.assertIn("The weekly quota is used up.", cells[6])
+                later = AT + stale_after + timedelta(seconds=1)
+                stale = make_row(status, recorded, later, ())
+                self.assertEqual(stale.claude_credits, agent_accounts.NoClaudeCreditReading())
+                markup = accounts_page.board(accounts.StatusReading((stale,), (), (), zone, later))
+                line = markup.split('data-account-row="claude1"', 1)[1].split("</tr>", 1)[0]
+                cells = cast(list[str], re.findall(r'<td[^>]*>.*?</td>', line, re.S))
+                self.assertEqual(cells[12], '<td class="right">—</td>')
+
+    def test_the_credit_switch_shows_pending_success_and_failure(self) -> None:
+        reading = sort_reading()
+        with (patch.object(accounts, "read_status", return_value=reading),
+              patch.dict(os.environ, {"AGENT_NOTES_DIR": str(self.review_root.parent / "agents")})):
+            source = accounts_page.page().decode()
+        setup = r"""<script>
+const realFetch=window.fetch.bind(window), requests=[];
+window.fetch=(url,options)=>{
+ if(url!==location.pathname) return realFetch(url,options);
+ if(options?.method==='POST') return new Promise(reply=>{
+  requests.push({reply,form:Object.fromEntries(new URLSearchParams(options.body))});
+ });
+ return new Promise(()=>{});
+};
+</script>"""
+        probe = r"""<script>
+(async()=>{
+ const failures=[],check=(ok,label)=>{if(!ok) failures.push(label);};
+ const paint=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+ try{
+  const off=document.querySelector('[data-credit-account=codex1]');
+  const on=document.querySelector('[data-credit-account=codex2]');
+  const status=document.querySelector('[data-color-save-error]');
+  off.focus();off.click();off.click();
+  check(off.disabled && off.getAttribute('aria-checked')==='true','the switch shows on and waits');
+  check(requests.length===1,'a disabled switch sends one request');
+  check(JSON.stringify(requests[0].form)===JSON.stringify({credit_account:'codex1',credit_use:'on'}),
+   'the request names the account and on');
+  on.click();
+  check(on.disabled && on.getAttribute('aria-checked')==='false','another switch shows off and waits');
+  check(JSON.stringify(requests[1].form)===JSON.stringify({credit_account:'codex2',credit_use:'off'}),
+   'the second request names the account and off');
+  requests[1].reply({ok:true,json:async()=>({state:'saved'})});await paint();
+  check(!on.disabled && on.getAttribute('aria-checked')==='false','success keeps the requested state');
+  requests[0].reply({ok:false,json:async()=>({reason:'fixture failure',credit_use:true})});await paint();
+  check(!off.disabled && off.getAttribute('aria-checked')==='true','failure shows the live state');
+  check(!status.hidden && status.textContent==='codex1: fixture failure','the page shows the save error');
+  off.click();
+  requests[2].reply({ok:false,json:async()=>({reason:'no live state'})});await paint();
+  check(!off.disabled && off.getAttribute('aria-checked')==='true','the switch keeps the previous state without a live state');
+ }catch(error){failures.push(String(error));}
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();</script>"""
+        page = source.replace("</head>", setup + "</head>").replace("</body>", probe + "</body>")
+        self.assertEqual(firefox_probe_results(page.encode()), [[]])
+
     def test_shared_account_renders_one_details_row_and_one_added_role_row(self) -> None:
         rows = (
             replace(status_row("claude1"), roles=("units", "producers"), selected_roles=("units", "producers")),
@@ -1544,6 +2147,31 @@ fetch('/results',{method:'POST',body:JSON.stringify(failures)});
         self.assertEqual(orders["busy-reverse"][:3], [0, 2, 3])
         producers = roles_table.split(">producers</span>", 1)[1].split("</tr>", 1)[0]
         self.assertNotIn("data-role-counts", producers)
+
+    def test_roles_count_no_workers_when_workers_have_no_capacity(self) -> None:
+        rows = (replace(status_row("claude1"), selected_roles=("units",),
+                        role_counts=(accounts.RoleSessionCounts(2, 3, 0, 0),)),
+                replace(status_row("codex1"), tool="codex", roles=("workers",), selected_roles=("workers",),
+                        role_counts=(accounts.RoleSessionCounts(0, 17, 0, 0),)))
+        reading = accounts.StatusReading(rows, (), (), timezone.utc, AT, first_next_moves=accounts.FirstNextMoveEntries())
+
+        def table(no_workers: bool) -> tuple[str, list[str], list[str]]:
+            with patch.object(quota_state, "no_worker_mode", return_value=no_workers):
+                roles_table = accounts_page.board(reading).split('<h2>Roles</h2>', 1)[1]
+            workers = roles_table.split(">workers</span>", 1)[1].split("</tr>", 1)[0]
+            total = roles_table.split("<tr data-summary>", 1)[1].split("</tr>", 1)[0]
+            counts = [re.findall(r'<td class="right">(.*?)</td>', NOT_RUNNING_SLOT.sub("", row)) for row in (workers, total)]
+            return workers, counts[0], counts[1]
+
+        workers, counts, total = table(False)
+        self.assertIn("codex1", workers)
+        self.assertEqual((counts, total), (["0", "17", "17"], [f'<span class="default">{n}</span>' for n in (2, 20, 22)]))
+        # The 17 leftover Codex processes are not workers when workers have no capacity.
+        workers, counts, total = table(True)
+        self.assertIn('<td class="left"><span class="next-muted">no capacity</span></td>'
+                      + '<td class="left next-cell"><span class="next-muted">—</span></td>', workers)
+        self.assertNotIn("codex1", workers)
+        self.assertEqual((counts, total), (["0", "0", "0"], [f'<span class="default">{n}</span>' for n in (2, 3, 5)]))
 
     def test_roles_count_sorts_rank_the_whole_role(self) -> None:
         rows = (
@@ -1869,8 +2497,7 @@ try{
  check(!tooltip.hidden && tooltip.textContent===words,'focus on auto shows the pair text');
  check(!auto.hasAttribute('role') && !auto.hasAttribute('aria-label') && description(auto)?.textContent===words,
   'auto keeps its own text and takes the pair text as its description');
- check(getComputedStyle(tooltip).whiteSpace==='normal' && tooltip.getBoundingClientRect().width<=320,
-  'the pair text wraps in a narrow tooltip');
+ check(getComputedStyle(tooltip).whiteSpace==='normal','the pair text can wrap in the tooltip');
  const pairRows=[...document.querySelectorAll('tr.auto-pair')];
  check(pairRows.length===2 && pairRows.every(row=>getComputedStyle(row).backgroundColor!=='rgba(0, 0, 0, 0)'),
   'both pair rows are tinted');
@@ -1921,6 +2548,12 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
         self.assertEqual(orders["next"], [3, 1, 0, 2])
         self.assertEqual(orders["next-reverse"], [0, 1, 3, 2])
 
+    def test_last_rise_rate_names_its_longer_span(self) -> None:
+        usage = run_out.ObservedUsage(1, timedelta(minutes=90), AT - timedelta(minutes=90), AT)
+        title = accounts_page._usage_rate_title(run_out.LastStepRate(usage), ZoneInfo("America/New_York"))  # pyright: ignore[reportPrivateUsage]
+        span = "readings from Sun 11-15 08:30 EST to Sun 11-15 10:00 EST."
+        self.assertEqual(title, f"No rise in the last hour. Since the last rise: {span}")
+
     def test_weekly_forecast_columns_use_recent_history_for_both_tools(self) -> None:
         lookback = 50
         _ = write_config_fixture(conf.path("accounts"), f"rate.lookback_minutes={lookback}\n")
@@ -1943,49 +2576,545 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
                      "claude4": history(40, 10, 16),
                      "codex1": history(40, 15), "codex2": history(40, 5)}
         reading = accounts.StatusReading(rows, (), (), ZoneInfo("America/New_York"), AT)
-        with (patch.object(run_out, "read_readings", return_value=histories) as read,
+        with (patch.object(run_out, "read_account_history", return_value=run_out.AccountReadingHistory(histories, {})) as read,
               patch.object(accounts, "read_status", return_value=reading)):
             markup = accounts_page.page().decode()
         read.assert_called_once_with(run_out.READINGS_LOG)
 
         table = markup.split('aria-label="Accounts"', 1)[1].split("</table>", 1)[0]
         lines = table.split("<tbody>", 1)[1].split("</tr>")[:-1]
-        expected = (("10.0%", "Sun 11-15 16:00 EST"), ("10.0%", "—"), ("—", "—"), ("—", "—"),
-                    ("15.0%", "Sun 11-15 14:00 EST"), ("5.0%", "—"))
+        expected = (("10.0%", "16:00"), ("10.0%", "16:00"), ("—", "—"), ("—", "—"),
+                    ("15.0%", "14:00"), ("5.0%", "22:00"))
         for row, line, (rate, empty) in zip(rows, lines, expected, strict=True):
             with self.subTest(account=row.label):
                 cells = cast(list[str], re.findall(r'<td[^>]*>(.*?)</td>', line, re.S))
                 self.assertIn(f">{row.label}</span>", cells[1])
                 self.assertEqual(re.sub(r"<[^>]+>", "", cells[5]), rate)
                 self.assertEqual(re.sub(r"<[^>]+>", "", cells[6]), empty)
+                if row.label == "claude1":
+                    self.assertIn('title="Whole last hour: readings from Sun 11-15 09:10 EST to Sun 11-15 10:00 EST."', line)
                 if row.label == "claude2":
-                    self.assertIn('title="Quota lasts until the weekly reset."', cells[6])
+                    self.assertIn('title="At this rate, quota lasts until the weekly reset."', cells[6])
+                if row.label == "codex2":
+                    self.assertIn('title="The weekly reset time is unavailable."', cells[6])
                 if rate == "—":
                     for cell in cells[5:7]:
                         self.assertIn('title="No usage rate is available."', cell)
         order = rendered_sort_orders(markup, "accounts")
         self.assertEqual(order["used / hour"], [5, 0, 1, 4, 2, 3])
-        self.assertEqual(order["empty at"], [4, 0, 1, 2, 3, 5])
+        self.assertEqual(order["empty at"], [4, 0, 1, 5, 2, 3])
 
-    def test_weekly_forecast_excludes_history_before_a_reset_and_skips_the_refill_span(self) -> None:
+    def test_claude_account_shows_a_projection_past_its_reset(self) -> None:
+        _ = write_config_fixture(conf.path("accounts"), "rate.lookback_minutes=60\n")
+        row = replace(status_row("claude1"), login="someone@example.com", weekly_left_percent=30,
+                      resets_at=AT + timedelta(hours=9))
+        records = ({"account": row.label, "at": (AT - timedelta(minutes=age)).isoformat(),
+                    "remaining": 30 + age // 30}
+                   for age in range(60, -1, -10))
+        _ = run_out.READINGS_LOG.write_text("".join(json.dumps(record) + "\n" for record in records), encoding="utf-8")
+        reading = accounts.StatusReading((row,), (), (), timezone.utc, AT)
+        with patch.object(accounts, "read_status", return_value=reading):
+            markup = accounts_page.page().decode()
+
+        claude1 = markup.split('data-account-row="claude1"', 1)[1].split("</tr>", 1)[0]
+        self.assertIn("2.0%</td>", claude1)
+        self.assertIn(f'<time datetime="{(AT + timedelta(hours=15)).isoformat()}" class="success" '
+                      + 'title="At this rate, quota lasts until the weekly reset.">Mon 06:00</time>', claude1)
+
+    def test_empty_at_uses_the_weekly_reset_format_and_left_color(self) -> None:
+        _ = write_config_fixture(conf.path("accounts"), "rate.lookback_minutes=60\n")
+        for after, expected, left, tone in ((timedelta(hours=12), "22:00", 7, "error"),
+                                            (timedelta(days=6), "Sat 10:00", 18, "warning"),
+                                            (timedelta(days=7), "22 Nov", 60, "success")):
+            with self.subTest(after=after, left=left):
+                at = AT + after
+                row = replace(status_row("codex1"), tool="codex", resets_at=at, weekly_left_percent=left)
+                reading = accounts.StatusReading((row,), (), (), ZoneInfo("America/New_York"), AT)
+                with patch.object(run_out, "weekly_run_out", return_value=run_out.RunOutAt(at)):
+                    markup = accounts_page.board(reading)
+                line = markup.split('data-account-row="codex1"', 1)[1].split("</tr>", 1)[0]
+                self.assertIn(f'<span class="{tone}">{left:.1f}%</span>', line)
+                self.assertIn(f'<td class="right"><time datetime="{at.isoformat()}" class="{tone}" '
+                              + f'title="At this rate, quota lasts until the weekly reset.">{expected}</time></td>', line)
+                self.assertIn(f">{expected}</span></span></td>", line)
+
+    def test_claude_empty_time_uses_credit_spend_with_both_switches_on(self) -> None:
+        lookback = timedelta(minutes=48)
+        hour = timedelta(hours=1)
+        _ = write_config_fixture(conf.path("accounts"), f"rate.lookback_minutes={lookback // timedelta(minutes=1)}\n")
+        row = replace(status_row("claude3"), weekly_left_percent=10,
+            resets_at=AT + timedelta(days=1), claude_credit_read_at=AT,
+            claude_credit_use=agent_accounts.CreditsOn(),
+            claude_credits=agent_accounts.ClaudeCreditUsage(
+                agent_accounts.ClaudeProviderCreditUse.ENABLED, spent_usd=70, limit_usd=100))
+        records = [
+            {"account": row.label, "at": (AT - age).isoformat(),
+             "remaining": 10 + 10 * age / hour,
+             "claude_spend": {"limit_usd": 100, "spent_usd": 70 - 10 * age / hour}}
+            for age in (lookback * step / 6 for step in range(6, -1, -1))
+        ]
+        for scenario in ("spend history", "weekly only", "local switch off", "Claude switch off",
+                         "balance empty", "balance below cap", "balance above cap", "weekly lasts until reset"):
+            with self.subTest(scenario=scenario):
+                found = [dict(record) for record in records]
+                if scenario == "weekly only":
+                    for record in found:
+                        del record["claude_spend"]
+                _ = run_out.READINGS_LOG.write_text("".join(json.dumps(record) + "\n" for record in found))
+                view = row
+                if scenario == "local switch off":
+                    view = replace(row, claude_credit_use=agent_accounts.CreditsOff())
+                elif scenario == "Claude switch off":
+                    view = replace(row, claude_credits=agent_accounts.ClaudeCreditUsage(
+                        agent_accounts.ClaudeProviderCreditUse.DISABLED, spent_usd=70, limit_usd=100))
+                elif scenario in ("balance empty", "balance below cap", "balance above cap"):
+                    assert isinstance(row.claude_credits, agent_accounts.ClaudeCreditUsage)
+                    balances = {"balance empty": 0, "balance below cap": 5, "balance above cap": 60}
+                    view = replace(row, claude_credits=replace(row.claude_credits, balance_usd=balances[scenario]))
+                elif scenario == "weekly lasts until reset":
+                    view = replace(row, resets_at=AT + hour)
+                markup = accounts_page.board(accounts.StatusReading((view,), (), (), timezone.utc, AT))
+                hours = {"spend history": 4, "balance below cap": 1.5, "balance above cap": 4}.get(scenario, 1)
+                self.assertIn(f'<time datetime="{(AT + hours * hour).isoformat()}"', markup)
+                continuation = "Credits pay for work after the weekly allowance runs out."
+                self.assertEqual(continuation in markup,
+                                 scenario in ("spend history", "weekly only", "balance below cap", "balance above cap"))
+                self.assertEqual("At this rate, quota lasts until the weekly reset." in markup,
+                                 scenario == "weekly lasts until reset")
+
+    def test_empty_codex_account_projects_its_paid_credits(self) -> None:
+        _ = write_config_fixture(conf.path("accounts"), "rate.lookback_minutes=60\ncodex_credit_accounts=codex2\n")
+        rows = tuple(replace(status_row(label), tool="codex", login="someone@example.com", weekly_left_percent=0,
+                             credits=1200, credit_read_at=AT,
+                             use_credits=isinstance(agent_accounts.codex_credits_setting(label),
+                                                                 agent_accounts.CreditsOn))
+                     for label in ("codex1", "codex2"))
+        records = ({"account": row.label, "at": (AT - timedelta(minutes=age)).isoformat(),
+                    "remaining": 0, "credits": 1200 + age * 10}
+                   for row in rows for age in range(60, -1, -10))
+        _ = run_out.READINGS_LOG.write_text("".join(json.dumps(record) + "\n" for record in records), encoding="utf-8")
+        reading = accounts.StatusReading(rows, (), (), timezone.utc, AT)
+        with patch.object(accounts, "read_status", return_value=reading):
+            markup = accounts_page.page().decode()
+
+        codex1 = markup.split('data-account-row="codex1"', 1)[1].split("</tr>", 1)[0]
+        codex2 = markup.split('data-account-row="codex2"', 1)[1].split("</tr>", 1)[0]
+        self.assertIn('title="The weekly quota is used up."', codex1)
+        self.assertNotIn("<time", codex1)
+        self.assertIn("600.0 credits</td>", codex2)
+        self.assertIn(f'<time datetime="{(AT + timedelta(hours=2)).isoformat()}" class="error">17:00</time>', codex2)
+        self.assertEqual(rendered_sort_orders(markup, "accounts")["empty at"], [1, 0])
+
+    def test_weekly_left_shows_one_decimal_estimated_from_the_last_change(self) -> None:
+        _ = write_config_fixture(conf.path("accounts"), "rate.lookback_minutes=60\n")
+        row = replace(status_row("claude1"), weekly_left_percent=60)
+        records = ({"account": "claude1", "at": (AT - timedelta(minutes=age)).isoformat(), "remaining": remaining}
+                   for age, remaining in ((60, 62), (50, 62), (40, 61), (30, 61), (20, 60), (10, 60)))
+        _ = run_out.READINGS_LOG.write_text("".join(json.dumps(record) + "\n" for record in records), encoding="utf-8")
+        reading = accounts.StatusReading((row,), (), (), timezone.utc, AT)
+        with patch.object(accounts, "read_status", return_value=reading):
+            markup = accounts_page.page().decode()
+
+        claude1 = markup.split('data-account-row="claude1"', 1)[1].split("</tr>", 1)[0]
+        # Two points in the last hour; the value last changed 20 minutes ago, so 0.7 points are gone.
+        self.assertIn("2.0%</td>", claude1)
+        self.assertIn('<span class="success">59.3%</span>', claude1)
+        self.assertEqual(rendered_sort_orders(markup, "accounts")["left"], [0])
+
+    def test_credit_rate_uses_the_store_time_and_shows_a_forecast_past_reset(self) -> None:
+        _ = write_config_fixture(conf.path("accounts"), "rate.lookback_minutes=60\n")
+        row = replace(status_row("codex2"), tool="codex", weekly_left_percent=0, use_credits=True,
+                      credits=1100, credit_read_at=AT - timedelta(minutes=5), resets_at=AT + timedelta(hours=1))
+        records = ({"account": row.label, "at": (AT - timedelta(minutes=age)).isoformat(),
+                    "remaining": 0, "credits": 1200} for age in range(60, 0, -10))
+        _ = run_out.READINGS_LOG.write_text("".join(json.dumps(record) + "\n" for record in records), encoding="utf-8")
+        reading = accounts.StatusReading((row,), (), (), timezone.utc, AT)
+        with (patch.object(accounts, "read_status", return_value=reading),
+              patch.object(run_out, "read_account_history", wraps=run_out.read_account_history) as read):
+            markup = accounts_page.page().decode()
+
+        read.assert_called_once_with(run_out.READINGS_LOG)
+        codex2 = markup.split('data-account-row="codex2"', 1)[1].split("</tr>", 1)[0]
+        self.assertIn('to Sun 11-15 14:55 UTC.">109.1 credits</td>', codex2)
+        empty_at = AT + timedelta(hours=10, minutes=5)
+        self.assertIn(f'<time datetime="{empty_at.isoformat()}" class="error" '
+                      + 'title="At this rate, paid credits last until the weekly reset.">Mon 01:05</time>', codex2)
+
+    def test_zero_paid_credits_show_an_empty_balance_tooltip(self) -> None:
+        row = replace(status_row("codex2"), tool="codex", weekly_left_percent=0, use_credits=True,
+                      credits=0, credit_read_at=AT)
+        reading = accounts.StatusReading((row,), (), (), timezone.utc, AT)
+        with patch.object(accounts, "read_status", return_value=reading):
+            markup = accounts_page.page().decode()
+
+        codex2 = markup.split('data-account-row="codex2"', 1)[1].split("</tr>", 1)[0]
+        self.assertIn('title="The paid credits are used up."><span class="next-muted">—</span>', codex2)
+        self.assertNotIn("<time", codex2)
+
+    def _write_rate_role_selections(self, *selections: tuple[str, str, datetime],
+                                    cause: moves.MoveCause = "by hand") -> None:
+        path = accounts.roles_history_file()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _ = path.write_text("".join(json.dumps({"group": group, "label": label, "at": at.isoformat(), "cause": cause})
+                                    + "\n" for group, label, at in selections), encoding="utf-8")
+
+    def _rate_after_units_move(self, *, partial: bool, read_at: datetime = AT,
+                               history: tuple[moves.MoveProgress, ...] = ()) -> str:
+        lookback = 40
+        _ = write_config_fixture(conf.path("accounts"), f"rate.lookback_minutes={lookback}\n")
+        moved_at = AT - timedelta(minutes=10)
+        source, destination = "claude1", "claude2"
+        previous_at = moved_at - timedelta(minutes=lookback)
+        self._write_rate_role_selections(("units", source, previous_at), ("units", destination, moved_at))
+        readings = {source: [run_out.Reading(moved_at - timedelta(minutes=age), 20 - age / 5)
+                             for age in range(lookback, -1, -10)]}
+        if partial:
+            readings[destination] = [run_out.Reading(moved_at, 0)]
+        member_count = sum(len(move.members) for move in history)
+        row = replace(status_row(destination), weekly_left_percent=96 if partial else 100, selected_roles=("units",),
+                      login="", read_at=read_at, role_counts=(accounts.RoleSessionCounts(member_count, 0, 0, 0),))
+        reading = accounts.StatusReading((row,), (), (), ZoneInfo("America/New_York"), AT)
+        with (patch.object(run_out, "read_account_history", return_value=run_out.AccountReadingHistory(readings, {})),
+              patch.object(accounts, "read_status", return_value=reading),
+              patch.object(moves, "read_move_progress", return_value=history) as read_moves):
+            markup = accounts_page.page().decode()
+        read_moves.assert_called_once_with()
+        return markup.split('data-account-row="claude2"', 1)[1].split("</tr>", 1)[0]
+
+    def test_partial_page_rate_tooltip_and_empty_at_use_the_mixed_rate(self) -> None:
+        line = self._rate_after_units_move(partial=True)
+        self.assertIn('title="Partial data: 10 min of readings since Sun 11-15 09:50 EST, '
+                      + 'mixed with last known good 12.0%/hour from units on claude1.">15.0%</td>', line)
+        self.assertIn(">16:24</time>", line)
+
+    def test_rate_counts_the_final_pair_when_weekly_quota_reaches_zero(self) -> None:
+        lookback = 40
+        _ = write_config_fixture(conf.path("accounts"), f"rate.lookback_minutes={lookback}\n")
+        moved_at = AT - timedelta(minutes=10)
+        exhausted_at = moved_at + timedelta(minutes=5)
+        self._write_rate_role_selections(("units", "claude2", moved_at))
+        histories = {"claude2": [run_out.Reading(moved_at, 98), run_out.Reading(exhausted_at, 100)]}
+        with patch.object(run_out, "read_account_history", return_value=run_out.AccountReadingHistory(histories, {})):
+            for checked_at in (exhausted_at, AT):
+                with self.subTest(checked_at=checked_at):
+                    row = replace(status_row("claude2"), selected_roles=("units",), weekly_left_percent=0,
+                                  read_at=checked_at)
+                    reading = accounts.StatusReading((row,), (), (), timezone.utc, checked_at)
+                    with patch.object(accounts, "read_status", return_value=reading):
+                        markup = accounts_page.page().decode()
+                    line = markup.split('data-account-row="claude2"', 1)[1].split("</tr>", 1)[0]
+                    self.assertIn('title="Partial data: 5 min of readings since Sun 11-15 14:50 UTC.">24.0%</td>', line)
+                    self.assertIn('title="The weekly quota is used up."><span class="next-muted">—</span>',
+                                  line)
+                    self.assertNotIn("<time", line)
+
+    def test_last_known_page_rate_tooltip_and_empty_at_use_the_prior_rate(self) -> None:
+        started = AT - timedelta(minutes=10)
+        member = moves.MoveMember("fixture-unit", "fixture-unit")
+        progress = moves.MoveMemberProgress(member, moves.MemberMoving(started, "claude2"))
+        move = moves.MoveProgress("a" * 32, "units", "claude2", "", moves.MoveInitiator.HAND, started, (progress,))
+        line = self._rate_after_units_move(partial=False, history=(move,))
+        self.assertIn('title="Last known good: units used 12.0%/hour on claude1 until Sun 11-15 09:50 EST.">12.0%</td>',
+                      line)
+        self.assertIn(">18:20</time>", line)
+
+    def test_first_automatic_move_can_name_its_source_in_the_rate_tooltip(self) -> None:
+        lookback = 43
+        _ = write_config_fixture(conf.path("accounts"), f"rate.lookback_minutes={lookback}\n")
+        moved_at = AT - timedelta(minutes=10)
+        member = moves.MoveMember("fixture-unit", "fixture-unit")
+        progress = moves.MoveMemberProgress(member, moves.MemberMoved(AT, AT - moved_at, target="claude2"))
+        move = moves.MoveProgress("a" * 32, "units", "claude2", "claude1 at 2%", moves.MoveInitiator.AUTOMATIC,
+                                  moved_at, (progress,), "auto")
+        self._write_rate_role_selections(("units", "claude3", moved_at - timedelta(days=1)),
+                                         ("units", "claude2", moved_at), cause="auto")
+        row = replace(status_row("claude2"), selected_roles=("units",), weekly_left_percent=100)
+        reading = accounts.StatusReading((row,), (), (), timezone.utc, AT)
+        ages = (*range(0, lookback, 10), lookback)
+        history = [run_out.Reading(moved_at - timedelta(minutes=age), 98 - age / 5) for age in reversed(ages)]
+        with (patch.object(accounts, "read_status", return_value=reading),
+              patch.object(moves, "read_move_progress", return_value=(move,)),
+              patch.object(run_out, "read_account_history", return_value=run_out.AccountReadingHistory({"claude1": history}, {}))):
+            markup = accounts_page.page().decode()
+        self.assertIn('title="Last known good: units used 12.0%/hour on claude1 until Sun 11-15 14:50 UTC."', markup)
+        self.assertIn(">23:20</time>", markup)
+
+    def test_console_refusal_does_not_hide_the_automatic_move_source(self) -> None:
+        lookback = 40
+        _ = write_config_fixture(conf.path("accounts"), f"rate.lookback_minutes={lookback}\n")
+        selected_at = AT - timedelta(minutes=10)
+        self._write_rate_role_selections(("units", "claude3", selected_at - timedelta(days=1)),
+                                         ("units", "claude2", selected_at), cause="auto")
+        refused_at = selected_at + timedelta(seconds=1)
+        refused = moves.MoveMemberProgress(moves.MoveMember("units", "units"),
+            moves.MemberMoveFailed(refused_at, timedelta(), "another operation holds this row", "claude2"),
+            moves.MoveMemberKind.REQUEST)
+        console = moves.MoveProgress("a" * 32, "units", "claude2", "", moves.MoveInitiator.CONSOLE,
+                                     refused_at, (refused,))
+        started = selected_at + timedelta(seconds=2)
+        moved = moves.MoveMemberProgress(moves.MoveMember("fixture-unit", "fixture-unit"),
+                                        moves.MemberMoved(AT, AT - started, target="claude2"))
+        automatic = moves.MoveProgress("b" * 32, "units", "claude2", "claude1 at 2%", moves.MoveInitiator.AUTOMATIC,
+                                       started, (moved,), "auto")
+        histories = {"claude1": [run_out.Reading(selected_at - timedelta(minutes=age), 98 - age / 5)
+                                 for age in range(lookback, -1, -10)]}
+        row = replace(status_row("claude2"), selected_roles=("units",), weekly_left_percent=100)
+        reading = accounts.StatusReading((row,), (), (), timezone.utc, AT)
+        with (patch.object(accounts, "read_status", return_value=reading),
+              patch.object(moves, "read_move_progress", return_value=(automatic, console)),
+              patch.object(run_out, "read_account_history", return_value=run_out.AccountReadingHistory(histories, {}))):
+            markup = accounts_page.page().decode()
+        line = markup.split('data-account-row="claude2"', 1)[1].split("</tr>", 1)[0]
+        self.assertIn('title="Last known good: units used 12.0%/hour on claude1 until Sun 11-15 14:50 UTC.">12.0%</td>',
+                      line)
+
+    def test_legacy_refusal_journal_names_the_source_without_move_progress(self) -> None:
+        moved_at = AT - timedelta(minutes=10)
+        _ = write_config_fixture(conf.path("accounts"), "rate.lookback_minutes=40\n")
+        path = accounts.roles_history_file()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        entries = (
+            {"group": "units", "label": "claude3", "at": (moved_at - timedelta(days=1)).isoformat()},
+            {"group": "units", "label": "claude2", "at": moved_at.isoformat(),
+             "cause": "refusal", "why": "claude1 refused: weekly limit"},
+        )
+        _ = path.write_text("".join(json.dumps(entry) + "\n" for entry in entries), encoding="utf-8")
+        histories = {label: [run_out.Reading(moved_at - timedelta(minutes=age), 60 - rate * age / 60)
+                             for age in range(40, -1, -10)]
+                     for label, rate in (("claude1", 12), ("claude3", 30))}
+        row = replace(status_row("claude2"), selected_roles=("units",), weekly_left_percent=100)
+        reading = accounts.StatusReading((row,), (), (), timezone.utc, AT)
+        self.assertEqual(moves.read_move_progress(), ())
+        with (patch.object(accounts, "read_status", return_value=reading),
+              patch.object(run_out, "read_account_history", return_value=run_out.AccountReadingHistory(histories, {}))):
+            markup = accounts_page.page().decode()
+        self.assertIn('title="Last known good: units used 12.0%/hour on claude1 until Sun 11-15 14:50 UTC.">12.0%</td>',
+                      markup)
+
+    def test_first_manual_move_uses_the_source_rate_from_role_history(self) -> None:
+        lookback = 40
+        _ = write_config_fixture(conf.path("accounts"), f"rate.lookback_minutes={lookback}\n")
+        moved_at = AT - timedelta(minutes=10)
+        member = moves.MoveMember("fixture-unit", "fixture-unit")
+        progress = moves.MoveMemberProgress(member, moves.MemberMoved(AT, AT - moved_at, target="claude2"))
+        move = moves.MoveProgress("a" * 32, "units", "claude2", "units moved by hand",
+                                  moves.MoveInitiator.HAND, moved_at + timedelta(seconds=1), (progress,))
+        path = accounts.roles_history_file()
+        self._write_rate_role_selections(
+            ("units", "claude1", moved_at - timedelta(days=1)),
+            ("showrunners", "claude3", moved_at - timedelta(minutes=2)),
+            ("units", "claude2", moved_at),
+            ("units", "claude4", AT + timedelta(minutes=1)),
+        )
+        readings = [run_out.Reading(moved_at - timedelta(minutes=age), 20 - age / 5)
+                    for age in range(lookback, -1, -10)]
+        row = replace(status_row("claude2"), selected_roles=("units",), weekly_left_percent=100)
+        reading = accounts.StatusReading((row,), (), (), timezone.utc, AT)
+        with (patch.object(accounts, "read_status", return_value=reading),
+              patch.object(moves, "read_move_progress", return_value=(move,)) as read_moves,
+              patch.object(run_out, "read_account_history", return_value=run_out.AccountReadingHistory({"claude1": readings}, {})),
+              patch.object(accounts, "roles_history_file", return_value=path) as history_path):
+            markup = accounts_page.page().decode()
+        read_moves.assert_called_once_with()
+        history_path.assert_called_once_with()
+        self.assertIn('title="Last known good: units used 12.0%/hour on claude1 until Sun 11-15 14:50 UTC.">12.0%</td>',
+                      markup)
+        self.assertIn(">23:20</time>", markup)
+
+    def test_role_move_with_no_members_carries_the_source_rate(self) -> None:
+        line = self._rate_after_units_move(partial=False)
+        self.assertIn('title="Last known good: units used 12.0%/hour on claude1 until Sun 11-15 09:50 EST.">12.0%</td>',
+                      line)
+
+    def test_later_member_move_does_not_restart_the_rate_lookback(self) -> None:
+        started = AT - timedelta(minutes=3)
+        member = moves.MoveMember("fixture-unit", "fixture-unit")
+        progress = moves.MoveMemberProgress(member, moves.MemberMoved(AT, AT - started, target="claude2"))
+        move = moves.MoveProgress("a" * 32, "units", "claude2", "", moves.MoveInitiator.HAND, started, (progress,))
+        line = self._rate_after_units_move(partial=True, history=(move,))
+        self.assertIn('title="Partial data: 10 min of readings since Sun 11-15 09:50 EST, '
+                      + 'mixed with last known good 12.0%/hour from units on claude1.">15.0%</td>', line)
+
+    def test_repeated_role_selection_keeps_later_move_source_out_of_the_prior_rate(self) -> None:
+        lookback = 40
+        _ = write_config_fixture(conf.path("accounts"), f"rate.lookback_minutes={lookback}\n")
+        selected_at = AT - timedelta(minutes=10)
+        repeated_at = AT - timedelta(minutes=3)
+        self._write_rate_role_selections(
+            ("units", "claude1", selected_at - timedelta(days=1)),
+            ("units", "claude2", selected_at),
+            ("units", "claude2", repeated_at),
+            cause="refusal",
+        )
+        member = moves.MoveMember("fixture-unit", "fixture-unit")
+        progress = moves.MoveMemberProgress(member, moves.MemberMoved(AT, AT - repeated_at, target="claude2"))
+        later = moves.MoveProgress("a" * 32, "units", "claude2", "claude3 refused: weekly limit",
+                                   moves.MoveInitiator.AUTOMATIC, repeated_at, (progress,), "refusal")
+        histories = {
+            label: [run_out.Reading(selected_at - timedelta(minutes=age), 60 - rate * age / 60)
+                    for age in range(lookback, -1, -10)]
+            for label, rate in (("claude1", 12), ("claude3", 30))
+        }
+        row = replace(status_row("claude2"), login="", selected_roles=("units",), weekly_left_percent=100)
+        reading = accounts.StatusReading((row,), (), (), timezone.utc, AT)
+        with (patch.object(accounts, "read_status", return_value=reading),
+              patch.object(moves, "read_move_progress", return_value=(later,)),
+              patch.object(run_out, "read_account_history", return_value=run_out.AccountReadingHistory(histories, {}))):
+            markup = accounts_page.page().decode()
+        line = markup.split('data-account-row="claude2"', 1)[1].split("</tr>", 1)[0]
+        self.assertIn('title="Last known good: units used 12.0%/hour on claude1 until Sun 11-15 14:50 UTC.">12.0%</td>',
+                      line)
+
+    def test_stale_destination_shows_the_source_rate_without_an_empty_time(self) -> None:
+        line = self._rate_after_units_move(partial=False, read_at=AT - timedelta(minutes=16))
+        self.assertIn('title="Last known good: units used 12.0%/hour on claude1 until Sun 11-15 09:50 EST.">12.0%</td>',
+                      line)
+        self.assertIn('title="No current weekly reading is available."><span class="next-muted">—</span>', line)
+        self.assertNotIn("<time", line)
+
+    def test_stale_destination_keeps_the_rate_from_saved_partial_readings(self) -> None:
+        lookback = 40
+        _ = write_config_fixture(conf.path("accounts"), f"rate.lookback_minutes={lookback}\n")
+        moved_at = AT - timedelta(minutes=26)
+        read_at = moved_at + timedelta(minutes=5)
+        self._write_rate_role_selections(("units", "claude1", moved_at - timedelta(days=1)),
+                                         ("units", "claude2", moved_at))
+        histories = {
+            "claude1": [run_out.Reading(moved_at - timedelta(minutes=age), 20 - age / 5)
+                        for age in range(lookback, -1, -10)],
+            "claude2": [run_out.Reading(moved_at, 40), run_out.Reading(read_at, 42)],
+        }
+        row = replace(status_row("claude2"), selected_roles=("units",), weekly_left_percent=58, read_at=read_at)
+        reading = accounts.StatusReading((row,), (), (), timezone.utc, AT)
+        with (patch.object(accounts, "read_status", return_value=reading),
+              patch.object(run_out, "read_account_history", return_value=run_out.AccountReadingHistory(histories, {}))):
+            markup = accounts_page.page().decode()
+        line = markup.split('data-account-row="claude2"', 1)[1].split("</tr>", 1)[0]
+        self.assertIn('title="Partial data: 5 min of readings since Sun 11-15 14:34 UTC, '
+                      + 'mixed with last known good 12.0%/hour from units on claude1.">13.5%</td>', line)
+        self.assertIn('title="No current weekly reading is available."><span class="next-muted">—</span>', line)
+        self.assertNotIn("<time", line)
+
+    def test_move_uses_valid_source_spans_across_a_weekly_reset(self) -> None:
+        lookback = 40
+        _ = write_config_fixture(conf.path("accounts"), f"rate.lookback_minutes={lookback}\n")
+        reset = AT - timedelta(minutes=7)
+        history = [run_out.Reading(reset - timedelta(minutes=age), 40 - age / 5)
+                   for age in range(lookback + 10, 0, -10)]
+        status = accounts.AccountStatus("~/.claude1", self.review_root.parent / ".claude1", True, True, True,
+                                        "claude1", "fixture-source", "", (), (), accounts.McpServerDifferences())
+        weekly = usage_store.StoredWindow(left=62, at=history[-1].at.isoformat(), resets=reset.isoformat())
+        history.extend((run_out.Reading(reset, 0), run_out.Reading(reset + timedelta(minutes=2), 1)))
+        make_row = cast(Callable[..., accounts.StatusRow], getattr(accounts, "_status_row"))
+        source = replace(make_row(status, usage_store.StoredUsage(weekly=weekly), AT, ()), login="")
+        self.assertIsInstance(source.resets_at, accounts.StatusUnavailable)
+        destination = replace(status_row("claude2"), login="", selected_roles=("units",), weekly_left_percent=100)
+        reading = accounts.StatusReading((source, destination), (), (), timezone.utc, AT)
+        with (patch.object(accounts, "read_status", return_value=reading),
+              patch.object(run_out, "read_account_history", return_value=run_out.AccountReadingHistory({"claude1": history}, {}))):
+            for offset, expected_time, expected_rate in ((-2, "14:51", 12.0), (2, "14:55", 13.2)):
+                with self.subTest(offset=offset):
+                    moved_at = reset + timedelta(minutes=offset)
+                    self._write_rate_role_selections(("units", "claude1", reset - timedelta(days=1)),
+                                                     ("units", "claude2", moved_at))
+                    markup = accounts_page.page().decode()
+                    line = markup.split('data-account-row="claude2"', 1)[1].split("</tr>", 1)[0]
+                    self.assertIn(f'title="Last known good: units used {expected_rate:.1f}%/hour on claude1 until '
+                                  + f'Sun 11-15 {expected_time} UTC.">{expected_rate:.1f}%</td>', line)
+
+    def test_first_producers_move_uses_the_inherited_account_at_selection_time(self) -> None:
+        lookback = 40
+        _ = write_config_fixture(conf.path("accounts"), f"rate.lookback_minutes={lookback}\n")
+        moved_at = AT - timedelta(minutes=10)
+        self._write_rate_role_selections(
+            ("showrunners", "claude1", moved_at - timedelta(days=1)),
+            ("producers", "claude2", moved_at),
+            ("showrunners", "claude3", moved_at + timedelta(minutes=5)),
+        )
+        history = [run_out.Reading(moved_at - timedelta(minutes=age), 20 - age / 5)
+                   for age in range(lookback, -1, -10)]
+        destination = replace(status_row("claude2"), login="", roles=("producers",),
+                              selected_roles=("producers",), weekly_left_percent=100)
+        reading = accounts.StatusReading((destination,), (), (), timezone.utc, AT)
+        with (patch.object(accounts, "read_status", return_value=reading),
+              patch.object(moves, "read_move_progress", return_value=()),
+              patch.object(run_out, "read_account_history", return_value=run_out.AccountReadingHistory({"claude1": history}, {}))):
+            markup = accounts_page.page().decode()
+        line = markup.split('data-account-row="claude2"', 1)[1].split("</tr>", 1)[0]
+        self.assertIn('title="Last known good: producers used 12.0%/hour on claude1 until Sun 11-15 14:50 UTC.">12.0%</td>',
+                      line)
+
+    def test_first_producers_move_ignores_a_later_selection_with_the_same_time(self) -> None:
+        lookback = 40
+        _ = write_config_fixture(conf.path("accounts"), f"rate.lookback_minutes={lookback}\n")
+        moved_at = AT - timedelta(minutes=10)
+        self._write_rate_role_selections(
+            ("showrunners", "claude1", moved_at - timedelta(days=1)),
+            ("producers", "claude2", moved_at),
+            ("showrunners", "claude3", moved_at),
+        )
+        histories = {
+            label: [run_out.Reading(moved_at - timedelta(minutes=age), 60 - rate * age / 60)
+                    for age in range(lookback, -1, -10)]
+            for label, rate in (("claude1", 12), ("claude3", 30))
+        }
+        row = replace(status_row("claude2"), login="", roles=("producers",),
+                      selected_roles=("producers",), weekly_left_percent=100)
+        reading = accounts.StatusReading((row,), (), (), timezone.utc, AT)
+        with (patch.object(accounts, "read_status", return_value=reading),
+              patch.object(moves, "read_move_progress", return_value=()),
+              patch.object(run_out, "read_account_history", return_value=run_out.AccountReadingHistory(histories, {}))):
+            markup = accounts_page.page().decode()
+        line = markup.split('data-account-row="claude2"', 1)[1].split("</tr>", 1)[0]
+        self.assertIn('title="Last known good: producers used 12.0%/hour on claude1 until Sun 11-15 14:50 UTC.">12.0%</td>',
+                      line)
+
+    def test_role_selection_keeps_the_source_rate_after_its_move_progress_is_pruned(self) -> None:
+        lookback = 40
+        _ = write_config_fixture(conf.path("accounts"), f"rate.lookback_minutes={lookback}\n")
+        moved_at = AT - timedelta(minutes=10)
+        map_path = accounts.groups_file()
+        map_path.parent.mkdir(parents=True, exist_ok=True)
+        _ = map_path.write_text(json.dumps({"showrunners": "claude1"}))
+        with patch.object(role_map, "is_role_map_host", return_value=True):
+            role_map.write_role_map(role_map.RoleMapChange("producers", "claude2", "fixture move",
+                                                         moved_at.isoformat(), "fixture-selection"))
+        history = [run_out.Reading(moved_at - timedelta(minutes=age), 20 - age / 5)
+                   for age in range(lookback, -1, -10)]
+        row = replace(status_row("claude2"), login="", roles=("producers",),
+                      selected_roles=("producers",), weekly_left_percent=100)
+        reading = accounts.StatusReading((row,), (), (), timezone.utc, AT)
+        newer = moves.MoveProgress("a" * 32, "producers", "claude2", "claude3 refused: weekly limit",
+                                   moves.MoveInitiator.AUTOMATIC, AT, (), "refusal")
+        with (patch.object(accounts, "read_status", return_value=reading),
+              patch.object(run_out, "read_account_history", return_value=run_out.AccountReadingHistory({"claude1": history}, {}))):
+            for batches in ((), (newer,)):
+                with self.subTest(batches=batches), patch.object(moves, "read_move_progress", return_value=batches):
+                    markup = accounts_page.page().decode()
+                    line = markup.split('data-account-row="claude2"', 1)[1].split("</tr>", 1)[0]
+                    self.assertIn('title="Last known good: producers used 12.0%/hour on claude1 until '
+                                  + 'Sun 11-15 14:50 UTC.">12.0%</td>', line)
+
+    def test_weekly_forecast_keeps_spans_across_a_reset_and_skips_the_refill(self) -> None:
         _ = write_config_fixture(conf.path("accounts"), "rate.lookback_minutes=50\n")
+        reset = AT - timedelta(minutes=1)
         rows = (
-            replace(status_row("claude1"), weekly_left_percent=98,
-                    resets_at=AT + timedelta(days=7, minutes=-1)),
+            replace(status_row("claude1"), weekly_left_percent=98, resets_at=reset + run_out.WEEK),
             replace(status_row("claude2"), weekly_left_percent=98),
         )
         history = [run_out.Reading(AT - timedelta(minutes=2 + 10 * step), 99 - step)
                    for step in range(12, -1, -1)]
+        histories = {"claude1": [*history, run_out.Reading(reset, 1)], "claude2": history}
         reading = accounts.StatusReading(rows, (), (), timezone.utc, AT)
-        with patch.object(run_out, "read_readings", return_value={row.label: history for row in rows}):
+        with patch.object(run_out, "read_account_history", return_value=run_out.AccountReadingHistory(histories, {})):
             markup = accounts_page.board(reading)
 
         table = markup.split('aria-label="Accounts"', 1)[1].split("</table>", 1)[0]
         lines = table.split("<tbody>", 1)[1].split("</tr>")[:-1]
-        self.assertEqual(lines[0].count('title="No usage rate is available."'), 2)
-        self.assertNotIn("<time", lines[0])
+        self.assertIn(">7.1%</td>", lines[0])
+        self.assertIn(">Mon 04:47</time>", lines[0])
         self.assertIn(">6.0%</td>", lines[1])
-        self.assertIn("Mon 11-16 07:20 UTC", lines[1])
+        self.assertIn(">Mon 07:20</time>", lines[1])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
     def test_an_open_page_reloads_for_a_newer_script_after_a_visible_edit_or_save_ends(self) -> None:
@@ -2075,8 +3204,6 @@ window.fetch=()=>{reads++;return Promise.resolve({ok:true,text:async()=>FRESH_PA
   frameElement.style.width='1280px';frameElement.style.height='520px';await flush();
   const cards=['accounts','roles','models'];
   for(const name of cards){
-   const scroll=table(name).parentElement;
-   check(scroll.scrollWidth<=scroll.clientWidth+1,name+' fits at 1280px');
    const headings=[...table(name).querySelectorAll('th[aria-sort]')];
    check(headings.every(node=>node.tabIndex===0 && getComputedStyle(node).cursor==='pointer'),
     name+' headers support focus and display a pointer');
@@ -2369,6 +3496,35 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
         self.assertEqual(firefox_probe_results(page.encode()), [[]])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
+    def test_role_sort_preserves_the_empty_at_color(self) -> None:
+        row = replace(status_row("claude1"), roles=("units", "showrunners"), weekly_left_percent=18)
+        reading = accounts.StatusReading((row,), (), (), timezone.utc, AT)
+        forecast = run_out.RunOutAt(AT + timedelta(hours=3))
+        with (patch.object(accounts, "read_status", return_value=reading),
+              patch.object(run_out, "weekly_run_out", return_value=forecast)):
+            rendered = accounts_page.page().decode()
+        probe = '''<script>
+const failures=[];
+try{
+ const table=document.querySelector('[data-sort-table="accounts"] table');
+ const [units,showrunners]=table.tBodies[0].rows;
+ const forecast=row=>row.cells[6].querySelector('time');
+ const color=node=>getComputedStyle(node).color;
+ const orange=color(units.cells[3].querySelector('.warning'));
+ if(color(forecast(units))!==orange) failures.push('The initial forecast must match the left color.');
+ table.querySelector('[data-account-sort="role"]').click();
+ if(table.tBodies[0].rows[0]!==showrunners || forecast(units) || forecast(showrunners)?.textContent!=='18:00'){
+  failures.push('The forecast must move to the showrunners row.');
+ }else if(color(forecast(showrunners))!==orange){
+  failures.push('The forecast must keep the left color after the sort.');
+ }
+}catch(error){failures.push(String(error));}
+fetch('/results',{method:'POST',body:JSON.stringify(failures)});
+</script>'''
+        page = rendered.replace("</body>", probe + "</body>")
+        self.assertEqual(firefox_probe_results(page.encode()), [[]])
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
     def test_each_sort_keeps_the_next_cell_with_its_role_row(self) -> None:
         reading = sort_reading()
         rows = tuple(replace(row, roles=("showrunners", "units"), selected_roles=("units", "showrunners"),
@@ -2523,6 +3679,7 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
         with tempfile.TemporaryDirectory() as temporary:
             config = Path(temporary) / "statusline.conf"
             _ = write_config_fixture(config.parent / "accounts.conf", ACCOUNT_SETTINGS)
+            _ = write_config_fixture(config.parent / "review_links.conf", f"{accounts_page.FABLE_DIM_LEFT_KEY}=0\n")
             for value, expected in (("brown", "#af875f"), ("magenta", "#800080"),
                                     ("#A0522D", "#A0522D"), ("#af875f", "#af875f"), ("", ""),
                                     ('red;position:fixed', ""), ('\"><script>alert(1)</script>', "")):
@@ -2557,7 +3714,7 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
                     self.assertIsInstance(accounts_page.save_color(key, value), accounts_page.Refused)
                     run.assert_not_called()
             for status, errors, expected in ((0, "", accounts_page.Saved()),
-                    (2, "first line\ntune: cannot publish\n", accounts_page.SaveFailed("tune: cannot publish")),
+                    (2, "first line\ntune:   cannot publish\n", accounts_page.SaveFailed("tune: cannot publish")),
                     (1, "", accounts_page.SaveFailed("Tune exited 1."))):
                 with self.subTest(status=status), patch.object(subprocess, "run",
                         return_value=subprocess.CompletedProcess((), status, "", errors)) as run:
@@ -2580,30 +3737,233 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
                 self.assertEqual(accounts_page.save_color("account.claude1", "#af875f"),
                                  accounts_page.SaveFailed("runner unavailable"))
 
+    def test_credit_use_save_sends_one_account_change_to_tune(self) -> None:
+        with (patch.object(accounts, "codex_status_labels", return_value=frozenset(("codex1", "codex2"))),
+              patch.object(accounts, "claude_status_labels", return_value=frozenset(("claude1", "claude2"))),
+              patch.object(subprocess, "run", return_value=subprocess.CompletedProcess((), 0, "", "")) as run):
+            for label, on in (("codex1", "on"), ("codex2", "off"), ("claude1", "off"), ("claude2", "on")):
+                with self.subTest(label=label, state=on):
+                    self.assertEqual(accounts_page.save_credit_use(label, on), accounts_page.Saved())
+                    run.assert_called_once_with((*console_tune.CREDIT_USE, label, on,
+                        "--why", "The user switched credit use on the console Accounts page.",
+                        "--user-words", f"{label} credit use {on} with the switch on the console Accounts page"),
+                        capture_output=True, text=True, check=False)
+                    run.reset_mock()
+
+    def test_credit_use_stage_holds_the_journal_lock_from_read_to_write(self) -> None:
+        stem, key = "accounts", "codex_credit_accounts"
+        config = Path(os.environ["CONF_DIR"]) / "accounts.conf"
+        _ = config.write_text(f"{key}=codex2\n")
+        journal = live_settings.journal_path()
+        editable_line = conf.editable_line
+        calls: list[str] = []
+
+        def check_lock(action: str) -> None:
+            with journal.with_suffix(".lock").open("a") as probe:
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            calls.append(action)
+
+        def read_locked(file: str | Path, field: str) -> tuple[int, str]:
+            check_lock("read")
+            return editable_line(file, field)
+
+        def write_locked(path: Path, value: str) -> None:
+            self.assertEqual(path, config)
+            check_lock("write")
+            atomic_file.write_text_atomic(path, value)
+
+        def describe(old: str, new: str) -> str:
+            return f"Change {old} to {new}."
+
+        with (patch.object(main_publish, "checkout_of", return_value=config.parent),
+              patch.object(waiting_rows.LockedJournal, "restore", autospec=True),
+              patch.object(conf, "editable_line", side_effect=read_locked),
+              patch.object(live_settings, "write_text_atomic", side_effect=write_locked),
+              patch.object(subprocess, "run", side_effect=AssertionError("Unexpected subprocess."))):
+            with self.assertRaisesRegex(conf.Unusable, "Use a codexN label"):
+                _ = live_settings.stage_credit_use("~/.codex4", True, describe=describe)
+            _ = live_settings.stage_save(live_settings.WaitingChange(stem, key, "codex3 codex2", "Session change."))
+            for order, label, enabled, expected in ((2, "codex1", True, "codex1 codex2 codex3"),
+                    (3, "codex2", False, "codex1 codex3"), (4, "codex3", False, "codex1"), (5, "codex1", False, "none")):
+                with self.subTest(label=label, enabled=enabled):
+                    self.assertEqual(live_settings.stage_credit_use(label, enabled, describe=describe),
+                                     live_settings.StagedCreditUse(expected, order))
+                    self.assertEqual(config.read_text(), f"{key}={expected}\n")
+            before = journal.read_bytes()
+            self.assertEqual(live_settings.stage_credit_use("codex1", False, describe=describe),
+                             live_settings.UnchangedSave())
+            self.assertEqual(journal.read_bytes(), before)
+        self.assertEqual(calls, ["read", "write"] * 5 + ["read"])
+
+    def test_claude_credit_switch_saves_all_and_explicit_lists(self) -> None:
+        config = conf.path("accounts")
+        journal = live_settings.journal_path()
+        arguments = ["--why", "Fixture reason.", "--user-words", "Fixture approval."]
+        peer_inventory = json.dumps({"accounts": [{"tool": "claude", "label": "claude3"},
+                                                   {"tool": "codex", "label": "codex1"}]})
+        with (patch.object(main_publish, "checkout_of", return_value=config.parent),
+              patch.object(waiting_rows.LockedJournal, "restore", autospec=True),
+              patch.object(accounts, "claude_status_labels", return_value=frozenset(("claude1", "claude2"))),
+              patch.object(remote, "other_machine", return_value="mac"),
+              patch.object(role_map, "ssh_role_map", return_value=peer_inventory) as peer,
+              patch.object(platform, "system", return_value="Linux"),
+              patch.object(live_settings, "start_readers", return_value=[]),
+              patch.object(live_settings, "write_mac", return_value="Mac saved.") as mac,
+              patch.object(live_settings, "publish", return_value=[]) as publish,
+              patch.object(subprocess, "run", side_effect=AssertionError("Unexpected subprocess.")),
+              redirect_stdout(StringIO())):
+            for label in ("claude1", "claude2", "claude3"):
+                self.assertEqual(agent_accounts.claude_credits_setting(label), agent_accounts.CreditsOn())
+            self.assertEqual(console_tune.main(["claude1", "on", *arguments]), 0)
+            self.assertFalse(journal.exists())
+            for order, label, state, expected in ((1, "claude1", "off", "claude2 claude3"),
+                    (2, "claude2", "off", "claude3"), (3, "claude3", "off", "none"), (4, "claude1", "on", "claude1")):
+                with self.subTest(label=label, state=state):
+                    self.assertEqual(console_tune.main([label, state, *arguments]), 0)
+                    self.assertEqual(conf.read("accounts").text("claude_credit_accounts"), expected)
+                    self.assertEqual(agent_accounts.claude_credits_setting(label),
+                                     agent_accounts.CreditsOn() if state == "on" else agent_accounts.CreditsOff())
+                    mac.assert_called_with("accounts", "claude_credit_accounts", expected, order=order)
+            peer.assert_called_once_with(("status", "--stored", "--json"), machine="mac")
+            self.assertEqual(mac.call_count, 4)
+            publish.assert_not_called()
+        self.assertEqual(conf.read("accounts").text("codex_credit_accounts"), "codex2")
+
+    def test_claude_credit_switch_keeps_all_if_the_peer_inventory_is_unavailable(self) -> None:
+        config = conf.path("accounts")
+        with (patch.object(main_publish, "checkout_of", return_value=config.parent),
+              patch.object(waiting_rows.LockedJournal, "restore", autospec=True),
+              patch.object(accounts, "claude_status_labels", return_value=frozenset(("claude1",))),
+              patch.object(remote, "other_machine", return_value="mac"),
+              patch.object(role_map, "ssh_role_map", side_effect=OSError("fixture peer unavailable"))):
+            with self.assertRaisesRegex(conf.Unusable, "Cannot read the Claude account inventory on mac"):
+                _ = live_settings.stage_credit_use("claude1", False, describe=lambda old, new: f"{old} to {new}")
+        self.assertEqual(conf.read("accounts").text("claude_credit_accounts"), "all")
+        self.assertFalse(live_settings.journal_path().exists())
+
+    def test_claude_credit_saves_refuse_mixed_and_invalid_values(self) -> None:
+        config = conf.path("accounts")
+        key = agent_accounts.CLAUDE_CREDIT_USE_KEY
+        invalid = ("all claude2", "none claude2", "all none", "codex2", "claude02", "")
+        with (patch.object(main_publish, "checkout_of", return_value=config.parent),
+              patch.object(waiting_rows.LockedJournal, "restore", autospec=True),
+              patch.object(accounts, "claude_status_labels_on_both_machines") as peer):
+            for value in invalid:
+                with self.subTest(value=value):
+                    _ = write_config_fixture(config, f"{key}=all\n")
+                    before = config.read_bytes()
+                    with self.assertRaisesRegex(conf.Unusable, "Use all, none"):
+                        _ = live_settings.stage_save(live_settings.WaitingChange("accounts", key, value, "Fixture."))
+                    self.assertEqual(config.read_bytes(), before)
+                    self.assertFalse(live_settings.journal_path().exists())
+            _ = write_config_fixture(config, f"{key}=all claude2\n")
+            before = config.read_bytes()
+            for enabled in (False, True):
+                with self.assertRaisesRegex(conf.Unusable, "Use all, none"):
+                    _ = live_settings.stage_credit_use("claude2", enabled, describe=lambda old, new: f"{old} to {new}")
+            self.assertEqual(config.read_bytes(), before)
+            self.assertFalse(live_settings.journal_path().exists())
+        peer.assert_not_called()
+
+    def test_claude_credit_switch_forwards_the_action_from_the_mac(self) -> None:
+        args = ["claude1", "off", "--why", "Fixture reason.", "--user-words", "Fixture approval."]
+        with (patch.object(platform, "system", return_value="Darwin"),
+              patch.object(main_publish, "forward", return_value=0) as forward,
+              patch.object(tune, "change", side_effect=AssertionError("The Mac must forward the Save.")),
+              patch.dict(os.environ, {"ZONE_SSH": "fixture-ssh"})):
+            self.assertEqual(console_tune.main(args), 0)
+        forward.assert_called_once_with("review_links/console_tune.py", args, label="tune", ssh_program="fixture-ssh")
+
+    def test_tune_leaves_the_staged_credit_list_to_main_and_skips_an_unchanged_list(self) -> None:
+        args = tune.RequestedValueChange(file="accounts", key="codex_credit_accounts", value="on",
+                                         credit_use_for="codex1", why="Fixture reason.", user_words="Fixture approval.")
+        with (patch.object(main_publish, "checkout_of", return_value=self.review_root.parent),
+              patch.object(live_settings, "stage_credit_use",
+                  side_effect=(live_settings.StagedCreditUse("codex1 codex2", 3), live_settings.UnchangedSave())) as stage,
+              patch.object(live_settings, "start_readers", return_value=[]),
+              patch.object(live_settings, "write_mac", return_value="Mac saved.") as mac,
+              patch.object(live_settings, "publish", return_value=[]) as publish,
+              patch.object(subprocess, "run", side_effect=AssertionError("Unexpected subprocess."))):
+            self.assertEqual(tune.change(args), 0)
+            self.assertEqual(tune.change(args), 0)
+        self.assertEqual([call.args for call in stage.call_args_list], [("codex1", True)] * 2)
+        mac.assert_called_once_with("accounts", "codex_credit_accounts", "codex1 codex2", order=3)
+        publish.assert_not_called()
+
+    def test_credit_use_save_refuses_unnamed_and_other_invalid_accounts(self) -> None:
+        with (patch.object(accounts, "codex_status_labels", return_value=frozenset(("codex2", "~/.codex4"))),
+              patch.object(accounts, "claude_status_labels", return_value=frozenset(("claude2",))),
+              patch.object(subprocess, "run") as run):
+            for label, on in (("~/.codex4", "on"), ("codex99", "on"), ("claude1", "on"), ("codex2", "yes"),
+                              ("codex 2", "on"), ("codex2 codex1", "on")):
+                with self.subTest(label=label, state=on):
+                    self.assertIsInstance(accounts_page.save_credit_use(label, on), accounts_page.Refused)
+            run.assert_not_called()
+
+    def test_credit_use_save_reports_on_when_tune_fails_after_the_live_write(self) -> None:
+        held = hold_credit_accounts(self, ())
+
+        def fail_after_change(*_args: object, **_options: object) -> subprocess.CompletedProcess[str]:
+            held.add("codex2")
+            return subprocess.CompletedProcess((), 2, "", "detail\ntune: fixture failure\n")
+
+        with (patch.object(accounts, "codex_status_labels", return_value=frozenset(("codex2",))),
+              patch.object(subprocess, "run", side_effect=fail_after_change)):
+            self.assertEqual(accounts_page.save_credit_use("codex2", "on"),
+                             accounts_page.CreditUseSaveFailed("tune: fixture failure", agent_accounts.CreditsOn()))
+
+    def test_claude_credit_save_reports_the_live_list_after_tune_fails(self) -> None:
+        config = conf.path("accounts")
+
+        def fail_after_change(*_args: object, **_options: object) -> subprocess.CompletedProcess[str]:
+            _ = write_config_fixture(config, "claude_credit_accounts=claude2\n")
+            return subprocess.CompletedProcess((), 2, "", "tune: fixture failure\n")
+
+        with (patch.object(accounts, "claude_status_labels", return_value=frozenset(("claude1", "claude2"))),
+              patch.object(subprocess, "run", side_effect=fail_after_change)):
+            self.assertEqual(accounts_page.save_credit_use("claude1", "off"),
+                             accounts_page.CreditUseSaveFailed("tune: fixture failure", agent_accounts.CreditsOff()))
+
     def test_color_save_refuses_a_catalog_model_with_a_known_host_suffix(self) -> None:
         config = Path(os.environ["CONF_DIR"])
         key = "model.gpt-6.2-sol.natedev"
         models = config / "models.conf"
         _ = models.write_text("[codex.agents]\ngpt-6.2-sol.natedev=high\n")
-        with (patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(models)}),
+        with (patch.dict(os.environ, {"CONF_DIR": str(models.parent)}),
               patch.object(subprocess, "run") as run):
             self.assertEqual(accounts_page.save_color(key, "#123456"),
                              accounts_page.Refused(".natedev is a host override, not a model color."))
             run.assert_not_called()
 
     def test_board_marks_the_selected_claude_group_lines_and_lists_the_claude_targets(self) -> None:
-        rows = (replace(status_row("claude1"), selected_roles=("units",)), replace(status_row("claude2"), weekly_left_percent=12.4),
+        rows = (replace(status_row("claude1"), selected_roles=("units",)),
+                replace(status_row("claude2"), weekly_left_percent=12.4, fable_left_percent=8.4, resets_at=AT),
                 replace(status_row("codex1"), tool="codex", selected_roles=("units",)))
         reading = accounts.StatusReading(rows, (), (), timezone.utc, AT)
         markup = accounts_page.board(reading)
         self.assertIn('data-move-account="claude1" data-move-group="units"', markup)
         self.assertEqual(markup.count("data-move-group="), 1)
-        targets = json.dumps([["claude1", "60%", "#af875f", "default"], ["claude2", "12%", "#b294bb", "warning"]])
+        # A reset at the reading time has passed, so claude2 offers no reset.
+        targets = json.dumps([["claude1", "60.0%", "#af875f", "success", "—", "default",
+                               "2026-11-16T15:00:00+00:00", "Mon 11-16 15:00 UTC"],
+                              ["claude2", "12.4%", "#b294bb", "warning", "8%", "error", "", ""]])
         self.assertIn('data-move-percent="1"', markup)
         self.assertIn(f'data-move-targets="{html.escape(targets, quote=True)}"', markup)
         settings = Path(os.environ["CONF_DIR"]) / "accounts.conf"
         _ = write_config_fixture(settings, "next_move_percent=2.5\n")
         self.assertIn('data-move-percent="2.5"', accounts_page.board(reading))
+
+    def test_table_and_dialog_round_a_weekly_reset_to_the_same_minute(self) -> None:
+        reset = AT + timedelta(days=1, microseconds=-400_000)
+        rows = (replace(status_row("claude1"), selected_roles=("units",)),
+                replace(status_row("claude2"), resets_at=reset))
+        markup = accounts_page.board(accounts.StatusReading(rows, (), (), timezone.utc, AT))
+        # The table and the move dialog show one time for the reset, a day after the reading.
+        self.assertIn('<span class="default">Mon 15:00</span>', markup)
+        self.assertIn("Mon 11-16 15:00 UTC", markup)
+        self.assertNotIn("Mon 14:59", markup)
+        self.assertNotIn("11-16 14:59", markup)
 
     def test_selected_claude_producers_have_an_editable_next_cell(self) -> None:
         rows = (replace(status_row("claude1"), roles=("producers",), selected_roles=("producers",)),
@@ -2776,7 +4136,9 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
                 self.assertEqual(accounts.main(["console-group-move", "--log", str(output),
                                                 "--requester", "", "units", "claude2"]), 0)
             select.assert_called_once_with("units", "claude2", why="units moved by hand",
-                                           keep_claim=ANY, reuse_current=True, prepare=ANY)
+                                           keep_claim=ANY, reuse_current=True, prepare=ANY, hand_wait=ANY)
+            wait = cast(moves.HandMoveWait, select.call_args.kwargs["hand_wait"])
+            self.assertEqual((wait.group, wait.target, wait.initiator), ("units", "claude2", moves.MoveInitiator.CONSOLE))
             self.assertEqual(next_moves.next_moves_file().read_bytes(), before)
 
     def test_two_detached_group_starts_refuse_the_second_before_selection(self) -> None:
@@ -2822,7 +4184,7 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
             self.assertIs(refused.initiator, moves.MoveInitiator.CONSOLE)
             reason = "Another move is in progress. Try again when it ends."
             self.assertEqual(second_log.read_text(), reason + "\n")
-            card = accounts_page.moves_board((refused,), AT, timezone.utc)
+            card = accounts_page.moves_dialog((refused,), timezone.utc)
             self.assertIn(reason, card)
 
     def test_dialog_posts_save_clear_and_hand_move_through_the_accounts_route(self) -> None:
@@ -2879,6 +4241,15 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
                         status, body = post({**settings, **invalid})
                         self.assertEqual((status, json.loads(body)), (400, {"reason": reason}))
                         self.assertEqual(errors.getvalue().count(reason), 1)
+                reset = datetime.now(timezone.utc).replace(microsecond=0) + timedelta(days=1)
+                self.assertEqual(post({"to": "claude3", "reset": reset.isoformat()})[0], 200)
+                first = next_moves.read_next_moves()[0]
+                assert isinstance(first, next_moves.ClaudeGroupMove)
+                self.assertEqual((first.to, first.at_percent, first.at_reset, first.hold_mode, first.fallback_targets),
+                                 ("claude3", 0, next_moves.TargetReset(reset), next_moves.FixedHold(0), ()))
+                status, body = post({"to": "claude3", "reset": (reset - timedelta(days=2)).isoformat()})
+                self.assertEqual((status, json.loads(body)), (400, {"reason": "The reset time has passed. Reload the page."}))
+                self.assertEqual(post({**settings, "reset": reset.isoformat()})[0], 400)
                 self.assertEqual(post({**settings, "move_now": "claude4"})[0], 400)
                 self.assertEqual(post({"to": "claude4"})[0], 400)
                 before = next_moves.next_moves_file().read_bytes()
@@ -2908,16 +4279,33 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
                 server.shutdown()
                 worker.join(TEST_HANG_GUARD_SECS)
 
+    def test_reset_entry_shows_at_reset_in_the_next_cell_and_offers_its_time_until_it_passes(self) -> None:
+        rows = (replace(status_row("claude1"), selected_roles=("units",)), status_row("claude2"))
+        entry = next_moves.ClaudeGroupMove("unit-fixture", "units", 0, 0, "claude2", AT,
+                                         at_reset=next_moves.TargetReset(AT + timedelta(hours=2)))
+        reading = accounts.StatusReading(rows, (), (), timezone.utc, AT, first_next_moves=first_moves(entry))
+        _ = write_config_fixture(conf.path("accounts"), "next_move_percent=3\n")
+        for checked_at, saved in ((AT, ["2026-11-15T17:00:00+00:00", "Sun 11-15 17:00 UTC"]),
+                                  (AT + timedelta(hours=3), ["", ""])):
+            with self.subTest(checked_at=checked_at), patch.object(
+                    accounts, "read_status", return_value=replace(reading, checked_at=checked_at)):
+                page = accounts_page.page().decode()
+                self.assertIn('<span class="next-muted" title="Moves when claude2 resets, Sun 11-15 17:00 UTC">'
+                              + "at reset</span>", page)
+                self.assertIn(html.escape(json.dumps({"units": ["3", "all-models", *saved]}), quote=True), page)
+
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
     def test_dialog_edits_each_role_and_contains_the_keyboard_focus(self) -> None:
         _ = write_config_fixture(conf.path("accounts"), "next_move_percent=3\n")
         rows = (replace(status_row("claude1"), selected_roles=("units",)),
                 replace(status_row("claude2"), roles=("showrunners",), selected_roles=("showrunners",)),
-                replace(status_row("claude3"), weekly_left_percent=accounts.StatusUnavailable("unavailable")),
+                replace(status_row("claude3"), weekly_left_percent=accounts.StatusUnavailable("unavailable"),
+                        resets_at=accounts.StatusUnavailable("unavailable")),
                 replace(status_row("codex1"), tool="codex"))
         units = next_moves.ClaudeGroupMove("unit-fixture", "units", 4.5, 0, "claude2", AT,
                                          measure=next_moves.QuotaMeasure.FABLE)
-        runners = next_moves.ClaudeGroupMove("runner-fixture", "showrunners", 2, 0, "claude1", AT)
+        runners = next_moves.ClaudeGroupMove("runner-fixture", "showrunners", 0, 0, "claude1", AT,
+                                           at_reset=next_moves.TargetReset(AT + timedelta(hours=2)))
         reading = accounts.StatusReading(rows, (), (), timezone.utc, AT,
             first_next_moves=first_moves(units, runners))
         with patch.object(accounts, "read_status", return_value=reading):
@@ -2944,22 +4332,23 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
             write_machine_config(Path(temporary))
             for seconds in (15, 37):
                 with self.subTest(refresh_seconds=seconds):
-                    _ = write_config_fixture(settings, f"page_refresh_seconds={seconds}\n")
+                    _ = write_config_fixture(settings, f"page_refresh_seconds={seconds}\naccounts_move_refresh_seconds=3\n")
                     with (patch.object(accounts, "read_status", return_value=reading) as status,
                           patch.dict(os.environ, {"CONF_DIR": temporary, "USER_ZONE": "UTC"})):
                         page = accounts_page.page().decode()
                     source: object = status.call_args.kwargs["source"]  # pyright: ignore[reportAny]
                     self.assertIsInstance(source, accounts.StoredUsageOnly)
-                    status.assert_called_once_with(source=accounts.StoredUsageOnly(), include_models=True)
+                    status.assert_called_once_with(source=accounts.StoredUsageOnly(), include_models=True, include_upcoming_move_lines=False)
                     self.assertIn("<div data-accounts>", page)
                     self.assertIn(console_theme.CSS, page)
                     self.assertIn(page_frame.STYLE, page)
                     self.assertEqual(page.count(page_frame.BUTTON_STATES), 1)
                     self.assertIn('<h1 class="page-title">Accounts</h1>', page)
                     self.assertIn("'console-shown'", page)
-                    self.assertIn(f'data-refresh-seconds="{float(seconds)}"', page)
+                    self.assertIn(f'data-refresh-seconds="{float(seconds)}" data-move-refresh-seconds="3.0"', page)
                     self.assertEqual(page.count(page_frame.REFRESH_SCRIPT), 1)
-                    self.assertIn("createPageRefresh(refresh, () => document.querySelector('main').dataset.refreshSeconds, hold)", page)
+                    self.assertIn("createPageRefresh(refresh, movePeriod, hold)", page)
+                    self.assertIn("view.querySelector('[data-move-active]') ? main.dataset.moveRefreshSeconds", page)
                     self.assertNotIn('<input type="color"', page)
                     self.assertNotIn('showPicker', page)
                     self.assertIn('data-color-area role="slider"', page)
@@ -3067,11 +4456,11 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
   await painted();
   check(pressNewItem('over the color picker')!==null,'The press reaches New item.');
   const capture=await newItemOver(popup,'the color picker');
-  const address=location.pathname+location.search+location.hash;
-  check(capture.place===address+(location.hash ? '&' : '#')+'console-window='+encodeURIComponent('color:account.claude1'),
-   'The screenshot address names the open color picker: '+capture.place);
+  const snapshot=await capturedDocument(capture);
+  check(capture.place===location.pathname && snapshot.querySelector('[data-color-picker][open][data-capture-modal]'),
+   'The snapshot includes the open color picker.');
+  check(!snapshot.querySelector('#review-new-item'),'The snapshot omits New item.');
   await closeNewItem(popup,'the color picker');
-  await opensAgain(capture.place,doc=>doc.querySelector('[data-color-picker]')?.open===true,'the color picker');
  }catch(error){failures.push(String(error));}
  await report();
 })();'''

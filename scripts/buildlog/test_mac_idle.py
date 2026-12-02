@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from scripts.lib.process_supervisor import launch as launch_process
+
 import io
 import json
 import os
@@ -75,7 +77,7 @@ class MacIdleTests(NotificationGuardedTestCase):
             "UNIT_RUN_DIR": str(self.root / "unit"),
         }))
         _ = write_config_fixture(self.root / "mac_test.conf",
-                                 "offload=on\nalert_seconds=180\nstale_seconds=300\n")
+                                 "alert_seconds=180\nstale_seconds=300\n")
         _ = write_config_fixture(self.root / "build_targets.conf")
         self.paths.proc.mkdir()
         self.paths.mac_state.mkdir()
@@ -1001,6 +1003,24 @@ done
                     notify.assert_called_once()
                     push.assert_not_called()
 
+    def test_a_disk_excluded_step_names_disk_only_when_no_other_step_waits_for_the_mac(self) -> None:
+        self.process(125, 1, "458", ("bash", "/repo/scripts/direct/verify.sh", "test", "other"))
+        step_record.write(step_record.StepRecord(
+            "disk-call", 125, "458", Path(self.call.repo), "test", step_record.NamedPackage("other"),
+            step_record.AnyTarget(("mac", "natedev"), ("mac",)), step_record.StepState.WAITING_HOLD,
+            "1970-01-01T00:16:40Z", mac_disk_exclusions=("mac",)))
+        with mock.patch.object(mac_idle, "notify_showrunner", return_value=True):
+            mac_idle.watch_once(self.paths, 1600)
+        saved = mac_idle.read_record(self.paths.state / "alert.json")
+        self.assertEqual((saved["waiting"], saved["cause"]), (2, "free"))
+        self.assertIn("Mac disk exclusion", cast(str, saved["detail"]))
+        step_record.record_path(self.call.call_id).unlink()
+        (self.paths.state / "alert.json").unlink()
+        with mock.patch.object(mac_idle, "notify_showrunner", return_value=True):
+            mac_idle.watch_once(self.paths, 1601)
+        saved = mac_idle.read_record(self.paths.state / "alert.json")
+        self.assertEqual((saved["waiting"], saved["cause"]), (1, "disk"))
+
     def test_disk_evidence_does_not_make_natedev_only_steps_wait_for_the_mac(self) -> None:
         for kind, reason in (("lint", "step writes the tree"), ("test", "local files"),
                              ("build", "creates a Linux install"), ("final", "full gate runs on natedev")):
@@ -1551,23 +1571,24 @@ buildlog_wait_for_memory cargo nextest run
 test "$BUILDLOG_MEM_OUTCOME" = LeftQueue
 '''
         with tempfile.TemporaryFile(mode="w+") as output, tempfile.TemporaryFile(mode="w+") as errors:
-            process = subprocess.Popen(["bash", "-c", command, "memory-marker-test",
+            process = self.enterContext(launch_process(["bash", "-c", command, "memory-marker-test",
                 str(mac_idle.SCRIPTS / "lint/memory_gate.sh")], env={**memory_gate_shell_environment(),
-                "TEST_RETRY_MARKER": str(marker)}, stdout=output, stderr=errors, start_new_session=True)
+                "TEST_RETRY_MARKER": str(marker)}, stdout=output, stderr=errors))
             expired = False
             try:
                 _ = process.wait(timeout=30)
             except subprocess.TimeoutExpired:
                 expired = True
             finally:
-                try:
-                    send_process_group(process.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                try:
-                    _ = process.wait(timeout=3)
-                except subprocess.TimeoutExpired:
-                    self.fail("the marker test process did not stop within 3 seconds after SIGKILL")
+                if process.returncode is None:
+                    try:
+                        send_process_group(process.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    try:
+                        _ = process.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        self.fail("The marker test process did not stop within 3 seconds after SIGKILL.")
             _ = output.seek(0)
             _ = errors.seek(0)
             diagnostics = output.read() + errors.read()

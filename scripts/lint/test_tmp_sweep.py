@@ -24,9 +24,10 @@ from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from datetime import UTC, datetime
 from pathlib import Path
 from functools import cached_property
-from typing import TextIO, cast, override
+from typing import AnyStr, TextIO, cast, override
 from unittest import mock
 
+from scripts.lib.git_test_support import NO_DETACHED_MAINTENANCE
 from scripts.lint import tmp_sweep
 from scripts.mac_test import nextest_log
 from scripts.direct import recorder_state
@@ -59,7 +60,7 @@ def setUpModule() -> None:
 
 def clean_git_environment() -> dict[str, str]:
     environment = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
-    return environment | {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+    return environment | {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1", **NO_DETACHED_MAINTENANCE}
 
 
 def write(path: Path, text: str = "x" * 4096) -> Path:
@@ -1001,6 +1002,49 @@ class ProcessUseTests(TmpSweepCase):
         uses = tmp_sweep.process_paths(str(self.proc), str(self.tmp), require_readable_user_processes=True)
         self.assertEqual(uses, tmp_sweep.ProcessUsesKnown([], unreadable_process_pids=(17,)))
 
+    def test_a_thread_with_an_extra_permitted_capability_hides_its_process(self) -> None:
+        fake_caller_capabilities(self.proc)
+        fake_process(self.proc, 17)
+        process = self.proc / "17"
+        (process / "root").symlink_to("/")
+        fake_process_status(process, "S", threads=2)
+        fake_process(process / "task", 18)
+        task = process / "task/18"
+        (task / "root").symlink_to("/")
+        _ = (task / "comm").write_text("fixture-thread\n")
+        readlink = os.readlink
+
+        def refuse_thread(path: AnyStr) -> AnyStr:
+            if os.fsencode(task) in os.fsencode(path):
+                raise PermissionError(EACCES, "denied")
+            return readlink(path)
+
+        for capabilities, expected in (
+            (0b0001, tmp_sweep.ProcessUsesKnown([], unreadable_cwd_pids=(17,), kernel_hidden=(
+                tmp_sweep.KernelHiddenProcess(17, "fixture-thread"),))),
+            (0, tmp_sweep.ProcessUsesKnown([], unreadable_cwd_pids=(17,), unreadable_process_pids=(17,))),
+        ):
+            with self.subTest(capabilities=capabilities), mock.patch.object(os, "readlink", side_effect=refuse_thread):
+                fake_process_status(task, "S", capabilities=capabilities)
+                uses = tmp_sweep.process_paths(str(self.proc), str(self.tmp), require_readable_user_processes=True)
+                self.assertEqual(uses, expected)
+
+    def test_fake_proc_never_compares_kernel_resources(self) -> None:
+        (self.proc / "self").symlink_to(str(os.getpid()))
+        held = str(self.tmp / "held")
+        fake_process(self.proc, 17, fds=(held,))
+        process = self.proc / "17"
+        (process / "root").symlink_to("/")
+        (process / "exe").symlink_to(sys.executable)
+        fake_process_status(process, "S", threads=2)
+        fake_process(process / "task", 18, fds=(held,))
+        (process / "task/18/root").symlink_to("/")
+
+        with mock.patch.object(tmp_sweep, "_kcmp_syscall") as kcmp:
+            uses = tmp_sweep.process_paths(str(self.proc), str(self.tmp))
+        kcmp.assert_not_called()
+        self.assertEqual(uses, tmp_sweep.ProcessUsesKnown([(held, 17, tmp_sweep.HOLDS_FILE)] * 2))
+
     def test_process_scan_reports_a_cwd_link_owned_by_another_user(self) -> None:
         fake_caller_capabilities(self.proc)
         fake_process(self.proc, 17, cwd=str(self.tmp))
@@ -1256,6 +1300,111 @@ class ProcessUseTests(TmpSweepCase):
                 self.assertIsInstance(found, tmp_sweep.ProcessUsesKnown)
                 assert isinstance(found, tmp_sweep.ProcessUsesKnown)
                 self.assertEqual(found.paths, [(str(self.tmp / "open/file"), 25, how)])
+
+
+@unittest.skipUnless(sys.platform == "linux", "Thread path checks require Linux procfs")
+class LiveThreadPathTests(unittest.TestCase):
+    def start_thread(self, mode: str) -> tuple[int, int, Path]:
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        held = write(folder / "held")
+        program = """
+import ctypes
+import os
+from pathlib import Path
+import signal
+import sys
+import threading
+
+mode, target = sys.argv[1:]
+signal.alarm(30)
+ready = threading.Event()
+hold = threading.Event()
+leader = Path(f'/proc/{os.getpid()}/stat')
+
+def worker():
+    if mode == 'cwd':
+        os.unshare(os.CLONE_FS)
+        os.chdir(os.path.dirname(target))
+    elif mode == 'fd':
+        os.unshare(os.CLONE_FILES)
+        os.open(target, os.O_RDONLY)
+    elif mode == 'exited':
+        ready.set()
+        while leader.read_text().rpartition(')')[2].split()[0] != 'Z':
+            if hold.wait(0.01):
+                return
+    print(threading.get_native_id(), flush=True)
+    hold.wait()
+
+if mode in ('shared', 'exited'):
+    os.open(target, os.O_RDONLY)
+thread = threading.Thread(target=worker)
+thread.start()
+if mode == 'exited':
+    ready.wait()
+    exit_number = {'x86_64': 60, 'aarch64': 93}[os.uname().machine]
+    ctypes.CDLL(None).syscall(exit_number, 0)
+    raise AssertionError('SYS_exit returned')
+thread.join()
+"""
+        child = self.enterContext(subprocess.Popen([sys.executable, "-IS", "-c", program, mode, str(held)],
+                                                  cwd=folder.parent, stdout=subprocess.PIPE, text=True))
+
+        def stop_child() -> None:
+            child.kill()
+            _ = child.communicate(timeout=5)
+
+        self.addCleanup(stop_child)
+        assert child.stdout is not None
+        output = cast(TextIO, child.stdout)
+        self.assertTrue(select.select([output], [], [], 10)[0], "The child did not report its thread.")
+        thread = output.readline().strip()
+        self.assertTrue(thread.isdecimal(), "The child did not report a thread ID.")
+        return child.pid, int(thread), held
+
+    def test_process_scan_reads_a_thread_with_its_own_filesystem_state(self) -> None:
+        pid, _, held = self.start_thread("cwd")
+        uses = tmp_sweep.process_paths(tmp_sweep.PROC_DIR, str(held.parent))
+        assert isinstance(uses, tmp_sweep.ProcessUsesKnown)
+        self.assertIn((str(held.parent), pid, tmp_sweep.WORKS_IN), uses.paths)
+
+    def test_process_scan_reads_a_thread_with_its_own_descriptor_table(self) -> None:
+        pid, _, held = self.start_thread("fd")
+        uses = tmp_sweep.process_paths(tmp_sweep.PROC_DIR, str(held.parent))
+        assert isinstance(uses, tmp_sweep.ProcessUsesKnown)
+        self.assertIn((str(held), pid, tmp_sweep.HOLDS_FILE), uses.paths)
+
+    @unittest.skipUnless(os.uname().machine in {"x86_64", "aarch64"}, "SYS_exit number is unknown")
+    def test_process_scan_reads_a_thread_after_its_leader_exits(self) -> None:
+        pid, _, held = self.start_thread("exited")
+        self.assertEqual(tmp_sweep.linux_process_stat(Path(tmp_sweep.PROC_DIR) / str(pid)).state, "Z")
+        uses = tmp_sweep.process_paths(tmp_sweep.PROC_DIR, str(held.parent))
+        assert isinstance(uses, tmp_sweep.ProcessUsesKnown)
+        self.assertIn((str(held), pid, tmp_sweep.HOLDS_FILE), uses.paths)
+
+    def test_process_scan_skips_a_thread_that_shares_both_resources(self) -> None:
+        kcmp = tmp_sweep._kcmp_syscall()  # pyright: ignore[reportPrivateUsage]
+        if kcmp is None:
+            self.skipTest("kcmp is unavailable")
+        number, syscall = kcmp
+        self_pid = os.getpid()
+        if syscall(number, self_pid, self_pid, tmp_sweep.KCMP_FILES, 0, 0) != 0:
+            self.skipTest("kcmp cannot compare this process's descriptor table")
+
+        pid, tid, held = self.start_thread("shared")
+        leader = f"{tmp_sweep.PROC_DIR}/{pid}"
+        thread = f"{leader}/task/{tid}"
+        read_status = tmp_sweep._user_task  # pyright: ignore[reportPrivateUsage]
+        read_paths = tmp_sweep._read_process_paths  # pyright: ignore[reportPrivateUsage]
+        with (mock.patch.object(tmp_sweep, "_user_task", wraps=read_status) as status,
+              mock.patch.object(tmp_sweep, "_read_process_paths", wraps=read_paths) as paths):
+            uses = tmp_sweep.process_paths(tmp_sweep.PROC_DIR, str(held.parent))
+        assert isinstance(uses, tmp_sweep.ProcessUsesKnown)
+        self.assertEqual(uses.paths.count((str(held), pid, tmp_sweep.HOLDS_FILE)), 1)
+        for read in (status, paths):
+            paths_read = {cast(str, call.args[0]) for call in read.call_args_list}
+            self.assertIn(leader, paths_read)
+            self.assertNotIn(thread, paths_read)
 
 
 class ScratchRootTests(TmpSweepCase):
@@ -1853,6 +2002,20 @@ class RunFolderTests(TmpSweepCase):
                 self.assertIn(str(run), [entry["path"] for entry in result.deleted])
 
 
+    def test_a_run_of_a_retired_owner_is_removed(self) -> None:
+        # A run unchanged for the removal age with no live owner goes; nothing reads its owner as an error.
+        self.now = time.time() + 9 * DAY
+        for root in (self.unit, self.delegate):
+            for name, fields in (("completed", {"status": "completed", "finished_at": 1.0}), ("unfinished", {})):
+                with self.subTest(root=root.name, run=name):
+                    run = write(root / f"retired-{name}" / "board.log").parent
+                    write_text_atomic(run / unit_runs.STATE_FILE, json.dumps(
+                        {unit_runs.OWNER_FIELD: "da82452f-3640-4dec-b6c5-0c783d77e79f", **fields}))
+                    result = self.sweep()
+                    self.assertIn(str(run), [entry["path"] for entry in result.deleted])
+                    self.assertNotIn(str(run), result.kept.get(tmp_sweep.RunKeepReason.UNREADABLE_RECORD.value, []))
+
+
 class HandCleanupTests(TmpSweepCase):
     def test_stopped_plan_write_can_be_planned_again(self) -> None:
         ended = self.ended_run("ended")
@@ -2394,7 +2557,7 @@ class PaneRunTests(TmpSweepCase):
         self.assertIn(worker.current_session, observed.threads)
         self.assertEqual(observed.unreadable_records, ())
 
-    def test_missing_run_member_keeps_the_folder_and_names_the_reference(self) -> None:
+    def test_a_recent_run_of_a_retired_owner_stays_without_a_line(self) -> None:
         payload = write(self.unit / "missing-member" / "payload")
         missing = fixture_runtime_id("absent-sweep-parent")
         write_text_atomic(payload.parent / unit_runs.STATE_FILE, json.dumps({unit_runs.OWNER_FIELD: missing}))
@@ -2402,8 +2565,8 @@ class PaneRunTests(TmpSweepCase):
         with redirect_stderr(error):
             result = self.sweep()
         self.assertTrue(payload.exists())
-        self.assertIn(missing, error.getvalue())
-        self.assertIn(str(payload.parent), result.kept[tmp_sweep.RunKeepReason.UNREADABLE_RECORD.value])
+        self.assertNotIn(missing, error.getvalue())
+        self.assertNotIn(str(payload.parent), result.kept.get(tmp_sweep.RunKeepReason.UNREADABLE_RECORD.value, []))
 
     def test_malformed_staff_keeps_the_folder_and_names_the_cause(self) -> None:
         payload = write(self.unit / "bad-record" / "payload")

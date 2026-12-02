@@ -22,7 +22,10 @@ from types import CodeType, ModuleType
 # Keep typing out of interpreter startup.
 TYPE_CHECKING = False
 if TYPE_CHECKING:
+    from collections.abc import Iterator, Mapping
     from typing import Literal, Protocol, overload
+    from unittest import TestCase
+    from unittest.suite import BaseTestSuite
 
     class _CheckoutStartupAttributes(Protocol):
         def __contains__(self, key: Literal["ready"], /) -> bool: ...
@@ -37,13 +40,16 @@ if TYPE_CHECKING:
 
 STARTUP_FILES = ("scripts/lib/py", "scripts/lib/package_root.py", "scripts/lib/python_startup/sitecustomize.py")
 TEST_RUNNER_FILES = (*STARTUP_FILES, "scripts/test_times/module_run.py", "scripts/lib/descendants.py",
-                     "scripts/lib/conf_reads.py", "scripts/lib/build_folders.py", "scripts/lib/build_folder_lock.py",
+                     "scripts/lib/conf_reads.py", "scripts/lib/conf_fixture.py", "scripts/lib/build_folders.py",
+                     "scripts/lib/path_within.py", "scripts/lib/build_folder_lock.py",
+                     "scripts/lib/cargo_target_config.py", "scripts/lib/gate_state_paths.py",
                      "scripts/lib/removal_guard.py", "scripts/lib/atomic_file.py",
                      "scripts/buildlog/repository.py", "scripts/buildlog/store.py", "scripts/production/staff.py",
-                     "scripts/production/production_names.py",
+                     "scripts/production/production_names.py", "scripts/production/gate_modules.py",
                      "scripts/lib/boot_identity.py", "scripts/lib/process_start.py",
                      "scripts/lib/conf.py", "scripts/lib/git_files.py", "scripts/lib/testing_folders.py",
-                     "scripts/lib/session_folder.py", "scripts/lib/unit_runs.py",
+                     "scripts/lib/session_folder.py", "scripts/lib/showrunner_state.py", "scripts/lib/ssh_text.py",
+                     "scripts/lib/unit_runs.py",
                      "config/build_folders.conf", "config/test_times.conf")
 _DIRECT_TEST_UNIT_PREFIX = "claude-direct-test-"
 _GATE_ANCESTOR_LIMIT = 32
@@ -51,7 +57,12 @@ _GATE_ENVIRONMENT_LIMIT = 64 * 1024
 _SESSION_STARTUP = "session_python_startup"
 _SYSTEMD_SERVICE = "org.freedesktop.systemd1"
 _SYSTEMD_INFINITE_RUNTIME = (1 << 64) - 1
+_CGROUP_ROOT = "/sys/fs/cgroup"
+# Each cgroup memory file and the scope property that keeps its limit.
+_MEMORY_LIMITS = (("memory.max", "MemoryMax"), ("memory.high", "MemoryHigh"), ("memory.swap.max", "MemorySwapMax"))
 _DIRECT_TEST_LIMIT_KEY = "direct_test.time_limit_seconds"
+_DIRECT_TEST_MAX_CASES = 1
+_TEST_RUN_FOLDER_ENV = "DEVTOOLS_TEST_RUN_FOLDER"
 _WATCHDOG_READY = b"ready\n"
 GATE_PARENT_SOURCE_FD = "DEVTOOLS_GATE_PARENT_SOURCE_FD"
 DATACLASS_CODE_FILENAME = "<string>"
@@ -90,6 +101,17 @@ def startup_pythonpath(inherited: str) -> str:
     return os.pathsep.join((os.path.join(library, _SESSION_STARTUP), *other_paths))
 
 
+def startup_environment(base: Mapping[str, str] | None = None, *, inherit: bool = True) -> dict[str, str]:
+    """Return base, or os.environ, with this startup hook first in PYTHONPATH.
+
+    With inherit, the general paths of os.environ's PYTHONPATH follow the hook.
+    Without it, the hook is the only entry.
+    """
+    environment = dict(os.environ if base is None else base)
+    environment["PYTHONPATH"] = startup_pythonpath(os.environ.get("PYTHONPATH", "") if inherit else "")
+    return environment
+
+
 def _session_startup(entry: str) -> bool:
     return entry.rstrip(os.sep).endswith(os.sep + "lib" + os.sep + _SESSION_STARTUP)
 
@@ -111,10 +133,16 @@ def select_checkout(arguments: list[str]) -> str:
     if selected and state.__dict__.get("completed_selection") == (selected, _selection_inputs(sys.path)):
         return selected
     if not selected:
-        script = arguments[0] if arguments else ""
-        selected = checkout_root(os.path.dirname(os.path.abspath(script))) if script not in {"", "-", "-c", "-m"} else ""
-        selected = selected or checkout_root(os.getcwd())
-        selected = selected or os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__)))))
+        entry = os.environ.pop("VERIFY_PY_ENTRY", "")
+        script = entry or (arguments[0] if arguments else "")
+        shim_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__)))))
+        if os.environ.get("VERIFY_SCRIPT_PIN") == shim_root:
+            selected = shim_root
+        elif script not in {"", "-", "-c", "-m"}:
+            selected = checkout_root(os.path.dirname(os.path.abspath(script)))
+        if not entry:
+            selected = selected or checkout_root(os.getcwd())
+        selected = selected or shim_root
         state.__path__ = [selected]
     paths = inherited_paths(os.environ.get("PYTHONPATH", ""))
     if paths:
@@ -136,9 +164,12 @@ def select_checkout(arguments: list[str]) -> str:
     return selected
 
 
+DATACLASS_CODE_ROOT_ENV = "CLAUDE_DATACLASS_CODE_ROOT"
+
+
 def dataclass_code_root() -> str:
-    """Return this user's dataclass code cache root."""
-    return f"/var/tmp/dataclass-code-{os.getuid()}"
+    """Return this user's dataclass code cache root, or a fixture's private root."""
+    return os.environ.get(DATACLASS_CODE_ROOT_ENV) or f"/var/tmp/dataclass-code-{os.getuid()}"
 
 
 def dataclass_code_usable(root: str, uid: int) -> bool:
@@ -340,7 +371,7 @@ def _gate_command(pid: str) -> bool:
             entry = (cwd / item).resolve(strict=True)
             installed = Path(getpwuid(os.getuid()).pw_dir, ".claude").resolve()
             roots = (Path(__file__).resolve().parents[3], installed)
-            return (entry.name in {"gate.py", "merge_gate.py", "targeted_test.py", "merge_checkpoint.py"}
+            return (entry.name in {"gate.py", "merge_checkpoint.py"}
                     and any(entry.parent == root / "scripts/production" for root in roots))
     except (KeyError, OSError, ValueError):
         pass
@@ -348,7 +379,7 @@ def _gate_command(pid: str) -> bool:
 
 
 def _gate_identity() -> GateParent:
-    parent = os.environ.get("GATE_PARENT_PID") or os.environ.get("MERGE_GATE_PARENT_PID", "")
+    parent = os.environ.get("GATE_PARENT_PID", "")
     if not parent:
         return UnverifiedGateParent()
     if sys.platform != "linux":
@@ -378,7 +409,6 @@ def gate_parent(consume: bool = False) -> GateParent:
                 or (not isinstance(identity, UnverifiedGateParent) and _remember_gate(identity.pid)))
     if consume or not accepted:
         _ = os.environ.pop("GATE_PARENT_PID", None)
-        _ = os.environ.pop("MERGE_GATE_PARENT_PID", None)
         _ = os.environ.pop(GATE_PARENT_SOURCE_FD, None)
         if isinstance(identity, VerifiedGateParentWithDescriptor):
             os.close(identity.descriptor)
@@ -388,11 +418,44 @@ def gate_parent(consume: bool = False) -> GateParent:
     return identity if accepted else UnverifiedGateParent()
 
 
+def _has_multiple_gate_tests(test: TestCase | BaseTestSuite) -> bool:
+    from pathlib import Path
+    from unittest import FunctionTestCase, TestCase
+
+    if test.countTestCases() <= _DIRECT_TEST_MAX_CASES:
+        return False
+
+    def cases(selection: TestCase | BaseTestSuite | None) -> Iterator[TestCase]:
+        if isinstance(selection, TestCase):
+            yield selection
+        elif selection is not None:
+            for child in selection:
+                yield from cases(child)
+
+    repo = Path(sys.modules["_devtools_checkout"].__path__[0]).resolve()
+    selected: list[Path] = []
+    for case in cases(test):
+        owner = vars(case).get("_testFunc") if isinstance(case, FunctionTestCase) else type(case)
+        module_name = getattr(owner, "__module__", None)
+        module = sys.modules.get(module_name) if isinstance(module_name, str) else None
+        filename = getattr(module, "__file__", None)
+        if isinstance(filename, str):
+            selected.append(Path(filename).resolve())
+    if len(selected) <= _DIRECT_TEST_MAX_CASES:
+        return False
+
+    from scripts.production.gate_modules import discover_test_modules
+
+    discovered = {path.resolve() for _, path in discover_test_modules(repo)}
+    return sum(path in discovered for path in selected) > _DIRECT_TEST_MAX_CASES
+
+
 def _unittest_boundary(module: ModuleType) -> None:
-    """Start the limit when the process first loads or runs tests."""
+    """Start the limit at load and check the selection before tests run."""
     from _thread import allocate_lock
     from functools import wraps
-    from unittest import TestCase, TestLoader, TestProgram, TestSuite, TextTestRunner
+    from typing import cast
+    from unittest import TestCase, TestLoader, TestProgram, TestSuite, TextTestResult, TextTestRunner
     from unittest.suite import BaseTestSuite
 
     if module.__dict__.get("_devtools_test_boundary"):
@@ -400,28 +463,81 @@ def _unittest_boundary(module: ModuleType) -> None:
     module.__dict__["_devtools_test_boundary"] = True
     lock = allocate_lock()
     started = False
+    enforce_case_count = False
+    direct_folder: str | None = None
+
+    def reset_after_fork() -> None:
+        nonlocal lock, started, enforce_case_count, direct_folder
+        lock = allocate_lock()
+        started = False
+        enforce_case_count = False
+        direct_folder = None
+
+    if hasattr(os, "register_at_fork"):
+        os.register_at_fork(after_in_child=reset_after_fork)
 
     def begin() -> None:
-        nonlocal started
+        nonlocal started, enforce_case_count, direct_folder
         if not started:
             with lock:
                 if not started:
-                    _begin_direct_test()
+                    _prepare_test_process()
+                    has_runtime_limit = within_test_limit()
+                    enforce_case_count = not has_runtime_limit and not _has_inherited_test_folder()
+                    if not has_runtime_limit:
+                        direct_folder = _begin_direct_test()
                     started = True
+
+    def check(test: TestCase | BaseTestSuite) -> None:
+        nonlocal direct_folder
+        begin()
+        if enforce_case_count and _has_multiple_gate_tests(test):
+            print("more than one test: run it with copies.py --affected or --module",
+                  file=sys.stderr, flush=True)
+            raise SystemExit(1)
+        folder = direct_folder
+        if folder is not None:
+            os.environ[_TEST_RUN_FOLDER_ENV] = folder
+            direct_folder = None
+
+    def wrap_load(method: Callable[..., object]) -> None:
+        @wraps(method)
+        def load(*args: object, **kwargs: object) -> object:
+            begin()
+            return method(*args, **kwargs)
+
+        setattr(TestLoader, method.__name__, load)
+
+    for method in (TestLoader.discover, TestLoader.loadTestsFromModule, TestLoader.loadTestsFromName,
+                   TestLoader.loadTestsFromNames, TestLoader.loadTestsFromTestCase):
+        wrap_load(method)
+
+    run_program = TestProgram.runTests
+    run_text = TextTestRunner.run
+
+    @wraps(run_program)
+    def run_tests(program: TestProgram, /) -> None:
+        attributes: dict[str, object] = vars(program)
+        check(cast(TestCase | BaseTestSuite, attributes["test"]))
+        run_program(program)
+
+    @wraps(run_text)
+    def run_text_tests(runner: TextTestRunner, /, test: TestCase | TestSuite) -> TextTestResult:
+        check(test)
+        return run_text(runner, test)
+
+    setattr(TestProgram, "runTests", run_tests)
+    setattr(TextTestRunner, "run", run_text_tests)
 
     def wrap(owner: type[object], method: Callable[..., object]) -> None:
         @wraps(method)
-        def run(*args: object, **kwargs: object) -> object:
-            begin()
-            return method(*args, **kwargs)
+        def run(test: TestCase | BaseTestSuite, /, *args: object, **kwargs: object) -> object:
+            check(test)
+            return method(test, *args, **kwargs)
 
         setattr(owner, method.__name__, run)
 
     for owner, methods in (
-        (TestLoader, (TestLoader.discover, TestLoader.loadTestsFromModule, TestLoader.loadTestsFromName,
-                      TestLoader.loadTestsFromNames, TestLoader.loadTestsFromTestCase)),
-        (TestProgram, (TestProgram.runTests,)),
-        (TextTestRunner, (TextTestRunner.run,)),
         (BaseTestSuite, (BaseTestSuite.run, BaseTestSuite.debug)),
         (TestSuite, (TestSuite.run, TestSuite.debug)),
         (TestCase, (TestCase.run, TestCase.debug)),
@@ -471,7 +587,7 @@ def _verified_gate() -> bool:
         readable, _, _ = select.select([running_gate], [], [], 0)
         if readable:
             return False
-        if "GATE_PARENT_PID" in os.environ or "MERGE_GATE_PARENT_PID" in os.environ:
+        if "GATE_PARENT_PID" in os.environ:
             _ = gate_parent()
         return True
     return not isinstance(gate_parent(), UnverifiedGateParent)
@@ -507,7 +623,7 @@ def _descends_from_gate_module() -> bool:
                     contents = source.read(_GATE_ENVIRONMENT_LIMIT)
                 environment = dict(item.split(b"=", 1) for item in contents.split(b"\0")[:-1] if b"=" in item)
                 parent_text = str(parent)
-                expected = environment.get(b"GATE_PARENT_PID") or environment.get(b"MERGE_GATE_PARENT_PID", b"")
+                expected = environment.get(b"GATE_PARENT_PID", b"")
                 if expected == parent_text.encode():
                     raw = environment.get(os.fsencode(GATE_PARENT_SOURCE_FD), b"")
                     if _launching_gate(parent_text, _gate_source_descriptor(os.fsdecode(raw))):
@@ -518,12 +634,7 @@ def _descends_from_gate_module() -> bool:
     return False
 
 
-def within_test_limit() -> bool:
-    """Identify a gate module or an existing direct test scope."""
-    if _verified_gate():
-        return True
-    if sys.platform != "linux":
-        return False
+def _has_linux_test_scope() -> bool:
     if _descends_from_gate_module():
         return True
     try:
@@ -533,11 +644,45 @@ def within_test_limit() -> bool:
         return False
 
 
-def _begin_direct_test() -> None:
+def _has_inherited_test_folder() -> bool:
+    """Check the lease of the test folder that the caller gave this process."""
+    folder = os.environ.get(_TEST_RUN_FOLDER_ENV)
+    if not folder:
+        return False
+
+    from pathlib import Path
+
+    path = Path(folder)
+    if not path.is_absolute() or path.parent.name != "test-runs":
+        return False
+    try:
+        from scripts.lib import build_folder_lock
+
+        return path.is_dir() and build_folder_lock.probe(
+            path, path.parent, lambda: build_folder_lock.ProbeTiming(0.0, 0.0)) == "held"
+    except (ImportError, OSError, ValueError):
+        return False
+
+
+def within_test_limit() -> bool:
+    """Identify a gate or a direct test scope that enforces a deadline."""
+    return _verified_gate() or (sys.platform == "linux" and _has_linux_test_scope())
+
+
+def _prepare_test_process() -> None:
+    # Clear the inherited registry pin so tests can select their own configuration.
+    _ = os.environ.pop("MODELS_CONFIG_FILE", None)
     sys.dont_write_bytecode = True
     os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
-    if within_test_limit():
-        return
+
+
+def _begin_direct_test() -> str | None:
+    """Start the limit of a direct test run; return the test folder that children get after the selection check."""
+    # The session hook of another checkout selects that checkout in a test child whose folder
+    # is outside every checkout. Children keep this checkout's hook, and so import this checkout.
+    inherited = os.environ.get("PYTHONPATH")
+    if inherited:
+        os.environ["PYTHONPATH"] = startup_pythonpath(inherited)
     from contextlib import AbstractContextManager, nullcontext
     from pathlib import Path
     from typing import cast
@@ -547,7 +692,10 @@ def _begin_direct_test() -> None:
     checkout = Path(sys.modules["_devtools_checkout"].__path__[0])
     has_test_folder = (checkout / "scripts/lib/testing_folders.py").is_file()
     if not (linux or has_test_folder):
-        return
+        return None
+    # A test fixture can hold only the startup files, with no configuration reader.
+    if not (checkout / "scripts/lib/conf.py").is_file():
+        return None
 
     from scripts.lib import conf
 
@@ -575,9 +723,12 @@ def _begin_direct_test() -> None:
                 from scripts.lib.testing_folders import start_test_run
 
                 start_test_run()
+                # Pass the folder to children after the selection passes the limit.
+                return os.environ.pop(_TEST_RUN_FOLDER_ENV, None)
     except (OSError, conf.Unusable, ValueError) as error:
         print(f"direct test: {error}", file=sys.stderr, flush=True)
         raise SystemExit(1) from None
+    return None
 
 
 def _cgroup(pid: int) -> str:
@@ -636,7 +787,7 @@ def _start_direct_test_watchdog(seconds: int) -> None:
     """Bound a direct test with a watchdog process when no user systemd manager runs.
 
     The test starts only after the watchdog reports that it is ready.
-    Known limit: the watchdog stops only this process. Its children outlive the deadline.
+    The watchdog stops only this process.
     """
     descriptor = os.pidfd_open(os.getpid())
     ready_read, ready_write = os.pipe()
@@ -752,6 +903,27 @@ def _settle_direct_test_scope(unit: str) -> bool:
     return "Result=timeout" in state
 
 
+def _caller_memory_limits(cgroup: str) -> list[tuple[str, str, str]]:
+    """Return the lowest memory limits of the cgroups between the test and its nearest slice.
+
+    The test scope leaves those cgroups, so it takes their limits. The slice and its parents stay above the scope.
+    """
+    parts = [part for part in cgroup.split("/") if part]
+    below = next((index + 1 for index in range(len(parts) - 1, -1, -1) if parts[index].endswith(".slice")), 0)
+    lowest: dict[str, int] = {}
+    for depth in range(below + 1, len(parts) + 1):
+        folder = os.path.join(_CGROUP_ROOT, *parts[:depth])
+        for name, _ in _MEMORY_LIMITS:
+            try:
+                with open(os.path.join(folder, name), encoding="utf-8") as limit:
+                    value = limit.read().strip()
+            except FileNotFoundError:
+                continue
+            if value != "max":
+                lowest[name] = min(int(value), lowest.get(name, int(value)))
+    return [(prop, "t", str(lowest[name])) for name, prop in _MEMORY_LIMITS if name in lowest]
+
+
 def _observe_direct_test(pid: int, seconds: int) -> None:
     """Set the scope limit and report an expired limit after the test exits."""
     import select
@@ -770,6 +942,7 @@ def _observe_direct_test(pid: int, seconds: int) -> None:
             ("Slice", "s", slice_name),
             ("RuntimeMaxUSec", "t", str(seconds * 1_000_000)),
             ("KillSignal", "i", str(signal.SIGKILL.value)),
+            *_caller_memory_limits(cgroup),
         ), (descriptor,))
         _ = subprocess.run(["systemctl", "--user", "start", "--", unit], check=True)
         print(unit, flush=True)

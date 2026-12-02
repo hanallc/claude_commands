@@ -3,20 +3,21 @@
 from __future__ import annotations
 
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
 from datetime import datetime, timedelta, timezone
 import json
 import os
 import re
 import shlex
 import shutil
+import signal
 import socket
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
-from contextlib import ExitStack, redirect_stderr, redirect_stdout
+from contextlib import ExitStack, closing, contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import fields, replace
 import io
 from pathlib import Path
@@ -25,12 +26,14 @@ from unittest import mock
 from scripts.build_queue import execution_identity
 from scripts.build_targets import build_targets
 from scripts.direct import verify_mac_offload_test_support
+from scripts.lib.git_test_support import NO_DETACHED_MAINTENANCE
 from scripts.lint import prebuild
-from scripts.lint.memory_test_support import (UNREACHABLE_WAIT_FIXTURE, UNREACHABLE_WAIT_FIXTURE_SECONDS, config_environment,
+from scripts.lint.memory_test_support import (UNREACHABLE_WAIT_FIXTURE, UNREACHABLE_WAIT_FIXTURE_SECONDS,
                                               write_config_fixture,
                                               write_config_fault, commit_config_fixture)
 
-from scripts.mac_test import eligibility, fix_return, floor_claims, nextest_log, offload, claim_state
+from scripts.mac_test import (claim_state, eligibility, fix_return, floor_claims, mac_queue_run, mac_queue_worker,
+                               mac_test, nextest_log, offload)
 from scripts.build_queue import admission_client, admission_protocol as wire, placement, queue_snapshot
 from scripts.build_queue.admission_test_support import AdmissionFixture, caller_admission
 from scripts.build_hold.owning_session import NoOwningSession
@@ -47,13 +50,19 @@ else:
     from scripts.buildlog import health as buildlog_health
     from scripts.buildlog import record as buildlog_record
     from scripts.buildlog import store as buildlog_store
-from scripts.lib import conf, conf_reads, session_folder
+from scripts.lib import build_folders, conf, conf_reads, free_space, process_group, session_folder
+from scripts.lib.atomic_file import write_text_atomic
+from scripts.lib.build_copies_test_support import FixedRegistrationKillPoint, fixed_registration_snapshot, kill_fixed_registration
+from scripts.lib.checkout_test_support import copy_runtime, write_stdlib_tool
 from scripts.production.cli_fixture import invoke_cli
+from scripts.production import staff
+from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, isolated_staff_file
 from scripts.copies import copies
 from scripts.copies.copies_test_support import copies_environment
 from scripts.mac_test.offload_test_commands import install_nextest_log_writer
 from scripts.mac_test.offload_test_support import (
-    CLAIM_STUB, OffloadCommandFixture, FILTER, FIXTURE_MIRROR_ROOT, HANA, HANA_COMMAND_PATTERN, split_mac_run_command,
+    CLAIM_STUB, CommandEvent, OffloadCommandFixture, FILTER, FIXED_FOLDER_HOLDER, FIXTURE_MIRROR_ROOT,
+    HANA, HANA_COMMAND_PATTERN, hold_fixture_offload_folder, split_mac_run_command, write_mac_target_registry,
 )
 from scripts.mac_test.test_floor_sweep import install_floor_sweep_stub
 from scripts.lib.py_floor_test_support import seed_interpreter_cache
@@ -72,9 +81,9 @@ class GeneratedSourceTests(unittest.TestCase):
                 (other_worker / "proof").mkdir(parents=True)
                 sentinel = other_worker / "proof/source.txt"
                 _ = sentinel.write_text("another worker's source\n")
-                index = sessions / ".id"
-                index.mkdir()
-                (index / "offload-fixture").symlink_to(other_worker.name)
+                session_folder.write_record(other_worker, {"owner": "offload-fixture", "session_id": "offload-fixture"})
+                with session_folder.root_lock(sessions):
+                    session_folder.link(sessions, "offload-fixture", other_worker)
                 before = sorted(path.relative_to(sessions) for path in sessions.rglob("*"))
                 with mock.patch.dict(os.environ, {
                     "SESSION_TEMP_ROOT": str(sessions if live_session else sessions / "absent"),
@@ -281,7 +290,43 @@ for = ["fixture"]
         self.check_scope_start(symlink=False)
 
 
+@contextmanager
+def fixture_ssh_process(stdout: bytes, stderr: bytes, status: int) -> Generator[mock.Mock]:
+    with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as errors:
+        _ = output.write(stdout)
+        _ = errors.write(stderr)
+        _ = output.seek(0)
+        _ = errors.seek(0)
+        yield mock.Mock(stdout=output, stderr=errors, wait=mock.Mock(return_value=status),
+                        poll=mock.Mock(return_value=status))
+
+
 class RunnerCompletionTests(unittest.TestCase):
+    def test_capture_stops_the_child_on_an_exception_before_registration(self) -> None:
+        command = [sys.executable, "-c", "import signal; signal.pause()"]
+        for group, registration in ((False, "RunningProcess"), (True, "RunningProcessGroup")):
+            with (self.subTest(group=group), START_SUBPROCESS(command, start_new_session=group) as child,
+                  ExitStack() as launch):
+                controller = offload.ProcessController()
+                if group:
+                    _ = launch.enter_context(controller.own_captures())
+                try:
+                    with (mock.patch.object(subprocess, "Popen", return_value=child),
+                          mock.patch.object(offload, registration, side_effect=KeyboardInterrupt) as register,
+                          mock.patch.object(process_group, "send_process_group",
+                                            wraps=process_group.send_process_group) as kill_group):
+                        with self.assertRaises(KeyboardInterrupt):
+                            _ = controller.capture(command)
+                        register.assert_called_once_with(child)
+                        self.assertEqual(child.returncode, -signal.SIGKILL)
+                        if group:
+                            kill_group.assert_called_once_with(child.pid, signal.SIGKILL)
+                        else:
+                            kill_group.assert_not_called()
+                        self.assertIs(controller.active, offload.IDLE_PROCESS)
+                finally:
+                    child.kill()
+
     def test_missing_stdout_preserves_the_published_result(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -336,6 +381,24 @@ class RunnerCompletionTests(unittest.TestCase):
         self.assertEqual(result.returncode, 7, result.stderr)
         self.assertEqual(result.stderr, "")
 
+    def test_trim_line_after_the_leftover_time_is_kept_until_the_trim_deadline(self) -> None:
+        script = ("echo mac_exit=0; sleep 0.5; "
+                  "echo 'mac_trim=status=0 elapsed_seconds=1 over_budget=no size_kib=1 budget_gib=1 detail='; "
+                  "echo mac_cleanup=kept")
+        with redirect_stdout(io.StringIO()) as streamed:
+            kept = offload.ProcessController().stream_mac_run(["/bin/sh", "-c", script],
+                                                              offload.CleanupAfterVerdict(30))
+        self.assertIsInstance(kept, offload.ReportedMacStatus)
+        if isinstance(kept, offload.ReportedMacStatus):
+            self.assertEqual(kept.cleanup, offload.CleanupKept())
+        self.assertIn("mac_trim=status=0", streamed.getvalue())
+        with redirect_stdout(io.StringIO()) as streamed:
+            cut = offload.ProcessController().stream_mac_run(["/bin/sh", "-c", script], offload.CleanupAfterVerdict(0.1))
+        self.assertIsInstance(cut, offload.ReportedMacStatus)
+        if isinstance(cut, offload.ReportedMacStatus):
+            self.assertEqual(cut.cleanup, offload.CleanupStreamTimedOut(0.1))
+        self.assertNotIn("mac_trim=", streamed.getvalue())
+
     def test_missing_completion_reports_the_runner_exit_without_claiming_link_loss(self) -> None:
         output = io.StringIO()
         with redirect_stdout(output):
@@ -357,21 +420,152 @@ class RunnerCompletionTests(unittest.TestCase):
         self.assertNotIn("running on natedev instead", output.getvalue())
 
         wire = "admission-wait-ended café\r\n"
-        for stream in (io.StringIO(wire), io.BytesIO(wire.encode("utf-8"))):
-            with self.subTest(stream=type(stream).__name__):
-                controller = offload.ProcessController()
-                process = mock.Mock(stdout=stream, wait=mock.Mock(return_value=143))
-                with mock.patch.object(subprocess, "Popen", return_value=process), \
-                     redirect_stdout(io.StringIO()) as streamed:
-                    answer = controller.stream_mac_run(["ssh", "fixture", "run"])
-                self.assertEqual(answer, offload.MissingMacStatus(
-                    "runner exited with status 143 without a final status"))
-                self.assertEqual(streamed.getvalue(), wire.replace("\r\n", "\n"))
-                self.assertEqual(controller.attempt_evidence.traffic.transfers, [{
-                    "operation": "ssh_run", "sent_bytes": 3,
-                    "received_bytes": len(wire.encode("utf-8")), "complete": True,
-                }])
+        controller = offload.ProcessController()
+        with (fixture_ssh_process(wire.encode(), b"", 143) as process,
+              mock.patch.object(subprocess, "Popen", return_value=process),
+              redirect_stdout(io.StringIO()) as streamed):
+            answer = controller.stream_mac_run(["ssh", "fixture", "run"])
+        self.assertEqual(answer, offload.MissingMacStatus(
+            "runner exited with status 143 without a final status"))
+        self.assertEqual(streamed.getvalue(), wire.replace("\r\n", "\n"))
+        self.assertEqual(controller.attempt_evidence.traffic.transfers, [{
+            "operation": "ssh_run", "sent_bytes": 3,
+            "received_bytes": len(wire.encode("utf-8")), "complete": True,
+        }])
 
+
+    def test_mac_keepalive_reports_the_first_missed_answer(self) -> None:
+        diagnostic = b"Timeout, server fixture-mac not responding.\n"
+        with (fixture_ssh_process(b"", diagnostic, 255) as process,
+              mock.patch.object(subprocess, "Popen", return_value=process),
+              mock.patch.object(time, "time", return_value=1600.0),
+              mock.patch.object(time, "monotonic", return_value=650.0), redirect_stdout(io.StringIO())):
+            status = offload.ProcessController().stream_mac_run(["ssh", "fixture-mac", "run"])
+        self.assertEqual(status, offload.MacSshDisconnected(1600.0, 650.0, True))
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            configured = target_config.SshTarget("mac", "macos", root / "target.conf")
+            config = eligibility.OffloadConfig(True, eligibility.SshConnectionSettings("fixture-mac", 1, 1, 600),
+                                               1, 1, 1, "1", {})
+            result_file = offload.ResultFile(root / "result")
+            request = offload.OffloadRequest(root, "hana", "call", result_file, (),
+                                             owner="verify", holder_session="fixture")
+            controller = offload.ProcessController()
+            hold_fixture_offload_folder(self, root / "build/hana/mac")
+            with (
+                mock.patch.dict(os.environ, copies_environment(root)),
+                mock.patch.object(eligibility, "configured_ssh_target", return_value=configured),
+                mock.patch.object(offload, "probe_mac", return_value=offload.ProbeSnapshot(100, "fixture-mac")),
+                mock.patch.object(offload, "ensure_mac_disk_floor"),
+                mock.patch.object(offload, "copy_tree_with_key",
+                                  return_value=offload.CopiedTree(offload.KnownTreeKey("tree"))),
+                mock.patch.object(offload, "remote_test_command", return_value="fixture step"),
+                mock.patch.object(controller, "stream_mac_run", return_value=status),
+                mock.patch.object(offload, "save_lost_native_fence", return_value=True) as save,
+                mock.patch.object(time, "monotonic", return_value=650.0),
+                mock.patch.object(time, "sleep") as pause,
+                mock.patch.object(offload, "settle_pending_start") as settle,
+                mock.patch.object(subprocess, "run", side_effect=AssertionError("Unexpected external command")),
+                mock.patch.object(subprocess, "Popen", side_effect=AssertionError("Unexpected external command")),
+                redirect_stdout(io.StringIO()),
+            ):
+                result = offload.claimed_run(controller, config, request, eligibility.KnownRepository("hana"), 50.0)
+                self.assertEqual(offload.publish_offload_result(controller, request, result), 75)
+            self.assertEqual(result, offload.MacRunOutage(600.0, outage_since=1000.0))
+            self.assertIn("outage=MAC_STATUS_MISSING\noutage_since=1000.0\n", result_file.path.read_text())
+            save.assert_called_once_with(controller, request.target)
+            pause.assert_not_called()
+            settle.assert_not_called()
+
+    def test_mac_verdict_beats_ssh_disconnect(self) -> None:
+        with (fixture_ssh_process(b"mac_exit=42\n", b"Timeout, server fixture-mac not responding.\n", 255) as process,
+              mock.patch.object(subprocess, "Popen", return_value=process), redirect_stdout(io.StringIO())):
+            result = offload.ProcessController().stream_mac_run(["ssh", "fixture-mac", "run"])
+        self.assertEqual(result, offload.ReportedMacStatus(42))
+
+    def test_bad_verdict_and_local_ssh_errors_do_not_report_an_outage(self) -> None:
+        diagnostic = b"Timeout, server fixture-mac not responding.\n"
+        for stdout, stderr in ((b"mac_exit=invalid\n", diagnostic), (b"mac_exit=256\n", diagnostic),
+                               (b"", b"ssh: Bad configuration option\n"),
+                               (b"", b"user@fixture-mac: Permission denied (publickey).\n")):
+            with (self.subTest(stdout=stdout, stderr=stderr), fixture_ssh_process(stdout, stderr, 255) as process,
+                  mock.patch.object(subprocess, "Popen", return_value=process), redirect_stdout(io.StringIO())):
+                result = offload.ProcessController().stream_mac_run(["ssh", "fixture-mac", "run"])
+                self.assertIsInstance(result, offload.MissingMacStatus)
+        with mock.patch.object(subprocess, "Popen", side_effect=FileNotFoundError):
+            result = offload.ProcessController().stream_mac_run(["ssh", "fixture-mac", "run"])
+        self.assertEqual(result, offload.MISSING_MAC_STATUS)
+
+    def test_native_verdict_precedes_malformed_payload_and_ssh_errors(self) -> None:
+        controller = offload.ProcessController()
+        controller.native_verdict = offload.NativeMacVerdictChannel(Path("fixture-fence"), "fixture-attempt")
+        prefix = controller.native_verdict.prefix.encode()
+        bad_config = b"/fixture/ssh_config: line 2: Bad configuration option: bad\n"
+        transport = b"client_loop: send disconnect: Broken pipe\n"
+        for output, errors, expected in (
+            (prefix + b"mac_ex", transport, offload.MalformedMacVerdict()),
+            (prefix.rstrip(), transport, offload.MalformedMacVerdict()),
+            (prefix.rstrip() + b"\tmac_exit=0\n", transport, offload.MalformedMacVerdict()),
+            (prefix + b"mac_exit=4", transport, offload.MalformedMacVerdict()),
+            (prefix + b"mac_ex", transport + bad_config, offload.MalformedMacVerdict()),
+            (prefix + b"mac_exit=42\n" + prefix + b"mac_ex", transport + bad_config, offload.ReportedMacStatus(42)),
+            (b"", transport + bad_config, offload.MacSshLocalError(bad_config.decode().strip())),
+        ):
+            with (self.subTest(output=output, errors=errors),
+                  fixture_ssh_process(output, errors, 255) as process,
+                  mock.patch.object(subprocess, "Popen", return_value=process), redirect_stdout(io.StringIO())):
+                self.assertEqual(controller.stream_mac_run(["ssh", "fixture", "run"]), expected)
+
+    def test_later_invalid_legacy_status_resets_the_result(self) -> None:
+        for output, expected in (
+            (b"mac_exit=0\nmac_exit=256\n", offload.MissingMacStatus("runner exited with status 0 without a final status")),
+            (b"mac_exit=0\nmac_exit=bad\n", offload.MissingMacStatus("runner exited with status 0 without a final status")),
+            (b"mac_exit=256\nmac_exit=4", offload.ReportedMacStatus(4)),
+        ):
+            with (self.subTest(output=output), fixture_ssh_process(output, b"", 0) as process,
+                  mock.patch.object(subprocess, "Popen", return_value=process), redirect_stdout(io.StringIO())):
+                self.assertEqual(offload.ProcessController().stream_mac_run(["ssh", "fixture", "run"]), expected)
+
+    def test_ssh_config_errors_and_runner_output_do_not_prove_transport_loss(self) -> None:
+        errors = b"/fixture/ssh_config: line 2: Bad configuration option: bad\n"
+        for stdout, stderr, expected in (
+            (b"", errors, offload.MissingMacStatus("runner exited with status 255 without a final status")),
+            (b"mac_exit=42\n", errors, offload.ReportedMacStatus(42)),
+            (b"Timeout, server fixture-mac not responding.\n", b"",
+             offload.MissingMacStatus("runner exited with status 255 without a final status")),
+            (b"", b"", offload.MissingMacStatus("runner exited with status 255 without a final status")),
+        ):
+            with (self.subTest(stdout=stdout, stderr=stderr), fixture_ssh_process(stdout, stderr, 255) as process,
+                  mock.patch.object(subprocess, "Popen", return_value=process), redirect_stdout(io.StringIO())):
+                self.assertEqual(offload.ProcessController().stream_mac_run(["ssh", "fixture-mac", "run"]), expected)
+
+    def test_native_runner_log_does_not_supply_an_attempt_verdict(self) -> None:
+        controller = offload.ProcessController()
+        controller.native_verdict = offload.NativeMacVerdictChannel(Path("fixture-fence"), "fixture-attempt")
+        prefix = controller.native_verdict.prefix.encode()
+        transport = b"client_loop: send disconnect: Broken pipe\n"
+        for output in (b"mac_exit=0\n", b"dispatch_mac_verdict=another-attempt mac_exit=0\n"):
+            with (self.subTest(output=output), fixture_ssh_process(output, transport, 255) as process,
+                  mock.patch.object(subprocess, "Popen", return_value=process), redirect_stdout(io.StringIO()) as log):
+                answer = controller.stream_mac_run(["ssh", "fixture", "run"])
+            self.assertIsInstance(answer, offload.MacSshDisconnected)
+            self.assertIn(output.decode(), log.getvalue())
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            channel = controller.native_verdict
+            reporter = subprocess.run([
+                sys.executable, "-B", "-c", offload.MAC_VERDICT_REPORTER, str(channel.fence), channel.key,
+                "nextest", "4096", "1024", sys.executable, "-c", "print('mac_exit=0'); raise SystemExit(42)",
+            ], env={**os.environ, "HOME": str(root)}, capture_output=True, check=True, timeout=TEST_HANG_GUARD_SECS)
+            self.assertIn(b"mac_exit=0\n", reporter.stdout)
+            self.assertTrue(reporter.stdout.endswith(prefix + b"mac_exit=42\nmac_exit=42\n"))
+            self.assertEqual((root / "fixture-fence.verdict").read_bytes(), prefix + b"mac_exit=42\n")
+        with (fixture_ssh_process(reporter.stdout, transport, 255) as process,
+              mock.patch.object(subprocess, "Popen", return_value=process), redirect_stdout(io.StringIO()) as log):
+            self.assertEqual(controller.stream_mac_run(["ssh", "fixture", "run"]), offload.ReportedMacStatus(42))
+        self.assertNotIn("mac_exit=42", log.getvalue())
 
     def test_capture_timeout_closes_the_pipes_before_reaping(self) -> None:
         arguments = ["ssh", "fixture", "true"]
@@ -415,13 +609,14 @@ subprocess.run([sys.executable, "-I", "-S", "-c", sys.argv[2], str(fd)], pass_fd
         with reader, sender:
             reader.settimeout(TEST_HANG_GUARD_SECS)
 
-            def start(arguments: Sequence[str], *, stdout: int, stderr: int,
-                      start_new_session: bool = False) -> subprocess.Popen[bytes]:
+            def start(arguments: Sequence[str], *, stdin: int | None = None, stdout: int, stderr: int,
+                      start_new_session: bool = False, env: Mapping[str, str] | None = None
+                      ) -> subprocess.Popen[bytes]:
                 self.assertEqual(arguments[2], "release")
                 descriptor = sender.fileno()
                 process = START_SUBPROCESS([sys.executable, "-I", "-S", "-c", helper, str(descriptor), ssh],
-                                            stdout=stdout, stderr=stderr, pass_fds=(descriptor,),
-                                            start_new_session=start_new_session)
+                                            stdin=stdin, stdout=stdout, stderr=stderr, pass_fds=(descriptor,),
+                                            start_new_session=start_new_session, env=env)
                 sender.close()
                 try:
                     self.assertEqual(reader.recv(1), b"+")
@@ -444,9 +639,9 @@ subprocess.run([sys.executable, "-I", "-S", "-c", sys.argv[2], str(fd)], pass_fd
 
     def test_split_utf8_tail_preserves_status_and_counts_raw_bytes(self) -> None:
         wire = b"mac_test: tail fragment: \xa9\nmac_exit=42\nmac_cleanup=kept\n"
-        process = mock.Mock(stdout=io.BytesIO(wire), wait=mock.Mock(return_value=0))
         controller = offload.ProcessController()
-        with mock.patch.object(subprocess, "Popen", return_value=process), redirect_stdout(io.StringIO()) as output:
+        with (fixture_ssh_process(wire, b"", 0) as process,
+              mock.patch.object(subprocess, "Popen", return_value=process), redirect_stdout(io.StringIO()) as output):
             result = controller.stream_mac_run(["ssh", "fixture", "run"])
         self.assertEqual(result, offload.ReportedMacStatus(42, offload.CleanupKept()))
         self.assertEqual(output.getvalue(), "mac_test: tail fragment: \ufffd\n")
@@ -458,11 +653,10 @@ subprocess.run([sys.executable, "-I", "-S", "-c", sys.argv[2], str(fd)], pass_fd
 
 class CompletedRunSyncTests(unittest.TestCase):
     def test_finished_runs_exchange_after_release_and_preserve_results(self) -> None:
-        for target in ("linux", "mac"):
-            for status in (0, 42):
-                for fails in (False, True):
-                    with self.subTest(target=target, status=status, fails=fails), tempfile.TemporaryDirectory() as directory:
-                        self.check_finished_run(Path(directory), target, status, fails)
+        for status in (0, 42):
+            for fails in (False, True):
+                with self.subTest(status=status, fails=fails), tempfile.TemporaryDirectory() as directory:
+                    self.check_finished_run(Path(directory), "mac", status, fails)
 
     def check_finished_run(self, root: Path, target: str, status: int, fails: bool) -> None:
         configured = target_config.SshTarget(target, "linux" if target == "linux" else "macos", root / "target.conf")
@@ -505,7 +699,15 @@ class CompletedRunSyncTests(unittest.TestCase):
             mock.patch.object(subprocess, "Popen", side_effect=AssertionError("No child process expected")),
             redirect_stdout(output),
         ):
-            result = offload.claimed_run(controller, config, request, eligibility.KnownRepository("hana"), 1)
+            folder = offload.HeldOffloadFolder(root / "build/hana/mac")
+            token = offload.offload_fixed_folder.set(folder)
+            try:
+                result = offload.claimed_run(controller, config, request, eligibility.KnownRepository("hana"), 1)
+                self.assertIs(controller.fixed_clearance, offload.FixedOffloadClearance.PERMITTED)
+                released.assert_not_called()
+            finally:
+                offload.offload_fixed_folder.reset(token)
+            _ = offload.finish_offload_claim(controller, target)
         expected = offload.PassedOnMac(4) if status == 0 else offload.FailedOnMac(status, 4)
         self.assertEqual(result, expected)
         released.assert_called_once_with(controller, target)
@@ -513,79 +715,6 @@ class CompletedRunSyncTests(unittest.TestCase):
             self.assertEqual(exchange.call_args.args[0], buildlog_sync.SyncPeer("linux", "linux-build"))
             self.assertEqual(exchange.call_args.args[-2:], (7, 11))
             self.assertEqual(output.getvalue().count("exchange failed"), int(fails))
-
-
-class LocalVersionPreflightTests(unittest.TestCase):
-    def test_recorded_versions_decline_before_claim_copy_or_ssh(self) -> None:
-        self.check_record('{"versions":{"rustc":"rustc 1.99.1"}}', declined=True)
-
-    def test_matching_versions_continue_to_claim(self) -> None:
-        self.check_record('{"versions":{"rustc":" rustc 1.99.0 \\n"}}')
-
-    def test_later_match_removes_the_decline_record(self) -> None:
-        self.check_record('{"versions":{"rustc":"rustc 1.99.1"}}', declined=True, later_match=True)
-
-    def test_missing_and_unreadable_records_continue_to_claim(self) -> None:
-        for content in (None, 'invalid json', '{"versions":[]}'):
-            with self.subTest(content=content):
-                self.check_record(content)
-
-    def test_only_recorded_keys_are_compared(self) -> None:
-        self.check_record('{"versions":{"nextest":"nextest fixture","mend":"mend fixture"}}')
-
-    def check_record(self, content: str | None, *, declined: bool = False, later_match: bool = False) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            if content is not None:
-                _ = (root / "box-tools.json").write_text(content)
-            target = target_config.SshTarget("linux", "linux", root / "linux.conf")
-            config = eligibility.OffloadConfig(True, eligibility.SshConnectionSettings("dummy", 1, 1, UNREACHABLE_WAIT_FIXTURE_SECONDS),
-                                          1, 1, 1, "1", {"version_pin_file": "box-pins.nix"})
-            request = offload.OffloadRequest(root, "hana", "call", offload.NO_RESULT_FILE, (), owner="verify", target="linux", holder_session="fixture-session")
-            controller = offload.ProcessController()
-            versions = {"rustc": "rustc 1.99.0", "nextest": "nextest fixture", "mend": "mend fixture", "git": "commit"}
-
-            def capture(arguments: Sequence[str], deadline: offload.CommandDeadline) -> offload.CommandOutput:
-                self.assertIsInstance(deadline, offload.CommandTimeLimit)
-                name = arguments[1] if arguments[0] == "cargo" else arguments[0]
-                return offload.CommandOutput(0, versions[name], "")
-
-            with (
-                mock.patch.object(eligibility, "mac_step_eligibility", return_value=HANA),
-                mock.patch.object(eligibility, "configured_ssh_target", return_value=target),
-                mock.patch.object(offload, "trusted_linux_source", return_value=True),
-                mock.patch.object(target_config, "ssh_target_state_directory", return_value=root),
-                mock.patch.object(controller, "capture", side_effect=capture),
-                mock.patch.object(offload, "claim_for_run", return_value=offload.MacClaimNotConfirmed("blocked", "", "")) as claim,
-                mock.patch.object(offload, "copy_tracked_scripts") as scripts_copy,
-                mock.patch.object(offload, "copy_tree_with_key") as tree_copy,
-                mock.patch.object(subprocess, "Popen", side_effect=AssertionError("No process expected")),
-                mock.patch.object(subprocess, "run", side_effect=AssertionError("No command expected")),
-                mock.patch.object(time, "monotonic", return_value=5),
-                mock.patch.object(time, "time", return_value=100),
-            ):
-                answer = offload.run_offload(controller, config, request, 1)
-                if declined:
-                    self.assertEqual(answer, offload.DeclinedMacRun("state", 4,
-                        "linux version mismatch: rustc box=rustc 1.99.1 natedev=rustc 1.99.0; move the box pins in box-pins.nix"))
-                    claim.assert_not_called()
-                    self.assertEqual(eligibility.linux_version_decline_path("linux", HANA.name), root / "version-decline-hana")
-                    self.assertTrue(offload.linux_version_declined_recently("linux", HANA.name, 60, 159))
-                    self.assertFalse(offload.linux_version_declined_recently("linux", HANA.name, 60, 160))
-                    if later_match:
-                        _ = (root / "box-tools.json").write_text('{"versions":{"rustc":"rustc 1.99.0"}}')
-                        _ = offload.run_offload(controller, config, request, 1)
-                        claim.assert_called_once_with(controller, config, request, HANA,
-                                                      mac_repository=claim_state.NO_SAVED_MAC_REPOSITORY,
-                                                      retire_wait=False)
-                        self.assertFalse(eligibility.linux_version_decline_path("linux", HANA.name).exists())
-                else:
-                    claim.assert_called_once_with(controller, config, request, HANA,
-                                                  mac_repository=claim_state.NO_SAVED_MAC_REPOSITORY,
-                                                  retire_wait=False)
-                    self.assertFalse(offload.linux_version_declined_recently("linux", HANA.name, 60, 100))
-            scripts_copy.assert_not_called()
-            tree_copy.assert_not_called()
 
 
 class OffloadSettingsTests(unittest.TestCase):
@@ -602,46 +731,13 @@ class OffloadSettingsTests(unittest.TestCase):
             + "probe_timeout_s=15\nleftover_timeout_s=10\nunreachable_backoff_s=300\nfree_floor_gib=100\n")
         _ = write_config_fixture(self.root / "build_targets.conf", "platform.mac=macos\nunreachable_wait_seconds=45\n")
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
-            **config_environment(self.root),
-            **copies_environment(self.root),
-            "MAC_TEST_CONFIG": str(self.settings), "CONF_DIR": str(Path(self.settings).parent),
+            **copies_environment(self.root, configuration=self.settings.parent),
+            "MAC_TEST_CONFIG": str(self.settings),
             "MAC_TEST_STATE_DIR": str(self.root / "state"),
         })))
         _ = self.enterContext(mock.patch.object(Path, "home", return_value=self.root))
         _ = self.enterContext(mock.patch("subprocess.run", side_effect=AssertionError("No external command expected")))
         _ = self.enterContext(mock.patch("subprocess.Popen", side_effect=AssertionError("No external command expected")))
-
-    def test_fresh_claim_refusal_after_cleanup_does_not_report_failed_adoption(self) -> None:
-        controller = offload.ProcessController()
-        config = eligibility.read_config(self.settings)
-        admission = offload.MacClaimFromWait(41, claim_state.ClaimIdentity("claim-a", "episode-a", "attempt-a"),
-                                             NoOwningSession())
-        request = offload.OffloadRequest(self.root, "hana", "call", offload.NO_RESULT_FILE, (),
-                                         owner="verify", holder_session="fixture-session",
-                                         placement=offload.DirectOffloadRequest(), admission=admission)
-        fresh_error = "state unreadable: fixture block\n"
-        refusal = offload.read_claim_answer(offload.CommandOutput(12, "", fresh_error))
-        result_path = self.root / "result"
-        with (ExitStack() as lease,
-              mock.patch.object(offload, "claim_for_run", side_effect=(offload.TakenOverMacClaim("fixture-mac"), refusal)) as claim,
-              mock.patch.object(offload, "check_taken_over_claim", return_value=offload.LeftoversEnded()),
-              mock.patch.object(offload, "release_claim", return_value=offload.ClaimReleaseConfirmed()) as release,
-              redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors):
-            result = offload.leased_offload(controller, config, request, HANA, time.monotonic(), True, lease,
-                                            admission_slot=1)
-            assert isinstance(result, offload.DeclinedMacRun)
-            self.assertEqual(offload.write_result(result, offload.ResultFile(result_path)), 75)
-
-        self.assertEqual(claim.call_args_list, [
-            mock.call(controller, config, request, HANA, mac_repository=claim_state.NO_SAVED_MAC_REPOSITORY,
-                      retire_wait=False),
-            mock.call(controller, config, replace(request, admission=offload.UnclaimedMacRun()), HANA,
-                      mac_repository=claim_state.NO_SAVED_MAC_REPOSITORY),
-        ])
-        release.assert_called_once_with(controller, request.target)
-        self.assertEqual(output.getvalue(), "mac_test: not running on the Mac (state)\n")
-        self.assertEqual(errors.getvalue(), fresh_error)
-        self.assertEqual(result_path.read_text().splitlines()[:2], ["mac=declined", "reason=state"])
 
     def test_mac_summary_write_failure_preserves_the_published_result(self) -> None:
         def place(request: offload.OffloadRequest, *_arguments: object) -> offload.OffloadRequest:
@@ -685,7 +781,20 @@ class OffloadSettingsTests(unittest.TestCase):
                 placement_report.assert_called_once()
                 attempt_record.assert_called_once()
 
+    def test_after_verdict_time_adds_the_trim_time_only_to_runs_that_trim(self) -> None:
+        _ = write_config_fixture(self.settings, "leftover_timeout_s=10\nfloor_sweep_timeout_s=180\n", template="mac_test")
+        config = eligibility.read_config(self.settings)
+        request = offload.OffloadRequest(self.root, "hana", "fixture-call", offload.NO_RESULT_FILE, (),
+                                         owner="verify", holder_session="fixture-session")
+        self.assertEqual(offload.after_verdict_seconds(config, request), 190)
+        self.assertEqual(offload.after_verdict_seconds(config, replace(request, fetch=offload.FetchFolder("target/shots"))),
+                         10)
+        for words in (("--target-dir", "out"), ("--target-dir=out",)):
+            with self.subTest(words=words):
+                self.assertEqual(offload.after_verdict_seconds(config, replace(request, nextest_words=words)), 10)
+
     def test_mac_command_sends_repository_identity_only_when_nonempty(self) -> None:
+        hold_fixture_offload_folder(self, self.root / "build/hana/mac")
         config = eligibility.read_config(self.settings)
         request = offload.OffloadRequest(self.root, "hana", "fixture-call", offload.NO_RESULT_FILE, (), owner="verify", holder_session="fixture-session")
         for key in ("https://example.com/team/hana", "git-root:/source with spaces/hana", ""):
@@ -733,6 +842,7 @@ class OffloadSettingsTests(unittest.TestCase):
                 self.assertEqual(config.mirror_busy_backoff_s, 37)
 
     def test_explicit_mac_settings_cannot_bypass_the_nextest_summary_limit(self) -> None:
+        hold_fixture_offload_folder(self, self.root / "build/hana/mac")
         request = offload.OffloadRequest(self.root, "hana", "log-limit", offload.NO_RESULT_FILE, (),
                                         owner="verify", holder_session="fixture-session")
         ceiling = conf.read(nextest_log.DEFAULT_SETTINGS).whole(nextest_log.SUMMARY_BYTES)
@@ -755,6 +865,7 @@ class OffloadSettingsTests(unittest.TestCase):
                     _ = offload.remote_test_command(config, request, HANA)
 
     def test_explicit_mac_settings_use_host_only_nextest_limits(self) -> None:
+        hold_fixture_offload_folder(self, self.root / "build/hana/mac")
         host = conf.local_host_key_name()
         source = self.settings.read_text()
         for key, value in ((nextest_log.TAIL_BYTES, 36), (nextest_log.SUMMARY_BYTES, 52)):
@@ -983,6 +1094,25 @@ class OffloadSettingsTests(unittest.TestCase):
         mirror = claim_state.ResolvedMacMirror("fixture-hana", "hana", "hana.json", "hana", str(self.root))
         history_key = "https://fixture.invalid/hana"
         saved = mirror.claim_repository(history_key=claim_state.KnownMacHistoryKey(history_key))
+        checkout = self.root / "mac"
+        checkout.mkdir()
+        holder = """
+import json
+import sys
+
+print("build_folder=" + json.dumps(sys.argv[1]), flush=True)
+if sys.stdin.read(1) != "+":
+    sys.exit(1)
+print("build_folder_confirmed", flush=True)
+sys.exit(0 if sys.stdin.read(1) == "\\n" else 1)
+"""
+
+        def start_holder(arguments: Sequence[str], *, stdin: int, stdout: int, text: bool) -> subprocess.Popen[bytes]:
+            self.assertEqual(arguments[0], "ssh")
+            self.assertEqual(shlex.split(arguments[-1])[2:5], ["hold-offload-folder", "mac", "fixture-hana"])
+            self.assertFalse(text)
+            return START_SUBPROCESS([sys.executable, "-I", "-S", "-c", holder, str(checkout)],
+                                    cwd=self.root, stdin=stdin, stdout=stdout)
 
         def complete_claim(controller: offload.ProcessController, arguments: Sequence[str],
                            attempt: offload.LocalClaimAttempt) -> None:
@@ -999,12 +1129,19 @@ class OffloadSettingsTests(unittest.TestCase):
              mock.patch.object(claim_state, "mac_repository_identity", return_value=mirror), \
              mock.patch.object(buildlog_repository, "repository_key", return_value=history_key), \
              mock.patch.object(offload.ProcessController, "complete_claim", autospec=True, side_effect=complete_claim), \
+             mock.patch.object(subprocess, "Popen", side_effect=start_holder) as start_process, \
              mock.patch.object(offload.ProcessController, "capture", side_effect=responses) as capture, \
              redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors:
             self.assertEqual(offload.main(), 75)
         self.assertEqual(output.getvalue(), "mac_test: not running on the Mac (unreachable)\n")
         self.assertRegex(errors.getvalue(), r"^mac_test: could not reach the Mac: .*could not start.*2\.5.*\n$")
+        start_process.assert_called_once()
         self.assertEqual(capture.call_count, 2)
+        arguments, deadline = cast(tuple[list[str], offload.CommandDeadline], capture.call_args_list[0].args)
+        directory_check, = (line for line in arguments[-1].splitlines() if line.startswith("test -d "))
+        self.assertEqual(shlex.split(directory_check), ["test", "-d", str(checkout), "||", "exit", "1"])
+        self.assertNotIn(str(checkout), arguments[-1])
+        self.assertEqual(deadline, offload.CommandTimeLimit(2.5))
         self.assertEqual(destination.read_text().splitlines()[:2], ["mac=declined", "reason=unreachable"])
         self.assertTrue((self.root / "state" / "unreachable_until").exists())
 
@@ -1170,7 +1307,810 @@ fi
         self.assertEqual(self.local_runs(), [])
 
 
+class HanaCleanupEvidenceTests(unittest.TestCase):
+    def test_rejected_local_inputs_leave_hana_cleanup_unconfirmed(self) -> None:
+        from scripts.aws_target import hana_box, hana_placement, hana_transport
+        from scripts.buildlog import record
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        scope = claim_state.RepositoryScope("hana", "github.com/hanallc/hana")
+        assigned = placement.PlacementAssignment("episode", "attempt",
+            placement.PlacementDestination("ssh", "fixture-target", "fixture-host", scope, 1),
+            execution_identity.SourceKeyKnown("source"), placement.SubmittingOwner("local", 1, "started"),
+            NoOwningSession(), time.time())
+        settings = root / "hana.conf"
+        _ = settings.write_text("execution_transport=hana-control\n")
+        transport = hana_placement.HanaControlTransport(settings, "fixture-host")
+        lifecycle = hana_box.HanaController(root, root / "account.conf", settings, hana_box.ProviderNotInstalled())
+        request = offload.OffloadRequest(root, "hana", "refused-inputs", offload.NO_RESULT_FILE, (),
+                                         owner="", holder_session="", verb="check", target="fixture-target",
+                                         placement=offload.AssignedOffloadRequest(assigned))
+        controller = offload.ProcessController()
+        started = time.monotonic()
+        with (mock.patch.object(hana_placement, "validate_assignment", return_value=transport),
+              mock.patch.object(hana_placement, "controller_for", return_value=lifecycle),
+              mock.patch.object(hana_transport, "check_inputs", side_effect=ValueError("fixture inputs refused")),
+              mock.patch.object(hana_placement, "claim_assigned") as claim,
+              mock.patch.object(record, "ssh_attempt") as write):
+            outcome = offload.claimed_run(controller, transport, request, eligibility.KnownRepository("hana"), started)
+            offload.persist_attempt(request, outcome, controller.attempt_evidence, started)
+        claim.assert_not_called()
+        self.assertIsInstance(outcome, offload.HanaCommandAdmissionRefused)
+        write.assert_called_once()
+        attempt = cast(record.SshAttempt, write.call_args.args[0])
+        self.assertEqual(attempt["cleanup"], "unconfirmed")
+        self.assertIsNone(attempt["unresolved_count"])
+
+
+class FixedFolderRouteTests(unittest.TestCase):
+    root: Path = Path()
+    checkout: Path = Path()
+    environment: dict[str, str] = {}
+
+    @override
+    def setUp(self) -> None:
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        home = self.root / "home"
+        home.mkdir()
+        self.environment = {**os.environ, **copies_environment(self.root), "HOME": str(home), "CONF_DIR": str(self.root),
+                            "TMPDIR": str(self.root), "GIT_CONFIG_GLOBAL": os.devnull,
+                            "GIT_CONFIG_NOSYSTEM": "1", "PYTHONDONTWRITEBYTECODE": "1"}
+        _ = write_config_fixture(self.root / "build_folders.conf",
+                                 "roots.build=~/build\nroots.build.natedev=~/build\n"
+                                 + f"roots.gate={home / 'gate.fixture'}\n")
+        _ = write_config_fixture(self.root / "copies.conf")
+        # The fixture runs the Mac entry point on Linux.
+        _ = (self.root / "machines.conf").write_text("aliases=mac\nmac.platform=linux\nmac.hosts=fixture\n")
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, self.environment, clear=True)))
+        self.checkout = home / "build/hana/mac"
+
+    def test_lost_offload_recovers_the_recorded_folder_without_allocating(self) -> None:
+        state = Path("state/claim.folder")
+        with mock.patch.object(sys, "stdin", io.StringIO("+")), redirect_stdout(io.StringIO()):
+            self.assertEqual(mac_queue_worker.hold_offload_folder("mac", "hana", "demo", state), 1)
+        record = Path.home() / state
+        self.assertEqual(offload.read_fixed_folder_record(offload.SavedOffloadFolder(record)).path, self.checkout)
+        self.assertEqual(build_folders.build_folder_state(self.checkout), "kept")
+        with self.assertRaises(BlockingIOError):
+            with build_folders.fixed_repository_build_folder("hana", machine="mac", unit="other"):
+                self.fail("The retained folder accepted a second run.")
+        _ = write_config_fixture(self.root / "build_folders.conf", "roots.build=~/other\nroots.build.natedev=~/other\n")
+        offload.clear_fixed_folder_record(offload.SavedOffloadFolder(record))
+        self.assertFalse(record.exists())
+        self.assertEqual(build_folders.build_folder_state(self.checkout), "free")
+        self.assertFalse((Path.home() / "other").exists())
+
+    def test_offload_recovery_waits_for_delayed_folder_registration(self) -> None:
+        identity = claim_state.ClaimIdentity("claim", "episode", "attempt")
+        state = offload.fixed_folder_record(identity, "mac", "run").path
+        record = Path.home() / state
+        marker = build_folders.copy_keep_file(self.checkout)
+        settle = offload.start_fence_command(identity, "mac", settle=True)
+        observations: list[str] = []
+
+        def observe_recovery() -> str:
+            return RUN_SUBPROCESS(["sh", "-c", settle], cwd=self.root, check=True,
+                                  capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS).stdout
+
+        def delayed_write(path: Path, value: str, *, new_file_mode: int | None = None) -> None:
+            if path == record:
+                self.assertFalse(marker.exists())
+                observations.append(observe_recovery())
+            write_text_atomic(path, value, new_file_mode=new_file_mode)
+
+        with (mock.patch.object(mac_queue_worker, "write_text_atomic", side_effect=delayed_write),
+              mock.patch.object(sys, "stdin", io.StringIO("+")), redirect_stdout(io.StringIO())):
+            self.assertEqual(mac_queue_worker.hold_offload_folder("mac", "hana", "demo", state), 1)
+
+        key = offload.pending_start_key(identity)
+        self.assertEqual(observations, [f"dispatch_start_pending={key}\n"])
+        self.assertEqual(observe_recovery(), f"dispatch_start_settled={key}\n")
+        offload.clear_fixed_folder_record(offload.SavedOffloadFolder(record))
+        self.assertFalse(record.exists())
+        self.assertFalse(marker.exists())
+
+    def test_smoke_recovery_removes_an_interrupted_bundle_retirement(self) -> None:
+        episode = "d" * 32
+        record = mac_queue_worker.smoke_folder_record(episode)
+        upload = self.root / f"smoke.bundle.{episode}" / "smoke.bundle"
+        upload.parent.mkdir()
+        _ = upload.write_text("fixture bundle")
+        write_text_atomic(record, json.dumps({"checkout": str(self.checkout), "launch": "", "bundle": str(upload)}))
+
+        with mock.patch.object(shutil, "rmtree", side_effect=OSError("interrupted removal")):
+            with self.assertRaisesRegex(OSError, "interrupted removal"):
+                mac_queue_worker.clear_smoke_bundle(upload, episode)
+
+        self.assertFalse(upload.parent.exists())
+        retired, = self.root.glob(f"*{episode}*")
+        self.assertEqual((retired / upload.name).read_text(), "fixture bundle")
+        self.assertEqual(mac_queue_worker.recover_smoke_folder(episode), 0)
+        self.assertFalse(record.exists())
+        self.assertFalse(retired.exists())
+
+    def test_delayed_offload_recovery_cannot_scan_the_next_build(self) -> None:
+        state = Path("state/claim.folder")
+        with mock.patch.object(sys, "stdin", io.StringIO("+")), redirect_stdout(io.StringIO()):
+            self.assertEqual(mac_queue_worker.hold_offload_folder("mac", "hana", "demo", state), 1)
+        record = offload.SavedOffloadFolder(Path.home() / state)
+        read_record = offload.read_fixed_folder_record
+
+        with ExitStack() as next_run:
+            def delayed_read(saved: offload.SavedOffloadFolder) -> offload.RecordedOffloadCheckout:
+                folder = read_record(saved)
+                with mock.patch.object(offload, "read_fixed_folder_record", read_record):
+                    offload.clear_fixed_folder_record(saved)
+                checkout = next_run.enter_context(
+                    build_folders.fixed_repository_build_folder("hana", machine="mac", unit="next-run"))
+                self.assertEqual(checkout, folder.path)
+                return folder
+
+            with (mock.patch.object(offload, "read_fixed_folder_record", side_effect=delayed_read),
+                  mock.patch.object(offload, "mirror_selector_script", wraps=offload.mirror_selector_script) as select):
+                with self.assertRaises(BlockingIOError):
+                    _ = offload.recover_fixed_offload_folder(record, eligibility.KnownRepository("hana"),
+                                                             "mac", 1, "", observe=False)
+            select.assert_not_called()
+            self.assertFalse(record.path.exists())
+
+    def test_offload_recovery_holds_the_folder_through_the_scan(self) -> None:
+        state = Path("state/claim.folder")
+        with mock.patch.object(sys, "stdin", io.StringIO("+")), redirect_stdout(io.StringIO()):
+            self.assertEqual(mac_queue_worker.hold_offload_folder("mac", "hana", "demo", state), 1)
+        record = offload.SavedOffloadFolder(Path.home() / state)
+        existing = set(build_folders.held_build_folder_descriptors())
+
+        def selector(*_args: object, **_kwargs: object) -> str:
+            descriptor, = set(build_folders.held_build_folder_descriptors()) - existing
+            with self.assertRaises(BlockingIOError):
+                offload.clear_fixed_folder_record(record)
+            self.assertTrue(record.path.exists())
+            return f"test -e /dev/fd/{descriptor} || exit 1"
+
+        checks = "printf 'leftovers=0\\nrc=0\\n'\n"
+        with mock.patch.object(offload, "mirror_selector_script", side_effect=selector), redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(offload.recover_fixed_offload_folder(record, eligibility.KnownRepository("hana"),
+                                                                 "mac", 1, checks, observe=False), 0)
+        self.assertEqual(output.getvalue(), "leftovers=0\nrc=0\n")
+        self.assertFalse(record.path.exists())
+        self.assertEqual(build_folders.build_folder_state(self.checkout), "free")
+
+    def test_smoke_recovery_cannot_leave_a_late_keep_file(self) -> None:
+        source = self.root / "source"
+        _ = RUN_SUBPROCESS(["git", "init", "-q", str(source)], check=True)
+        _ = RUN_SUBPROCESS(["git", "-C", str(source), "remote", "add", "origin",
+                            "https://example.invalid/team/hana.git"], check=True)
+        episode = "c" * 32
+        record = mac_queue_worker.smoke_folder_record(episode)
+        marker = build_folders.copy_keep_file(self.checkout)
+        runner = Path(mac_queue_run.__file__).resolve()
+        self.assertEqual(mac_queue_worker.recover_smoke_folder(episode), 0)
+
+        with START_SUBPROCESS([sys.executable, str(runner), "smoke-folder", str(source), "demo",
+                               "unused", "", "", str(self.root / "launch"), "--", "true"],
+                              env={**self.environment, "MAC_PLACEMENT": episode + "/attempt"},
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as child:
+            assert child.stdin is not None and child.stdout is not None
+            deadline = time.monotonic() + TEST_HANG_GUARD_SECS
+            try:
+                with closing(offload.bounded_output_lines(child.stdout, lambda: deadline - time.monotonic())) as lines:
+                    self.assertEqual(next(lines, (offload.RunStream.RUNNER, b"")),
+                                     (offload.RunStream.RUNNER, f"mac_smoke_register={episode}\n".encode()))
+                self.assertTrue(record.exists())
+                self.assertFalse(marker.exists())
+                with self.assertRaises(BlockingIOError):
+                    _ = mac_queue_worker.recover_smoke_folder(episode)
+                child.stdin.close()
+                self.assertEqual(child.wait(timeout=TEST_HANG_GUARD_SECS), 4)
+            finally:
+                child.stdin.close()
+                if child.poll() is None:
+                    child.kill()
+
+        self.assertFalse(record.exists())
+        self.assertFalse(marker.exists())
+        self.assertEqual(build_folders.build_folder_state(self.checkout), "free")
+
+    def test_smoke_holds_the_fixed_checkout_through_shutdown(self) -> None:
+        source = self.root / "source"
+        _ = RUN_SUBPROCESS(["git", "init", "-q", str(source)], check=True)
+        _ = RUN_SUBPROCESS(["git", "-C", str(source), "remote", "add", "origin",
+                            "https://example.invalid/team/hana.git"], check=True)
+        incoming = self.root / "incoming"
+        _ = RUN_SUBPROCESS(["git", "init", "-q", str(incoming)], check=True)
+        _ = (incoming / "source-file").write_text("fixed source\n")
+        _ = RUN_SUBPROCESS(["git", "-C", str(incoming), "add", "source-file"], check=True)
+        _ = RUN_SUBPROCESS(["git", "-C", str(incoming), "-c", "user.name=Fixture",
+                            "-c", "user.email=fixture@example.invalid", "commit", "-qm", "Fixture",
+                            "--no-gpg-sign"], check=True)
+        commit = subprocess.check_output(["git", "-C", str(incoming), "rev-parse", "HEAD"], text=True).strip()
+        ref = subprocess.check_output(["git", "-C", str(incoming), "symbolic-ref", "HEAD"], text=True).strip()
+        source_bundle = self.root / "source bundle"
+        episode = "a" * 32
+        bundle = self.root / f"remote bundle.{episode}" / "remote bundle"
+        _ = RUN_SUBPROCESS(["git", "-C", str(incoming), "bundle", "create", str(source_bundle), ref], check=True)
+        target = self.checkout / "target"
+        target.mkdir(parents=True)
+        warm = target / "warm"
+        _ = warm.write_text("warm output\n")
+        warm_inode = warm.stat().st_ino
+        path = Path(mac_queue_run.__file__).resolve()
+        work = 'git rev-parse HEAD && test -r "$CARGO_TARGET_DIR/warm" && cat source-file'
+        cleanup = 'rm -- "$MAC_SMOKE_LAUNCH_TOKEN" "$COPIES_KEEP_FILE"'
+        _ = write_config_fixture(self.root / "production.conf")
+        environment = {**self.environment, "MAC_PLACEMENT": episode + "/attempt"}
+        with START_SUBPROCESS([sys.executable, str(path), "smoke-folder", str(source), "demo", commit,
+                               str(bundle), ref, str(self.root / "launch"), "--",
+                               sys.executable, str(path), "smoke-work", work, cleanup],
+                              env=environment, stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=False) as child:
+            assert child.stdout is not None and child.stdin is not None
+            deadline = time.monotonic() + TEST_HANG_GUARD_SECS
+            try:
+                output: list[bytes] = []
+                with closing(offload.bounded_output_lines(child.stdout, lambda: deadline - time.monotonic())) as lines:
+                    for _, line in lines:
+                        output.append(line)
+                        if line == f"mac_smoke_register={episode}\n".encode():
+                            _ = child.stdin.write(b"+")
+                            child.stdin.flush()
+                        elif line == f"mac_smoke_upload={episode}\n".encode():
+                            self.assertEqual(build_folders.build_folder_state(self.checkout), "held")
+                            self.assertFalse(bundle.exists())
+                            _ = shutil.copyfile(source_bundle, bundle)
+                            _ = child.stdin.write(b"\n")
+                            child.stdin.flush()
+                        elif line == f"mac_smoke_ready={episode}\n".encode():
+                            break
+                self.assertIn(f"mac_smoke_upload={episode}\n".encode(), output, b"".join(output))
+                self.assertIn(f"mac_smoke_ready={episode}\n".encode(), output, b"".join(output))
+                self.assertIn(commit.encode() + b"\n", output)
+                self.assertIn(b"fixed source\n", output)
+                self.assertEqual(build_folders.build_folder_state(self.checkout), "held")
+                self.assertEqual(build_folders.folder_lease_fields(self.checkout)["unit"], "demo")
+                _ = child.stdin.write(b"\n")
+                child.stdin.flush()
+                self.assertEqual(child.wait(timeout=TEST_HANG_GUARD_SECS), 0)
+            finally:
+                child.stdin.close()
+                if child.poll() is None:
+                    child.kill()
+        self.assertEqual(build_folders.build_folder_state(self.checkout), "free")
+        self.assertEqual(warm.read_text(), "warm output\n")
+        self.assertEqual(warm.stat().st_ino, warm_inode)
+        self.assertFalse(bundle.exists())
+        self.assertFalse(bundle.parent.exists())
+        self.assertFalse(mac_queue_worker.smoke_folder_record(episode).exists())
+
+
+    def test_smoke_recovers_the_exact_folder_after_checkout_clearance_fails(self) -> None:
+        source = self.root / "source"
+        _ = RUN_SUBPROCESS(["git", "init", "-q", str(source)], check=True)
+        _ = RUN_SUBPROCESS(["git", "-C", str(source), "remote", "add", "origin",
+                            "https://example.invalid/team/hana.git"], check=True)
+        _ = RUN_SUBPROCESS(["git", "-C", str(source), "-c", "user.name=Fixture",
+                            "-c", "user.email=fixture@example.invalid", "commit", "-qm", "Fixture",
+                            "--allow-empty", "--no-gpg-sign"], check=True)
+        commit = subprocess.check_output(["git", "-C", str(source), "rev-parse", "HEAD"], text=True).strip()
+        _ = write_config_fixture(self.root / "production.conf")
+        _ = write_config_fixture(self.root / "scratch.conf")
+        episode = "b" * 32
+        launch = self.root / "launch"
+        launch.touch()
+        runner = Path(mac_queue_run.__file__).resolve()
+        command = [sys.executable, str(runner), "smoke-copy", sys.executable, str(runner), "smoke-folder",
+                   str(source), "demo", commit, "", "", str(launch), "--", sys.executable, str(runner),
+                   "smoke-work", "true", "exit 4"]
+        with START_SUBPROCESS(command, env={**self.environment, "MAC_PLACEMENT": episode + "/attempt"},
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as child:
+            assert child.stdout is not None and child.stdin is not None
+            deadline = time.monotonic() + TEST_HANG_GUARD_SECS
+            try:
+                with closing(offload.bounded_output_lines(child.stdout, lambda: deadline - time.monotonic())) as lines:
+                    self.assertEqual(next(lines, (offload.RunStream.RUNNER, b"")),
+                                     (offload.RunStream.RUNNER, f"mac_smoke_register={episode}\n".encode()))
+                    _ = child.stdin.write(b"+")
+                    child.stdin.flush()
+                    self.assertIn((offload.RunStream.RUNNER, f"mac_smoke_ready={episode}\n".encode()), lines)
+                _ = child.stdin.write(b"\n")
+                child.stdin.flush()
+                status = child.wait(timeout=TEST_HANG_GUARD_SECS)
+                self.assertEqual(status, 0, child.stdout.read())
+            finally:
+                child.stdin.close()
+                if child.poll() is None:
+                    child.kill()
+        self.assertEqual(mac_queue_worker.smoke_status_path(episode).read_text(), "4\nretained\n")
+        self.assertEqual(build_folders.build_folder_state(self.checkout), "kept")
+        self.assertTrue(mac_queue_worker.smoke_launch_token(self.checkout, episode).exists())
+
+        installed = self.root / "installed/scripts"
+        (installed / "production").mkdir(parents=True)
+        _ = shutil.copy2(runner.parents[1] / "production/mac_run.sh", installed / "production/mac_run.sh")
+        (installed / "lib").mkdir()
+        proof = installed / "lib/py"
+        _ = proof.write_text('#!/bin/sh\n[ "$2" = stop-checkout ] && [ "$3" = "$FIXTURE_CHECKOUT" ] || exit 4\n'
+                             + 'printf "%s\\n" "hana-instances: checkout clear"\n')
+        proof.chmod(0o755)
+        _ = write_config_fixture(self.root / "build_folders.conf", "roots.build=~/other\nroots.build.natedev=~/other\n")
+        with (mock.patch.object(mac_queue_worker, "__file__", str(installed / "mac_test/mac_queue_worker.py")),
+              mock.patch.dict(os.environ, {"FIXTURE_CHECKOUT": str(self.checkout)})):
+            self.assertEqual(mac_queue_worker.recover_smoke_folder(episode), 0)
+        self.assertFalse(mac_queue_worker.smoke_folder_record(episode).exists())
+        self.assertFalse(mac_queue_worker.smoke_launch_token(self.checkout, episode).exists())
+        self.assertFalse(launch.exists())
+        self.assertFalse((Path.home() / "other").exists())
+        self.assertEqual(build_folders.build_folder_state(self.checkout), "free")
+
+
 class OffloadCommandTests(OffloadCommandFixture):
+    @override
+    def setUp(self) -> None:
+        super().setUp()
+        _ = write_config_fixture(self.root / "build_folders.conf", "forms.build.mac=per-repository\n",
+                                 template="build_folders")
+
+    def install_real_fixed_folder_transport(self, *, hold_receiver: bool = False, delay_cleanup: bool = False) -> None:
+        _ = write_config_fixture(self.root / "build_folders.conf", "forms.build.mac=per-repository\n")
+        _ = (self.root / "machines.conf").write_text("aliases=mac\nmac.platform=linux\nmac.hosts=fixture\n")
+        home = Path(self.environment["HOME"])
+        self.use_build_root(self.root / "build_folders.conf", home / "build")
+        installed = home / ".claude"
+        copy_runtime(installed, configuration=False)
+        source = self.repository / "source.txt"
+        _ = source.write_text("fixture source\n")
+        fixture = self.stub_directory
+        workload = fixture / "workload.py"
+        self.write_executable(workload, rf"""
+import os
+from pathlib import Path
+checkout = Path(Path({str(fixture / "checkout-path")!r}).read_text())
+assert Path({str(self.claim_file)!r}).exists()
+assert (checkout / 'source.txt').read_text() == 'fixture source\n'
+(checkout / 'report').mkdir()
+(checkout / 'report/result.txt').write_text('fixture result\n')
+(checkout / 'target/debug/deps').mkdir(parents=True)
+(checkout / 'target/.rustc_info.json').write_text('{{}}')
+old = checkout / 'target/debug/deps/old-build'
+old.write_bytes(b'old' * 32768)
+os.utime(old, (1, 1))
+(checkout / 'target/debug/deps/recent-build').write_text('recent')
+""")
+        cleanup_bin = fixture / "cleanup-bin"
+        cleanup_bin.mkdir()
+        self.write_executable(cleanup_bin / "lsof", 'print("p1")\n')
+        replacements = self.root / "legacy-bin"
+        replacements.mkdir()
+        (replacements / "ssh").symlink_to(self.bin_directory / "command-stub")
+        ssh = self.bin_directory / "ssh"
+        ssh.unlink()
+        self.write_executable(ssh, f"""
+import os, shlex, sys
+from pathlib import Path
+command = sys.argv[-1]
+shell = "/bin/bash"
+if "hold-offload-folder" in command or "fetch_kib=" in command:
+    os.execv(shell, [shell, "-c", command])
+if "sweep.sweep_workspace" in command and "~/.claude/scripts/lint/lint " not in command:
+    Path({str(fixture / "post-fetch-command")!r}).write_text(command)
+    if {delay_cleanup!r}:
+        sys.exit(255)
+    os.environ["PATH"] = {str(cleanup_bin)!r} + os.pathsep + os.environ["PATH"]
+    os.execv(shell, [shell, "-c", command])
+if "copies.py mirror-use " in command and "\\ndispatch_status=$?\\n" in command:
+    prefix, separator, body = command.partition("~/.claude/scripts/lib/py ~/.claude/scripts/copies/copies.py mirror-use ")
+    mirror, end, suffix = body.rpartition("\\n)\\ndispatch_status=$?\\n")
+    words = shlex.split(mirror)
+    assert words[-3:-1] == ["sh", "-c"], words
+    payload = shlex.split(words[-1])
+    reporter = payload.index({offload.MAC_VERDICT_REPORTER!r})
+    report = shlex.join([sys.executable, "-B", "-c", *payload[reporter:reporter + 3], "0"])
+    cleanup = shlex.join(["printf", "%s\\n", "mac_cleanup=0 32715571 59"])
+    words[-1] = " && ".join((shlex.join([sys.executable, {str(workload)!r}]), report, cleanup))
+    command = prefix + separator + shlex.join(words) + end + suffix
+    os.execv(shell, [shell, "-c", command])
+fallback = {str(replacements / "ssh")!r}
+os.execv(fallback, [fallback, *sys.argv[1:]])
+""")
+        rsync = self.bin_directory / "rsync"
+        rsync.unlink()
+        self.write_executable(rsync, f"""
+import fcntl, os, shutil, subprocess, sys
+from pathlib import Path
+fixture = Path({str(fixture)!r})
+(fixture / "rsync-started").touch()
+claim = Path({str(self.claim_file)!r})
+dispatch = Path.home() / ".local/state/mac-test/dispatch-fences"
+arguments = sys.argv[1:]
+if arguments == ["--server", "--sender"]:
+    record, = dispatch.rglob("*.folder")
+    assert os.path.samestat(os.fstat(8), record.with_suffix(".lock").stat())
+elif arguments == ["--server"]:
+    record, = dispatch.rglob("*.folder")
+    checkout = Path(record.read_text().strip())
+    assert checkout.is_relative_to(Path.home()), checkout
+    (fixture / "checkout-path").write_text(str(checkout))
+    assert claim.exists()
+    if {hold_receiver!r}:
+        (fixture / "receiver-started").touch()
+        with (fixture / "continue-copy").open() as gate:
+            assert gate.readline() == "continue\\n"
+        (fixture / "receiver-had-claim").write_text(str(claim.exists()))
+    else:
+        fences = tuple(dispatch.rglob("*.lock"))
+        assert len(fences) == 1, fences
+        with fences[0].open() as fence:
+            try:
+                fcntl.flock(fence, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                pass
+            else:
+                sys.exit("source receiver did not hold the dispatch fence")
+    shutil.copyfile({str(source)!r}, checkout / "source.txt")
+elif any(argument.startswith("--rsync-path=") and "mirror-receive" in argument for argument in arguments):
+    remote = next(argument.removeprefix("--rsync-path=") for argument in arguments
+                  if argument.startswith("--rsync-path=") and "mirror-receive" in argument)
+    with subprocess.Popen(["/bin/bash", "-c", remote + " --server"], start_new_session=True) as receiver:
+        sys.exit(receiver.wait())
+else:
+    for argument in arguments:
+        if argument.startswith("--rsync-path="):
+            remote = argument.removeprefix("--rsync-path=")
+            subprocess.run(["/bin/bash", "-c", remote + " --server --sender"], check=True)
+    checkout = Path((fixture / "checkout-path").read_text())
+    assert claim.exists()
+    assert checkout.with_name(checkout.name + ".keep").exists()
+    shutil.copyfile(checkout / "report/result.txt", Path(arguments[-1]) / "result.txt")
+""")
+
+    def test_real_fixed_holder_releases_after_copy_test_and_fetch(self) -> None:
+        self.install_real_fixed_folder_transport()
+        self.config["mac_budget_gib.hana"] = "0.00005"
+        self.sync_config()
+
+        result = self.command(runner_options=("--fetch", "report"), call_id="fixed-holder")
+
+        self.assertEqual(result.returncode, 0, result.stdout)
+        checkout = Path((self.stub_directory / "checkout-path").read_text())
+        self.assertEqual((self.state_directory / "fetched/fixed-holder/report/result.txt").read_text(),
+                         "fixture result\n")
+        self.assertFalse((checkout / "target/debug/deps/old-build").exists(), result.stdout)
+        self.assertEqual((checkout / "target/debug/deps/recent-build").read_text(), "recent")
+        self.assertFalse(self.claim_file.exists())
+        self.assertFalse(build_folders.copy_keep_file(checkout).exists())
+        dispatch = Path(self.environment["HOME"]) / ".local/state/mac-test/dispatch-fences"
+        self.assertEqual(list(dispatch.rglob("*.folder")), [])
+
+    def test_offload_refuses_a_registration_killed_after_the_start_mark_before_rsync(self) -> None:
+        self.assert_offload_refuses_killed_registration(FixedRegistrationKillPoint.BEFORE_GIT)
+
+    def test_offload_refuses_a_registration_killed_during_rescue_before_rsync(self) -> None:
+        self.assert_offload_refuses_killed_registration(FixedRegistrationKillPoint.DURING_RESCUE)
+
+    def assert_offload_refuses_killed_registration(self, point: FixedRegistrationKillPoint) -> None:
+        self.install_real_fixed_folder_transport()
+        home = Path(self.environment["HOME"])
+        source = self.repository
+        folder = self.build_root / "hana/mac"
+        revision = subprocess.check_output(["git", "-C", str(source), "rev-parse", "HEAD"], text=True).strip()
+        kill_fixed_registration(source, folder, revision, {**os.environ, **self.environment}, point)
+        records = home / ".local/state/mac-test/dispatch-fences"
+        smoke = home / ".local/state/mac-queue/smoke-folders"
+        attempt = source / ".git/mac-linux-folder.retry"
+        before = fixed_registration_snapshot(self.build_root, source, records, smoke, attempt)
+
+        result = self.command(call_id="fixed-holder-killed", subprocess_cli=True)
+
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn(f"  registration start mark: {build_folders.lease_path(folder)}", result.stdout)
+        self.assertFalse((self.stub_directory / "rsync-started").exists(), result.stdout)
+        self.assertEqual(fixed_registration_snapshot(self.build_root, source, records, smoke, attempt), before)
+
+    def test_delayed_post_fetch_cleanup_cannot_remove_the_next_build_output(self) -> None:
+        self.install_real_fixed_folder_transport(delay_cleanup=True)
+        self.fixture["cleanup_lines"] = ["leftovers=1", "rc=0"]
+        result = self.command(runner_options=("--fetch", "report"))
+        self.assertIn("the fixed build folder clearance is unconfirmed", result.stdout)
+        self.assertEqual((self.state_directory / "fetched/call-17/report/result.txt").read_text(), "fixture result\n")
+        delayed = (self.stub_directory / "post-fetch-command").read_text()
+        dispatch = Path(self.environment["HOME"]) / ".local/state/mac-test/dispatch-fences"
+        record, = dispatch.rglob("*.folder")
+        with mock.patch.dict(os.environ, self.environment, clear=True):
+            saved = offload.SavedOffloadFolder(record)
+            old_checkout = offload.read_fixed_folder_record(saved).path
+            offload.clear_fixed_folder_record(saved)
+            with build_folders.fixed_repository_build_folder(old_checkout.parent.name, machine="mac",
+                                                             unit="next-run") as checkout:
+                self.assertEqual(checkout, old_checkout)
+                next_output = checkout / "target/next-build"
+                next_output.parent.mkdir(exist_ok=True)
+                _ = next_output.write_text("new build")
+                environment = {**self.environment,
+                               "PATH": str(self.stub_directory / "cleanup-bin") + os.pathsep + self.environment["PATH"]}
+                replay = RUN_SUBPROCESS(["/bin/bash", "-c", delayed], cwd=self.root, env=environment,
+                                        capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
+                self.assertEqual(replay.returncode, os.EX_TEMPFAIL, replay.stdout + replay.stderr)
+                self.assertEqual(next_output.read_text(), "new build")
+
+    def test_term_during_source_transfer_keeps_the_claim_for_a_live_receiver(self) -> None:
+        self.install_real_fixed_folder_transport(hold_receiver=True)
+        gate = os.open(self.stub_directory / "continue-copy", os.O_WRONLY | os.O_NONBLOCK)
+        self.addCleanup(os.close, gate)
+        process = self.start_command()
+        try:
+            self.wait_for_path(self.stub_directory / "receiver-started")
+            checkout = Path((self.stub_directory / "checkout-path").read_text())
+            process.send_signal(signal.SIGTERM)
+            output, _ = process.communicate(timeout=TEST_HANG_GUARD_SECS)
+            self.assertEqual(process.returncode, 128 + signal.SIGTERM, output)
+            self.assertTrue(self.claim_file.exists())
+            self.assertTrue(build_folders.copy_keep_file(checkout).exists())
+            claim = claim_state.read_run(self.claim_file)
+            assert not isinstance(claim, claim_state.NoRun)
+            paths = claim_state.StatePaths(self.state_directory, "mac")
+            self.assertTrue(claim_state.claim_pending_start(paths, self.claim_file, claim).exists())
+            home = Path(self.environment["HOME"])
+            state = offload.fixed_folder_record(claim_state.claim_identity(claim), "mac",
+                                               claim_state.claim_fence_scope_key(self.claim_file, claim))
+            with self.assertRaises(BlockingIOError):
+                offload.clear_fixed_folder_record(offload.SavedOffloadFolder(home / state.path))
+        finally:
+            _ = os.write(gate, b"continue\n")
+            if process.poll() is None:
+                process.kill()
+            _ = process.communicate(timeout=TEST_HANG_GUARD_SECS)
+        self.wait_for_path(checkout / "source.txt")
+        self.assertEqual((self.stub_directory / "receiver-had-claim").read_text(), "True")
+
+    def install_fixed_folder_ssh(self, *, drop_clearance: bool) -> tuple[Path, Path]:
+        _ = write_config_fixture(self.root / "build_folders.conf", "forms.build.mac=per-repository\n",
+                                 template="build_folders")
+        checkout = self.root / "remote build/hana/mac"
+        holder = self.stub_directory / "holder"
+        real_ssh = self.root / "legacy-bin/ssh"
+        real_ssh.parent.mkdir()
+        real_ssh.symlink_to(self.bin_directory / "command-stub")
+        ssh = self.bin_directory / "ssh"
+        ssh.unlink()
+        self.write_executable(ssh, f"""
+import json, os, sys
+from pathlib import Path
+if "hold-offload-folder" not in sys.argv[-1]:
+    os.execv({str(real_ssh)!r}, [{str(real_ssh)!r}, *sys.argv[1:]])
+print("build_folder=" + json.dumps({str(checkout)!r}), flush=True)
+if sys.stdin.read(1) != "+":
+    sys.exit(1)
+Path({str(holder)!r}).write_text("held")
+print("build_folder_confirmed", flush=True)
+if sys.stdin.read(1) != "\\n":
+    sys.exit(1)
+if not Path({str(self.claim_file)!r}).exists():
+    sys.exit("the provider claim disappeared before clearance")
+Path({str(holder)!r}).write_text("clearance lost" if {drop_clearance!r} else "released")
+sys.exit(255 if {drop_clearance!r} else 0)
+""")
+        return checkout, holder
+
+    def test_lost_fixed_folder_clearance_keeps_the_offload_claim(self) -> None:
+        _, holder = self.install_fixed_folder_ssh(drop_clearance=True)
+
+        result = self.command()
+
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assert_wire("passed", "")
+        self.assertIn("the fixed build folder clearance is unconfirmed", result.stdout)
+        self.assertEqual(holder.read_text(), "clearance lost")
+        self.assertTrue(self.claim_file.exists())
+        claim = cast(claim_state.RunRecord, json.loads(self.claim_file.read_text()))
+        self.assertTrue(claim_state.claim_pending_start(
+            claim_state.StatePaths(self.state_directory, "mac"), self.claim_file, claim).exists())
+
+    def test_fixed_mac_holder_refuses_the_old_mirror_suffix(self) -> None:
+        _ = write_config_fixture(self.root / "build_folders.conf", "forms.build.mac=per-repository\n")
+        state = Path("dispatch/old-coordinator.folder")
+        command = shlex.join(["py", "mac_queue_run.py", "hold-offload-folder", "mac",
+                              f"hana/{FIXTURE_MIRROR_ROOT}/hana", "verify", str(state)])
+
+        result = RUN_SUBPROCESS([str(self.stub_directory / "fixed-folder-holder"), command],
+                               input="+\n", text=True, capture_output=True, env=self.environment,
+                               timeout=TEST_HANG_GUARD_SECS)
+
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("the offload request must name only a repository", result.stderr)
+        self.assertEqual(result.stdout, "")
+        self.assertFalse((Path(self.environment["HOME"]) / state).exists())
+        self.assertFalse((self.build_root / "hana/mac").exists())
+
+    def test_fixed_mac_holder_saves_no_record_without_acknowledgement(self) -> None:
+        _ = write_config_fixture(self.root / "build_folders.conf", "forms.build.mac=per-repository\n")
+        checkout = self.build_root / "hana/mac"
+        state = Path("dispatch/unacknowledged.folder")
+        command = shlex.join(["py", "mac_queue_run.py", "hold-offload-folder", "mac", "hana", "verify", str(state)])
+
+        result = RUN_SUBPROCESS([str(self.stub_directory / "fixed-folder-holder"), command],
+                               input="", text=True, capture_output=True, env=self.environment,
+                               timeout=TEST_HANG_GUARD_SECS)
+
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(result.stdout.splitlines(), ["build_folder=" + json.dumps(str(checkout))])
+        self.assertFalse((Path(self.environment["HOME"]) / state).exists())
+        self.assertFalse(build_folders.copy_keep_file(checkout).exists())
+
+    def test_fixed_mac_offload_reuses_the_target_after_the_holder_dies(self) -> None:
+        _ = write_config_fixture(self.root / "build_folders.conf", "forms.build.mac=per-repository\n")
+        fixed = self.build_root / "hana/mac/target"
+        fixed.mkdir(parents=True)
+        _ = (fixed / "warm").write_bytes(b"Cargo output")
+        inode = fixed.stat().st_ino
+        marker = build_folders.copy_keep_file(fixed.parent)
+        stub = FIXED_FOLDER_HOLDER.replace(
+            '        (fixture / "fixed-checkout").write_text(text)',
+            f'''        (fixture / "fixed-checkout").write_text(text)
+    if path == Path({str(marker)!r}):
+        import signal
+
+        os.kill(os.getpid(), signal.SIGKILL)''',
+        )
+        holder = self.stub_directory / "fixed-folder-holder"
+        self.write_executable(holder, stub)
+
+        interrupted = self.process_command()
+        self.assertEqual(interrupted.returncode, os.EX_TEMPFAIL, interrupted.stdout)
+        self.assertEqual(self.events_for("rsync"), [])
+        self.assertTrue(marker.is_file())
+        claim = claim_state.read_run(self.claim_file)
+        assert not isinstance(claim, claim_state.NoRun)
+        self.assertTrue(claim_state.claim_owner_ended(claim))
+        paths = claim_state.StatePaths(self.state_directory, "mac", platform="macos")
+        pending = claim_state.claim_pending_start(paths, self.claim_file, claim)
+        self.assertTrue(pending.is_file())
+        selectors = self.stub_directory / "selectors"
+        selectors.mkdir()
+        self.write_executable(selectors / "pgrep", "raise SystemExit(1)\n")
+        self.write_executable(selectors / "lsof", "raise SystemExit(0)\n")
+        self.write_executable(selectors / "sleep", "raise SystemExit(0)\n")
+        self.fixture["selector_shell"] = "sh"
+        self.sync_fixture()
+        with mock.patch.dict(os.environ, self.environment, clear=True):
+            released = mac_test.release_exact_claims(paths, claim["pid"], claim_state.claim_identity(claim),
+                str(self.config_path), remote_work=mac_test.EndStoppedWork(HANA))
+        self.assertIsInstance(released, mac_test.ClaimsReleased)
+        self.assertFalse(self.claim_file.exists())
+        self.assertFalse(pending.exists())
+        self.assertFalse(marker.exists())
+        self.write_executable(holder, FIXED_FOLDER_HOLDER)
+
+        result = self.command()
+
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assert_wire("passed", "")
+        self.assertEqual(fixed.stat().st_ino, inode)
+        self.assertEqual((fixed / "warm").read_bytes(), b"Cargo output")
+        self.assertTrue(self.events_for("rsync"))
+
+    def test_fixed_mac_offload_uses_one_folder_for_copy_run_and_fetch(self) -> None:
+        checkout, holder = self.install_fixed_folder_ssh(drop_clearance=False)
+        result = self.command(runner_options=("--fetch", "report"))
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(holder.read_text(), "released")
+        copied, fetched = self.events_for("rsync")
+        self.assertIn(f":{shlex.quote(str(checkout))}/", copied["args"][-1])
+        self.assertIn(shlex.quote(str(checkout / "report")), fetched["args"][-2])
+        ran = next(event["args"][-1] for event in self.events_for("ssh") if "lint nextest" in event["args"][-1])
+        self.assertIn(f"cd {shlex.quote(str(checkout))}", ran)
+        self.assertIn(f"CARGO_BUILD_BUILD_DIR={shlex.quote(str(checkout / 'target'))}", ran)
+
+    def test_offload_uses_the_fixed_holder_when_the_local_form_is_per_unit(self) -> None:
+        checkout, holder = self.install_fixed_folder_ssh(drop_clearance=False)
+        _ = write_config_fixture(self.root / "build_folders.conf", "forms.build.mac=per-unit\n")
+
+        result = self.command()
+
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(holder.read_text(), "released")
+        copied, = self.events_for("rsync")
+        self.assertIn(f":{shlex.quote(str(checkout))}/", copied["args"][-1])
+        self.assertFalse(self.claim_file.exists())
+
+    def test_source_copy_interrupt_releases_claim_after_fixed_folder_clearance(self) -> None:
+        _, holder = self.install_fixed_folder_ssh(drop_clearance=False)
+        capture = offload.ProcessController.capture_copy
+
+        def interrupt_copy(controller: offload.ProcessController, arguments: Sequence[str],
+                           deadline: offload.CommandDeadline = offload.NO_COMMAND_TIME_LIMIT
+                           ) -> offload.CapturedCommandResult:
+            if arguments[0] == "rsync":
+                self.assertEqual(holder.read_text(), "held")
+                self.assertTrue(self.claim_file.exists())
+                raise offload.OffloadInterrupted(signal.SIGTERM)
+            return capture(controller, arguments, deadline)
+
+        with mock.patch.object(offload.ProcessController, "capture_copy", interrupt_copy):
+            result = self.command()
+
+        self.assertEqual(result.returncode, 128 + signal.SIGTERM, result.stdout)
+        self.assertEqual(holder.read_text(), "released")
+        self.assertFalse(self.claim_file.exists())
+    def test_stalled_transfers_report_failure(self) -> None:
+        self.config["probe_timeout_s"] = "0.5"
+        self.sync_config()
+        write_mac_target_registry(self.root, self.config_path.name, stall_timeout_seconds=1)
+        for program in ("rsync", "ssh"):
+            executable = self.bin_directory / program
+            executable.unlink()
+            write_stdlib_tool(executable, r"""
+import os
+from pathlib import Path
+import select
+import sys
+
+name = Path(sys.argv[0]).name
+arguments = sys.argv[1:]
+if name == "ssh" and "fetch_kib=" in arguments[-1]:
+    print("fetch_kib=12\nrc=0")
+    raise SystemExit(0)
+Path(os.environ["TRANSFER_MARKER"]).write_text(name)
+for argument in arguments:
+    if argument.startswith("--timeout="):
+        timeout = int(argument.split("=", 1)[1])
+        if 0 < timeout <= 1:
+            select.select([], [], [], timeout)
+            print("I/O timeout", file=sys.stderr)
+            raise SystemExit(30)
+select.select([], [], [], 2)
+""")
+        marker = self.root / "transfer"
+        environment = {**self.environment, "TRANSFER_MARKER": str(marker)}
+        folder = offload.HeldOffloadFolder(self.root / "build/hana/mac")
+        self.addCleanup(offload.offload_fixed_folder.reset, offload.offload_fixed_folder.set(folder))
+        with mock.patch.dict(os.environ, environment, clear=True):
+            config = eligibility.read_config(self.config_path)
+            request = offload.OffloadRequest(
+                self.repository, "hana", "timeout", offload.NO_RESULT_FILE, (), owner="verify",
+                holder_session="fixture", fetch=offload.FetchFolder("output"))
+            for operation, expected_program in (
+                ("scripts", "rsync"), ("stamp", "ssh"), ("mirror", "rsync"), ("fetch", "rsync"),
+            ):
+                with self.subTest(operation=operation):
+                    marker.unlink(missing_ok=True)
+                    controller = offload.ProcessController()
+                    controller.claim_identity = claim_state.ClaimIdentity("claim", "episode", "attempt")
+                    if operation in ("scripts", "stamp"):
+                        self.check_stalled_script_transfer(controller, config, stamp=operation == "stamp")
+                    elif operation == "mirror":
+                        self.assertFalse(offload.copy_tree(controller, config, request, HANA))
+                        self.assertIn("I/O timeout", controller.copy_failure_detail)
+                    else:
+                        self.assertEqual(offload.fetch_folder(controller, config, request, HANA),
+                                         offload.FetchFailed("the folder copy from the Mac failed"))
+                        self.assertEqual(list((self.state_directory / "fetched").iterdir()), [])
+                    self.assertEqual(marker.read_text(), expected_program)
+
+    def check_stalled_script_transfer(
+        self, controller: offload.ProcessController, config: eligibility.OffloadConfig, *, stamp: bool,
+    ) -> None:
+        capture = controller.capture
+
+        def capture_transfer(arguments: Sequence[str],
+                             deadline: offload.CommandDeadline) -> offload.CapturedCommandResult:
+            if arguments[0] == "git":
+                if "ls-files" in arguments:
+                    return offload.CommandOutput(0, "scripts/mac_test/linux_runner.py\0", "")
+                if "rev-parse" in arguments:
+                    return offload.CommandOutput(0, "fixture-commit\n", "")
+                return offload.CommandOutput(0, "", "")
+            if stamp and arguments[0] == "rsync":
+                return offload.CommandOutput(0, "", "")
+            return capture(arguments, deadline)
+
+        parity: offload.PublicToolParity = {"rustc": "fixture", "nextest": "fixture",
+                                           "mend": "fixture", "scripts_commit": "fixture-commit"}
+        with (mock.patch.object(controller, "capture", side_effect=capture_transfer),
+              mock.patch.object(offload, "expected_linux_parity", return_value=parity)):
+            self.assertFalse(offload.copy_tracked_scripts(controller, config))
+        detail = "copy: ssh: timed out" if stamp else "copy: rsync: I/O timeout"
+        self.assertEqual(controller.copy_failure_detail, detail)
+
     def test_waiter_hands_relative_path_claim_to_runner_for_cleanup_only(self) -> None:
         assignment = self.assignment_options(self.repository, "nextest", self.config_path, ())
         retained = self.write_kept_claim(legacy=True)
@@ -1278,18 +2218,25 @@ class OffloadCommandTests(OffloadCommandFixture):
         self.assert_declined(result, "repo")
         self.assertEqual(self.events(), [])
 
+    def mac_probe_events(self) -> list[CommandEvent]:
+        return [event for event in self.events_for("ssh") if "\nprobe_status=$?\n" in event["args"][-1]]
+
+    def assert_probe_and_settlement_use_the_same_fence(self) -> None:
+        probe, settlement = self.events_for("ssh")
+        self.assertEqual(self.mac_probe_events(), [probe])
+        self.assertIn("dispatch_start_settled=", probe["args"][-1])
+        self.assertIn("dispatch_start_settled=", settlement["args"][-1])
+        assert "claim" in probe
+        claim = probe["claim"]
+        identity = claim_state.ClaimIdentity(claim["claim_id"], claim["episode"], claim["attempt"])
+        for event in (probe, settlement):
+            self.assertIn(offload.pending_start_key(identity), event["args"][-1])
+
     def test_unreachable_status_sets_backoff_without_a_second_probe(self) -> None:
         self.fixture["probe_status"] = 255
         self.sync_fixture()
         self.assert_declined(self.command(), "unreachable")
-        probe, settlement = self.events_for("ssh")
-        self.assertNotIn("dispatch_start_settled=", probe["args"][-1])
-        self.assertIn("dispatch_start_settled=", settlement["args"][-1])
-        self.assertIn("claim", probe)
-        assert "claim" in probe
-        claim = probe["claim"]
-        identity = claim_state.ClaimIdentity(claim["claim_id"], claim["episode"], claim["attempt"])
-        self.assertIn(offload.pending_start_key(identity), settlement["args"][-1])
+        self.assert_probe_and_settlement_use_the_same_fence()
 
         self.clear_events()
         self.assert_declined(self.command(), "backoff")
@@ -1303,10 +2250,10 @@ class OffloadCommandTests(OffloadCommandFixture):
         result = self.command()
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertTrue((self.stub_directory / "probe-started").exists())
-        self.assertEqual(len(self.events_for("ssh")), 2)
+        self.assertEqual(len(self.mac_probe_events()), 1)
+        _ = self.remote_lint_event()
 
     def test_probe_timeout_declines_as_unreachable(self) -> None:
-        self.config["probe_timeout_s"] = "0.1"
         self.fixture["hold_probe"] = True
         self.sync_config()
         self.sync_fixture()
@@ -1316,25 +2263,20 @@ class OffloadCommandTests(OffloadCommandFixture):
 
         def communicate(process: subprocess.Popen[str], input: str | None = None,
                         timeout: float | None = None) -> tuple[str, str]:
-            if timeout == 0.1:
+            arguments = cast(Sequence[str], process.args)
+            if "\nprobe_status=$?\n" in arguments[-1]:
+                assert timeout is not None
                 self.wait_for_path(self.stub_directory / "probe-started")
-                raise subprocess.TimeoutExpired(process.args, 0.1)
+                raise subprocess.TimeoutExpired(process.args, timeout)
             return original_communicate(process, input, timeout)
 
         with mock.patch.object(original_launch, "communicate", communicate):
             result = self.command(separate_stderr=True)
         self.assert_declined(result, "unreachable")
-        self.assertRegex(result.stderr, r"^mac_test: could not reach the Mac: .*0\.1.*\n$")
+        self.assertRegex(result.stderr, r"^mac_test: could not reach the Mac: .*300.*\n$")
         self.assertRegex(result.stderr, r"(?i)tim(?:e|ed).*out|limit|finish")
         self.assertTrue((self.stub_directory / "probe-started").exists())
-        probe, settlement = self.events_for("ssh")
-        self.assertNotIn("dispatch_start_settled=", probe["args"][-1])
-        self.assertIn("dispatch_start_settled=", settlement["args"][-1])
-        self.assertIn("claim", probe)
-        assert "claim" in probe
-        claim = probe["claim"]
-        identity = claim_state.ClaimIdentity(claim["claim_id"], claim["episode"], claim["attempt"])
-        self.assertIn(offload.pending_start_key(identity), settlement["args"][-1])
+        self.assert_probe_and_settlement_use_the_same_fence()
 
     def test_probe_without_final_status_declines_as_unreachable(self) -> None:
         self.fixture["probe_lines"] = self.fixture["probe_lines"][:-1]
@@ -1342,14 +2284,7 @@ class OffloadCommandTests(OffloadCommandFixture):
         result = self.command(separate_stderr=True)
         self.assert_declined(result, "unreachable")
         self.assertEqual(result.stderr, "mac_test: could not reach the Mac: the probe answer could not be read\n")
-        probe, settlement = self.events_for("ssh")
-        self.assertNotIn("dispatch_start_settled=", probe["args"][-1])
-        self.assertIn("dispatch_start_settled=", settlement["args"][-1])
-        self.assertIn("claim", probe)
-        assert "claim" in probe
-        claim = probe["claim"]
-        identity = claim_state.ClaimIdentity(claim["claim_id"], claim["episode"], claim["attempt"])
-        self.assertIn(offload.pending_start_key(identity), settlement["args"][-1])
+        self.assert_probe_and_settlement_use_the_same_fence()
 
     def test_failed_probe_prints_collapsed_ssh_error_before_unreachable_decline(self) -> None:
         self.fixture["probe_status"] = 255
@@ -1372,10 +2307,28 @@ class OffloadCommandTests(OffloadCommandFixture):
         result = self.command()
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assert_wire("passed", "")
-        self.assertEqual(len(self.events_for("ssh")), 2)
+        self.assertEqual(len(self.mac_probe_events()), 1)
+        _ = self.remote_lint_event()
         self.assertEqual(len(self.events_for("rsync")), 1)
 
+    def test_linux_ssh_refuses_before_placement_or_commands(self) -> None:
+        registry = Path(self.environment["CONF_DIR"]) / "build_targets.conf"
+        _ = registry.write_text(
+            f"targets=builder\nkind.builder=ssh\nplatform.builder=linux\nsettings.builder={self.root / 'linux.conf'}\n"
+            + UNREACHABLE_WAIT_FIXTURE)
+        _ = write_config_fixture(self.root / "linux.conf", "offload=on\nkinds=test\n", template="mac_test")
+
+        with mock.patch.object(admission_client, "request_placement") as place:
+            result = self.command(runner_options=("--target", "builder"), direct_placement=True)
+
+        self.assertEqual(result.returncode, 75, result.stdout + result.stderr)
+        self.assertEqual(result.stdout, "mac_test: not running on the builder (target does not permit this command)\n")
+        self.assertIn("reason=target does not permit this command", self.result_path.read_text().splitlines())
+        place.assert_not_called()
+        self.assertEqual(self.events(), [])
+
     def test_run_settings_selects_alternate_host_and_budget_over_environment_default(self) -> None:
+        hold_fixture_offload_folder(self, self.root / "build/hana/mac")
         alternate = self.root / "alternate settings.conf"
         values = {**self.config, "host": "alternate-mac", "mac_budget_gib.hana": "8"}
         _ = write_config_fixture(alternate, "".join(f"{key}={value}\n" for key, value in values.items()),
@@ -1384,11 +2337,10 @@ class OffloadCommandTests(OffloadCommandFixture):
         self.sync_config()
         linux_settings = self.root / "linux.conf"
         _ = write_config_fixture(linux_settings, "offload=on\nhost=fixture-linux\nkinds=test\n", template="mac_test")
-        registry = self.root / "build_targets.conf"
+        registry = Path(self.environment["CONF_DIR"]) / "build_targets.conf"
         _ = registry.write_text("targets=mac,builder\nkind.mac=ssh\nplatform.mac=macos\n"
             + f"settings.mac={alternate}\nkind.builder=ssh\nplatform.builder=linux\nsettings.builder={linux_settings}\n"
             + UNREACHABLE_WAIT_FIXTURE)
-        self.environment["BUILD_TARGETS_CONFIG"] = str(registry)
         request_placement = admission_client.request_placement
 
         def submit(request: wire.PlacementRequest
@@ -1410,7 +2362,6 @@ class OffloadCommandTests(OffloadCommandFixture):
                     with (
                         mock.patch.object(eligibility, "mac_step_eligibility", return_value=HANA),
                         mock.patch.object(offload, "trusted_linux_source", return_value=True),
-                        mock.patch.object(offload, "recorded_linux_version_mismatch", return_value=""),
                         mock.patch.object(offload, "claim_for_run", return_value=offload.FreshMacClaim()),
                         mock.patch.object(offload, "expected_linux_parity", return_value={}),
                         mock.patch.object(offload, "copy_tracked_scripts", return_value=False) as scripts_copy,
@@ -1426,16 +2377,18 @@ class OffloadCommandTests(OffloadCommandFixture):
                     result = self.command(settings=settings, runner_options=options, direct_placement=True)
                     self.assertEqual(result.returncode, 0, result.stdout)
                     self.assert_wire("passed", "")
-                    ssh = self.events_for("ssh")
-                    self.assertEqual(ssh[0]["args"][-2], "alternate-mac")
-                    self.assertEqual(ssh[1]["args"][-2], "alternate-mac")
-                    self.assertIn("LINT_SWEEP_BUDGET_GIB=8", ssh[1]["args"][-1])
-                    remote_words, _ = split_mac_run_command(ssh[1]["args"][-1])
+                    probe, = self.mac_probe_events()
+                    run = self.remote_lint_event()
+                    self.assertEqual(probe["args"][-2], "alternate-mac")
+                    self.assertEqual(run["args"][-2], "alternate-mac")
+                    self.assertIn("LINT_SWEEP_BUDGET_GIB=8", run["args"][-1])
+                    remote_words, _ = split_mac_run_command(run["args"][-1])
                     lint_index = remote_words.index("~/.claude/scripts/lint/lint")
                     self.assertIn("MACOSX_DEPLOYMENT_TARGET=14.0", remote_words)
                     self.assertLess(remote_words.index("MACOSX_DEPLOYMENT_TARGET=14.0"), lint_index)
                     self.assertEqual(remote_words[lint_index + 1 :], ["nextest"])
-                    self.assertIn("alternate-mac:.local/state/mac-test/test-mirror/hana/", self.events_for("rsync")[0]["args"])
+                    checkout = (self.stub_directory / "fixed-checkout").read_text().strip()
+                    self.assertEqual(self.events_for("rsync")[0]["args"][-1], f"alternate-mac:{checkout}/")
                     continue
                 observed: list[tuple[eligibility.OffloadConfig, offload.OffloadRequest]] = []
 
@@ -1455,7 +2408,7 @@ class OffloadCommandTests(OffloadCommandFixture):
                 with mock.patch.dict(os.environ, self.environment, clear=True):
                     prefix = offload.ssh_prefix(config)
                     remote = offload.remote_test_command(config, request, HANA)
-                    mirror = offload.request_mirror(config, request, HANA)
+                    mirror = offload.request_remote_folder(config, request, HANA)
                     copied = copies.remote_rsync(self.repository, mirror, self.root / "excludes",
                                                   offload.ssh_options(config.connection))
                 self.assertEqual(prefix[-1], "alternate-mac")
@@ -1465,7 +2418,7 @@ class OffloadCommandTests(OffloadCommandFixture):
                 self.assertIn("MACOSX_DEPLOYMENT_TARGET=14.0", remote_words)
                 self.assertLess(remote_words.index("MACOSX_DEPLOYMENT_TARGET=14.0"), lint_index)
                 self.assertEqual(remote_words[lint_index + 1 :], ["nextest"])
-                self.assertIn("alternate-mac:.local/state/mac-test/test-mirror/hana/", copied)
+                self.assertEqual(copied[-1], f"alternate-mac:{self.root / 'build/hana/mac'}/")
 
     def test_low_disk_declines_after_probe(self) -> None:
         install_floor_sweep_stub(self)
@@ -1601,7 +2554,7 @@ class OffloadCommandTests(OffloadCommandFixture):
         self.sync_fixture()
         self.assert_declined(self.command(), "copy")
         probe, settlement = self.events_for("ssh")
-        self.assertNotIn("dispatch_start_settled=", probe["args"][-1])
+        self.assertIn(".folder || exit 75", probe["args"][-1])
         self.assertIn("dispatch_start_settled=", settlement["args"][-1])
         self.assertIn("claim", probe)
         assert "claim" in probe
@@ -1629,7 +2582,7 @@ class OffloadCommandTests(OffloadCommandFixture):
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertFalse(path.exists())
         self.fixture["run_status_reported"] = False
-        self.fixture["run_lines"] = [{"stream": "stderr", "text": "copies: /mirror/hana: busy; held by session grep"}]
+        self.fixture["run_lines"] = [{"stream": "stdout", "text": "copies: /mirror/hana: busy; held by session grep"}]
         self.sync_fixture()
         result = self.command(runner_options=("--target", "mac"), direct_placement=True)
         self.assertEqual(result.returncode, 75, result.stdout)
@@ -1654,49 +2607,143 @@ class OffloadCommandTests(OffloadCommandFixture):
                 saved.assignment.episode, saved.assignment.attempt)].state, placement.ClosedAssignment)
                 for saved in assigned), assigned)
 
-    def test_copy_refusal_keeps_rsync_stderr_in_output_and_the_result(self) -> None:
+        with self.subTest(owner="retired owner"):
+            staff_file = self.root / "private-staff.json"
+            _ = staff_file.write_text('{"schema": 2, "rows": []}\n')
+            before = self.events_for("rsync")
+            with mock.patch.dict(self.environment, {"STAFF_FILE": str(staff_file)}), \
+                    mock.patch.object(copies, "source_owner", return_value="00000000-0000-4000-8000-000000000001"):
+                refused = self.command(direct_placement=True, separate_stderr=True)
+            self.assertEqual(self.events_for("rsync"), before, refused.stderr)
+            self.assertEqual(refused.returncode, 75, refused.stdout)
+            self.assertIn("copy owner is absent from staff", refused.stdout)
+            self.assertFalse(self.claim_file.exists())
+
+        for change in ("session changes", "worktree moves", "owner retires after reuse", "owner retires after creation"):
+            with self.subTest(change=change), mock.patch.dict(self.environment), ExitStack() as fixture_scope:
+                from scripts.agents import remote
+
+                self.fixture.update(run_status_reported=True, run_lines=[])
+                self.sync_fixture()
+                path.unlink(missing_ok=True)
+                fixture = self.root / change
+                fixture.mkdir()
+                staff_file = fixture / "staff.json"
+                mirror_path = fixture / "mirror"
+                contents = mirror_path / "contents.txt"
+                reused = change == "owner retires after reuse"
+                fresh = change == "owner retires after creation"
+                if reused:
+                    mirror_path.mkdir()
+                    _ = contents.write_text("existing mirror contents")
+                _ = fixture_scope.enter_context(isolated_staff_file(staff_file, self.environment))
+                parent = fixture_member("showrunner", name="offload-owner-parent")
+                staff_before_owner = staff_file.read_bytes()
+                owner = fixture_member("unit", name="offload-owner", parent=parent.id,
+                                       runtime_id=fixture_runtime_id(f"offload-owner:{change}"),
+                                       worktree=staff.PresentWorktree("natedev", self.repository))
+                copy_tree = offload.copy_tree_with_key
+                replacement = staff.native_id(fixture_runtime_id("offload-new-session"))
+
+                def transfer(controller: offload.ProcessController, config: eligibility.OffloadConfig,
+                             request: offload.OffloadRequest, repository: eligibility.KnownRepository
+                             ) -> offload.CopiedTree | offload.TreeCopyFailed:
+                    if fresh:
+                        self.assertFalse(mirror_path.exists())
+                    if change == "session changes":
+                        with staff.slot_operation(owner.id, owner.name, join=False):
+                            _ = staff.update_current_session(owner.current_session, replacement)
+                    result = copy_tree(controller, config, request, repository)
+                    self.assertIsInstance(result, offload.CopiedTree)
+                    mirror_path.mkdir(exist_ok=True)
+                    if fresh:
+                        _ = contents.write_text("new mirror contents")
+                    copies.mark_mirror(mirror_path, owner.id, repository.name, request.holder_session)
+                    if change == "worktree moves":
+                        _ = staff.set_worktree(owner.id, staff.PresentWorktree("mac", self.repository),
+                                               expected=owner.worktree)
+                    if reused or fresh:
+                        _ = staff_file.write_bytes(staff_before_owner)
+                    return result
+
+                with (mock.patch.object(remote, "local_machine", return_value="natedev"),
+                      mock.patch.object(copies, "source_owner", return_value=owner.id),
+                      mock.patch.object(offload, "copy_tree_with_key", side_effect=transfer),
+                      mock.patch.object(copies, "remove_remote_mirror") as remove_peer):
+                    result = self.command(direct_placement=True)
+                with mock.patch.dict(os.environ, self.environment):
+                    if reused or fresh:
+                        self.assertEqual(result.returncode, 75, result.stdout)
+                        self.assertIn("copy owner is absent from staff", result.stdout)
+                        self.assertEqual(contents.read_text(), "new mirror contents" if fresh else "existing mirror contents")
+                        self.assertEqual(copies.owned_remote_mirrors(owner.id), [])
+                        remove_peer.assert_not_called()
+                    else:
+                        self.assertEqual(result.returncode, 0, result.stdout)
+                        if change == "session changes":
+                            self.assertEqual(staff.authority_snapshot().by_id(owner.id),
+                                             replace(owner, current_session=replacement))
+                        else:
+                            self.assertEqual(copies.owned_remote_mirrors(owner.id), [])
+                self.assertFalse(self.claim_file.exists())
+
+    def test_copy_refusal_records_cleanup_without_receiver_proof_as_unconfirmed(self) -> None:
         self.fixture["rsync_status"] = 23
         self.sync_fixture()
+        result = self.command(call_id="copy-without-cleanup-proof",
+                              runner_options=("--target", "mac"), assigned_adapter=True)
+        self.assertEqual(result.returncode, 75, result.stdout)
+        self.assert_wire("declined", "copy")
+        self.assertFalse(self.claim_file.exists())
+        self.assertFalse(any("select_leftovers()" in event["args"][-1] for event in self.events_for("ssh")))
+        rows = [cast(dict[str, object], json.loads(line))
+                for path in (self.root / "buildlog").glob("*/*.jsonl")
+                for line in path.read_text().splitlines()]
+        attempt, = (row for row in rows if row.get("kind") == "ssh_attempt"
+                    and row.get("call_id") == "copy-without-cleanup-proof")
+        self.assertEqual(attempt["cleanup"], "unconfirmed")
+        self.assertIsNone(attempt["unresolved_count"])
+
+    def copy_refusal_stub(self, status: int, first_line: str, second_line: str) -> None:
+        """Make the fixture rsync print two stderr lines and exit with the status."""
+        self.fixture["rsync_status"] = status
+        self.sync_fixture()
         stub = self.bin_directory / "command-stub"
-        source = stub.read_text().replace('    exit "$rsync_status"',
-            "    printf '%s\\n' 'rsync: destination denied' 'rsync error: code 23' >&2\n"
-            + '    exit "$rsync_status"')
-        _ = stub.write_text(source)
+        _ = stub.write_text(stub.read_text().replace('    exit "$rsync_status"',
+            f"    printf '%s\\n' '{first_line}' '{second_line}' >&2\n" + '    exit "$rsync_status"'))
+
+    def test_copy_refusal_keeps_rsync_stderr_in_output_and_the_result(self) -> None:
+        self.copy_refusal_stub(23, "rsync: destination denied", "rsync error: code 23")
 
         result = self.command()
 
         self.assert_declined(result, "copy: rsync: rsync: destination denied; rsync error: code 23")
         self.assert_claimed_commands()
         self.assertEqual(len(self.events_for("rsync")), 1)
-        probe, settlement = self.events_for("ssh")
-        self.assertNotIn("dispatch_start_settled=", probe["args"][-1])
-        self.assertIn("dispatch_start_settled=", settlement["args"][-1])
-        self.assertIn("claim", probe)
-        assert "claim" in probe
-        claim = probe["claim"]
-        identity = claim_state.ClaimIdentity(claim["claim_id"], claim["episode"], claim["attempt"])
-        self.assertIn(offload.pending_start_key(identity), settlement["args"][-1])
+        self.assert_probe_and_settlement_use_the_same_fence()
 
         self.assertNotIn("holder", self.wire_result())
         self.assertFalse((self.state_directory / "mirror-busy-hana.until").exists())
 
-        self.fixture["rsync_status"] = 12
-        self.sync_fixture()
+    def assert_busy_mirror_copy_names_the_holder(self, check: str) -> None:
+        # Each check is a separate test, so no earlier fixture placement holds the Mac scope (List 519).
+        self.copy_refusal_stub(12, f"copies: /mirror/hana: busy; held by session reader ({check})",
+                               "rsync error: code 12")
         backoff = self.state_directory / "mirror-busy-hana.until"
-        for check in ("mirror lease", "mirror process check"):
-            with self.subTest(check=check):
-                _ = stub.write_text(source.replace(
-                    "rsync: destination denied", f"copies: /mirror/hana: busy; held by session reader ({check})",
-                ).replace("code 23", "code 12"))
-                before = len(self.events_for("rsync"))
-                result = self.command(runner_options=("--target", "mac"))
-                self.assertEqual(result.returncode, 75, result.stdout + result.stderr)
-                self.assert_wire("declined", "busy")
-                self.assertEqual(self.wire_result().get("holder"), f"last recorded mirror session reader ({check})")
-                self.assertEqual(len(self.events_for("rsync")), before + 1)
-                self.assertGreater(float(backoff.read_text()), time.time())
-                self.assertFalse(self.claim_file.exists())
-                backoff.unlink()
+        before = len(self.events_for("rsync"))
+        result = self.command(runner_options=("--target", "mac"))
+        self.assertEqual(result.returncode, 75, result.stdout + result.stderr)
+        self.assert_wire("declined", "busy")
+        self.assertEqual(self.wire_result().get("holder"), f"last recorded mirror session reader ({check})")
+        self.assertEqual(len(self.events_for("rsync")), before + 1)
+        self.assertGreater(float(backoff.read_text()), time.time())
+        self.assertFalse(self.claim_file.exists())
+
+    def test_a_busy_mirror_lease_copy_names_the_holder(self) -> None:
+        self.assert_busy_mirror_copy_names_the_holder("mirror lease")
+
+    def test_a_busy_mirror_process_check_copy_names_the_holder(self) -> None:
+        self.assert_busy_mirror_copy_names_the_holder("mirror process check")
 
     def test_tracked_script_transfer_keeps_the_failed_command_error(self) -> None:
         controller = offload.ProcessController()
@@ -1729,6 +2776,7 @@ class OffloadCommandTests(OffloadCommandFixture):
         self.assertIn("-rlpc", commands[-1])
 
     def test_each_mac_verb_keeps_arguments_and_names_its_claim(self) -> None:
+        hold_fixture_offload_folder(self, self.root / "build/hana/mac")
         self.write_portable_workspace()
         self.config["mac_skip.hana"] = "test(skip-this)"
         self.sync_config()
@@ -1738,7 +2786,7 @@ class OffloadCommandTests(OffloadCommandFixture):
                 if verb == "nextest":
                     result = self.command(*words, verb=verb)
                     self.assertEqual(result.returncode, 0, result.stdout)
-                    remote = self.events_for("ssh")[-1]["args"][-1]
+                    remote = self.remote_lint_event()["args"][-1]
                     # The local claim is read by rsync before remote execution.
                     held = self.events_for("rsync")[-1]
                     self.assertTrue(held["claimed"])
@@ -1764,6 +2812,7 @@ class OffloadCommandTests(OffloadCommandFixture):
         self.assertEqual(self.events_for("rsync")[-1].get("what"), "check workspace")
 
     def test_exit_four_is_no_tests_only_for_nextest(self) -> None:
+        hold_fixture_offload_folder(self, self.root / "build/hana/mac")
         self.write_portable_workspace()
         self.fixture["run_status_line"] = "mac_exit=4"
         self.sync_fixture()
@@ -1801,6 +2850,7 @@ class OffloadCommandTests(OffloadCommandFixture):
                     self.assert_wire("failed", "")
 
     def test_non_test_verbs_never_apply_nextest_skip_words_or_start_a_copy(self) -> None:
+        hold_fixture_offload_folder(self, self.root / "build/hana/mac")
         self.write_portable_workspace()
         self.config["mac_skip.hana"] = "test(skip-this)"
         self.sync_config()
@@ -1809,7 +2859,7 @@ class OffloadCommandTests(OffloadCommandFixture):
                 if verb == "check":
                     result = self.command("-E", "leave-this-argument", verb=verb)
                     self.assertEqual(result.returncode, 0, result.stdout)
-                    remote = self.events_for("ssh")[-1]["args"][-1]
+                    remote = self.remote_lint_event()["args"][-1]
                     self.assertFalse(self.events_for("rsync")[-1].get("copy_claim"))
                 else:
                     with mock.patch.dict(os.environ, self.environment, clear=True):
@@ -1923,7 +2973,7 @@ class OffloadCommandTests(OffloadCommandFixture):
         _ = (self.repository / ".gitignore").write_text("staged-file.rs\n")
         _ = (snapshot / "staged-file.rs").write_text("staged source")
         git_environment = {name: value for name, value in self.environment.items() if not name.startswith("GIT_")}
-        git_environment.update({"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"})
+        git_environment.update({"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1", **NO_DETACHED_MAINTENANCE})
         git = ["git", "-C", str(snapshot), "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
                "-c", "core.hooksPath=/dev/null"]
         _ = subprocess.run([*git, "init", "-q"], check=True, env=git_environment)
@@ -1945,13 +2995,14 @@ class OffloadCommandTests(OffloadCommandFixture):
 
     def test_remote_test_command_sets_development_deployment_target_before_nextest(self) -> None:
         words = ("--no-fail-fast", "unit_case")
-        result = self.command(*words)
+        result = self.command(*words, runner_options=("--run-id", "123:456"))
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assert_wire("passed", "")
-        remote = self.events_for("ssh")[-1]["args"][-1]
+        remote = self.remote_lint_event()["args"][-1]
         remote_words, _ = split_mac_run_command(remote)
         lint_index = remote_words.index("~/.claude/scripts/lint/lint")
         self.assertIn("MACOSX_DEPLOYMENT_TARGET=14.0", remote_words)
+        self.assertIn("BUILDLOG_RUN=123:456", remote_words)
         self.assertLess(remote_words.index("MACOSX_DEPLOYMENT_TARGET=14.0"), lint_index)
         self.assertEqual(remote_words[lint_index + 1 :], ["nextest", *words])
 
@@ -1967,10 +3018,11 @@ class OffloadCommandTests(OffloadCommandFixture):
         self.environment.update({"NO_COLOR": "1", "TERM": "xterm-256color", "TERM_PROGRAM": "verify"})
         for copy in (False, True):
             with self.subTest(copy=copy):
+                self.clear_events()
                 result = self.command(copy=copy, runner_options=("--env", "NO_COLOR", "--env", "TERM", "--env", "TERM_PROGRAM"))
                 self.assertEqual(result.returncode, 0, result.stdout)
                 self.assert_wire("passed", "")
-                remote = shlex.split(self.events_for("ssh")[-1]["args"][-1])
+                remote, _ = split_mac_run_command(self.remote_lint_event()["args"][-1])
                 for name in ("NO_COLOR", "TERM", "TERM_PROGRAM"):
                     self.assertIn(name + "=" + self.environment[name], remote)
 
@@ -1979,10 +3031,12 @@ class OffloadCommandTests(OffloadCommandFixture):
             self.repository, "hana", "call", offload.NO_RESULT_FILE, (), owner="verify",
             holder_session="fixture-session", fetch=offload.FetchFolder("output"),
             environment=(("CLICOLOR", "call-value"),))
+        folder = offload.HeldOffloadFolder(self.root / "build/hana/mac")
+        self.addCleanup(offload.offload_fixed_folder.reset, offload.offload_fixed_folder.set(folder))
         with mock.patch.dict(os.environ, self.environment, clear=True):
             config = eligibility.read_config(self.config_path)
             remote = offload.remote_test_command(config, request, eligibility.KnownRepository("hana"))
-            mirror = self.root / offload.remote_mirror(eligibility.KnownRepository("hana"))
+            mirror = folder.path
         mirror.mkdir(parents=True, exist_ok=True)
         _ = install_nextest_log_writer(self.root)
         lint = self.root / ".claude/scripts/lint/lint"
@@ -2008,11 +3062,16 @@ class OffloadCommandTests(OffloadCommandFixture):
         request = offload.OffloadRequest(
             self.repository, "hana", "call", offload.NO_RESULT_FILE, (), owner="verify", holder_session="fixture-session")
         repository = eligibility.KnownRepository("hana")
+        folder = offload.HeldOffloadFolder(self.root / "build/hana/mac")
+        self.addCleanup(offload.offload_fixed_folder.reset, offload.offload_fixed_folder.set(folder))
         with mock.patch.dict(os.environ, self.environment, clear=True):
             config = eligibility.read_config(self.config_path)
             cleanup = offload.remote_cleanup_command(config, request, repository)
-            mirror = self.root / offload.remote_mirror(repository, request.target, request.slot)
-        # Linux df has no -g option and a missing mirror fails cd; the cleanup hides both error lines.
+            mirror = folder.path
+        self.assertNotIn(free_space.IMPORTANT_USAGE_KEY, cleanup)
+        self.assertNotIn("rm -rf", cleanup)
+        self.assertIn("MacRunTrim.LEASED_MIRROR", cleanup)
+        # The cleanup hides the error if the mirror is missing.
         for present in (False, True):
             with self.subTest(mirror_present=present):
                 if present:
@@ -2044,7 +3103,9 @@ class OffloadCommandTests(OffloadCommandFixture):
         self.assert_claimed_commands()
 
         events = self.events()
-        self.assertEqual([event["command"] for event in events], ["ssh", "rsync", "ssh"])
+        self.assertEqual([event["command"] for event in events], ["ssh", "rsync", "ssh", "ssh"])
+        checkout = Path((self.stub_directory / "fixed-checkout").read_text().strip())
+        self.assertEqual(checkout, self.build_root / "hana/mac")
         ssh_arguments = [
             "-o",
             "BatchMode=yes",
@@ -2060,52 +3121,40 @@ class OffloadCommandTests(OffloadCommandFixture):
         self.assertEqual(probe[: len(ssh_arguments)], ssh_arguments)
         probe_script = probe[len(ssh_arguments)]
         for fragment in (
-            ".local/state/mac-test/test-mirror/hana",
-            'df -g "$HOME"',
+            free_space.IMPORTANT_USAGE_KEY,
             "hostname -s",
         ):
             self.assertIn(fragment, probe_script)
+        self.assertNotIn(".local/state/mac-test/test-mirror/hana", probe_script)
         self.assertNotIn("loadavg", probe_script)
         self.assertNotIn("pgrep", probe_script)
         self.assertNotIn("procs", probe_script)
         self.assertNotIn("pmset", probe_script)
 
         copy = events[1]
-        exclude_argument = next(
-            argument
-            for argument in copy["args"]
-            if argument.startswith("--exclude-from=")
-        )
         session = (self.environment.get("CLAUDE_CODE_SESSION_ID")
                    or self.environment.get("CODEX_THREAD_ID") or f"pid-{os.getpid()}")
-        receiver_argument = (
-            "--rsync-path=~/.claude/scripts/lib/py ~/.claude/scripts/copies/copies.py mirror-receive "
-            + shlex.join(["--path", ".local/state/mac-test/test-mirror/hana", "--owner", "verify",
-                          "--repository", "hana", "--session", session, "--", "rsync"])
-        )
-        self.assertEqual(
-            copy["args"],
-            [
-                "-rlpc",
-                "--stats",
-                "--compress",
-                "--delete",
-                receiver_argument,
-                "--exclude=/.mac-test-mirror",
-                "--exclude=/.copy-record.json",
-                "--exclude=/.copy-session",
-                exclude_argument,
-                "-e",
-                "ssh -o BatchMode=yes -o ConnectTimeout=6 "
-                + "-o ServerAliveInterval=15 -o ServerAliveCountMax=3",
-                f"{self.repository}/",
-                "mac:.local/state/mac-test/test-mirror/hana/",
-            ],
-        )
-        self.assertEqual(copy.get("exclude"), "/.git\n/target\n/generated/\n")
+        receiver_argument = next(word for word in copy["args"] if word.startswith("--rsync-path="))
+        for fragment in ("run_after_mac_floor_group", "mirror-receive", "dispatch_start_settled=",
+                         checkout.as_posix().encode().hex(), copies.quote_shell_path_parts(str(checkout)),
+                         shlex.join(["--owner", "verify", "--repository", "hana", "--session", session])):
+            self.assertIn(fragment, receiver_argument)
+        self.assertIn("--exclude=/mac.keep", copy["args"])
+        self.assertEqual(copy["args"][-2:], [f"{self.repository}/", f"mac:{shlex.quote(str(checkout))}/"])
+        self.assertEqual(copy.get("exclude"), "/.git\n/target\n/generated/\n/.linux-run.json\n")
 
         run = events[2]["args"]
         self.assertEqual(run[: len(ssh_arguments)], ssh_arguments)
+        raw_events = (self.stub_directory / "events.jsonl").read_text(encoding="utf-8").splitlines()
+        raw_run = cast(CommandEvent, json.loads(raw_events[2]))
+        launch = next(line for line in raw_run["args"][-1].splitlines() if "copies.py mirror-use " in line)
+        wrapper, payload_start, _ = launch.partition(" -- sh -c ")
+        self.assertEqual(payload_start, " -- sh -c ")
+        launcher, bytecode_mode, script_mode, program, encoded_mirror, *_ = shlex.split(wrapper)
+        self.assertEqual([launcher, bytecode_mode, script_mode], ["~/.claude/scripts/lib/py", "-B", "-c"],
+                         "the Mac launch must carry the floor lease wrapper")
+        self.assertIn("run_after_mac_floor_group(", program)
+        self.assertEqual(bytes.fromhex(encoded_mirror).decode(), str(checkout))
         remote = run[-1]
         remote_words, cleanup = split_mac_run_command(remote)
         self.assertIn("mac_cleanup=", cleanup)
@@ -2129,7 +3178,7 @@ class OffloadCommandTests(OffloadCommandFixture):
             ("", 0, 0, False),
         ):
             with self.subTest(stats=stats):
-                ssh = self.events_for("ssh")[-1]
+                ssh = events[2]
                 self.assertIn("claim", ssh)
                 assert "claim" in ssh
                 claim = ssh["claim"]
@@ -2139,12 +3188,11 @@ class OffloadCommandTests(OffloadCommandFixture):
                 controller.claim_identity = identity
                 wire_output = "résultat\nanomaly\nmac_exit=0\nmac_cleanup=0 32715571 59\n" + marker
                 copy_process = mock.Mock(communicate=mock.Mock(return_value=(stats.encode(), b"")), returncode=0)
-                run_process = mock.Mock(stdout=io.BytesIO(wire_output.encode("utf-8")),
-                                        wait=mock.Mock(return_value=0), poll=mock.Mock(return_value=0))
                 request = offload.OffloadRequest(self.repository, "hana", "byte-record",
                     offload.NO_RESULT_FILE, words, owner="verify", holder_session="fixture", target="mac")
                 with (
                     mock.patch.dict(os.environ, self.environment, clear=True),
+                    fixture_ssh_process(wire_output.encode("utf-8"), b"", 0) as run_process,
                     mock.patch.object(subprocess, "Popen", side_effect=[copy_process, run_process]),
                     redirect_stdout(io.StringIO()) as captured,
                 ):
@@ -2193,7 +3241,7 @@ class OffloadCommandTests(OffloadCommandFixture):
         self.sync_config()
         result = self.command("-E", FILTER, filter_run=True)
         self.assertEqual(result.returncode, 0, result.stdout)
-        remote = self.events_for("ssh")[-1]["args"][-1]
+        remote = self.remote_lint_event()["args"][-1]
         remote_words, cleanup = split_mac_run_command(remote)
         self.assertIn("mac_cleanup=", cleanup)
         self.assertIn(f"({FILTER}) & not (test(slow) | test(gpu))", remote_words)

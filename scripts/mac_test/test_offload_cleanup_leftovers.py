@@ -7,15 +7,28 @@ import hashlib
 import json
 import os
 import subprocess
-from typing import cast
+from pathlib import Path
+from typing import cast, override
 import unittest
 from unittest import mock
 from scripts.build_queue.admission_test_support import caller_admission
+from scripts.lib import build_folders
 from scripts.mac_test import claim_state, eligibility, offload
 from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE_SECONDS, write_config_fixture
 from scripts.mac_test.offload_test_commands import SELECTOR_STUB, write_shell
-from scripts.mac_test.offload_test_support import HANA_COMMAND_PATTERN, SelectorEvent, write_mac_target_registry
+from scripts.mac_test.offload_test_support import SelectorEvent, write_mac_target_registry
 from scripts.mac_test.offload_cleanup_test_support import SeededCleanupFixture
+
+
+SETTLE_RECEIVED_FENCE = r'''
+        settle=${remote##*$'\nexec 8<&-\n'}
+        tail=$'\nexit "$dispatch_status"\n) 2>&1'
+        if [[ $settle == "$remote" || $settle != *"$tail" ]]; then
+            printf 'The fixture run has no fence settlement command.\n' >&2
+            exit 99
+        fi
+        /bin/bash -c "${settle%"$tail"}"
+'''
 
 
 class RunnerFenceCommandTests(unittest.TestCase):
@@ -23,8 +36,8 @@ class RunnerFenceCommandTests(unittest.TestCase):
         identity = claim_state.ClaimIdentity("claim", "episode", "attempt")
         # Pin all command bytes, including the export that appends fd 8 to COPIES_MIRROR_LEASE_FDS.
         for scope, expected in (
-            ("run", "a7c69949c03746503691afd99d8833096047070cdbfc3d06d849c3727e15f4d2"),
-            ("claims/alpha.json", "bc44cbea9f76c188499e7dc534f7e98bd3b9b5d1bba0d5fb934d52f4280ca4c8"),
+            ("run", "8948cd12f086cf77b0d302e9e2cde73392c5c201b774f34fa1970c070d0d8c12"),
+            ("claims/alpha.json", "bcdd69303f84a2b2a9662ee18b2b1be94f2ee444199b2fa920fe61566a4a064c"),
         ):
             with self.subTest(scope=scope):
                 command = offload.fenced_start_command(identity, "mac", "printf 'mac_exit=42\\n'", scope_key=scope)
@@ -32,7 +45,23 @@ class RunnerFenceCommandTests(unittest.TestCase):
 
 
 class OffloadCommandTests(SeededCleanupFixture):
+    @override
+    def setUp(self) -> None:
+        super().setUp()
+        stub = self.bin_directory / "command-stub"
+        source = stub.read_text()
+        # Execute the received fence command with the fake verdict.
+        start = source.index("        # The startup hook gives the settle start")
+        end = source.index("\nSETTLE_FENCE\n", start) + len("\nSETTLE_FENCE\n")
+        _ = stub.write_text(source[:start] + SETTLE_RECEIVED_FENCE + source[end:])
+
     def test_fence_holder_diagnostic_preserves_the_test_verdict(self) -> None:
+        self.assert_fence_holder_preserves_verdict(42, "failed")
+
+    def test_pending_fence_preserves_a_pass(self) -> None:
+        self.assert_fence_holder_preserves_verdict(0, "passed")
+
+    def assert_fence_holder_preserves_verdict(self, status: int, verdict: str) -> None:
         stream = offload.ProcessController.stream_mac_run
 
         def remote_run(controller: offload.ProcessController, arguments: Sequence[str],
@@ -41,22 +70,29 @@ class OffloadCommandTests(SeededCleanupFixture):
             command = arguments[-1]
             if arguments[0] != "ssh" or "exec 8<&-" not in command:
                 return stream(controller, arguments, cleanup_limit)
+            command = command.removeprefix("(\n").removesuffix("\n) 2>&1")
             identity = controller.claim_identity
             assert isinstance(identity, claim_state.ClaimIdentity)
             key = offload.pending_start_key(identity)
-            self.assertIn("dispatch_start_settled=", command.split("exec 8<&-\n", 1)[1])
+            self.assertEqual(command.split("exec 8<&-\n", 1)[1], 'exit "$dispatch_status"')
             self.assertNotIn("fence_holders", command)
-            lines = f"mac_exit=42\nmac_cleanup=skipped\ndispatch_start_pending={key}\n"
+            lines = (f"dispatch_mac_verdict={key} mac_exit={status}\nmac_exit={status}\n"
+                     f"mac_cleanup=skipped\ndispatch_start_pending={key}\n")
             return stream(controller, ["/bin/sh", "-c", 'printf "%s" "$1"', "fence", lines], cleanup_limit)
 
         with mock.patch.object(offload.ProcessController, "stream_mac_run", remote_run), \
              mock.patch.object(offload, "settle_pending_start") as settle:
             result = self.command("--no-fail-fast", direct_placement=True, separate_stderr=True)
-        self.assertEqual(result.returncode, 42, result.stdout + result.stderr)
+        self.assertEqual(result.returncode, status, result.stdout + result.stderr)
+        self.assertIn("the fixed build folder clearance is unconfirmed", result.stderr)
         settle.assert_not_called()
         self.assertEqual(self.leftover_events(), [])
-        self.assert_wire("failed", "")
+        self.assert_wire(verdict, "")
         self.assertEqual(self.remote_claim()["remote_host"], "mac")
+        dispatch = Path(self.environment["HOME"]) / ".local/state/mac-test/dispatch-fences"
+        record, = dispatch.rglob("*.folder")
+        self.assertTrue(record.with_suffix(".lock").is_file())
+        self.assertTrue(build_folders.copy_keep_file(Path(record.read_text().strip())).is_file())
 
     def command_with_changed_cleanup_timeout(self, value: str) -> subprocess.CompletedProcess[str]:
         self.config["leftover_timeout_s"] = "10"
@@ -94,28 +130,36 @@ class OffloadCommandTests(SeededCleanupFixture):
         self.assertFalse(self.claim_file.exists())
         self.assertNotIn("Traceback", result.stdout + result.stderr)
 
-    def test_completed_run_keeps_the_claim_when_the_cleanup_timeout_becomes_unusable(self) -> None:
-        for value in ("broken", "0", "nan"):
-            with self.subTest(leftover_timeout_s=value):
-                self.reset_leftover_case()
-                result = self.command_with_changed_cleanup_timeout(value)
-                admission = caller_admission(self, self.root, self.environment)
-                # Force the settings read that raced the command's completion.
-                with admission.loop_turn():
-                    self.assertTrue(admission.server.placement_requests)
-                    for request in admission.server.placement_requests.values():
-                        for candidate in request.constraints.candidates:
-                            _ = admission.server.host_evidence_key(request, candidate.destination)
-                    _ = admission.run_pass()
-                self.assertEqual(eligibility.read_connection_settings(self.config_path).leftover_timeout_s, 10)
-                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                self.assert_wire("passed", "")
-                self.assertTrue(self.claim_file.exists())
-                self.assertEqual(self.remote_claim()["remote_host"], "mac")
-                self.assertEqual(self.leftover_events(), [])
-                self.assertIn("leftover_timeout_s", result.stderr)
-                self.assertIn("stays busy", result.stderr)
-                self.assertNotIn("Traceback", result.stdout + result.stderr)
+    # One test for each value: the kept claim keeps the Mac grant of its case open, so the cases cannot share one queue.
+    def test_completed_run_keeps_the_claim_when_the_cleanup_timeout_is_broken(self) -> None:
+        self.assert_unusable_cleanup_timeout_keeps_the_claim("broken")
+
+    def test_completed_run_keeps_the_claim_when_the_cleanup_timeout_is_zero(self) -> None:
+        self.assert_unusable_cleanup_timeout_keeps_the_claim("0")
+
+    def test_completed_run_keeps_the_claim_when_the_cleanup_timeout_is_nan(self) -> None:
+        self.assert_unusable_cleanup_timeout_keeps_the_claim("nan")
+
+    def assert_unusable_cleanup_timeout_keeps_the_claim(self, value: str) -> None:
+        self.reset_leftover_case()
+        result = self.command_with_changed_cleanup_timeout(value)
+        admission = caller_admission(self, self.root, self.environment)
+        # Force the settings read that raced the command's completion.
+        with admission.loop_turn():
+            self.assertTrue(admission.server.placement_requests)
+            for request in admission.server.placement_requests.values():
+                for candidate in request.constraints.candidates:
+                    _ = admission.server.host_evidence_key(request, candidate.destination)
+            _ = admission.run_pass()
+        self.assertEqual(eligibility.read_connection_settings(self.config_path).leftover_timeout_s, 10)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assert_wire("passed", "")
+        self.assertTrue(self.claim_file.exists())
+        self.assertEqual(self.remote_claim()["remote_host"], "mac")
+        self.assertEqual(self.leftover_events(), [])
+        self.assertIn("leftover_timeout_s", result.stderr)
+        self.assertIn("stays busy", result.stderr)
+        self.assertNotIn("Traceback", result.stdout + result.stderr)
 
     def test_leftover_check_uses_connection_settings_and_the_recorded_host(self) -> None:
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, self.environment)))
@@ -244,9 +288,10 @@ class OffloadCommandTests(SeededCleanupFixture):
                     self.assertIn("pgrep", names)
                     if pgrep_status == 1:
                         self.assertIn("lsof", names)
+                    command_pattern, _ = self.fixed_selector_patterns()
                     for call in calls:
                         if call["command"] == "pgrep":
-                            self.assertEqual(call["args"], ["-u", str(os.getuid()), "-f", HANA_COMMAND_PATTERN])
+                            self.assertEqual(call["args"], ["-u", str(os.getuid()), "-f", command_pattern])
                         if call["command"] == "lsof":
                             self.assertEqual(call["args"], ["-a", "-u", str(os.getuid()), "-d", "cwd", "-Fpn"])
                     answer = (self.stub_directory / "selector-answer").read_text()

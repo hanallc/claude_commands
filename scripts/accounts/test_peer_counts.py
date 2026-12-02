@@ -15,7 +15,7 @@ from scripts.accounts import accounts, role_map
 from scripts.accounts.home_test_support import scratch_account_home
 from scripts.agents import remote
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.review_links import accounts_page
+from scripts.whoami import run_out
 
 
 fetch_session_counts = cast(Callable[[], int], getattr(accounts, "_fetch_session_counts"))
@@ -38,6 +38,7 @@ class PeerCountsTests(unittest.TestCase):
             "AGENT_NOTES_DIR": str(home / "notes"), "USER_ZONE": "America/New_York",
         }))
         _ = self.enterContext(patch.object(accounts, "datetime", PeerCountsClock))
+        _ = self.enterContext(patch.object(run_out, "READINGS_LOG", home / "readings.jsonl"))
         _ = write_config_fixture(accounts.read_account_settings().source.parent / "statusline.conf")
         self.cache = home / ".local/state/accounts/peer_session_counts.json"
         self.cache.parent.mkdir(parents=True)
@@ -49,54 +50,55 @@ class PeerCountsTests(unittest.TestCase):
         _ = self.enterContext(patch.object(accounts, "_start_session_counts_fetch", return_value=True))
         _ = self.enterContext(patch.object(subprocess, "Popen", side_effect=AssertionError("unexpected process")))
 
-    def board(self) -> str:
-        return accounts_page.board(accounts.read_status(source=accounts.StoredUsageOnly()))
+    def notes(self) -> str:
+        """The status notes that the fault watch reads."""
+        return "\n".join(accounts.read_status(source=accounts.StoredUsageOnly()).notes)
 
     def save_counts(self, minutes: int) -> None:
         at = PeerCountsClock.now(timezone.utc) - timedelta(minutes=minutes, seconds=2)
         _ = self.cache.write_text(json.dumps({"machine": "mac", "at": at.isoformat(), "accounts": {}}))
 
-    def test_board_shows_cached_mac_counts_age_when_refresh_is_late(self) -> None:
+    def test_status_notes_cached_mac_counts_age_when_refresh_is_late(self) -> None:
         self.save_counts(7)
 
-        page = self.board()
+        page = self.notes()
 
-        self.assertIn("<li>mac counts from 2026-11-20 23:57 EST, 7 min old</li>", page)
+        self.assertIn("mac counts from 2026-11-20 23:57 EST, 7 min old", page)
         self.assertNotIn("mac unavailable", page)
 
-    def test_board_shows_the_age_after_a_failed_fetch_and_clears_it_after_success(self) -> None:
+    def test_status_notes_the_age_after_a_failed_fetch_and_clears_it_after_success(self) -> None:
         self.save_counts(0)
-        self.assertNotIn("mac counts from", self.board())
+        self.assertNotIn("mac counts from", self.notes())
         saved = self.cache.read_text()
 
         with patch.object(role_map, "ssh_role_map", side_effect=OSError("fixture offline")):
             self.assertEqual(fetch_session_counts(), 1)
 
-        page = self.board()
-        self.assertIn("<li>mac counts from 00:04 EST, 0 min old</li>", page)
+        page = self.notes()
+        self.assertIn("mac counts from 00:04 EST, 0 min old", page)
         self.assertNotIn("mac unavailable", page)
         self.assertEqual(self.cache.read_text(), saved)
 
         with patch.object(role_map, "ssh_role_map", return_value=saved):
             self.assertEqual(fetch_session_counts(), 0)
-        self.assertNotIn("mac counts from", self.board())
+        self.assertNotIn("mac counts from", self.notes())
 
-    def test_board_reports_unavailable_when_counts_are_missing_or_expired(self) -> None:
+    def test_status_notes_unavailable_when_counts_are_missing_or_expired(self) -> None:
         for has_copy in (False, True):
             with self.subTest(has_copy=has_copy):
                 if has_copy:
                     self.save_counts(11)
 
-                page = self.board()
+                page = self.notes()
 
-                self.assertIn("<li>mac unavailable: counts are natedev only</li>", page)
+                self.assertIn("mac unavailable: counts are natedev only", page)
                 self.assertNotIn("mac counts from", page)
 
     def test_board_reports_one_problem_for_an_unreadable_peer_claude_registry(self) -> None:
         _ = self.cache.write_text(json.dumps({"machine": "mac",
             "at": PeerCountsClock.now(timezone.utc).isoformat(), "accounts": {}, "claude_registry_unreadable": True}))
 
-        page = self.board()
+        page = self.notes()
 
-        self.assertEqual(page.count("<li>mac Claude sessions unreadable: Claude counts are natedev only</li>"), 1)
+        self.assertEqual(page.count("mac Claude sessions unreadable: Claude counts are natedev only"), 1)
         self.assertNotIn("mac unavailable", page)

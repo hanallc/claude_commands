@@ -38,6 +38,7 @@ from scripts.aws_target.hana_result import HanaAttemptKey, LogicalStepLink
 from scripts.aws_target.ledger_test_support import override_fixture_settings
 from scripts.aws_target import test_hana_receiver as receiver_tests, test_hana_source as source_tests
 from scripts.lib import build_folders, build_copies, process_stat
+from scripts.lib.process_supervisor import launch
 from scripts.mac_test import linux_runner
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
@@ -407,8 +408,8 @@ sys.stdin.buffer.read(1)
                 read_fd, write_fd = os.pipe()
                 with os.fdopen(read_fd, 'rb') as ready, os.fdopen(write_fd, 'wb'):
                     command = [sys.executable, '-c', script, str(close_output), str(write_fd)]
-                    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE, pass_fds=(write_fd,), start_new_session=True) as child:
+                    with launch(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, pass_fds=(write_fd,)) as child:
                         assert child.stdin is not None
                         try:
                             readable, _, _ = select.select([ready], [], [], TEST_HANG_GUARD_SECS)
