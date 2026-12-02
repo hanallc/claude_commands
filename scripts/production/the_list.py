@@ -318,7 +318,7 @@ class ItemChange:
 
 
 @dataclass(frozen=True)
-class _ImageAnswerChange(ItemChange):
+class ImageAnswerChange(ItemChange):
     what: str
     key: str
     producer: staff.StaffId
@@ -2218,7 +2218,7 @@ def _validate(item: ListItem) -> None:
         seen_runs.add(delivery.key)
         seen_logs.add(delivery.log_index)
     for change in item.log:
-        if isinstance(change, _ImageAnswerChange):
+        if isinstance(change, ImageAnswerChange):
             if not change.what.strip() or change.source != _IMAGE_ANSWER_SOURCE:
                 raise ListError("invalid image answer log")
         elif isinstance(change.what, str):
@@ -2699,7 +2699,7 @@ def _read_log_line(line: str, number: int, read_schedule: Callable[[object], Sch
             case {"note": str(note)} if len(fields) == 1:
                 content = _read_legacy_note(note, source, number, read_schedule)
             case {"note": str(note), "image_answer": {"key": str(key), "producer": str(producer)}} if len(fields) == 2:
-                return _ImageAnswerChange(_required_time(time), note, source, _request_id(key),
+                return ImageAnswerChange(_required_time(time), note, source, _request_id(key),
                                           staff_id(producer, "image answer producer"))
             case {"action": "Parked", "fields": values, "request": request} if len(fields) == 3:
                 parking = _read_field_change("Parked", values, number, read_schedule)
@@ -3013,7 +3013,7 @@ def _stored_log_line(entry: ItemChange) -> str:
     if isinstance(entry.what, str) and entry.what.startswith(_TAG_CHANGE_NOTE):
         return f"- {entry.time.isoformat(' ')} {entry.what} — {entry.source}"
     fields = _log_content(entry.what)
-    if isinstance(entry, _ImageAnswerChange):
+    if isinstance(entry, ImageAnswerChange):
         fields["image_answer"] = {"key": entry.key, "producer": entry.producer}
     return "- " + json.dumps({"time": entry.time.isoformat(), "source": entry.source, **fields},
                               ensure_ascii=False)
@@ -8538,9 +8538,9 @@ def image_list_keeper(identity: str) -> staff.StaffId:
     return keeper
 
 
-def _image_answer_receipt(item: ListItem, key: str) -> _ImageAnswerChange | None:
+def _image_answer_receipt(item: ListItem, key: str) -> ImageAnswerChange | None:
     return next((entry for entry in reversed(item.log)
-                 if isinstance(entry, _ImageAnswerChange) and entry.key == key), None)
+                 if isinstance(entry, ImageAnswerChange) and entry.key == key), None)
 
 
 def image_answer_producer(item: ListItem, key: str) -> staff.StaffId:
@@ -8590,7 +8590,7 @@ def save_image_answer(keeper: staff.StaffId, identity: str, key: str, words: str
             log = (*log, ItemChange(moment, FieldChange("Updated", fields), _IMAGE_ANSWER_SOURCE))
         if item.unread_since is not NoTimestamp.UNSET:
             log = (*log, ItemChange(moment, MarkedRead(), _IMAGE_ANSWER_SOURCE))
-        answer = _ImageAnswerChange(moment, words, _IMAGE_ANSWER_SOURCE, key, item.producer)
+        answer = ImageAnswerChange(moment, words, _IMAGE_ANSWER_SOURCE, key, item.producer)
         _save_ask_changes(store, item, replace(changed, **changes, updated=moment, log=(*log, answer)))
         return answer.producer
 
