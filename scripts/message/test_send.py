@@ -726,7 +726,7 @@ send._bound_relay(message, 2, [], {}, attempt)
             fake = base / "fake-claude"
             message = fixture_bound_message("uds:/fixture", "copy-sender", "Copy", "body")
             payload = stream(INIT, call(send.agent_text(message, via_relay=True)), answer(OK))
-            _ = fake.write_text(f"#!{sys.executable}\nprint({payload!r}, end='')\n")
+            _ = fake.write_text(f"#!/bin/sh\nprintf '%s' {shlex.quote(payload)}\n")
             fake.chmod(0o755)
             with (mock.patch.dict(os.environ, {
                     "HOME": str(home), "PYTHONPATH": str(other), "RELAY_IMPORT_RECORD": str(record),

@@ -1873,7 +1873,7 @@ def _external_merge_wait(arguments: list[str]) -> Generator[None, None, None]:
 
 
 @contextmanager
-def merge_gate_wait(worktree: Path, phase_id: str, unit: str, checkpoint: str) -> Generator[None, None, None]:
+def gate_wait(worktree: Path, phase_id: str, unit: str, checkpoint: str) -> Generator[None, None, None]:
     """Resolve the full checkpoint in durable history, including finished runs."""
     with _external_merge_wait(["start-checkpoint-wait", "--commit", checkpoint,
         "--working-dir", str(worktree), "--phase-id", phase_id, "--unit", unit,
@@ -2205,7 +2205,7 @@ def run(request: MergeRequest, *, push_scope: StandaloneCheckpointPush | Resumed
                 return
             try:
                 if isinstance(request.kind, CodeCheckpoint):
-                    with merge_gate_wait(request.unit.worktree, request.phase, request.unit.name, request.commit):
+                    with gate_wait(request.unit.worktree, request.phase, request.unit.name, request.commit):
                         if isinstance(batch_checkout, ResetBatchCheckout):
                             if not batch_test_started:
                                 batch_log.parent.mkdir(parents=True, exist_ok=True)
@@ -2703,7 +2703,7 @@ def run_batch_attempt(requests: tuple[MergeRequest, ...], log: Path,
                 return
             with ExitStack() as waits:
                 for item in code_items:
-                    _ = waits.enter_context(merge_gate_wait(item.request.unit.worktree, item.request.phase,
+                    _ = waits.enter_context(gate_wait(item.request.unit.worktree, item.request.phase,
                                                             item.request.unit.name, item.request.commit))
                 batch_checkout.expected_tip = test_tip
                 tests_green = run_batch_tests(reference, tuple(sorted(test_paths)), requests,
