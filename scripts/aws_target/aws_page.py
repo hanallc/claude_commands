@@ -501,9 +501,10 @@ def day_tile(label: str, day: str, spend: aws_spend.Spend, *, past: bool = False
     card = aws_spend.day_card(found, bill_so_far=past)
     tile = card_tile(label, card, f'UTC {day}, {of_limit}. {runs}', outside.words)
     total_runs = max(found.runs, outside.runs)
+    shown_total = card.inside_usd + card.outside.quantize(Decimal('0.01'))
     tile['period'] = day
     tile['readout'] = {'kind': 'day', 'inside_runs': total_runs - outside.runs, 'outside_runs': outside.runs,
-                       'runs': total_runs, 'total_usd': f'${card.total_usd:.2f}',
+                       'runs': total_runs, 'total_usd': f'${shown_total:.2f}',
                        'per_run': spend_per_run(card.total_usd, total_runs)}
     return tile
 
@@ -518,22 +519,23 @@ def hourly_spend_points(charges: Sequence[ledger.ChargedInterval], now: int) -> 
 
 
 def spend_chart(points: list[tuple[int, Decimal]], end_hour: int, limit: Decimal, end_label: str, *, daily: bool) -> SpendChart:
-    """Fit the forecast line to the saved spend points."""
+    """Use the fitted slope and anchor the forecast line at the last spend point."""
     count = len(points)
     time_sum = sum(at for at, _ in points)
     amount_sum = sum((usd for _, usd in points), Decimal(0))
     variance = count * sum(at * at for at, _ in points) - time_sum * time_sum
     covariance = count * sum((at * usd for at, usd in points), Decimal(0)) - time_sum * amount_sum
-    denominator = count * variance
-    intercept = amount_sum * variance - time_sum * covariance
-    projection = intercept + end_hour * 3600 * count * covariance
+    slope_numerator = max(Decimal(0), covariance)
+    last_at, last = points[-1]
+    intercept = last * variance - slope_numerator * last_at
+    projection = last * variance + slope_numerator * (end_hour * 3600 - last_at)
     # Compare before division so a rounded slope cannot move the forecast below the limit.
-    over_limit = projection >= limit * denominator
-    forecast = projection / denominator
+    over_limit = projection >= limit * variance
+    forecast = projection / variance
     words = ' inside the limit' if daily and not over_limit else ''
     over = ', over the limit' if over_limit else ''
     return {'points': [(at / 3600, float(usd)) for at, usd in points], 'end_hour': end_hour, 'limit': float(limit),
-            'trend_start': float(intercept / denominator), 'trend_end': float(forecast), 'over_limit': over_limit,
+            'trend_start': float(intercept / variance), 'trend_end': float(forecast), 'over_limit': over_limit,
             'forecast': f'Forecast ${forecast:.2f}{words} at {end_label}{over}'}
 
 

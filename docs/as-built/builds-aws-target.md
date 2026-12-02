@@ -1440,7 +1440,7 @@ It shows for a launch refusal, `enabled=off` and an invalid `enabled` value, wit
 It does not show when launches work or when no launch is recorded.
 The Spend card shows Today, Yesterday, and Month to date (List 1241).
 Each tile puts the UTC day or month at the upper right.
-The day total includes spend inside and outside the daily limit, including booked machine time.
+The day total adds the displayed amounts inside and outside the daily limit, including booked machine time.
 Yesterday uses the AWS bill so far when available and the ledger estimate when a bill is absent.
 The month tile sums both amounts for all days of the UTC month and shows the total run count.
 The run count includes each launch attempt once.
@@ -1448,7 +1448,8 @@ Each tile with runs divides the unrounded total by its run count.
 The Today chart uses accrued charges inside the daily limit, and the month chart includes all accrued charges.
 Both charts include Cost Explorer fees.
 The month chart adds recorded fees to estimates and uses saved AWS bill totals as recorded.
-The charts show the limit and extend a line fitted to the saved spend points.
+The charts show the limit and extend a forecast line from the last saved spend point.
+The forecast uses the fitted slope, with a minimum slope of zero.
 A forecast at or above the limit says "over the limit".
 The payload keeps the earlier breakdown, note, and forecast for pages that are already open.
 The buildlog report and the AWS page share `spend.read_spend` and `spend.month_spend`.

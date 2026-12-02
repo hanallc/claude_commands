@@ -278,11 +278,22 @@ class AwsPageSpendCardTests(unittest.TestCase):
         self.assertEqual(tile.get('period'), '2026-11-30')
         small = replace(day, groups=(ledger.SpendGroupCost('compute', Decimal('.008')),), runs=1,
                         parts=ledger.SpendParts(Decimal('.004')))
-        for row, total, per_run in ((day, '$2.25', '$0.562'), (small, '$0.01', '$0.008')):
+        split = replace(day, groups=(ledger.SpendGroupCost('compute', Decimal('45.408')),), runs=3,
+                        parts=ledger.SpendParts(Decimal('45.408')),
+                        outside_daily_limit=ledger.OutsideDailyLimitSpend(1, Decimal('1.884')))
+        for row, inside, outside, total, per_run in (
+                (day, '$2.25', '$0.00', '$2.25', '$0.562'),
+                (small, '$0.00', '$0.00', '$0.00', '$0.008'),
+                (split, '$43.52', '$1.88', '$45.40', '$15.136')):
             with self.subTest(total=total):
                 shown = aws_page.day_tile('Today', row.day, aws_spend.Spend((row,), Decimal(10), Decimal(400)))
-                self.assertEqual(shown.get('readout'), {'kind': 'day', 'inside_runs': row.runs, 'outside_runs': 0,
-                                                      'runs': row.runs, 'total_usd': total, 'per_run': per_run})
+                self.assertEqual(shown['usd'], inside)
+                self.assertEqual(shown.get('outside'), {'usd': outside, 'label': 'outside the daily limit'})
+                outside_runs = row.outside_daily_limit.runs
+                self.assertEqual(shown.get('readout'), {
+                    'kind': 'day', 'inside_runs': row.runs - outside_runs, 'outside_runs': outside_runs,
+                    'runs': row.runs, 'total_usd': total, 'per_run': per_run,
+                })
 
     def test_outside_runs_count_machine_time_only_and_keep_nate_words(self) -> None:
         day = ledger.DailySpend('2026-11-30', 'estimate', (ledger.SpendGroupCost('compute', Decimal(2)),), 4,
@@ -380,9 +391,9 @@ class AwsPageSpendCardTests(unittest.TestCase):
                 self.assertEqual(daily_chart['forecast'], day_words)
                 self.assertEqual(monthly_chart['forecast'], month_words)
         for source, saved_usd, fee, historic_fee, prior_total, day_end, day_forecast, month_forecast in (
-                ('AWS bill', '2', '0', '0', 2, 12, '$24.00', '$417.95'),
-                ('estimate', '2', '1', '.25', 2.25, 13, '$26.54', '$447.33'),
-                ('AWS bill', '2.25', '1', '.25', 2.25, 13, '$26.54', '$447.33')):
+                ('AWS bill', '2', '0', '0', 2, 12, '$24.00', '$423.09'),
+                ('estimate', '2', '1', '.25', 2.25, 13, '$26.38', '$452.74'),
+                ('AWS bill', '2.25', '1', '.25', 2.25, 13, '$26.38', '$452.74')):
             with self.subTest(source=source, fee=fee, historic_fee=historic_fee):
                 fee_at = start + 86400 + 6 * 3600
                 today = replace(day, day='2026-12-02', query_usd=Decimal(fee), intervals=(
@@ -399,6 +410,14 @@ class AwsPageSpendCardTests(unittest.TestCase):
                 self.assertEqual(monthly_chart['points'][1], (24, prior_total))
                 self.assertEqual(monthly_chart['points'][-1], (36, prior_total + day_end + 6))
                 self.assertEqual(monthly_chart['forecast'], f'Forecast {month_forecast} at Dec 31, over the limit')
+        falling = [(0, Decimal('10.50')), (12 * 3600, Decimal('9.94'))]
+        for daily, end_hour, end_label in ((True, 24, '24:00 UTC'), (False, 31 * 24, 'Dec 31')):
+            with self.subTest(daily=daily):
+                chart = aws_page.spend_chart(falling, end_hour, Decimal('9.94'), end_label, daily=daily)
+                self.assertEqual(chart['trend_start'], 9.94)
+                self.assertEqual(chart['trend_end'], chart['points'][-1][1])
+                self.assertTrue(chart['over_limit'])
+                self.assertEqual(chart['forecast'], f'Forecast $9.94 at {end_label}, over the limit')
         empty = aws_page.spend_data(aws_spend.NO_SPEND, now, 3)['tiles']
         self.assertEqual([(tile.get('period'), tile.get('status')) for tile in empty],
                          [('2026-12-01', 'no spend day yet'), ('2026-11-30', 'no spend day yet'),
