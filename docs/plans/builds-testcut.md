@@ -1276,3 +1276,17 @@ Source: builds 10:57 and 12:08 EST Dec 2. No repo change. List 643 step 1 closes
   3. Keep a private class bytecode folder for fixture copies: about 10 ms per cold copy start, 0.3 AWS CPU s at 177 copy starts.
   4. Load `select` only with a gate pidfd: 0.38 ms or less at the first loader call, 1.5 AWS CPU s or less.
 - The top bound of all four is 9 to 10 AWS CPU s. The payback in cut 1 and the cProfile overhead put the expected gain below it. builds rule 12:08: under 10 closes step 1.
+
+### Phase 55 — builds 13:50 EST Dec 2: a gate controller link into a gone folder counts as cleaned, so the run completes  · status: done
+
+#### As-built
+Source: builds 13:50 EST Dec 2. Checkpoint 9e47dacd62 on `testcut-p55`. Tip c1f03ec7ea (join with origin/main 59281ab820) on branch `testcut-p55-r1`.
+
+- Cause: four detached runs stayed `running` from Nov 30. Their links in `$XDG_RUNTIME_DIR/claude-gate-controllers/<slice>/` pointed into test fixture folders that are gone. `GateController.read` raised `FileNotFoundError`, so each reap printed `stop recovery failed` and skipped the run.
+- `process_stop._remove_gate_controller_link_if_gone()`: when `os.stat()` of the target folder gives `FileNotFoundError` or `NotADirectoryError`, and no `.unconfirmed` marker protects the link, the link is removed. One stderr line names the link and the folder.
+- Any other `OSError` (for example `PermissionError` or `ELOOP`) keeps the link. `stop_gate_controllers` then reports it as before and still stops the readable controllers.
+- `_gate_controller_records` applies the rule, so `slice_has_ended`, `slice_ends_by`, `_controller_stop_seconds` and the slice release see a gone link as cleaned. `stop_gate_controllers` also counts a link that becomes gone after the listing as cleaned. A dangling link whose folder exists still fails. `detached_runs.py` has no change.
+- Tests: rows in `test_slice_stop_requires_cleanup_of_its_gate_controller` (folder gone, folder present, permission denied) and `test_a_record_its_holder_removed_after_the_listing_has_ended` (folder removed after the listing), and the reap outcome "gone controller folders" in `test_detached_runs.py`.
+- Copy proof on private copies of the four records: on the base, all four stay `running`. On the tip, all four finish, queue their completion and leave no links. The `lib/py` shim takes its package root from the working folder, so the proof runs as `env -C <tree> <tree>/scripts/lib/py proof.py --repo <tree> --out <folder>`.
+- Review: one blocker (an `OSError` escaped the listing) and one minor (`ELOOP` counted as gone), both repaired in round 1. `--affected` on the join: PASS, 384 of 1005 modules.
+- Not this phase: a test registers gate controllers in the live registry while its run inherits `DETACHED_RUN_SLICE`. Sent to builds.
