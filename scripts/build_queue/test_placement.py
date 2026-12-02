@@ -604,7 +604,7 @@ class AwsGatePlacementTests(unittest.TestCase):
                     now = int(fixture.clock.now())
                     expected = aws_gate_spending((), now)
                     self.assertEqual(isinstance(expected, placement.AllowedHost), daily_room)
-                    child = ScalerChild()
+                    child = ScalerChild(answer_limit=lambda: TEST_HANG_GUARD_SECS)
                     try:
                         woken = threading.Event()
                         self.assertEqual(child.spending((), now, woken.set).result(timeout=TEST_HANG_GUARD_SECS),
@@ -620,7 +620,7 @@ class AwsGatePlacementTests(unittest.TestCase):
                     finally:
                         child.close()
         # A child that ends before its answer refuses the AWS gate.
-        dead = ScalerChild("scripts.build_queue.no_such_provider")
+        dead = ScalerChild("scripts.build_queue.no_such_provider", answer_limit=lambda: TEST_HANG_GUARD_SECS)
         try:
             failed = dead.spending((), 0, lambda: None).result(timeout=TEST_HANG_GUARD_SECS)
         finally:

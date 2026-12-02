@@ -5382,6 +5382,24 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
         self.assertIn("unit-0: down: unit-0: the staff worktree is unavailable", output.getvalue().splitlines())
         self.assertEqual(shutdown_record.read(), [str(self.rows[0].id)])
 
+    def test_restart_leaves_a_code_mode_unit_alone(self) -> None:
+        self.rows = (replace(self.rows[0], code_mode=staff.CodeMode()), *self.rows[1:])
+        record = staff.StaffSnapshot(self.rows)
+        self.running.clear()
+        marked = self.rows[0]
+        for only in ((), (str(marked.id),)):
+            with self.subTest(only=only):
+                self.launches.clear()
+                shutdown_record.save([str(row.id) for row in self.rows])
+                with (patch.object(staff, "initial_snapshot", return_value=record),
+                      redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors):
+                    self.assertEqual(restart.restart(only=only), 0)
+                self.assertCountEqual([name for name, _ in self.launches],
+                                      [row.name for row in self.rows[1:]] if not only else [])
+                self.assertEqual(errors.getvalue(), f"{marked.name}: restart anomaly: {restart.CODE_MODE_REASON}; "
+                                 + "removed from the restart record\n")
+                self.assertNotIn(str(marked.id), shutdown_record.read())
+
     def test_socketless_running_sessions_restart_or_print_and_unassigned_sessions_print_once(self) -> None:
         for row in self.rows:
             assert isinstance(row.home, staff.SessionHome)

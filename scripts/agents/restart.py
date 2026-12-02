@@ -1015,9 +1015,19 @@ def _observations(record: staff.StaffSnapshot, client: herdr.Herdr) -> RestartOb
     return RestartObservations(panes.codex, runs, owners, panes.names, panes.live_panes)
 
 
+CODE_MODE_REASON = "the unit runs in Code Mode, and a restart cannot resume it"
+
+
+def code_mode_reason(row: staff.StaffRow) -> str | None:
+    """Name why a Code Mode unit never restarts; None for any other row."""
+    return CODE_MODE_REASON if isinstance(row.code_mode, staff.CodeMode) else None
+
+
 def leaves_record(row: staff.StaffRow, record: staff.StaffSnapshot, *,
                   runs: dict[str, list[str]] | None = None) -> str | None:
     """Name why this row never restarts, so its id leaves the restart record; None when it can restart."""
+    if (reason := code_mode_reason(row)) is not None:
+        return reason
     if row.kind != "worker":
         return None
     worker = cast(WorkerRestore, cast(object, import_module("scripts.production.worker")))
@@ -1110,14 +1120,12 @@ def _place_conversation(row: staff.StaffRow, folder: Path) -> None:
     """Move a stopped Claude conversation into its launch folder's project before the resume."""
     from scripts.worktree import worktree_links
 
-    try:
-        move = worktree_links.conversation_move(str(row.current_session), folder)
-        move.apply()
-    except (OSError, ValueError) as error:
-        _anomaly(row, f"conversation file kept in place: {_error_reason(error)}")
-        return
-    if move.steps:
-        print(f"{row.name}: conversation moved to the project folder of {folder}")
+    match worktree_links.place_conversation(str(row.current_session), folder):
+        case worktree_links.ConversationKept(reason=reason):
+            _anomaly(row, f"conversation file kept in place: {reason}")
+        case worktree_links.ConversationPlaced(moved=moved):
+            if moved:
+                print(f"{row.name}: conversation moved to the project folder of {folder}")
 
 
 def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.Herdr, *,
@@ -1871,6 +1879,13 @@ def _restart(pane_evidence: ExitStack, operation: shutdown_record.RestartActivit
             if isinstance(reading, PartialLiveRows) and reading.registry_discovery_failed:
                 return 1
             selected = [row for row in reading.rows if row.id not in upkeep_blocked]
+            if after_stop is AfterStop.RESTART:
+                for row in [row for row in selected if code_mode_reason(row) is not None]:
+                    # A stop would end a Code Mode unit that the restart cannot bring back.
+                    selected.remove(row)
+                    if report is not None:
+                        report.track(row, record)
+                    _anomaly(row, CODE_MODE_REASON)
             if upkeep_blocked:
                 reading = PartialLiveRows(selected)
                 for identity, (before, error) in upkeep_blocked.items():
@@ -1916,7 +1931,7 @@ def _restart(pane_evidence: ExitStack, operation: shutdown_record.RestartActivit
             if row is None:
                 reason = "the producer is retired" if retired else "no staff row"
             else:
-                reason = None if select_only else leaves_record(row, record, runs=observed.runs)
+                reason = code_mode_reason(row) if select_only else leaves_record(row, record, runs=observed.runs)
             if row is None or reason is not None:
                 name = reference if row is None else row.name
                 if not dry_run:
