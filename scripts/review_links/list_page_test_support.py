@@ -58,10 +58,7 @@ STATE_CHIPS = {
     the_list.ItemState.WORKING: list_page.ListChip.WORKING,
     the_list.ItemState.ANSWERED: list_page.ListChip.ANSWERED,
     the_list.ItemState.SCHEDULED: list_page.ListChip.NEW,
-    the_list.ItemState.BLOCKED: list_page.ListChip.BLOCKED,
-    the_list.ItemState.NEEDS_ME: list_page.ListChip.NEEDS_ME,
     the_list.ItemState.DELIVERED: list_page.ListChip.DELIVERED,
-    the_list.ItemState.PAUSED: list_page.ListChip.PAUSED,
     the_list.ItemState.QUEUED: list_page.ListChip.NEW,
 }
 # Use the natedev font for the layout checks on each machine.
@@ -589,7 +586,7 @@ window.titleWait=ready=>new Promise((resolve,reject)=>{
     def add_after(self, item: the_list.ListItem, *numbers: int, related: tuple[int, ...] = ()) -> None:
         """Make an item come After the named items, as the Order choice saves it."""
         _ = the_list.update(MORTY.id, item.id, {
-            "related_to": related, "state": the_list.ItemState.BLOCKED,
+            "related_to": related, "marks": frozenset({the_list.ItemMark.BLOCKED}),
             "blocked_by": tuple(the_list.ItemDependency(number, the_list.AFTER_CONDITION) for number in numbers),
         }, source="morty")
 
@@ -1919,9 +1916,10 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
             owner: the_list.ItemOwner = OWNER.id, number: int | the_list.NextNumber = the_list.NextNumber.AVAILABLE,
             next_check: the_list.NextCheck = the_list.NoTimestamp.UNSET,
             evidence: str = "Read https://example.invalid/proof?x=1&y=2.",
+            marks: frozenset[the_list.ItemMark] = the_list.NO_ITEM_MARKS,
             item_type: the_list.ItemType | the_list.NoItemType = the_list.ItemType.TASK) -> the_list.ListItem:
         changes: the_list.ItemChanges = {
-            "state": state, "next_check": next_check, "next_step": "Read the result and check the page.",
+            "state": state, "marks": marks, "next_check": next_check, "next_step": "Read the result and check the page.",
             "latest_status": "The page reads the saved records.", "done_when": "The checks pass.",
             "evidence": evidence,
             "eta": the_list.EtaRange(NOW + timedelta(hours=1), NOW + timedelta(hours=2))}
@@ -1936,9 +1934,9 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
         return the_list.load(MORTY.id, item.id)
 
     def fixture_items(self) -> list[the_list.ListItem]:
-        paused = self.add("Shared documentation structure", the_list.ItemState.PAUSED, number=41)
+        paused = self.add("Shared documentation structure", number=41, marks=frozenset({the_list.ItemMark.PAUSED}))
         removed = self.add("Removed task", number=54)
-        waiting = self.add("Remove the mesh code", the_list.ItemState.NEEDS_ME, number=58)
+        waiting = self.add("Remove the mesh code", number=58, marks=frozenset({the_list.ItemMark.NEEDS_ME}))
         done = self.add("Read the delivered page", the_list.ItemState.DELIVERED, number=63)
         status = self.add("Console status", number=105, owner=OTHER.id, next_check=NOW - timedelta(minutes=10))
         latest = self.add("The List in the console Straße", number=106, next_check=NOW + timedelta(hours=1))
@@ -1958,7 +1956,7 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
         return {**fields, "action": action, "words": "", "until": "", **changes}
 
     def waiting_dwight_item(self) -> tuple[the_list.ListItem, dict[str, str]]:
-        item = self.add("Read the waiting result", the_list.ItemState.NEEDS_ME, number=107)
+        item = self.add("Read the waiting result", number=107, marks=frozenset({the_list.ItemMark.NEEDS_ME}))
         item = the_list.update(MORTY.id, item.id, {"producer": DWIGHT.id}, source="morty")
         return item, self.fields(item, "read")
 
@@ -1991,7 +1989,7 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
 
     def browser_waiting_parking_refresh(self, *, unpark: bool, active_park: bool = False,
                                         lost: bool = False) -> None:
-        item = self.add("Keep a draft while waiting", the_list.ItemState.NEEDS_ME, number=3)
+        item = self.add("Keep a draft while waiting", number=3, marks=frozenset({the_list.ItemMark.NEEDS_ME}))
         root = self.root / "reviews"
         status = change_page.DeliveryStatus(root)
         if unpark:
@@ -2122,7 +2120,7 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
         for number in range(1, 18):
             _ = self.add(f"List item {number}", number=number)
         before = self.render_card_fixture(root, include_counts=False).decode()
-        _ = the_list.update(MORTY.id, "L1", {"state": the_list.ItemState.BLOCKED}, source="morty")
+        _ = the_list.update(MORTY.id, "L1", {"marks": frozenset({the_list.ItemMark.BLOCKED})}, source="morty")
         after = self.render_card_fixture(root, include_counts=False).decode()
         steps = r"""
  const main=document.querySelector('main'),firstContent=main.firstElementChild;
