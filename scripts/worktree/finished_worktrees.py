@@ -2,6 +2,7 @@
 
 from collections.abc import Callable
 from dataclasses import dataclass
+import errno
 import os
 from pathlib import Path
 import platform
@@ -26,6 +27,24 @@ class ProcessDirectoriesRead:
 @dataclass(frozen=True)
 class ProcessDirectoriesUnreadable:
     """The scan cannot prove that a worktree has no process inside it."""
+
+
+# The kernel sets PF_EXITING in the task flags at the start of exit, before it frees the cwd.
+PF_EXITING = 0x4
+
+
+def thread_in_exit(stat: Path) -> bool:
+    """Read the thread stat again: a missing entry, state Z or X, or the PF_EXITING flag proves exit."""
+    try:
+        _, separator, rest = stat.read_bytes().rpartition(b")")
+    except (FileNotFoundError, ProcessLookupError):
+        return True
+    except OSError:
+        return False
+    fields = rest.split()
+    if not separator or len(fields) <= 6 or not fields[6].isdigit():
+        return False
+    return fields[0] in (b"Z", b"X", b"x") or bool(int(fields[6]) & PF_EXITING)
 
 
 def linux_process_directories(proc: Path) -> ProcessDirectoriesRead | ProcessDirectoriesUnreadable:
@@ -59,7 +78,10 @@ def linux_process_directories(proc: Path) -> ProcessDirectoriesRead | ProcessDir
                 except PermissionError:
                     permission_denied = True
                     continue
-                except OSError:
+                except OSError as error:
+                    # A thread in exit has no cwd; skip it only when a second read proves the exit.
+                    if error.errno == errno.ENOENT and thread_in_exit(thread / "stat"):
+                        continue
                     state = process_start.proc_table_start(int(thread.name), tasks)
                     if isinstance(state, (process_start.Gone, process_start.Zombie)):
                         continue
