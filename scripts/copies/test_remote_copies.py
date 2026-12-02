@@ -166,15 +166,24 @@ class RemoteCopiesTests(unittest.TestCase):
             fields = cast(dict[str, object], json.loads(record.read_text()))
             start = fields["holder_start"]
             assert isinstance(start, str)
-            for pid, live_start, expected in (
-                (os.getpid(), process_start.Started(start), floor_claims.HeldMirror(identity, mirror.session)),
-                (os.getpid() + 1, process_start.Started(start), floor_claims.UnknownClaimHolder()),
-                (os.getpid(), process_start.Started(start + "1"), floor_claims.UnknownClaimHolder()),
-                (os.getpid(), process_start.Unreadable("fixture"), floor_claims.UnknownClaimHolder()),
-            ):
-                with (self.subTest(pid=pid, live_start=live_start),
+            unknown = floor_claims.UnknownClaimHolder()
+            rows = [
+                (fields, os.getpid(), process_start.Started(start), floor_claims.HeldMirror(identity, mirror.session)),
+                (fields, os.getpid() + 1, process_start.Started(start), unknown),
+                (fields, os.getpid(), process_start.Started(start + "1"), unknown),
+                (fields, os.getpid(), process_start.Unreadable("fixture"), unknown),
+            ]
+            if sys.platform != "darwin":
+                rows.extend((
+                    ({**fields, "holder_boot_id": "previous-boot"}, os.getpid(), process_start.Started(start), unknown),
+                    ({key: value for key, value in fields.items() if key != "holder_boot_id"},
+                     os.getpid(), process_start.Started(start), unknown),
+                ))
+            for saved, pid, live_start, expected in rows:
+                with (self.subTest(pid=pid, live_start=live_start, boot=saved.get("holder_boot_id")),
                       mock.patch.object(file_lock, "held_flock_pids", return_value={key: pid}),
                       mock.patch.object(process_start, "process_start", return_value=live_start)):
+                    _ = record.write_text(json.dumps(saved))
                     claims = floor_claims.ClaimSnapshot(frozenset(), copies.held_remote_mirrors())
                     self.assertEqual(claims.matching_claim(str(self.mirror), self.root), expected)
                     self.assertTrue(claims.holds(str(self.mirror), self.root))

@@ -41,6 +41,7 @@ from scripts.agents import worker_lifecycle
 from scripts.lib import (
     build_folder_lock, build_folders, cancellation, conf, copy_record, file_lock, git_files, process_start,
 )
+from scripts.lib.boot_identity import boot_identity
 from scripts.lib.command_locks import COMMAND_LOCKS as COMMAND_LOCKS
 from scripts.lib.copy_record import (
     AllRepositories as AllRepositories,
@@ -2273,6 +2274,19 @@ def remote_lease_path(mirror: RemoteFolderRegistration) -> Path:
     return remote_registry() / (remote_key(mirror.host, mirror.path) + ".lease")
 
 
+def remote_holder_process_fields(pid: int) -> dict[str, str]:
+    """Read the process identity fields required to name a lease holder."""
+    start = process_start.process_start(pid)
+    if not isinstance(start, process_start.Started):
+        return {}
+    if sys.platform == "darwin":
+        return {"holder_start": start.start}
+    try:
+        return {"holder_start": start.start, "holder_boot_id": boot_identity()}
+    except (OSError, ValueError):
+        return {}
+
+
 def registered_lease_session(mirror: RemoteFolderRegistration, pid: int) -> str | HolderNotRecorded:
     """Read the session if the registration matches the live process."""
     try:
@@ -2286,8 +2300,10 @@ def registered_lease_session(mirror: RemoteFolderRegistration, pid: int) -> str 
     recorded_pid = fields.get("holder_pid")
     if type(recorded_pid) is not int or recorded_pid != pid or not isinstance(session, str):
         return HolderNotRecorded()
-    start = process_start.process_start(pid)
-    return session if isinstance(start, process_start.Started) and fields.get("holder_start") == start.start else HolderNotRecorded()
+    process_fields = remote_holder_process_fields(pid)
+    if not process_fields or any(fields.get(key) != value for key, value in process_fields.items()):
+        return HolderNotRecorded()
+    return session
 
 
 def _list_holder_name(mirror: RemoteFolderRegistration, pid: int, staff_names: ListStaffNames) -> MirrorHolderName:
@@ -2364,9 +2380,7 @@ def record_remote_holder(mirror: RemoteFolderRegistration) -> None:
         "host": mirror.host, "path": mirror.path, "session": mirror.session,
         "holder_pid": pid, "last_use": time.time(),
     }
-    start = process_start.process_start(pid)
-    if isinstance(start, process_start.Started):
-        fields["holder_start"] = start.start
+    fields.update(remote_holder_process_fields(pid))
     if isinstance(mirror, RemoteMirror) and mirror.task:
         fields["task"] = mirror.task
     registry = remote_registry()

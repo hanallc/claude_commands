@@ -559,6 +559,25 @@ def pending_start_path(target: str, identity: claim_state.ClaimIdentity, *, scop
     return claim_state.pending_start_path(claim_state.state_paths(target), identity, scope_key=scope_key)
 
 
+MIRROR_OBSERVATION_ONLY = "mirror-observation-only"
+
+
+def mirror_observation_required(path: Path) -> bool:
+    """Check if a pending start permits only observation of mirror processes."""
+    try:
+        return path.read_text(encoding="ascii") == MIRROR_OBSERVATION_ONLY
+    except FileNotFoundError:
+        return False
+    except (OSError, UnicodeError):
+        return True
+
+
+def forget_settled_start(path: Path) -> None:
+    """Keep the observation restriction until release removes the claim."""
+    if not mirror_observation_required(path):
+        path.unlink(missing_ok=True)
+
+
 def start_fence_relative(identity: claim_state.ClaimIdentity, target: str, *, scope_key: str = "run") -> Path:
     state = (Path(".local/state/mac-test") if target in ("", "mac")
              else Path(".local/state/build-targets") / target)
@@ -1803,7 +1822,7 @@ class ProcessController:
                         and marker == "dispatch_start_settled=" + pending_start_key(identity)):
                     self.pending = SettledDispatchOperations()
                     if isinstance(offload_fixed_folder.get(), NoFixedOffloadFolder):
-                        pending_start_path(self.claim_target, identity, scope_key=self.claim_scope_key).unlink(missing_ok=True)
+                        forget_settled_start(pending_start_path(self.claim_target, identity, scope_key=self.claim_scope_key))
                     if not isinstance(status, ReportedMacStatus):
                         self.attempt_evidence.execution = execution_identity.ExecutionNotStarted()
                     continue
@@ -1912,6 +1931,12 @@ class ProcessController:
             if isinstance(refusal, LegacyMirrorBusyRefusal):
                 return refusal
         return MissingMacStatus(f"runner exited with status {exit_status} without a final status")
+
+    def keep_mirror_observation(self) -> None:
+        """Record the restriction before a mirror launch can refuse."""
+        if isinstance(identity := self.claim_identity, claim_state.ClaimIdentity):
+            path = pending_start_path(self.claim_target, identity, scope_key=self.claim_scope_key)
+            write_text_atomic(path, MIRROR_OBSERVATION_ONLY)
 
 
 def parse_cleanup(value: str) -> CleanupOutcome:
@@ -3560,7 +3585,11 @@ def leftover_check_script(repository: MirrorScope, target: str = "mac", slot: in
     checks = ""
     if isinstance(saved_folder, NoFixedOffloadFolder) and fence is not None:
         saved_folder = SavedOffloadFolder(fence.with_suffix(".folder"))
-    if isinstance(repository, KnownRepository) and not observe:
+    may_signal = not observe
+    if may_signal and isinstance(saved_folder, SavedOffloadFolder):
+        pending = claim_state.state_paths(target).directory / "pending-starts" / saved_folder.path.stem
+        may_signal = not mirror_observation_required(pending)
+    if isinstance(repository, KnownRepository) and may_signal:
         checks += r'''leftover_pids=$(select_leftovers) || exit "$?"
 printf '%s\n' "$leftover_pids" | while IFS= read -r leftover_pid; do
     [ -n "$leftover_pid" ] && kill "$leftover_pid" 2>/dev/null
@@ -3695,6 +3724,7 @@ def settle_pending_start(controller: ProcessController, config: OffloadConfig, h
         return StartUnsettled(str(error), LeftoverCheckFailed(f"cleanup settings unavailable: {error}"))
     if isinstance(offload_fixed_folder.get(), HeldOffloadFolder):
         setup = dispatch_fence_setup(identity, target, controller.claim_scope_key)
+        observe = observe or mirror_observation_required(pending_start_path(target, identity, scope_key=controller.claim_scope_key))
         checked = check_leftovers(connection, host, repository, target, slot, fence_setup=setup, observe=observe)
         if isinstance(checked, LeftoversEnded):
             controller.pending = SettledDispatchOperations()
@@ -3708,7 +3738,7 @@ def settle_pending_start(controller: ProcessController, config: OffloadConfig, h
             and "dispatch_start_settled=" + pending_start_key(identity) in observed.output.splitlines()):
         controller.pending = SettledDispatchOperations()
         if isinstance(offload_fixed_folder.get(), NoFixedOffloadFolder):
-            pending_start_path(target, identity, scope_key=controller.claim_scope_key).unlink(missing_ok=True)
+            forget_settled_start(pending_start_path(target, identity, scope_key=controller.claim_scope_key))
         return StartSettled(observed.result)
     return StartUnsettled("the original remote start has not settled", observed.result)
 
@@ -3962,8 +3992,12 @@ def claimed_run(
     fence_setup = (dispatch_fence_setup(identity, request.target, controller.claim_scope_key)
                    if fixed_folder and isinstance(identity, claim_state.ClaimIdentity) else "")
     post_fetch_cleanup = isinstance(request.fetch, FetchFolder)
+    post_fetch_started = False
 
     def check_leftovers_for_run(settings: OffloadConfig, *, observe: bool = False) -> LeftoverCheckResult:
+        if isinstance(identity, claim_state.ClaimIdentity):
+            observe = observe or mirror_observation_required(
+                pending_start_path(request.target, identity, scope_key=controller.claim_scope_key))
         if observe:
             return check_current_leftovers(settings, settings.host, repository, request.target, request.slot,
                                            fence_setup=fence_setup, observe=True)
@@ -4072,11 +4106,21 @@ def claimed_run(
             command = fenced_start_command(identity, request.target, command, scope_key=controller.claim_scope_key,
                                            retain_fence=fixed_folder or post_fetch_cleanup)
         arguments = [*ssh_prefix(config), f"(\n{command}\n) 2>&1"]
+        controller.keep_mirror_observation()
         try:
             remote_status = (controller.stream_mac_run(arguments, CleanupAfterVerdict(after_verdict_seconds(config, request)))
                              if routed_mac_command else controller.stream_mac_run(arguments))
         finally:
             controller.mirror_launch_refusal_key = ""
+        if (isinstance(identity, claim_state.ClaimIdentity)
+                and isinstance(controller.mirror_launch_refusal, NoMirrorBusyRefusal)
+                and not isinstance(remote_status, (MacSshDisconnected, MacSshLocalError, MalformedMacVerdict))
+                and not (isinstance(remote_status, MissingMacStatus)
+                         and isinstance(remote_status.cleanup, CleanupStreamTimedOut))):
+            path = pending_start_path(request.target, identity, scope_key=controller.claim_scope_key)
+            # A failed write can leave the stricter observation rule in place.
+            with suppress(OSError):
+                write_text_atomic(path, pending_start_key(identity))
         if isinstance(remote_status, MacSshDisconnected):
             outage = eligibility.mac_outage_window(config.unreachable_wait_s, remote_status.observed_at,
                                                    remote_status.observed_monotonic,
@@ -4098,7 +4142,7 @@ def claimed_run(
                 return LostMacRun(elapsed_seconds(started), "remote startup has no acknowledgement")
             if not recovered_pending and isinstance(identity, claim_state.ClaimIdentity):
                 controller.pending = SettledDispatchOperations()
-                pending_start_path(request.target, identity, scope_key=controller.claim_scope_key).unlink(missing_ok=True)
+                forget_settled_start(pending_start_path(request.target, identity, scope_key=controller.claim_scope_key))
         if (isinstance(remote_status, (MalformedMacVerdict, MacSshLocalError))
                 or isinstance(remote_status, MissingMacStatus) and isinstance(remote_status.cleanup, CleanupStreamTimedOut)):
             return MacCleanupUnconfirmed(elapsed_seconds(started), remote_status.detail)
@@ -4151,14 +4195,22 @@ def claimed_run(
             status_command = shlex.join(["printf", "%s\\n", *report])
             cleanup_command = copies.remote_use_command(
                 mirror, status_command + "; " + remote_cleanup_command(config, request, repository))
+            # This launch can refuse or lose its reply after the tests have ended.
+            post_fetch_started = True
+            controller.keep_mirror_observation()
+            controller.mirror_launch_refusal_key = uuid.uuid4().hex
+            cleanup_command = floor_claims.mirror_refusal_command(cleanup_command, controller.mirror_launch_refusal_key)
             cleanup_command = after_mac_floor_group(mirror.path, cleanup_command)
             if isinstance(identity, claim_state.ClaimIdentity):
                 cleanup_command = fenced_start_command(identity, request.target, cleanup_command,
                     scope_key=controller.claim_scope_key, retain_fence=fixed_folder)
             arguments = [*ssh_prefix(config), f"(\n{cleanup_command}\n) 2>&1"]
-            cleanup = (controller.stream_mac_run(arguments,
-                                                 CleanupOnly(config.leftover_timeout_s + mac_cleanup_seconds(config)))
-                       if routed_mac_command else controller.stream_mac_run(arguments))
+            try:
+                cleanup = (controller.stream_mac_run(arguments,
+                                                     CleanupOnly(config.leftover_timeout_s + mac_cleanup_seconds(config)))
+                           if routed_mac_command else controller.stream_mac_run(arguments))
+            finally:
+                controller.mirror_launch_refusal_key = ""
             remote_status = replace(remote_status, cleanup=(
                 cleanup.cleanup if isinstance(cleanup, (ReportedMacStatus, MissingMacStatus)) else CleanupUnconfirmed()))
         evidence.completion = "confirmed"
@@ -4172,12 +4224,13 @@ def claimed_run(
                 and pending_start_path(request.target, identity, scope_key=controller.claim_scope_key).exists()
                 and (setup_failed or isinstance(remote_status.cleanup, CleanupUnconfirmed))
                 and not isinstance(remote_status.cleanup, CleanupStreamTimedOut)):
-            settlement = settle_pending_start(controller, config, config.host, repository, request.target, request.slot)
+            settlement = settle_pending_start(controller, config, config.host, repository, request.target, request.slot,
+                                              observe=post_fetch_started)
             release_allowed = isinstance(settlement, StartSettled)
             observe_cleanup(evidence, settlement.leftovers)
             report_leftover_check(settlement.leftovers, request)
         elif isinstance(remote_status.cleanup, CleanupUnconfirmed):
-            checked = check_leftovers_for_run(config)
+            checked = check_leftovers_for_run(config, observe=post_fetch_started)
             release_allowed = isinstance(checked, LeftoversEnded)
             observe_cleanup(evidence, checked)
             report_leftover_check(checked, request)
@@ -4201,12 +4254,13 @@ def claimed_run(
         controller.stop()
         if not release_allowed and isinstance(controller.mirror_launch_refusal, NoMirrorBusyRefusal):
             if post_fetch_cleanup and not fixed_folder:
-                settlement = settle_pending_start(controller, config, config.host, repository, request.target, request.slot)
+                settlement = settle_pending_start(controller, config, config.host, repository, request.target, request.slot,
+                                                  observe=post_fetch_started)
                 release_allowed = isinstance(settlement, StartSettled)
                 observe_cleanup(evidence, settlement.leftovers)
                 report_leftover_check(settlement.leftovers, request)
             elif isinstance(controller.pending, SettledDispatchOperations):
-                checked = check_leftovers_for_run(config)
+                checked = check_leftovers_for_run(config, observe=post_fetch_started)
                 release_allowed = isinstance(checked, LeftoversEnded)
                 observe_cleanup(evidence, checked)
                 report_leftover_check(checked, request)

@@ -1926,6 +1926,55 @@ else:
                 self.assertEqual(replay.returncode, os.EX_TEMPFAIL, replay.stdout + replay.stderr)
                 self.assertEqual(next_output.read_text(), "new build")
 
+    def test_post_fetch_mirror_refusal_keeps_an_unrelated_checkout_process_alive(self) -> None:
+        self.install_real_fixed_folder_transport()
+        self.set_leftover_answer("remaining")
+        ssh = self.bin_directory / "ssh"
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            address = cast(tuple[str, int], listener.getsockname())
+            listener.listen()
+            listener.settimeout(TEST_HANG_GUARD_SECS)
+            branch = 'if "sweep.sweep_workspace" in command and "~/.claude/scripts/lint/lint " not in command:\n'
+            stub = ssh.read_text()
+            self.assertIn(branch, stub)
+            gate = (
+                branch
+                + "    import socket\n"
+                + f"    with socket.create_connection({address!r}, timeout={TEST_HANG_GUARD_SECS}) as barrier:\n"
+                + "        assert barrier.recv(1) == b'+'\n"
+            )
+            self.write_executable(ssh, stub.replace(branch, gate, 1))
+            run = self.start_command(runner_options=("--fetch", "report"), direct_placement=True)
+            readable, _, _ = select.select([listener, run.status_descriptor], [], [], TEST_HANG_GUARD_SECS)
+            if listener not in readable:
+                output, _ = run.communicate(timeout=TEST_HANG_GUARD_SECS)
+                self.fail(f"The runner did not reach post-fetch mirror-use.\n{output}")
+            ready = listener.accept()[0]
+            with ready:
+                checkout = Path((self.stub_directory / "checkout-path").read_text())
+                with START_SUBPROCESS([sys.executable, "-c", "import sys; sys.stdin.read(1)"],
+                                      stdin=subprocess.PIPE, cwd=checkout, text=True) as outsider:
+                    assert outsider.stdin is not None
+                    try:
+                        ready.sendall(b"+")
+                        output, _ = run.communicate(timeout=TEST_HANG_GUARD_SECS)
+                        self.assertIn("mirror process check", output)
+                        self.assertEqual(run.returncode, 0, output)
+                        values = dict(line.split("=", 1) for line in self.result_path.read_text().splitlines())
+                        self.assertEqual((values["mac"], values["reason"]), ("passed", ""))
+                        self.assertEqual((self.state_directory / "fetched/call-signal/report/result.txt").read_text(),
+                                         "fixture result\n")
+                        self.assertIsNone(outsider.poll())
+                        self.assertTrue(self.claim_file.exists())
+                        checks = self.leftover_events()
+                        self.assertTrue(checks, output)
+                        for event in checks:
+                            self.assertNotIn('kill "$leftover_pid"', event["args"][-1])
+                            self.assertNotIn('kill -9 "$leftover_pid"', event["args"][-1])
+                    finally:
+                        outsider.stdin.close()
+
     def test_term_during_source_transfer_keeps_the_claim_for_a_live_receiver(self) -> None:
         self.install_real_fixed_folder_transport(hold_receiver=True)
         gate = os.open(self.stub_directory / "continue-copy", os.O_WRONLY | os.O_NONBLOCK)
@@ -2788,7 +2837,7 @@ select.select([], [], [], 2)
         self.fixture["run_lines"] = [{"stream": "stdout", "text": "copies: /mirror/hana: busy; held by a live claim"}]
         self.fixture["cleanup_lines"] = ["leftovers=3", "rc=0"]
         self.sync_fixture()
-        result = self.command(runner_options=("--target", "mac"), direct_placement=True)
+        result = self.process_command(runner_options=("--target", "mac"))
         self.assertEqual(result.returncode, 75, result.stdout + result.stderr)
         self.assert_wire("lost", "cleanup_unconfirmed")
         self.assertTrue(self.claim_file.exists())
@@ -2797,6 +2846,18 @@ select.select([], [], [], 2)
         for command in checks:
             self.assertNotIn('kill "$leftover_pid"', command)
             self.assertNotIn('kill -9 "$leftover_pid"', command)
+        retained = self.remote_claim()
+        self.clear_events()
+        result = self.command("--no-fail-fast", runner_options=("--target", "mac"), subprocess_cli=True)
+        self.assertEqual(result.returncode, 75, result.stdout + result.stderr)
+        self.assert_wire("declined", "busy")
+        self.assertTrue(self.claim_file.exists())
+        current = self.remote_claim()
+        self.assertEqual((current["claim_id"], current["episode"], current["attempt"]),
+                         (retained["claim_id"], retained["episode"], retained["attempt"]))
+        takeover, = self.leftover_events()
+        self.assertNotIn('kill "$leftover_pid"', takeover["args"][-1])
+        self.assertNotIn('kill -9 "$leftover_pid"', takeover["args"][-1])
 
     def test_copy_refusal_records_cleanup_without_receiver_proof_as_unconfirmed(self) -> None:
         self.fixture["rsync_status"] = 23
