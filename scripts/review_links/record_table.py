@@ -1077,7 +1077,7 @@ function filterSelection(name){
   return {
    set(value,fallback='all'){
     const stored=isStaffChipFilter(name) ? encodeIdentity(value) : value;
-    const allowHidden=name!=='show' || Boolean(options.selectShow);
+    const allowHidden=name!=='show' || Boolean(options.selectShow) || Boolean(options.keepHiddenShow?.(value,type));
     return filterValue(filterControl.select(row,filterChipValue(name,stored),{allowHidden,fallback}));
    },
    bind(change){filterControl.bind(row,value=>change(filterValue(value)));},

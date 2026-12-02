@@ -49,6 +49,26 @@ class RoutingRuleTests(unittest.TestCase):
                     self.assertEqual(result.returncode, 2)
                     self.assertIn(message, result.stderr)
 
+    def test_gpu_box_flags_need_a_value_and_the_hana_gpu_target(self) -> None:
+        parser = shell_functions(Path(__file__).with_name("verify.sh"), "parse_routing_arguments")
+        script = parser + '\nCMD=test\nparse_routing_arguments "$@"\nprintf "%s|" "${GPU_RUN_FLAGS[@]}" "${ARGS[@]}"'
+        cases = (
+            (("--region",), 2, "--region needs a value."),
+            (("--box-type", "g6.2xlarge", "--target", "mac"), 2,
+             "--box-type, --region and --outside-daily-limit need --target hana-gpu."),
+            (("pkg", "--target", "hana-gpu", "--box-type", "g6.2xlarge", "--region", "eu-west-3",
+              "--outside-daily-limit", "nate allows it"), 0,
+             "--box-type|g6.2xlarge|--region|eu-west-3|--outside-daily-limit|nate allows it|pkg|"),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            for words, status, text in cases:
+                with self.subTest(words=words):
+                    result = subprocess.run(["bash", "-c", script, "verify-parser", *words],
+                        env=verify_test_environment(), cwd=directory, capture_output=True, text=True,
+                        check=False, timeout=TEST_HANG_GUARD_SECS)
+                    self.assertEqual(result.returncode, status, result.stderr)
+                    self.assertIn(text, result.stderr if status else result.stdout)
+
     def test_attached_is_a_build_flag_that_leaves_the_command_words(self) -> None:
         parser = shell_functions(Path(__file__).with_name("verify.sh"), "parse_routing_arguments") + r'''
 VERIFY_CALL_ENVIRONMENT=()

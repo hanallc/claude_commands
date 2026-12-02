@@ -184,6 +184,30 @@ def conversation_move(session: str, launch: Path) -> ConversationMove:
     return ConversationMove(tuple(steps))
 
 
+@dataclass(frozen=True)
+class ConversationPlaced:
+    moved: bool
+
+
+@dataclass(frozen=True)
+class ConversationKept:
+    reason: str
+
+
+def place_conversation(session: str, launch: Path) -> ConversationPlaced | ConversationKept:
+    """Move a stopped Claude conversation into its launch folder's project before its resume.
+
+    Every Claude resume path calls this. A failure keeps the file in place, because Claude
+    resumes a conversation from any project folder.
+    """
+    try:
+        move = conversation_move(session, launch)
+        move.apply()
+    except (OSError, ValueError) as error:
+        return ConversationKept(next(iter(str(error).splitlines()), type(error).__name__))
+    return ConversationPlaced(bool(move.steps))
+
+
 @dataclass
 class TranscriptMoves:
     folders: tuple[ProjectFolderRename, ...]

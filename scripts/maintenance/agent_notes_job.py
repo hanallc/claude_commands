@@ -169,9 +169,13 @@ def _perform(part: Part) -> int:
             reports = saved.reports if isinstance(saved, usage_store.RecentTimerUsage) else []
             observed = saved.observed_at if isinstance(saved, usage_store.RecentTimerUsage) else now
             readings = quota_alert.codex_alert_pass(workers, reports, observed)
-            for line in [*agent_notes.watch_usage(reports, selection, workers, readings),
+            from scripts.agents import stop_resume
+            # An automatic move from this part runs in its own systemd unit, so the part time limit never ends it.
+            with stop_resume.detached_moves():
+                lines = [*agent_notes.watch_usage(reports, selection, workers, readings),
                          *quota_alert.alert(list(note_file.read_notes()), selection=selection, codex_readings=readings),
-                         *live_settings.publish_waiting(), *mac_wake.start()]:
+                         *live_settings.publish_waiting(), *mac_wake.start()]
+            for line in lines:
                 print(line)
         else:
             agent_notes.mark_tier(codex_pacer.tick(list(note_file.read_notes())))

@@ -718,7 +718,7 @@ def _historical_project_timing(
         if event is None:
             continue
         if not pass_recorder.string(event.get("working_dir")):
-            owner = unit_runs.run_owner(event, record)
+            owner = unit_runs.recorded_run_owner(event, record)
             if isinstance(owner, staff.StaffRow) and not isinstance(owner.worktree, staff.WorktreeUnfilled):
                 event = {**event, "working_dir": str(owner.worktree.path)}
         if (
