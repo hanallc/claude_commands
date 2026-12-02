@@ -3464,6 +3464,25 @@ Proof: a test with an older waiting step and a CI step whose job started before 
 
 **Files:** `scripts/review_links/serve.py`, `scripts/build_queue/memory_live.html`, `scripts/build_queue/memory_feed.py`, their tests.
 
+### Phase prioend — A queue priority with a condition ends when its condition ends  · status: todo
+
+Item 1661 (producer bob). Order: builds 16:21 Dec 2.
+The natemerge priority from 2026-11-19 ("merge tests first while AWS holds the account") stays after AWS returns, so each natemerge run ranks before a held head.
+A priority entry carries an end: an end time, or a named condition that the service checks.
+The service drops an ended entry and logs one line. A priority with no end stays as today.
+Tests: a table row in the existing priority test for a timed end and for a condition end.
+
+### Phase chargeuse — A test-affected step is charged at its use plus the runner governor  · status: todo
+
+Item 1661. A --affected run holds a 4.5 GiB promise and uses about 1 GiB. The unspent promise blocks an 8.9 GiB head.
+Charge a test-affected step at its measured use plus the gate runner memory governor (4 GiB today), capped at its profile promise.
+Tests: a table row in the admission charge test; the head start check uses the new charge.
+
+### Phase slimsuper — The detached-run supervisor holds little memory  · status: todo
+
+Item 1661. 67 supervise processes hold about 104 MiB each, about 6.3 GiB of swap.
+The supervise path imports only what it needs. Measure resident and swap size before and after on natedev.
+
 ### Phase reconnect — A waiting run says each time it is back in the queue  · status: todo
 **From hana, 2026-11-22 11:20 EST (cables p11).** Rules touched (version 2): 15. Small; not urgent.
 
