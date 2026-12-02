@@ -2406,8 +2406,7 @@ def _restart(pane_evidence: ExitStack, operation: shutdown_record.RestartActivit
                 replace(issue, reason=f"{issue.reason.rstrip('.')}. {reason}", step=f"{issue.step} {step}", operator=True))
 
     def remove_started(holder: staff.StaffRow) -> None:
-        if (holder.kind == "producer"
-                and (isinstance(holder.exited, staff.Exited) or isinstance(holder.paused, staff.Paused))):
+        if holder.kind == "producer" and isinstance(holder.paused, staff.Paused):
             _ = staff.resume(str(holder.id))
         resolved = resume_checks.worker_restores.resolved(holder.id)
         done = [member for member in members_by_holder[holder.id]
