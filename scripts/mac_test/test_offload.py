@@ -8,6 +8,7 @@ from datetime import datetime, timedelta, timezone
 import json
 import os
 import re
+import select
 import shlex
 import shutil
 import signal
@@ -570,21 +571,26 @@ class RunnerCompletionTests(unittest.TestCase):
     def test_busy_removal_before_ssh_disconnect_leaves_start_pending(self) -> None:
         controller = offload.ProcessController()
         controller.native_verdict = offload.NativeMacVerdictChannel(Path("fixture-fence"), "fixture-attempt")
+        key = "a" * 32
+        controller.mirror_launch_refusal_key = key
+        record = (floor_claims.MIRROR_REFUSAL_RESULT + key + ' {"session": "claim-holder"}\n').encode()
         transport = b"client_loop: send disconnect: Broken pipe\n"
-        for refusal in (
-            b'held by session claim-holder (gate tests)',
-            b'held by repository claim {"session": "claim-holder", "what": "gate tests"}',
-            b'held by session claim-holder',
-            b'held by a live claim',
+        for refusal, extra in (
+            (b'held by session claim-holder (gate tests)', b""),
+            (b'held by repository claim {"session": "claim-holder", "what": "gate tests"}', b""),
+            (b'held by session claim-holder', b""),
+            (b'held by a live claim', b""),
+            (b'held by session claim-holder', record),
         ):
             output = b"test running\ncopies: /mirror/hana: busy; " + refusal + b"\n"
-            with (self.subTest(refusal=refusal), fixture_ssh_process(output, transport, 255) as process,
+            with (self.subTest(refusal=refusal, record=extra), fixture_ssh_process(output + extra, transport, 255) as process,
                   mock.patch.object(subprocess, "Popen", return_value=process), redirect_stdout(io.StringIO()) as log):
                 answer = controller.stream_mac_run(["ssh", "fixture", "run"])
                 self.assertIsInstance(controller.pending, offload.PendingStartOperation)
                 self.assertIsInstance(controller.attempt_evidence.execution, execution_identity.ExecutionEvidenceUnavailable)
                 self.assertIsInstance(answer, offload.MacSshDisconnected)
                 self.assertIn(output.decode(), log.getvalue())
+                self.assertNotIn(floor_claims.MIRROR_REFUSAL_RESULT, log.getvalue())
 
     def test_capture_timeout_closes_the_pipes_before_reaping(self) -> None:
         arguments = ["ssh", "fixture", "true"]
@@ -1238,23 +1244,28 @@ class MacPlacementWaitTests(unittest.TestCase):
 @final
 class BusyHolderTests(unittest.TestCase):
     def test_mirror_busy_refusal_reads_only_the_structured_repository_job(self) -> None:
+        key = "e" * 32
+        prefix = f"{floor_claims.MIRROR_REFUSAL_RESULT}{key} "
         for what in ("mirror lease", "mirror process check", 'test (workspace); retry "quoted"'):
             with self.subTest(what=what):
                 holder = json.dumps({"session": "claim-holder", "what": what})
-                detail = (f"copy: rsync: copies: /mirror/hana: busy; held by repository claim {holder}"
-                          + "; rsync error: code 12 (protocol error)")
-                self.assertEqual(offload.mirror_busy_refusal(detail),
+                self.assertEqual(offload.mirror_busy_refusal(prefix + holder, key),
                                  offload.MirrorBusyRefusal(offload.KnownMacJob(f"session claim-holder ({what})")))
+                self.assertEqual(offload.mirror_busy_refusal(prefix + holder, "f" * 32), offload.NoMirrorBusyRefusal())
 
     def test_mirror_busy_refusal_reads_the_repository_claim_holder(self) -> None:
-        detail = ("copy: rsync: copies: /mirror/hana: busy; "
-                  "held by session claim-holder (test (workspace); retry); rsync error: code 12")
-        self.assertEqual(offload.mirror_busy_refusal(detail),
+        key = "e" * 32
+        detail = "copies: /mirror/hana: busy; held by session claim-holder (test (workspace); retry)"
+        self.assertTrue(offload.legacy_mirror_busy_line(detail))
+        self.assertEqual(offload.mirror_busy_refusal(detail, key), offload.NoMirrorBusyRefusal())
+        holder = json.dumps({"session": "claim-holder", "what": "test (workspace); retry"})
+        self.assertEqual(offload.mirror_busy_refusal(f"{floor_claims.MIRROR_REFUSAL_RESULT}{key} {holder}", key),
                          offload.MirrorBusyRefusal(offload.KnownMacJob("session claim-holder (test (workspace); retry)")))
 
     def test_mirror_busy_refusal_reads_a_live_claim_without_a_holder(self) -> None:
-        detail = "copies: /mirror/hana: busy; held by a live claim"
-        self.assertEqual(offload.mirror_busy_refusal(detail), offload.MirrorBusyRefusal(offload.UnreadableMacHolder()))
+        key = "e" * 32
+        line = floor_claims.MIRROR_REFUSAL_RESULT + key + ' {"session": ""}'
+        self.assertEqual(offload.mirror_busy_refusal(line, key), offload.MirrorBusyRefusal(offload.UnreadableMacHolder()))
 
     def test_claim_reply_preserves_other_output_and_decodes_only_known_checks(self) -> None:
         output = "claim child output\n"
@@ -1818,6 +1829,51 @@ else:
         self.assertFalse(build_folders.copy_keep_file(checkout).exists())
         dispatch = Path(self.environment["HOME"]) / ".local/state/mac-test/dispatch-fences"
         self.assertEqual(list(dispatch.rglob("*.folder")), [])
+
+    def test_mirror_launch_refusal_keeps_an_unrelated_checkout_process_alive(self) -> None:
+        self.install_real_fixed_folder_transport()
+        ssh = self.bin_directory / "ssh"
+        log = self.stub_directory / "refusal-cleanup-command"
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            address = cast(tuple[str, int], listener.getsockname())
+            listener.listen()
+            listener.settimeout(TEST_HANG_GUARD_SECS)
+            branch = 'if "copies.py mirror-use " in command and "\\ndispatch_status=$?\\n" in command:\n'
+            stub = ssh.read_text()
+            self.assertIn(branch, stub)
+            gate = (
+                'if "select_leftovers()" in command:\n'
+                + f"    Path({str(log)!r}).write_text(command)\n"
+                + branch
+                + "    import socket\n"
+                + f"    with socket.create_connection({address!r}, timeout={TEST_HANG_GUARD_SECS}) as barrier:\n"
+                + "        assert barrier.recv(1) == b'+'\n"
+            )
+            self.write_executable(ssh, stub.replace(branch, gate, 1))
+            run = self.start_command(direct_placement=True)
+            readable, _, _ = select.select([listener, run.status_descriptor], [], [], TEST_HANG_GUARD_SECS)
+            if listener not in readable:
+                output, _ = run.communicate(timeout=TEST_HANG_GUARD_SECS)
+                self.fail(f"The runner did not reach mirror-use.\n{output}")
+            ready = listener.accept()[0]
+            with ready:
+                checkout = Path((self.stub_directory / "checkout-path").read_text())
+                with START_SUBPROCESS([sys.executable, "-c", "import sys; sys.stdin.read(1)"],
+                                      stdin=subprocess.PIPE, cwd=checkout, text=True) as outsider:
+                    assert outsider.stdin is not None
+                    try:
+                        ready.sendall(b"+")
+                        output, _ = run.communicate(timeout=TEST_HANG_GUARD_SECS)
+                        self.assertIn("mirror process check", output)
+                        self.assertFalse(log.exists(), log.read_text() if log.exists() else output)
+                        self.assertEqual(run.returncode, 75, output)
+                        self.assert_wire("declined", "busy")
+                        self.assertIsNone(outsider.poll())
+                        self.assertFalse((checkout / "report").exists())
+                        self.assertFalse(self.claim_file.exists())
+                    finally:
+                        outsider.stdin.close()
 
     def test_offload_refuses_a_registration_killed_after_the_start_mark_before_rsync(self) -> None:
         self.assert_offload_refuses_killed_registration(FixedRegistrationKillPoint.BEFORE_GIT)
@@ -2620,7 +2676,9 @@ select.select([], [], [], 2)
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertFalse(path.exists())
         self.fixture["run_status_reported"] = False
+        self.fixture["run_ssh_status"] = copy_record.COPY_ERROR_STATUS
         self.fixture["run_lines"] = [{"stream": "stdout", "text": "copies: /mirror/hana: busy; held by session grep"}]
+        self.add_mirror_refusal_result('    exit "$run_ssh_status"', "$remote", {"session": "grep"})
         self.sync_fixture()
         result = self.command(runner_options=("--target", "mac"), direct_placement=True)
         self.assertEqual(result.returncode, 75, result.stdout)
@@ -2734,7 +2792,11 @@ select.select([], [], [], 2)
         self.assertEqual(result.returncode, 75, result.stdout + result.stderr)
         self.assert_wire("lost", "cleanup_unconfirmed")
         self.assertTrue(self.claim_file.exists())
-        self.assertTrue(any("select_leftovers()" in event["args"][-1] for event in self.events_for("ssh")))
+        checks = [event["args"][-1] for event in self.events_for("ssh") if "select_leftovers()" in event["args"][-1]]
+        self.assertTrue(checks)
+        for command in checks:
+            self.assertNotIn('kill "$leftover_pid"', command)
+            self.assertNotIn('kill -9 "$leftover_pid"', command)
 
     def test_copy_refusal_records_cleanup_without_receiver_proof_as_unconfirmed(self) -> None:
         self.fixture["rsync_status"] = 23
@@ -2761,6 +2823,19 @@ select.select([], [], [], 2)
         _ = stub.write_text(stub.read_text().replace('    exit "$rsync_status"',
             f"    printf '%s\\n' '{first_line}' '{second_line}' >&2\n" + '    exit "$rsync_status"'))
 
+    def add_mirror_refusal_result(self, exit_line: str, command: str, holder: dict[str, str]) -> None:
+        stub = self.bin_directory / "command-stub"
+        script = stub.read_text()
+        self.assertIn(exit_line, script)
+        prefix = shlex.quote(floor_claims.MIRROR_REFUSAL_RESULT)
+        record = shlex.quote(json.dumps(holder))
+        marker = (
+            f"    if [[ \"{command}\" =~ {floor_claims.MIRROR_REFUSAL_KEY}=([0-9a-f]{{32}}) ]]; then\n"
+            + f"""        printf '%s%s %s\\n' {prefix} "${{BASH_REMATCH[1]}}" {record} >&2\n"""
+            + "    fi\n"
+        )
+        _ = stub.write_text(script.replace(exit_line, marker + exit_line, 1))
+
     def test_copy_refusal_keeps_rsync_stderr_in_output_and_the_result(self) -> None:
         self.copy_refusal_stub(23, "rsync: destination denied", "rsync error: code 23")
 
@@ -2778,6 +2853,7 @@ select.select([], [], [], 2)
         # Each check is a separate test, so no earlier fixture placement holds the Mac scope (List 519).
         self.copy_refusal_stub(12, f"copies: /mirror/hana: busy; held by session reader ({check})",
                                "rsync error: code 12")
+        self.add_mirror_refusal_result('    exit "$rsync_status"', "$*", {"session": "reader", "check": check})
         backoff = self.state_directory / "mirror-busy-hana.until"
         before = len(self.events_for("rsync"))
         result = self.command(runner_options=("--target", "mac"))

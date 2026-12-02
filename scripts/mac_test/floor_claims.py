@@ -51,7 +51,13 @@ MIRROR_METADATA = (MIRROR_SESSION, MIRROR_MARK, MIRROR_RECORD)
 MIRROR_REMOVAL_SUFFIX = ".copy-removing.json"
 MIRROR_LEASE_FDS = "COPIES_MIRROR_LEASE_FDS"
 DIAGNOSTIC_FIELD_CHARS = 240
-REPOSITORY_CLAIM_REFUSAL = "held by repository claim "
+MIRROR_REFUSAL_KEY = "COPIES_MIRROR_REFUSAL_KEY"
+MIRROR_REFUSAL_RESULT = "copies_mirror_refusal="
+
+
+def mirror_refusal_command(command: str, key: str) -> str:
+    """Request a separate refusal result from the mirror launcher."""
+    return f"env {MIRROR_REFUSAL_KEY}={shlex.quote(key)} {command}"
 
 
 def claim_display_field(value: str) -> str:

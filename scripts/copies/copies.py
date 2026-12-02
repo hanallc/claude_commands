@@ -2274,7 +2274,7 @@ def remote_lease_path(mirror: RemoteFolderRegistration) -> Path:
 
 
 def registered_lease_session(mirror: RemoteFolderRegistration, pid: int) -> str | HolderNotRecorded:
-    """Read the session from a registration that matches the live lease PID."""
+    """Read the session if the registration matches the live process."""
     try:
         raw = cast(object, json.loads(remote_record_path(mirror).read_text(encoding="utf-8")))
     except (OSError, ValueError):
@@ -2286,7 +2286,8 @@ def registered_lease_session(mirror: RemoteFolderRegistration, pid: int) -> str 
     recorded_pid = fields.get("holder_pid")
     if type(recorded_pid) is not int or recorded_pid != pid or not isinstance(session, str):
         return HolderNotRecorded()
-    return session
+    start = process_start.process_start(pid)
+    return session if isinstance(start, process_start.Started) and fields.get("holder_start") == start.start else HolderNotRecorded()
 
 
 def _list_holder_name(mirror: RemoteFolderRegistration, pid: int, staff_names: ListStaffNames) -> MirrorHolderName:
@@ -2356,12 +2357,16 @@ def record_remote_holder(mirror: RemoteFolderRegistration) -> None:
     """Publish ownership while the caller holds the folder lease."""
     _ = checked_owner(mirror.owner)
     _ = repository_scope(mirror.repository)
+    pid = os.getpid()
     fields: dict[str, object] = {
         "kind": "remote-fixed-folder" if isinstance(mirror, RemoteFixedFolder) else "remote-mirror",
         "owner": mirror.owner, "repo": mirror.repository.name,
         "host": mirror.host, "path": mirror.path, "session": mirror.session,
-        "holder_pid": os.getpid(), "last_use": time.time(),
+        "holder_pid": pid, "last_use": time.time(),
     }
+    start = process_start.process_start(pid)
+    if isinstance(start, process_start.Started):
+        fields["holder_start"] = start.start
     if isinstance(mirror, RemoteMirror) and mirror.task:
         fields["task"] = mirror.task
     registry = remote_registry()
@@ -2803,11 +2808,14 @@ def remote_copies_command(action: str, mirror: RemoteFolderRegistration, *tail: 
 
 
 def remote_rsync(source: Path, mirror: RemoteFolderRegistration, excludes: Path, options: list[str],
-                 *, receiver_setup: str = "", protect_fixed_recovery: bool = False) -> list[str]:
+                 *, receiver_setup: str = "", protect_fixed_recovery: bool = False,
+                 refusal_key: str = "") -> list[str]:
     """Refresh a leased mirror through the remote copy owner."""
     from scripts.mac_test import floor_claims
 
     receiver = remote_copies_command("mirror-receive", mirror, "--", "rsync")
+    if refusal_key:
+        receiver = floor_claims.mirror_refusal_command(receiver, refusal_key)
     if receiver_setup:
         receiver = receiver_setup + "exec " + receiver
     # Keep the existing command order while metadata removal keeps the record last.
@@ -2902,6 +2910,27 @@ def mirror_has_process(tree: Path, processes: MirrorProcessScan) -> bool:
     return isinstance(group, int) and group in processes.unreadable_groups
 
 
+class MirrorClaimRefused(CopyError):
+    """A mirror guard refused before the payload started."""
+
+    def __init__(self, tree: Path, session: str = "", *, what: str = "", check: str = "",
+                 repository_claim: bool = False) -> None:
+        from scripts.mac_test import floor_claims
+
+        session = floor_claims.claim_display_field(session)
+        what = floor_claims.claim_display_field(what)
+        self.holder_fields: dict[str, str] = {"session": session}
+        if session and repository_claim:
+            self.holder_fields["what"] = what
+            holder = f"session {session} ({what})"
+        elif check:
+            self.holder_fields["check"] = check
+            holder = f"session {session or 'unreadable'} ({check})"
+        else:
+            holder = f"session {session}" if session else "a live claim"
+        super().__init__(f"{tree}: busy; held by {holder}")
+
+
 @contextmanager
 def local_mirror_lease(tree: Path, session: str, *, create: bool = True,
                        create_tree: bool = True) -> Generator[None]:
@@ -2934,10 +2963,10 @@ def local_mirror_lease(tree: Path, session: str, *, create: bool = True,
             busy = True
         if busy:
             try:
-                held = (tree / floor_claims.MIRROR_SESSION).read_text().strip() or "unreadable"
-            except OSError:
-                held = "unreadable"
-            raise CopyError(f"{tree}: busy; held by session {held} ({check})")
+                held = (tree / floor_claims.MIRROR_SESSION).read_text()
+            except (OSError, UnicodeError):
+                held = ""
+            raise MirrorClaimRefused(tree, held, check=check)
         if create and create_tree:
             tree.mkdir(parents=True, exist_ok=True)
             write_text_atomic(tree / floor_claims.MIRROR_SESSION, session + "\n")
@@ -3282,18 +3311,14 @@ def remove_leased_mirror(tree: Path, args: CopyArguments) -> int:
                 holder = claims.matching_claim(str(tree), tree.parent,
                     exemption=floor_claims.MirrorIdentity(args.host, args.path))
                 match holder:
-                    case floor_claims.RepositoryClaimHolder(session=session, what=what) if (
-                            clean_session := floor_claims.claim_display_field(session)):
-                        label = json.dumps({"session": clean_session, "what": floor_claims.claim_display_field(what)},
-                                           ensure_ascii=False)
-                        raise CopyError(f"{tree}: busy; {floor_claims.REPOSITORY_CLAIM_REFUSAL}{label}")
-                    case floor_claims.HeldMirror(session=session) if (
-                            clean_session := floor_claims.claim_display_field(session)):
-                        raise CopyError(f"{tree}: busy; held by session {clean_session}")
+                    case floor_claims.RepositoryClaimHolder(session=session, what=what):
+                        raise MirrorClaimRefused(tree, session, what=what, repository_claim=True)
+                    case floor_claims.HeldMirror(session=session):
+                        raise MirrorClaimRefused(tree, session)
                     case floor_claims.NoMatchingClaim():
                         pass
                     case _:
-                        raise CopyError(f"{tree}: busy; held by a live claim")
+                        raise MirrorClaimRefused(tree)
             record = tree / floor_claims.MIRROR_RECORD
             raw = floor_claims.read_mirror_record(record if record.exists() else authority)
             marker_owner = raw.get("owner")
@@ -3968,6 +3993,7 @@ def mirror_run(args: CopyArguments) -> int:
         if isinstance(floor, int) and floor not in descriptors:
             descriptors = (*descriptors, floor)
         environment = {**os.environ, floor_claims.MIRROR_LEASE_FDS: ",".join(map(str, descriptors))}
+        _ = environment.pop(floor_claims.MIRROR_REFUSAL_KEY, None)
         if args.action == "mirror-receive":
             return run_mirror_receiver(command, descriptors, environment)
         return subprocess.run(command, pass_fds=descriptors, env=environment).returncode
@@ -4250,6 +4276,15 @@ def main(argv: list[str] | None = None) -> int:
     except RunTerminated:
         print("copies: stopped by TERM; the run left the queue and freed its copy", file=sys.stderr)
         return TERMINATED_EXIT
+    except MirrorClaimRefused as error:
+        from scripts.mac_test import floor_claims
+
+        print(f"copies: {error}", file=sys.stderr)
+        key = os.environ.get(floor_claims.MIRROR_REFUSAL_KEY, "")
+        if re.fullmatch(r"[0-9a-f]{32}", key):
+            print(f"{floor_claims.MIRROR_REFUSAL_RESULT}{key} {json.dumps(error.holder_fields)}",
+                  file=sys.stderr, flush=True)
+        return error.exit_code
     except _reported_errors() as error:
         from scripts.build_queue import first_step
 
