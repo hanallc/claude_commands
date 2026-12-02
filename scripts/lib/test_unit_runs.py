@@ -117,6 +117,16 @@ class UnitRunsTest(StaffTestCase):
                     self.write_json(helper / unit_runs.STATE_FILE, fields)
                     self.assertEqual(unit_runs.run_is_open(helper), expected)
 
+    def test_a_history_scan_reads_a_retired_owner_without_an_error(self) -> None:
+        owner = fixture_member("showrunner", name="current-owner")
+        record = staff.snapshot()
+        retired = {unit_runs.OWNER_FIELD: "da82452f-3640-4dec-b6c5-0c783d77e79f"}
+        self.assertEqual(unit_runs.recorded_run_owner(retired, record),
+                         unit_runs.RunOwnerRetired("da82452f-3640-4dec-b6c5-0c783d77e79f"))
+        with self.assertRaisesRegex(staff.StaffUnreadable, "unit staff row is unavailable"):
+            _ = unit_runs.run_owner(retired, record)
+        self.assertEqual(unit_runs.recorded_run_owner({unit_runs.OWNER_FIELD: owner.id}, record), record.by_id(owner.id))
+
     def test_anomaly_prints_once_across_both_import_names(self) -> None:
         repository = Path(__file__).resolve().parents[2]
         imports = ("from scripts.lib import unit_runs", "import scripts.lib.unit_runs as packaged")

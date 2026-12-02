@@ -14,6 +14,8 @@ ALLOW_LIST: dict[tuple[str, str], str] = {
         "Reads the current CLAUDE_CODE_SESSION_ID session.",
     ("scripts/accounts/refusal_watch.py", "session_refusals"):
         "Lists project folders; transcript_paths finds the transcript files.",
+    ("scripts/production/codex_hard_stop.py", "leader_session"):
+        "Reads writable Linux process descriptors to prove the live session without opening transcripts.",
 }
 ADVICE = ("Use scripts.lib.transcripts (transcript_paths and open_transcript), "
           "or add an allow-list entry with the reason.")

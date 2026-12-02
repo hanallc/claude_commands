@@ -23,6 +23,7 @@ from unittest import mock
 from scripts.disks import cleanup_old_folders
 from scripts.lib import build_folders, git_files, git_rescue, inotify, process_start, removal_guard, session_move
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment
+from scripts.lib.socket_test_support import descriptor_socket_path
 from scripts.lint import tmp_sweep
 from scripts.production import staff
 
@@ -49,6 +50,8 @@ class CleanupTests(unittest.TestCase):
         self.gate.mkdir()
         self.configuration = base / "disks.conf"
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"HOME": str(self.home), "CONF_DIR": str(base)})))
+        # The test runner overrides the Git config to stop detached maintenance. Cleanup refuses an override.
+        _ = os.environ.pop("GIT_CONFIG_COUNT", None)
         _ = (base / "build_folders.conf").write_text(
             f"roots.build={self.build}\nroots.gate={self.gate}\n# range: 0.001..1\nlocks.probe_retry_seconds=0.005\n")
         _ = self.enterContext(mock.patch.object(
@@ -666,10 +669,10 @@ assert not loaded, sorted(loaded)
     def test_move_count_line_counts_only_the_moving_folders(self) -> None:
         cleanup = cleanup_old_folders
         gib = 1 << 30
-        rows = (cleanup.Row(Path("/dev/shm/t-a"), 3 * gib // 2, cleanup.WouldMove(Path("/build/a"), "a")),
-                cleanup.Row(Path("/dev/shm/t-b"), gib // 2, cleanup.WouldMove(Path("/build/b"), "b")),
-                cleanup.Row(Path("/dev/shm/t-c"), None, cleanup.WouldMove(Path("/build/c"), "c")),
-                cleanup.Row(Path("/dev/shm/t-d"), 7 * gib, cleanup.WouldRemove("d")))
+        rows = (cleanup.Row(Path("/example/legacy/t-a"), 3 * gib // 2, cleanup.WouldMove(Path("/build/a"), "a")),
+                cleanup.Row(Path("/example/legacy/t-b"), gib // 2, cleanup.WouldMove(Path("/build/b"), "b")),
+                cleanup.Row(Path("/example/legacy/t-c"), None, cleanup.WouldMove(Path("/build/c"), "c")),
+                cleanup.Row(Path("/example/legacy/t-d"), 7 * gib, cleanup.WouldRemove("d")))
         local = cleanup.HostList(cleanup.Machine.NATEDEV, rows)
         with redirect_stdout(io.StringIO()) as output:
             self.assertEqual(cleanup.finish_gate_move(
@@ -1188,7 +1191,14 @@ assert not loaded, sorted(loaded)
             _ = referent.write_text("keep outside the gate\n")
         for referent in (scripts, scripts / "helper", shim, runtime):
             os.utime(referent, ns=(1, 1))
-        external_stamps = {path: path.stat() for path in (scripts, scripts / "helper", shim, runtime)}
+
+        # Another process may read an outside target, so its atime proves nothing; its content, inode and mtime do.
+        def outside_state(path: Path) -> tuple[int, int, int, tuple[str, ...] | bytes]:
+            info = path.stat()
+            content = tuple(sorted(os.listdir(path))) if path.is_dir() else path.read_bytes()
+            return info.st_dev, info.st_ino, info.st_mtime_ns, content
+
+        outside = {path: outside_state(path) for path in (scripts, scripts / "helper", shim, runtime)}
 
         directory_link = self.gate_checkout_to_move("fc-scripts") / ".claude/scripts"
         shim_link = self.gate_checkout_to_move("merge-gate-shim") / "case/.claude/scripts/lib/py"
@@ -1227,10 +1237,8 @@ assert not loaded, sorted(loaded)
             self.assertEqual(os.readlink(moved), target_text)
             before, after = link_stamps[link], moved.lstat()
             self.assertEqual((after.st_mode, after.st_mtime_ns), (before.st_mode, before.st_mtime_ns))
-        for referent, before in external_stamps.items():
-            after = referent.stat()
-            self.assertEqual((after.st_atime_ns, after.st_mtime_ns, after.st_ctime_ns),
-                             (before.st_atime_ns, before.st_mtime_ns, before.st_ctime_ns))
+        for referent, before in outside.items():
+            self.assertEqual(outside_state(referent), before, referent)
 
     @unittest.skipUnless(sys.platform == "linux", "requires the Linux cleanup worker")
     def test_gate_move_keeps_source_when_the_copy_changes_link_text(self) -> None:
@@ -1318,7 +1326,7 @@ assert not loaded, sorted(loaded)
         listener = self.enterContext(socket.socket(socket.AF_UNIX))
         parent = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
         try:
-            listener.bind(f"/proc/self/fd/{parent}/{endpoint.name}")
+            listener.bind(descriptor_socket_path(parent, endpoint.name))
         finally:
             os.close(parent)
         recovery = self.gate_checkout_to_move("t-with-recovery")
@@ -2522,6 +2530,32 @@ assert not loaded, sorted(loaded)
         self.assertEqual(self.git(source, "rev-parse", ref), base)
         self.assertEqual(self.git(path, "rev-parse", "HEAD"), commit)
         self.assertEqual((path / "work").read_text(), "keep this commit\n")
+
+    def assert_clone_kept_for(self, path: Path, ref: str) -> None:
+        status, output, errors = self.command("--host-list")
+        self.assertEqual((status, errors), (0, ""))
+        self.assertIn(f"\t{cleanup_old_folders.SOURCE_LACKS_DATA}: {ref}, dirty: no", output)
+        self.assertNotIn("would remove", output)
+        self.assertTrue(path.is_dir())
+
+    def test_clone_with_notes_its_source_lacks_stays(self) -> None:
+        _, path = self.clone_fixture()
+        _ = self.git(path, "notes", "add", "-m", "clone note", "HEAD")
+        self.assert_clone_kept_for(path, "refs/notes/commits")
+
+    def test_clone_with_a_tag_object_its_source_lacks_stays(self) -> None:
+        source, path = self.clone_fixture()
+        _ = self.git(source, "tag", "-a", "v1", "-m", "source tag")
+        _ = self.git(path, "fetch", "-q", "origin", "refs/tags/v1:refs/tags/v1")
+        _ = self.git(path, "tag", "-a", "v2", "-m", "clone tag")
+        _ = self.git(path, "tag", "v3")
+        self.assert_clone_kept_for(path, "refs/tags/v2")
+
+    def test_clone_with_a_commit_its_source_lacks_stays(self) -> None:
+        _, path = self.clone_fixture()
+        commit = self.git(path, "commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "clone only")
+        _ = self.git(path, "update-ref", "refs/keep/work", commit)
+        self.assert_clone_kept_for(path, "refs/keep/work")
 
     def test_git_config_includes_keep_the_clone_without_running_git(self) -> None:
         _, path = self.clone_fixture()

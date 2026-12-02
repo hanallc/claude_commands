@@ -3,21 +3,32 @@
 # Start Hana on a test port, wait for BRP, then shut it down through BRP.
 # Exit 0 only when every step passes.
 #
-# Usage: smoke_launch.sh <test-copy> <sha> <log> [port]
+# Usage: smoke_launch.sh [--scene <saved scene>] <test-copy> <sha> <log> [port]
 #
-# The app starts with XDG_CONFIG_HOME at an empty scratch directory, the way
+# The app starts with XDG_CONFIG_HOME and HOME at a scratch directory, the way
 # units launch Hana for screenshots, so it never reads or writes the user's
 # live scene, keymap or window state. That also avoids the persisted-window-size
 # OIT crash. Linux only: on macOS Hana's config path ignores XDG_CONFIG_HOME.
+#
+# With --scene, the scratch config gets a copy of that scene without screens,
+# cameras or Output tools (strip_scene.py), and the toolbox file next to it.
+# Without it, Hana boots the reset scene, which makes a Screen.
+# A --scene run fails when the log shows a new Screen or dropped saved references.
 set -euo pipefail
 
 HANA_TEST_PURPOSE="${HANA_TEST_PURPOSE:-}"
 HANA_TEST_OWNER="${HANA_TEST_OWNER:-${CODEX_THREAD_ID:-${CLAUDE_CODE_SESSION_ID:-}}}"
 export HANA_TEST_PURPOSE HANA_TEST_OWNER
 
-CHECKOUT="${1:?Usage: smoke_launch.sh <test-copy> <sha> <log> [port]}"
-SHA="${2:?Usage: smoke_launch.sh <test-copy> <sha> <log> [port]}"
-LOG="${3:?Usage: smoke_launch.sh <test-copy> <sha> <log> [port]}"
+USAGE="Usage: smoke_launch.sh [--scene <saved scene>] <test-copy> <sha> <log> [port]"
+SCENE=""
+if [[ "${1:-}" == --scene ]]; then
+    SCENE="${2:?$USAGE}"
+    shift 2
+fi
+CHECKOUT="${1:?$USAGE}"
+SHA="${2:?$USAGE}"
+LOG="${3:?$USAGE}"
 LIB="$(cd "$(dirname "${BASH_SOURCE[0]}")/../lib" && pwd)"
 source "$LIB/conf.sh"
 PORT="${4:-$(conf_value production smoke_port)}"
@@ -40,6 +51,14 @@ fail() { log "SMOKE FAILED: $*"; exit 1; }
 
 [[ "$(uname -s)" == Linux ]] || fail "Linux only; Hana ignores XDG_CONFIG_HOME on $(uname -s)"
 [[ "$PORT" != "$REFUSED_PORT" ]] || fail "$REFUSED_PORT is the user's live Hana"
+# Hana's scene tools keep the strip script outside its repository.
+STRIP_SCENE="$HOME/.local/share/hana-tools/strip_scene.py"
+if [[ -n "$SCENE" ]]; then
+    TOOLBOX="$(dirname "$SCENE")/toolbox.hana.ron"
+    for file in "$SCENE" "$TOOLBOX" "$STRIP_SCENE"; do
+        [[ -f "$file" ]] || fail "no file at $file"
+    done
+fi
 
 # The build must be of exactly this sha; checked again after the run.
 check_head() {
@@ -58,7 +77,9 @@ brp() {
 }
 brp rpc.discover >/dev/null 2>&1 && fail "port $PORT already answers BRP"
 
-checkout_cargo() ( cd "$CHECKOUT" && direnv exec "$CHECKOUT" cargo "$@" )
+# The smoke launch runs the binary it builds here, so its cargo calls name a local reason.
+checkout_cargo() ( cd "$CHECKOUT" && BUILD_QUEUE_LOCAL_REASON="the smoke launch runs the binary it builds" \
+    "$LIB/py" "$LIB/nix_env.py" exec /usr/bin/env cargo "$@" )
 
 log "build: cargo build -p hana at $CHECKOUT ($SHA)"
 checkout_cargo build --manifest-path "$CHECKOUT/Cargo.toml" -p hana --bin hana >>"$LOG" 2>&1 \
@@ -82,15 +103,23 @@ cleanup() {
 }
 SCRATCH="$(mktemp -d)"
 trap cleanup EXIT
-mkdir "$SCRATCH/xdg"
+mkdir -p "$SCRATCH/xdg/Hana"
+if [[ -n "$SCENE" ]]; then
+    "$LIB/py" "$STRIP_SCENE" "$SCENE" "$SCRATCH/xdg/Hana/scene.hana.ron" >>"$LOG" 2>&1 || fail "strip_scene.py $SCENE"
+    cp "$TOOLBOX" "$SCRATCH/xdg/Hana/toolbox.hana.ron" || fail "copy $TOOLBOX"
+    log "scene: $SCENE without screens, with its toolbox"
+fi
 
 # setsid gives the app its own process group, so cleanup reaches every child.
 # The binary runs directly, so BEVY_ASSET_ROOT replaces cargo's
 # CARGO_MANIFEST_DIR for asset lookup.
 log "launch: port $PORT, config $SCRATCH/xdg"
-setsid direnv exec "$CHECKOUT" env XDG_CONFIG_HOME="$SCRATCH/xdg" BRP_EXTRAS_PORT="$PORT" \
-    HANA_TEST_PURPOSE="$HANA_TEST_PURPOSE" HANA_TEST_OWNER="$HANA_TEST_OWNER" \
-    BEVY_ASSET_ROOT="$CHECKOUT/crates/hana" RUST_BACKTRACE=1 "$BIN" >>"$LOG" 2>&1 &
+(
+    cd "$CHECKOUT" && exec setsid "$LIB/py" "$LIB/nix_env.py" exec /usr/bin/env \
+        HOME="$SCRATCH" XDG_CONFIG_HOME="$SCRATCH/xdg" BRP_EXTRAS_PORT="$PORT" \
+        HANA_TEST_PURPOSE="$HANA_TEST_PURPOSE" HANA_TEST_OWNER="$HANA_TEST_OWNER" \
+        BEVY_ASSET_ROOT="$CHECKOUT/crates/hana" RUST_BACKTRACE=1 "$BIN"
+) >>"$LOG" 2>&1 &
 HANA_PID=$!
 
 deadline=$((SECONDS + READY_SECONDS))
@@ -112,6 +141,11 @@ wait "$HANA_PID" || status=$?
 HANA_PID=""
 ((status == 0)) || fail "hana exited with status $status after shutdown"
 log "shutdown: hana exited 0"
+if [[ -n "$SCENE" ]]; then
+    for line in 'Created Screen' SavedReferencesDropped; do
+        ! grep -q -- "$line" "$LOG" || fail "the log shows '$line'"
+    done
+fi
 
 check_head
 log "SMOKE PASSED: $SHA"

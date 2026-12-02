@@ -196,12 +196,44 @@ class PushTextTests(unittest.TestCase):
         self.assertTrue(entries, "push_catalog.ENTRIES must include script and nixos pushes")
         self.assertEqual(missing_approvals(entries, push_texts.REVIEWED_FILE), [])
 
+    def test_aws_snapshot_examples_show_the_approved_title_action_and_body(self) -> None:
+        entry = next(entry for entry in push_texts.catalog() if entry.id == "aws.snapshot_failed")
+        action = "Action: Do the step under For you on the console."
+        cases = {
+            "permission": (
+                "AWS refused a price read",
+                "AWS refused the us-east-2 price read, because our AWS setup does not allow it yet. "
+                + "The step adds the permission. After 2 hours without the read, "
+                + "test runs on AWS can pick a region that costs more.",
+            ),
+            "regional_permissions": (
+                "AWS refused 2 reads",
+                "AWS refused the price read in us-east-2, because our AWS setup does not allow it yet. "
+                + "AWS refused the Standard quota read in us-west-2, because our AWS setup does not allow it yet. "
+                + "The step adds the permission. After 2 hours without the reads, "
+                + "test runs on AWS can pick a region that costs more.",
+            ),
+        }
+        self.assertEqual({example.name for example in entry.examples}, set(cases))
+        for example in entry.examples:
+            with self.subTest(example=example.name):
+                title, body = cases[example.name]
+                push = push_texts.render_entry(entry, example.values)
+                self.assertEqual(push.posted_title, title)
+                self.assertEqual(push.message, f"{action}\n{body}")
+                self.assertEqual(push.phone_message, f"{action}\n\n{body}")
+
+    def test_aws_snapshot_refuses_a_read_without_a_region(self) -> None:
+        for failures in ("[]", json.dumps([{"read": "price"}]), json.dumps(["price"])):
+            with self.subTest(failures=failures), self.assertRaises(ValueError):
+                _ = push_texts.render("aws.snapshot_failed", failures=failures)
+
     def test_every_catalog_example_fits_the_phone_title_and_body_limits(self) -> None:
         for entry in push_texts.catalog():
             for example in entry.examples:
                 with self.subTest(id=entry.id, example=example.name):
                     push = push_texts.render_entry(entry, example.values)
-                    text = push.message
+                    text = push.phone_message
                     if entry.id == "decision.choices":
                         self.assertLess(len(text), 1024)
                     else:
@@ -409,8 +441,8 @@ class PushTextTests(unittest.TestCase):
         entry = replace(self.entry(), session=SessionTemplate("{version}"))
         push = push_texts.render_entry(entry, {"version": "1.2"})
         self.assertEqual(push_texts.shown(entry),
-                         "test  Test.\n\nTemplate:\nTitle: Choose {version}\nSession: {version}\nAction: Reply upgrade or wait.\n"
-                         + "The check passed on {version}.\n\nExample (typical):\nTitle: Choose 1.2\n" + push.message)
+                         "test  Test.\n\nTemplate:\nTitle: Choose {version}\nSession: {version}\nAction: Reply upgrade or wait.\n\n"
+                         + "The check passed on {version}.\n\nExample (typical):\nTitle: Choose 1.2\n" + push.phone_message)
 
     def test_session_template_renders_before_action_and_body(self) -> None:
         entry = replace(self.entry(), session=SessionTemplate("{version}"))
@@ -499,12 +531,17 @@ class PushTextTests(unittest.TestCase):
     def test_needs_go_keeps_the_user_approved_lines(self) -> None:
         entry = next(entry for entry in push_texts.catalog() if entry.id == "session.needs_go")
         self.assertEqual(entry.need, "decision")
-        push = push_texts.render_entry(entry, entry.examples[0].values)
-        self.assertEqual(push.title, "natedev: trunk waits for your go")
-        self.assertEqual(push.message, "Session: trunk\n"
-                         + "Action: On natedev, in the trunk pane, type: Go: remove arrange_jacks/ from phases/130/files; 140 owns it\n"
-                         + "Steps 130 and 140 both claim the arrange_jacks folder, and your permission check refused the fix.\n"
-                         + "Your go removes it from step 130, and trunk goes on.")
+        for example, title, message in (
+            ("typical", "trunk waits for your go", "Session: trunk\n"
+             + "Action: Press Go on List item 412: remove arrange_jacks/ from phases/130/files; 140 owns it"),
+            ("delete_worktree", "herdr waits for your go", "Session: herdr\n"
+             + "Action: Press Go on List item 413: delete the herdr-panes worktree and its branch"),
+        ):
+            with self.subTest(example=example):
+                values = next(case.values for case in entry.examples if case.name == example)
+                push = push_texts.render_entry(entry, values)
+                self.assertEqual(push.title, title)
+                self.assertEqual(push.message, message)
 
     def test_header_is_fingerprinted_and_cannot_hide_an_action_or_session(self) -> None:
         entry = replace(self.entry(), action=push_texts.NoActionNeeded())

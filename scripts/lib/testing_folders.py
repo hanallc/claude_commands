@@ -22,9 +22,10 @@ class SelectParentFromCheckout:
     """Select the parent when the test starts."""
 
 
-# Create this value after the folder preparation and sweep.
+SELECT_PARENT_FROM_CHECKOUT = SelectParentFromCheckout()
+# Create this value after the caller prepares its parent.
 PreparedTestRunsParent = NewType("PreparedTestRunsParent", Path)
-_prepared_parent: PreparedTestRunsParent | SelectParentFromCheckout = SelectParentFromCheckout()
+_prepared_parent: PreparedTestRunsParent | SelectParentFromCheckout = SELECT_PARENT_FROM_CHECKOUT
 
 
 def prepare_test_runs_parent(checkout: Path) -> PreparedTestRunsParent:
@@ -51,9 +52,13 @@ def private_roots(folder: Path) -> dict[str, str]:
 
 
 @contextmanager
-def test_run_folder() -> Generator[Path]:
-    """Give a test command a private folder in its checkout's output."""
-    with _test_run_folder(prepare_test_runs_parent(Path(__file__).resolve().parents[2])) as folder:
+def test_run_folder(
+    parent: PreparedTestRunsParent | SelectParentFromCheckout = SELECT_PARENT_FROM_CHECKOUT,
+) -> Generator[Path]:
+    """Give a test command a private folder under its selected parent."""
+    if isinstance(parent, SelectParentFromCheckout):
+        parent = prepare_test_runs_parent(Path(__file__).resolve().parents[2])
+    with _test_run_folder(parent) as folder:
         yield folder
 
 
@@ -63,7 +68,7 @@ def _test_run_folder(parent: PreparedTestRunsParent) -> Generator[Path]:
     previous = {name: os.environ.get(name) for name in ("TMPDIR", RUN_FOLDER_ENV, SESSION_ROOT_ENV, STATE_ROOT_ENV)}
     old_tempdir = tempfile.tempdir
     request = build_folders.UniqueBuildFolder("r", build_folders.ExplicitBuildParent(parent))
-    with build_folders.temporary_build_folder(request) as path:
+    with build_folders.temporary_build_folder(request) as path, build_folders.mark_test_run_folder(path):
         os.environ["TMPDIR"] = str(path)
         os.environ[RUN_FOLDER_ENV] = str(path)
         os.environ.update(private_roots(path))

@@ -94,10 +94,21 @@ def wire_record(schema: type, record: dict[str, object], *, writing: bool) -> di
         return {**record, "source_key": source}
     if writing and record.get("verify") == {"kind": "NotVerifyCall"}:
         del record["verify"]
+    if (writing and schema.__name__ in ("MemoryPressure", "NeedsMemory")
+            and record.get("attempt") == {"kind": "FirstAttempt"}):
+        # A first attempt keeps the wire shape of the readers from before List 888.
+        del record["attempt"]
+    if writing and schema.__name__ == "BetweenStepsSlot" and record.get("ended_peak") == 0:
+        # A slot without a sampled peak keeps the wire shape of the readers from before List 888.
+        del record["ended_peak"]
     if (writing and schema.__module__ == "scripts.build_queue.admission_wire" and schema.__name__ == "Identity"
             and record.get("what") == ""):
         # An identity with no caller text keeps the wire shape of the clients from before the what field.
         del record["what"]
+    if (writing and schema.__module__ == "scripts.build_queue.admission_wire" and schema.__name__ == "Identity"
+            and record.get("replaces") == []):
+        # A run that replaces no waiting run keeps the wire shape of the readers from before List 590.
+        del record["replaces"]
     if writing and schema.__name__ == "KnownPlacementStatus":
         # A status reply carries the launch facts only when the caller asks for them.
         if record.get("permission") == {"kind": "LaunchPermissionNotReported"}:
@@ -112,6 +123,26 @@ def wire_record(schema: type, record: dict[str, object], *, writing: bool) -> di
             record = recover_slot_callers(record)
         elif not writing and schema.__name__ == "BetweenStepsSlot":
             record = {**record, "identity": ended_step_facts(record.get("identity", {"kind": "HoldPredatesStepFacts"}))}
+        elif schema.__name__ == "RunningStep":
+            if writing and isinstance(guest := record.get("confirmed_guest"), dict):
+                # Keep the confirmation and count fields for older readers.
+                fields = cast(dict[str, object], guest)
+                record["confirmed_guest_run"] = {"target": "mac-linux", "attempt": fields["attempt"]}
+                if type(vcpus := fields.get("vcpus")) is int:
+                    record["guest_vcpus"] = vcpus
+            elif not writing and "confirmed_guest" not in record and (legacy := record.get("confirmed_guest_run")) is not None:
+                if not isinstance(legacy, dict):
+                    raise ValueError("invalid confirmed guest attempt")
+                fields = cast(dict[str, object], legacy)
+                attempt = fields.get("attempt")
+                if fields.get("target") != "mac-linux" or not isinstance(attempt, str) or not attempt:
+                    raise ValueError("invalid confirmed guest attempt")
+                record = {**record, "confirmed_guest": {"kind": "ConfirmedGuest", "attempt": attempt}}
+            if (not writing and isinstance(guest := record.get("confirmed_guest"), dict)
+                    and type(vcpus := record.get("guest_vcpus")) is int and vcpus > 0):
+                fields = cast(dict[str, object], guest)
+                if "vcpus" not in fields:
+                    record = {**record, "confirmed_guest": {**fields, "vcpus": vcpus}}
     if schema.__module__ == "scripts.build_queue.admission_records" and "running" in record:
         if writing:
             running = record["running"]
@@ -218,6 +249,12 @@ def ci_label(template: str, runner: str, job: str) -> str:
     return select_queue_name(format_queue_name(template, runner=runner, job=job), "hana CI")
 
 
+def ci_showrunner(template: str) -> str:
+    """Read the showrunner before CI in the configured label."""
+    owner, separator, detail = template.partition(" CI")
+    return public_queue_text(owner) if separator and (not detail or detail[0].isspace()) else ""
+
+
 def resolve_queue_caller(*, stored_caller: object, reservation_caller: object = "", staff_caller: object = "") -> str:
     """Select the recorded caller, the reservation caller, or the staff member."""
     return select_queue_name(stored_caller, reservation_caller, staff_caller)
@@ -294,13 +331,17 @@ def legacy_pressure_shape(record: dict[str, object]) -> dict[str, object]:
 
 
 GPU_SLOT_SUFFIX = "_gpu_slot"
-NATEDEV_HOLD_SUFFIX = "_natedev_hold"
+HOME_HOLD_SUFFIX = "_home_hold"
+# Records written before List 846 keep the home hold wait under this suffix.
+OLD_HOME_HOLD_SUFFIX = "_natedev_hold"
 CARGO_FOLDER_SUFFIX = "_cargo_folder"
 BUILD_SPACE_SUFFIX = "_build_space"
 RUN_LIMIT_SUFFIX = "_run_limit"
 MACHINE_CHOICE_SUFFIX = "_machine_choice"
-LEGACY_WAIT_SUFFIXES = (GPU_SLOT_SUFFIX, NATEDEV_HOLD_SUFFIX, CARGO_FOLDER_SUFFIX, BUILD_SPACE_SUFFIX, RUN_LIMIT_SUFFIX,
-                        MACHINE_CHOICE_SUFFIX)
+LEGACY_WAIT_SUFFIXES = (GPU_SLOT_SUFFIX, HOME_HOLD_SUFFIX, OLD_HOME_HOLD_SUFFIX, CARGO_FOLDER_SUFFIX, BUILD_SPACE_SUFFIX,
+                        RUN_LIMIT_SUFFIX, MACHINE_CHOICE_SUFFIX)
+# Records written before List 846 carry the old kind of a renamed record class.
+OLD_RECORD_KINDS = {"NatedevHeld": "HomeHeld"}
 
 
 @lru_cache(maxsize=None)
@@ -327,8 +368,8 @@ def legacy_wait_shape(schema: type, record: dict[str, object]) -> dict[str, obje
         elif wait.get("kind") == "RunLimitWait":
             head = f"{wait['used']} of {wait['limit']} {wait['repository']} runs on {wait['machine']}"
             suffix = RUN_LIMIT_SUFFIX
-        elif wait.get("kind") == "NatedevHeld":
-            head, suffix = f"the natedev hold by {wait['holder']} for {wait['purpose']}", NATEDEV_HOLD_SUFFIX
+        elif wait.get("kind") == "HomeHeld":
+            head, suffix = f"the natedev hold by {wait['holder']} for {wait['purpose']}", HOME_HOLD_SUFFIX
         elif wait.get("kind") == "CargoFolderWait":
             head, suffix = "the build in the same Cargo folder", CARGO_FOLDER_SUFFIX
         elif wait.get("kind") in ("BuildSpaceLow", "BuildSpaceUnreadable"):
@@ -498,7 +539,8 @@ def parse_snapshot_value(value: object, schema: object) -> object:
             raise ValueError("missing snapshot row field")
         return {name: parse_snapshot_value(item, annotations[name]) for name, item in record.items()
                 if name in annotations}
-    if not is_dataclass(schema) or record.get("kind") != schema.__name__:
+    kind = record.get("kind")
+    if not is_dataclass(schema) or OLD_RECORD_KINDS.get(cast(str, kind), kind) != schema.__name__:
         raise ValueError("invalid snapshot record tag")
     record = current_wait_shape(wire_record(schema, record, writing=False))
     if schema.__name__ == "MemoryPressure" and record.get("condition") == "swap":

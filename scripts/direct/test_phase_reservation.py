@@ -82,7 +82,6 @@ def model_worktree_environment(root: Path, configuration: Path) -> dict[str, str
 def model_worktree_variables(root: Path, configuration: Path) -> dict[str, str]:
     """Name the private roots and records that model_worktree_environment wrote."""
     return {"HOME": str(root), "TMPDIR": str(root), "CONF_DIR": str(configuration),
-            "COPIES_CONFIG": str(configuration / "copies.conf"),
             "WORKTREES_STATE_DIR": str(root / "worktree-records"), "GIT_TEMPLATE_DIR": str(root / "git-templates")}
 
 
@@ -1082,6 +1081,21 @@ class WorktreeAttributionTests(unittest.TestCase):
         self.assertEqual([phase.phase for phase in result.by_phase], ["1"])
         self.assertEqual(override.read_text(), str(self.second) + "\n")
 
+    def test_attribution_translates_a_saved_worktree_override(self) -> None:
+        _ = self.phases({"1": self.first, "2": self.second})
+        override = phase_reservation.phase_directory(self.session, "2") / phase_reservation.WORKTREE_FILE
+        destination = self.second.with_name("moved")
+        _ = self.second.rename(destination)
+        with mock.patch.object(worktree_records, "resolve_saved_path", side_effect={
+                self.first: self.first, self.second: destination}.__getitem__):
+            phases = phase_reservation.open_phases(self.session)
+        result = phase_reservation.attribute(phases, ["scripts/direct/verify.sh"], destination)
+        self.assertIsInstance(result, phase_reservation.Attribution)
+        assert isinstance(result, phase_reservation.Attribution)
+        self.assertEqual(result.refused, [])
+        self.assertEqual([phase.phase for phase in result.by_phase], ["2"])
+        self.assertEqual(override.read_text(), str(self.second) + "\n")
+
     def test_claim_from_a_subfolder_keeps_the_root_after_the_subfolder_is_removed(self) -> None:
         start = self.first / "temporary-start"
         start.mkdir()
@@ -1780,7 +1794,24 @@ class PhaseRepairTests(unittest.TestCase):
         other = make_fixture_worktree(self.main, "reservation", "p2")
         self.named_repair_board(holder=other)
         self.assert_named_repair_refused("r2 belongs to another worktree")
-        self.assert_named_repair_refused("--repo does not name the phase worktree", arguments=("--repo", str(other)))
+
+    def test_repair_to_moves_the_phase_to_the_worktree_of_the_target(self) -> None:
+        other = make_fixture_worktree(self.main, "reservation", "p2")
+        self.named_repair_board(holder=other)
+        # The phase baseline names a commit that the moved worktree also holds.
+        _ = (self.directory / phase_reservation.BASELINE_FILE).write_text(phase_reservation.commit_id(other, "HEAD") + "\n")
+        result = self.repair("--to", "r2", "--repo", str(other))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(phase_reservation.phase_worktree(self.directory).root.resolve(), other.resolve())
+        self.assertEqual(cast(dict[str, object], self.state()["active_phase_reservation"])["reservation_id"], "r2")
+        self.assertEqual(self.repair("--to", "r2", "--repo", str(other)).returncode, 0)
+        self.assertEqual(phase_reservation.phase_worktree(self.directory).root.resolve(), other.resolve())
+
+    def test_repair_to_refuses_a_move_that_the_target_does_not_hold(self) -> None:
+        other = make_fixture_worktree(self.main, "reservation", "p2")
+        self.named_repair_board()
+        self.assert_named_repair_refused("r2 belongs to another worktree", arguments=("--repo", str(other)))
+        self.assertNotEqual(phase_reservation.phase_worktree(self.directory).root.resolve(), other.resolve())
 
     def test_repair_to_refuses_unreadable_board_facts(self) -> None:
         self.named_repair_board()

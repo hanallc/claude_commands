@@ -24,6 +24,7 @@ import unittest
 from unittest import mock
 import warnings
 
+from scripts.lib.process_group import open_descendant_pidfd
 from scripts.build_queue import execution_identity
 from scripts.build_queue import admission_client as client, admission_protocol as wire
 from scripts.build_queue import admission_records, admission_service, first_step, placement, queue_place
@@ -41,6 +42,7 @@ from scripts.direct.wait_for_test_state import wait_for_pid, wait_until
 from scripts.lib import build_folders, build_copies, conf, copy_record, nix_env
 from scripts.build_queue.admission_jobs import StepJob
 from scripts.lib.fork_test_support import STARTUP_WARNING_FILTERS, ForkChild, ForkChildren
+from scripts.lib.fsync_test_support import fsync_skipped
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.shell_test_support import shell_functions
 from scripts.lint.memory_test_support import (
@@ -509,7 +511,8 @@ class CopyOrderTests(unittest.TestCase):
         tools = self.verify_source()
         environment = self.verify_run_environment(tools)
         _ = (Path(environment["CONF_DIR"]) / "build_targets.conf").write_text(
-            "targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n")
+            "targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n"
+            + "# whole: 1..2147483647\nstall_timeout_seconds=120\n")
         tip = copies.commit_at(self.source, "HEAD")
         manifest = self.source / "Cargo.toml"
         _ = manifest.write_text(manifest.read_text().replace('name = "sample"', 'name = "renamed"'))
@@ -652,6 +655,39 @@ placement_once
         _ = process.communicate(timeout=TEST_HANG_GUARD_SECS)
         self.assertFalse(self.copy_root.exists())
         self.assertFalse(list(self.copy_root.glob("*/*/*.lease.json")))
+
+    def test_term_ends_a_waiting_run_and_it_leaves_the_queue(self) -> None:
+        # nate, List 1010: every waiting run is killable; TERM ends the wait, not only a SIGKILL.
+        self.queue.hold_starts()
+        process = self.start((sys.executable, str(self.source / "gate.py"), "--tests-only"),
+                             separate_command=False)
+        self.assertTrue(self.waiting.wait(TEST_HANG_GUARD_SECS), "the copy run did not enter the memory queue")
+        process.terminate()
+        output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
+        self.assertEqual(process.returncode, copies.TERMINATED_EXIT, output + errors)
+        self.assertIn("stopped by TERM", errors)
+        _ = self.queue.run_pass()
+        with self.queue.loop_turn():
+            self.assertEqual(self.queue.server.waiters, {})
+        self.assertFalse(self.copy_root.exists())
+        self.assertEqual(list(build_folders.held_folder_leases()), [])
+
+    def test_term_stops_the_command_child_before_the_run_frees_its_copy(self) -> None:
+        # nate, List 1010: TERM reaches the gate child first; the run ends only after the child exits.
+        self.queue.hold_starts()
+        process = self.start((sys.executable, str(self.source / "gate.py"), "--tests-only"),
+                             separate_command=False)
+        self.assertTrue(self.waiting.wait(TEST_HANG_GUARD_SECS), "the copy run did not enter the memory queue")
+        write_pressure_reading(self.queue.readings.pressure_path)
+        self.queue.server.wake_loop()
+        checkout = Path(self.next_step(process)["cwd"])
+        self.assertEqual(build_folders.build_folder_state(checkout), "held")
+        process.terminate()
+        output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
+        self.assertEqual(process.returncode, copies.TERMINATED_EXIT, output + errors)
+        self.assertEqual(build_folders.build_folder_state(checkout), "free")
+        self.assertEqual(list(build_folders.held_folder_leases()), [])
+        self.assertTrue(self.queue.callers_released())
 
     def test_first_step_and_later_steps_reuse_the_run_and_keep_its_copy(self) -> None:
         occupied = self.queue.occupy_host()
@@ -914,7 +950,7 @@ placement_once
 
     def verify_run_environment(self, tools: VerifyMacOffloadFixture) -> dict[str, str]:
         environment = {**tools.environment, **{key: os.environ[key] for key in (
-            "CONF_DIR", "COPIES_CONFIG", "SESSION_TEMP_ROOT", "SESSION_FORMER_ROOT",
+            "CONF_DIR", "SESSION_TEMP_ROOT", "SESSION_FORMER_ROOT",
             "SCRATCH_ROOT", "SCRATCH_COPIES_ROOT", "SCRATCH_HOLDS", "STAFF_FILE")},
             "ADMISSION_SOCKET": str(self.queue.socket_path), "UNIT_RUN_DIR": "", "UNIT_SESSION_DIR": "",
             "LINT_SKIP_SWEEP": "1", "BUILD_TARGETS_POLL_S": "5"}
@@ -1031,6 +1067,7 @@ placement_once
         self.assertTrue(any(isinstance(request, wire.CancelPlacement) for request in self.requests))
 
     def test_waiting_steps_take_numbered_copies_after_admission(self) -> None:
+        _ = self.enterContext(fsync_skipped())
         tools = self.verify_source()
         environment = self.verify_run_environment(tools)
         caller_count = 7
@@ -1286,7 +1323,7 @@ placement_once
                         pid, cargo = int(launcher), int(cargo_pid)
                         cargo_exit = os.pidfd_open(cargo)
                         self.addCleanup(os.close, cargo_exit)
-                        launcher_exit = os.pidfd_open(pid)
+                        launcher_exit = open_descendant_pidfd(pid)
                         self.addCleanup(os.close, launcher_exit)
                         checkout = Path(folder)
                         self.assertEqual(build_folders.build_folder_state(checkout), "held")
@@ -1302,7 +1339,7 @@ placement_once
                             ])
                             lease = cast(dict[str, object], json.loads(build_folders.lease_path(checkout).read_text()))
                             self.assertEqual(lease["pid"], pid)
-                            os.kill(pid, signal.SIGKILL)
+                            signal.pidfd_send_signal(launcher_exit, signal.SIGKILL)
                             self.assertTrue(select.select([launcher_exit], [], [], 30)[0])
                             self.assertEqual(build_folders.build_folder_state(checkout), "held")
                             connection.sendall(b"x")
@@ -1314,7 +1351,8 @@ placement_once
                             self.assertEqual(build_folders.build_folder_state(checkout), "held")
                             connection.sendall(b"x")
                     output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
-                    expected = 137 if stop == "launcher SIGKILL" else -signal.SIGTERM
+                    # A TERM to copies stops its command, frees the copy and exits 143 (List 1010).
+                    expected = 137 if stop == "launcher SIGKILL" else copies.TERMINATED_EXIT
                     self.assertEqual(process.returncode, expected, output + errors)
                     self.assertTrue(select.select([cargo_exit], [], [], TEST_HANG_GUARD_SECS)[0])
                     self.assertEqual(build_folders.build_folder_state(checkout), "free")

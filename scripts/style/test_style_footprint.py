@@ -40,7 +40,9 @@ class StyleFootprintTests(unittest.TestCase):
         cls.template_repo = Path(cls.enterClassContext(tempfile.TemporaryDirectory(prefix="style-footprint-template-")))
         fixture = cls(methodName="runTest")
         fixture.repo = cls.template_repo
-        _ = fixture.git("init", "-q", "--initial-branch=main")
+        _ = fixture.git("init", "-q", "--initial-branch=main", "--template=")
+        (fixture.repo / ".git/info").mkdir(exist_ok=True)
+        _ = fixture.git("config", "maintenance.auto", "false")
         _ = fixture.git("config", "user.name", "Footprint tests")
         _ = fixture.git("config", "user.email", "footprint@example.invalid")
         _ = fixture.git("config", "commit.gpgsign", "false")
@@ -1933,7 +1935,11 @@ class StyleFootprintTests(unittest.TestCase):
         base = self.commit()
         for path, text in after.items():
             self.write(path, text)
-        head = self.commit()
+        if after.keys() <= before.keys():
+            _ = self.git("commit", "--all", "--allow-empty", "-qm", "Fixture change")
+            head = self.loose_head()
+        else:
+            head = self.commit()
         changes = style_footprint.changes_between(self.repo, base, head)
         return style_footprint.prove_item_moves(changes, style_footprint.RevisionTree(self.repo, base))
 

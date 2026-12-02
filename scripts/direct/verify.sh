@@ -79,6 +79,9 @@
 # --local "<reason>" runs on natedev for a test that cannot pass on macOS.
 # --target <name> selects one configured target, including natedev.
 # The command waits for that target without a fallback.
+# With --target hana-gpu, --box-type <type> and --region <region> pin the box,
+# and --outside-daily-limit "<nate's words>" puts the run outside
+# daily_limit_usd.
 #
 # A manual run without a worker session always runs the tests.
 # UNIT_RUN_DIR, UNIT_SESSION_DIR or --session-dir enables saved results.
@@ -259,6 +262,7 @@ parse_routing_arguments() {
     MAC_FETCH=""
     MAC_FETCH_GIVEN=0
     PINNED_TARGET=""
+    GPU_RUN_FLAGS=()
     ARGS=()
     while [[ $# -gt 0 ]]; do
         case "$1" in
@@ -268,6 +272,14 @@ parse_routing_arguments() {
                     exit 2
                 fi
                 PINNED_TARGET=$2
+                shift 2
+                ;;
+            --box-type|--region|--outside-daily-limit)
+                if [[ $# -lt 2 || "${2:-}" =~ ^[[:space:]]*$ || "${2:-}" == --* ]]; then
+                    printf 'verify.sh: %s needs a value.\n' "$1" >&2
+                    exit 2
+                fi
+                GPU_RUN_FLAGS+=("$1" "$2")
                 shift 2
                 ;;
             --no-cache)
@@ -369,6 +381,10 @@ parse_routing_arguments() {
             printf 'verify.sh: --fetch %s: git does not ignore it; name a folder the tests write, such as one under target/.\n' "$MAC_FETCH" >&2
             exit 2
         fi
+    fi
+    if [[ ${#GPU_RUN_FLAGS[@]} -gt 0 && "$PINNED_TARGET" != hana-gpu ]]; then
+        echo 'verify.sh: --box-type, --region and --outside-daily-limit need --target hana-gpu.' >&2
+        exit 2
     fi
     if [[ -n "$PINNED_TARGET" ]]; then
         if [[ "$LOCAL_ONLY" == 1 || "$MAC_ONLY" == 1 ]]; then
@@ -521,6 +537,122 @@ if [[ "${VERIFY_QUERY_ARGS[0]:-}" == *,* ]]; then
         seen_verbs+="$verb,"
     done
 fi
+# A removed verb refuses before the script copy.
+if [[ "${VERIFY_QUERY_ARGS[0]:-}" == example-test ]]; then
+    echo 'verify.sh: example-test is removed: examples carry no tests (user, 2026-10-04).' >&2
+    exit 2
+fi
+VERIFY_START_DIR="${BASH_SOURCE[0]%/*}"
+[[ "$VERIFY_START_DIR" != "${BASH_SOURCE[0]}" ]] || VERIFY_START_DIR=.
+VERIFY_START_DIR="$(cd -- "$VERIFY_START_DIR" && pwd -P)"
+VERIFY_OWNED_PIN=""
+
+finish_verify_script_pin() {
+    [[ -n "$VERIFY_OWNED_PIN" ]] || return 0
+    local saved_traps cleanup_signal="" cleanup_status=0 cleanup_pid cause=""
+    saved_traps="$(trap -p INT TERM HUP)"
+    trap 'cleanup_signal=SIGINT' INT
+    trap 'cleanup_signal=SIGTERM' TERM
+    trap 'cleanup_signal=SIGHUP' HUP
+    if mv -- "$VERIFY_OWNED_PIN/.verify-owner" "$VERIFY_OWNED_PIN/.removing" 2>/dev/null; then
+        # Status 75 gives removal to the sweep that holds the copy.
+        flock -x -n -E 75 -F "$VERIFY_OWNED_PIN/.sweep-lock" rm -rf -- "$VERIFY_OWNED_PIN" 2>/dev/null &
+        cleanup_pid=$!
+        if [[ -z "$cleanup_signal" ]]; then wait "$cleanup_pid" || cleanup_status=$?; fi
+        if [[ -n "$cleanup_signal" ]]; then
+            kill -KILL "$cleanup_pid" 2>/dev/null || true
+            wait "$cleanup_pid" 2>/dev/null || true
+            cause="cleanup interrupted by $cleanup_signal"
+        elif (( cleanup_status != 0 && cleanup_status != 75 )); then
+            cause="cleanup lock or removal failed"
+        fi
+        if [[ -n "$cause" && -d "$VERIFY_OWNED_PIN" ]]; then
+            printf 'kept for a manual removal list: %s (verify, %s)\n' "$VERIFY_OWNED_PIN" "$cause" >&2
+        fi
+    fi
+    VERIFY_OWNED_PIN=""
+    trap - INT TERM HUP
+    eval "$saved_traps"
+}
+
+verify_scripts_git() (
+    unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
+    export GIT_OPTIONAL_LOCKS=0
+    git "$@"
+)
+
+pin_verify_scripts() {
+    local repo commit status parent run
+    [[ "$OSTYPE" == linux* ]] || return 0
+    repo="$(verify_scripts_git -C "$VERIFY_START_DIR" rev-parse --show-toplevel 2>/dev/null)" || return 0
+    [[ "$VERIFY_START_DIR/verify.sh" -ef "$repo/scripts/direct/verify.sh" ]] || return 0
+    if ! commit="$(verify_scripts_git -C "$repo" rev-parse --verify HEAD 2>/dev/null)" ||
+            ! status="$(verify_scripts_git -C "$repo" status --porcelain --untracked-files=all -- scripts 2>/dev/null)"; then
+        printf '%s\n' 'verify.sh: scripts are not pinned: Git could not read the script tree' >&2
+        return 0
+    fi
+    if [[ -n "$status" ]]; then
+        printf '%s\n' 'verify.sh: scripts are not pinned: the scripts tree has local changes' >&2
+        return 0
+    fi
+    run="${UNIT_RUN_DIR:-${UNIT_SESSION_DIR:-}}"
+    if [[ "${1:-}" == --session-dir ]]; then run="${2:-}"; fi
+    parent="${TMPDIR:-${XDG_RUNTIME_DIR:-/tmp}}"
+    if [[ -n "$run" ]]; then parent="$run/tmp"; fi
+    if [[ ! -d "$parent" ]]; then
+        TMPDIR="$parent" source "$VERIFY_START_DIR/../lint/invoke.sh" --prepare-temp || return 2
+    fi
+    # Own the private directory before publishing it for handoff.
+    trap '[[ -z "$VERIFY_OWNED_PIN" ]] || rm -rf -- "$VERIFY_OWNED_PIN"' EXIT
+    if ! parent="$(cd -- "$parent" 2>/dev/null && pwd -P)" || [[ "$parent" == / ]] ||
+            ! VERIFY_OWNED_PIN="$(mktemp -d "$parent/verify-scripts.XXXXXXXX" 2>/dev/null)"; then
+        printf '%s\n' 'verify.sh: cannot create the private script copy' >&2
+        return 2
+    fi
+    if ! printf '%s\n' "$$" > "$VERIFY_OWNED_PIN/.verify-owner"; then
+        rm -rf -- "$VERIFY_OWNED_PIN"
+        VERIFY_OWNED_PIN=""
+        printf '%s\n' 'verify.sh: scripts are not pinned: could not record the copy owner' >&2
+        return 0
+    fi
+    trap 'finish_verify_script_pin' EXIT
+    # Use local timestamps so a future commit date does not trigger a helper reload.
+    if (verify_scripts_git -C "$repo" archive "$commit" scripts | tar -mxf - -C "$VERIFY_OWNED_PIN") 2>/dev/null &&
+            [[ -x "$VERIFY_OWNED_PIN/scripts/direct/verify.sh" && -x "$VERIFY_OWNED_PIN/scripts/lib/py" ]] &&
+            : > "$VERIFY_OWNED_PIN/.sweep-lock" &&
+            printf '%s\0%s\0' "$repo" "$commit" > "$VERIFY_OWNED_PIN/.verify-source"; then
+        export VERIFY_SCRIPT_PIN="$VERIFY_OWNED_PIN" VERIFY_SCRIPT_REPO="$repo" VERIFY_SCRIPT_COMMIT="$commit"
+        shopt -s execfail
+        exec "$BASH" "$VERIFY_SCRIPT_PIN/scripts/direct/verify.sh" "$@" || true
+        shopt -u execfail
+        unset VERIFY_SCRIPT_PIN VERIFY_SCRIPT_REPO VERIFY_SCRIPT_COMMIT
+    fi
+    finish_verify_script_pin
+    trap - EXIT
+    printf '%s\n' 'verify.sh: scripts are not pinned: could not copy the script tree' >&2
+}
+
+if [[ -n "${VERIFY_SCRIPT_PIN:-}" && "${VERIFY_SCRIPT_PIN##*/}" == verify-scripts.* &&
+        "$VERIFY_START_DIR" == "$VERIFY_SCRIPT_PIN/scripts/direct" &&
+        ( -f "$VERIFY_SCRIPT_PIN/.verify-owner" || ( "${UNIT_DETACHED_RUN:-}" == 1 && -f "$VERIFY_SCRIPT_PIN/.detached" ) ) &&
+        -n "${VERIFY_SCRIPT_REPO:-}" && -n "${VERIFY_SCRIPT_COMMIT:-}" ]]; then
+    source "$VERIFY_START_DIR/../build_hold/override_guard.sh" || exit 2
+    if ! build_pinned_source_matches; then
+        echo 'verify.sh: the script copy source does not match its stamp' >&2
+        exit 2
+    fi
+    if [[ -f "$VERIFY_SCRIPT_PIN/.verify-owner" && "$(< "$VERIFY_SCRIPT_PIN/.verify-owner")" == "$$" ]]; then
+        VERIFY_OWNED_PIN="$VERIFY_SCRIPT_PIN"
+        trap 'finish_verify_script_pin' EXIT
+    fi
+else
+    unset VERIFY_SCRIPT_PIN VERIFY_SCRIPT_REPO VERIFY_SCRIPT_COMMIT
+    case "${VERIFY_QUERY_ARGS[0]:-}" in
+        check|test|lint|doc|build|example|*,*) pin_verify_scripts "$@" ;;
+        final)
+            if [[ " ${VERIFY_QUERY_ARGS[*]} " != *" --saved "* ]]; then pin_verify_scripts "$@"; fi ;;
+    esac
+fi
 
 # Save exported values before script variables replace caller names.
 # The --env rule refuses the VERIFY_ prefix. env -0 works in every bash build;
@@ -530,9 +662,6 @@ while IFS= read -r -d '' VERIFY_ENV_ENTRY; do
     case "$VERIFY_ENV_ENTRY" in VERIFY_*) continue ;; esac
     VERIFY_CALL_ENVIRONMENT+=("$VERIFY_ENV_ENTRY")
 done < <(env -0)
-VERIFY_START_DIR="${BASH_SOURCE[0]%/*}"
-[[ "$VERIFY_START_DIR" != "${BASH_SOURCE[0]}" ]] || VERIFY_START_DIR=.
-VERIFY_START_DIR="$(cd -- "$VERIFY_START_DIR" && pwd -P)"
 PY="$VERIFY_START_DIR/../lib/py"
 VERIFY_METADATA_SCRIPT="$VERIFY_START_DIR/verify_metadata.py"
 
@@ -721,7 +850,7 @@ options=()
 while [[ "${1:-}" == -S || "${1:-}" == -u ]]; do
     options+=("$1"); shift
 done
-exec "$VERIFY_TRACE_REAL_PY" "${options[@]}" -c '
+VERIFY_PY_ENTRY="${VERIFY_PY_ENTRY:-${1:--c}}" exec "$VERIFY_TRACE_REAL_PY" "${options[@]}" -c '
 import atexit, os, signal, sys, time, types
 started = float(sys.argv[1])
 arguments = sys.argv[2:]
@@ -826,8 +955,29 @@ elif [[ -z "${IN_NIX_SHELL:-}" ]]; then
     [[ "$VERIFY_NIX_SCRIPT_DIR" != "${BASH_SOURCE[0]}" ]] || VERIFY_NIX_SCRIPT_DIR=.
     VERIFY_NIX_SCRIPT_DIR="$(cd -- "$VERIFY_NIX_SCRIPT_DIR" && pwd -P)"
     export VERIFY_NIX_ENV_REEXEC=1
-    exec "$PY" -S "${VERIFY_NIX_SCRIPT_DIR%/*}/lib/nix_env.py" \
-        exec "$VERIFY_NIX_SCRIPT_DIR/${BASH_SOURCE[0]##*/}" "$@"
+    VERIFY_NIX_COMMAND=("$PY" -S "${VERIFY_NIX_SCRIPT_DIR%/*}/lib/nix_env.py"
+        exec "$VERIFY_NIX_SCRIPT_DIR/${BASH_SOURCE[0]##*/}" "$@")
+    if [[ -z "$VERIFY_OWNED_PIN" ]]; then exec "${VERIFY_NIX_COMMAND[@]}"; fi
+
+    # Keep the owner shell until the launcher and its command have ended.
+    VERIFY_NIX_PRIOR_JOB=${!:-}
+    VERIFY_NIX_CHILD=""
+    stop_verify_nix_launcher() {
+        local status="$1" child="${VERIFY_NIX_CHILD:-${!:-}}"
+        trap '' INT TERM HUP
+        if [[ -n "$child" && "$child" != "$VERIFY_NIX_PRIOR_JOB" ]] && kill -TERM "$child" 2>/dev/null; then
+            wait "$child" || true
+        fi
+        exit "$status"
+    }
+    trap 'stop_verify_nix_launcher 130' INT
+    trap 'stop_verify_nix_launcher 143' TERM
+    trap 'stop_verify_nix_launcher 129' HUP
+    "${VERIFY_NIX_COMMAND[@]}" <&0 &
+    VERIFY_NIX_CHILD=$!
+    VERIFY_NIX_STATUS=0
+    wait "$VERIFY_NIX_CHILD" || VERIFY_NIX_STATUS=$?
+    exit "$VERIFY_NIX_STATUS"
 fi
 unset VERIFY_NIX_ENV_REEXEC
 
@@ -851,6 +1001,29 @@ if [[ -n "${VERIFY_PY_TRACE:-}" ]]; then
 else
     PY="$VERIFY_START_DIR/../lib/py"
 fi
+
+# Remote launches and probes use the live scripts.
+VERIFY_LIVE_HELPER_ROOT="$BUILD_HELPER_ROOT"
+VERIFY_LIVE_SCRIPTS="${VERIFY_START_DIR%/*}"
+VERIFY_LIVE_PY="$PY"
+VERIFY_LIVE_REAL_PY="$VERIFY_START_DIR/../lib/py"
+if [[ -n "${VERIFY_SCRIPT_PIN:-}" ]]; then
+    VERIFY_LIVE_SCRIPTS="$VERIFY_SCRIPT_REPO/scripts"
+    VERIFY_LIVE_HELPER_ROOT="$(build_helper_root "$VERIFY_LIVE_SCRIPTS/direct/verify.sh")" || exit 2
+    VERIFY_LIVE_REAL_PY="$VERIFY_LIVE_SCRIPTS/lib/py"
+    [[ -n "${VERIFY_PY_TRACE:-}" ]] || VERIFY_LIVE_PY="$VERIFY_LIVE_REAL_PY"
+fi
+
+exec_verify_live_python() {
+    unset VERIFY_SCRIPT_PIN VERIFY_SCRIPT_REPO VERIFY_SCRIPT_COMMIT
+    if [[ "${1:-}" == -c ]]; then
+        export VERIFY_PY_ENTRY="${3:--c}"
+    fi
+    if [[ -n "${VERIFY_PY_TRACE:-}" ]]; then
+        export VERIFY_TRACE_REAL_PY="${VERIFY_LIVE_REAL_PY:-$VERIFY_TRACE_REAL_PY}"
+    fi
+    exec "${VERIFY_LIVE_PY:-$PY}" "$@"
+}
 
 # Send <signal> to child <pid>, then collect the child.
 # A trapped signal that arrives while Bash collects a child can lose that exit
@@ -882,6 +1055,7 @@ finish_verify_verb_list() {
     if (( status == 0 )) && [[ "$2" != exit && "$2" != "exit "* ]]; then status=128; fi
     if [[ -n "$child" && "$child" != "$VERIFY_VERB_PREVIOUS_JOB" ]]; then collect_child "$child" TERM; fi
     finish_verify_run "$status"
+    finish_verify_script_pin
     exit "$status"
 }
 
@@ -933,7 +1107,8 @@ verify_helper() {
         VERIFY_HELPER_STARTED=1
         local script="$VERIFY_START_DIR/verify_helper.py" input output
         [[ -f "$script" ]] || return 0
-        VERIFY_HELPER_LOCK="$(mktemp 2>/dev/null)" || return 0
+        # A restarted helper keeps the lock file of the stopped helper.
+        [[ -n "${VERIFY_HELPER_LOCK:-}" ]] || VERIFY_HELPER_LOCK="$(mktemp 2>/dev/null)" || return 0
         coproc VERIFY_CALLS { exec "$VERIFY_START_DIR/../lib/py" "$script" "$VERIFY_HELPER_LOCK"; } 2>/dev/null
         VERIFY_HELPER_PID=${VERIFY_CALLS_PID:-}
         input=${VERIFY_CALLS[1]:-}
@@ -949,6 +1124,13 @@ verify_helper() {
     fi
     (
     [[ -z "${VERIFY_EXIT_STDERR_FD:-}" ]] || close_verify_exit_stderr
+    if [[ -n "${VERIFY_SCRIPT_PIN:-}" && "${1:-}" == "${BUILD_TARGETS_SCRIPT:-}" ]]; then
+        case "${2:-}" in
+            probe-backoff|reserve|recover-reservation|release-wait|stop-hana-gpu)
+                shift
+                exec_verify_live_python "$LIVE_BUILD_TARGETS_SCRIPT" "$@" ;;
+        esac
+    fi
     case "${1:-}" in
         --stdin|--require-helper) ;;
         *) set -- --normal "$@" ;;
@@ -1055,7 +1237,7 @@ STEP_COPIES_SCRIPT="$VERIFY_START_DIR/../copies/copies.py"
 lint_code_files() {
     LINT_CODE_FILES=("${BASH_SOURCE[0]}" "$BUILD_HELPER_ROOT/lint/invoke.sh"
         "$BUILD_HELPER_ROOT/lint/prebuild.py" "$BUILD_HELPER_ROOT/lib/dev_shell.py" "${FIX_RETURN_SCRIPT:-}"
-        "${LINT_CONFIG_FILE:-$HOME/.claude/config/lint.conf}")
+        "${CONF_DIR:-$HOME/.claude/config}/lint.conf")
 }
 
 lint_code_key() {
@@ -1079,6 +1261,9 @@ lint_code_key() {
     printf '%s\n' "$hash"
 }
 LINT_LOADED_CODE_KEY="$(lint_code_key)"
+# Read the live runner before invoke.sh: its memory_gate.sh sets BUILD_TARGETS_SCRIPT to the script copy.
+# The script copy has no config/ folder, so a runner in the copy cannot read copies.conf.
+LIVE_BUILD_TARGETS_SCRIPT="${BUILD_TARGETS_SCRIPT:-$VERIFY_LIVE_HELPER_ROOT/build_targets/build_targets.py}"
 
 # The single bottom layer: run(), lint.conf gating, fmt_cargo, run_nextest,
 # invoke_clippy_fix, invoke_clippy, and sandbox-failure detection come from here.
@@ -1093,7 +1278,8 @@ BUILD_TARGETS_SCRIPT="${BUILD_TARGETS_SCRIPT:-$BUILD_HELPER_ROOT/build_targets/b
 LOCAL_RELEASE_WAIT_SCRIPT="${VERIFY_LOCAL_RELEASE_WAIT_SCRIPT:-$BUILD_HELPER_ROOT/direct/local_release_wait.py}"
 STEP_RECORD_SCRIPT="$BUILD_HELPER_ROOT/direct/step_record.py"
 # Finish records that read a copy before its lease ends.
-if [[ "${BUILDLOG_PREPARED_COPY:-}" == "$VERIFY_REPO_ROOT" || "${COPIES_STEP_SOURCE:-}" == "$VERIFY_REPO_ROOT" ]]; then
+if [[ -n "${VERIFY_SCRIPT_PIN:-}" ||
+        "${BUILDLOG_PREPARED_COPY:-}" == "$VERIFY_REPO_ROOT" || "${COPIES_STEP_SOURCE:-}" == "$VERIFY_REPO_ROOT" ]]; then
     BUILDLOG_SYNC=1
 fi
 FINAL_PASS_SCRIPT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/final_pass.py"
@@ -1266,7 +1452,8 @@ run_step() {
     if [[ -n "${HOLD_WAIT_DIR:-}" && -s "$HOLD_WAIT_DIR/ssh-reservation" ]]; then
         release_wait_claim
     fi
-    local attempt status started ended step_log monitor=0 LINT_REPAIR_REUSED_GRANT=0
+    # The second attempt after a memory stop asks the queue for room and calm pressure (List 888).
+    local attempt status started ended step_log monitor=0 LINT_REPAIR_REUSED_GRANT=0 RUN_MEMORY_KILL_RETRY=0
     local STEP_WRITES_TREE=0
     local VERIFY_COPY_SOURCE="" VERIFY_COPY_TREE="" VERIFY_COPY_HEAD=""
     if [[ "${PLACEMENT_OUTCOME:-}" == unresolved ]] && buildlog_step_compiles "$@"; then
@@ -1330,6 +1517,7 @@ run_step() {
         started="$(date '+%Y-%m-%d %H:%M:%S %z')"
         monitor=0
         [[ $- != *m* ]] || monitor=1
+        # The step group stays in the caller's session for guardian cleanup.
         set -m
         RUN_STEP_PREVIOUS_JOB=${!:-}
         RUN_STEP_LAUNCHING=1
@@ -1439,6 +1627,7 @@ run_step() {
         echo "killed for memory: $*; retrying once" >&2
         : > "$step_log"
         attempt=2
+        RUN_MEMORY_KILL_RETRY=1
     done
 }
 
@@ -1730,13 +1919,20 @@ take_build_args() {
 
 # One `binary: <path>` line per binary the build made, for the caller to launch.
 print_built_binaries() {
-    local binary path
+    local binary path target=$BUILD_TARGET_DIR copy=0
+    # The Hana GPU box ends with its step, so no binary path stays to print.
+    if [[ "${STEP_ASSIGNED_TARGET:-}" == hana-gpu ]]; then return 0; fi
+    # A step in a numbered copy builds in the copy's own target folder.
+    if [[ -s "$STEP_COPY_TARGET_FILE" ]]; then target="$(< "$STEP_COPY_TARGET_FILE")" copy=1; fi
     for binary in "${BUILD_BINARIES[@]}"; do
-        path="${BUILD_TARGET_DIR}/${BUILD_PROFILE_DIR}/${binary}"
+        path="${target}/${BUILD_PROFILE_DIR}/${binary}"
         if [[ "$STEP_RAN_ON_MAC" == 1 ]]; then
             printf 'binary: %s:%s/%s/%s\n' "$BUILDLOG_TARGET" "$REMOTE_BUILD_TARGET_DIR" "$BUILD_PROFILE_DIR" "$binary"
         elif [[ -x "$path" ]]; then
             echo "binary: $path"
+            if [[ "$copy" == 1 ]]; then
+                echo "verify.sh: ${path} is in a numbered copy; the next build in that copy can replace it." >&2
+            fi
         else
             echo "verify.sh: cargo build passed but made no ${path}" >&2
             exit 1
@@ -1894,26 +2090,38 @@ case "$CMD" in
 esac
 
 # A native worker's command dies with its turn, and a worker that waits on
-# one spends a model call per wait. So a worker's call detaches: detached_runs.py
-# runs this same call under a supervisor outside the worker's process group,
-# returns at once, and sends the result to the worker as its next message.
-# Exit 3 means the caller is not a registered worker; this call then runs attached.
+# one spends a model call per wait. A session stop (a move, a restart) ends
+# every command in a Claude session's shell. So a call detaches: detached_runs.py
+# runs this same call under a supervisor outside the caller's process group,
+# returns at once, and sends the result to the caller as its next message (List 1079).
+# A Claude call detaches only when its session typed it (--session-call); a call
+# from another program, such as a Python gate, runs attached.
+# Exit 3 means the caller is not a worker, unit director or showrunner, or the
+# Claude session did not type the call; this call then runs attached.
 # Exit 4 refuses the run at its live-run limit; never run that command attached.
 # The detached run sets UNIT_DETACHED_RUN, so it does not detach again.
 # A build call with --attached does not detach: its caller reads the binary line inline.
 DETACHED_RUNS_SCRIPT="${VERIFY_DETACHED_RUNS_SCRIPT:-$BUILD_HELPER_ROOT/agents/detached_runs.py}"
-verify_helper --start
-if [[ -z "${UNIT_DETACHED_RUN:-}" && -n "${CODEX_THREAD_ID:-}" && " ${*:2} " != *" --attached "* ]]; then
-    VERIFY_SELF="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
-    DETACH_STATUS=0
-    verify_helper "$DETACHED_RUNS_SCRIPT" start --label "verify.sh ${VERIFY_ORIGINAL_ARGS[*]-}" -- \
-        bash "$VERIFY_SELF" ${VERIFY_ORIGINAL_ARGS[@]+"${VERIFY_ORIGINAL_ARGS[@]}"} || DETACH_STATUS=$?
-    case "$DETACH_STATUS" in
-        0) exit 0 ;;
+# A pinned call whose copy went to the supervisor ends with the detach status.
+finish_verify_detach() {
+    local status="$1"
+    if [[ -n "${VERIFY_SCRIPT_PIN:-}" && ! -f "$VERIFY_SCRIPT_PIN/.verify-owner" ]]; then
+        exit "$status"
+    fi
+    case "$status" in
+        0|4|125|126) exit "$status" ;;
         3) ;;
-        4) exit 4 ;;
-        *) echo "verify.sh: detached_runs.py could not detach this run (exit $DETACH_STATUS); running attached" >&2 ;;
+        *) echo "verify.sh: detached_runs.py could not detach this run (exit $status); running attached" >&2 ;;
     esac
+}
+verify_helper --start
+if [[ -z "${UNIT_DETACHED_RUN:-}" && -n "${CODEX_THREAD_ID:-}${CLAUDE_CODE_SESSION_ID:-}" && " ${*:2} " != *" --attached "* ]]; then
+    VERIFY_SELF="$VERIFY_START_DIR/${BASH_SOURCE[0]##*/}"
+    if [[ -n "${VERIFY_SCRIPT_REPO:-}" ]]; then VERIFY_SELF="$VERIFY_SCRIPT_REPO/scripts/direct/verify.sh"; fi
+    DETACH_STATUS=0
+    verify_helper "$DETACHED_RUNS_SCRIPT" start --session-call "$$" --label "verify.sh ${VERIFY_ORIGINAL_ARGS[*]-}" -- \
+        bash "$VERIFY_SELF" ${VERIFY_ORIGINAL_ARGS[@]+"${VERIFY_ORIGINAL_ARGS[@]}"} || DETACH_STATUS=$?
+    finish_verify_detach "$DETACH_STATUS"
 fi
 
 # Set the run identity after detachment so the run owns its queue place.
@@ -1955,7 +2163,7 @@ parse_command_arguments "${ARGS[@]}"
 set -- ${COMMAND_ARGS[@]+"${COMMAND_ARGS[@]}"}
 if [[ "$CMD" == final && -z "$VERIFY_PACKAGE" && -z "$PINNED_TARGET" && "$MAC_ONLY" == 0 && "$LOCAL_ONLY" == 0 ]]; then
     FINAL_PASS_START="$("$PY" "$FINAL_PASS_SCRIPT" start "${BASH_SOURCE[0]}")"
-    trap 'final_status=$?; finish_verify_run "$final_status"; exit "$final_status"' EXIT
+    trap 'final_status=$?; finish_verify_run "$final_status"; finish_verify_script_pin; exit "$final_status"' EXIT
 fi
 finish_mac_fix || exit 2
 # invoke.sh reads prebuild declarations from the same manifest.
@@ -2244,6 +2452,19 @@ collect_hold_wait() {
     fi
 }
 
+# A signal to the verify process group also stops the helper, and a request that
+# the signal cuts leaves its reply for the next request. One new helper runs all
+# cleanup requests: a new Python process for each request made the exit slow.
+restart_verify_helper() {
+    if [[ -n "${VERIFY_HELPER_PID:-}" ]]; then
+        kill -KILL "$VERIFY_HELPER_PID" 2>/dev/null || true
+        wait "$VERIFY_HELPER_PID" 2>/dev/null || true
+    fi
+    exec 70>&- 71<&-
+    VERIFY_HELPER_INPUT="" VERIFY_HELPER_OUTPUT="" VERIFY_HELPER_PID="" VERIFY_HELPER_STARTED=0
+    verify_helper --start
+}
+
 interrupt_hold_wait() {
     local waiter_pid=$HOLD_WAITER_PID last_job_pid=${!:-}
     if [[ "${PLACEMENT_CLIENT_ACTIVE:-0}" == 1 ]]; then
@@ -2258,13 +2479,8 @@ interrupt_hold_wait() {
                 [[ $? == 3 ]] || printf 'verify.sh: process group helper failed for pid %s\n' "$waiter_pid" >&2
             }
         fi
-        # Stop the helper before cleanup makes another request.
-        if [[ -n "${VERIFY_HELPER_PID:-}" ]]; then
-            kill -TERM "$VERIFY_HELPER_PID" 2>/dev/null || true
-            VERIFY_HELPER_PID=""
-        fi
-        exec 70>&- 71<&-
-        VERIFY_HELPER_INPUT="" VERIFY_HELPER_OUTPUT=""
+        # The placement request keeps the helper busy, so cleanup needs a new helper.
+        restart_verify_helper
         PLACEMENT_CLIENT_ACTIVE=0
     elif [[ -n "$waiter_pid" ]]; then
         kill -TERM "$waiter_pid" 2>/dev/null || true
@@ -2305,10 +2521,13 @@ fi
 RUN_LOG=""
 LAST_STEP_STATUS=""
 RUN_LOG_PIDS=()
+RUN_LOG_STDERR=""
 VERDICT_KEY=""
 VERDICT_TREE_KEY=""
 CLIPPY_FIX_LIMIT_REACHED=0
 LINT_FIX_INCOMPLETE=0
+# The machine where a held clippy failed; only a pass there clears the failure.
+LINT_HELD_CLIPPY_TARGET=""
 LINT_USED_REMOTE_MEND=0
 PLACEMENT_FAILED=0
 RUN_STARTED=0
@@ -2497,7 +2716,7 @@ doc_staged_helper() {
     folder=$(pwd -P) || return
     while :; do
         if [[ -f "${folder%/}/scripts/lib/py" ]]; then
-            if [[ "$folder" != "${VERIFY_START_DIR%/*/*}" ]]; then
+            if [[ "$folder" != "${VERIFY_SCRIPT_REPO:-${VERIFY_START_DIR%/*/*}}" ]]; then
                 (
                     [[ -z "${VERIFY_EXIT_STDERR_FD:-}" ]] || close_verify_exit_stderr
                     VERIFY_PY_HELPER=DOC_STEP_PY exec "$PY" - "$script" "$@" < "$script"
@@ -2537,7 +2756,8 @@ with copies.remote_step_source(Path(sys.argv[2]), sys.argv[3], Path(sys.argv[4])
     coproc DOC_COPY {
         [[ -z "${VERIFY_EXIT_STDERR_FD:-}" ]] || close_verify_exit_stderr
         if [[ -n "$ssh_caller" ]]; then
-            VERIFY_PY_HELPER=SSH_SOURCE_PY exec "$PY" -c "$ssh_source_py" "$STEP_COPIES_SCRIPT" "$top" "$tree" "$ssh_caller"
+            VERIFY_PY_HELPER=SSH_SOURCE_PY exec_verify_live_python -c "$ssh_source_py" \
+                "$VERIFY_LIVE_SCRIPTS/copies/copies.py" "$top" "$tree" "$ssh_caller"
         fi
         exec "$PY" "$STEP_COPIES_SCRIPT" hold --repo "$top" --tree "$tree" --scratch
     }
@@ -2619,8 +2839,8 @@ note_event() {
         </dev/null >/dev/null 2>&1 || true
 }
 
-MAC_RUNNER="${VERIFY_MAC_RUNNER:-$BUILD_HELPER_ROOT/mac_test/offload.py}"
-MAC_TEST_SCRIPT="${VERIFY_MAC_TEST_SCRIPT:-$BUILD_HELPER_ROOT/mac_test/mac_test.py}"
+MAC_RUNNER="${VERIFY_MAC_RUNNER:-$VERIFY_LIVE_HELPER_ROOT/mac_test/offload.py}"
+MAC_TEST_SCRIPT="${VERIFY_MAC_TEST_SCRIPT:-$VERIFY_LIVE_HELPER_ROOT/mac_test/mac_test.py}"
 export BUILDLOG_MAC_IDLE_HOOK=""
 MAC_COPY_WATCH="${VERIFY_MAC_COPY_WATCH:-$(dirname "$MAC_RUNNER")/copy_watch.py}"
 COPY_WATCH_PID=""
@@ -2784,10 +3004,11 @@ runpy.run_path(sys.argv[0], run_name="__main__")
 '
     local runner="$MAC_RUNNER"
     if [[ "$selected_target" == hana-gpu ]]; then
-        runner="$BUILD_TARGETS_SCRIPT"
+        runner="${LIVE_BUILD_TARGETS_SCRIPT:-$BUILD_TARGETS_SCRIPT}"
         runner_args=(run-hana-gpu --assignment-file "$PLACEMENT_ASSIGNMENT_FILE"
             --repo-root "$runner_root" --package "$PKG"
-            --result-file "$MAC_RESULT_FILE" -- "${PLACEMENT_COMMAND[@]}")
+            --result-file "$MAC_RESULT_FILE" --kind "$remote_kind"
+            ${GPU_RUN_FLAGS[@]+"${GPU_RUN_FLAGS[@]}"} -- "${PLACEMENT_COMMAND[@]}")
     fi
     MAC_RUNNER_PRIOR_JOB=${!:-}
     MAC_RUNNER_LAUNCHING=1
@@ -2799,10 +3020,11 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             cd -- "$runner_root" || exit $?
         fi
         if [[ -z ${VERIFY_MAC_ENVIRONMENT[0]+set} ]]; then
-            exec "$PY" "$runner" "${runner_args[@]}"
+            exec_verify_live_python "$runner" "${runner_args[@]}"
+        else
+            VERIFY_PY_HELPER=VERIFY_MAC_ENV_PY exec_verify_live_python -c "$VERIFY_MAC_ENV_PY" "$runner" "${runner_args[@]}" \
+                3< <(printf '%s\0' "${VERIFY_MAC_ENVIRONMENT[@]}")
         fi
-        VERIFY_PY_HELPER=VERIFY_MAC_ENV_PY exec "$PY" -c "$VERIFY_MAC_ENV_PY" "$runner" "${runner_args[@]}" \
-            3< <(printf '%s\0' "${VERIFY_MAC_ENVIRONMENT[@]}")
     ) > >(
         [[ -z "${VERIFY_EXIT_STDERR_FD:-}" ]] || close_verify_exit_stderr
         exec tee -a /dev/fd/9
@@ -3343,6 +3565,7 @@ placement_once() {
     fi
     [[ "${LOCAL_ONLY:-0}" == 0 ]] || placement_args+=(--local-only --local-reason "$LOCAL_REASON")
     [[ "${STEP_WRITES_TREE:-0}" == 0 ]] || placement_args+=(--writes-tree)
+    [[ "${RUN_MEMORY_KILL_RETRY:-0}" == 0 ]] || placement_args+=(--memory-kill-retry)
     [[ "${MAC_ONLY:-0}" == 0 ]] || placement_args+=(--mac-only)
     if [[ -n "${BUILDLOG_FIRST_STEP_REQUEST:-}" ]]; then
         verify_helper "$BUILDLOG_MEM_ADMIT_SCRIPT" "${placement_args[@]}" \
@@ -3470,18 +3693,22 @@ wait_for_placement() {
         ) &
     fi
     HOLD_WAITER_PID=$!
-    wait "$HOLD_WAITER_PID" || true
+    local status=0
+    wait "$HOLD_WAITER_PID" || status=$?
     HOLD_WAITER_PID=""
+    return "$status"
 }
 
 wait_for_claim_recovery() {
+    local status=0
     (
         [[ -z "${VERIFY_EXIT_STDERR_FD:-}" ]] || close_verify_exit_stderr
         exec sleep "${BUILD_TARGETS_POLL_S:-15}"
     ) &
     HOLD_WAITER_PID=$!
-    wait "$HOLD_WAITER_PID" || true
+    wait "$HOLD_WAITER_PID" || status=$?
     HOLD_WAITER_PID=""
+    return "$status"
 }
 
 take_local_placement() {
@@ -3566,7 +3793,7 @@ route_test() {
                 PLACEMENT_TOKEN_CHECK_EPISODE=$PLACEMENT_EPISODE
                 continue
             fi
-            wait_for_placement
+            wait_for_placement || return $?
             continue
         fi
         (( placement_status == 0 )) || return "$placement_status"
@@ -3626,7 +3853,7 @@ route_test() {
                 while (( recovered == 78 )); do
                     recovered=0
                     verify_helper "$BUILD_TARGETS_SCRIPT" recover-reservation "${reservation_words[@]}" || recovered=$?
-                    if (( recovered == 78 )); then wait_for_claim_recovery; fi
+                    if (( recovered == 78 )); then wait_for_claim_recovery || return $?; fi
                 done
                 if (( recovered == 0 || recovered == 13 )); then
                     claim_status=$recovered
@@ -3665,7 +3892,8 @@ route_test() {
             printf "verify.sh: waiting for the Mac (%s) or natedev's release.\n" "$last_decline" >&2
             wait_reason=$last_decline
         fi
-        if [[ -n "$PINNED_TARGET" && "${LAST_TARGET_REASON:-}" != source_changed ]]; then
+        # The queue can assign the Mac while another run takes its claim. A pinned run waits for its turn.
+        if [[ -n "$PINNED_TARGET" && "${LAST_TARGET_REASON:-}" != source_changed && "${LAST_TARGET_REASON:-}" != busy ]]; then
             pinned_target_refuse "${LAST_TARGET_REASON:-runner}"
         fi
         if [[ "$MAC_ONLY" == 1 && "${LAST_TARGET_REASON:-}" != busy ]]; then
@@ -3713,7 +3941,7 @@ start_copy_watch() {
     (
         if [[ -n "${VERIFY_SESSION_TEMP_FD:-}" ]]; then eval "exec $VERIFY_SESSION_TEMP_FD<&-"; fi
         [[ -z "${VERIFY_EXIT_STDERR_FD:-}" ]] || close_verify_exit_stderr
-        exec "$PY" "$MAC_COPY_WATCH" "${watch_args[@]}" -- "${NEXTEST_ARGS[@]}"
+        exec_verify_live_python "$MAC_COPY_WATCH" "${watch_args[@]}" -- "${NEXTEST_ARGS[@]}"
     ) &
     COPY_WATCH_PID=$!
 }
@@ -4016,6 +4244,8 @@ if [[ "$CMD" == test && -z "${GATE_METADATA}" ]]; then
 fi
 
 HOLD_WAIT_DIR="$(verify_helper "$BUILD_FOLDERS_SCRIPT" tool --tool verify --owner-pid "$$")"
+# A compiling step in a numbered copy names the copy's Cargo target folder here.
+STEP_COPY_TARGET_FILE="$HOLD_WAIT_DIR/step-copy-target"
 if [[ "$CMD" == lint ]]; then
     # The call owns these files. Cleanup removes them with the wait directory.
     export VERIFY_LINT_VERSIONS_FILE="$HOLD_WAIT_DIR/lint-versions"
@@ -4024,7 +4254,7 @@ fi
 export BUILDLOG_HOLD_WAIT_FILE="$HOLD_WAIT_DIR/seconds"
 export BUILDLOG_HOLD_WAITER_FILE="$HOLD_WAIT_DIR/waiter"
 export BUILDLOG_CHECK_FAILED_FILE="$HOLD_WAIT_DIR/check-failed"
-trap 'hold_status=$?; interrupt_hold_wait; finish_hold_wait; release_wait_claim; remove_step_record; finish_verify_run "$hold_status"; exit "$hold_status"' EXIT
+trap 'hold_status=$?; interrupt_hold_wait; finish_hold_wait; release_wait_claim; remove_step_record; finish_verify_run "$hold_status"; finish_verify_script_pin; exit "$hold_status"' EXIT
 hold_interrupted() {
     local signal_name=$1 code=$2
     # Ignore repeated signals while cleanup closes the hold record.
@@ -4035,6 +4265,8 @@ hold_interrupted() {
         if [[ "$MAC_ONLY" == 1 ]]; then signal_name=TERM; fi
         collect_child "$HOLD_WAITER_PID" "$signal_name"
     fi
+    # interrupt_hold_wait stops a placement request before it starts a new helper.
+    [[ "${PLACEMENT_CLIENT_ACTIVE:-0}" == 1 ]] || restart_verify_helper
     interrupt_hold_wait
     note_event interrupted "$SECONDS" 0 "" 0 "$code"
     exit "$code"
@@ -4370,7 +4602,15 @@ acquire_token() {
             token_wait_note still "$waited"
             noted=$waited
         fi
-        (( TOKEN_SUPERSEDED )) || sleep "$pause"
+        if (( ! TOKEN_SUPERSEDED )); then
+            sleep "$pause" || {
+                status=$?
+                if (( ! TOKEN_SUPERSEDED )); then
+                    token_wait_left
+                    return "$status"
+                fi
+            }
+        fi
     done
     phase_wait_finish token
     TOKEN_WAITER_PID=""
@@ -4397,10 +4637,8 @@ if [[ -n "${BOARD_DIR}" && -n "${BOARD_SLOT}" && -f "${BOARD_HELPER}" ]]; then
     supersede_older_waiters
 fi
 
-# Fork before starting each step. The child creates its own session, records
-# its group leader under the token guard, and only then starts the command.
-# This also covers the first instant of a step, when a killed verify cannot
-# leave a command that a periodic process scan has not found yet.
+# The guardian ends the step when the owner pipe closes. The owner forwards a stop signal to the step.
+# The workload records its group leader under the token guard before it starts the command.
 STEP_OWNER_PY='
 import fcntl
 import json
@@ -4410,15 +4648,13 @@ import signal
 import subprocess
 import sys
 
-lock = Path(sys.argv[1])
-holder = sys.argv[2]
-command = sys.argv[3:]
 wait_group = os.environ.pop("VERIFY_WAIT_STEP_GROUP", "") == "1"
 
 def shell_status(status: int) -> int:
     return status if status >= 0 else 128 - status
 
 with open(Path(os.environ["VERIFY_PROCESS_GROUP_LIB"]) / "package_root.py") as package_root: exec(package_root.read(), {"__file__": package_root.name})
+from scripts.lib import process_supervisor
 from scripts.lib.process_start import Started, process_start, process_start_format
 
 def identity(pid):
@@ -4427,51 +4663,43 @@ def identity(pid):
         raise RuntimeError("cannot read the step owner start")
     return result.start
 
-child = os.fork()
-if child:
-    def forward(signum, _frame):
+if sys.argv[1] == "--workload":
+    lock = Path(sys.argv[2])
+    holder = sys.argv[3]
+    command = sys.argv[4:]
+    with (lock.parent / "cargo.guard").open("a+") as guard:
+        fcntl.flock(guard, fcntl.LOCK_EX)
         try:
-            if (sent := subprocess.run([str(Path(os.environ["VERIFY_PROCESS_GROUP_LIB"]) / "py"), str(Path(os.environ["VERIFY_PROCESS_GROUP_LIB"]) / "process_group.py"), str(child), str(signum)], capture_output=True, text=True)).returncode: raise ProcessLookupError if sent.returncode == 3 else SystemExit("verify.sh: process group helper failed: " + " ".join(sent.stderr.splitlines()))
-        except ProcessLookupError:
-            # The child has not created its new group yet, or has exited.
-            try:
-                os.kill(child, signum)
-            except ProcessLookupError:
-                pass
+            recorded = (lock / "holder_pid").read_text()
+        except OSError:
+            recorded = ""
+        if recorded != holder:
+            lost_file = os.environ.get("VERIFY_TOKEN_LOST_FILE")
+            if lost_file:
+                Path(lost_file).write_text("lost")
+            print("verify.sh: lost the cargo token before its step started", file=sys.stderr)
+            sys.exit(125)
+        record = lock / f"owned.{os.getpid()}.tmp"
+        record.write_text(json.dumps({"group": os.getpid(), "start": identity(os.getpid()), "start_format": process_start_format()}))
+        os.replace(record, lock / "owned")
+        # The admission service uses the sidecar to tell that the guard allowed the step.
+        if sidecar := os.environ.pop("BUILDLOG_SCOPE_SIDECAR", ""):
+            Path(sidecar).write_text(os.environ["BUILDLOG_STEP_SCOPE"] + "\n")
+        fcntl.flock(guard, fcntl.LOCK_UN)
+    os.environ.pop("BUILDLOG_DEFER_SCOPE_SIDECAR", None)
+    sys.exit(shell_status(subprocess.call(command)))
 
+with process_supervisor.launch([sys.executable, "-I", "-S", "-c", os.environ["VERIFY_STEP_OWNER_SOURCE"],
+                                "--workload", *sys.argv[1:]]) as workload:
+    # A stop of the step group reaches the workload group, so the command can handle it.
     for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
-        signal.signal(signum, forward)
-    _, status = os.waitpid(child, 0)
+        signal.signal(signum, lambda signum, _frame: workload.send_group_signal(signum))
+    status = workload.wait()
     if wait_group:
+        # Wait inside the guardian scope: its cleanup would end the members that still run.
         from scripts.direct.verify_temp import wait_step_group
-        wait_step_group(child)
-    sys.exit(shell_status(os.waitstatus_to_exitcode(status)))
-
-os.setsid()
-with (lock.parent / "cargo.guard").open("a+") as guard:
-    fcntl.flock(guard, fcntl.LOCK_EX)
-    # A token released or reclaimed after the grant leaves no holder_pid,
-    # or a holder that recorded none: either way this run no longer holds it.
-    try:
-        recorded = (lock / "holder_pid").read_text()
-    except OSError:
-        recorded = ""
-    if recorded != holder:
-        lost_file = os.environ.get("VERIFY_TOKEN_LOST_FILE")
-        if lost_file:
-            Path(lost_file).write_text("lost")
-        print("verify.sh: lost the cargo token before its step started", file=sys.stderr)
-        sys.exit(125)
-    record = lock / f"owned.{os.getpid()}.tmp"
-    record.write_text(json.dumps({"group": os.getpid(), "start": identity(os.getpid()), "start_format": process_start_format()}))
-    os.replace(record, lock / "owned")
-    # The admission service uses the sidecar to tell that the guard allowed the step.
-    if sidecar := os.environ.pop("BUILDLOG_SCOPE_SIDECAR", ""):
-        Path(sidecar).write_text(os.environ["BUILDLOG_STEP_SCOPE"] + "\n")
-    fcntl.flock(guard, fcntl.LOCK_UN)
-
-os.environ.pop("BUILDLOG_DEFER_SCOPE_SIDECAR", None)
-sys.exit(shell_status(subprocess.call(command)))
+        wait_step_group(workload.pid)
+    sys.exit(shell_status(status))
 '
 
 # Preserve the shared invocation policy (including systemd scopes and its
@@ -4543,8 +4771,14 @@ stop_token_renewer() {
 
 buildlog_exec() {
     if [[ -n "${VERIFY_COPY_SOURCE:-}" ]] && buildlog_step_compiles "$@"; then
+        local copy_words=()
+        # A build reads its binary from the copy's target folder (print_built_binaries).
+        if [[ "$CMD" == build ]]; then
+            rm -f -- "$STEP_COPY_TARGET_FILE"
+            copy_words=(--target-file "$STEP_COPY_TARGET_FILE")
+        fi
         set -- "$PY" "$STEP_COPIES_SCRIPT" hold --repo "$VERIFY_COPY_SOURCE" --tree "$VERIFY_COPY_TREE" \
-            --step "$CMD" -- "$@"
+            --step "$CMD" ${copy_words[@]+"${copy_words[@]}"} -- "$@"
     fi
     if [[ "${TOKEN_HELD}" -eq 1 ]]; then
         local TOKEN_RENEWER_PID="" step_status=0
@@ -4556,7 +4790,8 @@ buildlog_exec() {
         VERIFY_TOKEN_LOST_FILE="${HOLD_WAIT_DIR:+$HOLD_WAIT_DIR/token-lost}" \
             BUILDLOG_DEFER_SCOPE_SIDECAR=1 \
             VERIFY_WAIT_STEP_GROUP="${VERIFY_SESSION_TEMP_FD:+1}" \
-            VERIFY_PY_HELPER=STEP_OWNER_PY buildlog_exec_unowned env VERIFY_PROCESS_GROUP_LIB="$(dirname -- "${STEP_RECORD_SCRIPT:-$BOARD_HELPER}")/../lib" "$PY" -c "$STEP_OWNER_PY" \
+            VERIFY_PY_HELPER=STEP_OWNER_PY buildlog_exec_unowned env VERIFY_PROCESS_GROUP_LIB="$(dirname -- "${STEP_RECORD_SCRIPT:-$BOARD_HELPER}")/../lib" \
+                VERIFY_STEP_OWNER_SOURCE="$STEP_OWNER_PY" "$PY" -c "$STEP_OWNER_PY" \
                 "${BOARD_DIR}/locks/cargo.d" "$$" "$@" || step_status=$?
         stop_token_renewer
         return "$step_status"
@@ -4732,6 +4967,9 @@ run_log_tee() {
 start_run_log() {
     exec > >(run_log_tee)
     RUN_LOG_PIDS+=("$!")
+    # Keep the caller's error stream for the interruption message.
+    exec 76>&2
+    RUN_LOG_STDERR=76
     exec 2> >(run_log_tee >&2)
     RUN_LOG_PIDS+=("$!")
 }
@@ -4923,6 +5161,8 @@ verify_exit() {
     finish_exit_diagnostics
     trap '' INT TERM HUP
     close_verify_session_temp
+    # The replay, the diagnostics and the temp removal run the pinned Python, so the copy goes last.
+    finish_verify_script_pin 2>&"${VERIFY_EXIT_STDERR_FD:-2}"
     exit "$EXIT_STATUS"
 }
 # The hold folder is removed during cleanup. Keep diagnostics in the run's temp folder.
@@ -4951,6 +5191,8 @@ verify_interrupted() {
     trap '' INT TERM HUP
     EXIT_STATUS=$((128 + $1))
     finish_verify_temp_allocation
+    # interrupt_hold_wait stops a placement request before it starts a new helper.
+    [[ "${PLACEMENT_CLIENT_ACTIVE:-0}" == 1 ]] || restart_verify_helper
     interrupt_hold_wait >&2
     stop_verify_step "$1"
     verify_cleanup interrupted >&2
@@ -4958,6 +5200,7 @@ verify_interrupted() {
     finish_exit_diagnostics
     stop_interrupted_run_log
     close_verify_session_temp
+    finish_verify_script_pin 2>&"${VERIFY_EXIT_STDERR_FD:-2}"
     if [[ "${TOKEN_WAIT_INTERRUPTED:-0}" == 1 ]]; then
         trap - INT TERM HUP
         kill -s "$1" "${BASHPID:-$$}"
@@ -4978,8 +5221,10 @@ fi
 # In a repository that cargo-berth configures, mend, clippy --fix, fmt and taplo
 # write a private copy of the worktree, never the worktree. A rewrite in place
 # can write a path that another reservation holds; berth records that as an
-# incursion. return-copy writes back only the paths that this worktree holds
-# and reports the others (fix_return.py). Other repositories fix in place.
+# incursion. return-copy writes back only the paths that this worktree holds.
+# Each other fixed path keeps its findings in the worktree, so return-copy
+# names it with its fix diff and fails the pass (fix_return.py). Other
+# repositories fix in place.
 lint_copy_begin() {
     lint_copy_drop
     [[ "${LINT_COPY_MODE:-}" != in-place ]] || return 0
@@ -5017,7 +5262,7 @@ lint_rewrite() {
 }
 
 # Write the held changes into the worktree and close the lint copy.
-# A fixed path that no reservation holds fails the pass.
+# A fixed path that is not written fails the pass.
 lint_copy_return() {
     [[ -n "${LINT_COPY_DIR:-}" ]] || return 0
     local folder="$LINT_COPY_DIR" allocation_id="$LINT_COPY_ALLOCATION" status
@@ -5048,6 +5293,23 @@ lint_fix_tree_key() {
     (cd "$LINT_COPY_TREE" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum) 2>/dev/null || true
 }
 
+# Each machine compiles only its own cfg code, so a clippy failure is cleared
+# only by a pass on the machine that found it.
+invoke_judging_clippy() {
+    local LOCAL_ONLY=${LOCAL_ONLY:-0} LOCAL_REASON=${LOCAL_REASON:-} STEP_FORCE_MAC=${STEP_FORCE_MAC:-0} status=0
+    case "$LINT_HELD_CLIPPY_TARGET" in
+        natedev) LOCAL_ONLY=1 LOCAL_REASON='clippy failed on natedev before the lint repair' STEP_FORCE_MAC=0 ;;
+        mac) STEP_FORCE_MAC=1 ;;
+    esac
+    invoke_clippy "$@" || status=$?
+    if (( status == 0 )) && [[ -n "$LINT_HELD_CLIPPY_TARGET" && "${BUILDLOG_TARGET:-}" != "$LINT_HELD_CLIPPY_TARGET" ]]; then
+        printf 'verify.sh: clippy failed on %s, but the next clippy ran on %s; the lint fails.\n' \
+            "$LINT_HELD_CLIPPY_TARGET" "${BUILDLOG_TARGET:-an unknown machine}" >&2
+        return 1
+    fi
+    return "$status"
+}
+
 run_lint_judgment() {
     if lint_config_enabled clippy; then
         [[ -n "$PKG" ]] || echo 'style-lint: clippy start'
@@ -5058,7 +5320,7 @@ run_lint_judgment() {
         clippy_status=0
         # Use the existing tee to record diagnostics.
         # Keep wait and cancellation messages visible.
-        if invoke_clippy --workspace --all-targets --all-features --keep-going; then
+        if invoke_judging_clippy --workspace --all-targets --all-features --keep-going; then
             :
         else
             clippy_status=$?
@@ -5096,7 +5358,7 @@ run_lint_judgment() {
             lint_copy_return || exit 1
             start_tree_watch
             clippy_status=0
-            invoke_clippy --workspace --all-targets --all-features --keep-going || clippy_status=$?
+            invoke_judging_clippy --workspace --all-targets --all-features --keep-going || clippy_status=$?
             finish_tree_watch
         fi
         (( clippy_status == 0 )) || exit "$clippy_status"
@@ -5116,9 +5378,9 @@ run_mac_lint_fix() {
     echo 'verify.sh: mend found findings on the Mac; running the fix pass there.'
     invoke_mend --workspace --fix "${FEATURE_FLAGS[@]}" || fix_status=$?
     if [[ "$MAC_FIX_RESULT" == withheld ]]; then
-        # A fix that no reservation holds is withheld on natedev too.
+        # natedev would withhold the same paths, and the worktree keeps their findings.
         LINT_FIX_INCOMPLETE=1
-        echo 'verify.sh: the Mac fix pass fixed a path that no reservation holds; see above.' >&2
+        echo 'verify.sh: the Mac fix pass could not write every fix into the worktree; see above.' >&2
         exit 1
     fi
     if (( fix_status != 0 )) || [[ "$STEP_RAN_ON_MAC" != 1 \
@@ -5168,8 +5430,10 @@ run_lint_held_sequence() {
     fi
     if lint_config_enabled clippy; then
         start_tree_watch
-        if ! invoke_clippy --workspace --all-targets --all-features; then
+        if ! invoke_judging_clippy --workspace --all-targets --all-features; then
             if (( lint_status == 0 )); then LINT_HELD_CLIPPY_FAILED=1; fi
+            # Keep the first failure's machine, also when mend already failed.
+            [[ -n "$LINT_HELD_CLIPPY_TARGET" ]] || LINT_HELD_CLIPPY_TARGET=${BUILDLOG_TARGET:-unknown}
             lint_status=1
         fi
         finish_tree_watch

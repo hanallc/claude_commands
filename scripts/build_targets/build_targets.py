@@ -32,7 +32,7 @@ from scripts.build_hold import owning_session as session_owner
 from scripts.build_hold.owning_session import NoOwningSession, OwningSession
 from scripts.build_hold import override_guard
 from scripts.mac_test import claim_state
-from scripts.build_targets.execution_transport import HanaGpuNextestTransport, SshCommandTransport
+from scripts.build_targets.execution_transport import HanaControlTransport, HanaGpuNextestTransport, SshCommandTransport
 from scripts.lib import conf
 from scripts.lib.display_text import display_field
 from scripts.build_queue.placement import (
@@ -86,6 +86,9 @@ class CliArguments(argparse.Namespace):
         self.attempt: str = ""
         self.assignment_file: str = ""
         self.result_file: str = ""
+        self.box_type: str = ""
+        self.region: str = ""
+        self.daily_limit_words: str = ""
         self.argv: list[str] = []
 
 
@@ -110,11 +113,17 @@ def parser() -> argparse.ArgumentParser:
     _ = reserve.add_argument("--target", default="")
     _ = reserve.add_argument("--recover-only", action="store_true")
     _ = reserve.add_argument("--new-step", action="store_true")
+    from scripts.aws_target.daily_limit import OUTSIDE_DAILY_LIMIT_FLAG
+    from scripts.aws_target.gate_pin import BOX_TYPE_FLAG, REGION_FLAG
     gpu = commands.add_parser("run-hana-gpu")
     _ = gpu.add_argument("--assignment-file", required=True)
     _ = gpu.add_argument("--repo-root", required=True)
     _ = gpu.add_argument("--package", required=True)
     _ = gpu.add_argument("--result-file", required=True)
+    _ = gpu.add_argument("--kind", default="test")
+    _ = gpu.add_argument(BOX_TYPE_FLAG, dest="box_type", default="")
+    _ = gpu.add_argument(REGION_FLAG, dest="region", default="")
+    _ = gpu.add_argument(OUTSIDE_DAILY_LIMIT_FLAG, dest="daily_limit_words", default="")
     _ = gpu.add_argument("argv", nargs=argparse.REMAINDER)
     stop_gpu = commands.add_parser("stop-hana-gpu")
     _ = stop_gpu.add_argument("--assignment-file", required=True)
@@ -449,7 +458,6 @@ def fixed_remote_candidates(
     *, selection: TargetSelection,
 ) -> tuple[placement.PlacementCandidate, ...]:
     """Read the remote keys that determine the fixed candidate set."""
-    from scripts.aws_target import hana_placement
     from scripts.build_queue import placement
     from scripts.build_targets import target_config
     from scripts.mac_test import eligibility
@@ -477,10 +485,12 @@ def fixed_remote_candidates(
                     package, kind, command, configuration=configuration)
             destination = placement.PlacementDestination('ssh', target.name, transport.host, scope, 1)
             return (placement.PlacementCandidate(destination, policy, settings),)
-        if isinstance(transport, hana_placement.HanaControlTransport):
+        if isinstance(transport, HanaControlTransport):
+            # Only a Hana control target reads the Hana route.
+            from scripts.aws_target import hana_placement, hana_placement_adapter
+
             scope = (claim_state.RepositoryScope(repository.name, repository.key)
                      if isinstance(repository, eligibility.KnownRepository) else claim_state.WHOLE_MAC)
-            from scripts.aws_target import hana_placement_adapter
             route = hana_placement_adapter.configured_route(configuration, str(repo_root), kind)
             if isinstance(rule, NatedevOnly):
                 policy = placement.FixedExclusion(rule.reason)
@@ -531,8 +541,6 @@ def fixed_mac_linux_candidate(target: SshTarget, settings: ProviderSettings, rep
     """Name the single guest slot for a supported gate or a hand made run (kind HAND_MADE_KIND)."""
     from scripts.build_queue import placement
     from scripts.build_queue.admission_jobs import StepJob
-    from scripts.build_targets import mac_linux
-    from scripts.lib import build_folders
     from scripts.lib.build_steps import gate_job_for_command
 
     host = target.name
@@ -544,6 +552,10 @@ def fixed_mac_linux_candidate(target: SshTarget, settings: ProviderSettings, rep
             "test-affected", "test-all", "test-modules", "test-nightly", "integrate")):
         policy = placement.FixedExclusion("command")
     else:
+        # Only an accepted guest step reads the guest settings.
+        from scripts.build_targets import mac_linux
+        from scripts.lib import build_folders
+
         try:
             if build_folders.repo_word(repo_root) == "claude":
                 host = mac_linux.read_settings(conf.read("build_targets")).ssh_hops[1]
@@ -1169,26 +1181,27 @@ def publish_wait_reservation(args: CliArguments, target: SshTarget,
 
 def reserve_assigned(args: CliArguments) -> int:
     """Claim the target and repository in the saved assignment."""
-    from scripts.build_queue import admission_protocol as wire, placement
-    from scripts.mac_test import mac_test
+    # The wire module reads an assignment without the queue records that the full protocol loads.
+    from scripts.build_queue import admission_wire as wire
     from scripts.build_targets import target_config
+    from scripts.mac_test import eligibility
 
     saved = wire.parse_reply(Path(args.assignment_file).read_text())
     if not isinstance(saved, wire.Assignment):
         raise ValueError("reservation requires a remote assignment")
     assignment = saved.assignment
     target = target_config.configured_ssh_target(assignment.destination.target)
-    from scripts.aws_target import hana_placement
-    from scripts.mac_test import eligibility
-
     transport = target_config.read_execution_transport(target)
     if (target.platform == "linux" and target.name != eligibility.MAC_LINUX_TARGET
             and isinstance(transport, SshCommandTransport)):
         print(eligibility.LINUX_SSH_OFFLOAD_REFUSED, file=sys.stderr)
         return 1
-    if isinstance(transport, hana_placement.HanaControlTransport):
+    if isinstance(transport, HanaControlTransport):
+        from scripts.aws_target import hana_placement
+        from scripts.build_queue import placement
         from scripts.buildlog import store
         from scripts.lib import process_start
+
         owner = process_start.process_start(args.pid)
         if not isinstance(owner, process_start.Started):
             return 78
@@ -1201,6 +1214,8 @@ def reserve_assigned(args: CliArguments) -> int:
             assignment.episode, assignment.attempt)
         publish_wait_reservation(args, target, identity, assignment.session)
         return 0
+    from scripts.mac_test import mac_test
+
     paths = mac_test.state_paths(target.name)
     expected = claim_state.ClaimIdentity(execution_identity.assigned_claim_id(assignment.episode, assignment.attempt),
                                         assignment.episode, assignment.attempt)
@@ -1524,10 +1539,11 @@ def wait_sleep(seconds: float) -> None:
 
 
 def local_target() -> LocalTarget:
-    for target in read_targets():
-        if target.name == "natedev" and isinstance(target, LocalTarget):
-            return target
-    raise ConfigError("targets: natedev local target is required")
+    """Return the one local target: the home machine, which runs the build queue."""
+    local = tuple(target for target in read_targets() if isinstance(target, LocalTarget))
+    if len(local) != 1:
+        raise ConfigError(f"targets: expected one local target, found {len(local)}")
+    return local[0]
 
 
 # wait-local's status when its leave hook found another target free: the call
@@ -1606,7 +1622,7 @@ def current_caller_lineage() -> CallerLineage:
     return read_caller_lineage(build_hold.PROC_ROOT, pid, build_hold.process_start_time(pid, build_hold.PROC_ROOT))
 
 
-def hold_waited_on(holds: build_hold.NatedevHolds,
+def hold_waited_on(holds: build_hold.HomeHolds,
                    owner: OwningSession | NoOwningSession,
                    directory: Path, caller_lineage: CallerLineage) -> build_hold.Holder | NoBlockingHold:
     """Choose the oldest hold that applies to the caller and belongs to another session."""
@@ -1625,7 +1641,7 @@ def own_hold_key(owner: OwningSession | NoOwningSession, directory: Path) -> str
     return ""
 
 
-def blocking_hold(holds: build_hold.NatedevHolds, own_key: str,
+def blocking_hold(holds: build_hold.HomeHolds, own_key: str,
                   caller_lineage: CallerLineage) -> build_hold.Holder | NoBlockingHold:
     """Choose the oldest hold that applies to the caller, other than the hold of its own session."""
     for holder in holds.in_force:
@@ -1636,7 +1652,7 @@ def blocking_hold(holds: build_hold.NatedevHolds, own_key: str,
     return NoBlockingHold()
 
 
-def caller_waits_on_hold(holds: build_hold.NatedevHolds, directory: Path) -> bool:
+def caller_waits_on_hold(holds: build_hold.HomeHolds, directory: Path) -> bool:
     """Check whether a hold makes the calling session wait."""
     from scripts.build_hold import build_hold
 
@@ -1709,7 +1725,7 @@ def command_wait_local(call_id: str, *, pid: int = 0, leave_hook: str = "", call
                 print(wait_diagnostic(state.reason, caller), file=sys.stderr, flush=True)
                 return 12
             directory = build_hold.holder_directory()
-            holds = build_hold.natedev_holds(directory)
+            holds = build_hold.home_holds(directory)
             if not holds.in_force:
                 return 0
             session = claim_state.submitting_session(session)
@@ -1809,7 +1825,7 @@ def command_check_local(caller: str = "", *,
             print(wait_diagnostic(state.reason, "" if caller == "verify" else caller), file=output)
             return 12
         directory = build_hold.holder_directory()
-        holds = build_hold.natedev_holds(directory)
+        holds = build_hold.home_holds(directory)
         if not holds.in_force:
             return 0
         owner = claim_state.submitting_session(session)
@@ -1902,13 +1918,17 @@ def main() -> int:
             return stop_service(execution_identity.assigned_claim_id(saved.assignment.episode, saved.assignment.attempt))
         if args.command == "run-hana-gpu":
             from scripts.aws_target import hana_placement
+            from scripts.aws_target.daily_limit import daily_limit_scope
+            from scripts.aws_target.gate_pin import gate_pin
             from scripts.build_queue import admission_wire as wire
 
             saved = wire.read_assignment(Path(args.assignment_file))
             if not isinstance(saved, wire.Assignment) or args.argv[:1] != ["--"]:
                 raise ValueError("The Hana GPU runner requires a remote assignment and a command")
             return hana_placement.run_gpu_assignment(saved.assignment, Path(args.repo_root), args.package,
-                                      tuple(args.argv[1:]), Path(args.result_file))
+                                      tuple(args.argv[1:]), Path(args.result_file), kind=args.kind,
+                                      pin=gate_pin(args.box_type, args.region),
+                                      daily_limit=daily_limit_scope(args.daily_limit_words))
         if args.command == "assigned-info":
             from scripts.build_queue import admission_protocol as wire
 

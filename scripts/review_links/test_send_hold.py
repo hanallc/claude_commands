@@ -85,6 +85,19 @@ class HoldsTests(unittest.TestCase):
         self.assertIs(after.result(hold_id, wait=0.3), HoldState.PENDING)
         self.assertGreaterEqual(time.monotonic() - started, 0.25)
 
+    def test_active_bodies_include_pending_sends_after_restart(self) -> None:
+        holds = Holds(self.folder, Replays())
+        review = holds.hold("/review", {}, b"review words", 60)["hold"]
+        images = holds.hold("/images", {}, b"image words", 60)["hold"]
+        self.assertTrue(holds.stop_if_idle())
+        after = Holds(self.folder, Replays())
+        after.recover()
+        self.assertEqual(after.active_bodies("/images"), (b"image words",))
+        self.assertIs(after.undo(images), UndoResult.UNDONE)
+        self.assertEqual(after.active_bodies("/images"), ())
+        self.assertEqual(after.active_bodies("/review"), (b"review words",))
+        self.assertIs(after.undo(review), UndoResult.UNDONE)
+
     def test_a_stop_waits_for_a_hold_request_and_refuses_one_after_it(self) -> None:
         holds = Holds(self.folder, Replays())
         with holds.answering():
@@ -177,6 +190,32 @@ class HoldsTests(unittest.TestCase):
         after.recover()
         self.assertEqual(after.result(late, wait=5), OK)
         self.assertEqual(replays.sent, [("/list", {}, b"later")])
+
+    def test_stop_when_idle_waits_for_a_running_replay_and_a_later_timer_sends_nothing(self) -> None:
+        started, finish, calls = threading.Event(), threading.Event(), list[str]()
+
+        def slow(path: str, _headers: Mapping[str, str], _body: bytes) -> HeldResponse:
+            calls.append(path)
+            started.set()
+            _ = finish.wait(5)
+            return OK
+
+        holds = Holds(self.folder, slow)
+        _ = holds.hold("/review", {}, b"words", 0.0)
+        self.assertTrue(started.wait(5))
+        # The later timer ends well after the stop, so a loaded machine cannot fire it first.
+        later = holds.hold("/list", {}, b"later", 2.0)["hold"]
+        stopped = list[bool]()
+        stopper = threading.Thread(target=lambda: stopped.append(holds.stop_when_idle(5)))
+        stopper.start()
+        stopper.join(0.1)
+        self.assertTrue(stopper.is_alive())
+        finish.set()
+        stopper.join(5)
+        self.assertEqual(stopped, [True])
+        time.sleep(2.3)
+        self.assertEqual(calls, ["/review"])
+        self.assertIs(holds.result(later, wait=0), HoldState.PENDING)
 
     def test_a_crash_during_a_replay_leaves_a_may_have_left_result(self) -> None:
         holds = Holds(self.folder, Replays())
@@ -476,6 +515,12 @@ UNDO_CORNER_PROBE = r"""<script>
  await realFetch('/results', {method:'POST',body:JSON.stringify(failures)});
 })();
 </script>"""
+
+
+class ResultWaitTests(unittest.TestCase):
+    def test_a_result_read_answers_pending_before_the_page_limit_ends(self) -> None:
+        self.assertEqual(send_hold.result_wait(15), 7.5)
+        self.assertEqual(send_hold.result_wait(120), send_hold.RESULT_WAIT_SECONDS)
 
 
 class HeldSendScriptTests(unittest.TestCase):

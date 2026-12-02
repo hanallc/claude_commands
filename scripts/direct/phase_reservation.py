@@ -476,7 +476,11 @@ def phase_worktree_override(directory: Path) -> Path | None:
         checkout = path.read_text(encoding="utf-8").strip() if path.is_file() else ""
     except FileNotFoundError:
         return None
-    return Path(checkout) if checkout else None
+    if not checkout:
+        return None
+    from scripts.worktree.worktree_records import resolve_saved_path
+
+    return resolve_saved_path(Path(checkout))
 
 
 def phase_worktree(directory: Path) -> KnownPhaseWorktree:
@@ -1163,6 +1167,32 @@ def _complete_switch_log(directory: Path, entry: str, recorded: str, retry_comma
     return True
 
 
+class _RepairMove(NamedTuple):
+    """The phase moves to the target reservation's worktree; home names the unit folder."""
+    home: Path
+
+
+def _repair_move_target(directory: Path, root: Path) -> _RepairMove | None:
+    """Check that the phase can move to --repo. Return None when --repo is already the phase worktree."""
+    if phase_worktree(directory).root.resolve() == root:
+        return None
+    home = _phase_run_home(directory)
+    if root != home.root:
+        _require_model_worktree(root, home.unit)
+    _ = _validate_retained_baseline(directory, root)
+    return _RepairMove(home.root)
+
+
+def _record_repair_checkout(directory: Path, root: Path, move: _RepairMove) -> None:
+    """Record --repo as the phase worktree, as a claim in that worktree does."""
+    if root == move.home:
+        (directory / WORKTREE_FILE).unlink(missing_ok=True)
+    else:
+        write_text_atomic(directory / WORKTREE_FILE, str(root) + "\n")
+    if not _validate_retained_baseline(directory, root):
+        _write_fresh_baselines(directory, root)
+
+
 def _repair_to_reservation(session_dir: Path, directory: Path, root: Path, target: str) -> int:
     """Validate the named Active reservation and replace the record under the phase lock."""
     phase = directory.name
@@ -1179,8 +1209,6 @@ def _repair_to_reservation(session_dir: Path, directory: Path, root: Path, targe
     run = _string(active.get("coordination_run_id"))
     if not old or not run or phase_directory_name(recorded_phase) != phase:
         raise StateRefused(f"phase {phase} has no valid Active reservation record")
-    if phase_worktree(directory).root.resolve() != root:
-        raise StateRefused("--repo does not name the phase worktree")
     board = berth_board.read_board(root)
     if isinstance(board, berth_board.BoardUnavailable) or not board.configured:
         raise StateRefused("reservation board is unreadable")
@@ -1203,6 +1231,8 @@ def _repair_to_reservation(session_dir: Path, directory: Path, root: Path, targe
     for entry in files:
         if not any(_scope_covers_phase_entry(scope, entry) for scope in scopes):
             raise StateRefused(f"reservation {target} does not cover {entry!r} in the phase's files list")
+    # The phase can move to the worktree of the named reservation after the checks above.
+    move = _repair_move_target(directory, root)
     retry_command = f"{repair_command(session_dir, phase, root)} --to {shlex.quote(target)}"
     switch_entry = _string(state.get(SWITCH_LOG_ENTRY))
     if old != target and not _complete_switch_log(directory, switch_entry, old, retry_command):
@@ -1219,6 +1249,8 @@ def _repair_to_reservation(session_dir: Path, directory: Path, root: Path, targe
         replacement[SWITCH_LOG_ENTRY] = switch_entry
     status = 0
     try:
+        if move is not None:
+            _record_repair_checkout(directory, root, move)
         _write_state(directory, replacement)
     except AtomicDurabilityUnconfirmed as error:
         print(f"phase reservation: record names {target}, but directory sync failed: {error.__cause__ or error}",

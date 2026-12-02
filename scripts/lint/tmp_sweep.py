@@ -132,8 +132,7 @@ RUN_INTERVAL_SECONDS = HOUR_SECONDS
 LOG_KEEP_SECONDS = 7 * 24 * HOUR_SECONDS
 TMP_ROOT = "/tmp/claude"
 SYSTEM_TEMP_ROOT = "/tmp"
-# Each Claude session's TMPDIR is SESSION_TEMP_ROOT/<session id> (hooks/session-start-temp-root.py),
-# and each run's is <run folder>/RUN_TEMP_NAME; the entries in both are judged with the 4 h rule.
+# The hook can use the former session root. A run uses its RUN_TEMP_NAME folder.
 class SessionTemporaryRoot(Protocol):
     ROOT: str
 
@@ -143,7 +142,7 @@ class SessionTemporaryRoot(Protocol):
 _session_temp = cast(SessionTemporaryRoot, cast(object, import_module("scripts.hooks.session-start-temp-root")))
 SESSION_TEMP_ROOT = _session_temp.ROOT
 RUN_TEMP_NAME = unit_runs.RUN_TEMP_NAME
-# Claude Code keeps each session's scratch in /tmp/claude-<uid>/<project>/<session id>/.
+# Older starts left scratch in /tmp/claude-<uid>/<project>/<session id>/.
 SESSION_SCRATCH_PREFIX = "claude-"
 PROC_DIR = "/proc"
 NO_IGNORED_FDS: frozenset[int] = frozenset()
@@ -945,10 +944,11 @@ def process_paths(proc: str, prefix: str | tuple[str, ...], *,
                 if not _task_still_exists(task.path):
                     read_errors.difference_update(missing)
             if read_errors:
+                # A thread can hold a capability that its leader lacks, so the kernel can hide one thread alone.
                 access = (_kernel_hidden_process(task.path, pid, task.status, user, caller_capabilities)
-                          if strict and task is leader and read_errors == {EACCES} else UserProcessStatus.UNREADABLE)
+                          if strict and read_errors == {EACCES} else UserProcessStatus.UNREADABLE)
                 if isinstance(access, KernelHiddenProcess):
-                    kernel_hidden[pid] = access
+                    _ = kernel_hidden.setdefault(pid, access)
                 elif access is UserProcessStatus.UNREADABLE:
                     incomplete.add(pid)
             if stop_after_first_use and len(found) > first_path:

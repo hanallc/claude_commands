@@ -26,11 +26,10 @@ from importlib import import_module
 from pathlib import Path
 from typing import Literal, NamedTuple, NoReturn, TypedDict, cast
 
-from scripts.agents import remote
+# Each function imports the modules that only its own path uses.
 from scripts.direct import recorder_state
-from scripts.lib import conf_reads, transcripts, unit_runs
+from scripts.lib import unit_runs
 from scripts.lib.atomic_file import write_text_atomic
-from scripts.message import session_records
 from scripts.production import staff
 
 def now_epoch() -> float:
@@ -42,6 +41,9 @@ def now_epoch() -> float:
 
 def _director_family(row: staff.StaffRow) -> str:
     """Read the current director's native transcript evidence."""
+    from scripts.lib import transcripts
+    from scripts.message import session_records
+
     extra_homes = (row.home.path,) if isinstance(row.home, staff.SessionHome) else ()
     for home in transcripts.codex_transcript_homes(extra_homes):
         for folder in ("sessions", "archived_sessions"):
@@ -150,8 +152,8 @@ def staff_directory(fields: dict[str, object], record: staff.StaffSnapshot, *,
     """
     if fields.get("event_type"):
         return fields
-    row = unit_runs.run_owner(fields, record)
-    if isinstance(row, unit_runs.RunOwnerUnrecorded):
+    row = unit_runs.recorded_run_owner(fields, record)
+    if not isinstance(row, staff.StaffRow):
         return fields
     staff_paths(fields, row)
     if not isinstance(row.worktree, staff.WorktreeUnfilled):
@@ -263,9 +265,6 @@ def _config_path() -> Path:
     return Path(os.environ.get("CONF_DIR") or "~/.claude/config").expanduser() / "direct.conf"
 
 
-DEFAULT_MODELS_CONFIG_PATH = Path("~/.claude/config/models.conf").expanduser()
-
-
 def inherited_registry_text(encoded: str) -> str:
     """Read the exact inherited registry text without opening a publication path."""
     match cast(object, json.loads(encoded)):
@@ -282,11 +281,17 @@ def config_digest() -> str:
     long-lived process (verify_helper.py). Return empty text when either source is
     unavailable. Telemetry must not stop a run.
     """
+    from scripts.lib import conf_reads
+
     try:
         encoded = os.environ.get("MODELS_LAUNCH_CONFIGURATION", "")
-        text = (inherited_registry_text(encoded) if encoded else conf_reads.read_text(
-            Path(os.environ["MODELS_CONFIG_FILE"]) if os.environ.get("MODELS_CONFIG_FILE")
-            else DEFAULT_MODELS_CONFIG_PATH))
+        if encoded:
+            text = inherited_registry_text(encoded)
+        else:
+            # A worker launch exports the registry, so only other callers load models_registry.
+            from scripts.lib import models_registry
+
+            text = models_registry.registry_text()
         registry = text.encode("utf-8")
         conf_reads.record(_config_path().stem)
         contents = registry + _config_path().read_bytes()
@@ -1549,6 +1554,9 @@ def read_run_owner(session_dir: Path, *, starting_director: str = "") -> staff.S
     owner = resolve_run_owner(session_dir, state, staff.initial_snapshot(), starting_director=starting_director)
     if isinstance(owner, staff.StaffRow) and owner.kind == "showrunner" and isinstance(
             owner.doc, (staff.LiveDoc, staff.WrappedDoc)):
+        # Only a showrunner owner needs remote.
+        from scripts.agents import remote
+
         if owner.doc.machine != remote.local_machine():
             raise ValueError(f"{owner.name}: the staff document is on {owner.doc.machine}")
     return owner

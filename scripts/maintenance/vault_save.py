@@ -23,7 +23,7 @@ from scripts.lib.main_push_lock import main_push_lock
 from scripts.maintenance.vault_commit import VAULT_FSYNC, git_bytes
 
 
-TEXT_SUFFIXES = frozenset(".base .html .js .json .jsonl .md .py .rs .sh .toml .txt .yaml".split())
+TEXT_SUFFIXES = frozenset(".base .css .html .js .json .jsonl .md .patch .py .rs .sh .toml .tsv .txt .yaml".split())
 TEXT_NAMES = frozenset((".gitignore", ".gitattributes", "Cargo.lock"))
 NOTE_BACKUP = re.compile(r".*[.]md[.]backup-[0-9]{8}T[0-9]{12}", re.DOTALL)
 OBJECT_ID = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
@@ -38,6 +38,11 @@ ORIGIN_MAIN = "refs/remotes/origin/main"
 FIRST_SAVE_REF = "refs/vault-save/first-save"
 SUBJECT = "vault: Save text files"
 SCAN_FINDINGS_EXIT = 10
+SCAN_REPORT_ERROR = "Cannot read the Gitleaks JSON report. Vault save stopped."
+SCAN_REPORT_TEMPLATE = Path(__file__).with_name("vault_save_report.tmpl").resolve()
+# Each Git call stops at vault_git_seconds. A clean filter starts one process for each path,
+# so a Git call that names every selected path can pass that limit.
+PATH_BATCH = 100
 
 
 class SaveError(ValueError):
@@ -126,6 +131,15 @@ def with_paths(vault: Path, paths: list[str], *args: str, env: dict[str, str] | 
                       input_data=b"\0".join(map(os.fsencode, paths)) + b"\0", env=env)
 
 
+def path_batches(paths: list[str]) -> list[list[str]]:
+    return [paths[start:start + PATH_BATCH] for start in range(0, len(paths), PATH_BATCH)]
+
+
+def add_paths(vault: Path, paths: list[str], *args: str, env: dict[str, str] | None = None) -> None:
+    for batch in path_batches(paths):
+        with_paths(vault, batch, "add", *args, env=env)
+
+
 def save(vault: Path) -> int:
     with main_push_lock(vault, "vault-save", wait=False):
         ref = git(vault, "show-ref", "--verify", "--quiet", FIRST_SAVE_REF)
@@ -143,10 +157,13 @@ def save(vault: Path) -> int:
         changed, new = selected_paths(vault)
         paths = changed + new
         if paths:
-            if new:
-                with_paths(vault, new, "add", "--intent-to-add")
-            with_paths(vault, paths, "commit", "--only", "-m", SUBJECT)
-            print(f"Saved {len(paths)} paths in {checked(vault, 'rev-parse', 'HEAD').strip()}.")
+            add_paths(vault, new, "--intent-to-add")
+            batches = path_batches(paths)
+            for batch in batches:
+                with_paths(vault, batch, "commit", "--only", "-m", SUBJECT)
+            head = checked(vault, "rev-parse", "HEAD").strip()
+            commits = "" if len(batches) == 1 else f" {len(batches)} commits ending at"
+            print(f"Saved {len(paths)} paths in{commits} {head}.")
         else:
             print("The vault has no text changes.")
     return 0
@@ -317,16 +334,56 @@ def fetch_main(vault: Path) -> str:
     return checked(vault, "rev-parse", ORIGIN_MAIN).strip()
 
 
+@dataclass(frozen=True)
+class GitleaksFindingLocation:
+    file: str
+    line: int
+    rule_id: str
+
+    @classmethod
+    def from_report(cls, row: object) -> GitleaksFindingLocation:
+        if not isinstance(row, dict):
+            raise ValueError("Invalid Gitleaks finding.")
+        fields = cast(dict[str, object], row)
+        file, line, rule = fields.get("File"), fields.get("StartLine"), fields.get("RuleID")
+        if (fields.keys() != {"File", "StartLine", "RuleID"}
+                or not isinstance(file, str) or not file or type(line) is not int or line < 1
+                or not isinstance(rule, str) or not rule):
+            raise ValueError("Invalid Gitleaks finding location.")
+        return cls(file, line, rule)
+
+
+def scan_findings(report: bytes) -> list[GitleaksFindingLocation]:
+    try:
+        return [GitleaksFindingLocation.from_report(cast(object, json.loads(line)))
+                for line in report.splitlines()]
+    except (ValueError, RecursionError):
+        raise SaveError(SCAN_REPORT_ERROR) from None
+
+
+def scan_refusal(findings: list[GitleaksFindingLocation]) -> str:
+    lines = ["Gitleaks found a potential secret. Tell sdlc the redacted finding."]
+    for finding in findings:
+        file = finding.file if finding.file.isprintable() else repr(finding.file)
+        rule = finding.rule_id if finding.rule_id.isprintable() else repr(finding.rule_id)
+        lines.append(f"{file}:{finding.line}: {rule}")
+    return "\n".join(lines)
+
+
 def scan(vault: Path, *args: str) -> None:
     result = subprocess.run(
         ["nix", "shell", "nixpkgs#gitleaks", "--command", "gitleaks", *args,
-         "--redact=100", "--exit-code", str(SCAN_FINDINGS_EXIT)],
-        cwd=vault, check=False,
+         "--redact=100", "--exit-code", str(SCAN_FINDINGS_EXIT),
+         "--report-format", "template", "--report-template", str(SCAN_REPORT_TEMPLATE), "--report-path", "-"],
+        cwd=vault, check=False, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
     )
-    if result.returncode == SCAN_FINDINGS_EXIT:
-        raise SaveError("Gitleaks found a potential secret. Tell sdlc the redacted finding.")
-    if result.returncode:
+    if result.returncode not in (0, SCAN_FINDINGS_EXIT):
         raise SaveError(f"Gitleaks failed with exit {result.returncode}.")
+    findings = scan_findings(result.stdout)
+    if result.returncode == SCAN_FINDINGS_EXIT and not findings:
+        raise SaveError(SCAN_REPORT_ERROR)
+    if result.returncode == SCAN_FINDINGS_EXIT or findings:
+        raise SaveError(scan_refusal(findings))
 
 
 def scan_first_save(vault: Path, manifest: Path) -> None:
@@ -349,7 +406,7 @@ def scan_first_save(vault: Path, manifest: Path) -> None:
             raise SaveError("The vault has no text changes to scan.")
         env = temporary_git_environment(vault, folder)
         _ = checked(vault, "read-tree", head, env=env)
-        with_paths(vault, paths, "add", "-A", env=env)
+        add_paths(vault, paths, "-A", env=env)
         blobs = diff_blobs(vault, "--cached", head, env=env)
         if set(blobs) != set(paths):
             raise SaveError("The selected paths changed during staging. Scan again.")
@@ -402,8 +459,8 @@ def create_reviewed_commit(vault: Path, review: Review) -> str:
         env = temporary_git_environment(vault, folder)
         _ = checked(vault, "read-tree", review.head, env=env)
         verify_sources(vault, review, env)
-        # One add filters every path in one Git process. The blob check proves it staged the reviewed bytes.
-        with_paths(vault, [entry.name for entry in review.files], "add", "-A", env=env)
+        # The blob check proves that the batched adds staged the reviewed bytes.
+        add_paths(vault, [entry.name for entry in review.files], "-A", env=env)
         staged = diff_blobs(vault, "--cached", review.head, env=env)
         reviewed = review.staged_blobs()
         for name in sorted(staged.keys() | reviewed.keys()):

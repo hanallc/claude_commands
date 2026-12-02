@@ -23,7 +23,7 @@ Item 191 B3 will keep the Mac claim at the unreachable bound until the guest pro
 | Main output | `/build/<repo>/main` | Local main checkouts link `target` here. The Hana guest creates no main checkout `target` link. |
 | CI | `/build/<repo>/ci/<number>` | Each number has a runner folder that also holds the runner's home. |
 
-The main checkouts stay at `~/rust/<repo>` and `~/.claude`. The repo word is the last part of the Git origin path without the `.git` suffix. The local alias for `claude_commands` is `claude`. The path has no showrunner component.
+The main checkouts stay at `~/rust/<repo>` and `~/.claude`. A `main_checkout.<repo>` setting in `build_folders.conf` selects another main checkout, with a `.<machine>` override: `nixos` is at `/etc/nixos` on natedev and at `~/nixos` on the Mac. Only a lower-case repo word with no dot can have the setting. `worktrees.py migrate` also scans each configured main checkout whose origin gives its repo word. The repo word is the last part of the Git origin path without the `.git` suffix. The local alias for `claude_commands` is `claude`. The path has no showrunner component.
 
 The Hana guest stores its shell cache under `<build root>/hana/main/shells`.
 The Mac Linux guest stores its affected-module fact cache under `<build root>/claude/main/gate/affected-module-facts.sqlite` and holds the main output lease during use.
@@ -34,7 +34,9 @@ The unit word names the unit. Use a unit word for only one active unit. A new un
 
 A short name is one nonempty path component. It must contain a character other than an ASCII digit. The tool refuses `.`, `..`, slashes, and NUL characters. A short name must be free within its repo and unit. A copy number is a positive decimal integer without leading zeroes.
 
-A new unit or style production uses `worktree` as its main short name. The branch is `<unit>-worktree`.
+A new unit uses `worktree` as its main short name and the unit name as its main branch.
+Existing units keep their recorded branches.
+A style production uses `worktree` as its main short name and `<style>-worktree` as its standalone branch.
 
 ## Worktree commands
 
@@ -51,10 +53,32 @@ A new unit or style production uses `worktree` as its main short name. The branc
 - `worktrees.py move <path> <unit> <short-name>` gets the repo word from origin and prints the new path.
   The move keeps the Git worktree entry and branch.
   It refuses a numbered build copy before it reads the move record.
-  It updates the worktree and staff records, adds a link at the old path, and links the Claude transcript folders.
+  It updates the worktree and staff records and leaves the old worktree path absent.
+  It holds the locks at the old checkout and output names before it moves the checkout.
+  A held lock or a lease with an active or unknown owner prevents the move.
+  It removes an empty old output or moves a nonempty output to a free destination on the same filesystem.
+  It reports the path of a nonempty output that it cannot move.
+  It removes the original lease and lock files for each name that it clears.
+  A resume can use the staff worktree or follow the move journal to the new path.
+  The move renames the Claude transcript and session temp folders to the project name for the new checkout.
+  It refuses an occupied project destination unless it is a link to the source.
+  It leaves previous links at the source in place.
+  It refuses a live session that can use a project folder.
+  It also refuses a working directory or an open file in an old session temp folder.
+  A failed publication restores the project folders and replaced links.
   A retry resumes from the move record.
   If a prior copy stopped before it recorded the stage identity, a retry reports that stage and makes a fresh copy.
   A managed unit rename uses `unit_folder_rename` to move the unit's source and build folders together.
+  It removes the lease and lock files for the checkout and output names that it clears.
+- `worktrees.py next-flat` lists one old path with its kind, staff owner, fix command, and the count of other items.
+  It lists old links first, old flat checkouts second, and unused folders last. It sorts paths within each kind.
+  A folder with no checkout, model path, staff location, or live session start path is unused.
+  For such a folder, it prints `rm -r -- '<path>'` with shell quoting for the path.
+  It reports only the largest unused folder in each unused subtree.
+  An unused checkout with an occupied destination uses `git worktree remove`.
+  It names the missing information when it cannot give a fix command.
+  Add `--json` for one JSON object. An empty result has `left` set to zero.
+  The command reads the paths and records. It does not execute the fix.
 - `~/.claude/scripts/lib/py ~/.claude/scripts/worktree/worktrees.py remove <path>` reports the checkout and its assigned output for manual removal.
   `worktrees.py retire <unit>` removes that unit's named outputs and numbered copies across the build root.
   A held lock prevents removal of its folder.
@@ -97,7 +121,9 @@ A new unit or style production uses `worktree` as its main short name. The branc
   `--dry-run` takes no claim, needs no natedev main checkout, and passes `--dry-run` to the Mac.
   `--host` needs `--repo`, takes no `--list`, and is refused on the Mac.
 - Before migration links a real `target` folder to its output, it checks the target.
-  This applies to a main checkout and to an already moved worktree whose `target` is a real folder or is missing. That worktree links to the output in its worktree record.
+  This applies to a main checkout and to an already moved worktree whose `target` is a real folder or is missing.
+  Migration links the worktree to the output in its record.
+  If the record has no output assignment, migration leaves the target in place and reports `already moved`.
   A linked moved worktree prints only `output <checkout> -> <output>`.
   1. Migration takes a non-blocking exclusive flock on each Cargo lock (`sweep.LOCK_NAMES`) at any depth under `target`. The walk reads only folder and file names. It stops at a folder with a lock and skips Cargo output folders (`sweep.HASHED_DIRS`, `incremental`, `doc`). A held lock keeps the checkout as `kept: <lock> held`.
   2. A process scan of the target must find no holder. A holder keeps the checkout as `target in use (pids …)`. The flocks come first, so a cargo that waits on one keeps the lock file open and the scan finds it.
@@ -111,31 +137,60 @@ A new unit or style production uses `worktree` as its main short name. The branc
   It also reports each older `.saved-target-XXXXXXXX` folder beside such a checkout. That form names no checkout, so a run reports each folder once, also when many checkouts share the parent folder.
   A held or changed build-folder lock keeps the checkout as `kept: <output>: the build folder lock is held. Rerun when idle`.
   In each case migration goes on with the next checkout.
-- `worktrees.py old-links` lists recorded links and the live sessions that use them.
+- `worktrees.py old-links` lists legacy links and the live sessions that use them.
   `--remove-unused` removes a link only after a completed move with a verified destination and no possible live user.
   Unreadable session evidence or an earlier link through that path keeps the link.
 
 While `/build/claude/scratch` exists, `move_worktree` and migration defer the new build output link for live `claude` units.
 Migration also defers the `~/.claude` main output link to `/build/claude/main` while `/build/claude/scratch` exists.
 Both publish the checkout and its record at the new path.
-They write the checkout record before they record the move as `linked`.
+They write the checkout record before they record the move as `relocated`.
 Cleanup keeps a branch that Git registers in any worktree.
 The move record stays open and the tool prints `defer output <new>: archive the old build root first`.
 Until the move finishes, `make` reports the moved destination as occupied.
 After the archive, repeat the same move or run migration to link the output and record its assignment.
 
 For a worktree without a list row, migration first checks staff ownership.
+It recognizes a producer's name in a worktree record or a model folder.
 It then checks the folder name, the worktree record, and the commit subject in that order.
 It can remove known machine, repo, and production prefixes from old names to find the staff unit name.
-Migration keeps a worktree when the available names cannot identify a staff unit.
+When these sources give no unit, the branch can supply it.
+A model folder belongs to its unit when the branch is exactly `<unit>-<short>`.
+For an old folder, the branch must end with the short name that migration derives from the folder.
+Migration prints `unit unknown` when the branch and short name do not match.
 
-Migration derives the short name by removing known repo, checkout, machine, production, and unit words from the old folder name. It uses `worktree` if the result is empty. For a result made of digits, it tries the branch name with the same words removed. It adds `p` if the name still contains only digits. It keeps checkouts with no proved unit or with conflicting destinations.
+Migration derives the short name by removing known repo, checkout, machine, production, and unit words from the old folder name.
+It uses `worktree` if the result is empty.
+For a result made of digits, it tries the branch name with the same words removed.
+It adds `p` if the name still contains only digits.
 
-Migration keeps the showrunner checkouts until Nate answers question 4. This includes the Hana merge checkout and showrunner checkouts recorded in archived production documents. It keeps the user's `~/worktrees/nate_style-message-clarity` checkout. Tool-owned checkouts, such as Claude Code worktrees and temporary gate checkouts, stay with their tools.
+When another branch occupies the destination, migration checks the source for local changes.
+A clean checkout is unused if its tip is on `origin/main` or in the occupant branch.
+`next-flat` reports it as an unused folder with a `git worktree remove` command when no staff or live session uses it.
+Removal needs Nate's go.
+For other occupied destinations, migration keeps the source and prints `short name occupied at <path>; the new name waits for nate`.
+
+Migration prints a `unit_move.py move-folder` command for each old showrunner checkout, including the Hana merge checkout.
+The command names the staff row and the destination `~/worktrees/<repo>/<name>/worktree`.
+Migration prints a plain `worktrees.py move` command for an archived showrunner checkout when the session records show no live use.
+`next-flat` reports the same commands.
+Each command needs Nate's go.
+Migration leaves these checkouts and sessions in place.
+It keeps the user's `~/worktrees/nate_style-message-clarity` checkout.
+Tool-owned checkouts, such as Claude Code worktrees and temporary gate checkouts, stay with their tools.
 
 Migration keeps build unit folders, numbered copies, CI runner folders, and main outputs. It keeps checkouts that contain the build root or a build repository folder. A legacy scratch clone stays with its linked worktrees if migration must keep one of them.
 
-Both modes plan again when a saved move still has its original source. Only execution removes that saved record. Execution lists any staged copy for manual review and keeps the copy on disk. A previously published copy stays with its record for review. A move with an unverified source identity also stays with its record.
+Both modes plan again when a saved move still has its original source.
+Only execution removes that saved record.
+Execution lists any staged copy for manual review and keeps the copy on disk.
+A previously published copy stays with its record for review.
+Migration marks a saved move finished when both paths are absent and it has no backup or staged copy.
+For a relocated move, a dangling old link to the recorded destination also means both checkouts are absent.
+`next-flat` reports that link for removal with Nate's go.
+A dry run reports the change to the record.
+A move with an unverified source identity stays with its record.
+Finishing a move creates no link at the old path.
 
 A clone stays if its current linked checkouts differ from the planned set.
 A move renames the checkout into the destination only when both paths are on the same mount.
@@ -157,11 +212,16 @@ On the live `/proc`, the scan can skip a thread after it reads the leader withou
 It skips the thread only when `kcmp` confirms that it shares the leader's descriptor table and filesystem state.
 The comparison runs before the scan reads the thread's status.
 The scan reads the other threads if the leader has exited or the comparison fails.
-After `EACCES`, the scan checks the owner of the working directory link in `/proc`.
-It also checks whether the process has a permitted capability the caller lacks.
-Either check can explain why the kernel hides the paths.
+After `EACCES` on the leader or on a thread, the scan first checks whether the task has a permitted capability the caller lacks.
+If it has none, the scan checks the owner of that task's working directory link in `/proc`.
+Either check can explain why the kernel hides the paths. A thread can hold a capability that its leader lacks.
+The kernel also refuses `kcmp` for such a thread, so the scan cannot read whether it shares the leader's paths.
+A hidden thread counts as a hidden process, the same as a hidden leader.
 Migration prints `not checked (hidden by the kernel): <pid> <comm>` once per hidden process.
-Other read errors for processes of the current user keep every candidate.
+On Linux, migration repeats a scan that finds unreadable processes.
+A process that becomes readable can still block a move if it uses a checkout.
+A PID that no longer exists does not block a move.
+An unreadable PID that still exists keeps every candidate.
 An incomplete process scan keeps every candidate on either host.
 
 Migration holds busy claims and copy leases through source relocation. A copy request waits for another process to release the unit allocation lock. A second request from the same process fails immediately.
@@ -214,6 +274,11 @@ The kernel lock determines when the copy is free.
 The owner passes the lock descriptor to children.
 The last holder releases the lock when it closes the descriptor.
 
+A copy folder can be gone while its lock and lease files stay, for example after a hand removal or a killed maker.
+That pair uses no Git objects, so the borrower scan skips it when its lock is free and the lease marks no removal.
+A pair whose lock is held stays an unreadable record, because a maker can be creating the copy.
+A lease marked `removing` stays a pending removal record, because its Git directory can remain.
+
 The Nix environment check uses the lease to verify the numbered copy's `.envrc` against the recorded commit in a trusted source. Style lint passes its copy lease to the verifier. Legacy temporary cleanup excludes these folders and their lock and lease files.
 
 The Hana AWS guest fetches verified bundles into its main checkout at `~/rust/hana`.
@@ -222,6 +287,39 @@ Each copy keeps its Cargo output under `target`.
 The guest keeps the shell cache under `~/build/hana/main/shells` and holds the main output lock during use.
 
 `lint/sweep.py --unused-folders` uses each folder's `.lint-sweep-used` stamp. The cutoff is two days. The sweep checks the stamp again under the folder lock. It keeps unstamped folders, folders in use, and CI folders. It lists eligible folders and keeps unit and repository parents. The nightly gate invokes the sweep.
+The sweep lists folders with `build_folders.form_folders`. It skips links, root exceptions, protected names and `old-*` folders.
+The sweep lists worktree output `<build root>/<repo>/<unit>/<short name>` at once, with no cutoff, when `~/worktrees/<repo>` exists and `~/worktrees/<repo>/<unit>/<short name>` does not.
+A worktree that exists keeps its output, because the next phase of the unit builds there.
+A finished folder goes through the same guarded check as `sweep.py --target-dir`: `sweep.assess_whole_folder`.
+The removal guard must accept the path. The sweep takes the folder locks without a wait and keeps the folder in these cases:
+
+1. The folder or a child holds a build folder lease.
+2. A process holds a Cargo lock of a build tree in the folder. `/proc/locks` hides a holder in another process namespace, so the sweep tries each lock.
+3. A process runs from, works in or maps a file in the folder. One `/proc` scan serves all finished folders.
+4. A build hold, a Mac claim or a live temporary entry uses the folder.
+
+Without `--dry-run`, the sweep writes each free finished folder to a removal list with the reason `finished build folder` and a fingerprint.
+`removal.mode` in `config/build_folders.conf` sets what happens next. The default `report` removes nothing.
+With `remove`, the sweep applies the published list through `removal_guard.remove_list`. The published list is the record, and it exists before the first removal.
+Each removal checks the guard, the locks and the use again, and keeps a folder used after the assessment. The build log records each removal with the cause `finished worktree`.
+`scripts/lint/test_sweep_finished.py` proves both modes in bubblewrap with private `/build` and home folders.
+
+The same sweep lists finished worktrees. It applies the rule of `make_worktree.sh`,
+`finished_worktrees.finished_unit_worktrees`, to each staff unit folder `~/worktrees/<repo>/<unit>`.
+A worktree is finished when all of these are true:
+
+1. It is not a unit home in staff, and it belongs to the unit.
+2. HEAD is on `origin/main`, and the worktree is clean, untracked files included.
+3. No process has its working folder in it.
+   On Linux the scan reads each thread's cwd link in `/proc`. A thread in exit has no cwd link.
+   The scan skips that thread only when a second read of its stat proves the exit: the entry is gone, the state is Z or X, or the flags have `PF_EXITING`.
+   With no proof, the scan cannot prove the worktree free, and the sweep keeps every finished worktree for that round.
+4. The sweep only: a commit was made in it. Its HEAD reflog has a commit, cherry-pick, revert, rebase pick or merge commit.
+   This keeps a worktree that a unit made for its next work, also after a fast-forward to main.
+
+Report mode lists each finished worktree with the reason `finished worktree` and removes nothing.
+Remove mode checks each one again and runs `git worktree remove`, which refuses a changed worktree. It keeps the branch.
+The build log records each removal with the cause `finished worktree`. The next sweep then finds the worktree's build output finished.
 
 Use `build_copies.unused_build_folders` to list free numbered copies.
 The inventory also lists gone unit folders when all their numbered copies are free and the unit folder holds no other file.
@@ -320,6 +418,24 @@ Each row shows the place, the machine, the size when measured, and the result of
 On natedev it also reads the Mac list over SSH. When SSH fails, the command shows the first error line if available.
 The Mac slot folder is list-only. Bob handles its removal by hand.
 `/build/sccache` is a shared tool cache from the system configuration. The cleanup lists it and keeps it.
+
+Gate suites use `<build root>/test-runs/<repo>/<unit>/<copy>` for numbered copies.
+Worktrees use their output name in place of the copy number.
+The main checkout uses `<build root>/test-runs/<repo>/main`.
+The Mac Linux guest gate uses `/build/test-runs/<repo>/<unit>/<copy>`.
+The guest runner reads `roots.gate.mac-linux` by its exact key. Bubblewrap binds the parent at the same path.
+Direct tests on a guest numbered copy use `<copy>/target/test-runs`.
+A gate without a modeled checkout uses `$TMPDIR/gate-test-runs`. Direct tests use `$TMPDIR/test-runs`.
+Both routes reuse the temporary root when `DEVTOOLS_TEST_RUN_FOLDER` matches a `TMPDIR` run directly under either parent.
+A test run keeps its run folder in the process as well as in `DEVTOOLS_TEST_RUN_FOLDER`, because a test can clear the environment.
+When `CONF_DIR` names a fixture, `build_root()` refuses a root that holds the run folder and keeps the repository value of `roots.build`.
+That root is the live build root (List 431). A private fixture root that holds a run folder stays usable.
+The refusal is `LiveBuildRootInTest`. Give the fixture a private build root.
+A claim or removal check of a path outside the root does not use the root, so it gets no refusal. A test socket folder under `roots.system` is such a path (List 431 base red on natedev).
+A claim or removal check of a path in the test run folder or the gate module folder (`MERGE_GATE_MODULE_DIR`) gets no refusal either. On natedev both folders, and the `TMPDIR` in them, are under `/build`. A direct run uses the run folder; a queue gate run gives each module its own folder.
+The AWS gate box runs its suites under `roots.gate` (`/dev/shm`), because its root disk makes the suites wait (bob, List 542 choice c).
+The gate keeps the folders and recovery records of earlier runs.
+The next process’s first socket allocation sweeps unlocked entries in `test-sockets` (`scripts/lib/socket_test_support.py`, `socket_parent`).
 
 The command lists each direct entry under `roots.gate`.
 The list shows `t-` and `targeted-test-` rows first.

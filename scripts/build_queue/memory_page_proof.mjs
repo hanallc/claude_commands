@@ -10,7 +10,7 @@
 // Add --identity as the fourth argument for the row hover identity block images.
 // Add --wait-tip as the fourth argument for the waiting step hover images.
 // Add --macroute as the fourth argument for the Mac route and width images.
-// Use --verify-call as the third argument for the Verify column proof.
+// Use --step-call as the third argument for the Step cell command tooltip proof.
 // Use --headcount to compare the Running and Queued headers.
 // Use --build-tools as the third argument for the Build tools proof.
 // Use --ci-services with a private memory.json copy for the CI service proof.
@@ -19,20 +19,26 @@
 // Use --queue-rows to capture the dark queue card, its tooltips, and its right edge.
 // Use the fourth argument to select the older page.
 // Use --guest-tip after the output folder for the guest row tooltip screenshot.
+// Use --guest-memory after the output folder for the dark chart with a guest and an AWS wait.
+// It also saves unsampled-dark.png: the same card when the rows have no memory sample.
 // Use --standing-orders to check the current page with real-shape rows. A fourth argument adds a rendered baseline.
 
 // Use --rowask to capture the rows and the New item dialog.
 // Use <output-folder> --tip-design for the six dark tooltip captures.
+// Use <output-folder> --running-tip to capture the running step tooltip and its row.
+// Use --handler-tip after the output folder to capture the handler tooltip.
 // Use <output-folder> --aws-cost-shots to capture the approved AWS costs example.
 // Add a folder with live memory.json, report.json, and memory_live.html for the Day images.
 // Add --awscosts as the fourth argument for the AWS costs proof and images.
 // Use --kill-shot or --kill-control as the third argument for the Kill fixture.
+// Use --kill-verify-shot with an output PNG path to capture the Verify and gate rows.
 // Use --kill-cell with a comma-separated cell list (A1,B2) to check each Kill cell in one browser.
 // The verdict names each cell with pass or its error.
 // Use --kill-both-shot with an output PNG path for the full Builds page.
 // Set SWAP_BEFORE_PAGE to compare the swap tooltip with the previous page.
 import assert from 'node:assert/strict';
-import {accessSync, constants, statSync} from 'node:fs';
+import {gunzipSync} from 'node:zlib';
+import {accessSync, constants, statSync, writeSync} from 'node:fs';
 import {copyFile, readFile, writeFile, mkdtemp, rm, mkdir} from 'node:fs/promises';
 import {createServer} from 'node:http';
 import {spawn, execFileSync} from 'node:child_process';
@@ -74,29 +80,42 @@ const liveAwsCostSource = awsCostShots ? comparisonArgs[1] : undefined;
 const approvedAwsCostShot = awsCostShots && !liveAwsCostSource;
 const [previousPage, comparison] = tipDesignComparison || awsCostShots ? [] : comparisonArgs;
 const requestedShot = gateMode ? undefined : process.env.MEMORY_PAGE_SHOT;
-const verifyCallProof = previousPage === '--verify-call';
+const stepCallProof = previousPage === '--step-call';
 const buildToolsProof = previousPage === '--build-tools';
 const ciServicesProof = previousPage === '--ci-services';
 const outsideQueueProof = previousPage === '--outside-queue';
 const queueDragProof = previousPage === '--queue-drag';
+const queueConflictProof = previousPage === '--queue-conflict';
 const newItemProof = previousPage === '--new-item-focus';
 const swapFocusProof = previousPage === '--swap-focus';
 const parentSpaceProof = previousPage === '--parent-space';
 const queueRowsProof = previousPage === '--queue-rows';
 const guestTipProof = previousPage === '--guest-tip';
+const runningTipProof = previousPage === '--running-tip';
+const guestMemoryProof = previousPage === '--guest-memory';
 const standingProof = previousPage === '--standing-orders';
+const handlerTipProof = previousPage === '--handler-tip';
 const killShot = previousPage === '--kill-shot';
+const killVerifyShot = previousPage === '--kill-verify-shot';
 const killControlProof = previousPage === '--kill-control';
 const killCellProof = previousPage === '--kill-cell' ? comparison.split(',') : undefined;
 const killStripProof = previousPage === '--kill-strip';
 const killBothShot = previousPage === '--kill-both-shot';
-const killProof = killShot || killControlProof || killBothShot || killCellProof || killStripProof;
-const focusedProof = verifyCallProof || buildToolsProof || ciServicesProof || queueDragProof || queueRowsProof || guestTipProof
-  || standingProof || outsideQueueProof || killProof || newItemProof || swapFocusProof || parentSpaceProof;
+// List 1010: each running row kind shows Kill when its run has a stop route.
+const killEveryRow = previousPage === '--kill-every-row';
+const killProof = killShot || killVerifyShot || killControlProof || killBothShot || killCellProof || killStripProof
+  || killEveryRow;
+const focusedProof = stepCallProof || buildToolsProof || ciServicesProof || queueDragProof || queueConflictProof
+  || queueRowsProof || guestTipProof || guestMemoryProof || runningTipProof || standingProof || handlerTipProof
+  || outsideQueueProof || killProof || newItemProof || swapFocusProof || parentSpaceProof;
 const themes = gateMode ? ['dark'] : ['light','dark'];
 const widths = gateMode ? [1400] : [1400,900,390];
-const runningHeaders = ['Stage','Done','Dur','Verify','Step','Pid','Machine','vCPU','Tokens','Moved'];
-const queuedHeaders = ['#','Done','Waiting','Verify','Step','Pid','Machine','vCPU','Moved'];
+// nate, 11-30 (List 919): the Moved column is removed from both tables.
+// nate, 12-01 (List 1076): the Pid column is removed; the Kill tip names the pid.
+const runningHeaders = ['Stage','Done','Dur','Step','Machine','vCPU','CPU','Tokens'];
+const queuedHeaders = ['#','Done','Waiting','Step','Machine'];
+// The Machine header shows an icon; its name is the aria-label.
+const headerName = "cell => cell.getAttribute('aria-label') || cell.textContent";
 
 function waitForMoveHandle(evaluate, rowId) {
   return evaluate(`new Promise((resolve, reject) => {
@@ -119,7 +138,7 @@ function waitForMoveHandle(evaluate, rowId) {
 
 // nate's standing orders for the Builds page (docs/plans/builds-page-standing-orders.md), checked at 1440 px and 900 px
 // on the served reading, which has rows in the shape of the live feed. The path names the page to check.
-// With a shot folder, the check first saves the Running and Queued card at each width as real-<width>.png.
+// With a shot folder, save the Running and Queued card and a crop of the four-icon row.
 async function checkStandingOrders(navigate, evaluate, call, path, shotFolder) {
   await call('Emulation.setEmulatedMedia', {features:[{name:'prefers-color-scheme',value:'dark'}]});
   for (const width of [1440, 900]) {
@@ -170,18 +189,86 @@ async function checkStandingOrders(navigate, evaluate, call, path, shotFolder) {
             [icon.getAttribute('aria-label'), ['run', 'dim'].find(state => icon.classList.contains(state)) || '']),
           hover:kind === 'row' || kind === 'wait' ? tipText(key, latest).join('\\n').toLowerCase() : ''};
       });
+      const four = [...walk.querySelectorAll('tr.wait td.machine')].find(cell => cell.children.length === 4);
+      if (!four) throw new Error('The proof has no waiting row with four icons.');
+      const fourBounds = four.getBoundingClientRect();
+      const iconBoxes = [...four.children].map(icon => icon.getBoundingClientRect());
+      const queueHead = walk.querySelector('.walk-table tr.queue-head').getBoundingClientRect();
       return {rows, headers:[...walk.querySelectorAll('thead th, tr.queue-head th')].map(cell => cell.textContent),
+        fourFits:iconBoxes.every(box => box.top === iconBoxes[0].top && box.right <= fourBounds.right),
+        fourClip:{x:card.left+scrollX,y:queueHead.top+scrollY-4,width:card.width,
+          height:fourBounds.bottom-queueHead.top+8,scale:1},
         clip:{x:card.left+scrollX,y:card.top+scrollY,width:card.width,height:card.height,scale:1}};
     })()`);
+    assert.ok(shown.fourFits, `The four machine icons do not fit on one line at ${width} px.`);
     if (shotFolder) {
       const shot = await call('Page.captureScreenshot', {format:'png',captureBeyondViewport:true,clip:shown.clip});
       await writeFile(join(shotFolder, `real-${width}.png`), Buffer.from(shot.data,'base64'));
+      if (width === 900) {
+        const crop = await call('Page.captureScreenshot', {format:'png',captureBeyondViewport:true,clip:shown.fourClip});
+        await writeFile(join(shotFolder,'four-icon-dark.png'), Buffer.from(crop.data,'base64'));
+      }
     }
     const kinds = new Set(shown.rows.map(row => row.kind));
     assert.ok(kinds.has('row') && kinds.has('wait'), `The real-shape rows did not all show at ${width} px.`);
     if (path !== 'before.html') assert.ok(!kinds.has('tools'), `Running shows a Build tools row at ${width} px.`);
+    if (path === 'memory_live.html') {
+      const alignment = await evaluate(`(() => {
+        const table = document.querySelector('.walk-table table');
+        const groups = [
+          ['thead tr', 'tr[data-tip^="row:"]', ['done','duration','vcpus','cpu','tokens']],
+          ['tr.queue-head', 'tr.wait', ['place','done','duration']],
+        ];
+        const leftBefore = [];
+        const mismatches = [];
+        for (const [headingRow, bodyRows, columns] of groups) {
+          for (const column of columns) {
+            const header = table.querySelector(headingRow + ' > th.' + column);
+            const cells = [...table.querySelectorAll(bodyRows + ' > td.' + column)];
+            if (!header || !cells.length || [header,...cells].some(cell => getComputedStyle(cell).textAlign !== 'right'))
+              mismatches.push(headingRow + ' ' + column);
+            leftBefore.push(header);
+            if (column === 'place') leftBefore.push(...cells);
+          }
+        }
+        if (mismatches.length) return {mismatches};
+        const fourIcons = [...table.querySelectorAll('tr.wait td.machine')]
+          .find(cell => cell.querySelectorAll('.machine-icon').length === 4);
+        if (!fourIcons) return {mismatches,fourIcons:false};
+        const positions = () => [...table.querySelectorAll('thead th, tr.queue-head th'), fourIcons].map(cell => {
+          const {left,width} = cell.getBoundingClientRect();
+          return [left,width];
+        });
+        // List 1060: the waiting table has no vCPU column.
+        const waitingVcpus = table.querySelectorAll('tr.queue-head > .vcpus, tr.wait > .vcpus, tr.held > .vcpus').length;
+        const right = positions();
+        for (const cell of leftBefore) cell.style.textAlign = 'left';
+        fitLabels();
+        const left = positions();
+        for (const cell of leftBefore) cell.style.removeProperty('text-align');
+        fitLabels();
+        return {mismatches,fourIcons:true,waitingVcpus,right,left};
+      })()`);
+      assert.deepEqual(alignment.mismatches, [], `The numeric cells do not align at ${width} px.`);
+      assert.ok(alignment.fourIcons, 'The proof needs a waiting row with four machine icons.');
+      assert.equal(alignment.waitingVcpus, 0, `The waiting table shows a vCPU cell at ${width} px.`);
+      assert.deepEqual(alignment.right, alignment.left, `Numeric alignment moves a column at ${width} px.`);
+    }
     assert.deepEqual(shown.headers.filter(header => ['Unit', 'Slot'].includes(header)), [],
       `Orders 2 and 4: the table has a Unit or Slot column at ${width} px.`);
+    if (path === 'memory_live.html') {
+      const gateReasons = [
+        ['wait:gate-proof-caller', 'mac-linux: requested by the caller · aws: requested by the caller'],
+        ['wait:gate-proof-aws-off', 'aws: cloud gates are off (cloud_gate.conf enabled=off)'],
+        ['wait:gate-proof-guest-wait', 'natedev: requested by the caller · mac-linux: the target is busy · aws: requested by the caller'],
+        ['row:gate-proof-running', 'mac-linux: the target is busy · aws: the daily spending limit is reached'],
+      ];
+      for (const [key, reason] of gateReasons) {
+        const row = shown.rows.find(row => row.key === key);
+        assert.ok(row, `Missing ${key} at ${width} px.`);
+        assert.equal(row.hover.split(reason).length - 1, 1, `${key} at ${width} px: ${row.hover}`);
+      }
+    }
     const word = name => new RegExp('(^|[^a-z-])' + name.toLowerCase() + '([^a-z-]|$)');
     assert.ok(shown.rows.some(row => row.smallLines.includes('wait-note')),
       `The real-shape rows show no waiting note at ${width} px.`);
@@ -263,15 +350,17 @@ try {
   // PAGE_PROOF_FIXTURE names a folder with the fixture files built before; the proof copies them.
   const sharedFixture = liveAwsCostSource ? undefined : process.env.PAGE_PROOF_FIXTURE;
   if (sharedFixture) {
-    for (const name of ['memory_live.html', 'fixtures.json', 'legend_ram.json', 'aws_cost_fixture.json'])
+    for (const name of ['memory_live.html', 'fixtures.json', 'legend_ram.json', 'aws_cost_fixture.json', 'program_memory.json'])
       await copyFile(join(sharedFixture, name), join(folder, name));
   }
   const fixtureBuild = sharedFixture ? '' : 'from scripts.build_queue.test_memory_hover import write_page_proof_fixture; write_page_proof_fixture(Path(sys.argv[1])); ';
-  const systemRootRead = focusedProof || awsCostShots ? '' : 'from scripts.lib import conf; print(Path(conf.read("build_folders").text("roots.system")).expanduser())';
-  const fixtureOutput = liveAwsCostSource || !(fixtureBuild || systemRootRead) ? '' : execFileSync(process.env.PYTHON || 'python3', ['-c',
-    'from pathlib import Path; import sys; ' + fixtureBuild + systemRootRead, folder],
-    {cwd:repo, env:{...process.env, HERDR_BIN:'/nonexistent/herdr'}, encoding:'utf8'}).trim();
-  const systemTemporaryRoot = focusedProof || awsCostShots ? tmpdir() : fixtureOutput;
+  // Every mode keeps Chrome's sockets in the short folder under roots.system, focused modes included.
+  const readSocketSettings = 'from scripts.lib import conf; from scripts.lib.socket_test_support import PROOF_CHROME_PREFIX, PROOF_CHROME_TEMP, proof_chrome_socket_address; root = Path(conf.read_or_repository("build_folders").text("roots.system")).expanduser(); proof_chrome_socket_address(root); print(json.dumps([str(root), PROOF_CHROME_PREFIX, PROOF_CHROME_TEMP]))';
+  const [systemTemporaryRoot, chromePrefix, chromeTemp] = liveAwsCostSource
+    ? [tmpdir(), 'memory-proof-chrome-', 'tmp']
+    : JSON.parse(execFileSync(process.env.PYTHON || 'python3', ['-c',
+      'from pathlib import Path; import json,sys; ' + fixtureBuild + readSocketSettings, folder],
+      {cwd:repo, env:{...process.env, HERDR_BIN:'/nonexistent/herdr'}, encoding:'utf8'}));
   const page = await readFile(join(liveAwsCostSource ?? folder, 'memory_live.html'));
   const beforePath = queueRowsProof || standingProof || outsideQueueProof ? comparison : focusedProof ? null : previousPage;
   const beforePage = beforePath ? (await readFile(beforePath, 'utf8'))
@@ -429,10 +518,15 @@ try {
   const killWordsLabel = 'Your own words, added to the message (optional)';
   const killPath = '/console/build-kill';
   const killRef = 'a'.repeat(64);
+  const killStep = killVerifyShot ? 'nextest' : 'check';
   const killOffer = {handle:'b'.repeat(64),pid:2712994,started_by:'impl3, a worker of unit-board',
-    recipient_name:'impl3',step:'check',
-    message:killMessage('check', 2712994)};
+    recipient_name:'impl3',step:killStep,
+    message:killMessage(killStep, 2712994)};
   const researchRef = 'c'.repeat(64);
+  // A test run row on AWS and on the mac-linux guest: Kill stops its copies.py run (List 1010).
+  const everyRowOffers = Object.fromEntries([['f'.repeat(64), 'test affected'], ['9'.repeat(64), 'test all']]
+    .map(([reference, step]) => [reference, {handle:'a'.repeat(64), pid:3785160, started_by:'aws, a unit director',
+      recipient_name:'aws', step, message:killMessage(step, 3785160)}]));
   const researchOffer = {handle:'e'.repeat(64),pid:2637799,started_by:'test, a worker of research',
     recipient_name:'test',step:'nextest',
     message:killMessage('nextest', 2637799)};
@@ -461,7 +555,11 @@ try {
   let killReadCount = 0;
   let killRowListed = true;
   let killOfferAvailable = true;
+  // List 281: with a hold time, the fixture holds the Kill as the console server does.
+  let killHoldSeconds = 0;
+  let killUndone = false;
   let submittedItem;
+  const rowRecipientReason = '(why bob? because bob is the producer of builds, and builds owns the Builds page)';
   let queueFixture = null;
   let queuePost;
   let queuePostCount = 0;
@@ -493,9 +591,10 @@ try {
           res.end(JSON.stringify({id:'Q1'}));
         }
       } else {
+        const page = new URL(req.url, 'http://localhost').searchParams.get('page');
         res.end(JSON.stringify({token:'proof-token',recipients:[
-          {id:'fixture-hana',name:'hana',proposal:true}, {id:'fixture-builds',name:'builds',proposal:true}
-        ]}));
+          {id:'fixture-hana',name:'hana',proposal:true}, {id:'fixture-bob',name:'bob',proposal:true}
+        ], ...(page === 'builds' ? {page_owner:'fixture-bob', row_recipient_reason:rowRecipientReason} : {})}));
       }
       return;
     }
@@ -517,7 +616,8 @@ try {
       const ordered = rows.filter(row => row.move);
       const {members} = fixtureMoveLine(queueFixture);
       const line = () => ({...fixtureMoveLine(queueFixture), members});
-      if (revision !== queueFixture.move_revision) return json(409, {reason:'The queue changed.', line:line()});
+      assert.ok(revision);
+      if (!members.some(item => item.row_id === row_id)) return json(409, {reason:'That step left the queue.', line:line()});
       const undo = request.kind === 'QueueUndoRequest';
       if (!undo) assert.equal(request.kind, 'QueueMoveRequest');
       assert.deepEqual(Object.keys(request).sort(), undo
@@ -542,15 +642,29 @@ try {
       let indexShown = 0;
       setQueueWaiters(rows.map(item => item.move ? shown[indexShown++] : item));
       queueFixture.move_revision += '1';
+      // Readings of this fixture written after the answer hold the move.
+      queueFixture.read_at += 1;
       confirmedQueueLine = line();
-      return json(200, {line:confirmedQueueLine});
+      return json(200, {line:confirmedQueueLine, answered_at:queueFixture.read_at - 0.5});
+    }
+    if (killHoldSeconds && req.url.startsWith('/send-hold/')) {
+      res.setHeader('Content-Type','application/json');
+      if (req.method === 'POST' && req.url.endsWith('/undo')) {
+        killUndone = true;
+        res.end(JSON.stringify({outcome:'undone'}));
+        return;
+      }
+      // The held Kill leaves after the Undo time; the page reads its answer here.
+      killPostReply = outcome => res.end(JSON.stringify(typeof outcome === 'string' ? {reason:outcome} : {result:outcome}));
+      server.emit('kill-post');
+      return;
     }
     if (req.url === killPath || req.url.startsWith(killPath + '?')) {
       res.setHeader('Content-Type','application/json');
       if (!killProof) {
         res.writeHead(403).end('{}');
       } else if (req.method === 'POST') {
-        if (killShot || killBothShot) {
+        if (killShot || killVerifyShot || killBothShot || killEveryRow) {
           res.writeHead(405).end('{}');
           return;
         }
@@ -559,6 +673,11 @@ try {
         req.on('data', part => fields.push(part));
         req.on('end', () => {
           killPost = Object.fromEntries(new URLSearchParams(fields.join('')));
+          if (killHoldSeconds && req.headers['x-undo-hold'] === '1') {
+            res.writeHead(202, {'X-Send-Hold':'held'})
+              .end(JSON.stringify({hold:req.headers['x-undo-request'], seconds:killHoldSeconds}));
+            return;
+          }
           killPostReply = outcome => {
             if (outcome instanceof Error) {
               res.end('{');
@@ -578,8 +697,9 @@ try {
           res.writeHead(503).end('{}');
           return;
         }
-        const offers = {[killRef]:killOffer, ...(killShot ? {} : outsideOffers)};
+        const offers = {[killRef]:killOffer, ...(killShot || killVerifyShot ? {} : outsideOffers)};
         if (killBothShot) offers[researchRef] = researchOffer;
+        if (killEveryRow) Object.assign(offers, everyRowOffers);
         const query = new URL(req.url, 'http://localhost').searchParams;
         killReadReferences = new Set(query.getAll('reference'));
         const listed = [
@@ -625,9 +745,9 @@ try {
     server.listen(0, '127.0.0.1');
     await once(server, 'listening');
     // Chrome needs a short path for its Unix sockets.
-    const profile = await mkdtemp(join(systemTemporaryRoot, 'memory-proof-chrome-'));
+    const profile = await mkdtemp(join(systemTemporaryRoot, chromePrefix));
     try {
-      const temporary = join(profile, 'tmp');
+      const temporary = join(profile, chromeTemp);
       await mkdir(temporary);
       // CHROME_DEBUGGER names a Chrome that the caller shares across proofs; this proof then uses only its own tab.
       const sharedDebugger = process.env.CHROME_DEBUGGER;
@@ -635,7 +755,7 @@ try {
         '--headless', '--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage',
         '--no-first-run', '--disable-extensions', '--disable-background-networking',
         '--remote-debugging-port=0', '--user-data-dir=' + profile, 'about:blank',
-      ], {env:{...process.env,TMPDIR:temporary},stdio:['ignore','ignore','pipe']});
+      ], {env:{...process.env,TMPDIR:temporary,MAC_CHROMIUM_TMPDIR:temporary},stdio:['ignore','ignore','pipe']});
       const exited = new Promise(resolve => {
         chrome?.once('exit', resolve);
         chrome?.once('error', resolve);
@@ -643,6 +763,8 @@ try {
       let targetId;
       let ws;
       let debuggerError;
+      // Set when the proof tab is attached; the stop reads the page state through it.
+      let readPageState;
       const pending = new Map();
       const events = new Map();
       const rejectPending = error => {
@@ -654,6 +776,23 @@ try {
       };
       chrome?.once('exit', () => rejectPending(new Error('Chrome closed during a debugger request.')));
       chrome?.once('error', rejectPending);
+      // The test's hang guard stops the proof with SIGTERM. The proof then names what it still waits for.
+      process.once('SIGTERM', () => {
+        const opened = Date.now();
+        const requests = [...pending.values()].map(request =>
+          `${[request.method, request.detail].filter(Boolean).join(' ')} (${Math.round((opened - request.sent) / 1000)} s)`);
+        const lines = [`page proof stopped: debugger ${ws ? ['connecting', 'open', 'closing', 'closed'][ws.readyState] : 'not started'}`,
+          `open DevTools requests: ${requests.length ? requests.join('; ') : 'none'}`,
+          `open DevTools events: ${events.size ? [...events.keys()].join('; ') : 'none'}`];
+        lines.push(`queue move posts to the stub: ${queuePostCount}, last ${queuePost?.kind ?? 'none'}`);
+        writeSync(2, lines.join('\n') + '\n');
+        // The open requests fail, so the proof ends through its own cleanup.
+        const stop = () => rejectPending(new Error('The page proof was stopped.'));
+        if (!readPageState || ws?.readyState !== 1) return stop();
+        // Chrome still answers a new request beside one that waits; the guard's SIGKILL ends a page that does not.
+        readPageState().then(state => writeSync(2, `page state: ${JSON.stringify(state)}\n`),
+          error => writeSync(2, `page state unread: ${error.message}\n`)).finally(stop);
+      });
       browserProof: try {
         const endpoint = sharedDebugger ?? await new Promise((resolve, reject) => {
           let output = '';
@@ -685,7 +824,8 @@ try {
         const send = (method, params = {}, sessionId) => new Promise((resolve, reject) => {
           if (debuggerError) { reject(debuggerError); return; }
           const next = ++id;
-          pending.set(next, {resolve,reject});
+          const detail = method === 'Runtime.evaluate' ? JSON.stringify(params.expression.trim().slice(0, 240)) : '';
+          pending.set(next, {resolve,reject,method,detail,sent:Date.now()});
           ws.send(JSON.stringify({id:next,method,params,...(sessionId ? {sessionId} : {})}));
         });
         // A tab behind another tab in its window is hidden, and its animation frames never run.
@@ -693,6 +833,16 @@ try {
         ({targetId} = await send('Target.createTarget', {url:'about:blank',newWindow:true}));
         const {sessionId} = await send('Target.attachToTarget', {targetId,flatten:true});
         const call = (method,params) => send(method,params,sessionId);
+        // The page's own queue state, for the stop report: the status line, the move controls and the pending moves.
+        readPageState = async () => (await call('Runtime.evaluate', {returnByValue:true, expression:`({
+          path:location.pathname,
+          status:document.querySelector('#queue-status')?.textContent ?? null,
+          action:(button => button ? (button.hidden ? '' : button.textContent) : null)(document.querySelector('#queue-action')),
+          handles:[...document.querySelectorAll('.queue-grip')].map(button => button.dataset.moveId),
+          drag:typeof queueDrag === 'undefined' ? null : Boolean(queueDrag),
+          moves:typeof queueMoves === 'undefined' ? null : queueMoves.map(move => ({row:move.rowId, answered:move.answeredAt})),
+          ready:typeof displayedQueue === 'undefined' || !displayedQueue ? null : displayedQueue.queueReady !== false
+        })`})).result.value;
         // Only one window has the input focus; the focus checks need it in this window.
         await call('Emulation.setFocusEmulationEnabled', {enabled:true});
         const evaluate = async expression => {
@@ -731,6 +881,45 @@ try {
           fitLabels();
           })()`);
         };
+        if (handlerTipProof) {
+          await call('Emulation.setDeviceMetricsOverride', {width:1440,height:1100,deviceScaleFactor:1,mobile:false});
+          const handlerTooltip = async reading => {
+            servedReading = reading;
+            await navigate('memory_live.html');
+            const proof = await evaluate(`(() => {
+              const mac = latest.walk.find(row => row.kind === 'mac-build');
+              const key = 'row:' + mac.key;
+              const row = document.querySelector('tr[data-tip="' + CSS.escape(key) + '"]');
+              row.scrollIntoView({block:'center'});
+              showTip(key, 0, 0, row);
+              const tip = document.querySelector('#tip');
+              const {left,top,width,height} = tip.getBoundingClientRect();
+              return {text:tip.innerText, width:innerWidth, dark:matchMedia('(prefers-color-scheme: dark)').matches,
+                clip:{x:left+scrollX,y:top+scrollY,width,height,scale:1}};
+            })()`);
+            assert.equal(proof.width, 1440);
+            assert.ok(proof.dark);
+            return proof;
+          };
+          const unknown = await handlerTooltip(readings.handler_tip_unknown);
+          assert.match(unknown.text, /^handler · nextest\n/);
+          assert.doesNotMatch(unknown.text, /(?:^|\n)Showrunner(?:\n|$)/);
+          const sameStep = await handlerTooltip(readings.handler_tip_same_step);
+          assert.match(sameStep.text, /^handler\n/);
+          assert.match(sameStep.text, /\nShowrunner\nrelease\.service\n/);
+          const compound = await handlerTooltip(readings.handler_tip_compound);
+          assert.match(compound.text, /\nShowrunner\nrelease\.service · builds\n/);
+          const proof = await handlerTooltip(readings.handler_tip);
+          assert.match(proof.text, /^handler · Phase 56c pass 2 stage CPU\n/);
+          assert.match(proof.text, /\nShowrunner\ncargo-liner\n/);
+          assert.doesNotMatch(proof.text, /\n(?:Worker|Caller)\n/);
+          assert.doesNotMatch(proof.text, /unregistered session/);
+          const shot = await call('Page.captureScreenshot', {format:'png',captureBeyondViewport:true,clip:proof.clip});
+          const output = join(folder, 'handler-tooltip-dark.png');
+          await writeFile(output, Buffer.from(shot.data,'base64'));
+          console.log(JSON.stringify({pass:true,shot:output}));
+          break browserProof;
+        }
         if (awsCostShots) {
           servedReading = liveAwsCostSource ? base : readings.aws_costs;
           await navigate('memory_live.html');
@@ -784,6 +973,269 @@ try {
           console.log(JSON.stringify({pass:true,proof:'Parent Space'}));
           break browserProof;
         }
+        if (runningTipProof) {
+          await checkRunningTip(navigate, evaluate, call, desktopWidth);
+          break browserProof;
+        }
+        if (killEveryRow) {
+          const reading = readings.verify_calls;
+          const local = reading.walk.find(row => row.queued && row.verify);
+          const real = JSON.parse(await readFile(join(repo, 'scripts/build_queue/builds_page_real_rows.json'), 'utf8'));
+          const aws = real.walk.find(row => row.queued && row.title.step === 'test affected');
+          const guest = readings.guest_gate.walk.find(row => row.guest_run);
+          const mac = readings.mac_three.walk.find(row => row.kind === 'mac-build');
+          assert.ok(local && aws && guest && mac, 'The fixture needs a Verify, an AWS test run, a guest test run and a Mac row.');
+          // The feed gives each row with a stop route its Kill reference; the Mac route comes with verify's mac_kill.py.
+          const rows = [
+            {...local, key:'every-verify', kill_ref:killRef, started_at:fixtureTime - 660},
+            {...aws, key:'every-aws', kill_ref:'f'.repeat(64), started_at:fixtureTime - 180},
+            // The feed names a guest row by its job, never "gate" (List 834).
+            {...guest, key:'every-guest', kill_ref:'9'.repeat(64), started_at:fixtureTime - 120,
+              name:'queue: test all', unit:'queue', showrunner:'builds', title:{unit:'queue',step:'test all'},
+              name_parts:[{kind:'text',text:'queue: test all'}]},
+            {...mac, key:'every-mac', kill_ref:undefined, started_at:fixtureTime - 60},
+          ];
+          // A test command below the AWS test run shares its Kill reference, so both rows stop one run.
+          const below = readings.outside_queue?.outside_queue?.find(row => row.pid === 8102);
+          assert.ok(below, 'The fixture needs an outside test command.');
+          const outsideBelow = {...below, command:'unittest', kill_ref:'f'.repeat(64)};
+          servedReading = {...base, walk:rows, waiters:[], held_places:[], outside_queue:[outsideBelow],
+            staff_names:{...real.staff_names, ...reading.staff_names}};
+          await call('Emulation.setDeviceMetricsOverride',{width:1440,height:1200,deviceScaleFactor:1,mobile:false});
+          await navigate('memory_live.html');
+          const result = await evaluate(`(async () => {
+            await refreshKill();
+            return [...[...document.querySelectorAll('#walk tr[data-tip^="row:every-"]')].map(row => [
+              row.dataset.tip, row.querySelector('.kill-run')?.getAttribute('aria-label') ?? null]),
+              ...[...document.querySelectorAll('#outside-queue [data-kill-ref]')].map(row => [
+                'outside:' + row.dataset.killRef.slice(0, 4), row.querySelector('.kill-run')?.getAttribute('aria-label') ?? null])];
+          })()`);
+          if (comparison) {
+            // An optional dark desktop shot of the Running table and the outside table for the change review.
+            const clip = await evaluate(`(() => {
+              const top = document.querySelector('#walk').getBoundingClientRect();
+              const bottom = document.querySelector('#outside-queue').getBoundingClientRect();
+              return {x:top.left+scrollX,y:top.top+scrollY,width:Math.max(top.width,bottom.width),
+                height:bottom.bottom-top.top,scale:1};
+            })()`);
+            const shot = await call('Page.captureScreenshot',{format:'png',captureBeyondViewport:true,clip});
+            await writeFile(resolve(comparison),Buffer.from(shot.data,'base64'));
+          }
+          assert.deepEqual(result, [
+            ['row:every-verify', 'Kill this run'], ['row:every-aws', 'Kill this run'],
+            ['row:every-guest', 'Kill this run'],
+            // Expected gap until List 1010 row m: the Mac row has no stop route yet.
+            ['row:every-mac', null], ['outside:ffff', 'Kill this run']]);
+          console.log(JSON.stringify({pass:true, rows:result}));
+          break browserProof;
+        }
+        if (killVerifyShot) {
+          const reading = readings.verify_calls;
+          const local = reading.walk.find(row => row.queued && row.verify);
+          assert.ok(local, 'The fixture needs a running Verify row.');
+          const real = JSON.parse(await readFile(join(repo, 'scripts/build_queue/builds_page_real_rows.json'), 'utf8'));
+          const gate = real.walk.find(row => row.queued && row.title.step === 'test affected');
+          assert.ok(gate, 'The fixture needs a running gate row.');
+          const verifyRow = {...local, key:'shot-verify', pid:killOffer.pid, kill_ref:killRef, started_at:fixtureTime - 660,
+            name:'report: nextest', unit:'report', showrunner:'builds', title:{unit:'report',step:'nextest'},
+            machine:'natedev', targets:['natedev'],
+            progress:{kind:'RowProgress',phase:'testing',done:13,total:200,percent:6.5,unit:'tests'}};
+          const gateRow = {...gate, key:'shot-gate', kill_ref:undefined, started_at:fixtureTime - 180};
+          servedReading = {...base, walk:[verifyRow, gateRow], waiters:[], held_places:[], outside_queue:[],
+            staff_names:{...real.staff_names, ...reading.staff_names}};
+          await call('Emulation.setDeviceMetricsOverride',{width:1440,height:1200,deviceScaleFactor:1,mobile:false});
+          await navigate('memory_live.html');
+          const result = await evaluate(`(async () => {
+            await refreshKill();
+            const walk = document.querySelector('#walk');
+            const verify = walk.querySelector('tr[data-tip="row:shot-verify"]');
+            const gate = walk.querySelector('tr[data-tip="row:shot-gate"]');
+            const button = verify.querySelector('.kill-run');
+            const gateKill = gate.querySelector('td.kill');
+            const unavailable = gateKill.title;
+            // Copy the native tooltip text into the screenshot. Chrome captures only the page.
+            showKillLabel(gateKill, unavailable);
+            const gateLabel = gateKill.querySelector('.kill-state');
+            gateKill.style.position = 'relative';
+            gateLabel.style.cssText = 'position:absolute;right:12px;bottom:3px';
+            fitLabels();
+            await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+            const bounds = [verify, gate, ...walk.querySelectorAll('.wrow[data-run]')]
+              .map(row => row.getBoundingClientRect());
+            const top = Math.floor(Math.min(...bounds.map(box => box.top)));
+            const bottom = Math.ceil(Math.max(...bounds.map(box => box.bottom)));
+            const left = Math.floor(Math.min(...bounds.map(box => box.left)));
+            const right = Math.ceil(Math.max(...bounds.map(box => box.right)));
+            const label = gateLabel.getBoundingClientRect();
+            const rowText = (key, row) => {
+              const chart = walk.querySelector('.wrow[data-run="' + key + '"]');
+              return [...chart.querySelectorAll('.row-label, .amounts'), ...row.cells].map(cell => cell.innerText.trim());
+            };
+            return {width:innerWidth,dark:matchMedia('(prefers-color-scheme: dark)').matches,
+              verify:rowText('shot-verify', verify), gate:rowText('shot-gate', gate),
+              button:button && !button.disabled && button.getClientRects().length ? button.getAttribute('aria-label') : null,
+              gateButton:!!gate.querySelector('.kill-run'), unavailable,
+              labelFits:label.left >= left && label.right <= right && label.bottom <= bottom,
+              clip:{x:left+scrollX,y:top+scrollY,width:right-left,height:bottom-top,scale:1}};
+          })()`);
+          assert.equal(result.width,1440);
+          assert.equal(result.dark,true);
+          assert.ok(result.verify.includes('nextest'));
+          assert.ok(result.gate.includes('test affected'));
+          assert.equal(result.button,'Kill this run');
+          assert.equal(result.gateButton,false);
+          assert.equal(result.unavailable,'Kill is not available for this run yet');
+          assert.ok(result.labelFits && result.clip.x + result.clip.width <= result.width, JSON.stringify(result));
+          const path = comparison ? resolve(comparison) : join(folder,'after-kill-verify-dark.png');
+          const shot = await call('Page.captureScreenshot',{format:'png',captureBeyondViewport:true,clip:result.clip});
+          await writeFile(path,Buffer.from(shot.data,'base64'));
+          console.log(JSON.stringify({pass:true,path,...result}));
+          break browserProof;
+        }
+        if (guestMemoryProof || !focusedProof) {
+          const local = {...readings.verify_calls.walk.find(row => row.queued && row.verify),
+            machine:'natedev', unit:'natest', showrunner:'builds', title:{unit:'natest',step:'nextest'}};
+          const guest = {...readings.guest_gate.walk.find(row => row.guest_run),
+            unit:'queue', showrunner:'builds', title:{unit:'queue',step:'gate'}};
+          const mac = readings.mac_three.walk.find(row => row.kind === 'mac-build' && row.unit === 'trunk' && !row.started_by);
+          const awsWait = {...readings.cloud.waiters.find(row => row.kind === 'cloud'),
+            unit:'admin-console', showrunner:'builds', title:{unit:'admin-console',step:'nextest'}};
+          // An AWS run has one box, so the box memory is the memory of the run.
+          const {guest_run: _guestRun, ...guestFields} = guest;
+          const aws = {...guestFields, key:'proof-aws-run', scaler_run:{target:'claude-aws'}, machine:'claude-aws',
+            unit:'testcut', title:{unit:'testcut',step:'test affected'}, used:2.5, vcpus:32, pid:3200};
+          servedReading = {...base, staff_names:readings.verify_calls.staff_names,
+            walk:[local, guest, mac, aws], waiters:[awsWait], held_places:[]};
+          await call('Emulation.setDeviceMetricsOverride', {width:1440,height:1100,deviceScaleFactor:1,mobile:false});
+          await navigate('memory_live.html');
+          const rowCells = `(kind, index) => {
+            const selector = '[data-tip="' + proofTip(kind,index) + '"]';
+            const row = document.querySelector('.wrow' + selector);
+            const table = document.querySelector('tr' + selector);
+            const machine = table.querySelector('.machine-icon');
+            const name = row.querySelector('.name');
+            const owner = row.querySelector('.owner');
+            return {name:name.textContent, owner:owner.textContent,
+              unitColor:name.querySelector('.staff-name')?.dataset.colorText,
+              ownerColor:owner.querySelector('.staff-name')?.dataset.colorText,
+              machine:machine.dataset.machine,
+              icons:[...machine.querySelectorAll('use')].map(use => use.getAttribute('href')),
+              vcpus:table.querySelector('.vcpus')?.textContent ?? null,
+              text:row.querySelector('.amounts').textContent,
+              memory:row.querySelector('.seg-remote, .seg-used')?.classList[1] || null,
+              progress:!!row.querySelector('.row-progress')};
+          }`;
+          const memoryCells = `[0,1,2].map(index => (${rowCells})('row',index))`;
+          const measured = await evaluate(memoryCells);
+          const waiting = await evaluate(`(${rowCells})('wait',0)`);
+          assert.deepEqual([...measured, waiting].map(({name,owner,unitColor,ownerColor}) =>
+            [name,owner,unitColor,ownerColor]), [
+            ['natest','builds','role.unit-director','role.showrunner'],
+            ['queue','builds','role.unit-director','role.showrunner'],
+            ['trunk','hana','role.unit-director','role.showrunner'],
+            ['admin-console','builds','role.unit-director','role.showrunner'],
+          ]);
+          assert.deepEqual(measured.map(({machine,icons}) => [machine,...icons]), [
+            ['natedev','#machine-linux'], ['mac-linux','#machine-apple','#machine-linux'], ['mac','#machine-apple'],
+          ]);
+          assert.deepEqual([...measured, waiting].map(row => row.vcpus), [String(local.vcpus),'8','12',null]);
+          assert.deepEqual(measured.map(row => row.memory), ['seg-used','seg-remote','seg-remote']);
+          assert.ok(measured[1].progress, 'The guest module counter has no progress bar.');
+          assert.match(measured[1].text, /1\.5 GiB/);
+          assert.equal(await evaluate(`document.querySelector('#machine-linux path').getAttribute('stroke')`), '#fff');
+          const tooltipMemory = await evaluate(`[1,2].map(index => tooltipRows(proofTip('row',index), latest)
+            .filter(row => ['Uses','Reading age','In queue cap'].includes(row.label))
+            .map(({label,value}) => [label,value]))`);
+          assert.deepEqual(tooltipMemory[0].map(([label]) => label), tooltipMemory[1].map(([label]) => label));
+          // List 1086: the row memory bar shows the use; the tooltip keeps the reading age and the cap note.
+          assert.deepEqual(tooltipMemory[0].map(([label]) => label), ['Reading age','In queue cap']);
+          assert.deepEqual(tooltipMemory[0][1], ['In queue cap','no']);
+          const awsMemory = await evaluate(`(${rowCells})('row',3)`);
+          assert.deepEqual([awsMemory.memory, awsMemory.text], ['seg-remote', '2.5 GiB']);
+          assert.deepEqual(await evaluate(`tooltipRows(proofTip('row',3), latest)
+            .filter(row => ['Uses','Reading age','In queue cap','Started by'].includes(row.label))
+            .map(({label,value}) => [label,value])`), [tooltipMemory[0][0], ['In queue cap','no']]);
+          assert.deepEqual(await evaluate(`[...document.querySelectorAll('tr.wait td.machine .machine-icon.dim')]
+            .map(icon => [icon.dataset.machine, ...[...icon.querySelectorAll('use')].map(use => use.getAttribute('href'))])`),
+          [['aws','#machine-cloud','#machine-linux']]);
+          const clip = guestMemoryProof ? await evaluate(`(() => {
+            const bounds = document.querySelector('#walk').closest('.card').getBoundingClientRect();
+            return {x:bounds.left+scrollX,y:bounds.top+scrollY,width:bounds.width,height:bounds.height,scale:1};
+          })()`) : null;
+          const shot = clip && await call('Page.captureScreenshot', {format:'png',captureBeyondViewport:true,clip});
+          const unavailable = await evaluate(`(() => {
+            latest.walk[0].used = {kind:'RunUseUnavailable', reason:'memory.stat is missing'};
+            latest.walk[1].used = {kind:'RunUseUnavailable'};
+            delete latest.walk[1].read_at;
+            latest.walk[2].used = {kind:'MacMemoryUnavailable'};
+            fitLabels();
+            return ${memoryCells};
+          })()`);
+          // List 913: a row with no memory sample shows its Stage word, or nothing; no row says unavailable.
+          // The local natest row has no Stage, so its memory column is empty.
+          assert.deepEqual(unavailable.map(({text,memory}) => [text,memory]),
+            [['',null],['testing',null],['building',null]]);
+          assert.ok(!(await evaluate("document.querySelector('#walk').innerText")).includes('unavailable'),
+            'A Builds row says unavailable.');
+          const unavailableGuest = await evaluate(`(() => {
+            const key = proofTip('row',1);
+            const trigger = document.querySelector('tr[data-tip="' + key + '"] .machine-icon');
+            const {left, top} = trigger.getBoundingClientRect();
+            tips.show(key, left, top, trigger);
+            const fields = Object.fromEntries([...document.querySelectorAll('#tip.on dt')]
+              .map(label => [label.textContent, label.nextElementSibling.textContent]));
+            hideTip();
+            const {text,memory} = (${rowCells})('row',1);
+            return {text,memory,fields};
+          })()`);
+          assert.equal(unavailableGuest.text, 'testing');
+          assert.equal(unavailableGuest.memory, null);
+          assert.equal(unavailableGuest.fields['In queue cap'], 'no');
+          assert.equal(unavailableGuest.fields.Uses, undefined);
+          const unavailableAws = await evaluate(`(() => {
+            latest.walk[3].used = {kind:'RunUseUnavailable', reason:'remote memory is unavailable'};
+            delete latest.walk[3].read_at;
+            fitLabels();
+            return (${rowCells})('row',3);
+          })()`);
+          assert.deepEqual([unavailableAws.text, unavailableAws.memory], ['testing', null]);
+          assert.notEqual(unavailableAws.text, 'Used unavailable');
+          if (guestMemoryProof) {
+            // List 913: the same card with no memory samples shows the Stage words.
+            const unsampled = await call('Page.captureScreenshot', {format:'png',captureBeyondViewport:true,clip});
+            await writeFile(join(folder, 'unsampled-dark.png'), Buffer.from(unsampled.data,'base64'));
+          }
+          // With no known state, the memory column is empty.
+          const unknownAws = await evaluate(`(() => {
+            delete latest.walk[3].progress;
+            fitLabels();
+            return (${rowCells})('row',3);
+          })()`);
+          assert.deepEqual([unknownAws.text, unknownAws.memory], ['', null]);
+          await call('Emulation.setDeviceMetricsOverride', {width:800,height:1100,deviceScaleFactor:1,mobile:false});
+          const compactBadges = await evaluate(`(() => {
+            fitLabels();
+            return [...document.querySelectorAll('#walk.tight td.machine > .machine-icon:last-child > .machine-badge')]
+              .map(badge => {
+                const icon = badge.parentElement;
+                const cell = icon.parentElement;
+                const padding = parseFloat(getComputedStyle(cell).paddingRight);
+                const outset = badge.getBoundingClientRect().right - icon.getBoundingClientRect().right;
+                return [icon.dataset.machine, outset > 0 && padding >= outset &&
+                  badge.getBoundingClientRect().right <= cell.getBoundingClientRect().right];
+              });
+          })()`);
+          assert.deepEqual(compactBadges, [['mac-linux',true],['claude-aws',true],['aws',true]],
+            'Each SVG badge must fit in its compact Machine cell.');
+          if (guestMemoryProof) {
+            const path = join(folder, 'after-dark.png');
+            await writeFile(path, Buffer.from(shot.data,'base64'));
+            console.log(JSON.stringify({pass:true,shot:path,rows:[...measured, waiting]}));
+            break browserProof;
+          }
+          await call('Emulation.setDeviceMetricsOverride', {width:1440,height:1100,deviceScaleFactor:1,mobile:false});
+          await evaluate('fitLabels()');
+        }
         if (killProof) {
           const source = structuredClone(base.walk.find(row => row.queued && !row.ci));
           source.progress = {kind:'RowProgress',phase:'testing',done:13,total:200,percent:6.5,unit:'tests'};
@@ -836,6 +1288,37 @@ try {
               };
               if (row === 'C') killResults = [oldRecord];
               await read();
+              if (row === 'U') {
+                // List 281: U1 undoes the held Kill; U2 lets it leave after the Undo time.
+                killHoldSeconds = column === '1' ? 30 : 1;
+                await evaluate(`${cell}.querySelector('.kill-run').click()`);
+                await evaluate(`document.querySelector('#kill-submit').click()`);
+                await evaluate(`new Promise(resolve => {
+                  const shown = () => document.querySelector('[data-send-undo] button') ? resolve(true) : setTimeout(shown, 20);
+                  shown();
+                })`);
+                const toast = await evaluate(`document.querySelector('[data-send-undo] span').textContent`);
+                assert.equal(toast, `Kill ${killStep}.`, name);
+                assert.deepEqual(await display(), ['Kill waits for Undo', false, ''], name);
+                assert.equal(killPost.kill_number, '0');
+                if (column === '1') {
+                  await evaluate(`document.querySelector('[data-send-undo] button').click()`);
+                  await evaluate('window.killSubmit');
+                  await read();
+                  assert.equal(killUndone, true, name);
+                  assert.equal(killPostReply, undefined, 'An undone Kill reads no result.');
+                  assert.deepEqual(await display(), ['', true, ''], name);
+                  return;
+                }
+                await new Promise(resolve => server.once('kill-post', resolve));
+                assert.deepEqual(await display(), pending, name);
+                killPostReply(stoppingResult);
+                await evaluate('window.killSubmit');
+                killResults = [newRecord];
+                await read();
+                assert.deepEqual(await display(), [`Killed by you at ${killTime} · worker impl3 informed`, false, ''], name);
+                return;
+              }
               if (retry) {
                 const firstReply = await submit();
                 killResults = [oldRecord];
@@ -890,6 +1373,11 @@ try {
               const shown = await display();
               assert.deepEqual(shown, expected[name], name);
               if (killStripProof) return {reference, cell, label:shown[0], column};
+              if (name === 'C1') {
+                killResults = [{...oldRecord, reason:unavailable}];
+                await read();
+                assert.deepEqual(await display(), ['Last Kill refused', true, ''], 'Outside refusal with a fresh offer');
+              }
               if (name === 'B2') assert.equal(killPost.kill_number, '0');
               if (name === 'C2') {
                 assert.equal(killPost.kill_number, '1');
@@ -946,6 +1434,8 @@ try {
                 killOfferAvailable = true;
                 killPost = undefined;
                 killPostReply = undefined;
+                killHoldSeconds = 0;
+                killUndone = false;
                 await navigate('memory_live.html');
                 try {
                   await checkCell(name);
@@ -968,14 +1458,10 @@ try {
             })()`);
             await call('Emulation.setDeviceMetricsOverride',{width,height,deviceScaleFactor:1,mobile:false});
             await evaluate('scrollTo(0, 0)');
-            // The modal blocks pointer input. Force the hover style for the comparison image.
-            await call('DOM.enable');
-            await call('CSS.enable');
-            const {root} = await call('DOM.getDocument');
+            // The modal blocks pointer input. Show the Kill tip for the comparison image.
             const hoverTarget = 'tr[data-tip="row:kill-fixture"] .kill-run';
-            const {nodeId} = await call('DOM.querySelector', {nodeId:root.nodeId, selector:hoverTarget});
-            await call('CSS.forcePseudoState',{nodeId,forcedPseudoClasses:['hover']});
             const shown = await evaluate(`(() => {
+              showKillTip(document.querySelector(${JSON.stringify(hoverTarget)}));
               const queue = document.querySelectorAll('.walk-table .kill-run');
               const outside = document.querySelectorAll('#outside-queue .kill-run');
               const dialog = document.querySelector('#kill-dialog');
@@ -983,12 +1469,12 @@ try {
               return {queue:queue.length,outside:outside.length,open:dialog.open,
                 belowTable:box.top >= document.querySelector('#outside-queue table').getBoundingClientRect().bottom,
                 fits:box.top >= 0 && box.bottom <= innerHeight,
-                label:getComputedStyle(document.querySelector(${JSON.stringify(hoverTarget)}),'::after').content,
+                label:[...document.querySelectorAll('#kill-tip dt, #kill-tip dd span')].map(part => part.textContent),
                 dark:matchMedia('(prefers-color-scheme: dark)').matches,
                 pressure:document.querySelector('#pill-t').textContent,height:document.documentElement.scrollHeight};
             })()`);
             assert.deepEqual(shown,{queue:servedReading.walk.length,outside:outsideRows.length,open:true,
-              belowTable:true,fits:true,label:'"Kill this run"',dark:true,pressure:'no memory pressure',height});
+              belowTable:true,fits:true,label:['Kill this run','PID',String(killOffer.pid)],dark:true,pressure:'no memory pressure',height});
             const shot = await call('Page.captureScreenshot',{format:'png',captureBeyondViewport:true,
               clip:{x:0,y:0,width,height,scale:1}});
             const path = comparison ? resolve(comparison) : join(folder,'kill-both-tables-dark.png');
@@ -1012,7 +1498,7 @@ try {
             const unit = dialog.querySelector('#kill-name strong [data-color-text="role.unit-director"]');
             return {
               icons:document.querySelectorAll('.walk-table .kill-run').length, icon:control.innerHTML,
-              unavailable:document.querySelector('tr[data-tip="row:research-fixture"] .pid').title,
+              unavailable:document.querySelector('tr[data-tip="row:research-fixture"] .kill').title,
               labels:[...dialog.querySelectorAll('dt')].map(label => label.textContent),
               fields:[...dialog.querySelectorAll('dd')].map(field => field.textContent),
               unit:unit?.textContent, unitWeight:unit ? getComputedStyle(unit).fontWeight : '',
@@ -1046,7 +1532,7 @@ try {
             assert.equal(confirmation.unavailable,'Kill is not available for this run yet');
             assert.deepEqual(confirmation.labels,['Run','Pid','Progress','Started by']);
             assert.deepEqual(confirmation.fields,
-              ['unit-board · check','2712994 and its child processes','6.5% done after 11 min','impl3, a worker of unit-board']);
+              ['unit-board · check','2712994 and its child processes','6.5% done after 11m','impl3, a worker of unit-board']);
             assert.equal(confirmation.unit,'unit-board');
             assert.equal(confirmation.unitWeight,'700');
             assert.equal(confirmation.preview,killOffer.message);
@@ -1135,7 +1621,7 @@ try {
                 preview:document.querySelector('#kill-message').textContent, submit:document.querySelector('#kill-submit').textContent};
             })()`);
             assert.deepEqual(outside,{icons:2,icon:confirmation.icon,pid:'8102',label:'Kill this run',
-              fields:['queue · gate.py','8102 and its child processes','5 min','test, a worker of queue'],
+              fields:['queue · gate.py','8102 and its child processes','5m','test, a worker of queue'],
               unit:'queue',unitWeight:'700',
               labels:['Run','Pid','Age','Started by'],warning:killWarning(outsideRow.owner),wordsLabel:killWordsLabel,
               belowTable:true,fits:true,preview:outsideOffers[outsideRef].message,submit:'Kill the run'});
@@ -1265,9 +1751,9 @@ try {
           assert.equal(result.nextCard, 'aws-costs', 'AWS costs must follow Tests outside the queue.');
           assert.deepEqual(result.headers, ['Command', 'Owner', 'Pid', 'Age', 'Current CPU', 'CPU total']);
           assert.deepEqual(result.rows, [
-            {cells:['verify_cache_test.py', 'builds', '8112', '5 min', '25%', '153 s'],
+            {cells:['verify_cache_test.py', 'builds', '8112', '5m', '25%', '153 s'],
               color:'role.showrunner'},
-            {cells:['gate.py', 'queue · test', '8102', '5 min', '75%', '139 s'],
+            {cells:['gate.py', 'queue · test', '8102', '5m', '75%', '139 s'],
               color:'role.unit-director'},
           ]);
           assert.equal(await evaluate(`(() => {
@@ -1362,11 +1848,11 @@ try {
               toolsRow:!!document.querySelector('#walk [data-tip="tools"]'),
               title:document.querySelector('#walk-title').textContent,
               rows:[...document.querySelectorAll('#walk .wrow[data-run]')].map(row => row.dataset.run),
-              taken:document.querySelector('#walk-sum').textContent,
-              totals:Object.fromEntries(tooltipRows('walksum', latest).map(({label,value}) => [label,value])),
-              serviceRow:!!document.querySelector('#walk td.pid') && Array.from(
-                document.querySelectorAll('#walk td.pid')).some(cell => cell.textContent === ${JSON.stringify(String(service?.pid))}),
-              cargo:document.querySelector('tr[data-tip="row:ci-cargo-proof"] td.pid')?.textContent,
+              taken:document.querySelector('#tv-taken').textContent,
+              totals:Object.fromEntries(tooltipRows('taken', latest).map(({label,value}) => [label,value])),
+              serviceRow:!!document.querySelector('#walk td.kill') && Array.from(
+                document.querySelectorAll('#walk td.kill')).some(cell => cell.dataset.pid === ${JSON.stringify(String(service?.pid))}),
+              cargo:document.querySelector('tr[data-tip="row:ci-cargo-proof"] td.kill')?.dataset.pid,
               legend:!!document.querySelector('.legend [data-tip="ci"]')};
           })()`);
           assert.ok(proof.barWidth > 0);
@@ -1378,7 +1864,8 @@ try {
           const taken = memoryTenths(proof.totals.Builds)
             + memoryTenths(proof.totals['+ Build reserved'] ?? proof.totals['+ Full reserve']);
           assert.equal(memoryTenths(proof.totals.Taken), taken);
-          assert.ok(proof.taken.startsWith(`${(taken/10).toFixed(1)} of `));
+          // The user, 11-30 (List 891): the taken amount shows on the taken bar under the Memory bar.
+          assert.equal(proof.taken, (taken/10).toFixed(1));
           assert.equal(proof.cargo, '701002');
           assert.equal(proof.serviceRow, false);
           assert.equal(proof.legend, false);
@@ -1438,7 +1925,8 @@ try {
           console.log(JSON.stringify({pass:true,views}));
           break browserProof;
         }
-        if (verifyCallProof) {
+        if (stepCallProof) {
+          // nate, L1093: the Verify column is gone; the Step cell shows the command in parts in its tooltip.
           servedReading = readings.verify_calls;
           const views = [];
           for (const theme of ['dark', 'light']) {
@@ -1448,72 +1936,84 @@ try {
               await navigate('memory_live.html');
               const result = await evaluate(`(() => {
                 const waiting = latest.waiters.find(row => row.verify);
-                const running = latest.walk.find(row => row.queued && row.verify);
                 const mac = latest.walk.find(row => row.kind === 'mac-build' && row.verify);
-                const direct = latest.waiters.find(row => !row.verify);
                 const key = 'wait:' + waiting.key;
                 const chart = document.querySelector('.wrow[data-tip="' + key + '"]');
-                const cell = (kind, row) => document.querySelector('tr[data-tip="' + kind + ':' + row.key + '"] .verify');
-                const waiterCell = cell('wait', waiting);
-                if (innerWidth < 900) waiterCell.scrollIntoView({block:'nearest',inline:'center'});
-                const position = waiterCell.getBoundingClientRect();
-                const rowBounds = waiterCell.closest('tr').getBoundingClientRect();
+                const stepCell = document.querySelector('tr[data-tip="' + key + '"] th.step');
+                if (innerWidth < 900) stepCell.scrollIntoView({block:'nearest',inline:'center'});
+                const position = stepCell.getBoundingClientRect();
+                const rowBounds = stepCell.closest('tr').getBoundingClientRect();
                 const x = innerWidth >= 900 ? Math.min(innerWidth-200, rowBounds.right+220) : position.left+position.width/2;
+                const read = selector => {
+                  const tooltip = document.querySelector('#tip');
+                  const tipBounds = tooltip.getBoundingClientRect();
+                  const fields = Array.from(tooltip.querySelectorAll(selector)).map(label => {
+                    const value = label.nextElementSibling;
+                    const bounds = value.getBoundingClientRect();
+                    return {label:label.textContent,value:value.textContent,align:getComputedStyle(value).textAlign,
+                            right:bounds.right,group:value.classList.contains('group')};
+                  });
+                  const visible = tipBounds.left >= 0 && tipBounds.right <= innerWidth &&
+                    tipBounds.top >= 0 && tipBounds.bottom <= innerHeight;
+                  return {fields, visible, tipBounds};
+                };
                 showTip(key, x, position.top+15);
                 const tooltip = document.querySelector('#tip');
-                const tipBounds = tooltip.getBoundingClientRect();
                 const role = '[data-color-text="role.unit-director"]';
                 const titleStaff = tooltip.querySelector(role);
                 const unitStaff = chart.querySelector('.name ' + role);
                 const staffBounds = titleStaff?.getBoundingClientRect();
                 const staffColor = titleStaff && getComputedStyle(titleStaff).color;
-                const fields = Array.from(tooltip.querySelectorAll('dt')).map(label => {
-                  const value = label.nextElementSibling;
-                  const bounds = value.getBoundingClientRect();
-                  return {label:label.textContent,value:value.textContent,align:getComputedStyle(value).textAlign,
-                          right:bounds.right,group:value.classList.contains('group')};
-                });
-                const headers = Array.from(document.querySelectorAll('th.verify'));
-                const bounds = headers.map(header => header.getBoundingClientRect());
+                const row = read('dt');
+                const rowCaption = tooltip.querySelector('.caption')?.textContent;
+                const staff = {title:titleStaff?.textContent,unit:unitStaff?.textContent,color:staffColor,
+                  visible:staffBounds && staffBounds.width > 0 && staffBounds.left >= row.tipBounds.left
+                    && staffBounds.right <= row.tipBounds.right && staffColor !== getComputedStyle(tooltip).color};
+                showTip(stepCell.dataset.tip, x, position.top+15);
+                const command = read('dt:not(.title, .section)');
+                const commandTitle = tooltip.querySelector('dt.title')?.textContent;
+                const sections = Array.from(tooltip.querySelectorAll('dt.section'), section => section.textContent);
+                const bounds = command.tipBounds;
                 const left = Math.max(0, chart.getBoundingClientRect().left-8);
-                const top = Math.max(0, Math.min(tipBounds.top,...bounds.map(box => box.top))-8);
-                const right = Math.min(innerWidth, Math.max(tipBounds.right,position.right)+8);
-                const bottom = Math.min(innerHeight, Math.max(tipBounds.bottom,rowBounds.bottom)+8);
-                const visible = tipBounds.left >= 0 && tipBounds.right <= innerWidth &&
-                  tipBounds.top >= 0 && tipBounds.bottom <= innerHeight &&
-                  position.left >= 0 && position.right <= innerWidth;
-                return {fields,visible,headers:headers.map(header => header.textContent),
-                  staff:{title:titleStaff?.textContent,unit:unitStaff?.textContent,color:staffColor,
-                    visible:staffBounds && staffBounds.width > 0 && staffBounds.left >= tipBounds.left
-                      && staffBounds.right <= tipBounds.right && staffColor !== getComputedStyle(tooltip).color},
-                  verbs:[cell('row',running).textContent,cell('row',mac).textContent,
-                    waiterCell.textContent,cell('wait',direct).textContent],
-                  waitingAbout:waiting.about, waitingCaption:tooltip.querySelector('.caption')?.textContent,
+                const top = Math.max(0, Math.min(bounds.top, rowBounds.top)-8);
+                const right = Math.min(innerWidth, Math.max(bounds.right, rowBounds.right)+8);
+                const bottom = Math.min(innerHeight, Math.max(bounds.bottom, rowBounds.bottom)+8);
+                return {row:row.fields, rowVisible:row.visible, staff, rowCaption, stepTip:stepCell.dataset.tip,
+                  verifyCells:document.querySelectorAll('.walk-table .verify').length,
+                  command:command.fields, commandVisible:command.visible && position.left >= 0 && position.right <= innerWidth,
+                  commandTitle, sections, waitingAbout:waiting.about,
                   macAbout:mac.about,
                   macFields:tooltipRows('row:' + mac.key, latest).map(({label,value}) => [label,value]),
                   facts:waiting.verify,clip:{x:left+scrollX,y:top+scrollY,width:right-left,height:bottom-top,scale:1}};
               })()`);
-              assert.deepEqual(result.headers, ['Verify','Verify']);
-              assert.deepEqual(result.verbs, ['final','test','final','']);
+              assert.equal(result.verifyCells, 0, 'A Verify cell is still shown.');
               assert.equal(result.waitingAbout, 'Checks the workspace targets and runs the selected tests');
               assert.equal(result.macAbout, 'Runs the selected tests');
-              assert.equal(result.waitingCaption, result.waitingAbout);
-              assert.deepEqual(result.macFields.slice(1), [
-                ['',result.macAbout],['Step','nextest'],['Call','verify test sample --no-cache']]);
-              const {fields, facts, staff} = result;
+              assert.equal(result.rowCaption, result.waitingAbout);
+              // List 1086: the call is only in the Step cell tooltip.
+              assert.deepEqual(result.macFields.slice(1), [['',result.macAbout],['Caller','unregistered session'],
+                ['Step','nextest'],['Folder','/Mac/hana']]);
+              const {row, facts, staff} = result;
               assert.deepEqual([staff.title, staff.unit, staff.visible], ['builder', 'builder', true]);
-              assert.equal(fields.find(field => field.label === 'Runs on').value, 'natedev only');
-              assert.equal(fields.find(field => field.label === 'Because').value, 'creates a Linux install');
-              assert.equal(fields.find(field => field.label === 'Step').value, `${facts.step} (${facts.position} of ${facts.total})`);
+              assert.equal(row.find(field => field.label === 'Runs on').value, 'natedev only');
+              assert.equal(row.find(field => field.label === 'Because').value, 'creates a Linux install');
+              assert.equal(row.find(field => field.label === 'Step').value, `${facts.step} (${facts.position} of ${facts.total})`);
               assert.equal(facts.call, "verify final sample --local 'creates a Linux install'");
-              const last = fields.at(-1);
-              assert.deepEqual([last.label,last.value,last.group], ['Call',facts.call,true]);
-              assert.ok(result.visible && fields.every(field => field.align === 'right'
-                && Math.abs(field.right-fields[0].right) < 1), JSON.stringify({theme,width,result}));
+              assert.ok(!row.some(field => field.label === 'Call'), JSON.stringify(row));
+              assert.ok(result.rowVisible && row.every(field => field.align === 'right'
+                && Math.abs(field.right-row[0].right) < 1), JSON.stringify({theme,width,result}));
+              assert.equal(result.stepTip, 'call:wait:' + readings.verify_calls.waiters.find(row => row.verify).key);
+              assert.equal(result.commandTitle, facts.step);
+              assert.deepEqual(result.sections, ['Command']);
+              assert.deepEqual(result.command.map(({label, value}) => [label, value]), [
+                ['Program','verify'],['Verb','final'],['Package','sample'],
+                ['Current step',`${facts.step} (${facts.position} of ${facts.total})`],
+                ['--local','creates a Linux install']]);
+              assert.ok(result.commandVisible, JSON.stringify({theme,width,command:result.command}));
               views.push({theme,width,staffColor:staff.color});
               if (theme === 'dark' && width === 1600) {
                 const shot = await call('Page.captureScreenshot',{format:'png',captureBeyondViewport:true,clip:result.clip});
-                await writeFile(join(folder,'builds-verify-column-dark.png'),Buffer.from(shot.data,'base64'));
+                await writeFile(join(folder,'builds-step-call-dark.png'),Buffer.from(shot.data,'base64'));
               }
             }
           }
@@ -1535,13 +2035,16 @@ try {
           Object.assign(rust, {unit:'natest',showrunner:'builds',machine:'natedev',caller:'test',
             title:{unit:'natest',step:'nextest'}});
           const {verify:_verify, ...unverified} = rust;
-          const guest = {...unverified, key:'shot-guest', pid:rust.pid + 1, name:'queue: gate', unit:'queue', caller:'impl3',
+          const guest = {...unverified, key:'shot-guest', pid:rust.pid + 1, name:'queue: test all', unit:'queue', caller:'impl3',
+            used:{kind:'RunUseUnavailable'},
             changes:'report/keep-all-long-tooltip-values-inside-the-builds-page-at-desktop-and-narrow-widths',
             machine:'mac-linux', guest_run:{target:'mac-linux',attempt:'82ba556d347749b08184ad3ab38ea22a'},
-            targets:['natedev','mac-linux','hana-aws'], runs_on:'natedev or mac-linux or hana-aws', title:{unit:'queue',step:'gate'}};
+            targets:['natedev','mac-linux','hana-aws'], runs_on:'natedev or mac-linux or hana-aws', title:{unit:'queue',step:'test all'}};
           // admin-console is longer than every running label, so its widest word sets the label column.
           Object.assign(waiting, {unit:'admin-console',showrunner:'builds',caller:'impl3',
             title:{unit:'admin-console',step:'test affected'},targets:['natedev','hana-aws']});
+          const cloudWait = {...readings.cloud.waiters.find(row => row.kind === 'cloud'),
+            key:'shot-aws-wait', targets:['aws']};
           const ci = {key:'shot-ci',name:'hana CI',ci_label:'hana CI',queued:true,started_at:reading.read_at-120,
             machine:'natedev',used:0.5,reserved:0,counted:0.5};
           reading.walk = [rust, guest, mac, ci];
@@ -1561,7 +2064,9 @@ try {
             waiting.place = 2;
             waiting.move = {row_id:'shot-admin-console', movable:true, kept_before:1};
             reading.held_places = [{kind:'held', key:'proof-kept', unit:'admin-console',
-              position:1, failed_step:'test affected', kept_until:keptUntil, targets:['natedev','hana-aws']}];
+              // List 834: the kept place of a gate run names its job, as the feed sends it, never "gate".
+              position:1, failed_step:'test all', verify:'', step:'test all', kept_until:keptUntil,
+              targets:['natedev','hana-aws']}];
             reading.move_line = {revision:reading.move_revision, members:[waiting.move], kept_runs:['proof-kept']};
           }
           reading.queued_priority_units = [];
@@ -1571,26 +2076,33 @@ try {
             waiting.since = reading.read_at - 90;
             await call('Emulation.setTimezoneOverride', {timezoneId:'America/Los_Angeles'});
           }
-          servedReading = reading;
           const navigateQueueRows = async width => {
             const showHandle = !shootBefore && width === 1440;
+            servedReading = queueRowsProof && showHandle ? {...reading, waiters:[waiting,cloudWait]} : reading;
             // The narrow layout checks use the read-only view.
-            queueFixture = showHandle ? reading : null;
+            queueFixture = showHandle ? servedReading : null;
             await navigate(shootBefore ? 'before.html' : 'memory_live.html');
+            if (!shootBefore) await evaluate(`(async () => {
+              // Use the natedev font for the layout checks on each machine.
+              const walk = document.querySelector('#walk');
+              walk.style.fontFamily = '"Noto Sans", ' + getComputedStyle(walk).fontFamily;
+              await document.fonts.ready;
+              fitLabels();
+            })()`);
             if (showHandle) await waitForMoveHandle(evaluate, waiting.move.row_id);
           };
           const machineGraphics = {
-            'natedev':['🐧', null],
+            'natedev':['#machine-linux', null],
             'mac':['#machine-apple', null],
-            'mac-linux':['#machine-apple', '🐧'],
-            'aws':['#machine-cloud', '🐧'],
-            'claude-aws':['#machine-cloud', '🐧'],
+            'mac-linux':['#machine-apple', '#machine-linux'],
+            'aws':['#machine-cloud', '#machine-linux'],
+            'claude-aws':['#machine-cloud', '#machine-linux'],
             'hana-aws':['#machine-cloud', '🌸'],
             'hana-gpu':['#machine-cloud', '⚡'],
           };
           const expectedIcon = name => [name, name, ...machineGraphics[name]];
           const runningIcon = name => [...expectedIcon(name), 'img', 'run'];
-          const waitingIcons = ['natedev','hana-aws'].map(name => [...expectedIcon(name), 'img', 'dim']);
+          const waitingIcons = names => names.map(name => [...expectedIcon(name), 'img', 'dim']);
           await call('Emulation.setEmulatedMedia', {features:[{name:'prefers-color-scheme',value:'dark'}]});
           // At 800 px the walk uses compact gaps. At 900 px the font metrics determine the gaps.
           let rows;
@@ -1609,17 +2121,29 @@ try {
               const waitingName = chart(keys[4]).querySelector('.name');
               const handle = chart(keys[4]).querySelector('.queue-grip');
               const iconDetails = icon => [icon?.getAttribute('aria-label'), icon?.dataset.machine,
-                icon?.querySelector('svg use')?.getAttribute('href') ?? icon?.querySelector('.machine-emoji')?.textContent,
-                icon?.getAttribute('data-badge')];
-              return {headers:[...walk.querySelectorAll('thead th:not(.row-action)')].map(cell => cell.textContent),
+                icon?.querySelector('svg use')?.getAttribute('href'),
+                icon?.querySelector('.machine-badge use')?.getAttribute('href') ?? icon?.getAttribute('data-badge')];
+              const rowIcons = key => [...(table(key)?.querySelectorAll('td.machine .machine-icon') ?? [])].map(icon =>
+                [...iconDetails(icon), icon.getAttribute('role'), ['run', 'dim'].find(state => icon.classList.contains(state))]);
+              const sizes = selector => [...walk.querySelectorAll(selector)].map(icon => {
+                const {width, height} = icon.getBoundingClientRect();
+                return [width, height];
+              });
+              return {headers:[...walk.querySelectorAll('thead th:not(.row-action, .kill)')].map(${headerName}),
                 tight:walk.classList.contains('tight'),
                 keptDeadline:keptDeadline?.textContent,
+                keptStep:table('held:proof-kept')?.querySelector('.step')?.textContent,
+                keptNote:chart('held:proof-kept')?.textContent,
                 runAge:table(keys[0]).querySelector('.duration').textContent,
                 heading:walk.querySelector('.walk-chart .queue-title').firstElementChild.textContent,
-                names:keys.map(key => [name(chart(key)),owner(chart(key)),table(key).querySelector('.verify').textContent,
-                  table(key).querySelector('.step').textContent]),
-                icons:keys.map(key => [...table(key).querySelectorAll('td.machine .machine-icon')].map(icon =>
-                  [...iconDetails(icon), icon.getAttribute('role'), ['run', 'dim'].find(state => icon.classList.contains(state))])),
+                names:keys.map(key => [name(chart(key)),owner(chart(key)),table(key).querySelector('.step').textContent]),
+                icons:keys.map(rowIcons),
+                cloudIcons:rowIcons('wait:shot-aws-wait'),
+                iconSizes:sizes('td.machine .machine-icon'),
+                badgeSizes:sizes('td.machine .machine-badge'),
+                wrappedIcons:[...walk.querySelectorAll('tbody td.machine')].filter(cell =>
+                  new Set([...cell.querySelectorAll('.machine-icon')].map(icon => Math.round(icon.getBoundingClientRect().top))).size > 1)
+                  .map(cell => cell.closest('tr').dataset.tip),
                 legend:[...document.querySelectorAll('#machine-key .key')].map(key =>
                   [key.lastChild.textContent, ...iconDetails(key.querySelector('.machine-icon'))]),
                 colors:[chart(keys[0]),chart(keys[2]),chart(keys[4])].map(row => [
@@ -1633,16 +2157,24 @@ try {
             if (!shootBefore) {
               await assertRowCenters(evaluate);
               assert.deepEqual(rows.headers, runningHeaders);
-              assert.deepEqual(rows.names, [['natest','builds',rust.verify.verb,'nextest'],
-                ['queue','builds','','gate'],['trunk','hana','','nextest'],['hana CI','','',''],
-                ['admin-console','builds','','test affected']]);
+              assert.deepEqual(rows.names, [['natest','builds','nextest'],
+                ['queue','builds','test all'],['trunk','hana','nextest'],['hana CI','',''],
+                ['admin-console','builds','test affected']]);
               assert.deepEqual(rows.icons, [[runningIcon('natedev')],[runningIcon('mac-linux')],[runningIcon('mac')],
-                [runningIcon('natedev')],waitingIcons]);
+                [runningIcon('natedev')],waitingIcons(waiting.targets)]);
+              if (queueRowsProof && width === 1440) assert.deepEqual(rows.cloudIcons, waitingIcons(cloudWait.targets));
+              const iconWidth = rows.tight ? 24 : 28;
+              assert.ok(rows.iconSizes.every(([w,h]) => w === iconWidth && h === 24), 'A machine icon changed box size.');
+              assert.ok(rows.badgeSizes.every(([w,h]) => w === 14 && h === 14), 'A symbol badge changed box size.');
+              assert.deepEqual(rows.wrappedIcons, [], `A Machine icon row wraps at ${width} px.`);
               assert.deepEqual(rows.legend, Object.keys(machineGraphics).map(name => [name, ...expectedIcon(name)]));
               assert.deepEqual(rows.colors, Array.from({length:3},()=>['role.unit-director','role.showrunner']));
               assert.equal(rows.heading, 'Waiting, in queue order');
-              assert.equal(rows.runAge, `${runAgeMinutes} min`);
+              assert.equal(rows.runAge, `${runAgeMinutes}m`);
               assert.equal(rows.keptDeadline, `until ${keptUntil.split(' ', 1)[0]}`);
+              assert.equal(rows.keptStep, 'test all');
+              assert.match(rows.keptNote, /last run failed in test all/);
+              assert.doesNotMatch(rows.keptNote, /\bgate\b/);
               if (width === 1440) assert.ok(rows.handleFits, 'The move handle covers the waiting name at 1440 px.');
               if (width !== 900) assert.equal(rows.tight, width === 800, `The walk at ${width} px has the wrong tight state.`);
               assert.deepEqual(rows.machineColors.filter(([, color, row]) => color === row).map(([name]) => name), [],
@@ -1699,14 +2231,14 @@ try {
                     const row = document.querySelector('tr[data-tip="row:shot-guest"]');
                     const machine = row.querySelector('td.machine');
                     return [machine.querySelector('.machine-icon.run')?.dataset.machine, machine.textContent.trim(),
-                      row.querySelector('td.pid').textContent, row.querySelector('td.vcpus').textContent];
+                      row.querySelector('td.kill').dataset.pid ?? null, row.querySelector('td.vcpus').textContent];
                   });
                   renderWalk(data);
                   return cells;
                 })()`);
                 assert.deepEqual(guestCells, [
-                  ['mac-linux','starting','—','—'],
-                  ['mac-linux','not confirmed','—','—'],
+                  ['mac-linux','starting',null,'—'],
+                  ['mac-linux','not confirmed',null,'—'],
                   ['mac-linux','',String(guest.pid),String(guest.vcpus)],
                 ]);
               }
@@ -1716,20 +2248,14 @@ try {
               const shot = await call('Page.captureScreenshot', {format:'png',captureBeyondViewport:true,clip:rows.clip});
               await writeFile(output, Buffer.from(shot.data,'base64'));
               if (!shootBefore && width === 1440) {
+                // A row with a saved move shows no Moved cell, no bump mark and no bump key.
                 const bump = await evaluate(`(() => {
                   const card = document.querySelector('#walk').closest('.card');
-                  card.scrollIntoView({block:'center'});
-                  const mark = card.querySelector('td.moved .move-mark');
-                  showTip(mark.dataset.tip, 0, 0, mark);
-                  const tip = document.querySelector('#tip');
-                  const box = card.getBoundingClientRect();
-                  return {text:tip.innerText,
-                    clip:{x:box.left+scrollX,y:box.top+scrollY,width:box.width,height:box.height,scale:1}};
+                  return {moved:card.querySelectorAll('.moved, .move-mark, [data-tip^="moved:"]').length,
+                    key:document.querySelector('#bump-key') !== null, text:card.innerText};
                 })()`);
-                assert.match(bump.text, /Moved by\s+nate/);
-                assert.ok(bump.text.includes(bumpTime), 'The bump tooltip shows the wrong time.');
-                const withBump = await call('Page.captureScreenshot', {format:'png',captureBeyondViewport:true,clip:bump.clip});
-                await writeFile(join(folder, 'moved-dark-5.png'), Buffer.from(withBump.data,'base64'));
+                assert.deepEqual([bump.moved, bump.key], [0, false], 'The Moved column or the bump mark is back.');
+                assert.ok(!bump.text.includes(bumpTime), 'The page shows the saved move time.');
               }
             }
           }
@@ -1757,13 +2283,22 @@ try {
                 const style = document.createElement('style');
                 style.textContent = 'html { overflow-y: scroll; } html::-webkit-scrollbar { width: 15px; }';
                 document.head.append(style);
+                const walk = latest.walk.map(row => row.key === 'shot-guest'
+                  ? {...row, about:'This text checks the height of the tooltip. '.repeat(12), about_parts:undefined}
+                  : row);
+                latest = {...latest, walk};
                 const icon = document.querySelector('tr[data-tip="row:shot-guest"] .machine-icon');
                 icon.scrollIntoView({block:'center', inline:'nearest'});
                 const box = icon.getBoundingClientRect();
                 return {x:box.left+box.width/2, y:box.top+box.height/2};
               })()`);
               await call('Input.dispatchMouseEvent', {type:'mouseMoved', ...pointer});
-              const before = await evaluate("document.querySelector('#tip.on > .tip').getBoundingClientRect().toJSON()");
+              const before = await evaluate(`(() => {
+                const tip = document.querySelector('#tip.on > .tip');
+                return {right:tip.getBoundingClientRect().right, left:tip.getBoundingClientRect().left,
+                  overflow:tip.scrollHeight-tip.clientHeight};
+              })()`);
+              assert.equal(before.overflow, 0, 'The tall tooltip clips at the original viewport size.');
               await call('Emulation.setDeviceMetricsOverride', {width:390,height:300,deviceScaleFactor:1,mobile:false});
               const resized = await evaluate(`(async () => {
                 await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
@@ -1778,20 +2313,31 @@ try {
                 'The tooltip did not move after resize with a stationary pointer.');
               assert.ok(resized.innerWidth > viewport.width, 'The proof needs a classic scrollbar.');
               assert.ok(box.left >= 8 && box.right <= viewport.width-8, 'The tooltip exceeds the visible width.');
-              assert.ok(box.top >= 8 && box.bottom <= viewport.height-8, 'The tooltip exceeds the visible height.');
-              assert.ok(resized.overflow > 0, 'The tooltip has no content below its visible area.');
+              assert.ok(box.top >= 8 && box.bottom <= viewport.height-8,
+                'The tooltip exceeds the visible height. ' + JSON.stringify(resized));
+              assert.ok(resized.overflow > 0, 'The resized tooltip has no content below its visible area.');
 
-              const rowPoint = await evaluate(`(() => {
+              const clickTarget = await evaluate(`(() => {
                 const row = document.querySelector('tr[data-tip="row:shot-guest"]');
                 row.scrollIntoView({block:'center', inline:'nearest'});
                 const bounds = row.getBoundingClientRect();
-                const x = Math.max(bounds.left, ${box.left}) + 12;
-                const y = bounds.top + bounds.height/2;
+                const tip = document.querySelector('#tip.on > .tip').getBoundingClientRect();
+                const left = Math.max(bounds.left, tip.left);
+                const right = Math.min(bounds.right, tip.right);
+                const top = Math.max(bounds.top, tip.top);
+                const bottom = Math.min(bounds.bottom, tip.bottom);
+                // The Step cell has its own call tooltip, so the click point is on a part of the row with the row tooltip.
+                const y = (top+bottom)/2;
+                const rowOnly = x => document.elementsFromPoint(x, y).find(element => !element.closest('#tip'))
+                  ?.closest('[data-tip]') === row;
+                const xs = Array.from({length:Math.max(0, Math.floor(right-left))}, (_, step) => left+step+0.5);
+                const x = xs.find(rowOnly);
+                const point = {x:x ?? (left+right)/2, y};
                 row.addEventListener('click', () => { row.dataset.proofClicked = 'yes'; }, {once:true});
-                return {x, y};
+                return {point, overlap:right>left && bottom>top && x !== undefined};
               })()`);
-              assert.ok(rowPoint.x > box.left && rowPoint.x < box.right && rowPoint.y > box.top && rowPoint.y < box.bottom,
-                'The guest row click is outside the tooltip.');
+              assert.ok(clickTarget.overlap, 'The guest row does not overlap the current tooltip.');
+              const rowPoint = clickTarget.point;
               const click = async point => {
                 await call('Input.dispatchMouseEvent', {type:'mousePressed', ...point, button:'left', clickCount:1});
                 await call('Input.dispatchMouseEvent', {type:'mouseReleased', ...point, button:'left', clickCount:1});
@@ -1799,7 +2345,7 @@ try {
               await click(rowPoint);
               assert.equal(await evaluate(`document.querySelector('tr[data-tip="row:shot-guest"]').dataset.proofClicked`),
                 'yes', 'The tooltip blocks the guest row click.');
-              assert.equal(await evaluate('Boolean(tips.key())'), false, 'The trigger click did not close the tooltip.');
+              assert.equal(await evaluate('tips.key() ?? null'), null, 'The trigger click did not close the tooltip.');
 
               await click(rowPoint);
               assert.deepEqual(await evaluate("[tips.key(), getComputedStyle(document.querySelector('#tip')).pointerEvents]"),
@@ -1808,37 +2354,39 @@ try {
               await call('Input.dispatchKeyEvent', {type:'keyUp', key:'Escape', code:'Escape', windowsVirtualKeyCode:27});
               assert.equal(await evaluate('Boolean(tips.key())'), false, 'Escape did not close the tooltip.');
 
-              await call('Emulation.setDeviceMetricsOverride', {width:800,height:1100,deviceScaleFactor:1,mobile:false});
-              const bumpBefore = await evaluate(`(async () => {
-                setPaused(true);
-                await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-                const mark = document.querySelector('#walk td.moved .move-mark');
-                mark.scrollIntoView({block:'center', inline:'nearest'});
-                mark.focus({preventScroll:true});
-                return {left:mark.getBoundingClientRect().left, key:mark.dataset.tip,
-                  open:tips.key(), tight:document.querySelector('#walk').classList.contains('tight')};
-              })()`);
-              assert.equal(bumpBefore.open, bumpBefore.key, 'Focus did not open the bump tooltip.');
-              assert.ok(bumpBefore.tight, 'The bump resize proof needs compact gaps at 800 px.');
-
-              await call('Emulation.setDeviceMetricsOverride', {width:1440,height:1100,deviceScaleFactor:1,mobile:false});
-              const bumpAfter = await evaluate(`(async () => {
-                await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-                const mark = document.querySelector('#walk td.moved .move-mark').getBoundingClientRect();
-                const tip = document.querySelector('#tip.on > .tip').getBoundingClientRect();
-                return {left:mark.left, gap:Math.max(mark.left - tip.right, tip.left - mark.right),
-                  topDifference:tip.top - mark.top, open:tips.key(),
-                  tight:document.querySelector('#walk').classList.contains('tight')};
-              })()`);
-              assert.equal(bumpAfter.open, bumpBefore.key, 'Resize closed the bump tooltip.');
-              assert.ok(!bumpAfter.tight && Math.abs(bumpAfter.left - bumpBefore.left) > 8,
-                'Resize did not move the bump mark out of the compact layout.');
-              assert.ok(Math.abs(bumpAfter.gap - 8) <= 1 && Math.abs(bumpAfter.topDifference + 4) <= 1,
-                'The tooltip is outside the expected position beside the resized bump mark.');
+              // nate, 11-30 (List 919): no bump mark exists at the compact or the wide width.
+              for (const width of [800, 1440]) {
+                await call('Emulation.setDeviceMetricsOverride', {width,height:1100,deviceScaleFactor:1,mobile:false});
+                const marks = await evaluate(`(async () => {
+                  setPaused(true);
+                  await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+                  return document.querySelectorAll('#walk td.moved, #walk .move-mark').length;
+                })()`);
+                assert.equal(marks, 0, `The bump mark shows at ${width} px.`);
+              }
             }
           } finally {
             queueFixture = null;
             await call('Emulation.setScrollbarsHidden', {hidden:true});
+          }
+          if (!shootBefore) {
+            servedReading = readings.step_ci;
+            await navigate('memory_live.html');
+            const ciLabels = await evaluate(`(() => {
+              const mac = latest.walk.find(row => row.kind === 'mac-build');
+              return [['row', mac], ['wait', latest.waiters[0]]].map(([kind, row]) => {
+                const tip = kind + ':' + row.key;
+                const chart = document.querySelector('.wrow[data-tip="' + tip + '"]');
+                return [chart.querySelector('.name').textContent, chart.querySelector('.owner').textContent,
+                  tooltipHtml(tip, latest)];
+              });
+            })()`);
+            for (const [name, small, tooltip] of ciLabels) {
+              assert.equal(small, 'hana');
+              assert.equal(name, 'CI nextest');
+              assert.match(tooltip, /hana-mac-1 · test-hana/);
+              assert.match(tooltip, /Showrunner/i);
+            }
           }
           if (queueRowsProof) {
             console.log(JSON.stringify({pass:true,rows:rows.names}));
@@ -1862,6 +2410,11 @@ try {
           }
           await call('Emulation.setDeviceMetricsOverride', {width:gateMode ? 1400 : 1600,height:1200,deviceScaleFactor:1,mobile:false});
         }
+        if (queueConflictProof) {
+          await checkLongQueueDrag(navigate, evaluate, call);
+          console.log(JSON.stringify({pass:true,proof:'Queue conflict'}));
+          break browserProof;
+        }
         await checkQueueDrag(navigate, evaluate, call);
         await checkLongQueueDrag(navigate, evaluate, call);
         if (queueDragProof) {
@@ -1872,6 +2425,7 @@ try {
         if (headcountComparison) console.log(JSON.stringify({pass:true,comparison:'headcount'}));
         else {
           servedReading = base;
+          if (!focusedProof) await checkRunningTip(navigate, evaluate, call, desktopWidth);
           await checkPage(navigate, evaluate, call);
         }
       } finally {
@@ -1974,22 +2528,43 @@ try {
             emphasis.top === chart.top && Math.abs(emphasis.top - table.top) < 1;
         })()`));
         assert.deepEqual(preview.places, queueDragProof ? ['1','2','3','4','5'] : ['1','2','3','4','5','cloud']);
-        await evaluate('renderReading({...latest, read_at:latest.read_at+1}); true');
+        // A newer reading during the drag keeps the drag. The fixture clock moves to it, so the move answer
+        // is newer than every reading the page holds, as on the live service.
+        const dragReadAt = await evaluate('latest.read_at + 1');
+        queueFixture.read_at = Math.max(queueFixture.read_at, dragReadAt);
+        await evaluate(`renderReading({...latest, read_at:${dragReadAt}}); true`);
         assert.deepEqual(await snapshot(),preview);
         await call('Input.dispatchMouseEvent',{type:'mouseReleased', ...target, button:'left', buttons:0, clickCount:1});
-        const waitForLine = line => evaluate(`new Promise(resolve => {
-          const node = document.querySelector('#queue-status');
-          const ready = () => node.textContent === ${JSON.stringify(line)};
-          if (ready()) return resolve(true);
-          const observer = new MutationObserver(() => {
-            if (ready()) { observer.disconnect(); resolve(true); }
-          });
-          observer.observe(node, {childList:true, characterData:true, subtree:true});
-        })`);
+        // The page writes the line in the same event as the drop, the key or the click. When the page has
+        // no drag and no move waits for its answer, another line is a failure: it ends at once with the page state.
+        const waitForLine = async line => {
+          const shown = await evaluate(`new Promise(resolve => {
+            const node = document.querySelector('#queue-status');
+            const ready = () => node.textContent === ${JSON.stringify(line)};
+            if (ready()) return resolve(true);
+            const observer = new MutationObserver(() => {
+              if (ready()) { observer.disconnect(); resolve(true); }
+            });
+            observer.observe(node, {childList:true, characterData:true, subtree:true});
+            // The action that writes the line also ends its drag, so an open drag here is part of the failure.
+            void queueSends.then(() => new Promise(next => setTimeout(next))).then(() => {
+              if (ready()) return;
+              observer.disconnect();
+              resolve({line:node.textContent, handles:[...document.querySelectorAll('.queue-grip')].map(grip => grip.dataset.moveId),
+                drag:queueDrag?.row.move.row_id ?? null, moves:queueMoves.map(move => ({row:move.rowId, answered:move.answeredAt})),
+                ready:displayedQueue?.queueReady ?? null});
+            });
+          })`);
+          assert.equal(shown, true, `The queue line is not ${JSON.stringify(line)}: ${JSON.stringify(shown)}`);
+        };
+        // Each move waits for its answer before the next step, so no answer changes the fixture during a step.
+        const sent = () => evaluate('queueSends.then(() => true)');
         await waitForLine('typesafe · test affected moved from 5 to 2');
+        await sent();
         assert.equal((await snapshot()).action,'Undo');
         await evaluate("document.querySelector('#queue-action').click(); true");
         await waitForLine('typesafe · test affected moved from 2 to 5');
+        await sent();
         assert.deepEqual((await snapshot()).handles, units);
         unnamedPlace = 0;
         queueFixture.move_revision += 'head';
@@ -2004,11 +2579,13 @@ try {
         assert.equal((await snapshot()).line, 'Place 1');
         await evaluate(`document.activeElement.dispatchEvent(new KeyboardEvent('keydown', {key:'Enter', bubbles:true}))`);
         await waitForLine('unit-board · test affected moved from 3 to 1');
+        await sent();
         assert.deepEqual(confirmedQueueLine.members.slice(0, 3).map(member => member.row_id),
           ['unit-board', 'unnamed-wait', 'natemerge']);
         assert.deepEqual((await snapshot()).handles, ['unit-board', 'natemerge', 'aws', 'postmaster', 'typesafe']);
         await evaluate("document.querySelector('#queue-action').click(); true");
         await waitForLine('unit-board · test affected moved from 1 to 3');
+        await sent();
         unnamedPlace = -1;
         queueFixture.move_revision += 'named';
         await evaluate('pageRefresh.refresh(true)');
@@ -2032,12 +2609,20 @@ try {
           name:'remote startup', machine:'mac', targets:['mac'], reason:'remote startup',
           move:{row_id:'remote-start', movable:false}}, ...queueFixture.waiters]);
         await call('Input.dispatchMouseEvent',{type:'mouseReleased', ...moveTarget, button:'left', buttons:0, clickCount:1});
-        await waitForLine('The queue changed.');
-        assert.deepEqual((await snapshot()).handles, []);
-        assert.ok(await evaluate('queueReading(latest).move_revision !== ' + JSON.stringify(queueFixture.move_revision)));
+        const changed = ['natemerge', 'typesafe', 'aws', 'unit-board', 'postmaster'];
+        await waitForLine('typesafe · test affected moved from 5 to 2');
+        assert.deepEqual((await snapshot()).handles, changed);
+        await sent();
+        // A reading written before the answer keeps the move on the page.
+        await evaluate('pageRefresh.refresh(true)');
+        assert.deepEqual((await snapshot()).handles, changed);
+        assert.equal(await evaluate('queueMoves.length'), 1);
         servedReading = queueFixture;
         await evaluate('pageRefresh.refresh(true)');
-        assert.deepEqual((await snapshot()).handles, ['natemerge', 'aws', 'unit-board', 'postmaster', 'typesafe']);
+        assert.deepEqual((await snapshot()).handles, changed);
+        assert.equal(await evaluate('queueMoves.length'), 0);
+        assert.deepEqual(await evaluate(`['remote-start', 'typesafe'].map(key =>
+          document.querySelector('tr[data-tip="wait:' + key + '"] .place').textContent)`), ['1', '3']);
         queueFixture.move_revision += 'new-unit';
         setQueueWaiters(queueFixture.waiters.toSpliced(2, 0, {...template, key:'new-unit', unit:'new-unit', pid:650,
           name:'test affected', since:fixtureTime - 60, title:{unit:'new-unit', step:'test affected'},
@@ -2048,12 +2633,13 @@ try {
         await call('Input.dispatchMouseEvent',{type:'mousePressed', ...retryStart, button:'left', buttons:1, clickCount:1});
         await call('Input.dispatchMouseEvent',{type:'mouseMoved', ...retryTarget, button:'left', buttons:1});
         await call('Input.dispatchMouseEvent',{type:'mouseReleased', ...retryTarget, button:'left', buttons:0, clickCount:1});
-        await waitForLine('typesafe · test affected moved from 7 to 3');
+        await waitForLine('typesafe · test affected moved from 4 to 3');
+        await sent();
         assert.deepEqual((await snapshot()).handles, ['natemerge', 'typesafe', 'new-unit', 'aws', 'unit-board', 'postmaster']);
         assert.deepEqual(await evaluate(`['remote-start', 'typesafe'].map(key =>
           document.querySelector('tr[data-tip="wait:' + key + '"] .place').textContent)`), ['1', '3']);
         const nextStart = await grip('typesafe');
-        const nextTarget = await cell('postmaster', 'machine');
+        const nextTarget = await cell('aws', 'machine');
         await call('Input.dispatchMouseEvent',{type:'mousePressed', ...nextStart, button:'left', buttons:1, clickCount:1});
         await call('Input.dispatchMouseEvent',{type:'mouseMoved', ...nextTarget, button:'left', buttons:1});
         queueFixture = {...queueFixture, move_revision:queueFixture.move_revision + 'left'};
@@ -2063,12 +2649,14 @@ try {
         assert.ok(await evaluate('!latest.waiters.some(row => row.key === "remote-start")'));
         assert.ok(await evaluate(`Boolean(document.querySelector('tr[data-tip="wait:remote-start"]'))`));
         await call('Input.dispatchMouseEvent',{type:'mouseReleased', ...nextTarget, button:'left', buttons:0, clickCount:1});
-        await waitForLine('The queue changed.');
-        assert.equal(await evaluate(`document.querySelector('tr[data-tip="wait:typesafe"] .place').textContent`), '2');
+        await waitForLine('typesafe · test affected moved from 3 to 4');
+        await sent();
+        assert.deepEqual((await snapshot()).handles, ['natemerge', 'new-unit', 'aws', 'typesafe', 'unit-board', 'postmaster']);
+        assert.ok(await evaluate('!document.querySelector(\'tr[data-tip="wait:remote-start"]\')'));
 
         queueFixture.move_revision += 'mac-only';
         // The waiting row uses its eligible targets to select the dim icons.
-        setQueueWaiters(queueFixture.waiters.toSpliced(3, 0, {...template, key:'mac-only', pid:652,
+        setQueueWaiters(queueFixture.waiters.toSpliced(2, 0, {...template, key:'mac-only', pid:652,
           name:'Speculative Mac copy', since:fixtureTime - 75, machine:'mac', targets:['mac'], reason:'waiting for mac', why:'target',
           order_note:'Newest eligible copy starts first',
           move:{row_id:'mac-only', movable:false}}));
@@ -2078,7 +2666,7 @@ try {
         await call('Input.dispatchMouseEvent',{type:'mousePressed', ...macStart, button:'left', buttons:1, clickCount:1});
         await call('Input.dispatchMouseEvent',{type:'mouseMoved', ...macTarget, button:'left', buttons:1});
         await call('Input.dispatchMouseEvent',{type:'mouseReleased', ...macTarget, button:'left', buttons:0, clickCount:1});
-        await waitForLine('typesafe · test affected moved from 2 to 1');
+        await waitForLine('typesafe · test affected moved from 5 to 1');
         assert.deepEqual(await evaluate(`['typesafe', 'natemerge', 'new-unit', 'mac-only'].map(key =>
           document.querySelector('tr[data-tip="wait:' + key + '"] .place').textContent)`), ['1', '2', '3', '4']);
         assert.deepEqual(await evaluate(`[...document.querySelectorAll('tr[data-tip="wait:mac-only"] td.machine .machine')]
@@ -2099,10 +2687,12 @@ try {
           return true;
         })()`);
         await waitForLine('typesafe · test affected moved from 1 to 3');
+        await sent();
         assert.deepEqual(confirmedQueueLine.members.slice(0, 3).map(member => member.row_id),
           ['unnamed-wait', 'natemerge', 'typesafe']);
         await evaluate("document.querySelector('#queue-action').click(); true");
         await waitForLine('typesafe · test affected moved from 3 to 1');
+        await sent();
         assert.deepEqual(confirmedQueueLine.members.slice(0, 3).map(member => member.row_id),
           ['typesafe', 'unnamed-wait', 'natemerge']);
         assert.deepEqual((await snapshot()).handles.slice(0, 2), ['typesafe', 'natemerge']);
@@ -2138,22 +2728,23 @@ try {
         const mouse = (type, position) => call('Input.dispatchMouseEvent', {
           type, ...position, button:'left', buttons:type === 'mouseReleased' ? 0 : 1, clickCount:1,
         });
-        const start = async (held, align = 'center', id = moving) => {
+        const start = async (held, align = 'center', id = moving, place = '26') => {
           unnamedPlace = -1;
           queuePost = null;
           queuePostCount = 0;
           queueFixture = {...structuredClone(readings.spacing), move_revision:'fixture-long',
             held_places:[{kind:'held', key:'drag-held', unit:'held',
-              position:held, kept_until:'12:00 UTC', targets:['natedev']}],
-            waiters:Array.from({length:27}, (_, index) => {
+              position:held, verify:'', step:'', kept_until:'12:00 UTC', targets:['natedev']}],
+            waiters:Array.from({length:queueConflictProof ? 25 : 27}, (_, index) => {
               const unit = `drag-${index + 1}`;
+              const machine = queueConflictProof && index === 9 ? 'mac' : 'natedev';
               return {...template, key:unit, unit, detail:unit, name:'test affected', title:{unit, step:'test affected'},
-                machine:'natedev', move:{row_id:unit, kept_before:Number(index + 1 >= held)}};
+                machine, move:{row_id:unit, movable:machine === 'natedev', kept_before:Number(index + 1 >= held)}};
             })};
           servedReading = queueFixture;
           await navigate('memory_live.html');
           await waitForMoveHandle(evaluate, id);
-          assert.equal(await movingPlace(id), '26');
+          assert.equal(await movingPlace(id), place);
           await evaluate(`document.querySelector('.queue-grip[data-move-id="${id}"]')
             .scrollIntoView({block:'${align}'}); true`);
           await mouse('mousePressed', await grip(id));
@@ -2164,16 +2755,40 @@ try {
         const movingPlace = id => evaluate(`document.querySelector(${JSON.stringify(placeCell(id))}).textContent`);
         const release = async position => {
           await mouse('mouseReleased', position);
-          const message = await evaluate(`new Promise(resolve => {
-            const status = document.querySelector('#queue-status');
-            if (!queueSending) return resolve(status.textContent);
-            const observer = new MutationObserver(() => {
-              if (!queueSending) { observer.disconnect(); resolve(status.textContent); }
-            });
-            observer.observe(status, {childList:true});
-          })`);
+          const message = await evaluate(`queueSends.then(() => document.querySelector('#queue-status').textContent)`);
           return {destination:queuePost?.destination ?? null, message};
         };
+
+        if (queueConflictProof) {
+          const id = 'drag-11';
+          await start(5, 'center', id, '12');
+          const target = await point(placeCell('drag-7'));
+          await mouse('mouseMoved', target);
+          assert.equal(await movingPlace(id), '8');
+          // The moved row leaves the queue during the drag; only that refuses a move (List 944).
+          await evaluate('window.render = window.renderReading; true');
+          queueFixture.move_revision += 'left';
+          queueFixture.read_at += 1;
+          setQueueWaiters(queueFixture.waiters.filter(row => row.key !== id));
+          assert.deepEqual(await release(target), {
+            destination:{kind:'QueueDrop', neighbor:'drag-7', side:'before'},
+            message:'That step left the queue.',
+          });
+          assert.ok(await evaluate(`(() => {
+            const {top, bottom, height} = document.querySelector('#queue-feedback').getBoundingClientRect();
+            return height > 0 && top >= 0 && bottom <= innerHeight;
+          })()`), 'The refusal reason must be visible at the drop position.');
+          assert.ok(await evaluate(`new Promise(resolve => {
+            const started = performance.now();
+            const check = () => {
+              if (!document.querySelector(${JSON.stringify(placeCell(id))})) resolve(true);
+              else if (performance.now() - started > 5000) resolve(false);
+              else setTimeout(check, 50);
+            };
+            check();
+          })`), 'The row that left must leave the page after the refusal.');
+          return;
+        }
 
         const edgeRow = 'drag-26';
         await start(27, 'end', edgeRow);
@@ -2222,7 +2837,8 @@ try {
         await start(1);
         await showQueueTop();
         await mouse('mouseMoved', await grip('drag-1'));
-        assert.equal(await movingPlace(), '2');
+        // A head drop goes ahead of the kept place (List 835 service order).
+        assert.equal(await movingPlace(), '1');
         const heldDrop = await release(await point('tr.held .place'));
 
         await start(1);
@@ -2262,6 +2878,187 @@ try {
         await resize(restoreSize);
       }
 
+      async function checkRunningTip(navigate, evaluate, call, desktopWidth) {
+        // nate, 12-01 (List 1086), bob 22:20: the tooltip is as wide as its longest line plus its padding.
+        // The values share one column, so the longest line is the larger of the title with its status
+        // and the widest label plus the widest value. The charts and captions are not lines.
+        const longestTipLine = `((card, labels) => {
+          // A cell is measured at its max-content width with its padding, so a value that wraps at the width limit
+          // counts at its full length. A Range with white-space: nowrap is not enough: Chrome still breaks a folder at its <wbr>.
+          const size = cell => { const width = cell.style.width; cell.style.width = 'max-content';
+            const full = cell.getBoundingClientRect().width; cell.style.width = width; return full; };
+          const pad = cell => parseFloat(getComputedStyle(cell).paddingLeft) + parseFloat(getComputedStyle(cell).paddingRight);
+          const [title, ...fields] = labels.filter(label => label.nextElementSibling?.tagName === 'DD');
+          const titleLine = size(title) + size(title.nextElementSibling);
+          const fieldLine = Math.max(...fields.map(size)) + Math.max(...fields.map(label => size(label.nextElementSibling)));
+          return Math.max(titleLine, fieldLine) + pad(card);
+        })`;
+        const source = base.walk.find(row => row.queued && !row.ci);
+        assert.ok(source);
+        const key = 'row:running-tip';
+        const programMemory = JSON.parse(await readFile(join(folder, 'program_memory.json'), 'utf8'));
+        const run = {...source, key:'running-tip', name:'research nextest hana', unit:'research', showrunner:'hana',
+          title:{unit:'research',step:'nextest hana'}, caller:'research', runner:'', detail:'',
+          about:'Runs the selected tests', machine:'natedev', started_at:fixtureTime-600, used:2.1, reserved:9.6,
+          counted:11.7, targets:['natedev'],
+          verify:{verb:'test',step:'nextest',total:1,position:1,
+            call:'verify test hana --filter screen_population --manifest-path crates/render_pipeline/Cargo.toml'},
+          progress:{kind:'RowProgress',phase:'building',done:830,total:843,percent:98.5,unit:'units'},
+          run_folder:{kind:'RecordedRunFolder',home:'/home/fixture',
+            path:'/home/fixture/worktrees/hana/research/screen-population-rendering-diagnostics'},
+          program_memory:programMemory, cpu:{seconds:1412.4}};
+        servedReading = {...base, walk:[run], waiters:[], held_places:[]};
+        try {
+          for (const width of [1440, 390]) {
+            const capture = runningTipProof && width === 1440;
+            await call('Emulation.setDeviceMetricsOverride',{width,height:capture ? 1600 : 1400,deviceScaleFactor:1,mobile:false});
+            await navigate('memory_live.html');
+            const layout = await evaluate(`(() => {
+              const bounds = element => element.getBoundingClientRect();
+              const row = document.querySelector('tr[data-tip="${key}"]');
+              const chartRow = document.querySelector('.wrow[data-tip="${key}"]');
+              document.querySelector('.legend-box').open = false;
+              fitLabels();
+              // Room below the page lets the row scroll to 120 px, so the tooltip opens below it.
+              document.body.style.paddingBottom = '100vh';
+              scrollBy(0, bounds(row).top - 120);
+              const rowBox = bounds(row), chartBox = bounds(chartRow);
+              showTip('${key}', chartBox.left + 200, rowBox.bottom + 8);
+              const tooltip = document.querySelector('#tip'), tipBox = bounds(tooltip);
+              const card = tooltip.firstElementChild;
+              const labels = [...card.querySelectorAll(':scope > dt')];
+              const titleRange = document.createRange();
+              const wrapped = [...labels, card.querySelector(':scope > dd.title')].filter(cell => {
+                titleRange.selectNodeContents(cell);
+                return titleRange.getBoundingClientRect().height > parseFloat(getComputedStyle(cell).lineHeight);
+              }).map(cell => cell.textContent);
+              const split = labels.flatMap(label => {
+                const walker = document.createTreeWalker(label, NodeFilter.SHOW_TEXT);
+                const range = document.createRange();
+                for (let node; (node = walker.nextNode());) {
+                  for (const word of node.data.matchAll(/\\S+/g)) {
+                    range.setStart(node, word.index);
+                    range.setEnd(node, word.index + word[0].length);
+                    if (range.getClientRects().length > 1) return [word[0]];
+                  }
+                }
+                return [];
+              });
+              const fitsValue = selector => {
+                const cell = card.querySelector(selector);
+                return cell.scrollWidth <= cell.clientWidth + 1 && bounds(cell).right <= tipBox.right + 1;
+              };
+              const left = Math.floor(Math.min(tipBox.left, rowBox.left, chartBox.left));
+              const top = Math.floor(Math.min(tipBox.top, rowBox.top, chartBox.top));
+              return {width:${width}, tooltip:[tipBox.width,tipBox.height], longest:${longestTipLine}(card, labels),
+                // Each line as [label, label width, value width], and each other cell as [class, width], for a failure message.
+                lineWidths:labels.map(label => [label.textContent.slice(0, 24), Math.round(bounds(label).width),
+                  Math.round(label.nextElementSibling ? bounds(label.nextElementSibling).width : 0)]),
+                otherWidths:[...card.children].filter(cell => !['DT','DD'].includes(cell.tagName) || cell.matches('.caption, .long, .program-memory'))
+                  .map(cell => [cell.className || cell.tagName, Math.round(bounds(cell).width), cell.scrollWidth]),
+                labelWidth:bounds(labels[0]).width, split, wrapped,
+                tracks:getComputedStyle(card).gridTemplateColumns,
+                belowRow:tipBox.top >= Math.max(rowBox.bottom,chartBox.bottom),
+                fits:tipBox.left >= 0 && tipBox.right <= document.documentElement.clientWidth &&
+                  tipBox.width <= parseFloat(getComputedStyle(card).maxWidth) + 1 &&
+                  fitsValue('dd.folder'),
+                charts:card.querySelectorAll('.program-memory svg').length,
+                fields:labels.map(label => [label.textContent, label.nextElementSibling?.textContent ?? '']),
+                // nate, 12-01 (List 1086): the tooltip is as wide as its longest text line; the charts add no width.
+                textWidth:(() => {
+                  const charts = [...card.querySelectorAll(':scope > dd.program-memory')];
+                  const full = bounds(card).width;
+                  charts.forEach(chart => { chart.style.display = 'none'; });
+                  const text = bounds(card).width;
+                  charts.forEach(chart => { chart.style.display = ''; });
+                  return [full, text];
+                })(),
+                cpu:labels.find(label => label.textContent === 'CPU used')?.nextElementSibling?.textContent,
+                chartEdges:(() => {
+                  const right = bounds(card).right - parseFloat(getComputedStyle(card).paddingRight);
+                  return [...card.querySelectorAll(':scope > dd.program-memory, .program-phase svg')]
+                    .filter(part => Math.abs(bounds(part).right - right) > 1).map(part => part.className.baseVal ?? part.className);
+                })(),
+                chartScale:[...card.querySelectorAll('.program-phase svg')]
+                  .map(svg => Number((bounds(svg).width / svg.viewBox.baseVal.width).toFixed(3))),
+                clip:{x:left+scrollX,y:top+scrollY,
+                  width:Math.ceil(Math.max(tipBox.right,rowBox.right,chartBox.right))-left,
+                  height:Math.ceil(Math.max(tipBox.bottom,rowBox.bottom,chartBox.bottom))-top,scale:1}};
+            })()`);
+            if (runningTipProof) console.log(JSON.stringify(layout));
+            assert.equal(layout.cpu, '1,412 s', 'The running tooltip must show the exact CPU seconds of the run.');
+            assert.deepEqual([layout.split,layout.fits,layout.charts,layout.chartEdges], [[],true,2,[]],
+              'The running tooltip must keep words and values inside its columns. ' + JSON.stringify(layout));
+            // nate, 12-01 (List 1086): the row memory bar shows Uses, Build reserved and In queue cap, and the Step cell shows the call.
+            const shownLabels = layout.fields.map(([label]) => label);
+            for (const gone of ['Uses','+ Build reserved','= In queue cap','Call','Program memory','Done'])
+              assert.ok(!shownLabels.includes(gone), `The running tooltip still shows ${gone}. ` + JSON.stringify(layout.fields));
+            assert.deepEqual(layout.fields.find(([label]) => label === 'Building'), ['Building','830 of 843 units · 98.5%']);
+            assert.ok(Math.abs(layout.textWidth[0] - layout.textWidth[1]) <= 1,
+              'The charts must not make the running tooltip wider than its text. ' + JSON.stringify(layout.textWidth));
+            if (width === 1440) {
+              assert.deepEqual(layout.wrapped, [], 'The desktop tooltip must use one line for each label and the title.');
+              assert.ok(layout.textWidth[0] <= 576.5, 'The desktop tooltip must be at most 36rem wide. ' + JSON.stringify(layout.textWidth));
+              assert.ok(Math.abs(layout.textWidth[0] - Math.min(576, layout.longest)) <= 1,
+                'The desktop tooltip must be as wide as its longest line. ' + JSON.stringify({card:layout.textWidth,
+                  tip:layout.tooltip[0], longest:layout.longest, tracks:layout.tracks, lines:layout.lineWidths, other:layout.otherWidths}));
+              assert.deepEqual(layout.chartScale, [1, 1], 'The desktop charts must draw at their own width, so text keeps its size.');
+            }
+            if (capture) {
+              assert.ok(layout.belowRow, 'The tooltip covers the running row in the screenshot.');
+              const shot = await call('Page.captureScreenshot',
+                {format:'png',captureBeyondViewport:true,clip:layout.clip});
+              await writeFile(comparison ? resolve(comparison) : join(folder,'after-dark.png'),Buffer.from(shot.data,'base64'));
+            }
+          }
+          const contents = [
+            ['long title', {unit:'screen-population-diagnostics', name:'screen-population-diagnostics nextest hana',
+              title:{unit:'screen-population-diagnostics',step:'nextest hana'}, caller:'screen-population-diagnostics',
+              run_folder:{...run.run_folder, path:'/home/fixture/worktrees/hana/spd'}}],
+            // The content of the approved picture (image cc96b29d35f6, 15:17 EST Dec 1).
+            ['approved picture', {unit:'trunk', name:'trunk nextest hana', title:{unit:'trunk',step:'nextest hana'}, caller:'trunk',
+              started_at:fixtureTime-60, progress:{...run.progress, done:842, total:843, percent:99.9},
+              run_folder:{...run.run_folder, path:'/home/fixture/worktrees/hana/trunk/p212'}}]];
+          await call('Emulation.setDeviceMetricsOverride',{width:1440,height:1400,deviceScaleFactor:1,mobile:false});
+          for (const [content, change] of contents) {
+            servedReading = {...base, walk:[{...run, ...change}], waiters:[], held_places:[]};
+            await navigate('memory_live.html');
+            const line = await evaluate(`(() => {
+              const row = document.querySelector('.wrow[data-tip="${key}"]').getBoundingClientRect();
+              showTip('${key}', row.left + 200, row.bottom + 8);
+              const card = document.querySelector('#tip').firstElementChild;
+              const labels = [...card.querySelectorAll(':scope > dt')];
+              const oneLine = cell => { const range = document.createRange(); range.selectNodeContents(cell);
+                return range.getClientRects().length <= 1 || range.getBoundingClientRect().height <= parseFloat(getComputedStyle(cell).lineHeight); };
+              return {content:'${content}', width:card.getBoundingClientRect().width, longest:${longestTipLine}(card, labels),
+                title:labels[0].textContent, wrapped:[...labels, card.querySelector(':scope > dd.title')].filter(cell => !oneLine(cell))
+                  .map(cell => cell.textContent)};
+            })()`);
+            if (runningTipProof) console.log(JSON.stringify(line));
+            assert.deepEqual(line.wrapped, [], 'The title and each label must stay on one line. ' + JSON.stringify(line));
+            assert.ok(Math.abs(line.width - line.longest) <= 1,
+              'The running tooltip must be as wide as its longest line. ' + JSON.stringify(line));
+          }
+          servedReading = {...base, walk:[run], waiters:[], held_places:[]};
+          // The 1440 tooltip is about 643 px tall, so a 540 px window is shorter than the tooltip.
+          await call('Emulation.setDeviceMetricsOverride',{width:1440,height:540,deviceScaleFactor:1,mobile:false});
+          await navigate('memory_live.html');
+          const short = await evaluate(`(() => {
+            const row = document.querySelector('.wrow[data-tip="${key}"]').getBoundingClientRect();
+            showTip('${key}', row.left + 200, row.bottom + 8);
+            const tooltip = document.querySelector('#tip'), card = tooltip.firstElementChild;
+            return {cardClipped:card.scrollHeight > card.clientHeight + 1,
+              tipScrolls:tooltip.scrollHeight > tooltip.clientHeight + 1,
+              fits:tooltip.getBoundingClientRect().bottom <= document.documentElement.clientHeight};
+          })()`);
+          assert.deepEqual(short, {cardClipped:false, tipScrolls:true, fits:true},
+            'In a short window the running tooltip must scroll, never clip its charts. ' + JSON.stringify(short));
+        } finally {
+          servedReading = base;
+          await call('Emulation.setDeviceMetricsOverride',{width:desktopWidth,height:1200,deviceScaleFactor:1,mobile:false});
+        }
+      }
+
       async function checkHeadcounts(navigate, evaluate, call) {
         const headingReading = structuredClone(readings.queued_none);
         const toolsBytes = 6 * 1024 ** 3;
@@ -2277,7 +3074,9 @@ try {
           running:document.querySelector('[data-tip="walkhead"]').textContent,
           queued:document.querySelector('#walk .queue-title')?.textContent ?? '',
           tools:document.querySelector('#walk .wrow.tools .name')?.textContent ?? '',
-          free:document.querySelector('#walk .wrow.room .name')?.textContent
+          // List 1092: Free moved from its own row to the Waiting title, where its amount reads "Free <amount>".
+          free:(document.querySelector('#walk .wrow.room .name')
+            ?? document.querySelector('#walk .queue-head .free-amount'))?.textContent.split(' ')[0]
         })`;
         const captureHeadings = async name => {
           await evaluate("document.querySelector('[data-tip=walkhead]').scrollIntoView({block:'center'})");
@@ -2350,7 +3149,7 @@ try {
         assert.match(shown.text, /In Pacific time, a day starts at 4:00 PM/);
         assert.match(shown.text, /No AWS read since Nov 19: AWS refuses the key/);
         assert.deepEqual(shown.counts, Array.from({length:3}, () => ['0','~$0.94']));
-        assert.match(shown.text, /Hana machine with no run[^\n]*\s+2 h 22 min 52 s/);
+        assert.match(shown.text, /Hana machine with no run[^\n]*\s+2h 22m 52s/);
         const shot = await call('Page.captureScreenshot', {format:'png',captureBeyondViewport:true,clip:shown.clip});
         const name = 'awscosts-main-dark.png';
         await writeFile(join(folder,name), Buffer.from(shot.data,'base64'));
@@ -2544,20 +3343,20 @@ try {
             totalTime,regions,machines,units,idleTimes,rawRows,week,month,year,billed,savedDay,savedMonthDay};
         })()`);
         assert.equal(result.sameContent,true);
-        assert.deepEqual(result.dayLimit, [['Daily limit',''],['Limit','$35.00'],['New work stops at','$32.00'],
+        assert.deepEqual(result.dayLimit, [['Daily limit',''],['Limit','$35.00'],
           ['Starts again','Thu Nov 19, 7:00 PM EST']]);
-        assert.deepEqual(result.monthLimit, [['Monthly limit',''],['Limit','$400.00'],['New work stops at','$397.00'],
+        assert.deepEqual(result.monthLimit, [['Monthly limit',''],['Limit','$400.00'],
           ['Starts again','Mon Nov 30, 7:00 PM EST']]);
         assert.deepEqual(result.dayTip, [['Thu Nov 19 (UTC)',''],['Starts','Wed Nov 18, 7:00 PM EST'],
           ['Ends','Thu Nov 19, 7:00 PM EST']]);
         assert.deepEqual([result.count,result.missing,result.runCount,result.rawRows], [18,'no record',84,196]);
         assert.deepEqual(result.zero, ['$0.00','Billed, not final']);
-        assert.deepEqual(result.runFields, ['integrate','report','us-east-1','us-east-1a','c7i.8xlarge','Spot','9 min 34 s','~$0.02']);
-        assert.equal(result.hanaTime, '21 s');
+        assert.deepEqual(result.runFields, ['integrate','report','us-east-1','us-east-1a','c7i.8xlarge','Spot','9m 34s','~$0.02']);
+        assert.equal(result.hanaTime, '21s');
         assert.equal(result.hanaPerRun, '—');
-        assert.equal(result.totalTime, '29 h 39 min 45 s');
-        assert.deepEqual(result.hanaDetails, ['0 s','1 s','2 s','3 s','4 s','5 s','6 s','2 h 22 min 55 s']);
-        assert.deepEqual(result.idleTimes, Array(3).fill('2 h 22 min 55 s'));
+        assert.equal(result.totalTime, '29h 39m 45s');
+        assert.deepEqual(result.hanaDetails, ['0s','1s','2s','3s','4s','5s','6s','2h 22m 55s']);
+        assert.deepEqual(result.idleTimes, Array(3).fill('2h 22m 55s'));
         assert.deepEqual(result.regions, ['us-east-1','us-west-2']);
         assert.deepEqual(result.machines, ['c7i.8xlarge','m7a.8xlarge']);
         assert.deepEqual(result.units, ['report','Unit not recorded']);
@@ -2785,7 +3584,7 @@ try {
               short:ago(latest.read_at-15,latest.read_at),
               waiting:[...document.querySelectorAll('tr[data-tip^="wait:"] .duration')].map(cell=>cell.textContent)
             })`);
-            assert.equal(timeCells.short,'<1 min');
+            assert.equal(timeCells.short,'15s');
             assert.ok(timeCells.waiting.length>0);
             assert.ok(timeCells.waiting.every(text=>!text.startsWith('waits ')));
             const proof = await evaluate(`(() => {
@@ -2827,26 +3626,23 @@ try {
               const owner = row.querySelector('.owner');
               const card = document.querySelector('#walk').closest('.card');
               const metrics = {
-                headings:[...table.querySelectorAll('thead th:not(.row-action)')].map(e=>e.textContent),
+                headings:[...table.querySelectorAll('thead th:not(.row-action, .kill)')].map(${headerName}),
                 slotCells:table.querySelectorAll('.slot').length,
                 answer:text('#answer'),
-                queueHeaders:[...table.querySelectorAll('tbody tr.queue-head th:not(.row-action)')].map(e=>e.textContent),
+                queueHeaders:[...table.querySelectorAll('tbody tr.queue-head th:not(.row-action, .kill)')].map(${headerName}),
                 queueHeaderHeight:table.querySelector('tr.queue-head')?.getBoundingClientRect().height,
                 queueSpacerHeight:document.querySelector('.walk-chart .queue-head')?.getBoundingClientRect().height,
                 stages:[...table.querySelectorAll('tbody tr[data-tip^="row:"] .place')].map(e=>e.textContent),
                 layout:document.querySelector('#walk').classList.contains('beside')?'beside':'stacked',
                 rowOffsets:[...table.querySelectorAll('tbody tr[data-tip]')].map(metadata=>{
-                  const chart=document.querySelector('.wrow[data-tip="'+metadata.dataset.tip+'"]') ||
-                    document.querySelector('.wrow.room');
+                  const chart=document.querySelector('.wrow[data-tip="'+metadata.dataset.tip+'"]');
                   return {chart:rect(chart).top-rect(document.querySelector('.walk-chart-head')).bottom,
                     table:rect(metadata).top-rect(table.querySelector('thead tr')).bottom};
                 }),
-                roomRow:(() => {
-                  const room=table.querySelector('tr.room');
-                  return room.getClientRects().length?room.textContent:null;
-                })(),
+                roomRow:!!(table.querySelector('tr.room') || document.querySelector('.wrow.room')),
+                freeTitle:document.querySelector('.walk-chart .queue-head .free-amount')?.textContent ?? null,
                 machine:table.querySelector('td.machine')?.textContent,
-                capText:text('#cap-value'), legendCap:text('#v-cap'), room:text('#v-room'),
+                capValue:!!document.querySelector('#cap-value'), capBrace:text('#bv-cap'), legendCap:text('#v-cap'), room:text('#v-room'),
                 roomBar:rect(document.querySelector('#s-room')), roomColor:color('--room'),
                 rowLeft:rect(row.querySelector('.row-label')).left,
                 headingLeft:rect(card.querySelector('.section-head')).left,
@@ -2885,10 +3681,12 @@ try {
             for(const offsets of proof.rowOffsets)
               assert.ok(Math.abs(offsets.chart-offsets.table)<=1,'The chart and table rows differ. '+JSON.stringify({theme,width,offsets,all:proof.rowOffsets}));
             await assertRowCenters(evaluate);
-            assert.equal(proof.roomRow,'','The table room row is empty beside the chart.');
+            // nate, L1092: the free room shows in the Waiting title row, so no room row is left.
+            assert.equal(proof.roomRow,false,'A room row is still shown.');
+            assert.match(proof.freeTitle ?? '',/^Free .*GiB$/);
             assert.equal(proof.machine, 'fixture');
             assert.match(proof.room, /GiB/);
-            for (const age of ['45 min','19 h','2 d']) assert.ok(proof.leftover.includes(age), age);
+            for (const age of ['45m','19h','2d']) assert.ok(proof.leftover.includes(age), age);
             assert.match(proof.leftover,/pid 46/);
             assert.ok(!/pid (70|80)\b/.test(proof.leftover), 'The leftover list includes a live build or compiler service.');
             assert.ok(!proof.history.includes('Build history'));
@@ -2911,7 +3709,9 @@ try {
             assert.match(proof.swapText.at(-1), /All swap used7\.8 GiB/);
             assert.equal(proof.swapBytes.slice(0,-1).reduce((sum,bytes)=>sum+bytes,0),proof.swapBytes.at(-1));
             assert.equal(proof.swapBytes.at(-1),base.swap.used_bytes);
-            assert.equal(proof.capText,'Queue cap '+proof.legendCap);
+            // The user, 11-30 (List 891): the Memory table shows the cap once, on the cap brace under the bar.
+            assert.equal(proof.capValue,false,'The Memory head still shows the cap.');
+            assert.equal(proof.capBrace+' GiB',proof.legendCap);
             assert.ok(!proof.legacySwapBar, 'The page repeats the swap bar.');
             assert.equal(proof.swapBars, 3);
             for (const ratio of proof.reservedRatios) assert.ok(ratio >= 3, 'The reservation contrast is below 3:1.');
@@ -2946,10 +3746,10 @@ try {
               const opened=await evaluate(`(() => {
                 const dialog=document.querySelector('#${action}-dialog');
                 return {modal:dialog.matches(':modal'),right:dialog.getBoundingClientRect().right,
-                  capturePlace:pageCapturePlace()};
+                  captureWindows:pageCaptureWindows().map(window=>window.id)};
               })()`);
               assert.ok(opened.modal, action+' does not open its dialog.');
-              assert.equal(opened.capturePlace, '/memory_live.html#console-window=' + action + '-dialog');
+              assert.deepEqual(opened.captureWindows, [action + '-dialog']);
               assert.ok(opened.right<=width, action+' leaves the window at '+width+' px.');
               if (action==='builds-swap') {
                 // Closed, the page does not place the limit labels; the ResizeObserver places them when the dialog opens.
@@ -3038,12 +3838,14 @@ try {
                 }),
                 pool:[...document.querySelectorAll('#walk-tokens dt')].map(label=>[label.textContent,label.nextElementSibling.textContent]),
                 poolAlignment:[...document.querySelectorAll('#walk-tokens dd')].map(value=>getComputedStyle(value).textAlign),
-                lastColumns:rows.map(row=>[...row.children].slice(-3).map(cell=>cell.className)),
+                lastColumns:rows.map(row=>[...row.children].slice(-4).map(cell=>cell.className)),
                 clip:box ? {x:Math.floor(box.left)-4,y:Math.floor(box.top+scrollY)-4,
                   width:Math.ceil(box.width)+8,height:Math.ceil(bottom-box.top)+8,scale:1} : undefined};
             })()`);
             assert.deepEqual(tokenColumn.tokens,['6','—']);
-            assert.deepEqual(tokenColumn.lastColumns, [['tokens','moved','row-action'],['tokens','moved','row-action']]);
+            // List 919: no Moved cell sits between Tokens and the row action.
+            assert.deepEqual(tokenColumn.lastColumns,
+              [['cpu','tokens','row-action','kill'],['cpu','tokens','row-action','kill']]);
             assert.deepEqual(tokenColumn.pool,[['Total','31'],['Available','4']]);
             assert.deepEqual(tokenColumn.poolAlignment,['right','right']);
             if(comparisonImages&&theme==='dark'&&width===1400) {
@@ -3137,7 +3939,7 @@ try {
               ['cloud_empty','testing','',readings.cloud_empty]]) {
               await show(reading);
               const detailProof=await evaluate(`(() => {
-                const row=[...document.querySelectorAll('.walk-table tbody tr')].find(row=>row.textContent.includes('700001'));
+                const row=[...document.querySelectorAll('.walk-table tbody tr')].find(row=>row.querySelector('td.kill')?.dataset.pid==='700001');
                 const chart=document.querySelector('.wrow[data-tip="'+row.dataset.tip+'"]');
                 const amounts=chart.querySelector('.amounts');
                 const fields=Object.fromEntries(tooltipRows(row.dataset.tip,latest).map(({label,value})=>[label,value]));
@@ -3154,10 +3956,10 @@ try {
                   chartHeight:chart.getBoundingClientRect().height,rowHeight:row.getBoundingClientRect().height};
               })()`);
               assert.equal(detailProof.stage,stage,'The AWS Stage differs.');
-              assert.equal(detailProof.text,'1 failed module · no update for 2 min','The AWS detail text differs.');
+              assert.equal(detailProof.text,'1 failed module · no update for 2m','The AWS detail text differs.');
               assert.equal(detailProof.fields.Where,location || undefined,'The AWS tooltip location differs.');
               const stageLabel=stage[0].toUpperCase()+stage.slice(1);
-              assert.equal(detailProof.fields[stageLabel],'7 of 12 modules','The AWS tooltip module count differs.');
+              assert.equal(detailProof.fields[stageLabel],'7 of 12 modules · 58.3%','The AWS tooltip module count differs.');
               assert.equal(detailProof.font,detailProof.ownerFont,'The AWS detail font differs from the owner font.');
               assert.equal(parseFloat(detailProof.font),parseFloat(detailProof.rootFont)*0.75);
               assert.ok(Math.abs(detailProof.chartHeight-detailProof.rowHeight)<1,'The AWS row heights differ.');
@@ -3178,9 +3980,10 @@ try {
               }
             }
 
+            // nate, 12-01 (List 1086): the tooltip stage line ends with the share done.
             for(const [name,lateAge,modules,failed] of [
-              ['cloud','2 min','7 of 12 modules','1 failed module'],
-              ['cloud_zero','2 d','123456 of 999999 modules','123456 failed modules']]) {
+              ['cloud','2m','7 of 12 modules · 58.3%','1 failed module'],
+              ['cloud_zero','2d 7h','123456 of 999999 modules · 12.3%','123456 failed modules']]) {
             await show(readings[name]);
             const cloudRow=readings[name].walk.find(row=>row.kind==='cloud');
             assert.equal(cloudRow.late_age,lateAge);
@@ -3188,14 +3991,14 @@ try {
             const cloudProof=await evaluate(`(() => {
               const table=document.querySelector('.walk-table');
               const rows=[...table.querySelectorAll('tbody tr')];
-              const running=rows.find(row=>row.textContent.includes('700001'));
-              const waiting=rows.find(row=>row.textContent.includes('700002'));
+              const running=rows.find(row=>row.querySelector('td.kill')?.dataset.pid==='700001');
+              const waiting=rows.find(row=>row.querySelector('td.kill')?.dataset.pid==='700002');
               const details=row=>row?document.querySelector('.wrow[data-tip="'+row.dataset.tip+'"]'):null;
               const runningDetails=details(running),waitingDetails=details(waiting);
               const cloudText=(running?.textContent || '')+' '+(runningDetails?.textContent || '');
               const stale=[...(runningDetails?.querySelectorAll('*') || [])].find(element=>
                 element.childElementCount===0 && element.textContent.includes('no update for'));
-              return {headings:[...table.querySelectorAll('thead th:not(.row-action)')].map(e=>e.textContent),
+              return {headings:[...table.querySelectorAll('thead th:not(.row-action, .kill)')].map(${headerName}),
                 running:cloudText,waiting:(waiting?.textContent || '')+' '+(waitingDetails?.textContent || ''),
                 stage:running?.querySelector('.place')?.textContent,
                 moduleCount:tooltipRows(running.dataset.tip,latest).find(row=>row.label==='Testing')?.value,
@@ -3248,7 +4051,7 @@ try {
             // The user, 11-15: a queued row shows the machines that can take it in the Machine column.
             assert.ok(cloudProof.localWaiting && cloudProof.localWaiting.targets,'The fixture has no local waiting row with targets.');
             assert.equal(cloudProof.localWaiting.shown,cloudProof.localWaiting.targets);
-            assert.equal(cloudProof.waitingVcpus,'');
+            assert.equal(cloudProof.waitingVcpus,undefined);
             assert.match(cloudProof.waiting,/waits for a cloud slot: 1 of 1 in use/);
             assert.match(cloudProof.slots,/Runs on  AWS.*Because  natedev when AWS cannot start/s);
             assert.ok(!cloudProof.cloudCard,'The page retains a separate Cloud card.');
@@ -3329,7 +4132,8 @@ try {
             const capLine=await evaluate(`(() => {
               const line=document.querySelector('#walk .walk-bud');
               const track=document.querySelector('#walk .wrow[data-run] .track').getBoundingClientRect();
-              const room=document.querySelector('#walk .wrow.room .roomb')?.getBoundingClientRect();
+              // List 1092: the room bar is in the Waiting title row.
+              const room=document.querySelector('#walk .walk-chart .queue-head .roomb')?.getBoundingClientRect();
               const memoryTools=document.querySelector('#s-tools').getBoundingClientRect();
               const memoryBar=document.querySelector('#barwrap .bar').getBoundingClientRect();
               const memoryCap=document.querySelector('#b-cap').getBoundingClientRect();
@@ -3446,27 +4250,41 @@ try {
             assert.equal(overBar.tip['Not covered'],'4.0 GiB');
             assert.equal(await evaluate(`document.getElementById('s-ci') === null`),true);
             proof.overBar=overBar;
-            const overHeader=await evaluate(`(() => ({sum:document.querySelector('#walk-sum').textContent,
-              sumColor:getComputedStyle(document.querySelector('#walk-sum')).color,hover:tipText('walksum',latest)[1],rows:tooltipRows('walksum',latest),
-              cap:getComputedStyle(document.querySelector('#walk .walk-bud .cap-part')||document.querySelector('#walk .walk-bud')).borderLeftColor}))()`);
+            // The user, 11-30 (List 891): taken past the cap runs over the dashed cap line, with a callout for the part over the cap.
+            const overHeader=await evaluate(`(() => {
+              const box=id=>document.getElementById(id).getBoundingClientRect();
+              return {taken:document.querySelector('#tv-taken').textContent,over:document.querySelector('#tv-over').textContent,
+                overShown:!document.querySelector('#taken-over').hidden,cap:document.querySelector('#bv-cap').textContent,
+                overColor:getComputedStyle(document.querySelector('#taken-over')).borderTopColor,
+                capColor:getComputedStyle(document.querySelector('#b-cap')).borderLeftColor,
+                takenRight:box('taken').right,overLeft:box('taken-over').left,capLine:box('cap-line').left+1,capRight:box('b-cap').right,
+                hover:tipText('taken',latest)[1],rows:tooltipRows('taken',latest)};
+            })()`);
             // Taken counts the full reserve, so it reads 4 GiB more than the cap.
-            assert.match(overHeader.sum,/ · 4\.0 GiB over cap$/);
-            assert.equal(overHeader.sumColor,overHeader.cap,'The over-cap total is not in the cap color.');
+            assert.equal(overHeader.overShown,true,'The over-cap callout is hidden.');
+            assert.equal(overHeader.over,'4.0');
+            assert.equal(overHeader.overColor,overHeader.capColor,'The over-cap part is not in the cap color.');
+            assert.ok(Math.abs(overHeader.overLeft-overHeader.capLine)<=2,'The over-cap part does not start at the cap line. '+JSON.stringify(overHeader));
+            assert.ok(Math.abs(overHeader.capRight-overHeader.capLine)<=2,'The cap line is not at the cap brace end. '+JSON.stringify(overHeader));
+            assert.ok(overHeader.takenRight>overHeader.capLine+10,'The taken bar does not pass the cap line. '+JSON.stringify(overHeader));
             const fields=Object.fromEntries(overHeader.rows.map(row=>[row.label,row.value]));
-            assert.equal(overHeader.sum,`${fields.Taken.split(' ')[0]} of ${fields['Queue cap']} taken · 4.0 GiB over cap`);
+            assert.equal(overHeader.taken,fields.Taken.split(' ')[0]);
+            assert.equal(overHeader.cap,fields['Queue cap'].split(' ')[0]);
             assert.equal(fields['Over cap'],'4.0 GiB');
             assert.equal(fields['+ Full reserve'],overBar.tip['Target']);
             assert.ok(!('+ Build reserved' in fields),overHeader.hover);
             // Taken includes the full reserve. The difference from the cap is the uncovered reserve.
-            const number=(text,pattern)=>Number.parseFloat(text.match(pattern)[1]);
-            const header={taken:number(overHeader.sum,/^([0-9.]+) of/),cap:number(overHeader.sum,/of ([0-9.]+) GiB/),over:number(overHeader.sum,/· ([0-9.]+) GiB over cap/)};
+            const header={taken:Number.parseFloat(overHeader.taken),cap:Number.parseFloat(overHeader.cap),over:Number.parseFloat(overHeader.over)};
             const tip={builds:parseFloat(fields.Builds),reserved:parseFloat(fields['+ Full reserve']),
               taken:parseFloat(fields.Taken),over:parseFloat(fields['Over cap']),cap:parseFloat(fields['Queue cap'])};
             assert.ok(Math.abs(tip.builds+tip.reserved-tip.taken)<=0.15,'Builds + Build reserved is not Taken. '+JSON.stringify(tip));
             assert.ok(Math.abs(tip.taken-tip.cap-tip.over)<=0.15,'Taken - Queue cap is not the amount over the cap. '+JSON.stringify(tip));
-            assert.deepEqual([header.taken,header.cap,header.over],[tip.taken,tip.cap,tip.over],'The header and its tooltip differ.');
-            const plainHeader=await (async()=>{await show(base);return evaluate(`document.querySelector('#walk-sum').textContent`);})();
-            assert.ok(!plainHeader.includes('over cap'),'The header names an over-cap amount when nothing is over the cap.');
+            assert.deepEqual([header.taken,header.cap,header.over],[tip.taken,tip.cap,tip.over],'The taken bar and its tooltip differ.');
+            const plainHeader=await (async()=>{await show(base);return evaluate(`(() => ({overShown:!document.querySelector('#taken-over').hidden,
+              takenRight:document.getElementById('taken').getBoundingClientRect().right,
+              capLine:document.getElementById('cap-line').getBoundingClientRect().left+1}))()`);})();
+            assert.equal(plainHeader.overShown,false,'The taken bar shows an over-cap part when nothing is over the cap.');
+            assert.ok(plainHeader.takenRight<=plainHeader.capLine+2,'The taken bar passes the cap line under the cap. '+JSON.stringify(plainHeader));
             assert.equal(await evaluate(`document.querySelectorAll('.short-reserve').length`),0,'A reserve has a red outline when nothing is short.');
             proof.overHeader=overHeader;
             // The cap line shows with cloud rows on the page.
@@ -3499,7 +4317,8 @@ try {
                 card:card ? {x:Math.floor(card.left),y:Math.floor(card.top+scrollY),width:Math.ceil(card.width)+1,height:Math.ceil(card.height)+1} : undefined};
             })()`);
             assert.ok(barMark.present,'The memory bar has no queue cap brace.');
-            assert.match(barMark.label,new RegExp(capReading.cap.toFixed(1).replace('.','\\.')+'$'));
+            // The user, 11-30 (List 891): the cap brace label carries its unit, since the Memory head no longer shows the cap.
+            assert.match(barMark.label,new RegExp(capReading.cap.toFixed(1).replace('.','\\.')+' GiB$'));
             assert.ok(barMark.below,'The queue cap brace is not under the bar.');
             assert.ok(Math.abs(barMark.left-barMark.barLeft)<=1.5,'The queue cap does not start at 0. '+JSON.stringify(barMark));
             assert.ok(Math.abs(barMark.right-barMark.expected)<=1.5,'The queue cap brace is off the cap value. '+JSON.stringify(barMark));
@@ -3573,7 +4392,7 @@ try {
                 const table=document.querySelector('.walk-table tr[data-tip="'+key+'"]');
                 const chart=document.querySelector('.wrow[data-tip="'+key+'"]');
                 return {table:!!table,chart:!!chart,stage:table?.querySelector('.place').textContent,
-                  taken:document.querySelector('#walk-sum').textContent,ci:latest.ci_ram,
+                  taken:document.querySelector('#tv-taken').textContent,ci:latest.ci_ram,
                   builds:document.querySelector('#v-g-builds').textContent,
                   reserved:document.querySelector('#v-reserved').textContent,cap:document.querySelector('#v-cap').textContent};
               })()`);
@@ -3581,7 +4400,7 @@ try {
               assert.equal(ciProof.chart,false);
               assert.equal(ciProof.ci,0.125);
               const takenTenths=memoryTenths(ciProof.builds)+memoryTenths(ciProof.reserved);
-              assert.equal(ciProof.taken,(takenTenths/10).toFixed(1)+' of '+ciProof.cap.replace(' GiB','')+' GiB taken');
+              assert.equal(ciProof.taken,(takenTenths/10).toFixed(1));
             }
             await show(base);
 
@@ -3633,10 +4452,10 @@ try {
             assert.equal(failedMac.unknown,'—');
             await show(base);
 
-            // Waiting step names must leave Duration and Verify in place.
+            // Waiting step names must leave Duration and Step in place.
             const positions=()=>evaluate(`(() => {
               const row=document.querySelector('.walk-table tr[data-tip^="row:"]');
-              return ['.duration','.verify'].map(selector=>{
+              return ['.duration','.step'].map(selector=>{
                 const r=row.querySelector(selector).getBoundingClientRect(); return {left:r.left,width:r.width};
               });
             })()`);
@@ -3683,7 +4502,7 @@ try {
               const waitingLayout = () => evaluate(`(() => {
                 const table = document.querySelector('.walk-table');
                 const text = table.querySelector('tr.wait .step .cell-text');
-                const columns = ['.duration','.verify','.step'].map(selector => {
+                const columns = ['.duration','.step'].map(selector => {
                   const {left, width} = table.querySelector('thead ' + selector).getBoundingClientRect();
                   return {left, width};
                 });
@@ -3725,7 +4544,7 @@ try {
                   column.left === withIcons[index].left && column.width === withIcons[index].width);
                 const twoStay = columnsStay(twoIcons);
                 const threeStay = columnsStay(threeIcons);
-                assert.ok(twoStay && threeStay, 'A waiting row moves Duration or Verify. ' +
+                assert.ok(twoStay && threeStay, 'A waiting row moves Duration or Step. ' +
                   JSON.stringify({theme, emptyQueue, twoIcons, threeIcons, twoStay, threeStay}));
                 await setWidth(width);
               }
@@ -3824,21 +4643,19 @@ try {
                   covered:document.querySelector('#v-reserved').textContent};
               })()`);
               assert.ok(headProof.removed,'The removed Head line returns.');
-              assert.deepEqual(Object.keys(headProof.values),['Queue cap','Builds','Build reserved','Free']);
-              for(const [label,value] of Object.entries(headProof.values)) {
-                assert.ok(headProof.hover.includes(label+'  '+value),'The head tooltip omits the term: '+label);
-              }
+              // The user, 11-30 (List 880): the waiting tooltip shows no Queue cap terms; the legend shows them.
+              assert.deepEqual(Object.keys(headProof.values),[],'The head tooltip shows a queue cap term.');
+              for(const label of ['Queue cap','Builds','Build reserved','Free'])
+                assert.ok(!headProof.hover.includes(label+'  '),'The head tooltip shows the term: '+label);
               const tenths=memoryTenths;
-              assert.ok(Math.abs(tenths(headProof.values['Queue cap'])-tenths(headProof.values.Builds)
-                -tenths(headProof.values['Build reserved'])-tenths(headProof.values.Free))<=2);
-              for(const [label,value] of Object.entries(headProof.values))
-                assert.equal(value,headProof.legend[label].value,'The head changes a legend amount: '+label);
+              assert.ok(Math.abs(tenths(headProof.legend['Queue cap'].value)-tenths(headProof.legend.Builds.value)
+                -tenths(headProof.legend['Build reserved'].value)-tenths(headProof.legend.Free.value))<=2);
               assert.ok(!headProof.hover.includes('Safety net') && !headProof.hover.includes('Swap coming back'));
               assert.ok(!headProof.capHover.includes('Safety net') && !headProof.capHover.includes('Swap coming back'));
               const ram=readings[name].ram;
               assert.ok(!headProof.hover.includes('outside the cap'),'The head tooltip explains the queue cap: '+headProof.hover);
               assert.ok(headProof.capHover.includes('What builds may use'),'The queue cap tooltip omits its caption');
-              assert.equal(headProof.values['Build reserved'],(ram.build_covered_bytes/gib).toFixed(1)+' GiB');
+              assert.equal(headProof.legend['Build reserved'].value,(ram.build_covered_bytes/gib).toFixed(1)+' GiB');
               assert.ok(ram.build_target_bytes>ram.build_covered_bytes,'The fixture has no uncovered build reserve.');
               if(name==='head_swap_shortfall') assert.ok(ram.swap_target_bytes>ram.swap_covered_bytes);
               if(name==='head_memory'&&theme==='dark'&&width===1400) {
@@ -3871,9 +4688,9 @@ try {
             for (const name of ['old_cap','missing_cap','missing_use']) {
               await show(readings[name]);
               const state=await evaluate(`({rows:document.querySelectorAll('.wrow[data-run]').length,
-                cap:document.querySelector('#cap-value').textContent, note:document.querySelector('#cap-reason').textContent,
+                cap:!document.querySelector('#b-cap').hidden || !document.querySelector('#cap-line').hidden, note:document.querySelector('#cap-reason').textContent,
                 room:document.querySelector('#v-room').textContent})`);
-              assert.equal(state.cap, 'Queue cap unavailable', 'The missing cap has a value.');
+              assert.equal(state.cap, false, 'The missing cap has a cap brace or cap line.');
               assert.ok(state.rows > 0);
               assert.equal(state.room, proof.room);
               const [reason, ...amounts] = state.note.split('; ');
@@ -3887,7 +4704,7 @@ try {
                   const dialog = document.querySelector('#review-new-item');
                   const positions = () => {
                     scroll.scrollLeft = 0;
-                    const columns = [...scroll.querySelectorAll('th[scope="col"]:not(.row-action)')].map(cell => {
+                    const columns = [...scroll.querySelectorAll('th[scope="col"]:not(.row-action, .kill)')].map(cell => {
                       const {left, width} = cell.getBoundingClientRect();
                       return {left, width, padding: getComputedStyle(cell).paddingRight};
                     });
@@ -3965,7 +4782,7 @@ try {
           const snapshot=name=>states.push({name,state:line.dataset.state,
             reason:part('reason').textContent,age:part('age').textContent,ageHidden:part('age').hidden,
             cards:[...document.querySelectorAll('.card')].map(card=>card.innerHTML).join('')
-              .replace(/<div class="last-reading"[^>]*>[^<]*<.div>/,'').replace(/--divider-top: [^;]*;/g,''),
+              .replace(/<div class="last-reading"[^>]*>[^<]*<.div>/,''),
             cardsVisible:[...document.querySelectorAll('.card')].map(card=>card.checkVisibility({checkVisibilityCSS:true,checkOpacity:true})),
             lastReading:document.querySelector('#last-reading').hidden?'':document.querySelector('#last-reading').textContent,
             rows:document.querySelectorAll('.wrow').length,
@@ -4083,11 +4900,11 @@ try {
             const state=await evaluate(`(() => {
               const index=latest.walk.findIndex(row=>row.kind==='mac-build');
               const chart=document.querySelector('.wrow[data-run="'+proofRun(index)+'"]');
-              const headers=[...document.querySelectorAll('.walk-table thead th:not(.row-action)')].map(cell=>cell.textContent);
-              const waiting=[...document.querySelectorAll('.walk-table tr.queue-head th:not(.row-action)')].map(cell=>cell.textContent);
+              const headers=[...document.querySelectorAll('.walk-table thead th:not(.row-action, .kill)')].map(${headerName});
+              const waiting=[...document.querySelectorAll('.walk-table tr.queue-head th:not(.row-action, .kill)')].map(cell=>cell.textContent);
               const spacings=[...document.querySelectorAll('.walk-table thead th,.walk-table tr.queue-head th')]
                 .filter(cell=>getComputedStyle(cell).display!=='none' && cell.nextElementSibling &&
-                  !cell.nextElementSibling.matches('.action-spacer,.row-action'))
+                  !cell.nextElementSibling.matches('.action-spacer,.row-action,.kill'))
                 .map(cell=>parseFloat(getComputedStyle(cell).paddingRight));
               const queued=document.querySelector('.wrow.wait[data-tip="' + proofTip('wait', 0) + '"]');
               return {index,name:chart.querySelector('.name').textContent,small:chart.querySelector('.owner').textContent,
@@ -4100,7 +4917,7 @@ try {
               assert.equal(state.name,'CI nextest');
               assert.equal(state.step,'');
               assert.equal(state.waitingStep,'');
-              assert.equal(state.small,'');
+              assert.equal(state.small,'hana');
               assert.deepEqual(state.headers, runningHeaders);
               assert.deepEqual(state.waiting, queuedHeaders);
               assert.ok(state.spacings.every(gap=>gap===12), JSON.stringify(state.spacings));
@@ -4156,7 +4973,7 @@ try {
               small:document.querySelector('.wrow[data-run="' + proofRun(0) + '"] .owner').textContent,
               step:document.querySelector('tr[data-tip="' + proofTip('row', 0) + '"] .step').textContent,
               tooltip:tooltipHtml(proofTip('row', 0),latest)})`);
-            assert.match(displayed.name,/^CI /);assert.equal(displayed.small,'');
+            assert.match(displayed.name,/^CI /);assert.equal(displayed.small,live.row.showrunner);
             assert.equal(displayed.step,'');assert.match(displayed.tooltip,/hana CI/);
             await writeFile(join(folder,'live-mac-ci-page.json'),JSON.stringify(displayed,null,2));
             await capture('live-mac-ci','#walk');
@@ -4563,7 +5380,7 @@ try {
                 const mac=document.querySelector('.wrow[data-run="' + proofRun(1) + '"]');
                 const macBar=mac.querySelector('.seg-remote,.seg-used');
                 const awsBar=document.querySelector('.wrow[data-run="' + proofRun(2) + '"] .seg-remote');
-                return {headers:[...table.querySelectorAll('thead th:not(.row-action)')].map(cell=>cell.textContent),
+                return {headers:[...table.querySelectorAll('thead th:not(.row-action, .kill)')].map(${headerName}),
                   done:table.querySelector('tr[data-tip="' + proofTip('row', 1) + '"] .done')?.textContent,
                   underBar:!!mac.querySelector('.progress-amount'),
                   remoteColor:getComputedStyle(macBar).backgroundColor,
@@ -4581,7 +5398,12 @@ try {
                 assert.notEqual(comparison.remoteColor,comparison.localColor);
                 assert.equal(comparison.remoteColor,comparison.awsColor);
                 const rgb = hex => 'rgb('+hex.slice(1).match(/../g).map(part=>parseInt(part,16)).join(', ')+')';
-                assert.equal(comparison.remoteColor,rgb(review.colors[theme].remote_memory));
+                // The user, 11-30 (List 893): the remote bar is the configured color at 35% opacity.
+                const dim = comparison.remoteColor.match(/^color\(srgb ([\d.]+) ([\d.]+) ([\d.]+) \/ ([\d.]+)\)$/);
+                assert.ok(dim, comparison.remoteColor);
+                const configured = review.colors[theme].remote_memory.slice(1).match(/../g).map(part => parseInt(part, 16));
+                dim.slice(1, 4).forEach((channel, index) => assert.ok(Math.abs(Number(channel) * 255 - configured[index]) < 0.5, comparison.remoteColor));
+                assert.equal(Number(dim[4]), 0.35);
                 assert.deepEqual(comparison.machineColors,['natedev','mac','aws'].map(machine=>rgb(review.colors[theme].machines[machine])));
                 assert.equal(new Set(comparison.machineColors).size,3);
                 assert.equal(comparison.ciVisible,false);
@@ -4652,7 +5474,7 @@ try {
           })()`);
           if(version==='after') {
             assert.equal(state.title,'fps: nextest');
-            assert.equal(state.duration,'running 10 min');
+            assert.equal(state.duration,'running 10m');
           }
           await saveScreenshot(`macroute-${version}-running-desktop`);
           await capture(`macroute-${version}-running-tip`,'#tip');
@@ -4722,21 +5544,24 @@ try {
             assert.equal(buildsTotal,31);
             assert.deepEqual(buildsParts.sort(),[10,21]);
             const wait=amounts(review['wait:fractional-wait']);
-            assert.equal(wait['Short by'],'<0.1 GiB');
+            // The user, 11-30 (List 880): a waiting row's tooltip keeps Needs and shows no other memory terms.
+            const waitMemory=['Queue cap','− Builds','− Build reserved','= Free','Free','− Held elsewhere','+ Released','Short by'];
+            assert.ok(waitMemory.every(label=>!(label in wait)),JSON.stringify(wait));
+            assert.match(wait.Needs,/^<?\d+\.\d GiB$/,JSON.stringify(wait));
             const cap=amounts(review.cap);
             assert.equal(cap.Builds,review.legend.builds);
             assert.equal(cap['+ Build reserved'],review.legend.reserved);
             assert.equal(cap['+ Free'],review.legend.room);
             for(const [label,capLabel] of [['Queue cap','Queue cap'],['− Builds','Builds'],
-              ['− Build reserved','+ Build reserved'],['= Free','+ Free']]) assert.equal(wait[label],cap[capLabel]);
+              ['− Build reserved','+ Build reserved'],['= Free','+ Free']]) assert.ok(!(label in wait) && capLabel in cap,label);
             for(const key of ['cap','room','wait:fractional-wait']) assert.ok(!review[key].some(row=>/Safety net|Swap coming back/.test(row.label)));
             assert.equal(review.swap.find(row=>row.kind==='caption').value,'RAM held for swap that comes back');
             const swap=amounts(review['swap-pool:outside']);
             assert.equal(swap['Swap coming back'],'1.0 GiB');
             assert.equal(swap.Target,'2.0 GiB');
             assert.equal(amounts(review.walkhead).Priority,'research, cables');
-            assert.ok(review['row:fractional-run'].some(row=>row.label==='codex · 123 · 2 min'));
-            assert.ok(review['row:fractional-run'].some(row=>row.label==='codex · 456 · 2 min'));
+            assert.ok(review['row:fractional-run'].some(row=>row.label==='codex · 123 · 2m'));
+            assert.ok(review['row:fractional-run'].some(row=>row.label==='codex · 456 · 2m'));
             const reserveProof = await evaluate(`(() => {
               const cases=[];
               for(const [key,reserve] of [['reserved','build'],['safety','safety'],
@@ -4765,7 +5590,7 @@ try {
               [['Room to grow','5.0 GiB'],['× Share held','80.0%'],['+ Between steps','1.0 GiB'],['= Target','5.0 GiB']]);
             assert.deepEqual(basisProof.swap.filter(row=>row.kind!=='title'&&row.kind!=='caption')
               .map(row=>[row.label,row.value]),
-              [['Lookback','10 min'],['Swap-in','10.0 GiB'],['× Share held','20.0%'],['= Target','2.0 GiB']]);
+              [['Lookback','10m'],['Swap-in','10.0 GiB'],['× Share held','20.0%'],['= Target','2.0 GiB']]);
             for(const {key,target,rows} of reserveProof) {
               const title=rows.find(row=>row.kind==='title');
               const targetRow=rows.find(row=>row.label==='Target');
@@ -4788,7 +5613,7 @@ try {
               ram.available_bytes=ram.build_covered_bytes+ram.room_bytes+ram.safety_covered_bytes+ram.swap_covered_bytes;
               ram.total_bytes=ram.build_tools_bytes+ram.available_bytes+ram.desktop_bytes+ram.unattributed_bytes;
               window.renderReading(reading);
-              const keys=['tools','g-builds','cap','walksum','g-free','g-else','budget'];
+              const keys=['tools','g-builds','cap','taken','g-free','g-else','budget'];
               return {tips:Object.fromEntries(keys.map(key=>[key,tooltipRows(key,reading)])),
                 legend:Object.fromEntries(['tools','g-builds','g-free','g-else','unattributed','cap']
                   .map(key=>[key,document.querySelector('#v-'+key).textContent]))};
@@ -4800,7 +5625,7 @@ try {
               if(key in leafProof.legend) assert.equal(rows[0].value,leafProof.legend[key]);
             }
             assert.equal(leafProof.tips.cap[0].value,'3.1 GiB');
-            assert.equal(leafProof.tips.walksum[0].value,'2.0 GiB');
+            assert.equal(leafProof.tips.taken[0].value,'2.0 GiB');
             assert.equal(leafProof.tips['g-else'][0].value,'9.0 GiB');
             assert.equal(leafProof.legend.unattributed,'-1.0 GiB');
             assert.equal(leafProof.tips.tools[0].value,amounts(leafProof.tips['g-builds'])['Build tools']);
@@ -4872,8 +5697,8 @@ try {
             assert.equal(tip.text.split(localReason).length-1,1,tip.text);
             assert.ok(!tip.text.includes('Mac: no,'),tip.text);
             const memory=await evaluate(`Object.fromEntries(tooltipRows(proofTip('wait', 2),latest).map(row=>[row.label,row.value]))`);
-            // The queue admits one step at a time, so a step after the first shows only what it needs.
-            assert.ok(memory.Needs && !('Free' in memory) && !('Short by' in memory),`A later step shows its room: ${tip.text}`);
+            // The user, 11-30 (List 880): a waiting row's tooltip keeps Needs and shows no other memory terms.
+            assert.ok(memory.Needs && !('Free' in memory) && !('Short by' in memory),`A waiting step shows only Needs: ${tip.text}`);
             assert.ok(tip.left>=0 && tip.right<=width,JSON.stringify(tip));
             if (comparisonImages) comparisons.push({localReason:true,theme,width,...tip});
           }
@@ -4972,14 +5797,15 @@ try {
           await capture(name,'#tip',comparisonImages || tipDesignComparison);
           console.log(JSON.stringify({tooltip:name,rows:rows.map(({label,value})=>[label,value]),dark:shape.dark}));
           const amounts=Object.fromEntries(rows.map(row=>[row.label,row.value]));
-          if(name==='waiting') assert.deepEqual([amounts['Place in line'],amounts.Free,amounts['Short by']],
-            ['1','0.0 GiB','1.0 GiB']);
+          if(name==='waiting') assert.deepEqual([amounts['Place in line'],/^<?\d+\.\d GiB$/.test(amounts.Needs),amounts.Free,amounts['Short by']],
+            ['1',true,undefined,undefined]);
           const tenths=memoryTenths;
           if(amounts.Free||amounts['= Free']) assert.equal(tenths(amounts['Short by']||'0'),
             Math.max(0,tenths(amounts.Needs)-tenths(amounts.Free||amounts['= Free'])));
-          if(name==='first-in-line') assert.equal(tenths(amounts['= Free']),
-            tenths(amounts['Queue cap'])-tenths(amounts['− Builds'])-tenths(amounts['− Build reserved']));
-          if(name==='running') assert.equal(tenths(amounts['= In queue cap']),tenths(amounts.Uses)+tenths(amounts['+ Build reserved']));
+          if(name==='first-in-line') assert.ok(['Queue cap','− Builds','− Build reserved','= Free','Short by']
+            .every(label=>!(label in amounts)) && /^<?\d+\.\d GiB$/.test(amounts.Needs),name);
+          // List 1086: the row memory bar shows the run's use and reserve; the running tooltip does not repeat them.
+          if(name==='running') assert.ok(['Uses','+ Build reserved','= In queue cap'].every(label=>!(label in amounts)),name);
           if(name==='queue-cap') assert.equal(tenths(amounts['Queue cap']),
             tenths(amounts.Builds)+tenths(amounts['+ Build reserved'])+tenths(amounts['+ Free']));
           if(name==='build-reserved') assert.equal(tenths(amounts['= Target']),
@@ -5029,10 +5855,12 @@ try {
         assert.ok(gateTip[0].startsWith('natemerge · integrate'),'The gate tooltip title: '+gateTip[0]);
         assert.ok(gateTip.includes(gateAbout),'The gate tooltip omits its description.');
         assert.equal(gateTip[gateTip.indexOf('Changes')+1],'sdlc branch');
-        assert.equal(gateTip[gateTip.indexOf('Uses')+1],'6.2 GiB');
+        // List 1086: the row memory bar shows the use, so the tooltip has no Uses line.
+        assert.ok(!gateTip.includes('Uses'),'The gate tooltip still shows Uses.');
+        assert.equal(await evaluate(`document.querySelector('.wrow[data-tip="' + proofTip('row', ${gateIndex}) + '"] .used-amount')?.textContent`),'6.2 GiB');
         await capture('gate-tooltip-dark-desktop','#tip');
         const rowAskWidth = rowAskComparison ? 1440 : 1400;
-        const dataColumns = () => evaluate(`[...document.querySelectorAll('.walk-table th[scope="col"]:not(.row-action)')].map(cell => {
+        const dataColumns = () => evaluate(`[...document.querySelectorAll('.walk-table th[scope="col"]:not(.row-action, .kill)')].map(cell => {
           const box = cell.getBoundingClientRect();
           return {text:cell.textContent,left:box.left,width:box.width};
         })`);
@@ -5056,12 +5884,14 @@ try {
         const actions = await evaluate(`[...document.querySelectorAll('.row-add')].map(button => {
           const cell = button.closest('td');
           const box = button.getBoundingClientRect();
-          return {last:cell === cell.parentElement.lastElementChild, column:cell.className,
+          return {last:cell.nextElementSibling === cell.parentElement.lastElementChild,
+            next:cell.nextElementSibling?.className, column:cell.className,
             left:box.left, right:box.right, width:box.width};
         })`);
         assert.ok(actions.length > 1);
         for (const action of actions) {
           assert.equal(action.last, true);
+          assert.equal(action.next, 'kill');
           assert.equal(action.column, 'row-action');
           assert.equal(action.left, actions[0].left);
           assert.equal(action.width, 22);
@@ -5081,7 +5911,7 @@ try {
             clearTimeout(timer);
           }
         };
-        const openRowAsk = () => rowAskStep('Load New item recipients', `(async () => {
+        const openRowAsk = (selector = gateButton) => rowAskStep('Load New item recipients', `(async () => {
           const dialog = document.querySelector('#review-new-item');
           const loaded = new Promise(resolve => {
             const options = dialog.querySelector('[data-recipients]');
@@ -5090,21 +5920,25 @@ try {
             });
             observer.observe(options, {childList:true});
           });
-          document.querySelector(${gateButton}).click();
+          const button = document.querySelector(${selector});
+          button.click();
           await loaded;
           const preview = dialog.querySelector('.new-item-evidence .tip');
           const tooltip = document.createElement('template');
-          tooltip.innerHTML = tooltipHtml(proofTip('row', ${gateIndex}), latest);
+          tooltip.innerHTML = tooltipHtml(button.closest('tr').dataset.tip, latest);
           const bounds = dialog.getBoundingClientRect();
+          const reason = dialog.querySelector('[data-owner-reason]');
           return {open:dialog.matches(':modal'),
-            recipient:dialog.querySelector('[name="recipient_id"]:checked').value,
+            recipient:dialog.querySelector('[name="recipient_id"]:checked')?.value,
+            reason:reason.hidden ? '' : reason.firstElementChild.textContent,
             kind:dialog.querySelector('[name="kind"]:checked').value, sameTip:preview.isEqualNode(tooltip.content.firstElementChild),
             fits:bounds.left >= 0 && bounds.right <= innerWidth && bounds.top >= 0 && bounds.bottom <= innerHeight,
             evidence:dialog.querySelector('.new-item-evidence').textContent};
         })()`);
         const checkRowAsk = dialog => {
           assert.deepEqual({...dialog,evidence:undefined},
-            {open:true,recipient:'fixture-builds',kind:'question',sameTip:true,fits:true,evidence:undefined});
+            {open:true,recipient:'fixture-bob',reason:rowRecipientReason,kind:'question',
+              sameTip:true,fits:true,evidence:undefined});
           assert.ok(dialog.evidence.includes(gateAbout) && dialog.evidence.includes('Overall memory'));
         };
         const submitRowAsk = async row => {
@@ -5121,7 +5955,8 @@ try {
             return {closedAtSend,id:detail.id};
           })()`);
           assert.deepEqual(result, {closedAtSend:true,id:'Q1'});
-          assert.equal(submittedItem.recipient_id, 'fixture-builds');
+          assert.equal(submittedItem.recipient_id, 'fixture-bob');
+          assert.equal(submittedItem.page, undefined);
           assert.equal(submittedItem.words, 'Can we check this gate?');
           const evidence = submittedItem.evidence;
           assert.equal(evidence.kind, 'build-step');
@@ -5137,6 +5972,10 @@ try {
         checkRowAsk(await openRowAsk());
         if (rowAskComparison) await capture('after-dialog-dark','#review-new-item');
         await submitRowAsk(gateRow);
+
+        const waiting = await openRowAsk("'tr.wait .row-add'");
+        assert.deepEqual([waiting.recipient, waiting.reason], ['fixture-bob', rowRecipientReason]);
+        await evaluate("document.querySelector('dialog:modal [data-cancel]').click()");
 
         const evidenceReading = structuredClone(gateReading);
         const evidenceRow = evidenceReading.walk[gateIndex];
@@ -5200,21 +6039,13 @@ try {
             return document.querySelector('#review-new-item').matches(':modal');
           })()`).then(open => assert.ok(open, 'New item does not open above Swap.')),
         ]);
-        assert.equal(captureRequest.place, '/memory_live.html#console-window=builds-swap-dialog');
-        const captureDialogs = await evaluate(`(async () => {
-          const frame = document.createElement('iframe');
-          frame.src = ${JSON.stringify(captureRequest.place)};
-          frame.style.cssText = 'position:fixed;left:-2000px;width:1400px;height:1100px';
-          const loaded = new Promise(resolve => frame.addEventListener('load', resolve, {once:true}));
-          document.body.append(frame);
-          try {
-            await loaded;
-            return [...frame.contentDocument.querySelectorAll('dialog:modal')].map(dialog => dialog.id);
-          } finally {
-            frame.remove();
-          }
+        assert.equal(captureRequest.place, '/memory_live.html');
+        const snapshot = gunzipSync(Buffer.from(captureRequest.document_gzip, 'base64')).toString('utf8');
+        const captureDialogs = await evaluate(`(() => {
+          const copy = new DOMParser().parseFromString(${JSON.stringify(snapshot)}, 'text/html');
+          return [...copy.querySelectorAll('dialog[open][data-capture-modal]')].map(dialog => dialog.id);
         })()`);
-        assert.deepEqual(captureDialogs, ['builds-swap-dialog'], 'The screenshot address does not restore Swap.');
+        assert.deepEqual(captureDialogs, ['builds-swap-dialog'], 'The snapshot keeps Swap open and omits New item.');
 
         if (comparisonImages) {
           await writeFile(join(folder,'proof.json'),JSON.stringify({proofs,comparisons,

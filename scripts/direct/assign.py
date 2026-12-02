@@ -7,8 +7,6 @@ try:
 except FileNotFoundError:
     pass
 
-from scripts.direct import pass_record as pass_recorder
-
 import argparse
 import fcntl
 from collections.abc import Callable
@@ -28,22 +26,18 @@ from dataclasses import asdict, dataclass, field, replace
 from enum import StrEnum
 from datetime import datetime
 from pathlib import Path
-from tempfile import TemporaryFile
-from typing import Literal, NoReturn, cast, final, overload
+from typing import TYPE_CHECKING, Literal, NoReturn, cast, final, overload
 
-from scripts.herdr import herdr_types
-from scripts.agents import worker_lifecycle
-from scripts.lib.process_failure import failure_detail
-from scripts.direct import assign_claude, phase_reservation, progress_history, recorder_state, remove_run_scratch
-from scripts.production import staff, worker_admission
-from scripts.lib import conf, models_registry, unit_runs
-from scripts.herdr import herdr, side_pane, worker_panes
-from scripts.production import worker as staff_worker
-from scripts.lib.atomic_file import write_text_atomic
-from scripts.lib.user_zone import user_zone
-from scripts.lint import style_review
+# Each function imports the modules that it uses. Help and the refusals load only these two.
+from scripts.direct import recorder_state
 from scripts.usage.agents_log import PHASE_REVIEW_LENSES
-from scripts.whoami import quota_state
+
+if TYPE_CHECKING:
+    from scripts.direct import progress_history
+    from scripts.herdr import side_pane, worker_panes
+    from scripts.lib import unit_runs
+    from scripts.production import staff
+    from scripts.production import worker as staff_worker
 
 SCRIPTS = Path(__file__).resolve().parent
 PYTHON = str(SCRIPTS / "../lib/py")
@@ -71,6 +65,7 @@ class Arguments(argparse.Namespace):
     role: str = ""
     target: str = "staff-worker"
     policy: str = ""
+    design_role: str = ""
     parent: str = ""
     to: str = ""
     new_worker: str = ""
@@ -103,6 +98,8 @@ def text(value: object) -> str:
 
 
 def read_object(path: Path) -> dict[str, object]:
+    from scripts.agents import worker_lifecycle
+
     state = worker_lifecycle.read_worker_state(path)
     recorder_state.require_current_shape(path, state)
     return state
@@ -144,6 +141,7 @@ def parse_arguments() -> Arguments:
     _ = parser.add_argument("--target", choices=("staff-worker", "consultation-pane", "durable-design-role"), default="staff-worker")
     _ = parser.add_argument("--policy", choices=("astra-reviewer", "astra-designer"), default="")
     _ = parser.add_argument("--parent", default="")
+    _ = parser.add_argument("--design-role", default="")
     choice = parser.add_mutually_exclusive_group()
     _ = choice.add_argument("--to", default="")
     _ = choice.add_argument("--new-worker", default="")
@@ -168,10 +166,11 @@ def parse_arguments() -> Arguments:
         parser.error("--policy is required for this target")
     if args.target == "consultation-pane" and not args.new_worker:
         parser.error("consultation-pane requires --new-worker")
-    if args.target == "durable-design-role" and not args.parent:
-        parser.error("durable-design-role requires --parent and an Astra policy")
-    if args.target == "durable-design-role" and not (args.to or args.new_worker):
-        parser.error("durable-design-role requires --to or --new-worker")
+    if args.target == "durable-design-role":
+        if args.prompt and not args.parent:
+            parser.error("durable-design-role requires --parent and an Astra policy")
+        if not (args.to or args.new_worker or (args.design_role and not args.prompt)):
+            parser.error("durable-design-role requires --to or --new-worker")
     if not args.prompt and args.target == "staff-worker":
         parser.error("--prompt is required")
     if args.operation == AssignmentOperation.ASTRA_REVIEW and not args.new_worker:
@@ -221,6 +220,9 @@ def authorized_paths(args: Arguments, cwd: Path) -> list[str]:
 
 def require_as_built_home(owner: staff.StaffRow | unit_runs.RunOwnerUnrecorded, cwd: Path) -> None:
     """Require the launch directory to match the unit home checkout."""
+    from scripts.direct import phase_reservation
+    from scripts.production import staff
+
     if not isinstance(owner, staff.StaffRow) or owner.kind != "unit":
         refuse("Run as-built requires a unit staff owner.")
     if not isinstance(owner.worktree, staff.PresentWorktree):
@@ -236,6 +238,12 @@ def require_as_built_home(owner: staff.StaffRow | unit_runs.RunOwnerUnrecorded, 
 
 
 def prepare_run(args: Arguments, cwd: Path, prompt: Path, env: dict[str, str]) -> tuple[Path, str]:
+    from scripts.direct import pass_record as pass_recorder
+    from scripts.herdr import worker_panes
+    from scripts.lib import unit_runs
+    from scripts.production import staff
+    from scripts.production import worker as staff_worker
+
     director = staff.runtime_id()
     try:
         record = staff.initial_snapshot()
@@ -341,6 +349,8 @@ class AssignmentResult:
         return [PYTHON, PASS_RECORD, "finish-pass", "--session-dir", str(self.run), "--status", "error"]
 
     def capture_style(self, code: int, artifacts: staff_worker.CompletionArtifacts) -> None:
+        from scripts.lint import style_review
+
         assignment = self.style_assignment
         if isinstance(assignment, StyleAssignment) and not assignment.captured:
             style_review.finish(assignment.directory, assignment.summary, code,
@@ -357,6 +367,8 @@ def recorded_phase(run: Path, phase_id: str) -> tuple[dict[str, object], dict[st
 
 def record_review(dispatch: AssignmentResult, completed: bool, summary: Path) -> None:
     """Keep each launcher's review evidence, including a recorded zero."""
+    from scripts.production import staff, worker_admission
+
     if dispatch.role != "review":
         return
     record = staff.local_snapshot()
@@ -369,6 +381,9 @@ def record_review(dispatch: AssignmentResult, completed: bool, summary: Path) ->
 
 def write_review_result(run: Path, phase_id: str, worker: str, thread_id: str, lens: str,
                         pass_number: int, started_at: float, completed: bool, summary: Path) -> None:
+    from scripts.direct import progress_history
+    from scripts.production import staff, worker_admission
+
     state, phase = recorded_phase(run, phase_id)
     raised = len(re.findall(r"^\s*\d+[.)]\s+", summary.read_text(), re.MULTILINE))
     parent = worker_admission.parent(staff.local_snapshot(), run=run)
@@ -394,6 +409,10 @@ def complete_herdr(run: Path, row: staff.StaffRow, passed: dict[str, object],
                    actions: progress_history.CompletionActions, reply: Path, *,
                    owner: staff.StaffRow, completed: bool = True) -> CompletionApplied | CompletionFailed:
     """Run the saved completion actions after the hook proves DONE."""
+    from scripts.lib.process_failure import failure_detail
+    from scripts.lint import style_review
+    from scripts.production import worker as staff_worker
+
     artifacts = staff_worker.CompletionArtifacts(owner, run)
     summary = Path(actions.summary_file) if actions.summary_file else reply
     if actions.summary_file:
@@ -433,6 +452,10 @@ def complete_herdr(run: Path, row: staff.StaffRow, passed: dict[str, object],
 def finish_herdr_recording(run: Path, instance: str, actions: progress_history.CompletionActions, *,
                            status: Literal["completed", "stopped", "error"]) -> CompletionApplied | CompletionFailed:
     """Record the phase and run ends after the hook completes the pass."""
+    from scripts.direct import progress_history
+    from scripts.lib import unit_runs
+    from scripts.lib.process_failure import failure_detail
+
     if actions.finish_phase == "astra-review" and actions.finish_run:
         slot = progress_history.pass_for_finalization(run, instance).get("team_slot")
         private = unit_runs.read_run_fields(run).get(unit_runs.PRIVATE_HELPER_SLOT)
@@ -475,6 +498,9 @@ def finish_repair(dispatch: AssignmentResult, code: int) -> bool:
 def settle_dispatch(dispatch: AssignmentResult, code: int, completed: bool, shown: str,
                     status: Path, summary: Path, reply: Path) -> int:
     """Completed work wins; otherwise ownership loss precedes refusal or failure."""
+    from scripts.production import staff, worker_admission
+    from scripts.production import worker as staff_worker
+
     owner = worker_admission.parent(staff.local_snapshot(), run=dispatch.run)
     artifacts = staff_worker.CompletionArtifacts(owner, dispatch.run)
     if dispatch.args.early_ready:
@@ -502,6 +528,8 @@ def settle_dispatch(dispatch: AssignmentResult, code: int, completed: bool, show
 
 
 def resolve_model(args: Arguments, role: str, env: dict[str, str]) -> tuple[str, str, str, str]:
+    from scripts.lib import models_registry
+
     task = role if "." in role else f"direct.{role}"
     registry = models_registry.registry_path(env)
     try:
@@ -510,7 +538,7 @@ def resolve_model(args: Arguments, role: str, env: dict[str, str]) -> tuple[str,
         refuse(str(error))
     result = call(["bash", "-c", '''source "$1" &&
 { IFS= read -r -d "" table; _models_table_load "$table"; } || exit 2
-export MODELS_LAUNCH_CONFIGURATION MODELS_CONFIG_FILE
+export MODELS_LAUNCH_CONFIGURATION
 agents_resolve "$2" || exit 2
 if [[ -n "$3" || -n "$4" ]]; then
  pair="${3:-$AGENT_WORD}"
@@ -554,6 +582,10 @@ def record_worker_launch_exit(run: Path, instance: uuid.UUID, outcome: progress_
                               status: ProtectedLauncherStatus | RecorderLauncherStatus = RecorderLauncherStatus.RECORDER,
                               ) -> progress_history.RecordedAssignmentLaunch | progress_history.AssignmentLaunchNotRecorded:
     """Wait for the worker to finish confirming submission before recording a failure."""
+    from scripts.direct import progress_history
+    from scripts.herdr import worker_panes
+    from scripts.production import staff
+
     if outcome is progress_history.AssignmentLaunchExit.SUBMITTED:
         return progress_history.record_assignment_launch_exit(run, instance, outcome)
     target = progress_history.assignment_launch_worker_id(run, instance)
@@ -575,6 +607,8 @@ def record_worker_launch_exit(run: Path, instance: uuid.UUID, outcome: progress_
 
 def post_launch_board(artifacts: staff_worker.CompletionArtifacts, slot: str, kind: Literal["register", "blocked"],
                       message: str, env: dict[str, str]) -> None:
+    from scripts.lib.user_zone import user_zone
+
     if not artifacts.protected:
         _ = call(["bash", str(SCRIPTS / "board.sh"), "post", str(artifacts.run), slot, kind, message], env)
         return
@@ -595,6 +629,10 @@ def assignment_prompt(args: Arguments, run: Path, phase: str, role: staff.Worker
                       summary: Path, artifacts: staff_worker.CompletionArtifacts
                       ) -> tuple[Path, NoStyleAssignment | StyleAssignment]:
     """Reuse the recorded prompt or publish a new immutable copy."""
+    from scripts.direct import progress_history
+    from scripts.lib import unit_runs
+    from scripts.lint import style_review
+
     selected = progress_history.launch_slot(run, slot, launcher)
     state = read_object(run / unit_runs.STATE_FILE)
     passed = object_map(object_map(state.get("pass")).get(selected))
@@ -639,6 +677,13 @@ def assignment_prompt(args: Arguments, run: Path, phase: str, role: staff.Worker
 def execute_herdr(args: Arguments, run: Path, phase: str, prompt: Path,
                   role: staff.WorkerRole, paths: list[str], env: dict[str, str]) -> int:
     """Check the worker before publishing assignment files."""
+    from scripts.direct import pass_record as pass_recorder
+    from scripts.direct import phase_reservation, progress_history, remove_run_scratch
+    from scripts.herdr import worker_panes
+    from scripts.lib import unit_runs
+    from scripts.production import staff, worker_admission
+    from scripts.production import worker as staff_worker
+
     try:
         record = staff.snapshot()
         owner = worker_admission.parent(record, run=run)
@@ -730,6 +775,15 @@ def _execute_herdr(args: Arguments, run: Path, phase: str, role: staff.WorkerRol
                    env: dict[str, str], prompt_lock: int, artifacts: staff_worker.CompletionArtifacts, *,
                    directory: Path, launcher: list[str], slot: str,
                    suffix: str, content: str) -> int:
+    from tempfile import TemporaryFile
+
+    from scripts.direct import pass_record as pass_recorder
+    from scripts.direct import assign_claude, phase_reservation, progress_history
+    from scripts.herdr import worker_panes
+    from scripts.lib.user_zone import user_zone
+    from scripts.lint import style_review
+    from scripts.production import worker as staff_worker
+
     enrolled = artifacts.protected
     artifacts.mkdir(directory)
     message = directory / f"{slot}_prompt{suffix}.txt"
@@ -871,11 +925,14 @@ def require_live_director() -> None:
 
 def pane_policy(name: str, *, model: str = "", effort: str = "") -> worker_panes.LaunchPolicy:
     """Resolve one explicit launch policy and its model overrides."""
+    from scripts.herdr import worker_panes
+    from scripts.lib import models_registry
+
     try:
         if name not in ("astra-reviewer", "astra-designer"):
             refuse(f"unknown pane policy: {name}")
         task = "design_roles." + name.removeprefix("astra-")
-        policy = worker_panes.launch_policy(cast(staff.WorkerRole, name))
+        policy = worker_panes.launch_policy(cast("staff.WorkerRole", name))
         if model or effort:
             family, selected_model, selected_effort, tier = resolve_model(
                 Arguments(model=model, effort=effort), task, dict(os.environ))
@@ -894,20 +951,29 @@ def launch(target: worker_panes.ConsultationPane, policy: worker_panes.LaunchPol
 @overload
 def launch(target: worker_panes.StaffWorker | worker_panes.DurableDesignRole,
            policy: worker_panes.LaunchPolicy, *,
-           lock: worker_panes.WorkerLockHold | worker_panes.WorkerLockAtUse = worker_panes.WorkerLockAtUse.ACQUIRE,
+           lock: worker_panes.WorkerLockHold | worker_panes.WorkerLockAtUse = ...,
            phase: str | None = None,
            ) -> worker_panes.WorkerStart: ...
 
 
 def launch(target: worker_panes.PaneTarget, policy: worker_panes.LaunchPolicy, *,
-           lock: worker_panes.WorkerLockHold | worker_panes.WorkerLockAtUse = worker_panes.WorkerLockAtUse.ACQUIRE,
+           lock: worker_panes.WorkerLockHold | worker_panes.WorkerLockAtUse | None = None,
            phase: str | None = None,
            ) -> side_pane.SidePane | worker_panes.WorkerStart:
-    """Start the named target with the supplied policy."""
+    """Start the named target with the supplied policy.
+
+    A staff target with no lock acquires the worker lock at use. The default is None
+    because the WorkerLockAtUse default would import worker_panes at module load.
+    """
+    from scripts.herdr import side_pane, worker_panes
+    from scripts.production import staff
+    from scripts.production import worker as staff_worker
+
     if isinstance(target, worker_panes.ConsultationPane):
         return side_pane.open(target.label, policy, question=target.question, cwd=target.cwd, delivery=target.delivery)
+    worker_lock = worker_panes.WorkerLockAtUse.ACQUIRE if lock is None else lock
     try:
-        started = staff_worker.launch(target, policy, lock=lock, phase=phase)
+        started = staff_worker.launch(target, policy, lock=worker_lock, phase=phase)
     except staff.StaffRefused as error:
         started = worker_panes.AdmissionRefused(str(error))
     if isinstance(started, worker_panes.AdmissionRefused):
@@ -917,6 +983,12 @@ def launch(target: worker_panes.PaneTarget, policy: worker_panes.LaunchPolicy, *
 
 def execute_consultation(args: Arguments, cwd: Path) -> int:
     """Start a consultation without a staff row."""
+    from scripts.herdr import herdr, herdr_types, side_pane, worker_panes
+    from scripts.lib import conf
+    from scripts.lib.atomic_file import write_text_atomic
+    from scripts.production import worker_admission
+    from scripts.production import worker as staff_worker
+
     opened: side_pane.AbsentSidePane | side_pane.OpenSidePane = side_pane.AbsentSidePane()
     result = 1
     try:
@@ -975,20 +1047,22 @@ def execute_consultation(args: Arguments, cwd: Path) -> int:
 
 def execute_durable(args: Arguments) -> int:
     """Start or dispatch a durable role through its explicit target."""
+    from scripts.direct import pass_record as pass_recorder
+    from scripts.production import staff
+    from scripts.production import worker as staff_worker
+
+    if not args.prompt:
+        try:
+            return start_durable(args)
+        except (OSError, ValueError) as error:
+            refuse(str(error))
     name = staff.WorkerName.parse(args.to or args.new_worker)
     role = cast(staff.WorkerRole, args.policy)
-    target = worker_panes.DurableDesignRole(staff.StaffId(args.parent), name, role)
     policy = pane_policy(args.policy, model=args.model, effort=args.effort)
-    if not args.prompt:
-        current = launch(target, policy, phase=args.phase or None)
-        if not isinstance(current, worker_panes.OpenWorker):
-            return staff_worker.startup_result(name, current)
-        print(json.dumps(current.row.to_json()))
-        return 0
     prompt = Path(args.prompt).expanduser().resolve()
     if not prompt.is_file() or not args.session_dir or not args.phase:
         refuse("durable dispatch requires --prompt, --session-dir, and --phase")
-    result = staff_worker.dispatch(target.parent, name, role, prompt, session_dir=Path(args.session_dir),
+    result = staff_worker.dispatch(staff.StaffId(args.parent), name, role, prompt, session_dir=Path(args.session_dir),
         slot=name.value, phase=args.phase, kind="astra",
         reply=Path(args.reply_file) if args.reply_file else staff_worker.REPLY_BESIDE_PROMPT, policy=policy,
         completion_actions=pass_recorder.dispatch_delivery({"delivery": {"actions": cast(object, json.loads(args.completion_actions))}}).actions,
@@ -996,9 +1070,66 @@ def execute_durable(args: Arguments) -> int:
     return result
 
 
+def start_durable(args: Arguments) -> int:
+    """Read the recorded parent before starting a held role."""
+    from scripts.astra import design_roles
+    from scripts.herdr import worker_panes
+    from scripts.production import staff, worker_admission
+    from scripts.production import worker as staff_worker
+
+    name_arg = args.to or args.new_worker
+    claim = (staff.DesignWorkerClaim.parse(args.design_role) if args.design_role
+             else design_roles.claim_for_worker_name(name_arg))
+    with ExitStack() as locks:
+        run = Path(args.session_dir).expanduser().resolve() if args.session_dir else None
+        if isinstance(claim, staff.DesignWorkerClaim):
+            if args.policy != f"astra-{claim.role}":
+                refuse("the design role differs from the launch policy")
+            startup = locks.enter_context(design_roles.start_claim(claim))
+            instance = startup.instance
+            if not isinstance(instance.parent, str):
+                refuse("the design role has no recorded parent")
+            if args.parent and args.parent != instance.parent:
+                refuse(f"{startup.run}: the run is not owned by {args.parent}")
+            owner = staff.snapshot().by_id(instance.parent)
+            if owner is None or owner.current_session != staff.runtime_id():
+                refuse("only the recorded parent may start the design role")
+            if run is not None and run != startup.run:
+                refuse("the supplied run is not the recorded design run")
+            parent, name_arg = instance.parent, instance.name
+            run = startup.run if isinstance(startup.binding, design_roles.DesignUnbound) else None
+        else:
+            record = staff.snapshot()
+            if args.parent:
+                owner = record.by_id(staff.StaffId(args.parent))
+                if owner is None or owner.kind not in ("unit", "showrunner"):
+                    refuse("the specified parent is not a unit or showrunner")
+                parent = owner.id
+            else:
+                parent = worker_admission.parent(record, staff_id=staff.runtime_id(), run=run).id
+        name = staff.WorkerName.parse(name_arg)
+        role = cast(staff.WorkerRole, args.policy)
+        policy = pane_policy(args.policy, model=args.model, effort=args.effort)
+        dispatch_run = worker_panes.DispatchRun(run) if run is not None else worker_panes.HolderRun.CURRENT
+        target = worker_panes.DurableDesignRole(parent, name, role, dispatch_run, claim=claim)
+        current = launch(target, policy, phase=args.phase or None)
+        if not isinstance(current, worker_panes.OpenWorker):
+            return staff_worker.startup_result(name, current)
+        print(json.dumps(current.row.to_json()))
+        return 0
+
+
 def execute_astra_review_herdr(args: Arguments, run: Path, cwd: Path, prompt: Path,
                               env: dict[str, str]) -> int:
     """Submit one held reviewer and retain its role until completion."""
+    from scripts.agents import worker_lifecycle
+    from scripts.direct import pass_record as pass_recorder
+    from scripts.direct import progress_history
+    from scripts.herdr import herdr, worker_panes
+    from scripts.lib import conf, unit_runs
+    from scripts.production import staff, worker_admission
+    from scripts.production import worker as staff_worker
+
     command = launcher_command()
     matched = progress_history.dispatch_worker(run, slot=args.new_worker, phase="astra-review", role="astra-reviewer",
                                                prompt=prompt, launcher_command=command)
@@ -1024,14 +1155,19 @@ def execute_astra_review_herdr(args: Arguments, run: Path, cwd: Path, prompt: Pa
             return recorded.returncode
     parent = worker_admission.parent(staff.snapshot(), run=run)
     private_helper = unit_runs.read_run_fields(run).get(unit_runs.PRIVATE_HELPER_SLOT) == args.new_worker
-    target = worker_panes.StaffWorker(parent.id, staff.WorkerName.parse(args.new_worker), "astra-reviewer")
+    target = worker_panes.StaffWorker(parent.id, staff.WorkerName.parse(args.new_worker), "astra-reviewer",
+                                      worker_panes.DispatchRun(run))
     policy = pane_policy(args.policy or "astra-reviewer", model=args.model, effort=args.effort)
     before = staff_worker.rows_before_launch()
     with ExitStack() as notices, worker_panes.worker_lock(target.parent, target.name) as hold, ExitStack() as cleanup:
         if isinstance(hold, worker_panes.Kept):
             print(hold.blocker, file=sys.stderr)
             return staff_worker.ExitCode.BUSY
-        current = launch(target, policy, lock=hold, phase="astra-review")
+        try:
+            with staff.reviewer_startup(parent):
+                current = launch(target, policy, lock=hold, phase="astra-review")
+        except (conf.Unusable, staff.StaffRefused, worker_lifecycle.OperationDeadlineExpired) as error:
+            current = worker_panes.AdmissionRefused(" ".join(str(error).splitlines()))
         staff_worker.arm_launch_cleanup(cleanup, before, current)
         if not isinstance(current, worker_panes.OpenWorker):
             return staff_worker.startup_result(target.name, current)
@@ -1064,6 +1200,8 @@ def execute_astra_review(args: Arguments, cwd: Path, prompt: Path, env: dict[str
 
 
 def recorded_passes(run: Path) -> list[dict[str, object]]:
+    from scripts.lib import unit_runs
+
     state = read_object(run / unit_runs.STATE_FILE)
     passes = [{**object_map(value), "team_slot": slot}
               for slot, value in object_map(state.get("pass")).items()]
@@ -1078,16 +1216,56 @@ def recorded_passes(run: Path) -> list[dict[str, object]]:
 
 def submission_result(result: int) -> int:
     """Publish the named native submission outcome at the command boundary."""
+    from scripts.production import worker as staff_worker
+
     if result is staff_worker.DispatchSubmission.SUBMITTED:
         print("submitted")
     return result
 
 
+def assignment_launch_kind(args: Arguments) -> Literal["claude", "codex"] | None:
+    from scripts.herdr import worker_panes
+    from scripts.lib import models_registry
+
+    if args.target == "consultation-pane" and args.operation == AssignmentOperation.ASTRA_REVIEW:
+        return "codex"
+    if args.role == "simplify":
+        try:
+            return models_registry.launch_settings("direct", "simplify").kind
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return None
+    if args.target != "staff-worker" or args.operation == AssignmentOperation.ASTRA_REVIEW:
+        return pane_policy(args.policy or "astra-reviewer", model=args.model, effort=args.effort).settings.kind
+    role = "impl" if args.role == "implement" else cast("staff.WorkerRole", args.role)
+    return worker_panes.resume_launch_kind(role, None)
+
+
+def uses_claude_worker_account(args: Arguments) -> bool:
+    from scripts.lib import models_registry
+
+    if args.role != "simplify":
+        return True
+    configuration = models_registry.launch_snapshot()
+    options = {row.key: row.value for row in reversed(configuration.rows) if row.section == "direct.options"}
+    return (options.get("claude_account.simplify") or options.get("claude_account")) != "caller"
+
+
 def main() -> int:
     require_live_director()
     args = parse_arguments()
+    # Help and argument errors exit before these imports.
+    from scripts.herdr import worker_panes
+    from scripts.whoami import quota_state
+
     if quota_state.no_worker_mode():
         refuse(quota_state.NO_WORKER_START)
+    if held := worker_panes.start_hold(lambda: assignment_launch_kind(args),
+                                       claude_workers=lambda: uses_claude_worker_account(args)):
+        refuse(held.refusal())
+    from scripts.worktree.worktree_records import resolve_saved_path
+
+    if args.cwd:
+        args.cwd = str(resolve_saved_path(Path(args.cwd).expanduser().absolute()))
     if args.role == "simplify":
         # Only the simplify role starts the daily review; other roles skip this import.
         from scripts.direct import simplify_daily
@@ -1100,14 +1278,15 @@ def main() -> int:
         return execute_consultation(args, cwd)
     if args.target == "durable-design-role":
         return submission_result(execute_durable(args))
-    cwd, prompt = Path(args.cwd).expanduser().resolve(), Path(args.prompt).expanduser().resolve()
+    cwd = Path(args.cwd).expanduser().resolve()
+    prompt = resolve_saved_path(Path(args.prompt).expanduser().absolute()).resolve()
     if not cwd.is_dir() or not prompt.is_file():
         refuse("--cwd must be a directory and --prompt must be a readable file")
     if args.operation == AssignmentOperation.ASTRA_REVIEW:
         return submission_result(execute_astra_review(args, cwd, prompt, env))
     paths = authorized_paths(args, cwd)
     run, phase = prepare_run(args, cwd, prompt, env)
-    role = "impl" if args.role == "implement" else cast(staff.WorkerRole, args.role)
+    role = "impl" if args.role == "implement" else cast("staff.WorkerRole", args.role)
     return submission_result(execute_herdr(args, run, phase, prompt, role, paths, env))
 
 

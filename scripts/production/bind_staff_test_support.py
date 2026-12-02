@@ -10,7 +10,9 @@ from contextlib import AbstractContextManager
 from unittest import mock
 
 from scripts.agents import remote
-from scripts.production import merge_checkpoint, showrunners, staff, tidy_wrapped, unit_config, unit_lookup, unit_move, unit_names
+from scripts.lib import git_files
+from scripts.lib.main_push_lock import merge_lock
+from scripts.production import session_staff, showrunners, staff, tidy_wrapped, unit_config, unit_lookup, unit_move, unit_names
 from scripts.production.production_doc import Production, production_field, read_production
 from scripts.production.staff_test_support import StaffTestCase, fixture_member, isolated_source_readers
 
@@ -46,14 +48,14 @@ def bind_staff_fixture(case: StaffTestCase, environment: dict[str, str], members
     productions: dict[str, Production] = {}
     for production_name in members:
         candidates = [path for path in sorted(case.root.rglob(f"{production_name}-production.md"))
-                      if path.is_relative_to(Path(production_field(
-                          path.read_text().splitlines(), "Showrunner checkout")).expanduser().resolve())]
+                      if git_files.head(git_files.at(session_staff.showrunner_folder(path))) == git_files.OnBranch(
+                          production_field(path.read_text().splitlines(), "Merge branch"))]
         case.assertEqual(len(candidates), 1, f"{production_name}: expected one production document")
         _ = fixture_member("showrunner", name=production_name,
                            doc=staff.LiveDoc(remote.local_machine(), candidates[0]))
         production = read_production(production_name)
         productions[production_name] = production
-        with merge_checkpoint.merge_lock(production.checkout, production_name):
+        with merge_lock(production.checkout, production_name):
             pass
     with staff.operation():
         for production_name, units in members.items():

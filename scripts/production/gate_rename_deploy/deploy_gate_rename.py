@@ -35,7 +35,7 @@ OVERRIDES = (
     *override_guard.OVERRIDE_VARIABLES,
     "BUILDLOG_DIR", "BUILD_TARGETS_STATE_DIR", "VERIFY_STEPS_DIR", "VERIFY_PROC_ROOT",
     "BUILD_HOLD_ENFORCER_DIR", "BUILD_HOLD_CGROUP_ROOT", "GATE_STATE_DIR", "MERGE_GATE_STATE_DIR",
-    session_folder.ROOT_ENV, "TMPDIR", "TEMP", "TMP", "USER_ZONE_CONF", conf_reads.CONF_READ_LOG,
+    session_folder.ROOT_ENV, "TMPDIR", "TEMP", "TMP", conf_reads.CONF_READ_LOG,
     "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
     "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE", "GIT_CONFIG", "GIT_CONFIG_COUNT",
     "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_GLOBAL",
@@ -295,7 +295,7 @@ def wait_cloud(roots: rename.RecordRoots, settings: DeploymentSettings) -> None:
 def wait_kept(settings: DeploymentSettings) -> None:
     with ExitStack() as cleanup:
         descriptors: list[int] = []
-        holds = build_hold.natedev_holds(build_hold.holder_directory())
+        holds = build_hold.home_holds(build_hold.holder_directory())
         if not holds.in_force:
             raise DeploymentFailed("The drain hold is absent. Set the drain hold before another run.", 2)
         for holder in holds.in_force:
@@ -319,7 +319,7 @@ def wait_kept(settings: DeploymentSettings) -> None:
 
 
 def in_force_holder() -> build_hold.Holder:
-    holds = build_hold.natedev_holds(build_hold.holder_directory()).in_force
+    holds = build_hold.home_holds(build_hold.holder_directory()).in_force
     if not holds:
         raise DeploymentFailed("The drain hold is absent. Set the drain hold before another run.", 2)
     own = build_hold.holder_path(build_hold.holder_directory(), HOLDER).name
@@ -461,7 +461,7 @@ def execute_step(number: int, paths: DeploymentPaths, state: DeploymentState) ->
     if number == 1:
         wait_cloud(discover_roots(paths), paths.settings)
     elif number == 2:
-        holds = build_hold.natedev_holds(build_hold.holder_directory())
+        holds = build_hold.home_holds(build_hold.holder_directory())
         if not holds.in_force:
             state.owns_hold = True
             save(paths, state)

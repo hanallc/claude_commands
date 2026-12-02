@@ -12,8 +12,8 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-from scripts.lib import land_main, main_push_lock, waiting_rows
-from scripts.production import checkpoint_gate, integration_push, production_doc, staff, unit_lookup
+from scripts.lib import code_pin, land_main, live_settings, main_push_lock, waiting_rows
+from scripts.production import checkpoint_gate, integration_push, production_doc, session_staff, staff, unit_lookup
 from scripts.production.integration_push import PushCommand
 from scripts.production.production_names import CARGO_LINER_PRODUCTION
 
@@ -58,6 +58,8 @@ class ApprovedPromotion:
     sha: str
 
     def install(self, checkout: Path, expected_head: str) -> None:
+        # The steps after a promotion must not import new modules beside old ones.
+        _ = code_pin.pin_before_move(checkout)
         waiting_rows.move_to(checkout, self.sha, fast_forward=True, expected_head=expected_head)
 
     def land(self, checkout: Path, *, installation: MainInstallation | None = None) -> land_main.Landed:
@@ -108,8 +110,8 @@ def require_approval(source: Path, branch: str, tip: str, approval: PromotionApp
         enrolled = isinstance(paths, production_doc.EnrolledPaths)
         if enrolled:
             lines = document.read_text(encoding="utf-8").splitlines()
-            if (paths.integration != source.resolve()
-                    or production_doc.production_field(lines, "Merge branch") != branch):
+            merge = session_staff.production_merge_git(document, lines)
+            if paths.integration != source.resolve() or merge.folder != paths.integration or merge.branch != branch:
                 raise production_doc.Refusal(f"{document}: source is not the production integration branch")
     except (OSError, ValueError, production_doc.Refusal) as error:
         raise checkpoint_gate.Stop("promote", "held", str(error), "repair the production identity and retry") from error
@@ -142,7 +144,7 @@ def is_main_branch(branch: str) -> bool:
 
 
 def integration_push_script(production: production_doc.ProductionDocument) -> str:
-    if is_main_branch(production.merge_branch) and isinstance(production.merge_checkout, production_doc.LegacyProduction):
+    if is_main_branch(production.merge_branch) and isinstance(production.enrolled_main, production_doc.LegacyProduction):
         return ""
     return str(Path(integration_push.__file__).resolve())
 
@@ -176,11 +178,21 @@ def push_integration(source: Path, tip: str, branch: str, *, run_push: PushComma
 def push_checkpoint(production: production_doc.ProductionDocument, tip: str, *, run_push: PushCommand) -> None:
     """Push the tested SHA to the branch that accepts checkpoints."""
     source, branch = production.checkout, production.merge_branch
-    if is_main_branch(branch) and isinstance(production.merge_checkout, production_doc.LegacyProduction):
+    if is_main_branch(branch) and isinstance(production.enrolled_main, production_doc.LegacyProduction):
         with main_push_lock.main_push_lock(source):
             _push_exact(source, tip, "refs/heads/main", run_push)
     else:
         push_integration(source, tip, branch, run_push=run_push)
+
+
+def publish_waiting_rows(source: Path) -> None:
+    """Add the waiting Save rows to main inside this promotion's main push lock hold.
+
+    A failure is one report line and never fails the promotion; the notes timer tries again.
+    """
+    published = live_settings.publish_in_merge(source)
+    if published.lines:
+        checkpoint_gate.report("settings", "warning" if published.failed else "ok", "; ".join(published.lines))
 
 
 def publish(approval: PromotionApproval, source: Path, branch: str, tip: str,
@@ -190,6 +202,7 @@ def publish(approval: PromotionApproval, source: Path, branch: str, tip: str,
         require_exact_commit(source, tip)
         require_approval(source, branch, tip, approval)
         destinations(ApprovedPromotion(tip))
+        publish_waiting_rows(source)
         return PublishedMain(tip)
 
 
@@ -199,6 +212,7 @@ def publish_legacy_main(source: Path, tip: str,
     with main_push_lock.main_push_lock(source):
         require_exact_commit(source, tip)
         destinations(ApprovedPromotion(tip))
+        publish_waiting_rows(source)
         return PublishedMain(tip)
 
 

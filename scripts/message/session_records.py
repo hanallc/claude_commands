@@ -6,7 +6,6 @@ import math
 import os
 import stat
 import time
-import tomllib
 from collections.abc import Callable, Generator, Iterable, Iterator, Set
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -16,6 +15,7 @@ from pathlib import Path
 from typing import Literal, NotRequired, TypedDict, cast
 from uuid import UUID
 
+from scripts.lib import conf
 from scripts.lib.transcripts import config_dirs as config_dirs, transcript_paths, uncompressed_path
 from scripts.lib.session_paths import sessions_directory
 from scripts.message.process_identity import process_start as process_start
@@ -98,17 +98,9 @@ class SessionRetryPolicy:
 
 
 def retry_policy() -> SessionRetryPolicy:
-    """Read tuning at use; a missing or invalid setting never invents a retry budget."""
-    path = Path(__file__).resolve().parents[2] / "config/session_retries.toml"
-    with path.open("rb") as source:
-        values = cast(dict[str, object], tomllib.load(source))
-    count = values.get("registry_reads")
-    if not isinstance(count, int) or isinstance(count, bool) or count < 1:
-        raise ValueError(f"{path}: registry_reads must be a positive integer")
-    delay = values.get("registry_delay_seconds")
-    if not isinstance(delay, (int, float)) or isinstance(delay, bool) or not 0 <= delay < float("inf"):
-        raise ValueError(f"{path}: registry_delay_seconds must be finite and nonnegative")
-    return SessionRetryPolicy(count, float(delay))
+    """Read the retry policy when a registry operation needs it."""
+    settings = conf.read("session_retries")
+    return SessionRetryPolicy(settings.whole("registry_reads"), settings.number("registry_delay_seconds"))
 
 
 @dataclass(frozen=True)
@@ -395,11 +387,13 @@ def session_liveness(session_id: str, registry: RegistryRead | None = None, *, d
     """Find a running session and its PID within the registry read deadline.
 
     Report unknown liveness if the registry or process identity is unreadable.
+    An incomplete record that proves another conversation, such as one still starting, leaves the answer known.
     Pass one registry read to check multiple sessions."""
     reading = _liveness_registry.get() if registry is None else registry
     if isinstance(reading, ReadCurrentRegistry):
         try:
-            reading = read_registry() if deadline == math.inf else read_registry(deadline=deadline)
+            reading = (read_registry(for_session=session_id) if deadline == math.inf
+                       else read_registry(for_session=session_id, deadline=deadline))
         except RegistryReadExpired as error:
             observed = next(_session_observations(session_id, error.registry), None)
             if observed is None:
@@ -411,7 +405,7 @@ def session_liveness(session_id: str, registry: RegistryRead | None = None, *, d
 def session_processes(session_id: str) -> SessionProcesses | SessionLivenessUnknown:
     """Count all registered processes; incomplete evidence cannot prove a unique process."""
     pids: list[int] = []
-    for observed in _session_observations(session_id, read_registry()):
+    for observed in _session_observations(session_id, read_registry(for_session=session_id)):
         if isinstance(observed, SessionLivenessUnknown):
             return observed
         pids.append(observed.pid)

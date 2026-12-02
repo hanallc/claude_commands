@@ -229,6 +229,8 @@ class VerifyMacOnlyTests(VerifyMacOffloadFixture):
         self.assertEqual(json.loads((self.runner_state / "forwarded-environment.json").read_text()), automatic_environment)
 
     def test_int_during_long_busy_poll_stops_every_child(self) -> None:
+        if signal.getsignal(signal.SIGINT) == signal.SIG_IGN:
+            self.skipTest("The caller ignores SIGINT.")
         real_sleep = shutil.which("sleep")
         assert real_sleep is not None
         self.route_waits_through_sleep('#!/bin/sh\n'
@@ -245,7 +247,7 @@ class VerifyMacOnlyTests(VerifyMacOffloadFixture):
         self.assertEqual(self.last_call()["outcome"], "interrupted")
         self.assertEqual(self.last_call()["status"], 130)
         self.assertEqual(self.local_runs(), [])
-        self.assert_nothing_outlives()
+        self.assert_nothing_outlives(guardian=process.session_id)
 
     def test_busy_then_blocked_refuses_instead_of_polling(self) -> None:
         admission = caller_admission(self, self.root, self.environment)
@@ -334,6 +336,31 @@ class VerifyMacOnlyTests(VerifyMacOffloadFixture):
         self.assertEqual(self.last_call()["mac"], "passed_full")
         self.assertEqual(self.routing_record()["target"], "mac")
         self.assertGreater(self.routing_record()["hold_wait_s"], 0)
+
+    def test_pinned_mac_busy_decline_waits_in_its_episode_and_then_runs(self) -> None:
+        # The queue sees a free Mac, but another run takes the claim first. The pinned run waits.
+        free = self.runner_state / "mac-free"
+        process = self.start_verify("test", "sample", "--target", "mac", extra={
+            "TEST_RUNNER_BUSY_UNTIL": str(free), "TEST_RUNNER_MAC": "passed",
+            "TEST_RUNNER_STATUS": "0", "TEST_FREE_NOW_FREE": "1",
+            "TEST_PROVIDER_ALLOW_RUNNER_REFUSALS": "1",
+        })
+        self.addCleanup(self.stop_verify, process)
+        self.wait_for_path(self.runner_state / "placement-refusal.json", (process,))
+        busy = cast(dict[str, object], json.loads((self.runner_state / "placement-refusal.json").read_text()))
+        self.assertEqual(busy["reason"], "busy")
+        _ = free.write_text("free\n")
+        output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
+        self.assertEqual(process.returncode, 0, output + errors)
+        self.assertNotIn("target mac refused", errors)
+        self.assertEqual(self.local_runs(), [])
+        events = self.runner_events()
+        self.assertGreaterEqual(len(events), 2)
+        # The assignment file name holds the episode, so the run kept its queue place.
+        files = {event["args"][event["args"].index("--assignment-file") + 1] for event in events}
+        self.assertEqual(len(files), 1, files)
+        self.assertEqual(self.last_call()["mac"], "passed_full")
+        self.assertEqual(self.routing_record()["target"], "mac")
 
     def test_policy_refusals_start_nothing(self) -> None:
         result, = self.parser_results([("test", "sample", "--env", "SHOTS")])
@@ -606,7 +633,7 @@ class VerifyMacOnlyTests(VerifyMacOffloadFixture):
         self.assertEqual(self.last_call()["outcome"], "interrupted")
         self.assertEqual(self.last_call()["status"], 143)
         self.assertEqual(self.local_runs(), [])
-        self.assert_nothing_outlives()
+        self.assert_nothing_outlives(guardian=process.session_id)
 
     def test_missing_runner_refuses_instead_of_running_locally(self) -> None:
         self.runner.unlink()

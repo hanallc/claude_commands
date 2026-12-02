@@ -88,6 +88,8 @@ When the list is unavailable, the display shows `Changes not read yet` and the c
 Each commit's `Claude-Session` id maps to a local session through the transcript that records it.
 The refresh finds that transcript with one `rg` scan of the Claude projects folders and keeps the answer in `<rebuild.cache>-sessions.json`.
 A new session id costs one scan; a known id costs none.
+The refresh writes each of the two files only when its text changes (List 1104).
+An unchanged file keeps its stamp, so the console does not render Studio or rebuild Review for it.
 A failed probe keeps the last list and its system identities.
 The status line names each waiting rebuild once in the `For you:` row.
 The status line shows the first cached commit subject for a rebuild found by the system check.
@@ -139,8 +141,8 @@ Otherwise, they require a switch log entry for the active generation.
 The system profile must name a generation that resolves to the active store path.
 The profile link must precede the active system link.
 The newest log entry for that generation must be a switch to that store path.
-Its timestamp must follow the change to the active system link.
-The log records whole seconds, so an entry in the activation second cannot confirm the order.
+A log timestamp in whole seconds must fall in the activation second or a later second.
+A log timestamp with fractional seconds must be strictly later than the activation timestamp.
 The probe checks the links twice to detect changes during the read.
 The probe separates live metadata from the log before checking the revision.
 An older switch can share the active store path.

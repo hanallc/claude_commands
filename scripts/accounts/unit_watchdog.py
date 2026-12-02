@@ -33,7 +33,6 @@ SCRIPTS = Path(__file__).resolve().parents[1]
 
 from scripts.agents.remote import local_machine
 
-from scripts.herdr import pane_launch
 from scripts.herdr import herdr
 from scripts.production import live_units, unit_lookup
 from scripts.agents import pane_record
@@ -84,6 +83,7 @@ class RecoveryFinished:
     """The worker result has been read but not consumed."""
     failure: str
     result_path: Path
+    timed_out: bool = False
 
 
 class RecoverableUnit(TypedDict):
@@ -177,6 +177,7 @@ def _sources(report_failure: Callable[[str], None] = lambda _message: None) -> d
 
     record = staff.initial_snapshot()
     sources: dict[tuple[str, str], RecoverySource | NoRecovery] = {}
+    label = ""
     for member in staff.active(record, "unit"):
         if not isinstance(member.worktree, staff.PresentWorktree) or member.worktree.machine != local_machine():
             continue
@@ -190,12 +191,12 @@ def _sources(report_failure: Callable[[str], None] = lambda _message: None) -> d
         if entry is None or entry.get("ended", False):
             sources[(production, member.name)] = NoRecovery(member.current_session)
             continue
-        home = pane_launch.config_home(entry, record=record)
-        if isinstance(home, staff.HomeUnknown):
-            print(f"anomaly: {member.name}: session home is unknown; select the normal account", file=sys.stderr)
-            label = accounts.role_account("unit").label
-        else:
-            label = accounts.claude_config_label(home.path)
+        if not label:
+            try:
+                label = accounts.role_account("unit").label
+            except accounts.AccountsError as error:
+                report_failure(f"watchdog: {error}")
+                return {}
         owner = RecoverableUnit(session_id=member.current_session, name=member.name,
             cwd=str(member.worktree.path), unit=member.name, production=production)
         sources[(production, member.name)] = RecoverySource(owner, label, member.id)
@@ -309,8 +310,9 @@ def _recovery_result(job: RecoveryJob, now: datetime) -> RecoveryStillRunning | 
     result = Path(job["result"])
     if not result.exists() and now - datetime.fromisoformat(job["started"]) < timedelta(seconds=settings().recovery_result_seconds):
         return RecoveryStillRunning()
-    failure = (cast(object, json.loads(result.read_text(encoding="utf-8"))) if result.exists()
-               else "detached restart did not finish within its time limit")
+    if not result.exists():
+        return RecoveryFinished("detached restart did not finish within its time limit", result, timed_out=True)
+    failure = cast(object, json.loads(result.read_text(encoding="utf-8")))
     if not isinstance(failure, str):
         raise ValueError("invalid watchdog recovery result")
     return RecoveryFinished(failure, result)
@@ -425,9 +427,11 @@ def _run(now: datetime, *, dry_run: bool, exited: ExitRecovery | None = None) ->
                         if outage is None:
                             outage = DownOutage(first_seen=now.isoformat())
                         retained[key] = outage
-                        if exited is not None and key == exited.identity and not exited.managed:
+                        reported_exit = exited is not None and key == exited.identity
+                        if exited is not None and reported_exit and not exited.managed:
                             _retain_exit(exited, outage, retained)
-                        if datetime.fromisoformat(outage["first_seen"]) >= now:
+                        # A reported exit, such as a failed move start, starts its recovery at once.
+                        if datetime.fromisoformat(outage["first_seen"]) >= now and not reported_exit:
                             continue
                         if dry_run:
                             lines.append(f"watchdog: would restart {unit} from {source.label}'s pane launch")
@@ -448,6 +452,10 @@ def _run(now: datetime, *, dry_run: bool, exited: ExitRecovery | None = None) ->
                             # Keep the result and job if the fresh read is unreadable.
                             outcome.result_path.unlink(missing_ok=True)
                             _ = outage.pop("job")
+                            if outcome.timed_out:
+                                from scripts.lib import limit_stops
+                                limit_stops.record(limit_stops.ConfigLimit("agent_notes", "watchdog.recovery_seconds"),
+                                                   _recovery_seconds(), f"unit watchdog restart of {unit}")
                             since = datetime.fromisoformat(outage["first_seen"]).astimezone(user_zone()).strftime("%H:%M %Z")
                             text = (f"watchdog: {unit} was down since {since}; restarted on {restored}" if restored else
                                 f"watchdog: {unit} was down since {since}; {failure or 'restart did not make the session live'}; "
