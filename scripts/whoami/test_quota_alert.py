@@ -13,7 +13,7 @@ import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext, redirect_stdout
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from threading import Event
 from datetime import datetime, timedelta
 from io import StringIO
@@ -1314,6 +1314,20 @@ class QuotaAlertRerunTests(support.CodexRerunFixture):
                                  and row["why"] == f"auto: {head.id}"]
                     self.assertEqual({row["move_id"] for row in requested}, {original_move_id})
 
+
+
+class WorkerStopRetryTests(unittest.TestCase):
+    def test_the_quota_pass_runs_the_worker_stop_again_only_while_a_stop_is_owed(self) -> None:
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        state = folder / "quota_alert.json"
+        _ = self.enterContext(mock.patch.object(quota_alert, "STATE", state))
+        retry = cast(Callable[[], None], getattr(quota_alert, "_retry_worker_stop"))
+        with support.worker_mode_broadcasts() as sent:
+            retry()
+            self.assertEqual(sent.stops, [])
+            _ = quota_state.worker_stop_owed_path(state).write_text("{}")
+            retry()
+            self.assertEqual(sent.stops, [["worker_capacity.py", "stop"]])
 
 
 class NoWorkerModeReadTests(unittest.TestCase):

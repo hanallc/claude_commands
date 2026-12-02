@@ -2643,6 +2643,12 @@ def _retry_weekly_zero_reports() -> None:
                 lambda: ["retry-report", digest], unit_options=(f"--unit=quota-codex-report-{digest}",))
 
 
+def _retry_worker_stop() -> None:
+    """Run the worker stop again when the last stop left a worker or pane open; the stop ends the record when the mode ends."""
+    if quota_state.worker_stop_owed_path(STATE).exists():
+        _ = _start_detached("Codex worker stop", "production/worker_capacity.py", lambda: ["stop"])
+
+
 @contextmanager
 def _weekly_zero_state(readings: CodexAlertPassReadings,
                        clock: Callable[[], datetime]) -> Generator[tuple[State, frozenset[str]]]:
@@ -2663,6 +2669,7 @@ def _weekly_zero_state(readings: CodexAlertPassReadings,
         _end_weekly_zero_tracking(stopped)
 
     _retry_weekly_zero_reports()
+    _retry_worker_stop()
     if not existing and not exhausted:
         return
     _resolve_worker_owners()
