@@ -1556,6 +1556,16 @@ The sender releases the claim only when both sends return `failed`, `refused`, o
 Every other outcome preserves the delivered claim.
 The sender prints each send outcome header to the journal.
 
+A waiting placement whose client stopped asking keeps its place, but it holds no row behind it (List 1188).
+A live placement client asks again each waiting pass. The service keeps the time of each client's last request in memory.
+A client that has not asked for 2 × `estimate_refresh_seconds` has stopped. The factor 2 is a rule of the code, not a setting.
+After a service start, a loaded placement counts from the start time.
+The pass gives such rows to the walk in `QueueInputs.stopped_clients`. The walk does not make such a row the queue head or the first held row.
+The row cannot start, so it takes no memory. When its client asks again, the row is the head again at once.
+The service tells the owner session one time for each stop, through `send_admission_alert` with a once key.
+The notice is row 67 "Head with no client" on the Alerts page. It names the run and the time of its last request.
+An admission client with a socket never counts as stopped: a closed socket already ends its wait.
+
 `build_queue/head_stall.py` watches for a stalled queue head. `buildlog sample` runs it each minute on natedev.
 It reads `queue.json` and the tail of `queue_times.jsonl`. It does not ask the service.
 The watch uses `head_stall_alert_minutes` from `build_admission.conf` as the stall limit.

@@ -6149,6 +6149,9 @@ class StrictLineReplayTests(unittest.TestCase):
         self.assertIn(nextest, starts)
 
 
+NO_STOPPED_CLIENTS: frozenset[str] = frozenset()
+
+
 class StrictTargetLineTests(unittest.TestCase):
     def waiter(self, pid: int, need: float, **fields: object) -> admission_records.Waiter:
         return cast(admission_records.Waiter, cast(object, {"pid": pid, "start_time": str(pid),
@@ -6156,14 +6159,16 @@ class StrictTargetLineTests(unittest.TestCase):
             "session_id": f"session-{pid}", "session_name": f"row {pid}", "step": "nextest", **fields}))
 
     def plan(self, *waiters: admission_records.Waiter, free: int = 14,
-             slots: tuple[admission_records.RunSlot, ...] = ()) -> tuple[gate.PassRow, ...]:
+             slots: tuple[admission_records.RunSlot, ...] = (),
+             stopped: frozenset[str] = NO_STOPPED_CLIENTS) -> tuple[gate.PassRow, ...]:
         active = fixture_reservation(100, GIB, step="nextest", folder="/runner")
         active["repo"] = "gpu-project"
         running = admission_records.RunningStep("runner", "runner", "nextest", "/runner", GIB,
             admission_records.PromisedMemory(GIB), pid=100)
         inputs = admission_records.QueueInputs([(Path(str(row["pid"])), row) for row in waiters],
             (running,), (active,), admission_records.HostMemory(free * GIB, 64 * GIB),
-            admission_records.NoPressureHold(), admission_records.ReadyToStart(), NOW_EPOCH, slots=slots)
+            admission_records.NoPressureHold(), admission_records.ReadyToStart(), NOW_EPOCH, slots=slots,
+            stopped_clients=stopped)
         policy = admission_policy_fixture()
         policy = replace(policy, timing=replace(policy.timing, recovery_start_seconds=0),
             gpu_tests=admission_records.GpuTestSlots(1, frozenset({"gpu-project"})))
@@ -6190,6 +6195,20 @@ class StrictTargetLineTests(unittest.TestCase):
                 estimated_at=NOW_EPOCH - 86_400), self.waiter(3, 7.6))
         self.assertIsInstance(rows[1].reason, admission_records.EstimateExpired)
         self.assert_behind(rows[2], 2)
+
+    def test_a_row_whose_client_stopped_keeps_its_place_and_holds_no_row_behind_it(self) -> None:
+        heads = {"expired estimate": self.waiter(1, 1, estimated_at=NOW_EPOCH - 86_400), "no room": self.waiter(1, 20)}
+        for name, head in heads.items():
+            for stopped in (False, True):
+                with self.subTest(head=name, stopped=stopped):
+                    rows = self.plan(head, self.waiter(2, 7.6), stopped=frozenset({"1-1"}) if stopped else NO_STOPPED_CLIENTS)
+                    self.assertEqual([row.owner for row in rows], ["1-1", "2-2"])
+                    self.assertIsInstance(rows[0].admission, gate.NotAdmitted)
+                    if stopped:
+                        self.assertNotIsInstance(rows[0].reason, admission_records.HeadAdmissionStatus)
+                        self.assertIsInstance(rows[1].admission, gate.ProposedAdmission)
+                    else:
+                        self.assert_behind(rows[1], 1)
 
     def test_a_row_can_use_natedev_when_the_row_ahead_can_only_use_the_mac(self) -> None:
         for route in (MAC_ONLY, PinnedTarget("mac")):
