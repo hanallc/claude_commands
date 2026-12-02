@@ -181,18 +181,30 @@ class CatchUpTests(unittest.TestCase):
                          + "[11-13 13:20:00]\nUse the original prompt.\n")
 
     def test_claude_user_prompts_skip_tool_results_and_hook_text(self) -> None:
+        queued = {"type": "queued_command", "origin": {"kind": "human"}, "humanTurn": True, "commandMode": "prompt"}
         _ = self.write(str(self.claude.parent), self.claude.name, [
             *CLAUDE_RECORDS,
             claude_record(6, "user", [{"type": "tool_result", "content": "tool output"},
                                       {"type": "text", "text": "tool annotation"}]),
+            claude_record(7, "user", "Check the row."),
             claude_record(8, "user", "<system-reminder>Hook output.</system-reminder>"),
             claude_record(9, "user", "Outside the default window."),
+            {"type": "attachment", "timestamp": "2026-11-13T22:10:00Z", "attachment": {
+                **queued, "source_uuid": "fixture-command", "timestamp": "2026-11-13T22:03:23Z",
+                "prompt": "Read the next item."}},
+            {"type": "queue-operation", "operation": "remove", "reason": "absorbed_mid_turn",
+             "commandUuid": "fixture-command", "timestamp": "2026-11-13T22:10:00Z"},
+            {"type": "attachment", "timestamp": "2026-11-13T22:10:00Z", "attachment": {
+                **queued, "timestamp": "2026-11-13T22:04:35Z", "prompt": "Keep this old prompt."}},
         ])
         output = io.StringIO()
         with redirect_stdout(output):
             self.assertEqual(catch_up.main([f"session:{CLAUDE_ID}", "--user-prompts", "--near",
                                             "2026-11-13T22:00:00"]), 0)
-        self.assertEqual(output.getvalue(), "[11-13 22:02:00]\nContinue the transfer.\n")
+        self.assertEqual(output.getvalue(), "[11-13 22:02:00]\nContinue the transfer.\n"
+                         + "[11-13 22:03:23]\nRead the next item.\n"
+                         + "[11-13 22:04:35]\nKeep this old prompt.\n"
+                         + "[11-13 22:07:00]\nCheck the row.\n")
 
     def test_claude_user_prompts_skip_generated_records(self) -> None:
         teammate = '<teammate-message teammate_id="fixture">Peer message.</teammate-message>'

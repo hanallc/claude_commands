@@ -32,6 +32,7 @@ from scripts.production.update_registration import RegistrationFailure
 from scripts.review_links import change_browser, change_page, console, console_theme, fuzzy_search, go_ledger
 from scripts.review_links import new_item_dialog, page_frame, page_version, pasted_image
 from scripts.review_links import question_path, record_table, review_actions, review_events, review_items, review_legacy, review_link, review_page
+from scripts.review_links.review_page import linked_review_keys as linked_review_keys, review_detail_keys
 from scripts.review_links import review_save_bug, search_fold, settings_page, staff_names, studio_page
 from scripts.review_links import question_record
 from scripts.review_links.review_actions import ListFeedbackDelivery as ListFeedbackDelivery
@@ -1072,9 +1073,31 @@ def top_button(mark: TopPriorityMark) -> str:
     return '<button name="action" value="top">Make top priority</button>' if mark is TopPriorityMark.MAKE_TOP else ''
 
 
-def repair_buttons(entry: ListRecord, members: staff.StaffSnapshot, *, repaired: bool) -> str:
+class SuggestedAction(StrEnum):
+    WORKS = "works"
+    MARK_READ = "read"
+    NONE = ""
+
+
+def suggested_action(state: the_list.ItemState, *, works_shown: bool, unread: bool) -> SuggestedAction:
+    """Choose the action to highlight on an open item."""
+    if state is the_list.ItemState.DELIVERED and works_shown:
+        return SuggestedAction.WORKS
+    if unread and state is not the_list.ItemState.CLOSED:
+        return SuggestedAction.MARK_READ
+    return SuggestedAction.NONE
+
+
+def mark_read_button(suggestion: SuggestedAction, *, tooltip: str = '') -> str:
+    highlight = 'data-suggested ' if suggestion is SuggestedAction.MARK_READ else ''
+    return f'<button {tooltip}{highlight}name="action" value="read">Mark read</button>'
+
+
+def repair_buttons(entry: ListRecord, members: staff.StaffSnapshot, *, repaired: bool,
+                   suggested: bool = False) -> str:
     works = (page_frame.verdict_button(page_frame.VerdictItemType.LIST_REPAIR, page_frame.VerdictAction.WORKS,
-                                     receiver=page_frame.SendWithoutName.SAVE_ONLY) if repaired else '')
+                                      receiver=page_frame.SendWithoutName.SAVE_ONLY, suggested=suggested)
+             if repaired else '')
     receivers = " and ".join(dict.fromkeys((owner_name(members, entry.item.owner),
                                           owner_name(members, entry.item.producer))))
     not_fixed = page_frame.verdict_button(page_frame.VerdictItemType.LIST_REPAIR, page_frame.VerdictAction.NOT_FIXED,
@@ -1118,7 +1141,10 @@ def feedback_form(entry: ListRecord, secret: str, *, members: staff.StaffSnapsho
                   unread_answers: frozenset[the_list.UnreadAnswerId],
                   mark: TopPriorityMark = TopPriorityMark.HIDDEN, change_read: str = '') -> str:
     question = the_list.question_item(entry.item) is not the_list.NoQuestionItem.ORDINARY
+    unread = (bool(change_read or unread_answers) or the_list.ItemMark.NEW_ANSWER in entry.item.marks
+              or isinstance(entry.item.unread_at, datetime))
     if question and entry.item.state is the_list.ItemState.ANSWERED:
+        suggestion = suggested_action(entry.item.state, works_shown=False, unread=unread)
         owner = entry.item.owner
         receiver = html.escape(owner_name(members, owner), quote=True)
         field = "words-" + entry.key.replace("/", "-")
@@ -1134,11 +1160,14 @@ def feedback_form(entry: ListRecord, secret: str, *, members: staff.StaffSnapsho
                 + '<input type="hidden" name="until" value="">'
                 + review_page.words_field(field, "words", 4, maxlength=10000).replace('<textarea', '<div class="list-composer"><textarea', 1)
                 + '<div class="list-composer-bar"><div class="list-tell"><span role="status" data-send-status hidden></span>'
-                + ask + f'<button {tooltip}name="action" value="read">Mark read</button>'
+                + ask + mark_read_button(suggestion, tooltip=tooltip)
                 + work_item_menu(entry.item.number) + '</div></div></div></form>')
     can_read = (the_list.question_can_mark_read(entry.item, unread_answers, shown_linked_answer=bool(change_read))
-                if question else bool(change_read) or isinstance(entry.item.unread_since, datetime))
-    read = '<button name="action" value="read">Mark read</button>' if can_read else ''
+                if question else unread)
+    has_report = isinstance(entry.item.report, the_list.ListReport)
+    works_shown = has_report and entry.item.state is the_list.ItemState.DELIVERED
+    suggestion = suggested_action(entry.item.state, works_shown=works_shown, unread=unread and can_read)
+    read = mark_read_button(suggestion) if can_read else ''
     top = top_button(mark)
     key = html.escape(entry.key.replace('/', '-'), quote=True)
     scheduled = not isinstance(schedule, the_list.NoSchedule)
@@ -1156,11 +1185,10 @@ def feedback_form(entry: ListRecord, secret: str, *, members: staff.StaffSnapsho
     remove = ('<button name="action" value="remove">Close item</button>'
               if entry.item.question_kind is the_list.NoQuestionItem.ORDINARY else '')
     repair = ''
-    if isinstance(entry.item.report, the_list.ListReport):
-        repaired = entry.item.state is the_list.ItemState.DELIVERED
-        if repaired:
+    if has_report:
+        if works_shown:
             words_label = "Your words about this repair"
-        repair = repair_buttons(entry, members, repaired=repaired)
+        repair = repair_buttons(entry, members, repaired=works_shown, suggested=suggestion is SuggestedAction.WORKS)
     ask = ''
     ask_signature: the_list.ListQuestionSignature | the_list.ListQuestionRoute = the_list.ListQuestionRoute.CURRENT
     if not scheduled:
@@ -1195,16 +1223,6 @@ def feedback_form(entry: ListRecord, secret: str, *, members: staff.StaffSnapsho
 def review_card_link(key: str, label: str) -> str:
     url = html.escape(review_page.card_url(key), quote=True)
     return f'<a href="{url}" data-list-review-card="" aria-haspopup="dialog">{html.escape(label)}</a>'
-
-
-def linked_review_keys(item: the_list.ListItem) -> tuple[str, ...]:
-    """Name the Review records an item shows. A question item shows only item numbers, so it shows none."""
-    if item.question_kind is not the_list.NoQuestionItem.ORDINARY:
-        return ()
-    origin = item.native_question
-    if isinstance(origin, the_list.NativeQuestionItem) and origin.kind is the_list.QuestionItemKind.TO_NATE:
-        return tuple(key for key in item.reviews if key != origin.source_key)
-    return item.reviews
 
 
 def review_summary(item: the_list.ListItem, reviews: Mapping[str, review_items.ReviewItem], today: datetime, *,
@@ -2281,16 +2299,8 @@ type ImmediateReviewRecords = ReviewRecords | Literal[LinkedReviewRead.FROM_DISK
 type ReviewDisplay = ReviewRecords | Literal[LinkedReviewRead.AFTER_RENDER]
 
 
-def _review_detail_keys(item: the_list.ListItem, *, change_keys: frozenset[str] = NO_CHANGE_KEYS) -> tuple[str, ...]:
-    keys = tuple(key for key in linked_review_keys(item) if key not in change_keys)
-    report = item.report
-    if isinstance(report, the_list.ListReport) and report.evidence_key not in change_keys and report.evidence_key not in keys:
-        return (*keys, report.evidence_key)
-    return keys
-
-
 def _has_all_review_details(item: the_list.ListItem, reviews: ReviewRecords) -> bool:
-    return all(key in reviews for key in _review_detail_keys(item))
+    return all(key in reviews for key in review_detail_keys(item))
 
 
 def read_linked_reviews(root: Path, *, members: staff.StaffSnapshot, sources: list[Path] | None = None,
@@ -2381,7 +2391,7 @@ def linked_reviews(root: Path, members: staff.StaffSnapshot, records: ImmediateR
                    items: Iterable[the_list.ListItem], *, defer_missing: bool = False,
                    disk_cache: LinkedReviewCache | None = None,
                    sources: review_items.ReviewSourceStamps | None = None) -> ReviewRecords:
-    keys = {key for item in items for key in _review_detail_keys(item)}
+    keys = {key for item in items for key in review_detail_keys(item)}
     if records is not LinkedReviewRead.FROM_DISK and (defer_missing or keys <= records.keys()):
         return records
     if disk_cache is None:
@@ -2441,7 +2451,7 @@ def render_review_updates(root: Path, members: staff.StaffSnapshot, review_recor
                           disk_cache: LinkedReviewCache | None = None) -> str:
     """Render Review links and report details for items on the List."""
     failures = record_store.RecordReadFailures()
-    entries = [entry for entry in records(sources=failures) if _review_detail_keys(entry.item)]
+    entries = [entry for entry in records(sources=failures) if review_detail_keys(entry.item)]
     notice = list_read_notice(f'List record {path.name}' for path in sorted(failures.unavailable))
     if not entries:
         return notice
@@ -2454,7 +2464,7 @@ def render_review_updates(root: Path, members: staff.StaffSnapshot, review_recor
     updates: list[str] = []
     for entry in entries:
         incomplete = bool(sources.notices) and not _has_all_review_details(entry.item, reviews)
-        if incomplete and not any(key in reviews for key in _review_detail_keys(entry.item)):
+        if incomplete and not any(key in reviews for key in review_detail_keys(entry.item)):
             continue
         flag = ' data-list-review-read-incomplete' if incomplete else ''
         change_keys = item_changes(entry, changes).keys
@@ -2484,8 +2494,9 @@ def waiting_feedback_form(entry: ListRecord, secret: str, parking_label: str, me
     unpark = parked if entry.item.state != the_list.ItemState.CLOSED else ' hidden'
     key = html.escape(entry.key.replace('/', '-'), quote=True)
     note = 'Parked until ' + parking_label if parking_label else ''
-    read = '<button name="action" value="read">Mark read</button>' if unread else ''
-    return (FEEDBACK_FORM + ' data-waiting-actions>' + signed_form_fields(entry, secret, change_read=change_read)
+    read = mark_read_button(suggested_action(entry.item.state, works_shown=False, unread=unread)) if unread else ''
+    closed = ' data-closed-actions' if entry.item.state is the_list.ItemState.CLOSED else ''
+    return (FEEDBACK_FORM + f' data-waiting-actions{closed}>' + signed_form_fields(entry, secret, change_read=change_read)
             + '<input type="hidden" name="words"><input type="hidden" name="until">'
             + f'<p data-parked-detail{parked}>{note}</p>'
             + '<div class="list-actions">' + read + top
@@ -2655,8 +2666,10 @@ def render_item_detail(root: Path, entry: ListRecord, *, status: change_page.Del
     names = staff_names.StaffNames(staff.snapshot())
     changes = item_changes(entry, review_page.read_linked_changes(root, set(item.reviews), names.members, zone=user_zone()))
     change_answers = changes.unread_answers()
+    if isinstance(review_records, review_page.ReviewCardRecords) and item.state is not the_list.ItemState.CLOSED:
+        review_records = review_records.for_list_detail(review_detail_keys(item))
     reviews: ReviewRecords = (linked_reviews(root, names.members, review_records, (item,))
-                              if _review_detail_keys(item, change_keys=changes.keys) else {})
+                              if review_detail_keys(item, change_keys=changes.keys) else {})
     visibility = (the_list.question_visibility(entry.keeper, item, status)
                   if item.state is not the_list.ItemState.CLOSED and the_list.has_open_question(item)
                   else the_list.QuestionAttention())
@@ -2838,7 +2851,7 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
     parking_label = field_html("parked_until", item.parked_until, today, names) if parked else ""
     if parking_label:
         state += '<small data-parked-note>Parked until ' + parking_label + '</small>'
-    if reviews is LinkedReviewRead.AFTER_RENDER and _review_detail_keys(item, change_keys=change_keys):
+    if reviews is LinkedReviewRead.AFTER_RENDER and review_detail_keys(item, change_keys=change_keys):
         attrs += f' data-list-review-version="{review_version(item)}"'
     if any(identity not in change_keys for identity in keys):
         if reviews is LinkedReviewRead.AFTER_RENDER:
@@ -3133,7 +3146,7 @@ def action_state(owner: staff.StaffId, item: the_list.ListItem, *,
         saved["next_step_sort"] = progress.next_step.casefold()
     read_closed = read_closed_detail and saved.get("detail_closed", False)
     reviews: ReviewRecords = {}
-    if (has_detail and _review_detail_keys(item)) or (read_closed and report):
+    if (has_detail and review_detail_keys(item)) or (read_closed and report):
         try:
             reviews = linked_reviews(reading.root, members, review_records, (item,))
         except (OSError, ValueError, change_review.ChangeReviewError) as error:
@@ -4325,7 +4338,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
     reviews: ReviewDisplay = {}
     review_links_unavailable = False
     review_sources = review_items.ReviewSourceStamps(review_save_bug.file_source_failure)
-    if any(_review_detail_keys(entry.item) for entry in items):
+    if any(review_detail_keys(entry.item) for entry in items):
         try:
             reviews = (review_records if review_records is LinkedReviewRead.AFTER_RENDER
                        else linked_reviews(root, members, review_records, (entry.item for entry in items),
@@ -4407,7 +4420,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
         linked = not visible and selection.reveals(entry, open_question)
         shown += visible
         row_reviews = reviews
-        detail_keys = _review_detail_keys(entry.item, change_keys=change_keys)
+        detail_keys = review_detail_keys(entry.item, change_keys=change_keys)
         if detail_keys and (
             reviews is LinkedReviewRead.AFTER_RENDER
             or (include_counts and defer_counts and review_records is not LinkedReviewRead.FROM_DISK
@@ -5050,7 +5063,6 @@ overflow-wrap:anywhere}
 .work-item-menu [role=menuitem]:is(:hover,:focus-visible){background:color-mix(in srgb,var(--ink) 8%,transparent)}
 .work-item-menu [role=menuitem] b{font-weight:600}
 .work-item-menu [role=menuitem] span{color:var(--ink-2)}
-.list-tell [value="tell"]{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:600}
 .list-tell button:disabled{opacity:.45;cursor:default}.list-tell [data-send-status]{margin-left:0}
 [data-action-words-retries]{list-style:none;margin:10px 0 0;padding:0;display:grid;gap:8px}
 [data-words-retry]{display:flex;align-items:flex-start;justify-content:space-between;gap:10px;flex-wrap:wrap}
@@ -5187,8 +5199,14 @@ border:1px solid var(--line);border-radius:6px;overflow-wrap:anywhere}
 .list-composer-bar .list-tell{margin-left:auto;gap:8px}
 [data-feedback-form] .list-composer-bar :is(button,[data-later-toggle]){min-height:32px;padding:0 12px;border-radius:8px;
  font-size:14px;font-weight:500}
-.list-composer-bar :is(.list-actions,.list-parking-actions)>button,.list-composer-bar .list-park [data-later-toggle]{
- border-color:var(--line);background:transparent;color:var(--ink-2)}
+[data-feedback-form] .list-composer-bar :is(.list-actions,.list-parking-actions)>button,
+[data-feedback-form]:where(:not([data-closed-actions])) .list-repair-actions>button,
+[data-waiting-actions]:where(:not([data-closed-actions])) :is(.list-actions,.list-parking-actions)>button,
+[data-feedback-form] .list-park [data-later-toggle],
+[data-feedback-form] .list-tell>button[value="read"]{
+ border-color:var(--ink-3);background:color-mix(in srgb,var(--ink) 14%,transparent);color:var(--ink);font-weight:600}
+.list-tell [value="tell"],[data-feedback-form] :is(.list-actions,.list-tell)>button[data-suggested]{
+ border-color:var(--filled-accent);background:var(--filled-accent);color:var(--filled-accent-ink)}
 .list-composer-bar .list-tell [value="question"]{border:1px solid #55534d;background:var(--hover);color:var(--ink)}
 .list-composer-bar .list-tell [value="tell"]{font-weight:600}
 .list-panel-column [data-feedback-form]{margin-top:18px;padding-top:0;border-top:0}
@@ -5678,6 +5696,11 @@ function showEtaLines(span,text){
 }
 const shows=''' + json.dumps(list(ListChip)) + r''';
 const chipByState=''' + json.dumps({state.value: chip.value for state, chip in CHIP_BY_STATE.items()}) + r''';
+const suggestedActions=''' + json.dumps({
+    state.value: [[suggested_action(state, works_shown=works_shown, unread=unread)
+                   for unread in (False, True)] for works_shown in (False, True)]
+    for state in the_list.ItemState
+}) + r''';
 const showAliases=''' + json.dumps(SHOW_ALIASES) + r''';
 const filterFacets=''' + json.dumps(FILTER_FACETS) + r''';
 const staffFilters=''' + json.dumps(STAFF_FILTERS) + r''';
@@ -6291,6 +6314,18 @@ function matchesWords(data,search){
  return searchFields.some(([field,pattern])=>pattern && text(field).includes(search.replace(pattern,''))) ||
   fuzzyMatches(search,searchFields.map(([field])=>text(field)));
 }
+function hasNewAnswer(data){
+ return data.unreadAnswer==='true' || data.unreadChange==='true' || itemMarks(data).includes('New answer');
+}
+function syncSuggestedAction(item,form){
+ const data=item.dataset;
+ const worksShown=Boolean(form.querySelector('.list-repair-actions:not([hidden]) [value="works"]:not([hidden])'));
+ const unread=Boolean(form.querySelector('[value="read"]')) && (data.unread==='true' || hasNewAnswer(data));
+ const action=suggestedActions[data.state]?.[Number(worksShown)][Number(unread)];
+ for(const button of form.querySelectorAll('button:is([value="read"],[value="works"])')){
+  button.toggleAttribute('data-suggested',button.value===action);
+ }
+}
 function syncUnread(item,form,unread,unreadSort){
  item.dataset.unread=String(unread);
  const sortValues=JSON.parse(item.dataset.sortValues);
@@ -6308,20 +6343,23 @@ function syncUnread(item,form,unread,unreadSort){
  }else answerMark?.remove();
  if(!form) return;
  const canRead=Boolean(form.elements.change_read) || (item.dataset.questionItem!==undefined ? questionNeedsRead(item.dataset)
-  : unread && (!form.hasAttribute('data-waiting-actions') ||
-   item.dataset.unreadDelivery==='true' || item.dataset.unreadAnswer==='true'));
+  : form.hasAttribute('data-waiting-actions')
+   ? unread && (item.dataset.unreadDelivery==='true' || item.dataset.unreadAnswer==='true')
+   : unread || hasNewAnswer(item.dataset));
  if(!canRead) read?.remove();
  if(canRead){
   const button=read ?? document.createElement('button');
   if(item.dataset.questionItem===questionFromNate && item.dataset.state==='Answered')
    button.setAttribute('aria-description',markReadCloses);
   else button.removeAttribute('aria-description');
-  if(read) return;
-  button.name='action';button.value='read';button.textContent='Mark read';button.disabled=Boolean(form.dataset.sending);
-  const remove=form.querySelector('[value="remove"]');
-  if(remove) remove.after(button);
-  else form.querySelector('.list-actions,.list-tell')?.prepend(button);
+  if(!read){
+   button.name='action';button.value='read';button.textContent='Mark read';button.disabled=Boolean(form.dataset.sending);
+   const remove=form.querySelector('[value="remove"]');
+   if(remove) remove.after(button);
+   else form.querySelector('.list-actions,.list-tell')?.prepend(button);
+  }
  }
+ syncSuggestedAction(item,form);
 }
 function installListDetail(item,view=tableView){
   const detail=recordDetails(item);
@@ -7459,7 +7497,13 @@ function bindFeedbackForm(form,view=tableView){
    const retryRepair=repairRequests.get(key);
    const canReject=Boolean(!closed && notFixed && (repaired || retryRepair));
    if(repairActions) repairActions.hidden=!canReject;
-   if(works) works.hidden=!repaired || Boolean(retryRepair);
+   if(works){
+    const hidden=!repaired || Boolean(retryRepair);
+    if(works.hidden!==hidden){
+     works.hidden=hidden;
+     syncSuggestedAction(item,form);
+    }
+   }
    if(notFixed){
     const name=retryRepair?.payload.receiver ?? repairReceiver;
     if(name) notFixed.dataset.sendReceiver=name;
@@ -8866,7 +8910,8 @@ function reopenReturnedReview(){
  if(!activeReview && !activeListCard && returnedReviews.length) showReviewCard(returnedReviews.shift());
 }
 function versionListHasWork(){
- return Boolean(saving || undoItems.size || reviewDialog.querySelector('iframe[data-saving]'));
+ return Boolean(saving || undoItems.size || document.hasPendingImagePaste?.() ||
+  reviewDialog.querySelector('iframe[data-saving]'));
 }
 function versionListBusy(){
  return Boolean(versionListHasWork() ||
@@ -9646,6 +9691,7 @@ if(versionHost && tableView.openItem?.dataset.key===versionItem){
  new MutationObserver(publishVersionCardIdle).observe(reviewDialog,{
   subtree:true,childList:true,attributes:true,attributeFilter:['data-saving'],
  });
+ document.addEventListener('paste-image-idle',publishVersionCardIdle);
  versionHost.addEventListener('version-card-shown',publish);
  const toggle=tableView.openItem.querySelector('.list-toggle');
  toggle.disabled=true;

@@ -63,6 +63,24 @@ from scripts.test_times.gate_record import GateTimeLimit
 
 
 class GateFolderGuardTests(unittest.TestCase):
+    def test_retained_fixtures_under_both_parent_names_are_reported(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        current = gate.gate_test_parent(root / "mg-current") / "fixture"
+        old = root / "mg-old" / gate.OLD_GATE_TEST_PARENT_NAME / "fixture"
+        for folder in (current, old):
+            folder.mkdir(parents=True)
+            folder.with_name("link").symlink_to(folder, target_is_directory=True)
+
+        with redirect_stderr(io.StringIO()) as report:
+            gate.report_retained_gate_test_folders(root)
+
+        self.assertEqual(report.getvalue().splitlines(), [
+            f"kept for a manual removal list: {folder} (gate, an earlier test fixture created this folder)"
+            for folder in (current, old)
+        ])
+        self.assertTrue(current.is_dir())
+        self.assertTrue(old.is_dir())
+
     def test_gate_makes_the_test_runs_parent_again_after_a_prune(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         build = root / "build"
@@ -286,11 +304,6 @@ class GateFolderGuardTests(unittest.TestCase):
              '+ f"' + gate_key + '={self.root / \'gate\'}\\nforms.build.mac=per-repository\\n")'),
             ("scripts/mac_test/test_offload.py",
              '+ f"' + gate_key + '={home / \'gate.fixture\'}\\n")'),
-            ("scripts/build_targets/test_mac_linux.py",
-             "+ f'" + gate_key + ".mac-linux={self.gate_root}\\n')"),
-            ("scripts/build_targets/test_mac_linux.py",
-             "_ = write_config_fixture(config, f'roots.build=~/{name}\\n" + gate_key
-             + '.mac-linux={self.root / "guest-gate-root"}\\n\')'),
             ("scripts/build_targets/test_mac_linux.py",
              "hidden = Path(self.enterContext(tempfile.TemporaryDirectory(dir='" + memory + "')))"),
             ("scripts/build_targets/test_mac_linux.py",

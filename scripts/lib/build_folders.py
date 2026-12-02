@@ -135,7 +135,8 @@ class _SourceObjectCache(dict[Path, git_files.AlternateEvidence]):
         return super().get(key, default)
 
 
-def _hold_git_source_claims(source: Path, stack: ExitStack) -> tuple[set[int], tuple[Path, ...]]:
+def _hold_git_source_claims(source: Path, stack: ExitStack, *,
+                            hold_git_directory: Callable[[Path], None] | None = None) -> set[int]:
     descriptors = set(stack.enter_context(build_folder_use(source)))
     root = build_root().resolve()
     checked: set[Path] = set()
@@ -152,12 +153,32 @@ def _hold_git_source_claims(source: Path, stack: ExitStack) -> tuple[set[int], t
         try:
             checkout = git_files.locate(source, on_link=hold)
         except git_files.NotACheckout:
-            return descriptors, ()
+            return descriptors
         folders = checkout.common_dir, checkout.git_dir
     descriptors.update(stack.enter_context(build_folder_use(*folders)))
     cache = _SourceObjectCache()
+    if hold_git_directory is not None:
+        for folder in folders:
+            hold_git_directory(folder)
+
+    checked_object_paths: set[Path] = set()
+
+    def hold_object_marks(path: Path, hold_mark: Callable[[Path], None]) -> None:
+        resolved = path.resolve()
+        require_no_removal_mark(resolved)
+        _reject_staged_allocation(resolved)
+        for folder in (resolved, *resolved.parents):
+            if folder in checked_object_paths:
+                break
+            if (folder.parent.name == "worktrees" and (folder.parent.parent / "HEAD").is_file()
+                    or (folder / "HEAD").is_file() and ((folder / "objects").is_dir()
+                                                       or (folder / "commondir").is_file())):
+                hold_mark(folder)
+            checked_object_paths.add(folder)
 
     def hold_object_path(path: Path) -> None:
+        if hold_git_directory is not None:
+            hold_object_marks(path, hold_git_directory)
         # The scan caches each store after it reads the alternates file.
         if cache:
             try:
@@ -173,14 +194,14 @@ def _hold_git_source_claims(source: Path, stack: ExitStack) -> tuple[set[int], t
         time.monotonic() + repository_git_timeout(), hold=hold_object_path)
     if unreadable:
         raise OSError(errno.EIO, f"cannot verify Git object storage: {unreadable}", str(source))
-    return descriptors, folders
+    return descriptors
 
 
 @contextmanager
 def git_source_claims(source: Path) -> Generator[tuple[int, ...]]:
     """Hold the build folders that a Git source uses."""
     with ExitStack() as stack:
-        descriptors, _ = _hold_git_source_claims(source.expanduser().absolute(), stack)
+        descriptors = _hold_git_source_claims(source.expanduser().absolute(), stack)
         yield tuple(sorted(descriptors))
 
 
@@ -198,24 +219,38 @@ def checkout_snapshot_lock(git_dir: Path, *, moving: bool = False, wait: bool = 
 
 
 @contextmanager
+def git_directory_lock(folder: Path, *, exclusive: bool) -> Generator[int]:
+    """Hold the busy mark in this Git directory."""
+    mark = folder / BUSY
+    descriptor = open_busy_mark(mark, create=True)
+    try:
+        mode = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
+        fcntl.flock(descriptor, mode | fcntl.LOCK_NB)
+        if not os.path.samestat(os.fstat(descriptor), mark.lstat()):
+            raise BlockingIOError(errno.EWOULDBLOCK, "source busy mark changed", str(mark))
+        yield descriptor
+    finally:
+        os.close(descriptor)
+
+
+@contextmanager
 def linked_source_locks(source: Path) -> Generator[tuple[int, ...]]:
     """Hold the Git source while Git creates a worktree or shared clone."""
     source = source.expanduser().absolute()
     require_no_removal_mark(source.resolve())
+    _reject_staged_allocation(source.resolve())
     with ExitStack() as stack:
-        descriptors, folders = _hold_git_source_claims(source, stack)
-        for folder in dict.fromkeys(folders):
-            mark = folder / BUSY
-            descriptor = open_busy_mark(mark, create=True)
-            _ = stack.callback(os.close, descriptor)
-            fcntl.flock(descriptor, fcntl.LOCK_SH | fcntl.LOCK_NB)
-            descriptors.add(descriptor)
-            require_no_removal_mark(folder)
-            locked, present = os.fstat(descriptor), mark.lstat()
-            if (locked.st_dev, locked.st_ino) != (present.st_dev, present.st_ino):
-                raise BlockingIOError(errno.EWOULDBLOCK, "source busy mark changed", str(mark))
+        marks: dict[Path, int] = {}
+
+        def hold(folder: Path) -> None:
+            if folder not in marks:
+                _reject_staged_allocation(folder)
+                marks[folder] = stack.enter_context(git_directory_lock(folder, exclusive=False))
+                require_no_removal_mark(folder)
+
+        descriptors = _hold_git_source_claims(source, stack, hold_git_directory=hold)
         require_no_removal_mark(source.resolve())
-        yield tuple(sorted(descriptors))
+        yield tuple(sorted(descriptors.union(marks.values())))
 
 
 class FolderPrefixes(Mapping[str, str]):
@@ -332,11 +367,18 @@ class ExistingWorktreeBranch:
 
 
 @dataclass(frozen=True)
+class DetachedWorktreeCommit:
+    """Create a detached worktree with a Git lock from the start."""
+    commit: str
+    lock_reason: str
+
+
+@dataclass(frozen=True)
 class LinkedEditableRepository:
     """Create a persistent linked worktree at the exact caller path."""
     path: Path
     source: Path
-    branch: NewWorktreeBranch | ExistingWorktreeBranch
+    branch: NewWorktreeBranch | ExistingWorktreeBranch | DetachedWorktreeCommit
     allow_empty: bool = False
 
 
@@ -2133,6 +2175,7 @@ class NumberedCopyRemovalPending:
     """The copy owner has started deleting this exact copy."""
 
     copy: NumberedCopySource
+    stage: StagedRemoval | None = None
 
 
 @dataclass(frozen=True)
@@ -2242,7 +2285,7 @@ def _validate_numbered_copy_record(path: Path, form: BuildCopy, directory: int,
             raise ValueError("copy Git directory is outside the source repository")
         record = NumberedCopySource(path, source, commit, identity, git_directory,
                                     _recorded_directory(fields, "git"), common, common_identity)
-        return NumberedCopyRemovalPending(record)
+        return NumberedCopyRemovalPending(record, StagedRemoval.read(fields))
     if identity != CopyDirectoryIdentity.from_stat(os.stat(path.name, dir_fd=directory, follow_symlinks=False)):
         raise ValueError("copy directory identity changed")
     checkout = _copy_git_checkout(path, common, common_identity)
@@ -2474,16 +2517,23 @@ def record_numbered_copy_source(path: Path, source: Path, commit: str) -> None:
         fields.update(commit=commit, ready=True)
         _publish_lease(path, directory, fields)
 
-def mark_numbered_copy_removal(copy: NumberedCopySource) -> None:
+def mark_numbered_copy_removal(copy: NumberedCopySource, *, stage: StagedRemoval | None = None) -> None:
     """Record removal intent while the remover holds the numbered copy lock."""
     path = copy.path
     form = _record_numbered_copy_path(path)
     with build_folder_lock.folder_parent(path, build_root(), create=False) as directory:
         _current_copy_lock(path, directory)
-        if _numbered_copy_record(path, form, directory) != copy:
+        current = _numbered_copy_record(path, form, directory)
+        if isinstance(current, NumberedCopyRemovalPending) and stage is not None:
+            current = current.copy
+        if current != copy:
             raise ValueError(f"{path}: the numbered copy source changed")
         fields = _read_folder_lease(path, directory)
         _copy_identity_fields(fields, copy)
+        if stage is not None:
+            if (stage.device, stage.inode) != (copy.checkout_identity.device, copy.checkout_identity.inode):
+                raise ValueError(f"{path}: the numbered copy stage identity changed")
+            fields.update(stage.fields())
         fields["removing"] = True
         _publish_lease(path, directory, fields)
 
@@ -2578,14 +2628,14 @@ def _lease_time(value: object) -> datetime:
     return date
 
 
-def _copy_owner_record(path: Path, form: BuildCopy, fields: dict[str, object], *, held: bool) -> KnownFolderLease:
+def _copy_owner_record(path: Path, form: BuildCopy, fields: dict[str, object]) -> KnownFolderLease:
     pid = fields.get("pid")
     identity = fields.get("process_start")
     commit = fields.get("commit")
     if (type(pid) is not int or pid <= 0 or not isinstance(identity, str) or not identity
             or not isinstance(commit, str) or not _COMMIT_ID.fullmatch(commit)
             or fields.get("unit") != form.unit or fields.get("repository") != form.repo
-            or type(fields.get("released")) is not bool or (held and fields["released"] is True)):
+            or fields.get("released") is not False):
         raise ValueError("incomplete owner record")
     return KnownFolderLease(path, pid, identity, _lease_time(fields.get("start_time")),
                             form.unit, form.repo, commit, _lease_time(fields.get("last_use")))
@@ -2625,7 +2675,6 @@ def _copy_leases_in_unit(unit: Path, root: Path, timing: build_folder_lock.Probe
     for number in sorted(numbers):
         path = unit / str(number)
         try:
-            form = BuildCopy(unit.parent.name, unit.name, number)
             with build_folder_lock.folder_parent(path, root, create=False) as directory:
                 descriptor = build_folder_lock.open_lock(path, directory, create=False)
                 try:
@@ -2635,20 +2684,18 @@ def _copy_leases_in_unit(unit: Path, root: Path, timing: build_folder_lock.Probe
                     try:
                         entry = os.stat(path.name, dir_fd=directory, follow_symlinks=False)
                     except FileNotFoundError:
-                        if free:
-                            continue
+                        pass
                     else:
                         if not stat.S_ISDIR(entry.st_mode):
                             raise ValueError("copy is not a directory")
+                    if free:
+                        continue
+                    form = BuildCopy(unit.parent.name, unit.name, number)
                     fields = _read_folder_lease(path, directory)
-                    owner = _copy_owner_record(path, form, fields, held=not free)
-                    if free and (fields.get("ready") is not True or not isinstance(
-                            _validate_numbered_copy_record(path, form, directory, fields), NumberedCopySource)):
-                        raise ValueError("copy has no prepared source record")
+                    owner = _copy_owner_record(path, form, fields)
                 finally:
                     os.close(descriptor)
-            if not free:
-                yield owner
+            yield owner
         except (OSError, ValueError, RuntimeError) as error:
             yield UnknownFolderLease(path, str(error))
 
@@ -3177,7 +3224,12 @@ def _create_build_folder(request: _AllocationRequest,
                     if isinstance(original, (LinkedEditableRepository, RemoteEditableRepository)):
 
                         if isinstance(original, LinkedEditableRepository):
-                            command = ["git", "-C", str(original.source), "worktree", "add", str(path), original.branch.name]
+                            command = ["git", "-C", str(original.source), "worktree", "add"]
+                            if isinstance(original.branch, DetachedWorktreeCommit):
+                                command.extend(("--detach", "--lock", "--reason", original.branch.lock_reason,
+                                                "--", str(path), original.branch.commit))
+                            else:
+                                command.extend((str(path), original.branch.name))
                         else:
                             command = ["git", "clone", "--depth", str(original.depth), "--branch", original.ref,
                                        "--", original.url, str(path)]
@@ -3385,8 +3437,8 @@ class StagedRemoval:
     def fields(self) -> dict[str, object]:
         return {"removal_stage": self.name, "copy_device": self.device, "copy_inode": self.inode}
 
-    def recover(self, source: Path, *, dir_fd: int | None = None) -> bool:
-        return recover_staged_folder(source, self.name, self.device, self.inode, dir_fd=dir_fd)
+    def recover(self, source: Path, *, dir_fd: int | None = None, delete: RemovalTreeAction | None = None) -> bool:
+        return recover_staged_folder(source, self.name, self.device, self.inode, dir_fd=dir_fd, delete=delete)
 
 
 def _staging_identity(info: os.stat_result) -> dict[str, object]:
@@ -4884,23 +4936,25 @@ def _remove_free(path: Path, directory: int, *, wait: bool) -> bool:
     return remove_build_folder(path, dir_fd=directory, wait=wait)
 
 
-def recover_staged_folder(source: Path, name: str, device: int, inode: int, *, dir_fd: int | None = None) -> bool:
+def recover_staged_folder(source: Path, name: str, device: int, inode: int, *,
+                          dir_fd: int | None = None, delete: RemovalTreeAction | None = None) -> bool:
     """Resolve the staging folder recorded in the source removal intent."""
     if _HIDDEN_REMOVAL.fullmatch(name) is None or name == source.name:
         return False
     path = source.with_name(name)
     if dir_fd is not None:
-        return _recover_staged_folder(path, dir_fd, wait=False, identity=(device, inode), source=source)
+        return _recover_staged_folder(path, dir_fd, wait=False, identity=(device, inode), source=source, delete=delete)
     with ExitStack() as parents:
         try:
             directory = parents.enter_context(build_folder_lock.folder_parent(path, source.parent, create=False))
         except FileNotFoundError:
             return False
-        return _recover_staged_folder(path, directory, wait=False, identity=(device, inode), source=source)
+        return _recover_staged_folder(path, directory, wait=False, identity=(device, inode), source=source, delete=delete)
 
 
 def _recover_staged_folder(path: Path, directory: int, *, wait: bool,
-                           identity: tuple[int, int] | None = None, source: Path | None = None) -> bool:
+                           identity: tuple[int, int] | None = None, source: Path | None = None,
+                           delete: RemovalTreeAction | None = None) -> bool:
     """Hold the staging lock through deletion of the matching folder."""
     with ExitStack() as leases:
         original: os.stat_result | None = None
@@ -4940,7 +4994,11 @@ def _recover_staged_folder(path: Path, directory: int, *, wait: bool,
         if original is not None:
             try:
                 source_record = source if source is not None else UnrecordedRemovalSource()
-                CheckedRemovalTree(path, directory, original, source=source_record).remove(repair_access=True)
+                tree = CheckedRemovalTree(path, directory, original, source=source_record)
+                if delete is None:
+                    tree.remove(repair_access=True)
+                else:
+                    delete(tree)
             except (FixedBuildFolderRemovalRefused, RemovalTreeChanged, ValueError):
                 return False
         if (_folder_exists(path, directory)

@@ -2721,6 +2721,84 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
         self.assertIn('<span class="success">59.3%</span>', claude1)
         self.assertEqual(rendered_sort_orders(markup, "accounts")["left"], [0])
 
+    def _fable_status_row(self, label: str, *, observed: datetime, reset: datetime | note_file.NoResetKnown,
+                          left: int = 42) -> accounts.StatusRow:
+        home = self.review_root.parent / "home" / f".{label}"
+        status = accounts.AccountStatus(f"~/.{label}", home, True, True, True, label,
+                                        f"{label}@example.invalid", "", (), (), accounts.McpServerDifferences())
+        stored = usage_store.StoredUsage(
+            weekly=usage_store.StoredWindow(left=60, resets=(AT + timedelta(days=1)).isoformat(), at=AT.isoformat()),
+            weekly_fable=usage_store.StoredWindow(left=left, at=observed.isoformat(),
+                                                  resets=reset.isoformat() if isinstance(reset, datetime) else ""),
+        )
+        make_row = cast(Callable[..., accounts.StatusRow], getattr(accounts, "_status_row"))
+        return make_row(status, stored, AT, ("units",))
+
+    def _fable_rate_fixture(self, earlier_left: int = 43) -> accounts.StatusReading:
+        _ = write_config_fixture(conf.path("accounts"), "rate.lookback_minutes=39\nrate.last_rise_reach_minutes=81\n")
+        reset = AT + timedelta(days=2)
+        records = ({"account": label, "at": (AT - timedelta(minutes=age)).isoformat(),
+                    "fable_remaining": left, "fable_reset": reset.isoformat()}
+                   for age in (39, 30, 21, 12, 3)
+                   for label, left in (("claude1", earlier_left if age > 12 else 42), ("claude2", 42)))
+        _ = run_out.READINGS_LOG.write_text("".join(json.dumps(record) + "\n" for record in records), encoding="utf-8")
+        return accounts.StatusReading(tuple(
+            self._fable_status_row(label, observed=AT, reset=reset) for label in ("claude1", "claude2")
+        ), (), (), timezone.utc, AT)
+
+    def test_fable_left_estimates_and_shares_the_text_with_move_targets(self) -> None:
+        for earlier_left, expected in ((43, "41.7%"), (47, "41.1%")):
+            with self.subTest(earlier_left=earlier_left):
+                markup = accounts_page.board(self._fable_rate_fixture(earlier_left))
+                encoded = re.search(r'data-move-targets="([^"]+)"', markup)
+                assert encoded is not None
+                targets = cast(list[accounts_page.MoveTarget], json.loads(html.unescape(encoded[1])))
+                for label, text in (("claude1", expected), ("claude2", "42%")):
+                    row = markup.split(f'data-account-row="{label}"', 1)[1].split("</tr>", 1)[0]
+                    self.assertIn(f'<span class="success">{text}</span>', row)
+                    self.assertEqual(next(target[4] for target in targets if target[0] == label), text)
+                orders = rendered_sort_orders(markup, "accounts")
+                self.assertEqual(orders["Fable left"], [0, 1])
+                self.assertEqual(orders["Fable left-reverse"], [1, 0])
+
+    def test_fable_left_uses_whole_percent_without_current_window_history(self) -> None:
+        fixture = self._fable_rate_fixture()
+        for observed, reset, expected in (
+            (AT - run_out.MAX_GAP - timedelta(seconds=1), AT + timedelta(days=2), "42%"),
+            (AT - timedelta(minutes=2), AT + run_out.WEEK - timedelta(minutes=1), "42%"),
+            (AT, AT + run_out.WEEK - timedelta(minutes=1), "42%"),
+            (AT - timedelta(minutes=2), AT, "—"),
+        ):
+            with self.subTest(observed=observed, reset=reset):
+                row = self._fable_status_row("claude1", observed=observed, reset=reset)
+                markup = accounts_page.board(replace(fixture, rows=(row,)))
+                cell = markup.split('data-account-row="claude1"', 1)[1].split("</tr>", 1)[0]
+                self.assertIn(f">{expected}</span></td>", cell)
+                self.assertNotIn(">41.", cell)
+
+    def test_fable_left_uses_whole_percent_when_the_reset_cannot_be_verified(self) -> None:
+        _ = write_config_fixture(conf.path("accounts"), "rate.lookback_minutes=39\nrate.last_rise_reach_minutes=81\n")
+        reset = AT + timedelta(days=2)
+        previous_reset = AT - timedelta(minutes=23)
+        unknown = note_file.NoResetKnown()
+        for current_reset, earlier_reset in ((unknown, previous_reset), (reset, previous_reset), (reset, unknown)):
+            with self.subTest(current_reset=current_reset, earlier_reset=earlier_reset):
+                records: list[dict[str, str | int]] = []
+                for age, left in ((39, 60), (28, 58), (18, 100), (8, 100)):
+                    record: dict[str, str | int] = {"account": "claude1", "fable_remaining": left,
+                                                   "at": (AT - timedelta(minutes=age)).isoformat()}
+                    sample_reset = earlier_reset if age > 23 else reset
+                    if isinstance(sample_reset, datetime):
+                        record["fable_reset"] = sample_reset.isoformat()
+                    records.append(record)
+                _ = run_out.READINGS_LOG.write_text("".join(json.dumps(record) + "\n" for record in records),
+                                                    encoding="utf-8")
+                row = self._fable_status_row("claude1", observed=AT, reset=current_reset, left=100)
+                reading = accounts.StatusReading((row,), (), (), timezone.utc, AT)
+                markup = accounts_page.board(reading)
+                cell = markup.split('data-account-row="claude1"', 1)[1].split("</tr>", 1)[0]
+                self.assertIn('<span class="success">100%</span>', cell)
+
     def test_credit_rate_uses_the_store_time_and_shows_a_forecast_past_reset(self) -> None:
         _ = write_config_fixture(conf.path("accounts"), "rate.lookback_minutes=60\n")
         row = replace(status_row("codex2"), tool="codex", weekly_left_percent=0, use_credits=True,
