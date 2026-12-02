@@ -436,7 +436,7 @@ Workers: 1 writer (`impl`: scripts/lib/limit_stops.py and scripts/lib/test_limit
 2. The `--since` print reads the other workstations from `machines.workstations()`.
 3. No behavior change. The existing limit_stops tests pass unchanged.
 
-### Phase 1228 — The Mac reads the natedev roster again (List 1228)  · status: tip f006b09adf sent to linus 15:47 EST
+### Phase 1228 — The Mac reads the natedev roster again (List 1228)  · status: done (tip f006b09adf on main, 51e4298168)
 linus 13:55 EST Dec 2 (producer brain, nate's item). Mockup 09e5dff44630 approved by nate 15:11 EST.
 
 Workers: 1 writer (`roster`: scripts/message/roster.py, scripts/message/test_roster.py).
