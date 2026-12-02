@@ -3434,7 +3434,7 @@ def prepare_guest_gate_parent(checkout: Path, account_home: Path) -> Path:
         raise GuestUnavailable(f'{parent}: the guest gate parent must be outside the account home and Git checkouts')
     if not root.is_dir():
         raise GuestUnavailable(f'{root}: the configured guest gate root must be an existing directory')
-    parent.mkdir(parents=True, exist_ok=True)
+    build_folders.make_test_runs_parent(parent)
     return parent
 
 
