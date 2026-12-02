@@ -1369,6 +1369,7 @@ function applyRows(write,{animate=false,dismissMissingItem=false,normalizeOwner=
   filters[name]=filterSelection(name).set(filters[name]);
  options.filtersSelected?.(filters);
  const active=currentSelection({now});
+ fuzzyPairsFor(active.query);
  const counts=options.filterFacets && Object.fromEntries(options.filterFacets.map(([name])=>[name,Object.create(null)]));
  const column=columns.indexOf(sort);
  const windowMotions=options.mount && rowMotion.size ? motionsByKey() : null;

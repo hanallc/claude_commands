@@ -8,6 +8,7 @@ import os
 import re
 import shlex
 import shutil
+import subprocess
 import tempfile
 import threading
 import time
@@ -38,7 +39,7 @@ from scripts.production import (change_review, change_routing, delivery_state, i
                                 session_pane, session_staff, staff, the_list, unrouted_alert, update_registration)
 from scripts.production.staff_test_support import legacy_producer_fixture
 from scripts.production.update_registration import QuestionStaff
-from scripts.review_links import (console, go_ledger, image_store, list_page, org_chart, page_frame, serve, settings_page,
+from scripts.review_links import (console, fuzzy_search, go_ledger, image_store, list_page, org_chart, page_frame, serve, settings_page,
                                   staff_names, studio_page)
 from scripts.review_links import answer_sources, change_browser, change_page, images, new_item_dialog, page_question, page_version, question_record
 from scripts.review_links import review_actions, review_items, review_link, review_page, review_submissions
@@ -5508,6 +5509,111 @@ document.body.append(result);
                          {"749": False, "cleanshot": False, "scratch": False, "2026": False, "10.34": False, "support": False,
                           "8812": False, "show the region": True, "/new_item": True, "loads slowly": True, "phone view": True})
 
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required to check search marks.")
+    def test_browser_fuzzy_search_marks_the_list_chart_and_open_item(self) -> None:
+        item = self.add("Studio view", number=41)
+        description = "Read https://example.invalid/Studio?x=1&y=2.\n\nCheck the Stduio view."
+        _ = the_list.update(MORTY.id, item.id, {"description": description}, source="nate")
+        root = self.root / "reviews"
+        markup = self.render_card_fixture(root, include_counts=False).decode()
+        chart = org_chart.fragment(root, OWNER.id)
+        setup = """<script>
+let holdChartRead=false;
+window.fetch=async(path,options)=>{
+ if(options?.body?.get('action')==='edit-title')
+  return {ok:true,json:async()=>({title:'Camera view',title_sort:'camera view'})};
+ if(holdChartRead && new URL(path,location.href).searchParams.has('org-chart')) return new Promise(()=>{});
+ return {ok:true,text:async()=>ORG_MARKUP};
+};
+</script>"""
+        setup = setup.replace("ORG_MARKUP", json.dumps(chart).replace("<", r"\u003c"))
+        probe = r"""<script>
+(async()=>{
+ const failures=[];
+ const check=(ok,message)=>{if(!ok) throw new Error(message);};
+ const wait=async (predicate,message)=>{
+  for(let i=0;i<100 && !predicate();i++) await new Promise(resolve=>setTimeout(resolve,25));
+  check(predicate(),message);
+ };
+ const marks=element=>[...element.querySelectorAll('mark[data-search-match]')].map(mark=>mark.textContent).join('|');
+ const search=document.querySelector('#list-search');
+ const row=document.querySelector('[data-number="41"]');
+ const title=row.querySelector('[data-label="Item"] strong');
+ const view=name=>document.querySelector('[data-studio-view-button="'+name+'"]');
+ const type=text=>check(document.execCommand('insertText',false,text),'The browser inserts the text.');
+ const find=text=>{search.focus();search.select();type(text);};
+ try{
+  search.focus();
+  for(const [letter,expected] of [['s','S'],['t','St'],['u','Stu'],['d','Stud']]){
+   type(letter);
+   await wait(()=>marks(title)===expected,'The title marks each letter of '+search.value+'.');
+  }
+  find('stdio');
+  await wait(()=>marks(title)==='St|dio','The List title marks the fuzzy match.');
+  view('org-chart').click();
+  const orgTitle=()=>document.querySelector('[data-org-row="L41"] .org-title');
+  await wait(()=>orgTitle() && marks(orgTitle())==='St|dio','The Org chart marks the fuzzy match.');
+  view('list').click();
+  row.querySelector('.list-toggle').click();
+  const detail=()=>recordDetails(row);
+  await wait(()=>!row.hidden && recordIsOpen(row) && !!detail().querySelector('[data-description-text]'),'The List opens the item.');
+  const box=detail().querySelector('[data-description-text]'),link=box.querySelector('a');
+  check(search.value==='stdio' && marks(title)==='St|dio' && marks(link)==='St|dio',
+   'The search marks the open title and description.');
+  const descriptionText=()=>[...box.querySelectorAll('p')].map(p=>p.textContent).join('\n\n');
+  check(title.textContent==='Studio view' && descriptionText()===DESCRIPTION &&
+   link.href==='https://example.invalid/Studio?x=1&y=2','The marks preserve the text and URL.');
+  find('studio');
+  await wait(()=>marks(title)==='Studio' && marks(box.querySelector('p:last-child'))==='Stduio',
+   'The exact title match permits a fuzzy match in the description.');
+  row.querySelector('[data-edit-title]').click();
+  const titleForm=row.querySelector('[data-title-editor]');
+  check(titleForm.elements.title.value==='Studio view','The title editor has the full title.');
+  type(' edit');
+  check(titleForm.elements.title.value==='Studio view edit','The title editor accepts text.');
+  titleForm.querySelector('[data-cancel-title]').click();
+  detail().querySelector('[data-edit-description]').click();
+  const descriptionForm=detail().querySelector('[data-description-editor]');
+  check(descriptionForm.elements.description.value===DESCRIPTION,'The description editor has the full text.');
+  descriptionForm.elements.description.select();
+  type('Edited description');
+  check(descriptionForm.elements.description.value==='Edited description','The description editor accepts text.');
+  descriptionForm.querySelector('[data-cancel-description]').click();
+  const words=detail().querySelector('textarea[name="words"]');
+  words.focus();
+  type('Keep these Studio words.');
+  find('studi');
+  await wait(()=>marks(title)==='Studi' && marks(link)==='Studi','The open item marks the new search.');
+  check(words.value==='Keep these Studio words.','The new search preserves the words.');
+  search.select();
+  check(document.execCommand('delete'),'The browser clears the search.');
+  await wait(()=>!document.querySelector('mark[data-search-match]'),'Clearing the search removes every mark.');
+  check(box.querySelector('a')===link && title.textContent==='Studio view' &&
+   descriptionText()===DESCRIPTION && words.value==='Keep these Studio words.',
+   'Clearing the search preserves the link, text and draft.');
+  find('stdio');
+  await wait(()=>marks(title)==='St|dio','The current search matches the original title.');
+  row.querySelector('[data-edit-title]').click();
+  titleForm.elements.title.select();
+  type('Camera view');
+  titleForm.requestSubmit();
+  await wait(()=>title.textContent==='Camera view' && row.hidden,'The search hides the renamed item in the List.');
+  holdChartRead=true;
+  view('org-chart').click();
+  await wait(()=>orgTitle()?.textContent==='Studio view' && marks(orgTitle())==='St|dio',
+   'The Org chart still shows and marks the previous title.');
+  const chartLink=document.querySelector('[data-org-row="L41"] .org-num');
+  chartLink.click();
+  await wait(()=>!row.hidden && recordIsOpen(row),'The Org chart link shows and opens the renamed item.');
+  check(search.value==='' && !new URLSearchParams(chartLink.hash.slice(1)).has('q'),
+   'The Org chart item link clears the search.');
+ }catch(error){failures.push(String(error));}
+ const result=document.createElement('p');result.id='probe-results';
+ result.textContent=JSON.stringify(failures);document.body.append(result);
+})();
+</script>""".replace("DESCRIPTION", json.dumps(description))
+        self.browser_actions(markup, setup, probe, reduced_motion=True)
+
     def test_text_search_allows_a_typing_error(self) -> None:
         # List 817: the Studio filter uses fuzzy search, with the same rule as the page script.
         item = self.add("Bug: a new camera shows no cable", number=523)
@@ -5521,6 +5627,40 @@ document.body.append(result);
 
         self.assertEqual({words: shown(words) for words in ("camra", "cabel camera", "#523", "524", "zebra")},
                          {"camra": True, "cabel camera": True, "#523": True, "524": False, "zebra": False})
+
+    def test_fuzzy_search_matches_and_marks_a_long_word_in_a_small_heap(self) -> None:
+        node = shutil.which('node') or str(next(Path('/nix/store').glob('*nodejs*/bin/node')))
+        probe = fuzzy_search.SCRIPT + fuzzy_search.HIGHLIGHT_SCRIPT + r'''
+const assert=require('node:assert/strict');
+const shared='a'.repeat(4095),word=shared+'b',candidate=shared+'c';
+const fold=character=>character;
+const endings=['c',...Array.from({length:2048},(_,index)=>String.fromCodePoint(0x4e00+index))];
+let marked=0;
+applyFuzzyMarks=(_element,mask)=>{
+ assert.equal(mask.length,4096);
+ assert.equal(mask.indexOf(0),4095);
+ marked++;
+};
+const highlight=fuzzyHighlighter(word,fold);
+for(const ending of endings){
+ const textContent=shared+ending;
+ assert.equal(fuzzyMatches(word,[textContent]),true);
+ highlight({textContent,querySelectorAll:()=>[]});
+}
+assert.equal(marked,endings.length);
+for(const ending of endings){
+ const query=shared+(ending==='c' ? 'b' : ending);
+ assert.equal(fuzzyMatches(query,[candidate]),true);
+ fuzzyHighlighter(query,fold)({textContent:candidate,querySelectorAll:()=>[]});
+}
+assert.equal(marked,2*endings.length);
+assert.equal(fuzzyPairs.comparisons.size,1);
+assert.equal(fuzzyMatches('',[candidate]),true);
+assert.equal(fuzzyPairs.comparisons.size,0);
+'''
+        result = subprocess.run([node, '--max-old-space-size=96', '-e', probe], cwd=self.root,
+                                capture_output=True, text=True, timeout=40)
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_list_publishes_the_first_active_timed_park_deadline(self) -> None:
         earlier = NOW + timedelta(minutes=2)

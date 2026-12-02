@@ -197,7 +197,8 @@ FILTER_FACETS = record_table.filter_facets(FILTER_FIELDS)
 STAFF_FILTERS = ("owner", "producer")
 # The shared place script keeps its own fields, so the review page reads its type as before.
 LIST_QUERY_FIELDS = (*record_table.LIST_QUERY_FIELDS, "type")
-SEARCH_FIELDS = {"number": r"^#?l?(?=[0-9])", "ownerName": "", "title": "", "state": "",
+SEARCH_NUMBER_PREFIX = r"^#?l?(?=[0-9])"
+SEARCH_FIELDS = {"number": SEARCH_NUMBER_PREFIX, "ownerName": "", "title": "", "state": "",
                  "marks": "", "parkingLabel": "", "requestWords": ""}
 PARKED_SEARCH_LABEL = search_fold.fold("Parked")
 STATE_SEARCH_TEXT = {state: search_fold.fold(state.value) for state in the_list.ItemState}
@@ -4792,6 +4793,7 @@ padding:8px 16px;background:var(--card);border-bottom:1px solid var(--line)}
 @media(960px < width <= 1100px){.list-number-column{width:62px}}
 .list-owner-column{width:var(--list-owner-width,4.5rem)}
 .list-next-step-column{width:23%}
+mark[data-search-match]{background:light-dark(#ffe08a,#ffce66);color:#231600;border-radius:2px}
 .list-owner-name{display:block;overflow-wrap:anywhere;hyphens:none}
 .list-table td[data-label="Next step"]>:first-child{margin-top:0}.list-table td[data-label="Next step"]>:last-child{margin-bottom:0}
 .list-command{contain:inline-size}
@@ -5667,6 +5669,7 @@ async function saveListTag(key,edit,draft,undo){
 
 # Use the Python case-folding table for browser search.
 SCRIPT = (page_frame.REFRESH_SCRIPT + page_frame.CARD_SUBMIT_SCRIPT + page_frame.MOTION_SCRIPT + record_table.SCRIPT
+          + fuzzy_search.HIGHLIGHT_SCRIPT
           + review_legacy.SHOW_ALIAS_SCRIPT
           + review_page.REVIEW_FORM_SCRIPT
           + record_table.DATE_TIME_SCRIPT + '''(() => {
@@ -5698,8 +5701,9 @@ const [foldRanges,searchCaseFold]=''' + json.dumps(
     (search_fold.RANGES, search_fold.EXCEPTIONS), ensure_ascii=False, separators=(",", ":")) + r''';
 for(const [start,end,step,offset] of foldRanges)
  for(let point=start;point<=end;point+=step) searchCaseFold[point]=String.fromCodePoint(point+offset);
+const foldSearchCharacter=character=>searchCaseFold[character.codePointAt(0)] ?? character;
 const normalizeWords=words=>words.trim().replace(/\r\n?/g,'\n').replace(/\0/g,'\ufffd')
- .replace(/[A-Z\u0080-\u{10ffff}]/gu,character=>searchCaseFold[character.codePointAt(0)] ?? character);
+ .replace(/[A-Z\u0080-\u{10ffff}]/gu,foldSearchCharacter);
 const repairWordWhitespace=''' + json.dumps(the_list.REPORT_WORD_WHITESPACE) + r''';
 function normalizeRepairWords(words){
  let start=0,end=words.length;
@@ -5709,6 +5713,7 @@ function normalizeRepairWords(words){
 }
 const searchFields=Object.entries(''' + json.dumps(SEARCH_FIELDS) + r''').map(([field,pattern])=>
  [field,pattern && new RegExp(pattern)]);
+const searchNumberPrefix=new RegExp(''' + json.dumps(SEARCH_NUMBER_PREFIX) + r''');
 const deliveryParking=''' + json.dumps(the_list.ParkUntilDelivered.DELIVERED) + r''';
 const questionFromNate=''' + json.dumps(the_list.QuestionItemKind.FROM_NATE) + r''';
 const markReadCloses=''' + json.dumps(MARK_READ_CLOSES_QUESTION) + r''';
@@ -6293,12 +6298,39 @@ function restoreEvidenceDetails(fresh){
    details.open=entries.has(details.closest('[data-log-index]').dataset.logIndex);
  }
 }
-function matchesWords(data,search){
- const text=field=>field==='parkingLabel' ? (isParked(data) ? parkedSearchLabel : '') :
-  field==='state' ? stateSearchText[data.state] :
+function listSearchText(data,field){
+ return field==='parkingLabel' ? (isParked(data) ? parkedSearchLabel : '') :
+  field==='state' ? stateSearchText[data.state] ?? '' :
   field==='marks' ? itemMarks(data).map(mark=>markSearchText[mark]).join(' ') : data[field] || '';
- return searchFields.some(([field,pattern])=>pattern && text(field).includes(search.replace(pattern,''))) ||
-  fuzzyMatches(search,searchFields.map(([field])=>text(field)));
+}
+function listSearchTexts(data){
+ return searchFields.map(([field])=>listSearchText(data,field));
+}
+function matchesWords(data,search){
+ return searchFields.some(([field,pattern])=>pattern && listSearchText(data,field).includes(search.replace(pattern,''))) ||
+  fuzzyMatches(search,listSearchTexts(data));
+}
+let listSearchQuery='';
+let markListText=fuzzyHighlighter('',foldSearchCharacter);
+function markListFields(scope,selector){
+ for(const field of scope.querySelectorAll(selector)) markListText(field);
+}
+function markListNumber(element,number){
+ const digits=listSearchQuery.replace(searchNumberPrefix,'');
+ markListText(element,digits!==listSearchQuery && number.includes(digits) ? digits : listSearchQuery);
+}
+function markListItem(item){
+ const row=item.querySelector('.list-row');
+ markListNumber(row.querySelector('.list-toggle'),item.dataset.number);
+ markListFields(row,'[data-label="Item"] strong,.list-owner-name,[data-label="State"] .list-state');
+ markListFields(recordDetails(item),'[data-description-text] :is(p,li,h1,h2,h3,h4,h5,h6,pre)');
+}
+function markOrgSearch(org){
+ for(const row of org.querySelectorAll('[data-org-row]')){
+  const number=row.querySelector('.org-num');
+  markListNumber(number,number.textContent);
+  markListFields(row,'.org-title,.org-item .list-state');
+ }
 }
 function hasNewAnswer(data){
  return data.unreadAnswer==='true' || data.unreadChange==='true' || itemMarks(data).includes('New answer');
@@ -6352,6 +6384,7 @@ function installListDetail(item,view=tableView){
   if(!detail.childNodes.length || detail.querySelector('[data-list-loading]')){
    void loadListDetail(item,view);return;
   }
+  if(listSearchQuery || item.querySelector(fuzzyMarkSelector)) markListItem(item);
   const form=detail.querySelector('[data-feedback-form]');
   mountTagEditor(item);
   if(!form) bindActionWordsRetries(item,form);
@@ -6924,6 +6957,19 @@ const tableView=createRecordTable({content:()=>content,
   showListTagSelection(active,[...rows,...closedPending],matches);
   showFilterPills();
   mountTitleControls(tableView.openItem);
+  if(active.query || listSearchQuery){
+   const changed=active.query!==listSearchQuery;
+   listSearchQuery=active.query;
+   if(changed) markListText=fuzzyHighlighter(listSearchQuery,foldSearchCharacter);
+   for(const row of rows)
+    if(!row.hidden || row.querySelector(fuzzyMarkSelector)) markListItem(row);
+   if(activeListCard?.item) markListItem(activeListCard.item);
+   if(changed){
+    for(const copy of content.querySelectorAll('[data-record-motion]')) clearFuzzyMarks(copy);
+    const org=document.querySelector('[data-org-view]');
+    if(org) markOrgSearch(org);
+   }
+  }
   placeUndoNotices();
  },
  eligibleChip:(data,search,{filters})=>{
@@ -9163,6 +9209,7 @@ function showListTitle(key,title,titleSort){
    if(!item) continue;
    item.querySelector('[data-label="Item"] strong').textContent=title;
    item.dataset.title=normalizeWords(title);
+   if(listSearchQuery) markListItem(item);
    const sort=JSON.parse(item.dataset.sortValues);
    sort[3]=titleSort;item.dataset.sortValues=JSON.stringify(sort);
   }
@@ -9294,6 +9341,7 @@ async function submitDescriptionEditor(form){
   saved=true;
   section.dataset.description=result.description;
   section.querySelector('[data-description-text]').innerHTML=result.description_html;
+  if(listSearchQuery) markListItem(item);
   for(const control of form.elements) control.disabled=false;
   resetDescriptionEditor(form,true);
  }catch(reason){
@@ -9710,6 +9758,8 @@ document.addEventListener('review-item-created',refreshAfterNewItem);
 scheduleParkExpiry(pageRefreshFacts(),performance.getEntriesByType('navigation')[0]?.requestStart ?? 0);
 void loadListCounts();
 watchClosedRowsEnd();loadClosedRowsWhenShown();
-''' + studio_page.ORG_SCRIPT + '''})();''')
+''' + studio_page.ORG_SCRIPT + '''
+if(orgView) new MutationObserver(()=>markOrgSearch(orgView)).observe(orgView,{childList:true});
+})();''')
 VERSION_PARTS = (change_page.DOCUMENT_ASSETS, STYLE, studio_page.STYLE, DIALOGS, SCHEDULE_TEMPLATES, SCRIPT)
 SCRIPT_VERSION = page_version.script_version(*VERSION_PARTS)
