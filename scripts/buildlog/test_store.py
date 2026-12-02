@@ -141,6 +141,25 @@ class StoreTests(unittest.TestCase):
             self.assertEqual(cast(dict[str, object], json.loads(path.read_text())), record)
             self.assertFalse(store.host_file("natedev", epoch).exists())
 
+    def test_first_append_syncs_the_parent_after_the_log_file(self) -> None:
+        path = self.root / "natedev" / "2026-10.jsonl"
+        fsync = os.fsync
+        synced: list[tuple[Path, bytes]] = []
+
+        def record_sync(fd: int) -> None:
+            inode = os.fstat(fd)
+            target = path if os.path.samestat(inode, path.stat()) else path.parent
+            self.assertTrue(os.path.samestat(inode, target.stat()))
+            synced.append((target, path.read_bytes()))
+            fsync(fd)
+
+        with mock.patch.object(os, "fsync", side_effect=record_sync):
+            store.append_line(path, {"id": "first"})
+            store.append_line(path, {"id": "second"})
+
+        first = b'{"id":"first"}\n'
+        self.assertEqual(synced, [(path, first), (path.parent, first), (path, first + b'{"id":"second"}\n')])
+
     def test_append_discards_an_unfinished_tail_before_the_next_row(self) -> None:
         path = self.root / "natedev" / "2026-10.jsonl"
         path.parent.mkdir(parents=True)

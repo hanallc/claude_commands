@@ -2038,11 +2038,59 @@ def caller_copy_owner() -> CopyRemover:
                                               if row.kind == "unit" and row.reports_to(member.id)))
 
 
+def require_gone_unit_showrunner(parent: build_folders.BuildUnitParent) -> str:
+    """Return the staff name of the showrunner allowed to remove the locks."""
+    from scripts.production import staff
+
+    unit = parent.unit
+    prefix = f"{parent.path}: kept: "
+    try:
+        record = staff.local_snapshot()
+    except staff.StaffUnreadable as error:
+        raise CopyError(prefix + f"cannot read staff: {error}") from error
+    rows = [row for row in record.rows if row.kind == "unit" and row.name.casefold() == unit.casefold()]
+    if any(not isinstance(row.worktree, staff.RemovedWorktree) for row in rows):
+        raise CopyError(prefix + f"an active staff row names {unit}")
+    caller = record.by_member_reference(staff.caller_identity())
+    if caller is None or caller.kind != "showrunner":
+        raise CopyError(prefix + "the caller is not a showrunner")
+    if rows and (len(rows) != 1 or not rows[0].reports_to(caller.id)):
+        raise CopyError(prefix + f"the caller is not the showrunner of {unit}")
+    return caller.name
+
+
+def record_unit_lock_removal(path: Path, caller: str) -> None:
+    """Sync the caller record before removal of one lock file."""
+    from scripts.buildlog import record, store
+
+    host = store.host_name()
+    at = time.time()
+    try:
+        store.append_line(store.host_file(host, at), {
+            "kind": "unit_lock_removal", "v": record.RECORD_VERSION,
+            "id": f"{host}-{time.time_ns()}", "host": host, "at": store.utc_iso(at),
+            "path": str(path), "caller": caller,
+        })
+    except OSError as error:
+        raise CopyError(f"{path}: kept: could not sync the build log record: {error}") from error
+
+
 def remove_numbered_copy(path: Path) -> None:
     """Remove an owned copy, leftover folder pair or test run folder."""
     from scripts.lib import build_copies
 
     pair = build_folders.leftover_pair(path)
+    if isinstance(pair, build_folders.BuildUnitParent) and not os.path.lexists(path):
+        try:
+            removed_locks = build_folders.remove_gone_unit_locks(
+                pair, require_authority=lambda: require_gone_unit_showrunner(pair),
+                record_removal=record_unit_lock_removal,
+            )
+        except (OSError, ValueError) as error:
+            raise CopyError(f"{path}: kept: {error}") from error
+        if removed_locks:
+            print(f"removed {path}: locks of a gone unit")
+        return
     if pair is None and not isinstance(build_folders.parse_form(path), build_folders.BuildCopy):
         raise CopyError(f"{path}: expected a numbered copy, a named folder pair, a test run folder or its copy parent")
     try:

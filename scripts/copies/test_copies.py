@@ -20,7 +20,7 @@ import unittest
 from typing import ClassVar, TextIO, cast, final, override
 from unittest import mock
 
-from scripts.buildlog import record
+from scripts.buildlog import record, store
 from scripts.buildlog.store import host_name
 from scripts.copies import copies
 from scripts.copies.workspace_test_support import registered_workspace
@@ -31,7 +31,7 @@ from scripts.lib.git_test_support import NO_DETACHED_MAINTENANCE
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.copies.test_remote_copies import expected_remote_lease_columns
 from scripts.accounts import accounts
-from scripts.lib import build_folders, conf, copy_record, nix_env, process_start, scratch, session_call, session_folder
+from scripts.lib import build_copies, build_folders, conf, copy_record, nix_env, process_start, scratch, session_call, session_folder
 from scripts.lib.build_copies_test_support import private_copy_config
 from scripts.lib.fork_test_support import ForkChild, ForkChildren
 from scripts.lint import folder_audit, tmp_sweep
@@ -45,6 +45,7 @@ from scripts.production.cli_fixture import ImmutableGitSeed, invoke_cli
 from scripts.lib import process_supervisor, removal_guard
 from scripts.production import nightly_run, staff
 from scripts.production.staff_test_support import isolated_staff_file, fixture_member, fixture_worker
+from scripts.worktree import worktrees
 
 
 SSH_SOURCE_TRUST = copies.SshSourceTrust(trusted_caller=offload.trusted_linux_source, trusted_root=nix_env.trusted_root,
@@ -135,6 +136,99 @@ class CopyRemoverTests(unittest.TestCase):
               redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors):
             status = copies.main(["remove", "--copy", str(path)])
         return status, output.getvalue(), errors.getvalue()
+
+    def finished_output(self) -> tuple[Path, Path]:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        configuration = private_copy_config(root)
+        build = root / "build"
+        home = root / "home"
+        home.mkdir()
+        host = conf.host_key_name(configuration.machine)
+        _ = write_config_fixture(configuration.settings,
+                                 f"removal.mode=report\nremoval.path_templates.{host}={build}/<repo>/<unit>/<short>\n")
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
+            **configuration.environment, "HOME": str(home), "BUILDLOG_DIR": str(root / "buildlog"),
+            "WORKTREES_STATE_DIR": str(root / "worktree-state"),
+        })))
+        path = build / "proof/queue/topic"
+        path.mkdir(parents=True)
+        _ = (path / "output").write_text("test output")
+        worktree = copy_record.worktree_root() / "proof/queue/topic"
+        worktree.parent.mkdir(parents=True)
+        guard = removal_guard.read(build_top=build, names=removal_guard.KnownNames(
+            frozenset({"proof"}), frozenset({"queue"})))
+        _ = self.enterContext(mock.patch.object(removal_guard, "read", return_value=guard))
+        _ = self.enterContext(mock.patch.object(tmp_sweep, "live_entry_use", return_value=""))
+        return path, worktree
+
+    def test_remove_copy_removes_finished_output_in_report_mode(self) -> None:
+        path, _ = self.finished_output()
+        status, printed, errors = self.remove_as(path, "queue")
+        self.assertEqual((status, errors), (0, ""), printed + errors)
+        self.assertIn(f"removed {path}: finished worktree output", printed)
+        self.assertFalse(path.exists())
+        records = "".join(file.read_text() for file in Path(os.environ["BUILDLOG_DIR"]).rglob("*.jsonl"))
+        self.assertIn('"finished worktree"', records)
+        self.assertIn(str(path), records)
+
+    def test_remove_copy_keeps_output_with_a_live_worktree(self) -> None:
+        path, worktree = self.finished_output()
+        worktree.mkdir()
+        status, _, errors = self.remove_as(path, "queue")
+        self.assertNotEqual(status, 0)
+        self.assertIn("the worktree still exists", errors)
+        self.assertTrue((path / "output").is_file())
+
+    def test_remove_copy_keeps_finished_output_with_a_held_lease(self) -> None:
+        path, _ = self.finished_output()
+        with path.with_suffix(".lock").open("w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            status, _, errors = self.remove_as(path, "queue")
+        self.assertNotEqual(status, 0)
+        self.assertIn("the folder or a child holds a lease", errors)
+        self.assertTrue((path / "output").is_file())
+
+    def test_remove_copy_keeps_finished_output_with_process_use(self) -> None:
+        path, _ = self.finished_output()
+        use = build_copies.TargetUse(123, "works in the output folder")
+        original = build_copies.form_folder_use
+
+        def used(folder: Path, guard: removal_guard.RemovalGuard) -> str:
+            return original(folder, guard, {str(path): use}, read_mac_use=lambda _: use)
+
+        with mock.patch.object(build_copies, "form_folder_use", used):
+            status, _, errors = self.remove_as(path, "queue")
+        self.assertNotEqual(status, 0)
+        self.assertIn("pid 123 works in the output folder", errors)
+        self.assertTrue((path / "output").is_file())
+
+    def test_remove_copy_keeps_output_when_the_worktree_returns_during_verification(self) -> None:
+        path, worktree = self.finished_output()
+        verify = removal_guard.ListedEntry.verify
+
+        def verify_and_make(row: removal_guard.ListedEntry, checked: removal_guard.CheckedEntry) -> None:
+            verify(row, checked)
+            worktree.mkdir()
+            with self.assertRaises(worktrees.WorktreeMoveLockHeld):
+                with worktrees.move_lock():
+                    self.fail("a worktree make acquired the removal lock")
+            with self.assertRaises(build_folders.BuildFolderClaimHeld):
+                with build_folders.build_folder_creation(path):
+                    self.fail("a builder acquired the removal claim")
+
+        with mock.patch.object(removal_guard.ListedEntry, "verify", verify_and_make):
+            status, _, errors = self.remove_as(path, "queue")
+        self.assertNotEqual(status, 0)
+        self.assertIn("no longer a finished worktree output", errors)
+        self.assertTrue((path / "output").is_file())
+
+    def test_remove_copy_keeps_output_while_worktree_make_holds_the_move_lock(self) -> None:
+        path, _ = self.finished_output()
+        with worktrees.move_lock():
+            status, _, errors = self.remove_as(path, "queue")
+        self.assertNotEqual(status, 0)
+        self.assertIn("another worktree move or make is in progress", errors)
+        self.assertTrue((path / "output").is_file())
 
     def test_the_current_showrunner_of_the_unit_may_remove_its_copy(self) -> None:
         folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -322,6 +416,256 @@ class CopyRemoverTests(unittest.TestCase):
             for entry in (lock, lease):
                 self.assertFalse(entry.exists(), entry)
             self.assertTrue(parent.is_dir())
+
+
+class GoneUnitLockTests(unittest.TestCase):
+    root: Path = Path()
+    unit: Path = Path()
+    claim_tree: Path = Path()
+    locks: tuple[Path, ...] = ()
+    showrunner_id: staff.StaffId = staff.StaffId("")
+    showrunner_session: str = ""
+
+    @override
+    def setUp(self) -> None:
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        configuration = private_copy_config(self.root)
+        environment = {**configuration.environment, "BUILDLOG_DIR": str(self.root / "buildlog")}
+        _ = self.enterContext(isolated_staff_file(self.root / "staff.json", environment))
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, environment)))
+        showrunner = fixture_member("showrunner", name="owner")
+        self.showrunner_id = showrunner.id
+        self.showrunner_session = showrunner.current_session
+        build = build_folders.build_root()
+        self.unit = build / "proof/old"
+        self.claim_tree = build / ".build-claim-locks/proof/old"
+        self.locks = (self.claim_tree / "nested/copy.lock", self.claim_tree.with_suffix(".lock"),
+                      build / ".unit-locks/proof/old.lock")
+        for lock in self.locks:
+            lock.parent.mkdir(parents=True, exist_ok=True)
+            lock.touch()
+
+    def record_unit(self, *, retired: bool = True) -> None:
+        worktree = self.root / "workspaces/proof/old/main"
+        machine = host_name()
+        location = staff.RemovedWorktree(machine, worktree) if retired else staff.PresentWorktree(machine, worktree)
+        _ = fixture_member("unit", name="old", parent=self.showrunner_id, worktree=location)
+
+    def remove(self, session: str) -> tuple[int, str, str]:
+        with (mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": session, "CODEX_THREAD_ID": ""}),
+              redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors):
+            status = copies.main(["remove", "--copy", str(self.unit)])
+        return status, output.getvalue(), errors.getvalue()
+
+    def assert_locks_stay(self) -> None:
+        for lock in self.locks:
+            self.assertTrue(lock.is_file(), lock)
+
+    def test_remove_copy_removes_the_gone_units_three_lock_forms(self) -> None:
+        self.record_unit()
+        status, printed, errors = self.remove(self.showrunner_session)
+        self.assertEqual((status, errors), (0, ""), printed + errors)
+        self.assertIn(f"removed {self.unit}: locks of a gone unit", printed)
+        self.assertFalse(self.claim_tree.exists())
+        self.assertTrue(self.claim_tree.parent.is_dir())
+        for lock in self.locks:
+            self.assertFalse(lock.exists(), lock)
+
+    def test_remove_copy_keeps_locks_of_an_active_unit(self) -> None:
+        self.record_unit(retired=False)
+        status, _, errors = self.remove(self.showrunner_session)
+        self.assertNotEqual(status, 0)
+        self.assertIn("an active staff row names old", errors)
+        self.assert_locks_stay()
+
+    def test_remove_copy_keeps_locks_while_the_unit_folder_exists(self) -> None:
+        self.record_unit()
+        self.unit.mkdir(parents=True)
+        status, printed, errors = self.remove(self.showrunner_session)
+        self.assertEqual((status, errors), (0, ""), printed + errors)
+        self.assertIn("empty build unit folder", printed)
+        self.assert_locks_stay()
+        self.assertEqual(self.remove(self.showrunner_session)[0], 0)
+        self.assertFalse(self.claim_tree.exists())
+
+    def test_remove_copy_keeps_all_locks_if_any_unit_lock_is_held(self) -> None:
+        self.record_unit()
+        for path in self.locks:
+            with self.subTest(path=path), path.open("rb") as lock:
+                fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                status, _, errors = self.remove(self.showrunner_session)
+                self.assertNotEqual(status, 0)
+                self.assertIn("lock is held", errors)
+                self.assert_locks_stay()
+
+    def test_remove_copy_refuses_a_link_in_the_gone_unit_lock_tree(self) -> None:
+        self.record_unit()
+        outside = self.root / "outside.lock"
+        _ = outside.write_text("keep this")
+        link = self.claim_tree / "linked.lock"
+        link.symlink_to(outside)
+        status, _, errors = self.remove(self.showrunner_session)
+        self.assertNotEqual(status, 0)
+        self.assertIn("expected a regular lock file or directory", errors)
+        self.assertEqual(outside.read_text(), "keep this")
+        self.assertTrue(link.is_symlink())
+        self.assert_locks_stay()
+
+    def test_remove_copy_keeps_all_locks_when_a_new_entry_appears(self) -> None:
+        self.record_unit()
+        require_authority = copies.require_gone_unit_showrunner
+        added = self.claim_tree / "new.lock"
+        checks = 0
+
+        def add_during_recheck(parent: build_folders.BuildUnitParent) -> str:
+            nonlocal checks
+            checks += 1
+            if checks == 2:
+                added.touch()
+            return require_authority(parent)
+
+        with mock.patch.object(copies, "require_gone_unit_showrunner", add_during_recheck):
+            status, _, errors = self.remove(self.showrunner_session)
+        self.assertNotEqual(status, 0)
+        self.assertIn("the unit lock tree changed", errors)
+        self.assertTrue(added.is_file())
+        self.assert_locks_stay()
+
+    def test_remove_copy_blocks_a_new_child_claim_during_lock_cleanup(self) -> None:
+        self.record_unit()
+        require_authority = copies.require_gone_unit_showrunner
+        root = build_folders.build_root()
+        checks = 0
+
+        def try_claim_during_recheck(parent: build_folders.BuildUnitParent) -> str:
+            nonlocal checks
+            checks += 1
+            if checks == 2:
+                with self.assertRaises(build_folders.BuildFolderClaimHeld):
+                    with build_folders.build_folder_claim_lock(self.unit / "new", root, exclusive=True):
+                        self.fail("the child claim acquired a lock during cleanup")
+            return require_authority(parent)
+
+        with mock.patch.object(copies, "require_gone_unit_showrunner", try_claim_during_recheck):
+            status, printed, errors = self.remove(self.showrunner_session)
+        self.assertEqual((status, errors), (0, ""), printed + errors)
+        self.assertEqual(checks, 2)
+        self.assertFalse(self.claim_tree.exists())
+
+    def test_remove_copy_refuses_a_caller_other_than_the_units_showrunner(self) -> None:
+        self.record_unit()
+        other = fixture_member("showrunner", name="other")
+        status, _, errors = self.remove(other.current_session)
+        self.assertNotEqual(status, 0)
+        self.assertIn("the caller is not the showrunner of old", errors)
+        self.assert_locks_stay()
+
+    def test_remove_copy_accepts_any_showrunner_when_no_unit_row_exists(self) -> None:
+        other = fixture_member("showrunner", name="other")
+        status, printed, errors = self.remove(other.current_session)
+        self.assertEqual((status, errors), (0, ""), printed + errors)
+        self.assertFalse(self.claim_tree.exists())
+        for lock in self.locks:
+            self.assertFalse(lock.exists(), lock)
+
+    def test_remove_copy_refuses_a_unit_caller_with_or_without_a_retired_row(self) -> None:
+        caller = fixture_member("unit", name="caller", parent=self.showrunner_id)
+        for retired in (False, True):
+            with self.subTest(retired=retired):
+                if retired:
+                    self.record_unit()
+                status, _, errors = self.remove(caller.current_session)
+                self.assertNotEqual(status, 0)
+                self.assertIn("showrunner", errors)
+                self.assert_locks_stay()
+        self.assertFalse((self.root / "buildlog").exists())
+
+    def test_remove_copy_records_the_callers_staff_name_for_each_lock(self) -> None:
+        self.record_unit()
+        status, printed, errors = self.remove(self.showrunner_session)
+        self.assertEqual((status, errors), (0, ""), printed + errors)
+        records = [
+            cast(dict[str, object], json.loads(line))
+            for file in (self.root / "buildlog" / host_name()).glob("*.jsonl")
+            for line in file.read_text().splitlines()
+        ]
+        self.assertEqual(
+            [(row["kind"], row["path"], row["caller"]) for row in records],
+            [("unit_lock_removal", str(lock), "owner") for lock in self.locks],
+        )
+
+    def test_remove_copy_stops_when_it_cannot_sync_the_record(self) -> None:
+        self.record_unit()
+        with mock.patch.object(store, "append_line", side_effect=OSError("fixture sync failure")):
+            status, _, errors = self.remove(self.showrunner_session)
+        self.assertNotEqual(status, 0)
+        self.assert_locks_stay()
+        self.assertIn("could not sync the build log record", errors)
+
+    def test_remove_copy_keeps_a_replaced_lock_and_all_later_locks(self) -> None:
+        self.record_unit()
+        earlier, target, allocation = self.locks
+        replacement = self.root / "replacement.lock"
+        _ = replacement.write_text("replacement")
+        append_line = store.append_line
+        records: list[object] = []
+
+        def replace_after_sync(path: Path, row: object) -> None:
+            append_line(path, row)
+            records.append(row)
+            if len(records) == 2:
+                _ = replacement.replace(target)
+
+        with mock.patch.object(store, "append_line", replace_after_sync):
+            status, _, errors = self.remove(self.showrunner_session)
+        self.assertNotEqual(status, 0)
+        self.assertIn("kept:", errors)
+        self.assertIn(str(target), errors)
+        self.assertEqual(len(records), 2)
+        self.assertFalse(earlier.exists())
+        self.assertEqual(target.read_text(), "replacement")
+        self.assertTrue(allocation.is_file())
+
+    def test_remove_copy_holds_missing_outer_locks_without_recording_them(self) -> None:
+        self.record_unit()
+        child, claim, allocation = self.locks
+        claim.unlink()
+        allocation.unlink()
+        require_authority = copies.require_gone_unit_showrunner
+        checks = 0
+
+        def try_outer_locks(parent: build_folders.BuildUnitParent) -> str:
+            nonlocal checks
+            checks += 1
+            if checks == 2:
+                for path in (claim, allocation):
+                    with self.subTest(path=path), path.open("a+b") as contender:
+                        with self.assertRaises(BlockingIOError):
+                            fcntl.flock(contender, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            return require_authority(parent)
+
+        with mock.patch.object(copies, "require_gone_unit_showrunner", try_outer_locks):
+            status, printed, errors = self.remove(self.showrunner_session)
+        self.assertEqual((status, errors), (0, ""), printed + errors)
+        self.assertEqual(checks, 2)
+        for path in self.locks:
+            self.assertFalse(path.exists(), path)
+        records = [row for file in (self.root / "buildlog").rglob("*.jsonl") for row in store.locked_rows(file)]
+        self.assertEqual([row["path"] for row in records], [str(child)])
+
+    def test_remove_copy_repeat_with_no_locks_writes_no_record(self) -> None:
+        self.record_unit()
+        self.assertEqual(self.remove(self.showrunner_session)[0], 0)
+        claim_parent = self.locks[1].parent
+        allocation_parent = self.locks[2].parent
+        claim_parent.rmdir()
+        allocation_parent.rmdir()
+        records = {file: file.read_bytes() for file in (self.root / "buildlog").rglob("*.jsonl")}
+
+        self.assertEqual(self.remove(self.showrunner_session), (0, "", ""))
+        for lock in self.locks:
+            self.assertFalse(lock.exists(), lock)
+        self.assertEqual({file: file.read_bytes() for file in (self.root / "buildlog").rglob("*.jsonl")}, records)
 
 
 class RunCopyTests(unittest.TestCase):

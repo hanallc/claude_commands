@@ -28,6 +28,8 @@ from enum import Enum
 from pathlib import Path
 from typing import BinaryIO, TypedDict, cast
 
+from scripts.lib.atomic_file import sync_folder
+
 
 UNKNOWN_IDENTITY = "unknown"
 CI_DIR = "ci"
@@ -284,6 +286,9 @@ def locked_append(path: Path) -> Generator[BinaryIO]:
         _ = handle.seek(end)
         yield handle
         os.fsync(handle.fileno())
+        # The first writer under the lock can differ from the writer that opened a new file.
+        if end == 0:
+            sync_folder(path.parent)
 
 
 def append_locked(handle: BinaryIO, record: object) -> None:
