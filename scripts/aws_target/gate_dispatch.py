@@ -65,7 +65,7 @@ class NoWorkerRunWordRefusal:
     """The worker result has no run word refusal, or the result file is absent."""
 
 
-def worker_run_word_refusal(folder: Path) -> placement.AttemptCancelled | placement.DispatchPathPending | NoWorkerRunWordRefusal:
+def worker_run_word_refusal(folder: Path) -> placement.AttemptCancelled | NoWorkerRunWordRefusal:
     """Read the worker result for a run word refusal."""
     path = folder / 'outcome.json'
     try:
@@ -75,7 +75,8 @@ def worker_run_word_refusal(folder: Path) -> placement.AttemptCancelled | placem
     except FileNotFoundError:
         return NoWorkerRunWordRefusal()
     except (OSError, ValueError, RecursionError) as error:
-        return placement.DispatchPathPending(f'The AWS worker result at {path} is unavailable. {error}')
+        return placement.AttemptCancelled(
+            f'The AWS worker result at {path} is unreadable: {error}. The queue gives no replacement.')
     return NoWorkerRunWordRefusal()
 
 
