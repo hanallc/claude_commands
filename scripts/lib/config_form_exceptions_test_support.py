@@ -280,6 +280,10 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
         "Copy command output in fixed chunks.",
     ),
     InternalLiteral(
+        "scripts/production/merge_checkpoint.py", "BATCH_RESUME_MAX_BYTES",
+        "Bound the bytes read from a saved batch record while the origin ledger is locked.",
+    ),
+    InternalLiteral(
         "scripts/review_links/new_item_dialog.py", "MAX_REQUEST_ID_LENGTH",
         "Bound the request ID that identifies a submission.",
     ),
