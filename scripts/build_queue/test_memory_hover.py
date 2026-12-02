@@ -1026,6 +1026,8 @@ class MemoryHoverTests(unittest.TestCase):
                 free = header.find("./div[@class='row-memory']")
                 assert free is not None
                 self.assertEqual(free.get("data-tip"), "room")
+                amounts = free.findall(".//span[@class='bar-amount free-amount']")
+                self.assertEqual([amount.text for amount in amounts], ["Free 18.0 GiB"])
                 children = list(chart)
                 self.assertEqual(children[children.index(header) - 1].get("data-run"), "fixture-run-1")
                 self.assertEqual(children[children.index(header) + 1].get("data-tip"), "wait:fixture-wait-0")
