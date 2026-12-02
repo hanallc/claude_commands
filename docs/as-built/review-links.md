@@ -1911,9 +1911,16 @@ If a refresh removes an open item, its row closes.
 
 `/console/studio.html` reads the numbered List records when it renders.
 The live console keeps the rendered page and its gzip copy for each query (`studio_cache.py`).
+Each render has an ETag in the HTML and the response headers.
+An unchanged refresh sends that ETag and receives `304 Not Modified` with an empty body.
+Studio keeps the displayed rows and their data time.
+The successful read keeps the status live.
+Studio refreshes the counts from other pages and retries eligible Closed rows.
+A new render sends the full page with a new ETag.
+Requests for a delivery or version card still read the full response.
 A read gets the kept page while each of these stays the same:
-- every file and folder that the render opened or listed, by its file stamp before the read;
-- the staff snapshot, the user zone and the version of the published Review records.
+- every file and folder that the render opened for reading or listed, by its file stamp before the read;
+- the staff snapshot, the user zone, the saved theme and the version of the published Review records.
   A Review rebuild with no change keeps its version, so the kept page stays current.
 A Python audit hook records the file stamps on the render thread.
 Otherwise the read renders again, so a read after a write shows the write.

@@ -8429,6 +8429,19 @@ function retainOpenStudioQuestion(item,next){
  offerStudioQuestionUpdate(item,latest);
  return true;
 }
+const studioStatus=document.querySelector('[data-page-status]');
+let shownVersion;
+function rememberShownVersion(etag,facts){
+ shownVersion=etag ? {etag,facts,saveVersion:listSaveVersion} : null;
+}
+rememberShownVersion(studioStatus.dataset.studioEtag,pageRefreshFacts());
+function finishListRefresh(){
+ void loadListCounts();
+ loadClosedRowsWhenShown();
+ activeReview?.frame.contentWindow?.postMessage('console-shown',location.origin);
+ reviewRefreshError.textContent='';
+ reviewRefreshError.hidden=true;
+}
 async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
  const signal=listRequestSignal();
  const delivery=tableView.deliveryRequest();
@@ -8436,22 +8449,28 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
  if(delivery) params.set('delivery',delivery.delivery);
  if(versionHost){params.set('item',versionItem);params.set('version-card','1');params.set('reveal','1');}
  const query=params.size ? '?'+params : '';
+ const shown=!query && !refreshNeeded && !parkExpiryOwed && !activeListCard && !activeReview &&
+  shownVersion?.saveVersion===listSaveVersion ? shownVersion : null;
+ const etag=shown?.etag;
+ const headers=etag ? {'If-None-Match':etag} : undefined;
  const requestStarted=performance.now();
- const response=await fetch(location.pathname+query,{cache:'no-store',signal});
- if(!response.ok) throw new Error('HTTP '+response.status);
+ const response=await fetch(location.pathname+query,{cache:'no-store',signal,headers});
+ const unchanged=Boolean(etag && response.status===304 && response.headers.get('ETag')===etag);
+ if(!response.ok && !unchanged) throw new Error('HTTP '+response.status);
+ const answeredAt=Date.now()/1000;
  void linkedReviewSaveReports.flush();
- const markup=await response.text();
+ const markup=unchanged ? '' : await response.text();
  const beforeParse=pauseForTyping();
  if(beforeParse) await beforeParse;
  if(!current()) return;
- const page=new DOMParser().parseFromString(markup,'text/html');
- const fresh=page.querySelector('[data-list]');
+ const page=unchanged ? null : new DOMParser().parseFromString(markup,'text/html');
+ const fresh=page?.querySelector('[data-list]');
  await tableView.settled();
  let beforeApply=pauseForTyping();
  if(beforeApply) await beforeApply;
  if(!current()) return;
  const titleEditor=document.querySelector(':is([data-title-editor],[data-description-editor]):not([hidden])');
- const newer=reloadForNewScript(page,()=>saving>0 || Boolean(titleEditor));
+ const newer=reloadForNewScript(page ?? studioStatus.dataset.scriptVersion,()=>saving>0 || Boolean(titleEditor));
  if(fresh) decodeListKeys(fresh);
  if(newer || saving) return newer;
  if(listOverlayBlocksRefresh()){
@@ -8475,6 +8494,10 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
    !hasStudioQuestionUpdate(tableView.openItem,fresh && tableView.openItem &&
     rowIn(fresh,tableView.openItem.dataset.key)));
  if(held()) return newer;
+ if(unchanged){
+  finishListRefresh();
+  return {...shown.facts,answeredAt,aroundStatusDraw:keepRowBelowHeader};
+ }
  if(!fresh) throw new Error('The page has no list.');
  const open=tableView.openItem;
  const overlay=activeListCard?.item;
@@ -8500,15 +8523,15 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
   if(!current() || held()) return newer;
  }
  const facts=pageRefreshFacts(page);
+ const freshEtag=page.querySelector('[data-page-status]')?.dataset.studioEtag;
  refreshNeeded=false;
  keepRowBelowHeader(()=>applyListSnapshot(fresh));
- activeReview?.frame.contentWindow?.postMessage('console-shown',location.origin);
- reviewRefreshError.textContent='';
- reviewRefreshError.hidden=true;
+ rememberShownVersion(freshEtag,facts);
+ finishListRefresh();
  if(delivery && response.headers?.get('X-Item-Delivery-Pending')==='false')
   tableView.finishDeliveryWindow(delivery);
  scheduleParkExpiry(facts,requestStarted);
- return {...facts,aroundStatusDraw:keepRowBelowHeader};
+ return {...facts,answeredAt:shownVersion ? answeredAt : undefined,aroundStatusDraw:keepRowBelowHeader};
 }
 function applyListSnapshot(fresh){
  const field=listOwnsFocus() && content.contains(document.activeElement) ? document.activeElement : null;
@@ -8595,8 +8618,7 @@ function applyListSnapshot(fresh){
    action && recordDetails(row)?.querySelector('button[name="action"][value="'+CSS.escape(action)+'"]:enabled');
   (button || row?.querySelector('.list-toggle') || content.querySelector('#list-search')).focus({preventScroll:true});
  }
- void loadListCounts();
- watchClosedRowsEnd();loadClosedRowsWhenShown();
+ watchClosedRowsEnd();
 }
 const reviewDialog=document.querySelector('[data-list-review-dialog]');
 const listOverlay=reviewDialog.querySelector('[data-list-linked-overlay]');
@@ -9518,7 +9540,8 @@ if(versionHost && tableView.openItem?.dataset.key===versionItem){
 }
 addEventListener('popstate',tableView.restorePlace);
 addEventListener('hashchange',tableView.restorePlace);
-const pageRefresh=createPageRefresh(refresh,()=>content.dataset.refreshSeconds);
+const pageRefresh=createPageRefresh(refresh,()=>content.dataset.refreshSeconds,undefined,
+ shownVersion && {...shownVersion.facts,answeredAt:Date.now()/1000});
 function refreshAfterNewItem(){
  listSaveVersion++;
  refreshAfterListSave(true);

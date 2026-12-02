@@ -944,9 +944,13 @@ if(example.filterOn){
   function done(){if(test()){clearTimeout(timeout);observer.disconnect();resolve();}}
   observer.observe(document.body,{subtree:true,childList:true,attributes:true});done();
  });
- let release,rejectFirst,reads=0;
+ let release,rejectFirst,reads=0,studioResponse;
  const fetchPage=window.fetch;
  window.fetch=(path,options)=>{
+  if(path===location.pathname) return fetchPage(path,options).then(response=>{
+   studioResponse=response.status;
+   return response;
+  });
   if(!new URL(path,location.href).searchParams.has('detail')) return fetchPage(path,options);
   reads++;
   if(reads===1) return new Promise(resolve=>{
@@ -974,8 +978,17 @@ if(example.filterOn){
  words.focus();words.value='My unsent draft.';words.dispatchEvent(new Event('input',{bubbles:true}));
  const original=detail().firstElementChild;
  const before=document.querySelector('[data-list]');
- dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
- await wait(()=>!before.isConnected);
+ const status=document.querySelector('[data-page-status]');
+ await wait(()=>!status.querySelector('[data-status-trip]').hidden);
+ const now=Date.now,late=now()+(JSON.parse(status.dataset.statusOptions).ageLimit+2)*1000;
+ Date.now=()=>late;
+ try{
+  dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
+  check(status.dataset.state==='Late','The status shows that a new answer is due.');
+  await wait(()=>studioResponse!==undefined && status.dataset.state==='Live');
+ }finally{Date.now=now;}
+ check(studioResponse===304 && before===document.querySelector('[data-list]'),
+  'A 304 response keeps the list node.');
  check(detail().firstElementChild===original && words.value==='My unsent draft.' && reads===2,
   'An unchanged refresh keeps the detail node and its draft without a new read.');
  detail().querySelector('[data-linked-items] a').click();
@@ -993,7 +1006,8 @@ if(example.filterOn){
   field.value='A second draft.';field.dispatchEvent(new Event('input',{bubbles:true}));
   dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
   await wait(()=>body.textContent.includes('The card has a new next step.'));
-  return item===row(2) && reads===5 && body.querySelector('textarea[name="words"]').value==='A second draft.';
+  return studioResponse===200 && item===row(2) && reads===5 &&
+   body.querySelector('textarea[name="words"]').value==='A second draft.';
  };
  return errors;
 })()""".replace("TARGET", json.dumps(f"{MORTY.id}/{target.id}"))
@@ -1770,10 +1784,11 @@ window.fetch=()=>new Promise(resolve=>{
 
         with patch.object(studio_page, "choice", side_effect=min):
             initial = page("0.20").replace("<head>", f"<head><script>Date.now=()=>{NOW.timestamp() * 1000};</script>", 1)
+            initial = initial.replace("data-page-facts ", 'data-page-facts data-studio-etag="W/&quot;first&quot;" ', 1)
         added = self.add("A new item for dwight", number=2)
         _ = the_list.update(MORTY.id, added.id, {"producer": DWIGHT.id}, source="morty")
         with patch.object(studio_page, "choice", side_effect=max):
-            fresh = page("0.76")
+            fresh = page("0.76").replace("data-page-facts ", 'data-page-facts data-studio-etag="W/&quot;next&quot;" ', 1)
         self.assertIn(f'src="{studio_page.AVATAR_PATH}/{DWIGHT.id}/02-128.webp"', fresh)
         steps = r'''
  const tab=value=>document.querySelector('[data-filter-row="producer"] [data-filter-value="'+value+'"]');
@@ -1790,13 +1805,36 @@ window.fetch=()=>new Promise(resolve=>{
  check(shown.includes('/01-128.webp') && !shown.includes('/02-'),'The first render shows picture 01.');
  check(tab('staff:'+DWIGHT).dataset.filterCount==='0' && tab('all').dataset.filterCount==='1',
   'The first render counts one item.');
+ const fetchPage=window.fetch;
+ const requestedVersions=[];
+ let unchanged=true;
+ window.fetch=(path,options)=>{
+  if(path===location.pathname){
+   const tag=new Headers(options.headers).get('If-None-Match');
+   requestedVersions.push(tag);
+   if(unchanged) return Promise.resolve(new Response(null,{status:304,headers:{ETag:tag}}));
+  }
+  return fetchPage(path,options);
+ };
+ const originalTable=document.querySelector('[data-list]');
+ Date.now=()=>Number(status.dataset.readAt)*1000+65000;
+ const refreshPage=async()=>{
+  dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
+  await flush();
+  await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+ };
+ await refreshPage();
+ check(requestedVersions[0]==='W/"first"','The first refresh sends the version from the page.');
+ check(originalTable===document.querySelector('[data-list]') && document.querySelector('[data-number="1"]')===row,
+  'An unchanged refresh keeps the displayed rows.');
+ check(status.dataset.state==='Live' && status.querySelector('[data-status-age]').textContent==='1 min ago' &&
+  renderTime.textContent==='render 0.20 s','The successful read keeps the original data time and the status live.');
+ unchanged=false;
  const search=document.querySelector('#list-search');
  search.focus();search.value='item';search.dispatchEvent(new Event('input'));
  search.setSelectionRange(1,3);
  refreshMarkup=FRESH_PAGE;
- dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
- await flush();
- await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+ await refreshPage();
  check(document.querySelector('[data-number="2"]'),'The refresh shows the new row.');
  check(frozen===document.querySelector('.page-top') && frozen.contains(status) && !renderTime.hidden &&
   renderTime.textContent==='render 0.76 s','The retained status displays the fresh render time.');
@@ -1807,6 +1845,9 @@ window.fetch=()=>new Promise(resolve=>{
   'The refresh keeps the Search words, focus and selection.');
  check(tab('staff:'+DWIGHT).dataset.filterCount==='1' && tab('staff:'+DWIGHT).querySelector('b').textContent==='1'
   && tab('all').dataset.filterCount==='2','The refresh updates the tab counts.');
+ unchanged=true;
+ await refreshPage();
+ check(requestedVersions.at(-1)==='W/"next"','The next refresh sends the version of the new rows.');
 '''.replace('DWIGHT', json.dumps(DWIGHT.id)).replace('FRESH_PAGE', json.dumps(fresh).replace('</', '<\\/'))
         self.browser_action_sequence(steps, add_item=False, markup=initial)
 
@@ -3303,12 +3344,16 @@ window.fetch=()=>new Promise(resolve=>{
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_linked_change_refresh_renders_only_expanded_cards(self) -> None:
-        with self.studio_linked_changes_fixture():
+        with self.studio_linked_changes_fixture() as fixture:
             self.check_studio_linked_changes(r"""
  await openRow(row(1));
  await paint();
  check(!document.querySelector('.studio-change-card'),'No card renders before a change opens.');
  await openChange(1);
+""")
+            item = fixture[0]
+            _ = the_list.update(MORTY.id, item.id, {"title": "Keep only the expanded change open"}, source="morty")
+            self.check_studio_linked_changes(r"""
  const before=document.querySelector('[data-list]');
  turn();
  await ready(()=>document.querySelector('[data-list]')!==before &&
@@ -10086,7 +10131,10 @@ document.body.append(result);
         item = self.add("A closed item", number=41)
         _ = the_list.close(MORTY.id, item.id, "The work is complete.", source="nate")
         closed_rows = list_page.render_closed_rows(self.root / "reviews").decode()
-        self.browser_action_sequence(r'''
+        with patch.object(list_page, "counts_strip", return_value=""):
+            markup = self.render_card_fixture(self.root / "reviews").decode()
+        markup = markup.replace("data-page-facts ", 'data-page-facts data-studio-etag="W/&quot;closed&quot;" ', 1)
+        steps = r'''
  const closedRow=()=>document.querySelector('[data-list-item][data-number="41"]');
  const count=()=>document.querySelector('[data-list-count]').textContent;
  const settle=async()=>{for(let tries=0;tries<10;tries++) await new Promise(resolve=>setTimeout(resolve,20));};
@@ -10097,11 +10145,38 @@ document.body.append(result);
  check(closedRowReads===0,'The Working chip reads no Closed rows.');
  show('all');await settle();
  check(closedRowReads===0,'All reads no Closed rows before the reader reaches the end.');
+ const failFirst=FAIL_FIRST;
+ const rows=closedRowsMarkup;
+ if(failFirst) closedRowsMarkup=undefined;
  document.querySelector('[data-closed-rows-end]').scrollIntoView();
- for(let tries=0;tries<50 && !closedRow();tries++) await new Promise(resolve=>setTimeout(resolve,20));
- check(closedRowReads===1 && closedRow() && !closedRow().hidden,'The end of the open rows reads the Closed rows under All.');
+ if(failFirst){
+  for(let tries=0;tries<50 && !closedRowReads;tries++) await new Promise(resolve=>setTimeout(resolve,20));
+  await settle();
+  check(closedRowReads===1 && !closedRow(),'The first read fails and leaves the Closed row absent.');
+  closedRowsMarkup=rows;
+  const fetchPage=window.fetch;
+  const table=document.querySelector('[data-list]');
+  let requested;
+  window.fetch=(path,options)=>{
+   if(path!==location.pathname) return fetchPage(path,options);
+   requested=new Headers(options.headers).get('If-None-Match');
+   return Promise.resolve(new Response(null,{status:304,headers:{ETag:'W/"closed"'}}));
+  };
+  dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
+  for(let tries=0;tries<50 && !closedRow();tries++) await new Promise(resolve=>setTimeout(resolve,20));
+  check(requested==='W/"closed"' && table===document.querySelector('[data-list]'),
+   'The unchanged refresh keeps the table and sends its ETag.');
+  check(closedRowReads===2 && closedRow() && !closedRow().hidden,'The unchanged refresh retries the Closed row.');
+ }else{
+  for(let tries=0;tries<50 && !closedRow();tries++) await new Promise(resolve=>setTimeout(resolve,20));
+  check(closedRowReads===1 && closedRow() && !closedRow().hidden,'The end of the open rows reads the Closed rows under All.');
+ }
  check(count()==='41 of 41 items shown · 0 need you','All shows every item after the read: '+count());
-''', add_item=False, closed_rows=closed_rows)
+'''
+        for fail_first in (False, True):
+            with self.subTest(fail_first=fail_first):
+                self.browser_action_sequence(steps.replace("FAIL_FIRST", json.dumps(fail_first)),
+                                             add_item=False, markup=markup, closed_rows=closed_rows)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
     def test_browser_park_refusal_restores_unread_after_a_lost_remove(self) -> None:
