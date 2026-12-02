@@ -237,10 +237,9 @@ class HanaSpending[Settings: StartPermitSettings]:
         today = datetime.fromtimestamp(now, ZoneInfo('UTC')).date().isoformat()
         over = [(day, usd) for day, usd in daily.items() if day >= today and usd > self.settings.daily_budget_usd]
         if over:
-            if not placement_preview:
-                day, usd = over[0]
-                ledger.record_limit_event(state, policy, ledger.HANA_DAILY_PERIOD, day, usd,
-                                          self.settings.daily_budget_usd, now)
+            day, usd = over[0]
+            ledger.record_limit_event(state, policy, ledger.HANA_DAILY_PERIOD, day, usd,
+                                      self.settings.daily_budget_usd, now)
             return PermitRefused(HANA_BUDGET_REFUSAL)
         return decision
 

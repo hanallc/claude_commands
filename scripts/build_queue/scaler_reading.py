@@ -16,6 +16,7 @@ import pickle
 import subprocess
 import sys
 import threading
+import time
 from typing import IO, TYPE_CHECKING, Protocol, cast
 
 from scripts.aws_target.daily_limit import COUNTED_IN_DAILY_LIMIT, DailyLimitScope
@@ -165,6 +166,15 @@ class _Child:
             late.cancel()
         if isinstance(answer, _Failure):
             raise ScalerReadingFailed(answer.error)
+        if isinstance(answer, placement.TemporaryExclusion):
+            from scripts.aws_target.ledger import LIMIT_REASONS, CostLedger
+
+            if answer.reason in LIMIT_REASONS:
+                from scripts.aws_target.config import account_settings_path
+                from scripts.build_targets import target_config
+
+                book = CostLedger(target_config.ssh_target_state_directory("aws"))
+                book.deliver_limit_notices(account_settings_path(), time.time())
         return answer
 
     def close(self) -> None:

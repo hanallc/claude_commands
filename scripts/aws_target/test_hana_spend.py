@@ -9,12 +9,17 @@ from decimal import Decimal
 import io
 import json
 import subprocess
+import time
 from typing import cast, override
 from unittest import mock
 from zoneinfo import ZoneInfo
 
+from scripts.alerts import switch
 from scripts.aws_target import config, hana_spend, ledger
-from scripts.aws_target.ledger_test_support import CostFixture, git_only, install_hana_spending_settings, instant, text_setting
+from scripts.aws_target.ledger import send_limit_event
+from scripts.aws_target.ledger_test_support import (
+    CostFixture, git_only, install_hana_spending_settings, instant, override_fixture_settings, text_setting,
+)
 from scripts.lib import conf
 
 
@@ -87,6 +92,35 @@ class HanaSpendTests(CostFixture):
         self.assertEqual([event.event_id for event in self.book.read_snapshot().events], [f'daily Hana:{day}'])
         self.assertEqual([(notice.event_id, notice.period) for notice in self.limit_notices],
                          [(f'daily Hana:{day}', ledger.HANA_DAILY_PERIOD)])
+
+    def test_placement_preview_saves_and_sends_one_hana_budget_notice(self) -> None:
+        workload = self.root / 'hana_aws.conf'
+        budget = self.workload.storage_usd_per_month / 60
+        text_setting(workload, 'daily_budget_usd', str(budget))
+        override_fixture_settings(workload, '# whole: 1..5\npreview_max_age_s=2')
+        original = self.book.read_snapshot()
+        reply = subprocess.CompletedProcess[str]([], 0, 'SENT: fixture recipient\n', '')
+        with (mock.patch.object(time, 'time', return_value=self.start),
+              mock.patch.object(ledger, 'send_limit_event', side_effect=send_limit_event),
+              mock.patch.object(ledger, 'record_limit_alert') as active,
+              mock.patch.object(switch, 'allowed', return_value=True) as allowed,
+              mock.patch.object(subprocess, 'run', return_value=reply) as sender):
+            for _attempt in range(2):
+                result = hana_spend.preview_placement_start(
+                    self.book, self.settings, conf.read(workload), self.state / 'hana-lifecycle.json')
+                self.assertEqual(result, hana_spend.PermitRefused('hana_daily_budget_usd'))
+        saved = self.book.read_snapshot()
+        self.assertEqual(replace(saved, events=original.events), original)
+        event, = saved.events
+        self.assertEqual(event.event_id, 'daily Hana:2026-01-15')
+        allowed.assert_called_once_with(23)
+        sender.assert_called_once()
+        argv = cast(list[str], sender.call_args.args[0])
+        self.assertEqual(argv[argv.index('--key') + 1], 'aws-limit:daily Hana:2026-01-15')
+        active.assert_called_once()
+        self.assertEqual(event.limit_usd, budget)
+        self.assertGreater(event.estimate_usd, budget)
+        self.assertIs(event.delivery, ledger.DeliveryState.DELIVERED)
 
     def test_gate_spend_and_hana_share_the_unchanged_account_limit(self) -> None:
         account = config.read_settings(self.settings)

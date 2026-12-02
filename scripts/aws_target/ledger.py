@@ -28,6 +28,7 @@ from zoneinfo import ZoneInfo
 from scripts.aws_target.daily_limit import (COUNTED_IN_DAILY_LIMIT, OUTSIDE_DAILY_LIMIT, CountedInDailyLimit, DailyLimitScope,
                                              OutsideDailyLimit, daily_limit_scope)
 from scripts.lib.atomic_file import sync_folder, write_text_atomic
+from scripts.lib.file_lock import LockResult, exclusive
 from scripts.lib import conf, machines, user_zone
 from scripts.alerts import active, switch
 from scripts.aws_target import hana_result, remote
@@ -911,10 +912,6 @@ class LimitEvent:
 
 # The limit period of the Hana daily budget; the limit notice names it (List 1025).
 HANA_DAILY_PERIOD = "daily Hana"
-
-# The account refresh delivers notices that remain after these passes.
-_LIMIT_NOTICE_PASSES = 4
-
 
 @dataclass(frozen=True)
 class LimitBreach:
@@ -3427,49 +3424,52 @@ class CostLedger:
         start, end = period_bounds(day, ZoneInfo('UTC'))
         lookback_day = (day - timedelta(days=settings.cost_explorer_lookback_days - 1)).isoformat()
         start -= (settings.cost_explorer_watch_days - 1) * 86400
-        with ExitStack() as notices, self._locked() as state:
-            if any(event.delivery is DeliveryState.PENDING for event in state.events):
-                _ = notices.callback(lambda: self.deliver_limit_notices(settings_path, now + (time.monotonic() - started)))
-            # Recover every day from the last query before applying its schedule.
-            last_good, complete = self._recover_saved_bills(state, settings)
-            if complete and isinstance(last_good, ChargeRead) and now < last_good.at + settings.cost_explorer_interval_seconds:
-                return last_good
-            # Each read today counts, good or failed, and a read past the daily limit is refused.
-            state.cost_explorer_reads = [at for at in state.cost_explorer_reads if at >= now - now % 86400]
-            if len(state.cost_explorer_reads) >= settings.cost_explorer_daily_limit:
-                return last_good
-            state.cost_explorer_reads.append(now)
-            try:
-                # Save the count before the read, so a read that stops before its end still counts.
-                self._save(state)
-            except OSError as error:
-                print(f'aws_target: cannot save the Cost Explorer read count: {error!r}', file=sys.stderr)
-            if len(state.cost_explorer_reads) == settings.cost_explorer_daily_limit and not send_read_limit_notice(
-                    settings, now, len(state.cost_explorer_reads), last_good):
+        self.directory.mkdir(parents=True, exist_ok=True)
+        with ExitStack() as notices, exclusive(self.directory / 'cost-explorer.lock'):
+            with self._locked() as state:
+                if any(event.delivery is DeliveryState.PENDING for event in state.events):
+                    _ = notices.callback(lambda: self.deliver_limit_notices(
+                        settings_path, now + (time.monotonic() - started)))
+                last_good, complete = self._recover_saved_bills(state, settings)
+                if complete and isinstance(last_good, ChargeRead) and now < last_good.at + settings.cost_explorer_interval_seconds:
+                    return last_good
+                state.cost_explorer_reads = [at for at in state.cost_explorer_reads if at >= now - now % 86400]
+                if len(state.cost_explorer_reads) >= settings.cost_explorer_daily_limit:
+                    return last_good
+                state.cost_explorer_reads.append(now)
+                count = len(state.cost_explorer_reads)
+                try:
+                    # Save the count before the read starts.
+                    self._save(state)
+                except OSError as error:
+                    print(f'aws_target: cannot save the Cost Explorer read count: {error!r}', file=sys.stderr)
+            if count == settings.cost_explorer_daily_limit and not send_read_limit_notice(settings, now, count, last_good):
                 print('aws_target: the Cost Explorer read limit notice is not sent', file=sys.stderr)
             try:
                 readings = fetch(start, end)
             except Exception as error:  # Each failed read is saved with its fee.
                 query_usd = error.query_usd if isinstance(error, ChargeReadError) else Decimal(0)
-                state.charge_read_failures.append(ChargeReadFailure(now, str(error) or type(error).__name__, query_usd))
-                self._save(state)
+                with self._locked() as state:
+                    state.charge_read_failures.append(ChargeReadFailure(now, str(error) or type(error).__name__, query_usd))
+                    self._save(state)
                 # The account refresh reports the error itself, so a refused key still stops every later call.
                 raise
-            estimate_state = replace(state)
-            saved_recent = [self._save_account_charge(estimate_state, settings, now, reading)
-                            for reading in readings if reading.day >= lookback_day]
-            for reading in saved_recent:
-                self._reconcile_charge(state, reading)
-            saved_older: list[ChargeRead] = []
-            for reading in readings:
-                if reading.day >= lookback_day:
-                    continue
-                try:
-                    saved = self._save_account_charge(estimate_state, settings, now, reading)
-                    self._reconcile_charge(state, saved)
-                    saved_older.append(saved)
-                except (OSError, ValueError, ArithmeticError) as error:
-                    print(f'aws_target: cannot save watched bill for {reading.day}: {error!r}', file=sys.stderr)
+            with self._locked() as state:
+                estimate_state = replace(state)
+                saved_recent = [self._save_account_charge(estimate_state, settings, now, reading)
+                                for reading in readings if reading.day >= lookback_day]
+                for reading in saved_recent:
+                    self._reconcile_charge(state, reading)
+                saved_older: list[ChargeRead] = []
+                for reading in readings:
+                    if reading.day >= lookback_day:
+                        continue
+                    try:
+                        saved = self._save_account_charge(estimate_state, settings, now, reading)
+                        self._reconcile_charge(state, saved)
+                        saved_older.append(saved)
+                    except (OSError, ValueError, ArithmeticError) as error:
+                        print(f'aws_target: cannot save watched bill for {reading.day}: {error!r}', file=sys.stderr)
         self._notify_settled_changes(settings, now)
         saved_days = saved_recent or saved_older
         return saved_days[-1] if saved_days else MeasurementUnavailable('No account bills were saved')
@@ -3645,24 +3645,23 @@ class CostLedger:
 
     def _deliver_pending(self, settings_path: Path, clock: Callable[[], float],
                          notify: Callable[[LimitEvent], bool]) -> None:
-        # The delivery lock prevents concurrent sends without holding the ledger lock.
-        with (self.directory / "cost-notice.lock").open("a") as delivery_lock:
-            try:
-                fcntl.flock(delivery_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                return
-            attempted: set[str] = set()
-            for _ in range(_LIMIT_NOTICE_PASSES):
-                with self._locked() as state:
-                    pending = [event.event_id for event in state.events
-                               if event.delivery is DeliveryState.PENDING and event.event_id not in attempted]
-                    if not pending:
-                        # Release before another caller can save a notice and miss the delivery lock.
-                        fcntl.flock(delivery_lock, fcntl.LOCK_UN)
-                        return
+        attempted: set[str] = set()
+
+        def pending_ids() -> list[str]:
+            with self._locked() as state:
+                return [event.event_id for event in state.events
+                        if event.delivery is DeliveryState.PENDING and event.event_id not in attempted]
+
+        pending = pending_ids()
+        while pending:
+            with exclusive(self.directory / "cost-notice.lock", wait=False) as lock:
+                if lock is LockResult.BUSY:
+                    return
                 for event_id in pending:
                     attempted.add(event_id)
                     self._deliver_notice(event_id, settings_path, clock, notify)
+            # A caller that saved a notice during delivery may have found the lock busy.
+            pending = pending_ids()
 
     def _deliver_notice(self, event_id: str, settings_path: Path, clock: Callable[[], float],
                         notify: Callable[[LimitEvent], bool]) -> None:
@@ -3673,7 +3672,9 @@ class CostLedger:
                 return
             settings = read_settings(settings_path)
             attempt_at = clock()
-            expired = event.period_has_ended(attempt_at, settings.accounting_zone)
+            # An interrupted attempt leaves an owner and can have stopped before the send.
+            needs_send = event.retry_after == 0 or isinstance(event.owner, DeliveryOwner)
+            expired = not needs_send and event.period_has_ended(attempt_at, settings.accounting_zone)
             if expired:
                 event = replace(event, delivery=DeliveryState.EXPIRED, owner=DeliveryUnowned())
             elif event.retry_after > attempt_at:
@@ -3687,11 +3688,13 @@ class CostLedger:
             return
         notice = replace(event, recipient=settings.notification_recipient, timeout_s=settings.notification_timeout_s)
         delivery = DeliveryState.EXPIRED
-        if not event.period_has_ended(clock(), settings.accounting_zone):
+        if needs_send or not event.period_has_ended(clock(), settings.accounting_zone):
             try:
                 delivery = DeliveryState.DELIVERED if notify(notice) else DeliveryState.PENDING
             except Exception:
                 delivery = DeliveryState.PENDING
+            if delivery is DeliveryState.PENDING and event.period_has_ended(clock(), settings.accounting_zone):
+                delivery = DeliveryState.EXPIRED
         with self._locked() as state:
             state.events = [replace(saved, owner=DeliveryUnowned(), delivery=delivery)
                             if saved.event_id == event_id and saved.owner == owner else saved for saved in state.events]

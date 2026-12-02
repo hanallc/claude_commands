@@ -25,22 +25,24 @@ The notice shows the estimate and the limit with two decimal places.
 The ledger saves the full precision of the estimate.
 Placement refusals, gate booking refusals, launch rechecks, and Hana start refusals use the same account limit notices.
 The ledger saves one notice for each limit and period. The sender runs after the ledger lock releases.
-The gate placement child saves the notice and returns the refusal. The account refresh sends pending notices.
-The sender makes up to four passes to include notices that arrive during delivery.
-The next account refresh handles any notices that remain pending.
-The Hana budget sends one notice per day to builds. Alerts row 23 controls delivery.
+The gate placement child saves the notice and returns the refusal.
+The parent sends the notice after the child answers and the parent cancels the deadline.
+The account refresh retries pending notices.
+After the sender releases the delivery lock, it checks for notices that arrived during delivery.
+It takes the delivery lock again if it finds a new notice.
+The Hana placement preview and start check share one budget notice per day.
+Alerts row 23 controls delivery to builds.
 The Hana notice reads "The daily Hana limit for <day> applies."
 The guard retries a failed notice after its saved retry deadline if the accounting period is still open.
 The guard rounds the saved retry deadline up to a whole second for older readers.
-When a notice's period ends in `accounting_zone`, the guard marks the pending notice as expired on its next check.
+The guard attempts the first send even after the accounting period ends.
+The guard marks a failed notice as expired when its accounting period ends.
 The ledger records an expired notice as `"delivery": "delivered"` with `"expired": true`.
 Older readers treat the record as delivered.
 A retry after a recipient change can send the same notice to both recipients. A duplicate notice is safer than a lost notice.
-Code older than this change still sends a pending notice after its period ends. That ends when every branch has this change.
 
 Floors from Eastern accounting days before the UTC change can overstate the November 2026 month count by at most USD 1.99.
 These floors leave the month window on December 1, 2026.
-A legacy notice ID expires when its period ends.
 The code has no special handling for these cases.
 
 `report.py` reads the AWS state folder without target registration.
@@ -1206,7 +1208,9 @@ The adjustment preserves query fees and any open gate allowances or reservations
 Each scheduled Cost Explorer read requests the last `cost_explorer_watch_days=45` completed UTC days.
 The watch must cover at least `cost_explorer_lookback_days=7`.
 The reader makes one scheduled query each day. Only the hourly account refresh reads; a gate start and a trial reconcile the saved bills and make no paid read.
-A failed read keeps the last good bill, and the next hourly refresh reads again.
+A refresh lock lets only one scheduled read run at a time.
+The refresh releases the ledger lock before it calls Cost Explorer.
+A failed read keeps the last good bill. The next hourly refresh tries again.
 It saves the lookback days before it saves the older days.
 It logs a save error for an older day and continues with the other days.
 The query groups costs and quantities by usage type.

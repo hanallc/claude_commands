@@ -4,6 +4,7 @@ This module is also the fake provider that the child imports, so its top level i
 """
 from __future__ import annotations
 
+from collections.abc import Callable
 import sys
 import threading
 import time
@@ -88,7 +89,7 @@ class ScalerChildTests(unittest.TestCase):
         finally:
             child.close()
 
-    def test_spending_child_uses_a_rewritten_ledger(self) -> None:
+    def test_spending_child_delivers_a_saved_refusal_in_the_parent_after_midnight(self) -> None:
         import os
         from decimal import Decimal
         from pathlib import Path
@@ -96,11 +97,21 @@ class ScalerChildTests(unittest.TestCase):
         from unittest import mock
 
         from scripts.aws_target import ledger
-        from scripts.aws_target.ledger_test_support import account_fixture_path, install_aws_fixture_settings, numeric_settings
-        from scripts.build_queue.scaler_reading import aws_gate_spending
+        from scripts.aws_target.ledger_test_support import (
+            account_fixture_path, install_aws_fixture_settings, instant, numeric_settings,
+        )
         from scripts.lint.memory_test_support import config_environment
 
-        now = 1768471200
+        midnight = instant('2026-01-16T00:00:00+00:00')
+        now = midnight - 1
+        timers: list[threading.Timer] = []
+        real_timer = threading.Timer
+
+        def track_timer(seconds: float, expire: Callable[[], None]) -> threading.Timer:
+            timer = real_timer(seconds, expire)
+            timers.append(timer)
+            return timer
+
         with TemporaryDirectory() as directory:
             root = Path(directory)
             settings = root / 'aws_target.conf'
@@ -112,21 +123,36 @@ class ScalerChildTests(unittest.TestCase):
             book = ledger.CostLedger(root / 'aws')
             book.record_inventory(ledger.ResourceInventory(now - 3600, (), 'fixture', builder_removed=True))
             book.observe(ledger.InstanceObservation(now - 3600, 'terminated', 'fixture'))
-            with mock.patch.dict(os.environ, {
-                    **config_environment(root), 'HOME': str(root), 'BUILD_TARGETS_STATE_DIR': str(root)}):
-                child = ScalerChild(__name__, answer_limit=lambda: ANSWER_LIMIT_SECONDS)
+            child = ScalerChild(__name__, answer_limit=lambda: ANSWER_LIMIT_SECONDS)
+            sends: list[tuple[ledger.LimitEvent, bool, bool]] = []
+
+            def notify(event: ledger.LimitEvent) -> bool:
+                sends.append((event, timers[-1].finished.is_set(), child.spending_child.lock.locked()))
+                return True
+
+            with (mock.patch.dict(os.environ, {
+                    **config_environment(root), 'HOME': str(root), 'BUILD_TARGETS_STATE_DIR': str(root)}),
+                  mock.patch.object(time, 'time', return_value=midnight),
+                  mock.patch.object(threading, 'Timer', side_effect=track_timer),
+                  mock.patch.object(ledger, 'send_limit_event', side_effect=notify)):
                 try:
-                    expected = aws_gate_spending((), now)
-                    self.assertEqual(expected, placement.AllowedHost())
-                    self.assertEqual(child.spending((), now, lambda: None).result(timeout=10), expected)
+                    self.assertEqual(child.spending((), now, lambda: None).result(timeout=10), placement.AllowedHost())
                     with book.transaction() as state:
-                        state.gate_reservations.append(ledger.GateReservation('open', now, now + 3600,
+                        state.gate_reservations.append(ledger.GateReservation('open', now - 3600, now + 3600,
                             Decimal(2), Decimal(0), instance_type='c7a.4xlarge'))
-                    expected = aws_gate_spending((), now)
-                    self.assertEqual(expected, placement.TemporaryExclusion('daily_limit'))
-                    self.assertEqual(child.spending((), now, lambda: None).result(timeout=10), expected)
+                    for _attempt in range(2):
+                        self.assertEqual(child.spending((), now, lambda: None).result(timeout=10),
+                                         placement.TemporaryExclusion('daily_limit'))
                 finally:
                     child.close()
+
+            (notice, deadline_cancelled, child_lock_held), = sends
+            self.assertEqual((notice.event_id, notice.at), ('daily:2026-01-15', now))
+            self.assertTrue(deadline_cancelled)
+            self.assertFalse(child_lock_held)
+            event, = book.read_snapshot().events
+            self.assertEqual(event.event_id, notice.event_id)
+            self.assertIs(event.delivery, ledger.DeliveryState.DELIVERED)
 
     def test_a_cost_file_change_during_the_check_gives_no_answer_and_keeps_the_limit(self) -> None:
         import os

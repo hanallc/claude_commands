@@ -2218,6 +2218,28 @@ class LedgerTests(CostFixture):
                                  expected)
                 self.assertEqual(reader.gate_booking_refusal(reader.read_snapshot(), self.settings, offered), expected)
 
+    def test_placement_saves_its_notice_during_a_cost_explorer_request(self) -> None:
+        self.costs({'daily_limit_usd': '1'})
+        now = self.reach_limit()
+        reader = ledger.GateSpendingReader(self.state)
+        proposed = ledger.GateReservation('preview', now, now + 60, Decimal(1), Decimal(0),
+                                          region='us-east-2')
+
+        def fetch(start: int, end: int) -> tuple[ledger.ChargeRead, ...]:
+            with (self.state / 'cost-ledger.lock').open('a') as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assertEqual(reader.gate_booking_refusal(reader.read_snapshot(), self.settings, proposed), 'daily_limit')
+            event, = self.book.read_snapshot().events
+            self.assertEqual(event.event_id, 'daily:2026-01-15')
+            self.assertIs(event.delivery, ledger.DeliveryState.PENDING)
+            return charge_readings(start, end, Decimal(1), Decimal('0.01'))
+
+        self.assertIsInstance(self.book.refresh_charges(self.settings, now, fetch), ledger.ChargeRead)
+        saved = self.book.read_snapshot()
+        self.assertEqual(saved.cost_explorer_reads, [now])
+        self.assertEqual([event.event_id for event in saved.events], ['daily:2026-01-15'])
+        self.assertEqual([row.query_usd for row in saved.reconciliations], [Decimal('0.01')])
+
     def test_repeated_bill_reconciliation_never_reduces_or_duplicates_charges(self) -> None:
         self.running(self.start)
         now = self.start + 3600
@@ -2328,14 +2350,14 @@ class LedgerTests(CostFixture):
         self.assertEqual(delivered["timeout_s"], saved["timeout_s"])
         self.assertNotIn("expired", delivered)
 
-    def test_guard_expires_pending_notices_at_accounting_boundaries(self) -> None:
+    def test_guard_expires_failed_notices_at_accounting_boundaries(self) -> None:
         self.text_setting("accounting_zone", "America/New_York")
         midnight = instant("2026-01-31T00:00:00-05:00")
         month_ends = instant("2026-02-01T00:00:00-05:00")
         settings = config.read_settings(self.settings)
         daily = ledger.LimitEvent("daily:2026-01-30", midnight - 1, "daily", Decimal(20), Decimal(20),
                                   settings.notification_recipient, settings.notification_timeout_s,
-                                  retry_after=month_ends + 1, owner=ledger.DeliveryOwner("interrupted"))
+                                  retry_after=month_ends + 1)
         monthly = replace(daily, event_id="monthly:2026-01", period="monthly")
         with self.book.transaction() as state:
             state.events.extend((daily, monthly))
@@ -2359,7 +2381,7 @@ class LedgerTests(CostFixture):
                 self.assertIs(type(saved[key]), int)
                 self.assertGreaterEqual(cast(int, saved[key]), 0)
 
-    def test_guard_checks_expiry_again_after_saving_the_attempt(self) -> None:
+    def test_guard_sends_the_first_notice_if_the_attempt_write_crosses_midnight(self) -> None:
         _ = self.reach_limit()
         midnight = instant("2026-01-16T00:00:00+00:00")
         clock = [midnight - 0.25]
@@ -2376,9 +2398,11 @@ class LedgerTests(CostFixture):
                                                   clock=lambda: clock[0]),
                                   ledger.SpendingRefused)
 
-        notify.assert_not_called()
         event, = self.book.read_snapshot().events
-        self.assertIs(event.delivery, ledger.DeliveryState.EXPIRED)
+        notify.assert_called_once()
+        sent = cast(ledger.LimitEvent, notify.call_args.args[0])
+        self.assertEqual(sent.event_id, 'daily:2026-01-15')
+        self.assertIs(event.delivery, ledger.DeliveryState.DELIVERED)
         self.assertIsInstance(event.owner, ledger.DeliveryUnowned)
 
     def test_guard_retries_delivery_after_notifier_exception(self) -> None:
@@ -2462,12 +2486,11 @@ class LedgerTests(CostFixture):
 
     def test_delivery_lock_holder_sends_notices_saved_during_each_send(self) -> None:
         settings = config.read_settings(self.settings)
-        events = tuple(ledger.LimitEvent(event_id, self.start, period, Decimal(2), Decimal(1),
+        events = tuple(ledger.LimitEvent(f'daily:2026-01-{day}', self.start, 'daily', Decimal(2), Decimal(1),
                                          settings.notification_recipient, settings.notification_timeout_s)
-                       for event_id, period in (('daily:2026-01-15', 'daily'), ('monthly:2026-01', 'monthly'),
-                                               ('daily Hana:2026-01-15', ledger.HANA_DAILY_PERIOD)))
-        entered = [Event(), Event()]
-        release = [Event(), Event()]
+                       for day in range(15, 21))
+        entered = [Event() for _event in events[1:]]
+        release = [Event() for _event in events[1:]]
 
         def blocked_notice(event: ledger.LimitEvent) -> bool:
             position = len(self.notices)
