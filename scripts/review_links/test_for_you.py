@@ -6,14 +6,17 @@ import json
 import os
 import subprocess
 from subprocess import run as run_fixture_git
+import sys
 import tempfile
 import unittest
 from contextlib import ExitStack, redirect_stderr
 from dataclasses import asdict, replace
 from datetime import datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import StringIO
 from itertools import product
 from pathlib import Path
+from threading import Thread
 from typing import Literal, cast, override
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
@@ -21,6 +24,7 @@ from zoneinfo import ZoneInfo
 from scripts.for_you.action import ActionStore
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lib import atomic_file
+from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import staff
 from scripts.rebuild import need
 from scripts.review_links import change_browser, change_page, console, for_you, review_items, review_page, staff_names
@@ -522,6 +526,41 @@ class ForYouTests(unittest.TestCase):
             self.assertEqual(for_you.global_action_count(), "3")
             self.assertEqual(for_you_count.global_action_count(self.config), "3")
         changes.assert_not_called()
+
+    def test_mac_console_address_and_statusline_count_use_the_daemon_socket(self) -> None:
+        requests: list[str] = []
+
+        class CountServer(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                requests.append(self.path)
+                self.send_response(200)
+                self.end_headers()
+                _ = self.wfile.write(b'{"available":true,"count":3}')
+
+            @override
+            def log_message(self, format: str, *args: object) -> None:
+                del format, args
+
+        def read_address(command: list[str], **options: object) -> str:
+            self.assertEqual(command, ["tailscale", "--socket=/var/run/tailscaled.socket", "ip", "-4", "fixture-console"])
+            self.assertEqual(options, {"text": True, "stderr": subprocess.DEVNULL, "timeout": 2})
+            return "127.0.0.1\n"
+
+        _ = write_config_fixture(self.root / "console.conf", "for_you.host=fixture-console\n")
+        with ThreadingHTTPServer(("127.0.0.1", 0), CountServer) as server:
+            port = server.server_port
+            _ = write_config_fixture(self.root / "review_links.conf", f"server_port={port}\n")
+            thread = Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                with (patch.dict(os.environ, {"REVIEW_LINKS_HOST": ""}), patch.object(sys, "platform", "darwin"),
+                      patch.object(subprocess, "check_output", new=read_address)):
+                    self.assertEqual(for_you.console_address(), for_you.ConsoleAddress("127.0.0.1", port))
+                    self.assertEqual(for_you_count.console_action_count(), "3")
+            finally:
+                server.shutdown()
+                thread.join()
+        self.assertEqual(requests, ["/console/for-you.json?view=count"])
 
     def test_revision_cache_must_match_the_system_and_configuration(self) -> None:
         self.refresh_with_revision_history(f"{'87bbeb2' + '0' * 33}\x1f2026-11-21T12:00:00Z\x1fUpdate the editor\x1f")
