@@ -31,7 +31,7 @@ import uuid
 from scripts.build_queue import execution_identity
 from scripts.build_queue import admission_code, placement, snapshot_codec
 from scripts.build_queue import admission_wire as status_wire
-from scripts.build_queue.admission_wire import NAMED_MACHINES_RULE, REPLACED_REASON
+from scripts.build_queue.admission_wire import NAMED_MACHINES_RULE, REPLACED_REASON, WITHDRAWN_REASON
 from scripts.build_queue.admission_wire import assignment_what
 from scripts.build_queue.admission_wire import read_assignment as read_assignment
 from scripts.build_queue.admission_wire import write_assignment as write_assignment
@@ -402,7 +402,6 @@ def _query(request: wire.ViewRequest | wire.ExplainRequest | wire.MineRequest | 
            | wire.ClaimFailure | wire.ConsumePermission | wire.ExecutionReport | wire.PrerequisiteReport
            | wire.CancelPlacement | wire.SettlementRequest
            | status_wire.PlacementStatusRequest, *, wait_for_service: bool = True) -> wire.Reply:
-    from scripts.build_queue import admission_protocol as wire, admission_records as records
     if wait_for_service and _waits_for_live_service(request):
         reply = _call(request, lambda _wait: None, report_refusal=False)
         if isinstance(reply, LeftQueue):
@@ -410,28 +409,29 @@ def _query(request: wire.ViewRequest | wire.ExplainRequest | wire.MineRequest | 
         if isinstance(reply, wire.Refused):
             raise wire.AdmissionUnavailable(reply.reason)
         return reply
-    assert isinstance(request, wire.CallerCode)
+    from scripts.build_queue import admission_protocol as protocol, admission_records as records
+    assert isinstance(request, protocol.CallerCode)
     request = replace(request, code_version=LOADED_ADMISSION_CODE_VERSION)
     timeout = records.read_memory_config().query_timeout_seconds
     deadline = CLOCK.monotonic() + timeout
     try:
         with _connect(_remaining_seconds(deadline)) as connection:
-            outgoing = wire.encode_request(request).encode()
+            outgoing = protocol.encode_request(request).encode()
             connection.settimeout(_remaining_seconds(deadline))
             connection.sendall(outgoing)
             line = _line(connection, bytearray(), deadline)
-            reply = wire.parse_reply(line, request)
-            if isinstance(reply, wire.Refused):
-                raise wire.AdmissionUnavailable(reply.reason)
+            reply = protocol.parse_reply(line, request)
+            if isinstance(reply, protocol.Refused):
+                raise protocol.AdmissionUnavailable(reply.reason)
             return reply
     except FileNotFoundError as error:
-        raise wire.AdmissionUnavailable("no socket") from error
+        raise protocol.AdmissionUnavailable("no socket") from error
     except ConnectionRefusedError as error:
-        raise wire.AdmissionUnavailable("connect refused") from error
+        raise protocol.AdmissionUnavailable("connect refused") from error
     except TimeoutError as error:
-        raise wire.AdmissionUnavailable(f"no answer in {timeout:g} s") from error
+        raise protocol.AdmissionUnavailable(f"no answer in {timeout:g} s") from error
     except (OSError, ValueError) as error:
-        raise wire.AdmissionUnavailable(str(error) or "invalid answer") from error
+        raise protocol.AdmissionUnavailable(str(error) or "invalid answer") from error
 
 
 def placement_status(episode: str, attempt: str) -> status_wire.PlacementStatusReply:
@@ -817,15 +817,17 @@ class NamedMachinesRefused(wire.AdmissionUnavailable):
 
 
 def replaced_line(reason: str, unit: str) -> str | None:
-    """Give the line for a refusal that ends a replaced run, or None for another refusal."""
-    if reason != REPLACED_REASON:
-        return None
-    return f"Replaced: a newer run of {unit or 'this unit'} took the place of this run."
+    """Give the line for a refusal that ends a replaced or withdrawn run, or None for another refusal."""
+    if reason == WITHDRAWN_REASON:
+        return f"Withdrawn: {unit or 'this unit'} removed this waiting run with queue_place.py withdraw."
+    if reason == REPLACED_REASON:
+        return f"Replaced: a newer run of {unit or 'this unit'} took the place of this run."
+    return None
 
 
 def _refused(reason: str, *, checker: bool = False) -> wire.Refused:
-    # The client of a replaced run knows its unit, so it shows the replaced line itself.
-    if reason != REPLACED_REASON:
+    # The client of a replaced or withdrawn run knows its unit, so it shows that line itself.
+    if reason not in (REPLACED_REASON, WITHDRAWN_REASON):
         text = f"memory admission check failed ({reason}); step refused" if checker else reason
         print(text, file=sys.stderr)
     return wire.Refused(reason)
@@ -1650,6 +1652,56 @@ def end_kept_place(kept_id: str, actor: str, words: str) -> wire.Ok | wire.Refus
                                               lambda waiting: None))
 
 
+def withdraw_run(run: wire.RunIdentity, unit: str) -> wire.Ok | wire.Refused:
+    """Remove one waiting run of the unit from the line (List 590)."""
+    return cast(wire.Ok | wire.Refused, _call(wire.RunWithdrawRequest(uuid.uuid4().hex, run, unit),
+                                              lambda waiting: None, report_refusal=False))
+
+
+def reload_service(session: str, words: str) -> wire.Ok | wire.Refused:
+    """Ask the service to reload in place; only a producer or a showrunner session can (List 1066)."""
+    return cast(wire.Ok | wire.Refused, _call(wire.ServiceReloadRequest(uuid.uuid4().hex, session, words),
+                                              lambda waiting: None, report_refusal=False))
+
+
+def _print_reload(words: str | wire.WordsNotGiven) -> int:
+    """Reload the service, then show the reload time and the queue counts before and after it."""
+    from scripts.build_queue import admission_records as records
+    from scripts.lib import user_zone
+    from scripts.production import staff
+
+    if isinstance(words, wire.WordsNotGiven) or not words.strip():
+        print('Refused: a reload needs the reason in words, for example /build:reload "AWS reads stuck since 10:56".',
+              file=sys.stderr)
+        return 2
+    before = view().view
+    asked = datetime.now(UTC)
+    started = CLOCK.monotonic()
+    session = records.queue_command_actor()
+    answer = reload_service(session, words)
+    if isinstance(answer, wire.Refused):
+        print(f"Refused: {answer.reason}.", file=sys.stderr)
+        return 2
+    # The old process answers nothing after it accepts the reload, so this answer comes from the new code.
+    after = view().view
+    seconds = CLOCK.monotonic() - started
+    zone = user_zone.user_zone()
+    revision = subprocess.run(["git", "-C", str(Path(__file__).resolve().parents[2]), "rev-parse", "--short=10", "HEAD"],
+                              capture_output=True, text=True, check=False,
+                              timeout=records.read_memory_config().query_timeout_seconds).stdout.strip() or "unavailable"
+    try:
+        row = staff.local_snapshot().by_member_reference(session)
+    except staff.StaffUnreadable:
+        row = None
+    actor = session if row is None else row.name
+    waiting = f"Waiting runs: {len(before.waiting)} before, {len(after.waiting)} after."
+    running = f"Running runs: {len(before.running)} before, {len(after.running)} after."
+    print(f'Reload requested by {actor} at {asked.astimezone(zone).strftime("%H:%M:%S %Z")}: "{words.strip()}".')
+    print(f"The service reloaded in {seconds:.1f} s (revision {revision}).")
+    print(f"{waiting} {running}")
+    return 0
+
+
 def priority_set(unit: str, why: str | wire.WordsNotGiven, actor: str) -> wire.Ok | wire.Refused:
     return _mutation(wire.PrioritySetRequest(uuid.uuid4().hex, unit, why, actor))
 
@@ -1719,6 +1771,56 @@ def first_hana_image_notice() -> bool:
     return True
 
 
+def team_runs_lines(waiting: tuple[records.WaitingStep, ...], run: wire.RunIdentity) -> list[str]:
+    """Name the other waiting runs of this run's unit and repository, and how to combine or withdraw them (List 590)."""
+    from scripts.build_queue import admission_records as records
+    from scripts.build_queue.scope_activity import LiveBuildRun
+
+    places: dict[tuple[int, str], tuple[int, records.WaitingStep]] = {}
+    for place, step in enumerate(waiting, start=1):
+        if isinstance(step.run, LiveBuildRun):
+            _ = places.setdefault((step.run.pid, step.run.start_time), (place, step))
+    own = places.get((run.pid, run.start_time))
+    if own is None or not own[1].unit:
+        return []
+    own_place, mine = own
+    others = [(place, step, f"{pid}:{start}") for (pid, start), (place, step) in places.items()
+              if (pid, start) != (run.pid, run.start_time) and step.unit == mine.unit and step.project == mine.project]
+    if not others:
+        return []
+    runs = "run" if len(others) == 1 else "runs"
+    lines = [f"{mine.unit} has {len(others)} other waiting {runs}; the line holds {len(waiting)} waiting steps."]
+    for place, step, name in others:
+        job = records.run_job_name(step.job, step.verify) or step.step
+        lines.append(f"  Run {name}: {job}, place {place}. Submit with --replace {name} to keep place {min(place, own_place)}.")
+    lines.append("Remove a waiting run with: queue_place.py withdraw <run id>.")
+    return lines
+
+
+@dataclass(frozen=True)
+class NoTeamRunsHint:
+    """This wait names no other runs of its unit."""
+
+    def __call__(self) -> list[str]:
+        return []
+
+
+NO_TEAM_RUNS_HINT = NoTeamRunsHint()
+
+
+@dataclass(frozen=True)
+class TeamRunsHint:
+    """At the first wait of a submitted run, name the other waiting runs of its unit (List 590)."""
+    run: wire.RunIdentity
+
+    def __call__(self) -> list[str]:
+        try:
+            waiting = view().view.waiting
+        except (wire.AdmissionUnavailable, OSError, ValueError):
+            return []
+        return team_runs_lines(waiting, self.run)
+
+
 @dataclass
 class WaitOutput:
     started: float = field(default_factory=lambda: CLOCK.monotonic())
@@ -1736,6 +1838,8 @@ class WaitOutput:
     announced_hana_image_stale: bool = False
     status_open: bool = False
     local_reason: str = field(default_factory=lambda: os.environ.get("BUILD_QUEUE_LOCAL_REASON", ""))
+    team_hint: TeamRunsHint | NoTeamRunsHint = NO_TEAM_RUNS_HINT
+    team_shown: bool = False
 
     def retry_notices(self, notices: tuple[placement.ProviderRetryNotice, ...], *, placement_events: bool) -> None:
         for retry in notices:
@@ -1885,6 +1989,11 @@ class WaitOutput:
                  f"runs on natedev: {self.local_reason}" if self.local_reason else "",
                  "/build:page shows the detail" if first else "")
         self.status(f"{prefix}: " + "; ".join(part for part in parts if part))
+        if first and not self.team_shown:
+            self.team_shown = True
+            if lines := self.team_hint():
+                self.end_status()
+                print("\n".join(lines), file=sys.stderr, flush=True)
 
     def elapsed_seconds(self, *, at: float | None = None) -> int:
         if isinstance(self.last_resource, wire.PlacementResourceWait):
@@ -1941,6 +2050,7 @@ def owned_identity(step: str, worktree: str, owner: records.QueueCaller | record
     identity = records.waiter_identity(step, worktree, owner)
     return wire.Identity(identity["session_id"], identity["session_name"], identity["step"],
                          identity["folder"], identity.get("unit", ""))
+
 
 
 OWNER_REFUSAL = ("build queue refused the step: it does not say who started it ({program}). "
@@ -2425,7 +2535,8 @@ def main(argv: list[str] | None = None) -> int:
     priority_parser = subcommands.add_parser("priority-set")
     _ = priority_parser.add_argument("unit")
     clear_parser = subcommands.add_parser("priority-clear")
-    for words_parser in (priority_parser, clear_parser):
+    reload_parser = subcommands.add_parser("reload", help="reload the service in place (a producer or a showrunner)")
+    for words_parser in (priority_parser, clear_parser, reload_parser):
         _ = words_parser.add_argument("--words", default=wire.WORDS_NOT_GIVEN, help="the user's words")
     args = parser.parse_args(argv, namespace=ClientArguments())
     if args.command in ("check-nested", "place-step"):
@@ -2475,6 +2586,8 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.command in ("place-step", "cancel-placement"):
             return _place_step(args, output)
+        if args.command == "reload":
+            return _print_reload(args.words)
         def command_actor() -> str:
             from scripts.build_queue import admission_records as records
             return records.queue_command_actor()

@@ -26,7 +26,7 @@ import threading
 import unittest
 from types import SimpleNamespace
 from typing import cast, override
-from unittest.mock import ANY, call, patch
+from unittest.mock import ANY, Mock, call, patch
 from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
 
@@ -35,7 +35,7 @@ from scripts.accounts import accounts, login_sittings, moves, next_moves, role_a
 from scripts.accounts.home_test_support import scratch_account_home
 from scripts.agents import remote, shutdown_record, stop_resume
 from scripts.agents.test_support import write_machine_config
-from scripts.lib import atomic_file, conf, live_settings, main_publish, tune, waiting_rows
+from scripts.lib import atomic_file, conf, live_settings, machines, main_publish, tune, waiting_rows
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production import staff
 from scripts.review_links import accounts_page, console_theme, console_tune, new_item_dialog, page_frame, serve
@@ -160,8 +160,9 @@ class MovesBoardTests(unittest.TestCase):
             interrupted, = moves.read_move_progress()
         self.assertFalse(interrupted.active)
         self.assertEqual(interrupted.members[:2], move.members[:2])
-        failures = [row.state.reason for row in interrupted.members[2:] if isinstance(row.state, moves.MemberMoveFailed)]
-        self.assertEqual(failures, ["The move ended before it recorded a result."] * 2)
+        failures = [(row.state.reason, row.state.failure_kind) for row in interrupted.members[2:]
+                    if isinstance(row.state, moves.MemberMoveFailed)]
+        self.assertEqual(failures, [(moves.MOVE_ENDED_REASON, moves.MoveFailureKind.MOVE_ENDED)] * 2)
 
     def test_current_move_shows_its_origin_progress_order_and_failures(self) -> None:
         move = move_progress_fixture()
@@ -292,7 +293,11 @@ class MovesBoardTests(unittest.TestCase):
             ("Another move is in progress.", moves.MoveFailureKind.OTHER, "The retry did not start. Try again."),
             ("Another move is in progress.", None, "Another move is in progress. Try again when it ends."),
             ("No saved session was found.", None, "fixture &lt;4&gt; has no saved session."),
-            ("Another operation held this row.", None, "The retry did not start. Try again."),
+            ("Another operation held this row.", None, "Another task held its row. Try again when it ends."),
+            ("Another operation held this row.", moves.MoveFailureKind.OTHER,
+             "Another task held its row. Try again when it ends."),
+            ("Fixture holder.", moves.MoveFailureKind.ROW_HELD, "Another task held its row. Try again when it ends."),
+            ("Fixture end.", moves.MoveFailureKind.MOVE_ENDED, "The move ended before it reached this row. Try again."),
             ("No saved session was found.", "fixture future kind", "The retry did not start. Try again."),
         )
         for index, (reason, kind, _) in enumerate(cases):
@@ -326,6 +331,52 @@ class MovesBoardTests(unittest.TestCase):
         for line, (reason, _, message) in zip(lines, cases):
             self.assertTrue(line.endswith(message), line)
             self.assertNotIn(f"</span> {reason}</p>", line)
+
+    def test_a_held_row_shows_moved_once_its_row_starts_on_the_target(self) -> None:
+        scratch = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        _ = self.enterContext(patch.object(moves, "store_file", return_value=scratch / "moves.jsonl"))
+        held = moves.MemberMoveFailed(AT, timedelta(milliseconds=10), moves.ROW_HELD_REASON, "claude6",
+                                      failure_kind=moves.MoveFailureKind.ROW_HELD)
+        move = replace(move_progress_fixture(), members=tuple(
+            moves.MoveMemberProgress(moves.MoveMember(reference, reference), held, moves.MoveMemberKind.STAFF)
+            for reference in ("started-on-target", "still-elsewhere", "no-home")))
+        moves.write_move_progress(moves.TrackedMove(move, moves.ClaimOwner(21, "start"), AT))
+        homes = {"started-on-target": Path("/fixture/.claude6"), "still-elsewhere": Path("/fixture/.claude4")}
+        record = Mock(rows=[Mock(id=identity, home=staff.SessionHome(home)) for identity, home in homes.items()]
+                      + [Mock(id="no-home", home=staff.HomeUnknown())])
+        with patch.object(staff, "initial_snapshot", return_value=record):
+            saved, = moves.read_move_progress()
+        states = [row.state for row in saved.members]
+        self.assertEqual(states[0], moves.MemberMoved(AT, timedelta(milliseconds=10), target="claude6", later=True))
+        self.assertEqual(states[1:], [held, held])
+        board = accounts_page.moves_dialog((saved,), timezone.utc, 75)
+        self.assertIn("1 of 3 moved", board)
+        # While another member still waits, the card names the past start; the label is not a forecast.
+        waiting = moves.MoveMemberProgress(moves.MoveMember("waits", "waits"), moves.MoveQueued(), moves.MoveMemberKind.STAFF)
+        self.assertIn('<span class="success">moved to claude6</span> <span class="next-muted">at a later start</span>',
+                      accounts_page.moves_board((replace(saved, members=(*saved.members, waiting)),), AT, timezone.utc, 75))
+
+    def test_an_ended_move_shows_each_unfinished_row_by_where_it_started_after(self) -> None:
+        scratch = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        _ = self.enterContext(patch.object(moves, "store_file", return_value=scratch / "moves.jsonl"))
+        move = replace(move_progress_fixture(), target="claude6", members=(
+            moves.MoveMemberProgress(moves.MoveMember("moved-later", "lfo"), moves.MemberMoving(AT, "claude6"),
+                                     moves.MoveMemberKind.STAFF),
+            moves.MoveMemberProgress(moves.MoveMember("still-source", "report"), moves.MoveQueued(),
+                                     moves.MoveMemberKind.STAFF)))
+        moves.write_move_progress(moves.TrackedMove(move, moves.ClaimOwner(21, "start"), AT + timedelta(seconds=30)))
+        homes = {"moved-later": Path("/fixture/.claude6"), "still-source": Path("/fixture/.claude4")}
+        record = Mock(rows=[Mock(id=identity, home=staff.SessionHome(home)) for identity, home in homes.items()])
+        with (patch.object(moves, "_claim_owner_is_live", return_value=False),
+              patch.object(staff, "initial_snapshot", return_value=record)):
+            ended, = moves.read_move_progress()
+        self.assertFalse(ended.active)
+        moved, failed = (row.state for row in ended.members)
+        self.assertEqual(moved, moves.MemberMoved(AT + timedelta(seconds=30), timedelta(seconds=30), target="claude6",
+                                                  later=True))
+        assert isinstance(failed, moves.MemberMoveFailed)
+        self.assertEqual((failed.reason, failed.failure_kind), (moves.MOVE_ENDED_REASON, moves.MoveFailureKind.MOVE_ENDED))
+        self.assertIn("1 of 2 moved", accounts_page.moves_dialog((ended,), timezone.utc, 75))
 
     def test_saved_move_uses_plain_labels_for_old_name_and_holder_fallbacks(self) -> None:
         scratch = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -509,7 +560,7 @@ class AccountsPageTests(unittest.TestCase):
         self.reminder_state = scratch / "login_sittings.json"
         _ = self.enterContext(patch.object(login_sittings, "reminder_state_path", return_value=self.reminder_state))
         _ = self.enterContext(patch.object(remote, "local_machine", return_value="natedev"))
-        _ = self.enterContext(patch.object(remote, "sys", SimpleNamespace(platform="linux")))
+        _ = self.enterContext(patch.object(machines, "sys", SimpleNamespace(platform="linux")))
         _ = self.enterContext(patch.object(usage_store, "store_file", return_value=scratch / "home" / "usage.json"))
         _ = self.enterContext(patch.object(moves, "store_file", return_value=scratch / "moves.jsonl"))
         _ = copy_config_fixture(Path(__file__).resolve().parents[2] / "config", configuration)
@@ -878,7 +929,7 @@ window.fetch=(url,options)=>{{
         mac_rows = tuple(replace(status_row(end.account), login_ends_at=agent_accounts.LoginEndKnown(end.at))
                          for end in state.peer)
         with (patch.object(remote, "local_machine", return_value="fixture-mac-host"),
-              patch.object(remote, "sys", SimpleNamespace(platform="darwin")),
+              patch.object(machines, "sys", SimpleNamespace(platform="darwin")),
               patch.object(accounts, "read_status", return_value=replace(leader_reading, rows=mac_rows)),
               patch.object(subprocess, "run", side_effect=AssertionError("unexpected process"))):
             self.assertEqual(remote.local_machine(), "fixture-mac-host")

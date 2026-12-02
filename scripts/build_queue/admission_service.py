@@ -68,7 +68,6 @@ from scripts.lint import memory_admit as gate
 from scripts.message.owner_role import OWNER_NOT_RECORDED
 from scripts.build_hold import override_guard
 from scripts.production import staff
-from scripts.production.gate_routes import SuiteMode
 
 from scripts.buildlog import repository, store
 from scripts.lib import test_phase
@@ -90,6 +89,7 @@ if TYPE_CHECKING:
     from scripts.build_targets.mac_linux import GuestSshIdentity
     from scripts.mac_test import eligibility, offload
     from scripts.mac_test.claim_state import ClaimScope, HeldClaim, RemoteJobClaim
+    from scripts.production.gate_routes import SuiteMode
 
 
 
@@ -2183,6 +2183,7 @@ class HostEvidenceWorker:
         with self.lock:
             if self.subscriptions.get(key) is not subscription:
                 return True
+            repeated = not guest and not dispatches_read and repeated_refusal(self.observations.get(key), evidence)
             if not guest:
                 self._publish_evidence(evidence, observed_monotonic)
             for attempt, probe, observed in dispatches_read:
@@ -2194,6 +2195,9 @@ class HostEvidenceWorker:
                 self.due[key] = time.monotonic() + self.interval
             if self.stopped.is_set():
                 return False
+            if repeated:
+                # The answer did not change, so the next due pass reads it without an early pass.
+                return True
             try:
                 os.eventfd_write(self.wake, 1)
             except OSError:
@@ -2206,6 +2210,16 @@ class HostEvidenceWorker:
         self.requested.set()
         if self.probe_controller is not None:
             self.probe_controller.close_captures()
+
+
+def repeated_refusal(previous: placement.HostEvidence | None, evidence: placement.HostEvidence) -> bool:
+    """Return whether a reading repeats the refusal before it, with only a new observation time.
+
+    A repeated refusal needs no early pass. A changed answer or an allowed host still wakes the loop at once.
+    """
+    return (isinstance(previous, placement.FreshHostEvidence) and isinstance(evidence, placement.FreshHostEvidence)
+            and not isinstance(evidence.eligibility, placement.AllowedHost)
+            and replace(previous, observed_at=evidence.observed_at) == evidence)
 
 
 def same_remote_resource(first: placement.PlacementDestination, second: placement.PlacementDestination) -> bool:
@@ -2325,6 +2339,24 @@ NO_WAIT_REPLY = NoWaitReply()
 @dataclass(frozen=True)
 class SourcesUnchanged:
     pass
+
+
+@dataclass(frozen=True)
+class PendingReload:
+    """A producer or a showrunner asked for a reload; it starts after the Ok reaches the caller (List 1066)."""
+
+    connection: Connection | NoConnection
+    actor: str
+    words: str
+
+
+@dataclass(frozen=True)
+class NoPendingReload:
+    pass
+
+
+RELOAD_ROLES = frozenset({"producer", "showrunner"})
+RELOAD_REFUSAL = "only a producer or a showrunner can reload the build queue. Send the reason to your showrunner"
 
 
 @dataclass(frozen=True)
@@ -2986,6 +3018,9 @@ class AdmissionServer:
         self.inherited_listener: bool = False
         # A source change under systemd runs the new code in this process and keeps the socket.
         self.replace_in_place: bool = False
+        self.pending_reload: PendingReload | NoPendingReload = NoPendingReload()
+        # The journal line names the cause of each reload in place.
+        self.reload_cause: str = ""
         self.stopped: bool = False
         self.closed: bool = False
         self.next_pass: float = float("inf")
@@ -3735,6 +3770,28 @@ class AdmissionServer:
             waiting.continuation_claim = claim
             claimed.add(owner)
 
+    def _holds_live_place(self, request: wire.AdmitRequest, place: placement.ProviderClaimReference) -> bool:
+        """Check that the step's own process holds this current, consumed claim on another target."""
+        saved = self.assignments.get(execution_identity.attempt_key(place.episode, place.attempt))
+        if saved is None or place.provider == "local":
+            return False
+        holder = saved.holder
+        return (saved.assignment.destination.target == place.target and saved.provider == place
+                and isinstance(saved.state, placement.CurrentAssignment)
+                and isinstance(saved.permission, placement.PermissionConsumed)
+                and isinstance(holder, placement.ClaimHolderIdentity) and holder.host == self.host
+                and (holder.pid, holder.start_time) == (request.owner.pid, request.owner.start_time))
+
+    def _mark_held_places(self) -> None:
+        """Mark each step whose run holds a live place on another target; the mark ends with the place (List 1142)."""
+        for waiting in self.waiters.values():
+            request = waiting.request
+            if (isinstance(request, wire.AdmitRequest) and isinstance(place := request.held_place, placement.ProviderClaimReference)
+                    and self._holds_live_place(request, place)):
+                waiting.row["held_place"] = place.target
+            else:
+                _ = waiting.row.pop("held_place", None)
+
     def _held_owners(self) -> set[str]:
         return {records.waiter_owner(self.waiters[episode].row) for episode in self.local_holds if episode in self.waiters}
 
@@ -3756,16 +3813,20 @@ class AdmissionServer:
             new = wire.RunPlace(run, row["since"], request.owner, request.identity.unit,
                                 session_id=request.identity.session_id, folder=request.identity.folder)
             job = records.run_job_name(request.identity.job, request.identity.verify)
-            self.run_places[key] = self._take_place(new, row, profile_repository_name(request.profile), job, machines)
+            self.run_places[key] = self._take_place(new, row, profile_repository_name(request.profile), job, machines,
+                                                    request.identity.replaces)
 
     def _take_place(self, new: wire.RunPlace, row: records.Waiter, repository: str, job: str,
-                    machines: tuple[str, ...]) -> wire.RunPlace:
-        """Rules 13 and 20: a new run takes the oldest place of the waiting run and the held place of its key."""
+                    machines: tuple[str, ...], replaces: tuple[wire.RunIdentity, ...]) -> wire.RunPlace:
+        """Rules 13 and 20: a new run takes the oldest place of the runs it replaces and the held place of its key.
+
+        A new run with no --replace waits beside the other runs of its unit (List 590).
+        """
         config = self.last_usable_configuration
         exempt = config.policy.repository_runs.exempt_unit if isinstance(config, records.MemoryConfig) else ""
         if not new.unit or not repository or not job or new.unit == exempt:
             return new
-        waiting = self._waiting_runs(new.unit, repository, job)
+        waiting = [(place, line) for place, line in self._unit_waiting_runs(new.unit, repository) if place.run in replaces]
         key = (new.unit, repository, records.place_kind(job))
         held = [kept for kept in self.held_places
                 if (kept.unit, kept.repository, records.place_kind(kept.job)) == key]
@@ -3809,14 +3870,67 @@ class AdmissionServer:
     def _waiting_runs(self, unit: str, repository: str,
                       job: str) -> list[tuple[wire.RunPlace, status_wire.UnitPlace]]:
         """Each live run of the key that has no grant and no newer run in its place."""
+        return [(place, line) for place, line in self._unit_waiting_runs(unit, repository)
+                if records.place_kind(line.job) == records.place_kind(job)]
+
+    def _unit_waiting_runs(self, unit: str, repository: str) -> list[tuple[wire.RunPlace, status_wire.UnitPlace]]:
+        """Each live run of the unit and repository, of any job, that has no grant and no newer run in its place."""
         assigned = {request.run for request in self.placement_requests.values()
                     if request.episode in self.current_assignments}
         return [(place, line) for place in self.run_places.values()
                 if place.unit == unit and isinstance(line := place.unit_place, status_wire.UnitPlace)
-                and line.repository == repository and records.place_kind(line.job) == records.place_kind(job)
-                and line.reservations == 0
+                and line.repository == repository and line.reservations == 0
                 and isinstance(line.replaced_by, status_wire.NotReplaced) and place.run not in assigned
                 and self._live(wire.Owner(place.run.pid, place.run.start_time))]
+
+    def _replace_option_refusal(self, run: wire.RunIdentity | wire.NoRun, identity: wire.Identity,
+                      repository: str) -> wire.Refused | None:
+        """--replace names only waiting runs of the caller's unit and repository; else the new run never enters (List 590)."""
+        if not identity.replaces:
+            return None
+        if not isinstance(run, wire.RunIdentity):
+            return wire.Refused("--replace needs a build run; this step names none, so it did not enter the line")
+        if records.run_owner(run.pid, run.start_time) in self.run_places:
+            return None
+        replaceable: set[wire.RunIdentity] = ({place.run for place, _ in self._unit_waiting_runs(identity.unit, repository)}
+                                           if identity.unit else set())
+        missing = [named for named in identity.replaces if named not in replaceable]
+        if not missing:
+            return None
+        names = ", ".join(f"{named.pid}:{named.start_time}" for named in missing)
+        unit = identity.unit or "(none)"
+        return wire.Refused(f"--replace {names} names no waiting run of unit {unit} in {repository}; this run did not enter the line")
+
+    def _replaced_refusal(self, run: wire.RunIdentity) -> wire.Refused:
+        """A withdrawn run names itself as the run that took its place (List 590)."""
+        place = self.run_places.get(records.run_owner(run.pid, run.start_time))
+        withdrawn = (place is not None and isinstance(line := place.unit_place, status_wire.UnitPlace)
+                     and line.replaced_by == run)
+        return wire.Refused(status_wire.WITHDRAWN_REASON if withdrawn else status_wire.REPLACED_REASON)
+
+    def _withdraw_run(self, request: wire.RunWithdrawRequest) -> list[wire.Reply]:
+        """End one waiting run of the caller's unit; a run with a grant or of another unit stays (List 590)."""
+        key = "run-withdraw:" + request.request_id
+        previous = self.ledger.get(key)
+        if previous is not None:
+            return [previous.reply]
+        run = request.run
+        name = f"{run.pid}:{run.start_time}"
+        place = self.run_places.get(records.run_owner(run.pid, run.start_time))
+        if place is None or not request.unit or place.unit != request.unit:
+            return self._mutation_reply(key, wire.Refused(
+                f"run {name} is not a run of unit {request.unit or '(none)'} in the line"))
+        line = place.unit_place
+        if not isinstance(line, status_wire.UnitPlace) or all(
+                waiting.run != run for waiting, _ in self._unit_waiting_runs(place.unit, line.repository)):
+            return self._mutation_reply(key, wire.Refused(
+                f"run {name} has a grant or has ended; withdraw takes only a waiting run"))
+        self.run_places[records.run_owner(run.pid, run.start_time)] = replace(place, unit_place=replace(line, replaced_by=run))
+        self._end_replaced_run(run)
+        print(f"memory admission: unit {request.unit} withdrew waiting run {name}", file=sys.stderr, flush=True)
+        self.pass_stale = True
+        self._schedule_pass()
+        return self._mutation_reply(key, wire.Ok())
 
     def _replaced(self, run: wire.RunIdentity | wire.NoRun) -> bool:
         if not isinstance(run, wire.RunIdentity):
@@ -3828,7 +3942,7 @@ class AdmissionServer:
     def _end_replaced_run(self, run: wire.RunIdentity) -> None:
         """Answer each open request of a replaced run, and take its steps out of the line."""
         self._schedule_pass()
-        refused = wire.Refused(status_wire.REPLACED_REASON)
+        refused = self._replaced_refusal(run)
         episodes = {episode for episode, request in self.placement_requests.items() if request.run == run}
         for episode, waiting in tuple(self.waiters.items()):
             if isinstance(waiting.request, wire.AdmitRequest) and waiting.request.run == run:
@@ -3937,7 +4051,8 @@ class AdmissionServer:
                 or not (line.failed_step or (line.reservations == 1 and line.first_status != 0))):
             return
         replaces = line.replaces + 1
-        waiting = self._waiting_runs(ended.unit, line.repository, line.job)
+        # Only the oldest waiting run of the key takes the failed place; the others keep their own (List 590).
+        waiting = sorted(self._waiting_runs(ended.unit, line.repository, line.job), key=lambda item: item[0].since)[:1]
         for place, older in waiting:
             self.run_places[records.run_owner(place.run.pid, place.run.start_time)] = replace(
                 place, since=min(place.since, ended.since),
@@ -4554,6 +4669,7 @@ class AdmissionServer:
         self._prepare_placements(evidence_keys, remote_start_hold_seconds)
         self.local_holds = local_holds = self._local_hold_reasons()
         held_owners = self._held_owners()
+        self._mark_held_places()
         captured = self._inputs(config, self.configuration.progress_profile_rank, self.configuration.peak_history_share_percent,
                                 self.configuration.progress_profile_sweep_seconds)
         inputs = replace(captured.local, verify_run_owners=self._verify_run_owners())
@@ -5302,7 +5418,7 @@ class AdmissionServer:
         if profile.step == "build":
             shape = build_shape(list(request.argv)).key
         elif profile.step in {"gate", "merge-gate"}:
-            shape = gate.merge_gate_shape(request.argv)
+            shape = gate.gate_shape(request.argv)
         else:
             shape = ""
         cloud = isinstance(request.place, wire.CloudPlace)
@@ -6005,6 +6121,7 @@ class AdmissionServer:
         from scripts.mac_test import claim_state, mac_test, offload
         from scripts.mac_test.eligibility import recorded_step_kind
         from scripts.build_hold import build_hold
+        from scripts.production.gate_routes import SuiteMode
 
         destination = key.destination
         if destination.provider == "local":
@@ -8360,8 +8477,11 @@ done
                     and published.input_event_count == self.input_event_count
                     and published.request_digest == digest):
                 return [published.reply]
-            if self._replaced(request.run):
-                return [wire.Refused(status_wire.REPLACED_REASON)]
+            if isinstance(request.run, wire.RunIdentity) and self._replaced(request.run):
+                return [self._replaced_refusal(request.run)]
+            if (refused := self._replace_option_refusal(request.run, request.identity,
+                                              profile_repository_name(request.profile))) is not None:
+                return [refused]
             previous = self.placement_requests.get(request.episode)
             if not self._placement_owner_live(request.owner):
                 if request.owner.host == self.host and not isinstance(self.system_reader, NoSystemReader):
@@ -8603,6 +8723,10 @@ done
             return "queue moves require the service account"
         if isinstance(request, wire.KeptPlaceEndRequest):
             return "ending a kept place requires the service account"
+        if isinstance(request, wire.ServiceReloadRequest):
+            return "a service reload requires the service account"
+        if isinstance(request, wire.RunWithdrawRequest):
+            return "a run withdraw requires the service account"
         if isinstance(request, (wire.BuildHistoryRequest, wire.ViewRequest, wire.ExplainRequest, wire.MineRequest)):
             return ""
         key = (request.episode if isinstance(request, (wire.AdmitRequest, wire.ServiceEstimateRequest, wire.LaunchRequest))
@@ -8759,7 +8883,8 @@ done
 
     def handle_request(self, request: wire.Request, connection: Connection | NoConnection = NO_CONNECTION
                        ) -> list[wire.Reply]:
-        if self.stopped:
+        # After an accepted reload, only the new code answers, so the caller can time the reload.
+        if self.stopped or isinstance(self.pending_reload, PendingReload):
             return []
         started, cpu_started = self.clock.monotonic(), time.thread_time()
         try:
@@ -8874,6 +8999,10 @@ done
             return self._move_queue(request)
         if isinstance(request, wire.KeptPlaceEndRequest):
             return self._end_kept_place(request)
+        if isinstance(request, wire.ServiceReloadRequest):
+            return [self._request_reload(request, connection)]
+        if isinstance(request, wire.RunWithdrawRequest):
+            return self._withdraw_run(request)
         key = request.episode if isinstance(request, (wire.AdmitRequest, wire.LaunchRequest)) else request.request_id
         replay = self.ledger.get(key)
         if replay is not None:
@@ -8890,8 +9019,11 @@ done
             if any(waiting.request.owner == request.owner and episode != key
                    for episode, waiting in self.waiters.items()):
                 return self._mutation_reply(key, wire.Refused("owner already has an admission episode"))
-            if isinstance(request, wire.AdmitRequest) and self._replaced(request.run):
-                return self._mutation_reply(key, wire.Refused(status_wire.REPLACED_REASON))
+            if isinstance(request, wire.AdmitRequest) and isinstance(request.run, wire.RunIdentity) and self._replaced(request.run):
+                return self._mutation_reply(key, self._replaced_refusal(request.run))
+            if isinstance(request, wire.AdmitRequest) and (refused := self._replace_option_refusal(
+                    request.run, request.identity, profile_repository_name(request.profile))) is not None:
+                return self._mutation_reply(key, refused)
             if not isinstance(request, ServiceEstimatedAdmission):
                 identity = request.identity
                 if isinstance(request, wire.AdmitRequest) and not identity.session_id and isinstance(request.session, OwningSession):
@@ -9585,15 +9717,49 @@ done
         return True
 
     def _stop_for_source_change(self, *, configuration_unusable: bool = False) -> None:
+        self.reload_cause = "for changed source " + ", ".join(str(path) for path in sorted(self.changed_sources))
+        timing = ("without waiting for changes to settle because the configuration is unusable"
+                  if configuration_unusable else "after the changes settled")
+        self._stop_to_reload(lambda action: f"source watch will {action} {timing}")
+
+    def _stop_to_reload(self, line: Callable[[str], str]) -> None:
+        """Save the state and stop; under systemd the process then runs the new code with the same socket."""
         self.persist()
         self.replace_in_place = self.inherited_listener
         action = "reload" if self.replace_in_place else "stop"
-        timing = ("without waiting for changes to settle because the configuration is unusable"
-                  if configuration_unusable else "after the changes settled")
-        print(f"memory admission: source watch will {action} {timing}", file=sys.stderr)
+        print("memory admission: " + line(action), file=sys.stderr)
         _notify(f"RELOADING=1\nMONOTONIC_USEC={time.monotonic_ns() // 1000}" if self.replace_in_place
                 else "STOPPING=1")
         self.stopped = True
+
+    def _request_reload(self, request: wire.ServiceReloadRequest,
+                        connection: Connection | NoConnection) -> wire.Ok | wire.Refused:
+        """Accept a reload from a producer or a showrunner; the reload starts after the Ok is sent (List 1066)."""
+        words = request.words.strip()
+        if not words:
+            return wire.Refused("a reload needs the reason in words; the service did not reload")
+        try:
+            row = staff.local_snapshot().by_member_reference(request.session)
+        except staff.StaffUnreadable as error:
+            return wire.Refused(f"the staff record cannot be read, so the service did not reload: {error}")
+        if row is None or row.kind not in RELOAD_ROLES:
+            return wire.Refused(RELOAD_REFUSAL)
+        print(f"memory admission: reload requested by {row.name} ({row.id}): {words}", file=sys.stderr, flush=True)
+        self.pending_reload = PendingReload(connection, row.name, words)
+        return wire.Ok()
+
+    def _start_requested_reload(self) -> None:
+        """Stop for the reload once the caller's connection has its Ok or is gone."""
+        pending = self.pending_reload
+        if not isinstance(pending, PendingReload):
+            return
+        connection = pending.connection
+        if (isinstance(connection, Connection) and connection.socket.fileno() >= 0
+                and self.connections.get(connection.socket.fileno()) is connection):
+            return
+        self.pending_reload = NoPendingReload()
+        self.reload_cause = f"requested by {pending.actor}: {pending.words}"
+        self._stop_to_reload(lambda action: f"will {action} as {pending.actor} requested")
 
     def _reload_for_unusable_configuration(self,
             configuration: gate.UsableAdmissionConfiguration | gate.UnusableAdmissionConfiguration) -> bool:
@@ -9679,6 +9845,7 @@ done
             print(f"memory admission: cannot clear outage alert: {error}", file=sys.stderr)
 
     def run_once(self, timeout: float = 0) -> None:
+        self._start_requested_reload()
         if self.stopped:
             return
         self.start()
@@ -9837,12 +10004,13 @@ done
         self.scaler_reader.close()
         for recovery in recoveries:
             recovery.controller.close_captures()
-        for recovery in recoveries:
-            recovery.thread.join()
-        for (provider, target), worker in self.host_targets.items():
-            # Other SSH and scaler workers can wait on locks outside this service.
-            if provider == "local" or provider == "mac" or target == "mac-linux":
-                worker.thread.join()
+        # A hung Mac or local worker must not block the reload past the systemd watchdog (List 1066).
+        # The threads are daemon threads, so the exec or the exit ends a thread that is still alive.
+        joins = [recovery.thread for recovery in recoveries]
+        joins.extend(worker.thread for (provider, target), worker in self.host_targets.items()
+                     # Other SSH and scaler workers can wait on locks outside this service.
+                     if provider == "local" or provider == "mac" or target == "mac-linux")
+        _join_within_watchdog(joins)
         if not isinstance(self.system_reader, NoSystemReader):
             self.system_reader.close()
         if isinstance(self.pending_priority, PendingPriorityRoster):
@@ -9869,6 +10037,17 @@ done
                 if not os.environ.get("LISTEN_FDS"):
                     self.socket_path.unlink(missing_ok=True)
         self.epoll.close()
+
+
+def _join_within_watchdog(threads: Sequence[threading.Thread]) -> None:
+    """Join each thread by one shared deadline of half the watchdog interval; without a watchdog, wait for each."""
+    watchdog = int(os.environ.get("WATCHDOG_USEC", "0"))
+    deadline = time.monotonic() + watchdog / 2_000_000 if watchdog > 0 else math.inf
+    for thread in threads:
+        thread.join(None if math.isinf(deadline) else max(0.0, deadline - time.monotonic()))
+        if thread.is_alive():
+            print(f"memory admission: {thread.name} did not end within half the watchdog interval; close continues",
+                  file=sys.stderr, flush=True)
 
 
 # These scripts retain admission functions for the lifetime of their process.
@@ -10104,7 +10283,7 @@ def main() -> int:
 
         # The AWS reading runs in a child process, so its CPU time never delays an answer of the loop thread.
         server = AdmissionServer(args.state_dir, SystemClock(), SystemReadings(), SystemProc(),
-                                 trace_policy=memory_trace.read_policy(), scaler_reader=ScalerChild())
+                                 trace_policy=memory_trace.read_policy(), scaler_reader=ScalerChild(answer_limit=_aws_call_limit))
         try:
             server.serve_forever()
         finally:
@@ -10113,8 +10292,7 @@ def main() -> int:
             # The new code takes the same socket without the systemd restart delay; a failed start restarts as before.
             os.set_inheritable(LISTEN_FD, True)
             os.environ[ADMISSION_SOURCE_RELOAD] = "1"
-            changed = ", ".join(str(path) for path in sorted(server.changed_sources))
-            print(f"memory admission: reload for changed source {changed}", file=sys.stderr, flush=True)
+            print(f"memory admission: reload {server.reload_cause}", file=sys.stderr, flush=True)
             os.execv(sys.executable, sys.orig_argv)
         return 0
     except override_guard.SharedStateWriteRefused as error:

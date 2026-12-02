@@ -32,7 +32,7 @@ from scripts.production.record_store import FileStamp, state_root
 from scripts.rebuild import need
 from scripts.lib import urgency
 from scripts.review_links import change_browser, change_page, console, for_you, page_frame, page_version, record_table
-from scripts.review_links import review_items, review_link
+from scripts.review_links import image_store, pasted_image, reply_proofs, review_items, review_link
 from scripts.review_links import new_item_dialog, review_submissions
 from scripts.review_links import question_path, question_record, review_actions, review_events, review_save_bug, send_hold, settings_page, staff_names
 from scripts.review_links.review_items import ReviewItem, ReviewSourceStamps, ReviewState, ReviewType, guard_source
@@ -252,6 +252,7 @@ class ReviewSnapshot:
     delivery_window_seconds: int = record_table.DELIVERY_WINDOW_SECONDS
     submission_keys: dict[str, str] = field(default_factory=dict)
     partial: bool = False
+    source_checks: record_store.SourceChecks = record_store.SourceChecks()
 
     def facts(self) -> dict[str, float | str]:
         return {'readAt':self.read_at,'renderSeconds':self.render_seconds,'answeredAt':time.time(),
@@ -444,6 +445,10 @@ def retain_record_assets(item: ReviewItem, status: change_page.DeliveryStatus,
     """Keep the assets and delivery notice for one Review record."""
     assets: dict[str, str] = {}
     retain_asset(item, assets)
+    source = item.source
+    if isinstance(source, review_items.ChangeSource) and (image := source.row.get('Image')):
+        # An image record write replaces a file in the image's own folder.
+        sources.append(change_routing.review_root() / image_store.CHANGE_FOLDER / image)
     retain_question_delivery(item, assets, status, sources)
     return assets
 
@@ -596,7 +601,8 @@ def build_snapshot(root: Path) -> ReviewSnapshot:
     sources = ReviewSourceStamps(review_save_bug.file_source_failure)
     sources.extend((folder/change_browser.MANIFEST, staff.record_path(), state_root(),
                     change_review.lists_directory(), urgency.state_dir(), conf.path('review_links'), conf.path('production'), conf.path('statusline'),
-                    conf.path('user_zone'), root / settings_page.SETTINGS_FILE))
+                    conf.path('user_zone'), conf.path('change_review'), conf.path('console'), conf.path('machines'),
+                    reply_proofs.folder(), root / settings_page.SETTINGS_FILE))
     zone = user_zone()
     token,initial = change_browser.browser_manifest(folder)
     members = staff.snapshot()
@@ -662,7 +668,7 @@ def build_snapshot(root: Path) -> ReviewSnapshot:
         browser,words_rows,refresh_seconds,request_timeout,card_motion,assets,zone,sources.before_read,later,names,log_max_height,read_at=read_at,
         notices=notices, action_notices=action_notices, unavailable_cards=frozenset(unavailable_cards),
         title_limit=title_limit, undo_enabled=undo_enabled, delivery_window_seconds=delivery_window,
-        submission_keys=submission_keys)
+        submission_keys=submission_keys, source_checks=sources.checks())
     return pack_snapshot(snapshot, index, started)
 
 
@@ -931,6 +937,8 @@ class ReviewSnapshotCache:
                         filing.enter_context(investigation.file_for_list(investigation.InvestigationPurpose.BUG_REPORT))
                     elif item.kind == "enhancement":
                         filing.enter_context(investigation.file_for_list(investigation.InvestigationPurpose.ENHANCEMENT))
+                    elif item.kind == "task":
+                        filing.enter_context(investigation.file_for_list(investigation.InvestigationPurpose.TASK))
                     elif item.kind == new_item_dialog.SubmissionKind.INVESTIGATION:
                         filing.enter_context(investigation.file_for_list(
                             investigation.InvestigationPurpose.LIST_INVESTIGATION))
@@ -1065,6 +1073,7 @@ class ReviewSnapshotCache:
         version = hashlib.sha256((current.version+record_version).encode()).hexdigest()[:20]
         fresh = pack_snapshot(replace(current, version=version, members=members, names=names, records=records, assets=assets, entries=entries,
                                       source_stamps={**current.source_stamps, **(stamps or {}), **sources.before_read},
+                                      source_checks=current.source_checks.merged(sources.checks()),
                                       unavailable_cards=current.unavailable_cards-{key, previous_key},
                                       submission_keys=submission_keys, partial=True),
                               index_json(entries), started)
@@ -1084,7 +1093,6 @@ class ReviewSnapshotCache:
             self._thread.join(5)
 
     def _update(self) -> None:
-        checked = time.monotonic()
         last_failure: str | None = None
         while not self._stop.is_set():
             _ = self._wake.wait(self.interval)
@@ -1094,12 +1102,21 @@ class ReviewSnapshotCache:
                 with self._condition:
                     snapshot = self._snapshot
                     generation = self._generation
-                unchanged = (isinstance(snapshot, ReviewSnapshot) and time.monotonic()-checked<30
-                             and all(source_stamp(path)==stamp for path, stamp in snapshot.source_stamps.items()))
+                moved: dict[Path, FileStamp] = {}
+                if isinstance(snapshot, ReviewSnapshot):
+                    moved = {path: now for path, stamp in snapshot.source_stamps.items()
+                             if (now := source_stamp(path)) != stamp}
+                    # A moved stamp that leaves every read the same takes the new stamp and keeps the snapshot.
+                    if moved and snapshot.source_checks.same_read(moved):
+                        with self._condition:
+                            if (self._snapshot is snapshot and self._generation == generation
+                                    and not self._wake.is_set()):
+                                self._snapshot = replace(snapshot, source_stamps={**snapshot.source_stamps, **moved})
+                                continue
                 with self._condition:
                     if isinstance(snapshot, SnapshotUnavailable) and not self._initialization_requested:
                         continue
-                    if unchanged and not self._wake.is_set():
+                    if isinstance(snapshot, ReviewSnapshot) and not moved and not self._wake.is_set():
                         continue
                     self._wake.clear()
                     self._busy = True
@@ -1113,7 +1130,6 @@ class ReviewSnapshotCache:
                         continue
                     self._snapshot = fresh
                     self._condition.notify_all()
-                checked = time.monotonic()
                 last_failure = None
             except Exception as error:
                 failure = ' '.join(str(error).splitlines())
@@ -1214,7 +1230,7 @@ def words_field(identity: str, name: str, rows: int, *, placeholder: str = 'Type
     field = html.escape(identity, quote=True)
     limit = f' maxlength="{maxlength}"' if maxlength else ''
     return (f'<label class="review-words-label" for="{field}">Your words</label>'
-            + f'<textarea id="{field}" name="{name}" rows="{rows}"{limit} '
+            + f'<textarea id="{field}" name="{name}" rows="{rows}"{limit} {pasted_image.ATTRIBUTE} '
             + f'placeholder="{html.escape(placeholder, quote=True)}"></textarea>')
 
 

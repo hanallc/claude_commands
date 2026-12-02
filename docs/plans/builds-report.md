@@ -884,11 +884,12 @@ The build log index uses WAL mode, so a spilled update takes no exclusive lock a
 - The hourly vault sync fetches `refs/heads/main:refs/remotes/mac/main`. With the global `fetch.prune true`, the full source name keeps the ref on each run.
 - A vault stop question passes `--production` with the name from `config/build_targets.conf` key `vault.question_production` (`natedev`), read at use.
 - Replies, printed text, stored state and the question text are unchanged.
+- List 1035: the stop question and the stop message go to the root showrunner whose production document is in the repository of this code. The sync reads it from staff at each use, so a rename does not stop the question. No root, or more than one, stops the job with exit 1 and names the count. The key `vault.question_production` stays in config, unread, until a later change deletes it.
 
 **Files:**
-- `scripts/buildlog/vault_pull.py` — the fetch refspec; the production name from config.
-- `scripts/buildlog/test_vault_pull.py` — two syncs in a row with `fetch.prune true`, with and without a new Mac commit; the registration reads the config value at use.
-- `config/build_targets.conf` — `vault.question_production=natedev`.
+- `scripts/buildlog/vault_pull.py` — the fetch refspec; the receiver from staff (List 1035).
+- `scripts/buildlog/test_vault_pull.py` — two syncs in a row with `fetch.prune true`, with and without a new Mac commit; the registration reads the owner at use; the root showrunner rule.
+- `config/build_targets.conf` — `vault.question_production=natedev`, unread since List 1035.
 
 **Gotchas:**
 - A URL fetch into a fixed remote-tracking ref with a short source name (`main:refs/remotes/mac/main`) lets prune delete that ref on each second fetch. When the source moved, that fetch fails with `cannot lock ref`.
@@ -2117,3 +2118,13 @@ From nate (List 898, producer bob), via builds 12-01 09:40 EST: "what i want is 
 - The row tooltip shows the Changes line only when the text is not empty. A gate job keeps its Work line, because each gate job still carries a `changes` value.
 - integrate and promote keep their branch line.
 - Tests: `test_memory_feed` (test-only jobs have empty changes text), `test_memory_hover` (a test-only gate row shows Work and no Changes line; an integrate row shows its branch). `builds_page_real_rows.json` has the empty text.
+
+### L1076 — Kill moves to the end of the row and its tip names the pid · status: done
+
+From nate (List 1076, producer bob), via builds 12-01 EST: "the kill button should go to the end - the pid should be removed - if you hover on the kill button it should show the pid along with the kill this run and … copy icon next to it". nate approved mockup 886599bd85e6 at 12:55 EST, with the Waiting table addition.
+
+- The Pid column is removed from both tables. A `kill` column is the last column, after the row action.
+- The Kill cell keeps `data-kill-ref` and the "Kill is not available for this run yet" title. It carries `data-pid` when the run has a recorded pid.
+- Hover or focus on Kill shows the `#kill-tip` tooltip: "Kill this run", then "PID <pid>" and a copy button. The copy button writes the pid to the clipboard and shows "PID copied".
+- Addition: a waiting row tooltip shows a PID line when the waiter has a recorded pid.
+- Tests: `test_memory_hover` (column order, the kill cell pid, the waiting PID line), `memory_page_proof.mjs` (headers without Pid, the Kill tip text, the action column before Kill).

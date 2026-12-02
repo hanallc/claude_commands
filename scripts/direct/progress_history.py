@@ -8,6 +8,7 @@ except FileNotFoundError:
     pass
 
 import argparse
+import errno
 import fcntl
 import hashlib
 import io
@@ -718,7 +719,7 @@ def _historical_project_timing(
         if event is None:
             continue
         if not pass_recorder.string(event.get("working_dir")):
-            owner = unit_runs.run_owner(event, record)
+            owner = unit_runs.recorded_run_owner(event, record)
             if isinstance(owner, staff.StaffRow) and not isinstance(owner.worktree, staff.WorktreeUnfilled):
                 event = {**event, "working_dir": str(owner.worktree.path)}
         if (
@@ -1908,24 +1909,28 @@ def recorded_dispatch_run(worker_id: staff.StaffId
     return RecordedDispatchRun(path.parent)
 
 
-def recorded_dispatch_runs() -> dict[staff.StaffId, RecordedDispatchRun]:
-    """Map each linked worker to its pass state run with one read of the link folder."""
-    try:
-        with os.scandir(_dispatch_state_links()) as entries:
-            links = {entry.name: (entry.path, os.readlink(entry.path)) for entry in entries if entry.is_symlink()}
-    except FileNotFoundError:
-        return {}
+def recorded_dispatch_runs(worker_ids: Iterable[staff.StaffId]) -> dict[staff.StaffId, RecordedDispatchRun]:
+    """Map each linked worker to its pass state run; read only the links of these workers."""
+    # The link folder holds a link for every worker ever dispatched; one worker must not read them all.
+    links: dict[staff.StaffId, tuple[Path, str]] = {}
+    for worker_id in worker_ids:
+        link = _dispatch_state_link(worker_id)
+        try:
+            links[worker_id] = (link, os.readlink(link))
+        except OSError as error:
+            if error.errno not in (errno.ENOENT, errno.ENOTDIR, errno.EINVAL):
+                raise
     # Many workers link to one run; resolve each target once.
     runs: dict[str, RecordedDispatchRun | DispatchRunNotRecorded] = {}
     found: dict[staff.StaffId, RecordedDispatchRun] = {}
-    for name, (path, target) in links.items():
+    for worker_id, (path, target) in links.items():
         if target not in runs:
             try:
-                runs[target] = RecordedDispatchRun(Path(path).resolve(strict=True).parent)
+                runs[target] = RecordedDispatchRun(path.resolve(strict=True).parent)
             except FileNotFoundError:
                 runs[target] = DispatchRunNotRecorded.MISSING
         if isinstance(run := runs[target], RecordedDispatchRun):
-            found[staff.StaffId(name)] = run
+            found[worker_id] = run
     return found
 
 

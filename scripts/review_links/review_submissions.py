@@ -454,6 +454,34 @@ def _validate_image(upload: _ImageUpload) -> None:
             raise SubmissionError(f"The pasted image is a {name}, not a {expected}.")
 
 
+PASTED_IMAGE_NAME = re.compile(r"[0-9a-f]{20}\.(?:png|jpeg|gif|webp)")
+
+
+def save_pasted_image(media_type: str, base64_data: str) -> Path:
+    """Check one image pasted into a words box and save it under the start of its digest. Return the saved file."""
+    upload, = _decode_images((PastedImage(media_type, base64_data),), new_item_dialog.read_new_item_limits())
+    _validate_image(upload)
+    folder = pasted_image_folder()
+    folder.mkdir(parents=True, exist_ok=True)
+    target = folder / f"{upload.digest[:20]}.{upload.extension}"
+    if not target.is_file():
+        atomic_file.write_bytes_atomic(target, upload.data, mode=0o600)
+    return target
+
+
+def pasted_image_folder() -> Path:
+    """Name the folder of images pasted into console words boxes."""
+    return _attachment_root() / "pasted"
+
+
+def pasted_image_file(name: str) -> Path | None:
+    """Return a saved pasted image by its file name, or None for a name that is not one."""
+    if PASTED_IMAGE_NAME.fullmatch(name) is None:
+        return None
+    path = pasted_image_folder() / name
+    return path if path.is_file() else None
+
+
 def _attachment_root(snapshot_root: Path | None = None) -> Path:
     snapshot_root = (review_link.review_root() if snapshot_root is None else snapshot_root).resolve()
     configured = conf.read_or_repository("review_links").text("review_attachments_root")
@@ -2516,10 +2544,11 @@ def _submit(request: NewItemRequest, *, members: staff.StaffSnapshot | None, lim
     check_recipient_id(request.recipient_id)
     request_id = read_request_id(request.request_id)
     submitted_draft_id = request_id
-    kind = SubmissionKind.INVESTIGATION if request.kind == "enhancement" else read_kind(request.kind)
+    listed = new_item_dialog.list_kind(request.kind)
+    kind = SubmissionKind.INVESTIGATION if listed is not None else read_kind(request.kind)
     notice = request.notice
-    if isinstance(notice, new_item_dialog.DefaultSubmissionNotice) and request.kind == "enhancement":
-        notice = new_item_dialog.SubmissionNotice("enhancement")
+    if isinstance(notice, new_item_dialog.DefaultSubmissionNotice) and listed is not None:
+        notice = new_item_dialog.SubmissionNotice(listed)
     if request.page and request.page not in page_frame.OWNER_PAGES:
         raise SubmissionError("Open the New item dialog from a page owner.")
     if not request.page and request.page_recipient != new_item_dialog.PageRecipient.PAGE_OWNER:

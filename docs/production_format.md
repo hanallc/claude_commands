@@ -176,7 +176,7 @@ Direct units use `style_sync.py` for normal main merges; see `docs/style_product
 The Git top level of the staff document identifies the showrunner folder.
 Git in that folder supplies the repository's main checkout.
 For an enrolled production, the document is in the main checkout on `main`.
-`Merge checkout` names a separate integration worktree in the same repository.
+`Merge checkout` names an integration worktree in the same repository, or the main checkout.
 Git in the integration worktree supplies the branch that receives checkpoints.
 The integration worktree must have a checked out branch.
 The serving merge unit uses a separate staging worktree.

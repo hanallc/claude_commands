@@ -27,7 +27,7 @@ For the selected account, follow these steps.
 4. On the natedev Accounts page, click **Read now** to read the latest saved usage on each machine.
 
 A new login appears after that machine's next usage read.
-In `config/agent_notes.toml`, `mac_usage.interval_seconds` sets the Claude usage read interval on the Mac.
+In `config/agent_notes.conf`, `mac_usage.interval_seconds` sets the Claude usage read interval on the Mac.
 On natedev, `parts.notes.interval_seconds` sets the interval for scheduled notes updates, which read usage.
 A renewed login leaves the Logins part. When no login is due, the part is hidden.
 If the Mac read fails, the part shows a message while a login is due.
@@ -809,7 +809,8 @@ The request uses the session process account as its source.
 Saved launch settings cannot replace the requested destination account.
 The notes timer delegates moves to a detached batch before it stops any session.
 Each session moves at once, even if it owns a live build step, a queued run, or a verify call.
-The resumed session must do its interrupted work again.
+A typed `copies.py run` or `verify.sh` call of a staff session is detached, so it keeps running and keeps its queue place (List 1079).
+The resumed session must do its other interrupted work again.
 The batch records each outcome when its resume and existing stay observation finish.
 A failed resume uses the existing move failure report to tell the showrunners.
 Blocked notices use the current queue head and target at delivery.

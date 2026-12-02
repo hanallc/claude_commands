@@ -17,6 +17,13 @@ The repo word and unit select the parent folder under the host's build root.
 The maker takes the lowest free existing number or creates the smallest missing number.
 An identical nested committed proof can reuse its held copy.
 A run can still wait for normal build admission.
+
+`copies.py run` detaches a run that a Claude staff session types in its shell (List 1079).
+`detach_run` starts the same call under `detached_runs.py start` and returns its status at once.
+The run keeps its queue place through a stop of the session, and its result arrives as a message.
+`session_call.typed_by_session` reads the call's parent processes: only shells can stand between the call and `claude`.
+These calls run attached: a call from another program, a Codex call, a call with `UNIT_DETACHED_RUN`, and a call from a session without a staff row.
+A director with no open run keeps its detached records in its staff folder (`unit_runs.staff_run_folder`).
 The AWS gate takes its assigned numbered copy under `~/build/hana/aws-hana`.
 
 The Hana AWS guest uses its main checkout at `~/rust/hana` for bundle fetches.
@@ -138,6 +145,17 @@ The check inspects these entries without following symbolic links.
 
 `copies.py list` reads numbered copy leases and remote mirror rows.
 `copies.py remove` removes owned legacy editable copies and remote mirrors.
+It also releases the caller unit's idle numbered copies in each repository, or only in the `--repo` repository (List 1091).
+Each copy is checked under its claim lock with `build_copies.claim_unused_build_folder`.
+A held copy, a copy with a keep file, or a copy with a live borrower stays, and the command prints `kept <path>: <reason>`.
+A released copy loses its folder, its `.lease.json` and `.lock` files, and its `.git/worktrees` entry.
+The lease records the removal before the delete, so a later `remove` finishes an interrupted release.
+Each release prints `removed <path>` and writes one `sweep_trim` build log row with the `copy release` cause and the `whole` extent.
+
+`copies.py remove --copy <path>` removes one numbered copy of the caller's unit, or of a unit that the caller runs as showrunner.
+It removes the copy and its Git worktree entry under the claim lock, and it refuses a busy, kept, borrowed or unverified copy.
+When the copy folder is gone, it removes only the lock and lease pair, under the free lock.
+Numbered copies, their lock files and their lease files leave only through this command, never by hand.
 `gates_root()` reads the configured build root without creating it.
 The two-day sweep lists idle numbered copies with expired use stamps for manual review.
 See [Build folders](build-folders.md#numbered-copies-and-removal) for the lock and removal rules.

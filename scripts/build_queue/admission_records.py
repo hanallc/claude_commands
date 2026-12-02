@@ -12,8 +12,8 @@ import math
 import os
 import re
 from types import MappingProxyType
-from typing import Callable, Literal, NamedTuple, NotRequired, TypedDict, TypeGuard, assert_never, cast, override
-from zoneinfo import ZoneInfo
+from typing import (TYPE_CHECKING, Callable, Literal, NamedTuple, NotRequired, TypedDict, TypeGuard, assert_never,
+                    cast, override)
 
 import sys
 from pathlib import Path
@@ -39,11 +39,13 @@ from scripts.lib.atomic_file import atomic_sample
 from scripts.lib.copy_record import COPY_ERROR_STATUS as COPY_ERROR_STATUS, CopyError as CopyError
 from scripts.lib.proc_text import read_proc_text
 from scripts.lib.process_stat import PROC_ROOT, process_fields
-from scripts.lib.showrunner_state import state_root
 from scripts.production import staff
 from scripts.production.staff import StaffId
 from scripts.lib.test_phase import (CallRecord as CallRecord, NoCallRecord as NoCallRecord,
                                    TestPhaseChargeUse as TestPhaseChargeUse)
+
+if TYPE_CHECKING:
+    from zoneinfo import ZoneInfo
 
 GIB = 1 << 30
 DIRECT_CARGO = LocalRequired("a direct cargo command runs where it starts")
@@ -753,6 +755,7 @@ class Waiter(TypedDict):
     build_history_current: NotRequired[bool]
     fresh_test: NotRequired[bool]
     memory_kill_retry: NotRequired[bool]
+    held_place: NotRequired[str]
     repo_identity: NotRequired[str]
     repository_name: NotRequired[str]
     legacy_name: NotRequired[str]
@@ -2310,6 +2313,8 @@ def family_owner(pid: int, proc_root: Path) -> FamilyOwner:
         # macOS has no /proc. The caller is the user's terminal.
         return TERMINAL_OWNER
     scripts = [process.script for process in family if process.script is not None]
+    from scripts.lib.showrunner_state import state_root
+
     state = state_root()
     for script in scripts:
         if script.is_relative_to(state) and len(parts := script.relative_to(state).parts) > 1:
