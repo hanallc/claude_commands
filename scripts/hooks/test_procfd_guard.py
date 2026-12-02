@@ -1,0 +1,149 @@
+"""Check Bash reads of process file descriptors."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import subprocess
+import sys
+from typing import TypedDict, cast
+import unittest
+
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+
+
+HOOK = Path(__file__).with_name("pre-tool-use-procfd-guard.py")
+
+
+class HookDecision(TypedDict):
+    hookEventName: str
+    permissionDecision: str
+    permissionDecisionReason: str
+
+
+class HookResponse(TypedDict):
+    hookSpecificOutput: HookDecision
+
+
+class ProcFdGuardTests(unittest.TestCase):
+    def run_hook(self, command: str, tool: str = "Bash") -> str:
+        result = subprocess.run(
+            [sys.executable, str(HOOK)],
+            input=json.dumps({"tool_name": tool, "tool_input": {"command": command}}),
+            capture_output=True, text=True, check=False, timeout=TEST_HANG_GUARD_SECS,
+        )
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        return result.stdout
+
+    def assert_refused(self, command: str, program: str, path: str) -> None:
+        output = self.run_hook(command)
+        self.assertTrue(output, command)
+        decision = cast(HookResponse, json.loads(output))["hookSpecificOutput"]
+        self.assertEqual(decision["hookEventName"], "PreToolUse")
+        self.assertEqual(decision["permissionDecision"], "deny")
+        reason = decision["permissionDecisionReason"]
+        self.assertIn(f"Refused {program} on {path}.", reason)
+        self.assertIn("A read there takes data from the process that owns the pipe or socket.", reason)
+        self.assertIn(r"ls -l /proc/*/fd/ 2>/dev/null | grep 'pipe:\[N\]'", reason)
+        self.assertIn(r"find /proc/[0-9]*/fd -lname 'pipe:\[N\]'", reason)
+
+    def test_refuses_the_pipe_search_from_the_incident(self) -> None:
+        self.assert_refused(r'grep -l "pipe:\[41425030\]" /proc/*/fd/*', "grep", "/proc/*/fd/*")
+
+    def test_refuses_cat(self) -> None:
+        self.assert_refused("cat /proc/123/fd/4", "cat", "/proc/123/fd/4")
+
+    def test_refuses_head(self) -> None:
+        self.assert_refused("head -c 10 /proc/*/fd/7", "head", "/proc/*/fd/7")
+
+    def test_refuses_tail(self) -> None:
+        self.assert_refused("tail -f /proc/1/fd/1", "tail", "/proc/1/fd/1")
+
+    def test_refuses_recursive_grep_of_the_fd_directory(self) -> None:
+        self.assert_refused("grep -r x /proc/5/fd", "grep", "/proc/5/fd")
+
+    def test_refuses_ugrep_under_timeout(self) -> None:
+        self.assert_refused("timeout 5 ugrep x /proc/*/fd/*", "ugrep", "/proc/*/fd/*")
+
+    def test_refuses_an_input_redirect(self) -> None:
+        self.assert_refused("cat < /proc/9/fd/0", "cat", "/proc/9/fd/0")
+
+    def test_refuses_find_exec(self) -> None:
+        self.assert_refused(r"find /proc/*/fd -exec cat {} \;", "find", "/proc/*/fd")
+
+    def test_allows_ls(self) -> None:
+        self.assertEqual(self.run_hook("ls -l /proc/*/fd"), "")
+
+    def test_allows_grep_of_ls_output(self) -> None:
+        self.assertEqual(self.run_hook(r"ls -l /proc/*/fd/ | grep 'pipe:\[5\]'"), "")
+
+    def test_allows_find_lname(self) -> None:
+        self.assertEqual(self.run_hook(r"find /proc/[0-9]*/fd -lname 'pipe:\[5\]'"), "")
+
+    def test_allows_readlink(self) -> None:
+        self.assertEqual(self.run_hook("readlink /proc/123/fd/4"), "")
+
+    def test_allows_stat(self) -> None:
+        self.assertEqual(self.run_hook("stat /proc/1/fd/0"), "")
+
+    def test_allows_fdinfo(self) -> None:
+        self.assertEqual(self.run_hook("cat /proc/1/fdinfo/4"), "")
+
+    def test_allows_self(self) -> None:
+        self.assertEqual(self.run_hook("cat /proc/self/fd/0"), "")
+
+    def test_allows_grep_of_a_regular_file(self) -> None:
+        self.assertEqual(self.run_hook("grep x file.txt"), "")
+
+    def test_allows_non_bash_input(self) -> None:
+        self.assertEqual(self.run_hook("cat /proc/123/fd/4", "Read"), "")
+
+    def test_allows_other_link_inspection(self) -> None:
+        for command in ("realpath /proc/123/fd/4", "cat /proc/thread-self/fd/0", "cat /dev/fd/0",
+                        r"ls -l /proc/*/fd/ 2>/dev/null | grep 'pipe:\[5\]'"):
+            with self.subTest(command=command):
+                self.assertEqual(self.run_hook(command), "")
+
+    def test_refuses_redirects_with_an_allowed_program_or_no_program(self) -> None:
+        self.assert_refused("ls 3</proc/9/fd/0", "ls", "/proc/9/fd/0")
+        self.assert_refused("</proc/9/fd/0", "shell", "/proc/9/fd/0")
+
+    def test_refuses_other_find_actions(self) -> None:
+        for action in ("-execdir", "-ok", "-okdir", "-fprint", "-fprintf", "-fls"):
+            with self.subTest(action=action):
+                self.assert_refused(f"find /proc/*/fd {action} target", "find", "/proc/*/fd")
+
+    def test_checks_programs_after_wrappers_and_assignments(self) -> None:
+        prefixes = (
+            "VAR=value env -u PATH VAR=val sudo -u user",
+            "timeout --kill-after 1 5 nice -n 10 nohup",
+            "command -p exec -a name stdbuf -o L",
+            "systemd-run --user --scope -p MemoryMax=2G",
+        )
+        for prefix in prefixes:
+            with self.subTest(prefix=prefix):
+                self.assert_refused(f"{prefix} /bin/cat /proc/9/fd/0", "cat", "/proc/9/fd/0")
+                self.assertEqual(self.run_hook(f"{prefix} /bin/ls /proc/9/fd/0"), "")
+
+    def test_refuses_reads_with_a_pid_variable(self) -> None:
+        self.assert_refused('cat "/proc/${pid}/fd/4"', "cat", "/proc/${pid}/fd/4")
+
+    def test_refuses_reads_in_substitutions(self) -> None:
+        for command in ('echo "$(cat /proc/9/fd/0)"', "echo $(cat /proc/9/fd/0)", "echo `cat /proc/9/fd/0`"):
+            with self.subTest(command=command):
+                self.assert_refused(command, "cat", "/proc/9/fd/0")
+
+    def test_allows_link_inspection_in_substitutions(self) -> None:
+        self.assertEqual(self.run_hook('echo "$(readlink /proc/9/fd/0)"'), "")
+        self.assertEqual(self.run_hook("printf '%s' '$(cat /proc/9/fd/0)'"), "")
+
+    def test_checks_the_program_in_each_simple_command(self) -> None:
+        self.assert_refused("ls /proc/123/fd && true; head /proc/9/fd/0", "head", "/proc/9/fd/0")
+        self.assert_refused("true\ncat /proc/9/fd/0", "cat", "/proc/9/fd/0")
+
+    def test_refuses_an_unlisted_program_and_a_named_file_operand(self) -> None:
+        self.assert_refused("custom-reader /proc/9/fd/0", "custom-reader", "/proc/9/fd/0")
+        self.assert_refused("dd if=/proc/9/fd/0", "dd", "/proc/9/fd/0")
+
+    def test_refuses_a_known_reader_when_splitting_fails(self) -> None:
+        self.assert_refused("/bin/cat '/proc/9/fd/0", "cat", "/proc/9/fd/0")
+        self.assertEqual(self.run_hook("ls '/proc/9/fd/0"), "")
