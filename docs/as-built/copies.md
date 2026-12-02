@@ -24,6 +24,13 @@ The run keeps its queue place through a stop of the session, and its result arri
 `session_call.typed_by_session` reads the call's parent processes: only shells can stand between the call and `claude`.
 These calls run attached: a call from another program, a Codex call, a call with `UNIT_DETACHED_RUN`, and a call from a session without a staff row.
 A director with no open run keeps its detached records in its staff folder (`unit_runs.staff_run_folder`).
+List 1112 gives the source checkout a shared lock during snapshot preparation.
+A unit rename takes the exclusive lock before it moves the checkout.
+The run releases the source claims and leaves the source directory when its snapshot is ready.
+The detached run records this release before it waits for admission or starts the command.
+The rename keeps the run ID, the queue place, and the numbered copy paths.
+A remote Verify step finds the current checkout through the linked Git admin directory.
+It checks that directory against the identity saved with the snapshot.
 The AWS gate takes its assigned numbered copy under `~/build/hana/aws-hana`.
 
 The Hana AWS guest uses its main checkout at `~/rust/hana` for bundle fetches.

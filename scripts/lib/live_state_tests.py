@@ -238,6 +238,13 @@ KEPT_PLACES: tuple[KeptPlace, ...] = (
         ("test_hup_reaps_log_readers_when_the_output_pipe_is_full",
          'self.assertTrue(all(not Path(f"/proc/{pid}").exists() for pid in readers))'),
     )),
+    *kept_sites("scripts/direct/test_verify_hold_signals.py", Access.PROCESS, Effect.READ,
+                "Find the helper coprocess among the children of the fixture verify shell.", (
+        ("test_group_signal_that_bash_drops_still_ends_the_step_wait",
+         'for child in Path(f"/proc/{shell}/task/{shell}/children").read_text().split():'),
+        ("test_group_signal_that_bash_drops_still_ends_the_step_wait",
+         'if b"verify_helper.py" in Path(f"/proc/{child}/cmdline").read_bytes():'),
+    )),
     *kept_sites("scripts/direct/test_verify_mac_copy_ownership.py", Access.PROCESS, Effect.READ,
                 "Find the watcher that started the fixture copy.", (
         ("test_natedev_finishing_first_stops_the_copy_and_its_result_stands",
@@ -480,6 +487,13 @@ KEPT_PLACES: tuple[KeptPlace, ...] = (
                 "Uses the runner parent's PID as the initial lookup key.", (
         ("test_current_session_is_found_up_the_process_tree",
          'parent = os.getppid()'),
+    )),
+    *kept_sites("scripts/direct/test_verify_hold_signals.py", Access.SIGNAL, Effect.PRIVATE_WRITE,
+                "Send TERM to the group of the fixture verify shell, as production senders do.", (
+        ("test_interrupted_verification_removes_its_registered_call",
+         'send_process_group(process.pid, signal.SIGTERM)'),
+        ("test_interrupt_during_a_step_wait_records_seconds_and_removes_the_call",
+         'send_process_group(process.pid, signal.SIGTERM)'),
     )),
     *kept_sites("scripts/direct/test_verify_tree_cancel_lint.py", Access.SIGNAL, Effect.PRIVATE_WRITE,
                 "Send TERM to the fixture group after checking the leader's identity, group, and session.", (
