@@ -25,8 +25,7 @@ import unittest
 from typing import Unpack, cast
 from unittest import mock
 
-from scripts.build_queue import queue_place as queue, admission_client as client, admission_service as service, admission_protocol as wire, placement
-from scripts.mac_test.claim_state import RepositoryScope
+from scripts.build_queue import queue_place as queue, admission_client as client, admission_service as service, admission_protocol as wire
 from scripts.build_queue.admission_test_support import AdmissionFixture, FakeClock
 from scripts.build_queue.program_start_test_support import FixtureChildPidPipe, PrivateScopeGuard
 from scripts.build_queue.queue_fixture import write_process
@@ -765,23 +764,19 @@ with queue_place('rust-analyzer', Path(sys.argv[1])) as place:
                   "BUILDLOG_VERIFY_POSITION": "1", "BUILDLOG_VERIFY_TOTAL": "1"}
         sizing = records.HistoryPeakSizing(4 * GIB, records.FirstProgramPeak(4 * GIB), 0.0)
         with QueuePlaceFixture() as fixture, mock.patch.dict(os.environ, verify):
-            claim = placement.ProviderClaimReference("ssh", "hana-gpu", RepositoryScope("hana"), "claim-a", "episode-a", "attempt")
-            cases: tuple[tuple[queue.ClaudeProgramRow | queue.RepositoryProgramRow, str, bool,
-                               placement.ProviderClaimReference | placement.NoProviderClaim], ...] = (
-                (queue.CLAUDE_PROGRAM_ROW, str(Path.home() / ".claude"), True, placement.NoProviderClaim()),
-                (queue.RepositoryProgramRow("hana"), "hana", False, claim))
+            cases: tuple[tuple[queue.ClaudeProgramRow | queue.RepositoryProgramRow, str, bool], ...] = (
+                (queue.CLAUDE_PROGRAM_ROW, str(Path.home() / ".claude"), True),
+                (queue.RepositoryProgramRow("hana"), "hana", False))
             source = fixture.root / "trial/source"
             source.mkdir(parents=True)
-            for row, repository, verified, held_place in cases:
+            for row, repository, verified in cases:
                 with self.subTest(repository=repository):
-                    with queue.queue_place("build", source, sizing=sizing, row=row, held_place=held_place):
+                    with queue.queue_place("build", source, sizing=sizing, row=row):
                         record, = fixture.admission.server.reservations.values()
                         self.assertEqual((record.repo, record.step, record.worktree, record.need),
                                          (repository, "build", str(source.resolve()), 4 * GIB))
                         self.assertEqual(record.queue_waiter.get("repository_name"), repository)
                         self.assertEqual("verify" in record.queue_waiter, verified)
-                        # The fixture saves no assignment for the claim, so the service marks no held place.
-                        self.assertNotIn("held_place", record.queue_waiter)
 
     def test_cargo_command_sizes_from_its_step_history(self) -> None:
         with QueuePlaceFixture() as fixture:

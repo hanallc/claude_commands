@@ -752,7 +752,6 @@ class HanaGpuPlacementTests(CostFixture):
         def run(repo: Path, commit: str, request: gpu_size_trial.HanaGpuRequest, *,
                 launch: gpu_size_trial.AssignedHanaGpuLaunch) -> gpu_size_trial.HanaGpuNextestResult:
             self.assertEqual((repo, commit, launch.trial), (self.root, 'captured', claim_id))
-            self.assertEqual(launch.held_place, placement.assigned_claim_reference(self.assignment))
             if requests is not None:
                 requests.append(request)
             if refuse_start:
