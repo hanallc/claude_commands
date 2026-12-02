@@ -304,6 +304,8 @@ def git_directory(repo: Path) -> GitDirectoryState:
                 if not git.path.is_relative_to(tree.path) or git.contains("HEAD"):
                     try:
                         _ = git.read_file("HEAD")
+                    except build_folders.RemovalTreeChanged:
+                        raise
                     except (OSError, UnicodeError) as error:
                         raise git_files.UnreadableGitFiles(git.path / "HEAD", str(error)) from error
                 return GitDirectory(git_files.Checkout(tree.path, git.path, common.path,

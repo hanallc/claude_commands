@@ -1290,10 +1290,7 @@ def test_runs_parent(checkout: Path, *, placement: TestRunPlacement = TestRunPla
     from scripts.lib import session_folder, unit_runs
 
     inherited = inherited_temporary_parent().resolve()
-    temporary_root = inherited
-    if (str(inherited) == os.environ.get(TEST_RUN_FOLDER_ENV)
-            and inherited.parent.name in (TEST_RUNS_NAME, GATE_TEST_RUNS_NAME)):
-        temporary_root = inherited.parent.parent
+    temporary_root = _test_run_temporary_root(inherited)
     parent = temporary_root / (GATE_TEST_RUNS_NAME if placement is TestRunPlacement.GATE else TEST_RUNS_NAME)
     build = build_root().resolve()
     protected = (
@@ -1307,6 +1304,14 @@ def test_runs_parent(checkout: Path, *, placement: TestRunPlacement = TestRunPla
     if inherited == build or any(folder.is_relative_to(root) for root in protected for folder in (inherited, resolved)):
         raise InvalidFolderForm(f"{checkout}: test runs from {inherited} require an assigned build output")
     return parent
+
+
+def _test_run_temporary_root(inherited: Path) -> Path:
+    """Find the shared temporary root of the direct and gate test parents."""
+    if (str(inherited) == os.environ.get(TEST_RUN_FOLDER_ENV)
+            and inherited.parent.name in (TEST_RUNS_NAME, GATE_TEST_RUNS_NAME)):
+        return inherited.parent.parent
+    return inherited
 
 
 def _is_fixed_test_checkout(checkout: Path, base: Path) -> bool:
@@ -5821,7 +5826,14 @@ def sweep_temporary_build_folders(parent: Path, *, wait: bool = True) -> None:
     """Remove free allocations in a parent reserved for temporary maker folders.
     With wait False, a held folder costs one lock try, not the probe wait."""
     try:
-        with authorized_removal_parent(parent / "entry") as authorized:
+        root: Path | UseConfiguredValue = UseConfiguredValue.CURRENT
+        if parent.name == TEST_RUNS_NAME:
+            inherited = inherited_temporary_parent().resolve()
+            test_root = _test_run_temporary_root(inherited)
+            if test_root != inherited and parent.absolute() == test_root / TEST_RUNS_NAME:
+                # Open the direct test parent through the shared root to check for mounts.
+                root = test_root
+        with authorized_removal_parent(parent / "entry", root=root) as authorized:
             directory = authorized.directory
             names: set[str] = set()
             for entry in os.listdir(directory):

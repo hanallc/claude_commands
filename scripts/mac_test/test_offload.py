@@ -1778,10 +1778,11 @@ arguments = sys.argv[1:]
 if arguments == ["--server", "--sender"]:
     record, = dispatch.rglob("*.folder")
     assert os.path.samestat(os.fstat(8), record.with_suffix(".lock").stat())
-elif arguments == ["--server"]:
+elif arguments == ["--server", "-rlp", ".", "."]:
     record, = dispatch.rglob("*.folder")
     checkout = Path(record.read_text().strip())
     assert checkout.is_relative_to(Path.home()), checkout
+    assert Path.cwd() == checkout
     (fixture / "checkout-path").write_text(str(checkout))
     assert claim.exists()
     if {hold_receiver!r}:
@@ -1799,11 +1800,13 @@ elif arguments == ["--server"]:
                 pass
             else:
                 sys.exit("source receiver did not hold the dispatch fence")
-    shutil.copyfile({str(source)!r}, checkout / "source.txt")
+    shutil.copyfile({str(source)!r}, "source.txt")
 elif any(argument.startswith("--rsync-path=") and "mirror-receive" in argument for argument in arguments):
     remote = next(argument.removeprefix("--rsync-path=") for argument in arguments
                   if argument.startswith("--rsync-path=") and "mirror-receive" in argument)
-    with subprocess.Popen(["/bin/bash", "-c", remote + " --server"], start_new_session=True) as receiver:
+    destination = arguments[-1].split(":", 1)[1]
+    receiver_command = remote + " --server -rlp . " + destination
+    with subprocess.Popen(["/bin/bash", "-c", receiver_command], start_new_session=True) as receiver:
         sys.exit(receiver.wait())
 else:
     for argument in arguments:

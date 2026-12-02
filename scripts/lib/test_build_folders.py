@@ -23,6 +23,7 @@ import unittest
 from typing import Never, cast, final, override
 from unittest import mock
 from contextlib import AbstractContextManager, chdir, nullcontext, redirect_stdout
+from contextvars import ContextVar
 
 from scripts.lib.process_supervisor import launch
 from scripts.lib.sigint_test_support import with_default_sigint
@@ -3536,6 +3537,7 @@ os._exit(0)
                 _release_folder(child)
 
     def test_staging_prevents_allocation_from_a_relative_temporary_parent(self) -> None:
+        _ = write_config_fixture(conf.path("build_folders"), f"roots.scratch={self.root}\n")
         target = folders.create_build_folder(folders.UniqueBuildFolder("outer-"))
         _release_folder(target)
         scan = cast(Callable[..., object], folders.hold_child_leases_at)
@@ -3815,6 +3817,40 @@ os._exit(0)
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertTrue(child.is_dir())
         self.assertEqual(folders.build_folder_state(child), "held")
+
+    def test_generic_removal_cannot_use_the_direct_test_sweep_grant(self) -> None:
+        home = self.root.parent / "home"
+        home.mkdir()
+        _ = write_config_fixture(conf.path("build_folders"), "".join(
+            f"roots.{key}={home / key}\n"
+            for key in ("system", "scratch", "copies", "workspace", "session", "session.natedev")
+        ))
+        guest_root = ContextVar("guest_removal_root", default=folders.NoGuestRemovalRoot.UNSET)
+        gate_run = self.root / folders.GATE_TEST_RUNS_NAME / "run"
+        gate_run.mkdir(parents=True)
+        direct_parent = self.root / folders.TEST_RUNS_NAME
+        direct_parent.mkdir()
+        sibling = self.root / "sibling"
+        sibling.mkdir()
+        request = folders.UniqueBuildFolder("r", folders.ExplicitBuildParent(direct_parent))
+
+        with (folders.use_build_root(self.root.parent / "build"),
+              mock.patch.object(folders, "_guest_removal_root", guest_root),
+              mock.patch.dict(os.environ, {"HOME": str(home)})):
+            _ = os.environ.pop("GUEST_REMOVAL_ROOT", None)
+            _ = os.environ.pop("GUEST_REMOVAL_IDENTITY", None)
+            with folders.temporary_build_folder(request, keep_on_exit=lambda: True) as stale:
+                pass
+            with mock.patch.dict(os.environ, {"TMPDIR": str(gate_run), folders.TEST_RUN_FOLDER_ENV: str(gate_run)}):
+                for path in (direct_parent, stale, sibling):
+                    with self.subTest(path=path):
+                        self.assertFalse(folders.remove_build_folder(path, wait=False))
+                        self.assertTrue(path.is_dir())
+                folders.sweep_temporary_build_folders(direct_parent, wait=False)
+
+        self.assertFalse(stale.exists())
+        self.assertTrue(direct_parent.is_dir())
+        self.assertTrue(sibling.is_dir())
 
     def test_output_reservation_retries_after_a_parent_rename(self) -> None:
         parent = self.root / "unit"

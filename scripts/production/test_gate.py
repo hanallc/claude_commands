@@ -34,6 +34,7 @@ import traceback
 from collections.abc import Callable, Generator, Sequence
 from typing import cast, final, override
 from contextlib import AbstractContextManager, ExitStack, chdir, contextmanager, nullcontext, redirect_stderr, redirect_stdout, suppress
+from contextvars import ContextVar
 from dataclasses import replace
 from datetime import UTC, datetime, tzinfo
 from unittest import mock
@@ -42,7 +43,7 @@ from scripts.buildlog import treekey
 from scripts.buildlog.store import host_name
 from scripts.direct.wait_for_test_state import wait_until
 from scripts.copies import copies
-from scripts.lib import build_folders, conf, process_group, removal_guard, scratch, testing_folders
+from scripts.lib import build_folders, conf, process_group, removal_guard, scratch, session_folder, testing_folders
 from scripts.lib.build_copies import CopyQueuePosition
 from scripts.lib.process_supervisor import ManagedProcess, launch
 from scripts.lib.build_steps import (
@@ -168,7 +169,25 @@ class GateFolderGuardTests(unittest.TestCase):
             _ = gate.gate_suite_parent(unmodeled, gate.GateBoxParent(unmodeled))
 
     def test_direct_cleanup_preserves_an_inherited_gate_folder_and_record(self) -> None:
-        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        from scripts.lint.memory_test_support import config_environment, write_config_fixture
+
+        private = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        root = private / "case"
+        home = private / "home"
+        home.mkdir()
+        config = private / "config"
+        environment = config_environment(config)
+        _ = write_config_fixture(config / "build_folders.conf", "".join(
+            f"roots.{key}={home / key}\n"
+            for key in ("system", "scratch", "copies", "workspace", "session", "session.natedev")
+        ))
+        environment.update({"HOME": str(home), session_folder.ROOT_ENV: str(home / "session"),
+                            session_folder.FORMER_ROOT_ENV: str(home / "former-session")})
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, environment)))
+        _ = os.environ.pop("GUEST_REMOVAL_ROOT", None)
+        _ = os.environ.pop("GUEST_REMOVAL_IDENTITY", None)
+        guest_root = ContextVar("guest_removal_root", default=build_folders.NoGuestRemovalRoot.UNSET)
+        _ = self.enterContext(mock.patch.object(build_folders, "_guest_removal_root", guest_root))
         build = root / "build"
         cases = (
             (root / "unmodeled", root / "gate-test-runs", root / "test-runs"),
@@ -195,6 +214,8 @@ class GateFolderGuardTests(unittest.TestCase):
                 with testing_folders.test_run_folder(parent) as outer:
                     self.assertEqual(os.environ["TMPDIR"], str(outer))
                     self.assertEqual(os.environ[testing_folders.RUN_FOLDER_ENV], str(outer))
+                    if not checkout.is_relative_to(build):
+                        self.assertFalse(build_folders.remove_build_folder(stale, wait=False))
                     direct = testing_folders.prepare_test_runs_parent(checkout)
                     self.assertTrue(retained.is_dir())
                     self.assertEqual(recovery.path.read_bytes(), record)
