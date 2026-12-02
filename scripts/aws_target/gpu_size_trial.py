@@ -95,7 +95,6 @@ GPU_SPOT_FILTERS = ('Name=instance-lifecycle,Values=spot', 'Name=instance-state-
 class TrialLimits:
     limit_usd: Decimal
     lifetime_minutes: int
-    box_extra_usd: Decimal
     spot_max_usd_per_hour: dict[str, Decimal]
 
 
@@ -261,8 +260,7 @@ def settings() -> TrialLimits:
         if not re.fullmatch(r'(?:g6\.(?:[248]xlarge|xlarge)|g4dn\.xlarge)', name):
             raise ValueError('The GPU trial has an unsupported type: ' + name)
     return TrialLimits(conf.decimal(source.text('gpu_size_trial_limit_usd')),
-                       source.whole('gpu_size_trial_lifetime_minutes'),
-                       conf.decimal(source.text('gpu_size_trial_box_extra_usd')), maximums)
+                       source.whole('gpu_size_trial_lifetime_minutes'), maximums)
 
 
 def hana_nextest_limits(request: HanaGpuRequest) -> TrialLimits:
@@ -275,7 +273,6 @@ def hana_nextest_limits(request: HanaGpuRequest) -> TrialLimits:
             raise ValueError('No eligible Hana GPU type and price cap for ' + size)
     return TrialLimits(conf.decimal(source.text('gpu_size_trial_limit_usd')),
                        source.whole('hana_gpu_lifetime_minutes'),
-                       conf.decimal(source.text('gpu_size_trial_box_extra_usd')),
                        {size: maximums[size] for size in request.instance_types})
 
 
@@ -744,7 +741,6 @@ def prepare_locked(repo: Path, commit: str, folder: Path,
         tools = preflight(source, environment, guest_only=True) if nextest else preflight(source, environment)
         request: dict[str, object] = {'repo': str(repo), 'commit': resolved, 'tools': tools,
             'limits': {'limit_usd': str(limits.limit_usd), 'lifetime_minutes': limits.lifetime_minutes,
-                       'box_extra_usd': str(limits.box_extra_usd),
                        'spot_max_usd_per_hour': {key: str(value) for key, value in limits.spot_max_usd_per_hour.items()}}}
         if isinstance(mode, HanaGpuRequest):
             request['hana_nextest'] = mode.fields()
@@ -1782,10 +1778,6 @@ def gpu_box_extra_cost(gate_settings: conf.ConfigRead, account: conf.ConfigRead,
     return list_cost + disk_cost + ipv4_cost
 
 
-def gpu_box_extra_refusal(cost: Decimal, allowance: Decimal) -> str:
-    return f'GPU trial LIST, root disk, and IPv4 cost ${cost:.5f} exceeds the ${allowance} allowance'
-
-
 def gpu_attempt_id(trial_id: str, size: str, region: str = '', zone: str = '') -> str:
     parts = (trial_id, size, region) if region else (trial_id, size)
     if zone:
@@ -1906,33 +1898,25 @@ class GpuTrialWorker:
                 self.gates.pause(min(poll_seconds, remaining))
 
     def select_nextest_offer(self, deployment: dict[str, object], prices: dict[str, Decimal], *,
-                             lifetime_minutes: int, root_gib: int, extra_allowance: Decimal, request: HanaGpuRequest,
+                             lifetime_minutes: int, request: HanaGpuRequest,
                              excluded_regions: Sequence[str] = ()
                              ) -> tuple[EligibleHanaGpuOffer, ...] | NoEligibleHanaGpuOffer:
         if not prices:
             return NoEligibleHanaGpuOffer()
         regions = {str(row['region']): row for row in ledger.rows(deployment, 'regions')}
         offers: list[EligibleHanaGpuOffer] = []
-        refused_costs: list[Decimal] = []
-        gate_settings = cloud_gate.settings()
-        account = conf.read(self.gates.settings_path)
-        poll_seconds = gate_settings.whole('gpu_size_trial_result_poll_s')
-        poll_window_seconds = lifetime_minutes * 60
-        booked_seconds = poll_window_seconds + HANA_EXPIRY_MARGIN_SECONDS
+        booked_seconds = lifetime_minutes * 60 + HANA_EXPIRY_MARGIN_SECONDS
         booked_hours = Decimal(booked_seconds) / 3600
         smallest = min(largest_gate_vcpus((size,)) for size in prices)
         if isinstance(request.region, Pinned) and request.region.value not in regions:
             raise ValueError(f'{REGION_FLAG} {request.region.value} is not a gate deployment region ({", ".join(regions)})')
-        for region in dict.fromkeys(request.regions(gate_settings.words('spot_candidate_regions'))):
+        for region in dict.fromkeys(request.regions(cloud_gate.settings().words('spot_candidate_regions'))):
             if region in excluded_regions or region not in regions:
                 continue
             regional = regions[region]
             quota = self.available_gpu_vcpus(region, smallest)
             if quota < smallest:
                 continue
-            extra_cost = gpu_box_extra_cost(gate_settings, account, region, root_gib=root_gib,
-                                           booked_seconds=booked_seconds, poll_window_seconds=poll_window_seconds,
-                                           poll_seconds=poll_seconds, keys_per_check=2)
             for size, cap in prices.items():
                 if largest_gate_vcpus((size,)) > quota:
                     continue
@@ -1942,16 +1926,11 @@ class GpuTrialWorker:
                 priced = self.priced_subnets(regional, size, cap, subnets)
                 if isinstance(priced, str):
                     continue
-                if extra_cost > extra_allowance:
-                    refused_costs.append(extra_cost)
-                    continue
                 for offer in priced:
-                    total = offer.price * booked_hours + extra_cost
+                    total = offer.price * booked_hours
                     offers.append(EligibleHanaGpuOffer(region, size, ledger.text(offer.subnet, 'zone'), total))
         if offers:
             return tuple(sorted(offers, key=lambda offer: offer.estimated_total_usd))
-        if refused_costs:
-            return NoEligibleHanaGpuOffer(gpu_box_extra_refusal(min(refused_costs), extra_allowance))
         return NoEligibleHanaGpuOffer()
 
     def offered_zones(self, regional: dict[str, object], size: str) -> list[dict[str, object]]:
@@ -2301,7 +2280,7 @@ class GpuTrialWorker:
             online = {'trial': manifest['trial'],
                       'deployment_id': deployment['deployment_id'],
                       'limit_usd': str(min(limits.limit_usd, conf.decimal(str(mapping(manifest['limits'])['limit_usd'])))),
-                      'lifetime_minutes': limits.lifetime_minutes, 'box_extra_usd': str(limits.box_extra_usd),
+                      'lifetime_minutes': limits.lifetime_minutes,
                       'root_gib': root_gib,
                       **selection,
                       'prices': {key: str(value) for key, value in limits.spot_max_usd_per_hour.items()}}
@@ -2317,8 +2296,7 @@ class GpuTrialWorker:
             if starting_trial and not prices:
                 raise ValueError('The gate deployment record allows none of the requested Hana GPU types. Update the gate setup.')
             ranked = self.select_nextest_offer(deployment, prices, request=request, excluded_regions=excluded_regions,
-                lifetime_minutes=ledger.instant(online, 'lifetime_minutes'), root_gib=ledger.instant(online, 'root_gib'),
-                extra_allowance=conf.decimal(ledger.text(online, 'box_extra_usd')))
+                lifetime_minutes=ledger.instant(online, 'lifetime_minutes'))
             online['ranked_offers'] = [] if isinstance(ranked, NoEligibleHanaGpuOffer) else [offer.fields() for offer in ranked]
             return ranked
 
@@ -2470,17 +2448,13 @@ class GpuTrialWorker:
             root_gib = int(str(online['root_gib']))
             poll_seconds = gate_settings.whole('gpu_size_trial_result_poll_s')
             booked_seconds = reservation_expires - now
-            extra_allowance = conf.decimal(str(online['box_extra_usd']))
-            if isinstance(mode, GpuSizeComparison):
-                extra_cost = gpu_box_extra_cost(gate_settings, account, region, root_gib=root_gib,
-                                               booked_seconds=booked_seconds, poll_window_seconds=booked_seconds,
-                                               poll_seconds=poll_seconds, keys_per_check=3)
-                if extra_cost > extra_allowance:
-                    raise ValueError(gpu_box_extra_refusal(extra_cost, extra_allowance))
             request: dict[str, object] = {'attempt': attempt, 'trial': online['trial'], 'mode': 'gpu-size-trial',
                 'commit': manifest['commit'], 'instance_type': size, 'started': now, 'expires': expires, 'stop_at': stop_at}
-            reservation = ledger.GateReservation(attempt, now, reservation_expires, maximum,
-                extra_allowance,
+            poll_window_seconds, keys_per_check = (
+                (stop_at - now, 2) if isinstance(mode, HanaGpuRequest) else (booked_seconds, 3))
+            extra_cost = gpu_box_extra_cost(gate_settings, account, region, root_gib=root_gib, booked_seconds=booked_seconds,
+                poll_window_seconds=poll_window_seconds, poll_seconds=poll_seconds, keys_per_check=keys_per_check)
+            reservation = ledger.GateReservation(attempt, now, reservation_expires, maximum, extra_cost,
                 instance_type=size, region=region, mode='gpu-size-trial', root_gib=root_gib,
                 trial=ledger.GateTrialBudget(str(online['trial']), conf.decimal(str(online['limit_usd']))),
                 daily_limit=mode.daily_limit if isinstance(mode, HanaGpuRequest) else COUNTED_IN_DAILY_LIMIT)
@@ -2516,13 +2490,6 @@ class GpuTrialWorker:
                         raise ValueError('The selected Hana GPU offer no longer fits the available Spot quota')
                     if isinstance(self.price_zone(regional, size, maximum, (subnet,)), str):
                         raise ValueError('The selected Hana GPU Spot price is unavailable or above the cap')
-                    gate_settings = cloud_gate.settings()
-                    poll_seconds = gate_settings.whole('gpu_size_trial_result_poll_s')
-                    extra_cost = gpu_box_extra_cost(gate_settings, conf.read(self.gates.settings_path), region,
-                        root_gib=root_gib, booked_seconds=booked_seconds, poll_window_seconds=stop_at - now,
-                        poll_seconds=poll_seconds, keys_per_check=2)
-                    if extra_cost > extra_allowance:
-                        raise ValueError(gpu_box_extra_refusal(extra_cost, extra_allowance))
                 if self.gates.clock() >= stop_at:
                     raise ValueError('The GPU trial reached its stop time before launch')
                 cloud_gate.save(box / 'launch.json', {'region': region, 'zone': subnet['zone']})
