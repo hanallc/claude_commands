@@ -13454,7 +13454,7 @@ class RunPlaceTests(unittest.TestCase):
             self.assertEqual(row["order_since"], second.since)
             self.assertFalse(fixture.server.reservations)
 
-    def test_doc_keeps_its_run_rank_without_a_memory_hold_or_repository_slot(self) -> None:
+    def test_doc_keeps_its_run_rank_and_takes_the_repository_slot_without_a_memory_handoff(self) -> None:
         with AdmissionFixture() as fixture:
             run = fixture.run_owner()
             first = fixture.request(run=run)
@@ -13478,7 +13478,7 @@ class RunPlaceTests(unittest.TestCase):
             fixture.allow_next_start()
             _ = fixture.run_pass()
             doc_grant = fixture.server.reservations[doc.episode].reservation_id
-            self.assertFalse(fixture.server.verify_run_slots)
+            self.assertEqual([slot.repository for slot in fixture.server.verify_run_slots.values()], ["fixture"])
             self.assertEqual(fixture.server.handle_request(wire.ReleaseRequest("doc", doc_grant, 0)), [wire.Ok()])
             self.assertNotIn(doc_grant, fixture.server.slots)
 
