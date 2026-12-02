@@ -8,11 +8,12 @@ import subprocess
 import sys
 from typing import cast
 import unittest
+from unittest.mock import patch
 
 from scripts.build_queue import admission_records, waiting_stop
 from scripts.build_queue.kill_action import NoStopRoute
 from scripts.build_queue.queue_fixture import head_reading
-from scripts.lib import process_start
+from scripts.lib import conf, limit_stops, process_start
 
 TERM_IGNORED = "import signal, sys, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); print('ready', flush=True); time.sleep(60)"
 WAITS = "import sys, time; print('ready', flush=True); time.sleep(60)"
@@ -59,9 +60,14 @@ class WaitingStopTests(unittest.TestCase):
         assert isinstance(route, waiting_stop.WaitingCaller)
         sent = waiting_stop.send_waiting_stop(route)
         assert isinstance(sent, waiting_stop.Sent)
-        self.assertEqual(waiting_stop.waiting_stop_state(route, sent, now=sent.at), waiting_stop.Stopping())
-        self.assertIsInstance(waiting_stop.waiting_stop_state(route, sent, now=sent.at + 300),
-                              waiting_stop.CallerSurvived)
+        with patch.object(limit_stops, "record") as limit_stop:
+            self.assertEqual(waiting_stop.waiting_stop_state(route, sent, now=sent.at), waiting_stop.Stopping())
+            limit_stop.assert_not_called()
+            self.assertIsInstance(waiting_stop.waiting_stop_state(route, sent, now=sent.at + 300),
+                                  waiting_stop.CallerSurvived)
+        limit_stop.assert_called_once_with(
+            limit_stops.ConfigLimit("shutdown", "stop_grace_seconds"), conf.read("shutdown").whole("stop_grace_seconds"),
+            f"waiting {route.kind} caller (pid {route.pid}) still ran after SIGTERM")
         self.assertIsNone(caller.poll())
 
     def test_a_reused_pid_gets_no_term(self) -> None:
