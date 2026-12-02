@@ -1080,8 +1080,22 @@ class ListItem:
 
     @property
     def state_entered(self) -> Timestamp:
-        state = ItemState.NEW
         entered = self.opened
+        for _, moment in self._state_transitions():
+            entered = moment
+        return entered
+
+    @property
+    def last_delivery_time(self) -> Timestamp:
+        """Read the last transition into Delivered."""
+        delivered: Timestamp = NoTimestamp.UNSET
+        for state, entered in self._state_transitions():
+            if state is ItemState.DELIVERED:
+                delivered = entered
+        return delivered
+
+    def _state_transitions(self) -> Iterator[tuple[ItemState | LegacyWaitState, datetime]]:
+        state: ItemState | LegacyWaitState = ItemState.NEW
         for entry in self.log:
             event = entry.what
             next_state = state
@@ -1090,8 +1104,8 @@ class ListItem:
             elif isinstance(event, Reopened) or event == "Reopened":
                 next_state = ItemState.NEW
             if next_state != state:
-                state, entered = next_state, entry.time
-        return entered
+                state = next_state
+                yield state, entry.time
 
     @property
     def repair_revision(self) -> RepairRevision | NoRepairRevision:
