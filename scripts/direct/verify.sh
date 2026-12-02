@@ -1919,15 +1919,20 @@ take_build_args() {
 
 # One `binary: <path>` line per binary the build made, for the caller to launch.
 print_built_binaries() {
-    local binary path
+    local binary path target=$BUILD_TARGET_DIR copy=0
     # The Hana GPU box ends with its step, so no binary path stays to print.
     if [[ "${STEP_ASSIGNED_TARGET:-}" == hana-gpu ]]; then return 0; fi
+    # A step in a numbered copy builds in the copy's own target folder.
+    if [[ -s "$STEP_COPY_TARGET_FILE" ]]; then target="$(< "$STEP_COPY_TARGET_FILE")" copy=1; fi
     for binary in "${BUILD_BINARIES[@]}"; do
-        path="${BUILD_TARGET_DIR}/${BUILD_PROFILE_DIR}/${binary}"
+        path="${target}/${BUILD_PROFILE_DIR}/${binary}"
         if [[ "$STEP_RAN_ON_MAC" == 1 ]]; then
             printf 'binary: %s:%s/%s/%s\n' "$BUILDLOG_TARGET" "$REMOTE_BUILD_TARGET_DIR" "$BUILD_PROFILE_DIR" "$binary"
         elif [[ -x "$path" ]]; then
             echo "binary: $path"
+            if [[ "$copy" == 1 ]]; then
+                echo "verify.sh: ${path} is in a numbered copy; the next build in that copy can replace it." >&2
+            fi
         else
             echo "verify.sh: cargo build passed but made no ${path}" >&2
             exit 1
@@ -4235,6 +4240,8 @@ if [[ "$CMD" == test && -z "${GATE_METADATA}" ]]; then
 fi
 
 HOLD_WAIT_DIR="$(verify_helper "$BUILD_FOLDERS_SCRIPT" tool --tool verify --owner-pid "$$")"
+# A compiling step in a numbered copy names the copy's Cargo target folder here.
+STEP_COPY_TARGET_FILE="$HOLD_WAIT_DIR/step-copy-target"
 if [[ "$CMD" == lint ]]; then
     # The call owns these files. Cleanup removes them with the wait directory.
     export VERIFY_LINT_VERSIONS_FILE="$HOLD_WAIT_DIR/lint-versions"
@@ -4760,8 +4767,14 @@ stop_token_renewer() {
 
 buildlog_exec() {
     if [[ -n "${VERIFY_COPY_SOURCE:-}" ]] && buildlog_step_compiles "$@"; then
+        local copy_words=()
+        # A build reads its binary from the copy's target folder (print_built_binaries).
+        if [[ "$CMD" == build ]]; then
+            rm -f -- "$STEP_COPY_TARGET_FILE"
+            copy_words=(--target-file "$STEP_COPY_TARGET_FILE")
+        fi
         set -- "$PY" "$STEP_COPIES_SCRIPT" hold --repo "$VERIFY_COPY_SOURCE" --tree "$VERIFY_COPY_TREE" \
-            --step "$CMD" -- "$@"
+            --step "$CMD" ${copy_words[@]+"${copy_words[@]}"} -- "$@"
     fi
     if [[ "${TOKEN_HELD}" -eq 1 ]]; then
         local TOKEN_RENEWER_PID="" step_status=0
