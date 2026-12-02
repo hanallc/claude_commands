@@ -1281,7 +1281,8 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
             kind, environment, arguments = (producer_resume(row, original, configuration=configuration)
                 if original is not None else producer_launch(row, configuration=configuration))
         elif isinstance(pending, code_mode.PendingDirectorOpening) and original is None:
-            kind, environment = "claude", code_mode.launch_environment(row.code_mode, {})
+            kind = "claude"
+            environment = code_mode.launch_environment(row.code_mode, {})
             arguments = code_mode.launch_form(row.code_mode, row.name, remote_control=False)
         else:
             kind, environment, arguments = (_saved_launch(original, str(row.current_session), row.name, record=record,
