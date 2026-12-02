@@ -2547,8 +2547,9 @@ function installCardTransport(view){
         self.assertFalse([entry['key'] for entry in snapshot.entries if entry['key'].startswith('efficiency/')])
         with self.assertRaisesRegex(LookupError, 'no longer open'):
             _ = snapshot.body(open_key, view=review_page.ReviewBodyView.STUDIO_INLINE, studio_item=f'{keeper.id}/L1')
-        with patch.object(list_page, "item_rows", new=partial(list_page.item_rows, embedded_detail=True)):
-            detail = list_page.render(self.root, include_counts=False).decode()
+        detail = list_page.render_item_detail(
+            self.root, list_page.ListRecord(keeper.id, opened), status=change_page.DeliveryStatus(self.root),
+            review_records=list_page.LinkedReviewRead.FROM_DISK).decode()
         self.assertIn('value="top">Make top priority</button>', detail)
         self.assertNotIn('value="approve"', detail)
         self.assertNotIn('value="decline"', detail)
@@ -2603,8 +2604,9 @@ function installCardTransport(view){
         self.assertFalse([entry['key'] for entry in snapshot.entries if entry['key'].startswith('proposal/')])
         with self.assertRaisesRegex(LookupError, 'no longer open'):
             _ = snapshot.body(open_key, view=review_page.ReviewBodyView.STUDIO_INLINE, studio_item=f'{keeper.id}/L1')
-        with patch.object(list_page, "item_rows", new=partial(list_page.item_rows, embedded_detail=True)):
-            detail = list_page.render(self.root, include_counts=False).decode()
+        detail = list_page.render_item_detail(
+            self.root, list_page.ListRecord(keeper.id, opened), status=change_page.DeliveryStatus(self.root),
+            review_records=list_page.LinkedReviewRead.FROM_DISK).decode()
         self.assertIn('Run fewer checks.', detail)
         self.assertIn('value="top">Make top priority</button>', detail)
         self.assertNotIn('value="approve"', detail)
