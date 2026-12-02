@@ -1111,6 +1111,84 @@ if arguments[:2] == ["+nightly", "fmt"] and "--version" not in arguments:
         self.assertTrue(style_sync.remove_lint_dir(self.repo, directory))
         self.assertFalse(directory.exists())
 
+    def test_lint_checkout_lock_covers_registration_and_intent_deletion(self) -> None:
+        remove = style_sync._remove_lint_registration  # pyright: ignore[reportPrivateUsage]
+        unlink = os.unlink
+        for recovering in (False, True):
+            with self.subTest(recovering=recovering):
+                directory = self.stale_dir(f"finish-lock-{recovering}", 0, registered=True)
+                checkout = directory / "checkout"
+                entry = git_files.at(checkout).git_dir
+                lock = directory / "checkout.lock"
+                parent_busy = directory / scratch.BUSY
+                parent_busy.touch()
+                mark = scratch.removal_mark(checkout)
+                if recovering:
+                    with (mock.patch.object(style_sync, "_finish_lint_checkout", side_effect=OSError("stop after deletion")),
+                          redirect_stdout(io.StringIO())):
+                        self.assertFalse(style_sync.remove_lint_dir(self.repo, directory))
+                    self.assertFalse(checkout.exists())
+                    self.assertFalse(any(directory.glob(".removing-*")))
+                    self.assertTrue(mark.is_file())
+                    with lock.open("a") as contender:
+                        fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        self.assertFalse(style_sync.remove_lint_dir(self.repo, directory))
+                    self.assertTrue(mark.is_file())
+                    self.assertTrue(entry.is_dir())
+
+                checked: list[tuple[int, int]] = []
+
+                def check_lock() -> None:
+                    with parent_busy.open("rb") as contender:
+                        with self.assertRaises(BlockingIOError, msg="the parent busy mark is free during cleanup"):
+                            fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    self.assertTrue(lock.is_file(), "checkout.lock is absent during cleanup")
+                    with lock.open("r+") as contender:
+                        with self.assertRaises(BlockingIOError, msg="checkout.lock is free during cleanup"):
+                            fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        info = os.fstat(contender.fileno())
+                    checked.append((info.st_dev, info.st_ino))
+
+                def remove_with_lock(path: Path, worktrees: build_folders.AuthorizedRemovalParent,
+                                     registration: style_sync.LintRegistration, *, saved_identity: object) -> None:
+                    check_lock()
+                    remove(path, worktrees, registration, saved_identity=saved_identity)
+                    check_lock()
+
+                def unlink_with_lock(path: str | bytes | os.PathLike[str] | os.PathLike[bytes], *,
+                                     dir_fd: int | None = None) -> None:
+                    if path == mark.name:
+                        check_lock()
+                    unlink(path, dir_fd=dir_fd)
+
+                with (mock.patch.object(style_sync, "_remove_lint_registration", remove_with_lock),
+                      mock.patch.object(os, "unlink", unlink_with_lock), redirect_stdout(io.StringIO()) as report):
+                    removed = style_sync.remove_lint_dir(self.repo, directory)
+                self.assertTrue(removed, report.getvalue())
+                self.assertEqual(len(checked), 3)
+                self.assertEqual(len(set(checked)), 1)
+                self.assertFalse(directory.exists())
+
+    def test_lint_removal_keeps_the_intent_if_the_registration_moves(self) -> None:
+        directory = self.stale_dir("moved-registration", 0, registered=True)
+        checkout = directory / "checkout"
+        registration = git_files.at(checkout).git_dir
+        moved = registration.with_name("moved-registration")
+        pointer = (registration / "gitdir").read_bytes()
+        delete = build_folders.CheckedRemovalTree.remove
+
+        def move_after_checkout_deletion(tree: build_folders.CheckedRemovalTree, *, repair_access: bool = False) -> None:
+            delete(tree, repair_access=repair_access)
+            if tree.source == checkout:
+                _ = registration.rename(moved)
+
+        with (mock.patch.object(build_folders.CheckedRemovalTree, "remove", move_after_checkout_deletion),
+              redirect_stdout(io.StringIO())):
+            self.assertFalse(style_sync.remove_lint_dir(self.repo, directory), "cleanup accepted the moved registration")
+        self.assertFalse(checkout.exists())
+        self.assertEqual((moved / "gitdir").read_bytes(), pointer)
+        self.assertTrue(scratch.removal_mark(checkout).is_file())
+
     def test_git_cleanup_failure_preserves_the_checkout_and_owner_for_retry(self) -> None:
         directory = self.stale_dir("git-cleanup", ended_pid(), registered=True)
         snapshot = directory / "checkout"

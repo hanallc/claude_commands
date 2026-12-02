@@ -1158,6 +1158,47 @@ class RemoteMirrorLeaseTests(unittest.TestCase):
         self.assertEqual(list(parent.iterdir()), [tree])
         self.assertTrue((moved / tree.name).is_dir())
 
+    def test_mirror_removal_checks_the_held_root_when_the_mirror_record_is_missing(self) -> None:
+        for claim_source, relative in (("ancestor record", Path("ancestor/folder")),
+                                       ("directory layout", Path("protected")),
+                                       ("symbolic link", Path("folder"))):
+            with self.subTest(claim_source=claim_source):
+                root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+                config = private_copy_config(root)
+                _ = write_config_fixture(root / "config/mac_test.conf", "mirror_root=~/mirrors")
+                parent = root / "mirrors"
+                tree = parent / relative
+                tree.mkdir(parents=True)
+                if claim_source == "ancestor record":
+                    copies.mark_mirror(tree.parent, "alpha", "protected", "claim-owner")
+                if claim_source == "symbolic link":
+                    (parent / "protected").symlink_to(tree, target_is_directory=True)
+                authority = floor_claims.removal_authority_path(tree)
+                _ = authority.write_text(json.dumps({"owner": "alpha", "repo": "other", "session": "owner"}))
+                replacement = root / "replacement"
+                other = replacement / relative
+                other.mkdir(parents=True)
+                copies.mark_mirror(other, "alpha", "other", "owner")
+                moved = root / "moved"
+
+                def swap(_timeout: float) -> floor_claims.ClaimSnapshot:
+                    _ = parent.rename(moved)
+                    _ = replacement.rename(parent)
+                    return floor_claims.ClaimSnapshot(frozenset({"protected"}), repository_holders={
+                        "protected": floor_claims.RepositoryClaimHolder("claim-owner", "tests"),
+                    })
+
+                with (mock.patch.dict(os.environ, {**config.environment, "HOME": str(root), "TMPDIR": str(root)}),
+                      mock.patch.object(floor_claims, "read_claims", side_effect=swap),
+                      mock.patch.object(copies, "record_mirror_removal")):
+                    refusal = "busy" if claim_source == "symbolic link" else r"session claim-owner \(tests\)"
+                    with self.assertRaisesRegex(copies.MirrorClaimRefused, refusal):
+                        _ = copies.remove_leased_mirror(tree, copies.CopyArguments(
+                            owner="alpha", repository="other", session="owner"))
+                self.assertTrue((moved / relative).is_dir())
+                self.assertTrue((moved / authority.relative_to(parent)).is_file())
+                self.assertTrue((tree / floor_claims.MIRROR_RECORD).is_file())
+
     @unittest.skipUnless(sys.platform == "linux", "The Linux lock table identifies the holder.")
     def test_busy_error_names_the_holder_before_the_mirror_record_changes(self) -> None:
         registry = Path(self.enterContext(tempfile.TemporaryDirectory()))

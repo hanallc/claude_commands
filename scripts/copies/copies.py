@@ -3530,6 +3530,15 @@ def remove_leased_mirror(tree: Path, args: CopyArguments) -> int:
                     try:
                         raw = _read_checked_mirror_record(child, record.name)
                     except FileNotFoundError:
+                        child.check_linked_parent(parent)
+                        holder = claims.matching_repository_claim(child.directory, parent.directory)
+                        match holder:
+                            case floor_claims.RepositoryClaimHolder(session=session, what=what):
+                                raise MirrorClaimRefused(tree, session, what=what, repository_claim=True) from None
+                            case floor_claims.UnknownClaimHolder():
+                                raise MirrorClaimRefused(tree) from None
+                            case floor_claims.NoMatchingClaim():
+                                pass
                         raw = _read_checked_mirror_record(parent, authority.name)
                     current = git_files.directory_path(child.directory)
             _require_unclaimed_mirror(tree, parent.canonical(tree), current, raw, claims,

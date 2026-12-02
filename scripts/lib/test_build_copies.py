@@ -1,9 +1,9 @@
 """Numbered copies retain work, reuse files, and enforce their locks."""
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Generator, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import AbstractContextManager, ExitStack, redirect_stderr, redirect_stdout
+from contextlib import AbstractContextManager, ExitStack, contextmanager, redirect_stderr, redirect_stdout
 import fcntl
 from inspect import signature
 import io
@@ -381,6 +381,66 @@ class BuildCopiesTests(unittest.TestCase):
         self.assertFalse(parent.exists())
         self.assertFalse(parent.parent.exists())
         self.assertTrue(parent.parent.parent.is_dir())
+
+    def test_saved_copy_recovery_checks_the_owner_and_original_name_before_deleting_the_stage(self) -> None:
+        removal_lease = build_folders.folder_removal_lease
+        for registration_removed in (False, True):
+            for change in ("owner", "occupied"):
+                with self.subTest(registration_removed=registration_removed, change=change), ExitStack() as cleanup:
+                    with build_copies.take_copy(self.source, self.base, showrunner="builds",
+                                                unit=f"recovery-{registration_removed}-{change}",
+                                                work="recovery", purpose="test") as copy:
+                        path = copy.path
+                    record = build_folders.numbered_copy_record(path)
+                    assert isinstance(record, build_folders.NumberedCopySource)
+                    _ = cleanup.callback(shutil.rmtree, path.parent)
+                    _ = cleanup.callback(shutil.rmtree, record.git_directory, ignore_errors=True)
+                    info = path.stat()
+                    stage = build_folders.StagedRemoval(".removing-1-0123456789abcdef", info.st_dev, info.st_ino)
+                    staged = path.with_name(stage.name)
+                    with build_folders.authorized_removal_parent(path) as parent, removal_lease(path, parent=parent):
+                        build_folders.mark_numbered_copy_removal(record, parent=parent, stage=stage)
+                        _ = path.rename(staged)
+                        fields = build_folders.folder_lease_fields(path, parent=parent)
+                        fields["owner"] = "original"
+                        build_folders.write_checked_removal_text(parent, build_folders.lease_path(path).name,
+                                                                json.dumps(fields))
+                        if registration_removed:
+                            shutil.rmtree(record.git_directory)
+                            build_folders.save_numbered_registration_removal(
+                                record, parent, build_folders.NumberedRegistrationRemoval.REMOVED)
+                        with removal_lease(staged, parent=parent, create=True):
+                            build_folders.write_checked_removal_text(parent, build_folders.lease_path(staged).name,
+                                                                    json.dumps({"device": info.st_dev, "inode": info.st_ino}))
+
+                    @contextmanager
+                    def change_after_lock(target: Path, *, wait: bool, create: bool, transient_lock: bool,
+                                          parent: build_folders.AuthorizedRemovalParent
+                                          ) -> Generator[build_folders.FolderRemovalLease]:
+                        with removal_lease(target, wait=wait, create=create, transient_lock=transient_lock,
+                                           parent=parent) as lease:
+                            if change == "owner":
+                                fields = build_folders.folder_lease_fields(target, parent=parent)
+                                fields["owner"] = "replacement"
+                                build_folders.write_checked_removal_text(parent, build_folders.lease_path(target).name,
+                                                                        json.dumps(fields))
+                            else:
+                                target.mkdir()
+                            yield lease
+
+                    def require_owner(fields: dict[str, object]) -> None:
+                        if fields["owner"] != "original":
+                            raise build_copies.BuildFolderInUse("owner changed")
+
+                    with (mock.patch.object(build_folders, "folder_removal_lease", change_after_lock),
+                          self.assertRaises(build_copies.BuildFolderInUse) as refusal):
+                        _ = build_copies.remove_numbered_copy(path, require_owner=require_owner)
+                    self.assertTrue(staged.is_dir(), "recovery deleted the stage before refusing")
+                    self.assertIn("owner changed" if change == "owner" else "original copy path",
+                                  str(refusal.exception))
+                    self.assertEqual(record.git_directory.is_dir(), not registration_removed)
+                    self.assertIsInstance(build_folders.numbered_copy_record(path),
+                                          build_folders.NumberedCopyRemovalPending)
 
     def test_registration_cleanup_holds_the_claim_and_keeps_a_replacement_git_directory(self) -> None:
         with self.take_queue_copy() as copy:

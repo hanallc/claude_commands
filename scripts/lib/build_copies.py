@@ -711,19 +711,13 @@ def _release_copy(path: Path, *, present: bool) -> CopyRelease:
 
 
 def _finish_saved_removal(path: Path, *, parent: build_folders.AuthorizedRemovalParent,
-                          before_release: Callable[[Path], None] | None = None) -> CopyRelease:
+                          verify_owner: Callable[[], None] | None = None) -> CopyRelease:
     """Finish a removal that stopped after the checkout left its original path."""
     record = build_folders.numbered_copy_record(path, parent=parent)
     if not isinstance(record, build_folders.NumberedCopyRemovalPending):
         return KeptCopy(path, f"{path}: the copy records remain without a saved removal")
     try:
         with build_folders.build_folder_claim_lock(path, parent.build_root, exclusive=True):
-            def log(path: Path) -> None:
-                if before_release is None:
-                    _record_copy_removal(path)
-                else:
-                    before_release(path)
-
             completed = build_folders.NumberedRegistrationRemoval.REMOVED
             if record.registration is not completed or record.checkout_stage is not None:
                 with build_folders.folder_removal_lease(path, wait=False, create=True, transient_lock=True,
@@ -733,21 +727,27 @@ def _finish_saved_removal(path: Path, *, parent: build_folders.AuthorizedRemoval
                         return KeptCopy(path, "the copy lock is held")
                     if build_folders.numbered_copy_record(path, parent=parent) != record:
                         return KeptCopy(path, "the saved removal changed")
+                    if parent.contains(path.name):
+                        return KeptCopy(path, f"{path}: the original copy path is not free")
+                    if verify_owner is not None:
+                        verify_owner()
                     _recover_copy_stage(record, parent, frozenset())
                     if isinstance(record.registration, build_folders.SavedRegistrationRemoval):
-                        log(path)
+                        _record_copy_removal(path)
                         _recover_worktree_entry(record.copy, parent, record.registration)
                     elif record.registration is not completed:
                         with build_folders.hold_numbered_copy_git(record.copy) as held:
-                            log(path)
+                            _record_copy_removal(path)
                             _remove_worktree_entry(record.copy, parent, held.registration, frozenset())
 
             def verify(path: Path) -> None:
                 if build_folders.numbered_copy_record(path, parent=parent) != build_folders.NumberedCopyRemovalPending(
                         record.copy, completed, record.checkout_stage):
                     raise BuildFolderInUse(f"{path}: the saved removal changed")
+                if verify_owner is not None:
+                    verify_owner()
                 if record.registration is completed:
-                    log(path)
+                    _record_copy_removal(path)
 
             released = build_folders.release_removed_folder(path, parent=parent, before_release=verify)
             if released is not build_folders.FolderPairRelease.RELEASED:
@@ -934,7 +934,7 @@ def remove_numbered_copy(path: Path, *, unused_before: float | Literal["any age"
         if not parent.contains(path.name):
             verify_owner()
             if isinstance(build_folders.numbered_copy_record(path, parent=parent), build_folders.NumberedCopyRemovalPending):
-                result = _finish_saved_removal(path, parent=parent, before_release=log_pair)
+                result = _finish_saved_removal(path, parent=parent, verify_owner=verify_owner)
                 if isinstance(result, KeptCopy):
                     raise BuildFolderInUse(result.reason)
                 return _removed_with_pruning("saved removal of a removed copy", gate_parent)

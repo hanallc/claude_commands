@@ -445,26 +445,18 @@ def _remove_lint_registration(checkout: Path, worktrees: build_folders.Authorize
                               registration: LintRegistration, *, saved_identity: object) -> None:
     """Remove the checked Git registration without opening the checkout path."""
     name, info = registration.name, registration.identity
-    try:
-        entry = registration.entry
+    entry = registration.entry
 
-        def still_registered() -> bool:
-            try:
-                return _registration_names_checkout(entry, checkout)
-            except FileNotFoundError:
-                return saved_identity == [info.st_dev, info.st_ino]
-
-        with _hold_lint_busy_mark(entry):
-            if not build_folders.remove_build_folder(worktrees.path / name, parent=worktrees, expected=info,
-                                                     wait=False, transient_lock=True,
-                                                     prepare=still_registered):
-                raise Refusal(f"{checkout}: Git registration could not be removed")
-    except FileNotFoundError:
+    def still_registered() -> bool:
         try:
-            _ = worktrees.check_entry(name)
+            return _registration_names_checkout(entry, checkout)
         except FileNotFoundError:
-            return
-        raise
+            return saved_identity == [info.st_dev, info.st_ino]
+
+    with _hold_lint_busy_mark(entry):
+        if not build_folders.remove_build_folder(worktrees.path / name, parent=worktrees, expected=info,
+                                                 wait=False, transient_lock=True, prepare=still_registered):
+            raise Refusal(f"{checkout}: Git registration could not be removed")
 
 
 def _lint_checkout_info(parent: build_folders.AuthorizedRemovalParent) -> os.stat_result | None:
@@ -527,23 +519,24 @@ def _restored_lint_review(checkout: Path, tree: build_folders.AuthorizedRemovalP
 
 
 def _finish_lint_checkout(checkout: Path, parent: build_folders.AuthorizedRemovalParent,
-                          clear_registration: Callable[[], None]) -> None:
-    """Finish a saved checkout removal through its checked parent."""
+                          clear_registration: Callable[[], None], *, recover_stage: bool = True) -> None:
+    """Finish a checkout removal while the caller holds its lease."""
     mark = scratch.removal_mark(checkout).name
     cargo_mark = scratch.cargo_removal_mark(checkout).name
-    try:
-        raw = cast(object, json.loads(parent.read_file(mark)))
-    except FileNotFoundError:
-        pass
-    else:
-        if not isinstance(raw, dict):
-            raise ValueError(f"{checkout}: invalid removal intent")
-        fields = cast(dict[str, object], raw)
-        stage = build_folders.StagedRemoval.read(fields)
-        prepare = None if fields.get("remove_registration_first") is False else clear_registration
-        if stage is not None and not scratch.recover_removal_stage(checkout, stage, conf.read("scratch"), parent,
-                                                                   prepare_staged=prepare):
-            raise Refusal(f"{checkout}: could not recover the staged checkout")
+    if recover_stage:
+        try:
+            raw = cast(object, json.loads(parent.read_file(mark)))
+        except FileNotFoundError:
+            pass
+        else:
+            if not isinstance(raw, dict):
+                raise ValueError(f"{checkout}: invalid removal intent")
+            fields = cast(dict[str, object], raw)
+            stage = build_folders.StagedRemoval.read(fields)
+            prepare = None if fields.get("remove_registration_first") is False else clear_registration
+            if stage is not None and not scratch.recover_removal_stage(checkout, stage, conf.read("scratch"), parent,
+                                                                       prepare_staged=prepare):
+                raise Refusal(f"{checkout}: could not recover the staged checkout")
     clear_registration()
     for name in (cargo_mark, mark):
         with suppress(FileNotFoundError):
@@ -618,11 +611,15 @@ def remove_lint_dir(repo: Path, directory: Path, *, expected: os.stat_result | N
                         current is not None and before is not None and not os.path.samestat(before, current)):
                     return False
 
+                registration_removed = False
+
                 def clear_registration() -> None:
+                    nonlocal registration_removed
                     if parent.contains(checkout.name):
                         raise Refusal(f"{checkout}: the checkout path is occupied")
-                    if worktrees is not None and registration is not None and worktrees.contains(registration.name):
+                    if worktrees is not None and registration is not None and not registration_removed:
                         _remove_lint_registration(checkout, worktrees, registration, saved_identity=saved_identity)
+                        registration_removed = True
 
                 mark = scratch.removal_mark(checkout).name
                 previous = None
@@ -674,44 +671,53 @@ def remove_lint_dir(repo: Path, directory: Path, *, expected: os.stat_result | N
                         raise
                     staged.remove(repair_access=True)
 
-                with _hold_lint_busy_mark(parent):
-                    if current is not None and stat.S_ISDIR(current.st_mode):
-                        with parent.open_child(checkout.name, current) as tree, _hold_lint_busy_mark(tree):
-                            _review_lint_cargo(checkout, parent, cargo)
+                if current is not None and stat.S_ISDIR(current.st_mode):
+                    with (_hold_lint_busy_mark(parent), parent.open_child(checkout.name, current) as tree,
+                          _hold_lint_busy_mark(tree)):
+                        _review_lint_cargo(checkout, parent, cargo)
 
-                            def review_again() -> bool:
-                                if restoring:
-                                    confirmed = _restored_lint_review(checkout, tree, current, registration)
-                                else:
-                                    if registration is not None and checkout_review is not None:
-                                        _ = registration.review(tree)
-                                    with (nullcontext() if checkout_review is None
-                                          else scratch.review_checked_checkout(checkout_review)):
-                                        confirmed = _review_lint_checkout(tree)
-                                if confirmed != reviewed:
-                                    raise Refusal(f"{checkout}: the checkout changed after its first review")
+                        def review_again() -> bool:
+                            if restoring:
+                                confirmed = _restored_lint_review(checkout, tree, current, registration)
+                            else:
+                                if registration is not None and checkout_review is not None:
+                                    _ = registration.review(tree)
                                 with (nullcontext() if checkout_review is None
                                       else scratch.review_checked_checkout(checkout_review)):
-                                    state = scratch.borrow_lifetime(
-                                        checkout, scratch_settings=scratch_settings,
-                                        intent=scratch.RemovalIntentAccess.READ_ONLY,
-                                        object_roots=(checkout, *other_sources),
-                                        remember_missing_alternates=missing_alternates.update)
-                                if not isinstance(state, scratch.Ended):
-                                    raise Refusal(state.why if isinstance(state, scratch.Live) else state.reason)
-                                return True
+                                    confirmed = _review_lint_checkout(tree)
+                            if confirmed != reviewed:
+                                raise Refusal(f"{checkout}: the checkout changed after its first review")
+                            with (nullcontext() if checkout_review is None
+                                  else scratch.review_checked_checkout(checkout_review)):
+                                state = scratch.borrow_lifetime(
+                                    checkout, scratch_settings=scratch_settings,
+                                    intent=scratch.RemovalIntentAccess.READ_ONLY,
+                                    object_roots=(checkout, *other_sources),
+                                    remember_missing_alternates=missing_alternates.update)
+                            if not isinstance(state, scratch.Ended):
+                                raise Refusal(state.why if isinstance(state, scratch.Live) else state.reason)
+                            return True
 
-                            if not build_folders.remove_build_folder(checkout, parent=parent, expected=current,
-                                                                     wait=False, repair_access=True, delete=delete,
-                                                                     prepare=review_again, before_stage=record_stage):
-                                return False
-                    else:
-                        if current is not None:
-                            if not stat.S_ISLNK(current.st_mode):
+                        def finish_checkout(path: Path) -> None:
+                            _finish_lint_checkout(path, parent, clear_registration, recover_stage=False)
+
+                        if not build_folders.remove_build_folder(checkout, parent=parent, expected=current,
+                                                                 wait=False, repair_access=True, delete=delete,
+                                                                 prepare=review_again, before_stage=record_stage,
+                                                                 before_release=finish_checkout):
+                            return False
+                else:
+                    with scratch.removal_lock(checkout, parent=parent) as idle:
+                        if not idle:
+                            return False
+                        locked = _lint_checkout_info(parent)
+                        if locked is not None:
+                            if (current is None or not os.path.samestat(current, locked)
+                                    or not stat.S_ISLNK(locked.st_mode)):
                                 raise Refusal(f"{checkout}: the checkout name is occupied")
                             os.unlink(checkout.name, dir_fd=parent.directory)
                         _review_lint_cargo(checkout, parent)
-                    _finish_lint_checkout(checkout, parent, clear_registration)
+                        _finish_lint_checkout(checkout, parent, clear_registration)
                 return True
             except (Refusal, OSError, ValueError, scratch.ScratchError) as error:
                 return kept(error)
