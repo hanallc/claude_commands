@@ -3761,9 +3761,11 @@ class ProgramProfileTests(MemoryQueueFixture):
             admission_records.HistoryPeakSizing(4 * GIB, admission_records.FirstProgramPeak(4 * GIB),
                 NOW_EPOCH - admission_policy_fixture().timing.estimate_refresh_seconds))
         def estimate(program: str, host: str, now: datetime, root: Path, cap: int, *,
-                     share_percent: int | progress.ConfiguredPeakShare) -> admission_records.MeasuredProgramPeak:
+                     share_percent: int | progress.ConfiguredPeakShare,
+                     folder: Path | step_estimator.AllFolders) -> admission_records.MeasuredProgramPeak:
             self.assertEqual((program, cap, now, root), ("gate", 4 * GIB, NOW, self.root))
             self.assertIs(share_percent, progress.CONFIGURED_PEAK_SHARE)
+            self.assertIs(folder, step_estimator.ALL_FOLDERS)
             self.assertTrue(host)
             return admission_records.MeasuredProgramPeak(6 * GIB, 2)
         with patch.object(step_estimator, "program_peak_estimate", side_effect=estimate) as refreshed, \
