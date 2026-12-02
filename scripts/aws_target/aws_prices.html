@@ -545,8 +545,8 @@ function drawMachineSizes() {
   }
   const scroll = element("div", undefined, "scroll");
   scroll.append(grid);
-  const note = element("p", `All regions together. Time is the median box time of one run, boot included. `
-    + `Cost is one run at the cheapest region Spot price. Point at a cell for its ${table.days}-day sum. `
+  const note = element("p", `All regions together. Time is the median box time of one run, boot included; `
+    + `cost is one run at the cheapest region Spot price; point at a cell for its ${table.days}-day sum. `
     + `The ball is green at ${table.minimum} or more test all runs, red below.`, "note");
   section.replaceChildren(heading, scroll, note);
 }
