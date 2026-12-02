@@ -13,8 +13,7 @@ from scripts.aws_target.gate_pin import NO_PIN, GatePin
 from scripts.aws_target.hana_placement import (
     ExecutionTransport, HanaControlTransport, HanaHostGeneration,
     DisabledHanaRoute, EnabledHanaRoute, HanaRouteSettings, HanaCheck, HanaClippyJudgment,
-    HanaStepRefused, HanaStepPolicy, HanaUnprovisioned,
-    HanaLifecycleUnavailable, HanaClaimResult, HanaClaimPending, HanaClaimAdopted,
+    HanaStepRefused, HanaStepPolicy, HanaClaimResult, HanaClaimPending, HanaClaimAdopted,
     HanaClaimRefused, HanaClaimRetained, HanaClaimResourcesHeld, HanaClaimRelease, HanaClaimReleased,
     HanaClaimReleaseRefused, generation_text,
 )
@@ -182,7 +181,7 @@ def claim_assigned(assignment: placement.PlacementAssignment, holder: placement.
         if isinstance(result, box.ClaimRefused):
             return HanaClaimRefused(result.reason)
         snapshot = controller.inspect()
-        if isinstance(snapshot, (HanaUnprovisioned, HanaLifecycleUnavailable, box.HanaResourcesHeld)):
+        if isinstance(snapshot, (box.HanaUnprovisioned, box.HanaLifecycleUnavailable, box.HanaResourcesHeld)):
             return HanaClaimRetained(reference, 'The Hana lifecycle evidence is unavailable')
         generation = (HanaHostGeneration(snapshot.deployment.deployment, snapshot.boot.start_token, snapshot.boot.boot_id)
             if isinstance(snapshot.boot, box.VerifiedBoot) else HanaHostGeneration(snapshot.deployment.deployment, '', ''))
@@ -233,7 +232,7 @@ def read_assigned_adoption(assignment: placement.PlacementAssignment, holder: pl
         snapshot = controller.read_saved_lifecycle()
     except (OSError, ValueError, KeyError, TypeError) as error:
         return HanaClaimRefused(f'adoption evidence is unavailable: {error}')
-    if isinstance(snapshot, HanaUnprovisioned):
+    if isinstance(snapshot, box.HanaUnprovisioned):
         return HanaClaimRefused('adoption evidence is unavailable: the Hana lifecycle row is missing')
     if (record['claim_id'] != reference.claim_id or record['episode'] != reference.episode
             or record['attempt'] != reference.attempt or record.get('repo_name') != scope.name
@@ -339,9 +338,9 @@ def _release_claims(controller: box.HanaController, execution: str, matching: tu
     from scripts.aws_target import hana_box as box
 
     snapshot = controller.inspect_for_settlement()
-    if isinstance(snapshot, HanaUnprovisioned):
+    if isinstance(snapshot, box.HanaUnprovisioned):
         return HanaClaimReleaseRefused('No Hana deployment is available for release')
-    if isinstance(snapshot, HanaLifecycleUnavailable):
+    if isinstance(snapshot, box.HanaLifecycleUnavailable):
         return HanaClaimReleaseRefused(f'The Hana lifecycle evidence is unavailable ({snapshot.reason})')
     current = any(claim.execution == execution for claim in snapshot.claims)
     pending = isinstance(snapshot.operation, box.PendingOperation) and snapshot.operation.execution == execution
@@ -422,9 +421,9 @@ def read_evidence(key: placement.HostEvidenceKey, request: HanaEvidenceRequest, 
                 return placement.FreshHostEvidence(key, now, '',
                     placement.TemporaryExclusion('blocked' if blocked else 'busy'))
             resources_held = True
-        if isinstance(snapshot, HanaUnprovisioned):
+        if isinstance(snapshot, box.HanaUnprovisioned):
             return placement.FreshHostEvidence(key, now, '', placement.TemporaryExclusion('unprovisioned'))
-        if isinstance(snapshot, HanaLifecycleUnavailable):
+        if isinstance(snapshot, box.HanaLifecycleUnavailable):
             return placement.HostEvidenceUnavailable(key, snapshot.observed_at, snapshot.reason)
         held: list[claim_state.HeldClaim] = []
         for claim in claim_state.read_claims(paths):
