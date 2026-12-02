@@ -7341,10 +7341,9 @@ done
         saved = self.assignments.get(self.current_assignments.get(request.episode, ""))
         if saved is not None:
             report = saved.terminal_report
-            if (saved.assignment.destination.provider == "scaler"
+            if (saved.aws_refusal != "none"
                     and isinstance(report, placement.TerminalAttemptReport)
-                    and isinstance(report.outcome, placement.AttemptCancelled)
-                    and saved.retry == placement.DoNotRetry(report.outcome.reason)):
+                    and isinstance(report.outcome, placement.AttemptCancelled)):
                 return self._placement_status(saved.assignment, report.outcome.reason, check_lifetime=False)
             state = self._assignment_state(saved, keys)
             if isinstance(state, placement.ClosedAssignment) and saved.assignment.destination.provider == "local":
@@ -8164,20 +8163,20 @@ done
             if (record.binding, record.holder, record.state) != (binding, holder, settlement):
                 return False
         refusal = gate_dispatch.NoWorkerRunWordRefusal()
-        if (isinstance(report, placement.TerminalAttemptReport)
-                and isinstance(report.outcome, placement.AttemptCancelled)
-                and saved.retry == placement.DoNotRetry(report.outcome.reason)):
+        if (saved.aws_refusal != "none" and isinstance(report, placement.TerminalAttemptReport)
+                and isinstance(report.outcome, placement.AttemptCancelled)):
             refusal = report.outcome
         elif record.folders and (isinstance(report, placement.NoTerminalReport)
                                  or not isinstance(report.outcome, placement.AttemptCompleted)):
             refusal = gate_dispatch.worker_run_word_refusal(record.folders[-1])
         key = execution_identity.attempt_key(assignment.episode, assignment.attempt)
-        if isinstance(refusal, placement.AttemptCancelled):
+        if isinstance(refusal, placement.AttemptCancelled) and saved.aws_refusal == "none":
             # The final refusal takes precedence over a caller's retryable decline.
             report = (replace(report, outcome=refusal) if isinstance(report, placement.TerminalAttemptReport)
                       else placement.TerminalAttemptReport(refusal,
                           placement.DispatchPathPending("launch settlement is pending"), self.clock.now()))
-            saved = replace(saved, terminal_report=report, retry=placement.DoNotRetry(refusal.reason))
+            saved = replace(saved, terminal_report=report, retry=placement.DoNotRetry(refusal.reason),
+                            aws_refusal="worker")
             self.assignments[key] = saved
         if isinstance(settlement, placement.DispatchPathPending):
             settled_holder = holder
@@ -8237,8 +8236,8 @@ done
             return wire.Refused("the attempt is not current")
         outcome = SCALER_SETTLEMENT_REQUESTED if scaler else GUEST_SETTLEMENT_REQUESTED
         saved = self._record_settlement_request(key, saved, outcome, guest_requested_by_coordinator=not scaler)
-        if scaler:
-            _ = self._settle_aws_dispatch(saved)
+        if scaler and not self._settle_aws_dispatch(saved):
+            self.persist()
         self._schedule_pass()
         return wire.Ok()
 
@@ -8493,8 +8492,8 @@ done
                 if isinstance(connection, Connection):
                     self._record_caller_version(request, connection, persist_change=False)
                 saved = self.assignments.get(self.current_assignments.get(request.episode, ""))
-                if saved is not None and (isinstance(saved.permission, placement.PermissionAvailable)
-                        or saved.assignment.destination.provider == "local"):
+                if saved is not None and (saved.assignment.destination.provider == "local"
+                        or isinstance(saved.permission, placement.PermissionAvailable) and saved.aws_refusal == "none"):
                     if saved.assignment.destination.provider == "local" and request.episode in self.reservations:
                         try:
                             self._end(request.episode, LocalGrantReturned())
@@ -8719,14 +8718,17 @@ done
                                    and previous.outcome == GUEST_SETTLEMENT_REQUESTED else self.clock.now())
                     terminal = placement.TerminalAttemptReport(outcome, path, received_at)
                     retry = saved.retry
+                    aws_refusal = saved.aws_refusal
                     if isinstance(outcome, execution_identity.HanaCommandAdmissionRefused):
                         retry = placement.DoNotRetry(outcome.reason)
                     elif (assignment.destination.provider == "scaler" and isinstance(outcome, placement.AttemptCancelled)
-                          and isinstance(path, placement.DispatchPathPending)):
+                          and request.aws_run_word_refused):
                         retry = placement.DoNotRetry(outcome.reason)
+                        aws_refusal = "caller"
                     elif isinstance(outcome, placement.PrelaunchRefused) and not isinstance(retry, placement.RetryAt):
                         retry = placement.retry_decision(assignment.destination, outcome.reason, terminal.received_at)
-                    self.assignments[key] = replace(saved, terminal_report=terminal, provider=request.claim, retry=retry)
+                    self.assignments[key] = replace(saved, terminal_report=terminal, provider=request.claim,
+                                                    retry=retry, aws_refusal=aws_refusal)
                 elif previous.outcome == outcome:
                     terminal = (replace(previous, path=path)
                         if isinstance(path, placement.DispatchPathSettled) else previous)

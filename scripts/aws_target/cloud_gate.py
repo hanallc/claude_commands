@@ -3006,7 +3006,8 @@ def report_assigned_gate(assignment: placement.PlacementAssignment, dispatch: As
         disposition = placement.AttemptCancelled(outcome.reason)
     try:
         _ = admission_client.report_execution(wire.ExecutionReport(
-            admission_client.request_id(), assignment, claim, evidence, disposition, path))
+            admission_client.request_id(), assignment, claim, evidence, disposition, path,
+            aws_run_word_refused=isinstance(outcome, CloudRunWordRefused)))
     except (OSError, wire.AdmissionUnavailable) as error:
         print(f'Cannot report the AWS gate result to the queue. {error}', file=sys.stderr, flush=True)
     return settled

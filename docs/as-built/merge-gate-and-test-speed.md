@@ -569,7 +569,7 @@ A candidate without the value gets a final refusal from `cloud_gate.old_candidat
 The queue treats both AWS refusals as final and gives the caller no replacement assignment.
 The caller receives the refusal while the queue retains the AWS claim for any pending cleanup.
 The worker prints the refusal to the caller's log before the controller stops.
-An unreadable or corrupt worker result ends the run with the read or parse error. The queue gives no replacement.
+If the queue cannot read a worker result or parse it as JSON, it ends the run with the error.
 
 The queue model reads `config/build_steps.conf` once through `read_step_names()`.
 Its `StepNames` value supplies names without file reads during rendering.
