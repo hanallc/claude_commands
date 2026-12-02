@@ -132,7 +132,7 @@ def write_aws_cost_fixture(root: Path, *, unknown_unit: str = "", instant: int =
     # One read settles the fixture bill, so the feed shows it as the bill.
     numeric_settings(settings, {"cost_explorer_unchanged_reads": "1"})
     _ = (root / "build_steps.conf").write_text(
-        "[names]\nnames.test-affected=test affected\nnames.integrate=integrate\nnames.merge-gate=gate\n")
+        "[names]\nnames.test-affected=test affected\nnames.integrate=integrate\nnames.gate=gate\n")
     book = ledger.CostLedger(root / "target-state" / "aws")
     midnight, _ = ledger.period_bounds(datetime.fromtimestamp(instant, UTC).date(), ZoneInfo("UTC"))
     start = midnight - 86400
@@ -151,9 +151,9 @@ def write_aws_cost_fixture(root: Path, *, unknown_unit: str = "", instant: int =
          ledger.UsageTypeCost("USE1-EBS:SnapshotUsage", Decimal(4))), provisional=False)
     _ = (charges / (bill.day + ".json")).write_text(json.dumps(ledger.charge_record(bill)))
     rows: list[dict[str, object]] = []
-    for index, (unit, mode, job, seconds) in enumerate((("", "merge-gate", first_job, 120),
-            (unknown_unit, "merge-gate", GATE_JOB_NOT_RECORDED, 60),
-            ("report", "targeted-test", StepJob("test-affected", unit="other"), 60))):
+    for index, (unit, mode, job, seconds) in enumerate((("", "gate", first_job, 120),
+            (unknown_unit, "gate", GATE_JOB_NOT_RECORDED, 60),
+            ("report", "test-affected", StepJob("test-affected", unit="other"), 60))):
         launch: dict[str, object] = {**PRIVATE_AWS_FIELDS, "attempt": f"fixture-{index}", "instance_type": "m7a.8xlarge",
             "region": "us-east-1", "time": start + 60, "mode": mode, "result": "launched"}
         if not index:
@@ -2791,9 +2791,6 @@ process.stdout.write(JSON.stringify({
                 notes = memory_feed.job_notes(memory_feed.NotGateStep(), names, step=step, ci=ci, kind=kind)
                 self.assertEqual(notes.get("about"), expected)
 
-    def test_full_targeted_test_keeps_changes_without_a_unit(self) -> None:
-        self.assert_full_affected_test_keeps_changes("targeted-test")
-
     def test_full_affected_test_keeps_changes_without_a_unit(self) -> None:
         self.assert_full_affected_test_keeps_changes("test-affected")
 
@@ -4175,7 +4172,7 @@ const refresh = createPageRefresh(tick);
             for legacy in (False, True):
                 for continuation in (False, True):
                     with self.subTest(caller=caller, member=member, legacy=legacy, continuation=continuation):
-                        facts = admission_records.EndedStepFacts("merge-gate", admission_records.PackageNotRecorded(),
+                        facts = admission_records.EndedStepFacts("gate", admission_records.PackageNotRecorded(),
                                                                  absent, absent, member)
                         held = admission_records.BetweenStepsSlot(run, "finished", admission_records.GIB,
                                                                   inputs.now + 10, facts)
@@ -4189,7 +4186,7 @@ const refresh = createPageRefresh(tick);
                             encoded = cast(dict[str, object], encoded["slot"])
                         identity = cast(dict[str, object], encoded["identity"])
                         if legacy:
-                            identity.update(kind="EndedStepIdentity", source="step", name="merge-gate")
+                            identity.update(kind="EndedStepIdentity", source="step", name="gate")
                         _ = identity.pop("caller_name", None)
                         if caller is not None:
                             identity["caller_name"] = caller
@@ -4258,7 +4255,7 @@ const refresh = createPageRefresh(tick);
         run = LiveBuildRun(101, "retained-run", inputs.now - 60)
         director = staff.StaffRow(staff.StaffId("panes"), "unit", "panes", staff.StaffRoot(),
                                  current_session=staff.StaffId("director-session"))
-        facts = admission_records.EndedStepFacts("merge-gate", admission_records.PackageNotRecorded(),
+        facts = admission_records.EndedStepFacts("gate", admission_records.PackageNotRecorded(),
             admission_records.EndedStepFactNotRecorded(), "/fixture", director.id)
         slot = admission_records.BetweenStepsSlot(run, "previous", admission_records.GIB, inputs.now + 10, facts)
         reading = gate.queue_read_from(replace(inputs, slots=(slot,)), admission_policy_fixture())
@@ -5621,7 +5618,7 @@ const refresh = createPageRefresh(tick);
         approved = {"integrate", "test all", "test named", "test affected", "test nightly", "fast track",
                     "promote", "CI", "toolchain trial"}
         modes = {mode.value for mode in SuiteMode}
-        self.assertEqual(modes | {"merge-gate", "targeted-test"}, memory_feed.GATE_STEPS)
+        self.assertEqual(modes, memory_feed.GATE_STEPS)
         for mode in sorted(modes):
             cases = (("--affected",), ("--affected", "--full"), ("--affected", "--module", "test_sample")) if mode == SuiteMode.TARGETED.value else (
                 ("--unit", "devtools", "--merge-branch", "sdlc"),
@@ -5649,10 +5646,10 @@ const refresh = createPageRefresh(tick);
                         self.assertEqual(row.get("about", ""), about)
                         self.assertEqual(row.get("changes", ""), names.changes(job) if isinstance(job, StepJob) else "")
 
-        copied = ("python3", "/repo/scripts/copies/copies.py", "run", "--repo=/repo", "--",
-                  "python3", "/repo/scripts/production/gate.py", "--tests-only", "--full")
-        for step in ("gate", "merge-gate"):
+        for step, flag in (("gate", "--tests-only"), ("test-affected", "--affected")):
             with self.subTest(step=step):
+                copied = ("python3", "/repo/scripts/copies/copies.py", "run", "--repo=/repo", "--",
+                          "python3", "/repo/scripts/production/gate.py", flag, "--full")
                 page = self.gate_job_page(step, copied)
                 local, = [row for row in page["walk"] if row.get("queued")]
                 waiting, = [row for row in page["waiters"] if not row.get("kind")]
@@ -7219,7 +7216,7 @@ const refresh = createPageRefresh(tick);
         ]})
 
     def test_aws_cost_feed_leaves_unrecorded_and_unknown_jobs_blank(self) -> None:
-        for job in (GATE_JOB_NOT_RECORDED, None, StepJob("unknown"), StepJob("merge-gate")):
+        for job in (GATE_JOB_NOT_RECORDED, None, StepJob("unknown"), StepJob("unrecorded")):
             with self.subTest(job=job), tempfile.TemporaryDirectory(dir=self.root) as folder:
                 root = Path(folder)
                 _ = write_aws_cost_fixture(root, first_job=job)
