@@ -78,7 +78,7 @@ class QuotaAlertTests(support.SeededQuotaReminderFixture):
         })
 
     def test_user_delivery_names_success_process_failure_and_launch_failure(self) -> None:
-        push = render("quota.claude_next_move", account="claude2", remaining="0%")
+        push = render("quota.claude_next_move", account="claude2", roles="units", remaining="0%")
         for code, line, expected in ((0, "SENT: to the user", quota_alert.PushSent()),
                                      (6, "RETRY: active", quota_alert.PushFailed("RETRY: active")),
                                      (3, "FAILED: channel unavailable", quota_alert.PushFailed("stdout: FAILED: channel unavailable"))):
@@ -93,7 +93,7 @@ class QuotaAlertTests(support.SeededQuotaReminderFixture):
         _ = write_config_fixture(settings.with_name("notify.conf"), "review_timeout_seconds=90\n")
         done = subprocess.CompletedProcess(["send.py"], 0, "SENT: to the user", "")
         with mock.patch.object(subprocess, "run", return_value=done) as run:
-            self.assertIsInstance(REAL_TELL_USER(render("quota.claude_next_move", account="claude2", remaining="0%")), quota_alert.PushSent)
+            self.assertIsInstance(REAL_TELL_USER(render("quota.claude_next_move", account="claude2", roles="units", remaining="0%")), quota_alert.PushSent)
             command = cast(list[str], run.call_args.args[0])
             self.assertEqual(float(command[command.index("--timeout") + 1]), review.user_send_seconds())
             self.assertEqual(run.call_args.kwargs["timeout"], send_budget.user_seconds(review.user_send_seconds()))
@@ -194,7 +194,7 @@ class QuotaAlertTests(support.SeededQuotaReminderFixture):
 
 class RelayOutcomeTests(unittest.TestCase):
     def test_user_delivery_requires_a_confirmed_success_outcome(self) -> None:
-        push = render("quota.claude_next_move", account="claude2", remaining="0%")
+        push = render("quota.claude_next_move", account="claude2", roles="units", remaining="0%")
         cases = ((0, "SENT: fixture", True), (0, "SKIPPED: repeated", True),
                  (0, "KEPT: silence", True), (0, "REPLACED: revision", True),
                  (1, "QUEUED: offline", False), (3, "FAILED: unavailable", False),

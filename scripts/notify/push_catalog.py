@@ -108,6 +108,17 @@ def restart_failed_values(given: dict[str, str]) -> TemplateValues:
                            "resume_arguments": shlex.join(command)}, dict(given))
 
 
+def account_roles_values(given: dict[str, str]) -> TemplateValues:
+    """Show the account with its roles as the Accounts page names them, such as claude4 (units, producers)."""
+    missing = sorted({"account", "roles"} - given.keys())
+    if missing:
+        raise ValueError(f"missing values {missing}")
+    displayed = {field: value for field, value in given.items() if field != "roles"}
+    if given["roles"]:
+        displayed["account"] = f"{given['account']} ({given['roles']})"
+    return TemplateValues(displayed, dict(given))
+
+
 def hide_sender_values(given: dict[str, str], *, hidden: tuple[str, ...]) -> TemplateValues:
     """Keep sender values that the text does not display."""
     missing = sorted(set(hidden) - given.keys())
@@ -411,16 +422,20 @@ ENTRIES = (
         purpose="A session resume failed and needs a retry.",
         expand_values=restart_failed_values),
     PushText("quota.claude_next_move", "quota_alert", "note", "{account} has {remaining} left with no move",
-        ActionTemplate("In the natedev session, type /agents move <group> <account>."),
+        ActionTemplate("Move it on the Accounts page."),
         "",
-        (PushExample("uncovered_low", {"account": "claude3", "remaining": "2%"}),
-         PushExample("uncovered_empty", {"account": "claude4", "remaining": "0%"})),
-        purpose="A Claude account runs low, and no move is set up for it."),
+        (PushExample("uncovered_low", {"account": "claude3", "roles": "units", "remaining": "2%"}),
+         PushExample("uncovered_empty", {"account": "claude4", "roles": "units", "remaining": "0%"})),
+        purpose="A Claude account runs low, and no move is set up for it.",
+        expand_values=account_roles_values),
     PushText("quota.claude_expiry", "quota_alert", "note", "{account} runs out {empty_at}",
-        ActionTemplate("In the natedev session, type /agents move <role> <account>"),
+        ActionTemplate("Move it on the Accounts page."),
         "",
-        (PushExample("forecast", {"account": "claude3", "empty_at": "Sun 11-22 07:00 EST"}),),
-        purpose="A Claude account is expected to run out soon and has no scheduled move."),
+        (PushExample("forecast", {"account": "claude1", "roles": "units", "empty_at": "Mon 18:59"}),
+         PushExample("today", {"account": "claude4", "roles": "units", "empty_at": "18:59"}),
+         PushExample("two_roles", {"account": "claude4", "roles": "units, producers", "empty_at": "18:59"})),
+        purpose="A Claude account is expected to run out soon and has no scheduled move.",
+        expand_values=account_roles_values),
     PushText("quota.token_expiry", "quota_alert", "note", "{token} expires {date}",
         ActionTemplate("Read the Accounts page."),
         "",

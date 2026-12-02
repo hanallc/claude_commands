@@ -542,8 +542,8 @@ class QuotaAlertTests(support.SeededQuotaReminderFixture):
         _ = self.alert([self.note("claude2.md", "active", "2")], self.now + timedelta(minutes=2))
         self.assertEqual(len(self.noted), 1)
         self.assertEqual(self.noted[0].body, "")
-        self.assertEqual(self.noted[0].title, "claude2 has 2% left with no move")
-        self.assertEqual(self.noted[0].action, ActionRequired("In the natedev session, type /agents move <group> <account>."))
+        self.assertEqual(self.noted[0].title, "claude2 (units) has 2% left with no move")
+        self.assertEqual(self.noted[0].action, ActionRequired("Move it on the Accounts page."))
         for minute, left in ((4, "1"), (32, "1"), (120, "null"), (122, "1")):
             _ = self.alert([self.note("claude2.md", "active", left)], self.now + timedelta(minutes=minute))
         self.assertEqual(len(self.noted), 1)
@@ -565,7 +565,7 @@ class QuotaAlertTests(support.SeededQuotaReminderFixture):
                 note = self.note(f"{label}.md", "active", left)
                 self.assertEqual(quota_alert.percent(note, whole=True), expected)
         _ = self.alert([self.note(f"{label}.md", "active", "0.9")], self.now)
-        self.assertEqual([push.title for push in self.noted], [f"{label} has <1% left with no move"])
+        self.assertEqual([push.title for push in self.noted], [f"{label} (units) has <1% left with no move"])
 
     def test_claude_account_used_only_by_producers_records_a_status_note(self) -> None:
         note = self.note("claude2.md", "active", "1")
