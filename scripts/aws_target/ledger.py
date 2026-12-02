@@ -3776,7 +3776,18 @@ class CostLedger:
     def _deliver_notice(self, event_id: str, settings_path: Path, clock: Callable[[], float],
                         notify: Callable[[LimitEvent], bool]) -> None:
         owner = DeliveryOwner(uuid4().hex)
-        settings = read_settings(settings_path)
+        configuration = conf.read(settings_path, load=conf.read_bytes)
+        settings = read_settings(configuration)
+
+        def current_settings() -> SpendingSettings:
+            nonlocal configuration, settings
+            if configuration.stamp != conf.file_stamp(configuration.source):
+                configuration = conf.read(settings_path, load=conf.read_bytes)
+                settings = read_settings(configuration)
+                if configuration.stamp != conf.file_stamp(configuration.source):
+                    raise LedgerUnavailable("AWS notice settings changed during the read")
+            return settings
+
         with self._locked() as state:
             event = next(saved for saved in state.events if saved.event_id == event_id)
             if event.delivery is not DeliveryState.PENDING:
@@ -3784,7 +3795,8 @@ class CostLedger:
             attempt_at = clock()
             # An interrupted attempt leaves an owner and can have stopped before the send.
             needs_send = event.retry_after == 0 or isinstance(event.owner, DeliveryOwner)
-            expired = not needs_send and event.period_has_ended(attempt_at, settings.accounting_zone)
+            zone = current_settings().accounting_zone
+            expired = not needs_send and event.period_has_ended(attempt_at, zone)
             if expired:
                 event = replace(event, delivery=DeliveryState.EXPIRED, owner=DeliveryUnowned())
             elif event.retry_after > attempt_at:
@@ -3794,18 +3806,19 @@ class CostLedger:
                 event = replace(event, retry_after=ceil(attempt_at + settings.notification_retry_s), owner=owner)
             state.events = [event if saved.event_id == event_id else saved for saved in state.events]
             self._save(state)
-        if expired:
-            return
+            if expired:
+                return
+            should_send = needs_send or not event.period_has_ended(clock(), current_settings().accounting_zone)
         notice = replace(event, recipient=settings.notification_recipient, timeout_s=settings.notification_timeout_s)
-        delivery = DeliveryState.EXPIRED
-        if needs_send or not event.period_has_ended(clock(), settings.accounting_zone):
+        delivery = DeliveryState.PENDING
+        if should_send:
             try:
                 delivery = DeliveryState.DELIVERED if notify(notice) else DeliveryState.PENDING
             except Exception:
                 delivery = DeliveryState.PENDING
-            if delivery is DeliveryState.PENDING and event.period_has_ended(clock(), settings.accounting_zone):
-                delivery = DeliveryState.EXPIRED
         with self._locked() as state:
+            if delivery is DeliveryState.PENDING and event.period_has_ended(clock(), current_settings().accounting_zone):
+                delivery = DeliveryState.EXPIRED
             state.events = [replace(saved, owner=DeliveryUnowned(), delivery=delivery)
                             if saved.event_id == event_id and saved.owner == owner else saved for saved in state.events]
             self._save(state)

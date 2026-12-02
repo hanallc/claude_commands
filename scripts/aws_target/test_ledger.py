@@ -2415,6 +2415,35 @@ class LedgerTests(CostFixture):
                 self.assertIs(type(saved[key]), int)
                 self.assertGreaterEqual(cast(int, saved[key]), 0)
 
+    def test_notice_uses_the_accounting_zone_at_lock_acquisition(self) -> None:
+        midnight = instant("2026-01-16T00:00:00+00:00")
+        self.text_setting("accounting_zone", "UTC")
+        original = config.read_settings(self.settings)
+        pending = ledger.LimitEvent("daily:2026-01-15", midnight - 60, "daily", Decimal(20), Decimal(20),
+                                    original.notification_recipient, original.notification_timeout_s,
+                                    retry_after=midnight)
+        self.assertTrue(self.book.save_limit_events((pending,)))
+
+        def change_zone_after_read(source: Path | conf.ConfigRead) -> config.SpendingSettings:
+            settings = config.read_settings(source)
+            if settings.accounting_zone.key == "UTC":
+                with (self.state / "cost-ledger.lock").open("a") as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    self.text_setting("accounting_zone", "America/New_York")
+                    self.text_setting("notification_recipient", "live-fixture-recipient")
+            return settings
+
+        notify = mock.Mock(return_value=False)
+        with mock.patch.object(ledger, "read_settings", side_effect=change_zone_after_read):
+            self.book.deliver_limit_notices(self.settings, midnight, notify)
+
+        notify.assert_called_once()
+        sent = cast(ledger.LimitEvent, notify.call_args.args[0])
+        self.assertEqual(sent.recipient, "live-fixture-recipient")
+        event, = self.book.read_snapshot().events
+        self.assertIs(event.delivery, ledger.DeliveryState.PENDING)
+        self.assertIsInstance(event.owner, ledger.DeliveryUnowned)
+
     def test_guard_sends_the_first_notice_if_the_attempt_write_crosses_midnight(self) -> None:
         _ = self.reach_limit()
         midnight = instant("2026-01-16T00:00:00+00:00")
