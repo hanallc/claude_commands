@@ -135,7 +135,8 @@ class StudioPageCacheTests(unittest.TestCase):
 
     def test_warm_pass_reuses_settings_until_the_next_config_write(self) -> None:
         case = self.fixture()
-        with patch.dict(os.environ, {"CONF_DIR": str(case.record.parent / "config")}):
+        config = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        with patch.dict(os.environ, {"CONF_DIR": str(config)}):
             settings = conf.path("review_links")
             _ = write_config_fixture(settings, "studio_cache_clock_seconds=3600\n")
             first = case.cache.read("")
@@ -300,7 +301,8 @@ class StudioPageCacheTests(unittest.TestCase):
         stamps = {root / f"item-{index}.md": record_store.MISSING_STAMP for index in range(20)}
         stamps[link] = record_store.file_stamp(link)
 
-        with patch.dict(os.environ, {"CONF_DIR": str(root / "config")}):
+        config = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        with patch.dict(os.environ, {"CONF_DIR": str(config)}):
             settings = conf.path("review_links")
             for overrides, checks_each_link in (("", False), ("source_link_scan_entries=1\n", True)):
                 with self.subTest(checks_each_link=checks_each_link):

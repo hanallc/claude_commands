@@ -345,9 +345,9 @@ class ListPageFixture(unittest.TestCase):
         refresh_trace: list[str] = []
         warm_once = studio_cache.StudioPageCache._warm_once  # pyright: ignore[reportPrivateUsage]
 
-        def warm_clock(cache: studio_cache.StudioPageCache) -> None:
+        def warm_clock(cache: studio_cache.StudioPageCache, *, check_clock: bool) -> None:
             if clock_due.is_set():
-                warm_once(cache)
+                warm_once(cache, check_clock=check_clock)
 
         case = self
         probe = r'''<script>
@@ -507,6 +507,7 @@ class ListPageFixture(unittest.TestCase):
                         cache.report = report
                         with patch.object(time, "time", return_value=NOW.timestamp() + 65):
                             clock_due.set()
+                            cache.wake_worker()
                             if not rendered.wait(TEST_HANG_GUARD_SECS):
                                 self.send_error(503)
                                 return
