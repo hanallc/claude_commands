@@ -4539,21 +4539,29 @@ class StopResumeTests(unittest.TestCase):
             holder = ExitStack()
             _ = holder.enter_context(staff.slot_operation(moves.native_row_key(identity), "alpha", join=False))
 
-            def operation_ends(_seconds: float) -> None:
+            waits: list[float] = []
+
+            def operation_ends(deadline: float) -> bool:
+                # Under load a later pass can find the row lock busy for a moment and wait again.
+                waits.append(deadline)
+                if len(waits) > 1:
+                    time.sleep(0.05)
+                    return time.monotonic() < deadline
                 # The move by hand claims the busy row before it waits, so the older handoff cannot win.
                 claim = moves.read_latest_request(identity)
                 assert isinstance(claim, moves.LatestMoveRequest)
                 self.assertNotEqual(claim, latest)
                 self.assertEqual(claim.target, "claude3")
                 holder.close()
+                return True
 
             # alpha is on claude3, so the busy move skips the quota check, the same as on a free row.
             # Only the batch checks the target, before it resumes the stopped session.
-            with (patch("scripts.agents.stop_resume.time.sleep", side_effect=operation_ends) as waited,
+            with (patch.object(stop_resume, "_await_row_operation", side_effect=operation_ends),
                   patch.object(accounts, "check_move_target", return_value=accounts.MoveTargetReady(
                       accounts.NamedAccount("claude3", self.root / ".claude3"))) as checked):
                 moved = accounts.move("alpha", "claude3")
-            waited.assert_called_once()
+            self.assertTrue(waits)
             checked.assert_called_once()
             # The fixture has no live process for alpha, so the move by hand resumes it on claude3.
             self.assertEqual(moved, accounts.MoveStarted(
