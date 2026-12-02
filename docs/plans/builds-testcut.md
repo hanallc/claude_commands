@@ -1142,3 +1142,11 @@ Sources: builds, 18:30, 19:14, 19:34, 19:35, 19:38 and 19:39 EST Dec 1. Measure 
 - With `GIT_CONFIG_GLOBAL=/dev/null`, `maintenance.auto` is on. strace shows 1 maintenance process for each commit without the setting, 0 with it.
 - `cleanup_old_folders` refuses an environment with GIT_CONFIG_COUNT, so its tests remove the runner setting in setUp.
 - `finish-phase` and `start-phase` print "phase table not written: StaffUnreadable" for run owner da82452f; the phase records are written.
+
+### Phase 44 — List 643: history readers skip a removed run owner (StaffUnreadable fix)  · status: todo
+
+Source: builds 20:11 and 20:18 EST Dec 1. A retired unit's staff row is removed (8bf72b40f9), but run history keeps its owner id. `unit_runs.run_owner` raises for the absent row, so the phase table, `production_lifecycle.py load --resume` and unit state reads stop.
+
+- `unit_runs` gets a history reader with a typed "owner removed" result. It names each removed owner once for each command.
+- `plan_history.plan_runs`, `pass_record.staff_directory`, `unit_lookup.read_run_states` and `progress_history._historical_project_timing` use it and keep the run's recorded fields.
+- `run_owner` stays strict for live-run and permission callers. A row of the wrong kind still raises.
