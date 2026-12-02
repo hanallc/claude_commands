@@ -16,6 +16,7 @@ import subprocess
 import sys
 import threading
 from typing import cast, final, override
+import unittest
 from unittest import mock
 
 from scripts.build_queue import execution_identity
@@ -955,3 +956,7 @@ class HanaGpuPlacementTests(CostFixture):
         self.assertEqual((status, stdout), (100, 'output\n'))
         self.assertEqual(stderr, 'diagnostics\nHana GPU queue report failed: fixture queue outage\n')
         self.assertEqual(report.outcome, placement.AttemptCompleted(100))
+
+
+if __name__ == '__main__':
+    _ = unittest.main()

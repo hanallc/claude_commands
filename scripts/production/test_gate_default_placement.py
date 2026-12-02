@@ -117,6 +117,9 @@ def run_held_direct_gate(ready: Path, arguments: list[str]) -> int:
         return gate.main(arguments)
 
 
+MEMORY_ROOT = '/dev/shm'
+
+
 class GateDefaultPlacementTests(unittest.TestCase):
     def test_sigterm_releases_each_direct_placement_after_owner_exit(self) -> None:
         repository = Path(__file__).resolve().parents[2]
@@ -125,7 +128,10 @@ class GateDefaultPlacementTests(unittest.TestCase):
         cases = [(arguments, 'natedev') for arguments in DIRECT_GATE_ARGUMENTS]
         cases.append((('--tests-only',), 'mac-linux'))
         for arguments, target in cases:
-            with self.subTest(arguments=arguments, target=target), AdmissionFixture() as fixture:
+            # A release writes the service state four times, each with fsync. The limit measures pass gaps, so the
+            # state stays in memory: on a disk under write load, one fsync took up to 9 seconds.
+            with (self.subTest(arguments=arguments, target=target), TemporaryDirectory(dir=MEMORY_ROOT) as memory,
+                  AdmissionFixture(root=Path(memory)) as fixture):
                 def available(key: placement.HostEvidenceKey) -> placement.FreshHostEvidence:
                     return placement.FreshHostEvidence(key, fixture.clock.now(),
                         key.configuration_generation, placement.AllowedHost())
@@ -460,7 +466,7 @@ class GateDefaultPlacementTests(unittest.TestCase):
                 "targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n"
                 + "# whole: 1..2147483647\nstall_timeout_seconds=120\n")
 
-            def place(request: wire.PlacementRequest, _reason: str) -> wire.Assignment:
+            def place(request: wire.PlacementRequest, _reason: str, **_options: object) -> wire.Assignment:
                 destination, = (item.destination for item in request.constraints.candidates)
                 self.assertEqual(destination.target, "natedev")
                 self.assertEqual(destination.provider, "local")
@@ -894,7 +900,7 @@ class GateDefaultPlacementTests(unittest.TestCase):
                 'targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n'
                 + "# whole: 1..2147483647\nstall_timeout_seconds=120\n")
 
-            def place(request: wire.PlacementRequest, _reason: str) -> wire.Assignment:
+            def place(request: wire.PlacementRequest, _reason: str, **_options: object) -> wire.Assignment:
                 destination, = (item.destination for item in request.constraints.candidates)
                 return wire.Assignment(placement.PlacementAssignment(request.episode, 'attempt', destination,
                     request.constraints.source_key, request.owner, request.constraints.session, request.since))

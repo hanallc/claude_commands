@@ -36,7 +36,7 @@ from scripts.build_queue.test_memory_feed import captured_reading, reservation_r
 from scripts.buildlog import store
 from scripts.direct import progress_history
 from scripts.herdr import turn_end, worker_panes
-from scripts.lib import atomic_file, boot_identity, process_group, process_start, process_stop, scratch
+from scripts.lib import atomic_file, boot_identity, conf, limit_stops, process_group, process_start, process_stop, scratch
 from scripts.lib.build_steps import CommandUnreadable, live_process_arguments, read_step_names
 from scripts.lib.fork_test_support import forked_main
 from scripts.lib.process_supervisor import ManagedProcess, launch
@@ -246,7 +246,15 @@ class KillActionTests(unittest.TestCase):
     def install_outside_stop_graces(self) -> None:
         _ = write_config_fixture(self.root / "shutdown.conf", "stop_grace_seconds=1\nkill_grace_seconds=1")
         _ = write_config_fixture(self.root / "user_zone.conf")
-        _ = cast(object, self.enterContext(patch.dict(os.environ, {"CONF_DIR": str(self.root)})))
+        # A limit stop line goes to the fixture state folder, never to the live record.
+        _ = cast(object, self.enterContext(patch.dict(os.environ, {"CONF_DIR": str(self.root),
+                                                                   "XDG_STATE_HOME": str(self.root / "state")})))
+
+    def grace_stops(self) -> list[str]:
+        """The work text of each limit stop line in the fixture record."""
+        path = limit_stops.record_path()
+        lines = path.read_text().splitlines() if path.exists() else []
+        return [cast(dict[str, str], json.loads(line))["work"] for line in lines]
 
     def outside_stop_fixture(self) -> Path:
         self.install_outside_stop_graces()
@@ -386,6 +394,9 @@ class KillActionTests(unittest.TestCase):
         run = kill_action.OutsideKillCandidate(810, "200", "test.py")
         root = {810: memory_admit.ProcessIdentity(1, "200")}
         empty: dict[int, memory_admit.ProcessIdentity] = {}
+        # Process 811 outlives the TERM grace: one limit stop line names the command.
+        grace_stop = (limit_stops.ConfigLimit("shutdown", "stop_grace_seconds"),
+                      float(conf.read("shutdown").text("stop_grace_seconds")), "test.py command (pid 810) still ran after SIGTERM")
         for gate_pid, already_stopped in ((None, False), (810, False), (811, False), (810, True)):
             with self.subTest(gate_pid=gate_pid, already_stopped=already_stopped):
                 for pid in (810, 811):
@@ -418,19 +429,23 @@ class KillActionTests(unittest.TestCase):
                       patch.object(kill_action, "pidfd_live", side_effect=pidfd_live),
                       patch.object(kill_action, "outside_process_stopped", side_effect=paused.__contains__),
                       patch.object(signal, "pidfd_send_signal", side_effect=send) as sent,
+                      patch.object(limit_stops, "record") as limit_stop,
                       patch.object(time, "monotonic", side_effect=count())):
                     result = kill_action.stop_outside_tree(run)
                 term = [call(810, signal.SIGSTOP), call(810, signal.SIGTERM), call(810, signal.SIGCONT)]
                 if gate_pid == 810:
                     self.assertIsInstance(result, kill_action.OutsideIdentityUnconfirmed)
                     self.assertEqual(sent.call_args_list, [call(810, signal.SIGSTOP), call(810, signal.SIGCONT)])
+                    limit_stop.assert_not_called()
                 elif gate_pid == 811:
                     self.assertIsInstance(result, kill_action.OutsideIdentityUnconfirmed)
                     self.assertEqual(sent.call_args_list, [*term, call(811, signal.SIGSTOP), call(811, signal.SIGCONT)])
+                    limit_stop.assert_called_once_with(*grace_stop)
                 else:
                     self.assertEqual(result, kill_action.OutsideTreeEmpty())
                     self.assertEqual(sent.call_args_list, [*term, call(811, signal.SIGSTOP),
                                                            call(811, signal.SIGKILL), call(811, signal.SIGCONT)])
+                    limit_stop.assert_called_once_with(*grace_stop)
                 self.assertEqual(paused, {812} if already_stopped else set())
 
     def test_outside_pause_recovery_resumes_only_saved_process_lifetimes(self) -> None:
@@ -674,6 +689,7 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
             self.assertNotIsInstance(process_start.process_start(child), process_start.Started)
             self.assertEqual(result["stop"], kill_action.StopState.STOPPED)
             self.assertEqual(len(notices), 1)
+            self.assertEqual(self.grace_stops(), [f"test.py command (pid {process.pid}) still ran after SIGTERM"])
 
     @unittest.skipUnless(process_stop.supported(), "The test needs Linux pidfds")
     def test_outside_tree_reports_a_process_that_stays(self) -> None:
@@ -701,6 +717,7 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
             self.assertEqual(result["stop"], kill_action.StopState.UNCONFIRMED)
             self.assertEqual(result.get("reason"), f"Still running after Kill: pid {process.pid}")
             self.assertEqual(notices, [])
+            self.assertEqual(self.grace_stops(), [f"test.py command (pid {process.pid}) still ran after SIGTERM"])
 
     def test_saved_kill_numbers_advance_per_row_and_read_old_results_as_zero(self) -> None:
         run = kill_action.OutsideKillCandidate(17, "123", "test.py")
@@ -998,12 +1015,14 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
         self.assertFalse(kill_action.detached_watcher(other.pid, processes))
         self.assertFalse(kill_action.detached_watcher(shell.pid, {}))
 
-    def gate_run(self, child: str = "gate.py") -> ManagedProcess[bytes]:
+    def gate_run(self, child: str = "gate.py", *, detached: bool = False) -> ManagedProcess[bytes]:
         """Start a copies.py fixture whose child waits for TERM; copies.py then ends with 143.
 
         The gate.py child is the test run (row c). The verify.sh child holds a sleep step, as a Verify call does (row d).
+        A detached run starts copies.py through the detached_runs.py command gate, so its supervisor watcher is
+        a second child of copies.py (List 1079).
         """
-        folder = self.root / "copies-run"
+        folder = self.root / ("detached-copies-run" if detached else "copies-run")
         folder.mkdir()
         child_script = folder / child
         if child == "gate.py":
@@ -1017,8 +1036,21 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
             "import subprocess, sys",
             "child = subprocess.Popen(sys.argv[1:])",
             "sys.exit(143 if child.wait() else 0)", "")))
-        # The guardian owns the fixture's session, so its close also ends a child that outlives copies.py.
-        copies = self.enterContext(launch([sys.executable, str(copies_script), *child_command]))
+        command = [sys.executable, str(copies_script), *child_command]
+        if detached:
+            # The fixture kill ends the watcher before the pipe closes, so it never runs supervisor-gone.
+            read_end, write_end = os.pipe()
+            try:
+                copies = self.enterContext(launch(["/bin/sh", "-c", detached_runs.COMMAND_GATE, "detached-command",
+                                                   sys.executable, str(folder / "unused-watcher.py"), *command],
+                                                  stdin=read_end))
+            finally:
+                os.close(read_end)
+            self.addCleanup(os.close, write_end)
+            _ = os.write(write_end, b"ready\n")
+        else:
+            # The guardian owns the fixture's session, so its close also ends a child that outlives copies.py.
+            copies = self.enterContext(launch(command))
 
         def end_fixture() -> None:
             copies.send_group_signal(signal.SIGKILL)
@@ -1048,7 +1080,18 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
         return target
 
     def test_gate_run_kill_terms_the_gate_child_and_is_stopped_when_the_copies_run_ends(self) -> None:
-        copies = self.gate_run()
+        self.assert_gate_run_kill(self.gate_run())
+
+    def test_a_detached_copies_gate_of_a_director_stops_from_the_page(self) -> None:
+        # List 1079: a unit director's typed copies.py run detaches, and the page stops it as an attached run.
+        copies = self.gate_run(detached=True)
+        processes = memory_admit.process_table(kill_action.PROC)
+        self.assertEqual(sum(kill_action.detached_watcher(pid, processes) for pid, process in processes.items()
+                             if process.parent == copies.pid), 1)
+        self.assert_gate_run_kill(copies)
+
+    def assert_gate_run_kill(self, copies: ManagedProcess[bytes]) -> None:
+        """The page stops the test run: TERM to the gate child, then the run ends and its owner gets the notice."""
         target = self.gate_target(copies)
         reference = target.candidate.reference
         actions = kill_action.KillActions(self.root)
@@ -1488,7 +1531,7 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
             self.assertIsInstance(kill_action.stop_route(target.candidate, target.recipient, {}), kill_action.NoStopRoute)
         detached.assert_not_called()
 
-    def scoped_target(self, *, published: bool = True, verify: bool = False,
+    def scoped_target(self, *, published: bool = True, verify: bool = False, kind: staff.Kind = "worker",
                       ) -> tuple[kill_action.KillTarget[kill_action.KillCandidate],
                                  dict[int, memory_admit.ProcessIdentity], Path]:
         """Match a verified detached command to a step scope in its run slice."""
@@ -1522,7 +1565,7 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
         write_process(proc, holder, parent=route.group, start=run.holder_start)
         _ = (launcher / "cmdline").write_bytes(b"cargo\0check\0")
         _ = (step / "cmdline").write_bytes(b"cargo\0check\0")
-        caller = staff.StaffRow(target.recipient, "worker", target.recipient_name, staff.StaffRoot(),
+        caller = staff.StaffRow(target.recipient, kind, target.recipient_name, staff.StaffRoot(),
                                 current_session=staff.StaffId(run.session))
         reading = reservation_reading()
         if verify:
@@ -1759,6 +1802,32 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
             self.assertIn(f"{unit}: AWS cleanup is not confirmed. No cleanup receipt for {invocation}.",
                           errors.getvalue())
             self.assertNotIn("ExecStopPost", errors.getvalue())
+            send.assert_not_called()
+
+    def test_a_detached_verify_call_of_a_director_stops_from_the_page(self) -> None:
+        # List 1079: a unit director's typed verify.sh call detaches; the page offers its Kill to the director.
+        target, _, scope = self.scoped_target(verify=True, kind="unit")
+        events = process_stop.CGROUP_ROOT / scope.parent.relative_to("/") / "cgroup.events"
+        _ = events.write_text("populated 1\n")
+        _ = write_config_fixture(self.root / "shutdown.conf", "stop_grace_seconds=2\nkill_grace_seconds=5")
+        actions = kill_action.KillActions(self.root)
+        (reference,) = kill_action.live_targets()
+        offered = kill_action.live_targets()[reference]
+        assert isinstance(offered, kill_action.KillTarget)
+        self.assertEqual((offered.route, offered.recipient, offered.recipient_role),
+                         (target.route, target.recipient, "unit director"))
+
+        def slice_still_stopping(scope: process_stop.RunSliceIdentity, _grace: float, _kill_grace: float) -> None:
+            self.assertEqual(scope, target.route.run_slice)
+            raise process_stop.SliceStopFailed("The verify step is still stopping")
+
+        offers, _ = actions.options(15)
+        with (patch.object(detached_runs, "stop_builds_slice", side_effect=slice_still_stopping) as stop,
+              patch.object(kill_action, "deliver", return_value=kill_action.DeliveryState.SENT) as send):
+            pending = actions.stop(reference, offers[reference]["handle"], "")
+            assert not isinstance(pending, kill_action.NoStopRoute)
+            self.assertEqual(pending["stop"], kill_action.StopState.STOPPING)
+            stop.assert_called_once_with(target.route.run_slice, 2, 5)
             send.assert_not_called()
 
     def test_verify_kill_waits_for_the_later_step_in_the_same_run_slice(self) -> None:

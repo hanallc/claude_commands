@@ -60,7 +60,8 @@ from scripts.agents.detached_run_record import (
 )
 from scripts.buildlog import treekey
 from scripts.direct import recorder_state
-from scripts.lib import atomic_file, conf, process_group, process_start, process_stop, unit_runs, verify_script_pin
+from scripts.lib import (atomic_file, conf, process_group, process_start, process_stop, session_call, unit_runs,
+                         verify_script_pin)
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.build_steps import OtherCommand, live_process_arguments, parse_command_program
 from scripts.lib.process_stop import run_file_lock
@@ -226,6 +227,14 @@ def caller_from_environment(environment: dict[str, str]) -> Caller:
 @dataclass(frozen=True)
 class RunOwnerUnavailable:
     reason: str
+
+
+def director_run_folder(staff_id: staff.StaffId) -> Path:
+    """The director's open run from its staff row; without one, its own folder by staff ID."""
+    member = staff.local_snapshot().by_id(staff_id)
+    if member is not None and isinstance(member.run, staff.OpenRun) and not _start_refusal(member.run.path):
+        return member.run.path
+    return unit_runs.staff_run_folder(staff_id)
 
 
 def _run_owner(record: RunRecord, membership: staff.StaffSnapshot) -> staff.StaffRow | RunOwnerUnavailable:
@@ -598,6 +607,8 @@ def stop_builds_slice(run_slice: process_stop.RunSliceIdentity, grace: float, ki
 
 
 def _stop_builds_slice_processes(run_slice: process_stop.RunSliceIdentity, grace: float, kill_grace: float) -> None:
+    from scripts.lib import limit_stops
+
     if process_stop.slice_processes_end_by(run_slice, time.monotonic()):
         return
     path = process_stop.CGROUP_ROOT / Path(run_slice["path"]).relative_to("/")
@@ -609,6 +620,8 @@ def _stop_builds_slice_processes(run_slice: process_stop.RunSliceIdentity, grace
         _ = _signal_frozen_builds_slice(directory, signal.SIGTERM, grace)
         if process_stop.slice_processes_end_by(run_slice, time.monotonic() + grace):
             return
+        limit_stops.record(limit_stops.ConfigLimit("shutdown", "stop_grace_seconds"), grace,
+                           f"run slice {run_slice['unit']} still ran after SIGTERM")
         checked = _signal_frozen_builds_slice(directory, signal.SIGKILL, kill_grace)
         if process_stop.slice_processes_end_by(run_slice, time.monotonic() + kill_grace):
             return
@@ -2684,6 +2697,9 @@ def command_start(args: argparse.Namespace) -> int:
     session_dir = str(getattr(args, "session_dir", "") or "")
     requested_name = str(getattr(args, "to", "") or "")
     environment = dict(os.environ)
+    call = int(getattr(args, "session_call", 0) or 0)
+    if call and not environment.get("CODEX_THREAD_ID") and not session_call.typed_by_session(call):
+        return NOT_A_DETACHED_WORKER
     caller = caller_from_environment(environment)
     if isinstance(caller, ReadOnlyReviewerCaller):
         print(f"detached_runs: {caller.name} is a read-only worker. Send run work to a worker with write access.",
@@ -2695,7 +2711,8 @@ def command_start(args: argparse.Namespace) -> int:
             print(f"detached_runs: --to {requested_name} ignored; run belongs to worker {caller.name}", file=sys.stderr)
         session_dir = caller.session_dir
         target = PaneRunSeat(caller.name, caller.staff_id)
-    elif isinstance(caller, DirectorCaller) and session_dir and not requested_name:
+    elif isinstance(caller, DirectorCaller) and not requested_name:
+        session_dir = session_dir or str(director_run_folder(caller.staff_id))
         target = caller
     else:
         if bool(session_dir) != bool(requested_name):
@@ -4496,6 +4513,8 @@ def main(argv: list[str] | None = None) -> int:
     _ = start.add_argument("--label", default="")
     _ = start.add_argument("--kind", type=DetachedRunKind, choices=list(DetachedRunKind), default=DetachedRunKind.DETECT)
     _ = start.add_argument("--done-message-file", default="")
+    _ = start.add_argument("--session-call", type=int, default=0,
+                           help="a Claude call detaches only when its session typed it; else exit 3 (run attached)")
     _ = start.add_argument("command", nargs=argparse.REMAINDER)
     start.set_defaults(handler=command_start)
     supervise = verbs.add_parser("supervise", help="run one recorded command and deliver its result")

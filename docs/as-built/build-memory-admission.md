@@ -331,13 +331,15 @@ The feed adds the guest setup allowance and `query_timeout_seconds` to `started_
 Before the deadline, an unconfirmed row shows `starting`.
 At or after the deadline, it shows `not confirmed`.
 The Builds page shows both attempts in Running with the recorded job, unit, and caller.
-The Machine cell shows one bright Tux icon with a small Apple badge.
-The Apple badge has a white fill and a black outline in light and dark modes.
+The Machine cell shows one bright Apple icon with a small Tux badge.
 The cell shows the unconfirmed state next to the icon. A confirmed row shows the icon alone.
 The tooltip shows `Runs on` and `Targets`.
 The tooltip keeps label and title words intact. Long values wrap or clip in the value column.
 On a viewport 900 px or wider, a step tooltip with a Folder can grow to 36rem, so each label and the title use one line.
-A step tooltip with program memory charts is as wide as its longest text line, up to 36rem (List 1086).
+A step tooltip with a Folder or program memory charts is as wide as its longest line, up to 36rem (List 1086).
+The longest line is the larger of the title with its status and the widest label plus the widest value.
+The title spans the label and value columns, so a long title does not widen the label column.
+The title and each label stay on one line in this tooltip.
 The charts draw again at the measured width, so their text keeps its size. The caption and long lines wrap inside it.
 The Free label sets a floor for the chart label column, so a change to the waiting rows does not move the table columns.
 The tooltip has no `Program memory` line; `Past run` starts the chart group.
@@ -510,6 +512,26 @@ When the run ends, waiting steps use their own arrival times for order again.
 The service persists run places with waiter places through the generic codec in `state.json`.
 After a restart, the service restores live run places and removes ended run places.
 Older run records use empty defaults for the queue row ID and repository name.
+
+### Waiting runs of one unit
+
+A unit can have more than one waiting run in each repository (List 590).
+A new run enters the line as its own run. Without `--replace`, it replaces no other run.
+A run id is `pid:start`, the value of `BUILDLOG_RUN`.
+`copies.py run --replace <run id>` replaces a waiting run of the same unit and repository. The option can repeat.
+The new run takes the earliest place of the runs it replaces, of any job.
+Each replaced run ends with `Replaced: a newer run of <unit> took the place of this run.`
+The service refuses a `--replace` that names a run that does not wait, or a run of another unit or repository. The new run then does not enter the line.
+A verify run takes no `--replace`, because `verify.sh` makes its own first request.
+At the first wait of a copies run, the client reads the view once.
+It names the other waiting runs of the unit and repository, with run id, job and place, and the number of waiting steps in the line.
+For each run it prints `Submit with --replace <run id> to keep place <N>.`, and then the withdraw command.
+nate chose the name `--replace` (12-01, via bob).
+`queue_place.py withdraw <run id>` removes one waiting run of the caller's unit. It sends a `RunWithdrawRequest`, which needs the service account.
+The withdrawn run ends with `Withdrawn: <unit> removed this waiting run with queue_place.py withdraw.`
+The service refuses a withdraw of a run with a grant, an ended run, or a run of another unit.
+A failed run keeps its place for the next run of its key: unit, repository and job kind.
+When runs of the key wait, only the oldest of them takes the failed place.
 
 ### The admission service
 
@@ -760,6 +782,9 @@ Remote execution identities retain their host and generation, separate from thos
 
 Each provider evidence key includes the session, destination, scope, command policy and configuration generation.
 Each background reader publishes immutable evidence through the service wake path.
+A reading that repeats the refusal before it, with only a new observation time, does not wake the loop.
+The next due pass reads it. A changed answer, an allowed host, a dispatch reading or a Mac Linux guest reading still wakes the loop at once.
+An AWS availability reading keeps the last run history of its thread while the launch journal version and the rows in the run window stay the same.
 The loop takes no provider lock and performs no remote probe.
 Evidence expires after the existing waiting poll interval plus the target probe timeout.
 Stale evidence prevents a new decision that needs it; it never releases a provider claim.
@@ -972,7 +997,7 @@ Legacy gate peak records do not size that need. A matching anonymous progress pr
 The gate removes its progress counter before reruns, which keep the full need.
 The gate progress profile key includes `shape` (`tests` or `types`).
 Earlier profiles do not match, and nightly runs use separate profiles.
-It reads `merge_gate_governor_gib` when the gate starts; the initial value is 4 GiB.
+It reads `gate_memory_limit_gib` when the gate starts; the initial value is 4 GiB.
 The governor bounds module starts when a CPU slot is free; with no job running, it always permits one job.
 Memory peaks do not kill jobs or fail the gate.
 The gate reports its first need as a fallback and explains any matching anonymous progress window.
@@ -1497,6 +1522,21 @@ Under systemd, the service then runs the new code in the same process with `exec
 It sends `RELOADING=1` before `execv` and `READY=1` when the new listener is ready, so the systemd restart delay does not apply.
 One case keeps the delay: a source change found while the service restores its state at start, with an unusable first configuration, stops the service before it takes the inherited socket. systemd then restarts it after its normal delay.
 The service logs the changed source paths before `execv`.
+
+A producer or a showrunner can ask for the same reload in place with `/build:reload "<reason>"` (List 1066).
+The skill runs `admission_client.py reload --words "<reason>"`.
+The client sends one `service_reload` request with its session id and the words.
+The service reads the staff record and accepts only a `producer` or `showrunner` row.
+It refuses any other session with "Refused: only a producer or a showrunner can reload the build queue. Send the reason to your showrunner."
+It also refuses empty words, an unreadable staff record and a caller with another uid.
+On acceptance the service writes the actor, the staff id and the words in the journal and sends `Ok`.
+It answers no other request after that.
+When the `Ok` has left the caller's connection, it saves its state and runs the same `execv` reload.
+The journal line before `execv` names the actor and the words.
+The client then reads the view from the new process and prints three lines:
+the request time in the user zone with the actor and the words,
+the reload time and the source revision,
+and the waiting and running run counts before and after the reload.
 The replacement sends `READY=1`, then hashes the Python sources under `scripts` and logs the hash.
 The hash includes sources that load only after startup.
 A failed start of the new code exits, and `Restart=always` starts the service again.
@@ -1825,7 +1865,7 @@ GPU slot waits use the same shape with a `_gpu_slot` field.
 Repository run limits use `max_runs.<machine>.<repository>` in `build_admission.conf`.
 An absent key sets no repository run limit.
 A value of zero holds new runs on that machine.
-`max_runs.natedev.hana` permits two concurrent Hana Verify runs on natedev.
+`max_runs.natedev.hana` permits one Hana Verify run at a time on natedev.
 `max_runs.natedev.cargo-liner` permits one cargo-liner Verify run at a time on natedev.
 Verify asks for placement first and takes no slot before it.
 A Verify run takes its natedev repository slot with its first local memory grant, in the same admission decision.
@@ -1835,13 +1875,14 @@ After a local step starts, the run keeps its natedev slot until the outer Verify
 The run keeps the slot between steps and during later Mac or AWS steps.
 Later local steps of the run reuse the slot.
 A child Verify uses a live ancestor Verify's slot for the same repository.
+A `doc` step takes the slot like each other step. In a step list, it uses its list's slot.
 The service verifies each process in that chain by PID, start time, and parent PID.
 A run that never receives a local grant takes no natedev slot.
 The exempt unit takes no natedev slot.
 A run that waits only for its repository limit holds back no step of another repository.
 The service saves slots with their local grant and restores the owner watches after restart.
 Local `gate` and `test-affected` runs count while they hold a reservation.
-`max_runs.natedev.claude_commands` permits two concurrent runs and applies this rule to the repository's `gate` and `test-affected` steps.
+`max_runs.natedev.claude_commands` permits one run at a time and applies this rule to the repository's `gate` and `test-affected` steps.
 The admission service uses the Git repository name when a gate profile supplies an absolute path.
 The unit in `max_runs.exempt_unit` can start above the limit. Its gate reservations count toward the limit.
 The Builds page shows the count, limit, repository, and machine for a run-limit wait, and each machine the run can use.
@@ -2848,7 +2889,7 @@ On 2026-11-23, Nate approved the machine icons proposal of bob (List item 260): 
 
 - `natedev` uses a drawing of the full Tux figure.
 - `mac` uses the Apple silhouette.
-- `mac-linux` uses Tux with a small Apple badge.
+- `mac-linux` uses the Apple silhouette with a small Tux badge (List 1038).
 - `aws` and `claude-aws` use the cloud with a small Tux badge.
 - `hana-aws` uses the cloud with a 🌸 badge.
 - `hana-gpu` uses the cloud with a ⚡ badge.
@@ -3059,6 +3100,23 @@ No adaptive controller, fixed admission limit, order window, CI growth promise, 
 Gate runs start with a ranked peak from their host's recorded peaks from the last 14 days, as other programs do.
 Without history, they use `program_first_peak_gib.gate` from `config/build_admission.conf`.
 Matching progress profiles still determine the running need.
+
+The GPU trial preparation is a `build` row of its repository, such as `hana`.
+A step skips the natedev line only when its own process holds a live Hana GPU claim (List 1142 part c).
+The request carries no field for this; the service finds the claim by itself on each pass.
+It looks for a saved `ssh` assignment that is current and consumed, with a `HanaGpuNextestTransport` target.
+The assignment's holder must be the step's own process on this host.
+Only then does the waiter row get `gpu_claim: "hana-gpu"`; the mark ends when the assignment closes.
+Such a step skips head order, memory room, pressure, start spacing, the run limit, GPU slots and folder waits.
+It still waits during a `/build:hold` drain or a disk hold, and it holds back no row.
+When it starts, its need reduces the room for rows behind it.
+The hand command and the size comparison hold no place, so their preparation waits in the line.
+The queued path checks that AWS is on and the `hana-gpu` slot is free in `run_gpu_assignment` before preparation.
+The hand command runs the same `gpu_setup` check before its preparation.
+Its folder is the exported trial source under `~/.local/state/gpu-size-trial`.
+Its need reads only `build` peaks whose folder is under that root, so Cargo build peaks never size it.
+Without such a peak, it uses `program_first_peak_gib.test-affected` (4 GiB) as its first need.
+The row carries no verify call, so it holds no verify place and no `claude_commands` test place.
 
 Cargo build, check, clippy, mend, nextest, and gate runs record attributed swap-backed use in five-percent phase bins.
 Progress bins and program peaks use one ranked selection rule.
