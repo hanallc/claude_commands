@@ -190,7 +190,7 @@ class HanaPlacementTests(CostFixture):
                     ('cargo', 'check'), self.assignment.session, 'source', selection=Pinned('fixture'))
                 self.assertIsInstance(constraints.candidates[0].eligibility, placement.FixedExclusion)
                 self.assertEqual(constraints.candidates[0].eligibility, placement.FixedExclusion('command'))
-                self.assertIsInstance(placement.retry_decision(constraints.candidates[0].destination, 'command', 0), placement.DoNotRetry)
+                self.assertIsInstance(placement.retry_decision(constraints.candidates[0].destination, 'command', 0, 180), placement.DoNotRetry)
 
     def test_claim_waits_for_a_controller_tick(self) -> None:
         entered, release = threading.Event(), threading.Event()

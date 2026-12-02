@@ -259,7 +259,16 @@ Before this rule, a waiting Mac step made one refused attempt each second.
 A kept Mac claim is not busy, because the next claim takes it over.
 Before this, a dead copy's kept claim held the Mac with no work until the claim watcher released it after 15 idle minutes.
 The service also freed the dead copy's placement only when the claim watcher released the claim. On 2026-11-14 this held the Mac with no hana step for 16 minutes.
-Other temporary Mac refusals delay that destination for 180 seconds.
+Other temporary Mac refusals delay that destination for `remote_decline_wait_seconds` (180 seconds in `config/build_admission.conf`).
+
+Each AWS decline before launch has a kind (`placement.DeclineKind`):
+1. `temporary`: AWS is closed to the run for `remote_decline_wait_seconds`. The run takes the next machine in its placement, or waits. After the wait, AWS also needs a new reading. A decline with no kind, such as the text of an old tree, is temporary.
+2. `aws_closed`: AWS is at fault, for example the main switch or the registry target is off, the stack or image is absent, AWS refused the launch, or a retry limit is reached. AWS is closed to the run for good. The run takes the next machine, and ends only when no machine is left.
+3. `run_ends`: the request or the tested tree is at fault, for example a run word that the worker cannot read or a tree that must merge main first. The run ends at once.
+
+The AWS worker saves `aws closed` or `run word refused` as the status in its `outcome.json`. The queue reads that status through the claim journal, so a decline from an old tree that sends only text gets the same kind.
+A settlement that the queue asks for is not an AWS decline: the run places again at once, with no wait.
+When a run ends, the gate prints `Gate placement blocked.` and the reason. An old tree prints no reason; the queue record holds it.
 
 Across passes, a current Mac assignment blocks a grant that overlaps its scope.
 A whole-Mac scope overlaps every repository scope on the same target.
