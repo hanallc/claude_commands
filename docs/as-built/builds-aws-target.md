@@ -1234,6 +1234,9 @@ The flag is `gate.py --outside-daily-limit "<his words>"`; the words must not be
 `scripts/aws_target/daily_limit.py` holds the flag, the saved key and the scope types.
 The marked run can start when the day is at its limit.
 The monthly limit still counts the run.
+`merge_checkpoint.py` takes the same flag for a merge run: a single run, a `--batch` run or a `--from-child` hand-off (List 1095).
+It adds the flag and the words to each Merge tests command, so each gate, rerun, base check, batch probe and bump gate of the run carries them.
+Each Merge tests entry must be gate.py; if one is not, the run stops before any merge.
 
 1. `first_step` puts the gate words in the placement request. Admission reads the scope from those words, so the wire does not change.
 2. Admission keeps one scaler reading and one spending answer for each scope type.
