@@ -1339,10 +1339,10 @@ def stop_assigned_gpu_service(trial: str) -> int:
         command.append('--no-block')
     elif assigned_gpu_cleanup_confirmed(trial):
         return 0
-    unit = gpu_service_name(trial)
+    unit = gpu_service_name(trial) + '.service'
     stopped = subprocess.run([*command, 'stop', unit], stderr=subprocess.PIPE, text=True, check=False,
-                             env={**process_stop.user_systemd_environment(), 'SYSTEMD_COLORS': '0'})
-    if stopped.returncode and stopped.stderr.strip() == f'Failed to stop {unit}: Unit {unit} not loaded.':
+                             env=process_stop.user_systemd_environment())
+    if stopped.returncode == 5:
         return 0
     if stopped.stderr:
         _ = sys.stderr.write(stopped.stderr)

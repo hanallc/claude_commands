@@ -539,18 +539,18 @@ elif name == 'cargo':
             self.assertEqual(trial.stop_assigned_gpu_service(trial_id), 7)
         environment = cast(dict[str, str], stop.call_args.kwargs.get('env', {}))
         self.assertEqual(environment.get('XDG_RUNTIME_DIR'), f'/run/user/{os.getuid()}')
-        stop.assert_called_once_with(['systemctl', '--user', 'stop', trial.gpu_service_name(trial_id)],
+        stop.assert_called_once_with(['systemctl', '--user', 'stop', trial.gpu_service_name(trial_id) + '.service'],
                                      stderr=subprocess.PIPE, text=True, check=False, env=mock.ANY)
 
-    def test_assigned_gpu_stop_ignores_only_the_absent_unit_error(self) -> None:
+    def test_assigned_gpu_stop_ignores_only_exit_status_five(self) -> None:
         trial_id = 'a' * 32
-        unit = trial.gpu_service_name(trial_id)
+        unit = trial.gpu_service_name(trial_id) + '.service'
         absent = f'Failed to stop {unit}: Unit {unit} not loaded.\n'
         denied = f'Failed to stop {unit}: Access denied\n'
-        for diagnostic, status, shown in ((absent, 0, ''), (denied, 5, denied), (absent + denied, 5, absent + denied)):
-            with (self.subTest(diagnostic=diagnostic),
+        for code, diagnostic, status, shown in ((5, absent, 0, ''), (1, denied, 1, denied), (1, absent, 1, absent)):
+            with (self.subTest(code=code, diagnostic=diagnostic),
                   mock.patch.object(trial, 'assigned_gpu_cleanup_pending', return_value=False),
-                  mock.patch.object(subprocess, 'run', return_value=subprocess.CompletedProcess([], 5, stderr=diagnostic)),
+                  mock.patch.object(subprocess, 'run', return_value=subprocess.CompletedProcess([], code, stderr=diagnostic)),
                   redirect_stderr(StringIO()) as errors):
                 self.assertEqual(trial.stop_assigned_gpu_service(trial_id), status)
                 self.assertEqual(errors.getvalue(), shown)
@@ -3110,7 +3110,7 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
             self.assertEqual(trial.online_main(args), 1)
         self.assertIn('The Hana GPU service has no live claim', errors.getvalue())
         pause.assert_called_once()
-        stop.assert_called_once_with(['systemctl', '--user', '--no-block', 'stop', trial.gpu_service_name(claim)],
+        stop.assert_called_once_with(['systemctl', '--user', '--no-block', 'stop', trial.gpu_service_name(claim) + '.service'],
                                      stderr=subprocess.PIPE, text=True, check=False, env=mock.ANY)
         self.assertEqual(self.fake.events, [])
         self.assertEqual([row.attempt for row in self.book.read_snapshot().gate_reservations], [earlier.attempt])
@@ -3121,7 +3121,7 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
         self.assertFalse(paths.run.exists())
         with mock.patch.object(subprocess, 'run', return_value=subprocess.CompletedProcess([], 7, stderr='')) as stop:
             self.assertEqual(trial.stop_assigned_gpu_service(claim), 7)
-        stop.assert_called_once_with(['systemctl', '--user', '--no-block', 'stop', trial.gpu_service_name(claim)],
+        stop.assert_called_once_with(['systemctl', '--user', '--no-block', 'stop', trial.gpu_service_name(claim) + '.service'],
                                      stderr=subprocess.PIPE, text=True, check=False, env=mock.ANY)
 
     def test_assigned_hana_caller_reports_the_saved_booking_refusal(self) -> None:
@@ -3427,7 +3427,7 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
                     if word.startswith('--property=ExecStopPost=')]
 
         def stop(arguments: Sequence[str], **_options: object) -> subprocess.CompletedProcess[str]:
-            self.assertEqual(list(arguments), ['systemctl', '--user', 'stop', trial.gpu_service_name(claim)])
+            self.assertEqual(list(arguments), ['systemctl', '--user', 'stop', trial.gpu_service_name(claim) + '.service'])
             self.fake.unconfirmed = False
             return subprocess.CompletedProcess(arguments, trial.online_main(shlex.split(cleanup)[3:]), stderr='')
 
