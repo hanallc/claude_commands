@@ -34,7 +34,7 @@ from scripts.review_links import (
     review_submissions, serve,
 )
 from scripts.review_links.browser_test_support import firefox_probe_results, firefox_until_complete
-from scripts.review_links.test_page_frame import window_probe_results
+from scripts.review_links.test_page_frame import WINDOW_BROWSERS, window_probe_results
 from scripts.review_links.test_for_you import comparison_cache_details
 from scripts.statusline import rebuild_row
 
@@ -731,7 +731,7 @@ window.fetch=(url,options)=>String(url).includes('for-you.json')
         markup = source.replace(b"</head>", setup + b"</head>").replace(b"</body>", probe + b"</body>")
         self.assertEqual(firefox_probe_results(markup), [[]])
 
-    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the action badge.")
+    @unittest.skipUnless(WINDOW_BROWSERS, "A browser is required for the action badge.")
     def test_notifier_keeps_the_newest_complete_count_when_the_server_has_no_count(self) -> None:
         rebuild: console.ForYouEntry = {
             "key": "rebuild/natedev", "kind": "rebuild", "title": "Apply the new settings",
@@ -743,7 +743,7 @@ window.fetch=(url,options)=>String(url).includes('for-you.json')
             "kept_parts": (for_you.ForYouCountPart.REBUILD_COMPARISON,),
         }, "no count", 1)
 
-    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the action badge.")
+    @unittest.skipUnless(WINDOW_BROWSERS, "A browser is required for the action badge.")
     def test_notifier_restores_the_complete_count_after_a_partial_count_and_transport_failure(self) -> None:
         self.assert_notifier_count_fallback(3, {
             "available": True, "count": 0, "entries": [], "stale": True, "partial": True,
@@ -761,31 +761,45 @@ window.fetch=(url,options)=>String(url).includes('for-you.json')
         setup = b"<script>const fixture=" + fixture.encode() + br""";
 const nativeFetch=window.fetch.bind(window);
 let answer={available:true,count:fixture.confirmed,entries:[]};
+let finishRead;
+const nextRead=()=>new Promise(resolve=>{finishRead=resolve;});
+const firstRead=nextRead();
 window.fetch=(url,options)=>{
  if(!String(url).includes('for-you.json')) return nativeFetch(url,options);
- if(answer===null) return Promise.reject(Error('Fixture transport failure.'));
- return Promise.resolve(Response.json(answer));
+ const done=finishRead;
+ if(answer===null){
+  queueMicrotask(done);
+  return Promise.reject(Error('Fixture transport failure.'));
+ }
+ const response=Response.json(answer);
+ return Promise.resolve({ok:response.ok,json:async()=>{
+  const value=await response.json();
+  // Resume the probe after the notifier processes this result.
+  queueMicrotask(done);
+  return value;
+ }});
 };
 </script>"""
         probe = br"""<script>
 (async()=>{
- // The console shell loads nested frames of this page, so only the probe page itself reports.
- if(window.parent!==window.top) return;
  const failures=[];
  const check=(ok,label)=>{if(!ok) failures.push(label);};
- const flush=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
- const refresh=async value=>{answer=value;dispatchEvent(new Event('focus'));await flush();};
+ const refresh=(value,trigger)=>{
+  answer=value;
+  const finished=nextRead();
+  trigger();
+  return finished;
+ };
  const badges=[...document.querySelectorAll('[data-for-you-count]')];
  const hasCount=count=>badges.length===2 && badges.every(badge=>!badge.hidden && badge.textContent===String(count));
  const panel=document.querySelector('#action-popover');
  try{
-  await flush();
+  await firstRead;
   check(hasCount(fixture.confirmed),'The badges show the confirmed count.');
-  document.querySelector('.for-you-slot button').click();await flush();
-  await refresh(fixture.interim);
+  await refresh(fixture.interim,()=>document.querySelector('.for-you-slot button').click());
   check(hasCount(fixture.interim.count),'The badges show the latest response.');
   check(panel.querySelectorAll('article').length===fixture.interim.entries.length,'The panel shows the latest entries.');
-  await refresh(fixture.failure==='transport' ? null : {available:false});
+  await refresh(fixture.failure==='transport' ? null : {available:false},()=>dispatchEvent(new Event('focus')));
   check(hasCount(fixture.expected),'The badges retain the newest complete count after '+fixture.failure+'.');
   check(panel.querySelector('[data-panel-count]').textContent===String(fixture.expected),
         'The panel retains the newest complete count.');
@@ -795,7 +809,9 @@ window.fetch=(url,options)=>{
 })();
 </script>"""
         markup = source.replace(b"</head>", setup + b"</head>").replace(b"</body>", probe + b"</body>")
-        self.assertEqual(firefox_probe_results(markup), [[]])
+        for browser in WINDOW_BROWSERS:
+            with self.subTest(browser=browser):
+                self.assertEqual(window_probe_results({"/notifier": markup}, "/notifier", browser), [[]])
 
 
 def assert_notifier_browser(case: unittest.TestCase, width: int) -> None:
