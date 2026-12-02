@@ -14,6 +14,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum, auto
+from importlib import import_module
 import json
 import fcntl
 import hashlib
@@ -37,7 +38,7 @@ from urllib.parse import unquote, urlsplit
 
 from scripts.agents import worker_lifecycle
 from scripts.lib import (
-    build_folder_lock, build_folders, cancellation, conf, copy_record, file_lock, process_start,
+    build_folder_lock, build_folders, cancellation, conf, copy_record, file_lock, git_files, process_start,
 )
 from scripts.lib.command_locks import COMMAND_LOCKS as COMMAND_LOCKS
 from scripts.lib.copy_record import (
@@ -1251,16 +1252,27 @@ def write_snapshot_origin(tree: Path, origin: SnapshotOrigin, policy: SourcePoli
             return
     envrc = origin.envrc
     snapshot_commit = commit_at(tree, "HEAD")
-    write_text_atomic(tree.parent / copy_record.SNAPSHOT_ORIGIN, json.dumps({
+    fields = {
         "repository": origin.base.repository, "source_commit": origin.base.commit,
         "checkout": str(tree.resolve()), "snapshot_commit": snapshot_commit,
         "envrc_reference": envrc.value if isinstance(envrc, EnvrcReference) else "merge",
         "merged_input": envrc.merged_input if isinstance(envrc, MergedEnvrcReference) else "",
         "envrc_commit": envrc.committed_merge if isinstance(envrc, MergedEnvrcReference) else "",
-    }))
+    }
+    try:
+        checkout = git_files.locate(source)
+    except git_files.NotACheckout:
+        pass
+    else:
+        if checkout.git_dir != checkout.common_dir:
+            fields["git_dir"] = str(checkout.git_dir)
+            status = checkout.git_dir_status
+            fields["git_dir_generation"] = f"{status.st_dev}:{status.st_ino}"
+    write_text_atomic(tree.parent / copy_record.SNAPSHOT_ORIGIN, json.dumps(fields))
 
 
-def read_snapshot_origin(tree: Path, caller: Path) -> SnapshotOrigin | CloneSource:
+def read_snapshot_origin(tree: Path, caller: Path, *, original_caller: Path | None = None,
+                         caller_git_dir: Path | None = None) -> SnapshotOrigin | CloneSource:
     """Check the binding before using the caller's repository for trust.
 
     Processes with the same user identity are outside the threat model.
@@ -1274,9 +1286,15 @@ def read_snapshot_origin(tree: Path, caller: Path) -> SnapshotOrigin | CloneSour
         binding = cast(dict[str, object], raw)
         commit = binding.get("source_commit")
         head = binding.get("snapshot_commit")
-        if (binding.get("repository") != repository or binding.get("checkout") != str(tree.resolve())
+        expected_repository = str(original_caller) if caller_git_dir is not None else repository
+        if (binding.get("repository") != expected_repository or binding.get("checkout") != str(tree.resolve())
+                or caller_git_dir is not None and binding.get("git_dir") != str(caller_git_dir)
                 or not isinstance(head, str) or not isinstance(commit, str)):
             return CloneSource.UNAPPROVED
+        if caller_git_dir is not None:
+            status = caller_git_dir.stat()
+            if binding.get("git_dir_generation") != f"{status.st_dev}:{status.st_ino}":
+                return CloneSource.UNAPPROVED
         revisions = ["HEAD"]
         expected = [head]
         reference = binding.get("envrc_reference")
@@ -1301,14 +1319,35 @@ def read_snapshot_origin(tree: Path, caller: Path) -> SnapshotOrigin | CloneSour
 
 
 @contextmanager
-def requested_source(source: Path, policy: SourcePolicy, merge: MergePolicy) -> Generator[Path]:
+def snapshot_inputs(source: Path, policy: SourcePolicy, *, movable: bool) -> Generator[None]:
+    """Hold the checkouts and their build sources during a snapshot."""
+    inputs = [source]
+    if isinstance(policy, WorktreeSource):
+        inputs.append(Path(policy.worktree).expanduser().resolve())
+    with ExitStack() as claims:
+        for path in dict.fromkeys(inputs):
+            if movable:
+                try:
+                    checkout = git_files.locate(path)
+                except git_files.NotACheckout:
+                    pass
+                else:
+                    if not claims.enter_context(build_folders.checkout_snapshot_lock(checkout.git_dir)):
+                        raise CopyError(f"{path}: a checkout move is active. Run again after the move.")
+                    if git_files.locate(path) != checkout:
+                        raise CopyError(f"{path}: the source checkout moved before the snapshot")
+            _ = claims.enter_context(_git_source_use(path))
+        yield
+
+
+@contextmanager
+def requested_source(source: Path, policy: SourcePolicy, merge: MergePolicy, *,
+                     release: Callable[[Path], None] | None = None,
+                     validate: Callable[[Path], None] | None = None) -> Generator[Path]:
     """Freeze the requested files for admission without taking a numbered copy."""
-    with ExitStack() as lifetime:
-        _ = lifetime.enter_context(_git_source_use(source))
-        if isinstance(policy, WorktreeSource):
-            worktree = Path(policy.worktree).expanduser().resolve()
-            _ = lifetime.enter_context(_git_source_use(worktree))
+    with ExitStack() as lifetime, ExitStack() as claims:
         folder = lifetime.enter_context(build_folders.tool_folder("copies-source"))
+        _ = claims.enter_context(snapshot_inputs(source, policy, movable=release is not None))
         tree = folder / "source"
         tree.mkdir()
         origin = prepare_requested_source(tree, source, policy, merge)
@@ -1316,6 +1355,11 @@ def requested_source(source: Path, policy: SourcePolicy, merge: MergePolicy) -> 
         token = ADMISSION_SOURCE_COPIES.set((*ADMISSION_SOURCE_COPIES.get(),
             AdmissionSourceCopy(tree, copy_source(source))))
         try:
+            if validate is not None:
+                validate(tree)
+            if release is not None:
+                claims.close()
+                release(tree)
             yield tree
         finally:
             ADMISSION_SOURCE_COPIES.reset(token)
@@ -1406,11 +1450,12 @@ def ssh_envrc_anchor(snapshot: Path, checkout: Path, origin: SnapshotOrigin,
 
 
 @contextmanager
-def remote_step_source(source: Path, tree_id: str, caller: Path, trust: SshSourceTrust) -> Generator[Path]:
+def remote_step_source(source: Path, tree_id: str, caller: Path, trust: SshSourceTrust, *,
+                       caller_git_dir: Path | None = None) -> Generator[Path]:
     """Keep a registered copy of the admitted tree while the SSH runner uses it."""
     from scripts.lib import scratch
 
-    with (_git_source_use(source), _git_source_use(caller),
+    with (_git_source_use(source),
           build_folders.tool_folder("copies-ssh-source", copy_record.root()) as checkout):
         _ = prepare_requested_source(checkout, source, StagedSource(tree_id), NO_MERGE)
         if os.path.lexists(checkout / copy_record.RECORD):
@@ -1418,14 +1463,25 @@ def remote_step_source(source: Path, tree_id: str, caller: Path, trust: SshSourc
         scratch.exclude_copy_metadata(checkout)
         now = time.time()
         scratch.write_record(checkout, scratch.task_or_default("", now), now, throwaway=True)
-        origin = read_snapshot_origin(source, caller)
         anchor: CloneSourceCommit | CloneSource = CloneSource.UNAPPROVED
         envrc: CloneSourceCommit | CloneSource = CloneSource.UNAPPROVED
-        if isinstance(origin, SnapshotOrigin):
-            base = origin.base
-            anchor = ssh_trust_anchor(Path(base.repository), base.commit, trust)
-            if isinstance(anchor, CloneSourceCommit):
-                envrc = ssh_envrc_anchor(source, checkout, origin, anchor)
+        with ExitStack() as claims:
+            original_caller = caller
+            if caller_git_dir is not None:
+                if not claims.enter_context(build_folders.checkout_snapshot_lock(caller_git_dir, wait=True)):
+                    raise CopyError(f"{caller_git_dir}: a checkout move is active. Run again after the move.")
+                entry = (caller_git_dir / "gitdir").read_text(encoding="utf-8").rstrip("\n")
+                dot_git = (caller_git_dir / entry).resolve(strict=True)
+                caller = dot_git.parent
+                if not entry or dot_git.name != ".git" or git_files.at(caller).git_dir != caller_git_dir.resolve():
+                    raise CopyError(f"{caller_git_dir}: the Git admin folder does not identify the caller")
+            _ = claims.enter_context(_git_source_use(caller))
+            origin = read_snapshot_origin(source, caller, original_caller=original_caller, caller_git_dir=caller_git_dir)
+            if isinstance(origin, SnapshotOrigin):
+                base = origin.base
+                anchor = ssh_trust_anchor(Path(base.repository), base.commit, trust)
+                if isinstance(anchor, CloneSourceCommit):
+                    envrc = ssh_envrc_anchor(source, checkout, origin, anchor)
         register_scratch_clone(checkout, envrc, generated_from=anchor)
         yield checkout
 
@@ -1640,6 +1696,7 @@ def _command_copy(
     owner: str, repo: str | Path, policy: SourcePolicy, command: Sequence[str], *,
     merge: MergePolicy, step: str = "", gate_targets: placement.GateTargets | None = None, place_unnamed_gate: bool = True,
     check_source: Callable[[Path], None] | None = None, replaces: tuple[admission_wire.RunIdentity, ...] = (),
+    release_source: Callable[[Path], None] | None = None,
 ) -> Generator[AdmittedCommandCopy | DirectCommandCopy]:
     """Hold the copy and any first-step admission through the caller scope."""
     from scripts.build_queue import first_step
@@ -1650,14 +1707,19 @@ def _command_copy(
     named = gate_targets is not None and bool(gate_targets.names)
     try:
         with ExitStack() as scope:
+            if release_source is not None:
+                source = Path(repo).expanduser().resolve()
+                repo = scope.enter_context(requested_source(source, policy, merge, release=release_source,
+                                                            validate=check_source))
+                check_source = None
+                policy = CommittedSource(commit_at(repo, "HEAD"))
+                merge = NO_MERGE
             if isinstance(job, StepJob) and (named or not uses_parent_reservation(tuple(command))):
                 source = Path(repo).expanduser().resolve()
-                if (check_source is not None or named
+                if release_source is None and (check_source is not None or named
                         or place_unnamed_gate and command_program(command) in GATE_SCRIPTS
                         or isinstance(verify_command(command), VerifyCommand)):
-                    source = scope.enter_context(requested_source(source, policy, merge))
-                    if check_source is not None:
-                        check_source(source)
+                    source = scope.enter_context(requested_source(source, policy, merge, validate=check_source))
                     policy = CommittedSource(commit_at(source, "HEAD"))
                     merge = NO_MERGE
                 admission = first_step.admitted_run(command, source, targets=gate_targets,
@@ -3224,12 +3286,30 @@ def run_copy(args: CopyArguments, command: Sequence[str], policy: SourcePolicy, 
     with ExitStack() as scope:
         # Enter first so the handler stays in place until the queue place and the copy are released.
         scope.enter_context(term_ends_run())
+        starting_directory = Path.cwd()
+
+        def release_source(snapshot: Path) -> None:
+            os.chdir(snapshot)
+            _ = scope.callback(restore_copy_cwd)
+            if os.environ.get("UNIT_DETACHED_RECORD"):
+                module = import_module("scripts.agents.detached_runs")
+                release = cast(Callable[[], None], module.release_copies_source)
+                release()
+
+        def restore_copy_cwd() -> None:
+            os.chdir(starting_directory if starting_directory.is_dir() else starting_directory.anchor)
+
         captured = ""
         if isinstance(verification, VerifyCommand):
-            tree = scope.enter_context(requested_source(source, policy, merge))
+            try:
+                checkout = git_files.locate(source)
+                git_dir = str(checkout.git_dir) if checkout.git_dir != checkout.common_dir else ""
+            except git_files.NotACheckout:
+                git_dir = ""
+            tree = scope.enter_context(requested_source(source, policy, merge, release=release_source))
             prepared = DirectCommandCopy(tree)
             environment = {"COPIES_STEP_SOURCE": str(tree), "COPIES_STEP_POOL": str(copy_source(tree)),
-                           "COPIES_STEP_REPOSITORY": str(source),
+                           "COPIES_STEP_REPOSITORY": str(source), "COPIES_STEP_GIT_DIR": git_dir,
                            "COPIES_STEP_OWNER": owner, "COPIES_RUN_PID": str(os.getpid()), "UNIT_DETACHED_RUN": "1"}
             target = tree / "target"
             environment.update(CARGO_TARGET_DIR=str(target), CARGO_BUILD_BUILD_DIR=str(target))
@@ -3252,7 +3332,7 @@ def run_copy(args: CopyArguments, command: Sequence[str], policy: SourcePolicy, 
                 targets = targets.restrict(direct, OUTSIDE_GATE_TARGETS_ONLY)
             prepared = scope.enter_context(_command_copy(owner, source, policy, command, merge=merge,
                                                          gate_targets=targets, check_source=check_source,
-                                                         replaces=replaces))
+                                                         replaces=replaces, release_source=release_source))
             tree = prepared.tree
             environment = {"PYTHONDONTWRITEBYTECODE": "1", "COPIES_STEP_OWNER": owner,
                            "BUILDLOG_PREPARED_COPY": str(tree)}
@@ -3262,6 +3342,12 @@ def run_copy(args: CopyArguments, command: Sequence[str], policy: SourcePolicy, 
             target = tree / "target"
             locks = COMMAND_LOCKS.get()
         arguments = [part.replace("{tree}", str(tree)) for part in command]
+        launcher = parse_command_program(arguments, keep_path=True)
+        if not isinstance(launcher, OtherCommand):
+            program_path, options = launcher
+            script = Path(program_path)
+            if (isinstance(verification, VerifyCommand) and script == source / "scripts/direct/verify.sh"):
+                arguments[len(arguments) - len(options) - 1] = str(tree / "scripts/direct/verify.sh")
         environment["COPIES_COMMAND_LEASE_FDS"] = ",".join(map(str, locks))
         before = publication_candidates(tree, target, arguments, args.publish)
 
@@ -3935,7 +4021,7 @@ def _reported_errors() -> tuple[type[Exception], ...]:
     from scripts.lib import scratch
     from scripts.lib.build_copies import CopyGitFailure
 
-    return (CopyError, first_step.FirstStepRefused, OSError, scratch.ScratchError, build_folders.InvalidFolderForm,
+    return (CopyError, first_step.FirstStepRefused, OSError, git_files.GitFilesError, scratch.ScratchError, build_folders.InvalidFolderForm,
             CopyGitFailure, conf.Unusable, subprocess.SubprocessError)
 
 

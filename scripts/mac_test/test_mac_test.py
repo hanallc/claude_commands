@@ -14,6 +14,7 @@ import socket
 import os
 import runpy
 import select
+import signal
 import subprocess
 import sys
 import tempfile
@@ -3262,6 +3263,8 @@ elif [[ -n ${WATCH_FENCE_GATE:-} ]]; then
     read -r reply < "$WATCH_FENCE_GATE"
 elif [[ ${WATCH_FENCE_OPEN:-} == yes ]]; then
     printf 'p2346\0ccargo helper\0\n'
+elif [[ -n ${WATCH_ORPHAN_PID:-} ]] && kill -0 "$WATCH_ORPHAN_PID" 2>/dev/null; then
+    printf 'p%s\0cpython3.13\0\n' "$WATCH_ORPHAN_PID"
 else
     exit 1
 fi
@@ -3715,6 +3718,76 @@ fi
         self.assertTrue(fence.exists())
         check.assert_called_once()
         self.assertIn("result=LeftoversRemain leftovers=1 rc=0 count=1", output)
+
+    def start_orphan_fence_holder(self, fence: Path) -> int:
+        """Start a process that holds the start fence like the Mac tree of a stopped run, with no parent to wait for it."""
+        code = (
+            "import fcntl, os, time\n"
+            "if os.fork():\n"
+            "    os._exit(0)\n"
+            "fcntl.flock(8, fcntl.LOCK_EX)\n"
+            "os.write(9, str(os.getpid()).encode())\n"
+            "os.close(9)\n"
+            "time.sleep(600)\n"
+        )
+        ready, writer = os.pipe()
+        launcher = os.posix_spawn(sys.executable, [sys.executable, "-c", code], dict(os.environ), file_actions=[
+            (os.POSIX_SPAWN_OPEN, 8, str(fence), os.O_RDONLY, 0),
+            (os.POSIX_SPAWN_DUP2, writer, 9),
+            (os.POSIX_SPAWN_CLOSE, ready),
+        ])
+        os.close(writer)
+        _ = os.waitpid(launcher, 0)
+        with os.fdopen(ready, "rb") as reply:
+            pid = int(reply.read())
+
+        def end_orphan() -> None:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+        self.addCleanup(end_orphan)
+        return pid
+
+    def test_watcher_ends_the_orphan_fence_holders_of_an_ended_owner(self) -> None:
+        # The Dec 1 state: the owner on natedev ended, and its Mac process tree kept the start fence for hours.
+        path, fence = self.saved_mirror_claim(claim_id="79fd058d5d0b5cb197d2bfdc01cc9998", pid=1243154,
+                                              what="clippy cargo-berth")
+        fence.parent.mkdir(parents=True)
+        fence.touch()
+        _ = write_config_fixture(self.root / "mac_test.conf",
+                                  "host=config-mac\nclaim_idle_minutes=15\nclaim_poll_seconds=60\nkept_run_cleanup_minutes=30\n")
+        orphan = self.start_orphan_fence_holder(fence)
+        times = [self.now, self.now + timedelta(minutes=31), self.now + timedelta(minutes=32)]
+
+        def next_pass(_seconds: float) -> None:
+            if len(times) == 1:
+                raise ClaimPassEnded
+            _ = times.pop(0)
+
+        output = io.StringIO()
+        with mock.patch.dict(os.environ, {"WATCH_ORPHAN_PID": str(orphan)}), \
+             self.watch_mirror(mac_test.MacActive(5, 5)), \
+             mock.patch.object(mac_test, "utc_now", side_effect=lambda: times[0]), \
+             mock.patch.object(time, "sleep", side_effect=next_pass), redirect_stdout(output):
+            self.assertEqual(mac_test.command_watch_claim(self.paths, mac_test.read_config()), 0)
+        kept = ("Mac claim mirror check kept the claim: claim_id=79fd058d5d0b5cb197d2bfdc01cc9998 pid=1243154 "
+                + 'what="clippy cargo-berth" result=LeftoverCheckFailed leftovers=missing rc=missing '
+                + 'detail="the leftover check answer could not be read" '
+                + f'fence="the remote start fence is held by {orphan} python3.13"')
+        lines = output.getvalue().splitlines()
+        self.assertEqual(lines[:3], [
+            kept, kept,
+            "Mac claim watcher ended the start fence holders of an ended owner: "
+            + 'claim_id=79fd058d5d0b5cb197d2bfdc01cc9998 pid=1243154 what="clippy cargo-berth" held_minutes=31 '
+            + f'signalled="TERM {orphan} python3.13" result=LeftoversEnded',
+        ])
+        self.assertIn("the run left its mirror", lines[3])
+        self.assertFalse(path.exists())
+        self.assertFalse(fence.exists())
+        with self.assertRaises(ProcessLookupError):
+            os.kill(orphan, 0)
 
     def test_kept_mirror_diagnostic_redacts_and_limits_the_detail(self) -> None:
         credential = "AK" + "IA" + "0123456789ABCDEF"  # Split so the id scan finds no literal.
