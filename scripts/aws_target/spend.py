@@ -17,8 +17,9 @@ from scripts.aws_target import config as aws_config, ledger, measurement
 
 @dataclass(frozen=True)
 class Spend:
-    # Every billed day, each estimate day of the month of the last day through the last day,
-    # and each older estimate day after the newest bill; newest first.
+    # Include settled bills on all dates. Include other days through the cutoff.
+    # Keep estimates for days in the cutoff month, after the newest settled bill,
+    # or with a bill so far. List the newest days first.
     days: tuple[ledger.DailySpend, ...]
     daily_limit: Decimal
     monthly_limit: Decimal
@@ -36,6 +37,7 @@ class MonthSpend:
     billed_days: int
     # The 32-CPU gate compute share of the spend on those billed days.
     gate_share: Decimal
+    card: CardSpend
 
 
 @dataclass(frozen=True)
@@ -52,14 +54,34 @@ class CardSpend:
         return CardSpend(self.used + other.used, self.fixed + other.fixed, self.hana_storage + other.hana_storage,
                          self.booked + other.booked, self.outside + other.outside)
 
+    def rounded(self) -> CardSpend:
+        """Round each amount to cents as shown on the card."""
+        cent = Decimal('0.01')
+        return CardSpend(self.used.quantize(cent), self.fixed.quantize(cent), self.hana_storage.quantize(cent),
+                         self.booked.quantize(cent), self.outside.quantize(cent))
+
+    def rounded_inside(self) -> tuple[Decimal, Decimal, Decimal]:
+        """Return the rounded amounts that the card adds to its inside total."""
+        card = self.rounded()
+        return card.used, card.fixed, card.booked
+
 
 NO_CARD_SPEND = CardSpend(Decimal(0), Decimal(0), Decimal(0), Decimal(0), Decimal(0))
 
 
+def _has_bill(day: ledger.DailySpend) -> bool:
+    return day.source == 'AWS bill' or day.bill_so_far is not None
+
+
+def _day_amounts(day: ledger.DailySpend, *, bill_so_far: bool) -> tuple[Decimal, Decimal]:
+    if bill_so_far and day.bill_so_far is not None:
+        return day.bill_so_far.usd, day.bill_so_far.machine
+    return day.usd, day.parts.machine
+
+
 def day_card(day: ledger.DailySpend, *, bill_so_far: bool) -> CardSpend:
-    """Split one day; with bill_so_far, a day whose bill has not settled shows that bill read, not the estimate."""
-    total, machine = ((day.bill_so_far.usd, day.bill_so_far.machine) if bill_so_far and day.bill_so_far is not None
-                      else (day.usd, day.parts.machine))
+    """Split a day's spend. Use the bill so far when the caller requests it and a read exists."""
+    total, machine = _day_amounts(day, bill_so_far=bill_so_far)
     outside = min(day.outside_daily_limit.usd, machine)
     fixed = total - machine
     return CardSpend(machine - outside, fixed, min(day.parts.hana_storage, max(fixed, Decimal(0))), day.parts.booked,
@@ -67,9 +89,10 @@ def day_card(day: ledger.DailySpend, *, bill_so_far: bool) -> CardSpend:
 
 
 def month_card(days: Sequence[ledger.DailySpend], today: date) -> CardSpend:
-    """The sum of the day cards of the month of today."""
-    return sum((day_card(day, bill_so_far=False) for day in days if day.day.startswith(f'{today:%Y-%m}')),
-               NO_CARD_SPEND)
+    """Add the shown amounts of each day card in the month of today."""
+    today_key = today.isoformat()
+    return sum((day_card(day, bill_so_far=day.day < today_key).rounded()
+                for day in days if day.day.startswith(today_key[:7])), NO_CARD_SPEND)
 
 
 @dataclass(frozen=True)
@@ -137,7 +160,8 @@ def spend_from(inputs: measurement.MeasurementInputs, snapshot: measurement.AwsM
     newest_bill_day = max((spend.day for spend in spends if spend.source == 'AWS bill'), default='')
     month_start = last_day[:7] + '-01'
     days = sorted((spend for spend in spends if spend.source == 'AWS bill'
-                   or (spend.day <= last_day and (spend.day >= month_start or spend.day > newest_bill_day))),
+                   or (spend.day <= last_day
+                       and (spend.bill_so_far is not None or spend.day >= month_start or spend.day > newest_bill_day))),
                   key=lambda spend: spend.day, reverse=True)
     return Spend(tuple(days), inputs.settings.daily_limit_usd, inputs.settings.monthly_limit_usd)
 
@@ -153,14 +177,21 @@ def read_spend(settings_path: Path, directory: Path, instant: int, last_day: str
 
 
 def month_spend(days: Sequence[ledger.DailySpend], today: date, pace_days: int) -> MonthSpend | None:
-    """Month to date, and the month forecast from the average of the latest billed days."""
-    month = [spend for spend in days if spend.day.startswith(f'{today:%Y-%m}')]
-    billed = sorted((spend for spend in days if spend.source == 'AWS bill'), key=lambda spend: spend.day)[-pace_days:]
-    billed_usd = sum((spend.usd for spend in billed), Decimal(0))
-    if not month or not billed or billed_usd <= 0:
+    """Calculate month to date and forecast from recent days with a bill."""
+    today_key = today.isoformat()
+    month = [spend for spend in days if spend.day.startswith(today_key[:7])]
+    candidates = [(spend, amount) for spend in days if spend.day < today_key and _has_bill(spend)
+                  if (amount := _day_amounts(spend, bill_so_far=True)[0]) > 0]
+    billed = sorted(candidates, key=lambda entry: entry[0].day, reverse=True)[:pace_days]
+    if not month or not billed:
         return None
+    billed_usd = sum((amount for _, amount in billed), Decimal(0))
     pace = billed_usd / len(billed)
     days_left = calendar.monthrange(today.year, today.month)[1] - today.day + 1
-    forecast = sum((spend.usd for spend in month if spend.day < today.isoformat()), Decimal(0)) + pace * days_left
-    gates = sum((group.usd for spend in billed for group in spend.groups if group.group == ledger.SPEND_GROUPS[0]), Decimal(0))
-    return MonthSpend(sum((spend.usd for spend in month), Decimal(0)), forecast, pace, len(billed), gates / billed_usd)
+    base = sum((_day_amounts(spend, bill_so_far=True)[0] for spend in month if spend.day < today_key), Decimal(0))
+    to_date = base + sum((spend.usd for spend in month if spend.day >= today_key), Decimal(0))
+    card = month_card(month, today)
+    forecast = max(base + pace * days_left, to_date, sum(card.rounded_inside(), card.outside))
+    gates = sum((group.usd for spend, _ in billed for group in spend.groups
+                 if group.group == ledger.SPEND_GROUPS[0]), Decimal(0))
+    return MonthSpend(to_date, forecast, pace, len(billed), min(Decimal(1), gates / billed_usd), card)

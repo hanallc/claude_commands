@@ -23,7 +23,7 @@ from zoneinfo import ZoneInfo
 from scripts.aws_target import aws_trial, config, ledger, run_cost, spend
 from scripts.aws_target.daily_limit import COUNTED_IN_DAILY_LIMIT, DailyLimitScope, OutsideDailyLimit
 from scripts.aws_target.ledger_test_support import (
-    AwsSettingsFixture, CostFixture, charge_readings, git_only, instant,
+    AwsSettingsFixture, CostFixture, charge_readings, git_only, instant, write_settled_bill,
 )
 from scripts.buildlog import store
 from scripts.lib import conf, process_stop
@@ -645,22 +645,25 @@ class LedgerTests(CostFixture):
         self.assertEqual(self.book.accrued_cost(self.settings, now, window='month').cost, Decimal(10))
 
     def test_month_keeps_an_unsettled_day_older_than_a_settled_day(self) -> None:
-        self.replace('cost_explorer_unchanged_reads', '1')
+        self.replace('cost_explorer_interval_seconds', '1')
+        self.replace('cost_explorer_lookback_days', '5')
+        self.replace('cost_explorer_watch_days', '5')
+        self.replace('cost_explorer_unchanged_reads', '2')
         november_bill = instant('2026-11-29T00:00:00+00:00')
         december_bill = instant('2026-12-02T00:00:00+00:00')
-        now = december_bill + 86400
+        now = december_bill + 86401
         self.inventory(november_bill)
         self.observe(november_bill, 'terminated')
-        self.write_complete_bill_fixture(ledger.ChargeRead(
-            '2026-11-29', now, november_bill, november_bill + 86400, Decimal(3), Decimal(0), Decimal(0)))
-        self.write_complete_bill_fixture(ledger.ChargeRead(
-            '2026-12-02', now, december_bill, now, Decimal(5), Decimal(0), Decimal(0), (
+        write_settled_bill(self.state, ledger.ChargeRead(
+            '2026-11-29', now, november_bill, november_bill + 86400, Decimal(3), Decimal(0), Decimal(0)), self.settings)
+        write_settled_bill(self.state, ledger.ChargeRead(
+            '2026-12-02', now, december_bill, december_bill + 86400, Decimal(5), Decimal(0), Decimal(0), (
                 ledger.UsageTypeCost('USE2-SpotUsage:m7a.8xlarge', Decimal(3), Decimal(1), 'Hrs'),
                 ledger.UsageTypeCost('USE2-EBS:VolumeUsage.gp3', Decimal(2)),
-            )))
+            )), self.settings)
 
         published = spend.read_spend(self.settings, self.state, now, '2026-12-02')
-        assert isinstance(published, spend.Spend)
+        assert isinstance(published, spend.Spend), published
         self.assertEqual([(day.day, day.source, day.usd) for day in published.days], [
             ('2026-12-02', 'AWS bill', Decimal(5)),
             ('2026-12-01', 'estimated from the newest bill', Decimal(2)),
@@ -669,7 +672,20 @@ class LedgerTests(CostFixture):
         month = spend.month_spend(published.days, date(2026, 12, 2), pace_days=7)
         assert month is not None
         self.assertEqual(month.to_date, Decimal(7))
-        self.assertEqual((month.pace, month.billed_days), (Decimal(4), 2))
+        self.assertEqual((month.pace, month.billed_days), (Decimal(3), 1))
+
+        read = ledger.ChargeRead('2026-12-01', now, december_bill - 86400, december_bill,
+                                 Decimal(17), Decimal(2), Decimal(0))
+        _ = (self.state / 'charges' / '2026-12-01.json').write_text(json.dumps(ledger.charge_record(read)))
+        for cutoff, expected in (
+            ('2026-11-29', [('2026-12-02', None), ('2026-11-29', None)]),
+            ('2026-12-01', [('2026-12-02', None), ('2026-12-01', ledger.BillSoFar(Decimal(17), Decimal(0))),
+                            ('2026-11-29', None)]),
+        ):
+            with self.subTest(cutoff=cutoff):
+                shown = spend.read_spend(self.settings, self.state, now, cutoff)
+                assert isinstance(shown, spend.Spend), shown
+                self.assertEqual([(day.day, day.bill_so_far) for day in shown.days], expected)
 
     def test_quota_refusal_without_saved_time_is_expired(self) -> None:
         pool = ledger.SpotQuotaPool('us-west-2', ledger.SpotQuotaClass.STANDARD)

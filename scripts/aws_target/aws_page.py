@@ -431,7 +431,7 @@ def without_prices(table: spot_table.Table) -> spot_table.Table:
 
 def card_tile(label: str, card: aws_spend.CardSpend, note: str, words: Sequence[str] = ()) -> SpendTile:
     """One spend card as nate approved it in picture 58b35fc5f5fd (List 1023)."""
-    used, fixed, booked = (amount.quantize(Decimal('0.01')) for amount in (card.used, card.fixed, card.booked))
+    used, fixed, booked = card.rounded_inside()
     total = f'${used + fixed + booked:.2f}'
     tile: SpendTile = {
         'label': label, 'usd': total, 'note': note, 'inside': 'inside the daily limit',
@@ -479,11 +479,12 @@ def spend_data(spend: aws_spend.Spend | aws_config.MeasurementUnavailable, now: 
         return {'unavailable': '', 'tiles': tiles, 'forecast': ''}
     words = tuple(dict.fromkeys(words for day in spend.days if day.day.startswith(f'{today:%Y-%m}')
                                 for words in day.outside_daily_limit.words))
-    tiles.append(card_tile('Month to date', aws_spend.month_card(spend.days, today),
+    tiles.append(card_tile('Month to date', month.card,
                            f'UTC {today:%Y-%m}, of the ${spend.monthly_limit:.2f} monthly limit. '
                            + 'The monthly limit counts both amounts.', words))
-    forecast = (f'Month forecast: ${month.forecast:.2f} at ${month.pace:.2f} a day, the average of the last '
-                + f'{month.billed_days} billed days. 32-CPU gate compute is {month.gate_share:.0%} of the spend on those days.')
+    sample = 'the last day with a bill' if month.billed_days == 1 else f'the last {month.billed_days} days with a bill'
+    forecast = (f'Month forecast: ${month.forecast:.2f} at ${month.pace:.2f} a day, the average of {sample}. '
+                f'32-CPU gate compute is {month.gate_share:.0%} of {sample}.')
     return {'unavailable': '', 'tiles': tiles, 'forecast': forecast}
 
 

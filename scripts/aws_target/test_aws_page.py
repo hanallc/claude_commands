@@ -323,8 +323,95 @@ class AwsPageSpendCardTests(unittest.TestCase):
         card = aws_spend.month_card(days, datetime(2026, 12, 2, tzinfo=UTC).date())
         self.assertEqual(card, aws_spend.CardSpend(Decimal('2.5'), Decimal('1.5'), Decimal(0), Decimal(0), Decimal(1)))
 
+    def test_forecast_uses_the_newest_past_days_with_a_bill(self) -> None:
+        def day(name: str, source: str, usd: str, compute: str = '0') -> ledger.DailySpend:
+            return ledger.DailySpend(name, source, (
+                ledger.SpendGroupCost(ledger.SPEND_GROUPS[0], Decimal(compute)),
+                ledger.SpendGroupCost('storage', Decimal(usd) - Decimal(compute)),
+            ), 0)
+
+        now = ledger_test_support.instant('2026-12-05T12:00:00Z')
+        today = day('2026-12-05', 'AWS bill', '150', '30')
+        estimate = day('2026-12-04', 'estimate', '5', '2')
+        settled_zero = day('2026-12-03', 'AWS bill', '0')
+        unsettled_zero = replace(day('2026-12-02', 'estimate', '8', '5'),
+                                 bill_so_far=ledger.BillSoFar(Decimal(0), Decimal(0)))
+        december = day('2026-12-01', 'estimate', '17.55', '10')
+        unsettled = replace(december, bill_so_far=ledger.BillSoFar(Decimal('45.41'), Decimal('14.27')))
+        settled = day('2026-11-30', 'AWS bill', '14.59', '8')
+        older = day('2026-11-29', 'AWS bill', '40', '12')
+        small_bill = replace(december, bill_so_far=ledger.BillSoFar(Decimal(4), Decimal(2)))
+        december_days = (today, estimate, settled_zero, unsettled_zero)
+        outside = replace(day('2026-12-31', 'estimate', '25'),
+                          outside_daily_limit=ledger.OutsideDailyLimitSpend(1, Decimal('19.50')),
+                          parts=ledger.SpendParts(machine=Decimal('19.50'), booked_outside=Decimal('10.50')))
+        for case, instant, days, forecast, pace, share, sample in (
+            ('mixed bills', now, (*december_days, unsettled, settled, older),
+             '860.41', '30.00', '30%', 'last 2 days with a bill'),
+            ('one bill', now, (*december_days, small_bill), '159.00', '4.00', '100%', 'last day with a bill'),
+            ('outside booking', ledger_test_support.instant('2026-12-31T12:00:00Z'), (outside, settled),
+             '35.50', '14.59', '55%', 'last day with a bill'),
+        ):
+            with self.subTest(case=case):
+                data = aws_page.spend_data(aws_spend.Spend(days, Decimal(20), Decimal(400)), instant, 2)
+                self.assertEqual(data['forecast'], f'Month forecast: ${forecast} at ${pace} a day, the average of the {sample}. '
+                                 + f'32-CPU gate compute is {share} of the {sample}.')
+
 
 class AwsPageSettledAmountsTests(ledger_test_support.CostFixture):
+    def test_month_to_date_uses_past_bills_and_todays_estimate(self) -> None:
+        self.replace('cost_explorer_interval_seconds', '1')
+        self.replace('cost_explorer_lookback_days', '3')
+        self.replace('cost_explorer_watch_days', '3')
+        december = ledger_test_support.instant('2026-12-01T00:00:00Z')
+        today = ledger_test_support.instant('2026-12-02T00:00:00Z')
+        now = ledger_test_support.instant('2026-12-02T12:00:00Z')
+        zero = Decimal(0)
+        book = ledger.CostLedger(self.state)
+        book.record_inventory(ledger.ResourceInventory(december - 86400, (), 'fixture', builder_removed=True))
+        path = self.state / 'charges' / '2026-12-01.json'
+
+        for settled, prior_storage, machine, api, storage, day_totals, month_total, amounts in (
+            (False, '17.55', '14.27', '30.84', '.30', ('$0.30', '$45.41'), '$45.71', ('45.71', '45.41', '1407.71')),
+            (True, '17.55', '14.27', '30.84', '.30', ('$0.30', '$45.41'), '$45.71', ('45.71', '45.41', '1407.71')),
+            (False, '.006', '.008', '0', '.006', ('$0.01', '$0.02'), '$0.03', ('.020', '.014', '.434')),
+        ):
+            with self.subTest(settled=settled, storage=storage):
+                november_bill = ledger.ChargeRead(
+                    '2026-11-30', december + 1, december - 86400, december, Decimal(3) + Decimal(prior_storage), zero, zero, (
+                        ledger.UsageTypeCost('USE1-SpotUsage:m7a.8xlarge', Decimal(3)),
+                        ledger.UsageTypeCost('USE1-EBS:VolumeUsage.gp3', Decimal(prior_storage)),
+                    ))
+                ledger_test_support.write_settled_bill(self.state, november_bill, self.settings)
+                december_bill = ledger.ChargeRead(
+                    '2026-12-01', today + 1, december, today, Decimal(machine) + Decimal(api) + Decimal(storage),
+                    Decimal(prior_storage), zero, (
+                        ledger.UsageTypeCost('USE1-SpotUsage:m7a.8xlarge', Decimal(machine)),
+                        ledger.UsageTypeCost('USE1-APIRequest', Decimal(api)),
+                        ledger.UsageTypeCost('USE1-EBS:VolumeUsage.gp3', Decimal(storage)),
+                    ))
+                if settled:
+                    ledger_test_support.write_settled_bill(self.state, replace(december_bill, provisional=False), self.settings)
+                else:
+                    _ = path.write_text(json.dumps(ledger.charge_record(december_bill)))
+                spend = aws_spend.read_spend(self.settings, self.state, now, '2026-12-02')
+                assert isinstance(spend, aws_spend.Spend), spend
+                past = next(day for day in spend.days if day.day == december_bill.day)
+                self.assertEqual((past.usd, past.bill_so_far), (december_bill.actual_usd, None) if settled else (
+                    december_bill.estimated_usd, ledger.BillSoFar(december_bill.actual_usd, Decimal(machine))))
+                data = aws_page.spend_data(spend, now, 1)
+                today_tile, yesterday_tile, month_tile = data['tiles']
+                self.assertEqual((today_tile['usd'], yesterday_tile['usd']), day_totals)
+                with self.subTest(check='month card'):
+                    self.assertEqual(month_tile['usd'], month_total)
+                    self.assertGreaterEqual(Decimal(month_tile['usd'].removeprefix('$')),
+                                            Decimal(yesterday_tile['usd'].removeprefix('$')))
+                month = aws_spend.month_spend(spend.days, datetime.fromtimestamp(now, UTC).date(), pace_days=1)
+                assert month is not None
+                with self.subTest(check='month forecast'):
+                    self.assertEqual((month.to_date, month.pace, month.forecast),
+                                     tuple(map(Decimal, amounts)))
+
     def test_malformed_charge_file_keeps_the_page_and_valid_billed_hours(self) -> None:
         self.replace('cost_explorer_interval_seconds', '1')
         now = ledger_test_support.instant('2026-01-15T12:00:00Z')

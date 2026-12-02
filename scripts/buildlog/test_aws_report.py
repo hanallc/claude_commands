@@ -550,6 +550,20 @@ class AwsReportTests(MeasurementFixture):
                     current = self.render('2026-01-16')
                 self.assertIn('**Today (UTC 2026-01-16, estimate): $2.89 of the $20.00 daily limit. 1 gate runs.**', current)
                 self.assertIn(f'| 2026-01-15 | $3.00 | $0.08 | $0.03 | $0.00 | $2.29 | $0.60 | 3 | {label} |', current)
+        bill_so_far = ledger.DailySpend(DAY, 'estimated from configured prices', (
+            ledger.SpendGroupCost(ledger.SPEND_GROUPS[0], Decimal('10.00')),
+            ledger.SpendGroupCost(ledger.SPEND_GROUPS[1], Decimal('2.00')),
+            ledger.SpendGroupCost('kept-machine compute', Decimal('1.00')),
+            ledger.SpendGroupCost('storage', Decimal('3.00')),
+            ledger.SpendGroupCost('other', Decimal('1.55')),
+        ), 3, bill_so_far=ledger.BillSoFar(Decimal('45.41'), Decimal('14.27')))
+        for today, heading in ((DAY, 'Today'), ('2026-01-16', 'Latest day')):
+            with self.subTest(heading=heading):
+                lines = aws_report.daily_spend_lines([bill_so_far], Decimal(20), today)
+                self.assertEqual((lines[0], lines[4]), (
+                    f'**{heading} (UTC {DAY}, provisional bill): $45.41 of the $20.00 daily limit. 3 gate runs.**',
+                    f'| {DAY} | $45.41 | — | — | — | — | — | 3 | provisional bill |',
+                ))
         for amount in (Decimal('-0.0000036'), Decimal('0.0000036')):
             with self.subTest(amount=amount):
                 dust = ledger.ChargeRead(reading.day, at, reading.period_start, reading.period_end,
