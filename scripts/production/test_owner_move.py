@@ -10,7 +10,7 @@ from typing import override
 from unittest.mock import patch
 
 from scripts.console_text.test_support import accepting_console_text
-from scripts.production import owner_move, producer_map, staff, the_list
+from scripts.production import owner_move, producer_map, queue_order, staff, the_list
 from scripts.production.staff_rows_test_support import OTHER, OWNER, RUNNER
 
 MORTY = staff.StaffRow(staff.StaffId("536997b5-4415-4cb1-b683-d777e02e9a22"), "producer", "morty", staff.StaffRoot(),
@@ -54,14 +54,18 @@ class OwnerMoveTests(unittest.TestCase):
         working = self.add("Working", unit="example.", state=the_list.ItemState.WORKING)
         kept = self.add("Kept")
         unknown = self.add("Unknown", unit="no such unit")
+        by_id = self.add("By staff id", unit=FAR_UNIT.id)
+        producer_item = self.add("A producer item", owner=OTHER.id, unit=OWNER.id, state=the_list.ItemState.WORKING)
         _ = self.add("A unit item", owner=OWNER.id)
-        rows = {row.item.id: (row.owner, row.state, row.note)
+        rows = {row.item.id: (row.holder, row.owner, row.state, row.note)
                 for row in owner_move.owner_proposals(the_list.records(MORTY.id), MEMBERS)}
         self.assertEqual(rows, {
-            moved.id: (OWNER, the_list.ItemState.QUEUED, ""),
-            working.id: (OWNER, the_list.ItemState.WORKING, ""),
-            kept.id: (RUNNER, the_list.ItemState.NEW, ""),
-            unknown.id: (RUNNER, the_list.ItemState.NEW, "unit field 'no such unit' names no active unit")})
+            moved.id: (RUNNER, OWNER, the_list.ItemState.QUEUED, ""),
+            working.id: (RUNNER, OWNER, the_list.ItemState.WORKING, ""),
+            kept.id: (RUNNER, RUNNER, the_list.ItemState.NEW, ""),
+            unknown.id: (RUNNER, RUNNER, the_list.ItemState.NEW, "unit field 'no such unit' names no active unit"),
+            by_id.id: (RUNNER, FAR_UNIT, the_list.ItemState.QUEUED, ""),
+            producer_item.id: (OTHER, OWNER, the_list.ItemState.WORKING, "")})
 
     def test_the_producer_list_reads_the_map_of_the_owner_after_the_move(self) -> None:
         agrees = self.add("Agrees", unit="example")
@@ -85,10 +89,42 @@ class OwnerMoveTests(unittest.TestCase):
                                      lambda _identity, _members: producer_map.MappedProducer(MORTY, OWNER))
         self.assertEqual(summary, "show: 1 items, 1 to another owner, 0 with a note\n"
                          + "producer field and map disagree: 0 items\n")
-        self.assertIn(f"| {item.id} | example | Queued | New | A title / with a pipe |  |",
+        self.assertIn(f"| {item.id} | show/example | Queued | New | A title / with a pipe |  |",
                       (self.folder / "show.md").read_text())
         self.assertEqual((Path(os.environ["SHOWRUNNER_STATE_DIR"]) / MORTY.id / "list" / f"{item.id}.md").read_text(),
                          before)
+
+    def corrected(self, *rows: tuple[the_list.ListItem, str, str]) -> None:
+        self.folder.mkdir(parents=True, exist_ok=True)
+        _ = (self.folder / "show.md").write_text("| Item | Owner | State | Now | Title | Note |\n| --- | --- | --- | --- | --- | --- |\n"
+            + "".join(f"| {item.id} | {owner} | {state} | {item.state.value} | {item.title} |  |\n"
+                      for item, owner, state in rows))
+
+    def test_the_write_applies_the_corrected_list_in_item_order_and_a_rerun_changes_nothing(self) -> None:
+        first, second, kept = self.add("First"), self.add("Second"), self.add("Kept")
+        working = self.add("Working", state=the_list.ItemState.WORKING)
+        self.corrected((second, "show/example", "Queued"), (first, "show/example", "Queued"), (kept, "show", "New"),
+                       (working, "dwight", "Working"))
+        self.assertEqual(owner_move.write(MORTY.id, self.folder, MEMBERS), "4 rows read, 3 owners changed, 2 items queued\n")
+        saved = {item.id: the_list.load(MORTY.id, item.id) for item in (first, second, kept, working)}
+        self.assertEqual({identity: (item.owner, item.state) for identity, item in saved.items()}, {
+            first.id: (OWNER.id, the_list.ItemState.QUEUED), second.id: (OWNER.id, the_list.ItemState.QUEUED),
+            kept.id: (RUNNER.id, the_list.ItemState.NEW), working.id: (OTHER.id, the_list.ItemState.WORKING)})
+        self.assertEqual(queue_order.read(OWNER.id), (first.id, second.id))
+        self.assertEqual(owner_move.write(MORTY.id, self.folder, MEMBERS), "4 rows read, 0 owners changed, 0 items queued\n")
+        self.assertEqual([len(the_list.load(MORTY.id, identity).log) for identity in saved],
+                         [len(item.log) for item in saved.values()])
+
+    def test_one_bad_row_refuses_the_write_and_changes_no_record(self) -> None:
+        good, bad, working = self.add("Good"), self.add("Bad"), self.add("Working", state=the_list.ItemState.WORKING)
+        self.corrected((good, "show/example", "Queued"), (bad, "nobody", "Queued"), (working, "show", "New"))
+        with self.assertRaises(owner_move.OwnerMoveRefused) as refused:
+            _ = owner_move.write(MORTY.id, self.folder, MEMBERS)
+        self.assertEqual(str(refused.exception).splitlines(), [
+            "The write changed no record.",
+            f"show.md: {bad.id}: nobody: no active unit or showrunner or producer has this name or staff id.",
+            f"show.md: {working.id}: Working cannot become New in the move"])
+        self.assertEqual(the_list.load(MORTY.id, good.id).owner, RUNNER.id)
 
 
 if __name__ == "__main__":

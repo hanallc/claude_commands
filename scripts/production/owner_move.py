@@ -1,29 +1,36 @@
-"""List 1103 Phase 3: give each showrunner-owned open item its real owner.
+"""List 1103 Phase 3: give each open item that a showrunner or a producer owns its real owner.
 
-The dry run writes one list for each showrunner and one list of producer fields that disagree with the
-producer map. It changes no record. Each showrunner corrects its list; the write reads the corrected lists.
+The dry run writes one list for each showrunner or producer that owns open items, and one list of producer fields
+that disagree with the producer map. It changes no record. Each holder corrects its list; the write reads the lists.
 """
 from __future__ import annotations
 
 import argparse
+import re
 import sys
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import cast
 
-from scripts.production import investigation, producer_map, staff, the_list
+from scripts.lib import conf
+from scripts.production import investigation, producer_map, record_store, staff, the_list
 
-# The kinds that the unit field can name. A unit of the item's own showrunner wins over a unit of the same name elsewhere.
+# The kinds that the unit field can name. A unit of the item's own holder wins over a unit of the same name elsewhere.
 _OWNER_KINDS: tuple[staff.Kind, ...] = ("unit", "showrunner")
+# The owners whose items move: each one holds a list.
+_HOLDER_KINDS: frozenset[staff.Kind] = frozenset({"showrunner", "producer"})
+# Each kind that an Owner cell of a list can name.
+_LIST_OWNER_KINDS: tuple[staff.Kind, ...] = ("unit", "showrunner", "producer")
 PRODUCERS_FILE = "producers.md"
 
 
 @dataclass(frozen=True)
 class OwnerProposal:
-    """One showrunner-owned open item, its proposed owner and state, and why the unit field gave no owner."""
+    """One open item of a showrunner or producer, its proposed owner and state, and why the unit field gave no owner."""
 
     item: the_list.ListItem
-    showrunner: staff.StaffRow
+    holder: staff.StaffRow
     owner: staff.StaffRow
     state: the_list.ItemState
     note: str
@@ -41,37 +48,38 @@ class ProducerMismatch:
 MapLookup = Callable[[staff.StaffId, staff.StaffSnapshot], producer_map.MappedProducer | producer_map.NoProducer]
 
 
-def unit_owner(item: the_list.ListItem, showrunner: staff.StaffRow,
+def unit_owner(item: the_list.ListItem, holder: staff.StaffRow,
                members: staff.StaffSnapshot) -> staff.StaffRow | str:
-    """The member the unit field names, or the reason it names none."""
+    """The member the unit field names by name or staff id, or the reason it names none."""
     text = item.unit.strip().rstrip(".").strip()
-    rows = [row for kind in _OWNER_KINDS for row in staff.active(members, kind) if row.name.casefold() == text.casefold()]
-    own = [row for row in rows if showrunner.id in investigation.owner_chain(row.id, members)]
+    rows = [row for kind in _OWNER_KINDS for row in staff.active(members, kind)
+            if row.name.casefold() == text.casefold() or row.id == text.lower()]
+    own = [row for row in rows if holder.id in investigation.owner_chain(row.id, members)]
     match = own or rows
     if len(match) == 1:
         return match[0]
     return f"unit field '{item.unit}' names {'more than one member' if match else 'no active unit'}"
 
 
-def proposed_state(item: the_list.ListItem, owner: staff.StaffRow, showrunner: staff.StaffRow) -> the_list.ItemState:
+def proposed_state(item: the_list.ListItem, owner: staff.StaffRow, holder: staff.StaffRow) -> the_list.ItemState:
     """Working stays Working. A New item with a new owner goes to Queued. Other states wait for the marks phase."""
-    if item.state is the_list.ItemState.NEW and owner != showrunner:
+    if item.state is the_list.ItemState.NEW and owner != holder:
         return the_list.ItemState.QUEUED
     return item.state
 
 
 def owner_proposals(items: Iterable[the_list.ListItem], members: staff.StaffSnapshot) -> tuple[OwnerProposal, ...]:
-    """Propose an owner for each open item that a showrunner owns: the unit field, else the showrunner."""
+    """Propose an owner for each open item that a showrunner or producer owns: the unit field, else the holder."""
     proposals: list[OwnerProposal] = []
     for item in sorted(items, key=lambda row: row.number):
         if item.state is the_list.ItemState.CLOSED or isinstance(item.owner, the_list.UnassignedOwner):
             continue
-        showrunner = members.by_id(item.owner)
-        if showrunner is None or showrunner.kind != "showrunner":
+        holder = members.by_id(item.owner)
+        if holder is None or holder.kind not in _HOLDER_KINDS:
             continue
-        found = unit_owner(item, showrunner, members) if item.unit.strip() else showrunner
-        owner, note = (found, "") if isinstance(found, staff.StaffRow) else (showrunner, found)
-        proposals.append(OwnerProposal(item, showrunner, owner, proposed_state(item, owner, showrunner), note))
+        found = unit_owner(item, holder, members) if item.unit.strip() else holder
+        owner, note = (found, "") if isinstance(found, staff.StaffRow) else (holder, found)
+        proposals.append(OwnerProposal(item, holder, owner, proposed_state(item, owner, holder), note))
     return tuple(proposals)
 
 
@@ -103,14 +111,22 @@ def _row(*cells: str) -> str:
     return "| " + " | ".join(" ".join(cell.replace("|", "/").split()) for cell in cells) + " |"
 
 
-def showrunner_list(showrunner: staff.StaffRow, proposals: Sequence[OwnerProposal]) -> str:
-    """One showrunner's list. The showrunner changes the Owner or State cell of a row, and nothing else."""
-    lines = [f"# Owner move: {showrunner.name}", "",
+def owner_cell(owner: staff.StaffRow, members: staff.StaffSnapshot) -> str:
+    """The name of the owner, or its path when another active owner has the same name. The write reads both."""
+    same = [row for kind in _LIST_OWNER_KINDS for row in staff.active(members, kind)
+            if row.name.casefold() == owner.name.casefold()]
+    return owner.name if len(same) <= 1 else members.qualified_name(owner)
+
+
+def holder_list(holder: staff.StaffRow, proposals: Sequence[OwnerProposal], members: staff.StaffSnapshot) -> str:
+    """One holder's list. The holder changes the Owner or State cell of a row, and nothing else."""
+    lines = [f"# Owner move: {holder.name}", "",
              f"Dry run: {len(proposals)} open items. No record changed.",
-             "Change the Owner cell to a unit, to this showrunner or to a producer, by name.",
+             f"Change the Owner cell to a unit, to a showrunner, to {holder.name} or to a producer.",
+             "Use the name, or the path (show/unit) when two members have the same name.",
              "Change the State cell to New, Queued or Working. The write keeps the old item order.", "",
              "| Item | Owner | State | Now | Title | Note |", "| --- | --- | --- | --- | --- | --- |"]
-    lines.extend(_row(row.item.id, row.owner.name, row.state.value, row.item.state.value, row.item.title, row.note)
+    lines.extend(_row(row.item.id, owner_cell(row.owner, members), row.state.value, row.item.state.value, row.item.title, row.note)
                  for row in proposals)
     return "\n".join(lines) + "\n"
 
@@ -127,32 +143,117 @@ def producers_list(mismatches: Sequence[ProducerMismatch], members: staff.StaffS
 
 def dry_run(items: Sequence[the_list.ListItem], members: staff.StaffSnapshot, folder: Path,
             lookup: MapLookup = producer_map.producer_for) -> str:
-    """Write each showrunner's list and the producer list into the folder. Return a count line for each."""
+    """Write each holder's list and the producer list into the folder. Return a count line for each."""
     proposals = owner_proposals(items, members)
     folder.mkdir(parents=True, exist_ok=True)
     summary: list[str] = []
-    for showrunner in sorted({row.showrunner for row in proposals}, key=lambda row: row.name):
-        own = [row for row in proposals if row.showrunner == showrunner]
-        _ = (folder / f"{showrunner.name}.md").write_text(showrunner_list(showrunner, own), encoding="utf-8")
-        moved = sum(row.owner != showrunner for row in own)
+    for holder in sorted({row.holder for row in proposals}, key=lambda row: row.name):
+        own = [row for row in proposals if row.holder == holder]
+        _ = (folder / f"{holder.name}.md").write_text(holder_list(holder, own, members), encoding="utf-8")
+        moved = sum(row.owner != holder for row in own)
         notes = sum(bool(row.note) for row in own)
-        summary.append(f"{showrunner.name}: {len(own)} items, {moved} to another owner, {notes} with a note")
+        summary.append(f"{holder.name}: {len(own)} items, {moved} to another owner, {notes} with a note")
     mismatches = producer_mismatches(items, proposals, members, lookup)
     _ = (folder / PRODUCERS_FILE).write_text(producers_list(mismatches, members), encoding="utf-8")
     summary.append(f"producer field and map disagree: {len(mismatches)} items")
     return "\n".join(summary) + "\n"
 
 
+WRITE_SOURCE = "owner move (List 1103)"
+_ITEM_ID = re.compile(r"L[1-9]\d*")
+
+
+class OwnerMoveRefused(ValueError):
+    """A corrected list has a row that the write cannot apply. The write changes no record."""
+
+
+@dataclass(frozen=True)
+class ListRow:
+    """One row of a corrected list: the item, its owner and its state."""
+
+    item_id: str
+    owner: staff.StaffRow
+    state: the_list.ItemState
+
+
+def read_rows(text: str) -> tuple[tuple[str, str, str], ...]:
+    """Read the Item, Owner and State cells of each item row of one list."""
+    rows: list[tuple[str, str, str]] = []
+    for line in text.splitlines():
+        cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+        if len(cells) >= 3 and _ITEM_ID.fullmatch(cells[0]) is not None:
+            rows.append((cells[0], cells[1], cells[2]))
+    return tuple(rows)
+
+
+def _list_row(item: the_list.ListItem, owner_name: str, state_name: str, members: staff.StaffSnapshot) -> ListRow | str:
+    found = producer_map.find_member(owner_name, members, _LIST_OWNER_KINDS)
+    if isinstance(found, producer_map.UnknownMember):
+        return f"{item.id}: {found.reason(_LIST_OWNER_KINDS)}"
+    try:
+        state = the_list.ItemState(state_name)
+    except ValueError:
+        return f"{item.id}: '{state_name}' is not a state"
+    if state is not item.state and not (item.state is the_list.ItemState.NEW and state is the_list.ItemState.QUEUED):
+        return f"{item.id}: {item.state.value} cannot become {state.value} in the move"
+    return ListRow(item.id, found, state)
+
+
+def write(keeper: staff.StaffId, folder: Path, members: staff.StaffSnapshot) -> str:
+    """Apply the corrected lists. Check every row first; one bad row refuses the write. A rerun changes nothing."""
+    rows: list[ListRow] = []
+    faults: list[str] = []
+    for path in sorted(folder.glob("*.md")):
+        if path.name == PRODUCERS_FILE:
+            continue
+        for identity, owner_name, state_name in read_rows(path.read_text(encoding="utf-8")):
+            item = the_list.load(keeper, identity)
+            if item.state is the_list.ItemState.CLOSED:
+                continue
+            row = _list_row(item, owner_name, state_name, members)
+            if isinstance(row, str):
+                faults.append(f"{path.name}: {row}")
+            else:
+                rows.append(row)
+    if faults:
+        raise OwnerMoveRefused("The write changed no record.\n" + "\n".join(faults))
+    owners = queued = 0
+    for row in sorted(rows, key=lambda entry: int(entry.item_id[1:])):
+        item = the_list.load(keeper, row.item_id)
+        if item.owner != row.owner.id:
+            item = the_list.update(keeper, row.item_id, {"owner": row.owner.id}, source=WRITE_SOURCE)
+            owners += 1
+        if row.state is the_list.ItemState.QUEUED and item.state is the_list.ItemState.NEW:
+            _ = the_list.queue_item(keeper, row.item_id, top=False, source=WRITE_SOURCE)
+            queued += 1
+    return f"{len(rows)} rows read, {owners} owners changed, {queued} items queued\n"
+
+
 class Arguments(argparse.Namespace):
-    out: Path = Path()
+    out: Path | None = None
+    write: Path | None = None
 
 
 def main(arguments: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="List 1103 owner move: dry run. Write the lists; change no record.")
-    _ = parser.add_argument("--out", type=Path, required=True, help="the folder for the lists")
+    parser = argparse.ArgumentParser(description="List 1103 owner move: write the lists, or apply corrected lists.")
+    mode = parser.add_mutually_exclusive_group(required=True)
+    _ = mode.add_argument("--out", type=Path, help="dry run: the folder for the lists; change no record")
+    _ = mode.add_argument("--write", type=Path, help="the folder of corrected lists to apply")
     args = parser.parse_args(arguments, namespace=Arguments())
+    members = staff.snapshot()
+    if args.write is not None:
+        keeper = record_store.list_keeper(conf.read_or_repository("console"), members)
+        if keeper is None:
+            print("owner_move: the List keeper is unavailable.", file=sys.stderr)
+            return 1
+        try:
+            print(write(keeper.id, args.write, members), end="")
+        except OwnerMoveRefused as error:
+            print(f"owner_move: {error}", file=sys.stderr)
+            return 1
+        return 0
     items = [row.item for row in the_list.scan_list_records(skip_unreadable=lambda _keeper, _identity: True)]
-    print(dry_run(items, staff.snapshot(), args.out), end="")
+    print(dry_run(items, members, cast(Path, args.out)), end="")
     return 0
 
 
