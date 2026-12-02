@@ -57,6 +57,19 @@ class GateDispatchBinding:
 
 
 GateDispatchSettlement = Literal["no launch", "launch ended"]
+RUN_WORD_REFUSED = "run word refused"
+
+
+def worker_run_word_refusal(folder: Path) -> placement.AttemptCancelled | None:
+    """Read the final refusal that the worker saved before any AWS call."""
+    try:
+        outcome = mapping(cast(object, json.loads((folder / 'outcome.json').read_text())))
+    except (OSError, ValueError):
+        return None
+    reason = outcome.get('reason')
+    if outcome.get('status') == RUN_WORD_REFUSED and isinstance(reason, str) and reason:
+        return placement.AttemptCancelled(reason)
+    return None
 
 
 @dataclass(frozen=True)

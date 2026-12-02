@@ -66,6 +66,10 @@ class CloudDeclined:
     reason: str
 
 
+class CloudRunWordRefused(CloudDeclined):
+    """The request and the tested commit cannot use the same run word."""
+
+
 @dataclass(frozen=True)
 class CloudRunIncomplete:
     reason: str = 'The AWS gate ended without a verdict'
@@ -1204,6 +1208,7 @@ class GateWorker:
 
     def launch(self, folder: Path, request: dict[str, object], deployment: dict[str, object]) -> str | CloudDeclined:
         attempt = ledger.text(request, 'attempt')
+        mode = ledger.text(request, 'mode')
         self.book.require_gate_launchable(attempt)
         path = folder / 'launch.json'
         resuming = path.exists()
@@ -1241,7 +1246,7 @@ class GateWorker:
             else:
                 readings = self.live_spot_prices(variants)
                 live_prices = [price for reading in readings if reading.used for price in reading.prices]
-                variants = self.rank_variants(variants, ledger.text(request, 'mode'), live_prices,
+                variants = self.rank_variants(variants, mode, live_prices,
                                               outside_daily_limit=OUTSIDE_DAILY_LIMIT in request,
                                               request_expiry=expires)
                 if not variants:
@@ -1278,7 +1283,7 @@ class GateWorker:
                 return gate_record.NoGateTimeLimit('paired trial')
             if request.get('named_modules') is True:
                 return gate_record.NoGateTimeLimit('named modules')
-            targeted = gate.SuiteMode(str(request['mode'])) is gate.SuiteMode.TARGETED and not request.get('full', False)
+            targeted = mode == gate.SuiteMode.TARGETED.value and not request.get('full', False)
             return gate.read_time_limit(vcpus, cast(list[str], request['modules']), vcpus, targeted)
 
         skipped_for_time = False
@@ -2400,7 +2405,7 @@ def run(repo: Path, *, mode: gate.SuiteMode, full: bool, module_time_limit_s: fl
         outcome = CloudDeclined(str(error))
     if isinstance(outcome, CloudDeclined):
         if attempt.interruptions:
-            outcome = CloudDeclined(f'Spot interruption on {attempt.interruptions} attempts; ' + outcome.reason)
+            outcome = replace(outcome, reason=f'Spot interruption on {attempt.interruptions} attempts; ' + outcome.reason)
         try:
             append_launch(attempt.directory, {'time': time.time(), 'attempt': attempt.identifier,
                 'instance_type': '', 'vcpus': 0, 'result': 'fallback', 'mode': attempt.mode.value, 'region': '',
@@ -2615,7 +2620,7 @@ def run_cloud(repo: Path, *, mode: gate.SuiteMode, full: bool, module_time_limit
                         raise GateRefused('The checkout changed between cloud attempts')
                     if not accepts_suite_mode(repo, ledger.text(request, 'commit'), mode):
                         reservation.status = 0
-                        return CloudDeclined(old_candidate_reason(mode))
+                        return CloudRunWordRefused(old_candidate_reason(mode))
                     if _saved_gate_job(request) != attempt.gate_job:
                         request['gate_job'] = state['gate_job']
                     request['mode'] = mode.value
@@ -2790,6 +2795,8 @@ def run_service(repo: Path, folder: Path, request: dict[str, object], command: S
     if not result.exists():
         return CloudDeclined(NO_SCALER_RESULT)
     outcome = read(result)
+    if outcome.get('status') == gate_dispatch.RUN_WORD_REFUSED:
+        return CloudRunWordRefused(ledger.text(outcome, 'reason'))
     if outcome.get('status') != 'complete':
         return CloudDeclined(ledger.text(outcome, 'reason'))
     try:
@@ -2879,6 +2886,13 @@ def execute_gate_worker(folder: Path, worker: Callable[[], GateWorker]) -> int:
     if (folder / 'outcome.json').exists() and read(folder / 'outcome.json').get('status') != 'pending':
         return 0
     request = read(folder / 'request.json')
+    word = request.get('mode', '')
+    try:
+        _ = gate.SuiteMode(word)
+    except ValueError:
+        reason = f'The tested commit sends the old run word {word!r}. Merge main first.'
+        save(folder / 'outcome.json', {'status': gate_dispatch.RUN_WORD_REFUSED, 'reason': reason})
+        return 0
     outcome: dict[str, object]
     if (request.get('source_form') == gate_source.SOURCE_FORM and not (folder / 'launch.json').exists()
             and not (folder / gate_source.SOURCE_ARCHIVE).is_file()):
@@ -2964,6 +2978,8 @@ def route(repo: Path, *, mode: gate.SuiteMode, full: bool, module_time_limit_s: 
     if isinstance(outcome, CloudCompleted):
         return outcome.run
     if settlement == 'no launch':
+        if isinstance(outcome, CloudRunWordRefused):
+            raise GateRefused(outcome.reason)
         raise gate.AwsGateTookNoRun(f'AWS gate took no run. {outcome.reason}')
     raise gate.AwsGateLaunchPending(f'The AWS gate result is unknown. {outcome.reason}')
 
@@ -2979,6 +2995,8 @@ def report_assigned_gate(assignment: placement.PlacementAssignment, dispatch: As
                 else execution_identity.ExecutionEvidenceUnavailable('AWS gate dispatch', time.time()))
     if isinstance(outcome, CloudCompleted):
         disposition = placement.AttemptCompleted(int(not outcome.run.passed))
+    elif isinstance(outcome, CloudRunWordRefused):
+        disposition = placement.AttemptCancelled(outcome.reason)
     elif settled == 'no launch':
         disposition = placement.PrelaunchRefused(f'AWS gate took no run. {outcome.reason}')
     elif isinstance(settled, placement.DispatchPathPending):
