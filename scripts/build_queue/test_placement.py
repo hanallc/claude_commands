@@ -3,9 +3,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Generator, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import AbstractContextManager, nullcontext, redirect_stderr, redirect_stdout
+from contextlib import AbstractContextManager, contextmanager, nullcontext, redirect_stderr, redirect_stdout
 import io
 import json
 import os
@@ -5816,12 +5816,27 @@ with mock.patch.object(subprocess, "run", side_effect=private_transport), \
                 controller.mac_repository = mirror.claim_repository()
                 return offload.FreshMacClaim(1)
 
+            checkout = fixture.root / "build/hana/mac"
+
+            @contextmanager
+            def hold_folder(*_args: object) -> Generator[None]:
+                token = offload.offload_fixed_folder.set(offload.HeldOffloadFolder(checkout))
+                try:
+                    yield
+                finally:
+                    offload.offload_fixed_folder.reset(token)
+
+            def probe_folder(*_args: object) -> offload.ProbeSnapshot:
+                self.assertEqual(offload.offload_fixed_folder.get(), offload.HeldOffloadFolder(checkout))
+                return offload.ProbeSnapshot(100, "fixture")
+
             with (mock.patch.object(copies, "remote_lease", return_value=nullcontext()),
                   mock.patch.object(offload, "request_mirror"),
                   mock.patch.object(offload, "claim_for_run", side_effect=claim),
+                  mock.patch.object(offload, "remote_fixed_folder", side_effect=hold_folder),
                   mock.patch.object(offload, "copy_tracked_scripts", return_value=True),
                   mock.patch.object(offload, "copy_tree_with_key", return_value=offload.CopiedTree(offload.KnownTreeKey("source"))),
-                  mock.patch.object(offload, "probe_mac", return_value=offload.ProbeSnapshot(100, "fixture")) as probe,
+                  mock.patch.object(offload, "probe_mac", side_effect=probe_folder) as probe,
                   mock.patch.object(offload, "release_claim")):
                 args.recovery_fd = os.open(os.devnull, os.O_RDONLY)
                 self.assertEqual(build_targets.command_recover_probe(args), 0)

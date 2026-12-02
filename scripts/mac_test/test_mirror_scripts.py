@@ -3,9 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from contextlib import redirect_stdout
 from functools import cached_property
-from io import StringIO
 import json
 import os
 from pathlib import Path
@@ -91,7 +89,16 @@ class MirrorScriptTests(unittest.TestCase):
         return arguments[-1]
 
     def test_mac_control_scripts_do_not_match_mirror_selectors(self) -> None:
-        self.assert_control_scripts_skip_selectors(self.repositories)
+        shared_scripts = (self.host_probe_script(), mac_test.mac_activity_script())
+        all_mirrors = command_pattern(offload.ALL_MIRRORS)
+        for repository in self.repositories:
+            path = f"{self.root.relative}/{repository.name}"
+            observe = offload.leftover_check_script(repository, observe=True, mirror_root=self.root)
+            for script in (*shared_scripts, observe):
+                with self.subTest(repository=repository.name, script=script):
+                    self.assertNotIn(path, script)
+                    self.assertNotRegex(script, command_pattern(repository))
+                    self.assertNotRegex(script, all_mirrors)
 
     def test_fixed_mac_control_scripts_do_not_match_mirror_selectors(self) -> None:
         folder = offload.HeldOffloadFolder(Path("/private/verify builds + output/hana/mac"))
@@ -192,6 +199,8 @@ class MirrorScriptTests(unittest.TestCase):
 
     def test_activity_check_counts_only_the_runs_own_test_command(self) -> None:
         repository = self.repositories[0]
+        folder = offload.HeldOffloadFolder(Path("/Users/fixture/build") / repository.name / "mac")
+        self.addCleanup(offload.offload_fixed_folder.reset, offload.offload_fixed_folder.set(folder))
         config = eligibility.read_config(self.settings.source)
         request = offload.OffloadRequest(CONFIG, repository.name, "script-test", offload.NO_RESULT_FILE, (),
                                          owner="verify", holder_session="fixture-session")
@@ -207,12 +216,3 @@ class MirrorScriptTests(unittest.TestCase):
         for processes, expected in ((other_runs, mac_test.MacIdle()), ([*other_runs, test_run], mac_test.MacActive(1, 1))):
             with self.subTest(test_run=len(processes) > len(other_runs)):
                 self.assertEqual(self.activity(processes), expected)
-
-    def test_old_mac_probe_can_still_prepare_a_mirror(self) -> None:
-        repository = self.repositories[0]
-        with (tempfile.TemporaryDirectory() as home,
-              mock.patch.object(Path, "home", return_value=Path(home)),
-              redirect_stdout(StringIO()) as reports):
-            offload.prepare_mac_probe_mirrors(self.root.relative, 2, [f"0:{repository.name}"])
-            self.assertTrue((Path(home) / offload.remote_mirror(repository)).is_dir())
-        self.assertEqual(reports.getvalue(), "mirror_setup=0\tready\n")
