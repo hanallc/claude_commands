@@ -12,6 +12,7 @@ import shlex
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 import threading
 from typing import cast, override
@@ -28,7 +29,7 @@ from scripts.direct.verify_lint_scope_test_support import VerifyLintScopeFixture
 from scripts.direct.verify_mac_offload_test_support import FIXED_FOLDER_HOLDER
 from scripts.lib import build_folders
 from scripts.lib.process_group import open_descendant_pidfd
-from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE, write_config_fixture
+from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE, write_config_fixture, write_private_build_roots
 from scripts.mac_test import eligibility, mac_test, offload, claim_state
 from scripts.mac_test.offload_test_support import OffloadCommandFixture
 
@@ -698,10 +699,11 @@ class StepRecoveryTests(VerifyLintScopeFixture):
             'import json, os, sys\nfrom pathlib import Path\n'
             + 'with Path(os.environ["PACKAGE_ROOT"], "script-copies").open("a") as output:\n'
             + '    output.write(json.dumps(sys.argv[1:]) + "\\n")\n')
-        build_root = self.root.with_name("mac-build")
-        _ = write_config_fixture(self.root / "build_folders.conf",
-            f"roots.build={build_root}\nroots.build.natedev={build_root}\n"
-            + f"roots.gate={self.root / 'gate'}\nforms.build.mac=per-repository\n")
+        # The gate can set TMPDIR inside a scratch root that rejects fixed build folders.
+        build_root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="mac-build-", dir="/tmp"))).resolve()
+        build_config = self.root / "build_folders.conf"
+        _ = write_config_fixture(build_config, "forms.build.mac=per-repository\n")
+        write_private_build_roots(build_config, build_root)
         self.write_executable(self.root / "bin/fixed-folder-holder", FIXED_FOLDER_HOLDER)
         self.write_executable(self.root / "bin/ssh", r'''
 import json
