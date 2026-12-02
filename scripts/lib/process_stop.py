@@ -15,11 +15,10 @@ import signal
 import subprocess
 import sys
 import time
-from typing import TypeGuard, TypedDict, cast
+from typing import NotRequired, TypeGuard, TypedDict, cast
 from uuid import uuid4
 
-from scripts.lib import atomic_file, cancellation, file_lock, process_start
-from scripts.lib.build_folders import TEST_RUN_FOLDER_ENV, TEST_RUNS_NAME
+from scripts.lib import atomic_file, cancellation, file_lock, process_start, run_folder_state
 
 
 PROC = Path("/proc")
@@ -48,12 +47,15 @@ class RunSliceIdentity(TypedDict):
     path: str
     device: int
     inode: int
+    test_controller_registry: NotRequired[str]
 
 
 def is_slice_identity(value: object) -> TypeGuard[RunSliceIdentity]:
     match value:
         case {"unit": str(), "path": str(), "device": int(device), "inode": int(inode)}:
-            return type(device) is int and type(inode) is int
+            fields = cast(dict[str, object], value)
+            return (type(device) is int and type(inode) is int
+                    and ("test_controller_registry" not in fields or _absolute_path(fields["test_controller_registry"])))
         case _:
             return False
 
@@ -154,6 +156,8 @@ def _read_cgroup_file(directory: int, name: str) -> bytes:
 
 
 DETACHED_SLICE_ENV = "DETACHED_RUN_SLICE"
+_DETACHED_RECORD_ENV = "UNIT_DETACHED_RECORD"
+DETACHED_TEST_CONTROLLER_REGISTRY_ENV = "DETACHED_TEST_CONTROLLER_REGISTRY"
 RUN_SLICE_RECORD_SUFFIX = ".run-slice"
 GATE_CONTROLLER_ENV = "AWS_GATE_CONTROLLER_RECORD"
 _GATE_UNIT = re.compile(r"cloud-(?:gate|paired-trial)-[0-9a-f]{32}")
@@ -202,25 +206,50 @@ def read_user_unit(unit: str, timeout: float) -> UserUnitReading:
     return UserUnitReading(state, invocation, fields.get("Description", ""))
 
 
-def _gate_controllers(slice_name: str) -> Path:
+def _absolute_path(value: object) -> TypeGuard[str]:
+    return isinstance(value, str) and "\x00" not in value and Path(value).is_absolute()
+
+
+def _gate_controllers(root: Path, slice_name: str) -> Path:
     if not _is_run_slice_name(slice_name):
         raise SliceStopFailed(f"invalid run slice {slice_name!r}")
+    return root / "claude-gate-controllers" / slice_name
+
+
+def _test_controller_registry(slice_name: str) -> Path | None:
+    test_root = run_folder_state.controller_test_root()
+    if test_root is None:
+        return None
+    inherited = run_folder_state.process_environment_value(DETACHED_TEST_CONTROLLER_REGISTRY_ENV)
+    if _absolute_path(inherited) and (registry := Path(inherited)).name == slice_name:
+        return registry
     runtime = Path(_user_runtime_directory())
-    module_folder = os.environ.get("GATE_MODULE_TEMP_DIR")
-    run_folder = Path(os.environ.get(TEST_RUN_FOLDER_ENV, ""))
-    # An affected gate also has a run folder. Only a direct test has this parent name.
-    test_root = Path(module_folder) if module_folder else run_folder
-    if (test_root.is_absolute() and (module_folder or run_folder.parent.name == TEST_RUNS_NAME)
-            and not runtime.resolve().is_relative_to(test_root.resolve())):
-        runtime = test_root
-    return runtime / "claude-gate-controllers" / slice_name
+    root = runtime if runtime.resolve().is_relative_to(test_root.resolve()) else test_root
+    return _gate_controllers(root, slice_name)
 
 
-def _gate_controller_records(slice_name: str) -> list[Path]:
+def _live_controller_registry(slice_name: str) -> Path:
+    return _gate_controllers(Path(_user_runtime_directory()), slice_name)
+
+
+def _gate_controller_registries(run_slice: RunSliceIdentity) -> tuple[Path, ...]:
+    name = run_slice["unit"]
+    if "test_controller_registry" in run_slice:
+        # A real gate can share its slice with tests that start separate controllers.
+        return (_live_controller_registry(name), Path(run_slice["test_controller_registry"]))
+    return (_test_controller_registry(name) or _live_controller_registry(name),)
+
+
+def _gate_controller_records(run_slice: RunSliceIdentity) -> list[Path]:
+    return [path for registry in _gate_controller_registries(run_slice)
+            for path in _registry_entries(registry, ".controller") if not path.with_suffix(".unconfirmed").is_file()]
+
+
+def _registry_entries(registry: Path, suffix: str) -> Generator[Path]:
     with suppress(FileNotFoundError):
-        return [path for path in _gate_controllers(slice_name).iterdir()
-                if path.suffix == ".controller" and not path.with_suffix(".unconfirmed").is_file()]
-    return []
+        for path in registry.iterdir():
+            if path.suffix == suffix:
+                yield path
 
 
 @dataclass(frozen=True)
@@ -239,11 +268,8 @@ class UnconfirmedGateControllers:
 
 def unconfirmed_gate_controllers(run_slice: RunSliceIdentity) -> UnconfirmedGateControllers:
     """Read the cleanup markers for a run slice."""
-    try:
-        records = sorted(path.with_suffix(".controller") for path in _gate_controllers(run_slice["unit"]).iterdir()
-                         if path.suffix == ".unconfirmed")
-    except FileNotFoundError:
-        return UnconfirmedGateControllers((), ())
+    records = sorted(path.with_suffix(".controller") for registry in _gate_controller_registries(run_slice)
+                     for path in _registry_entries(registry, ".unconfirmed"))
     units: set[str] = set()
     unreadable_records: list[UnreadableGateControllerRecord] = []
     for record in records:
@@ -272,6 +298,7 @@ class GateController:
     record: Path
     folder: Path
     slice_name: str = ""
+    test_registry: str = ""
 
     @classmethod
     def register(cls, unit: str, timeout: float, folder: Path) -> GateController:
@@ -281,12 +308,17 @@ class GateController:
             if not any(parent.name == slice_name and _is_run_slice_path(parent)
                        for parent in _cgroup_path(os.getpid()).parents):
                 raise GateControllerStopFailed(f"{unit}: the caller is outside its run slice")
-        controller = cls(unit, timeout, folder / (uuid4().hex + ".controller"), folder, slice_name)
-        atomic_file.write_text_atomic(controller.record, json.dumps({
+        private_registry = _test_controller_registry(slice_name) if slice_name else None
+        test_registry = str(private_registry) if private_registry is not None else ""
+        controller = cls(unit, timeout, folder / (uuid4().hex + ".controller"), folder, slice_name, test_registry)
+        fields = {
             "unit": unit, "timeout": timeout, "folder": str(folder), "slice": slice_name,
-        }), new_file_mode=0o600)
+        }
+        if test_registry:
+            fields["test_registry"] = test_registry
+        atomic_file.write_text_atomic(controller.record, json.dumps(fields), new_file_mode=0o600)
         if slice_name:
-            registry = _gate_controllers(slice_name)
+            registry = private_registry or _live_controller_registry(slice_name)
             registry.mkdir(parents=True, exist_ok=True)
             (registry / controller.record.name).symlink_to(controller.record)
             atomic_file.sync_folder(registry)
@@ -299,12 +331,14 @@ class GateController:
         if isinstance(value, dict):
             fields = cast(dict[object, object], value)
             slice_name = fields.get("slice", "")
+            test_registry = fields.get("test_registry", "")
             match fields:
                 case {"unit": str(unit), "timeout": int(timeout) | float(timeout), "folder": str(folder)} if (
                         _GATE_UNIT.fullmatch(unit) and type(timeout) is not bool and 0 < timeout < float("inf")
                         and Path(folder).is_absolute() and "\x00" not in folder
+                        and isinstance(test_registry, str) and (not test_registry or _absolute_path(test_registry))
                         and isinstance(slice_name, str) and (not slice_name or _is_run_slice_name(slice_name))):
-                    return cls(unit, timeout, record, Path(folder), slice_name)
+                    return cls(unit, timeout, record, Path(folder), slice_name, test_registry)
                 case _:
                     pass
         raise ValueError(f"{record}: invalid gate controller record")
@@ -315,7 +349,8 @@ class GateController:
 
     def _forget_index(self) -> None:
         if self.slice_name:
-            index = _gate_controllers(self.slice_name) / self.record.name
+            registry = Path(self.test_registry) if self.test_registry else _live_controller_registry(self.slice_name)
+            index = registry / self.record.name
             index.unlink(missing_ok=True)
 
     def _forget(self) -> None:
@@ -475,7 +510,7 @@ def record_gate_controller_cleanup() -> None:
 def stop_gate_controllers(run_slice: RunSliceIdentity) -> None:
     """Stop the registered AWS controllers after the local processes end."""
     failures: list[str] = []
-    for path in _gate_controller_records(run_slice["unit"]):
+    for path in _gate_controller_records(run_slice):
         try:
             try:
                 controller = GateController.read(path)
@@ -594,13 +629,21 @@ def run_file_lock(record: Path, lock_path: Path, *, blocking: bool = True, creat
             return
 
 
+def _detached_test_registry(record: Path, slice_name: str) -> Path:
+    return _gate_controllers(record.resolve().parent, slice_name)
+
+
 def publish_run_slice(record: Path, scope: ScopeUnit) -> None:
     """Save the run slice before it execs the command."""
     with run_file_lock(record, record.with_suffix(".record.lock")):
         fields = cast(dict[str, object], json.loads(record.read_text()))
         if fields.get("run_id") != record.stem or fields.get("status") != "running" or fields.get("stop_reason"):
             raise ValueError("the run is no longer starting")
-        fields["command_slice"] = command_slice(os.getpid(), scope)
+        identity = command_slice(os.getpid(), scope)
+        if os.environ.get(_DETACHED_RECORD_ENV) == str(record):
+            # This path stays available after a test's temporary folder is released.
+            identity["test_controller_registry"] = str(_detached_test_registry(record, scope.slice))
+        fields["command_slice"] = identity
         # Index the record before the command can start.
         _ = atomic_file.create_text_atomic(record.with_suffix(RUN_SLICE_RECORD_SUFFIX), "")
         atomic_file.write_text_atomic(record, json.dumps(fields, indent=2, sort_keys=True))
@@ -614,6 +657,7 @@ def launch_in_slice(record: Path, scope: ScopeUnit, command: list[str]) -> int:
         return 125
     try:
         os.environ[DETACHED_SLICE_ENV] = scope.slice
+        os.environ[DETACHED_TEST_CONTROLLER_REGISTRY_ENV] = str(_detached_test_registry(record, scope.slice))
         os.execvp(command[0], command)
     except OSError as error:
         print(f"detached_runs: command did not start: {error}", file=sys.stderr)
@@ -632,7 +676,8 @@ def _open_saved_slice(scope: RunSliceIdentity) -> int:
         raise _SliceRemoved from error
     except OSError as error:
         raise SliceStopFailed(f"cannot open run slice: {error}") from error
-    if _directory_identity(scope["unit"], path, directory) != scope:
+    identity = _directory_identity(scope["unit"], path, directory)
+    if (identity["device"], identity["inode"]) != (scope["device"], scope["inode"]):
         os.close(directory)
         raise _SliceIdentityChanged("cannot open run slice: the directory identity changed")
     return directory
@@ -647,7 +692,7 @@ def slice_has_ended(scope: RunSliceIdentity) -> bool:
     with suppress(_SliceRemoved), _slice_events(scope) as (_, descriptor):
         if not _slice_is_empty(scope, descriptor):
             return False
-    return not _gate_controller_records(scope["unit"])
+    return not _gate_controller_records(scope)
 
 
 @contextmanager
@@ -737,7 +782,7 @@ def slice_processes_end_by(scope: RunSliceIdentity, deadline: float) -> bool:
 
 
 def slice_ends_by(scope: RunSliceIdentity, deadline: float) -> bool:
-    return slice_processes_end_by(scope, deadline) and not _gate_controller_records(scope["unit"])
+    return slice_processes_end_by(scope, deadline) and not _gate_controller_records(scope)
 
 
 def _wait_slice_event(descriptor: int, seconds: float) -> None:
@@ -764,7 +809,7 @@ def stop_slice(run_slice: RunSliceIdentity, grace: float, kill_grace: float) -> 
 def _controller_stop_seconds(run_slice: RunSliceIdentity) -> float:
     """The longest stop limit of the slice's registered AWS gate controllers, or zero."""
     limits = [0.0]
-    for path in _gate_controller_records(run_slice["unit"]):
+    for path in _gate_controller_records(run_slice):
         with suppress(OSError, ValueError, RecursionError):
             limits.append(GateController.read(path).timeout)
     return max(limits)
@@ -818,13 +863,13 @@ def release_slice(run_slice: RunSliceIdentity) -> SliceRelease:
                 return SliceRelease.POPULATED
     except (_SliceRemoved, _SliceIdentityChanged):
         return SliceRelease.COMPLETE
-    if _gate_controller_records(run_slice["unit"]):
+    if _gate_controller_records(run_slice):
         # A gate controller still holds the slice. The retry index keeps it.
         return SliceRelease.POPULATED
-    records = _gate_controllers(run_slice["unit"])
-    with suppress(FileNotFoundError):
-        if not any(records.iterdir()):
-            records.rmdir()
+    for records in _gate_controller_registries(run_slice):
+        with suppress(FileNotFoundError):
+            if not any(records.iterdir()):
+                records.rmdir()
     try:
         stopped = subprocess.run(["systemctl", "--user", "--no-block", "stop", "--", run_slice["unit"]],
                                  capture_output=True, text=True, check=False, env=user_systemd_environment())

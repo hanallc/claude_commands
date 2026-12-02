@@ -385,7 +385,8 @@ def _read_failed_slice_stops(path: Path) -> list[process_stop.RunSliceIdentity]:
         saved = cast(object, json.loads(path.read_text(encoding="utf-8")))
         if isinstance(saved, list):
             entries = cast(list[object], saved)
-            if all(process_stop.is_slice_identity(entry) and len(entry) == 4 for entry in entries):
+            if all(process_stop.is_slice_identity(entry)
+                   and len(entry) == 4 + int("test_controller_registry" in entry) for entry in entries):
                 return cast(list[process_stop.RunSliceIdentity], entries)
         raise ValueError("expected a list of run slice identities")
     except FileNotFoundError:

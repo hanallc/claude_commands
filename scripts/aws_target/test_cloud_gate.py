@@ -63,7 +63,7 @@ from scripts.production.gate_modules import GateRefused
 from scripts.production.gate_routes import GatePlacementIncomplete, GateTookNoRun
 from scripts.direct.wait_for_test_state import wait_until
 from scripts.copies import copies
-from scripts.lib import atomic_file, conf, limit_stops, process_stop
+from scripts.lib import atomic_file, build_folders, conf, limit_stops, process_stop, run_folder_state
 from scripts.lib.build_folders import TEST_RUN_FOLDER_ENV
 from scripts.lib.build_steps import CLAIM_FAILURE_SUFFIX, GATE_PRELAUNCH_REFUSED_STATUS, GATE_UNSETTLED_LAUNCH_STATUS
 from scripts.lib.checkout_test_support import copy_runtime, write_stdlib_tool
@@ -5320,19 +5320,64 @@ class GateDispatchJournalTests(unittest.TestCase):
         dispatch.journal.begin(binding, dispatch.holder)
         return dispatch
 
+    def controller_after_test_exit(self, root: Path, unit: str, folder: Path, cgroup: Path,
+                                   environment: dict[str, str]) -> process_stop.GateController:
+        run_slice = cgroup.parent
+        cgroups = root / 'cgroup'
+        scope_folder = cgroups / run_slice.relative_to('/')
+        scope_folder.mkdir(parents=True)
+        _ = (scope_folder / 'cgroup.events').write_text('populated 0\n')
+        stat = scope_folder.stat()
+        record = root / 'run.json'
+        _ = record.write_text(json.dumps({'run_id': record.stem, 'status': 'running'}))
+        identity = {'unit': run_slice.name, 'path': str(run_slice), 'device': stat.st_dev, 'inode': stat.st_ino}
+        script = root / 'register_controller.py'
+        bootstrap = 'import runpy, sys; runpy.run_path(sys.argv.pop(1))'
+        _ = script.write_text(f'''import os, sys
+from pathlib import Path
+from unittest.mock import patch
+from scripts.lib import process_stop
+
+if sys.argv[1:] == ['register']:
+    with patch.object(process_stop, '_cgroup_path', return_value=Path({str(cgroup)!r})):
+        print(process_stop.GateController.register({unit!r}, 10, Path({str(folder)!r})).record)
+else:
+    with patch.object(process_stop, 'command_slice', return_value={identity!r}):
+        raise SystemExit(process_stop.launch_in_slice(Path(os.environ['UNIT_DETACHED_RECORD']),
+            process_stop.ScopeUnit({run_slice.name!r}, {cgroup.name!r}),
+            [sys.executable, '-c', {bootstrap!r}, __file__, 'register']))
+''')
+        child = subprocess.run([sys.executable, '-c', bootstrap, str(script)],
+                               env={**os.environ, **environment, 'UNIT_DETACHED_RECORD': str(record)},
+                               capture_output=True, text=True, check=False, timeout=TEST_HANG_GUARD_SECS)
+        self.assertEqual(child.returncode, 0, child.stderr)
+        controller = process_stop.GateController.read(Path(child.stdout.strip()))
+        fields = cast(dict[str, object], json.loads(record.read_text()))
+        saved = fields['command_slice']
+        assert process_stop.is_slice_identity(saved)
+        with (mock.patch.dict(os.environ, {'XDG_RUNTIME_DIR': environment['XDG_RUNTIME_DIR'],
+                           gate.GATE_MODULE_TEMP_DIR: '', TEST_RUN_FOLDER_ENV: ''}),
+              mock.patch.object(process_stop, 'CGROUP_ROOT', cgroups)):
+            self.assertFalse(process_stop.slice_has_ended(saved))
+        return controller
+
     def test_reboot_recovers_controller_from_the_attempt_folder(self) -> None:
         run_slice = 'builds-detached-fixture.slice'
         cgroup = Path('/builds.slice/builds-detached.slice') / run_slice / 'fixture.scope'
         invocation = 'b' * 32
-        for started, live, module_folder, run_folder, registry_root in (
-            (True, False, '', '', 'old-runtime'),
-            (False, False, '', '', 'old-runtime'),
-            (True, True, '', '', 'old-runtime'),
-            (True, False, '', 'gate-test-runs/r', 'old-runtime'),
-            (True, False, '', 'test-runs/r', 'test-runs/r'),
-            (True, False, 'module', 'gate-test-runs/r', 'module'),
+        after_exit = ((True, False, 'module', '', '.', 'supervisor'),) if sys.platform == 'linux' else ()
+        for started, live, module_folder, run_folder, registry_root, boundary in (
+            (True, False, '', '', 'old-runtime', 'unmarked'),
+            (False, False, '', '', 'old-runtime', 'unmarked'),
+            (True, True, '', '', 'old-runtime', 'unmarked'),
+            (True, False, '', 'gate-test-runs/r', 'old-runtime', 'real gate'),
+            (True, False, '', 'test-runs/r', 'test-runs/r', 'direct test'),
+            (True, False, 'module', 'gate-test-runs/r', 'module', 'module test'),
+            (True, False, '', 'build/test-runs/repo/unit/test-runs/r', 'old-runtime', 'real gate'),
+            (True, False, '', 'test-runs/r', 'test-runs/r', 'cleared environment'),
+            *after_exit,
         ):
-            with self.subTest(started=started, live=live, module=module_folder, run=run_folder), TemporaryDirectory() as directory:
+            with self.subTest(boundary=boundary, started=started, live=live, run=run_folder), TemporaryDirectory() as directory:
                 root = Path(directory)
                 dispatch = self.dispatch_fixture(root)
                 folder = root / ('a' * 32)
@@ -5342,14 +5387,34 @@ class GateDispatchJournalTests(unittest.TestCase):
                 environment = {'XDG_RUNTIME_DIR': str(runtime), process_stop.DETACHED_SLICE_ENV: run_slice,
                                gate.GATE_MODULE_TEMP_DIR: str(root / module_folder) if module_folder else '',
                                TEST_RUN_FOLDER_ENV: str(root / run_folder) if run_folder else ''}
-                with (mock.patch.dict(os.environ, environment),
-                      mock.patch('scripts.lib.process_stop._cgroup_path', return_value=cgroup)):
-                    controller = process_stop.GateController.register(unit, 10, folder)
+                with mock.patch.object(run_folder_state, 'test_run_folder', run_folder_state.inherited_test_run_folder):
+                    if boundary == 'supervisor':
+                        controller = self.controller_after_test_exit(root, unit, folder, cgroup, environment)
+                    else:
+                        with (mock.patch.dict(os.environ, environment),
+                              mock.patch('scripts.lib.process_stop._cgroup_path', return_value=cgroup), ExitStack() as marks):
+                            if boundary == 'real gate':
+                                @contextmanager
+                                def gate_folder(_parent: object) -> Generator[Path]:
+                                    with mock.patch.dict(os.environ, {TEST_RUN_FOLDER_ENV: str(root / run_folder)}):
+                                        yield root / run_folder
+
+                                os.environ[TEST_RUN_FOLDER_ENV] = ''
+                                _ = marks.enter_context(mock.patch.object(gate, 'test_run_folder', gate_folder))
+                                _ = marks.enter_context(mock.patch.object(gate, 'gate_suite_parent'))
+                                _ = marks.enter_context(gate.affected_run_folder(root))
+                            elif boundary == 'cleared environment':
+                                _ = marks.enter_context(mock.patch.object(run_folder_state, 'test_run_folder',
+                                                                          build_folders.active_test_run_folder))
+                                _ = marks.enter_context(build_folders.mark_test_run_folder(root / run_folder))
+                                del os.environ[TEST_RUN_FOLDER_ENV]
+                            controller = process_stop.GateController.register(unit, 10, folder)
                 self.assertEqual(controller.record.parent, folder)
                 self.assertFalse(controller.record.is_symlink())
                 if root / registry_root != runtime:
                     self.assertFalse((runtime / 'claude-gate-controllers').exists())
                 index = root / registry_root / 'claude-gate-controllers' / run_slice / controller.record.name
+                self.assertTrue(index.is_symlink(), index)
                 self.assertEqual(index.resolve(strict=True), controller.record)
                 index.unlink()
                 if started:

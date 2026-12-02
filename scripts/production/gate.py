@@ -89,7 +89,7 @@ from scripts.lib import process_group
 from scripts.lib.process_start import Started, Unreadable, Zombie, process_start
 from scripts.copies import copies
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
-from scripts.lib import build_folders, cancellation, conf, git_files, unit_runs
+from scripts.lib import build_folders, cancellation, conf, git_files, run_folder_state, unit_runs
 from scripts.lib.atomic_file import create_text_atomic, write_text_atomic
 from scripts.lib.build_steps import (
     CLAIM_FAILURE_SUFFIX, gate_job_for_command, gate_job_from_process, gate_natedev_only_flag,
@@ -133,7 +133,7 @@ if TYPE_CHECKING:
     from scripts.production import change_review, promotion
 
 DEFAULT_MAX_RUNNING_JOBS = max(1, (os.cpu_count() or 2) // 2)
-GATE_MODULE_TEMP_DIR = "GATE_MODULE_TEMP_DIR"
+GATE_MODULE_TEMP_DIR = run_folder_state.GATE_MODULE_TEMP_DIR
 # The largest measured module was 0.52 GiB; this includes the 1.2 growth margin.
 UNRECORDED_MODULE_RESERVATION_MIB = 640
 # A module still running this long is killed and the run is red: a hung module holds every gate
@@ -5208,12 +5208,21 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 1
 
 
+@contextmanager
+def affected_run_folder(source: Path) -> Generator[None]:
+    """Keep the affected gate's private working paths separate from its controller registry."""
+    test_root = run_folder_state.controller_test_root()
+    with test_run_folder(gate_suite_parent(source, CHECKOUT_TEST_RUNS)) as folder:
+        with run_folder_state.mark_gate_run_folder(folder) if test_root is None else nullcontext():
+            yield
+
+
 def run_gate_command(args: GateArguments, target: GateTarget) -> int:
     if args.affected or args.tests_only:
         source = Path(args.repo).expanduser().resolve()
         check_named_modules(source, args.modules)
         mode = SuiteMode.TARGETED if args.affected else SuiteMode.GATE
-        outer_run = test_run_folder(gate_suite_parent(source, CHECKOUT_TEST_RUNS)) if args.affected else nullcontext()
+        outer_run = affected_run_folder(source) if args.affected else nullcontext()
         with gate_cleanup_scope(outer_run) as cleanup:
             assigned = cleanup.enter_context(gate_suite_target(args, source, target))
             return run_tests_only(args, mode, assigned)

@@ -42,7 +42,7 @@ from scripts.buildlog.repository import (
     repository_git_timeout as repository_git_timeout,
     word_from_checkout,
 )
-from scripts.lib import atomic_file, build_folder_lock, cargo_target_config, git_files, process_start
+from scripts.lib import atomic_file, build_folder_lock, cargo_target_config, git_files, process_start, run_folder_state
 from scripts.lib.boot_identity import boot_identity
 from scripts.lib.conf import HostOverride, Unusable, UseConfiguredValue
 from scripts.lib.gate_state_paths import DEFAULT_GATE_STATE_DIR, LEGACY_GATE_STATE_DIR
@@ -51,7 +51,7 @@ from scripts.lib.path_within import path_within
 if TYPE_CHECKING:
     from scripts.lib.conf import ConfigRead
 
-TEST_RUN_FOLDER_ENV = "DEVTOOLS_TEST_RUN_FOLDER"
+TEST_RUN_FOLDER_ENV = run_folder_state.TEST_RUN_FOLDER_ENV
 # gate.py gives each test module its own TMPDIR folder and names it in this variable.
 GATE_MODULE_FOLDER_ENV = "MERGE_GATE_MODULE_DIR"
 
@@ -566,8 +566,10 @@ def active_test_run_folder() -> Path | None:
     """The private folder of the test run in this process or its parent; None outside a test run."""
     if _test_run_folder is not None:
         return _test_run_folder
-    inherited = os.environ.get(TEST_RUN_FOLDER_ENV)
-    return Path(inherited).resolve() if inherited else None
+    return run_folder_state.inherited_test_run_folder()
+
+
+run_folder_state.test_run_folder = active_test_run_folder
 
 
 def _private_test_folders(root: Path) -> list[Path]:
