@@ -139,6 +139,7 @@ class RunRecord(CommandRunRecord, TypedDict, total=False):
     push_alert_delivery: str
     push_alert_missing_director_reported: Literal[True]
     push_alert_reported_causes: list[str]
+    push_alert_failed_sends: int | Literal["exhausted"]
     copies_source_released: Literal[True]
 
 
@@ -147,8 +148,11 @@ def _valid_delivery_fields(fields: Mapping[str, object]) -> bool:
     if attempt is not None and not isinstance(attempt, dict):
         return False
     causes = fields.get("push_alert_reported_causes", [])
+    failed_sends = fields.get("push_alert_failed_sends", 0)
     return (isinstance(causes, list)
             and all(isinstance(cause, str) for cause in cast(list[object], causes))
+            and (failed_sends == "exhausted"
+                 or isinstance(failed_sends, int) and not isinstance(failed_sends, bool) and failed_sends >= 0)
             and isinstance(fields.get("push_alert_delivery", ""), str)
             and all(key not in fields or fields[key] is True
                     for key in ("pane_submit_failure_counted", "push_alert_missing_director_reported")))
@@ -313,7 +317,7 @@ def _write_record_locked(path: Path, record: RunRecord) -> RunRecord:
         fields.update(current)
     if delivery := current.get("delivery"):
         fields["delivery"] = delivery
-    saved_fields = ("stop_reason", "hold_stop_requests", "stop_pass_requested", "self_stop")
+    saved_fields = ("stop_reason", "hold_stop_requests", "stop_pass_requested", "self_stop", "push_alert_failed_sends")
     if alert := current.get("push_alert_delivery"):
         fields["push_alert_delivery"] = alert
     else:
@@ -2055,7 +2059,8 @@ def _needs_push_retry(record: RunRecord) -> bool:
 
 
 def _has_unreported_push_failure(record: RunRecord) -> bool:
-    return not record.get("push_alert_attempted") and _result_push_failed(record.get("delivery", ""))
+    return (not record.get("push_alert_attempted") and record.get("push_alert_failed_sends") != "exhausted"
+            and _result_push_failed(record.get("delivery", "")))
 
 
 def _pane_submission_not_started(delivery: str) -> bool:
@@ -3259,6 +3264,7 @@ def _prepare_result_delivery(record: RunRecord, result: CommandResult, *,
     from scripts.message import send
 
     marker = f"Detached run: {record['run_id']}"
+    sender_staff_id = staff.StaffId(record["staff_id"])
 
     def save_push(sent: send.Result, *, expected: str, interrupted: bool = False) -> str:
         detail = f"{sent.outcome}: {sent.detail}"
@@ -3329,7 +3335,7 @@ def _prepare_result_delivery(record: RunRecord, result: CommandResult, *,
                     current = _save_delivery(path, checkpoint, if_current=saved)
                     if current != checkpoint:
                         return current
-                with _keep_send_error(path), staff.supplied_snapshot(membership):
+                with _keep_send_error(path), staff.supplied_snapshot(membership), send.relay_from_staff(sender_staff_id):
                     sent = send.send(options)
                 return save_push(sent, expected=checkpoint)
 
@@ -3532,7 +3538,7 @@ def _prepare_result_delivery(record: RunRecord, result: CommandResult, *,
                 return WORKER_INPUT_LOCK_HELD
             if current != checkpoint:
                 return current
-            with _keep_send_error(path):
+            with _keep_send_error(path), send.relay_from_staff(sender_staff_id):
                 delivery = relay.send_to_holder(relay.detail, text)
             return save_push(delivery, expected=checkpoint, interrupted=target is WorkerResultTarget.DIRECTOR)
 
@@ -3550,7 +3556,7 @@ def _prepare_result_delivery(record: RunRecord, result: CommandResult, *,
                     return BUSY_WORKER_RESULT
                 if follow_up is PaneAttemptFollowUp.CHECK_AGAIN:
                     return WORKER_READINESS_PENDING
-            with _keep_send_error(path):
+            with _keep_send_error(path), send.relay_from_staff(sender_staff_id):
                 delivery = send.deliver_worker_text(worker, membership, text, sender="detached-runs",
                     timeout=send_budget.seconds(), reason=reason, receipt=request, review_text=pane_text)
                 if isinstance(delivery, send.WorkerResultHolderRelay):
@@ -3604,8 +3610,9 @@ def _send_blocked_worker_notice(path: Path, delivery: send.BlockedWorkerResult) 
         if record.get("blocked_notice_accepted") or record.get("delivery") != DEFERRED_WORKER_RESULT + delivery.detail:
             return
         label = send.one_line(record["label"], limit=80)
-        sent = delivery.send_to_holder(f"needs input. The result for {label} waits.", str(path))
-        if sent.outcome in ("sent", "queued", "skipped", "kept"):
+        with send.relay_from_staff(staff.StaffId(record["staff_id"])):
+            sent = delivery.send_to_holder(f"needs input. The result for {label} waits.", str(path))
+        if not isinstance(sent, send.RefusedRelayRequest) and sent.outcome in ("sent", "queued", "skipped", "kept"):
             with record_lock(path):
                 record = _read_record(path)
                 record["blocked_notice_accepted"] = True
@@ -3807,6 +3814,12 @@ def _stage_push_alert(path: Path, *, expected: str | None = None) -> None:
 
 
 def _send_staged_push_alert(path: Path, *, check_receipt: bool = False) -> None:
+    record = _read_record_if_present(path)
+    if record is None or not record.get("push_alert_delivery"):
+        return
+    failed_sends = record.get("push_alert_failed_sends", 0)
+    if failed_sends:
+        time.sleep(conf.read("detached_runs").number("result_push_retry_seconds"))
     with _result_transport_claim(path) as claimed:
         if not claimed:
             return
@@ -3815,7 +3828,7 @@ def _send_staged_push_alert(path: Path, *, check_receipt: bool = False) -> None:
             delivery = record.get("delivery", "")
             if _result_delivery_accepted(delivery):
                 _ = _save_delivery(path, delivery, if_current=delivery)
-            else:
+            elif record.get("push_alert_failed_sends", 0) == failed_sends:
                 _send_failed_push_alert(path, record, check_receipt=check_receipt)
 
 
@@ -3833,6 +3846,7 @@ def _send_failed_push_alert(path: Path, record: RunRecord, *, check_receipt: boo
             f"Result: {_exit_words(command_result(record))}\n"
             f"Delivery: {delivery}")
     checked_receipt = False
+    attempted_send = False
     try:
         membership = staff.snapshot()
         current_delivery = record.get("delivery", "")
@@ -3862,16 +3876,18 @@ def _send_failed_push_alert(path: Path, record: RunRecord, *, check_receipt: boo
             director = owner if isinstance(owner, staff.StaffRow) else membership.owner_of(record["staff_id"])
             if director is None or director.kind not in ("unit", "showrunner"):
                 raise worker_admission.RunOwnerUnavailable(lookup_error or f"{state_path}: no director staff row")
-            with staff.supplied_snapshot(membership):
-                alert = send.send(send.parse(["--to", str(director.id), "--from", "detached-runs",
+            with staff.supplied_snapshot(membership), send.relay_from_staff(staff.StaffId(record["staff_id"])):
+                options = send.parse(["--to", str(director.id), "--from", "detached-runs",
                                               "--key", f"detached-result-alert:{record['run_id']}", "--once-per-key",
-                                              "--timeout", str(send_budget.seconds()), "--text", text]))
+                                              "--timeout", str(send_budget.seconds()), "--text", text])
+                attempted_send = True
+                alert = send.send(options)
             if alert.outcome not in ("sent", "queued", "kept", "skipped"):
                 raise RuntimeError(f"{alert.outcome}: {alert.detail}")
     except conf.Unusable:
         raise
     except (Exception, SystemExit) as error:
-        _report_push_alert_failure(path, error)
+        _report_push_alert_failure(path, error, attempted_send=attempted_send)
         return
     with record_lock(path):
         record = _read_record(path)
@@ -3881,7 +3897,7 @@ def _send_failed_push_alert(path: Path, record: RunRecord, *, check_receipt: boo
         write_text_atomic(path, json.dumps(record, indent=2, sort_keys=True))
 
 
-def _report_push_alert_failure(path: Path, error: Exception | SystemExit) -> None:
+def _report_push_alert_failure(path: Path, error: Exception | SystemExit, *, attempted_send: bool) -> None:
     detail = " ".join(str(error).splitlines())
     staff_absent = isinstance(error, staff.StaffAbsent)
     if staff_absent:
@@ -3892,19 +3908,34 @@ def _report_push_alert_failure(path: Path, error: Exception | SystemExit) -> Non
         cause = "staff snapshot unreadable"
     else:
         cause = f"{type(error).__name__}: {detail}"
+    exhausted = False
     with record_lock(path):
         record = _read_record(path)
-        if cause == "director missing" and record.get("push_alert_missing_director_reported"):
+        if not record.get("push_alert_delivery"):
             return
         reported = record.get("push_alert_reported_causes", [])
-        if cause in reported:
+        first_report = cause not in reported and not (
+            cause == "director missing" and record.get("push_alert_missing_director_reported"))
+        if not first_report and not attempted_send:
             return
-        record["push_alert_reported_causes"] = [*reported, cause]
+        if first_report:
+            record["push_alert_reported_causes"] = [*reported, cause]
+        if attempted_send:
+            limit = conf.read("detached_runs").whole("result_push_retries")
+            failed_sends = record.get("push_alert_failed_sends", 0)
+            assert isinstance(failed_sends, int)
+            exhausted = failed_sends >= limit
+            record["push_alert_failed_sends"] = "exhausted" if exhausted else failed_sends + 1
+            if exhausted:
+                _ = record.pop("push_alert_delivery", None)
         if staff_absent:
             _ = record.pop("push_alert_delivery", None)
             record["push_alert_attempted"] = True
         write_text_atomic(path, json.dumps(record, indent=2, sort_keys=True))
-    print(f"anomaly: {record['run_id']}: could not alert the director: {detail}", file=sys.stderr, flush=True)
+    if first_report:
+        print(f"anomaly: {record['run_id']}: could not alert the director: {detail}", file=sys.stderr, flush=True)
+    if exhausted:
+        print(f"detached_runs: {record['run_id']}: director alert retry limit reached", file=sys.stderr, flush=True)
 
 
 class PaneAttemptFollowUp(Enum):
@@ -4006,7 +4037,8 @@ def _retry_result_delivery(path: Path) -> RunRecord | SupervisedResultPruned:
                 if current is None:
                     return SupervisedResultPruned.REMOVED
                 if current.get("push_alert_delivery"):
-                    time.sleep(delay)
+                    if not current.get("push_alert_failed_sends"):
+                        time.sleep(delay)
                     continue
                 if _needs_pane_input_retry(current) or _awaits_pane_receipt(current):
                     continue

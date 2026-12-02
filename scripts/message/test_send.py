@@ -949,7 +949,7 @@ send._bound_relay(message, 2, [], {}, attempt)
                                              "SESSION_TEMP_ROOT": str(session_root),
                                              "PATH": str(binaries) + os.pathsep + os.environ["PATH"]}, clear=True):
                 _ = (home / ".claude.json").write_text("{}")
-                for label in ("claude1", "claude3"):
+                for label in ("claude1", "claude2", "claude3"):
                     _ = (notes / f"{label}.md").write_text(f"---\nlogin: {label}@example.invalid\n---\n")
                     self.assertEqual(accounts.setup(label), [])
                     _ = (accounts.account_dir(label) / ".claude.json").write_text(json.dumps({
@@ -962,19 +962,34 @@ send._bound_relay(message, 2, [], {}, attempt)
                     }}}))
                 groups = accounts.groups_file()
                 groups.parent.mkdir(parents=True, exist_ok=True)
-                _ = groups.write_text(json.dumps({"showrunners": "claude3"}))
-                for caller, expected in (("claude1", "claude1"), ("", "claude3")):
-                    with self.subTest(caller=caller):
+                _ = groups.write_text(json.dumps({"showrunners": "claude3", "units": "claude2", "producers": "claude2"}))
+                worker_routes = accounts.accounts_config_file()
+                worker_routes.parent.mkdir(parents=True, exist_ok=True)
+                _ = worker_routes.write_text(json.dumps({"workers_claude": {
+                    "label": "claude2", "until": (datetime.now(timezone.utc) + timedelta(days=1)).isoformat(),
+                }}))
+                cases: tuple[tuple[str, staff.Kind, str], ...] = (
+                    ("claude1", "session", "claude1"), ("", "session", "claude3"),
+                    ("claude1", "unit", "claude2"), ("claude1", "showrunner", "claude3"),
+                    ("claude1", "producer", "claude2"), ("claude1", "worker", "claude2"),
+                )
+                for caller, kind, expected in cases:
+                    with self.subTest(caller=caller, kind=kind):
                         if caller:
                             os.environ["CLAUDE_CONFIG_DIR"] = str(accounts.account_dir(caller))
                         else:
                             _ = os.environ.pop("CLAUDE_CONFIG_DIR", None)
                         os.environ["CLAUDE_CODE_SESSION_ID"] = "caller-session"
+                        identity = staff.StaffId("caller-session")
+                        member = staff.StaffRow(identity, kind, "fixture", staff.StaffRoot(), current_session=identity)
+                        membership = staff.StaffSnapshot(()) if kind == "session" else staff.StaffSnapshot((member,))
                         with (mock.patch.object(send, "_bound_relay", side_effect=run_bound_fixture),
-                    mock.patch.object(send, "claude_binary", return_value="claude"),
+                              staff.supplied_snapshot(membership),
+                              mock.patch.object(send, "claude_binary", return_value="claude"),
                               mock.patch.object(send, "STATE", home / "message-state"),
                               mock.patch.object(send, "run", return_value=(0, "", "")) as launch):
-                            _ = send.relay(fixture_bound_message("uds:/unused", "test", "hello", "body"), 10)
+                            message = fixture_bound_message("uds:/unused", "test", "hello", "body")
+                            _ = send.relay(replace(message, stamp=send.ClaudeSender(identity)), 10)
                         environment = cast(dict[str, str], launch.call_args.args[3])
                         self.assertEqual(environment["CLAUDE_CONFIG_DIR"], str(accounts.account_dir(expected)))
                         self.assertEqual(environment["CLAUDE_CODE_REMOTE_MEMORY_DIR"], str(home / ".claude"))
@@ -1878,14 +1893,53 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         message = send.Message(address, "reply-name", "Reply", "Saved reply", None, stamp=send.CodexSender(native))
         path = send.queue_path(address)
         path.parent.mkdir(parents=True, exist_ok=True)
-        _ = path.write_text(json.dumps({"time": send.now().isoformat(), "from": message.sender,
-            "to": address, "summary": message.summary, "text": message.text, "key": None,
-            "reason": "offline", "sender_native_id": "codex:" + native, "stable_recipient": "session:recipient"}) + "\n")
-        with mock.patch.object(roster, "sender_identity", side_effect=AssertionError("Recovery must retain the origin")):
-            code, lines = send.recover_socket_queues(sessions.read_registry(), send.now())
-        self.assertEqual(code, 0, lines)
-        self.assertEqual(self.relayed[-1].stamp, message.stamp)
-        self.assertIn("Sender native id: codex:" + native, send.agent_text(self.relayed[-1]))
+        current_home = accounts.account_dir("claude3")
+
+        def launch(recovered: send.Message, timeout: float, command: list[str], env: dict[str, str],
+                   attempt: send.ClaudeDeliveryAttempt) -> send.Result:
+            del command, attempt
+            self.assertEqual(env["CLAUDE_CONFIG_DIR"], str(current_home))
+            return self.relay(recovered, timeout)
+
+        for moved in (False, True):
+            with self.subTest(moved=moved), ExitStack() as fixture:
+                at = send.now()
+                if moved:
+                    identity = staff.StaffId("fixed-sender")
+                    sender = staff.StaffRow(identity, "unit", "sender", staff.StaffRoot(),
+                                            current_session=staff.StaffId(native), unit_type=staff.UnitDetails("direct"))
+                    self.staff_rows[identity] = sender
+                    mailbox = send.ConversationRecipient(send.machine(), "recipient")
+                    send.enqueue(message, "offline", at, mailbox=mailbox)
+                    _ = send.queue_for("session:recipient").replace(path)
+                    entry, = send.read_queue(path)
+                    self.assertEqual(entry.get("sender_staff_id"), identity)
+                    self.staff_rows[identity] = replace(sender, current_session=staff.StaffId("restarted-sender"))
+                    notes = self.root / "notes"
+                    _ = fixture.enter_context(cast(AbstractContextManager[object], mock.patch.dict(os.environ, {
+                        "AGENT_NOTES_DIR": str(notes), "CLAUDE_CONFIG_DIR": str(accounts.account_dir("claude1")),
+                        "SESSION_TEMP_ROOT": str(self.root / "relay-sessions")})))
+                    _ = write_config_fixture(self.root / "config/accounts.conf")
+                    write_text_atomic(notes / "claude3.md", "---\nlogin: fixture@example.invalid\n---\n")
+                    write_text_atomic(self.root / ".claude.json", "{}")
+                    self.assertEqual(accounts.setup("claude3"), [])
+                    write_text_atomic(current_home / ".claude.json", '{"oauthAccount":{"emailAddress":"fixture@example.invalid"}}')
+                    write_text_atomic(accounts.groups_file(), json.dumps({"units": "claude3"}))
+                    _ = fixture.enter_context(mock.patch.object(send, "relay", REAL_RELAY))
+                    _ = fixture.enter_context(mock.patch.object(send, "claude_binary", return_value="/fixture/claude"))
+                    _ = fixture.enter_context(mock.patch.object(models_registry, "claude_model", return_value="sonnet"))
+                    _ = fixture.enter_context(mock.patch.object(send, "_bound_relay", new=launch))
+                else:
+                    _ = path.write_text(json.dumps({"time": at.isoformat(), "from": message.sender,
+                        "to": address, "summary": message.summary, "text": message.text, "key": None,
+                        "reason": "offline", "sender_native_id": "codex:" + native, "stable_recipient": "session:recipient"}) + "\n")
+                self.relayed.clear()
+                with mock.patch.object(roster, "sender_identity", side_effect=AssertionError("Recovery must retain the origin")):
+                    code, lines = send.recover_socket_queues(sessions.read_registry(), send.now())
+                self.assertEqual(code, 0, lines)
+                self.assertEqual(len(self.relayed), 1)
+                self.assertEqual(self.relayed[-1].stamp, message.stamp)
+                self.assertIn("Sender native id: codex:" + native, send.agent_text(self.relayed[-1]))
 
 
     def test_ssh_receiver_keeps_the_origin_stamp_and_reply_name(self) -> None:
@@ -4583,18 +4637,37 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
 
     def test_unwritten_relay_mismatch_refuses_and_releases_the_send_key(self) -> None:
         self.session("recipient", "Recipient")
-        options = local_options(["--to", "session:recipient", "--from", "Sender", "--key", "notice",
-                                 "--repeat-minutes", "30", "--text", "body"])
         events = stream(INIT, call("changed body"), answer(OK))
         result = send.read_relay(
             send.RelayTransportResponse(0, events, "", RELAY_FIXTURE_TARGET, send.RelayRequestNotForwarded()), "body")
-        with mock.patch.object(send, "relay", side_effect=(result, self.outcome)) as relay:
-            first = send.send(options)
-            self.assertIsInstance(first, send.RefusedRelayRequest)
-            self.assertEqual(first, send.RefusedRelayRequest("refused", "SendMessage used a different target or payload"))
-            self.assertEqual(self.claims("notice"), {})
-            self.assertEqual(send.send(options).outcome, "sent")
-            self.assertEqual(relay.call_count, 2)
+        assert isinstance(result, send.RefusedRelayRequest)
+        for reason in ("mismatch", "account"):
+            with self.subTest(reason=reason), ExitStack() as fixture:
+                key = f"notice-{reason}"
+                options = local_options(["--to", "session:recipient", "--from", "Sender", "--key", key,
+                                         "--repeat-minutes", "30", "--text", key])
+                expected = send.RefusedRelayRequest("refused", "SendMessage used a different target or payload")
+                if reason == "account":
+                    identity = staff.StaffId("fixture-sender")
+                    self.staff_rows[identity] = staff.StaffRow(
+                        identity, "unit", "sender", staff.StaffRoot(),
+                        current_session=identity, unit_type=staff.UnitDetails("direct"))
+                    _ = fixture.enter_context(cast(AbstractContextManager[object], mock.patch.dict(os.environ, {
+                        "CODEX_THREAD_ID": identity, "CLAUDE_CONFIG_DIR": str(self.root / "unscoped")})))
+                    _ = fixture.enter_context(mock.patch.object(send, "claude_binary", return_value="/fixture/claude"))
+                    _ = fixture.enter_context(mock.patch.object(send, "_bound_relay",
+                        side_effect=AssertionError("A refused account must not start a relay")))
+                    expected = send.RefusedRelayRequest("refused", "accounts: units: not configured — accounts.py move units <claudeN>")
+                with mock.patch.object(send, "relay", side_effect=REAL_RELAY if reason == "account" else (result, self.outcome)) as relay:
+                    first = send.send(options)
+                    self.assertIsInstance(first, send.RefusedRelayRequest)
+                    self.assertEqual(first, expected)
+                    self.assertEqual(self.claims(key), {})
+                    self.assertFalse((self.root / "queue").exists())
+                    if reason == "account":
+                        relay.side_effect = [self.outcome]
+                    self.assertEqual(send.send(options).outcome, "sent")
+                    self.assertEqual(relay.call_count, 2)
 
     def test_queued_relay_reports_recipient_that_exits_during_delivery(self) -> None:
         self.session("recipient", "Recipient")
