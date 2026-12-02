@@ -84,12 +84,7 @@ print(json.dumps({"type": "result", "result": "No findings."}))
                 _ = shutil.copy2(scripts / "lib/nix_env.py", self.root / "scripts/lib/nix_env.py")
                 _ = helper.write_text('''#!/usr/bin/env bash
 set -euo pipefail
-python3 - <<'EDIT'
-import os
-from pathlib import Path
-path = Path(os.environ["CONF_DIR"]) / "models.conf"
-path.write_text(os.environ["NEXT_REVIEW_REGISTRY"])
-EDIT
+printf '%s' "$NEXT_REVIEW_REGISTRY" > "$CONF_DIR/models.conf"
 exec bash "''' + str(agent_exec) + '''" "$@"
 ''')
                 recorded = self.root / "review-agent.json"

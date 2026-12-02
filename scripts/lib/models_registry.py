@@ -19,14 +19,12 @@ from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar, Literal, NamedTuple, cast, final, get_args
 
-from scripts.lib import conf, conf_reads, names, registry_rows
+from scripts.lib import conf_reads, registry_rows
 from scripts.lib.registry_rows import parse_registry as parse_registry
 from scripts.lib.registry_rows import registry_path as registry_path
 from scripts.lib.operation_environment import OPERATION_ENVIRONMENT as OPERATION_ENVIRONMENT
 from scripts.lib.operation_environment import agent_environment as agent_environment
-from scripts.lib.process_failure import failure_detail
 from scripts.lib.atomic_file import write_text_atomic
-from scripts.lib import autocompact
 
 if TYPE_CHECKING:
     from scripts.lib import waiting_rows
@@ -260,6 +258,7 @@ def _cli_launch_settings(key: str, family: Literal["claude", "codex", "assigned"
     if selected not in ("claude", "codex"):
         raise ValueError(f"cli.{key}: no valid CLI family in {configuration.path}")
     setting = f"{key}.{selected}.model"
+    from scripts.lib import conf
     token = _cli_launch_catalog.set(configuration)
     try:
         pair = conf.read("cli").text(setting)
@@ -276,6 +275,7 @@ COMPACT_ROLES = cast(tuple[CompactRole, ...], get_args(CompactRole))
 
 def _compact_role_choices() -> str:
     """List registry keys with the configured display names."""
+    from scripts.lib import names
     loaded = names.runtime_names()
     if not isinstance(loaded, names.Names):
         return ", ".join(COMPACT_ROLES)
@@ -300,6 +300,7 @@ def compact_window_arguments(role: CompactRole, *, session_id: str = "", unit_wi
     if role == "unit" and unit_window:
         return ["--autocompact", unit_window]
     if role == "unit" and session_id:
+        from scripts.lib import autocompact
         try:
             recorded = autocompact.recorded(session_id)
         except (autocompact.BadAutocompact, OSError, UnicodeError) as error:
@@ -309,6 +310,7 @@ def compact_window_arguments(role: CompactRole, *, session_id: str = "", unit_wi
             return ["--autocompact", recorded]
     if role not in windows:
         return []
+    from scripts.lib import autocompact
     try:
         value = autocompact.checked(windows[role])
     except autocompact.BadAutocompact as error:
@@ -397,6 +399,7 @@ def configuration_shell(configuration: LaunchModelConfiguration | RegistryEditBa
 def _git(repo: Path, *arguments: str, input_text: str | None = None,
          environment: dict[str, str] | None = None) -> str:
     from scripts.lib import build_folders
+    from scripts.lib.process_failure import failure_detail
     try:
         done = subprocess.run(["git", "-C", str(repo), *arguments], input=input_text, text=True,
                               capture_output=True, env=environment, timeout=60, check=False,
@@ -789,12 +792,14 @@ def main() -> int:
     arguments = parser.parse_args(namespace=Arguments())
     try:
         if arguments.command == "cli-tier":
+            from scripts.lib import conf
             config = conf.read("cli")
             key = f"{arguments.task}.codex.service_tier"
             if config.effective_key(key) in config.keys():
                 print(config.text(key))
             return 0
         if arguments.command == "cli-rows":
+            from scripts.lib import conf
             config = conf.read("cli")
             suffix = f".{arguments.family}.model"
             for key in config.keys():
