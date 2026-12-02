@@ -238,6 +238,7 @@ If the dialog cannot confirm the save, **Retry** sends the original submitted fi
 A retry of a filed Scheduled draft returns the same List number.
 
 The List colors Owner, Producer, supporting unit names, staff names in log sources, and showrunner names in the count strip.
+If a stored unit value is a staff ID, the List shows the staff name when the snapshot has that row.
 The Producer filter, table headers, and narrow card label use the producer color.
 The log colors Producer and Unit labels. The Go box colors the role phrase.
 The status colors Producer in Producer answering. The waiting note and Go box color staff names.
@@ -1933,7 +1934,12 @@ If the current state is unavailable, the row shows the last confirmed state.
 If a refresh removes an open item, its row closes.
 
 `/console/studio.html` reads the numbered List records when it renders.
-The live console keeps the rendered page and its gzip copy for each query (`studio_cache.py`).
+The live console keeps rendered pages and their gzip copies for up to 8 queries (`studio_cache.py`).
+This limit includes the start query, which stays in the cache.
+When the cache is full, a new query drops the query with the oldest read among the other queries without an active render.
+The cache can exceed the limit while renders run.
+When a render ends, the cache drops eligible queries until it reaches the limit or only protected queries remain.
+A later read of the dropped query renders a new page.
 Each render has an ETag in the HTML and the response headers.
 The first refresh reads a full page and retains its rows and ETag for later refreshes.
 An unchanged refresh sends that ETag and receives `304 Not Modified` with an empty body.
@@ -1954,7 +1960,7 @@ A read gets the kept page while each of these stays the same:
   A Review rebuild with no change keeps its version, so the kept page stays current.
 A Python audit hook records the file stamps on the render thread.
 Otherwise the read renders again, so a read after a write shows the write.
-Two reads of one query share one render.
+Reads of a retained query share one render.
 The page has no age limit for a read.
 A background worker keeps the start query (no filters) and each query read in the last `studio_cache_warm_minutes` warm:
 - At live console start, it renders the start query before the first read. A fixture server renders only the queries it reads.
@@ -3690,11 +3696,12 @@ Tabs show each showrunner and its waiting count.
 `scripts/production/change_routing.py` owns the routing rule for the page, the status line, and `/next`.
 Each row stores one fixed staff id in the `Producer` cell.
 The cell stores no name.
+If the staff snapshot identifies a new row's producer as a retired unit, the row uses the Production showrunner's ID.
 The router reads the name and parent ids from the staff record at use.
 A unit producer belongs to its current staff showrunner.
 A showrunner producer belongs to that showrunner.
 An empty Producer cell belongs to the list's showrunner.
-A rename or a removed worktree does not change the producer id.
+A rename leaves the Producer cell as saved.
 An unknown id or a broken parent chain belongs to `unrouted`.
 The page shows its note under the change.
 The router prints the note and change id to stderr.
@@ -3739,7 +3746,7 @@ A missing document reference in the source list does not block a row with an ava
 An unrouted row retains verdict controls when its list's staff showrunner has an available document.
 In that case, its owner remains unrouted and receives no message.
 
-`merge_checkpoint` and `gate` call `change_review.list_ready` to store each checkpoint unit's Producer ID.
+`merge_checkpoint` and `gate` call `change_review.list_ready` to add checkpoint changes with their Producer IDs.
 A row covers a text-matched change when its merge contains that checkpoint or its merge is unknown.
 A row of another merge covers a checkpoint that its merge brought, with any words.
 An approved Mockups page answer for the line's picture covers the line, and no row is added.
@@ -4191,6 +4198,8 @@ List 707. nate can paste an image into a words box. The image goes with the word
 - Title, filter and search fields take no image. The New item window keeps its own image upload.
 - `pasted_image.py` holds the one shared script. `serve.owned_document` adds it to each owned console page.
 - A paste posts the image to `/console/pasted-image`. The server requires the same origin, checks the type and size against the New item limits, and checks the data with ImageMagick.
+- ImageMagick sets a limit of 8192 pixels for width and height and 32 MP for area.
+  It allows 28 bytes per pixel at the area limit for each of the memory and map limits. It disables the disk cache.
 - The server saves the image once as `<first 20 digest characters>.<type>` in `pasted/` under the Review attachment root.
 - The box gets one `Image: <path>` line at the cursor, and a preview row shows under the box. Each send path carries the line with the words, so the assignee reads the path.
 - A GET of `/console/pasted-image?name=<file>` serves the image for the preview.
