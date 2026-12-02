@@ -5178,6 +5178,7 @@ border:1px solid var(--line);border-radius:6px;overflow-wrap:anywhere}
 .list-panel .list-lead-cards>section>:last-child{margin-bottom:0}
 .list-state{display:inline-flex;align-items:center;height:22px;padding:0 9px;border:0;line-height:1;white-space:nowrap}
 .list-state + [data-item-mark]{margin-inline-start:4px}
+.list-table td[data-label="State"] [data-item-mark]{display:flex;width:fit-content;margin:6px 0 0}
 .link-table .list-state{height:20px;padding:0 8px;font-size:11.5px}
 .list-state.room{color:light-dark(#11795a,#34bd91);background:light-dark(#e3f6ef,rgb(52 189 145/.16))}
 .list-state:is(.state-closed,.muted){background:light-dark(#f0f0f0,rgb(255 255 255/.07))}
