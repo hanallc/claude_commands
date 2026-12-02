@@ -43,7 +43,7 @@ from scripts.accounts import moves
 from scripts.disks import disks_page, sessions
 from scripts.aws_target import aws_page, machines_page, quota_amounts
 from scripts.build_queue import admission_client, admission_protocol as admission, kill_action, memory_feed, memory_files
-from scripts.lib import atomic_file, conf, scratch, session_folder
+from scripts.lib import atomic_file, conf, scratch, session_folder, tailscale
 from scripts.lib.file_lock import exclusive
 from scripts.lib.process_group import run_process_group
 from scripts.lib.user_zone import user_zone
@@ -1677,7 +1677,7 @@ def accepts_gzip(header: str) -> bool:
 def builds_operator(peer: tuple[str, int]) -> bool:
     """Authenticate the TCP peer through Tailscale."""
     def read(timeout: float, *args: str) -> dict[str, object]:
-        result = subprocess.run(["tailscale", *args], capture_output=True, text=True,
+        result = subprocess.run(tailscale.argv(*args), capture_output=True, text=True,
                                 timeout=timeout, check=True)
         return cast(dict[str, object], json.loads(result.stdout))
 
