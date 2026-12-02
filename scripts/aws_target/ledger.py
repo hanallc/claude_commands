@@ -2867,10 +2867,10 @@ class CostLedger:
                             ledger_mtime = self.path.stat().st_mtime_ns
                         except FileNotFoundError:
                             ledger_mtime = None
-                        if ledger_mtime is None or os.fstat(status_file.fileno()).st_mtime_ns >= ledger_mtime:
+                        if ledger_mtime is None or os.fstat(status_file.fileno()).st_mtime_ns > ledger_mtime:
                             data = cast(object, json.load(status_file))
                             return _CostReadStatus.decode(mapping(data))
-                with self._locked() as state:
+                with self._locked(lock_wait='no wait') as state:
                     return self._write_cost_read_status(state)
         except (FileNotFoundError, BlockingIOError):
             return _CostReadStatus()
@@ -2941,12 +2941,14 @@ class CostLedger:
             state.hana_attempts.append(charge)
 
     @contextmanager
-    def _locked(self, *, lock_wait: LedgerLockDeadline | Literal['until available'] = 'until available'
+    def _locked(self, *, lock_wait: LedgerLockDeadline | Literal['until available', 'no wait'] = 'until available'
                 ) -> Generator[LedgerEvidence]:
         self.directory.mkdir(parents=True, exist_ok=True)
         with (self.directory / "cost-ledger.lock").open("a") as lock:
             if isinstance(lock_wait, LedgerLockDeadline):
                 lock_wait.acquire(lock.fileno())
+            elif lock_wait == 'no wait':
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             else:
                 fcntl.flock(lock, fcntl.LOCK_EX)
             try:
@@ -2965,14 +2967,11 @@ class CostLedger:
     def _write_cost_read_status(self, state: LedgerEvidence) -> _CostReadStatus:
         """Publish the small watch record while the caller holds the ledger lock."""
         status = _CostReadStatus.from_evidence(state)
-        write_text_atomic(self._cost_read_status_path, json.dumps(asdict(status)) + '\n')
-        return status
-
-    def _update_cost_read_status(self, state: LedgerEvidence) -> None:
         try:
-            _ = self._write_cost_read_status(state)
+            write_text_atomic(self._cost_read_status_path, json.dumps(asdict(status)) + '\n')
         except OSError as error:
             print(f'aws_target: cannot save the cost read status: {error}', file=sys.stderr)
+        return status
 
     def bill_paths(self) -> tuple[Path, ...]:
         return tuple(sorted((self.directory / 'charges').glob('*.json')))
@@ -3528,7 +3527,7 @@ class CostLedger:
         state.charge_refresh_at = max(state.charge_refresh_at, reading.at)
         self._save(state)
         if state.charge_refresh_at != previous_success:
-            self._update_cost_read_status(state)
+            _ = self._write_cost_read_status(state)
 
     def _recover_saved_bills(self, state: LedgerEvidence,
                              settings: SpendingSettings) -> tuple[ChargeRead | MeasurementUnavailable, bool]:
@@ -3584,10 +3583,10 @@ class CostLedger:
             # Recover every day from the last query before applying its schedule.
             last_good, complete = self._recover_saved_bills(state, settings)
             if complete and isinstance(last_good, ChargeRead) and now < last_good.at + settings.cost_explorer_interval_seconds:
-                self._update_cost_read_status(state)
+                _ = self._write_cost_read_status(state)
                 return last_good
             if not self._count_read(state, settings, now, last_good):
-                self._update_cost_read_status(state)
+                _ = self._write_cost_read_status(state)
                 return last_good
             # A failure after the last good read continues its streak, which already sent its notice.
             failed_at = max((row.at for row in state.charge_read_failures), default=0)
@@ -3599,7 +3598,7 @@ class CostLedger:
                 reason = str(error) or type(error).__name__
                 state.charge_read_failures.append(ChargeReadFailure(now, reason, query_usd))
                 self._save(state)
-                self._update_cost_read_status(state)
+                _ = self._write_cost_read_status(state)
                 if not streak_open and not send_read_failure_notice(settings, now, reason, last_good):
                     print('aws_target: the Cost Explorer read failure notice is not sent', file=sys.stderr)
                 # The account refresh reports the error itself, so a refused key still stops every later call.
@@ -3644,7 +3643,7 @@ class CostLedger:
         try:
             # Save the count before the read, so a read that stops before its end still counts.
             self._save(state)
-            self._update_cost_read_status(state)
+            _ = self._write_cost_read_status(state)
         except OSError as error:
             print(f'aws_target: cannot save the Cost Explorer read count: {error!r}', file=sys.stderr)
         if len(state.cost_explorer_reads) == settings.cost_explorer_daily_limit and not send_read_limit_notice(

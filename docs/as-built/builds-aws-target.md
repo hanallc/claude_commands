@@ -1205,10 +1205,12 @@ Alerts row 68 reports the first failed read in each failure streak.
 The machine watch checks for an overdue read each minute on natedev (List 947).
 The account refresh replaces `cost-read-status.json` atomically under the ledger lock.
 The status holds the latest recorded read attempt, the last success, the failure streak, and the UTC read count.
-The watch compares the modification times of the status file and the ledger.
-If the status is current, the watch reads only the status file.
-If the status is missing or older than the ledger, the watch reads the ledger under its lock.
-The watch uses the same atomic writer as the account refresh to save the status before it makes a decision.
+The watch compares the modification times of the status file and the ledger in nanoseconds.
+If the status is newer, the watch reads only the status file.
+If the status is missing or its modification time is at or before the ledger's time, the watch rebuilds the status.
+The watch takes the ledger lock for the rebuild without waiting. If the lock is busy, the watch skips the check.
+The watch uses the same atomic writer as the account refresh.
+If the status write fails, the watch logs the error and makes its decision from the rebuilt status.
 Alerts row 69 sends one notice to `cost_explorer_change_recipient` per overdue streak.
 The due time uses the latest successful or failed read, plus `cost_explorer_interval_seconds` and two ticks.
 The service reads `tick_interval_s` from `hana_aws.conf`.
