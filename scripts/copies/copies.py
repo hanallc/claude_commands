@@ -38,7 +38,7 @@ from urllib.parse import unquote, urlsplit
 from scripts.agents import worker_lifecycle
 from scripts.lib import (
     build_copies, build_folder_lock, build_folders, cancellation, conf, copy_record, file_lock, git_index, git_rescue,
-    process_group, process_start, scratch, session_call, session_folder,
+    process_group, process_start, scratch, session_folder,
 )
 from scripts.lib.command_locks import COMMAND_LOCKS as COMMAND_LOCKS
 from scripts.lib.copy_record import (
@@ -50,7 +50,6 @@ from scripts.lib.copy_record import (
 from scripts.buildlog.store import host_name
 from scripts.buildlog import treekey
 from scripts.lib.build_copies import CopyGitFailure, source_checkout
-from scripts.build_queue.admission_wire import RunIdentity
 from scripts.build_queue.admission_records import (
     ACTIVE_GATES as ACTIVE_GATES, COPY_ERROR_STATUS as COPY_ERROR_STATUS, OWNER,
     ActiveGate, CopyAdmissionRefused as CopyAdmissionRefused, CopyError as CopyError, checked_owner,
@@ -68,7 +67,7 @@ from scripts.message import process_table, sessions
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.mac_test import floor_claims
 if TYPE_CHECKING:
-    from scripts.build_queue import first_step, placement
+    from scripts.build_queue import admission_wire, first_step, placement
     from scripts.lint import tmp_sweep
     from scripts.production import staff
 
@@ -1604,7 +1603,7 @@ def gate_command_source_check(command: Sequence[str], *,
 def _command_copy(
     owner: str, repo: str | Path, policy: SourcePolicy, command: Sequence[str], *,
     merge: MergePolicy, step: str = "", gate_targets: placement.GateTargets | None = None, place_unnamed_gate: bool = True,
-    check_source: Callable[[Path], None] | None = None, replaces: tuple[RunIdentity, ...] = (),
+    check_source: Callable[[Path], None] | None = None, replaces: tuple[admission_wire.RunIdentity, ...] = (),
 ) -> Generator[AdmittedCommandCopy | DirectCommandCopy]:
     """Hold the copy and any first-step admission through the caller scope."""
     from scripts.build_queue import first_step
@@ -3077,9 +3076,10 @@ def run_prepared_gate(command: Sequence[str], *, cwd: Path, descriptors: tuple[i
         return subprocess.CompletedProcess(command, wait_command_child(start))
 
 
-def replaced_runs(values: Sequence[str]) -> tuple[RunIdentity, ...]:
+def replaced_runs(values: Sequence[str]) -> tuple[admission_wire.RunIdentity, ...]:
     """Read the --replace run ids; each is pid:start, as the submit reply prints it (List 590)."""
     from scripts.build_queue import admission_client
+    from scripts.build_queue.admission_wire import RunIdentity
 
     runs: list[RunIdentity] = []
     for value in values:
@@ -3699,6 +3699,8 @@ def detach_run(arguments: list[str]) -> int | None:
     its queue place and sends its result to the session. Codex workers detach their runs themselves.
     Return the exit status of this call, or None when the run stays attached here.
     """
+    from scripts.lib import session_call
+
     if (os.environ.get("UNIT_DETACHED_RUN") or os.environ.get("CODEX_THREAD_ID")
             or not os.environ.get("CLAUDE_CODE_SESSION_ID") or not session_call.typed_by_session(os.getpid())):
         return None
