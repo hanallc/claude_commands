@@ -8,7 +8,7 @@ except FileNotFoundError:
 
 import argparse
 import ast
-from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, closing, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -2022,18 +2022,47 @@ def remove_trees(owner: str, repo: RepositoryScope = ALL_REPOSITORIES, *,
         raise failure_type("\n".join(failures))
 
 
+class NotShowrunner(Enum):
+    """The caller holds no right over the folders of gone units."""
+
+    CALLER = "the caller is not a showrunner"
+
+
 @dataclass(frozen=True)
 class CopyRemover:
-    """The caller's staff name and the units that report to the caller now."""
+    """The caller's staff name, the units that report to the caller now, and the gone-unit names it may not remove."""
 
     name: str
     units: frozenset[str]
+    held: frozenset[str] | NotShowrunner = NotShowrunner.CALLER
 
     def may_remove(self, fields: Mapping[str, object]) -> bool:
-        """Accept the copy's unit, the showrunner that its lease names, or the showrunner of the unit now."""
+        """Accept the copy's unit, the showrunner that its lease names, the showrunner of the unit now,
+        or a showrunner when no active staff row holds the unit name."""
         unit = fields.get("unit")
         # The lease keeps the showrunner name from the day the copy was made; a unit can move to another showrunner.
-        return self.name in (unit, fields.get("showrunner")) or unit in self.units
+        if self.name in (unit, fields.get("showrunner")) or unit in self.units:
+            return True
+        name = unit if isinstance(unit, str) else ""
+        return not isinstance(self.held, NotShowrunner) and name.casefold() not in self.held
+
+
+def gone_unit_refusal(rows: Iterable[StaffRow], caller: StaffRow | None, unit: str) -> str:
+    """Say why the caller may not act for `unit` as the showrunner of a gone unit; empty when it may.
+
+    No active staff row may name the unit. The caller is a showrunner, and the one removed row of the unit,
+    when it has one, reports to the caller.
+    """
+    from scripts.production import staff
+
+    named = [row for row in rows if row.kind == "unit" and row.name.casefold() == unit.casefold()]
+    if any(not isinstance(row.worktree, staff.RemovedWorktree) for row in named):
+        return f"an active staff row names {unit}"
+    if caller is None or caller.kind != "showrunner":
+        return NotShowrunner.CALLER.value
+    if named and (len(named) != 1 or not named[0].reports_to(caller.id)):
+        return f"the caller is not the showrunner of {unit}"
+    return ""
 
 
 def caller_copy_owner() -> CopyRemover:
@@ -2047,28 +2076,27 @@ def caller_copy_owner() -> CopyRemover:
     member = rows.owner_of(staff.caller_identity())
     if member is None:
         raise CopyError("calling session has no staff row or unit owner")
+    held: frozenset[str] | NotShowrunner = NotShowrunner.CALLER
+    if member.kind == "showrunner":
+        held = frozenset(row.name.casefold() for row in rows.rows
+                         if row.kind == "unit" and gone_unit_refusal(rows.rows, member, row.name))
     return CopyRemover(member.name, frozenset(row.name for row in rows.rows
-                                              if row.kind == "unit" and row.reports_to(member.id)))
+                                              if row.kind == "unit" and row.reports_to(member.id)), held)
 
 
 def require_gone_unit_showrunner(parent: build_folders.BuildUnitParent) -> str:
     """Return the staff name of the showrunner allowed to remove the locks."""
     from scripts.production import staff
 
-    unit = parent.unit
     prefix = f"{parent.path}: kept: "
     try:
         record = staff.snapshot()
     except (OSError, UnicodeError, conf.Unusable, staff.StaffRefused, staff.StaffNotFound) as error:
         raise CopyError(prefix + f"cannot read staff: {error}") from error
-    rows = [row for row in record.rows if row.kind == "unit" and row.name.casefold() == unit.casefold()]
-    if any(not isinstance(row.worktree, staff.RemovedWorktree) for row in rows):
-        raise CopyError(prefix + f"an active staff row names {unit}")
     caller = record.by_member_reference(staff.caller_identity())
-    if caller is None or caller.kind != "showrunner":
-        raise CopyError(prefix + "the caller is not a showrunner")
-    if rows and (len(rows) != 1 or not rows[0].reports_to(caller.id)):
-        raise CopyError(prefix + f"the caller is not the showrunner of {unit}")
+    refusal = gone_unit_refusal(record.rows, caller, parent.unit)
+    if refusal or caller is None:
+        raise CopyError(prefix + (refusal or NotShowrunner.CALLER.value))
     return caller.name
 
 
