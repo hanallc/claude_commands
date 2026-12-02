@@ -1177,9 +1177,18 @@ Source: builds 00:52 and 00:55 EST Dec 2 (main c41a1ae367 base red).
 
 - Fault: on AWS, `test_candidate_accepts_the_affected_suite_mode` and `test_candidate_accepts_the_new_suite_mode_values` failed at test_gate_box.py:885 with received-record '1' != ''.
 - Cause: the first merge gate of a day records used reads (phase 24, 962cb8044c), so its box process sets `RECORD_USED_READS=1` in `os.environ`. Each test module inherits it. The box code under test only set the variable for a recording request and never removed it, so a test-affected request passed the inherited 1 to the stub.
-- Fix: `gate_box.py` removes `RECORD_USED_READS` when the request does not record. The request alone decides.
-- Proof: direct runs of both functions with the variable unset and set to 1; the failure reproduced on main with 1. The AWS run of the whole module on tip `testcut-recordenv` e5abac38e8 recorded used reads and passed.
+- Fix (dropped): tip `testcut-recordenv` e5abac38e8 made `gate_box.py` remove `RECORD_USED_READS` when the request does not record. It imported `module_run` in all cases. linus dropped it from bugBF: the stub `module_run.py` in `test_aws_bootstrap_uses_the_candidate_rerun_limit_for_selected_modules` raises on import, so the box errored (builds 01:38 EST Dec 2). Phase 47 replaces it.
 - Search: no other test depends on the real day state. The tests of `gate.used_reads_due`, `prompt_ledger.daily_due` and `postmaster._today_counts` set their own day.
 
+### Phase 47 — List 643: base red: the module runner keeps RECORD_USED_READS from the test process  · status: done
+
+#### As-built
+Source: builds 01:38 EST Dec 2 (replaces the phase 46 fix).
+
+- Fix: `module_run.main` removes `RECORD_USED_READS` at its start. `start_watch` reads the switch before the fork, so the runner still records the module reads. The test process does not inherit the switch. `gate_box.py` stays as on main: it imports `module_run` only when it records.
+- Proof: direct runs through `module_run.py` with the variable unset and set to 1: both test_gate_box functions and the test_cloud_gate bootstrap test pass. On main, the gate_box test fails with 1. `GateModuleRecordTests` passes.
+- Tip `testcut-recordrun` 100f682708, green --affected (323 modules, 0 Rerun alone).
+
 **Gotchas:**
-- A variable that the gate sets in its own process reaches every test module. Code that reads such a variable must also clear it when its own input says no.
+- A variable that the gate sets in its own process reaches every test module. Clear a runner switch in the runner, after the runner reads it and before the test code starts.
+- A box fixture can put a stub module on the import path. Box code must not import a module that it does not use for the request.
