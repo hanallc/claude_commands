@@ -3506,6 +3506,29 @@ the_list.fire_scheduled(timedelta(minutes=2))
                                      the_list.SavedHandoffMatch.KNOWN)])
         self.assertEqual(printed.getvalue(), f"List item {MORTY.id}/{held.id}: damaged row\n")
 
+    def test_unreadable_handoff_row_matches_the_index_that_selected_it(self) -> None:
+        item = self.add("Report item")
+        key = "runner/C11"
+        _ = the_list.file_change_verdict_report(item.id, key, "Check the margin.", title=item.title)
+        store = record_store.NumberedRecords(MORTY.id, "list", "L", "list item", the_list.ListError)
+        index = the_list.handoff_index_path()
+        row_key = f"{MORTY.id}/{item.id}"
+        self.assertIn(row_key, index.read_text(encoding="utf-8"))
+        error = the_list.ListError("damaged row")
+
+        def replace_handoff_then_fail(*_args: object, **_kwargs: object) -> the_list.ListItem:
+            with store.locked():
+                the_list._save(store, item)  # pyright: ignore[reportPrivateUsage]
+            self.assertNotIn(row_key, index.read_text(encoding="utf-8"))
+            raise error
+
+        report = Mock()
+        with (patch.object(the_list, "load", side_effect=replace_handoff_then_fail) as load,
+              redirect_stderr(io.StringIO())):
+            self.assertEqual(the_list.handoff_list_records({key}, on_read_error=report), [])
+        load.assert_called_once_with(MORTY.id, item.id, sources=None)
+        report.assert_called_once_with(store.path(item.id), error, the_list.SavedHandoffMatch.KNOWN)
+
     def test_previous_reader_loads_the_exact_change_verdict_words(self) -> None:
         previous = self.previous_list_reader("89975e5e99")
         item = self.old_record()
