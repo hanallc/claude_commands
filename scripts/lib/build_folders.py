@@ -2062,8 +2062,14 @@ def _copy_leases_in_unit(unit: Path, root: Path, timing: build_folder_lock.Probe
                     free = build_folder_lock.take_lock(descriptor, fcntl.LOCK_EX, timing)
                     if not build_folder_lock.lock_current(path, directory, descriptor):
                         raise ValueError("lock changed during the read")
-                    if not stat.S_ISDIR(os.stat(path.name, dir_fd=directory, follow_symlinks=False).st_mode):
-                        raise ValueError("copy is not a directory")
+                    try:
+                        entry = os.stat(path.name, dir_fd=directory, follow_symlinks=False)
+                    except FileNotFoundError:
+                        if free:
+                            continue
+                    else:
+                        if not stat.S_ISDIR(entry.st_mode):
+                            raise ValueError("copy is not a directory")
                     fields = _read_folder_lease(path, directory)
                     owner = _copy_owner_record(path, form, fields, held=not free)
                     if free and (fields.get("ready") is not True or not isinstance(
