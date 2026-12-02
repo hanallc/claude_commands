@@ -12,6 +12,7 @@
 // Add --macroute as the fourth argument for the Mac route and width images.
 // Use --step-call as the third argument for the Step cell command tooltip proof.
 // Use --headcount to compare the Running and Queued headers.
+// Use <output-folder> --free-band to check the Waiting band and capture four views.
 // Use --build-tools as the third argument for the Build tools proof.
 // Use --ci-services with a private memory.json copy for the CI service proof.
 // Use --outside-queue after the output folder to check the outside command table.
@@ -89,6 +90,7 @@ const queueConflictProof = previousPage === '--queue-conflict';
 const newItemProof = previousPage === '--new-item-focus';
 const swapFocusProof = previousPage === '--swap-focus';
 const capMotionProof = previousPage === '--cap-motion';
+const freeBandProof = previousPage === '--free-band';
 const parentSpaceProof = previousPage === '--parent-space';
 const queueRowsProof = previousPage === '--queue-rows';
 const guestTipProof = previousPage === '--guest-tip';
@@ -108,7 +110,7 @@ const killProof = killShot || killVerifyShot || killControlProof || killBothShot
   || killEveryRow;
 const focusedProof = stepCallProof || buildToolsProof || ciServicesProof || queueDragProof || queueConflictProof
   || queueRowsProof || guestTipProof || guestMemoryProof || runningTipProof || standingProof || handlerTipProof
-  || outsideQueueProof || killProof || newItemProof || swapFocusProof || parentSpaceProof || capMotionProof;
+  || outsideQueueProof || killProof || newItemProof || swapFocusProof || parentSpaceProof || capMotionProof || freeBandProof;
 const themes = gateMode ? ['dark'] : ['light','dark'];
 const widths = gateMode ? [1400] : [1400,900,390];
 // nate, 11-30 (List 919): the Moved column is removed from both tables.
@@ -1261,6 +1263,224 @@ try {
           fitLabels();
           })()`);
         };
+        if (freeBandProof) {
+          await call('Emulation.setDeviceMetricsOverride', {width:1440,height:1100,deviceScaleFactor:1,mobile:false});
+          const gib = 1024 ** 3;
+          const wideBytes = Math.round(19.2 * gib);
+          const taken = base.ram.queued_builds_bytes + base.ram.build_covered_bytes +
+            base.ram.build_tools_bytes + (base.ram.ci_bytes ?? 0);
+          const freeReading = (free, reserve, capBytes) => {
+            const roomBytes = Math.round(free * gib);
+            return {...base, move_revision:base.move_revision || 'free-band',
+              cap:capBytes / gib, room:free, taken:(capBytes - roomBytes) / gib,
+              ram:{...base.ram, cap_bytes:capBytes, room_bytes:roomBytes,
+                build_covered_bytes:reserve, build_target_bytes:reserve}};
+          };
+          const capBytes = taken + wideBytes;
+          const reserve = base.ram.build_covered_bytes;
+          const wideReading = freeReading(19.2, reserve, capBytes);
+          const narrowReading = freeReading(1, reserve + wideBytes - gib, capBytes);
+          const motionStart = freeReading(1, reserve, taken + gib);
+          const zeroReading = freeReading(0, 0, 0);
+          zeroReading.ram.queued_builds_bytes = 0;
+          zeroReading.ram.build_tools_bytes = 0;
+          zeroReading.ram.ci_bytes = 0;
+          const motionMedia = value => call('Emulation.setEmulatedMedia', {features:[
+            {name:'prefers-color-scheme',value:'dark'}, {name:'prefers-reduced-motion',value},
+          ]});
+          const shots = [];
+          await motionMedia('no-preference');
+          servedReading = wideReading;
+          await navigate('memory_live.html', false);
+          const checks = await evaluate(`(async () => {
+            const wide = ${JSON.stringify(wideReading)};
+            const narrow = ${JSON.stringify(narrowReading)};
+            const band = () => document.querySelector('.walk-chart .queue-head');
+            const read = () => {
+              const label = band().querySelector('.free-amount');
+              const title = band().querySelector('.queue-title');
+              const text = document.createRange();
+              text.selectNodeContents(title);
+              const titleText = text.getBoundingClientRect();
+              const bar = band().querySelector('.roomb');
+              const bounds = label.getBoundingClientRect();
+              return {
+                text:label.textContent, titleWidth:title.clientWidth, textWidth:titleText.width,
+                titleFits:title.firstElementChild.scrollWidth <= title.firstElementChild.clientWidth,
+                titleRight:titleText.right, labelLeft:bounds.left, labelRight:bounds.right,
+                bandRight:band().getBoundingClientRect().right,
+                barLeft:bar?.getBoundingClientRect().left ?? band().querySelector('.track').getBoundingClientRect().left,
+                barRight:bar?.getBoundingClientRect().right ?? null, inside:label.classList.contains('in-bar'),
+                color:getComputedStyle(label).color, fallback:getComputedStyle(label.parentElement).color,
+              };
+            };
+            const label = band().querySelector('.free-amount');
+            placeMemoryBars(narrow);
+            const barOnly = {...read(), labelRetained:label === band().querySelector('.free-amount'),
+              count:band().querySelectorAll('.free-amount').length, tip:label.closest('[data-tip]').dataset.tip};
+            const finish = () => document.getAnimations().forEach(animation => animation.finish());
+            const frame = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+            render(${JSON.stringify(motionStart)});
+            finish();
+            await frame();
+            render(wide);
+            const animations = document.getAnimations().filter(animation => !(animation instanceof CSSTransition));
+            const roomMove = animations.find(animation => animation.effect.target.matches('.roomb'));
+            const motion = [];
+            if (roomMove) {
+              for (const part of [0, 0.5, 1]) {
+                for (const animation of animations) {
+                  animation.pause();
+                  animation.currentTime = animation.effect.getTiming().duration * part;
+                }
+                await frame();
+                motion.push(read());
+              }
+            }
+            finish();
+            await frame();
+            render(${JSON.stringify(zeroReading)});
+            finish();
+            await frame();
+            return {motion, barOnly, zero:read()};
+          })()`);
+          const {motion, barOnly, zero} = checks;
+          const inBar = value => value.inside && value.color !== value.fallback &&
+            value.labelLeft >= value.barLeft && value.labelRight <= value.barRight;
+          const leftOfBar = value => !value.inside && value.color === value.fallback &&
+            Math.abs(value.barLeft - value.labelRight - 6) <= 1;
+          const findings = {
+            F001: motion.length === 3 && leftOfBar(motion[0]) && motion.every(frame => inBar(frame) || leftOfBar(frame))
+              && inBar(motion[2]),
+            F002: barOnly.text === 'Free 1.0 GiB' && barOnly.labelRetained && barOnly.count === 1 && barOnly.tip === 'room',
+            F003: zero.text === 'Free 0.0 GiB' && zero.titleFits && zero.titleWidth + 1 >= zero.textWidth &&
+              zero.labelLeft >= Math.max(zero.titleRight, zero.barLeft) && zero.labelRight <= zero.bandRight &&
+              !zero.inside && zero.color === zero.fallback,
+          };
+          assert.ok(Object.values(findings).every(Boolean), JSON.stringify({findings, ...checks}));
+          await motionMedia('reduce');
+          assert.equal(await evaluate(`(() => {
+            render(${JSON.stringify(motionStart)});
+            render(${JSON.stringify(wideReading)});
+            return document.getAnimations().length;
+          })()`), 0, 'Reduced motion leaves the final bar in place.');
+          for (const [name, free, dark] of [['wide', 19.2, true], ['narrow', 1, true], ['wide-light', 19.2, false]]) {
+            servedReading = free === 1 ? narrowReading : wideReading;
+            if (!dark) {
+              await call('Emulation.setEmulatedMedia', {features:[
+                {name:'prefers-color-scheme',value:'light'}, {name:'prefers-reduced-motion',value:'reduce'},
+              ]});
+              await navigate('memory_live.html', false);
+            } else {
+              await evaluate('pageRefresh.refresh(true)');
+            }
+            const result = await evaluate(`(() => {
+              const band = document.querySelector('.walk-chart .queue-head');
+              band.scrollIntoView({block:'center'});
+              const boxes = selector => document.querySelector(selector).getBoundingClientRect();
+              const heading = boxes('.walk-table tr.queue-head');
+              const title = band.querySelector('.queue-title');
+              const bar = boxes('.queue-head .roomb');
+              const label = band.querySelector('.free-amount');
+              const labelBox = label.getBoundingClientRect();
+              const row = boxes('.walk-chart .wait-first');
+              const tableRow = boxes('.walk-table .wait-first');
+              const bandBox = band.getBoundingClientRect();
+              const center = box => (box.top + box.bottom) / 2;
+              const range = document.createRange();
+              range.selectNodeContents(label);
+              const x = (labelBox.left + labelBox.right) / 2, y = center(labelBox);
+              return {
+                width:innerWidth, dark:matchMedia('(prefers-color-scheme: dark)').matches,
+                text:label.textContent, count:band.querySelectorAll('.free-amount').length,
+                lines:range.getClientRects().length,
+                title:title.textContent, titleFits:title.firstElementChild.scrollWidth <= title.firstElementChild.clientWidth,
+                topAligned:Math.abs(heading.top - bandBox.top) <= 1,
+                height:bandBox.height, sameCenter:[heading, title.getBoundingClientRect(), bar, labelBox]
+                  .every(box => Math.abs(center(box) - center(bandBox)) <= 1),
+                firstRowFollows:Math.abs(row.top - bandBox.bottom) <= 1 && Math.abs(row.top - tableRow.top) <= 1,
+                fit:bar.width >= labelBox.width + 12,
+                centered:Math.abs(x - (bar.left + bar.right) / 2) <= 1,
+                gap:bar.left - labelBox.right, color:getComputedStyle(label).color,
+                fallback:getComputedStyle(band.querySelector('.amounts')).color,
+                hit:document.elementFromPoint(x, y)?.closest('[data-tip]')?.dataset.tip,
+                clip:{x:bandBox.left+scrollX-8, y:bandBox.top+scrollY,
+                  width:boxes('#walk').width+16, height:Math.max(row.bottom, tableRow.bottom)-bandBox.top, scale:1}
+              };
+            })()`);
+            const detail = JSON.stringify(result);
+            assert.ok(result.width === 1440 && result.dark === dark && result.count === 1 && result.lines === 1, detail);
+            assert.equal(result.text, `Free ${free.toFixed(1)} GiB`);
+            assert.ok(result.title.startsWith('Waiting, in queue order') && result.titleFits, detail);
+            assert.ok(result.topAligned && result.sameCenter && result.height === 44 && result.firstRowFollows, detail);
+            assert.equal(result.hit, 'room', detail);
+            if (free > 1) assert.ok(result.fit && result.centered && result.color !== result.fallback, detail);
+            else assert.ok(!result.fit && Math.abs(result.gap - 6) <= 1 && result.color === result.fallback, detail);
+            const shot = await call('Page.captureScreenshot', {format:'png',captureBeyondViewport:true,clip:result.clip});
+            const path = join(folder, `${name}.png`);
+            await writeFile(path, Buffer.from(shot.data,'base64'));
+            shots.push(path);
+          }
+          await motionMedia('reduce');
+          await call('Emulation.setDeviceMetricsOverride', {width:640,height:1100,deviceScaleFactor:1,mobile:false});
+          const nearStart = {...zeroReading, cap:8, room:1, taken:7,
+            ram:{...zeroReading.ram, cap_bytes:8*gib, room_bytes:gib, build_covered_bytes:7*gib, build_target_bytes:7*gib}};
+          const constrained = await evaluate(`(() => {
+            const rows = [];
+            for (const reading of [${JSON.stringify(zeroReading)}, ${JSON.stringify(nearStart)}]) {
+              render(reading);
+              const walk = document.querySelector('#walk');
+              const band = walk.querySelector('.walk-chart .queue-head');
+              band.scrollIntoView({block:'center'});
+              const title = band.querySelector('.queue-title');
+              const titleText = title.firstElementChild;
+              const label = band.querySelector('.free-amount');
+              const range = document.createRange();
+              range.selectNodeContents(label);
+              const text = range.getBoundingClientRect();
+              const bandBox = band.getBoundingClientRect();
+              const labelBox = label.getBoundingClientRect();
+              const titleBox = title.getBoundingClientRect();
+              const table = walk.querySelector('.walk-table').getBoundingClientRect();
+              const heading = walk.querySelector('.walk-table tr.queue-head').getBoundingClientRect();
+              const bar = band.querySelector('.roomb')?.getBoundingClientRect();
+              const gap = parseFloat(getComputedStyle(walk).getPropertyValue('--queue-heading-gap'));
+              const y = (text.top + text.bottom) / 2;
+              rows.push({
+                width:innerWidth, beside:walk.classList.contains('beside'), gap, text:label.textContent,
+                bandLeft:bandBox.left, bandRight:bandBox.right, tableLeft:table.left, titleRight:titleBox.right,
+                titleWidth:titleBox.width, fullTitleWidth:titleText.scrollWidth + title.lastElementChild.offsetWidth,
+                ellipsis:getComputedStyle(titleText).textOverflow,
+                labelLeft:labelBox.left, labelRight:labelBox.right, barLeft:bar?.left ?? null, barRight:bar?.right ?? null,
+                inside:label.classList.contains('in-bar'), lines:range.getClientRects().length,
+                labelFits:text.left >= labelBox.left - 0.5 && text.right <= labelBox.right + 0.5 &&
+                  [text.left + 1, text.right - 1].every(x =>
+                    document.elementFromPoint(x, y)?.closest('.free-amount') === label),
+                clip:{x:bandBox.left+scrollX-8, y:bandBox.top+scrollY, width:innerWidth-bandBox.left+8,
+                  height:Math.max(walk.querySelector('.wait-first').getBoundingClientRect().bottom, heading.bottom)-bandBox.top,
+                  scale:1},
+              });
+            }
+            return rows;
+          })()`);
+          const constrainedFindings = {
+            F005: constrained.some(row => row.fullTitleWidth > row.tableLeft - row.bandLeft - row.gap) &&
+              constrained.every(row => row.beside && row.titleRight <= row.tableLeft - row.gap + 0.5 &&
+                row.titleWidth < row.fullTitleWidth && row.ellipsis === 'ellipsis'),
+            F003: constrained.every((row, index) => row.width === 640 && row.text === `Free ${index}.0 GiB` &&
+              row.labelFits && row.lines === 1 && !row.inside && row.labelLeft >= row.bandLeft &&
+              row.labelRight <= Math.min(row.bandRight, row.tableLeft) && row.labelLeft - row.titleRight >= 5.5 &&
+              (row.barRight === null || row.barRight - row.barLeft < row.labelRight - row.labelLeft + 12 &&
+                (row.labelLeft - row.barRight >= 5.5 || row.barLeft - row.labelRight >= 5.5))),
+          };
+          assert.ok(Object.values(constrainedFindings).every(Boolean), JSON.stringify({constrainedFindings, constrained}));
+          const shot = await call('Page.captureScreenshot', {format:'png',captureBeyondViewport:true,clip:constrained[1].clip});
+          const path = join(folder, 'constrained.png');
+          await writeFile(path, Buffer.from(shot.data,'base64'));
+          shots.push(path);
+          console.log(JSON.stringify({pass:true,proof:'Waiting band',findings,constrainedFindings,shots}));
+          break browserProof;
+        }
         if (capMotionProof || gateMode && !focusedProof) {
           const openReading = async mode => {
             servedReading = mode === 'no-cap' ? readings.old_cap : mode === 'render-error' ? {...base, build_limits:{}} : base;
