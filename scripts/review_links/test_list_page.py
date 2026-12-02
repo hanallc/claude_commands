@@ -11759,10 +11759,10 @@ check(parts(ownerName(2)).slice(0,-1).every(part=>part.textContent.endsWith('-')
 if(innerWidth>960){
  const cells=[...document.querySelectorAll('[data-number="1"] td[data-label]')];
  const width=label=>cells.find(cell=>cell.dataset.label===label).getBoundingClientRect().width;
- // Studio redesign: the Item column is the widest; Next step keeps a fixed share of the table.
- const table=cells[0].closest('table').getBoundingClientRect().width;
+ // Studio redesign: the Item column is the widest, also with a long owner name.
  check(cells.every(cell=>cell.dataset.label==='Item' || cell.getBoundingClientRect().width<width('Item')) &&
-  Math.abs(width('Next step')-table*.21)<1,'The Item column is the widest, and Next step is 21% of the table.');
+  width('Next step')>width('State'),'The Item column is the widest, and Next step is wider than State. '
+  +JSON.stringify(cells.map(cell=>[cell.dataset.label,Math.round(cell.getBoundingClientRect().width)])));
 }
 const producerBounds=()=>rows[1].getBoundingClientRect();
 const wordsBounds=()=>document.getElementById('list-search').getBoundingClientRect();

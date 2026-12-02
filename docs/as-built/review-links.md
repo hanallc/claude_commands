@@ -2129,7 +2129,9 @@ Linked counts use only the selected cards, including selected parked cards.
 The List number column and the Review ID column use the shared no-wrap rule.
 
 On desktop, the List sizes the Owner column to the widest owner name within the available space.
-The #, Producer, ETA and Tags columns have fixed narrow widths; State and Next step take a share; Item takes the rest (List 1088).
+The #, Producer, ETA and Tags columns have fixed narrow widths (List 1088).
+Above 960 px, Owner takes at most a quarter of the room that these columns leave.
+State takes 24% and Next step 36% of the rest, and Item takes the remainder, so Item is the widest column at each width.
 On desktop and phone, owner names wrap at hyphens first.
 A segment wraps within a word only if the segment exceeds the available width.
 

@@ -4874,7 +4874,7 @@ border:1px solid var(--line);border-radius:6px;overflow-wrap:anywhere}
 .list-producer-column{width:80px}.list-state-column{width:14%}.list-eta-column{width:82px}.list-tags-column{width:100px}
 @media(min-width:961px){
 .list-number-column{width:70px}
-.list-next-step-column{width:21%}
+.list-state-column{width:var(--list-state-width,14%)}.list-next-step-column{width:var(--list-next-width,21%)}
 .list-table th,.list-table th button{font-size:13px;font-weight:600;color:var(--ink-2);text-transform:none;letter-spacing:0}
 .list-table thead th:not(:has(button)){padding:0 8px;vertical-align:middle}
 .list-table .list-row>td{padding:13px 8px 14px}
@@ -6606,8 +6606,20 @@ function sizeListColumns(){
  if(!numberWidth) return;
  const tableWidth=table.getBoundingClientRect().width;
  const headingWidth=4.5*parseFloat(getComputedStyle(document.documentElement).fontSize);
- const ownerWidth=Math.min(Math.max(headingWidth,ownerNameWidth+16),tableWidth*.24);
+ const ownerName=Math.max(headingWidth,ownerNameWidth+16);
+ if(!matchMedia('(min-width:961px)').matches){
+  content.style.setProperty('--list-owner-width',Math.min(ownerName,tableWidth*.24)+'px');
+  return;
+ }
+ // Studio redesign: the Item column is the widest. Owner, State and Next step share the room
+ // that the fixed columns leave, so Item stays the widest at each desktop width.
+ const fixedWidth=['number','producer','eta','tags'].reduce((sum,name)=>
+  sum+table.querySelector('.list-'+name+'-column').getBoundingClientRect().width,0);
+ const ownerWidth=Math.min(ownerName,(tableWidth-fixedWidth)*.25);
+ const room=tableWidth-fixedWidth-ownerWidth;
  content.style.setProperty('--list-owner-width',ownerWidth+'px');
+ content.style.setProperty('--list-state-width',room*.24+'px');
+ content.style.setProperty('--list-next-width',room*.36+'px');
 }
 addEventListener('resize',sizeListColumns);
 function bindListControls(){
