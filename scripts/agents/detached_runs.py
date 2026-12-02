@@ -1869,6 +1869,7 @@ class WorkerResultDeferred(Enum):
 class WorkerResultDeliverySuppressed(Enum):
     SUCCESS_ONLY = "the worker requested pane delivery only on success"
     STOP_CANCELED = "a stop canceled the run before the worker received its result"
+    ALERTED_NOT_TAKEN = "the director has the alert, and the idle worker never took the result"
 
 
 class RunFinishTimeUnknown(Enum):
@@ -1969,6 +1970,36 @@ def _stop_canceled_before_receipt(record: RunRecord, worker: staff.StaffRow | No
             return False
     return (worker is not None and worker.current_session == session
             and worker_panes.transcript_shows_turn_end_without_result(Path(source), identity, record["run_id"], submitted_at))
+
+
+def _alerted_result_not_taken(record: RunRecord, worker: staff.StaffRow) -> bool:
+    """An unconfirmed result stops holding the pass once its alert is sent and the idle worker took no input."""
+    if (record["status"] != "finished" or record.get("push_alert_attempted") is not True
+            or not _awaits_pane_receipt(record) or "worker_result_receipt" in record):
+        return False
+    attempt: object = record.get("worker_result_attempt")
+    match attempt:
+        case {"session": str(session), "submitted_at": int() | float() as submitted_at, "transcript_path": str(source),
+              "transcript_identity": str(identity)}:
+            if isinstance(submitted_at, bool) or not 0 < submitted_at < math.inf:
+                return False
+        case _:
+            return False
+    if session != worker.current_session:
+        return False
+    from scripts.herdr import herdr_types, worker_panes
+
+    try:
+        membership = staff.local_snapshot()
+        holder = membership.parent_of(worker)
+        if holder is None:
+            return False
+        state = worker_panes.observe_worker(holder.id, worker, membership)
+    except (OSError, ValueError, subprocess.SubprocessError, staff.StaffUnreadable, herdr_types.HerdrFailure):
+        return False
+    # The send never resends, so a late arrival still reaches the worker once.
+    return (isinstance(state, worker_panes.OpenWorker) and state.status.idle
+            and worker_panes.transcript_quiet_since(Path(source), identity, submitted_at))
 
 
 def recover_stop_canceled_worker_pass(run: Path, worker: staff.StaffRow, instance: str) -> None:
@@ -2334,6 +2365,8 @@ def worker_results(runs: Path, worker: staff.StaffRow, *, since: float, pane_dis
             results[record["run_id"]] = WorkerRunReceipt(record, finished, WorkerResultCovered.BY_DONE)
         elif _stop_canceled_before_receipt(record, worker):
             results[record["run_id"]] = WorkerRunReceipt(record, finished, WorkerResultDeliverySuppressed.STOP_CANCELED)
+        elif _alerted_result_not_taken(record, worker):
+            results[record["run_id"]] = WorkerRunReceipt(record, finished, WorkerResultDeliverySuppressed.ALERTED_NOT_TAKEN)
         elif not delivery or _worker_result_pending(delivery):
             results[record["run_id"]] = WorkerRunReceipt(record, finished, WorkerResultDeferred.PENDING)
         elif record["done_message_file"] and delivery == _success_only_delivery(command_result(record)):
