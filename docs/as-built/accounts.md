@@ -1106,6 +1106,12 @@ The Claude Stop dispatcher repeats the check if startup ran before staff bound t
 `staff.record_start()` checks the process generation and clears an older exit for the current session under the row lock.
 A resume in the current pane clears the exit before exec and restores it if exec fails.
 A confirmed producer resume or bulk restart also clears the producer's exit.
+
+A single-member Claude account move stores a pin in `groups.json`.
+The pin uses the staff ID and the current selection of the member's group.
+A group move ends the pin when it changes that selection.
+The launch reads the pin before it reads the group account.
+
 Role counts are `busy`, `idle`, `paused`, `exited` and `total`.
 The accounts board has no activity column, the same as the cargo-handler accounts table.
 The activity of each session shows only in the cargo-handler tiles, from `cargo-handler census --json`.

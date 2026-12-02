@@ -38,7 +38,7 @@ from scripts.accounts import accounts
 from scripts.lib import conf, limit_stops, models_registry, nix_env, operation_deadline, unit_runs, resume_message
 from scripts.lib.atomic_file import create_text_atomic
 from scripts.lib.transcripts import codex_transcript_homes, open_transcript, transcript_paths
-from scripts.agents import code_mode, member_account, shutdown_record, pane_record
+from scripts.agents import code_mode, member_account, member_launch, shutdown_record, pane_record
 from scripts.agents.stop_results import StopResult, Stopped, NotRunning, StopFailed, shutdown_state_root
 from scripts.agents.codex_trust import trust_arguments
 from scripts.herdr import pane_launch
@@ -1017,12 +1017,10 @@ def session_launch(identity: str, name: str) -> tuple[Literal["claude", "codex"]
         if transcript_paths(directory / "projects", f"*/{identity}.jsonl"):
             owner = staff.initial_snapshot().by_member_reference(identity)
             mode = code_mode.resume_mode(owner, identity, {}, directory)
-            turn = pane_record.claude_turn_settings(identity, directory)
-            settings = pane_record.configured_director_settings(owner, pane_record.claude_resume_settings(turn))
             naming = (code_mode.launch_form(mode, name, remote_control=False) if isinstance(mode, staff.CodeMode)
                       else ["--name", name])
             return "claude", code_mode.launch_environment(mode, named_account_environment(directory)), [
-                "--resume", identity, *naming, *settings.arguments()]
+                "--resume", identity, *naming]
     for directory in codex_transcript_homes():
         if transcript_paths(directory / "sessions", f"**/rollout-*{identity}.jsonl"):
             return "codex", {"CODEX_HOME": str(directory)}, ["resume", identity]
@@ -1298,9 +1296,12 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
             _place_conversation(row, Path(folder))
         mode = (row.code_mode if isinstance(switch, code_mode.CodeModeSwitch) or isinstance(pending, code_mode.PendingDirectorOpening)
                 else staff.CodeMode() if environment.get(code_mode.CODE_MODE_ENV) == "1" else staff.NoCodeMode())
-        selected = (accounts.NamedAccount(accounts.claude_config_label(pending.home), pending.home)
-                    if isinstance(pending, code_mode.PendingDirectorOpening)
-                    else member_account.resume_account(kind, row, to=target_account))
+        configured = (member_launch.LaunchWithoutStaff() if row.kind == "session"
+                      else member_launch.configured_launch(row.id))
+        if isinstance(configured, member_launch.ConfiguredLaunch):
+            selected = accounts.configured_launch_account(configured)
+        else:
+            selected = member_account.resume_account(kind, row, to=target_account)
         implicit = (member_account.implicit_claude_resume(row, projected, target_account)
                     if projected is not None else pane_launch.SelectedClaudeAccount.USE_SELECTION)
         configuration_environment = {key: environment[key] for key in models_registry.OPERATION_ENVIRONMENT[:1]
@@ -1478,7 +1479,8 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
                     int(allowed * 1000), **lookup,
                     reported_unknown=(current.reason if isinstance(current, herdr.UnknownConversation) else
                                       live.reason if isinstance(live, herdr.UnknownConversation) else ""),
-                    codex=observed.codex if observed is not None else herdr.CodexLaunchRead.CURRENT, client=client)
+                    codex=observed.codex if observed is not None else herdr.CodexLaunchRead.CURRENT, client=client,
+                    configured=configured)
             except Exception:
                 limit_stops.record_spent(launch_limit, launch_seconds, allowed, time.monotonic() - began, launch_work)
                 raise

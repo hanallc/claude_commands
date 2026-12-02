@@ -24,6 +24,91 @@ from scripts.agents.stop_results import MoveHandedOff, StopFailed
 from scripts.lib import file_lock, process_start
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.production import staff
+from scripts.whoami.note_file import NumberedAccountLabel, parse_account_label
+
+
+@dataclass(frozen=True)
+class FollowMemberGroup:
+    """There is no pin for the current group selection."""
+
+
+def member_group(row: staff.StaffRow) -> role_map.ClaudeGroup:
+    """Return the Claude group that owns a staff launch."""
+    return "units" if row.kind == "unit" else "producers" if row.kind == "producer" else "showrunners"
+
+
+def _member_pin_document(path: Path) -> tuple[dict[str, object], dict[str, object]]:
+    try:
+        value = cast(object, json.loads(path.read_text(encoding="utf-8")))
+    except FileNotFoundError:
+        value = {}
+    if not isinstance(value, dict):
+        raise ValueError(f"{path}: the role map must contain an object")
+    document = cast(dict[str, object], value)
+    pins = document.get("member_pins", {})
+    if not isinstance(pins, dict):
+        raise ValueError(f"{path}: member_pins must contain an object")
+    return document, cast(dict[str, object], pins)
+
+
+def _local_member_pin(staff_id: staff.StaffId, group: role_map.ClaudeGroup
+                      ) -> NumberedAccountLabel | FollowMemberGroup:
+    group_map, pins = _member_pin_document(role_map.groups_file())
+    pin = pins.get(staff_id)
+    active = role_map.effective_claude_group(group_map, group)
+    if not isinstance(pin, dict):
+        return FollowMemberGroup()
+    fields = cast(dict[str, object], pin)
+    if fields.get("group") != active or fields.get("selection") != group_map.get(active):
+        return FollowMemberGroup()
+    return _pin_label(fields.get("label"))
+
+
+def _pin_label(label: object) -> NumberedAccountLabel:
+    parsed = parse_account_label(label if isinstance(label, str) else "")
+    if not isinstance(parsed, NumberedAccountLabel) or parsed.tool != "claude":
+        raise ValueError("member pin requires a numbered Claude account")
+    return parsed
+
+
+def member_pin(staff_id: staff.StaffId, group: role_map.ClaudeGroup
+               ) -> NumberedAccountLabel | FollowMemberGroup:
+    """Read the pin while the selection it belongs to is current."""
+    if role_map.is_role_map_host():
+        return _local_member_pin(staff_id, group)
+    result = role_map.ssh_role_map(("member-pin-read", staff_id, group)).strip()
+    return _pin_label(result) if result else FollowMemberGroup()
+
+
+def pin_member(staff_id: staff.StaffId, group: role_map.ClaudeGroup, target: str) -> None:
+    """Record a single-member move under the shared groups.json lock."""
+    label = _pin_label(target).label
+    if not role_map.is_role_map_host():
+        _ = role_map.ssh_role_map(("member-pin-write", staff_id, group, label))
+        return
+    path = role_map.groups_file()
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with file_lock.exclusive(path.with_suffix(".lock")):
+        group_map, pins = _member_pin_document(path)
+        active = role_map.effective_claude_group(group_map, group)
+        pin = {"group": active, "selection": group_map.get(active), "label": label}
+        if pins.get(staff_id) != pin:
+            pins[staff_id] = pin
+            group_map["member_pins"] = pins
+            write_text_atomic(path, json.dumps(group_map, sort_keys=True) + "\n")
+
+
+def group_has_member_pins(group: role_map.ClaudeGroup) -> bool:
+    """Check whether a group move needs a new selection even on the same account."""
+    if not role_map.is_role_map_host():
+        return role_map.ssh_role_map(("member-pins-current", group)).strip() == "yes"
+    group_map, pins = _member_pin_document(role_map.groups_file())
+    for pin in pins.values():
+        if isinstance(pin, dict):
+            fields = cast(dict[str, object], pin)
+            if fields.get("group") == group and fields.get("selection") == group_map.get(group):
+                return True
+    return False
 
 if TYPE_CHECKING:
     from scripts.whoami.account import ResolvedHistoryLabel, HistoricalAccountUnresolved
@@ -1345,8 +1430,6 @@ def read_moves() -> list[MoveEntry]:
 
 
 def _routing_owner(value: object) -> str | UnknownFallbackOwner:
-    from scripts.whoami.note_file import NumberedAccountLabel
-
     class RoutingOwnerLabels(Protocol):
         AccountsError: type[Exception]
 

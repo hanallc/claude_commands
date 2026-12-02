@@ -725,8 +725,7 @@ class RecordedResumeTests(RestartTestCase):
                   patch.object(restart, "named_account_environment", return_value={"CLAUDE_CONFIG_DIR": "/account"})):
                 _kind, _environment, arguments = restart.session_launch("requested-id", "requested-name")
                 self.assertEqual(arguments[:2], ["resume" if kind == "codex" else "--resume", "requested-id"])
-                self.assertIn("--model", arguments)
-                self.assertEqual(arguments[arguments.index("--model") + 1], "saved-model")
+                self.assertNotIn("--model", arguments)
                 self.assertEqual(entry["session_id"], "recorded-id")
                 self.assertEqual(entry["name"], "recorded-name")
                 if kind == "claude":
