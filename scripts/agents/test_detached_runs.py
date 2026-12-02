@@ -2284,8 +2284,34 @@ sys.exit(1)
         for outcome in ("TERM", "KILL", "scan error", "resume", "EPERM", "still populated",
                         "natural", "cleanup interrupted", "unreadable", "missing", "replaced",
                         "Builds KILL", "gate at Builds freeze", "gate before Builds KILL",
-                        "gate joins after the KILL check", "gate during Builds recovery", "hold already owns stop"):
-            with self.subTest(outcome=outcome), contextlib.ExitStack() as descriptors:
+                        "gate joins after the KILL check", "gate during Builds recovery", "hold already owns stop",
+                        "gone controller folders"):
+            with (self.subTest(outcome=outcome), tempfile.TemporaryDirectory(dir=self.root) as runtime,
+                  patch.dict(os.environ, {"XDG_RUNTIME_DIR": runtime}), contextlib.ExitStack() as descriptors):
+                if outcome == "gone controller folders":
+                    path, cgroups, events = self.record_populated_slice()
+                    _ = events.write_text("populated 0\n")
+                    self.update_record(path, pid=DEAD_PID, exit_code=0, slice_cleanup_pending=True,
+                                       slice_leftovers=True, completion_after_slice_cleanup=True)
+                    registry = Path(runtime) / "claude-gate-controllers" / events.parent.name
+                    registry.mkdir(parents=True)
+                    with tempfile.TemporaryDirectory(dir=self.root) as target_folder:
+                        for name in ("first.controller", "second.controller"):
+                            (registry / name).symlink_to(Path(target_folder) / name)
+                    with (patch.object(process_stop, "CGROUP_ROOT", cgroups),
+                          (path.parent / ".start.lock").open("a") as admission,
+                          contextlib.redirect_stderr(io.StringIO())):
+                        fcntl.flock(admission, fcntl.LOCK_EX)
+                        reaped = detached_runs._reap_orphans_locked(path.parent)  # pyright: ignore[reportPrivateUsage]
+                    self.assertEqual(reaped.run_ids, [path.stem])
+                    self.assertEqual(reaped.pending_completions, [path])
+                    saved = worker_lifecycle.read_json_object(path)
+                    self.assertEqual(saved["status"], "finished")
+                    self.assertEqual(saved["exit_code"], 0)
+                    self.assertNotIn("slice_cleanup_pending", saved)
+                    self.assertIs(saved["completion_pending"], True)
+                    self.assertEqual(list(registry.glob("*.controller")), [])
+                    continue
                 path = self.record(["fixture command"])
                 proc = self.root / f"proc-{outcome}"
                 cgroups = self.root / f"cgroups-{outcome}"
