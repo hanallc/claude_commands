@@ -1017,6 +1017,14 @@ The refresh keeps the open form when its body has the same version as the new in
 If the body request or index reports a missing item, the browser closes the card and shows the missing item notice.
 The Show chips replace the right count text.
 All includes active Review records and open For you actions.
+The Review build also retains the records that open List items need for their details.
+The build uses the saved Review keys to read those records from their existing stores.
+The build records the same notice as the full reader when a linked record has a read error.
+The build uses the full reader's order to select a record when more than one file has the same key.
+List detail uses the retained records from the current snapshot.
+Changes to these records alone keep the browser index version.
+A List handoff refresh reads the current List links and updates the retained records.
+The Review build watches the source files and updates the records when a source changes.
 Old completed Change and Investigation links open the saved result or history.
 The filters-hide notice clears when the current filters include the item.
 Older Changes and Questions pages clear save notices when the item leaves the pending set.
@@ -1185,7 +1193,10 @@ A Bug or Enhancement shows **Mockup** below the route, with **Mockup first** sel
 With **Mockup first**, the hint says **You get a picture on the Mockups page before any build.**
 The filed words end with the mockup choice, so the List record and the producer and owner notices carry it.
 `/new_item` files **Mockup first** for a Bug or Enhancement unless nate's words say "no mockup".
-The text box always shows at least three lines.
+The text box has room for at least three lines.
+When the window shows **Mockup**, the text box stays below it.
+In a short window, the body scrolls as one area.
+**Cancel** and **Send** stay at the bottom of the window.
 The screenshot thumbnail is 104 pixels high, so the whole window fits a 1440 by 900 browser window without a scroll.
 Before you choose a producer, the route ends with **The producer assigns it**.
 The producer notice says **You assign it.**

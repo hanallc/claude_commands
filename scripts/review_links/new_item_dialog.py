@@ -1249,7 +1249,7 @@ STYLE = '''
 :is(#review-new-item,[data-new-item-draft]) button:focus-visible, :is(#review-new-item,[data-new-item-draft]) textarea:focus-visible,
 :is(#review-new-item,[data-new-item-draft]) input:focus-visible + span { outline: 2px solid var(--accent, #3987e5); outline-offset: 2px; }
 :is(#review-new-item,[data-new-item-draft]) .new-item-body {
- display: grid; align-content: start; gap: 18px;
+ display: grid; align-content: start; gap: 16px;
 }
 :is(#review-new-item,[data-new-item-draft]) fieldset { min-inline-size: 0; margin: 0; padding: 0; border: 0; }
 :is(#review-new-item,[data-new-item-draft]) legend, :is(#review-new-item,[data-new-item-draft]) h3 {
@@ -1353,12 +1353,6 @@ STYLE = '''
  background: var(--bg, #121211); color: inherit; font: 16px/1.45 system-ui, sans-serif;
 }
 :is(#review-new-item,[data-new-item-draft]) textarea::placeholder { color: var(--ink-3, #9a988f); }
-/* In a short window the box stays on the bottom edge of the scrolled body, so three lines always show. */
-#review-new-item .new-item-body { --body-end: 20px; padding-bottom: var(--body-end); }
-#review-new-item textarea {
- position: sticky; bottom: calc(-1 * var(--body-end)); z-index: 1;
- box-shadow: 0 0 0 4px var(--card, #1a1a19);
-}
 :is(#review-new-item,[data-new-item-draft])[data-page-bug] textarea { resize: none; }
 :is(#review-new-item,[data-new-item-draft]) .new-item-page-capture:not([hidden]) { display: flex; align-items: center; gap: 9px; margin: 0; }
 :is(#review-new-item,[data-new-item-draft]) .new-item-page-capture input { margin: 0; width: 16px; height: 16px; accent-color: var(--accent); }
