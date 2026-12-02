@@ -2991,11 +2991,13 @@ def route(repo: Path, *, mode: SuiteMode, full: bool, module_time_limit_s: float
                 # Staff names cannot be canonical UUIDs.
                 unit = str(uuid5(NAMESPACE_URL, f'{TARGET}:gate-copy-owner:{name}'))
         source = candidate_source(repo, selected)
+        if not cloud_gate.accepts_suite_mode(repo, source.commit, mode):
+            raise GateRefused(cloud_gate.old_candidate_reason(mode))
         relative_type_dirs = [(repo / name).resolve().relative_to(repo).as_posix() for name in type_dirs]
         guest_attempt = _placed_guest_attempt(attempt_key(assignment.episode, assignment.attempt))
         request = GuestRequest(attempt=guest_attempt, commit=source.commit, tree=source.tree,
                                origin_main=source.origin_main, runner_commit=source.runner_commit,
-                               mode=mode.wire, full=full,
+                               mode=mode.value, full=full,
                                selection=list(selected.paths) if isinstance(selected, TreeSelection) else 'all',
                                type_dirs=relative_type_dirs,
                                type_checker=(gate.type_checker_requirement() or '') if relative_type_dirs else '',

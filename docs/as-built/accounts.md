@@ -612,6 +612,8 @@ Both stops use the unit name `codex-worker-stop`, so only one stop runs at a tim
 A repeat stop sends a report to a director or to the fault reader only when the text changed in this flag episode.
 A repeat stop whose faults did not change exits 0, so systemd records no failed unit each pass.
 `worker-stop-reports.json` beside the quota state holds a digest of each sent report.
+A stopped worker whose pass waits only for its DONE line, with no live detached run, loses its pane.
+A dead process sends no DONE. The pass and its result records stay.
 At weekly zero with credits off, the quota pass first checks if it can move the workers to an account with room.
 The quota pass checks every Codex account at weekly zero with credits off.
 The quota pass holds the workers move run lock through each stop.
@@ -930,6 +932,7 @@ Saved reading pairs can supply a partial rate when the weekly balance is stale.
 The last known good rate can appear while the current weekly balance is unavailable.
 The **empty at** cell needs a current weekly balance and uses the displayed rate.
 Both **empty at** and **weekly reset** show the time today, the weekday and time within six days, or the day and month.
+A weekly reset time rounds to the nearest minute, so the table, the move dialog and the Next text show the same time for one reset.
 The **empty at** value uses the **left** percentage color from the same row.
 The **empty at** and **weekly reset** headers and values are right-aligned.
 For Codex with paid credits enabled and a current weekly balance of 0%, both forecast columns use credits.
@@ -1230,7 +1233,15 @@ The page reads the local workstation first and the peer second.
 The page ignores files for other names.
 The page treats an observation as stale after three intervals.
 The page accepts a check time up to 60 seconds after its own time.
-It adds the cache lifetime to the unlock time to calculate the end.
+It adds the shorter of the cache lifetime and `github_unlock_days` to the unlock time to calculate the end.
+
+The `github_unlock_days` key in `config/accounts.conf` sets how many days one `github-warmup` unlock lasts, from 1 to 90.
+The default is 30 days. The Settings page changes it with a slider and Go.
+`python3 -m scripts.whoami.github_unlock relock` clears the gpg-agent cache with `RELOADAGENT` once the unlock is older than that.
+It runs no command before then, leaves a cold cache alone, and prints one line: `not due`, `already locked`, or `relocked`.
+It exits 1 when the key is unusable or the reload fails.
+The nixos repo must run the command every five minutes and set the gpg-agent cache ceiling to 90 days.
+Until it does, the shorter gpg-agent cache lifetime ends the unlock, and the page shows that end.
 
 The `github_unlock_notice_days` key in `config/accounts.conf` sets when an unlocked machine first appears.
 The default is seven days.

@@ -81,6 +81,7 @@ import time
 from typing import TYPE_CHECKING, BinaryIO, Literal, NoReturn, Protocol, TextIO, cast
 
 from scripts.agents import remote
+from scripts.alerts import switch
 from scripts.aws_target.daily_limit import (COUNTED_IN_DAILY_LIMIT, OUTSIDE_DAILY_LIMIT_FLAG, DailyLimitScope,
                                            daily_limit_scope)
 from scripts.aws_target.gate_pin import BOX_TYPE_FLAG, NO_PIN, REGION_FLAG, GatePin, gate_pin
@@ -230,12 +231,22 @@ class HoldExemptNamedModuleMachine:
 
 
 @dataclass(frozen=True)
+class BoxModuleMemoryStop:
+    gib: float
+
+
+class NoBoxModuleMemoryStop(Enum):
+    DISABLED = auto()
+
+
+@dataclass(frozen=True)
 class WholeMachine:
     """Use every CPU without shared admission or holds. Allow failure reruns for all modules when enabled."""
     module_seconds: dict[str, float] = field(default_factory=dict[str, float])
     module_progress: Callable[[str], None] | None = None
     rerun_failed_modules: bool = False
     report_pending_jobs: bool = False
+    module_memory_stop: BoxModuleMemoryStop | NoBoxModuleMemoryStop = NoBoxModuleMemoryStop.DISABLED
 
 
 @dataclass(frozen=True)
@@ -526,11 +537,19 @@ def gate_memory_limit_gib() -> float:
     return value
 
 
+# The Gate memory stop, Gate time limit and Nightly build sweep rows on the Alerts page (scripts/alerts/registry.py).
+MEMORY_STOP_ALERT = 61
+GATE_TIME_ALERT = 62
+NIGHTLY_SWEEP_ALERT = 63
+
+
 def tell_memory_stop(repo: Path, job: RunningGateJob, limit_gib: float,
                      mode: SuiteMode, rerun: bool) -> None:
     """Report each memory stop without changing the gate result on delivery failure."""
     from scripts.message import send_budget, session_send
 
+    if not switch.allowed(MEMORY_STOP_ALERT):
+        return
     try:
         branch = checked_git(repo, "branch", "--show-current")
         checkpoint = checked_git(repo, "rev-parse", "--short", "HEAD")
@@ -2245,6 +2264,14 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
     if shared:
         recover_gate_runs(repo)
     governor_gib = gate_memory_limit_gib() if shared else 0.0
+    box_memory_stop = (machine.module_memory_stop if isinstance(machine, WholeMachine)
+                       else NoBoxModuleMemoryStop.DISABLED)
+    if isinstance(box_memory_stop, BoxModuleMemoryStop):
+        module_memory_limit_mib = box_memory_stop.gib * 1024
+        module_memory_limit_text = f"the box module memory stop of {box_memory_stop.gib:g} GiB"
+    else:
+        module_memory_limit_mib = governor_gib * 1024
+        module_memory_limit_text = f"the memory limit of {governor_gib:g} GiB"
     report_pending_jobs = isinstance(machine, WholeMachine) and machine.report_pending_jobs
     if isinstance(machine, WholeMachine):
         max_running_jobs = os.cpu_count() or 1
@@ -2355,6 +2382,7 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
     suite_started: dict[str, float] = {}
     suite_finished: dict[str, float] = {}
     admission = SampledRSSAdmission(governor_gib * 1024) if shared else None
+    next_box_memory_sample_at = 0.0
     largest_module_peak_mib = 0.0
     largest_module = ""
     starting_load = one_minute_load()
@@ -2488,7 +2516,7 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
                     running.remove(job)
                     if admission is not None:
                         admission.release(job.process.pid)
-                    if result.memory_stopped:
+                    if shared and result.memory_stopped:
                         tell_memory_stop(repo, job, governor_gib, mode, can_retry_memory_stop(result))
                     if not shared and result.returncode:
                         print(f"--- {result.suite}/{result.module} exit={result.returncode} ---\n"
@@ -2555,24 +2583,35 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
                                   flush=True)
                         executions.append(result)
                     pending.clear()
-                if admission is not None and admission.sample_due(now):
-                    maximum_load = max(maximum_load, one_minute_load())
-                    sample = process_memory_mib({os.getpid(), *(job.process.pid for job in running)})
-                    admission.observe(time.monotonic(), sample.get(os.getpid(), 0.0),
-                                      {job.process.pid: sample.get(job.process.pid, 0.0) for job in running})
-                    if reservation is not None:
-                        reservation.observe(int(admission.peak_mib * (1 << 20)), int(admission.latest_mib * (1 << 20)))
-                    for job in running:
+                if ((admission is not None and admission.sample_due(now))
+                        or (isinstance(box_memory_stop, BoxModuleMemoryStop)
+                            and running and now >= next_box_memory_sample_at)):
+                    sampled_jobs = (running if admission is not None
+                                    else [job for job in running if job.kind is GateJobKind.TEST_MODULE])
+                    roots = {job.process.pid for job in sampled_jobs}
+                    if admission is not None:
+                        maximum_load = max(maximum_load, one_minute_load())
+                        roots.add(os.getpid())
+                    sample = process_memory_mib(roots) if roots else {}
+                    sampled_at = time.monotonic()
+                    if admission is not None:
+                        admission.observe(sampled_at, sample.get(os.getpid(), 0.0),
+                                          {job.process.pid: sample.get(job.process.pid, 0.0) for job in running})
+                        if reservation is not None:
+                            reservation.observe(int(admission.peak_mib * (1 << 20)), int(admission.latest_mib * (1 << 20)))
+                    else:
+                        next_box_memory_sample_at = sampled_at + MEMORY_SAMPLE_SECONDS
+                    for job in sampled_jobs:
                         measured = sample.get(job.process.pid, 0.0)
                         job.peak_memory_mib = max(job.peak_memory_mib, measured)
                         if job.kind is GateJobKind.TEST_MODULE and measured > largest_module_peak_mib:
                             largest_module_peak_mib = measured
                             largest_module = f"{job.suite}/{job.module}"
                         if (job.kind is GateJobKind.TEST_MODULE and not job.killed_for
-                                and measured > admission.governor_mib):
+                                and measured > module_memory_limit_mib):
                             job.memory_stopped = True
                             job.killed_for = (f"killed: peak memory {job.peak_memory_mib / 1024:.3f} GiB "
-                                              f"exceeds the memory limit of {governor_gib:g} GiB")
+                                              f"exceeds {module_memory_limit_text}")
                             print(f"{job.suite}/{job.module} {job.killed_for}", flush=True)
                             stop_gate_jobs([job])
                 while (pending and len(running) < max_running_jobs
@@ -4869,6 +4908,8 @@ def tell_time_limit(owner: str, repo: Path, run: GateRun) -> None:
     """Use the failed gate owner message path for a stopped run."""
     from scripts.message import send_budget, session_send
 
+    if not switch.allowed(GATE_TIME_ALERT):
+        return
     try:
         # The text goes on stdin: an argument has a size limit that a long report passes.
         sent = subprocess.run(session_send.send_argv("--to", owner, "--from", "gate",
@@ -4960,6 +5001,8 @@ def _sweep_nightly_build_folders() -> None:
                 # The queue prints its refusal on stdout and the Mac queue prints its heading on stderr.
                 detail += " " + " ".join((cast(str, error.stderr or "") + cast(str, error.stdout or "")).splitlines())
             print(detail, flush=True)
+            if not switch.allowed(NIGHTLY_SWEEP_ALERT):
+                continue
             try:
                 _ = subprocess.run(session_send.send_argv("--to", "builds", "--from", "nightly", "--text", detail),
                                    check=True, capture_output=True, text=True, timeout=send_budget.seconds())

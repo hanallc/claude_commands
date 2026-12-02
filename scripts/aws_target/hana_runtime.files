@@ -1,4 +1,6 @@
 scripts/agents/worker_lifecycle.py
+scripts/alerts/__init__.py
+scripts/alerts/switch.py
 scripts/aws_target/__init__.py
 scripts/aws_target/hana_generation.py
 scripts/aws_target/hana_guest.py
@@ -60,6 +62,7 @@ scripts/lib/conf.py
 scripts/lib/conf_fixture.py
 scripts/lib/conf_reads.py
 scripts/lib/copy_record.py
+scripts/lib/descendants.py
 scripts/lib/dev_shell.py
 scripts/lib/file_lock.py
 scripts/lib/git_files.py

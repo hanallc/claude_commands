@@ -35,6 +35,7 @@ from pathlib import Path
 from typing import cast
 from uuid import uuid4
 
+from scripts.alerts import switch
 from scripts.lib import conf, waiting_rows
 from scripts.lib.file_lock import exclusive
 from scripts.message import session_send
@@ -275,7 +276,13 @@ def record(outcome: Outcome, checkout: Path, now: float) -> None:
                                   "detail": outcome.detail}) + "\n")
 
 
+# The main sync failed row on the Alerts page (scripts/alerts/registry.py).
+SYNC_ALERT = 20
+
+
 def notify(name: str, outcome: Outcome) -> None:
+    if not switch.allowed(SYNC_ALERT):
+        return
     minutes = conf.read("send").number("main_sync_repeat_minutes")
     host = socket.gethostname()
     text = (f"main sync on {host}: {outcome.detail}. Commands there stay old until this is "

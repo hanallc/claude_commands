@@ -789,6 +789,7 @@ function fixtureUndo(){
 
 STATUS_PAGES = (
     ("accounts", "Accounts", "users", "Accounts", 45),
+    ("alerts", "Alerts", "bell", "Alerts", 45),
     ("aws", "AWS", "cloud", "AWS", 3900),
     ("aws_machines", "AWS Machines", "server", "AWS Machines", 3900),
     ("builds", "Builds", "hammer", "Builds", 15),
