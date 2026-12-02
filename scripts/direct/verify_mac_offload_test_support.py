@@ -1107,11 +1107,13 @@ class VerifyMacOffloadFixture(unittest.TestCase):
                     attempt = cast(int, recorded["attempt"])
                     gate = (f"continue-sleep-{attempt}" if self.placement_policy.get("TEST_STEP_ROUTING_SLEEP") == "1"
                             else "continue-sleep")
+                    # A test that releases the hold removes it before it writes the gate.
+                    gate_open = (self.runner_state / gate).exists()
                     directory = Path(self.environment["BUILD_HOLD_DIR"])
                     request = admission.server.host_requests[key]
                     lineage = build_targets.read_caller_lineage(admission.proc.path, request.owner.pid, request.owner.start_time)
                     holding = build_targets.hold_waited_on(build_hold.home_holds(directory), key.session, directory, lineage)
-                    allow_runner_refusal = ((self.runner_state / gate).exists()
+                    allow_runner_refusal = (gate_open
                         and not isinstance(holding, build_targets.NoBlockingHold)
                         and self.placement_policy.get("TEST_RUNNER_BUSY_REASON") != "blocked")
                 if self.placement_policy.get("TEST_FREE_NOW_ONCE"):
