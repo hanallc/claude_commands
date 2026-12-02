@@ -311,7 +311,7 @@ class ProtectedDeletionTests(unittest.TestCase):
         ssh = binaries / "ssh"
         _ = ssh.write_text("#!/bin/sh\n"
                            + f'[ "$1" = -o ] && [ "$2" = BatchMode=yes ] && [ "$3" = {other_host} ] || exit 255\n'
-                           + f'case "$4" in {shlex.quote(shlex.join(("cat", str(doc))))}|*production_merge_git*)\n'
+                           + f'case "$4" in {shlex.quote(shlex.join(("cat", str(doc))))}|*" symbolic-ref --quiet HEAD")\n'
                            + '    exec sh -c "$4" ;;\n'
                            + '    *) exit 255 ;;\nesac\n')
         ssh.chmod(0o755)

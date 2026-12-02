@@ -25,6 +25,8 @@ from pathlib import Path, PurePosixPath
 from typing import cast, final, override
 from zoneinfo import ZoneInfo
 
+from scripts.aws_target.daily_limit import (COUNTED_IN_DAILY_LIMIT, OUTSIDE_DAILY_LIMIT_FLAG, OutsideDailyLimit,
+                                           command_daily_limit)
 from scripts.production import merge_checkpoint
 from scripts.direct import phase_reservation
 from scripts.worktree import worktrees
@@ -1527,6 +1529,50 @@ raise SystemExit(1)
     def test_blocked_retest_keeps_an_operator_commit(self) -> None:
         self.assert_moved_merge_tip_cancels_publication(move_during_retest=True,
                                                        retest_status=os.EX_TEMPFAIL)
+
+    def gate_words(self, checkpoint: str, *arguments: str,
+                   red: bool = False) -> tuple[subprocess.CompletedProcess[str], list[list[str]]]:
+        """Run the checkpoint with a gate.py merge test, and return the gate words of each submitted gate."""
+        self.production_doc(merge_tests_line="- **Merge tests:** `python3 scripts/production/gate.py "
+                            + "--checkout . --tests-only`")
+        gates: list[list[str]] = []
+
+        def run(command: list[str], **_options: object) -> subprocess.CompletedProcess[str]:
+            gates.append(command[command.index("--") + 1:])
+            if red and "--module" not in command:
+                return subprocess.CompletedProcess(command, 1, "--- lib/test_fixture.py exit=1 ---\n", "")
+            return subprocess.CompletedProcess(command, 0, "", "")
+
+        with mock.patch.object(checkpoint_gate, "subprocess", mock.Mock(run=run)):
+            return self.run_checkpoint(checkpoint, *arguments).process, gates
+
+    def test_outside_daily_limit_words_reach_each_merge_gate_command(self) -> None:
+        """The first gate, its rerun and the base check take nate's words (List 1095)."""
+        words = "nate: linus merge runs may break the cap"
+        result, gates = self.gate_words(self.checkpoint(), OUTSIDE_DAILY_LIMIT_FLAG, words, red=True)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        gate = ["python3", "scripts/production/gate.py", "--checkout", "{tree}", "--tests-only",
+                OUTSIDE_DAILY_LIMIT_FLAG, words]
+        self.assertEqual(gates, [gate, gate, [*gate, "--module", "lib/test_fixture.py"]])
+        for command in gates:
+            self.assertEqual(command_daily_limit(command), OutsideDailyLimit(words))
+
+    def test_a_run_without_outside_daily_limit_keeps_its_gate_words(self) -> None:
+        result, gates = self.gate_words(self.checkpoint())
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(gates, [["python3", "scripts/production/gate.py", "--checkout", "{tree}", "--tests-only"]])
+        self.assertEqual(command_daily_limit(gates[0]), COUNTED_IN_DAILY_LIMIT)
+
+    def test_outside_daily_limit_refuses_merge_tests_without_gate_before_the_merge(self) -> None:
+        sha = self.checkpoint()
+        for line, detail in (("- **Merge tests:** `checkpoint-test`", "Merge tests entry `checkpoint-test` is not gate.py"),
+                             ("- **Merge tests:** —", "this production has none")):
+            with self.subTest(line=line):
+                self.production_doc(merge_tests_line=line)
+                result = self.run_checkpoint(sha, OUTSIDE_DAILY_LIMIT_FLAG, "nate: linus merge runs may break the cap")
+                self.assertEqual(result.process.returncode, 1)
+                self.assert_stopped_before_merge(result, "failed", detail)
+
     def test_merge_tests_that_are_not_commands_are_refused_by_name_before_the_merge(self) -> None:
         """cargo-liner wrote packages and a crate directory where the line wants commands."""
         (self.checkout / "crates/tui_pane").mkdir(parents=True)
