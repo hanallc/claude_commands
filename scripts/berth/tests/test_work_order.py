@@ -119,15 +119,42 @@ class LetteredPhaseTest(unittest.TestCase):
             return orders
 
     def test_lettered_phase_validates(self) -> None:
-        orders = self._orders(("46c",), EveryWorkOrderSelection())
-        self.assertEqual([order.phase for order in orders], ["46c"])
+        for identifier in ("1", "4b", "46c", "44al", "14.5", "D0a", "N4", "N4b", "N15", "S1", "M3"):
+            with self.subTest(identifier=identifier):
+                orders = self._orders((identifier,), EveryWorkOrderSelection())
+                self.assertEqual([order.phase for order in orders], [identifier])
+
+    def test_work_order_rejects_a_bare_word_as_a_phase_id(self) -> None:
+        for identifier in ("N", "Review"):
+            with self.subTest(identifier=identifier), self.assertRaises(WorkOrderValidationError):
+                _ = self._orders((identifier,), EveryWorkOrderSelection())
 
     def test_selection_picks_only_its_own_phase(self) -> None:
-        for selector in ("46", "46c"):
-            with self.subTest(selector=selector):
-                orders = self._orders(("46", "46c"), ExactPhaseSelection(selector))
+        for selector, other in (
+            ("46", "46c"),
+            ("46c", "46"),
+            ("1", "14.5"),
+            ("4b", "4"),
+            ("44al", "44a"),
+            ("14.5", "14"),
+            ("D0a", "D0"),
+            ("N4", "N4b"),
+            ("N4b", "N4"),
+            ("N15", "N1"),
+            ("S1", "S15"),
+            ("M3", "M30"),
+        ):
+            with self.subTest(selector=selector, other=other):
+                orders = self._orders((other, selector), ExactPhaseSelection(selector))
                 self.assertEqual([order.phase for order in orders], [selector])
                 self.assertEqual(orders[0].goal, f"phase {selector} works.")
+
+    def test_selection_rejects_a_phase_id_that_matches_only_a_prefix(self) -> None:
+        for selector, other in (("46", "46c"), ("N4", "N4b")):
+            with self.subTest(selector=selector):
+                with self.assertRaises(WorkOrderValidationError) as caught:
+                    _ = self._orders((other,), ExactPhaseSelection(selector))
+                self.assertIn(f"no Work Order matches phase selector {selector!r}", caught.exception.errors)
 
 
 if __name__ == "__main__":

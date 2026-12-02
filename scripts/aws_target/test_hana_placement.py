@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Generator, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager, redirect_stderr
+from contextlib import ExitStack, contextmanager, nullcontext, redirect_stderr
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -16,11 +16,14 @@ import subprocess
 import sys
 import threading
 from typing import cast, final, override
+import unittest
 from unittest import mock
 
 from scripts.build_queue import execution_identity
 from scripts.aws_target import hana_box as box, hana_placement as hana, hana_placement_adapter as adapter, hana_spend, ledger, remote
 from scripts.aws_target.control_test_support import TestClock
+from scripts.aws_target.daily_limit import COUNTED_IN_DAILY_LIMIT, DailyLimitScope, OutsideDailyLimit
+from scripts.aws_target.gate_pin import NO_PIN, GatePin, Pinned, gate_pin
 from scripts.aws_target.controller_lock import HanaCommandAccess, hana_command_lock
 from scripts.aws_target.ledger_test_support import CostFixture, git_only, install_hana_spending_settings, text_setting
 from scripts.aws_target.test_hana_box import FakeProvider, IDENTITY, record_lifecycle_image
@@ -29,6 +32,7 @@ from scripts.build_queue import admission_protocol as wire, admission_records as
 from scripts.buildlog import store
 from scripts.lib import conf, process_start
 from scripts.lib.atomic_file import write_text_atomic
+from scripts.lib.file_lock import LockAvailability, probe_existing_exclusive
 from scripts.mac_test import claim_state, eligibility, mac_test
 from scripts.build_hold.owning_session import OwningSession
 from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE
@@ -187,7 +191,7 @@ class HanaPlacementTests(CostFixture):
                     ('cargo', 'check'), self.assignment.session, 'source', selection=Pinned('fixture'))
                 self.assertIsInstance(constraints.candidates[0].eligibility, placement.FixedExclusion)
                 self.assertEqual(constraints.candidates[0].eligibility, placement.FixedExclusion('command'))
-                self.assertIsInstance(placement.retry_decision(constraints.candidates[0].destination, 'command', 0), placement.DoNotRetry)
+                self.assertIsInstance(placement.retry_decision(constraints.candidates[0].destination, 'command', 0, 180), placement.DoNotRetry)
 
     def test_claim_waits_for_a_controller_tick(self) -> None:
         entered, release = threading.Event(), threading.Event()
@@ -692,11 +696,12 @@ class HanaGpuPlacementTests(CostFixture):
             execution_identity.SourceKeyKnown('source'), placement.SubmittingOwner(store.host_name(), pid, process.start),
             OwningSession('fixture-session'), 0)
 
-    def candidate(self, *, command: tuple[str, ...] = command) -> placement.PlacementCandidate:
+    def candidate(self, *, command: tuple[str, ...] = command,
+                  kind: placement.CommandKind = 'test') -> placement.PlacementCandidate:
         from scripts.direct.step_selection import Pinned
 
         constraints = build_targets.fixed_placement_constraints(
-            self.root, self.package, 'test', command, self.assignment.session, self.assignment.source_key,
+            self.root, self.package, kind, command, self.assignment.session, self.assignment.source_key,
             selection=Pinned('hana-gpu'))
         return next(candidate for candidate in constraints.candidates if candidate.destination.target == 'hana-gpu')
 
@@ -720,7 +725,9 @@ class HanaGpuPlacementTests(CostFixture):
         self.assertEqual(self.candidate().eligibility, placement.FixedExclusion(adapter.GPU_SETUP_REQUIRED))
 
     def run_fake_gpu(self, code: int | str, *, confirm_cleanup: bool = True, refuse_start: bool = False,
-                     report_unavailable: bool = False, refuse_release: bool = False
+                     report_unavailable: bool = False, refuse_release: bool = False, pin: GatePin = NO_PIN,
+                     daily_limit: DailyLimitScope = COUNTED_IN_DAILY_LIMIT, requests: list[object] | None = None,
+                     kind: str = 'test', command: tuple[str, ...] = command
                      ) -> tuple[int, str, str, wire.ExecutionReport]:
         from contextlib import redirect_stdout
         from scripts.aws_target import gpu_size_trial
@@ -743,10 +750,11 @@ class HanaGpuPlacementTests(CostFixture):
                 raise PermissionError('The fixture cannot remove the GPU claim')
             real_unlink(path, missing_ok=missing_ok)
 
-        def run(repo: Path, commit: str, request: gpu_size_trial.HanaGpuNextestRequest, *,
+        def run(repo: Path, commit: str, request: gpu_size_trial.HanaGpuRequest, *,
                 launch: gpu_size_trial.AssignedHanaGpuLaunch) -> gpu_size_trial.HanaGpuNextestResult:
-            self.assertEqual((repo, commit, request.arguments, launch.trial),
-                             (self.root, 'captured', self.command[3:], claim_id))
+            self.assertEqual((repo, commit, launch.trial), (self.root, 'captured', claim_id))
+            if requests is not None:
+                requests.append(request)
             if refuse_start:
                 def refuse(_folder: Path, _directory: Path, _settings: Path,
                            _execute: Callable[[Sequence[str]], int], *, assigned: bool) -> int:
@@ -792,7 +800,8 @@ class HanaGpuPlacementTests(CostFixture):
                 mock.patch.object(admission_client, 'report_execution', new=report),
                 mock.patch.object(Path, 'unlink', new=unlink),
                 redirect_stdout(stdout), redirect_stderr(stderr)):
-            status = adapter.run_gpu_assignment(self.assignment, self.root, self.package, self.command, result)
+            status = adapter.run_gpu_assignment(self.assignment, self.root, self.package, command, result,
+                                                kind=kind, pin=pin, daily_limit=daily_limit)
         self.assertIn('outcome=', result.read_text())
         self.assertEqual(adapter.gpu_claim_pending('hana-gpu', claim_id), refuse_release or not confirm_cleanup)
         self.assertEqual(len(reports), 1)
@@ -813,6 +822,54 @@ class HanaGpuPlacementTests(CostFixture):
                     receipt.unlink()
                     receipt.parent.rmdir()
 
+    def test_a_pinned_box_type_region_and_daily_limit_words_reach_the_gpu_request(self) -> None:
+        from scripts.aws_target import gpu_size_trial
+
+        requests: list[object] = []
+        words = OutsideDailyLimit('nate allows this Hana GPU run')
+        status, _, _, _ = self.run_fake_gpu(0, pin=gate_pin('g6.2xlarge', 'eu-west-3'), daily_limit=words,
+                                            requests=requests)
+        self.assertEqual(status, 0)
+        self.assertEqual(requests, [gpu_size_trial.HanaGpuRequest(
+            self.command[3:], ('g6.2xlarge',), Pinned('eu-west-3'), words)])
+        self.assertEqual(adapter.pinned_gpu_types(('g4dn.2xlarge', 'g6.2xlarge'), NO_PIN), ('g4dn.2xlarge', 'g6.2xlarge'))
+        with self.assertRaisesRegex(ValueError, r'--box-type g5\.xlarge is not a granted Hana GPU type \(g4dn\.2xlarge, g6\.2xlarge\)'):
+            _ = adapter.pinned_gpu_types(('g4dn.2xlarge', 'g6.2xlarge'), gate_pin('g5.xlarge', ''))
+
+    def test_a_cargo_kind_sends_its_judgment_to_the_gpu_box(self) -> None:
+        from scripts.aws_target import gpu_size_trial
+
+        self.assertEqual(self.candidate(kind='check', command=('cargo', 'check', '--workspace')).eligibility,
+                         placement.AllowedHost())
+        self.assertEqual(self.candidate(kind='final', command=('cargo', 'check')).eligibility,
+                         placement.FixedExclusion(adapter.GPU_SELECTION_REQUIRED))
+        self.assertEqual(self.candidate(kind='lint', command=('cargo', 'clippy', '--fix')).eligibility,
+                         placement.FixedExclusion('Hana refuses repair flags and command path overrides'))
+        requests: list[object] = []
+        status, _, _, _ = self.run_fake_gpu(0, requests=requests, kind='lint',
+                                            command=('cargo', 'clippy', '--workspace', '--', '-D', 'warnings'))
+        self.assertEqual(status, 0)
+        self.assertEqual(requests, [gpu_size_trial.HanaGpuRequest(
+            ('--workspace', '--', '-D', 'warnings'), ('g4dn.2xlarge', 'g6.2xlarge'), step=gpu_size_trial.CargoStep('clippy'))])
+
+    def test_gpu_cargo_command_takes_direct_judgments_only(self) -> None:
+        prefix = adapter.GPU_DOC_PREFIX
+        accepted = [('check', ('cargo', 'check', '--workspace'), adapter.GpuCargoCommand('check', ('--workspace',))),
+                    ('build', ('/nix/store/x/bin/cargo', 'build'), adapter.GpuCargoCommand('build', ())),
+                    ('doc', (*prefix, 'cargo', 'doc', '--no-deps'), adapter.GpuCargoCommand('doc', ('--no-deps',))),
+                    ('example', ('cargo', 'clippy', '--examples'), adapter.GpuCargoCommand('clippy', ('--examples',)))]
+        for kind, command, expected in accepted:
+            with self.subTest(kind=kind):
+                self.assertEqual(adapter.gpu_cargo_command(kind, command), expected)
+        refused = [('lint', ('cargo', 'mend'), adapter.GPU_MEND_REFUSED),
+                   ('final', ('cargo', 'check'), adapter.GPU_SELECTION_REQUIRED),
+                   ('check', ('cargo', 'build'), 'The Hana GPU box runs check only as a direct cargo check command'),
+                   ('lint', ('cargo', 'clippy', '--fix'), 'Hana refuses repair flags and command path overrides'),
+                   ('build', ('cargo', 'build', '--target-dir=x'), 'Hana refuses repair flags and command path overrides')]
+        for kind, command, reason in refused:
+            with self.subTest(command=command):
+                self.assertEqual(adapter.gpu_cargo_command(kind, command), hana.HanaStepRefused(reason))
+
     def test_reports_infrastructure_refusal_after_cleanup(self) -> None:
         status, stdout, stderr, report = self.run_fake_gpu('Spot capacity unavailable')
         self.assertEqual((status, stdout), (125, ''))
@@ -827,12 +884,22 @@ class HanaGpuPlacementTests(CostFixture):
         self.assertEqual(report.path, placement.DispatchPathPending('The GPU service ended'))
 
     def test_reconciled_termination_releases_the_retained_slot(self) -> None:
-        from scripts.aws_target import gpu_size_trial
+        from scripts.aws_target import cloud_gate, gpu_size_trial
         from scripts.aws_target.controller_lock import control_lock
 
-        _ = self.run_fake_gpu('Unconfirmed termination', confirm_cleanup=False)
-        claim = execution_identity.assigned_claim_id(self.assignment.episode, self.assignment.attempt)
+        self.configure_gate('# range: 1..600\ntermination_timeout_s=120\n'
+            + f'credential_file={self.root / "credentials"}')
         destination = self.assignment.destination
+
+        def retain_claim() -> placement.RetainedCleanupClaim:
+            _ = self.run_fake_gpu('Unconfirmed termination', confirm_cleanup=False)
+            claim = execution_identity.assigned_claim_id(self.assignment.episode, self.assignment.attempt)
+            reference = placement.ProviderClaimReference('ssh', destination.target, destination.scope,
+                claim, self.assignment.episode, self.assignment.attempt)
+            return placement.RetainedCleanupClaim(reference, 'Hana GPU cleanup is pending')
+
+        retained = retain_claim()
+        claim = retained.reference.claim_id
         transport = target_config.read_execution_transport(target_config.configured_ssh_target(destination.target))
         from scripts.build_targets.execution_transport import HanaGpuNextestTransport
         assert isinstance(transport, HanaGpuNextestTransport)
@@ -845,28 +912,83 @@ class HanaGpuPlacementTests(CostFixture):
         request = wire.PlacementRequest(self.assignment.episode, self.assignment.owner, 0, profile, constraints)
         book = ledger.CostLedger(self.account_dir)
         worker_lock = self.account_dir / 'gpu-size-trial'
+        claim_lock = claim_state.state_paths(destination.target).lock
+        running = ledger.GateRunning('i-fixture')
+        budget = ledger.GateTrialBudget(claim, Decimal(2))
         booking = ledger.GateReservation('cloud-attempt', 10, 20, Decimal(1), Decimal(0),
-            state=ledger.GateRunning('i-fixture'), trial=ledger.GateTrialBudget(claim, Decimal(2)),
+            state=running, trial=budget,
             mode='gpu-size-trial', instance_type='g6.2xlarge', region='us-east-1')
-        closed = replace(booking, state=ledger.GateTerminated(25, 'i-fixture'))
+        now = int(datetime.now(UTC).timestamp())
+        pending = replace(booking, at=now, expires=now + 3600, cleanup=ledger.GateCleanupPending(
+            ledger.GateCleanupTargets(booking.region, (running.instance_id,))))
+        closed = replace(booking, state=ledger.GateTerminated(25, running.instance_id))
         other_trial = replace(closed, attempt='unrelated', trial=ledger.GateTrialBudget('another-trial', Decimal(2)))
+        other_open = replace(other_trial, state=booking.state)
+        expected_start = (tuple(cloud_gate.reconcile_command(self.account_dir, start_only=True)),
+                          30, 'cloud-gate-reconcile')
+        starts: list[tuple[tuple[str, ...], float, str]] = []
 
-        with (mock.patch.object(process_start, 'process_start', return_value=process_start.Gone()),
-                mock.patch.object(gpu_size_trial, 'trial_root', return_value=self.trials)):
-            with control_lock(worker_lock), book.transaction() as state:
-                state.gate_reservations = [other_trial]
-            self.assertTrue(adapter.read_gpu_evidence(transport, key, request).cleanup_claims)
-            with book.transaction() as state:
-                state.gate_reservations.append(booking)
-            self.assertTrue(adapter.read_gpu_evidence(transport, key, request).cleanup_claims)
-            with control_lock(worker_lock):
+        def start(command: Sequence[str], timeout: float, *, existing_unit: str) -> None:
+            self.assertIs(probe_existing_exclusive(claim_lock), LockAvailability.AVAILABLE)
+            self.assertIs(probe_existing_exclusive(worker_lock / 'controller.lock'), LockAvailability.AVAILABLE)
+            starts.append((tuple(command), timeout, existing_unit))
+            if case in ('start fails', 'stderr closed'):
+                raise OSError('fixture reconcile start failed')
+
+        class ClosedStderr(StringIO):
+            @override
+            def write(self, text: str, /) -> int:
+                del text
+                raise BrokenPipeError('fixture stderr is closed')
+
+        cases = (
+            ('another trial closed', [other_trial], 0),
+            ('another trial open', [other_open], 0),
+            ('holder running', [booking], 0),
+            ('worker locked', [other_trial, booking], 0),
+            ('due', [other_trial, booking], 1),
+            ('pending cleanup before expiry', [pending], 1),
+            ('start fails', [booking], 2),
+            ('closed while locked', [other_trial, closed], 0),
+            ('closed', [other_trial, closed], 0),
+            ('stderr closed', [booking], 2),
+        )
+        with control_lock(worker_lock):
+            pass
+        with (mock.patch.object(gpu_size_trial, 'trial_root', return_value=self.trials),
+                mock.patch.object(cloud_gate, 'start_reconcile_service', new=start)):
+            for case, rows, start_count in cases:
+                starts.clear()
+                expected_claim = retained
+                errors = StringIO()
+                if case == 'stderr closed':
+                    # Use a new claim to test its first warning.
+                    self.assignment = replace(self.assignment, attempt='closed-stderr')
+                    expected_claim = retain_claim()
+                    rows = [replace(booking, trial=replace(budget, trial_id=expected_claim.reference.claim_id))]
+                    errors = ClosedStderr()
                 with book.transaction() as state:
-                    state.gate_reservations = [other_trial, closed]
-                self.assertTrue(adapter.read_gpu_evidence(transport, key, request).cleanup_claims)
-            evidence = adapter.read_gpu_evidence(transport, key, request)
-            self.assertFalse(evidence.cleanup_claims)
-            self.assertEqual(evidence.eligibility, placement.AllowedHost())
-            self.assertFalse(adapter.gpu_claim_pending(destination.target, claim))
+                    state.gate_reservations = rows
+                holder = (process_start.Started(self.assignment.owner.start_time) if case == 'holder running'
+                          else process_start.Gone())
+                lock = control_lock(worker_lock) if case in ('worker locked', 'closed while locked') else nullcontext()
+                with (self.subTest(case=case), lock, redirect_stderr(errors),
+                        mock.patch.object(process_start, 'process_start', return_value=holder)):
+                    evidence = adapter.read_gpu_evidence(transport, key, request)
+                    if case in ('start fails', 'stderr closed'):
+                        repeated = adapter.read_gpu_evidence(transport, key, request)
+                        self.assertEqual(replace(repeated, observed_at=evidence.observed_at), evidence)
+                    if case == 'start fails':
+                        warning, = errors.getvalue().splitlines()
+                        self.assertIn('fixture reconcile start failed', warning)
+                    self.assertEqual(starts, [expected_start] * start_count)
+                    if case == 'closed':
+                        self.assertFalse(evidence.cleanup_claims)
+                        self.assertEqual(evidence.eligibility, placement.AllowedHost())
+                        self.assertFalse(adapter.gpu_claim_pending(destination.target, claim))
+                    else:
+                        self.assertEqual(evidence.cleanup_claims, (expected_claim,))
+                        self.assertEqual(evidence.eligibility, placement.TemporaryExclusion('busy'))
 
     def test_refused_service_start_releases_its_slot(self) -> None:
         from scripts.direct.runner_result import UsableRunnerResult, read_result
@@ -900,3 +1022,7 @@ class HanaGpuPlacementTests(CostFixture):
         self.assertEqual((status, stdout), (100, 'output\n'))
         self.assertEqual(stderr, 'diagnostics\nHana GPU queue report failed: fixture queue outage\n')
         self.assertEqual(report.outcome, placement.AttemptCompleted(100))
+
+
+if __name__ == '__main__':
+    _ = unittest.main()

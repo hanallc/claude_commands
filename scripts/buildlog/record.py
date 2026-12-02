@@ -65,7 +65,6 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, NamedTuple, NotRequired, TypedDict, cast
 
-from scripts.build_queue import execution_identity
 from scripts.lib.test_phase import (
     CallRecord,
     NoCallRecord,
@@ -81,7 +80,7 @@ from scripts.lib.test_phase import (
     UnreadableTestPhaseRecord as UnreadableTestPhaseRecord,
 )
 
-from scripts.buildlog import cgroup_capture, parse, store, step_context
+from scripts.buildlog import cgroup_capture, store
 from scripts.buildlog.repository import (
     GIT_TIMEOUT_S as GIT_TIMEOUT_S,
     MANIFEST_IDENTITY_PREFIX,
@@ -91,9 +90,9 @@ from scripts.buildlog.repository import (
 )
 
 
-from scripts.lib.cargo_output import CargoOutputRoots, CargoOutputUnavailable
 if TYPE_CHECKING:
     from scripts.aws_target import hana_result
+    from scripts.buildlog import parse, step_context
 
 
 __all__ = ["_target_hosts"]
@@ -109,11 +108,15 @@ CPU_SIDECAR, IO_SIDECAR = ".cpu.stat", ".io.stat"
 
 def git_directory(argv: list[str], cwd: str) -> str:
     """Keep the directory helper available to memory admission callers."""
+    from scripts.buildlog import step_context
+
     return step_context.git_directory(argv, cwd)
 
 
 def transcript_target_folder(metadata: Mapping[str, object], parameters: Mapping[str, object]) -> step_context.StepTargetFolder:
     """Use saved build facts without the collector's current Cargo settings."""
+    from scripts.buildlog import step_context
+
     target = metadata.get("target_directory")
     if isinstance(target, str) and Path(target).is_absolute():
         return step_context.CargoTargetFolder(Path(target))
@@ -526,6 +529,8 @@ def new_id(host: str, epoch: float) -> str:
 
 
 def rustc_version(argv: list[str], cwd: str) -> str | None:
+    from scripts.buildlog import parse
+
     words = ["rustc"]
     chosen = parse.toolchain(argv)
     if chosen:
@@ -703,6 +708,8 @@ def completed_test_phase_charge(reservation_id: str) -> TestPhaseChargeUse | NoT
 
 def test_phase_context(sampling_context: str, argv: list[str]) -> dict[str, object]:
     """Copy admission's selection, using the argv that actually runs for its width."""
+    from scripts.buildlog import parse
+
     loaded = cast(object, json.loads(sampling_context))
     if not isinstance(loaded, dict):
         raise ValueError("test-phase sampling context is not an object")
@@ -976,7 +983,7 @@ def fallback_step_fields(assignment_path: Path) -> dict[str, object]:
     except FileNotFoundError:
         return {}
     from scripts.aws_target import hana_result
-    from scripts.build_queue import admission_protocol as wire, admission_wire
+    from scripts.build_queue import admission_protocol as wire, admission_wire, execution_identity
 
     row = hana_result.object_fields(cast(object, json.loads(content)))
     if type(row.get('version')) is not int or row['version'] != 1:
@@ -1030,6 +1037,8 @@ def _hana_step_row(key: hana_result.HanaAttemptKey, link: hana_result.LogicalSte
 
 def captured_log_facts(step: str, source: str, argv: Sequence[str], environment: Mapping[str, str],
                        *streams: bytes) -> parse.LogFacts:
+    from scripts.buildlog import parse
+
     try:
         trust = step != "nextest" or parse.nextest_status_is_trusted(argv, environment)
         return parse.log_facts(step, *(stream.decode("utf-8", "replace") for stream in streams),
@@ -1084,7 +1093,8 @@ def scope_resources(peak: str) -> cgroup_capture.StepScopeCounters:
 
 def step(args: list[str]) -> None:
     import hashlib
-    from scripts.buildlog import treekey
+    from scripts.buildlog import parse, step_context, treekey
+    from scripts.lib.cargo_output import CargoOutputRoots, CargoOutputUnavailable
 
     status_text, start_text, end_text, tty_text, held, peak = args[:6]
     argv = args[6:]
@@ -1458,8 +1468,8 @@ def floor_scan(free_after_scan: int, floor: int, idle_targets: list[IdleFloorTar
 
 
 def sweep_trim(folder: str, bytes_freed: int, extent: Literal["whole", "partial"],
-               cause: Literal["budget take", "floor take", "abandoned session", "mirror removal", "copy release"],
-               at: float) -> None:
+               cause: Literal["budget take", "floor take", "abandoned session", "mirror removal",
+                             "finished worktree", "copy release"], at: float) -> None:
     host = store.host_name()
     store.append_line(store.host_file(host, at), {
         "kind": "sweep_trim", "v": RECORD_VERSION,

@@ -209,7 +209,12 @@ class NativeClaudeUnitTests(StaffTestCase):
         current = staff.native_id(fixture_runtime_id("renamed-unit-current"))
         _ = staff.update_current_session(owner.current_session, current)
         _ = staff.rename(owner.id, "row-name")
-        _ = fixture_member("unit", name="saved-name", parent=runner.id, runtime_id=fixture_runtime_id("decoy"))
+        decoy = fixture_member("unit", name="decoy", parent=runner.id, runtime_id=fixture_runtime_id("decoy"))
+        # An older record can still have a row that uses this former name.
+        record = cast(dict[str, object], json.loads(self.staff_file.read_text()))
+        fields = next(row for row in cast(list[dict[str, object]], record["rows"]) if row["id"] == decoy.id)
+        fields["name"] = "saved-name"
+        self.write_json(self.staff_file, record)
         request = add_unit.UnitLaunch(
             production=read_production(runner.name), branch="kept", worktree=self.root,
             plan=add_unit.PlanGiven(Path("plan.md")), port=add_unit.OmittedCell(),
@@ -667,7 +672,7 @@ class AddUnitLaunchTests(AddUnitTestCase):
         document = old_doc.read_bytes()
         for attempt in range(2):
             with self.subTest(attempt=attempt):
-                result = self.cli("alpha", "--plan", "docs/plans/given.md", subprocess_cli=True)
+                result = self.cli("alpha", "--plan", "docs/plans/given.md")
                 self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
                 self.assertEqual(result.stderr,
                     "add_unit: alpha is under original; to move it, run: staff.py move original/alpha build-followups\n")
@@ -685,6 +690,23 @@ class AddUnitLaunchTests(AddUnitTestCase):
                 self.assertIn(f"unit name {name!r} is reserved", result.stderr)
         self.assertEqual(self.staff.staff_file.read_bytes(), before)
         self.assertEqual(self.herdr_calls(), [])
+
+    def test_former_unit_name_stops_before_admission(self) -> None:
+        production = staff.by_path(self.production_name)
+        assert production is not None
+        unit = fixture_member("unit", name="alpha", parent=production.id)
+        _ = staff.rename(unit.id, "beta")
+        before = self.staff.staff_file.read_bytes()
+        document = self.doc.read_text()
+        head = self.git("rev-parse", "HEAD")
+
+        result = self.cli("alpha", "--brief", "Read the cache.")
+
+        self.assert_no_launch_change(document, head)
+        self.assertEqual(self.herdr_calls(), [])
+        self.assertEqual(self.staff.staff_file.read_bytes(), before)
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("alpha: another staff row has this name", result.stderr)
 
     def test_new_launch_carries_the_ensured_staff_identity(self) -> None:
         _ = self.successful("alpha", "--standby")
@@ -1058,6 +1080,26 @@ class AddUnitLaunchTests(AddUnitTestCase):
                          rf"^- {LAUNCHED_AT:%H:%M %Z}: added alpha \(plan\), worktree ")
         self.assertEqual(len(self.log.read_text().splitlines()), 1)
         self.assertIn("alpha started: herdr session attach agents, workspace build-followups, tab alpha", result.stdout)
+
+    def test_code_mode_starts_without_remote_control_and_marks_the_staff_row(self) -> None:
+        with patch.object(add_unit, "wait_for_remote_control") as waited:
+            _ = self.successful("alpha", "--plan", "docs/plans/given.md", "--code-mode")
+        waited.assert_not_called()
+        arguments = self.agent_arguments()
+        self.assertNotIn("--remote-control", arguments)
+        self.assertEqual(arguments[arguments.index("-n"):], ["-n", "alpha", "--settings", '{"disableAgentView": true}'])
+        self.assertEqual(self.pane_environment()["CLAUDE_CODE_EXPERIMENTAL_CODE_MODE"], "1")
+        with patch.dict(os.environ, self.env):
+            row = next(row for row in staff.find(kind="unit") if row.name == "alpha")
+        self.assertEqual(row.code_mode, staff.CodeMode())
+
+    def test_a_default_launch_keeps_remote_control_and_no_code_mode(self) -> None:
+        _ = self.successful("alpha", "--plan", "docs/plans/given.md")
+        self.assertIn("--remote-control", self.agent_arguments())
+        self.assertNotIn("CLAUDE_CODE_EXPERIMENTAL_CODE_MODE", self.pane_environment())
+        with patch.dict(os.environ, self.env):
+            row = next(row for row in staff.find(kind="unit") if row.name == "alpha")
+        self.assertEqual(row.code_mode, staff.NoCodeMode())
 
     def test_a_review_named_unit_opens_unit_direct(self) -> None:
         _ = self.successful("review", "--plan", "docs/plans/given.md")

@@ -102,6 +102,7 @@ When the request omits a mode, `launch_request` reads it from the unit worktree'
   A failed trust write prints one anomaly and prevents the start.
 
 - **Steps**, each skipped when already done: the brief stub beside the production doc at `<its directory>/<branch>.md` (`## Source`, a zone stamp and the user's words); the unit staff row and its `.unit.toml`; commit `production(<showrunner name>): add unit <unit> (<plan|brief|standby|permanent>)` on the merge branch for a brief stub or a brief-to-plan switch, which is not pushed here and goes out with the next merge push (user, 2026-10-08); `git worktree add` from the local merge branch, with no push of the unit branch (the unit's first checkpoint push sets its upstream), plus `branch.<branch>.cargoBerthTarget` when the repo has `.claude/config/berth.toml`; the herdr session (Launch below); the wait for `/remote-control is active` (default 90 s, last 15 pane lines on timeout); one LOG line `added <unit> (<mode>), worktree <path>`. It prints `<unit> started: herdr session attach <name>`. Shutdown restart resumes the staff session directly.
+- **`--code-mode`** starts the unit in Code Mode. The launch sets `CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1`, passes `-n <name>` with no `--remote-control`, and skips the wait for `/remote-control is active`. The staff row records `code_mode`, so `agents restart` and `restart.py` leave the unit alone. Without the option, the launch does not change.
  New units use the configured units account through `accounts.account_for_group_launch("unit", ...)`.
  Resumes use the pane launch's account when available and the configured units account otherwise.
  `--source-fallback` must name the pane launch's account.
@@ -179,6 +180,9 @@ A conflict or a merge commit names the commit and preserves main.
 `scripts/lib/waiting_rows.py` moves the checkout and keeps each waiting row live.
 A waiting row is a `config/*.conf` value that differs from HEAD; other edits in those files refuse the move.
 Main synchronization, local promotion, the Mac pull and the registry fast-forward use the same move.
+The move takes `checkout-move.lock` beside the journal before it writes the checkout or HEAD.
+It keeps the journal lock first and checks the move before it takes the write lock.
+Recovery also takes the write lock.
 After publication, the Mac pulls or receives a queued pull.
 `scripts/lib/mac_wake.py` sends a queued pull as soon as the Mac answers.
 Each queue writer and each quota pass call `mac_wake.start()`.
@@ -255,8 +259,15 @@ Each local Promote checkout must exist before the command pushes.
 
 For an enrolled production, use the exact staff document for live policy.
 The showrunner starts in the Git checkout that contains its staff document.
-The serving merge unit publishes from the integration worktree at `Merge checkout`.
-Run the enrolled production's merge tests in item 143 test copies.
+The serving merge unit uses the committed tip at `Merge checkout` to start a private gate checkout.
+Run merges and merge tests in the gate checkout.
+Run the enrolled production's gate test commands in numbered test copies of the exact gate commit.
+The gate publishes from its private checkout.
+After the push, the gate fast-forwards the clean showrunner checkout if its tip is an ancestor of the pushed commit.
+Git compares the old tip and updates the named merge branch only while HEAD still names it.
+If the checkout cannot fast-forward, the report gives the reason.
+A run that stops before publication leaves the showrunner checkout unchanged.
+Lifecycle reports and CI points count checkpoints reachable from the local merge branch or its origin tracking ref.
 Resolve the staff log path relative to the main checkout.
 Removal tools protect both checkouts and their branches.
 Sync refuses incoming paths that overlap the live document, LOG, or notes.
@@ -301,15 +312,17 @@ Sync refuses incoming paths that overlap the live document, LOG, or notes.
   1. *ancestry*: the checkpoint exists on an origin branch. Git ancestry identifies a checkpoint that already reached the merge branch. An already merged hash skips steps 2–7.
      For a shrink or as-built checkpoint, the test merge uses the pending commit's first parent as its base.
      Ancestry skips the commit if a clean test merge leaves the fetched `origin/main` tree unchanged.
-  2. *scope*: nothing staged in the merge checkout. Code paths have no responsibility filter.
+  2. *scope*: nothing staged in the private gate checkout. Code paths have no responsibility filter.
      `_unit_paths` excludes unchanged paths that an origin merge base contains.
      A path absent from that base remains in scope, including a deleted plan.
      The report gives both path counts.
      A shrink changes the plan doc and can also change `<plan stem>-next.md`.
      A shrink with no paths in scope passes if a clean test merge leaves the fetched `origin/main` tree unchanged.
      The test merge uses the shrink's first parent as its base.
-     An as-built commit passes when every changed path is Markdown and the commit changes or deletes `docs/plans/<slug>.md`, from its `docs(<slug>): as-built` subject.
-     The plan in `.unit.toml` does not change that path, because the as-built step repoints it first.
+     An as-built commit passes when every changed path is Markdown and the commit changes or deletes `<plan folder>/<slug>.md`, from its `docs(<slug>): as-built` subject.
+     The plan folder is the folder of the plan in `.unit.toml`, for example `docs/cargo-tile` in a cargo-liner unit.
+     When the as-built step has pointed that plan at an as-built doc, the plan folder is beside the as-built folder: `docs/plans` for `docs/as-built`, `docs/<crate>` for `docs/<crate>/as-built`.
+     A standby or permanent unit uses `docs/plans`. A shrink finds its plan in the same folder.
      It also passes when that plan is absent on the production's merge branch and every changed path matches `docs/as-built/*.md`.
   3. *conflicts*: `merge-tree --write-tree --name-only` exit 1 is held, asking the unit to merge the merge branch and send a new hash.
   4. *other units*: overlap of this change's paths with each other unit's branch diff and its worktree's `status --short`, printed as data, never a stop.
@@ -323,11 +336,14 @@ Sync refuses incoming paths that overlap the live document, LOG, or notes.
      The copy uses the local commit before the push.
      AWS receives the commit in a Git bundle.
      Admission uses `BUILDLOG_UNIT` or the calling session's unit from the staff record.
-     Before publication, check that the merge checkout and branch still point to the tested tip.
-     A moved tip cancels publication with status 77 and keeps the local changes.
+     Before publication, check that the detached gate still points to the tested tip.
+     A moved gate tip cancels publication with status 77 and keeps the local changes.
+     No publication step uses the showrunner checkout HEAD to select a push commit (List 1122).
      The direct Git push uses the checked commit ID as the source.
-     A failed validation can roll back formatter commits from this run.
-     The branch reflog must show only updates from this validation since the checked commit.
+     `ValidateAndPush` validates the checked commit in a private copy with `--validate-only`.
+     A tested formatter commit from that copy enters the private gate only by fast-forward from the checked commit.
+     Then `push_direct.sh --publish-only <tip>` publishes that exact commit, and `--follow-published` follows its CI run.
+     A commit added to the gate checkout during tests or validation cancels publication with status 77.
      `parse_merge_tests` reads backticked entries before the first unquoted parenthesis and splits them with `shlex`.
      Each word expands home and environment variables.
      A remaining `$VAR` or an unavailable executable refuses the command by name.
@@ -339,15 +355,14 @@ Sync refuses incoming paths that overlap the live document, LOG, or notes.
      If every nextest `FAIL` row names a Known flaky test, run only those tests again.
      Use `verify.sh test [<package>] --filter <name>` per test, or `-E test(=<name>)` for other nextest commands.
      A pass alone continues with a LOG note in this case, or when Known flakes lists the package.
-     Otherwise, restore the tip before the checkpoint merge while origin still has its old tip.
-     This removes the checkpoint merge and the main merges from this run, while preserving earlier unpublished work.
+     Otherwise, stop publication. Restore the private gate to the tip before the checkpoint merge for the base check.
      A failure names the failed nextest tests or the failed gate modules (`--- <suite>/<module> exit=<rc> ---`).
      A module green on its rerun alone is not a red name. The rerun's names replace the first run's names when it names any.
   8. *base check*: merge the same `origin/main` into the restored tip, and run each red command there once.
      A gate base check uses `copies.py run` with the prepared base commit.
      Limit the run to failed names with `--filter`, `-E test(=<name>)`, or the gate's `--module <suite>/<module>`.
       The log gets `<name>_BASE_EXIT=<rc>` lines.
-      The check resets the checkout to the restored tip only if the checkout still points to the expected base commit.
+      The base check restores the private gate only if it still points to the expected commit.
       A green checkpoint runs no base check.
      A name red on the base too goes to the merge director. The run prints `merge director: <commands and names> red on base <commit> without the checkpoint; repair the base, then run the checkpoint again; test log: <log>`.
      The unit gets a repair line only for its own red names.
@@ -357,18 +372,22 @@ Sync refuses incoming paths that overlap the live document, LOG, or notes.
      A command that cannot start on the base, and a main conflict, also leave the red with the unit.
      A resumed merge whose restored tip already holds the checkpoint runs no base check.
      A batch stops at its first red test step and returns every row with the failed step and the row's test selection.
+     A batch rerun publishes the merge tip only when the batch record names a green test run on that exact tip.
+     Otherwise, the gate starts from the current showrunner tip and merges and tests the pending rows again.
   9. *push and promote*: `tested_main_push` acquires `main_push_lock` and fetches main after tests.
-     It publishes only when the tested tip contains main.
-     Otherwise, it keeps the lock, merges main, retests the new paths, and tries again.
+     It publishes only when the candidate contains main.
+     If main moved, it keeps the lock, merges main, retests the new paths, and tries again.
+     A settings-only main move can publish without a retest under the approved settings exception.
      The first test run is outside this lock. Retests run inside it, so main cannot move under a tested tip.
      `push_git` pushes without another merge.
      A main conflict aborts the merge and reports `push: held` with the conflicting paths.
      A conflict with main ends a batch and sends the conflicting paths to every requester.
      The next queued item can proceed.
-     Preparation failure restores the tip before this run when origin still has its old tip.
-     An interrupted promotion and a child handoff use the same test loop.
-     Each caller retains its own rollback rule for a failed push.
-     `ValidateAndPush` uses `validate_and_push.sh --quick --to <merge branch>` with the configured fix subject and optional `--cancel-prior`.
+     A preparation failure leaves the showrunner checkout unchanged.
+     An interrupted promotion and a child handoff use the same gate and test loop.
+     `ValidateAndPush` uses `validate_and_push.sh --quick --to <merge branch> --validate-only` with the configured fix subject and optional `--cancel-prior`.
+     Once the validation push confirms publication, the gate completes the checkout update and receipts if SIGTERM arrives.
+     An enrolled production uses its integration checkout for promotion approval.
      Local promotion fast-forwards each main checkout to the pushed tip and keeps its waiting setting rows live.
      Before it moves the checkout that the running code imports from, `code_pin.pin_before_move` pins later `scripts` imports to that checkout's start commit.
      So a step after the promotion never imports a new module beside old modules in memory. A checkout with local changes under `scripts` is not pinned.
@@ -385,7 +404,11 @@ Sync refuses incoming paths that overlap the live document, LOG, or notes.
      The LOG line identifies the checkpoint, merge, tests, push, and promotion.
      An existing matching log line skips the write.
 - **Merge report.** Step 9 prints `into: <path> (<branch>) — <why>; unblocks: <what>` as it reaches each place: the merge-branch checkout (`the merge branch collects every unit's checkpoints`; unblocks `<gate id>: <Waiting cell>` for each Gates row whose **Waits on** is `<unit> phase <N>`, else `no gate`), then each Promote checkout and the Mac (`sessions on <machine> run the installed commands from it`; unblocks `the live gate of <unit> phase <N>`). Only a code checkpoint's first merge names a gate.
-- **Re-run.** A hash already merged reads `PushedTip | NotYetPushed` from origin, skips the push when pushed, and re-runs every promotion, each a no-op at the tip. A merge not yet pushed is one a killed run left untested, so the re-run runs its merge tests first, and red undoes the merge as on a first run. A failed promote is re-run with the same command.
+- **Rerun.** A published checkpoint resumes its completion steps.
+  A published handoff retries the showrunner fast-forward even when the production has no promotion target.
+  The gate can resume an unpublished push only when its exact tip has a matching green record.
+  If main moves, the gate applies the same retest rule as the first run.
+  Otherwise, a run without a matching green record starts again at the showrunner tip.
 - **Change review** (`scripts/production/change_review.py`).
   A visible checkpoint line has three fields: `<what changed> | <how to try> | <what you see>`.
   An optional fourth field, `after <step>`, names a required rebuild, restart or deploy.
@@ -451,7 +474,7 @@ Sync refuses incoming paths that overlap the live document, LOG, or notes.
   A row without a known merge also covers the change.
   A row of another merge covers a checkpoint that its merge brought, with any words.
   A merge brought the checkpoint when its first parent lacked it.
-  A line whose Images page picture has an approved last answer is covered.
+  A line whose Mockups page picture has an approved last answer is covered.
   That line adds no row and no verdict; the scan prints `covered: image <id> approved <date>`.
   The date comes from the answer file time, in the user zone.
   A line with an unavailable image and no approved answer keeps the image refusal.
@@ -993,6 +1016,7 @@ New answers mark the navigation entry until the user visits the page.
   The review allows at most three questions for missing facts across all verdicts.
   The filing command returns the failed rules and quotes to the writer. The hold keeps the draft.
   A quote that differs from the draft keeps the draft on hold.
+  A quote can join lines from several parts with `; ` or a line break. Each piece must be in the draft.
   If the model is unavailable, `ask` records the reason.
   The record keeps the parts in `parts` and their full text in `question`.
   The Review page shows question parts as sections: the items as a numbered list, links as links, and each choice as a radio item that fills the answer box.
@@ -1077,7 +1101,7 @@ Pane labels do not identify a consultation.
 
 - **User zone.** `scripts.lib.user_zone` supplies `user_zone`, `user_zone_name`, and `zone_label`.
   `config/user_zone.conf` supplies the configured zone.
-  `USER_ZONE` overrides that value, and `USER_ZONE_CONF` selects another file.
+  `USER_ZONE` overrides that value, and `CONF_DIR` selects a test folder.
   Production documents do not select a zone.
   Scripts use package imports; shell displays call the helper through `scripts/lib/py`.
   A stored time retains its original zone when that zone identifies the recorded instant.
@@ -1119,27 +1143,10 @@ Pane labels do not identify a consultation.
   Copied `STAFF_ID`, timer targets, folders, and names do not select a row.
   Quota and notifier refresh paths keep their own behavior.
 
-- **For you.** A unit director sees waiting questions, changes, proposals, and efficiency items from that unit.
-  The payload's current session selects the unit staff row.
-  The unit's parent supplies the production document.
-  Counts match the unit's fixed staff id against `asked_by`, `Producer`, `proposed_by`, and `[by: <staff id>]`.
-  Items without a recorded source count for no unit.
-  Unit counts omit unrouted changes.
-  Showrunner sessions retain the full production counts.
-  `counts_row.py --unit <staff id>` writes `<showrunner state>/counts/<unit staff id>`.
-  Each cache retains the counts line, deadline, and watched paths.
-  Successful reads add the `review-cache=1` format tag.
-  The status line refreshes a nonempty counts line without the current format tag.
-  A refresh reads each proposal issue file once; the watched paths and the proposals count use that one read.
-  A status line refresh keeps decoded proposal and question headers in `<showrunner state>/counts/record-headers.json`.
-  Each saved header holds the file stamp; a header is read again when the stamp changes.
-  Only the status line refresh uses this file; other readers read each header from its file.
-  A unit cache ends with `source=unit:<staff id>`.
-  A source marker mismatch forces a refresh, even when the cache is newer than staff.
-  The status line refreshes only that unit's cache when a watched path changes or the deadline passes.
-  Failed reads save a blank counts line and use the existing retry deadline.
+- **Review row.** The status line `Review:` row shows only the session's adhoc review items (List 1096, nate 2026-12-01).
+  It shows no production counts in any role, and the status line does not run `counts_row.py`.
 
-- **Configured zones.** The status line reads `USER_ZONE`, else `zone=` from `USER_ZONE_CONF` or `config/user_zone.conf`.
+- **Configured zones.** The status line reads `USER_ZONE`, else `zone=` from `user_zone.conf` in `CONF_DIR` or the repository config folder.
   `send_later.py --at` reads the user's zone and sends UTC to systemd.
   `verify.sh` uses the user's zone for recorded results.
 - **Display times.** User displays use `scripts.lib.user_zone`.

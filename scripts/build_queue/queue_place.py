@@ -23,6 +23,7 @@ import time
 from typing import BinaryIO, TypedDict, Unpack
 
 from scripts.lib import build_folders, atomic_file, cancellation, conf
+from scripts.lib.descendants import reap_exited_children
 from scripts.buildlog import store
 from scripts.build_queue import admission_records
 from scripts.build_queue import program_start as startup
@@ -41,6 +42,20 @@ class ConfiguredFirstPeak:
 
 
 CONFIGURED_FIRST_PEAK = ConfiguredFirstPeak()
+
+
+@dataclass(frozen=True)
+class ClaudeProgramRow:
+    """The row shows the ~/.claude repository and keeps the verify call of its shell."""
+
+
+@dataclass(frozen=True)
+class RepositoryProgramRow:
+    """The row shows this repository and holds no verify place."""
+    repository: str
+
+
+CLAUDE_PROGRAM_ROW = ClaudeProgramRow()
 _SCOPE_TRACE_SAMPLING = wire.ScopeTraceSampling()
 
 
@@ -425,8 +440,16 @@ class QueuePlace:
             return
         program = self.program
         process = program.process
+
+        def poll_program() -> int | None:
+            status = process.poll()
+            if status is not None and self.purpose == ProgramPurpose.RUNNER:
+                # Cargo's Popen has its status. The CI front owns the adopted children.
+                reap_exited_children()
+            return status
+
         try:
-            completed = process.poll()
+            completed = poll_program()
             config = self.configuration
             deadline = time.monotonic() + config.program_stop_seconds
             if isinstance(program.tracking, ScopedProgram):
@@ -441,12 +464,14 @@ class QueuePlace:
                                 os.kill(pid, number)
                         except ProcessLookupError:
                             pass
-                    _ = process.poll()
+                    _ = poll_program()
                     time.sleep(min(config.program_sample_seconds,
                                    max(0, deadline - time.monotonic())) if number == signal.SIGTERM
                                else config.program_sample_seconds)
                     members = program_members(program.tracking, self.sidecar)
             _ = process.wait()
+            if self.purpose == ProgramPurpose.RUNNER:
+                reap_exited_children()
             if completed is not None and not failed:
                 self.status = completed
             program.record.unlink(missing_ok=True)
@@ -619,7 +644,8 @@ class PlaceSetup:
 @contextmanager
 def place_setup(program: str | Sequence[str], repo: Path, *, batch: bool = False,
                 sizing: admission_records.HistoryPeakSizing | ConfiguredFirstPeak = CONFIGURED_FIRST_PEAK,
-                trace_sampling: wire.TraceSampling = _SCOPE_TRACE_SAMPLING
+                trace_sampling: wire.TraceSampling = _SCOPE_TRACE_SAMPLING,
+                row: ClaudeProgramRow | RepositoryProgramRow = CLAUDE_PROGRAM_ROW
                 ) -> Generator[PlaceSetup]:
     """Use full commands for purpose selection; retain named batch reservations.
 
@@ -657,8 +683,9 @@ def place_setup(program: str | Sequence[str], repo: Path, *, batch: bool = False
         request: Callable[[], wire.AdmitRequest] | None = None
         if purpose == ProgramPurpose.BATCH:
             assert not isinstance(estimate, ConfiguredFirstPeak)
+            shown = row.repository if isinstance(row, RepositoryProgramRow) else str(Path.home() / ".claude")
             profile = (estimate if isinstance(estimate, admission_records.InferFromArgv) else
-                       admission_records.ProgramProfile(name, str(Path.home() / ".claude"), str(repo.resolve()), estimate))
+                       admission_records.ProgramProfile(name, shown, str(repo.resolve()), estimate))
             start = admission_records.process_start_time(pid)
             if start is None:
                 raise QueuePlaceRefused("owner no longer exists")
@@ -667,6 +694,8 @@ def place_setup(program: str | Sequence[str], repo: Path, *, batch: bool = False
             def refresh() -> wire.AdmitRequest:
                 request = admission_client.step_request(
                     list(arguments) or [name], str(repo), owner, since, str(sidecar), episode, profile)
+                if isinstance(row, RepositoryProgramRow):
+                    request = replace(request, identity=replace(request.identity, verify=admission_records.NotVerifyCall()))
                 return replace(request, trace_sampling=trace_sampling)
             request = refresh
         yield PlaceSetup(temporary, sidecar, config, purpose, arguments, request)
@@ -676,10 +705,11 @@ def place_setup(program: str | Sequence[str], repo: Path, *, batch: bool = False
 def queue_place(program: str | Sequence[str], repo: Path, *, batch: bool = False,
                 sizing: admission_records.HistoryPeakSizing | ConfiguredFirstPeak = CONFIGURED_FIRST_PEAK,
                 before_check: Callable[[], None] = no_hold_wait,
-                trace_sampling: wire.TraceSampling = _SCOPE_TRACE_SAMPLING) -> Generator[QueuePlace]:
+                trace_sampling: wire.TraceSampling = _SCOPE_TRACE_SAMPLING,
+                row: ClaudeProgramRow | RepositoryProgramRow = CLAUDE_PROGRAM_ROW) -> Generator[QueuePlace]:
     """Wait for the reservation of the program in the queue, and hold it while the program runs."""
     # The reservation ends before its folder: the service can read the sidecar until release.
-    with (place_setup(program, repo, batch=batch, sizing=sizing, trace_sampling=trace_sampling) as setup,
+    with (place_setup(program, repo, batch=batch, sizing=sizing, trace_sampling=trace_sampling, row=row) as setup,
           ExitStack() as reservation):
         grant: HeldReservation | UnreservedProgram = UnreservedProgram()
         if setup.request is not None:

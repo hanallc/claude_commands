@@ -1,14 +1,10 @@
 """Admission socket client, with bounded queries and replay-safe acquisitions."""
 from __future__ import annotations
-try:
-    with open(__file__[:__file__.rfind("/") + 1] + "../lib/package_root.py") as _package_root: exec(_package_root.read(), {"__file__": _package_root.name})
-except FileNotFoundError:
-    pass
 
 import argparse
 from collections import deque
 from collections.abc import Generator
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
@@ -19,6 +15,7 @@ import json
 import math
 import os
 from pathlib import Path
+from runpy import run_path
 from selectors import DefaultSelector, EVENT_READ, EVENT_WRITE, SelectorKey
 import socket
 import shlex
@@ -27,6 +24,37 @@ import sys
 from types import TracebackType
 from typing import TYPE_CHECKING, Callable, Protocol, cast
 import uuid
+
+
+def _placement_startup_lock() -> int | None:
+    """Restart the place-step CLI with its read lock held."""
+    if __name__ != "__main__" or sys.argv[1:2] != ["place-step"]:
+        return None
+    marker = "DEVTOOLS_PLACEMENT_MOVE_LOCK_FD"
+    inherited = os.environ.pop(marker, "")
+    if inherited:
+        fd = int(inherited)
+        os.set_inheritable(fd, False)
+        return fd
+    root = Path(__file__).resolve().parents[2]
+    lock_file = root / "scripts/lib/checkout_move_lock.py"
+    shared = cast(Callable[[], AbstractContextManager[int]], run_path(str(lock_file))["shared"])
+    with shared() as fd:
+        os.set_inheritable(fd, True)
+        environment = {**os.environ, marker: str(fd)}
+        if __spec__ is not None:
+            inherited_path = environment.get("PYTHONPATH", "")
+            startup = str(root / "scripts/lib/python_startup")
+            environment["PYTHONPATH"] = os.pathsep.join(filter(None, (startup, inherited_path)))
+        os.execve(sys.executable, sys.orig_argv, environment)
+
+
+_PLACEMENT_STARTUP_LOCK = _placement_startup_lock()
+
+try:
+    with open(__file__[:__file__.rfind("/") + 1] + "../lib/package_root.py") as _package_root: exec(_package_root.read(), {"__file__": _package_root.name})
+except FileNotFoundError:
+    pass
 
 from scripts.build_queue import execution_identity
 from scripts.build_queue import admission_code, placement, snapshot_codec
@@ -402,7 +430,6 @@ def _query(request: wire.ViewRequest | wire.ExplainRequest | wire.MineRequest | 
            | wire.ClaimFailure | wire.ConsumePermission | wire.ExecutionReport | wire.PrerequisiteReport
            | wire.CancelPlacement | wire.SettlementRequest
            | status_wire.PlacementStatusRequest, *, wait_for_service: bool = True) -> wire.Reply:
-    from scripts.build_queue import admission_protocol as wire, admission_records as records
     if wait_for_service and _waits_for_live_service(request):
         reply = _call(request, lambda _wait: None, report_refusal=False)
         if isinstance(reply, LeftQueue):
@@ -410,28 +437,29 @@ def _query(request: wire.ViewRequest | wire.ExplainRequest | wire.MineRequest | 
         if isinstance(reply, wire.Refused):
             raise wire.AdmissionUnavailable(reply.reason)
         return reply
-    assert isinstance(request, wire.CallerCode)
+    from scripts.build_queue import admission_protocol as protocol, admission_records as records
+    assert isinstance(request, protocol.CallerCode)
     request = replace(request, code_version=LOADED_ADMISSION_CODE_VERSION)
     timeout = records.read_memory_config().query_timeout_seconds
     deadline = CLOCK.monotonic() + timeout
     try:
         with _connect(_remaining_seconds(deadline)) as connection:
-            outgoing = wire.encode_request(request).encode()
+            outgoing = protocol.encode_request(request).encode()
             connection.settimeout(_remaining_seconds(deadline))
             connection.sendall(outgoing)
             line = _line(connection, bytearray(), deadline)
-            reply = wire.parse_reply(line, request)
-            if isinstance(reply, wire.Refused):
-                raise wire.AdmissionUnavailable(reply.reason)
+            reply = protocol.parse_reply(line, request)
+            if isinstance(reply, protocol.Refused):
+                raise protocol.AdmissionUnavailable(reply.reason)
             return reply
     except FileNotFoundError as error:
-        raise wire.AdmissionUnavailable("no socket") from error
+        raise protocol.AdmissionUnavailable("no socket") from error
     except ConnectionRefusedError as error:
-        raise wire.AdmissionUnavailable("connect refused") from error
+        raise protocol.AdmissionUnavailable("connect refused") from error
     except TimeoutError as error:
-        raise wire.AdmissionUnavailable(f"no answer in {timeout:g} s") from error
+        raise protocol.AdmissionUnavailable(f"no answer in {timeout:g} s") from error
     except (OSError, ValueError) as error:
-        raise wire.AdmissionUnavailable(str(error) or "invalid answer") from error
+        raise protocol.AdmissionUnavailable(str(error) or "invalid answer") from error
 
 
 def placement_status(episode: str, attempt: str) -> status_wire.PlacementStatusReply:
@@ -1070,6 +1098,12 @@ def _control_reply(request: wire.Request, retry: AcquisitionRetry,
     def deadline_reply(expired: DeadlineStop = AcquisitionDeadline.LAUNCH) -> wire.Refused:
         if expired is AcquisitionDeadline.UNREACHABLE:
             assert not isinstance(configuration, wire.CleanupTiming)
+            if isinstance(configuration, records.MemoryConfig):
+                from scripts.lib import limit_stops
+
+                work = request.identity.step if isinstance(request, wire.PlacementRequest) else ""
+                limit_stops.record(limit_stops.ConfigLimit("build_admission", "unreachable_limit_seconds"),
+                                   configuration.unreachable_limit_seconds, work or type(request).__name__)
             raise _unreachable(configuration, holds_step=not placement_control)
         return wire.Refused(LAUNCH_WAIT_LIMIT_REASON) if generation_query else refuse(LAUNCH_WAIT_LIMIT_REASON, checker=True)
 
@@ -1271,6 +1305,14 @@ def _acquire(request: AdmissionRequest, on_wait: Callable[[wire.Wait], None],
     if cause is AcquisitionDeadline.LAUNCH:
         return refuse(LAUNCH_WAIT_LIMIT_REASON, checker=True)
     if cause is AcquisitionDeadline.UNREACHABLE:
+        from scripts.build_queue import admission_records as records
+
+        if isinstance(configuration, records.MemoryConfig):
+            from scripts.lib import limit_stops
+
+            work = request.job if isinstance(request, wire.ServiceEstimateRequest) else request.identity.step
+            limit_stops.record(limit_stops.ConfigLimit("build_admission", "unreachable_limit_seconds"),
+                               configuration.unreachable_limit_seconds, work or type(request).__name__)
         raise _unreachable(configuration, holds_step=True)
     if isinstance(cause, _QueueUnreachable):
         raise cause
@@ -2117,8 +2159,14 @@ def write_shell_grant(path: Path, grant: wire.Admitted | wire.LaunchAdmitted, el
     _ = path.write_text("".join(f"{key}={shlex.quote(value)}\n" for key, value in values.items()))
 
 
+# The Queue service down row on the Alerts page (scripts/alerts/registry.py).
+DOWN_ALERT = 15
+
+
 def down_alert() -> int:
+    """Tell builds, then the phone, that the queue service does not answer. A switched-off alert sends nothing."""
     from scripts.accounts import outage_alerts
+    from scripts.alerts import switch
     from scripts.build_queue import admission_records as records
     from scripts.message import send_budget, send_result
     from scripts.message.session_send import session_send_argv
@@ -2132,6 +2180,8 @@ def down_alert() -> int:
             if CLOCK.monotonic() - started >= configuration.silence_seconds:
                 break
             CLOCK.sleep(configuration.reconnect_seconds)
+    if not switch.allowed(DOWN_ALERT):
+        return 0
     settings = conf.read("lint")
     claimed = outage_alerts.claim("build-admission")
     if not isinstance(claimed, outage_alerts.AlertClaim):
@@ -2365,6 +2415,12 @@ def _place_step(args: ClientArguments, output: WaitOutput) -> int:
             route=constrained_step_route(target_config.step_route(
                 local=args.local_only, mac_only=args.mac_only, target=args.target,
                 writes_tree=args.writes_tree, local_reason=args.local_reason, mac_queue=args.mac_queue), constraints))
+        if _PLACEMENT_STARTUP_LOCK is not None:
+            # Load the dependencies of cancellation, socket lookup, and estimate refresh.
+            for module in ("scripts.build_queue.admission_protocol", "scripts.build_hold.override_guard",
+                           "scripts.lint.tmp_sweep"):
+                _ = import_module(module)
+            os.close(_PLACEMENT_STARTUP_LOCK)
         if args.request_file is not None:
             write_text_atomic(args.request_file, wire.encode_request(request), new_file_mode=0o600)
             return 0

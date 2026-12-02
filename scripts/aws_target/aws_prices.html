@@ -117,9 +117,16 @@ td.dearest, tbody tr:hover td.dearest { background: var(--dearest); color: var(-
 .tile-parts { display: flex; flex-wrap: wrap; gap: 4px 28px; margin-bottom: 4px; }
 .tile-part { color: var(--ink-2); font-size: 0.82rem; font-weight: 600; }
 .tile-outside .tile-usd, .tile-outside .tile-part { color: var(--warning); }
+/* The breakdown of a card: Used, Fixed with its Hana storage part, Booked and Total (nate, List 1023). */
+.tile-breakdown { display: grid; gap: 2px; margin: 6px 0; font-size: 0.86rem; }
+.tile-row { display: flex; justify-content: space-between; gap: 16px; color: var(--ink-2); }
+.tile-row .n { font-variant-numeric: tabular-nums; text-align: right; }
+.tile-row.sub { padding-left: 16px; color: var(--ink-3); }
+.tile-row.total { border-top: 1px solid var(--line); padding-top: 3px; margin-top: 2px; font-weight: 700; color: var(--ink); }
 #spend .note { margin-top: 12px; }
 #quota-help, #hours details { margin-top: 10px; font-size: 0.86rem; }
 #quota-help summary, #hours summary { font-weight: 600; cursor: pointer; }
+#late-bill summary { cursor: pointer; margin-top: 6px; }
 #quota-help li + li { margin-top: 4px; }
 #accounts td { vertical-align: top; white-space: normal; }
 #accounts td:first-child { white-space: nowrap; }
@@ -143,9 +150,9 @@ __PAGE_TITLE__
   <h2>Spend <span class="unit">(USD)</span></h2>
   <div class="tiles" id="spend-tiles"></div>
   <p class="note" id="spend-note"></p>
-  <div id="settled-notes"></div>
+  <div id="limit-notes"></div>
 </section>
-<nav class="regions" aria-label="AWS table filters">
+<nav class="regions" data-page-top-offset aria-label="AWS table filters">
   <span class="regions-label" id="geographies-label">Geography</span>
   <div class="chips" role="group" aria-labelledby="geographies-label" id="geographies"></div>
   <span class="regions-label" id="regions-label">Regions</span>
@@ -217,6 +224,14 @@ __PAGE_TITLE__
     </tbody>
   </table>
 </section>
+<section class="card" id="late-bill" hidden>
+  <h2>Late bill changes <span class="unit">(USD)</span></h2>
+  <details id="late-bill-days">
+    <summary id="late-bill-summary"></summary>
+    <p class="note">AWS changed these days after they settled. Month to date already uses the newest amounts.</p>
+    <div id="late-bill-table"></div>
+  </details>
+</section>
 </main>
 <script id="aws-prices-data" type="application/json">__AWS_PRICES_DATA__</script>
 <script id="aws-gate-time-data" type="application/json">__AWS_GATE_TIME_DATA__</script>
@@ -238,7 +253,6 @@ const SVG = "http://www.w3.org/2000/svg";
 const SHOW = [["spot", "Spot price", "Spot", "USD/h"], ["cost", costViewLabel(), "Gate", "USD"],
               ["quota", "Quota", "Fit", "boxes"]];
 const TYPES = [["standard", "Standard"], ["gpu", "GPU"]];
-const RUN_SCOPE_ALIASES = new Map([["merge-gate", "gate"], ["targeted-test", "test-affected"]]);
 const query = new URLSearchParams(location.search);
 let shown = new Set(data.regions);
 const measures = new Set(query.has("show") ? query.get("show").split(",") : SHOW.map(([key]) => key));
@@ -249,8 +263,7 @@ const QUOTA_AMOUNTS_PATH = "/console/aws/quota-amounts";
 let amountDrafts = null;
 // By default the price table hides a region with no Spot offer for any type.
 let offeredOnly = query.get("offers") !== "all";
-const savedScope = query.get("runs");
-let scope = RUN_SCOPE_ALIASES.get(savedScope) ?? savedScope;
+let scope = query.get("runs");
 
 function element(tag, text, className) {
   const node = document.createElement(tag);
@@ -449,14 +462,41 @@ function drawSpend() {
     const parts = element("div", undefined, "tile-parts");
     parts.append(part(tile.usd, tile.inside ?? "", "tile-inside"));
     if (tile.outside) parts.append(part(tile.outside.usd, tile.outside.label, "tile-outside"));
-    box.append(element("div", tile.label, "tile-label"), parts, element("div", tile.note, "tile-note"));
+    box.append(element("div", tile.label, "tile-label"), parts);
+    if (tile.breakdown) {
+      const list = element("div", undefined, "tile-breakdown");
+      for (const row of tile.breakdown) {
+        const line = element("div", undefined, row.kind ? `tile-row ${row.kind}` : "tile-row");
+        line.append(element("span", row.label), element("span", row.usd, "n"));
+        list.append(line);
+      }
+      box.append(list);
+    }
+    box.append(element("div", tile.note, "tile-note"));
     if (tile.title) box.title = tile.title;
     return box;
   });
   document.getElementById("spend-tiles").replaceChildren(...tiles);
   document.getElementById("spend-note").textContent = data.spend.unavailable || data.spend.forecast;
-  const settled = (data.settled_notes ?? []).map(note => element("p", note, "note"));
-  document.getElementById("settled-notes").replaceChildren(...settled);
+  const limits = (data.limit_notes ?? []).map(note => element("p", note, "note"));
+  document.getElementById("limit-notes").replaceChildren(...limits);
+  drawLateBill();
+}
+
+function drawLateBill() {
+  const late = data.late_bill ?? {summary: "", rows: []};
+  document.getElementById("late-bill").hidden = !late.summary;
+  document.getElementById("late-bill-summary").textContent = late.summary;
+  const grid = element("table");
+  const head = grid.createTHead().insertRow();
+  ["Day (UTC)", "First amount", "Newest amount", "Change"].forEach((title, index) =>
+    head.append(element("th", title, index ? "n" : "")));
+  const body = grid.createTBody();
+  for (const row of late.rows) {
+    const line = body.insertRow();
+    row.forEach((cell, index) => line.append(element("td", cell, index ? "n" : "")));
+  }
+  document.getElementById("late-bill-table").replaceChildren(grid);
 }
 drawSpend();
 

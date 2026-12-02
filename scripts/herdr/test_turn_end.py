@@ -2575,6 +2575,36 @@ class TurnEndTests(unittest.TestCase):
         self.assertNotEqual(worker_panes.worker_pass(row, run)["instance_id"], instance)
         self.assertEqual(self.case.fixture.world.closed, [])
 
+    def test_a_closed_pane_ends_the_reply_wait_of_a_stopped_pass(self) -> None:
+        self.case.agent.finish_after = 1
+        self.assertIs(self.case.dispatch(), worker.DispatchSubmission.SUBMITTED)
+        pane = self.case.agent.submitted[-1][0]
+        row = self.case.agent.row(pane)
+        run = self.case.run_dir
+        parent = self.case.fixture.parent
+        passed = worker_panes.worker_pass(row, run)
+        instance = str(passed["instance_id"])
+        notice = progress_history.stop_dispatch(run, str(passed["team_slot"]), instance, row, parent.id,
+                                               run_id="stopped-run", reason="Stop the worker pass.")
+        self.assertIsInstance(notice, progress_history.StoppedPassNotice)
+        path, result = self.case.detached_record(row, "linked-result")
+        result.update(pane_dispatch_id=instance, delivery=f"sent: worker {row.name} at {pane}")
+        atomic_file.write_text_atomic(path, json.dumps(result))
+        self.case.agent.append(pane, "user", "Detached run: linked-result\nRun finished: verification")
+        self.case.fixture.world.remove_pane(pane)
+        self.assertIsInstance(worker_panes.observe_worker(parent.id, row, staff.snapshot()), worker_panes.ClosedWorker)
+        with worker_panes.worker_lock(parent.id, staff.WorkerName.parse(row.name)) as hold:
+            assert isinstance(hold, worker_panes.WorkerLockHold)
+            self.assertIs(turn_end.recover_completion(row, parent, run, hold, record=staff.snapshot(),
+                                                      pane=worker.KeepCompletedPane.KEEP),
+                          worker.CompletionRecovery.NO_PENDING_NOTICE)
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            self.assertIs(worker.restore(parent.id, only=frozenset({row.id})), worker.ExitCode.OK)
+        saved = progress_history.hook_completion(progress_history.pass_for_finalization(run, instance))
+        assert isinstance(saved, progress_history.HookCompletion)
+        self.assertEqual(saved.stopped_reply, progress_history.StoppedReplyDisposition.ENDED_WITHOUT_DONE)
+        self.assertTrue(saved.finished)
+
     def test_detached_result_keeps_an_ended_pass_until_a_later_matching_done(self) -> None:
         self.case.agent.finish_after = 1
         self.assertIs(self.case.dispatch(), worker.DispatchSubmission.SUBMITTED)

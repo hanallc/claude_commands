@@ -6,28 +6,37 @@ import fcntl
 import io
 import json
 import os
+import socket
+import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
+from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Literal, TextIO, cast, override
 from unittest.mock import patch
 
 from scripts.accounts.home_test_support import scratch_account_home
 from scripts.accounts.move_test_support import write_claude_move_credentials
 from scripts.accounts import accounts, moves, pane_moves, role_map, worker_names
-from scripts.herdr import herdr, worker_panes
+from scripts.herdr import herdr, pane_launch, worker_panes
 from scripts.lib.atomic_file import write_text_atomic
-from scripts.lib import unit_runs
+from scripts.lib import file_lock, operation_deadline, process_start as process_probe, unit_runs
+from scripts.lint.memory_test_support import write_config_fixture
+from scripts.message import process_identity, session_records
+from scripts.message.relay_identity import relay_senders_directory
 from scripts.production import staff, session_staff
 from scripts.production.staff_test_support import (
     StaffTestCase, fixture_member, fixture_worker, fixture_runtime_id,
 )
-from scripts.agents import inventory, stop_results
-from scripts.whoami import agent_accounts, note_file
+from scripts.agents import inventory, pane_record, stop_results, stop_resume
+from scripts.whoami import account, agent_accounts, note_file
 from scripts.whoami.account_test_support import create_claude_account, write_codex_auth
 
 
@@ -108,6 +117,331 @@ class SingleSessionMoveNoticeTests(unittest.TestCase):
             result = accounts.move("personal-session", "claude3", dry_run=True)
         self.assertEqual(result, accounts.MoveDryRun("personal-session", (
             "personal-session: would resume on claude3 if its saved tab is local",)))
+
+
+class GroupMoveLockTests(unittest.TestCase):
+    """A move by hand waits for the quota check and refuses only when a move runs."""
+
+    @override
+    def setUp(self) -> None:
+        home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        _ = cast(object, self.enterContext(scratch_account_home(home, {}, clear=True)))
+        _ = self.enterContext(redirect_stderr(io.StringIO()))
+
+    def hand_wait(self) -> moves.HandMoveWait:
+        return moves.HandMoveWait("units", "claude3", moves.MoveInitiator.CONSOLE)
+
+    def wait_for_record(self) -> moves.MoveProgress:
+        for _ in range(500):
+            if records := moves.read_move_progress():
+                return records[0]
+            _ = threading.Event().wait(0.01)
+        self.fail("The move by hand wrote no waiting record.")
+
+    def test_a_move_by_hand_waits_for_the_quota_check_and_then_starts(self) -> None:
+        def hand() -> tuple[file_lock.LockResult, str]:
+            with moves.group_move_lock("units", wait=self.hand_wait()) as claim:
+                return claim, moves.group_lock_holder("units")
+
+        with ThreadPoolExecutor(1) as pool:
+            with moves.group_move_lock("units", moves.GroupLockHolder.QUOTA_CHECK) as quota:
+                self.assertIs(quota, file_lock.LockResult.ACQUIRED)
+                self.assertEqual(moves.group_lock_holder("units"), "the quota check")
+                started = pool.submit(hand)
+                record = self.wait_for_record()
+                self.assertFalse(started.done())
+            claim, holder = started.result(timeout=10)
+        self.assertEqual((record.group, record.target, record.initiator), ("units", "claude3", moves.MoveInitiator.CONSOLE))
+        self.assertTrue(record.active)
+        row, = record.members
+        self.assertIs(row.kind, moves.MoveMemberKind.REQUEST)
+        assert isinstance(row.state, moves.MemberWaiting)
+        self.assertEqual(row.state.holder, "the quota check")
+        self.assertIs(claim, file_lock.LockResult.ACQUIRED)
+        self.assertEqual(holder, "a move")
+        self.assertEqual(moves.read_move_progress(), ())
+        self.assertEqual(moves.group_lock_holder("units"), moves.UNKNOWN_LOCK_HOLDER)
+
+    def test_a_move_by_hand_refuses_at_once_when_a_move_holds_the_lock(self) -> None:
+        with moves.group_move_lock("units") as first:
+            self.assertIs(first, file_lock.LockResult.ACQUIRED)
+            with moves.group_move_lock("units", wait=self.hand_wait()) as second:
+                self.assertIs(second, file_lock.LockResult.BUSY)
+        self.assertEqual(moves.read_move_progress(), ())
+
+    def test_a_move_by_hand_refuses_when_a_console_move_runs_during_the_quota_check(self) -> None:
+        now = datetime.now(timezone.utc)
+        member = moves.MoveMemberProgress(moves.MoveMember("unit", "unit"), moves.MoveQueued())
+        running = moves.MoveProgress("b" * 32, "units", "claude2", "", moves.MoveInitiator.CONSOLE, now, (member,))
+        moves.write_move_progress(moves.TrackedMove(running, moves.own_claim_owner(), now))
+        with moves.group_move_lock("units", moves.GroupLockHolder.QUOTA_CHECK):
+            with moves.group_move_lock("units", wait=self.hand_wait()) as claim:
+                self.assertIs(claim, file_lock.LockResult.BUSY)
+        self.assertEqual([record.batch_id for record in moves.read_move_progress()], ["b" * 32])
+
+    def test_a_waiting_record_of_an_ended_process_reads_as_failed(self) -> None:
+        now = datetime.now(timezone.utc)
+        member = moves.MoveMemberProgress(moves.MoveMember("units", "units"),
+                                          moves.MemberWaiting(now, "the quota check", "claude3"), moves.MoveMemberKind.REQUEST)
+        progress = moves.MoveProgress("c" * 32, "units", "claude3", "", moves.MoveInitiator.CONSOLE, now, (member,))
+        moves.write_move_progress(moves.TrackedMove(progress, moves.ClaimOwner(2 ** 22 + 1, "1"), now))
+        record, = moves.read_move_progress()
+        self.assertFalse(record.active)
+        self.assertIsInstance(record.members[0].state, moves.MemberMoveFailed)
+
+
+class MoveRegistryTests(unittest.TestCase):
+    home: Path = Path()
+    directory: Path = Path()
+    identity: str = fixture_runtime_id("registry move")
+
+    @override
+    def setUp(self) -> None:
+        self.home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        _ = self.enterContext(scratch_account_home(self.home, {}, clear=True))
+        self.directory = session_records.sessions_dir()
+        self.directory.mkdir(parents=True)
+        _ = self.enterContext(patch.object(session_records, "process_start", return_value="generation"))
+        _ = self.enterContext(patch.object(os, "kill"))
+
+    def register(self, pid: int, identity: str) -> Path:
+        path = self.directory / f"{pid}.json"
+        _ = path.write_text(json.dumps({"pid": pid, "sessionId": identity, "procStart": "generation",
+                                        "name": "fixture", "messagingSocketPath": "", "updatedAt": 1}))
+        return path
+
+    def test_an_unreadable_other_record_cannot_hide_a_live_session(self) -> None:
+        other = self.directory / "123.json"
+        target = self.register(456, self.identity)
+        for contents in ("{", json.dumps({
+                "pid": 123, "sessionId": fixture_runtime_id("another move"), "procStart": "generation",
+        })):
+            _ = other.write_text(contents)
+            with (self.subTest(contents=contents),
+                  patch.object(Path, "iterdir", return_value=iter((other, target))),
+                  patch.object(time, "monotonic", return_value=0.25),
+                  patch.object(time, "sleep") as sleep):
+                self.assertEqual(session_records.session_liveness(self.identity, deadline=0.3),
+                                 session_records.LiveSessionProcess(456))
+            sleep.assert_not_called()
+        target.unlink()
+
+        def check_pid(pid: int, signal: int) -> None:
+            self.assertEqual(signal, 0)
+            if pid == 456:
+                raise ProcessLookupError()
+            self.fail(f"checked unrelated process {pid}")
+
+        with patch.object(os, "kill", side_effect=check_pid):
+            observed = session_records.session_liveness_at_process(
+                self.identity, session_records.LiveSessionProcess(456, "generation"), deadline=float("inf"))
+        self.assertEqual(observed, session_records.SessionNotLive())
+
+        policy = session_records.retry_policy()
+        after_two_scans = (2 * policy.registry_reads + 1) * policy.registry_delay_seconds
+        normal_deadline = after_two_scans + 1
+        config = Path(os.environ["CONF_DIR"])
+        _ = write_config_fixture(config / "shutdown.conf")
+        stop_move = cast(Callable[[stop_resume.MoveStopAttempt, float], stop_results.StopResult],
+                         vars(stop_resume)["_stop_move"])
+        member = stop_resume.ResolvedMoveMember(pane_launch.NativeLaunchReference(self.identity), "fixture")
+        attempt = stop_resume.MoveStopAttempt(
+            stop_resume.MoveStopTarget(member, self.identity, stop_resume.StoppedMoveSource()),
+            lambda: self.fail("a missing session must not record a stop"))
+        for written_at, deadline, via_worker, zero_delay, resume_at in (
+                (after_two_scans, normal_deadline, False, False, 0.0),
+                (None, normal_deadline, False, False, 0.0),
+                (after_two_scans, normal_deadline, True, False, 0.0),
+                (0.32, 0.35, False, False, 0.0),
+                (0.34, 0.35, False, False, 0.0),
+                (0.349, 0.35, False, False, 0.0),
+                (0.349, 0.35, False, False, 0.47),
+                (None, normal_deadline, False, True, 0.0)):
+            now = 0.0
+            _ = other.write_text("{")
+            if zero_delay:
+                _ = write_config_fixture(config / "session_retries.conf", "registry_reads=1\nregistry_delay_seconds=0\n")
+
+            def advance(delay: float) -> None:
+                nonlocal now
+                if zero_delay:
+                    self.fail("invalid retry settings must stop the lookup before a pause")
+                wake_at = now + delay
+                if wake_at >= deadline:
+                    wake_at = max(wake_at, resume_at)
+                if written_at is not None and now < written_at <= wake_at:
+                    now = written_at
+                    _ = self.register(123, fixture_runtime_id("another move"))
+                now = wake_at
+
+            with (self.subTest(written_at=written_at, deadline=deadline, via_worker=via_worker, zero_delay=zero_delay,
+                               resume_at=resume_at),
+                  patch.object(time, "monotonic", lambda: now),
+                  patch.object(stop_resume, "monotonic", lambda: now),
+                  patch.object(time, "sleep", advance),
+                  patch.object(staff, "initial_snapshot", return_value=staff.StaffSnapshot(())),
+                  patch.object(herdr, "shared_session", return_value="fixture"),
+                  patch.object(pane_record, "read_strict", return_value={})):
+                if via_worker:
+                    stopped = stop_move(attempt, float("inf"))
+                else:
+                    with operation_deadline.within(deadline):
+                        stopped = stop_resume.stop_target(self.identity, strict=True)
+                if zero_delay:
+                    assert isinstance(stopped, stop_results.StopFailed)
+                    self.assertIn("registry_delay_seconds='0': expected a finite delay greater than zero", stopped.reason)
+                elif written_at is not None:
+                    self.assertEqual(stopped, stop_results.SessionNotFound(self.identity))
+                    self.assertGreaterEqual(now, written_at)
+                else:
+                    self.assertIsInstance(stopped, stop_results.StopUnproved)
+                    self.assertGreaterEqual(now, deadline)
+
+    def test_a_move_waits_for_its_own_registry_write_past_the_short_retry_limit(self) -> None:
+        path = self.directory / "456.json"
+        policy = session_records.retry_policy()
+        move = cast(Callable[[str, str, str, str, float, herdr.Herdr, float], stop_resume.ResumeResult],
+                    vars(stop_resume)["_resume_move"])
+        for written_at, confirming in (((2 * policy.registry_reads + 1) * policy.registry_delay_seconds, False),
+                                       (3.6, True)):
+            now = 0.0
+            _ = path.write_text("{")
+
+            def advance(delay: float) -> None:
+                nonlocal now
+                now += delay
+                if now >= written_at:
+                    _ = self.register(456, self.identity)
+
+            with (self.subTest(written_at=written_at, confirming=confirming),
+                  patch.object(time, "monotonic", lambda: now),
+                  patch.object(stop_resume, "monotonic", lambda: now),
+                  patch.object(time, "sleep", advance),
+                  patch.object(account, "process_config_dir", return_value=account.ConfiguredClaudeFolder(
+                      self.home / ".claude6"))):
+                if confirming:
+                    resumed = stop_results.ClaudeUp(self.identity, "w1:p1", "claude6", pid=456)
+                    with (patch.object(stop_resume, "resume", return_value=resumed),
+                          patch.object(stop_resume, "_check_stay", return_value="") as stay,
+                          patch.object(stop_resume, "_early_exit") as early_exit,
+                          patch.object(Path, "iterdir", side_effect=AssertionError("scanned unrelated records"))):
+                        observed = move(self.identity, "claude6", "", "move", now, herdr.Herdr("fixture"), written_at + 1)
+                    stay.assert_called_once_with(self.identity, "w1:p1", "claude6", 456, "generation", "", "move")
+                    early_exit.assert_not_called()
+                else:
+                    with operation_deadline.within(written_at + 1):
+                        observed = stop_resume.running_on_account(self.identity, "w1:p1")
+                assert isinstance(observed, stop_results.ClaudeUp)
+                self.assertEqual((observed.session_id, observed.account, observed.pid), (self.identity, "claude6", 456))
+                self.assertGreaterEqual(now, written_at)
+
+    def test_the_registry_limits_mac_process_reads_to_the_remaining_deadline(self) -> None:
+        other = self.directory / "123.json"
+        target = self.register(456, self.identity)
+        started = "Wed Dec  2 12:25:21 2026"
+        _ = target.write_text(target.read_text().replace("generation", started))
+        read_text = Path.read_text
+
+        def read_ps(arguments: list[str], *, timeout: float, **options: object) -> subprocess.CompletedProcess[str]:
+            self.assertTrue(options["capture_output"])
+            self.assertGreater(timeout, 0)
+            self.assertLessEqual(timeout, 0.05)
+            return subprocess.CompletedProcess(arguments, 0, f"{started} S", "")
+
+        for expired in (False, True):
+            _ = other.write_text("{" if expired else json.dumps({
+                "pid": 123, "sessionId": fixture_runtime_id("other mac session"), "procStart": started,
+            }))
+            now = 0.25
+
+            def read(path: Path, encoding: str | None = None, errors: str | None = None) -> str:
+                nonlocal now
+                if path == other and expired:
+                    now = 0.3
+                return read_text(path, encoding=encoding, errors=errors)
+
+            with (self.subTest(expired=expired),
+                  patch.object(Path, "iterdir", return_value=iter((target, other))),
+                  patch.object(Path, "read_text", read),
+                  patch.object(time, "monotonic", lambda: now),
+                  patch.object(session_records, "sys", SimpleNamespace(platform="darwin")),
+                  patch.object(process_probe, "sys", SimpleNamespace(platform="darwin")),
+                  patch.object(subprocess, "run", side_effect=read_ps) as ps):
+                observed = session_records.session_liveness(self.identity, deadline=0.3)
+            if expired:
+                self.assertIsInstance(observed, session_records.SessionLivenessUnknown)
+                ps.assert_not_called()
+            else:
+                self.assertEqual(observed, session_records.LiveSessionProcess(456))
+                self.assertEqual(ps.call_count, 2)
+
+        same_process = cast(Callable[[int, str], bool], vars(stop_resume)["_same_process"])
+        with (self.subTest(inherited_stop_deadline=True),
+              patch.object(time, "monotonic", return_value=0.25),
+              patch.object(session_records, "sys", SimpleNamespace(platform="darwin")),
+              patch.object(session_records, "process_start", process_identity.process_start),
+              patch.object(process_identity, "sys", SimpleNamespace(platform="darwin")),
+              patch.object(process_probe, "sys", SimpleNamespace(platform="darwin")),
+              patch.object(subprocess, "run", side_effect=read_ps),
+              operation_deadline.within(0.3)):
+            self.assertTrue(same_process(456, started))
+
+        deadline = 0.35
+        delay = session_records.retry_policy().registry_delay_seconds
+        _ = other.write_text(json.dumps({"pid": 123, "sessionId": fixture_runtime_id("other mac session"),
+                                        "procStart": started}))
+        relay_directory = relay_senders_directory()
+        relay_directory.mkdir(parents=True)
+        for saved_relay in (False, True):
+            now = deadline + delay / 4
+            probed: list[int] = []
+            if saved_relay:
+                _ = (relay_directory / "456").write_text("fixture")
+                _ = (relay_directory / "456.identity").write_text(json.dumps({"sender": "fixture", "started": "old"}))
+
+            def slow_ps(arguments: Sequence[str], *, timeout: float, **options: object) -> subprocess.CompletedProcess[str]:
+                nonlocal now
+                self.assertTrue(options["capture_output"])
+                pid = int(arguments[arguments.index("-p") + 1])
+                probed.append(pid)
+                if pid == 123:
+                    now += delay / 4
+                    return subprocess.CompletedProcess(arguments, 0, f"{started} S" if "stat=" in arguments else started)
+                now += timeout
+                raise subprocess.TimeoutExpired(arguments, timeout)
+
+            with (self.subTest(final_scan=True, saved_relay=saved_relay),
+                  patch.object(Path, "iterdir", return_value=iter((other, target))),
+                  patch.object(time, "monotonic", lambda: now),
+                  patch.object(stop_resume, "monotonic", lambda: now),
+                  patch.object(staff, "initial_snapshot", return_value=staff.StaffSnapshot(())),
+                  patch.object(session_records, "sys", SimpleNamespace(platform="darwin")),
+                  patch.object(session_records, "process_start", process_identity.process_start),
+                  patch.object(process_identity, "sys", SimpleNamespace(platform="darwin")),
+                  patch.object(process_probe, "sys", SimpleNamespace(platform="darwin")),
+                  patch.object(subprocess, "run", side_effect=slow_ps),
+                  operation_deadline.within(deadline)):
+                stopped = stop_resume.stop_target(self.identity, strict=True)
+                self.assertIsInstance(stopped, stop_results.StopUnproved)
+                self.assertEqual(probed, [123, 456])
+                self.assertAlmostEqual(now, deadline + delay)
+
+        with self.subTest(legacy=True), socket.socket(socket.AF_UNIX) as connection:
+            socket_path = self.home / "socket"
+            connection.bind(str(socket_path))
+            other.unlink()
+            _ = target.write_text(json.dumps({"pid": 456, "sessionId": self.identity, "name": "fixture",
+                "messagingSocketPath": str(socket_path), "updatedAt": 1}))
+            registry = session_records.read_registry()
+            now = 0.25
+            with patch.object(time, "monotonic", lambda: now), operation_deadline.within(0.3):
+                self.assertEqual(session_records.session_liveness(self.identity, registry=registry),
+                                 session_records.LiveSessionProcess(456))
+                now = 0.3
+                self.assertIsInstance(session_records.session_liveness(self.identity, registry=registry),
+                                      session_records.SessionLivenessUnknown)
+                self.assertIsInstance(session_records.session_liveness(self.identity),
+                                      session_records.SessionLivenessUnknown)
 
 
 class MoveJournalTests(unittest.TestCase):

@@ -110,10 +110,17 @@ class AttemptCompleted:
     status: int
 
 
+# What a decline before launch closes. "temporary": the target can take the run again after the decline wait.
+# "aws_closed": AWS cannot take this run, and the other targets still can. "run_ends": the request or the
+# tested tree is at fault, so the run ends.
+DeclineKind = Literal["temporary", "aws_closed", "run_ends"]
+
+
 @dataclass(frozen=True)
 class PrelaunchRefused:
-    """The reason explains why the attempt was refused before launch."""
+    """The reason explains why the attempt was refused before launch; the decline kind says what the refusal closes."""
     reason: str
+    decline_kind: DeclineKind = "temporary"
 
 
 @dataclass(frozen=True)
@@ -617,16 +624,24 @@ PLACEMENT_REASON_TEXT = {
 }
 
 
-def retry_decision(destination: PlacementDestination, reason: str | execution_identity.HanaCommandAdmissionRefused, now: float) -> RetryDecision:
-    """Keep the existing remote decline delays separate from evidence age."""
+def retry_decision(destination: PlacementDestination, reason: str | execution_identity.HanaCommandAdmissionRefused,
+                   now: float, wait_seconds: float, kind: DeclineKind = "temporary") -> RetryDecision:
+    """Keep the remote decline wait separate from evidence age.
+
+    A temporary AWS or Mac decline closes that target for wait_seconds, so the run takes the next target or waits.
+    """
     if isinstance(reason, execution_identity.HanaCommandAdmissionRefused):
         return DoNotRetry(reason.reason)
     if destination.target == "hana-gpu" and reason not in ("busy", "blocked"):
         return DoNotRetry(reason)
     if reason in SETTINGS_REFUSAL_REASONS or reason in ("no_tests", "linux_only", "local_flag", "command"):
         return DoNotRetry(reason)
+    if kind != "temporary":
+        return DoNotRetry(reason)
+    if destination.provider == "scaler":
+        return RetryAt(now + wait_seconds)
     remote_decline = destination.provider == "mac"
-    delay = 180 if remote_decline and reason not in ("busy", "blocked", "disk") else 0
+    delay = wait_seconds if remote_decline and reason not in ("busy", "blocked", "disk") else 0
     return RetryAt(now + delay)
 
 

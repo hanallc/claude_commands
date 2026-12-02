@@ -841,7 +841,7 @@ def worker_run_directories(record: staff.StaffSnapshot, *, scanned: dict[str, li
         return unit_runs.LauncherRunDirectories({}, {})
 
     scanned = parent_run_index(record) if scanned is None else scanned
-    linked = progress_history.recorded_dispatch_runs()
+    linked = progress_history.recorded_dispatch_runs(row.id for row in workers)
     read = cache(run_state) if read is None else read
     parents: dict[StaffId, tuple[ParentRuns, tuple[Path, ...]]] = {}
     found: dict[StaffId, tuple[Path, ...]] = {}
@@ -865,14 +865,38 @@ def worker_run_directories(record: staff.StaffSnapshot, *, scanned: dict[str, li
     return unit_runs.LauncherRunDirectories(found, scanned)
 
 
+@final
+class PassRuns:
+    """Find the pass runs of many workers with one read of each run state."""
+
+    def __init__(self, record: staff.StaffSnapshot, *, scanned: dict[str, list[str]] | None = None) -> None:
+        self._record = record
+        self._read = cache(run_state)
+        self._directories = worker_run_directories(record, scanned=scanned, read=self._read)
+
+    def of(self, row: staff.StaffRow) -> tuple[Path, ...]:
+        """Return the worker's primary run and every other run that has a pass for the worker."""
+        found = self._directories.by_worker.get(row.id)
+        if not found:
+            raise ValueError(f"worker {row.name}: run is unknown")
+        return self.with_primary(row, found[0])
+
+    def dispatches(self, row: staff.StaffRow) -> tuple[
+            progress_history.ActiveDispatch | progress_history.NoActiveDispatch | progress_history.ActiveDispatchUnavailable, ...]:
+        """Return the active pass state of the worker in each of its pass runs."""
+        return tuple(progress_history.active_dispatch(row.id, run, record=self._record, read=self._read) for run in self.of(row))
+
+    def with_primary(self, row: staff.StaffRow, primary: Path) -> tuple[Path, ...]:
+        """Return this primary run and every other run that has a pass for the worker."""
+        return (primary, *(run for run in self._directories.by_worker.get(row.id, ())
+                           if run != primary and _worker_passes_in(row, self._read(run), self._record)))
+
+
 def worker_pass_runs(row: staff.StaffRow, primary: Path, record: staff.StaffSnapshot, *,
                      scanned: dict[str, list[str]] | None = None) -> tuple[Path, ...]:
     """Include the primary run and every other run that has a pass for the worker."""
     selected = replace(record, rows=tuple(member for member in record.rows if member.kind != "worker" or member.id == row.id))
-    read = cache(run_state)
-    directories = worker_run_directories(selected, scanned=scanned, read=read)
-    return (primary, *(run for run in directories.by_worker.get(row.id, ())
-                       if run != primary and _worker_passes_in(row, read(run), record)))
+    return PassRuns(selected, scanned=scanned).with_primary(row, primary)
 
 
 def worker_run(member: staff.StaffRow, *,
@@ -1049,6 +1073,27 @@ def transcript_shows_turn_end_without_result(source: Path, identity: str, run_id
                 at = rollouts.parse_timestamp(fields.get("timestamp"))
                 ended |= at is not None and at.timestamp() > attempted_at
         return ended and file_lock.device_key(source) == identity
+    except (OSError, ValueError, OverflowError, subprocess.SubprocessError):
+        return False
+
+
+def transcript_quiet_since(source: Path, identity: str, attempted_at: float) -> bool:
+    """Check that the transcript the send recorded has no entry after the attempt."""
+    if not source.is_absolute() or not identity:
+        return False
+    try:
+        if file_lock.device_key(source) != identity:
+            return False
+        records = worker_admission.transcript_records(
+            source, boundary=worker_admission.TranscriptRecordBoundary.COMPLETE_LINES_WITH_TAIL)
+        for fields in records:
+            if isinstance(fields, worker_admission.TornTranscriptRecord):
+                return False
+            # Entries without a time are session metadata, never input.
+            at = rollouts.parse_timestamp(fields.get("timestamp"))
+            if at is not None and at.timestamp() > attempted_at:
+                return False
+        return file_lock.device_key(source) == identity
     except (OSError, ValueError, OverflowError, subprocess.SubprocessError):
         return False
 
@@ -1324,6 +1369,7 @@ class ParkWaitingPass:
 
 class CloseEndedPane(Enum):
     CHECK = "use the normal closure rules"
+    STOPPED_AWAITING_DONE = "also close a stopped worker pane whose pass waits only for its DONE line"
 
 
 class LegacyPassCloseProof(Enum):
@@ -1353,6 +1399,10 @@ def can_close(worker: OpenWorker | StoppedWorker | ClosedWorker, *,
         return _idle_checks(worker.row, directory, lock)
     state = worker_dispatch_state(worker.row, directory, lock)
     if isinstance(state, DispatchHoldsWorker):
+        # The state reads live detached runs first, so this hold has no live run. A dead process sends no DONE.
+        if (park is CloseEndedPane.STOPPED_AWAITING_DONE and isinstance(worker, StoppedWorker)
+                and state.reason is CompletionRecovery.WAITING_ON_REPLY):
+            return CloseAllowed()
         return Kept(state.reason)
 
     working = isinstance(worker, OpenWorker) and worker.status == herdr.AgentStatus.WORKING
@@ -2422,8 +2472,7 @@ def close(parent: StaffId, name: WorkerName, *,
             if isinstance(observed, ProcessUnknownWorker):
                 return _uncertain(row, observed.reason)
             if isinstance(observed, (OpenWorker, StoppedWorker)):
-                permission = (can_close(observed, lock=held, park=park) if isinstance(park, ParkWaitingPass)
-                              else can_close(observed, lock=held))
+                permission = can_close(observed, lock=held, park=park)
                 if isinstance(permission, Kept):
                     return permission
                 if isinstance(park, ParkWaitingPass):

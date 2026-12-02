@@ -21,14 +21,13 @@ import sys
 import tempfile
 from typing import Literal, NotRequired, TypedDict, cast
 
-from scripts.lib import build_folders, conf, conf_reads, git_index, registry_rows
-from scripts.lib.atomic_file import sync_folder, write_text_atomic
+from scripts.lib import build_folders, checkout_move_lock, conf, conf_reads, git_index, registry_rows
+from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.transcripts import config_dirs
 
 WAITING_PATHS = ":(glob)config/*.conf"
 REGISTRY_PATH = "config/models.conf"
 ORDER_PATH = "config/settings-orders.json"
-LEGACY_GATE_STEM = "merge_gate"
 RegistryReplay = Callable[[str, str, str], str]
 # Each row of this stem is "<key> = <value>  # <name> = <name>", so a reader sees the names.
 NAMED_ROWS = "producer_map"
@@ -157,7 +156,7 @@ class WaitingChangeRecord(TypedDict):
 
 def migrated_setting_name(stem: str, key: str) -> tuple[str, str]:
     """Return the current name of a saved setting."""
-    return ("gate" if stem == LEGACY_GATE_STEM else stem), key.lower()
+    return stem, key.lower()
 
 
 def journal_path() -> Path:
@@ -226,6 +225,10 @@ class LockedJournal:
     def restore(self, checkout: Path, head: str) -> None:
         """Recover the move and apply pending values to the live files."""
         recover_move(checkout, head)
+        self.restore_rows(checkout, head)
+
+    def restore_rows(self, checkout: Path, head: str) -> None:
+        """Apply pending values after the move has recovered."""
         if (checkout / "config").resolve() != conf.directory().resolve():
             return
         orders = published_orders(checkout, head)
@@ -509,38 +512,6 @@ def _keep_legacy_comment(text: str, key: str, legacy_line: str) -> str:
     return "".join(lines)
 
 
-def _restore_legacy_gate_link(checkout: Path, head: str, keys: set[str], files: dict[str, str]) -> None:
-    relative = f"config/{LEGACY_GATE_STEM}.conf"
-    path = checkout / relative
-    if path.is_symlink() or not path.is_file():
-        return
-    text = live_text(path) or ""
-    rows = _legacy_row_lines(LEGACY_GATE_STEM, text, keys)
-    if not rows:
-        return
-    restored = _without_rows(text, rows.values())
-    gate_path = "config/gate.conf"
-    gate = tree_text(checkout, head, gate_path) or ""
-    absent = {migrated_setting_name(LEGACY_GATE_STEM, key)[1] for key in rows} - conf.settings(text).keys()
-    expected = _without_rows(gate, (setting.line for key, setting in conf.settings(gate).items() if key in absent))
-    entry = index_entry(checkout, head, relative)
-    if not entry.startswith("120000 ") or show(checkout, head, relative) != "gate.conf" or restored != expected:
-        raise OSError(f"{relative} has local edits other than replayed settings")
-    live = files[gate_path] if gate_path in files else live_text(checkout / gate_path) or ""
-    repaired = live
-    lines = text.splitlines(keepends=True)
-    for key, index in rows.items():
-        repaired = _keep_legacy_comment(repaired, migrated_setting_name(LEGACY_GATE_STEM, key)[1], lines[index])
-    if repaired != live:
-        write_files(checkout, {gate_path: repaired})
-        _ = files.pop(gate_path, None)
-    with tempfile.TemporaryDirectory(prefix="restore-gate-link-", dir=path.parent) as folder:
-        link = Path(folder) / path.name
-        link.symlink_to("gate.conf")
-        _ = link.replace(path)
-        sync_folder(path.parent)
-
-
 def _legacy_keys(pending: LockedJournal) -> dict[str, set[str]]:
     keys = {stem: {key for key, save in saves.items() if isinstance(save, AcceptedSave)}
             for stem, saves in pending.accepted.items()}
@@ -566,8 +537,6 @@ def _restore_legacy_rows(checkout: Path, head: str, keys: dict[str, set[str]], f
                     repaired = _keep_legacy_comment(repaired, migrated_setting_name(stem, key)[1], lines[index])
                 write_files(checkout, {relative: repaired})
                 _ = files.pop(relative, None)
-    if gate_keys := keys.get("gate"):
-        _restore_legacy_gate_link(checkout, head, gate_keys, files)
 
 
 def pending_files(checkout: Path, journal: LockedJournal) -> dict[str, dict[str, AcceptedOrder]]:
@@ -752,8 +721,15 @@ def staged_overlap(path: str) -> OSError:
 
 
 def recover_move(checkout: Path, head: str) -> None:
-    """Recover only changes that the move recorded."""
+    """Recover an interrupted move with the journal lock held."""
     marker = move_marker(checkout)
+    if os.path.lexists(marker):
+        with checkout_move_lock.exclusive():
+            _recover_move(checkout, head, marker)
+
+
+def _recover_move(checkout: Path, head: str, marker: Path) -> None:
+    """Recover only changes that the move recorded."""
     if (record := live_text(marker)) is None:
         return
     plan = cast(MovePlan, json.loads(record))
@@ -836,7 +812,7 @@ def write_index_tree(checkout: Path, tree: str, entries: Mapping[str, str],
 
 
 def rollback_move(checkout: Path, plan: MovePlan, writes: MoveWrites) -> None:
-    """Reverse the recorded index changes and any files that Git wrote."""
+    """Reverse the recorded writes while the move lock is held."""
     with tempfile.TemporaryDirectory(prefix="waiting-rows-rollback-") as directory:
         index = Path(directory) / "index"
         trial = {**os.environ, "GIT_INDEX_FILE": str(index)}
@@ -929,28 +905,30 @@ def apply_move(checkout: Path, rows: WaitingRows, pending: LockedJournal) -> Non
     source, target = plan["source"], plan["target"]
     marker = move_marker(checkout)
     paths = changed_paths(checkout, source, target) | plan["before"].keys()
-    before = {path: file_version(checkout / path) for path in paths}
-    writes = MoveWrites(index_before=rows.index_before, expected_index=rows.index_after_git, files_before=before)
-    write_text_atomic(marker, json.dumps({**plan, "before_index_write": True}) + "\n", new_file_mode=0o600)
-    if changed := staged_paths(checkout, rows.index_before):
-        raise staged_overlap(min(changed))
-    plan["writes"] = writes
-    try:
-        write_text_atomic(marker, json.dumps(plan) + "\n")
-        give(checkout, rows)
-        writes["index_after_give"] = rows.index_after_give
-        write_text_atomic(marker, json.dumps(plan) + "\n")
-        _ = git(checkout, "read-tree", "-m", "-u", rows.merge_source, rows.merge_target)
-        writes["index_after_git"] = rows.index_after_git
-        written_paths = changed_paths(checkout, rows.index_after_give, rows.index_after_git)
-        writes["files_written_by_git"] = {
-            path: version for path in (written_paths & before.keys()) - plan["before"].keys()
-            if (version := file_version(checkout / path)) != before[path]
-        }
-        write_text_atomic(marker, json.dumps(plan) + "\n")
-        _ = git(checkout, "update-ref", "-m", f"waiting_rows: move to {target}", "HEAD", target, source)
-    finally:
-        pending.restore(checkout, "HEAD")
+    with checkout_move_lock.exclusive():
+        before = {path: file_version(checkout / path) for path in paths}
+        writes = MoveWrites(index_before=rows.index_before, expected_index=rows.index_after_git, files_before=before)
+        write_text_atomic(marker, json.dumps({**plan, "before_index_write": True}) + "\n", new_file_mode=0o600)
+        if changed := staged_paths(checkout, rows.index_before):
+            raise staged_overlap(min(changed))
+        plan["writes"] = writes
+        try:
+            write_text_atomic(marker, json.dumps(plan) + "\n")
+            give(checkout, rows)
+            writes["index_after_give"] = rows.index_after_give
+            write_text_atomic(marker, json.dumps(plan) + "\n")
+            _ = git(checkout, "read-tree", "-m", "-u", rows.merge_source, rows.merge_target)
+            writes["index_after_git"] = rows.index_after_git
+            written_paths = changed_paths(checkout, rows.index_after_give, rows.index_after_git)
+            writes["files_written_by_git"] = {
+                path: version for path in (written_paths & before.keys()) - plan["before"].keys()
+                if (version := file_version(checkout / path)) != before[path]
+            }
+            write_text_atomic(marker, json.dumps(plan) + "\n")
+            _ = git(checkout, "update-ref", "-m", f"waiting_rows: move to {target}", "HEAD", target, source)
+        finally:
+            _recover_move(checkout, "HEAD", marker)
+            pending.restore_rows(checkout, "HEAD")
 
 
 def move_to(checkout: Path, target: str, *, fast_forward: bool = False, expected_head: str = "") -> None:

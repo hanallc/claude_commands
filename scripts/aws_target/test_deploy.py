@@ -2035,6 +2035,141 @@ class HanaSetupFailureTests(CostFixture):
         self.assertEqual(self.book.read_snapshot(), evidence)
 
 
+class CloudTrailExportTests(CostFixture):
+    secret: Path = Path()
+    summary: Path = Path()
+
+    @override
+    def setUp(self) -> None:
+        super().setUp()
+        self.secret = self.root / 'admin.gpg'
+        self.configure(
+            f'admin_secret_file={self.secret}\ndeployment_profile=build-admin\n'
+            + 'region=us-east-1\ndeployment_timeout_s=30\n')
+        self.configure_gate('regions=us-west-2 us-west-2\n')
+        _ = self.secret.write_bytes(b'encrypted fixture')
+        self.secret.chmod(0o600)
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
+            'AWS_SHARED_CREDENTIALS_FILE': str(self.root / 'credentials'),
+            'BUILD_TARGETS_STATE_DIR': str(self.state),
+        })))
+        self.summary = self.state / 'aws' / 'cloudtrail' / 'summary.tsv'
+
+    def test_cloudtrail_export_publishes_sorted_counts_after_all_pages(self) -> None:
+        event = {'Username': 'alice', 'EventSource': 'ec2.amazonaws.com', 'EventName': 'DescribeInstances',
+                 'CloudTrailEvent': 'private event body'}
+        other = {**event, 'Username': 'bob', 'EventSource': 's3.amazonaws.com', 'EventName': 'GetObject'}
+        calls: list[tuple[str, str]] = []
+        fail = False
+
+        def execute(arguments: Sequence[str], *, timeout: float, env: dict[str, str] | None = None,
+                    **options: object) -> subprocess.CompletedProcess[str]:
+            self.assertEqual(options, {'capture_output': True, 'text': True, 'check': False})
+            self.assertEqual(timeout, 30)
+            assert env is not None
+            self.assertEqual(env['AWS_ACCESS_KEY_ID'], 'fixture-admin-key')
+            self.assertEqual(env['AWS_SECRET_ACCESS_KEY'], 'fixture-admin-secret')
+            self.assertNotIn('--profile', arguments)
+            self.assertEqual(arguments[3:5], ['cloudtrail', 'lookup-events'])
+            self.assertIn('--no-paginate', arguments)
+            self.assertEqual(arguments[arguments.index('--max-results') + 1], '50')
+            self.assertEqual(arguments[arguments.index('--start-time') + 1], '2026-08-01T12:00:00+00:00')
+            self.assertEqual(arguments[arguments.index('--end-time') + 1], '2026-10-30T12:00:00+00:00')
+            region = arguments[arguments.index('--region') + 1]
+            cursor = arguments[arguments.index('--next-token') + 1] if '--next-token' in arguments else ''
+            calls.append((region, cursor))
+            if region == 'us-west-2':
+                reply = {'Events': [event]} if cursor else {'Events': [other, event], 'NextToken': 'page-two'}
+            elif fail:
+                return subprocess.CompletedProcess(arguments, 1, '',
+                                                   'LookupEvents denied for 123456789012 with fixture-admin-secret')
+            else:
+                reply = {'Events': [event, {**other, 'Username': None}]}
+            return subprocess.CompletedProcess(arguments, 0, json.dumps(reply), '')
+
+        expected = (
+            'region\tusername\tevent source\tevent name\tcount\n'
+            + 'us-east-1\t\ts3.amazonaws.com\tGetObject\t1\n'
+            + 'us-east-1\talice\tec2.amazonaws.com\tDescribeInstances\t1\n'
+            + 'us-west-2\talice\tec2.amazonaws.com\tDescribeInstances\t2\n'
+            + 'us-west-2\tbob\ts3.amazonaws.com\tGetObject\t1\n')
+        credentials = json.dumps({
+            'aws_access_key_id': 'fixture-admin-key', 'aws_secret_access_key': 'fixture-admin-secret',
+            'tailscale_client_id': 'fixture-client', 'tailscale_client_secret': 'fixture-oauth-secret',
+        }).encode()
+        self.summary.parent.mkdir(parents=True, mode=0o755)
+        _ = self.summary.write_text('previous complete summary\n')
+        self.summary.chmod(0o644)
+        for fail in (False, True):
+            with self.subTest(fail=fail):
+                subject = deploy.Deployment(self.settings, self.summary.parent.parent, self.root, execute=execute,
+                                            clock=lambda: datetime(2026, 10, 30, 12, tzinfo=UTC).timestamp())
+                calls.clear()
+                with (mock.patch.object(deploy, 'Deployment', return_value=subject),
+                      mock.patch.object(sys, 'argv', ['deploy.py', 'cloudtrail-export', '--settings', str(self.settings)]),
+                      mock.patch.object(admin_secrets, 'read_hidden', return_value='fixture passphrase') as read_hidden,
+                      mock.patch.object(admin_secrets, 'crypt', return_value=credentials),
+                      redirect_stdout(StringIO()) as output, redirect_stderr(StringIO()) as errors):
+                    self.assertEqual(deploy.main(), int(fail))
+                read_hidden.assert_called_once_with('Admin passphrase: ')
+                self.assertEqual(calls, [('us-west-2', ''), ('us-west-2', 'page-two'), ('us-east-1', '')])
+                progress = ['us-west-2 pages=2 events=3']
+                if not fail:
+                    progress += ['us-east-1 pages=1 events=2', f'{self.summary}: 3 distinct (username, source, name) rows']
+                self.assertEqual(output.getvalue().splitlines(), progress)
+                self.assertEqual(errors.getvalue(),
+                    'aws_deploy: us-east-1: LookupEvents denied for [redacted] with [redacted]\n' if fail else '')
+                self.assertEqual(self.summary.read_text(), expected)
+                self.assertEqual(self.summary.stat().st_mode & 0o777, 0o600)
+                self.assertEqual(self.summary.parent.stat().st_mode & 0o777, 0o700)
+
+    def test_cloudtrail_dry_run_checks_file_and_terminal_without_unlocking(self) -> None:
+        subject = deploy.Deployment(self.settings, self.summary.parent.parent, self.root,
+                                    clock=lambda: datetime(2026, 10, 30, 12, tzinfo=UTC).timestamp())
+        for mode, terminal_available, reason in (
+            (0o600, True, ''),
+            (0o644, True, 'require an encrypted file, mode 0600'),
+            (0o600, False, 'no /dev/tty is available'),
+        ):
+            with self.subTest(mode=mode, terminal_available=terminal_available):
+                self.secret.chmod(mode)
+
+                def terminal() -> int:
+                    if not terminal_available:
+                        raise admin_secrets.SecretsRefused('run deploy.py in a terminal; no /dev/tty is available')
+                    return os.open(os.devnull, os.O_RDWR)
+
+                with (mock.patch.object(deploy, 'Deployment', return_value=subject),
+                      mock.patch.object(sys, 'argv',
+                                        ['deploy.py', 'cloudtrail-export', '--dry-run', '--settings', str(self.settings)]),
+                      mock.patch.object(admin_secrets, 'terminal', side_effect=terminal) as open_terminal,
+                      mock.patch.object(admin_secrets, 'read_hidden', side_effect=AssertionError('Unexpected prompt')) as prompt,
+                      mock.patch.object(admin_secrets, 'crypt', side_effect=AssertionError('Unexpected decryption')) as crypt,
+                      mock.patch.object(subject, 'execute', side_effect=AssertionError('Unexpected AWS call')) as execute,
+                      redirect_stdout(StringIO()) as output, redirect_stderr(StringIO()) as errors):
+                    self.assertEqual(deploy.main(), int(bool(reason)))
+                prompt.assert_not_called()
+                crypt.assert_not_called()
+                execute.assert_not_called()
+                self.assertEqual(open_terminal.call_count, int(mode == 0o600))
+                self.assertFalse(self.summary.parent.exists())
+                if reason:
+                    self.assertIn(reason, errors.getvalue())
+                    self.assertEqual(output.getvalue(), '')
+                    continue
+                self.assertEqual(errors.getvalue(), '')
+                regions, window, path, *commands = output.getvalue().splitlines()
+                self.assertEqual(regions, 'Regions: us-west-2, us-east-1')
+                self.assertEqual(window, 'UTC window: 2026-08-01T12:00:00+00:00 to 2026-10-30T12:00:00+00:00')
+                self.assertEqual(path, f'Summary path: {self.summary}')
+                self.assertEqual(len(commands), 2)
+                for command, region in zip(commands, ('us-west-2', 'us-east-1'), strict=True):
+                    arguments = shlex.split(command)
+                    self.assertEqual(arguments[:5], ['aws', '--region', region, 'cloudtrail', 'lookup-events'])
+                    self.assertNotIn('--profile', arguments)
+                    self.assertNotIn('--next-token', arguments)
+
+
 class DeploymentTests(CostFixture):
     now: int = 0
     bundle: Path = Path()
@@ -2606,7 +2741,7 @@ sys.exit(7)
                      ) -> tuple[deploy.Deployment, list[list[str]]]:
         subject = self.update_fixture()
         self.set_clock(self.now + 1)
-        self.configure_gate('instance_types=m7a.8xlarge m7a.4xlarge\n'
+        self.configure_gate('instance_types.default=m7a.8xlarge m7a.4xlarge\n'
             + 'hana_gpu_instance_types=g4dn.2xlarge g6.2xlarge\n'
             + 'spot_candidate_regions=us-east-2\n'
             + 'gpu_setup_dry_run_retry_timeout_s=1\ngpu_setup_dry_run_retry_interval_s=1')
@@ -3147,7 +3282,7 @@ sys.exit(7)
         text_setting(self.root / 'cloud_gate.conf', 'spot_candidate_regions', 'us-west-2 us-east-1 us-east-2 us-west-2')
         gpu_types = ('g6.xlarge', 'g4dn.xlarge', 'g4ad.xlarge', 'g5.xlarge')
         # The fixture names its own types, so a tuned live value never changes this test.
-        text_setting(self.root / 'cloud_gate.conf', 'instance_types', 'm7a.8xlarge')
+        text_setting(self.root / 'cloud_gate.conf', 'instance_types.default', 'm7a.8xlarge')
         text_setting(self.root / 'cloud_gate.conf', 'gpu_instance_types', ' '.join(gpu_types))
         price_regions: list[str] = []
         def execute(arguments: Sequence[str], **_options: object) -> subprocess.CompletedProcess[str]:
@@ -3205,7 +3340,7 @@ sys.exit(7)
                     gates = self.root / 'cloud_gate.conf'
                     text_setting(gates, 'regions', ' '.join(quotas))
                     text_setting(gates, 'spot_candidate_regions', ' '.join(quotas))
-                    text_setting(gates, 'instance_types', instance_types)
+                    text_setting(gates, 'instance_types.default', instance_types)
                     subject = self.deployment()
                     subject.admin.credentials = subject.admin.get()
                     calls: list[tuple[str, str]] = []
@@ -4233,7 +4368,7 @@ sys.exit(7)
         values: dict[str, object] = {
             'GateVpcs': [f'arn:{partition}:ec2:{region}:{account}:vpc/vpc-{"f" * 17}' for region in regions],
             'GateRegionImages': [f'arn:{partition}:ec2:{region}::image/ami-{"f" * 17}' for region in regions[1:]],
-            'GateInstanceTypes': gates.words('instance_types'), 'GateGpuInstanceTypes': gates.words('gpu_instance_types')}
+            'GateInstanceTypes': gates.words('instance_types.default'), 'GateGpuInstanceTypes': gates.words('gpu_instance_types')}
         names = {'AWS::Partition': partition, 'AWS::AccountId': account, 'AWS::Region': regions[0]}
         def render(value: object) -> object:
             if isinstance(value, str):
@@ -4375,6 +4510,19 @@ sys.exit(7)
                     self.assertEqual(progress[0], f'{command}: {title} (can take several minutes)')
                     self.assertRegex(progress[1], '^' + re.escape(f'{command}: {title}') + r' done in \d+ s$')
 
+    def test_gate_up_allows_each_default_and_testing_type(self) -> None:
+        # List 1051: a --box-type run can launch a type allowed for testing, so the stack allows both lists.
+        subject, commands = self.gate_fixture()
+        text_setting(self.root / 'cloud_gate.conf', 'instance_types.default', 'm7a.8xlarge')
+        text_setting(self.root / 'cloud_gate.conf', 'instance_types.allowed_for_testing', 'c7a.4xlarge m7a.8xlarge')
+        self.assertTrue(subject.gate_up(approve_resources=True))
+        arguments = next(args for args in commands if 'create-change-set' in args)
+        parameters = ledger.rows({'rows': cast(object, json.loads(arguments[arguments.index('--parameters') + 1]))}, 'rows')
+        by_name = {ledger.text(row, 'ParameterKey'): row for row in parameters}
+        self.assertEqual(by_name['GateInstanceTypes']['ParameterValue'], 'm7a.8xlarge,c7a.4xlarge')
+        self.assertEqual(remote.read_record(self.state / 'gate-deployment.json')['instance_types'],
+                         ['m7a.8xlarge', 'c7a.4xlarge'])
+
     def test_gate_deployment_preserves_rust_parameters_and_records_scoped_resources(self) -> None:
         subject, commands = self.gate_fixture()
         before = ledger.CostLedger(self.state).read_snapshot().inventories[-1].resources
@@ -4493,7 +4641,7 @@ sys.exit(7)
     def failed_gpu_probe_output(self, operation: str, code: str, *,
                                 fault: str = '', advice: str = 'Check the gate scaler permissions and repeat approved setup.') -> str:
         subject, _commands = self.gate_fixture(probe_faults={fault or operation: code})
-        argv = ['deploy.py', 'up', '--workload', 'merge-gates', '--approve-resources']
+        argv = ['deploy.py', 'up', '--workload', 'gates', '--approve-resources']
         with (mock.patch.object(deploy, 'Deployment', return_value=subject), mock.patch.object(sys, 'argv', argv),
               redirect_stdout(StringIO()) as output):
             self.assertEqual(deploy.main(), 1)
@@ -4623,7 +4771,7 @@ sys.exit(7)
 
     def test_gate_setup_rejects_a_scaler_profile_for_another_principal(self) -> None:
         subject, commands = self.gate_fixture(has_gpu_target=False, scaler_arn='fixture-other-principal')
-        argv = ['deploy.py', 'up', '--workload', 'merge-gates', '--approve-resources']
+        argv = ['deploy.py', 'up', '--workload', 'gates', '--approve-resources']
         with (mock.patch.object(deploy, 'Deployment', return_value=subject), mock.patch.object(sys, 'argv', argv),
               redirect_stdout(StringIO()) as output):
             self.assertEqual(deploy.main(), 1)

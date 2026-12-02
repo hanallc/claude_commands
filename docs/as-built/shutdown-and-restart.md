@@ -274,6 +274,7 @@ A layout scan retains a pane without a notice when a new Claude process in its f
 If the arguments stay unreadable after that period, the next scan reports unknown evidence once per scan run.
 
 The notes timer delegates account moves to this detached batch before any stop.
+The refusal part and the quota part both do this, so a part time limit never ends a move.
 A move stops each session at once, even during a build step, a queued run, a verify call, or a Bash tool shell.
 The stop ends each command in the session's Bash tool shells.
 A `copies.py run` or `verify.sh` call that a staff session types detaches first (List 1079).
@@ -424,10 +425,16 @@ A failed detached start sends the push with its original key.
 A confirmed start clears the pending push.
 Each completed member records its outcome without waiting for other resumes.
 An early exit or failed resume uses the existing showrunner failure report.
+Each detached `stay` command holds a session lock from the start of its check until it closes the log.
+A second `stay` command for the same session writes one line and exits with status zero without checking the session.
 
 Retirement, checkout moves, running-session attach, and nix-shell healing use this API.
 Retirement reads process facts on the worktree host.
 Active retirement saves the pane address and terminal ID in a cleanup journal before it removes the staff rows.
+Before active unit retirement removes the staff rows, it moves the unit's List items in every state to its showrunner.
+The move keeps each item in its List and adds one `agents retire` log entry.
+Retirement also moves the unit's change-review rows to its showrunner before staff removal.
+It changes the Producer cell in both review tables and makes both moves on natedev.
 A retry uses the journal to finish checkout and pane cleanup.
 Cleanup excludes the proved idle shell from the process check.
 It closes the idle pane as the last step on the pane's machine.
@@ -481,8 +488,8 @@ Cleanup clears the receipt after it removes the restart entries and update timer
 Retry with the showrunner's staff ID to continue cleanup on its session host.
 The command keeps the production document, merge branch, and conversation files.
 
-Unit rename closes the unit's own pane after its ownership checks.
-A pane already gone counts as closed.
+Unit rename retains the director pane and the worker panes.
+Copies with a saved snapshot retain their build queue place and finish in their copy.
 Checkout moves stop before moving files and resume afterward.
 The checkout coordinator excludes only its own pid from cwd holders.
 Other holders still refuse.
@@ -492,6 +499,12 @@ Watchdog recovery uses the retained pane launch and staff row.
 An ended pane launch keeps an intentionally stopped session down.
 A unit with no pane launch record stays down.
 The watchdog does not read shutdown session records.
+A reported exit after a move or a manual resume starts recovery at once when the unit has no hold.
+An early exit after a watchdog resume records a hold for that session.
+The watchdog reports the hold once and stops new recovery attempts while the target account and installed Git revision match.
+An unreadable Git revision does not release the hold.
+A change to the target account or Git revision releases the hold.
+A confirmed live session clears the hold.
 Unit recovery writes its completion receipt and discards the parked facts before it restores workers.
 It returns the worker restore exit code.
 A completed recovery rerun restores the workers again.
@@ -1077,6 +1090,7 @@ The record holds only rows that a restart starts:
 - `stop --all` and scoped `held-sessions` save no worker that `worker.restore` would not start.
 - `worker.not_restored` names that worker: a Codex worker in no-worker mode, or a worker with no active dispatch and no detached run.
 - `restart` removes a saved id with no staff row or a saved worker that `worker.not_restored` names.
+- A director row marked `code_mode` converts on its first `agents restart` or `agents resume` if its saved conversation uses ordinary tools. The launcher binds a new Code Mode session to the same row. The opening prompt names the old session, its transcript, and the run folder. A conversation already in Code Mode resumes normally. An unavailable transcript prevents the takeover. The `accounts.py exec` command and terminal relaunch use plain resume.
 - The report names the removed entry and gives the reason.
 - `restart --dry-run` prints the same line with `would leave the restart record` and changes nothing.
 - Staff removal, `worker_panes.close`, and the Codex worker stop in `worker_capacity.py` remove IDs with `shutdown_record.forget`.
@@ -1157,6 +1171,8 @@ The record saves the command's process group.
 The supervisor uses default TERM, INT, and HUP dispositions.
 It installs no signal handler.
 `detached_runs.py stop` checks the supervisor and the command identity before it signals the command group.
+`stop` takes the record path or a bare run id. It finds a bare id in the `detached_runs` folder of each open run in the staff file.
+When no record matches, it names each folder it searched.
 The supervisor stays alive to record the exit status and deliver the result.
 A worker that stops its own run keeps its pass active.
 A stop from another caller can end the pass and notify the director.
@@ -1173,6 +1189,15 @@ After the command ends, the supervisor starts a new Python process to deliver th
 The supervisor waits for delivery before it marks the run finished.
 The result goes to the worker's fixed staff row and its current conversation.
 A stopped worker's result goes to its parent. A stopped parent's result waits in its queue.
+The relay uses the sender's saved staff ID to read its current account, even after a restart.
+If the role has no account selection, the relay uses the caller account path.
+An account refusal uses the result retry and alert path.
+A failed alert send waits for `result_push_retry_seconds` before it tries to claim the transport again.
+If another caller records a failure during that pause, the next attempt requires a new pause.
+The alert can retry up to `result_push_retries` times after its first send.
+The run record saves failed alert sends across restarts.
+When the alert reaches this limit, the run retains the failed result and reports the exhausted alert in its log.
+A result in the message queue counts as accepted.
 
 `verify.sh final` detaches by itself only for a registered Codex worker.
 A bare call from a Claude director stays attached.

@@ -42,10 +42,8 @@ from scripts.build_queue import admission_records as records
 from scripts.build_queue import named_machines
 from scripts.build_queue import admission_service as service
 from scripts.build_queue import placement, queue_snapshot
-from scripts.mac_test import claim_state, mac_test
-from scripts.build_hold import build_hold
+from scripts.mac_test import claim_state
 from scripts.build_hold.owning_session import NoOwningSession, OwningSession
-from scripts.build_targets import build_targets
 from scripts.build_queue.queue_fixture import blocking_slot, fixture_reservation, write_process, write_scope
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS, LauncherHangGuard
 from scripts.lib.socket_test_support import short_socket_directory
@@ -1202,6 +1200,8 @@ def private_provider_evidence(fixture: AdmissionFixture, key: placement.HostEvid
                               paths: claim_state.StatePaths,
                               eligibility: placement.HostEligibility = PRIVATE_HOST_ALLOWED) -> PrivateHostEvidence:
     """Read only the fixture's provider records and checked local process identities."""
+    from scripts.mac_test import mac_test
+
     adopted: list[placement.AdoptedProviderClaim] = []
     cleanup: list[placement.RetainedCleanupClaim] = []
     with claim_state.locked(paths.lock):
@@ -1211,6 +1211,9 @@ def private_provider_evidence(fixture: AdmissionFixture, key: placement.HostEvid
     diagnostic: placement.BusyProviderDiagnostic | placement.NoProviderDiagnostic = placement.NO_PROVIDER_DIAGNOSTIC
     scope = None
     if key.destination.provider == "local":
+        from scripts.build_hold import build_hold
+        from scripts.build_targets import build_targets
+
         directory = fixture.root / "build-hold"
         owner = key.local_hold_owner
         lineage = (build_targets.read_caller_lineage(fixture.proc.path, owner.pid, owner.start_time)

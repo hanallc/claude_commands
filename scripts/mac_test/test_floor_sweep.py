@@ -19,11 +19,12 @@ import unittest
 from typing import TextIO, cast, override
 from unittest import mock
 
+from scripts.agents import worker_lifecycle
 from scripts.mac_test import eligibility, offload
-from scripts.lib import conf, free_space
+from scripts.lib import conf, free_space, test_hang_guard
 from scripts.lint import sweep
-from scripts.mac_test.offload_test_commands import COMMAND_STUB, write_shell
-from scripts.mac_test.offload_test_support import OffloadCommandFixture
+from scripts.mac_test.offload_test_commands import write_shell
+from scripts.mac_test.offload_test_support import OFFLOAD_COMMAND_STUB, OffloadCommandFixture
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.lib.python_startup.sitecustomize import startup_environment, startup_pythonpath
 
@@ -99,109 +100,9 @@ class FloorSweepTests(unittest.TestCase):
         self.assertEqual(snapshot, offload.MacHostProbeSnapshot(offload.ProbeSnapshot(164, "fixture-mac"), {
             "old": offload.MacMirrorProcess(41, "fixture-start-41"),
             "new": offload.MacMirrorProcess(42, "fixture-start-42"),
-        }, {}))
+        }))
         self.assertEqual(scans.read_text().splitlines(), ["scan"])
         command.assert_called_once()
-
-    def test_queued_probe_waits_for_the_floor_before_preparing_a_mirror(self) -> None:
-        home = self.root / "home"
-        shim = home / ".claude/scripts/lib/py"
-        shim.parent.mkdir(parents=True)
-        write_shell(shim, FIXTURE_PY)
-        mirror = home / "mirrors/hana"
-        _ = write_config_fixture(self.settings, "mirror_root=~/mirrors\n")
-        _ = write_config_fixture(conf.path("build_admission"), "waiting_pass_seconds=12\n")
-        commands = ("osascript() { printf '176093659136\\n'; }\n"
-                    + "hostname() { printf 'fixture-mac\\n'; }\n")
-
-        def capture(arguments: list[str], _deadline: offload.CommandDeadline) -> offload.CommandOutput:
-            with subprocess.Popen(["/bin/sh", "-c", "read start\n" + commands + arguments[-1]],
-                                  env={**os.environ, "HOME": str(home)}, stdin=subprocess.PIPE,
-                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as process:
-                assert process.stdin is not None and process.stderr is not None
-                stderr = cast(TextIO, process.stderr)
-                try:
-                    with sweep.mac_floor_mirror_leases({mirror}) as acquired:
-                        self.assertTrue(acquired)
-                        _ = process.stdin.write("\n")
-                        process.stdin.flush()
-                        self.assertTrue(select.select([stderr], [], [], 5)[0])
-                        waiting = stderr.readline()
-                        self.assertIn("waiting for the Mac floor sweep", waiting)
-                        self.assertFalse(mirror.exists())
-                    output, errors = process.communicate(timeout=10)
-                    return offload.CommandOutput(process.returncode, output, waiting + errors)
-                finally:
-                    if process.poll() is None:
-                        process.kill()
-
-        settings = eligibility.probe_settings(conf.read(self.settings))
-        with mock.patch.object(self.controller, "capture", side_effect=capture), redirect_stderr(io.StringIO()):
-            snapshot = offload.probe_mac_host(self.controller, settings, "mac", (),
-                                              setup_mirrors=(self.repository.legacy_mirror_name,))
-        self.assertEqual(snapshot, offload.MacHostProbeSnapshot(offload.ProbeSnapshot(164, "fixture-mac"), {},
-                             {self.repository.legacy_mirror_name: offload.MacMirrorSetup.READY}))
-        self.assertTrue(mirror.is_dir())
-
-    def test_queued_probe_uses_one_deadline_for_all_mirrors_and_reads_disk(self) -> None:
-        home = self.root / "home"
-        shim = home / ".claude/scripts/lib/py"
-        shim.parent.mkdir(parents=True)
-        write_shell(shim, FIXTURE_PY)
-        _ = write_config_fixture(self.settings, "mirror_root=~/mirrors\nfloor_sweep_timeout_s=2\nprobe_timeout_s=20\n")
-        mirrors = (eligibility.LegacyMirrorName("first"), eligibility.LegacyMirrorName("second"))
-        ready = eligibility.LegacyMirrorName("ready")
-        commands = ("osascript() { printf '176093659136\\n'; }\n"
-                    + "hostname() { printf 'fixture-mac\\n'; }\n")
-
-        def capture(arguments: list[str], deadline: offload.CommandDeadline) -> offload.CommandOutput:
-            assert isinstance(deadline, offload.CommandTimeLimit)
-            self.assertEqual(deadline.seconds, 20.0)
-            result = subprocess.run(["/bin/sh", "-c", commands + arguments[-1]],
-                                    env={**os.environ, "HOME": str(home)}, capture_output=True,
-                                    text=True, timeout=deadline.seconds, check=False)
-            return offload.CommandOutput(result.returncode, result.stdout, result.stderr)
-
-        output = io.StringIO()
-        settings = eligibility.probe_settings(conf.read(self.settings))
-        with (sweep.mac_floor_mirror_leases({home / "mirrors" / name for name in mirrors}) as acquired,
-              mock.patch.object(self.controller, "capture", side_effect=capture), redirect_stderr(output)):
-            self.assertTrue(acquired)
-            snapshot = offload.probe_mac_host(self.controller, settings, "mac", (), setup_mirrors=(*mirrors, ready))
-        setups = dict.fromkeys(mirrors, offload.MacMirrorSetup.FAILED)
-        setups[ready] = offload.MacMirrorSetup.READY
-        self.assertEqual(snapshot, offload.MacHostProbeSnapshot(offload.ProbeSnapshot(164, "fixture-mac"), {},
-                         setups))
-        diagnostics = output.getvalue()
-        self.assertEqual(diagnostics.count("waiting for the Mac floor sweep to finish one removal group"), 1, diagnostics)
-        self.assertIn("timed out waiting for the Mac floor sweep", diagnostics)
-
-    def test_queued_probe_caps_a_long_floor_wait_within_the_evidence_lifetime(self) -> None:
-        home = self.root / "home"
-        shim = home / ".claude/scripts/lib/py"
-        shim.parent.mkdir(parents=True)
-        write_shell(shim, FIXTURE_PY)
-        _ = write_config_fixture(self.settings, "mirror_root=~/mirrors\nfloor_sweep_timeout_s=180\nprobe_timeout_s=12\n")
-        mirror = self.repository.legacy_mirror_name
-        commands = "osascript() { printf '176093659136\\n'; }\n" + "hostname() { printf 'fixture-mac\\n'; }\n"
-
-        def capture(arguments: list[str], deadline: offload.CommandDeadline) -> offload.CommandOutput:
-            # The floor wait stays inside the probe time limit that admission keeps a reading for.
-            self.assertEqual(deadline, offload.CommandTimeLimit(12))
-            result = subprocess.run(["/bin/sh", "-c", commands + arguments[-1]],
-                                    env={**os.environ, "HOME": str(home)}, capture_output=True,
-                                    text=True, timeout=14, check=False)
-            return offload.CommandOutput(result.returncode, result.stdout, result.stderr)
-
-        settings = eligibility.probe_settings(conf.read(self.settings))
-        diagnostics = io.StringIO()
-        with (sweep.mac_floor_mirror_leases({home / "mirrors" / mirror}) as acquired,
-              mock.patch.object(self.controller, "capture", side_effect=capture), redirect_stderr(diagnostics)):
-            self.assertTrue(acquired)
-            snapshot = offload.probe_mac_host(self.controller, settings, "mac", (), setup_mirrors=(mirror,))
-        self.assertEqual(snapshot, offload.MacHostProbeSnapshot(
-            offload.ProbeSnapshot(164, "fixture-mac"), {}, {mirror: offload.MacMirrorSetup.FAILED}))
-        self.assertIn("timed out waiting for the Mac floor sweep", diagnostics.getvalue())
 
     def test_two_callers_share_one_sweep_and_both_read_after_it(self) -> None:
         entered = threading.Event()
@@ -312,7 +213,7 @@ class FloorSweepTests(unittest.TestCase):
         script = "osascript() { printf '128849018880\\n'; }\n"
         script += "hostname() { printf 'fake-mac\\n'; }\n"
         script += offload.probe_script(self.repository)
-        mirror = home / offload.remote_mirror(self.repository)
+        mirror = home / offload.mac_mirror_root().relative / self.repository.name
         answer = subprocess.run(["sh", "-c", script], env={**os.environ, "HOME": str(home)},
                                 capture_output=True, text=True, timeout=10, check=False)
         self.assertEqual(answer.returncode, 0, answer.stderr)
@@ -356,7 +257,7 @@ with copies.local_mirror_lease(Path(sys.argv[1]), "fixture"):
             with self.subTest(root=root):
                 _ = write_config_fixture(self.settings, f"mirror_root={root}\n")
                 with self.assertRaisesRegex(ValueError, "mirror_root"):
-                    _ = offload.remote_mirror(self.repository)
+                    _ = offload.mac_mirror_root()
 
     def test_sweep_rejects_invalid_mirror_roots(self) -> None:
         for root in ("~//tmp", "~/", "/abs", "~/a/../b", "~/a b", "~/a/./b", "~/a/", "~/a//b", "~/a$b"):
@@ -461,7 +362,7 @@ select_leftovers
         root = "~/fixture-mirrors"
         _ = write_config_fixture(self.settings,
             f"mirror_root={root}\nsweep_floor_roots=/tmp ~/rust {root}\n")
-        self.assertEqual(offload.remote_mirror(self.repository), "fixture-mirrors/hana")
+        self.assertEqual(offload.mac_mirror_root().relative, "fixture-mirrors")
         self.assertIn("[f]ixture-mirrors/", offload.mirror_selector_script(offload.ALL_MIRRORS))
         _, roots = sweep.mac_floor_settings(conf.read(self.settings))
         self.assertIn(root, roots)
@@ -469,7 +370,7 @@ select_leftovers
 
 def install_floor_sweep_stub(fixture: OffloadCommandFixture) -> None:
     """Match the deadline argument in the fixture's SSH command."""
-    write_shell(fixture.bin_directory / "command-stub", COMMAND_STUB.replace(
+    write_shell(fixture.bin_directory / "command-stub", OFFLOAD_COMMAND_STUB.replace(
         "'sweep.py --floor-only --host mac'",
         "'sweep.py --mac-floor-deadline '*' --floor-only --host mac'",
     ))
@@ -519,13 +420,22 @@ class FloorSweepCommandTests(OffloadCommandFixture):
         self.assertEqual(self.events_for("rsync"), [])
         self.assertFalse(self.claim_file.exists())
 
+    def assert_lock_available(self, path: Path) -> None:
+        with path.open("a+") as lock:
+            try:
+                worker_lifecycle.acquire_flock(lock, deadline=time.monotonic() + 3)
+            except worker_lifecycle.OperationDeadlineExpired:
+                self.fail(f"Timed out acquiring {path}.")
+
     def test_cancel_during_sweep_releases_the_sweep_and_claim_locks(self) -> None:
+        self.config["floor_sweep_timeout_s"] = str(test_hang_guard.TEST_HANG_GUARD_SECS + 10)
+        self.sync_config()
         os.mkfifo(self.stub_directory / "continue-sweep")
+        state_lock = self.state_directory / "state.lock"
         process = self.start_command()
         try:
             self.wait_for_path(self.stub_directory / "sweeps")
-            with (self.state_directory / "state.lock").open("a+") as lock:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assert_lock_available(state_lock)
             process.send_signal(signal.SIGTERM)
             output, _ = process.communicate(timeout=20)
         finally:
@@ -533,12 +443,12 @@ class FloorSweepCommandTests(OffloadCommandFixture):
                 process.kill()
                 _ = process.communicate(timeout=20)
         self.assertEqual(process.returncode, 128 + signal.SIGTERM, output)
+        self.assertNotIn("mac_test: floor sweep", output)
         self.assertFalse(self.claim_file.exists())
         locks = list(self.state_directory.glob("floor-sweep-*.lock"))
         self.assertEqual(len(locks), 1)
-        for path in [*locks, self.state_directory / "state.lock"]:
-            with path.open("a+") as lock:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        for path in [*locks, state_lock]:
+            self.assert_lock_available(path)
         self.assertFalse((self.stub_directory / "sweep-finished").exists())
 
 

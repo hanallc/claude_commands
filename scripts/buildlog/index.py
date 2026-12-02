@@ -25,16 +25,15 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path, PurePath
-from typing import BinaryIO, TypeGuard, TypedDict, cast
+from typing import TYPE_CHECKING, BinaryIO, TypeGuard, TypedDict, cast
 from urllib.parse import quote
 
 from scripts.buildlog import store, parse
 
 from scripts.lib import conf
-from scripts.test_times.gate_record import (
-    READ_SET_DIGEST, TYPE_CHECK_JOB, ReadSetField, RecordedConfigReads, RecordedContentReads, RecordedFolderScans,
-    folder_scan_strings, kept_read_set_text, module_read_record,
-)
+
+if TYPE_CHECKING:
+    from scripts.test_times.gate_record import ReadSetField
 
 SCHEMA_VERSION = 45
 
@@ -855,6 +854,8 @@ def module_read_set_id(connection: sqlite3.Connection, module: Mapping[str, obje
     A digest the index already keeps needs no file read. A missing or damaged set file is no record,
     so the module runs on each change.
     """
+    from scripts.test_times.gate_record import READ_SET_DIGEST, kept_read_set_text
+
     if field in module:
         return read_set_id(connection, listed)
     digest = module.get(field + "_set")
@@ -1069,6 +1070,9 @@ def nextest_gpu_class(connection: sqlite3.Connection, step_id: str,
 
 def add_gate_run(connection: sqlite3.Connection, record: dict[str, object], src: str) -> None:
     """Replace a gate run and all its suite, module, and test rows."""
+    from scripts.test_times.gate_record import (TYPE_CHECK_JOB, RecordedConfigReads, RecordedContentReads,
+        RecordedFolderScans, folder_scan_strings, module_read_record)
+
     run_id = record.get("id")
     for table in GATE_TABLES[1:]:
         _ = connection.execute(f"DELETE FROM {table} WHERE run_id = ?", (run_id,))

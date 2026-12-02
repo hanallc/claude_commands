@@ -9616,32 +9616,39 @@ class PublicPhaseHelperTests(unittest.TestCase):
 
     def test_plan_phases_classifies_and_cleans_every_heading_form(self) -> None:
         plan = self.root / "plan.md"
-        _ = plan.write_text(
-            "\n".join(
-                (
-                    "### Phase 1 — Archived delivery (`abc1234`)",
-                    "",
-                    "### Phase 2 — Finished delivery  · status: done",
-                    "",
-                    "#### Phase 2 — Duplicate is ignored  · status: done",
-                    "",
-                    "### Phase 2 Review",
-                    "",
-                    "### Phase 3 — Live delivery  · status: todo",
-                    "",
+        for identifier in ("1", "4b", "44al", "14.5", "D0a", "N4", "N4b", "N15", "S1", "M3"):
+            with self.subTest(identifier=identifier):
+                _ = plan.write_text(
+                    "\n".join(
+                        (
+                            f"### Phase {identifier} — Archived delivery (`abc1234`)",
+                            "",
+                            "### Phase 2 — Finished delivery  · status: done",
+                            "",
+                            "#### Phase 2 — Duplicate is ignored  · status: done",
+                            "",
+                            "### Phase 2 Review",
+                            "",
+                            "### Phase 3 — Live delivery  · status: todo",
+                            f"**Depends on:** {identifier}, 2, N, Review",
+                            "",
+                            "### Phase N — Template",
+                            "",
+                            "### Phase Review — Notes",
+                            "",
+                        )
+                    ),
+                    encoding="utf-8",
                 )
-            ),
-            encoding="utf-8",
-        )
 
-        self.assertEqual(
-            plan_history.plan_phases(plan),
-            [
-                {"id": "1", "title": "Archived delivery", "done": True},
-                {"id": "2", "title": "Finished delivery", "done": True},
-                {"id": "3", "title": "Live delivery", "done": False},
-            ],
-        )
+                self.assertEqual(
+                    plan_history.plan_phases(plan),
+                    [
+                        {"id": identifier, "title": "Archived delivery", "done": True},
+                        {"id": "2", "title": "Finished delivery", "done": True},
+                        {"id": "3", "title": "Live delivery", "done": False, "depends_on": (identifier, "2")},
+                    ],
+                )
 
     def test_plan_phases_preserves_descriptive_parentheticals(self) -> None:
         plan = self.root / "plan.md"
@@ -9735,6 +9742,33 @@ class PublicPhaseHelperTests(unittest.TestCase):
             {"UNIT_HISTORY_DIR": str(self.root / "history")},
         ):
             self.assertEqual(plan_history.plan_runs(plan), [older, newer])
+
+    def test_plan_runs_reads_past_a_run_of_a_retired_unit(self) -> None:
+        working_dir = self.root / "worktree"
+        plan = working_dir / "docs" / "plan.md"
+        plan.parent.mkdir(parents=True)
+        _ = plan.write_text("# Plan\n", encoding="utf-8")
+        runs_dir = self.root / "history" / "runs"
+        runs_dir.mkdir(parents=True)
+        retired = runs_dir / "retired.jsonl"
+        _ = retired.write_text(json.dumps({"event_type": "run_started", "working_dir": str(self.root / "other"),
+                                           "plan_doc": "docs/other.md", "run_started_at": 50,
+                                           unit_runs.OWNER_FIELD: "da82452f-3640-4dec-b6c5-0c783d77e79f"}) + "\n",
+                               encoding="utf-8")
+        mine = runs_dir / "mine.jsonl"
+        _ = mine.write_text(json.dumps({"event_type": "run_started", "working_dir": str(working_dir),
+                                        "plan_doc": "docs/plan.md", "run_started_at": 100}) + "\n", encoding="utf-8")
+        with patch.dict(os.environ, {"UNIT_HISTORY_DIR": str(self.root / "history")}):
+            self.assertEqual(plan_history.plan_runs(plan, record=staff.StaffSnapshot(())), [mine])
+
+    def test_checkpoint_readers_read_past_a_run_of_a_retired_unit(self) -> None:
+        retired: dict[str, object] = {unit_runs.OWNER_FIELD: "da82452f-3640-4dec-b6c5-0c783d77e79f",
+                                      "run_id": "run", "phase_id": "1"}
+        checkpoint = {**retired, "event_type": "checkpoint", "checkpoint_commit": "a" * 40}
+        with (patch.object(progress_history, "load_events", return_value=([checkpoint], 0)),
+              patch.object(staff, "initial_snapshot", return_value=staff.StaffSnapshot(()))):
+            self.assertEqual(progress_history.events_for_worktrees((self.root,), frozenset({"checkpoint"})), [])
+        self.assertEqual(pass_recorder.staff_directory(dict(retired), staff.StaffSnapshot(())), retired)
 
     def test_plan_runs_matches_a_plan_saved_under_the_former_worktree(self) -> None:
         from scripts.worktree import worktree_records

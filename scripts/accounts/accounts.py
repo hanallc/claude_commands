@@ -24,17 +24,19 @@ import socket
 import stat
 import subprocess
 import sys
+import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from collections import Counter, OrderedDict
 from contextvars import Context, ContextVar
 from collections.abc import Callable, Collection, Generator, Iterable, Mapping, Sequence
 from contextlib import ExitStack, closing, contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import asdict, dataclass, field, replace
-from datetime import datetime, timedelta, timezone, tzinfo
+from datetime import date, datetime, timedelta, timezone, tzinfo
 from enum import Enum, auto
 from functools import cached_property, partial
 from pathlib import Path
-from threading import Lock
+from threading import Lock, Thread
+from time import time_ns
 from typing import override, TYPE_CHECKING, BinaryIO, Literal, NamedTuple, NotRequired, Protocol, TypedDict, TextIO, cast, overload
 from importlib import import_module
 from uuid import UUID
@@ -50,6 +52,7 @@ from scripts.herdr import herdr_types  # noqa: E402
 from scripts.whoami.account import ResolvedHistoryLabel as ResolvedHistoryLabel, HistoricalAccountUnresolved as HistoricalAccountUnresolved  # noqa: E402
 from scripts.lib import atomic_file, conf, file_lock, models_registry, registry_rows, session_folder, transcripts  # noqa: E402
 from scripts.lib.agent_program import resolve_program as resolve_program
+from scripts.lib.process_failure import failure_detail
 from scripts.lib.probe_session import PROBE_ENV  # noqa: E402
 from scripts.lib.user_zone import user_zone
 from scripts.whoami import agent_accounts  # noqa: E402
@@ -65,6 +68,7 @@ from scripts.accounts.refusals import (  # noqa: E402
 
 from scripts.accounts import next_moves
 from scripts.agents import remote, stop_results
+from scripts.message import send_result
 from scripts.message.session_records import latest_transcript
 from scripts.accounts.role_map import (  # noqa: E402
     RoleMap as RoleMap, RoleMapChange as RoleMapChange,
@@ -446,6 +450,13 @@ class GroupMoveBusy(AccountsError):
         super().__init__(moves.GROUP_MOVE_BUSY_REASON)
 
 
+class GroupHeldByQuotaCheck(AccountsError):
+    """The role map host refuses a forwarded move by hand while its quota check holds the group."""
+
+    def __init__(self) -> None:
+        super().__init__(moves.QUOTA_CHECK_HOLDS_REASON)
+
+
 class GroupMoveTargetRefused(AccountsError):
     """The move target failed a check before the selection changed."""
 
@@ -654,6 +665,10 @@ class SelectableCodexAccount:
 def accounts_home() -> Path:
     """The account root selected from HOME for this call."""
     return Path.home()
+
+
+def _accounts_state_dir() -> Path:
+    return accounts_home() / ".local/state/accounts"
 
 
 def is_mac_stop_authority() -> bool:
@@ -1675,9 +1690,28 @@ class LoginRenewalFailed:
 
 
 @dataclass(frozen=True)
+class LoginProbeRefused:
+    """The launch check refused the probe: credit use is off and no weekly usage is left. The login did not end."""
+    detail: str
+
+
+LoginRenewalResult = LoginRenewed | LoginRenewalFailed | LoginProbeRefused
+_RENEWAL_OUTCOMES: dict[str, type[LoginRenewalFailed] | type[LoginProbeRefused]] = {
+    "failed": LoginRenewalFailed, "refused": LoginProbeRefused}
+
+
+@dataclass(frozen=True)
 class LoginRenewalAttempt:
     at: datetime
-    result: LoginRenewed | LoginRenewalFailed
+    result: LoginRenewalResult
+
+
+def login_renewal_record(attempt: LoginRenewalAttempt) -> dict[str, str]:
+    """Encode one probe result for login_renewals.json."""
+    if isinstance(attempt.result, LoginRenewed):
+        return {"at": attempt.at.isoformat(), "outcome": "renewed", "detail": ""}
+    outcome = "failed" if isinstance(attempt.result, LoginRenewalFailed) else "refused"
+    return {"at": attempt.at.isoformat(), "outcome": outcome, "detail": attempt.result.detail}
 
 
 def login_renewals_file() -> Path:
@@ -1696,19 +1730,21 @@ def login_renewal_attempts() -> dict[str, LoginRenewalAttempt]:
                 return {}
             item = cast(dict[str, object], value)
             at, outcome, detail = item.get("at"), item.get("outcome"), item.get("detail")
-            if not isinstance(at, str) or outcome not in ("renewed", "failed") or not isinstance(detail, str):
+            if not isinstance(at, str) or not isinstance(outcome, str) or not isinstance(detail, str):
+                return {}
+            if outcome != "renewed" and outcome not in _RENEWAL_OUTCOMES:
                 return {}
             stamp = datetime.fromisoformat(at)
             if stamp.tzinfo is None:
                 return {}
             attempts[label] = LoginRenewalAttempt(stamp,
-                LoginRenewed() if outcome == "renewed" else LoginRenewalFailed(detail))
+                LoginRenewed() if outcome == "renewed" else _RENEWAL_OUTCOMES[outcome](detail))
         return attempts
     except (OSError, ValueError):
         return {}
 
 
-def renew_login(label: str, *, account_config: conf.ConfigRead | ReadCurrentAccountSettings = CURRENT_ACCOUNT_SETTINGS) -> LoginRenewed | LoginRenewalFailed:
+def renew_login(label: str, *, account_config: conf.ConfigRead | ReadCurrentAccountSettings = CURRENT_ACCOUNT_SETTINGS) -> LoginRenewalResult:
     """Run a quiet probe, then keep its new usage reading. Never expose probe output."""
     account_config = read_account_settings(account_config)
     directory = claude_account_dir(label)
@@ -1726,7 +1762,7 @@ def renew_login(label: str, *, account_config: conf.ConfigRead | ReadCurrentAcco
         if probe.returncode == 2:
             line = (probe.stderr or b"").rstrip(b"\r\n").rsplit(b"\n", 1)[-1].rstrip(b"\r")
             if _CLAUDE_WEEKLY_CREDIT_LINE.fullmatch(line):
-                return LoginRenewalFailed(line.decode("ascii"))
+                return LoginProbeRefused(line.decode("ascii"))
             try:
                 _ = resolve_program("claude")
             except FileNotFoundError as error:
@@ -2802,8 +2838,10 @@ ACQUIRE_GROUP_SELECTION_CLAIM = AcquireGroupSelectionClaim()
 
 
 @contextmanager
-def claim_group_selection(group: ClaudeGroup) -> Generator[GroupSelectionClaim]:
-    with moves.group_move_lock(group) as claim:
+def claim_group_selection(group: ClaudeGroup, holder: moves.GroupLockHolder = moves.GroupLockHolder.MOVE,
+                          wait: moves.HandMoveWait | moves.ForwardedHandMove | None = None
+                          ) -> Generator[GroupSelectionClaim]:
+    with moves.group_move_lock(group, holder, wait) as claim:
         if claim is file_lock.LockResult.BUSY:
             raise GroupMoveBusy()
         yield GroupSelectionClaim(group)
@@ -2814,8 +2852,12 @@ def set_group_account(group: ClaudeGroup, label: str, *, why: str,
                       origin: MoveOrigin = HAND_ORIGIN, move_id: str = "",
                       keep_claim: ExitStack | None = None, reuse_current: bool = False,
                       prepare: Callable[[], None] | None = None,
-                      held_claim: GroupSelectionClaim | AcquireGroupSelectionClaim = ACQUIRE_GROUP_SELECTION_CLAIM) -> GroupTransition:
-    """Claim the selection and keep the claim through the move if the caller supplies a scope."""
+                      held_claim: GroupSelectionClaim | AcquireGroupSelectionClaim = ACQUIRE_GROUP_SELECTION_CLAIM,
+                      hand_wait: moves.HandMoveWait | None = None) -> GroupTransition:
+    """Claim the selection and keep the claim through the move if the caller supplies a scope.
+
+    A move by hand gives hand_wait: it waits for a task that holds the claim when no other move runs.
+    """
     from uuid import uuid4
 
     with ExitStack() as selection:
@@ -2824,7 +2866,7 @@ def set_group_account(group: ClaudeGroup, label: str, *, why: str,
             if held_claim.group != group:
                 raise AccountsError("accounts: the claim belongs to another group")
         elif local:
-            _ = selection.enter_context(claim_group_selection(group))
+            _ = selection.enter_context(claim_group_selection(group, wait=hand_wait))
         if prepare is not None:
             prepare()
         label = numbered_account_label(label, "claude").label
@@ -2841,17 +2883,36 @@ def set_group_account(group: ClaudeGroup, label: str, *, why: str,
         at = now if isinstance(now, datetime) else datetime.now(timezone.utc)
         fields = move_origin_fields(origin)
         decision = move_id or uuid4().hex
-        try:
-            write_role_map(RoleMapChange(group, label, why, at.isoformat(), decision,
-                fields["cause"], fields["window"], fields.get("reset", "")))
-        except AccountsError as error:
-            remote_error = error.__cause__.__cause__ if error.__cause__ is not None else None
-            if isinstance(remote_error, role_map.RemoteCommandRefused) and str(remote_error) == moves.GROUP_MOVE_BUSY_REASON:
-                raise GroupMoveBusy() from error
-            raise
+        _write_group_selection(RoleMapChange(group, label, why, at.isoformat(), decision,
+            fields["cause"], fields["window"], fields.get("reset", "")), hand_wait)
         if keep_claim is not None:
             _ = keep_claim.enter_context(selection.pop_all())
         return GroupTransition(decision, origin, RecordedTransitionReason(why), at)
+
+
+def _write_group_selection(change: RoleMapChange, hand_wait: moves.HandMoveWait | None) -> None:
+    """Write the selection; a move by hand from the Mac tries again while the quota check on the host holds the group."""
+    waiting = False
+    try:
+        while True:
+            try:
+                write_role_map(change)
+                return
+            except AccountsError as error:
+                remote_error = error.__cause__.__cause__ if error.__cause__ is not None else None
+                reason = str(remote_error) if isinstance(remote_error, role_map.RemoteCommandRefused) else ""
+                if reason == moves.QUOTA_CHECK_HOLDS_REASON and hand_wait is not None:
+                    if not waiting:
+                        hand_wait.begin(moves.GroupLockHolder.QUOTA_CHECK.value)
+                        waiting = True
+                    time.sleep(conf.read("accounts").number("role_map_busy_retry_seconds"))
+                    continue
+                if reason in (moves.GROUP_MOVE_BUSY_REASON, moves.QUOTA_CHECK_HOLDS_REASON):
+                    raise GroupMoveBusy() from error
+                raise
+    finally:
+        if waiting and hand_wait is not None:
+            hand_wait.end()
 
 
 def placement_report(now: datetime | AccountDecisionNow = ACCOUNT_DECISION_NOW, *, account_config: conf.ConfigRead | ReadCurrentAccountSettings = CURRENT_ACCOUNT_SETTINGS) -> str:
@@ -3736,7 +3797,7 @@ def move_group(group: ClaudeGroup, target: str, *, dry_run: bool = False, why: s
                 prepare_target()
             else:
                 _ = set_group_account(group, target, why=reason, keep_claim=claim, reuse_current=True,
-                                      prepare=prepare_target)
+                                      prepare=prepare_target, hand_wait=moves.HandMoveWait(group, target, initiator))
         except (GroupMoveBusy, GroupMoveTargetRefused) as error:
             return _record_hand_refusal(group, target, MoveRefused(str(error)), dry_run=dry_run,
                                         group=group, initiator=initiator)
@@ -4953,6 +5014,14 @@ class CodexWeeklyFreshness(Enum):
 
 
 @dataclass(frozen=True)
+class FableObservationTime:
+    """The time and reset of the cached Fable percent."""
+
+    at: datetime
+    reset: datetime | note_file.NoResetKnown
+
+
+@dataclass(frozen=True)
 class StatusRow:
     """One account's values, shared by the table and JSON renderers."""
     label: str
@@ -4990,6 +5059,7 @@ class StatusRow:
         default_factory=agent_accounts.NoClaudeCreditReading)
     claude_credit_use: agent_accounts.CreditUseSetting = field(default_factory=agent_accounts.CreditsOff)
     claude_credit_read_at: datetime | StatusUnavailable = field(default_factory=StatusUnavailable)
+    fable_observation_time: FableObservationTime | StatusUnavailable = field(default_factory=StatusUnavailable)
 
 
 def weekly_quotas(rows: Iterable[StatusRow]) -> dict[str, WeeklyQuota]:
@@ -5404,6 +5474,7 @@ def _status_row(
     claude_reading: ObservedClaudeCreditUsage | agent_accounts.NoClaudeCreditReading = agent_accounts.NoClaudeCreditReading()
     read_at: datetime | StatusUnavailable = StatusUnavailable()
     fable_left: float | StatusUnavailable = StatusUnavailable()
+    fable_time: FableObservationTime | StatusUnavailable = StatusUnavailable()
     codex_readiness: agent_accounts.CodexWorkReadiness = agent_accounts.CodexWorkUnknown("no stored Codex reading")
     codex_weekly_freshness = CodexWeeklyFreshness.NO_FRESH_WINDOW
     credits_setting = agent_accounts.codex_credits_setting(status.label) if tool == "codex" else agent_accounts.CreditsOff()
@@ -5435,6 +5506,8 @@ def _status_row(
                 claude_reading = _claude_credit_reading(held, now, account_config=account_config)
                 if (fable := held.get("weekly_fable")) is not None and 0 <= fable["left"] <= 100 and _is_current(fable, now):
                     fable_left = fable["left"]
+                    if (at := _stored_time(fable["at"])) is not None:
+                        fable_time = FableObservationTime(at, _stored_time(fable["resets"]) or note_file.NoResetKnown())
     return StatusRow(status.label, tool, status.folder, login, roles,
         weekly, resets, credits.balance, credits.in_use,
         isinstance(credits_setting, agent_accounts.CreditsOn),
@@ -5447,7 +5520,8 @@ def _status_row(
         codex_weekly_freshness=codex_weekly_freshness, stored_weekly_reset=stored_weekly_reset,
         credit_read_at=credits.observed_at, claude_credit_use=claude_credit_use,
         claude_credits=claude_reading.usage if isinstance(claude_reading, ObservedClaudeCreditUsage) else claude_reading,
-        claude_credit_read_at=claude_reading.at if isinstance(claude_reading, ObservedClaudeCreditUsage) else StatusUnavailable())
+        claude_credit_read_at=claude_reading.at if isinstance(claude_reading, ObservedClaudeCreditUsage) else StatusUnavailable(),
+        fable_observation_time=fable_time)
 
 
 def _codex_limit_reset_count(label: str) -> int | StatusUnavailable:
@@ -5476,7 +5550,8 @@ def _status_row_cells(row: StatusRow, zone: tzinfo, checked_at: datetime, *, acc
             weekly_cell += ": no session to refresh its login"
     else:
         weekly_cell = weekly.cell if isinstance(weekly, StatusUnavailable) else f"{weekly:.0f}%"
-    failed = row.read_outcome != agent_accounts.UsageReadOutcome.OK
+    failed = (row.read_outcome != agent_accounts.UsageReadOutcome.OK
+              and not renewal_waits_for_reset(row.label, row.read_outcome))
     if isinstance(read, StatusUnavailable):
         read_cell = read.cell
     else:
@@ -5606,9 +5681,19 @@ def _role_spans(role: str, selected: bool, colors: dict[str, str]) -> list[Board
 
 
 def _read_ok(row: StatusRow, reading: StatusReading, *, account_config: conf.ConfigRead) -> bool:
+    if renewal_waits_for_reset(row.label, row.read_outcome):
+        return isinstance(row.read_at, datetime) and row.on_credits != "stale"
     return (isinstance(row.read_at, datetime) and not _reading_is_old(row.read_at, reading.checked_at, account_config=account_config)
             and row.on_credits != "stale"
             and row.read_outcome in (agent_accounts.UsageReadOutcome.OK, agent_accounts.UsageReadOutcome.HELD))
+
+
+def renewal_waits_for_reset(label: str, outcome: agent_accounts.UsageReadOutcome) -> bool:
+    """The token expired and the credit check refused the probe: the stored reading cannot change before the reset."""
+    if outcome not in (agent_accounts.UsageReadOutcome.STALE_TOKEN, agent_accounts.UsageReadOutcome.NO_LOGIN_TOKEN):
+        return False
+    attempt = login_renewal_attempts().get(label)
+    return attempt is not None and isinstance(attempt.result, LoginProbeRefused)
 
 
 def compact_account_time(at: datetime, zone: tzinfo, now: datetime) -> str:
@@ -5629,13 +5714,18 @@ def _count_cells(count: RoleSessionCounts | NoRoleCount | UnknownRoleCounts | No
             "exited": str(count.exited), "total": str(count.total)}
 
 
+def weekly_left_tone(left: float) -> BoardTone:
+    """Color a known weekly percent left."""
+    return "error" if left < 10 else "warning" if left < 25 else "success"
+
+
 def _account_board_rows(row: StatusRow, reading: StatusReading, *, account_config: conf.ConfigRead,
                         colors: dict[str, str]) -> list[BoardRow]:
     weekly = row.weekly_left_percent
     known = not isinstance(weekly, (StatusUnavailable, WeeklyNotReadSince))
-    tone: BoardTone = "default" if not known else "error" if weekly < 10 else "warning" if weekly < 25 else "success"
+    tone: BoardTone = weekly_left_tone(weekly) if known else "default"
     left = f"{round(weekly)}%" if known else "—"
-    reset = (compact_account_time(row.resets_at, reading.zone, reading.checked_at)
+    reset = (compact_account_time(next_moves.reset_minute(row.resets_at), reading.zone, reading.checked_at)
              if isinstance(row.resets_at, datetime) else "")
     balance = ("" if isinstance(row.credits, StatusUnavailable) else "unlimited" if row.credits == "unlimited"
                else f"{row.credits:,.0f}")
@@ -5685,6 +5775,7 @@ class BoardNextMoveTarget:
     """The first target for the group on this row."""
 
     label: str
+    at_reset: next_moves.TargetReset | next_moves.NoTargetReset = next_moves.NO_TARGET_RESET
 
 
 def account_board_next_move(
@@ -5699,7 +5790,8 @@ def account_board_next_move(
         return first
     group = editable["group"] if editable else "workers"
     if entry := first.entries.get(group):
-        return BoardNextMoveTarget(next_moves.target_label(entry))
+        return BoardNextMoveTarget(next_moves.target_label(entry),
+                                   entry.at_reset if isinstance(entry, next_moves.ClaudeGroupMove) else next_moves.NO_TARGET_RESET)
     return "none" if editable else "auto"
 
 
@@ -6091,16 +6183,19 @@ def _read_failure_problem(row: StatusRow, zone: tzinfo,
     last_attempt = (f"last read attempted at {stamp(row.attempted_at)}"
                     if isinstance(row.attempted_at, datetime) else "the attempt time is not recorded")
     kind: ProblemKind = "usage"
+    waits_for_reset = False
     match row.read_outcome:
         case agent_accounts.UsageReadOutcome.STALE_TOKEN | agent_accounts.UsageReadOutcome.NO_LOGIN_TOKEN:
             attempt = login_renewal_attempts().get(row.label)
-            failed = attempt is not None and isinstance(attempt.result, LoginRenewalFailed)
             cause = ("no login token" if row.read_outcome == agent_accounts.UsageReadOutcome.NO_LOGIN_TOKEN
                      else "login token expired")
-            if failed and attempt is not None:
+            if attempt is not None and isinstance(attempt.result, LoginRenewalFailed):
                 cause += f"; a probe session at {attempt.at.astimezone(zone):%H:%M} failed"
                 # Only nate can repair an ended login: a hand step with its command, not a fault.
                 kind, step = "signed out", f"run {row.label} in a terminal, then /login as {row.label}"
+            elif renewal_waits_for_reset(row.label, row.read_outcome):
+                # The login did not end and nate has nothing to do: the first probe after the weekly reset renews it.
+                waits_for_reset, step = True, ""
             else:
                 step = "start a session on it"
         case agent_accounts.UsageReadOutcome.REFUSED_401:
@@ -6126,6 +6221,8 @@ def _read_failure_problem(row: StatusRow, zone: tzinfo,
         if row.read_outcome in (agent_accounts.UsageReadOutcome.ERROR, agent_accounts.UsageReadOutcome.OK,
                               agent_accounts.UsageReadOutcome.HELD):
             return reading_problems
+    if waits_for_reset:
+        return reading_problems
     if row.read_outcome in (agent_accounts.UsageReadOutcome.OK, agent_accounts.UsageReadOutcome.HELD):
         if isinstance(row.read_at, datetime) and _reading_is_old(row.read_at, now, account_config=account_config):
             reading_problems.append(StatusProblem(subject, "usage reading is old",
@@ -6735,6 +6832,311 @@ class DiagnosticStream(io.StringIO):
         return self.terminal.isatty()
 
 
+class LaunchWarningKind(Enum):
+    ROW_PANE_STARTING = (r"herdr (?P<location>[^:\s]+:\S+): pane is starting", "pane is starting")
+    CODEX_PANE_STARTING = (r"herdr (?P<location>pid [0-9]+): pane is starting", "pane is starting")
+    ROW_PANE_EVIDENCE_UNKNOWN = (
+        r"herdr (?P<location>[^:\s]+:\S*) tab \S*: pane evidence is unknown: .*; row placement retained",
+        "pane evidence is unknown; row placement retained",
+    )
+    WORKER_PANE_EVIDENCE_INCOMPLETE = (
+        r"anomaly: [^:\r\n]+: pane evidence is incomplete; absence is unproved; correct the evidence and retry",
+        "pane evidence is incomplete; absence is unproved; correct the evidence and retry",
+    )
+
+    def __init__(self, pattern: str, message: str) -> None:
+        self.pattern = re.compile(pattern)
+        self.message = message
+
+    def example(self, location: str) -> str:
+        if re.fullmatch(r"(?:[A-Za-z0-9_.-]+:w[0-9]+:p[A-Za-z0-9]+|pid [0-9]+)", location):
+            return f"herdr {location}: {self.message}"
+        return self.message
+
+    def stored_example(self, line: str) -> str:
+        match = self.pattern.fullmatch(line)
+        location = (match.groupdict().get("location", "") if match else
+                    line.removeprefix("herdr ").removesuffix(f": {self.message}"))
+        return self.example(location)
+
+
+@dataclass(frozen=True)
+class LaunchWarningReportKey:
+    day: date
+    kind: LaunchWarningKind
+
+
+@dataclass(frozen=True)
+class DailyLaunchWarning:
+    first_line: str
+    first_seen: datetime
+    last_seen: datetime
+    read_count: int
+    reported: bool = False
+
+    def include_capture(self, example: str, seen_at: datetime, *, first_in_read: bool) -> DailyLaunchWarning:
+        return replace(self, first_line=example if seen_at < self.first_seen else self.first_line,
+                       first_seen=min(self.first_seen, seen_at), last_seen=max(self.last_seen, seen_at),
+                       read_count=self.read_count + int(first_in_read))
+
+
+@dataclass
+class LaunchWarningRecord:
+    day: date
+    warnings: dict[LaunchWarningReportKey, DailyLaunchWarning] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class LaunchWarningReport:
+    kind: LaunchWarningKind
+    day: date
+    text: str
+
+
+_LAUNCH_WARNING_ZONE = timezone(timedelta(hours=-8), "PST")
+
+
+def _launch_warning_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+class LaunchWarningStream(DiagnosticStream):
+    """Save each launch warning when the stream captures it."""
+
+    def __init__(self, terminal: TextIO) -> None:
+        super().__init__(terminal)
+        self.launch_lines: set[str] = set()
+        self._record_path: Path = _launch_warning_record()
+        self._counted: set[LaunchWarningReportKey] = set()
+        self._record_errors: list[OSError] = []
+        self._partial: str = ""
+
+    @override
+    def write(self, text: str) -> int:
+        *lines, self._partial = (self._partial + text).split("\n")
+        for line in lines:
+            self._observe(line.removesuffix("\r"))
+        return super().write(text)
+
+    def finish(self) -> None:
+        if self._partial:
+            self._observe(self._partial.removesuffix("\r"))
+        for error in self._record_errors:
+            _launch_warning_error("could not record observations", error)
+        _retry_launch_warning_reports(self._record_path)
+
+    def _observe(self, line: str) -> None:
+        for kind in LaunchWarningKind:
+            match = kind.pattern.fullmatch(line)
+            if match is None:
+                continue
+            seen_at = _launch_warning_now()
+            self.launch_lines.add(line)
+            example = kind.example(match.groupdict().get("location", ""))
+            try:
+                _record_launch_warning(self._record_path, kind, example, seen_at, self._counted)
+            except OSError as error:
+                self._record_errors.append(error)
+            return
+
+
+def _launch_warning_record() -> Path:
+    return _accounts_state_dir() / "launch_warnings.json"
+
+
+def _stored_launch_warning_time(text: str, day: date) -> datetime:
+    seen_at = _stored_time(text)
+    if seen_at is None:
+        raise ValueError("invalid launch warning time")
+    try:
+        pst_day = seen_at.astimezone(_LAUNCH_WARNING_ZONE).date()
+    except OverflowError as error:
+        raise ValueError("invalid launch warning time") from error
+    if pst_day != day:
+        raise ValueError("launch warning time does not match its PST day")
+    return seen_at
+
+
+def _load_launch_warning_record(path: Path, day: date) -> LaunchWarningRecord:
+    try:
+        raw = cast(object, json.loads(path.read_text(encoding="utf-8")))
+    except FileNotFoundError:
+        return LaunchWarningRecord(day)
+    if not isinstance(raw, dict):
+        raise ValueError("expected a launch warning record")
+    fields = cast(dict[str, object], raw)
+    stored_day, past = fields.get("day"), fields.get("pending", {})
+    if not isinstance(stored_day, str) or not isinstance(past, dict):
+        raise ValueError("expected a day and pending launch warnings")
+    record = LaunchWarningRecord(date.fromisoformat(stored_day))
+    days = {date.fromisoformat(key): value for key, value in cast(dict[str, object], past).items()}
+    if any(key >= record.day for key in days):
+        raise ValueError("expected pending launch warnings from earlier days")
+    days[record.day] = fields.get("warnings")
+    sanitized = False
+    for observed_day, warnings in days.items():
+        if not isinstance(warnings, dict):
+            raise ValueError("expected launch warnings for the day")
+        for name, value in cast(dict[str, object], warnings).items():
+            kind = LaunchWarningKind[name]
+            if not isinstance(value, dict):
+                raise ValueError("expected a launch warning observation")
+            observation = cast(dict[str, object], value)
+            line, first, last, count, reported = (observation.get(key) for key in
+                ("first_line", "first_seen", "last_seen", "read_count", "reported"))
+            if not (isinstance(line, str) and isinstance(first, str) and isinstance(last, str)
+                    and isinstance(count, int) and not isinstance(count, bool) and count > 0 and isinstance(reported, bool)):
+                raise ValueError("invalid launch warning observation")
+            first_seen = _stored_launch_warning_time(first, observed_day)
+            last_seen = _stored_launch_warning_time(last, observed_day)
+            if first_seen > last_seen:
+                raise ValueError("invalid launch warning times")
+            example = kind.stored_example(line)
+            sanitized |= example != line
+            record.warnings[LaunchWarningReportKey(observed_day, kind)] = DailyLaunchWarning(
+                example, first_seen, last_seen, count, reported)
+    if sanitized:
+        _save_launch_warning_record(path, record)
+    return record
+
+
+def _save_launch_warning_record(path: Path, record: LaunchWarningRecord) -> None:
+    days: dict[str, dict[str, object]] = {}
+    for key, item in record.warnings.items():
+        days.setdefault(key.day.isoformat(), {})[key.kind.name] = {
+            "first_line": item.first_line, "first_seen": item.first_seen.isoformat(), "last_seen": item.last_seen.isoformat(),
+            "read_count": item.read_count, "reported": item.reported,
+        }
+    day = record.day.isoformat()
+    current = days.pop(day, {})
+    data: dict[str, object] = {"day": day, "warnings": current}
+    if days:
+        data["pending"] = days
+    atomic_file.write_text_atomic(path, json.dumps(data) + "\n", new_file_mode=0o600)
+
+
+def _launch_warning_error(action: str, error: Exception) -> None:
+    print(f"accounts: launch warnings: {action}: {' '.join(str(error).splitlines())}", file=sys.stderr)
+
+
+def _send_launch_warning(report: LaunchWarningReport) -> None:
+    key = f"accounts-launch-warning:{report.kind.name}:{report.day.isoformat()}"
+    result = subprocess.run([sys.executable, str(SCRIPTS / "message/send.py"), "--to", "brain", "--from", "accounts",
+                             "--key", key, "--once-per-key", "--text", report.text],
+                            stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False)
+    outcome = send_result.send_outcome(result.returncode, result.stdout)
+    if isinstance(outcome, send_result.ConfirmedSendOutcome):
+        header = outcome.header
+        if header.outcome in ("sent", "skipped", "queued") or (
+                header.outcome == "kept" and header.detail.startswith("durable acceptance. ")):
+            return
+    raise OSError(failure_detail(result))
+
+
+def _launch_warning_report(key: LaunchWarningReportKey, item: DailyLaunchWarning) -> LaunchWarningReport:
+    name = key.kind.name.lower().replace("_", " ")
+    stamp = item.first_seen.astimezone(_LAUNCH_WARNING_ZONE).strftime("%Y-%m-%d %H:%M:%S %Z")
+    return LaunchWarningReport(key.kind, key.day,
+        "accounts to brain: bug to track (Accounts page launch warning, item 483): "
+        + f"{name} seen; example: {item.first_line}; first seen {stamp}. The page shows no launch warning; "
+        + "the record ~/.local/state/accounts/launch_warnings.json has the first time and the count for each kind.")
+
+
+def _deliver_launch_warnings(path: Path) -> int:
+    """Send pending reports under the inherited sender lock."""
+    lock = path.with_suffix(".lock")
+    day = _launch_warning_now().astimezone(_LAUNCH_WARNING_ZONE).date()
+    failed = False
+    try:
+        with file_lock.exclusive(lock):
+            record = _load_launch_warning_record(path, day)
+            pending = [key for key, item in record.warnings.items() if not item.reported]
+        for key in pending:
+            with file_lock.exclusive(lock):
+                record = _load_launch_warning_record(path, day)
+                item = record.warnings.get(key)
+                if item is None or item.reported:
+                    continue
+            try:
+                _send_launch_warning(_launch_warning_report(key, item))
+            except (OSError, subprocess.SubprocessError) as error:
+                _launch_warning_error("could not report to brain", error)
+                failed = True
+                continue
+            with file_lock.exclusive(lock):
+                record = _load_launch_warning_record(path, day)
+                if (item := record.warnings.get(key)) is not None:
+                    if key.day == record.day:
+                        record.warnings[key] = replace(item, reported=True)
+                    else:
+                        del record.warnings[key]
+                    _save_launch_warning_record(path, record)
+    except (OSError, ValueError, KeyError) as error:
+        _launch_warning_error("could not report to brain", error)
+        failed = True
+    return int(failed)
+
+
+def _start_launch_warning_report(path: Path) -> None:
+    claim = file_lock.take_exclusive(path.with_suffix(".sender.lock"))
+    if not isinstance(claim, file_lock.ExclusiveLock):
+        return
+    with closing(claim), os.fdopen(os.open(path.with_suffix(".log"),
+            os.O_APPEND | os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600), "ab") as log:
+        child = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "launch-warning-report", str(path)],
+                                 stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                                 pass_fds=(claim.descriptor,), start_new_session=True)
+    Thread(target=child.wait, daemon=True).start()
+
+
+def _load_current_launch_warning_record(path: Path, day: date) -> tuple[LaunchWarningRecord, bool]:
+    """Load under the record lock. Return whether the day changed or the record needs repair."""
+    try:
+        record = _load_launch_warning_record(path, day)
+    except (ValueError, KeyError):
+        _ = path.rename(path.with_name(f"{path.name}.{time_ns()}.corrupt"))
+        return LaunchWarningRecord(day), True
+    if record.day >= day:
+        return record, False
+    record.day = day
+    record.warnings = {key: item for key, item in record.warnings.items() if not item.reported}
+    return record, True
+
+
+def _record_launch_warning(path: Path, kind: LaunchWarningKind, example: str, seen_at: datetime,
+                           counted: set[LaunchWarningReportKey]) -> None:
+    day = seen_at.astimezone(_LAUNCH_WARNING_ZONE).date()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with file_lock.exclusive(path.with_suffix(".lock")):
+        record, _ = _load_current_launch_warning_record(path, day)
+        key = LaunchWarningReportKey(day, kind)
+        prior = record.warnings.get(key)
+        record.warnings[key] = (DailyLaunchWarning(example, seen_at, seen_at, 1) if prior is None else
+                                prior.include_capture(example, seen_at, first_in_read=key not in counted))
+        _save_launch_warning_record(path, record)
+        counted.add(key)
+
+
+def _retry_launch_warning_reports(path: Path) -> None:
+    try:
+        if not path.exists():
+            return
+        with file_lock.exclusive(path.with_suffix(".lock")):
+            day = _launch_warning_now().astimezone(_LAUNCH_WARNING_ZONE).date()
+            record, changed = _load_current_launch_warning_record(path, day)
+            if changed:
+                _save_launch_warning_record(path, record)
+            pending = any(not item.reported for item in record.warnings.values())
+    except OSError as error:
+        _launch_warning_error("could not record observations", error)
+        return
+    if pending:
+        try:
+            _start_launch_warning_report(path)
+        except OSError as error:
+            _launch_warning_error("could not start report to brain", error)
+
+
 @role_map.role_map_command
 def read_status(*, source: UsageSource = REFRESH_STALE_USAGE, detail: bool = False, include_models: bool = False,
                 include_upcoming_move_lines: bool = True,
@@ -6745,7 +7147,7 @@ def read_status(*, source: UsageSource = REFRESH_STALE_USAGE, detail: bool = Fal
     diagnostics = enclosing if isinstance(enclosing, StatusDiagnostics) else StatusDiagnostics()
     token = _status_diagnostics.set(diagnostics)
     tty = sys.stderr.isatty()
-    held = DiagnosticStream(sys.stderr)
+    held = LaunchWarningStream(sys.stderr)
     try:
         with (redirect_stderr(held), role_map.observe_map_reads(_observe_map_provenance),
               role_map.stored_role_map() if isinstance(source, StoredUsageOnly) else nullcontext()):
@@ -6759,6 +7161,7 @@ def read_status(*, source: UsageSource = REFRESH_STALE_USAGE, detail: bool = Fal
         raise
     finally:
         _status_diagnostics.reset(token)
+        held.finish()
     diagnostics.retain_raw(held.getvalue(), delivered=tty)
     for problem in _map_provenance_problem(role_map.observed_map_provenance()):
         diagnostics.observe(problem)
@@ -6767,8 +7170,9 @@ def read_status(*, source: UsageSource = REFRESH_STALE_USAGE, detail: bool = Fal
     represented.update(raw for raw_lines in diagnostics.included_raw.values() for raw in raw_lines)
     notes = list(reading.notes)
     warning_groups: dict[tuple[str, str], list[str]] = {}
-    for line in dict.fromkeys(held.getvalue().splitlines()):
-        if not line.strip() or line in represented or line in diagnostics.delivered:
+    warnings = tuple(dict.fromkeys(held.getvalue().splitlines()))
+    for line in warnings:
+        if not line.strip() or line in represented or line in diagnostics.delivered or line in held.launch_lines:
             continue
         mcp = re.fullmatch(r"~/(\.claude[0-9]+): mcpServers: .*", line)
         if mcp and any(note.startswith(mcp[1][1:] + " turns ") and " where ~/.claude does not: " in note for note in notes):
@@ -7712,7 +8116,7 @@ class MachineSessionCounts(TypedDict):
 
 
 def _session_counts_cache() -> Path:
-    return accounts_home() / ".local/state/accounts/peer_session_counts.json"
+    return _accounts_state_dir() / "peer_session_counts.json"
 
 
 def _session_counts_machine() -> str:
@@ -8274,7 +8678,8 @@ def main(argv: list[str], *, account_config: conf.ConfigRead | ReadCurrentAccoun
                     if not isinstance(entry, next_moves.ClaudeGroupMove):
                         raise AccountsError("accounts: --replace-first requires a Claude group")
                     _ = claude_account_dir(entry.to)
-                    entry = next_moves.set_first_next_move(entry.group, entry.at_percent, entry.to, measure=entry.measure)
+                    entry = next_moves.set_first_next_move(entry.group, entry.at_percent, entry.to, measure=entry.measure,
+                                                           at_reset=entry.at_reset)
                 else:
                     validate_next_move_target(entry)
                     next_moves.insert_next_move(entry, options.insertion)
@@ -8327,8 +8732,13 @@ def main(argv: list[str], *, account_config: conf.ConfigRead | ReadCurrentAccoun
             else:
                 change = role_map.decode_role_map_change(options.change)
                 if isinstance(change, RoleMapChange) and change.role in CLAUDE_GROUPS:
-                    with claim_group_selection(change.role):
-                        write_role_map(change)
+                    # A move by hand from the other machine waits there while the quota check holds the group here.
+                    forwarded = moves.ForwardedHandMove() if change.cause == "by hand" else None
+                    try:
+                        with claim_group_selection(change.role, wait=forwarded):
+                            write_role_map(change)
+                    except moves.QuotaCheckHolds:
+                        raise GroupHeldByQuotaCheck() from None
                 else:
                     write_role_map(change)
             return 0
@@ -8491,4 +8901,7 @@ def main(argv: list[str], *, account_config: conf.ConfigRead | ReadCurrentAccoun
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["launch-warning-report"]:
+        path, = sys.argv[2:]
+        raise SystemExit(_deliver_launch_warnings(Path(path)))
     raise SystemExit(main(sys.argv[1:]))

@@ -36,8 +36,8 @@ from scripts.production.issues import Issue
 from scripts.production.production_doc import WRAPPED, Refusal
 from scripts.production.record_store import SubmissionConflict as SubmissionConflict, SubmissionError as SubmissionError
 from scripts.review_links import (
-    image_store, list_draft, new_item_dialog, page_frame, reply_proofs, reply_tokens, review_events, review_later,
-    review_link,
+    delivery_stops, image_store, list_draft, new_item_dialog, page_frame, reply_proofs, reply_tokens, review_events,
+    review_later, review_link,
 )
 from scripts.review_links.new_item_dialog import (
     KEY_PREFIX as KEY_PREFIX, NATIVE_ID_PREFIX, check_recipient_id,
@@ -63,6 +63,7 @@ LEGACY_DRAFT_BINDING = re.compile(r"(r2-[0-9a-f]{32})-.+")
 BROWSER_DRAFT_BINDING = re.compile(r"(r6-[0-9a-f]{32})-.+")
 PAGE_SCREENSHOT = ImageReference("000000000000", "image.png")
 REVIEW_SAVE_BUG_TITLE = "Review save failed"
+REVIEW_LOAD_BUG_TITLE = "Review could not load a file"
 
 
 def is_draft_id(value: object) -> bool:
@@ -81,11 +82,12 @@ class ReviewSaveFailure:
     reason: str
     words: str
     attempt: str
+    title: str = REVIEW_SAVE_BUG_TITLE
 
     @property
     def cause(self) -> str:
         reason = json.dumps(self.reason, ensure_ascii=False)
-        return f"{REVIEW_SAVE_BUG_TITLE}\n\nPage: {self.page}\nRefusal: {reason}\n"
+        return f"{self.title}\n\nPage: {self.page}\nRefusal: {reason}\n"
 
     def record_words(self) -> str:
         return f"{self.cause}Card: {self.card}\n\nYour words\n\n{self.words}"
@@ -110,11 +112,11 @@ def file_review_save_bug(failure: ReviewSaveFailure, owner: staff.StaffId,
     with investigation.recipient_locks(owner):
         for path in investigation.review_record_paths(owner, strict=True):
             header = record_store.read_header(path, keys=frozenset(('kind', 'title')), strict=True)
-            if header.get('kind') != ['bug'] or header.get('title') != [REVIEW_SAVE_BUG_TITLE]:
+            if header.get('kind') != ['bug'] or header.get('title') != [failure.title]:
                 continue
             record = investigation.read_review_record(path)
             if (not isinstance(record.submission, ReviewSubmission)
-                    or not record.question.startswith(f"{REVIEW_SAVE_BUG_TITLE}\n\nPage: ")):
+                    or not record.question.startswith(f"{failure.title}\n\nPage: ")):
                 continue
             if record.submission.request_id == request_id or any(
                     event.words.startswith(attempt_log) for event in record.log):
@@ -414,11 +416,14 @@ def _decode_images(images: tuple[PastedImage, ...], limits: NewItemLimits) -> tu
 
 
 def _identify_image(extension: str, path: Path) -> subprocess.CompletedProcess[bytes]:
+    area_megapixels = 32
+    # Q16-HDRI uses 4 bytes per channel. PNG can hold the RGB and RGBA caches at the same time.
+    cache_bytes = str(area_megapixels * 1_000_000 * (3 + 4) * 4)
     return subprocess.run(
         ["magick", "identify", "-regard-warnings", "-limit", "width", "8192",
-         "-limit", "height", "8192", "-limit", "area", "32MP",
-         "-limit", "list-length", "32", "-limit", "memory", "128MiB",
-         "-limit", "map", "128MiB", "-limit", "disk", "0",
+         "-limit", "height", "8192", "-limit", "area", f"{area_megapixels}MP",
+         "-limit", "list-length", "32", "-limit", "memory", cache_bytes,
+         "-limit", "map", cache_bytes, "-limit", "disk", "0",
          "-format", "%m\n", f"{extension}:{path}"],
         capture_output=True, timeout=4, check=False)
 
@@ -894,7 +899,7 @@ def _locked_request(address: SubmissionAddress, members: staff.StaffSnapshot | N
             # A draft gets a native location in pending.json before the write.
             find_native = not draft_fingerprint or isinstance(hint, NativeSubmissionDestination)
             if find_native:
-                native = locate_native_submission(target, hint, search_stores=False)
+                native = locate_native_submission(target, hint, members=current, search_stores=False)
             if isinstance(native, NoNativeSubmission):
                 if for_send and recipient is None:
                     current = staff.snapshot()
@@ -1121,7 +1126,8 @@ def _located(address: SubmissionAddress, path: Path, owner: staff.StaffId, ident
 
 
 def _read_native_submission(address: SubmissionAddress, path: Path,
-                            owner: staff.StaffId) -> LocatedSubmission | NoNativeSubmission:
+                            owner: staff.StaffId, members: staff.StaffSnapshot | None = None
+                            ) -> LocatedSubmission | NoNativeSubmission:
     try:
         _ = path.stat()
         match address.kind:
@@ -1132,7 +1138,8 @@ def _read_native_submission(address: SubmissionAddress, path: Path,
                     return _located(address, path, owner, item.get("review_id", ""), records[0])
             case SubmissionKind.PROPOSAL:
                 issue = Issue(path, record_store.read_header(path, strict=True))
-                if proposal_issue.proposal_owner(issue, issue.value("proposed_by")) == owner and "proposal" in issue.fields.get("tags", []):
+                if ("proposal" in issue.fields.get("tags", [])
+                        and proposal_issue.proposal_owner(issue, members=members) == owner):
                     return _located(address, path, owner, issue.value("proposal_id"), issue)
             case SubmissionKind.INVESTIGATION | SubmissionKind.BUG:
                 report = investigation.read_review_record(path)
@@ -1147,13 +1154,13 @@ def _read_native_submission(address: SubmissionAddress, path: Path,
 
 
 def _search_owner_store(address: SubmissionAddress, owner: staff.StaffId, folders: tuple[Path, ...],
-                        document: Path | None) -> LocatedSubmission | NoNativeSubmission:
+                        document: Path | None, members: staff.StaffSnapshot) -> LocatedSubmission | NoNativeSubmission:
     lookup = ByRequestId(address.request_id)
     match address.kind:
         case SubmissionKind.PROPOSAL:
-            issue = proposal_issue.find_review_proposal(folders, owner, lookup, document=document)
+            issue = proposal_issue.find_review_proposal(folders, owner, lookup, document=document, members=members)
             if issue is not None:
-                return _read_native_submission(address, issue.path, owner)
+                return _read_native_submission(address, issue.path, owner, members)
         case SubmissionKind.QUESTION:
             record = update_registration.find_review_question_in_folder(
                 update_registration.QuestionFolder(record_store.default_question_folder(owner), owner), lookup,
@@ -1175,7 +1182,7 @@ def _search_native_stores(address: SubmissionAddress, owner: staff.StaffId, path
     folders = tuple(dict.fromkeys(path.parent for path in paths))
     for candidate in dict.fromkeys((owner, address.recipient_id)):
         found = _search_owner_store(address, candidate, folders if candidate == owner else (),
-                                    record_store.local_document(members.by_id(candidate)))
+                                    record_store.local_document(members.by_id(candidate)), members)
         if isinstance(found, LocatedSubmission):
             return found
     original = members.by_id(address.recipient_id)
@@ -1193,7 +1200,7 @@ def _search_native_stores(address: SubmissionAddress, owner: staff.StaffId, path
     for candidate in dict.fromkeys((*chain, *registered)):
         if candidate in (owner, address.recipient_id):
             continue
-        found = _search_owner_store(address, candidate, (), record_store.local_document(members.by_id(candidate)))
+        found = _search_owner_store(address, candidate, (), record_store.local_document(members.by_id(candidate)), members)
         if isinstance(found, LocatedSubmission):
             return found
     return NoNativeSubmission()
@@ -1208,7 +1215,7 @@ def locate_native_submission(address: SubmissionAddress, hint: RequestFile,
     unreadable: OSError | None = None
     for path in paths:
         try:
-            located = _read_native_submission(address, path, owner)
+            located = _read_native_submission(address, path, owner, members)
         except OSError as error:
             unreadable = error
             continue
@@ -1790,6 +1797,7 @@ class NewItemRoutingOptions(TypedDict):
     assignees: list[AssigneeOption]
     page_owner: staff.StaffId
     page_owner_reason: str
+    row_recipient_reason: str
     page_assignee: staff.StaffId
 
 
@@ -1858,7 +1866,9 @@ def new_item_routing(page: str, settings: conf.ConfigRead, members: staff.StaffS
                  and _page_owner_is_active(row, members)}
     # Old List requests have no preferred producer. The Studio uses its page owner.
     key = f"page.{page}.owner"
-    designated = staff.StaffId(settings.values(key).get(key, "")) if page != "list" else staff.StaffId("")
+    label_key = f"page.{page}.label"
+    values = settings.values(key, label_key) if page and page != "list" else {}
+    designated = staff.StaffId(values.get(key, ""))
     producer = producers.get(designated)
     owner = assignees.get(designated) or producer
     if producer is not None:
@@ -1868,15 +1878,21 @@ def new_item_routing(page: str, settings: conf.ConfigRead, members: staff.StaffS
         if isinstance(mapped, staff.StaffRow):
             producer = producers.get(mapped.id)
     reason = ""
+    row_reason = ""
     if owner is not None and producer is not None:
         reason = (f"{producer.name} owns this page." if producer.id == owner.id
                   else f"{producer.name} is the producer of {owner.name}, the owner of this page.")
+        label = values.get(label_key) or page.replace("_", " ").title()
+        row_cause = (f"{producer.name} owns the {label} page" if producer.id == owner.id
+                     else f"{producer.name} is the producer of {owner.name}, and {owner.name} owns the {label} page")
+        row_reason = f"(why {producer.name}? because {row_cause})"
     parent = staff.ReportsTo(owner.id) if owner is not None else None
     ordered = sorted(assignees.values(), key=lambda row: (row != owner, row.parent != parent, row.name.casefold()))
     return NewItemRoutingOptions(
         recipients=[_recipient_option(row, members) for row in producers.values()],
         assignees=[AssigneeOption(id=row.id, name=row.name) for row in ordered],
         page_owner=producer.id if producer is not None else staff.StaffId(""), page_owner_reason=reason,
+        row_recipient_reason=row_reason,
         page_assignee=owner.id if owner is not None and page != "studio" else staff.StaffId(""))
 
 
@@ -2161,6 +2177,8 @@ def deliver_list_notices(root: Path, draft_id: new_item_dialog.ScheduledDraftId,
                 if deliver(notice, saved.id, f"new-item:{draft_id.value}:{notice.role}"):
                     saved = replace(saved, confirmed=(*saved.confirmed, notice.recipient))
                     _write_location(receipt, saved)
+        if saved.pending_notices:
+            delivery_stops.record(tries, f"New item notice {draft_id.value}", len(saved.pending_notices))
         for notice in saved.pending_notices:
             unrouted_alert.notify(
                 root, f"List of {saved.claim.keeper}", {"#": saved.id, "Change": notice.text},
@@ -2544,10 +2562,11 @@ def _submit(request: NewItemRequest, *, members: staff.StaffSnapshot | None, lim
     check_recipient_id(request.recipient_id)
     request_id = read_request_id(request.request_id)
     submitted_draft_id = request_id
-    kind = SubmissionKind.INVESTIGATION if request.kind == "enhancement" else read_kind(request.kind)
+    listed = new_item_dialog.list_kind(request.kind)
+    kind = SubmissionKind.INVESTIGATION if listed is not None else read_kind(request.kind)
     notice = request.notice
-    if isinstance(notice, new_item_dialog.DefaultSubmissionNotice) and request.kind == "enhancement":
-        notice = new_item_dialog.SubmissionNotice("enhancement")
+    if isinstance(notice, new_item_dialog.DefaultSubmissionNotice) and listed is not None:
+        notice = new_item_dialog.SubmissionNotice(listed)
     if request.page and request.page not in page_frame.OWNER_PAGES:
         raise SubmissionError("Open the New item dialog from a page owner.")
     if not request.page and request.page_recipient != new_item_dialog.PageRecipient.PAGE_OWNER:
@@ -2635,7 +2654,7 @@ def _submit(request: NewItemRequest, *, members: staff.StaffSnapshot | None, lim
                     with investigation.recipient_locks(receipt.owner) if location_changed else nullcontext():
                         # Check the receipt and record again under the transfer lock.
                         if location_changed:
-                            found = (locate_native_submission(address, destination, search_stores=False)
+                            found = (locate_native_submission(address, destination, members=members, search_stores=False)
                                      if _request_hint(address, receipt_only=True) == receipt else NoNativeSubmission())
                         if isinstance(found, LocatedSubmission) and found.destination == destination:
                             _check_same_request(receipt, request, payload_hash)
@@ -2768,7 +2787,7 @@ def _submit(request: NewItemRequest, *, members: staff.StaffSnapshot | None, lim
                     raise
                 if destinations:
                     saved = destinations[0]
-                    found = _read_native_submission(address, saved.path, saved.owner)
+                    found = _read_native_submission(address, saved.path, saved.owner, current)
                     if isinstance(found, LocatedSubmission):
                         _check_same_request(found.destination, request, payload_hash, draft=legacy_draft)
                         filed = replace(found.destination, browser_token_digest=saved.browser_token_digest)

@@ -33,7 +33,7 @@ from scripts.lint.memory_test_support import write_config_fixture
 from scripts.review_links.test_page_question import question_outcome
 from scripts.production import (change_review, delivery_state, investigation, list_exchange, record_store, repeat_rule,
                                 staff, the_list, update_registration)
-from scripts.review_links import console, list_page, serve, settings_page, staff_names, studio_page
+from scripts.review_links import console, list_page, serve, settings_page, staff_names, studio_cache, studio_page
 from scripts.review_links import (answer_sources, change_browser, change_page, new_item_dialog, page_question,
                                   question_record)
 from scripts.review_links import review_actions, review_items, review_page, review_submissions, send_hold
@@ -58,10 +58,8 @@ STATE_CHIPS = {
     the_list.ItemState.WORKING: list_page.ListChip.WORKING,
     the_list.ItemState.ANSWERED: list_page.ListChip.ANSWERED,
     the_list.ItemState.SCHEDULED: list_page.ListChip.NEW,
-    the_list.ItemState.BLOCKED: list_page.ListChip.BLOCKED,
-    the_list.ItemState.NEEDS_ME: list_page.ListChip.NEEDS_ME,
     the_list.ItemState.DELIVERED: list_page.ListChip.DELIVERED,
-    the_list.ItemState.PAUSED: list_page.ListChip.PAUSED,
+    the_list.ItemState.QUEUED: list_page.ListChip.NEW,
 }
 # Use the natedev font for the layout checks on each machine.
 LAYOUT_PROOF_FONT = '<style>html:root,body .page-owner{font-family:"Noto Sans",system-ui,sans-serif}</style>'
@@ -71,16 +69,17 @@ def without_scripts(markup: str) -> str:
     return re.sub(r'<script\b[^>]*>.*?</script>', '', markup, flags=re.DOTALL)
 
 
-FIXTURE_ETA = "Nov 16 15:00 EST"
+# List 1088: the linked items table shows only the date of each fixture ETA.
+FIXTURE_DATE = "Nov 16"
 # A New item send in the live window test makes up to three real server saves and a recipient read.
 # A loaded gate machine can take more than 5 s for them, so each step has 30 s; a hang still fails.
 LIVE_WINDOW_STEP_MS = 30_000
 
 
 def linked_rows(section: ElementTree.Element) -> list[tuple[str, ...]]:
-    """Read each linked item row as its item, on main, ETA and state cells."""
-    return [tuple(''.join(cell.itertext()) for cell in list(row)[:4])
-            for row in section.findall('ul/li') if row.get('data-link-head') is None]
+    """Read each linked item row as its item, state and ETA cells."""
+    return [tuple(''.join(cell.itertext()) for cell in list(row)[:3])
+            for row in section.findall('ul/li') if row.get('data-link-head') is None and row.get('data-link-add') is None]
 
 
 AWAIT_STUDIO_FORM = r"""(row=>new Promise((resolve,reject)=>{
@@ -291,6 +290,203 @@ class ListPageFixture(unittest.TestCase):
             self.addCleanup(browser.close_test_pages)
         return browser
 
+    def check_studio_delta_refresh(self, browser: Literal["chrome", "firefox"]) -> None:
+        for number in range(1, 25):
+            kind = the_list.ItemType.BUG if number == 12 else the_list.ItemType.TASK
+            _ = self.add(f"Studio item {number}", number=number, item_type=kind)
+        removed = the_list.folder(MORTY.id) / "L2.md"
+        results: list[object] = []
+        complete = threading.Event()
+        clock_due = threading.Event()
+        case = self
+        probe = r'''<script>
+(async()=>{
+ const failures=[],check=(ok,message)=>{if(!ok) failures.push(message);};
+ const row=number=>document.querySelector('[data-number="'+number+'"]');
+ const wait=test=>new Promise((resolve,reject)=>{
+  const observer=new MutationObserver(ready);
+  const timer=setTimeout(()=>{observer.disconnect();reject(new Error('Studio did not apply the refresh.'));},6000);
+  function ready(){if(test()){observer.disconnect();clearTimeout(timer);resolve();}}
+  observer.observe(document.body,{childList:true,subtree:true,attributes:true});ready();
+ });
+ const paint=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+ const refreshPage=()=>dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
+ const fetchPage=window.fetch;
+ const titlePosts=[];
+ let responseType,etag,requestedTag,requestedDelta,change;
+ window.fetch=async(path,options)=>{
+  if(options?.method==='POST' && options.body?.get?.('action')==='edit-title') titlePosts.push(options.body);
+  const response=await fetchPage(path,options);
+  if(path===location.pathname && options?.method!=='POST'){
+   responseType=response.headers.get('Content-Type');
+   etag=response.headers.get('ETag');
+   const headers=new Headers(options.headers);
+   requestedTag=headers.get('If-None-Match');
+   requestedDelta=headers.get(DELTA_HEADER);
+   change=responseType===DELTA_MEDIA ? await response.clone().json() : null;
+  }
+  return response;
+ };
+ try{
+  const card=()=>row(12),words=()=>recordDetails(card()).querySelector('textarea[name="words"]');
+  card().querySelector('.list-toggle').click();
+  await wait(words);
+  words().focus({preventScroll:true});words().value='Keep this Studio draft.';
+  words().dispatchEvent(new Event('input',{bubbles:true}));
+  const headTop=()=>card().querySelector('.list-row').getBoundingClientRect().top;
+  scrollTo({top:headTop()+scrollY-document.querySelector('.page-top').offsetHeight-55,behavior:'instant'});
+  await paint();
+  const top=headTop();
+  check(scrollY>0 && top>0 && top<innerHeight,'The open card is visible after scrolling.');
+  const initial=document.querySelector('[data-list]');
+  refreshPage();
+  await wait(()=>!initial.isConnected);
+  await paint();
+  check(responseType.startsWith('text/html') && !requestedDelta && !requestedTag && etag,
+   'The first refresh reads a full page without a validator.');
+  const {titleRequest,titleToken}=card().dataset;
+  let shown=etag;
+  for(const [step,applied,number] of [
+   ['change',()=>row(3)?.querySelector('strong').textContent==='Studio item 3 changed',3],
+   ['add',()=>Boolean(row(25)),25],
+   ['remove',()=>!row(2),2],
+  ]){
+   const saved=await fetch('/fixture/'+step,{method:'POST'});
+   if(!saved.ok) throw new Error('The fixture could not '+step+' a row.');
+   refreshPage();
+   await wait(applied);
+   await paint();
+   check(responseType===DELTA_MEDIA && requestedTag===shown && change?.base===shown && etag!==shown,
+    step+' receives a delta from the displayed ETag.');
+   if(step==='remove') check(change?.removed.length===1 && change.removed[0].endsWith('/L'+number) && change.rows==='',
+    'The removed row is the only change.');
+   else check(change?.rows.match(/<tbody data-list-item/g)?.length===1 && change.rows.includes('data-number="'+number+'"'),
+    step+' sends only the changed row.');
+   check(step==='change' ? !change?.order : change?.order.length===(step==='add' ? 25 : 24),
+    step+' sends the order only when it changes.');
+   check(recordIsOpen(card()) && words()?.value==='Keep this Studio draft.' && document.activeElement===words(),
+    step+' keeps the open card, draft and focus.');
+   check(Math.abs(headTop()-top)<2,step+' keeps the open row at its scroll position.');
+   shown=etag;
+  }
+  const filter=value=>document.querySelector('[data-filter-row="type"] [data-filter-value="'+value+'"]');
+  filter('bug').click();
+  const onlyBugs=()=>filter('bug').getAttribute('aria-pressed')==='true' && !card().hidden && row(3).hidden;
+  check(onlyBugs(),'The Bug filter shows the bug and hides the task.');
+  const status=document.querySelector('[data-page-status]');
+  const readAt=Number(status.dataset.readAt);
+  const age=()=>status.querySelector('[data-status-age]').textContent;
+  Date.now=()=>(readAt+65)*1000;
+  await wait(()=>age()==='1 min ago');
+  const renewed=await fetch('/fixture/clock',{method:'POST'});
+  if(!renewed.ok) throw new Error('The fixture could not renew the data time.');
+  refreshPage();
+  await wait(()=>age()==='0 s ago');
+  check(responseType===DELTA_MEDIA && requestedTag===shown && change?.base===shown && etag!==shown,
+   'The clock refresh receives a delta from the displayed ETag.');
+  check(change?.rows==='' && change.removed.length===0 && !change.order,
+   'The clock refresh sends no changed rows.');
+  check(onlyBugs() && recordIsOpen(card()) && words()?.value==='Keep this Studio draft.',
+   'The clock refresh keeps the Bug filter and the open draft.');
+  filter('all').click();
+  check(!row(3).hidden && row(3).querySelector('strong').textContent==='Studio item 3 changed',
+   'The All filter restores the task with its updated title.');
+  check(titleRequest && titleToken && card().dataset.titleRequest===titleRequest && card().dataset.titleToken===titleToken,
+   'The kept row retains its signed title request across the deltas.');
+  const title=()=>card().querySelector('[data-label="Item"] strong').textContent;
+  const editTitle=()=>{
+   card().querySelector('[data-edit-title]').click();
+   return card().querySelector('[data-title-editor]:not([hidden])');
+  };
+  const unchanged=editTitle();
+  unchanged.requestSubmit();
+  check(unchanged.hidden && title()==='Studio item 12' && titlePosts.length===0,
+   'Saving the same title leaves the title unchanged.');
+  const edit=editTitle();
+  check(edit.dataset.request===titleRequest && edit.dataset.token===titleToken,
+   'The second edit uses the same signed title request.');
+  edit.elements.title.value='Edit the kept Studio row';
+  edit.requestSubmit();
+  await wait(()=>title()==='Edit the kept Studio row');
+  check(titlePosts.length===1 && titlePosts[0].get('request').startsWith(titleRequest+'.') &&
+   titlePosts[0].get('token')===titleToken,'The kept title request saves the edit.');
+ }catch(error){failures.push(String(error));}
+ await fetch('/fixture/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>'''.replace("DELTA_MEDIA", json.dumps(studio_page.DELTA_MEDIA)).replace(
+            "DELTA_HEADER", json.dumps(studio_page.DELTA_HEADER)).encode()
+
+        class Handler(serve.ReviewLinksHandler):
+            @override
+            def send_encoded_response(self, status: int, content: bytes, content_type: str,
+                                      headers: dict[str, str], prepared: bytes, *, cache_gzip: bool = False) -> None:
+                if (self.path == studio_page.PAGE_PATH and content_type.startswith("text/html")
+                        and self.headers.get("Sec-Fetch-Mode") == "navigate"):
+                    content = content.replace(b'</body>', probe + b'</body>')
+                    prepared = b''
+                super().send_encoded_response(status, content, content_type, headers, prepared, cache_gzip=cache_gzip)
+
+            @override
+            def do_POST(self) -> None:
+                match self.path:
+                    case "/fixture/change":
+                        _ = the_list.update(MORTY.id, "L3", {"title": "Studio item 3 changed"}, source="morty")
+                    case "/fixture/add":
+                        _ = case.add("Studio item 25", number=25)
+                    case "/fixture/remove":
+                        removed.unlink()
+                    case "/fixture/clock":
+                        cache = cast(serve.ReviewLinksServer, self.server).studio_cache
+                        rendered = threading.Event()
+
+                        def report(line: str) -> None:
+                            if line.endswith("(clock)"):
+                                clock_due.clear()
+                                rendered.set()
+
+                        cache.report = report
+                        with patch.object(time, "time", return_value=NOW.timestamp() + 65):
+                            clock_due.set()
+                            if not rendered.wait(TEST_HANG_GUARD_SECS):
+                                self.send_error(503)
+                                return
+                            cache.close()
+                    case "/fixture/results":
+                        length = int(self.headers.get("Content-Length", "0"))
+                        results.append(cast(object, json.loads(self.rfile.read(length))))
+                        complete.set()
+                    case _:
+                        super().do_POST()
+                        return
+                self.send_response(204)
+                self.end_headers()
+
+        with (patch.object(serve, "ReviewLinksHandler", Handler),
+              patch.object(serve, "loaded_module_stamps", return_value={}),
+              patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+              patch.object(list_page, "recover_pending"),
+              patch.object(studio_cache, "clock_seconds", side_effect=lambda: 0.0 if clock_due.is_set() else 3600.0),
+              started_review_server(("127.0.0.1", 0), self.root / "reviews") as server):
+            thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+            thread.start()
+            destination = f"http://127.0.0.1:{server.server_port}{studio_page.PAGE_PATH}"
+            try:
+                if browser == "chrome":
+                    chrome = self.chrome()
+                    chrome.navigate(destination)
+                    try:
+                        self.assertTrue(complete.wait(20), "Chrome did not report the Studio refresh.")
+                    finally:
+                        chrome.navigate("about:blank")
+                else:
+                    with self.firefox().single_origin_page(destination, 1440, 960, reduced_motion=True):
+                        self.assertTrue(complete.wait(20), "Firefox did not report the Studio refresh.")
+            finally:
+                server.shutdown()
+                thread.join(TEST_HANG_GUARD_SECS)
+        self.assertEqual(results, [[]])
+        self.assertEqual(the_list.load(MORTY.id, "L12").title, "Edit the kept Studio row")
+
     @classmethod
     def firefox(cls) -> MarionetteFirefox:
         # The process shares one Firefox; a test that closes it to free memory gets a new one later.
@@ -417,15 +613,12 @@ class ListPageFixture(unittest.TestCase):
                     super().new_item_post()
 
             @override
-            def html_response(self, status: int, content: bytes, *, delivery_pending: bool | None = None,
-                              builds_version: str = "", content_security_policy: str = "",
-                              cache_gzip: bool = False, prepared: bytes = b"") -> None:
-                # The probe changes the content, so the prepared gzip copy does not apply.
-                del prepared
-                if self.path == studio_page.PAGE_PATH:
+            def send_encoded_response(self, status: int, content: bytes, content_type: str,
+                                      headers: dict[str, str], prepared: bytes, *, cache_gzip: bool = False) -> None:
+                if self.path == studio_page.PAGE_PATH and content_type.startswith("text/html"):
                     content = content.replace(b"</body>", probe.encode() + b"</body>", 1)
-                super().html_response(status, content, delivery_pending=delivery_pending, builds_version=builds_version,
-                                      content_security_policy=content_security_policy, cache_gzip=cache_gzip)
+                    prepared = b""
+                super().send_encoded_response(status, content, content_type, headers, prepared, cache_gzip=cache_gzip)
 
             @override
             def json_response(self, status: int, fields: Mapping[str, object], *,
@@ -587,7 +780,7 @@ window.titleWait=ready=>new Promise((resolve,reject)=>{
     def add_after(self, item: the_list.ListItem, *numbers: int, related: tuple[int, ...] = ()) -> None:
         """Make an item come After the named items, as the Order choice saves it."""
         _ = the_list.update(MORTY.id, item.id, {
-            "related_to": related, "state": the_list.ItemState.BLOCKED,
+            "related_to": related, "marks": frozenset({the_list.ItemMark.BLOCKED}),
             "blocked_by": tuple(the_list.ItemDependency(number, the_list.AFTER_CONDITION) for number in numbers),
         }, source="morty")
 
@@ -1089,7 +1282,7 @@ async function studioUntil(condition,message){
     def check_list_tag_editor(self, steps: str) -> None:
         self.check_list_browser_actions(r'''
  const summary=()=>row().querySelector('.list-row');
- const editor=()=>recordDetails(row()).querySelector('[data-tag-editor]');
+ const editor=()=>row().querySelector('.list-row [data-tag-editor]');
  const input=()=>editor().querySelector('[data-tag-input]');
  const tags=()=>JSON.parse(row().dataset.tags ?? '[]');
  const type=text=>{input().value=text;input().dispatchEvent(new Event('input',{bubbles:true}));};
@@ -1398,10 +1591,17 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
   control.form.elements.feedback.dispatchEvent(new Event('input',{bubbles:true}));
   control.click();
  };
- const linkedItem=()=>dialog.querySelector('[data-list-item]');
- const openLinked=async number=>{
+ const readyLinkedItem=async()=>{
+  let item;
+  await ready(()=>{
+   item=dialog.querySelector('[data-list-linked-overlay] [data-list-item]');
+   return dialog.open && recordDetails(item)?.querySelector('.list-panel');
+  },'the loaded detail of the linked item');
+  return item;
+ };
+ const openLinked=number=>{
   recordDetails(row(number)).querySelector('[data-list-linked-card]').click();
-  await ready(()=>recordDetails(linkedItem())?.querySelector('.list-panel'),'the loaded detail of the linked item');
+  return readyLinkedItem();
  };
  const openChange=async number=>{
   await ready(()=>change(number),'the loaded detail of C'+number);
@@ -1703,6 +1903,7 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
  const toast=()=>detail().querySelector('[data-studio-question-update]');
  const oldLog=detail().querySelector('.list-log').textContent;
  const previousMark=detail().querySelector('.question-unread');
+ const earlierWords=previousMark?.closest('h3')?.nextElementSibling?.textContent;
  const content=document.querySelector('[data-list]');
  const replaced=new Promise(resolve=>{
   const observer=new MutationObserver(()=>{
@@ -1729,8 +1930,14 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
  if(CHECK_MARK){
   check(reply()?.closest('.page-question').querySelector('.question-unread')?.textContent==='New',
    'Show marks the new filed reply New.');
-  check(detail().querySelector('.question-unread')?.textContent===previousMark?.textContent,
-   'Show keeps the mark on the earlier answer.');
+  // Item 1087: the open item shows the newest answer. An earlier answer keeps its mark on its card,
+  // or it moves to the log.
+  const shownCard=reply()?.closest('.page-question');
+  const earlierCard=[...detail().querySelectorAll('.page-question')]
+   .find(card=>card!==shownCard && card.textContent.includes(earlierWords));
+  check(earlierCard ? earlierCard.querySelector('.question-unread')?.textContent===previousMark?.textContent
+   : detail().querySelector('.list-log').textContent.includes(earlierWords),
+   'Show keeps the mark on the earlier answer, or moves the answer to the log.');
  }
 """.replace('UPDATED_PAGE', json.dumps(updated).replace('<', r'\u003c')).replace(
             'NEW_WORDS', json.dumps(incoming.answer.text)).replace('READ_REFUSAL', json.dumps(refusal)).replace(
@@ -1910,20 +2117,27 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
             owner: the_list.ItemOwner = OWNER.id, number: int | the_list.NextNumber = the_list.NextNumber.AVAILABLE,
             next_check: the_list.NextCheck = the_list.NoTimestamp.UNSET,
             evidence: str = "Read https://example.invalid/proof?x=1&y=2.",
+            marks: frozenset[the_list.ItemMark] = the_list.NO_ITEM_MARKS,
             item_type: the_list.ItemType | the_list.NoItemType = the_list.ItemType.TASK) -> the_list.ListItem:
         changes: the_list.ItemChanges = {
-            "state": state, "next_check": next_check, "next_step": "Read the result and check the page.",
+            "state": state, "marks": marks, "next_check": next_check, "next_step": "Read the result and check the page.",
             "latest_status": "The page reads the saved records.", "done_when": "The checks pass.",
             "evidence": evidence,
             "eta": the_list.EtaRange(NOW + timedelta(hours=1), NOW + timedelta(hours=2))}
         if isinstance(item_type, the_list.ItemType):
             changes["item_type"] = item_type
-        return the_list.add(MORTY.id, title, owner=owner, number=number, source="nate", changes=changes)
+        item = the_list.add(MORTY.id, title, owner=owner, number=number, source="nate", changes=changes)
+        if isinstance(item_type, the_list.ItemType):
+            return item
+        # Item 753: only a record from before the type field has no type.
+        path = the_list.folder(MORTY.id) / f"{item.id}.md"
+        _ = path.write_text(re.sub(r"^item_type: .*\n", "", path.read_text(), count=1, flags=re.MULTILINE))
+        return the_list.load(MORTY.id, item.id)
 
     def fixture_items(self) -> list[the_list.ListItem]:
-        paused = self.add("Shared documentation structure", the_list.ItemState.PAUSED, number=41)
+        paused = self.add("Shared documentation structure", number=41, marks=frozenset({the_list.ItemMark.PAUSED}))
         removed = self.add("Removed task", number=54)
-        waiting = self.add("Remove the mesh code", the_list.ItemState.NEEDS_ME, number=58)
+        waiting = self.add("Remove the mesh code", number=58, marks=frozenset({the_list.ItemMark.NEEDS_ME}))
         done = self.add("Read the delivered page", the_list.ItemState.DELIVERED, number=63)
         status = self.add("Console status", number=105, owner=OTHER.id, next_check=NOW - timedelta(minutes=10))
         latest = self.add("The List in the console Straße", number=106, next_check=NOW + timedelta(hours=1))
@@ -1943,7 +2157,7 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
         return {**fields, "action": action, "words": "", "until": "", **changes}
 
     def waiting_dwight_item(self) -> tuple[the_list.ListItem, dict[str, str]]:
-        item = self.add("Read the waiting result", the_list.ItemState.NEEDS_ME, number=107)
+        item = self.add("Read the waiting result", number=107, marks=frozenset({the_list.ItemMark.NEEDS_ME}))
         item = the_list.update(MORTY.id, item.id, {"producer": DWIGHT.id}, source="morty")
         return item, self.fields(item, "read")
 
@@ -1976,7 +2190,7 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
 
     def browser_waiting_parking_refresh(self, *, unpark: bool, active_park: bool = False,
                                         lost: bool = False) -> None:
-        item = self.add("Keep a draft while waiting", the_list.ItemState.NEEDS_ME, number=3)
+        item = self.add("Keep a draft while waiting", number=3, marks=frozenset({the_list.ItemMark.NEEDS_ME}))
         root = self.root / "reviews"
         status = change_page.DeliveryStatus(root)
         if unpark:
@@ -2067,6 +2281,8 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
   methods.push(args[1]?.method || 'GET');return Reflect.apply(fetch,receiver,args);
  }});
  refreshMarkup=fixture.saved;
+ // Item 1084: the log is folded under its button. Open it before the save: the row in motion takes no click.
+ if(!parks) recordDetails(prior).querySelector('[data-log-toggle]').click();
  submit(parks ? 'park-until-delivered' : 'unpark',recordDetails(prior).querySelector('[data-feedback-form]'));
  if(parks) editOther();
  else recordDetails(prior).querySelector('.list-log-scroll').focus();
@@ -2105,7 +2321,7 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
         for number in range(1, 18):
             _ = self.add(f"List item {number}", number=number)
         before = self.render_card_fixture(root, include_counts=False).decode()
-        _ = the_list.update(MORTY.id, "L1", {"state": the_list.ItemState.BLOCKED}, source="morty")
+        _ = the_list.update(MORTY.id, "L1", {"marks": frozenset({the_list.ItemMark.BLOCKED})}, source="morty")
         after = self.render_card_fixture(root, include_counts=False).decode()
         steps = r"""
  const main=document.querySelector('main'),firstContent=main.firstElementChild;
@@ -3084,7 +3300,7 @@ window.fetch=async(_path,options={})=>{
   if(fields.get('action')==='read'){
    const page=new DOMParser().parseFromString(original,'text/html');
    const row=[...page.querySelectorAll('[data-list-item]')].find(row=>row.dataset.number==='106');
-   row.dataset.unread='false';row.querySelector('.list-dot')?.remove();recordDetails(row).querySelector('[value="read"]')?.remove();
+   row.dataset.unread='false';recordDetails(row).querySelector('[value="read"]')?.remove();
    original=page.documentElement.outerHTML;
   }
   const result={headers:new Headers(),ok:true,status:200,json:async()=>({state:'sent',unread:'false',
@@ -3213,7 +3429,7 @@ try{
  check(visible().map(row=>row.dataset.number).join(',')==='41,58,63,105,106','The number sort includes the parked row.');
  document.querySelector('[data-sort="0"]').click();
  check(visible().map(row=>row.dataset.number).join(',')==='106,105,63,58,41','A second click reverses the sort.');
- for(let column=1;column<8;column++){
+ for(let column=1;column<7;column++){
   document.querySelector('[data-sort="'+column+'"]').click();
   check(document.querySelector('[data-sort="'+column+'"]').parentElement.getAttribute('aria-sort')==='ascending','sort column '+column);
   if(column===1) await refreshOrder('Rows with equal Owner values keep their order after a refresh.');
@@ -3301,10 +3517,14 @@ try{
   'a zero chip stays in the row, dimmed and enabled');
  show('blocked');
  check(visible().length===0 && count('working')===2,'Selecting a zero chip keeps the other status counts.');
+ // Item 1018: the Owner chips live in the Owner pop-up, so open it to see them.
+ const ownerPicker=document.querySelector('[data-picker="owner"] [data-picker-open]');
+ ownerPicker.click();
  const zeroStaff=[staffChip('owner',OWNER),staffChip('producer',DWIGHT)];
  check(zeroStaff.every(button=>button.dataset.filterCount==='0' && !button.hidden && !button.disabled &&
   Number(getComputedStyle(button).opacity)<1 && button.getBoundingClientRect().width>0),
   'The zero staff chips stay visible, enabled and dimmed.');
+ ownerPicker.click();
 
  show('working');select('owner',OWNER);select('producer',DWIGHT);
  check(visible().length===0 && staffCount('owner','all')===1 && staffCount('producer','all')===1 && count('all')===1,
@@ -3331,7 +3551,9 @@ try{
  check(!selected.querySelector('label[for="'+words.id+'"]'),'the words box has no repeated visible label');
  check(!tell.closest('.list-actions') && tell.parentElement.querySelector('[data-send-status]'),'the status stays beside the separate primary button');
  const wordsRect=words.getBoundingClientRect(),tellRect=tell.getBoundingClientRect();
- check(tellRect.top>=wordsRect.bottom && Math.abs(tellRect.right-wordsRect.right)<1,'the button sits below the box at its right edge');
+ const composerRect=words.closest('.list-composer').getBoundingClientRect();
+ check(tellRect.top>=wordsRect.bottom && tellRect.bottom<=composerRect.bottom && tellRect.right<=composerRect.right
+       && composerRect.right-tellRect.right<=16,'the button sits in the bar of the words box at its right edge');
  check(tell.disabled,'empty words disable Tell morty');
  words.value=' \t\n ';words.dispatchEvent(new Event('input'));
  check(tell.disabled,'spaces disable Tell morty');

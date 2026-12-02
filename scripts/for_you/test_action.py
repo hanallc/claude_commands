@@ -6,6 +6,8 @@ import fcntl
 import io
 import json
 import os
+import re
+import shlex
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -17,6 +19,8 @@ from unittest.mock import patch
 
 from scripts.for_you import action
 from scripts.production import staff
+
+PRODUCE = Path(__file__).resolve().parents[2] / "commands" / "showrunner" / "produce.md"
 
 
 class ActionTests(unittest.TestCase):
@@ -364,6 +368,32 @@ class ActionTests(unittest.TestCase):
             result, _ = self.cli("withdraw", "--id", key, "--requested-by", "staff-b", "--reason", "Cancel.")
         self.assertEqual(result, 2)
         self.assertIn("Another requester", errors.getvalue())
+
+    def test_the_showrunner_word_wait_in_produce_md_files_and_withdraws_an_action(self) -> None:
+        words = {"name": "hana", "exact words": "yes", "host": "natedev", "cwd": "/fixture/repo",
+                 "staff id": self.requester.id, "why only the user": "Auto mode refused the resume.",
+                 "what waits": "13 hana units paused", "production": "hana", "topic": "resume",
+                 "why": "The word arrived."}
+
+        def documented(operation: str) -> list[str]:
+            found = re.search(rf"`~/\.claude/scripts/lib/py -m scripts\.for_you\.action ({operation} [^`]*)`",
+                              PRODUCE.read_text(encoding="utf-8"))
+            assert found is not None, operation
+            return shlex.split(re.sub(r"<([^<>]+)>", lambda part: words.get(part[1], part[0]), found[1]))
+
+        with staff.supplied_snapshot(staff.StaffSnapshot((self.requester,))), \
+                patch.object(action, "card_url", return_value="http://fixture/review"):
+            result, output = self.cli(*documented("add"))
+            self.assertEqual(result, 0)
+            key, _ = output.splitlines()
+            record = self.store.get(key)
+            self.assertEqual((record.status, record.command, record.waits),
+                             ("open", "yes (type in the hana tab)", "13 hana units paused"))
+            arguments = documented("withdraw")
+            self.assertIn("<key>", arguments)
+            result, _ = self.cli(*(key if argument == "<key>" else argument for argument in arguments))
+            self.assertEqual(result, 0)
+            self.assertEqual(self.store.get(key).status, "withdrawn")
 
     def test_card_url_uses_existing_review_path_and_encoded_key(self) -> None:
         from scripts.review_links import review_link

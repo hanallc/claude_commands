@@ -320,7 +320,7 @@ class ListPageDeliveryTests(ListPageFixture):
         with (patch.object(change_page, "send_to_staff", side_effect=send),
               patch.object(change_page, "review_alert_showrunners", return_value=(OWNER.id,)),
               self.studio_review_server() as origin):
-            self.open_studio_review_fixture(origin, "#show=needs-me")
+            self.open_studio_review_fixture(origin, "#show=question")
             self.studio_review_check(r"""
  const item=row(1);
  item.querySelector('.list-toggle').click();
@@ -353,7 +353,7 @@ class ListPageDeliveryTests(ListPageFixture):
         with (patch.object(change_page, "send_to_staff", side_effect=send_pending),
               patch.object(change_page, "review_alert_showrunners", return_value=()),
               self.studio_review_server() as origin):
-            self.open_studio_review_fixture(origin, "#show=needs-me")
+            self.open_studio_review_fixture(origin, "#show=question")
             self.studio_review_check(r"""
  const item=row(1);
  item.querySelector('.list-toggle').click();
@@ -608,10 +608,13 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
 const failures=[];
 const row=document.querySelector('[data-number="1"]');
 document.getElementById('filter-show-delivered').click();
-if(row.hidden || !row.querySelector('.list-dot')) failures.push('Delivered shows the unread delivery');
+if(row.hidden || row.dataset.unread!=='true') failures.push('Delivered shows the unread delivery');
 row.querySelector('.list-toggle').click();
 if(!recordDetails(row).querySelector('[value="read"]') || !recordDetails(row).querySelector('[data-list-review-card]'))
  failures.push('The waiting row shows Mark read and its change link');
+const suggested=[...recordDetails(row).querySelectorAll('[data-feedback-form] [data-suggested]')];
+if(suggested.length!==1 || suggested[0].value!=='read')
+ failures.push('The ordinary unread Delivered item suggests Mark read.');
 document.getElementById('filter-show-working').click();
 if(!row.hidden) failures.push('Working excludes the unread delivery');
 const result=document.createElement('p');result.id='probe-results';
@@ -676,7 +679,12 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                 self.assertIn(f'<strong>{native.title}</strong>', page)
                 self.assertIn('<h3>How to try</h3>', page[:page.index('</main>')])
                 self.assertIn(instructions, page[:page.index('</main>')])
-                self.assertIn('value="works">Works</button>', page)
+                rendered_row = page.split(f'data-number="{item.number}"', 1)[1].split('</tbody>', 1)[0]
+                form = rendered_row.split('data-feedback-form', 1)[1].split('</form>', 1)[0]
+                suggested = [button.group() for button in re.finditer(
+                    r'<button\b[^>]*\bdata-suggested\b[^>]*>[^<]*</button>', form)]
+                self.assertEqual(len(suggested), 1)
+                self.assertRegex(suggested[0], r'\bvalue="works"[^>]*>Works</button>$')
                 self.assertIn('value="not works">Not fixed</button>', page)
                 self.assertEqual(repaired.state_entered, NOW + timedelta(minutes=2))
                 stale = self.fields(repaired, "works")
@@ -732,7 +740,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                 panel = list_page.saved_action_state(MORTY.id, item.id, include_detail=True)
                 self.assertEqual(panel.get("next_step_html"), "<p>Nothing is open.</p>")
                 detail = panel.get("detail_html", "")
-                self.assertIn('<div class="list-panel"><div><section class="list-done" data-list-done>'
+                self.assertIn('<div class="list-panel list-panel-column"><div><section class="list-done" data-list-done>'
                               + '<p class="list-done-mark"><span>✓ Done</span></p>'
                               + f'<p><span>How</span><span>{instructions}</span></p>', detail)
                 self.assertIn(f'<p><span>Proof</span><span>nate pressed Works on {pressed}.</span></p>', detail)
@@ -875,7 +883,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
 
     def test_mark_read_on_a_waiting_item_with_an_open_question_sends_no_message(self) -> None:
         root = self.root / "reviews"
-        item = self.add("Answer the waiting question", the_list.ItemState.NEEDS_ME)
+        item = self.add("Answer the waiting question", marks=frozenset({the_list.ItemMark.NEEDS_ME}))
         with (patch.object(change_page, "send_question", return_value=question_outcome()),
               patch.object(staff, "caller_identity", return_value=MORTY.current_session), redirect_stdout(io.StringIO())):
             list_page.deliver(list_page.submit(root, urlencode(self.fields(item, "question", words="Did it pass?"))))
@@ -885,7 +893,8 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
             list_page.deliver(delivery)
             send.assert_not_called()
         assert state is not None
-        self.assertEqual((state["item_state"], state["open_question"]), ("Needs me", "true"))
+        self.assertEqual((state["item_state"], json.loads(state.get("item_marks", "[]")), state["open_question"]),
+                         ("Working", ["Needs me"], "true"))
         self.assertIsInstance(delivery, change_page.NoMessageDelivery)
 
     def test_remove_closes_before_delivery_and_repeated_requests_do_nothing(self) -> None:
@@ -1477,7 +1486,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_not_fixed_moves_the_repaired_row_to_working(self) -> None:
         item = self.file_repaired_report("The menu hides two choices")
-        _ = self.add("Another item needs attention", the_list.ItemState.NEEDS_ME)
+        _ = self.add("Another item needs attention", marks=frozenset({the_list.ItemMark.NEEDS_ME}))
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=2\n")
         root = self.root / "reviews"
         row = f'document.querySelector(\'[data-number="{item.number}"]\')'
@@ -2270,12 +2279,12 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                   patch.object(the_list, "feedback_notice_time", return_value=NOW),
                   patch.object(the_list, "feedback_requests", return_value={feedback.request: feedback})):
                 body = self.render_card_fixture(self.root / "reviews").decode()
-                cell = body.split('<td data-label="Update">', 1)[1].split('</td>', 1)[0]
-                notice = ElementTree.fromstring('<root>' + cell + '</root>').find('small')
+                cell = body.split('<td data-label="State">', 1)[1].split('</td>', 1)[0]
                 if text is None:
-                    self.assertIsNone(notice)
+                    self.assertNotIn('<small data-feedback-notice>', cell)
                     continue
-                assert notice is not None
+                notice_html = cell.split('<small data-feedback-notice>', 1)[1].split('</small>', 1)[0]
+                notice = ElementTree.fromstring('<small>' + notice_html + '</small>')
                 self.assertEqual(''.join(notice.itertext()), text + ", 13:00 EST")
                 self.assertEqual(tuple(span.text for span in notice.findall('span')), colored)
 
@@ -2453,8 +2462,8 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                 for transport, alert_ok in ((None, True), ("pending", True), ("uncertain", True),
                                             ("offline", True), ("offline", False), ("uncertain", False)):
                     with self.subTest(action=action, box=box, transport=transport, alert_ok=alert_ok):
-                        state = the_list.ItemState.NEEDS_ME if action == "read" else the_list.ItemState.WORKING
-                        item = self.add("Check the existing notice", state)
+                        marks = frozenset({the_list.ItemMark.NEEDS_ME}) if action == "read" else the_list.NO_ITEM_MARKS
+                        item = self.add("Check the existing notice", marks=marks)
                         item = the_list.update(MORTY.id, item.id, {"producer": DWIGHT.id}, source="morty")
                         if action == "unpark":
                             item = the_list.park(MORTY.id, item.id, NOW + timedelta(days=1), source="morty")
@@ -2563,8 +2572,8 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                     if action == "remove":
                         self.assertNotIn(f'data-key="{MORTY.id}/{item.id}"', body)
                     else:
-                        update = body.split('<td data-label="Update">', 1)[1].split('</td>', 1)[0]
-                        self.assertNotIn('<small>', update)
+                        update = body.split('<td data-label="State">', 1)[1].split('</td>', 1)[0]
+                        self.assertNotIn('data-feedback-notice', update)
                         self.assertIn('data-feedback-form', body)
                         log = body.split('<ol class="list-log">', 1)[1].split("</ol>", 1)[0]
                         self.assertIn("Feedback for morty", without_role_colors(log))
@@ -2577,8 +2586,8 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                     item = the_list.load(MORTY.id, item.id)
                     if action != "remove":
                         body = self.render_card_fixture(root).decode()
-                        update = body.split('<td data-label="Update">', 1)[1].split('</td>', 1)[0]
-                        self.assertNotIn('<small>', update)
+                        update = body.split('<td data-label="State">', 1)[1].split('</td>', 1)[0]
+                        self.assertNotIn('data-feedback-notice', update)
                         log = body.split('<ol class="list-log">', 1)[1].split("</ol>", 1)[0]
                         self.assertIn("Feedback sent to morty", without_role_colors(log))
                     before = send.call_count, item.log
