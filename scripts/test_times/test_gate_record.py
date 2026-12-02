@@ -199,7 +199,7 @@ class GateRecordTests(unittest.TestCase):
             VALUES ('d', 'd', 'gate', 32, 0, 0, 'full', 420, 16, 790)""").close()
         self.assertEqual(gate_record.history_time_limit(connection, 32, (), 16, False), gate_record.GateTimeLimit(630))
 
-    def test_an_aws_merge_gate_records_used_reads_until_the_first_green_one_of_the_day(self) -> None:
+    def test_an_aws_gate_records_used_reads_until_the_first_green_one_of_the_day(self) -> None:
         connection = sqlite3.connect(":memory:")
         self.addCleanup(connection.close)
         index.create_schema(connection)

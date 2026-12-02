@@ -38,7 +38,7 @@ class GateBoxTests(unittest.TestCase):
     def test_old_candidate_reads_both_wire_modes_from_its_commit(self) -> None:
         repo = Path(self.enterContext(tempfile.TemporaryDirectory()))
         _ = gate.checked_git(repo, 'init', '-q')
-        runner = repo / 'scripts/production/merge_gate.py'
+        runner = repo / 'scripts/production/gate.py'
         runner.parent.mkdir(parents=True)
         _ = runner.write_text('''from enum import Enum
 
@@ -190,7 +190,6 @@ subprocess.run = fail_log_put
         self.assertNotIn('basedpyright', gate_box.GUEST)
         startup = repr(inspect.getsource(python_startup))
         self.assertIn(startup, gate_box.GUEST)
-        self.assertNotIn('merge_gate', gate_box.GUEST)
         self.assertIn('gate_runner.SelectedModules', gate_box.CANDIDATE_GUEST)
         self.assertIn("'HEAD^{tree}'", gate_box.GUEST)
         self.assertIn("'update-ref', 'refs/remotes/origin/main', gate_request['origin_main']", gate_box.GUEST)
@@ -486,7 +485,6 @@ with mock.patch.object(gate, 'process_memory_mib'):
     compile(gate_box.GUEST, '<bootstrap>', 'exec')
     startup = repr(inspect.getsource(python_startup))
     assert startup in gate_box.GUEST
-    assert 'merge_gate' not in gate_box.GUEST.replace(startup, '')
     assert 'inspect.getsource' not in gate_box.GUEST
 '''
         reply = subprocess.run([sys.executable, '-c', code], cwd=ROOT, capture_output=True, text=True,
