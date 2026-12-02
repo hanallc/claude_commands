@@ -353,7 +353,7 @@ class FirstStepTests(unittest.TestCase):
                               mock.patch.object(queue_place, "wait_for_placement", return_value=exhausted)):
                             result = admitted.run_gate(run)
                         self.assertEqual(result.returncode, GATE_PRELAUNCH_REFUSED_STATUS)
-                        self.assertEqual(result.stderr, "Gate placement blocked\n")
+                        self.assertEqual(result.stderr, "Gate placement blocked. no capacity\n")
                         run.assert_called_once()
 
     def test_explicit_gate_targets_override_the_claude_default(self) -> None:

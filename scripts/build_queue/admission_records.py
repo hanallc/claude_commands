@@ -1977,6 +1977,7 @@ class MemoryConfig:
     query_timeout_seconds: float
     replay_retention_seconds: float
     ended_placement_seconds: float
+    remote_decline_wait_seconds: float
     reconnect_seconds: float
     silence_seconds: float
     outage_notice_seconds: float
@@ -2097,6 +2098,7 @@ def read_memory_config(*, report: bool = True) -> MemoryConfig:
                 wait_reply_seconds=number("wait_reply_seconds"), query_timeout_seconds=number("query_timeout_seconds"),
                 replay_retention_seconds=number("replay_retention_seconds"),
                 ended_placement_seconds=number("ended_placement_seconds"),
+                remote_decline_wait_seconds=number("remote_decline_wait_seconds"),
                 reconnect_seconds=number("reconnect_seconds"), silence_seconds=number("silence_seconds"),
                 outage_notice_seconds=number("outage_notice_seconds"),
                 reading_alert_seconds=number("reading_alert_seconds"),

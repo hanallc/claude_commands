@@ -1117,7 +1117,7 @@ The provider remains the physical release authority.
 A completed command remains terminal under the caller policy.
 A settled prelaunch refusal can produce a new attempt with the original queue position.
 Busy, blocked, and disk outcomes use normal polling.
-Other temporary Mac outcomes delay that target for 180 seconds.
+Other temporary Mac outcomes delay that target for `remote_decline_wait_seconds` (180 seconds).
 Permanent declines remove only that target from further retries.
 
 The views show each execution's host.

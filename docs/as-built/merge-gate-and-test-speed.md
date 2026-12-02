@@ -173,7 +173,7 @@ A busy, blocked, off, or unreachable guest lets placement consider the next mach
 An eligible named machine can take the run while the guest is in backoff.
 The queue waits at most 30 seconds for the reading.
 The next queue pass uses the result or treats the guest as unreachable.
-If placement fails, the wrapper reports `Gate placement blocked`.
+If placement fails, the wrapper reports `Gate placement blocked.` and the reason.
 A confirmed test failure gives status 1.
 A gate command in Merge tests uses `copies.py run --commit <sha>` with the prepared merge commit.
 The command uses `{tree}` for its checkout or repository argument.
