@@ -884,11 +884,12 @@ The build log index uses WAL mode, so a spilled update takes no exclusive lock a
 - The hourly vault sync fetches `refs/heads/main:refs/remotes/mac/main`. With the global `fetch.prune true`, the full source name keeps the ref on each run.
 - A vault stop question passes `--production` with the name from `config/build_targets.conf` key `vault.question_production` (`natedev`), read at use.
 - Replies, printed text, stored state and the question text are unchanged.
+- List 1035: the stop question and the stop message go to the root showrunner whose production document is in the repository of this code. The sync reads it from staff at each use, so a rename does not stop the question. No root, or more than one, stops the job with exit 1 and names the count. The key `vault.question_production` stays in config, unread, until a later change deletes it.
 
 **Files:**
-- `scripts/buildlog/vault_pull.py` — the fetch refspec; the production name from config.
-- `scripts/buildlog/test_vault_pull.py` — two syncs in a row with `fetch.prune true`, with and without a new Mac commit; the registration reads the config value at use.
-- `config/build_targets.conf` — `vault.question_production=natedev`.
+- `scripts/buildlog/vault_pull.py` — the fetch refspec; the receiver from staff (List 1035).
+- `scripts/buildlog/test_vault_pull.py` — two syncs in a row with `fetch.prune true`, with and without a new Mac commit; the registration reads the owner at use; the root showrunner rule.
+- `config/build_targets.conf` — `vault.question_production=natedev`, unread since List 1035.
 
 **Gotchas:**
 - A URL fetch into a fixed remote-tracking ref with a short source name (`main:refs/remotes/mac/main`) lets prune delete that ref on each second fetch. When the source moved, that fetch fails with `cannot lock ref`.
@@ -2117,3 +2118,44 @@ From nate (List 898, producer bob), via builds 12-01 09:40 EST: "what i want is 
 - The row tooltip shows the Changes line only when the text is not empty. A gate job keeps its Work line, because each gate job still carries a `changes` value.
 - integrate and promote keep their branch line.
 - Tests: `test_memory_feed` (test-only jobs have empty changes text), `test_memory_hover` (a test-only gate row shows Work and no Changes line; an integrate row shows its branch). `builds_page_real_rows.json` has the empty text.
+
+### L1010c — A test run on natedev shows Kill · status: done
+From builds (10:11 EST, a bug in List 1010 route c): "natedev gate rows take the gate-run Kill check (route c)." nate approved Kill for test run rows in route c.
+
+As built:
+
+- A natedev hold row of a test run gets its Kill reference through its copies.py run, as a guest or AWS test run row does. The reference comes from `kill_action.gate_candidate` and `kill_action.gate_target`.
+- A build row keeps its own Kill route first. The test run route applies only when that route gives no reference.
+- The Kill action side needs no change: `kill_action.live_gate_targets()` already resolves each natedev test run.
+- Tests: `test_memory_feed.test_a_natedev_test_run_row_gets_kill_through_its_copies_run` (natedev with a stop route gets the copies.py run reference; no stop route and the Mac give no Kill).
+
+### L1038 — The mac-linux icon is a big Apple with a small Linux badge · status: in progress
+
+From nate (List 1038, I259), via builds 12-01 09:59 EST: "for mac linux maek the mac icon big and the linux icon be the attachment - basically the oppolsite of what it is right now". He approved mockup 442629504510 at 10:06 EST.
+
+- `MACHINE_ICONS` gives `mac-linux` the Apple symbol with a Tux badge. The Machine cells and the Legend use it.
+- Tests: `test_memory_hover` (each machine icon in both states), `test_memory_feed` (the guest row Machine cell), `memory_page_proof.mjs` (row and legend icons).
+
+### L1076 — Kill moves to the end of the row and its tip names the pid · status: done
+
+From nate (List 1076, producer bob), via builds 12-01 EST: "the kill button should go to the end - the pid should be removed - if you hover on the kill button it should show the pid along with the kill this run and … copy icon next to it". nate approved mockup 886599bd85e6 at 12:55 EST, with the Waiting table addition.
+
+- The Pid column is removed from both tables. A `kill` column is the last column, after the row action.
+- The Kill cell keeps `data-kill-ref` and the "Kill is not available for this run yet" title. It carries `data-pid` when the run has a recorded pid.
+- Hover or focus on Kill shows the `#kill-tip` tooltip: "Kill this run", then "PID <pid>" and a copy button. The copy button writes the pid to the clipboard and shows "PID copied".
+- Addition: a waiting row tooltip shows a PID line when the waiter has a recorded pid.
+- Tests: `test_memory_hover` (column order, the kill cell pid, the waiting PID line), `memory_page_proof.mjs` (headers without Pid, the Kill tip text, the action column before Kill).
+
+### I301 — + on a Builds page line chooses the page owner's producer · status: done
+
+From nate, 12-02 00:46 EST, with the approved mockup:
+
+> when i hit + on an individual line it should default to bob as the producer of the owner of this page (which should be looked up in staff for the producer of the current page owner) - i shouldn't have to select it - it's 99.9% of the time going to be bob
+
+As built:
+
+- The + on a running or waiting line loads the producer of the Builds page owner from the New item options endpoint.
+- The dialog selects that producer and shows the reason above To. With no producer for the owner, the dialog opens with no selection.
+- The user can choose a different producer. The submission includes the row evidence.
+
+Tests: `test_new_item_dialog.py` checks the producer lookup, the reason, the choice of another producer, and the submission. `memory_page_proof.mjs` checks both tables.

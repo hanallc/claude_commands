@@ -29,12 +29,12 @@ import sys
 import tempfile
 from threading import Lock, local
 import time
-from typing import BinaryIO, Literal, cast, final
+from typing import BinaryIO, Final, Literal, cast, final
 from uuid import uuid4
 
 from scripts.aws_target import admin_secrets, gate_box, gate_dispatch, gate_source, key_refusal, ledger, run_cost, s3_presign
 from scripts.aws_target.aws_cli import aws_error_code
-from scripts.aws_target.aws_target import AwsCli, AwsUnavailable, control_lock, fetch_account_charges
+from scripts.aws_target.aws_target import AwsCli, AwsUnavailable, control_lock
 from scripts.aws_target.config import (AwsOn, account_settings_path, aws_switch, cloud_gate_off_reason, gate_deployment,
     gate_regions, read_settings)
 from scripts.aws_target.daily_limit import (COUNTED_IN_DAILY_LIMIT, OUTSIDE_DAILY_LIMIT, DailyLimitScope, OutsideDailyLimit,
@@ -45,7 +45,7 @@ from scripts.build_queue import (admission_client, admission_protocol as wire, c
     queue_place, remote_use, snapshot_codec)
 from scripts.build_queue.admission_wire import CloudGroup, NoCloudGroup, NO_CLOUD_GROUP
 from scripts.build_queue.placement import Available as Available, Unavailable as Unavailable
-from scripts.lib import cancellation, git_index, process_stop
+from scripts.lib import cancellation, git_index, limit_stops, process_stop
 from scripts.build_targets import target_config
 from scripts.buildlog import index as buildlog_index, store
 from scripts.lib import conf
@@ -159,6 +159,15 @@ def retryable_cloud_failure(outcome: dict[str, object]) -> RetryableCloudFailure
 
 def settings() -> conf.ConfigRead:
     return conf.read_or_repository('cloud_gate')
+
+
+LIFETIME_LIMIT = limit_stops.ConfigLimit('cloud_gate', 'lifetime_minutes')
+
+
+def record_lifetime_stop(request: dict[str, object], stop: str) -> None:
+    """Write one limit stop line: the lifetime of this gate attempt stopped or refused its work."""
+    limit_stops.record(LIFETIME_LIMIT, settings().whole('lifetime_minutes'),
+                       f"cloud gate attempt {ledger.text(request, 'attempt')}: {stop}")
 
 
 @dataclass(frozen=True)
@@ -501,12 +510,19 @@ def log_cloud_progress(text: str, size_vcpus: int, updated_at: float) -> cloud_p
     return cloud_progress.CloudProgress(state, size_vcpus, len(failed), updated_at, stage=stage)
 
 
-def log_box_use(text: str) -> tuple[int | remote_use.UnknownUse, int | remote_use.PidNotReported]:
-    """Read the newest box memory use in bytes and the gate pid on the box from the pushed log."""
+def log_box_use(text: str) -> tuple[int | remote_use.UnknownUse, int | remote_use.PidNotReported,
+                                     remote_use.BoxCpu | remote_use.CpuNotReported]:
+    """Read the newest box memory use in bytes, the gate pid and the box CPU busy percent from the pushed log.
+
+    The CPU gives the newest sample and the mean of all samples on this box.
+    """
     used: list[str] = re.findall(r' cpu_busy_percent=\S+ memory_used_bytes=(\d+)$', text, re.MULTILINE)
     pid: list[str] = re.findall(r'^gate_pid=(\d+)$', text, re.MULTILINE)
+    samples: list[str] = re.findall(r' cpu_busy_percent=(\d+(?:\.\d+)?) memory_used_bytes=\d+$', text, re.MULTILINE)
+    busy = [float(value) for value in samples]
+    cpu = remote_use.BoxCpu(busy[-1], sum(busy) / len(busy)) if busy else remote_use.CpuNotReported()
     return (int(used[-1]) if used else remote_use.UnknownUse(),
-            int(pid[-1]) if pid else remote_use.PidNotReported())
+            int(pid[-1]) if pid else remote_use.PidNotReported(), cpu)
 
 
 @dataclass(frozen=True)
@@ -755,12 +771,28 @@ def recorded_module_seconds(modules: Sequence[str]) -> dict[str, float]:
         return {}
 
 
+@dataclass(frozen=True)
+class InlineCleanup:
+    """The launch cleans due attempts in its own process before it reserves."""
+
+
+@dataclass(frozen=True)
+class ServiceCleanup:
+    """The launch starts the reconcile service for due attempts and does not wait for it (List 781)."""
+
+
+INLINE_CLEANUP: Final = InlineCleanup()
+SERVICE_CLEANUP: Final = ServiceCleanup()
+type LaunchCleanup = InlineCleanup | ServiceCleanup
+
+
 @final
 class GateWorker:
     """Own one durable launch, result transfer, and confirmed termination."""
     def __init__(self, api: AwsCli, book: ledger.CostLedger, settings_path: Path, sidecar: Path, *,
                  clock: Callable[[], float] = time.time, pause: Callable[[float], None] = time.sleep,
-                 dispatch: gate_dispatch.GateDispatchRecord | UnassignedCloudGate = UNASSIGNED_CLOUD_GATE) -> None:
+                 dispatch: gate_dispatch.GateDispatchRecord | UnassignedCloudGate = UNASSIGNED_CLOUD_GATE,
+                 launch_cleanup: LaunchCleanup = INLINE_CLEANUP) -> None:
         self.api = api
         self.box_region = api.region
         self.box_zone: str = ''
@@ -771,6 +803,7 @@ class GateWorker:
         self.clock = clock
         self.pause = pause
         self.dispatch = dispatch
+        self.launch_cleanup = launch_cleanup
         self.size_vcpus: int = 0
         self.spot: remote_use.SpotRetry | remote_use.NoSpotRetry = remote_use.NoSpotRetry()
         self.kept_modules: int = 0
@@ -794,27 +827,18 @@ class GateWorker:
         self.publish_use(text)
 
     def publish_use(self, log: str = '') -> None:
-        """Give the Builds page row the box vCPU count, memory use, gate pid and AWS region, as a natedev row has its own.
+        """Give the Builds page row the box vCPU count, memory use, gate pid, AWS region and CPU, as a natedev row has its own.
 
-        The memory use and the pid come from the pushed box log; before the first push they are unknown.
+        The memory use, the pid and the CPU come from the pushed box log; before the first push they are unknown.
         """
         vcpus: int | remote_use.UnknownVcpus = self.size_vcpus if self.size_vcpus > 0 else remote_use.UnknownVcpus()
-        used, pid = log_box_use(log)
+        used, pid, cpu = log_box_use(log)
         remote_use.publish(self.sidecar, remote_use.RemoteUse(vcpus, used, pid, self.clock(), region=self.box_region,
-                                                               spot=self.spot))
+                                                               spot=self.spot, cpu=cpu))
 
-    def charges(self, record_query: Callable[[Decimal], None] = lambda _fee: None) -> None:
-        now = int(self.clock())
-        def fetch(start: int, end: int) -> tuple[ledger.ChargeRead, ...]:
-            policy = read_settings(self.settings_path)
-            try:
-                readings = fetch_account_charges(self.api, start, end, now, policy.cost_explorer_read_usd)
-            except ledger.ChargeReadError as error:
-                record_query(error.query_usd)
-                raise
-            record_query(sum((reading.query_usd for reading in readings), Decimal(0)))
-            return readings
-        _ = self.book.refresh_charges(self.settings_path, now, fetch)
+    def charges(self) -> None:
+        """Use the saved bills; a gate makes no Cost Explorer read, so the hourly refresh is the only paid read."""
+        _ = self.book.saved_charges(self.settings_path)
 
     def upload(self, bucket: str, key: str, path: Path) -> None:
         _ = self.api.call('put-object', '--bucket', bucket, '--key', key, '--body', str(path), service='s3api')
@@ -969,6 +993,21 @@ class GateWorker:
     def cleanup_due(self, reservation: ledger.GateReservation) -> bool:
         return cleanup_due(reservation, int(self.clock()))
 
+    def start_reconcile(self) -> None:
+        """Hand due cleanups to the reconcile service, so a launch does not wait for an old box to end (List 781).
+
+        A failed service start cleans up in this process, as before.
+        """
+        now = int(self.clock())
+        if not any(cleanup_due(row, now) for row in self.book.read_snapshot().gate_reservations):
+            return
+        try:
+            start_reconcile_service(reconcile_command(self.book.directory, start_only=True, account=self.settings_path),
+                                    settings().number('api_timeout_s'), existing_unit='cloud-gate-reconcile')
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            print('The cloud gate reconcile did not start: ' + ' '.join(str(error).split()), file=sys.stderr, flush=True)
+            self.reconcile()
+
     def reconcile(self) -> None:
         """Clean expired or dead attempts while preserving live workers."""
         attempts: list[GateCleanupAttempt] = []
@@ -1063,9 +1102,12 @@ class GateWorker:
             pool.shutdown(wait=False, cancel_futures=True)
 
     def rank_variants(self, variants: Sequence[GateLaunchVariant], mode: str,
-                      live_prices: Sequence[ledger.RegionalSpotPrice] = ()) -> list[GateLaunchVariant]:
-        """Prefer available capacity, then the lowest Spot USD per hour, then the configured type order.
+                      live_prices: Sequence[ledger.RegionalSpotPrice] = (), *,
+                      outside_daily_limit: bool = False) -> list[GateLaunchVariant]:
+        """Prefer available capacity, then a type with few runs, then the lowest Spot USD per hour, then the type order.
 
+        A type with fewer than min_runs_per_instance_type finished runs of this kind in run_cost_days comes first, so
+        each type gets run evidence. A run outside the daily limit keeps the price order.
         Skip variants with a latest expiry or a median box time above max_gate_minutes."""
         values = settings()
         types = values.words('instance_types')
@@ -1091,21 +1133,26 @@ class GateWorker:
             snapshot = ledger.LedgerEvidence()
         quotas = gate_quota_capacity(self.book.directory, snapshot, now,
                                      max_age=max_age, cooldown=cooldown)
-        def capacity_order(variant: GateLaunchVariant) -> tuple[bool, bool, bool]:
+        min_runs = 0 if outside_daily_limit else values.whole('min_runs_per_instance_type')
+        type_runs = run_cost.finished_runs_by_type(history.run_history, mode)
+        def capacity_order(variant: GateLaunchVariant) -> tuple[bool, bool, bool, bool]:
             key = (variant.region, variant.instance_type, variant.zone)
             fit = quotas.fit(variant)
-            return fit.recently_refused, fit.full, key in zones
+            return fit.recently_refused, fit.full, key in zones, type_runs[variant.instance_type] >= min_runs
         zone_prices = run_cost.current_zone_prices(self.book.directory, now, max_age)
         zone_prices.update({(row.region, row.instance_type, row.zone): row.usd_per_hour for row in live_prices})
         prices = run_cost.deployed_gate_prices(eligibility.variants, zone_prices)
-        if not prices:
-            return sorted(eligibility.variants, key=capacity_order)
         # The lowest Spot USD per hour wins; a full or refused region falls to the next cheapest.
-        def order(item: tuple[int, GateLaunchVariant]) -> tuple[tuple[bool, bool, bool], bool, Decimal, int, int]:
+        def order(item: tuple[int, GateLaunchVariant]) -> tuple[tuple[bool, bool, bool, bool], bool, Decimal, int, int]:
             position, variant = item
             price = prices.get(variant)
             return capacity_order(variant), price is None, price or Decimal(0), type_rank(variant), position
-        return [variant for _, variant in sorted(enumerate(eligibility.variants), key=order)]
+        ranked = ([variant for _, variant in sorted(enumerate(eligibility.variants), key=order)] if prices
+                  else sorted(eligibility.variants, key=capacity_order))
+        if ranked and type_runs[first := ranked[0].instance_type] < min_runs:
+            print(f'Cloud gate places this run on {first}: it has {type_runs[first]} finished {mode} runs '
+                  + f'in run_cost_days; min_runs_per_instance_type={min_runs}.', flush=True)
+        return ranked
 
     def launch_switch(self, request: dict[str, object]) -> AwsOn | CloudDeclined:
         """Read the live switches before a worker sends a launch."""
@@ -1190,7 +1237,8 @@ class GateWorker:
             else:
                 readings = self.live_spot_prices(variants)
                 live_prices = [price for reading in readings if reading.used for price in reading.prices]
-                variants = self.rank_variants(variants, gate.SuiteMode.step(ledger.text(request, 'mode')), live_prices)
+                variants = self.rank_variants(variants, gate.SuiteMode.step(ledger.text(request, 'mode')), live_prices,
+                                              outside_daily_limit=OUTSIDE_DAILY_LIMIT in request)
                 if not variants:
                     self.book.resolve_gate(ledger.text(request, 'attempt'), ledger.GateAbsent(int(self.clock())))
                     return CloudDeclined(NO_GATE_RUN_TIME_VARIANT)
@@ -1313,6 +1361,7 @@ class GateWorker:
             self.size_vcpus = vcpus
             if not fresh_assignment and self.clock() >= expires:
                 self.book.resolve_gate(attempt, ledger.GateAbsent(int(self.clock())))
+                record_lifetime_stop(request, 'launch refused')
                 return CloudDeclined(GATE_REQUEST_EXPIRED_BEFORE_LAUNCH)
             launch_json = json.dumps(arguments)
             try:
@@ -1337,6 +1386,7 @@ class GateWorker:
                             sent_at = self.clock()
                             if sent_at > latest_launch:
                                 if earlier_call_may_have_launched:
+                                    record_lifetime_stop(request, 'launch refused')
                                     return CloudDeclined(GATE_REQUEST_EXPIRED_BEFORE_LAUNCH)
                                 break
                             try:
@@ -1406,6 +1456,7 @@ class GateWorker:
                 save(path, {**saved_order, 'variant': offset + 1})
         self.book.resolve_gate(ledger.text(request, 'attempt'), ledger.GateAbsent(int(self.clock())))
         if skipped_for_time:
+            record_lifetime_stop(request, 'launch refused')
             return CloudDeclined(GATE_REQUEST_EXPIRED_BEFORE_LAUNCH)
         return CloudDeclined('Spot capacity is unavailable in every configured region')
 
@@ -1486,7 +1537,10 @@ class GateWorker:
             # Read the wait before any launch, so a bad value costs no box.
             unreachable_wait_s = target_config.unreachable_wait_seconds(conf.read_or_repository('build_targets'))
             with step('reconcile'):
-                self.reconcile()
+                if isinstance(self.launch_cleanup, ServiceCleanup):
+                    self.start_reconcile()
+                else:
+                    self.reconcile()
             with step('read_snapshot'):
                 previous = next((row for row in self.book.read_snapshot().gate_reservations if row.attempt == attempt), None)
             if previous is not None and isinstance(previous.state, (ledger.GateAbsent, ledger.GateTerminated)):
@@ -1654,6 +1708,7 @@ class GateWorker:
                 if not row:
                     self.record_launch(request, ledger.text(arguments, 'InstanceType'), '', run_cost.EXPIRED_RESULT,
                                        'The instance expired without a final result')
+                    record_lifetime_stop(request, 'box stopped without a final result')
                     raise ValueError('The instance expired without a final result')
             finally:
                 with cancellation.defer_cleanup_signals():
@@ -2603,7 +2658,8 @@ def run_cloud(repo: Path, *, mode: gate.SuiteMode, full: bool, module_time_limit
                     if counted_interruption != folder.name:
                         attempt.interruptions += 1
                         counted_interruption = folder.name
-                        lost_boxes.append(lost_box(folder, aws_ended=True))
+                        lost_boxes.append(box := lost_box(folder, aws_ended=True))
+                        print(f'AWS ended a box; its passes were kept: {len(ledger.rows(box, "kept"))} modules.', flush=True)
                 else:
                     last_box_failure = outcome.reason
                     if counted_box_failure != folder.name:
@@ -2787,7 +2843,8 @@ def main() -> int:
         configuration = conf.read(settings_path)
         api = AwsCli(configuration.text('credentials_profile'), configuration.text('region'), settings().number('api_timeout_s'))
         # The reconcile step publishes no progress, so it has no sidecar.
-        return GateWorker(api, ledger.CostLedger(directory), settings_path, sidecar or Path(os.devnull), dispatch=dispatch)
+        return GateWorker(api, ledger.CostLedger(directory), settings_path, sidecar or Path(os.devnull), dispatch=dispatch,
+                          launch_cleanup=SERVICE_CLEANUP)
 
     if reconcile:
         gate_worker().reconcile()

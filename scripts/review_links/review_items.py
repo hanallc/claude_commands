@@ -51,7 +51,7 @@ SourceFailureFiler = Callable[[str, str], None]
 """File one Bug for a source label and its failure reason."""
 
 
-class ReviewSourceStamps(list[Path]):
+class ReviewSourceStamps(record_store.DerivedSources):
     """Record each source and its parent before a snapshot reads them."""
     def __init__(self, failure_filer: SourceFailureFiler | None = None) -> None:
         super().__init__()
@@ -87,6 +87,10 @@ class ReviewSourceStamps(list[Path]):
         self.notices[path, entry] = utf8_display(f'Could not load {label}.')
         reason = utf8_display(f'Could not load {label}: {error}')
         log_source_failure(state_root(), reason)
+        if isinstance(error, record_store.GitHistoryUnreadable):
+            # One Git fault reaches each document in the repository, so the report names the repository once.
+            label = str(error.repository)
+            reason = utf8_display(f'Could not read the Git history in {label}: {error.detail}')
         if self.failure_filer is None:
             return
         try:
@@ -98,7 +102,8 @@ class ReviewSourceStamps(list[Path]):
     def append(self, path: Path, /) -> None:
         super().append(path)
         if path not in self.before_read:
-            self.before_read[path] = source_stamp(path)
+            self.before_read[path] = stamp = source_stamp(path)
+            self.note_folder(path, stamp)
 
     @override
     def extend(self, paths: Iterable[Path], /) -> None:

@@ -3718,6 +3718,32 @@ class ProgramProfileTests(MemoryQueueFixture):
                 self.assertEqual(step_estimator.program_peak_estimate("gate", "host", NOW, self.root, 4 * GIB),
                                  admission_records.MeasuredProgramPeak(expected, len(peaks)))
 
+    def test_gpu_trial_build_reads_only_the_build_history_of_gpu_trials(self) -> None:
+        trials = self.root / "gpu-size-trial"
+        history = gate.admission_dir(self.root) / "anon_peaks.jsonl"
+        ended = store.utc_iso((NOW - timedelta(hours=1)).timestamp())
+        cargo = {"step": "build", "host": "host", "repo": "hana", "worktree": str(self.root / "rust/hana"),
+                 "anon_peak_bytes": 13 * GIB, "ended_at": ended}
+        trial_gate = {"step": "test-affected", "host": "host", "worktree": str(trials / "old/source"),
+                      "anon_peak_bytes": 20 * GIB, "ended_at": ended}
+        trial_build = {"step": "build", "host": "host", "repo": "hana", "worktree": str(trials / "old/source"),
+                       "anon_peak_bytes": 9 * GIB // 2, "ended_at": ended}
+        profile = admission_records.ProgramProfile("build", "hana", str(trials / "new/source"),
+            admission_records.HistoryPeakSizing(4 * GIB, admission_records.FirstProgramPeak(4 * GIB), 0.0))
+        cases = (((cargo, trial_gate), admission_records.FirstProgramPeak(4 * GIB)),
+                 ((cargo, trial_gate, trial_build), admission_records.MeasuredProgramPeak(9 * GIB // 2, 1)))
+        for rows, expected in cases:
+            with self.subTest(rows=len(rows)):
+                _ = history.write_text("".join(json.dumps(row) + "\n" for row in rows))
+                with (patch.object(step_estimator, "gpu_trial_root", return_value=trials),
+                      patch.object(store, "host_name", return_value="host"),
+                      patch.object(step_estimator, "git_identity", side_effect=AssertionError("the trial inferred a cargo identity"))):
+                    result = step_estimator.step_estimate(["build"], str(trials / "new/source"), profile, NOW, self.root,
+                        admission_policy_fixture(), first_peak_bytes=admission_configuration_fixture().program_first_peaks["cargo"])
+                assert isinstance(result.profile, admission_records.ProgramProfile)
+                self.assertEqual(result.profile.sizing.estimate, expected)
+                self.assertEqual((result.profile.repo, result.profile.step), ("hana", "build"))
+
     def test_expired_measured_gate_profile_retains_its_original_fallback_cap(self) -> None:
         profile = admission_records.ProgramProfile("gate", "installed/.claude", "checkout",
             admission_records.HistoryPeakSizing(4 * GIB, admission_records.MeasuredProgramPeak(GIB, 1),
@@ -3735,9 +3761,11 @@ class ProgramProfileTests(MemoryQueueFixture):
             admission_records.HistoryPeakSizing(4 * GIB, admission_records.FirstProgramPeak(4 * GIB),
                 NOW_EPOCH - admission_policy_fixture().timing.estimate_refresh_seconds))
         def estimate(program: str, host: str, now: datetime, root: Path, cap: int, *,
-                     share_percent: int | progress.ConfiguredPeakShare) -> admission_records.MeasuredProgramPeak:
+                     share_percent: int | progress.ConfiguredPeakShare,
+                     folder: Path | step_estimator.AllFolders) -> admission_records.MeasuredProgramPeak:
             self.assertEqual((program, cap, now, root), ("gate", 4 * GIB, NOW, self.root))
             self.assertIs(share_percent, progress.CONFIGURED_PEAK_SHARE)
+            self.assertIs(folder, step_estimator.ALL_FOLDERS)
             self.assertTrue(host)
             return admission_records.MeasuredProgramPeak(6 * GIB, 2)
         with patch.object(step_estimator, "program_peak_estimate", side_effect=estimate) as refreshed, \
@@ -4717,9 +4745,9 @@ class ProgressKeepAsideTests(unittest.TestCase):
 
     def test_gate_profiles_separate_types_and_share_test_only_copies(self) -> None:
         first = self.reservation("gate")
-        first["shape"] = gate.merge_gate_shape(["gate"])
+        first["shape"] = gate.gate_shape(["gate"])
         second: admission_records.Reservation = {**first, "worktree": "/another/gate"}
-        nightly: admission_records.Reservation = {**second, "shape": gate.merge_gate_shape(["gate", "--type-dirs", "scripts"])}
+        nightly: admission_records.Reservation = {**second, "shape": gate.gate_shape(["gate", "--type-dirs", "scripts"])}
 
         self.assertEqual(gate.reservation_profile_key(first, "host"),
                          gate.reservation_profile_key(second, "host"))
@@ -6545,6 +6573,30 @@ class QueueExplanationTests(MemoryQueueFixture):
         self.assertEqual([row.decision.state for row in fault.rows], ["hold", "hold", "admit"])
         self.assertEqual(gate.passed_rows(fault.policy.walk, fault.rows[2].owner, inputs.pending_remote_starts),
                          gate.PassedRows(0, 0, 0, 0, 0, 2))
+
+        path, preparation = inputs.ordered[1]
+        urgent: admission_records.Waiter = {**preparation, "need": 70 * GIB, "step": "build", "gpu_claim": "hana-gpu"}
+        inputs = replace(inputs, ordered=[inputs.ordered[0], (path, urgent), inputs.ordered[2]])
+        started = gate.admission_pass(inputs, inputs.now, admission_policy_fixture())
+        head, prep, following = started.rows
+        self.assertEqual(head, result.rows[0])
+        self.assertIsInstance(prep.admission, gate.ProposedAdmission)
+        self.assertEqual(following.decision.state, result.rows[2].decision.state)
+        self.assertEqual(following.decision.order_hold, result.rows[2].decision.order_hold)
+        self.assertEqual(following.decision.room.room, result.rows[2].decision.room.room - urgent["need"])
+
+    def test_disk_holds_a_gpu_claim_step_without_making_it_an_order_hold(self) -> None:
+        _ = self.waiting(300, 4 * GIB, 20, step="build", gpu_claim="hana-gpu", build_history_current=False)
+        _ = self.waiting(400, 2 * GIB, 5)
+        disk = admission_records.BuildSpaceLow(10, 20)
+        inputs = replace(self.snapshot_inputs(), build_space=disk)
+        result = gate.admission_pass(inputs, inputs.now, admission_policy_fixture())
+        prep, following = result.rows
+        assert isinstance(prep.reason, admission_records.HeadAdmissionStatus)
+        self.assertEqual(prep.reason.cause, disk)
+        self.assertEqual(following.reason, disk)
+        self.assertEqual([row.decision.state for row in result.rows], ["hold", "hold"])
+        self.assertIsInstance(following.decision.order_hold, admission_records.NoOrderHold)
 
     def test_rows_behind_a_pending_remote_start_use_the_room_left_after_its_need(self) -> None:
         # The head starts on another machine. It keeps its place and its need on natedev (List 705).

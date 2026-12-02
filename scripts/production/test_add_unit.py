@@ -667,7 +667,7 @@ class AddUnitLaunchTests(AddUnitTestCase):
         document = old_doc.read_bytes()
         for attempt in range(2):
             with self.subTest(attempt=attempt):
-                result = self.cli("alpha", "--plan", "docs/plans/given.md", subprocess_cli=True)
+                result = self.cli("alpha", "--plan", "docs/plans/given.md")
                 self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
                 self.assertEqual(result.stderr,
                     "add_unit: alpha is under original; to move it, run: staff.py move original/alpha build-followups\n")
@@ -1058,6 +1058,26 @@ class AddUnitLaunchTests(AddUnitTestCase):
                          rf"^- {LAUNCHED_AT:%H:%M %Z}: added alpha \(plan\), worktree ")
         self.assertEqual(len(self.log.read_text().splitlines()), 1)
         self.assertIn("alpha started: herdr session attach agents, workspace build-followups, tab alpha", result.stdout)
+
+    def test_code_mode_starts_without_remote_control_and_marks_the_staff_row(self) -> None:
+        with patch.object(add_unit, "wait_for_remote_control") as waited:
+            _ = self.successful("alpha", "--plan", "docs/plans/given.md", "--code-mode")
+        waited.assert_not_called()
+        arguments = self.agent_arguments()
+        self.assertNotIn("--remote-control", arguments)
+        self.assertEqual(arguments[arguments.index("-n"):], ["-n", "alpha", "--settings", '{"disableAgentView": true}'])
+        self.assertEqual(self.pane_environment()["CLAUDE_CODE_EXPERIMENTAL_CODE_MODE"], "1")
+        with patch.dict(os.environ, self.env):
+            row = next(row for row in staff.find(kind="unit") if row.name == "alpha")
+        self.assertEqual(row.code_mode, staff.CodeMode())
+
+    def test_a_default_launch_keeps_remote_control_and_no_code_mode(self) -> None:
+        _ = self.successful("alpha", "--plan", "docs/plans/given.md")
+        self.assertIn("--remote-control", self.agent_arguments())
+        self.assertNotIn("CLAUDE_CODE_EXPERIMENTAL_CODE_MODE", self.pane_environment())
+        with patch.dict(os.environ, self.env):
+            row = next(row for row in staff.find(kind="unit") if row.name == "alpha")
+        self.assertEqual(row.code_mode, staff.NoCodeMode())
 
     def test_a_review_named_unit_opens_unit_direct(self) -> None:
         _ = self.successful("review", "--plan", "docs/plans/given.md")

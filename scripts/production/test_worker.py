@@ -4762,15 +4762,15 @@ class WorkerCommandTests(unittest.TestCase):
         atomic_file.write_text_atomic(path, json.dumps(record))
         self.agent.append(pane, "user", "Detached run: after-done\nRun finished: private verification\nResult: FAIL")
         self.agent.append(pane, "assistant", "Run after-done failed. Tests: 0 passed, 0 failed.")
-        self.fixture.world.locations[pane]["agent_status"] = "idle"
+        self.fixture.world.locations[pane]["agent_status"] = "working"
         stopped = (patch.object(sessions, "session_liveness", return_value=sessions.SessionNotLive()),
                    patch("scripts.production.staff_sources.require_worker_stopped"))
         with stopped[0], stopped[1]:
             code, output, errors = self.command("end", row.name)
         self.assertEqual((code, output), (worker.ExitCode.KEPT, ""))
-        self.assertEqual(errors, "a detached run result awaits a matching DONE. Run worker.py answer "
-                         + f"{row.name} --text TEXT from the {self.fixture.parent.name} session to ask the worker for the DONE.\n")
+        self.assertEqual(errors, f"{row.name}: the worker is in a turn (agent state is working); run end again after the turn ends\n")
         self.assertEqual(staff.by_id(row.id), row)
+        self.fixture.world.locations[pane]["agent_status"] = "idle"
         run = self.fixture.world.run
 
         def accept_followup(*arguments: str, deadline: float = math.inf) -> str:
@@ -4786,6 +4786,17 @@ class WorkerCommandTests(unittest.TestCase):
         self.agent.complete(pane)
         with stopped[0], stopped[1]:
             self.assertEqual(self.command("end", row.name), (0, "done\n", ""))
+        self.assertIsNone(staff.by_id(row.id))
+
+    def test_end_takes_a_worker_staff_id_in_place_of_its_name(self) -> None:
+        # List 354: `end <staff id>` failed with "worker lock does not own this worker".
+        self.assertIs(self.dispatch(), worker.DispatchSubmission.SUBMITTED)
+        pane = self.agent.submitted[-1][0]
+        row = self.agent.row(pane)
+        self.agent.complete(pane)
+        with (patch.object(sessions, "session_liveness", return_value=sessions.SessionNotLive()),
+              patch("scripts.production.staff_sources.require_worker_stopped")):
+            self.assertEqual(self.command("end", row.id), (0, "done\n", ""))
         self.assertIsNone(staff.by_id(row.id))
 
     def test_answer_forwards_results_that_block_assignment_after_the_pass_ends(self) -> None:
@@ -5520,8 +5531,9 @@ class WorkerCommandTests(unittest.TestCase):
             with self.subTest(receipt=receipt):
                 self.assertIs(worker.waiting_recovery(receipt), expected)
 
-    def test_end_saves_finished_run_results_without_a_worker_pane(self) -> None:
-        for pane_state in ("closed", "stopped"):
+    def test_end_saves_finished_run_results_when_the_worker_pane_is_gone_or_idle(self) -> None:
+        # List 354: an idle live pane ends like a closed or stopped one; end closes it after it saves the results.
+        for pane_state in ("closed", "stopped", "idle"):
             with self.subTest(pane_state=pane_state):
                 name = f"missing-{pane_state}"
                 self.reply = self.run_dir / f"{name}-reply.txt"
@@ -5541,10 +5553,13 @@ class WorkerCommandTests(unittest.TestCase):
                 worker.save_reply(self.reply, "Earlier pass text.")
                 if pane_state == "closed":
                     self.fixture.world.remove_pane(pane)
-                else:
+                elif pane_state == "stopped":
                     self.assertTrue(self.fixture.world.stop(row, self.fixture.world))
-                self.assertEqual(self.command("answer", row.name, "--text", "Report the result.")[0],
-                                 worker.ExitCode.UNCERTAIN)
+                else:
+                    self.fixture.world.locations[pane]["agent_status"] = "idle"
+                if pane_state != "idle":
+                    self.assertEqual(self.command("answer", row.name, "--text", "Report the result.")[0],
+                                     worker.ExitCode.UNCERTAIN)
                 with (patch.object(sessions, "session_liveness", return_value=sessions.SessionNotLive()),
                       patch("scripts.production.staff_sources.require_worker_stopped")):
                     code, output, errors = self.command("end", row.name)
@@ -5570,17 +5585,22 @@ class WorkerCommandTests(unittest.TestCase):
         record.update(pane_dispatch_id=instance, exit_code=0, delivery="already delivered: old-result")
         atomic_file.write_text_atomic(path, json.dumps(record))
         self.agent.append(pane, "user", "Detached run: old-result\nRun finished: private verification")
-        self.fixture.world.locations[pane]["agent_status"] = "idle"
+        self.fixture.world.locations[pane]["agent_status"] = "working"
         code, _, errors = self.command("end", row.name)
         self.assertEqual(code, worker.ExitCode.KEPT)
-        self.assertIn("Run worker.py answer", errors)
+        self.assertIn("the worker is in a turn (agent state is working)", errors)
         self.assertIn(pane, self.fixture.world.locations)
-        self.fixture.world.remove_pane(pane)
-        with pane_fixtures.live_detached_run(self.run_dir, row):
-            code, _, errors = self.command("end", row.name)
-        self.assertEqual(code, worker.ExitCode.KEPT)
-        self.assertIn("a detached run is live", errors)
-        self.assertNotIn("Run worker.py answer", errors)
+        self.fixture.world.locations[pane]["agent_status"] = "idle"
+        for pane_state in ("idle", "closed"):
+            with self.subTest(pane_state=pane_state):
+                if pane_state == "closed":
+                    self.fixture.world.remove_pane(pane)
+                with pane_fixtures.live_detached_run(self.run_dir, row):
+                    code, _, errors = self.command("end", row.name)
+                self.assertEqual(code, worker.ExitCode.KEPT)
+                self.assertIn("a detached run is live", errors)
+                self.assertNotIn("Run worker.py answer", errors)
+                self.assertEqual(pane in self.fixture.world.locations, pane_state == "idle")
         self.assertEqual(staff.by_id(row.id), row)
         self.assertEqual(progress_history.pass_for_finalization(self.run_dir, instance)["status"], "active")
         self.assertFalse(self.reply.exists())

@@ -41,6 +41,20 @@ class ConfiguredFirstPeak:
 
 
 CONFIGURED_FIRST_PEAK = ConfiguredFirstPeak()
+
+
+@dataclass(frozen=True)
+class ClaudeProgramRow:
+    """The row shows the ~/.claude repository and keeps the verify call of its shell."""
+
+
+@dataclass(frozen=True)
+class RepositoryProgramRow:
+    """The row shows this repository and holds no verify place."""
+    repository: str
+
+
+CLAUDE_PROGRAM_ROW = ClaudeProgramRow()
 _SCOPE_TRACE_SAMPLING = wire.ScopeTraceSampling()
 
 
@@ -505,13 +519,16 @@ def refreshed_placement(request: wire.PlacementRequest, local: wire.LocalAdmissi
                    local=replace(local_context(refreshed), trace_sampling=local.trace_sampling))
 
 
-def wait_for_placement(request: wire.PlacementRequest, cancel_reason: str) -> PlacementEnd:
+def wait_for_placement(request: wire.PlacementRequest, cancel_reason: str, *,
+                       team_hint: admission_client.TeamRunsHint | admission_client.NoTeamRunsHint
+                       = admission_client.NO_TEAM_RUNS_HINT) -> PlacementEnd:
     """Send the placement request until the queue gives it a machine or ends its episode.
 
     An expired estimate rebuilds the local part of the request with refreshed_placement. An answer that
-    gives no machine, and an error, cancel the episode with cancel_reason.
+    gives no machine, and an error, cancel the episode with cancel_reason. A first-step wait names the
+    other waiting runs of its unit through team_hint.
     """
-    output = admission_client.WaitOutput()
+    output = admission_client.WaitOutput(team_hint=team_hint)
     try:
         with admission_client.placement_acquisition():
             while True:
@@ -616,7 +633,8 @@ class PlaceSetup:
 @contextmanager
 def place_setup(program: str | Sequence[str], repo: Path, *, batch: bool = False,
                 sizing: admission_records.HistoryPeakSizing | ConfiguredFirstPeak = CONFIGURED_FIRST_PEAK,
-                trace_sampling: wire.TraceSampling = _SCOPE_TRACE_SAMPLING
+                trace_sampling: wire.TraceSampling = _SCOPE_TRACE_SAMPLING,
+                row: ClaudeProgramRow | RepositoryProgramRow = CLAUDE_PROGRAM_ROW
                 ) -> Generator[PlaceSetup]:
     """Use full commands for purpose selection; retain named batch reservations.
 
@@ -654,8 +672,9 @@ def place_setup(program: str | Sequence[str], repo: Path, *, batch: bool = False
         request: Callable[[], wire.AdmitRequest] | None = None
         if purpose == ProgramPurpose.BATCH:
             assert not isinstance(estimate, ConfiguredFirstPeak)
+            shown = row.repository if isinstance(row, RepositoryProgramRow) else str(Path.home() / ".claude")
             profile = (estimate if isinstance(estimate, admission_records.InferFromArgv) else
-                       admission_records.ProgramProfile(name, str(Path.home() / ".claude"), str(repo.resolve()), estimate))
+                       admission_records.ProgramProfile(name, shown, str(repo.resolve()), estimate))
             start = admission_records.process_start_time(pid)
             if start is None:
                 raise QueuePlaceRefused("owner no longer exists")
@@ -664,6 +683,8 @@ def place_setup(program: str | Sequence[str], repo: Path, *, batch: bool = False
             def refresh() -> wire.AdmitRequest:
                 request = admission_client.step_request(
                     list(arguments) or [name], str(repo), owner, since, str(sidecar), episode, profile)
+                if isinstance(row, RepositoryProgramRow):
+                    request = replace(request, identity=replace(request.identity, verify=admission_records.NotVerifyCall()))
                 return replace(request, trace_sampling=trace_sampling)
             request = refresh
         yield PlaceSetup(temporary, sidecar, config, purpose, arguments, request)
@@ -673,10 +694,11 @@ def place_setup(program: str | Sequence[str], repo: Path, *, batch: bool = False
 def queue_place(program: str | Sequence[str], repo: Path, *, batch: bool = False,
                 sizing: admission_records.HistoryPeakSizing | ConfiguredFirstPeak = CONFIGURED_FIRST_PEAK,
                 before_check: Callable[[], None] = no_hold_wait,
-                trace_sampling: wire.TraceSampling = _SCOPE_TRACE_SAMPLING) -> Generator[QueuePlace]:
+                trace_sampling: wire.TraceSampling = _SCOPE_TRACE_SAMPLING,
+                row: ClaudeProgramRow | RepositoryProgramRow = CLAUDE_PROGRAM_ROW) -> Generator[QueuePlace]:
     """Wait for the reservation of the program in the queue, and hold it while the program runs."""
     # The reservation ends before its folder: the service can read the sidecar until release.
-    with (place_setup(program, repo, batch=batch, sizing=sizing, trace_sampling=trace_sampling) as setup,
+    with (place_setup(program, repo, batch=batch, sizing=sizing, trace_sampling=trace_sampling, row=row) as setup,
           ExitStack() as reservation):
         grant: HeldReservation | UnreservedProgram = UnreservedProgram()
         if setup.request is not None:
@@ -794,9 +816,36 @@ def shell_wait(args: ShellArguments) -> int:
                 pass
 
 
+WITHDRAW_USAGE = "usage: queue_place.py withdraw <run id>; the run id is pid:start, as the submit reply prints it"
+
+
+def withdraw(argv: list[str]) -> int:
+    """Remove one waiting run of the caller's unit from the line (List 590)."""
+    run = admission_client.parse_run_identity(argv[0]) if len(argv) == 1 else wire.NO_RUN
+    if isinstance(run, wire.NoRun):
+        print(WITHDRAW_USAGE, file=sys.stderr)
+        return 2
+    try:
+        unit = admission_client.step_identity("withdraw", os.getcwd()).unit
+        if not unit:
+            print("Refused: this folder belongs to no unit, so it has no runs to withdraw.", file=sys.stderr)
+            return 2
+        answer = admission_client.withdraw_run(run, unit)
+    except (wire.AdmissionUnavailable, OSError, ValueError) as error:
+        print(f"Refused: {error}.", file=sys.stderr)
+        return 2
+    if isinstance(answer, wire.Refused):
+        print(f"Refused: {answer.reason}.", file=sys.stderr)
+        return 2
+    print(f"Withdrawn: run {argv[0]} of {unit} left the line.")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
-    """Run a program in its queue place, or serve a shell step's admit, launch or release."""
+    """Run a program in its queue place, withdraw a waiting run, or serve a shell step's admit, launch or release."""
     argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ["withdraw"]:
+        return withdraw(argv[1:])
     # A run that loaded queue_place.py before this change still calls these actions.
     if argv[:1] in (["--program-start"], ["--scope-start"]):
         return startup.main(argv)

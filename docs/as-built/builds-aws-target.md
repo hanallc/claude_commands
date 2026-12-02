@@ -21,6 +21,9 @@ The configuration files remain the source for cap values.
 The spending guard reads `notification_recipient` and `notification_timeout_s` for each limit notice it attempts to send.
 The ledger keeps the recipient and timeout from when the guard created the notice.
 Each notice names the day or month that reached the limit.
+A refused gate booking and a refused Hana start also save and send the notice, after the ledger lock is released.
+The Hana daily budget saves its notice with the period `daily Hana`; the notice reads "The daily Hana limit for <day> applies."
+One notice is saved for each limit and period, so a second refusal on the same day sends nothing.
 The guard retries a failed notice after its saved retry deadline if the accounting period is still open.
 The guard rounds the saved retry deadline up to a whole second for older readers.
 When a notice's period ends in `accounting_zone`, the guard marks the pending notice as expired on its next check.
@@ -350,6 +353,8 @@ The account daily limit remains USD 35.
 The Hana daily budget includes Hana compute and storage within that account limit.
 Open compute exposure remains reserved after permit expiry until a lifecycle observation confirms `stopped` or `terminated`.
 Storage remains reserved after stop and termination until volume deletion is confirmed.
+A down run confirms the deletion. The hourly job also confirms it when AWS reports the data disk in `setup.json` absent (`hana_disk_check()` in `aws_target.py`, List 1041).
+The hourly check reads the disk only while a storage row is open and no compute row is open.
 Storage estimates use a 30-day month.
 The ledger reserves the remaining storage cost for every day that a permit reaches.
 With Hana off, a record at rest gets no AWS call, a record that is not at rest (starting, stopping, interrupted, a claim, a stop duty or open compute) is still observed and stopped unless `key_refused.json` holds the calls, and a start from outside the controller is not seen.
@@ -840,7 +845,10 @@ The worker installs no signal handler.
 The ledger records each worker's PID, process start identity, and attempt folder.
 Reconciliation preserves live workers and workers whose identity cannot be read.
 Reconciliation terminates expired attempts and attempts whose recorded worker has ended.
-Each worker reconciles before resuming a saved launch.
+Before a launch, a gate worker starts the `cloud-gate-reconcile` service when a booking is due for cleanup (List 781).
+The worker does not wait for that box to end. Its booking stays in the spending cap until the service confirms the end.
+When the service does not start, the worker prints `The cloud gate reconcile did not start: <error>` and cleans up in its own process.
+Trial workers clean up in their own process before each launch.
 A hard kill without a later start can leave the booking open.
 The ledger continues to estimate its cost for the spending cap.
 The AWS expiry function ends the box.
@@ -930,6 +938,9 @@ The live registry has no AWS scaler entry.
 
 The queue checks slot availability and daily spending room before it grants AWS.
 The availability and spending checks use `GateSpendingReader`.
+Each check runs in a child process of the admission service (`scripts/build_queue/scaler_reading.py`).
+A child without an answer within `api_timeout_s` ends, and the check shows "the AWS child process gave no answer in N s".
+The next check starts a new child.
 The reader reuses the decoded ledger, bills, and launch records while their file stamps match.
 After a ledger rewrite, it reuses unchanged observations and gate reservations.
 It validates changed rows and checks all rules that use more than one row.
@@ -1155,7 +1166,8 @@ An unbilled day is idle only if every run exposure that starts before its end ha
 An expired permit or reservation still counts until the ledger confirms closure.
 The page, spending guard, and admission use the usual prices and bill carry on run days.
 After the latest bill, an unbilled idle day carries retained resource costs and unknown usage types.
-It skips usage linked to runs and uses the usual accounting for Cost Explorer fees.
+An idle day skips usage linked to runs.
+The carry excludes Cost Explorer request rows. The ledger counts each day's Cost Explorer reads.
 The page, spending guard, and admission use the same idle-day rule.
 The guard keeps any higher established charges.
 The ledger and hours table exclude a closed Hana exposure only when its START record has a valid `start_refusal_code`.
@@ -1179,7 +1191,8 @@ The adjustment preserves query fees and any open gate allowances or reservations
 
 Each scheduled Cost Explorer read requests the last `cost_explorer_watch_days=45` completed UTC days.
 The watch must cover at least `cost_explorer_lookback_days=7`.
-The reader makes one scheduled query each day.
+The reader makes one scheduled query each day. Only the hourly account refresh reads; a gate start and a trial reconcile the saved bills and make no paid read.
+A failed read keeps the last good bill, and the next hourly refresh reads again.
 It saves the lookback days before it saves the older days.
 It logs a save error for an older day and continues with the other days.
 The query groups costs and quantities by usage type.
@@ -1187,8 +1200,11 @@ AWS charges USD 0.01 for each page of the answer.
 The 45-day answer can take more than one page.
 The ledger records the actual fee for each read.
 The watch derives the first settled amount from the first sequence of equal counted reads.
-The AWS page shows how many recorded days still match their first settled amount.
-It shows the date of the newest read in UTC and lists each day with a different current amount.
+The last section of the AWS page, `Late bill changes`, gives one summary line: the count of changed days, the total change and the largest change.
+Its day table lists each day with a different current amount and stays closed until it is opened.
+The section is hidden when no settled day changed.
+Spend shows a late change only when it puts a day over the daily limit, and names that day.
+nate, 2026-12-01 (List 1085): the other late changes need no action, so they go lower on the page and closed.
 The history keeps earlier differences when the newest read returns to the first settled amount.
 The watch sends one message for each read that finds changes that it has yet to report.
 The message goes to the session in `cost_explorer_change_recipient=bob`.
@@ -1225,6 +1241,9 @@ The flag is `gate.py --outside-daily-limit "<his words>"`; the words must not be
 `scripts/aws_target/daily_limit.py` holds the flag, the saved key and the scope types.
 The marked run can start when the day is at its limit.
 The monthly limit still counts the run.
+`merge_checkpoint.py` takes the same flag for a merge run: a single run, a `--batch` run or a `--from-child` hand-off (List 1095).
+It adds the flag and the words to each Merge tests command, so each gate, rerun, base check, batch probe and bump gate of the run carries them.
+Each Merge tests entry must be gate.py; if one is not, the run stops before any merge.
 
 1. `first_step` puts the gate words in the placement request. Admission reads the scope from those words, so the wire does not change.
 2. Admission keeps one scaler reading and one spending answer for each scope type.
@@ -1559,6 +1578,9 @@ Placement skips a type and region when the median box time, including boot, exce
 The user, 2026-11-14: a slow type costs more gate time than its lower price saves.
 The median uses the type's runs in that region, or its runs in all regions when the region has none.
 Placement can try a type without run history.
+A type with fewer than `min_runs_per_instance_type=5` finished runs of the run kind in `run_cost_days` ranks first, after capacity.
+Among those types, price decides; a run outside the daily limit keeps the price order.
+nate, 2026-12-01 (List 1062): each size gets run evidence while the day's spend is under the limit.
 A box that expires without a final result writes an `expired` launch history row.
 Placement skips a type, region, and mode if its latest outcome in the history window is an expiry.
 A later finish restores eligibility when the median box time meets the limit.
@@ -1652,6 +1674,14 @@ The reader decodes the full journal if the file did not grow, the file identity 
 Resumed launches keep that list and their offset-based ClientToken values.
 Older files with only `variant` retain configured order.
 Refusal handling, regional cost bookings, and the $35 daily and $400 monthly limits remain unchanged.
+
+Run `deploy.py cloudtrail-export --dry-run` first in a terminal.
+The dry run checks the encrypted administrator file and the terminal.
+It prints the regions, the 90-day window, the output path, and the AWS commands without credentials.
+Run `deploy.py cloudtrail-export` to read the event history with one passphrase prompt.
+The command reads the ordered union of `cloud_gate.conf` regions and the `aws_target.conf` region.
+It saves sorted counts by region, username, event source, and event name in `cloudtrail/summary.tsv` under the AWS target state directory.
+A failed regional read preserves the previous summary.
 
 The prices command prints regional Spot prices without resource identities.
 It reads gate regions, then `spot_candidate_regions`, without duplicates.
@@ -2151,6 +2181,15 @@ Run the pilot from the Hana checkout.
 
 The queue offers one Linux slot for the package and test pairs in `hana_gpu_selections`.
 `verify.sh test --target hana-gpu` omits the implicit workspace dev features.
+`--box-type <type>` keeps one type of `hana_gpu_instance_types`; a type outside the granted list is refused before launch.
+`--region <region>` searches only that region; a region outside `gate-deployment.json` is refused before launch.
+`--outside-daily-limit "<nate's words>"` books the GPU box outside `daily_limit_usd`; `monthly_limit_usd` and `gpu_size_trial_limit_usd` still count it.
+Other targets refuse the three flags.
+`check`, `build`, `doc`, `lint` and `example` also run on `--target hana-gpu` as one direct cargo step: `cargo check`, `build`, `doc` or `clippy`.
+The guest adds `--locked` and `--offline`; `doc` sets `RUSTDOCFLAGS=-D warnings`.
+The step passes on the cargo exit status alone; only nextest needs test evidence.
+The box refuses `cargo mend`, repair flags such as `--fix`, and `--manifest-path`, `--config` and `--target-dir`.
+A `build` on the box prints no binary path, because the box ends with its step.
 The executor captures the caller tree and passes the commit to the one-step GPU nextest worker.
 The worker uses the selected nextest profile and returns the exit status and both output streams.
 Cancellation in `verify.sh` stops the assigned GPU service and starts its cleanup.

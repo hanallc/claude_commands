@@ -1648,6 +1648,37 @@ process.stdout.write($("leftover-rows").innerHTML);
             (row,) = (cast(memory_feed.RunRow, row) for row in page["walk"] if row.get("guest_unconfirmed"))
             self.assertEqual(row.get("kill_ref"), expected)
 
+    def test_a_natedev_test_run_row_gets_kill_through_its_copies_run(self) -> None:
+        # List 1010 row c: a test run on natedev stops through its copies.py run, as a guest test run does.
+        reservation = memory_tests.ProgressKeepAsideTests.reservation("gate")
+        memory = admission_records.MeasuredMemory(2 * admission_records.GIB,
+                                                  anonymous=admission_records.AnonymousRunUse(admission_records.GIB))
+        inputs = memory_tests.ProgressKeepAsideTests.inputs((reservation,), (memory,))
+        inputs = replace(inputs, running=(replace(inputs.running[0], session_id="gate-session",
+            job=StepJob("test-affected"), owner_run=LiveBuildRun(4242, "77", 0.0)),))
+        reading = gate.queue_read_from(inputs, admission_policy_fixture())
+        run = kill_action.GateRunCandidate(4242, "77", "gate-session", "test affected")
+
+        def target(candidate: kill_action.GateRunCandidate, *_: object) -> kill_action.GateKillTarget:
+            self.assertEqual(candidate, run)
+            return kill_action.GateKillTarget(candidate, kill_action.GateChild(4243, "78"), staff.StaffId("phases-id"),
+                                              "phases, a unit director", "phases", "unit director")
+
+        def no_route(*_: object) -> kill_action.NoStopRoute:
+            return kill_action.NoStopRoute()
+
+        routes: tuple[tuple[str, Callable[..., object], str | None], ...] = (
+            ("natedev", target, run.reference), ("natedev", no_route, None), ("mac", target, None))
+        for machine, route, expected in routes:
+            with (self.subTest(machine=machine, expected=expected),
+                  mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(reading)),
+                  mock.patch.object(memory_feed, "host_name", return_value=machine),
+                  mock.patch.object(gate, "process_table", return_value={}),
+                  mock.patch.object(kill_action, "gate_target", side_effect=route)):
+                page = memory_feed.reading()
+            row, = [row for row in page["walk"] if not row.get("between_steps")]
+            self.assertEqual(row.get("kill_ref"), expected)
+
     def test_guest_gate_progress_comes_from_the_placement_sidecar(self) -> None:
         from scripts.build_queue.placement_test_support import (
             PlacementFixture, assignment_for, consume_guest_permission, guest_gate, mac_linux_and_natedev_request,
@@ -1690,7 +1721,9 @@ process.stdout.write($("leftover-rows").innerHTML);
                         tips, table = self.render_assignment_table(payload)
                         if sidecar_state == "written counter":
                             self.assertEqual(row.get("progress", {}).get("phase"), "testing")
-                            self.assertIn('<td class="place">testing</td><td class="done">58.3%</td>', table)
+                            # List 1093: a running row colors its Stage and Done cells by the stage and the share done.
+                            self.assertIn('<td class="place" data-stage="testing">testing</td><td class="done" data-stage="testing"'
+                                          + ' style="--done-mix:70.8%">58.3%</td>', table)
                             self.assertIn("Testing  7 of 12 modules", "\n".join(tips["walk"][page["walk"].index(row)]))
                         else:
                             self.assertIn('<td class="place">—</td><td class="done">—</td>', table)
@@ -1871,8 +1904,9 @@ process.stdout.write($("leftover-rows").innerHTML);
             pid=admission_records.PidNotRecorded(), started_at=now - 30, assignment_host="claude-aws",
             execution=execution_identity.ExecutionEvidenceUnavailable("execution evidence is unavailable", now),
             placement_candidates=candidates)
-        for use, shown in ((remote_use.RemoteUse(16, 3 * admission_records.GIB, 4242, now, region="eu-south-2"),
-                            (16, 3.0, 4242, "eu-south-2")),
+        box_cpu = remote_use.BoxCpu(88.4, 63.2)
+        for use, shown in ((remote_use.RemoteUse(16, 3 * admission_records.GIB, 4242, now, region="eu-south-2",
+                                                 cpu=box_cpu), (16, 3.0, 4242, "eu-south-2")),
                            (remote_use.RemoteUse(remote_use.UnknownVcpus(), remote_use.UnknownUse(),
                                                  remote_use.PidNotReported(), now), (None, None, None, None)),
                            (remote_use.NOT_READ, (None, None, None, None))):
@@ -1892,6 +1926,8 @@ process.stdout.write($("leftover-rows").innerHTML);
                                   pid if isinstance(pid, int) else None, row.get("aws_region")), shown)
                 # The Reading age of an AWS row is the time of its newest box memory reading.
                 self.assertEqual(row.get("read_at"), now if shown[1] is not None else None)
+                # List 1024: the box CPU busy percent now and its mean over the box's samples.
+                self.assertEqual(row.get("cpu_share"), {"now": 88.4, "average": 63.2} if shown[0] is not None else None)
                 self.assertNotIn("machine_runs", row)
         # The user, 11-30 (List 875): a run that lost a machine lists each machine, oldest first.
         spot = remote_use.SpotRetry((remote_use.LostMachine(now - 1440, now - 720, True),
@@ -2091,8 +2127,7 @@ process.stdout.write($("leftover-rows").innerHTML);
         text = "\n".join(tips["walk"][page["walk"].index(row)])
         self.assertIn("Runs on  mac-linux", text)
         self.assertIn("Folder  ~/build/claude/guest/8", text)
-        self.assertIn("Testing  7 of 12 modules", text)
-        self.assertIn("Done  58.3%", text)
+        self.assertIn("Testing  7 of 12 modules · 58.3%", text)
         self.assertIn("Targets  natedev or mac-linux or hana-aws", text)
         self.assertNotIn("Guest attempt", text)
         self.assertNotIn("guest-attempt", text)
@@ -2195,13 +2230,13 @@ process.stdout.write($("leftover-rows").innerHTML);
         self.assertEqual(counts, {"guest": 1, "waiting": 0, "host": 0, "mac": 1})
         # The Machine cell shows the bright guest icon and the confirmation status.
         self.assertIn('class="machine machine-icon run" data-machine="mac-linux"', table)
-        self.assertIn('<use href="#machine-linux"></use></svg>'
-                      + '<svg class="machine-badge" aria-hidden="true"><use href="#machine-apple"></use></svg>'
+        # nate, 12-01 (List 1038): mac-linux shows a big Apple with a small Linux badge.
+        self.assertIn('<use href="#machine-apple"></use></svg>'
+                      + '<svg class="machine-badge" aria-hidden="true"><use href="#machine-linux"></use></svg>'
                       + '</span> starting</td>', table)
         text = "\n".join(tips["walk"][page["walk"].index(guest)])
         self.assertIn("Runs on  mac-linux", text)
-        self.assertIn("Testing  2 of 5 modules", text)
-        self.assertIn("Done  40.0%", text)
+        self.assertIn("Testing  2 of 5 modules · 40.0%", text)
         self.assertIn("Targets  natedev or mac-linux or hana-aws", text)
         self.assertNotIn("Guest attempt", text)
         self.assertNotIn("unavailable", text.splitlines()[0])
@@ -2268,6 +2303,9 @@ process.stdout.write(JSON.stringify({
             original = row.get("key")
             cast(dict[str, object], cast(object, row))["name"] = "changed owner label"
             self.assertEqual(memory_feed.step_key(row), original)
+        shown_walk = [row for row in cast(list[dict[str, object]], payload["walk"])
+                      if row.get("queued") or row.get("kind") == "cloud"]
+        shown_walk[0]["cpu_share"] = {"now": 88.44, "average": 3.24}
         tips, table = self.render_assignment_table(payload)
         self.assertNotIn('class="unit"', table)
         names = {f"{kind}:{key}": name for kind, key, name in cast(list[tuple[str, str, str]],
@@ -2291,10 +2329,12 @@ process.stdout.write(JSON.stringify({
                     progress = cast(dict[str, object], row.get("progress", {}))
                     place = (str(row.get("stage") or progress.get("phase", "—")) if kind == "row" else
                              "cloud" if row.get("kind") == "cloud" else str(local_position))
-                    self.assertIn(f'<td class="place">{place}</td>', cell)
-                    self.assertRegex(cell, r'<td class="row-action"><button type="button" class="row-add"[^>]*>.*</button></td>$')
+                    stage = f' data-stage="{place}"' if kind == "row" and place in ("building", "testing") else ""
+                    self.assertIn(f'<td class="place"{stage}>{place}</td>', cell)
+                    # List 1076: the Kill cell is at the row end and holds the pid.
                     pid_title = ' title="Kill is not available for this run yet"' if kind == "row" else ""
-                    self.assertIn(f'<td class="pid"{pid_title}>{row["pid"]}</td>', cell)
+                    self.assertRegex(cell, r'<td class="row-action"><button type="button" class="row-add"[^>]*>.*</button></td>'
+                                     + re.escape(f'<td class="kill"{pid_title} data-pid="{row["pid"]}"></td>') + "$")
                     machine = str(row.get("machine") or "")
                     if kind == "wait":
                         # A queued row shows a dim icon for each machine that can take it.
@@ -2306,11 +2346,18 @@ process.stdout.write(JSON.stringify({
                         self.assertTrue(machine)
                         self.assertEqual([name for _, name in machine_icons(cell)], [machine])
                     if kind == "wait":
-                        self.assertIn('<td class="vcpus" colspan="2"></td>', cell)
+                        # List 1060: a waiting row has no vCPU cell; its machine cell spans the running columns after it.
+                        self.assertIn('<td class="machine" colspan="4">', cell)
+                        self.assertNotIn('class="vcpus"', cell)
+                        self.assertNotIn('class="cpu"', cell)
                     else:
                         cpus = row.get("vcpus")
                         shown_cpus = str(cpus) if isinstance(cpus, int) else "—"
                         self.assertIn(f'<td class="vcpus">{shown_cpus}</td>', cell)
+                        # List 1024: the share of the machine now, with the run's mean under it.
+                        shown_share = ('88%<span class="cpu-average">avg 3.2%</span>' if row.get("cpu_share")
+                                       else "—")
+                        self.assertIn(f'<td class="cpu">{shown_share}</td>', cell)
                     title = cast(memory_feed.QueueRowTitle, row["title"])
                     # A row with no unit shows the step after ": " in its name.
                     name = str(row["name"])
@@ -2906,6 +2953,30 @@ process.stdout.write(JSON.stringify({
                                       names=read_step_names())
         self.assertEqual((row.get("caller"), row.get("owner_text")), ("mac caller", "mac caller"))
         self.assertEqual(row["name"], "mac caller: nextest")
+
+    def test_step_cpu_share_is_the_change_since_the_last_read_over_the_whole_machine(self) -> None:
+        """List 1024: a step has no share at its first read; a step that left loses its sample."""
+        cpu = memory_feed.StepCpuReadings(cpu_count=4)
+        self.assertEqual(cpu.update({"a": 10.0, "b": 5.0}, 100.0), {})
+        self.assertEqual(cpu.update({"a": 30.0, "c": 1.0}, 110.0), {"a": 50.0})
+        self.assertEqual(cpu.update({"a": 30.0, "b": 9.0}, 120.0), {"a": 0.0})
+        self.assertEqual(cpu.update({"a": 40.0}, 120.0), {})
+
+    def test_a_running_local_step_shows_its_share_of_the_machine_since_the_last_read(self) -> None:
+        """List 1024: the CPU column of a natedev step is its CPU seconds since the last read over all CPUs."""
+        reading = reservation_reading()
+        cpu = memory_feed.StepCpuReadings(cpu_count=4)
+        pages: list[memory_feed.MemoryPage] = []
+        for at, seconds in ((100.0, 10.0), (110.0, 30.0)):
+            with (mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(reading)),
+                  mock.patch.object(memory_feed, "local_cpu_records", return_value=self.root),
+                  mock.patch.object(memory_feed, "step_cpu_use", return_value={"seconds": seconds}),
+                  mock.patch.object(time, "monotonic", return_value=at)):
+                pages.append(memory_feed.reading(step_cpu=cpu))
+        first, second = ([row for row in page["walk"] if "cpu" in row] for page in pages)
+        self.assertTrue(second)
+        self.assertEqual([row.get("cpu_share") for row in first], [None] * len(first))
+        self.assertEqual([row.get("cpu_share") for row in second], [{"now": 50.0}] * len(second))
 
     def test_a_mac_row_shows_cpu_only_from_an_exact_reading(self) -> None:
         """List 661: no CPU line until the Mac reading counts the sccache compiles of the build."""
@@ -5053,6 +5124,12 @@ const refresh = createPageRefresh(tick);
                 self.assertEqual(verify["call"], expected)
                 self.assertEqual(saved.call, original)
 
+    def test_a_call_that_shlex_cannot_split_still_has_command_parts(self) -> None:
+        # The Step cell tooltip is the one place that shows the call.
+        notes = memory_feed.call_notes(admission_records.VerifyCall("test", "verify test hana --local 'open", 1, 1), "nextest")
+        self.assertEqual(notes.get("command"), {"program": "verify", "verb": "test", "packages": ["hana"],
+                                                "options": [("--local", "'open")], "lists": []})
+
     def test_cargo_and_gate_commands_use_the_call_formatter(self) -> None:
         cases = (
             (("cargo", "test", "-p", "sample", "--release"), "cargo test -p sample --release"),
@@ -5070,6 +5147,26 @@ const refresh = createPageRefresh(tick);
         for arguments, expected in cases:
             with self.subTest(arguments=arguments):
                 self.assertEqual(memory_feed.build_command_call(arguments), expected)
+
+    def test_the_step_tooltip_command_splits_into_parts(self) -> None:
+        cases: tuple[tuple[tuple[str, ...], memory_feed.PageCommand], ...] = (
+            (("/nix/store/cargo", "nextest", "run", "-p", "a", "--package=b", "--filter", "x::y", "--filter", "x::z",
+              "--", "--nocapture"),
+             {"program": "cargo", "verb": "nextest", "packages": ["a", "b"], "options": [("", "run"), ("--", "--nocapture")],
+              "lists": [{"flag": "--filter", "values": ["x::y", "x::z"]}]}),
+            (("cargo", "test", "-v", "-v", "--", "--skip", "first", "--skip", "second", "hana"),
+             {"program": "cargo", "verb": "test", "packages": [], "options": [("-v ×2", ""), ("--", "hana")],
+              "lists": [{"flag": "--skip", "values": ["first", "second"]}]}),
+            (("gate.py", "--tests-only", "--module", "one", "--module=two"),
+             {"program": "gate.py", "verb": "", "packages": [], "options": [("--tests-only", "")],
+              "lists": [{"flag": "--module", "values": ["one", "two"]}]}),
+            (("verify", "final", "sample", "--local", "creates a Linux install"),
+             {"program": "verify", "verb": "final", "packages": ["sample"],
+              "options": [("--local", "creates a Linux install")], "lists": []}),
+        )
+        for words, expected in cases:
+            with self.subTest(words=words):
+                self.assertEqual(memory_feed.command_parts(words), expected)
 
     def test_queued_cargo_keeps_the_command_from_the_admission_child(self) -> None:
         base = with_wait_reason(reservation_reading(), admission_records.NeedsMemory())
@@ -7537,7 +7634,7 @@ def machine_icons(row: str) -> list[tuple[str, str]]:
 
     An icon has the state "run" or "dim" and its name as its accessible name. An unknown machine is text, with no state.
     """
-    cell = re.search(r'<td class="machine">(.*?)</td>', row, flags=re.S)
+    cell = re.search(r'<td class="machine"(?: colspan="\d+")?>(.*?)</td>', row, flags=re.S)
     assert cell is not None
     machines = cast(list[tuple[str, str, str]], re.findall(
         r'<span class="machine(?: machine-icon (run|dim))?" data-machine="([^"]+)"(?:[^>]* role="img" aria-label="([^"]+)")?>',

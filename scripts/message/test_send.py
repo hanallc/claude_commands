@@ -225,7 +225,7 @@ class RelayAccountTests(unittest.TestCase):
             approved = {"to": RELAY_FIXTURE_TARGET, "message": "body\nSender native id: unavailable",
                         "summary": "Preview"}
             _ = expected.write_text(json.dumps(approved))
-            command = [sys.executable, "-I", "-c", send.RELAY_TOOL_GUARD, str(expected), str(approval)]
+            command = [sys.executable, "-I", "-S", "-c", send.RELAY_TOOL_GUARD, str(expected), str(approval)]
             inputs = {"to": "session:other", "message": "body", "summary": "Different", "extra": "keep"}
             for tool, tool_id in (("ListAgents", "t0"), ("SendMessage", "")):
                 with self.subTest(tool=tool, tool_id=tool_id):
@@ -726,7 +726,7 @@ send._bound_relay(message, 2, [], {}, attempt)
             fake = base / "fake-claude"
             message = fixture_bound_message("uds:/fixture", "copy-sender", "Copy", "body")
             payload = stream(INIT, call(send.agent_text(message, via_relay=True)), answer(OK))
-            _ = fake.write_text(f"#!{sys.executable}\nprint({payload!r}, end='')\n")
+            _ = fake.write_text(f"#!/bin/sh\nprintf '%s' {shlex.quote(payload)}\n")
             fake.chmod(0o755)
             with (mock.patch.dict(os.environ, {
                     "HOME": str(home), "PYTHONPATH": str(other), "RELAY_IMPORT_RECORD": str(record),
@@ -3217,6 +3217,16 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         self.assertEqual(len(self.relayed), 2)
         self.assertEqual([row["outcome"] for row in self.log()], outcomes)
         self.assertEqual(self.send("--text", "Morty recovered").outcome, "sent")
+
+    def test_repeat_guard_held_copy_keeps_its_key_claim(self) -> None:
+        _ = write_config_fixture(self.root / "config/send_repeat_guard.conf", "repeat_count=3\n")
+        self.session("recipient", "Recipient")
+        plain = ["--to", "session:recipient", "--from", "shutdown", "--text", "Continue where you stopped."]
+        keyed = [*plain, "--key", "quota-continue-recipient-entry", "--repeat-minutes", "10080"]
+        outcomes = [send.send(local_options(plain)).outcome for _ in range(2)]
+        outcomes += [send.send(local_options(keyed)).outcome for _ in range(2)]
+        self.assertEqual(outcomes, ["sent", "sent", "held", "skipped"])
+        self.assertEqual(len(self.relayed), 2)
 
     def test_named_processes_are_distinct_and_a_busy_guard_admits_delivery(self) -> None:
         for name in ("Ada", "Abe", "Bea"):

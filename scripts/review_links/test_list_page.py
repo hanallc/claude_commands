@@ -23,7 +23,6 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 from uuid import uuid4
 from xml.etree import ElementTree
 from zoneinfo import ZoneInfo
-from scripts.accounts import accounts
 from scripts.agents.remote import local_machine
 from scripts.herdr.place import HerdrPlace
 from scripts.lib import conf, file_lock
@@ -34,20 +33,19 @@ from scripts.lint.memory_test_support import write_config_fixture
 from scripts.message import send_result
 from scripts.review_links.test_page_question import FakeQuestionTransport, question_outcome
 from scripts.production import (change_review, change_routing, delivery_state, investigation, list_exchange, record_store, repeat_rule,
-                                session_pane, session_staff, showrunners, staff, the_list, unrouted_alert, update_registration)
+                                session_pane, session_staff, staff, the_list, unrouted_alert, update_registration)
 from scripts.production.staff_test_support import legacy_producer_fixture
 from scripts.production.update_registration import QuestionStaff
-from scripts.review_links import (console, go_ledger, image_store, list_page, page_frame, serve, staff_names,
-                                  studio_page)
+from scripts.review_links import (console, go_ledger, image_store, list_page, page_frame, serve, settings_page,
+                                  staff_names, studio_page)
 from scripts.review_links import answer_sources, change_browser, change_page, images, new_item_dialog, page_question, page_version, question_record
 from scripts.review_links import review_actions, review_items, review_link, review_page, review_submissions
 from scripts.review_links.browser_test_support import Chrome, assert_status_states
 from scripts.review_links.server_test_support import started_review_server
-from scripts.review_links.test_change_page import BrowserForms
 from scripts.review_links.test_staff_names import without_role_colors
 from scripts.review_links.list_page_test_support import (ListPageFixture, MORTY, OWNER, OTHER, DWIGHT, NOW,
-                                                         STATE_CHIPS, LAYOUT_PROOF_FONT, without_scripts, FIXTURE_ETA,
-                                                         linked_rows, AWAIT_STUDIO_FORM, closes_idle_firefox,
+                                                         STATE_CHIPS, LAYOUT_PROOF_FONT, without_scripts,
+                                                         FIXTURE_DATE, linked_rows, AWAIT_STUDIO_FORM, closes_idle_firefox,
                                                          load_tests as load_tests)
 from scripts.statusline import counts_row, rebuild_row
 
@@ -196,6 +194,20 @@ document.body.append(result);
         self.assertIn("Publish the closed change", row)
         self.assertNotIn("<small data-list-check>", row)
         self.assertEqual(list_page.saved_action_state(MORTY.id, item.id)["check_html"], "")
+
+    def test_an_open_closed_item_says_who_closed_it_and_when(self) -> None:
+        # List 1149: a Closed item has no Close buttons, so its open item says why in their place.
+        for number, source, name in ((125, the_list.PAGE_SOURCE, "nate"), (126, "morty", "morty")):
+            with self.subTest(source=source):
+                item = self.add("Show who closed the item", number=number)
+                closed = the_list.close(MORTY.id, item.id, "The change is live.", source=source)
+                assert isinstance(closed.closed, datetime)
+                local = closed.closed.astimezone(user_zone())
+                detail = str(list_page.saved_action_state(MORTY.id, item.id, include_detail=True).get("detail_html", ""))
+                note = detail.split("<p data-closed-note>", 1)[1].split("</p>", 1)[0]
+                self.assertIn("This item is closed. ", note)
+                self.assertIn(name, note)
+                self.assertTrue(note.endswith(f" closed it on {local:%b} {local.day} at {local:%H:%M %Z}."), note)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_exact_window_retry_returns_the_first_item_and_closes(self) -> None:
@@ -618,9 +630,10 @@ if(example.search){
 }
 if(example.filterOn){
  reset().click();
- const all=chip('owner','all');
+ // L1018: the Owner chips are in the Owner pop-up, so the Owner pill is the first filter.
+ const all=chip('owner','all'),ownerPill=document.querySelector('[data-picker="owner"] [data-picker-open]');
  check(!words.value && !blocked() && all.getAttribute('aria-pressed')==='true'
-  && document.activeElement===all,'Show all items resets the filters and focuses the first filter.');
+  && document.activeElement===ownerPill,'Show all items resets the filters and focuses the first filter.');
  check(!empty() && rows.every(row=>!row.hidden),'Show all items reveals every row.');
 }
 ''')
@@ -753,9 +766,42 @@ if(example.filterOn){
                                         + '</section>')
         self.assertEqual(parsed.findtext('h3'), 'Linked items · 1 of 3 closed')
         self.assertEqual(linked_rows(parsed), [
-            ('#406 not found', 'not yet', '—', ''), ('#512 Close this check', '—', '—', 'Closed'),
-            ('#713 Check the notice', 'not yet', FIXTURE_ETA, 'Working'),
+            ('#406 not found', '', '—'), ('#512 Close this check', 'Closed', '—'),
+            ('#713 Check the notice', 'Working', FIXTURE_DATE),
         ])
+
+    def test_open_item_follows_the_approved_studio_design(self) -> None:
+        """List 1084, 1088, 1089 and 1090: one column, the Tags column, the link row and the folded log."""
+        _ = self.add("Ship the store", number=1)
+        item = self.add("Follow the store", number=2)
+        _ = the_list.update(MORTY.id, item.id, {"related_to": (1,)}, source="morty")
+        _ = the_list.add_tag(MORTY.id, item.id, the_list.Tag("speed"), source="morty")
+        body = without_scripts(self.render_card_fixture(self.root / "reviews", include_counts=False).decode())
+        head = body.split('<thead>', 1)[1].split('</thead>', 1)[0]
+        self.assertTrue(head.endswith('<th scope="col">Tags</th></tr>'))
+        self.assertNotIn('>Update<', head)
+        self.assertIn('<col class="list-tags-column">', body)
+        row = body.split('data-number="2"', 1)[1].split('</tr>', 1)[0]
+        tags = row.split('<td data-label="Tags">', 1)[1]
+        self.assertIn('<span class="list-row-tag" data-row-tag="speed">', tags)
+        self.assertIn('aria-label="Remove tag speed"', tags)
+        self.assertIn('<input type="text" data-tag-input aria-label="Add tag" autocomplete="off" placeholder="+ tag">', tags)
+        self.assertNotIn('data-row-tag=', row.split('<td data-label="Tags">', 1)[0])
+        panel = body.split('data-number="2"', 1)[1].split('</tbody>', 1)[0]
+        self.assertNotIn('data-tag-editor', panel.split('</tr>', 1)[1])
+        order = ['list-lead', 'data-linked-items', '<div class="list-composer"><textarea', 'data-log-toggle', 'class="list-log-fold"']
+        places = [panel.index(marker) for marker in order]
+        self.assertEqual(places, sorted(places))
+        self.assertRegex(panel, r'<button type="button" class="list-log-toggle" data-log-toggle aria-expanded="false"'
+                         + r' aria-controls="log-[^"]+-panel"><span class="list-chevron" aria-hidden="true">›</span>Log <b>\d+</b></button>')
+        self.assertRegex(panel, r'<div class="list-log-fold" id="log-[^"]+-panel" hidden>')
+        composer = panel.split('<div class="list-composer">', 1)[1]
+        self.assertLess(composer.index('<div class="list-composer-bar"><div class="list-actions">'),
+                        composer.index('<div class="list-tell">'))
+        links = panel.split('data-linked-items>', 1)[1].split('</section>', 1)[0]
+        self.assertRegex(links, r'<li class="link-add" data-link-add="">.*</li></ul>')
+        unlink = links.split('data-unlink-item="1"', 1)[1].split('</button>', 1)[0]
+        self.assertIn('<svg viewBox="0 0 24 24" aria-hidden="true">', unlink)
 
     def test_studio_lists_linked_items_with_states_and_missing_records(self) -> None:
         closed = self.add("Close this check", number=210)
@@ -780,24 +826,24 @@ if(example.filterOn){
                                         + '</section>')
         self.assertEqual(parsed.findtext('h3'), 'Linked items · 1 of 6 closed')
         self.assertEqual(linked_rows(parsed), [
-            ('#210 Close this check', '—', '—', 'Closed'), ('#406 not found', 'not yet', '—', ''),
-            ('#413 Check <this> & that', 'not yet', FIXTURE_ETA, 'Working'),
-            ('#414 Check the dependency', 'not yet', FIXTURE_ETA, 'Blocked'),
-            ('#464 Ask for a decision', 'not yet', FIXTURE_ETA, 'Needs me'),
-            ('#467 Publish the result', 'on main', '—', 'Delivered'),
+            ('#210 Close this check', 'Closed', '—'), ('#406 not found', '', '—'),
+            ('#413 Check <this> & that', 'Working', FIXTURE_DATE),
+            ('#414 Check the dependency', 'Blocked', FIXTURE_DATE),
+            ('#464 Ask for a decision', 'Needs me', FIXTURE_DATE),
+            ('#467 Publish the result', 'Delivered✓ on main', '—'),
         ])
         head = parsed.find('ul/li[@data-link-head]')
         assert head is not None
-        self.assertEqual([''.join(cell.itertext()) for cell in head], ['Item', 'On main', 'ETA', 'State', 'Order', ''])
+        self.assertEqual([''.join(cell.itertext()) for cell in head], ['Item', 'State', 'ETA', 'Order', ''])
         anchors = parsed.findall('ul/li/span/a')
         self.assertTrue(all(anchor.attrib.get('aria-haspopup') == 'dialog' for anchor in anchors))
         numbers = (210, 406, 413, 414, 464, 467)
-        self.assertEqual([(button.attrib['aria-label'], button.text) for button in parsed.findall('ul/li/span/button')],
-                         [(f'Unlink #{number}', 'Unlink') for number in numbers])
+        self.assertEqual([button.attrib['aria-label'] for button in parsed.findall('ul/li/span/button')],
+                         [f'Unlink #{number}' for number in numbers])
         self.assertEqual([anchor.attrib['href'] for anchor in anchors], [
             list_page.item_link(MORTY.id, number) + ('&reveal=1' if number == 210 else '') for number in numbers
         ])
-        for number, badge in zip((210, 413, 414, 464, 467), parsed.findall('ul/li/span/span[@class]'), strict=True):
+        for number, badge in zip((210, 413, 414, 464, 467), parsed.findall("ul/li/span[@class='link-state']/span[@class!='link-main']"), strict=True):
             row = markup.split(f'data-number="{number}"', 1)[1].split('</tr>', 1)[0]
             self.assertIn(ElementTree.tostring(badge, encoding='unicode'), row)
 
@@ -886,7 +932,7 @@ if(example.filterOn){
         root = self.root / "reviews"
         markup = list_page.render(root, include_counts=False)
         self.assertEqual(re.findall(rb'<tr data-detail[^>]*><td[^>]*>(.*?)</td>', markup), [b"", b""])
-        self.assertNotIn(b'<div class="list-panel">', markup)
+        self.assertNotIn(b'<div class="list-panel', markup)
         script = r"""(async()=>{
  const errors=[],check=(ok,message)=>{if(!ok) errors.push(message);};
  const row=number=>document.querySelector('[data-number="'+number+'"]');
@@ -921,8 +967,9 @@ if(example.filterOn){
  toggle();toggle();
  await wait(()=>detail().querySelector('[data-feedback-form]'));
  check(reads===2 && detail().querySelector('.list-field-done_when') &&
-  detail().querySelector('.list-log') && detail().querySelector('[data-tag-editor]'),
-  'Retry shows fields, log, tags and the form.');
+  detail().querySelector('.list-log') && row(1).querySelector('.list-row [data-tag-editor]') &&
+  !detail().querySelector('[data-tag-editor]'),
+  'Retry shows fields, log and the form; the tag field stays in the row.');
  const words=detail().querySelector('textarea[name="words"]');
  words.focus();words.value='My unsent draft.';words.dispatchEvent(new Event('input',{bubbles:true}));
  const original=detail().firstElementChild;
@@ -1001,10 +1048,10 @@ if(example.filterOn){
  // Item 941 gives each state pill its own color, so the accent comes from --accent.
  const accent=document.createElement('span');accent.style.color='var(--accent)';links().append(accent);
  const accentColor=getComputedStyle(accent).color;accent.remove();
- check(longTitle!==document.activeElement && titleStyle.color===accentColor &&
-  titleStyle.textDecorationLine==='underline','The unfocused link uses the accent color and an underline.');
- check(['color','fontSize','fontWeight','textDecorationLine'].every(field=>titleStyle[field]===topStyle[field]),
-  'The linked item uses the same style as the Top priority link.');
+ // List 1088: the linked table shows a bold number link with no underline, in the color of the Top priority link.
+ check(longTitle!==document.activeElement && titleStyle.color===accentColor && titleStyle.color===topStyle.color &&
+  titleStyle.textDecorationLine==='none' && titleStyle.fontWeight==='600',
+  'The unfocused link is a bold number in the accent color with no underline.');
  refreshMarkup=FRESH_PAGE;
  dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
  await flush();
@@ -1031,7 +1078,7 @@ if(example.filterOn){
                                              open_number=494, window_size=(width, 900))
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
-    def test_browser_studio_description_edits_scrolls_and_keeps_a_narrow_log(self) -> None:
+    def test_browser_studio_description_edits_scrolls_and_the_folded_log_ends_the_item(self) -> None:
         long_words = "\n".join(f"Line {number} of the ask." for number in range(1, 21))
         item = self.add("Describe the ask", number=1)
         item = the_list.update(MORTY.id, item.id, {"description": long_words}, source="morty")
@@ -1041,10 +1088,12 @@ if(example.filterOn){
             self.assertEqual(self.title_eval(browser, """
 (() => {
  const detail=recordDetails(titleRow(1)),box=detail.querySelector('[data-description-text]');
- const log=detail.querySelector('.list-panel').lastElementChild.getBoundingClientRect().width;
- return [box.scrollHeight>box.clientHeight,getComputedStyle(box).overflowY,Math.round(log)];
+ // Item 1084: the folded log is the last line of the one column.
+ const last=detail.querySelector('.list-panel-column>div').lastElementChild;
+ const log=last.matches('.list-log-fold') && last.hidden && last.previousElementSibling.matches('[data-log-toggle]');
+ return [box.scrollHeight>box.clientHeight,getComputedStyle(box).overflowY,log];
 })()
-"""), [True, "auto", 340])
+"""), [True, "auto", True])
             section = "recordDetails(titleRow(1)).querySelector('[data-description]')"
             _ = self.title_eval(browser, f"{section}.querySelector('[data-edit-description]').click()")
             self.assertEqual(self.title_eval(browser, f"""
@@ -1338,7 +1387,9 @@ new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve
         links = section(middle_panel, 'item-links')
         rows = [(text(line, 'span'), line.get('data-link-after'),
                  [(option.get('value'), option.get('selected')) for option in line.findall('span/select/option')])
-                for line in links.findall('ul/li') if line.get('data-link-head') is None]
+                for line in links.findall('ul/li')
+                if line.get('data-link-head') is None and line.get('data-link-add') is None
+                and line.get('data-start-delay') is None]
         self.assertEqual(rows, [
             ('#1 Ship the store', 'true', [('related', None), ('after', 'selected')]),
             ('#2 Write the reader', 'true', [('related', None), ('after', 'selected')]),
@@ -1346,6 +1397,42 @@ new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve
         ])
         self.assertNotIn('data-sequence', panel(5))
         self.assertIn('Sequence <span>· step 3 of 3</span>', panel(4))
+        # List 1126: an item with After links has one wait line under its linked items.
+        waits = [line for line in links.findall('ul/li') if line.get('data-start-delay') is not None]
+        self.assertEqual([(line.get('data-start-delay'), text(line, 'span'),
+                           [(option.get('value'), option.text, option.get('selected')) for option in line.findall('select/option')],
+                           [custom.get('hidden') for custom in line.findall('span[@data-start-delay-custom]')])
+                          for line in waits], [
+            ('0', 'When items 1 and 2 are complete, start this item',
+             [('0', 'At once', 'selected'), ('1', '1 hour later', None), ('24', '1 day later', None),
+              ('48', '2 days later', None), ('168', '1 week later', None), ('custom', 'Custom', None)], ['hidden'])])
+        self.assertNotIn('data-start-delay=', panel(5))
+
+    def test_a_start_delay_shows_its_wait_before_and_after_the_clock_starts(self) -> None:
+        """List 1126: the row names the wait while the item is Blocked, and where the start time comes from after."""
+        before = self.add("Ship the store", number=1)
+        waiting = self.add("Review the limits", number=2)
+        self.add_after(waiting, 1)
+        _ = the_list.update(MORTY.id, waiting.id, {"start_delay_hours": 72}, source="morty")
+        root = self.root / "reviews"
+
+        def panel() -> str:
+            markup = self.render_card_fixture(root, include_counts=False).decode()
+            return markup.split('data-number="2"', 1)[1].split('</tbody>', 1)[0]
+
+        blocked = panel()
+        self.assertIn('<small data-list-waits>Starts 3 days after item 1 is complete</small>',
+                      blocked.split('</tr>', 1)[0])
+        self.assertIn('<option value="custom" selected="selected">Custom</option>', blocked)
+        self.assertIn('<span class="start-delay-custom" data-start-delay-custom=""><input type="number" min="1" step="1"'
+                      + ' inputmode="numeric" value="3"', blocked)
+        self.assertIn('<option value="24" selected="selected">days</option>', blocked)
+        _ = the_list.update(MORTY.id, before.id, {"state": the_list.ItemState.DELIVERED}, source="morty")
+        self.assertIs(the_list.load(MORTY.id, waiting.id).state, the_list.ItemState.SCHEDULED)
+        row = panel().split('</tr>', 1)[0]
+        self.assertNotIn('data-list-waits', row)
+        self.assertIn('<small data-scheduled-note>Starts ', row)
+        self.assertIn('<small data-start-delay-note>3 days after item 1</small>', row)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_order_choice_makes_a_linked_item_wait_and_start(self) -> None:
@@ -1441,12 +1528,38 @@ new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve
  check(link?.textContent==='#1' && link.parentElement?.textContent==='#1 Check the last result' &&
   link.closest('li')?.querySelector('.list-state')?.textContent==='Closed','The middle item shows the Closed target and its title.');
  const linkStyle=getComputedStyle(link),sourceLinkStyle=getComputedStyle(recordDetails(source).querySelector('[data-list-linked-card]'));
- check(link!==document.activeElement && linkStyle.color===sourceLinkStyle.color && linkStyle.textDecorationLine==='underline',
-  'The unfocused overlay link keeps the link color and underline.');
+ check(link!==document.activeElement && linkStyle.color===sourceLinkStyle.color &&
+  linkStyle.textDecorationLine===sourceLinkStyle.textDecorationLine,
+  'The unfocused overlay link keeps the link color and decoration of the linked table.');
  link.click();await until(()=>recordDetails(opened())?.querySelector('.list-log'));
  check(opened().dataset.number==='1' && recordDetails(opened()).textContent.includes('The leaf log is complete.') &&
   !recordDetails(opened()).querySelector('[data-feedback-form]') && closedReads.join()==='L2,L1','The target replaces the overlay item.');
  check(recordIsOpen(source) && !recordIsOpen(leaf) && !recordIsOpen(middle),'The Studio keeps the original row open.');
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_switch_off_hides_closed_items_and_a_link_still_opens_one(self) -> None:
+        middle = self.add("Check the middle result", number=1)
+        source = self.add("Check the first result", number=2)
+        _ = the_list.update(MORTY.id, source.id, {"related_to": (middle.number,)}, source="morty")
+        _ = the_list.close(MORTY.id, middle.id, "The middle log is complete.", source="morty")
+        # Item 1009: the Settings switch is off by default.
+        with (patch.object(settings_page, "studio_shows_closed", return_value=False),
+              self.studio_review_server() as origin):
+            self.open_studio_review_fixture(origin)
+            self.studio_review_check(r"""
+ const [middle,source]=[row(1),row(2)];
+ check(!document.querySelector('#filter-show-closed'),'The switch off removes the Closed chip.');
+ check(middle.hidden && !source.hidden &&
+  document.querySelector('[data-list-count]').textContent.startsWith('1 of 1 items shown'),
+  'The switch off hides the closed item and does not count it.');
+ source.querySelector('.list-toggle').click();
+ await until(()=>recordDetails(source).querySelector('[data-linked-items] a'));
+ recordDetails(source).querySelector('[data-linked-items] a').click();
+ const opened=()=>dialog.querySelector('[data-list-item]');
+ await until(()=>recordDetails(opened())?.querySelector('.list-log'));
+ check(opened().dataset.number==='1' && recordDetails(opened()).textContent.includes('The middle log is complete.'),
+  'A link in an open item still opens the closed item.');
 """)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
@@ -1954,39 +2067,97 @@ window.fetch=()=>new Promise(resolve=>{
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_list_tag_chips_have_counts_and_match_every_selected_tag(self) -> None:
-        for number, tags in enumerate((("review flow", "keyboard"), ("review flow",), ("keyboard",), ()), 1):
+        for number, tags in enumerate((("review flow", "keyboard"), ("review flow",), ("keyboard",), ("efficiency",),
+                                       ("review flow",), ()), 1):
             item = self.add(f"Item {number}", number=number)
             for name in tags:
                 _ = the_list.add_tag(MORTY.id, item.id, the_list.Tag(name), source="morty")
-        self.browser_row_expansion(r'''
- const tagRow=document.querySelector('#list-tag');
+        self.browser_row_expansion(r"""
+ const picker=document.querySelector('[data-picker="tag"]'),tagRow=picker.querySelector('#list-tag');
+ const open=picker.querySelector('[data-picker-open]'),pop=picker.querySelector('[data-picker-pop]');
+ const input=pop.querySelector('#list-tag-search'),clear=picker.querySelector('[data-picker-clear]');
  const all=tagRow.querySelector('[data-tag-all]');
  const tag=name=>[...tagRow.querySelectorAll('[data-tag-filter]')].find(chip=>chip.dataset.listTag===name);
  const visible=()=>rows.filter(row=>!row.hidden).map(row=>row.dataset.number).sort().join(',');
  const pressed=node=>node.getAttribute('aria-pressed')==='true';
+ const pill=()=>picker.querySelector('[data-picker-value]').textContent+' '+picker.querySelector('[data-picker-count]').textContent;
  const first=rows.find(row=>row.dataset.number==='1');
  const title=first.querySelector('[data-label="Item"]');
- const review=title.querySelector('[data-tag-row][data-list-tag="review flow"]');
- // Item 941: the type icon, the title and the tag chips fill the Item cell.
+ const review=first.querySelector('[data-label="Tags"] [data-tag-row][data-list-tag="review flow"]');
+ // List 1088: the Item cell holds the type icon and the title; the Tags column holds the tag chips.
  check(title.querySelector('strong').textContent==='Item 1' && review && title.querySelector('.list-type') &&
-       title.children.length===3,'Tag chips are under the title.');
- check(pressed(all) && all.querySelector('b').textContent==='4' &&
-       tag('review flow').querySelector('b').textContent==='2' && tag('keyboard').querySelector('b').textContent==='2',
-       'The Tag row shows All followed by the tags and their counts.');
+       !title.querySelector('[data-tag-row]'),'Tag chips are in the Tags column.');
+ check(pop.hidden && pill()==='All 6' && pressed(all) && all.querySelector('b').textContent==='6' &&
+       tag('review flow').querySelector('b').textContent==='3' && tag('keyboard').querySelector('b').textContent==='2',
+       'The Tag pill shows All and the pop-up has each tag with its count: '+pill());
+ check([...tagRow.querySelectorAll('[data-list-tag]')].map(chip=>chip.dataset.listTag).join()===
+       'All,review flow,keyboard,efficiency','The most used tag comes first.');
  review.click();
- check(visible()==='1,2' && pressed(tag('review flow')) && !pressed(all) && !recordIsOpen(first),
-       'A row chip selects the tag without opening the item.');
- const input=tagRow.querySelector('[data-tag-input]');
+ check(visible()==='1,2,5' && pressed(tag('review flow')) && !pressed(all) && !recordIsOpen(first) &&
+       pill()==='review flow 3' && !clear.hidden,'A row chip selects the tag without opening the item.');
+ open.click();
+ check(!pop.hidden && open.getAttribute('aria-expanded')==='true' && document.activeElement===input,
+       'The Tag pill opens its pop-up with focus in the box.');
  input.value='KEY';
  input.dispatchEvent(new Event('input',{bubbles:true}));
- const choices=[...tagRow.querySelectorAll('[data-tag-choice]')];
- check(choices.length===1 && choices[0].dataset.listTag==='keyboard','The search matches the first letters.');
- choices[0].click();
- check(visible()==='1' && pressed(tag('review flow')) && pressed(tag('keyboard')),
-       'Two selected tags require both tags on each item.');
- all.click();
- check(visible()==='1,2,3,4' && pressed(all),'All clears the Tag selection.');
-''')
+ const shown=[...tagRow.querySelectorAll('[data-tag-all],[data-tag-filter]')].filter(chip=>chip.getClientRects().length);
+ check(shown.length===1 && shown[0].dataset.listTag==='keyboard','The box shows only the tags that contain the words.');
+ input.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}));
+ await new Promise(resolve=>setTimeout(resolve));
+ check(visible()==='1' && pressed(tag('review flow')) && pressed(tag('keyboard')) && pop.hidden &&
+       document.activeElement===open && pill()==='keyboard, review flow 1',
+       'Enter selects the tag and closes the pop-up. Two selected tags require both tags on each item.');
+ clear.click();
+ check(visible()==='1,2,3,4,5,6' && pressed(all) && clear.hidden && pill()==='All 6','The X clears the Tag selection.');
+ open.click();
+ pop.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
+ check(pop.hidden && open.getAttribute('aria-expanded')==='false','Escape closes the pop-up.');
+ open.click();
+ document.querySelector('table').dispatchEvent(new PointerEvent('pointerdown',{bubbles:true}));
+ check(pop.hidden,'A click outside the pop-up closes it.');
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_owner_pill_selects_or_types_an_owner(self) -> None:
+        for number, owner in ((1, OWNER.id), (2, OWNER.id), (3, OTHER.id)):
+            _ = self.add(f"Item {number}", number=number, owner=owner)
+        page = self.render_card_fixture(self.root / "reviews", include_counts=False).decode()
+        line = page.partition('class="record-filter-row list-filter-line"')[2].partition('data-filter-row="type"')[0]
+        self.assertIn('data-picker="owner"', line)
+        self.assertIn('data-picker="tag"', line)
+        self.assertLess(line.index('data-picker="owner"'), line.index('data-picker="tag"'))
+        self.assertEqual(page.count('data-filter-row="owner"'), 1)
+        self.assertIn('data-filter-row="owner"', line.partition('id="list-owner-picker"')[2])
+        self.browser_row_expansion(r"""
+ const picker=document.querySelector('[data-picker="owner"]'),open=picker.querySelector('[data-picker-open]');
+ const pop=picker.querySelector('[data-picker-pop]'),input=pop.querySelector('#list-owner-type');
+ const clear=picker.querySelector('[data-picker-clear]');
+ const visible=()=>rows.filter(row=>!row.hidden).map(row=>row.dataset.number).sort().join(',');
+ const pill=()=>picker.querySelector('[data-picker-value]').textContent+' '+picker.querySelector('[data-picker-count]').textContent;
+ const other=NAME;
+ check(pop.hidden && clear.hidden && pill()==='All 3','The Owner pill shows All and the count: '+pill());
+ open.click();
+ const owners=[...pop.querySelectorAll('[data-filter-value]')];
+ check(!pop.hidden && owners.length===3 && owners.every(choice=>choice.getClientRects().length),
+       'The pop-up shows All and each owner.');
+ input.value=other.slice(0,3).toUpperCase();
+ input.dispatchEvent(new Event('input',{bubbles:true}));
+ const shown=owners.filter(choice=>choice.getClientRects().length);
+ check(shown.length===1,'The box shows only the owners that contain the words.');
+ input.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}));
+ await new Promise(resolve=>setTimeout(resolve));
+ check(visible()==='3' && pop.hidden && pill()===other+' 1' && !clear.hidden && picker.hasAttribute('data-picker-selected'),
+       'Enter selects the owner, closes the pop-up and shows the owner on the pill: '+pill());
+ open.click();
+ check(input.value==='' && owners.every(choice=>choice.getClientRects().length),'The pop-up opens with an empty box.');
+ owners[0].click();
+ await new Promise(resolve=>setTimeout(resolve));
+ check(visible()==='1,2,3' && pop.hidden && pill()==='All 3' && clear.hidden,'All in the pop-up clears the owner.');
+ open.click();owners.at(-1).click();
+ await new Promise(resolve=>setTimeout(resolve));
+ clear.click();
+ check(visible()==='1,2,3' && pill()==='All 3','The X clears the owner.');
+""".replace("NAME", json.dumps(OTHER.name)))
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_list_tag_counts_follow_the_other_filters(self) -> None:
@@ -2077,49 +2248,45 @@ window.fetch=()=>new Promise(resolve=>{
             the_list.Tag("suggest a tag name long enough to need the full width"), source="morty")
         self.browser_row_expansion(r"""
  const row=rows.find(row=>row.dataset.number==='1');
- toggle(row).click();
- const detail=recordDetails(row),editor=detail.querySelector('[data-tag-editor]');
+ const editor=row.querySelector('.list-row [data-tag-editor]');
  const field=editor.querySelector('input'),menu=editor.querySelector('[data-tag-choices]');
- const card=detail.querySelector('.list-panel');
  check(innerWidth===390,'The viewport is 390 pixels wide.');
+ field.focus();
  for(const theme of ['dark','light']){
   document.documentElement.dataset.theme=theme;
   field.value='suggest';field.dispatchEvent(new Event('input',{bubbles:true}));
-  const bounds=card.getBoundingClientRect(),box=menu.getBoundingClientRect();
+  const bounds=row.getBoundingClientRect(),box=menu.getBoundingClientRect();
   check(!menu.hidden && menu.querySelector('[data-tag-choice]') && box.width>0 &&
-        box.left>=bounds.left && box.right<=bounds.right && box.top>=bounds.top && box.bottom<=bounds.bottom,
-        'The '+theme+' menu fits within the card.');
+        box.left>=bounds.left && box.right<=bounds.right && box.top>=bounds.top,
+        'The '+theme+' menu fits within the width of the row card.');
  }
 """, window_size=(390, 980))
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
-    def test_list_tag_editor_uses_one_template_and_treats_tags_as_text(self) -> None:
+    def test_list_tag_field_is_in_each_row_and_treats_tags_as_text(self) -> None:
         first = self.add("One template", number=1)
         _ = self.add("Keep this item closed", number=2)
         tag = the_list.Tag('<em data-example="tag">tag text</em>')
         _ = the_list.add_tag(MORTY.id, first.id, tag, source="morty")
         markup = self.render_card_fixture(self.root / "reviews", include_counts=False).decode()
-        self.assertEqual(markup.count("data-tag-editor>"), 1)
+        self.assertEqual(markup.count(' data-tag-editor>'), 2)
         self.assertNotIn("data-tag-token=", markup)
         probe = r"""
  const label=TAG;
- const row=rows.find(row=>row.dataset.number==='1');
- const editor=()=>recordDetails(row).querySelector('[data-tag-editor]');
+ const row=rows.find(row=>row.dataset.number==='1'),other=rows.find(row=>row.dataset.number==='2');
+ const cell=item=>item.querySelector('.list-row [data-label="Tags"] [data-tag-editor]');
  const exact=chip=>chip.dataset.listTag===label &&
   chip.querySelector('[data-tag-label]').textContent===label && !chip.querySelector('em');
- check(exact(row.querySelector('[data-tag-row]')) && exact(document.querySelector('[data-tag-filter]')),
-       'The title and filter show the tag as text.');
- check(!editor(),'A closed row has no editor.');
- toggle(row).click();
- check(exact(editor().querySelector('[data-tag-remove]')) &&
-       document.querySelectorAll('[data-tag-editor]').length===1,'The open row has one editor with text chips.');
- toggle(row).click();
- check(!editor(),'Closing the row removes the editor.');
- toggle(rows.find(row=>row.dataset.number==='2')).click();
- const field=document.querySelector('[data-tag-editor] input');
+ check(exact(cell(row).querySelector('[data-tag-row]')) && exact(document.querySelector('[data-tag-filter]')),
+       'The Tags column and the filter show the tag as text.');
+ check(cell(row).querySelector('[data-tag-remove]').dataset.listTag===label &&
+       !row.querySelector('[data-label="Item"] [data-row-tags]'),'The tag and its remove button are in the Tags column.');
+ check(cell(other) && !recordDetails(other).querySelector('[data-tag-editor]'),'Each row has its own tag field.');
+ const field=cell(other).querySelector('input');
+ field.focus();
  field.value='<em';field.dispatchEvent(new Event('input',{bubbles:true}));
- check(exact(document.querySelector('[data-tag-editor] [data-tag-choice]')),
-       'The editor suggestion shows the tag as text.');
+ check(exact(cell(other).querySelector('[data-tag-choice]')),'The suggestion shows the tag as text.');
+ check(!recordIsOpen(other),'Typing in the tag field leaves the row closed.');
 """
         self.browser_row_expansion(probe.replace("TAG", json.dumps(tag.text)))
 
@@ -2796,8 +2963,6 @@ window.fetch=()=>new Promise(resolve=>{
  const down=()=>overlay().querySelector('[data-change-verdict="not works"]');
  down().click();
  await ready(()=>down().getAttribute('aria-pressed')==='true','the saved fault');
- check(recordDetails(overlay()).querySelector('.list-field-state').textContent.includes('Working'),
-       'The detail shows Working.');
  check(overlay().querySelector('.list-row .list-state').textContent==='Working' && overlay().dataset.state==='Working',
        'The row shows Working.');
 """)
@@ -2872,7 +3037,7 @@ window.fetch=()=>new Promise(resolve=>{
  turn();
  await ready(()=>overlay.querySelector('[data-change-exchange]')?.textContent.includes('The window stays open.'),
              'the first change answer');
- check(overlay.querySelector('[data-label="Update"] [data-new-answer]'),'The item row shows New answer.');
+ check(overlay.querySelector('[data-label="State"] [data-new-answer]'),'The item row shows New answer.');
  check(overlay.querySelector('[data-feedback-form] [value="read"]'),'The dialog shows Mark read.');
 """)
             change_review.record_review_log(page.review_list, 'C2', 'Answer: The labels fit.',
@@ -2885,7 +3050,7 @@ window.fetch=()=>new Promise(resolve=>{
  await ready(()=>overlay.querySelector('[data-studio-change="sdlc/C2"] [data-new-answer]'),'the second change answer');
  check(document.activeElement===read(),'The refresh keeps focus on Mark read.');
  read().click();
- await ready(()=>!overlay.querySelector('[data-label="Update"] [data-new-answer]'),'both answers marked read');
+ await ready(()=>!overlay.querySelector('[data-label="State"] [data-new-answer]'),'both answers marked read');
  check(dialog.open && overlay.dataset.state==='Working','Mark read keeps the item open in its original state.');
  check(!read(),'Mark read disappears after both answers are read.');
 """)
@@ -2976,7 +3141,6 @@ window.fetch=()=>new Promise(resolve=>{
  await openLinked(2);
  const overlay=dialog.querySelector('[data-list-item]');
  check(overlay.querySelector('.list-row .list-state').textContent==='New','The header starts at New.');
- check(recordDetails(overlay).querySelector('.list-field-state').textContent.includes('New'),'The details start at New.');
 """)
             _ = the_list.update(MORTY.id, target.id, {'state': the_list.ItemState.WORKING}, source='morty')
             self.answer_linked_change(page, status, 'C1', 'The window stays open.')
@@ -2984,8 +3148,6 @@ window.fetch=()=>new Promise(resolve=>{
  const overlay=dialog.querySelector('[data-list-item]');
  turn();
  await ready(()=>overlay.querySelector('[data-studio-change="sdlc/C1"] [data-new-answer]'),'the change answer');
- check(recordDetails(overlay).querySelector('.list-field-state').textContent.includes('Working'),
-       'The details show Working.');
  check(overlay.querySelector('.list-row .list-state').textContent==='Working' && overlay.dataset.state==='Working',
        'The header shows Working.');
 """)
@@ -3485,11 +3647,12 @@ window.fetch=()=>new Promise(resolve=>{
             self.open_studio_review_fixture(origin)
             self.studio_review_check(r"""
  const show=value=>document.querySelector('[data-filter-row="show"] button[data-filter-value="'+value+'"]');
- for(const [chip,numbers] of [['needs-me',[1]],['answered',[3]],['working',[2]]]){
+ // List 1037: a question item shows under Question, Answering or Answered.
+ for(const [chip,numbers] of [['question',[1]],['answered',[3]],['answering',[2]]]){
   show(chip).click();await paint();
   check([1,2,3].filter(index=>!row(index).hidden).join()===numbers.join(),'Only the matching items appear under '+chip+'.');
  }
- for(const [number,label] of [[1,'Needs me'],[2,'Working'],[3,'Answered']])
+ for(const [number,label] of [[1,'Question'],[2,'Answering'],[3,'Answered']])
   check(row(number).querySelector('[data-label="State"] .list-state').textContent===label,'Row '+number+' shows '+label+'.');
  show('answered').click();await paint();
  const item=row(3);
@@ -3522,7 +3685,7 @@ window.fetch=()=>new Promise(resolve=>{
 """)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
-    def test_studio_need_you_total_counts_the_needs_me_chip(self) -> None:
+    def test_studio_need_you_total_counts_the_question_chips(self) -> None:
         _ = self.studio_team_question()
         self.file_answered_studio_question()
         with self.studio_review_server() as origin:
@@ -3530,8 +3693,8 @@ window.fetch=()=>new Promise(resolve=>{
             self.studio_review_check(r"""
  const count=name=>document.querySelector('[data-filter-row="show"] [data-filter-value="'+name+'"]').dataset.filterCount;
  const total=document.querySelector('[data-list-count]');
- check(count('needs-me')==='1' && count('answered')==='1','Needs me holds the question and Answered holds the answer.');
- check(total.textContent.endsWith(' · 2 need you'),'The total adds the Needs me and Answered counts.');
+ check(count('question')==='1' && count('answered')==='1','Question holds the question and Answered holds the answer.');
+ check(total.textContent.endsWith(' · 2 need you'),'The total adds the Question and Answered counts.');
 """)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
@@ -3768,7 +3931,7 @@ window.fetch=()=>new Promise(resolve=>{
 """)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
-    def test_browser_saved_followup_moves_the_row_to_working(self) -> None:
+    def test_browser_saved_followup_moves_the_row_to_answering(self) -> None:
         self.file_answered_studio_question()
         with (patch.object(change_page, "send_question", return_value=question_outcome()),
               self.studio_review_server() as origin):
@@ -3777,7 +3940,7 @@ window.fetch=()=>new Promise(resolve=>{
  const show=value=>document.querySelector('[data-filter-row="show"] [data-filter-value="'+value+'"]');
  const count=value=>show(value).dataset.filterCount;
  const item=row(1);
- check(count('answered')==='1' && count('working')==='0','Start with one answer.');
+ check(count('answered')==='1' && count('answering')==='0','Start with one answer.');
  const form=(await openRow(item)).querySelector('[data-question-read]');
  const fetchPage=window.fetch.bind(window);
  window.fetch=(url,options)=>{
@@ -3792,12 +3955,12 @@ window.fetch=()=>new Promise(resolve=>{
  await until(()=>item.dataset.openFollowup==='true');
  await paint();
  check(count('answered')==='0','Remove the row from the Answered count.');
- check(count('working')==='1','Count the row under Working.');
+ check(count('answering')==='1','Count the row under Answering.');
  check(item.querySelector('[data-open-question-note]')?.textContent==='Producer answering',
   'Show the Producer answering note after the save.');
- show('working').click();
+ show('answering').click();
  await paint();
- check(!item.hidden,'Show the row under Working.');
+ check(!item.hidden,'Show the row under Answering.');
 """)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
@@ -3853,7 +4016,7 @@ window.fetch=()=>new Promise(resolve=>{
  check(form.elements.feedback.value==='Use the wide layout.','The choice fills Your words.');
  check(!form.querySelector('[value="question"]').disabled,'Words enable Ask question.');
  check(form.querySelector('[data-later-toggle]').textContent.trim().startsWith('Later'),'The card has Later.');
- show('needs-me').click();await paint();
+ show('question').click();await paint();
  form.querySelector('[value="answer"]').click();
  await until(()=>row(1)?.hidden);
  check(!dialog.open,'Answer leaves Questions without opening a window.');
@@ -3864,14 +4027,27 @@ window.fetch=()=>new Promise(resolve=>{
         assert isinstance(exchange.answer, list_exchange.ExchangeAnswer)
         self.assertEqual(exchange.answer.text, "Use the wide layout.")
 
+    def test_open_item_shows_the_newest_question_and_each_waiting_question(self) -> None:
+        """Item 1087: the log holds each older question that waits for nobody."""
+        times = [NOW + timedelta(hours=hours) for hours in range(4)]
+        cards = [list_page.QuestionCard("old", times[0], False, ((times[0], "old row"),)),
+                 list_page.QuestionCard("waits", times[1], True, ((times[1], "waits row"),)),
+                 list_page.QuestionCard("newest", times[3], False, ((times[3], "newest row"),)),
+                 list_page.QuestionCard("answered", times[2], False, ((times[2], "answered row"),))]
+        shown, logged = list_page.shown_question_cards(cards)
+        self.assertEqual([card.markup for card in shown], ["waits", "newest"])
+        self.assertEqual(logged, [(times[0], "old row"), (times[2], "answered row")])
+        self.assertEqual(list_page.shown_question_cards([]), ([], []))
+
     def test_studio_question_and_answer_use_the_short_time_form(self) -> None:
         item = self.studio_team_question()
         exchange, = item.filed_exchanges
         answer_time = NOW + timedelta(days=11, hours=4, minutes=19)
         answered = replace(exchange, answer=list_exchange.ExchangeAnswer(
             "Use the wide layout.", answer_time, list_exchange.AnswerRead.READ))
-        shown = list_page.filed_exchange_sections(replace(item, filed_exchanges=(answered,)),
+        cards = list_page.filed_exchange_cards(replace(item, filed_exchanges=(answered,)),
             NOW.astimezone(user_zone()), staff_names.StaffNames(staff.snapshot()), frozenset())
+        shown = "".join(card.markup for card in cards)
         self.assertEqual(re.findall(r"<time[^>]*>([^<]+)</time>", shown),
                          ["Nov 16 18:00 EST", "Nov 27 17:19 EST"])
 
@@ -4130,7 +4306,8 @@ window.fetch=()=>new Promise(resolve=>{
             self.studio_review_check(r"""
  const item=row(10),summary=item.querySelector('.list-row');
  await until(()=>summary.querySelector('a[data-list-review-card]'));
- scrollBy({top:summary.getBoundingClientRect().top-180,behavior:'instant'});
+ // The row starts below the frozen top, so Close keeps it in place without a reveal scroll.
+ scrollBy({top:summary.getBoundingClientRect().top-document.querySelector('.page-top').getBoundingClientRect().bottom-40,behavior:'instant'});
  const card=await open(summary.querySelector('a[data-list-review-card]'));
  check(!!card.querySelector('.review-box'),'The linked card is open.');
  window.reviewClosePosition={top:summary.getBoundingClientRect().top,scroll:scrollY};
@@ -4380,8 +4557,8 @@ window.fetch=()=>new Promise(resolve=>{
         list_place = studio_page.PAGE_PATH + list_page.item_link(MORTY.id, 210)
         review_place = review_page.PAGE_PATH + "#key=sdlc%2FC1"
         for path, expected in (
-            (relative_image, "Images page"),
-            (images.PAGE_PATH + "#image=sample", "Images page"),
+            (relative_image, "Mockups page"),
+            (images.PAGE_PATH + "#image=sample", "Mockups page"),
             ("/console/" + console.place_query("studio", list_place), "List item 210"),
             (list_place, "List item 210"),
             (list_page.PAGE_PATH + list_page.item_link(MORTY.id, 210), "List item 210"),
@@ -4414,7 +4591,7 @@ window.fetch=()=>new Promise(resolve=>{
         links = panel.split('<section class="item-links">', 1)[1].split("</section>", 1)[0]
         rows = ElementTree.fromstring(f"<section>{links}</section>").findall("ul/li")
         self.assertEqual([(row[0].text, row[1].text, row[2].text) for row in rows], [
-            ("Images page", "Latest status", images),
+            ("Mockups page", "Latest status", images),
             ("Review item", "Answer", review),
             ("List item 210", "Evidence", related),
             ("example.test/check", "Note", external),
@@ -4448,7 +4625,7 @@ window.fetch=()=>new Promise(resolve=>{
         parsed = ElementTree.fromstring(f"<section>{section.replace(' data-record-jump ', ' data-record-jump="" ')}</section>")
         anchors = parsed.findall("ul/li/a[@class='item-link-label']")
         self.assertEqual([(anchor.get("href"), anchor.text) for anchor in anchors], [
-            (shared, "Images page"),
+            (shared, "Mockups page"),
             (next_step, "example.test/next"),
             (condition, "example.test/condition"),
         ])
@@ -4495,7 +4672,7 @@ window.fetch=()=>new Promise(resolve=>{
         self.assertIn(f"<strong>See {url}</strong>", row)
         self.assertIn(f"<p>Read <strong>this</strong> {url}.</p>", row)
         self.assertNotIn("<a ", row)
-        detail = body.split('<div class="list-panel">', 1)[1].split('<script', 1)[0]
+        detail = body.split('<div class="list-panel list-panel-column">', 1)[1].split('<script', 1)[0]
         self.assertIn(f'href="{url}" target="_blank" rel="noopener"', detail)
 
     def test_linked_items_lists_a_closed_relation_once_and_keeps_blockers_and_urls(self) -> None:
@@ -4599,7 +4776,7 @@ window.fetch=()=>new Promise(resolve=>{
         log = body.split('<ol class="list-log">', 1)[1].split("</li>", 1)[0]
         self.assertIn("Updated", log)
         eta = body.split('<span class="list-eta-text">', 1)[1].split("</span>", 1)[0]
-        self.assertEqual(eta, "Nov 16 16:00 EST")
+        self.assertEqual(eta, "<b>Nov 16</b> <small>16:00 EST</small>")
         self.assertIn("ETA</dt><dd>16:00 EST</dd>", log)
         next_step = body.split('<td data-label="Next step">', 1)[1].split("</td>", 1)[0]
         self.assertIn("Read the <strong>new</strong> result &lt;first&gt;.", next_step)
@@ -4716,7 +4893,7 @@ window.fetch=()=>new Promise(resolve=>{
                 saved = list_page.saved_action_state(MORTY.id, item.id, include_detail=True)
                 left = saved.get("detail_html", "").split('<section class="list-log-panel">', 1)[0]
                 self.assertEqual(left.count(f"<p>{report_words}</p>"), 1)
-                self.assertEqual('<section class="list-field-latest_status">' in left, shows_status)
+                self.assertEqual('<section class="list-field-latest_status' in left, shows_status)
                 if shows_status:
                     self.assertIn(f"<p>{status}</p>", left)
 
@@ -4766,7 +4943,7 @@ window.fetch=()=>new Promise(resolve=>{
         self.assertNotIn("09:00 CST", log)
 
     def test_question_item_shows_only_item_numbers(self) -> None:
-        item = self.add("Ask about the review")
+        item = self.add("Ask about the review", item_type=the_list.ItemType.QUESTION)
         _ = self.add("First related item", number=750)
         _ = self.add("Second related item", number=916)
         _ = the_list.link(MORTY.id, item.id, ("question/morty/Q748",), source="morty")
@@ -4787,6 +4964,32 @@ window.fetch=()=>new Promise(resolve=>{
         ordinary = list_page.item_log(list_page.ListRecord(MORTY.id, saved), NOW, staff_names.read(), frozenset()).markup
         self.assertIn("Linked reviews: question/morty/Q748", ordinary)
         self.assertEqual(list_page.linked_review_keys(saved), ("question/morty/Q748",))
+
+    def test_question_item_log_shows_no_field_that_repeats_the_question(self) -> None:
+        """List 1029: the log of a question item does not repeat the words of the question."""
+        words = "Why is the memory chart empty for the active build?"
+        item = self.add("Why is the memory chart empty", item_type=the_list.ItemType.QUESTION)
+        item = the_list.update(MORTY.id, item.id, {"description": words, "next_step": "Read the chart."}, source="morty")
+        question = replace(item, native_question=the_list.NativeQuestionItem(
+            the_list.QuestionItemKind.FROM_NATE, "submission/question/repeat"))
+        self.assertEqual(list_page.asked_words(question), frozenset((words,)))
+        self.assertTrue(list_page.repeats_question("Why is the memory chart…", list_page.asked_words(question)))
+        self.assertFalse(list_page.repeats_question("Read the chart.", list_page.asked_words(question)))
+        log = list_page.item_log(list_page.ListRecord(MORTY.id, question), NOW, staff_names.read(), frozenset()).markup
+        self.assertNotIn("Why is the memory chart", log)
+        self.assertIn("Read the chart.", log)
+        ordinary = list_page.item_log(list_page.ListRecord(MORTY.id, item), NOW, staff_names.read(), frozenset()).markup
+        self.assertIn(words, ordinary)
+
+    def test_open_item_body_shows_no_state_section(self) -> None:
+        """List 1030 and 1087: the row shows the state and the ETA; the open item body repeats neither."""
+        root = self.root / "reviews"
+        item = self.add("Show the state once", the_list.ItemState.WORKING)
+        detail = list_page.render_item_detail(root, list_page.ListRecord(MORTY.id, item),
+                                              status=change_page.DeliveryStatus(root),
+                                              review_records=list_page.LinkedReviewRead.FROM_DISK).decode()
+        self.assertNotIn('class="list-field-state"', detail)
+        self.assertNotIn('class="list-field-eta"', detail)
 
     def test_legacy_log_text_renders_with_a_new_field_change(self) -> None:
         item = self.add("Keep the original log")
@@ -4902,23 +5105,23 @@ window.fetch=()=>new Promise(resolve=>{
         self.assertRegex(markup, r'\bstyle="(?:[^"]*;)?--list-log-max-height:9rem[;"]')
         probe = r'''<script>
 document.querySelector('.list-toggle').click();
-const panel=document.querySelector('.list-panel'),[left,right]=panel.children;
-const log=right.querySelector('.list-log-scroll');
-const logStyle=getComputedStyle(log);
-const desktop=innerWidth>600,box=log.getBoundingClientRect();
+const panel=document.querySelector('.list-panel'),toggle=panel.querySelector('[data-log-toggle]');
+toggle.click();
+const log=panel.querySelector('.list-log-fold .list-log-scroll');
+const logStyle=getComputedStyle(log),box=log.getBoundingClientRect(),bounds=panel.getBoundingClientRect();
 const rem=parseFloat(getComputedStyle(document.documentElement).fontSize);
 const failures=[];
 if(logStyle.overflowY!=='auto' || log.scrollHeight<=log.clientHeight)
  failures.push('The log scrolls in its own area.');
-const ink=getComputedStyle(right.querySelector('h3')).color;
+const sample=document.createElement('span');sample.style.color='var(--ink-3)';log.append(sample);
+const ink=getComputedStyle(sample).color;sample.remove();
 if(logStyle.scrollbarColor!==ink+' rgba(0, 0, 0, 0)')
  failures.push('The log uses the theme for the thumb and shows the panel color through the track.');
-if(desktop && !(box.left>left.getBoundingClientRect().right && box.bottom<=panel.getBoundingClientRect().bottom &&
- panel.getBoundingClientRect().height<innerHeight))
- failures.push('On a desktop the log sits beside the details and ends with the panel. Panel height: '+
-  panel.getBoundingClientRect().height+' px. Viewport height: '+innerHeight+' px.');
-if(!desktop && Math.abs(log.clientHeight-9*rem)>1)
- failures.push('On a narrow page the log is 9rem tall from the config. Found '+log.clientHeight+' px.');
+// Item 1084: the open log is under its button, inside the one column of the item.
+if(!(box.top>toggle.getBoundingClientRect().bottom && box.left>=bounds.left && box.right<=bounds.right))
+ failures.push('The open log is under its button and inside the item.');
+if(Math.abs(log.clientHeight-9*rem)>1)
+ failures.push('The log is 9rem tall from the config. Found '+log.clientHeight+' px.');
 const result=document.createElement('p');result.id='probe-results';
 result.textContent=JSON.stringify(failures);
 document.body.append(result);
@@ -4936,6 +5139,7 @@ document.body.append(result);
             _ = the_list.update(MORTY.id, item.id, {"next_step": "The newest step."}, source="morty")
             fresh = self.render_card_fixture(self.root / "reviews").decode()
         steps = r"""
+ recordDetails(row).querySelector('[data-log-toggle]').click();
  const log=recordDetails(row).querySelector('.list-log-scroll');
  row.scrollIntoView({block:'start',behavior:'instant'});
  scrollBy({top:-40,behavior:'instant'});
@@ -4949,6 +5153,8 @@ document.body.append(result);
  await flush();
  const freshLog=recordDetails(row).querySelector('.list-log-scroll');
  check(freshLog.querySelectorAll('[data-log-index]').length>entries,'The refresh adds the new log entry.');
+ check(recordDetails(row).querySelector('[data-log-toggle]').getAttribute('aria-expanded')==='true' &&
+  !freshLog.closest('.list-log-fold').hidden,'The refresh keeps the log open.');
  check(row.getBoundingClientRect().top===top,
   'The open row keeps its place. Expected '+top+' px, found '+row.getBoundingClientRect().top+' px.');
  const entry=freshLog.querySelector('[data-log-index="'+index+'"]');
@@ -4972,6 +5178,7 @@ document.body.append(result);
             saved = self.render_card_fixture(self.root / "reviews").decode()
         setup = r"""
  const scrolledLog=()=>{
+  recordDetails(row).querySelector('[data-log-toggle]').click();
   const log=recordDetails(row).querySelector('.list-log-scroll');
   log.scrollTop=Math.round(log.scrollHeight/2);
   const top=log.getBoundingClientRect().top;
@@ -5047,7 +5254,7 @@ document.body.append(result);
         def detail(item: the_list.ListItem) -> str:
             return str(list_page.saved_action_state(MORTY.id, item.id, include_detail=True).get("detail_html", ""))
 
-        self.assertIn('<div class="list-panel"><div><section class="list-needs-me" data-needs-me>'
+        self.assertIn('<div class="list-panel list-panel-column"><div><section class="list-needs-me" data-needs-me>'
                       + '<p><strong>You:</strong> Name the tags &lt;you&gt; want</p></section>', detail(needs_me))
         self.assertNotIn('data-needs-me', detail(blocked))
         self.assertEqual(cell(row(closed_rows, 4), "Next step"), "—")
@@ -5120,8 +5327,9 @@ document.body.append(result);
         body = without_role_colors(markup)
         self.assertEqual(body.count(page_frame.BUTTON_STATES), 1)
         self.assertEqual(body.count('<tbody data-list-item'), 5)
-        for label in list_page.HEADERS:
+        for label in list_page.SORTED_HEADERS:
             self.assertIn(label + '<span data-sort-mark', body)
+        self.assertIn('<th scope="col">Tags</th>', body)
         controls = body.split('data-record-filters>', 1)[1].split('<p data-hidden-action-status', 1)[0]
         self.assertNotIn('<select', controls)
         self.assertEqual(body.count('type="search"'), 1)
@@ -5129,8 +5337,8 @@ document.body.append(result);
                          ['owner', 'type', 'show'])
         shows = controls.split('data-filter-row="show"', 1)[1].split('</div>', 1)[0]
         self.assertEqual(re.findall(r'data-filter-value="([^"]+)"[^>]*>([^<]+) <b>', shows),
-                         [("all", "All"), ("new", "New"), ("working", "Working"), ("needs-me", "Needs me"), ("answered", "Answered"),
-                          ("blocked", "Blocked"), ("paused", "Paused"), ("delivered", "Delivered"),
+                         [("all", "All"), ("new", "New"), ("working", "Working"), ("needs-me", "Needs me"), ("question", "Question"),
+                          ("answering", "Answering"), ("answered", "Answered"), ("blocked", "Blocked"), ("paused", "Paused"), ("delivered", "Delivered"),
                           ("closed", "Closed"), ("parked", "Parked")])
         self.assertNotIn('list-unread', body)
         self.assertNotIn('Unread only', body)
@@ -5259,7 +5467,7 @@ document.body.append(result);
                 else:
                     href = html.escape(review_page.card_url(found[0]), quote=True)
                     self.assertIn(f'href="{href}" data-list-review-card="" aria-haspopup="dialog">{expected}</a>', state)
-                detail = row.split('<div class="list-panel"><div>', 1)[1]
+                detail = row.split('<div class="list-panel list-panel-column"><div>', 1)[1]
                 self.assertLess(detail.index(expected), detail.index('<form method="post" data-feedback-form'))
                 positions: list[int] = []
                 for identity in identities:
@@ -5369,16 +5577,19 @@ document.body.append(result);
         form = list_page.feedback_form(list_page.ListRecord(MORTY.id, item), "fixture-secret", members=members,
                                        parking_label="", schedule=the_list.NoSchedule.UNSET, today=NOW,
                                        routing=the_list.ListQuestionRouting(members), unread_answers=frozenset())
-        actions, words = form.split('</div>', 1)
+        # List 1088: the words box and every button are one box; Ask question and Tell end its bottom bar.
+        words = form.split('<div class="list-composer">', 1)[1]
+        actions = words.split('<div class="list-actions">', 1)[1].split('<div class="list-tell">', 1)[0]
         self.assertNotIn('value="tell"', actions)
-        self.assertNotIn('<label for="words-', words)
+        self.assertNotIn('<label for="words-', form)
         self.assertIn('placeholder="Your words for morty about this item"', words)
         self.assertIn('aria-label="Your words for morty about this item"', words)
-        self.assertIn('</textarea><div class="list-tell"><span role="status" data-send-status hidden></span>'
+        self.assertIn('</textarea><div class="list-composer-bar"><div class="list-actions">', words)
+        self.assertIn('<div class="list-tell"><span role="status" data-send-status hidden></span>'
                       + '<button data-send-receiver="morty" aria-label="Ask question, morty"'
                       + ' name="action" value="question" disabled>Ask question</button>'
                       + '<button data-send-receiver="morty" name="action" value="tell" disabled>'
-                      + 'Tell morty</button></div>', words)
+                      + 'Tell morty</button></div></div></div>', words)
         self.assertIn("!words.value.trim()", list_page.SCRIPT)
         self.assertIn("draftStamp=Math.max(draftStamp,drafts.get(key)?.stamp ?? 0)+1;", list_page.SCRIPT)
         self.assertIn("words.addEventListener('input',edit)", list_page.SCRIPT)
@@ -5396,7 +5607,7 @@ document.body.append(result);
             "evidence": text("Evidence"), "next_step": text("Next")}, source="morty")
         body = self.render_card_fixture(self.root / "reviews").decode()
         next_step = body.split('<td data-label="Next step">', 1)[1].split('</td>', 1)[0]
-        details = body.split('<div class="list-panel"><div>', 1)[1].split('<section class="list-log-panel"><h3>Log · newest first', 1)[0]
+        details = body.split('<div class="list-panel list-panel-column"><div>', 1)[1].split('<section class="list-log-panel"><h3>Log · newest first', 1)[0]
         self.assertNotIn('<h3>Evidence</h3>', details)
         self.assertNotIn('<h2>Evidence</h2>', details)
         self.assertEqual(the_list.load(MORTY.id, item.id).evidence, text("Evidence"))
@@ -5659,10 +5870,11 @@ document.body.append(result);
         markup = self.render_card_fixture(root, status=status, include_counts=False).decode()
         controls = markup.split('data-filter-row="show"', 1)[1].split('</div>', 1)[0]
         # A park at or after the answer reads the answer and puts item 21 in Parked.
-        self.assertEqual(re.findall(r'data-filter-count="(\d+)"', controls), ["21", "3", "3", "2", "0", "1", "1", "2", "2", "7"])
+        self.assertEqual(re.findall(r'data-filter-count="(\d+)"', controls), ["21", "3", "3", "2", "0", "0", "0", "1", "1", "2", "2", "7"])
         probe = '''<script>
 const failures=[],check=(ok,message)=>{if(!ok) failures.push(message);};
-const chips=[...document.querySelectorAll('[data-filter-row="show"] button')];
+// List 1037: the Question and Answering chips hide while they hold no item.
+const chips=[...document.querySelectorAll('[data-filter-row="show"] button:not([hidden])')];
 const chip=name=>chips.find(button=>button.dataset.filterValue===name);
 const total=document.querySelector('[data-list-count]');
 // The static page cannot read the Closed rows, so All and Closed count items 8 and 16 and show no row for them.
@@ -5711,7 +5923,7 @@ check(!row(18).hidden && waitingPanel?.querySelector('[data-waiting-note]') &&
 chip('needs-me').click();
 expand(20);
 const answer=detail(20)?.querySelector('.list-panel [data-question="Q1"]');
-check(!row(20).hidden && row(20).querySelector('[aria-label="Unread update"]') &&
+check(!row(20).hidden && row(20).dataset.unread==='true' &&
  answer?.textContent.includes('The gate passed.') && answer.querySelector('.question-unread') &&
  !detail(20).querySelector('[data-log-index="Q1-answered"]'),
  'The answered item shows in Needs me with its unread answer in the panel.');
@@ -5737,7 +5949,7 @@ document.body.append(result);
         def check_counts(page: str, needs_me: int, working: int, parked: int) -> None:
             controls = page.split('data-filter-row="show"', 1)[1].split('</div>', 1)[0]
             self.assertEqual(re.findall(r'data-filter-count="(\d+)"', controls),
-                             ["2", "0", str(working), str(needs_me), "0", "0", "0", "0", "0", str(parked)])
+                             ["2", "0", str(working), str(needs_me), "0", "0", "0", "0", "0", "0", "0", str(parked)])
 
         check_counts(initial, 0, 2, 0)
         answered = self.render_card_fixture(root, include_counts=False).decode()
@@ -5815,7 +6027,7 @@ document.body.append(result);
                 self.assertEqual((state["parked"], state.get("unread_answer")), ("true", "false"))
             parked = without_scripts(self.render_card_fixture(root, include_counts=False).decode())
             controls = parked.split('data-filter-row="show"', 1)[1].split('</div>', 1)[0]
-            self.assertEqual(re.findall(r'data-filter-count="(\d+)"', controls), ["2", "0", "0", "0", "0", "0", "0", "0", "0", "2"])
+            self.assertEqual(re.findall(r'data-filter-count="(\d+)"', controls), ["2", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0", "2"])
             self.assertNotIn("<small data-new-answer>New answer</small>", parked)
             with patch.object(the_list, "now", return_value=NOW + timedelta(minutes=2)):
                 answer("Q2")
@@ -5859,18 +6071,6 @@ document.body.append(result);
 '''.replace('PARK_STATES', json.dumps(states).replace('<', r'\u003c')).replace(
             'PARK_CHOICES', json.dumps(choices)).replace('ANSWERED_PAGE', json.dumps(answered).replace('<', r'\u003c'))
         self.browser_action_sequence(steps, add_item=False, markup=initial, reduced_motion=True)
-
-    def test_count_strip_colors_its_showrunner_with_the_page_name_reading(self) -> None:
-        members = staff.StaffSnapshot((replace(OWNER, doc=staff.LiveDoc(local_machine(), self.root / "sdlc.md")),))
-        with (patch.object(staff, "snapshot", return_value=members),
-              patch.object(list_page, "change_counts", return_value={"sdlc": 1}),
-              patch.object(accounts, "role_colors",
-                           wraps=accounts.role_colors) as colors,
-              patch.object(review_items, "question_counts_by_owner", return_value={})):
-            body = self.render_card_fixture(self.root / "reviews").decode()
-        colors.assert_called_once()
-        chip = body.split('<span class="list-count-chip">', 1)[1].split('<a ', 1)[0]
-        self.assertRegex(chip, r'data-color-text="role.showrunner"[^>]*>sdlc</span> · ')
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_loads_deferred_counts_after_the_list(self) -> None:
@@ -6107,77 +6307,28 @@ window.fetch=(url,options)=>{
             "CURRENT_UPDATES", json.dumps(current_updates).replace("</", "<\\/"))
         self.browser_actions(markup, setup, probe)
 
-    def test_counts_use_status_line_readers(self) -> None:
-        owners: list[staff.StaffRow] = []
-        listings: list[Path] = []
-        for owner, count in ((OWNER, 3), (OTHER, 1)):
-            doc = self.root / f"{owner.name}.md"
-            listing = self.root / f"{change_review.PREFIX}{owner.name}.md"
-            _ = doc.write_text(f'# Production\n- **Change review:** `{listing}`\n')
-            _ = listing.write_text('## To review\n\n| # | Change | How to check | Producer |\n'
-                + '| --- | --- | --- | --- |\n'
-                + ''.join(f'| C{number} | Work | Read it | {owner.id} |\n' for number in range(1, count + 1)))
-            owners.append(replace(owner, doc=staff.LiveDoc(local_machine(), doc)))
-            listings.append(listing)
-        members = staff.StaffSnapshot(tuple(owners))
-        with listings[0].open('a') as output:
-            _ = output.write(f'| C4 | A change for builds | Read it | {OTHER.id} |\n')
+    def test_counts_show_only_rebuilds(self) -> None:
+        """List 1096 (nate, 2026-12-01): the line under the List keeps only the rebuild notices."""
         _ = self.add("A valid List row")
-        with (patch.object(review_items, "question_counts_by_owner",
-                           return_value={owner.id: 2 for owner in owners}) as questions,
-              patch.object(staff, "snapshot", return_value=members),
-              patch.object(showrunners, "timer_docs", return_value={owner.name: owner.doc.path
-                  for owner in owners if isinstance(owner.doc, staff.LiveDoc)}),
-              patch.object(change_review, "lists_directory", return_value=self.root),
-              patch.object(change_review, "review_snapshot", wraps=change_review.review_snapshot) as read,
-              patch.object(change_routing, "StaffRouting", wraps=change_routing.StaffRouting) as routing,
-              patch.object(session_staff, "member_sources", side_effect=ValueError("Invalid pane record")) as panes,
-              patch.object(rebuild_row, "read", return_value=rebuild_row.RebuildAnswer(("mac",), False)) as rebuilds):
-            body = list_page.counts_strip(members, staff_names.StaffNames(members))
-            questions.assert_called_once_with((owners[1], owners[0]), members)
-            self.assertCountEqual([call.args[0] for call in read.call_args_list], listings)
-            routing.assert_called_once()
-            panes.assert_not_called()
-            rebuilds.assert_called_once_with(conf.path("statusline"))
-            root = self.root / "reviews"
-            root.mkdir(exist_ok=True)
-            status = change_page.DeliveryStatus(root)
-            with patch.object(QuestionStaff, "for_record", return_value=QuestionStaff(members, session_staff.MemberSources(()))):
-                for validation in (False, True):
-                    with self.subTest(validation=validation):
-                        if validation:
-                            page = change_page.ReviewPage(listings[0], listings[0], ("C1",), "")
-                            _ = status.path(page, "C1").write_text(json.dumps({"validation": {
-                                "attempt": "recorded", "state": "pending", "feedback": "Check it"}}))
-                        forms = BrowserForms()
-                        forms.feed(change_browser.render(change_page.ReviewBrowser("fixture"), status).decode())
-                        totals = list_page.change_counts()
-                        self.assertEqual(totals, forms.counts)
-                        self.assertEqual(totals, {"sdlc": 2 if validation else 3, "builds": 2})
-                        chips = list_page.counts_strip(members, staff_names.StaffNames(members))
-                        for name, count in totals.items():
-                            chip = without_role_colors(chips).split(name + ' · ', 1)[1].split('</span>', 1)[0]
-                            self.assertIn(f'<b>{count}</b> changes', chip)
-            for reader, label in (("questions", "questions"), ("changes", "changes"), ("rebuilds", "rebuild")):
-                target = (review_items if reader == "questions" else list_page if reader == "changes" else rebuild_row)
-                function = {"questions": "question_counts_by_owner", "changes": "change_counts", "rebuilds": "read"}[reader]
-                with (self.subTest(failed_count=reader), patch.object(target, function, side_effect=OSError("Unavailable")),
-                      patch.object(counts_row, "question_counts", side_effect=OSError("Unavailable")),
-                      patch.object(staff, "snapshot", return_value=members)):
-                    available = self.render_card_fixture(self.root / "reviews").decode()
-                    self.assertIn('<strong>A valid List row</strong>', available)
-                    self.assertNotIn(f'</b> {label}<', available)
-                    self.assertNotIn(f'</b> {label}s<', available)
-                    self.assertIn('</b> changes<' if reader == "questions" else '</b> questions<', available)
-        for page, place in (("questions", '/console/changes.html?type=questions#showrunner=sdlc'),
-                            ("changes", '/console/changes.html#showrunner=sdlc'),
-                            ("rebuilds", '/console/rebuilds.html')):
-            link = '/console/' + console.place_query(page, place)
-            self.assertIn(f'href="{html.escape(link, quote=True)}" target="_top"', body)
-        for text in ('<b>2</b> questions', '<b>3</b> changes', '<b>1</b> rebuild'):
-            self.assertIn(text, body)
-        self.assertNotIn("proposals", body)
-        self.assertNotIn("efficiencies", body)
+        for machines, expected in (((), ""), (("mac",), "<b>1</b> rebuild"), (("mac", "natedev"), "<b>2</b> rebuilds")):
+            with (self.subTest(machines=machines),
+                  patch.object(rebuild_row, "read", return_value=rebuild_row.RebuildAnswer(machines, False)) as rebuilds):
+                body = list_page.counts_strip()
+                rebuilds.assert_called_once_with(conf.path("statusline"))
+                if not expected:
+                    self.assertEqual(body, "")
+                    continue
+                self.assertIn(expected + "</a>", body)
+                link = '/console/' + console.place_query("rebuilds", "/console/rebuilds.html")
+                self.assertIn(f'href="{html.escape(link, quote=True)}" target="_top"', body)
+                page = self.render_card_fixture(self.root / "reviews").decode()
+                self.assertIn('<strong>A valid List row</strong>', page)
+                self.assertIn(expected + "</a>", page)
+                for removed in ("change", "question", "proposal", "efficiency", "unrouted"):
+                    self.assertNotIn(f"</b> {removed}", page)
+        with patch.object(rebuild_row, "read", side_effect=OSError("Unavailable")):
+            self.assertEqual(list_page.counts_strip(), "")
+            self.assertIn('<strong>A valid List row</strong>', self.render_card_fixture(self.root / "reviews").decode())
 
     def test_studio_question_counts_match_a_cold_read_of_each_owner(self) -> None:
         folder = self.root / "shared-questions"
@@ -6505,7 +6656,7 @@ window.fetch=async(_path,options={})=>{
   await choose('working','106');row('106').querySelector('.list-toggle').click();
   const removed=submit('106','remove');
   check(row('106').hidden,'Remove hides the row before the response');
-  check(row('106').dataset.unread==='false' && !row('106').querySelector('.list-dot') &&
+  check(row('106').dataset.unread==='false' && row('106').dataset.unread!=='true' &&
    !removed.querySelector('[value="read"]'),'Remove clears the unread controls before the response');
   check([...removed.querySelectorAll('button')].every(button=>button.disabled),'Remove disables the form buttons');
   submit('106','remove');check(requests.length===1,'a second Remove press sends nothing');
@@ -6517,7 +6668,7 @@ window.fetch=async(_path,options={})=>{
   const refused=submit('105','remove');check(row('105').hidden,'a refused Remove hides the row while pending');
   finishPost({headers:new Headers(),ok:false,reason:'The fixture refuses this close.'});await flush();await flush();
   check(!row('105').hidden && row('105').dataset.state==='Working','a refused Remove restores the row');
-  check(row('105').dataset.unread==='true' && row('105').querySelector('.list-dot') &&
+  check(row('105').dataset.unread==='true' && row('105').dataset.unread==='true' &&
    refused.querySelector('[value="read"]'),'a refused Remove restores the unread controls');
   check(refused.querySelector('[data-send-status]').textContent==='Not saved: The fixture refuses this close.','a refused Remove shows its reason');
   const restore=document.querySelector('[data-record-motion]')?.getAnimations({subtree:true}) ?? [];
@@ -6540,11 +6691,11 @@ window.fetch=async(_path,options={})=>{
   check(row('58').dataset.unread==='false' && !form.querySelector('[value="read"]'),'the unread sync case starts read');
   form.elements.words.value='Keep this result.';form.elements.words.dispatchEvent(new Event('input'));
   submit('58','tell');finishPost({item_state:'Needs me',parked:'false',unread:'true'});await flush();await flush();
-  check(row('58').dataset.unread==='true' && row('58').querySelector('.list-dot'),'an unread response restores the dot');
+  check(row('58').dataset.unread==='true' && row('58').dataset.unread==='true','an unread response restores the dot');
   check(Boolean(form.querySelector('[value="read"]')),'an unread response restores Mark read');
   if(form.querySelector('[value="read"]')){
    submit('58','read');finishPost({item_state:'Needs me',parked:'false',unread:'false'});await flush();await flush();
-   check(!row('58').querySelector('.list-dot') && !form.querySelector('[value="read"]'),'the restored Mark read button works');
+   check(row('58').dataset.unread!=='true' && !form.querySelector('[value="read"]'),'the restored Mark read button works');
    check(!row('58').hidden,'Mark read keeps the row in All');
   }
  }catch(error){failures.push(String(error));}
@@ -7773,8 +7924,11 @@ window.fetch=async(_path,options={})=>{
   const pick=selector=>recordDetails(item).querySelector(selector);
   const box=rectangle(pick('[data-feedback-form] textarea'));
   const remove=rectangle(pick('[value=remove]')),park=rectangle(pick('[data-later-toggle]'));
-  check(pick('[data-feedback-form] textarea').rows===4 && remove.bottom<box.top,'four lines below the controls');
-  check(near(remove.left,box.left) && near(park.right,box.right) && near(remove.top,park.top),'one aligned control row');
+  // List 1088: the text box and the buttons are one box; the buttons sit in its bottom bar.
+  const composer=rectangle(pick('.list-composer'));
+  check(pick('[data-feedback-form] textarea').rows===4 && remove.top>box.bottom,'four lines above the controls');
+  check(near(remove.top,park.top) && remove.left>composer.left && park.right<composer.right && remove.bottom<composer.bottom,
+   'one control row inside the box');
   check(pick('[value=unpark]').hidden===(item===other),'Unpark only shows on the parked item');
   check(pick('[data-parked-detail]').hidden===(item===other),'parking line only shows on the parked item');
   const padding=item===row ? '6px' : '12px';
@@ -7788,7 +7942,8 @@ window.fetch=async(_path,options={})=>{
    check(recordDetails(item).querySelectorAll('[data-parked-detail]:not([hidden])').length===1,
     'The expanded row shows one parking line.');
    pick('[data-later-toggle]').click();
-   check(near(rectangle(pick('[data-later-menu]')).right,box.right),'picker aligns with the text box');
+   const menu=rectangle(pick('[data-later-menu]')),later=rectangle(pick('.list-park'));
+   check(near(menu.right,later.right) && menu.bottom<=later.top,'picker opens above Park at its right edge');
    pick('[data-later-toggle]').click();
   }
  }
@@ -8275,10 +8430,11 @@ window.fetch=async(_path,options={})=>{
  const draggedTop=currentTop();
  await frame();
  const scrollAfterDrag=scrollY;
- check(main.firstElementChild===firstContent && scrollAfterDrag===240-space,
-  'The drag removes the top space and keeps the resulting scroll position.');
+ // The new rows can give the space a fraction of a pixel; the page scrolls by whole pixels.
+ check(main.firstElementChild===firstContent && Math.abs(scrollAfterDrag-(240-space))<1,
+  'The drag removes the top space and keeps the resulting scroll position. Space: '+space+' px, scroll: '+scrollAfterDrag+'.');
  if(!FINISH_IMMEDIATELY){
-  check(currentTop()===draggedTop,'Removing the top space keeps the row at the pixel selected by the drag.');
+  check(Math.abs(currentTop()-draggedTop)<1,'Removing the top space keeps the row at the pixel selected by the drag.');
   animation.currentTime=duration*.75;
   await frame();
   check(clip.getBoundingClientRect().height<heightBeforeDrag && currentTop()<draggedTop &&
@@ -8577,7 +8733,7 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
  await finishRowMotion();
  losePost();await flush();
  await finishRowMotion();
- check(!row.hidden && row.dataset.unread==='true' && row.querySelector('.list-dot'),
+ check(!row.hidden && row.dataset.unread==='true' && row.dataset.unread==='true',
   'a lost Remove restores the row and unread mark');
  row.querySelector('.list-row').click();
  check(!recordIsOpen(row),'the user can close the details after a lost response');
@@ -8591,7 +8747,7 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
  check(!hiddenStatus.hidden,'closing the details restores the notice above the table');
  row.querySelector('.list-toggle').click();
  submit('remove');finishPost({reason:'Fixture refuses Remove'});await flush();
- check(row.dataset.state==='Working' && row.dataset.unread==='true' && row.querySelector('.list-dot'),
+ check(row.dataset.state==='Working' && row.dataset.unread==='true' && row.dataset.unread==='true',
   'a refused Remove retry restores the last saved unread state');
 ''')
 
@@ -8771,7 +8927,7 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
             self.assertIn('Question Q1 — waiting for an answer</h3>' + asked_time, opened)
             self.assertIn("What changed in &lt;List&gt;?", opened)
             self.assertIn('name="action" value="question" disabled>Ask question</button>', opened)
-            self.assertNotIn('aria-label="Unread update"', opened)
+            self.assertNotIn('data-unread="true"', opened)
             with patch.object(change_page, "send_question", return_value=question_outcome()):
                 list_page.deliver(delivery)
             with (patch.dict(os.environ, {"CODEX_THREAD_ID": "", "CLAUDE_CODE_SESSION_ID": MORTY.current_session}),
@@ -8781,7 +8937,7 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
         answered = without_scripts(self.render_card_fixture(root).decode())
         self.assertIn('data-waiting-for-answer="false"', answered)
         self.assertIn('name="action" value="question"', answered)
-        self.assertIn('aria-label="Unread update"', answered)
+        self.assertIn('data-unread="true"', answered)
         self.assertIn('value="read">Mark read</button>', answered)
         panel, log = answered.split('<ol class="list-log">', 1)
         self.assertIn("Marked read <small>", log)
@@ -8796,7 +8952,7 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
         _ = list_page.submit(root, urlencode(self.fields(current, "read")))
         _ = the_list.update(MORTY.id, item.id, {"latest_status": "A newer update arrived."}, source="morty")
         read = without_scripts(self.render_card_fixture(root).decode())
-        self.assertIn('aria-label="Unread update"', read)
+        self.assertIn('data-unread="true"', read)
         panel, log = read.split('<ol class="list-log">', 1)
         self.assertNotIn('data-question="Q1"', panel)
         self.assertNotIn('class="question-unread"', panel)
@@ -9143,7 +9299,7 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
                                                   review_records=list_page.LinkedReviewRead.FROM_DISK).decode()
             found = re.search(r'<section class="list-field-description".*?</section>', detail, re.S)
             assert found is not None
-            self.assertLess(detail.index(found[0]), detail.index('class="list-field-state"'))
+            self.assertLess(detail.index(found[0]), detail.index('data-log-toggle'))
             return found[0]
 
         shown = section(item)
@@ -9239,7 +9395,7 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
         reopened = change_page.DeliveryStatus(root)
         body = without_scripts(self.render_card_fixture(root, include_counts=False, status=reopened).decode())
         self.assertIn('data-waiting-for-answer="false"', body)
-        self.assertIn('aria-label="Unread update"', body)
+        self.assertIn('data-unread="true"', body)
         self.assertNotIn("Question not delivered.", body)
         self.assertNotIn('value="resend-', body)
         self.assertIn('data-unread-answer="true"', body)
@@ -9260,13 +9416,13 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
                 self.assertIs(list_page.list_chip(state, parked=False, open_followup=True), chips.WORKING)
         self.assertIs(list_page.list_chip(the_list.ItemState.CLOSED, parked=False), chips.CLOSED)
         self.assertIs(list_page.list_chip(the_list.ItemState.CLOSED, parked=False, unread_answer=True,
-                                          question_item=True), chips.ANSWERED)
+                                          question=True), chips.ANSWERED)
         for state in (the_list.ItemState.WORKING, the_list.ItemState.DELIVERED):
             with self.subTest(parked_state=state):
                 self.assertIs(list_page.list_chip(state, parked=True, unread_answer=True), chips.NEEDS_ME)
                 self.assertIs(list_page.list_chip(state, parked=True, open_ask=True), chips.NEEDS_ME)
         self.assertIs(list_page.list_chip(the_list.ItemState.WORKING, parked=True, open_followup=True,
-                                         question_item=True), chips.PARKED)
+                                         question=True), chips.PARKED)
 
     def test_a_question_on_a_parked_item_goes_through_the_answer_chips(self) -> None:
         # nate, Review I219 (List 868): a question on a parked item goes into the answer process.
@@ -9301,6 +9457,76 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
                 self.assertIs(list_page.list_chip(state, parked=False, unread_answer=True), list_page.ListChip.NEEDS_ME)
                 self.assertIs(list_page.list_chip(state, parked=False, unread_answer=False), expected)
 
+    def test_a_question_item_has_one_of_three_question_chips(self) -> None:
+        # nate, List 1037: Question waits for nate, Answering for the producer, Answered for nate to read.
+        chips, states = list_page.ListChip, the_list.ItemState
+
+        def chip(state: the_list.ItemState, *, parked: bool = False, unread_answer: bool = False,
+                 open_ask: bool = False, open_followup: bool = False) -> list_page.ListChip:
+            return list_page.list_chip(state, parked=parked, unread_answer=unread_answer, open_ask=open_ask,
+                                       question=True, open_followup=open_followup)
+
+        self.assertIs(chip(states.NEEDS_ME), chips.QUESTION)
+        self.assertIs(chip(states.WORKING, open_ask=True), chips.QUESTION)
+        for state in (states.NEW, states.WORKING, states.SCHEDULED, states.BLOCKED, states.PAUSED):
+            with self.subTest(state=state):
+                self.assertIs(chip(state), chips.ANSWERING)
+                self.assertIs(chip(state, unread_answer=True), chips.ANSWERED)
+                self.assertIs(chip(state, parked=True), chips.PARKED)
+        for state in (states.ANSWERED, states.DELIVERED):
+            with self.subTest(answered_state=state):
+                self.assertIs(chip(state), chips.ANSWERED)
+        self.assertIs(chip(states.NEEDS_ME, open_followup=True), chips.ANSWERING)
+        self.assertIs(chip(states.CLOSED), chips.CLOSED)
+        self.assertIs(chip(states.CLOSED, unread_answer=True), chips.ANSWERED)
+
+    def test_the_show_row_shows_question_chips_where_a_question_can_be(self) -> None:
+        # nate, List 1037: with another Type, the Show row still shows a question chip that holds an item.
+        _ = self.add("Which check failed?", the_list.ItemState.NEEDS_ME, item_type=the_list.ItemType.QUESTION)
+        _ = self.add("Run the check")
+        root = self.root / "reviews"
+
+        def shown(query: str) -> dict[str, str]:
+            page = without_scripts(self.render_card_fixture(root, include_counts=False, query=query).decode())
+            self.assertIn('<span class="list-state state-needs-me">Question</span>', page)
+            controls = page.split('data-filter-row="show"', 1)[1].split('</div>', 1)[0]
+            return {match[2]: match[3] for match in re.finditer(
+                r'<button type="button"( hidden)? id="filter-show-[^"]+" data-filter-value="([^"]+)"'
+                + r' aria-pressed="[a-z]+" data-filter-count="(\d+)"', controls) if not match[1]}
+
+        self.assertEqual(shown(""), {"all": "2", "new": "0", "working": "1", "needs-me": "0", "question": "1",
+                                     "answered": "0", "blocked": "0", "paused": "0", "delivered": "0", "closed": "0",
+                                     "parked": "0"})
+        self.assertEqual(shown("type=question"), {"all": "1", "question": "1", "answering": "0", "answered": "0",
+                                                  "closed": "0", "parked": "0"})
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
+    def test_browser_type_question_shows_only_the_question_chips(self) -> None:
+        # nate, List 1037: the Show row follows the Type choice, and the header counts a question as need you.
+        _ = self.add("Which check failed?", the_list.ItemState.NEEDS_ME, item_type=the_list.ItemType.QUESTION)
+        _ = self.add("Run the check")
+        markup = self.render_card_fixture(self.root / "reviews", include_counts=False).decode()
+        probe = r"""<script>
+const failures=[];
+const shown=()=>[...document.querySelectorAll('[data-filter-row="show"] [data-filter-value]')]
+ .filter(button=>!button.hidden).map(button=>button.dataset.filterValue).join();
+const total=()=>document.querySelector('[data-list-count]').textContent;
+const all='all,new,working,needs-me,question,answered,blocked,paused,delivered,closed,parked';
+if(shown()!==all) failures.push('All types: '+shown());
+if(!total().endsWith(' · 1 need you')) failures.push('The total counts the question: '+total());
+const pill=document.querySelector('[data-list-item][data-number="1"] .list-row .list-state');
+if(pill.textContent!=='Question') failures.push('The pill names the question chip: '+pill.textContent);
+document.querySelector('#filter-type-question').click();
+if(shown()!=='all,question,answering,answered,closed,parked') failures.push('Type Question: '+shown());
+document.querySelector('#filter-type-all').click();
+if(shown()!==all) failures.push('All types again: '+shown());
+const result=document.createElement('p');
+result.id='probe-results';
+result.textContent=JSON.stringify(failures);
+document.body.append(result);
+</script>"""
+        self.browser_actions(markup, "", probe)
+
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
     def test_browser_list_chip_question_state_matrix(self) -> None:
         base = self.add("Check the question chip")
@@ -9320,7 +9546,7 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
             if state is the_list.ItemState.DELIVERED:
                 item = replace(item, report=the_list.ListReport(the_list.ReportKind.BUG, "L999", "The gate failed."))
             if state is the_list.ItemState.ANSWERED:
-                item = replace(item, native_question=the_list.NativeQuestionItem(
+                item = replace(item, item_type=the_list.ItemType.QUESTION, native_question=the_list.NativeQuestionItem(
                     the_list.QuestionItemKind.FROM_NATE, "submission/question/chip-matrix"))
             # The producer has the next move before the answer, and nate after it.
             before_answer = list_page.ListChip.PARKED if parked else STATE_CHIPS[state]
@@ -9356,6 +9582,11 @@ const failures=[];
 const chip=name=>document.querySelector('#filter-show-'+name);
 for(const [name,numbers] of Object.entries(expected)){
  const button=chip(name);
+ // Item 1037: the Show row hides a question chip with no item.
+ if(button.hidden){
+  if(numbers.length) failures.push(name+' is hidden but has items.');
+  continue;
+ }
  button.click();
  const visible=[...document.querySelectorAll('[data-list-item]:not([hidden])')].map(row=>Number(row.dataset.number));
  // This fixture never loads the Closed row, but the chips count it.
@@ -9710,50 +9941,46 @@ document.body.append(result);
                                              add_item=action == "park")
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
-    def test_browser_remove_updates_the_unread_sort_before_refresh(self) -> None:
+    def test_browser_remove_updates_the_unread_key_before_refresh(self) -> None:
         _ = self.add("Test List action retries", number=1)
         with patch.object(the_list, "now", return_value=NOW - timedelta(minutes=1)):
             _ = self.add("An older unread update", number=2)
         self.browser_action_sequence("""
  show('all');
- const sort=document.querySelector('[data-sort="7"]');sort.click();sort.click();
- const first=()=>document.querySelector('[data-list-item]').dataset.number;
  const updateKey=()=>JSON.parse(row.dataset.sortValues)[7];
  const original=updateKey();
- check(original>0 && first()==='1','the newest unread item sorts first');
+ check(original>0,'the unread item has an unread key');
  submit('remove');
- check(updateKey()===0 && first()==='2','a pending Remove sorts as read');
+ check(updateKey()===0,'a pending Remove reads as read');
  finishPost({reason:'Fixture refuses Remove'});await flush();
- check(updateKey()===original && first()==='1','a refusal restores the exact Update sort key');
+ check(updateKey()===original,'a refusal restores the exact unread key');
  submit('remove');
  finishPost({item_state:'Closed',parked:'false',unread:'false'});await flush();
- check(updateKey()===0 && first()==='2','a confirmed Remove sorts as read without a refresh');
+ check(updateKey()===0,'a confirmed Remove reads as read without a refresh');
 """, reduced_motion=True, add_item=False)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
-    def test_browser_remove_refusal_restores_update_order_during_motion(self) -> None:
+    def test_browser_remove_refusal_restores_the_unread_key_during_motion(self) -> None:
         _ = self.add("Test List action retries", number=1)
         with patch.object(the_list, "now", return_value=NOW - timedelta(minutes=1)):
             _ = self.add("An older unread update", number=2)
         self.browser_action_sequence(r"""
  show('working');
- const sort=document.querySelector('[data-sort="7"]');sort.click();sort.click();
- const first=()=>document.querySelector('[data-list-item]:not([hidden])').dataset.number;
  const animation=()=>document.querySelector('[data-record-motion]')?.getAnimations({subtree:true})[0];
  const updateKey=()=>JSON.parse(row.dataset.sortValues)[7];
  const original=updateKey();
- check(original>0 && first()==='1','the newest unread item starts first');
+ check(original>0,'the unread item has an unread key');
  submit('remove');
  const exit=animation();
  if(!exit) throw new Error('Remove must animate the exit.');
  exit.pause();exit.currentTime=exit.effect.getTiming().duration/2;
- check(row.hidden && updateKey()===0 && first()==='2','Remove clears the Update key during the exit');
+ check(row.hidden && updateKey()===0,'Remove clears the unread key during the exit');
  finishPost({reason:'Fixture refuses Remove'});await flush();
  const restore=animation();
  check(!row.hidden && restore && restore!==exit,'the refusal reverses the exit animation');
- check(updateKey()===original && first()==='1','the restored Update key puts the row first');
+ check(updateKey()===original,'the refusal restores the unread key');
  restore?.finish();await flush();
- check(!animation() && first()==='1','the correct order remains after the animation');
+ check(!animation() && !row.hidden,'the row stays after the animation');
 """, add_item=False)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
@@ -9761,12 +9988,12 @@ document.body.append(result);
         self.browser_action_sequence(r"""
  show('all');
  const updateKey=()=>JSON.parse(row.dataset.sortValues)[7];
- check(updateKey()>0 && row.querySelector('.list-dot'),'the item starts unread');
+ check(updateKey()>0 && row.dataset.unread==='true','the item starts unread');
  submit('remove');
  finishPost({item_state:'Closed',unread:'false'});await flush();
  check(row.dataset.state==='Closed' && row.dataset.unread==='false','the Closed item is read');
  check(updateKey()===0,'the Closed item has a zero Update key');
- check(!row.querySelector('.list-dot') && !form.querySelector('[value="read"]'),
+ check(row.dataset.unread!=='true' && !form.querySelector('[value="read"]'),
   'the Closed item has no unread controls');
 """)
 
@@ -9854,7 +10081,7 @@ document.body.append(result);
  finishPost({reason:'Fixture refuses Park'});await flush();
  show('all');
  check(!row.hidden && row.dataset.state==='Working','the refusal returns the Working row to All');
- check(row.querySelector('.list-dot') && form.querySelector('[value="read"]'),
+ check(row.dataset.unread==='true' && form.querySelector('[value="read"]'),
   'the refusal restores the unread controls');
  check(JSON.parse(row.dataset.sortValues)[7]===original,'the refusal restores the Update sort key');
 """)
@@ -9936,7 +10163,7 @@ document.body.append(result);
  check(!form.querySelector('[value="read"]').disabled,'the restored item can retry Mark read');
  check(submit('read').id===read.id,'the exact Mark read retry uses the same ID');
  finishPost({unread:'false'});await flush();
- check(!row.hidden && row.dataset.unread==='false' && !row.querySelector('.list-dot'),
+ check(!row.hidden && row.dataset.unread==='false' && row.dataset.unread!=='true',
   'the saved Mark read clears the dot and keeps the row in All');
 """, add_item=False)
 
@@ -9980,12 +10207,12 @@ document.body.append(result);
     def test_browser_ask_clears_the_dot_after_saving(self) -> None:
         self.browser_action_sequence(r"""
  show('all');
- check(!row.hidden && row.querySelector('.list-dot'),'the item starts unread');
+ check(!row.hidden && row.dataset.unread==='true','the item starts unread');
  form.elements.words.value='Which check passed?';
  form.elements.words.dispatchEvent(new Event('input'));
  submit('question');
  finishPost({unread:'false',waiting_for_answer:'true',open_question:'true'});await flush();
- check(row.dataset.unread==='false' && !row.querySelector('.list-dot') && !form.querySelector('[value="read"]'),
+ check(row.dataset.unread==='false' && row.dataset.unread!=='true' && !form.querySelector('[value="read"]'),
   'The saved question clears the unread controls.');
  show('working');
  check(!row.hidden,'The saved question keeps the row in Working.');
@@ -10650,11 +10877,21 @@ document.body.append(result);
         self.assertEqual(markup.count("data-ask="), 1)
         self.assertIn("natemerge, the merge director of sdlc", text(without_role_colors(markup)))
         self.assertRegex(markup, r'Pressing Go sends your go to <span[^>]*data-color-text="role.unit-director"[^>]*>natemerge</span>\.')
+        sent = "Go sent to natemerge. This log shows when natemerge starts and when it is done."
+        # The open Go box holds the line only in its template; the page shows it after the Go.
+        self.assertEqual((markup.count("<template data-go-sent>"), markup.count('class="list-go-sent"')), (1, 1))
         _ = the_list.give_go(MORTY.id, item.id, ask.ask_id, "0" * 32, source="nate")
         with patch.object(list_page, "counts_strip", return_value=""):
             markup = self.render_card_fixture(self.root / "reviews").decode()
         self.assertNotIn("data-ask=", markup)
         self.assertIn("Go — nate: Merge needsme to main. → natemerge", text(without_role_colors(markup)))
+        # List 1059: a given Go names where it went until the target starts it; then the log says it runs.
+        self.assertEqual(text(without_role_colors(markup)).count(sent), 1)
+        _ = the_list.start_go(MORTY.id, item.id, ask.ask_id, "0" * 32, caller=merge.id)
+        with patch.object(list_page, "counts_strip", return_value=""):
+            markup = self.render_card_fixture(self.root / "reviews").decode()
+        self.assertNotIn(sent, text(without_role_colors(markup)))
+        self.assertIn("Go request A1 is running", text(without_role_colors(markup)))
         closed = self.add("Closed with an open ask", number=2)
         _ = the_list.add_ask(MORTY.id, closed.id, kind=the_list.AskKind.GO, target=merge.id, what="Merge.",
                              why="It needs nate.", config=False, requester=MORTY.id, source="morty")
@@ -11179,8 +11416,8 @@ document.body.append(result);
         body = without_role_colors(self.render_card_fixture(root, include_counts=False).decode())
         self.assertIn('>Tell morty</button>', body)
         self.assertIn('Feedback sent to dwight', body)
-        update = body.split('<td data-label="Update">', 1)[1].split('</td>', 1)[0]
-        self.assertNotIn('<small>', update)
+        update = body.split('<td data-label="State">', 1)[1].split('</td>', 1)[0]
+        self.assertNotIn('data-feedback-notice', update)
 
     def test_tell_log_keeps_the_recipient_after_reassignment(self) -> None:
         root = self.root / "reviews"
@@ -11389,12 +11626,12 @@ window.fetch=async(_path,options={})=>{
  const row=document.querySelector('[data-list-item]');
  row.querySelector('.list-toggle').click();
  const form=recordDetails(row).querySelector('[data-feedback-form]');
- const before=row.dataset.unread==='true' && row.querySelector('.list-dot') && form.querySelector('[value="read"]') && !row.hidden;
+ const before=row.dataset.unread==='true' && row.dataset.unread==='true' && form.querySelector('[value="read"]') && !row.hidden;
  form.elements.words.value='Keep this result.';form.elements.words.dispatchEvent(new Event('input'));
  form.requestSubmit(form.querySelector('[value="ACTION"]'));
  await new Promise(resolve=>setTimeout(resolve,0));
- const cleared=row.dataset.unread==='false' && !row.querySelector('.list-dot') && !form.querySelector('[value="read"]') && !row.hidden;
- const retained=row.dataset.unread==='true' && row.querySelector('.list-dot') && form.querySelector('[value="read"]') && !row.hidden;
+ const cleared=row.dataset.unread==='false' && row.dataset.unread!=='true' && !form.querySelector('[value="read"]') && !row.hidden;
+ const retained=row.dataset.unread==='true' && row.dataset.unread==='true' && form.querySelector('[value="read"]') && !row.hidden;
  const after=EXPECTED_UNREAD ? retained : cleared;
  const notice=form.querySelector('[data-send-status]').textContent;
  const result=document.createElement('p');result.id='probe-result';
@@ -11645,10 +11882,13 @@ try{
 const rows=['owner','producer','show'].map(name=>document.querySelector('[data-filter-row="'+name+'"]'));
 const left=row=>row.querySelector('button').getBoundingClientRect().left;
 const ownerChips=[...rows[0].querySelectorAll('button')];
-check(new Set(ownerChips.map(button=>button.getBoundingClientRect().top)).size>1,
- 'The owner chips wrap onto more than one line.');
+// L1018: the Owner chips are in the Owner pop-up; the Filter line takes the place of the Owner row.
+check(rows[0].closest('[data-picker="owner"] [data-picker-pop]')!==null,'The owner chips are in the Owner pop-up.');
+const filterLine=document.querySelector('.list-filter-line');
+const lines=[filterLine,rows[1],rows[2]];
 const rowLeft=row=>row.getBoundingClientRect().left;
-check(rows.every(row=>Math.abs(rowLeft(row)-rowLeft(rows[0]))<1) && Math.abs(left(rows[2])-left(rows[0]))<1
+const ownerPill=filterLine.querySelector('.list-picker-pill').getBoundingClientRect().left;
+check(lines.every(row=>Math.abs(rowLeft(row)-rowLeft(filterLine))<1) && Math.abs(left(rows[2])-ownerPill)<1
  && Math.abs(left(rows[1])-rowLeft(rows[1]))<1,'The filter rows align and the picture tabs start at the row edge.');
 const ownerName=number=>document.querySelector('[data-number="'+number+'"] .list-owner-name');
 check(ownerName(16).textContent==='spacetimebuilds','The owner name without hyphens shows in full.');
@@ -11657,15 +11897,18 @@ check(ownerName(1).textContent==='cargo-liner-style-modules','The full cargo-lin
 check(parts(ownerName(2)).slice(0,-1).every(part=>part.textContent.endsWith('-')),
  'The long owner name breaks into parts at hyphens.');
 if(innerWidth>960){
- const width=label=>document.querySelector('[data-number="1"] td[data-label="'+label+'"]').getBoundingClientRect().width;
- check(Math.abs(width('Next step')-width('Item')*23/17)<1,
-  'Item and Next step share the available width in their original proportion.');
+ const cells=[...document.querySelectorAll('[data-number="1"] td[data-label]')];
+ const width=label=>cells.find(cell=>cell.dataset.label===label).getBoundingClientRect().width;
+ // Studio redesign: the Item column is the widest, also with a long owner name.
+ check(cells.every(cell=>cell.dataset.label==='Item' || cell.getBoundingClientRect().width<width('Item')) &&
+  width('Next step')>width('State'),'The Item column is the widest, and Next step is wider than State. '
+  +JSON.stringify(cells.map(cell=>[cell.dataset.label,Math.round(cell.getBoundingClientRect().width)])));
 }
 const producerBounds=()=>rows[1].getBoundingClientRect();
 const wordsBounds=()=>document.getElementById('list-search').getBoundingClientRect();
 const producerBox=producerBounds(),words=wordsBounds();
 check(innerWidth===VIEWPORT_WIDTH,'The page uses the requested viewport width.');
-check(words.bottom<=rows[0].getBoundingClientRect().top,'Search is above Owner.');
+check(words.bottom<=filterLine.getBoundingClientRect().top,'Search is above the Filter line.');
 if(innerWidth>640){
  const side=document.querySelector('.studio-side').getBoundingClientRect();
  const count=document.querySelector('[data-list-count]').getBoundingClientRect();
