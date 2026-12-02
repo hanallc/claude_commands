@@ -1,6 +1,7 @@
 """Test image registration, the Mockups page, deletes and feedback in private folders."""
 from __future__ import annotations
 
+import base64
 import html
 import json
 import os
@@ -3201,25 +3202,84 @@ class ImagesServerTests(ImagesFixture):
         self.addCleanup(browser.close)
         browser.navigate(url)
         token = images.request_token(images.console_token(self.root), identity)
-        draft = "Keep these unsent words."
-        edit = r"""(()=>{
+
+        def evaluate(expression: str) -> object:
+            result = browser.command("Runtime.evaluate", {"expression": expression, "awaitPromise": True,
+                                     "returnByValue": True}, browser.session)
+            self.assertNotIn("exceptionDetails", result, result)
+            return cast(dict[str, object], result["result"]).get("value")
+
+        edit = r"""(async()=>{
+ const png=PNG;
+ const response=await fetch('/console/pasted-image',{
+  method:'POST',headers:{'Content-Type':'application/json'},
+  body:JSON.stringify({media_type:'image/png',base64_data:png})
+ });
+ const {path}=await response.json();
+ if(!response.ok) throw new Error('The fixture image did not save.');
  const field=document.querySelector('[data-image-form] textarea');
- field.value=DRAFT;
+ field.value='Keep these unsent words.\nImage: '+path;
  field.dispatchEvent(new Event('input',{bubbles:true}));
-})()""".replace("DRAFT", json.dumps(draft))
-        result = browser.command("Runtime.evaluate", {"expression": edit}, browser.session)
-        self.assertNotIn("exceptionDetails", result, result)
+ const request=window.fetch, pending=Promise.withResolvers(), release=Promise.withResolvers();
+ let fail=true;
+ window.fetch=async (url,options)=>{
+  if(url!=='/console/pasted-image' || options?.method!=='POST') return request(url,options);
+  if(fail){
+   fail=false;
+   return new Response(JSON.stringify({error:'The fixture upload failed.'}),{status:503});
+  }
+  const saved=await request(url,options), reply=await saved.json();
+  pending.resolve(options.signal);
+  await release.promise;
+  return {ok:saved.ok,json:async()=>reply};
+ };
+ const bytes=Uint8Array.from(atob(png),character=>character.charCodeAt(0));
+ const paste=name=>{
+  const clipboardData=new DataTransfer();
+  clipboardData.items.add(new File([bytes],name,{type:'image/png'}));
+  field.dispatchEvent(new ClipboardEvent('paste',{clipboardData,bubbles:true,cancelable:true}));
+ };
+ const idle=new Promise(resolve=>document.addEventListener('paste-image-idle',resolve,{once:true}));
+ paste('failed.png');
+ await idle;
+ if(!document.querySelector('.paste-image-error')) throw new Error('The fixture needs a failed upload.');
+ paste('pending.png');
+ const signal=await pending.promise;
+ window.finishFixtureUpload=async ()=>{
+  release.resolve();
+  await new Promise(requestAnimationFrame);
+  window.fetch=request;
+  return signal.aborted;
+ };
+ return field.value;
+})()""".replace("PNG", json.dumps(base64.b64encode(PNG).decode()))
+        draft = evaluate(edit)
         body = urlencode({"image": identity, "token": token, "action": "approved", "feedback": "Looks good."})
         self.assertEqual(self.http("POST", images.PAGE_PATH, body)[0], 200)
-        browser.navigate(url)
-        inspect = r"""(()=>{
+        refresh = r"""new Promise(resolve=>{
+ const list=document.querySelector('[data-images]');
+ const observer=new MutationObserver(()=>{
+  if(!list.isConnected){observer.disconnect();resolve();}
+ });
+ observer.observe(list.parentNode,{childList:true});
+ document.dispatchEvent(new Event('visibilitychange'));
+})"""
+        _ = evaluate(refresh)
+        inspect = r"""(async()=>{
  const root=document.querySelector('[data-images]'),field=root.querySelector('textarea');
- return {words:field?.value,readonly:field?.readOnly,pictures:root.querySelectorAll('[data-image],form').length};
+ await root.querySelector('.paste-image-preview img').decode();
+ return {words:field.value,readonly:field.readOnly,pictures:root.querySelectorAll('[data-image],form').length,
+         uploadErrors:root.querySelectorAll('.paste-image-error').length,
+         buttons:root.querySelectorAll('button').length,
+         holdsReload:document.hasUnresolvedImagePaste() || pageHoldsInput()};
 })()"""
-        result = browser.command("Runtime.evaluate", {"expression": inspect, "returnByValue": True}, browser.session)
-        self.assertNotIn("exceptionDetails", result, result)
-        self.assertEqual(cast(dict[str, object], result["result"]).get("value"),
-                         {"words": draft, "readonly": True, "pictures": 0})
+        expected = {"words": draft, "readonly": True, "pictures": 0, "uploadErrors": 0, "buttons": 0,
+                    "holdsReload": False}
+        self.assertEqual(evaluate(inspect), expected)
+        self.assertIs(evaluate("window.finishFixtureUpload()"), True)
+        self.assertEqual(evaluate(inspect), expected)
+        browser.navigate(url)
+        self.assertEqual(evaluate(inspect), expected)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_approved_images_stay_hidden_through_stale_refreshes_and_reload(self) -> None:
@@ -3248,7 +3308,7 @@ function whenImage(test) {
   check();
  });
 }
-async function approveImage(id) {
+async function submitImage(id, action) {
  const card = imageCard(id);
  const originalFetch = window.fetch;
  const held = Promise.withResolvers();
@@ -3257,7 +3317,7 @@ async function approveImage(id) {
   if (response.headers.get('X-Send-Hold') === 'held') held.resolve(await response.clone().json());
   return response;
  };
- card.querySelector('[value=approved]').click();
+ card.querySelector(`button[value="${action}"]`).click();
  const {hold} = await held.promise;
  window.fetch = originalFetch;
  await whenImage(() => !card.getClientRects().length);
@@ -3277,16 +3337,91 @@ function refreshImages() {
   document.dispatchEvent(new Event('visibilitychange'));
  });
 }
+async function pasteImage(id, png, scenario) {
+ const refresh = scenario === 'refresh', fail = scenario === 'upload failure';
+ const originalFetch = window.fetch;
+ const started = Promise.withResolvers(), release = Promise.withResolvers();
+ const earlyPosts = [];
+ let failedPosts = fail ? 2 : 0;
+ window.fetch = async (path, options) => {
+  if (path === location.pathname && options?.method === 'POST') {
+   earlyPosts.push(new URLSearchParams(options.body).get('action'));
+   return new Response('{}', {status:400});
+  }
+  if (path !== '/console/pasted-image' || options?.method !== 'POST') return originalFetch(path, options);
+  if (failedPosts > 0) {
+   failedPosts--;
+   return new Response(JSON.stringify({error:'The fixture upload failed.'}), {status:503});
+  }
+  const response = await originalFetch(path, options);
+  started.resolve();
+  await release.promise;
+  return response;
+ };
+ const pasteIdle = () => new Promise(resolve => document.addEventListener('paste-image-idle', resolve, {once:true}));
+ const trySends = () => {
+  const current = imageCard(id);
+  current.querySelector('button[value="feedback"]').click();
+  current.querySelector('button[value="question"]').click();
+ };
+ const card = imageCard(id), field = card.querySelector('textarea');
+ const clipboardData = new DataTransfer();
+ const bytes = Uint8Array.from(atob(png), character => character.charCodeAt(0));
+ clipboardData.items.add(new File([bytes], 'feedback.png', {type:'image/png'}));
+ if (fail) clipboardData.items.add(new File([bytes], 'second.png', {type:'image/png'}));
+ let uploaded = pasteIdle();
+ if (!refresh) field.value = 'Check the picture.';
+ field.dispatchEvent(new ClipboardEvent('paste', {clipboardData, bubbles:true, cancelable:true}));
+ try {
+  if (fail) {
+   await uploaded;
+   await refreshImages();
+   const errors = imageCard(id).querySelectorAll('.paste-image-error');
+   const buttons = row => [...row.querySelectorAll('button')];
+   if (field.isConnected || errors.length !== 2 ||
+       [...errors].some(row => !row.textContent.includes('The fixture upload failed.'))) {
+    throw new Error('The replacement card lost a failed image.');
+   }
+   trySends();
+   buttons(errors[0]).find(button => button.textContent === 'Delete image').click();
+   const remaining = imageCard(id).querySelectorAll('.paste-image-error');
+   if (remaining.length !== 1 || !remaining[0].textContent.includes('second.png')) {
+    throw new Error('Delete image did not remove just the selected image.');
+   }
+   trySends();
+   uploaded = pasteIdle();
+   buttons(remaining[0]).find(button => button.textContent === 'Retry').click();
+  }
+  await started.promise;
+  if (refresh) {
+   await refreshImages();
+   if (field.isConnected || !imageCard(id).querySelector('.paste-image-status')?.textContent) {
+    throw new Error('The replacement card did not show the active upload.');
+   }
+  } else {
+   trySends();
+  }
+ } finally {
+  release.resolve();
+  await uploaded;
+  window.fetch = originalFetch;
+ }
+ if (refresh) await refreshImages();
+ const current = imageCard(id);
+ if (current.querySelector('.paste-image-error')) throw new Error('The successful retry left an upload error.');
+ await current.querySelector('.paste-image-preview img').decode();
+ return {words:current.querySelector('textarea').value.trim(), earlyPosts};
+}
 """}, browser.session)
         browser.navigate(url)
-        first_hold = run(f"approveImage({json.dumps(first)})")
+        first_hold = run(f"submitImage({json.dumps(first)}, 'approved')")
         self.assertIsInstance(first_hold, str)
         self.assertEqual(run("refreshImages()"), [second])
         snapshot = self.http("GET", images.PAGE_PATH)[2]
         self.assertNotIn(f'data-image="{first}"'.encode(), snapshot)
         self.assertIn(f'data-image="{second}"'.encode(), snapshot)
 
-        second_hold = run(f"approveImage({json.dumps(second)})")
+        second_hold = run(f"submitImage({json.dumps(second)}, 'approved')")
         self.assertIsInstance(second_hold, str)
         self.assertEqual(run("refreshImages()"), [])
         sending, finish = threading.Event(), threading.Event()
@@ -3320,6 +3455,28 @@ function refreshImages() {
         with patch.object(images, "render", return_value=stale):
             self.assertEqual(run("refreshImages()"), [])
         self.assertEqual(len(self.sent), 2)
+
+        png = json.dumps(base64.b64encode(PNG).decode())
+        for scenario in ("refresh", "feedback and question", "upload failure"):
+            with self.subTest(image_paste=scenario):
+                identity = json.dumps(self.register("Picture for feedback")["id"])
+                browser.navigate(url)
+                result = cast(dict[str, object], run(f"pasteImage({identity}, {png}, {json.dumps(scenario)})"))
+                self.assertEqual(result["earlyPosts"], [])
+                words = cast(str, result["words"])
+                line = words.splitlines()[-1]
+                self.assertTrue(line.startswith("Image: "))
+                self.assertEqual(Path(line.removeprefix("Image: ")).read_bytes(), PNG)
+                self.assertEqual(words, line if scenario == "refresh" else "Check the picture.\n" + line)
+                hold = run(f"submitImage({identity}, 'feedback')")
+                self.assertIsInstance(hold, str)
+                self.assertEqual(self.http("POST", f"{send_hold.HOLD_PATH}/{hold}/send")[0], 200)
+                self.assertEqual(self.http("GET", f"{send_hold.HOLD_PATH}/{hold}")[0], 200)
+                recipient, sender, message = self.sent[-1]
+                self.assertEqual((recipient, sender), self.sent[0][:2])
+                prefix = "Feedback:" if scenario == "refresh" else "Feedback: Check the picture."
+                self.assertEqual(message.splitlines()[1:3], [prefix, line])
+        self.assertEqual(len(self.sent), 5)
 
     def check_image_hold_reload(self, *, retry: bool, expire: bool = False, removed: bool = False) -> None:
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=60\n")
