@@ -1683,10 +1683,12 @@ class GpuTrialWorker:
             used += vcpus
         return max(Decimal(0), quota - used)
 
-    def require_no_open_booking(self, *, current_attempt: str = '') -> None:
-        if any(row.attempt != current_attempt and ledger.gate_is_open(row)
+    def require_no_open_gpu_trial(self, *, current_attempt: str = '') -> None:
+        # The Hana GPU queue slot limits concurrent runs. available_gpu_vcpus reads the GPU Spot quota.
+        if any(isinstance(row.trial, ledger.GateTrialBudget)
+               and row.attempt != current_attempt and ledger.gate_is_open(row)
                for row in self.gates.book.read_snapshot().gate_reservations):
-            raise ValueError('An earlier AWS gate booking remains open. Complete cleanup for that run, then retry.')
+            raise ValueError('An earlier GPU trial booking remains open. Complete cleanup for that run, then retry.')
 
     def select_nextest_offer(self, deployment: dict[str, object], prices: dict[str, Decimal], *,
                              lifetime_minutes: int, root_gib: int, extra_allowance: Decimal, request: HanaGpuRequest,
@@ -1940,7 +1942,7 @@ class GpuTrialWorker:
                 raise ValueError('The trial already has bookings; resume its original trial folder')
             root_gib = cloud_gate.settings().whole('gpu_size_trial_root_gib')
             if isinstance(mode, HanaGpuRequest):
-                self.require_no_open_booking()
+                self.require_no_open_gpu_trial()
                 limits = hana_nextest_limits(mode)
                 prices = {size: cap for size, cap in limits.spot_max_usd_per_hour.items() if size in allowed_types}
                 if not prices:
@@ -2100,7 +2102,7 @@ class GpuTrialWorker:
                         raise ValueError('The selected Hana GPU offer no longer fits the available Spot quota')
                     if isinstance(self.price_zone(regional, size, maximum, (subnet,)), str):
                         raise ValueError('The selected Hana GPU Spot price is unavailable or above the cap')
-                    self.require_no_open_booking(current_attempt=attempt)
+                    self.require_no_open_gpu_trial(current_attempt=attempt)
                     gate_settings = cloud_gate.settings()
                     poll_seconds = gate_settings.whole('gpu_size_trial_result_poll_s')
                     extra_cost = gpu_box_extra_cost(gate_settings, conf.read(self.gates.settings_path), region,

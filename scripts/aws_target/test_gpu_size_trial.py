@@ -1714,6 +1714,34 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
         booking, = self.book.read_snapshot().gate_reservations
         self.assertIsInstance(booking.state, ledger.GateLaunchPending)
 
+    def test_nextest_allows_open_cpu_gate_and_refuses_open_gpu_trial(self) -> None:
+        size = 'g6.2xlarge'
+        self.fake.live_prices = {(self.fake.region, size): Decimal('.44')}
+        now = int(self.fake.now)
+        cpu_gate = ledger.GateReservation('earlier-attempt', now, now + 600, Decimal('.2'), Decimal(0),
+                                          region=self.fake.region, instance_type='c7a.4xlarge')
+        gpu_trial = replace(cpu_gate, instance_type=size, mode='gpu-size-trial',
+                            trial=ledger.GateTrialBudget('earlier-trial', Decimal('6')))
+        cases = (
+            ('open CPU gate', cpu_gate, 0, (size,)),
+            ('open GPU trial', gpu_trial, trial.NEXTEST_INFRASTRUCTURE_EXIT, ()),
+        )
+        for name, reservation, expected_code, expected_launches in cases:
+            with self.subTest(booking=name):
+                book = ledger.CostLedger(self.state / reservation.instance_type)
+                book.record_inventory(ledger.ResourceInventory(reservation.at - 1, (), 'fixture', builder_removed=True))
+                self.assertIsInstance(book.reserve_gate(self.settings, reservation), ledger.GateReserved)
+                launch_start = len(self.fake.launches)
+                with (mock.patch.object(self, 'book', book), mock.patch.object(self.worker.gates, 'book', book)):
+                    code, _, errors = self.nextest_cli((size,), ('--test', 'shader_variants'))
+                self.assertEqual(code, expected_code, errors)
+                launches = tuple(row['InstanceType'] for row in self.fake.launches[launch_start:])
+                self.assertEqual(launches, expected_launches)
+                if expected_code == trial.NEXTEST_INFRASTRUCTURE_EXIT:
+                    self.assertIn('An earlier GPU trial booking remains open.', errors)
+                earlier = next(row for row in book.read_snapshot().gate_reservations if row.attempt == reservation.attempt)
+                self.assertTrue(ledger.gate_is_open(earlier))
+
     def test_nextest_retry_checks_bookings_from_previous_trial_ids(self) -> None:
         size = 'g6.2xlarge'
         self.fake.live_prices = {(self.fake.region, size): Decimal('.44')}
