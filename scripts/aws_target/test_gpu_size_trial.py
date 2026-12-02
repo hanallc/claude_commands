@@ -40,6 +40,7 @@ from scripts.build_queue.queue_place import RepositoryProgramRow
 from scripts.buildlog import repository
 from scripts.build_targets import build_targets, target_config
 from scripts.lib import conf, process_start
+from scripts.lib.file_lock import LockResult, exclusive
 from scripts.lib.shell_test_support import shell_functions
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import admission_configuration_fixture, config_environment, write_config_fixture
@@ -2980,9 +2981,8 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
         self.assertEqual(output.getvalue().splitlines().count(notice), 1)
         self.assertEqual(self.fake.launch_requests, [])
         self.assertNotIn('terminate-instances', self.fake.events)
-        saved, refused = self.book.read_snapshot().gate_reservations
+        saved, = self.book.read_snapshot().gate_reservations
         self.assertEqual(saved.state, ledger.GateRunning(instance))
-        self.assertIsInstance(refused.state, ledger.GateAbsent)
 
         def close_during_wait(seconds: float) -> None:
             self.assertEqual(self.fake.launch_requests, [])
@@ -2996,6 +2996,55 @@ gpu_size_trial_spot_max_usd_per_hour={"g6.xlarge":0.81,"g6.2xlarge":0.98}
         pause.assert_called_once_with(cloud_gate.settings().whole('gpu_size_trial_result_poll_s'))
         self.assertEqual(output.getvalue().splitlines().count(notice), 1)
         self.assertEqual([row['InstanceType'] for row in self.fake.launches], list(self.fake.types))
+
+    def test_gpu_booking_wait_releases_the_controller_for_stop_cleanup(self) -> None:
+        running = shutil.copytree(self.folder, self.folder.with_name('a' * 32))
+        running_manifest = running / 'manifest.json'
+        trial.write_json(running_manifest, {**trial.read_json(running_manifest), 'trial': running.name})
+        earlier = shutil.copytree(self.folder, self.folder.with_name('earlier-gpu-trial'))
+        manifest_path = earlier / 'manifest.json'
+        trial.write_json(manifest_path, {**trial.read_json(manifest_path), 'trial': earlier.name})
+        size = self.fake.types[0]
+        attempt = trial.gpu_attempt_id(earlier.name, size)
+        instance = 'i-earlier'
+        now = int(self.fake.clock())
+        reservation = ledger.GateReservation(attempt, now, now + 600, Decimal('.2'), Decimal(0),
+            region=self.fake.region, instance_type=size, mode='gpu-size-trial',
+            trial=ledger.GateTrialBudget(earlier.name, Decimal('6')))
+        self.assertIsInstance(self.book.reserve_gate(self.settings, reservation), ledger.GateReserved)
+        self.book.resolve_gate(attempt, ledger.GateRunning(instance))
+        self.fake.instances[instance] = 'shutting-down'
+        options = ['--directory', str(self.state), '--settings', str(self.settings)]
+        lock = self.state / 'gpu-size-trial/controller.lock'
+
+        def cleanup_during_wait(seconds: float) -> None:
+            self.assertEqual(self.fake.launch_requests, [])
+            waiting, = self.book.read_snapshot().gate_reservations
+            self.assertEqual((waiting.attempt, waiting.state), (attempt, ledger.GateRunning(instance)))
+            with exclusive(lock, wait=False) as status:
+                self.assertIs(status, LockResult.ACQUIRED)
+            self.assertEqual(trial.online_main(['--cleanup', str(running), *options]), 1)
+            self.fake.pause(seconds)
+            self.assertEqual(trial.online_main(['--cleanup', str(earlier), *options]), 0)
+
+        def verify_launch_lock(_attempt: str) -> None:
+            with exclusive(lock, wait=False) as status:
+                self.assertIs(status, LockResult.BUSY)
+
+        self.fake.on_launch = verify_launch_lock
+        with (mock.patch.object(cloud_gate, 'GateWorker', return_value=self.worker.gates),
+              mock.patch.object(trial, 'gate_deployment', return_value=self.deployment),
+              mock.patch.object(self.worker.gates, 'pause', side_effect=cleanup_during_wait) as pause,
+              redirect_stdout(StringIO()), redirect_stderr(StringIO()) as errors):
+            self.assertEqual(trial.online_main(['--worker', str(running), *options]), 0, errors.getvalue())
+        pause.assert_called_once_with(cloud_gate.settings().whole('gpu_size_trial_result_poll_s'))
+        self.assertEqual([row['InstanceType'] for row in self.fake.launches], list(self.fake.types))
+        settled = self.book.read_snapshot().gate_reservations[0]
+        self.assertIsInstance(settled.state, ledger.GateTerminated)
+        with mock.patch.object(target_config, 'ssh_target_state_directory', return_value=self.state):
+            self.assertTrue(trial.assigned_gpu_cleanup_confirmed(running.name))
+            with exclusive(trial.trial_service_lock_path(running)):
+                self.assertFalse(trial.assigned_gpu_cleanup_confirmed(running.name))
 
     def test_comparison_tries_the_next_size_after_a_capacity_refusal(self) -> None:
         first, second = self.fake.types

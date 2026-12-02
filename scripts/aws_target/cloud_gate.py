@@ -576,13 +576,17 @@ class AwsServiceFailure(AwsUnavailable):
         self.first_attempt = first_attempt
 
 
+def cleanup_service_error_code(error: AwsUnavailable) -> str:
+    return error.code if isinstance(error, AwsServiceFailure) else aws_error_code(error)
+
+
 def instance_not_found(error: AwsUnavailable) -> bool:
-    code = error.code if isinstance(error, AwsServiceFailure) else aws_error_code(error) or str(error).partition(':')[0]
+    code = cleanup_service_error_code(error) or str(error).partition(':')[0]
     return code == 'InvalidInstanceID.NotFound'
 
 
 def cleanup_error_message(operation: str, error: Exception) -> str:
-    code = aws_error_code(error) if isinstance(error, AwsUnavailable) else ''
+    code = cleanup_service_error_code(error) if isinstance(error, AwsUnavailable) else ''
     return f'paired cleanup: {operation}: {code or type(error).__name__}'
 
 
@@ -937,7 +941,7 @@ class GateWorker:
                 if confirmed:
                     return
                 if failure is not None:
-                    raise AwsUnavailable(cleanup_error_message(operation, failure)) from failure
+                    raise AwsUnavailable(cleanup_error_message(operation, failure)) from None
                 raise AwsUnavailable('Termination is unconfirmed; the expiry function still owns cleanup')
         finally:
             if not confirmed:

@@ -9,7 +9,7 @@ import argparse
 import base64
 import inspect
 from collections.abc import Callable, Generator, Mapping, Sequence
-from contextlib import contextmanager, ExitStack, redirect_stdout
+from contextlib import AbstractContextManager, contextmanager, ExitStack, nullcontext, redirect_stdout
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -45,6 +45,7 @@ from scripts.build_targets import target_config
 from scripts.build_targets.execution_transport import HanaGpuNextestTransport
 from scripts.buildlog import repository
 from scripts.lib import conf, process_stop
+from scripts.lib.file_lock import LockAvailability, LockResult, exclusive, probe_existing_exclusive
 from scripts.production import gate
 from scripts.production.gate_modules import GateRefused
 
@@ -536,6 +537,10 @@ def trial_lock_directory(folder: Path) -> Path:
 def cleanup_receipt(folder: Path) -> Path:
     """Keep cleanup evidence when the prepared trial is pruned."""
     return trial_lock_directory(folder) / 'cleanup-confirmed.json'
+
+
+def trial_service_lock_path(folder: Path) -> Path:
+    return trial_lock_directory(folder) / 'service.lock'
 
 
 @contextmanager
@@ -1314,12 +1319,13 @@ def assigned_gpu_cleanup_confirmed(trial: str) -> bool:
     directory = target_config.ssh_target_state_directory('aws')
     try:
         with (directory / 'gpu-size-trial/controller.lock').open('rb') as lock:
-            # The worker holds this lock across regional retries.
             fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            if probe_existing_exclusive(trial_service_lock_path(trial_root() / trial)) is LockAvailability.HELD:
+                return False
             rows = [row for row in ledger.CostLedger(directory).read_snapshot().gate_reservations
                     if isinstance(row.trial, ledger.GateTrialBudget) and row.trial.trial_id == trial]
             return bool(rows) and all(not ledger.gate_is_open(row) for row in rows)
-    except (OSError, ledger.LedgerUnavailable):
+    except (OSError, ValueError):
         return False
 
 
@@ -1706,9 +1712,11 @@ def save_online_trial(path: Path, online: dict[str, object]) -> None:
 @final
 class GpuTrialWorker:
     """Run sequential boxes with durable bookings and shared gate cleanup."""
-    def __init__(self, gates: cloud_gate.GateWorker, *, report_pending_end: bool = True) -> None:
+    def __init__(self, gates: cloud_gate.GateWorker, *, report_pending_end: bool = True,
+                 allow_cleanup: Callable[[], AbstractContextManager[None]] = nullcontext) -> None:
         self.gates = gates
         self.report_pending_end = report_pending_end
+        self.allow_cleanup = allow_cleanup
 
     def select_region(self, deployment: dict[str, object], limits: TrialLimits) -> dict[str, object]:
         values = conf.read_or_repository('cloud_gate')
@@ -1749,19 +1757,28 @@ class GpuTrialWorker:
             used += vcpus
         return max(Decimal(0), quota - used)
 
-    def require_no_open_gpu_trial(self, stop_at: int, *, current_attempt: str | None = None) -> None:
+    def require_no_open_gpu_trial(self, stop_at: int, *, current_attempt: str | None = None,
+                                  before_reserving_for: str = '') -> None:
         poll_seconds = cloud_gate.settings().whole('gpu_size_trial_result_poll_s')
         announced = False
-        while any(isinstance(row.trial, ledger.GateTrialBudget)
-                  and row.attempt != current_attempt and ledger.gate_is_open(row)
-                  for row in self.gates.book.read_snapshot().gate_reservations):
+        while True:
+            reservations = self.gates.book.read_snapshot().gate_reservations
+            if not any(isinstance(row.trial, ledger.GateTrialBudget) and row.trial.trial_id != before_reserving_for
+                       and row.attempt != current_attempt and ledger.gate_is_open(row) for row in reservations):
+                if current_attempt is not None and not any(
+                    row.attempt == current_attempt and isinstance(row.state, ledger.GateLaunchPending)
+                    and isinstance(row.cleanup, ledger.GateCleanupNotStarted) for row in reservations
+                ):
+                    raise ledger.LedgerUnavailable('The gate booking cannot launch a box')
+                return
             remaining = stop_at - self.gates.clock()
             if remaining <= 0:
                 raise ValueError('An earlier GPU trial booking remains open. Complete cleanup for that run, then retry.')
             if not announced:
                 print('waits for the confirmed end of the last GPU machine', flush=True)
                 announced = True
-            self.gates.pause(min(poll_seconds, remaining))
+            with self.allow_cleanup():
+                self.gates.pause(min(poll_seconds, remaining))
 
     def select_nextest_offer(self, deployment: dict[str, object], prices: dict[str, Decimal], *,
                              lifetime_minutes: int, root_gib: int, extra_allowance: Decimal, request: HanaGpuRequest,
@@ -2261,6 +2278,8 @@ class GpuTrialWorker:
                 instance_type=size, region=region, mode='gpu-size-trial', root_gib=root_gib,
                 trial=ledger.GateTrialBudget(str(online['trial']), conf.decimal(str(online['limit_usd']))),
                 daily_limit=mode.daily_limit if isinstance(mode, HanaGpuRequest) else COUNTED_IN_DAILY_LIMIT)
+            # Wait before booking so two workers cannot wait on each other's new bookings.
+            self.require_no_open_gpu_trial(stop_at, before_reserving_for=trial_id)
             self.gates.charges()
             decision = self.gates.book.reserve_gate(self.gates.settings_path, reservation)
             if not isinstance(decision, ledger.GateReserved):
@@ -2379,11 +2398,26 @@ def online_main(arguments: Sequence[str]) -> int:
     api = AwsCli(configuration.text('credentials_profile'), configuration.text('region'),
                  cloud_gate.settings().number('api_timeout_s'), gpu_aws_executor(execute_command))
     assigned = cast(bool, args.assigned)
-    # The assigned caller reports the pending end when it returns the result.
-    worker = GpuTrialWorker(cloud_gate.GateWorker(api, ledger.CostLedger(directory), settings_path,
-                                                folder / 'reservation.cgroup'), report_pending_end=not assigned)
-    with control_lock(directory / 'gpu-size-trial'):
+    lock_directory = directory / 'gpu-size-trial'
+    with ExitStack() as controller, ExitStack() as service:
+        _ = controller.enter_context(control_lock(lock_directory))
+
+        @contextmanager
+        def allow_cleanup() -> Generator[None]:
+            controller.close()
+            try:
+                yield
+            finally:
+                _ = controller.enter_context(control_lock(lock_directory))
+
+        # The assigned caller reports the pending end when it returns the result.
+        worker = GpuTrialWorker(cloud_gate.GateWorker(api, ledger.CostLedger(directory), settings_path,
+            folder / 'reservation.cgroup'), report_pending_end=not assigned, allow_cleanup=allow_cleanup)
         try:
+            service_lock = trial_service_lock_path(folder)
+            service_lock.parent.mkdir(parents=True, exist_ok=True)
+            if service.enter_context(exclusive(service_lock, wait=False)) is LockResult.BUSY:
+                return 1
             if cleanup is not None:
                 with held_trial(folder):
                     trial_id = ledger.text(read_json(folder / 'manifest.json'), 'trial')

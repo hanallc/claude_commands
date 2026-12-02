@@ -31,6 +31,7 @@ import sys
 from tempfile import TemporaryDirectory, TemporaryFile
 import threading
 import time
+import traceback
 from types import SimpleNamespace
 from typing import BinaryIO, TextIO, cast, override
 import unittest
@@ -2470,6 +2471,36 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         booking, = self.book.read_snapshot().gate_reservations
         self.assertIsInstance(booking.cleanup, ledger.GateCleanupPending)
 
+    def test_termination_traceback_omits_aws_response_text(self) -> None:
+        private_detail = 'i-private arn:aws:iam::fixture-account:role/fixture'
+        read = cloud_gate.read
+
+        def transport(arguments: Sequence[str], **options: object) -> subprocess.CompletedProcess[str]:
+            if 'describe-instances' in arguments and self.fake.terminated:
+                return subprocess.CompletedProcess(arguments, 255, '',
+                    'An error occurred (UnauthorizedOperation) when calling the DescribeInstances operation: '
+                    + private_detail)
+            return self.fake(arguments, **options)
+
+        def read_launch(path: Path) -> dict[str, object]:
+            if path == self.folder / 'launch.json' and self.fake.terminated:
+                raise OSError('The launch record is unavailable')
+            return read(path)
+
+        worker = cloud_gate.GateWorker(AwsCli('fixture', 'fixture-region', 1, execute=transport),
+            self.book, self.settings, self.folder / 'sidecar', clock=lambda: self.now, pause=self.advance)
+        with mock.patch.object(cloud_gate, 'read', side_effect=read_launch), redirect_stderr(StringIO()) as errors:
+            try:
+                _ = worker.execute(self.folder, self.request, self.deployment)
+            except OSError as error:
+                traceback.print_exception(error, file=errors)
+            else:
+                self.fail('The fallback must fail when it reads the launch record')
+        self.assertIn('The launch record is unavailable', errors.getvalue())
+        self.assertIn('paired cleanup: describe-instances: UnauthorizedOperation', errors.getvalue())
+        self.assertNotIn('i-private', errors.getvalue())
+        self.assertNotIn('arn:aws:', errors.getvalue())
+
     def test_unreachable_region_moves_the_launch_to_the_next_region(self) -> None:
         self.deployment['regions'] = [{**ledger.rows(self.deployment, 'regions')[0], 'region': region}
                                       for region in ('us-east-2', 'us-west-2')]
@@ -2993,6 +3024,16 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertEqual(output.getvalue(), '')
         self.assertEqual(errors.getvalue(), 'paired cleanup: describe-instances: UnauthorizedOperation\n')
         self.assertEqual(self.book.read_snapshot().gate_reservations, [reservation])
+
+    def test_lost_launch_lookup_reports_the_parsed_service_error_code(self) -> None:
+        worker = self.worker_with_pending_gate()
+        self.fake.describe_errors = [cloud_gate.AwsServiceFailure(
+            'describe-instances', 'UnauthorizedOperation', first_attempt=False)]
+        reservation, = self.book.read_snapshot().gate_reservations
+        attempt = cloud_gate.GateCleanupAttempt(reservation, {}, False)
+        with redirect_stderr(StringIO()) as errors:
+            self.assertFalse(cloud_gate.cleanup_attempts((attempt,), worker))
+        self.assertEqual(errors.getvalue(), 'paired cleanup: describe-instances: UnauthorizedOperation\n')
 
     def test_worker_termination_stops_with_less_than_one_poll_left(self) -> None:
         override_fixture_settings(self.root / 'cloud_gate.conf', 'termination_timeout_s=10\nresult_poll_s=2')
