@@ -3831,7 +3831,7 @@ fi
         with self.subTest(activity_bytes=True):
             _ = self.write_claim(idle_since="2026-10-13T12:00:00+00:00")
             with mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(
-                    ["ssh"], 0, stdout="active=3\nwork=3\nrc=0\n", stderr="")):
+                    ["ssh"], 0, stdout=b"active=3\nwork=3\nrc=0\n", stderr=b"")):
                 _ = self.watch_once()
             current = self.read_claim()
             transfers = cast(list[dict[str, object]], current["transfers"])
@@ -4593,7 +4593,7 @@ fi
         config = mac_test.read_config()
         for answer, expected in (("active=0\nwork=0\nrc=0\n", mac_test.MacIdle()), ("active=3\nwork=3\nrc=0\n", mac_test.MacActive(3, 3))):
             with self.subTest(answer=answer), mock.patch.object(
-                subprocess, "run", return_value=subprocess.CompletedProcess([], 0, answer, ""),
+                subprocess, "run", return_value=subprocess.CompletedProcess([], 0, answer.encode(), b""),
             ) as run:
                 self.assertEqual(mac_test.check_mac_activity(config, "claim-host"), expected)
                 run.assert_called_once()
@@ -4603,13 +4603,13 @@ fi
         for answer in ("active=0\n", "rc=0\n", "active=-1\nrc=0\n", "active=x\nrc=0\n", "active=0\nrc=1\n",
                        "active=3\nwork=x\nrc=0\n", "active=0\nwork=1\nrc=0\n", "active=3\nwork=-1\nrc=0\n"):
             with self.subTest(answer=answer), mock.patch.object(
-                subprocess, "run", return_value=subprocess.CompletedProcess([], 0, answer, ""),
+                subprocess, "run", return_value=subprocess.CompletedProcess([], 0, answer.encode(), b""),
             ):
                 self.assertIsInstance(mac_test.check_mac_activity(config, "claim-host"), mac_test.ActivityCheckFailed)
         for error in (OSError("ssh cannot start"), subprocess.TimeoutExpired("ssh", 10)):
             with self.subTest(error=error), mock.patch.object(subprocess, "run", side_effect=error):
                 self.assertIsInstance(mac_test.check_mac_activity(config, "claim-host"), mac_test.ActivityCheckFailed)
-        with mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 255, "active=0\nrc=0\n", "unreachable")):
+        with mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 255, b"active=0\nrc=0\n", b"unreachable")):
             self.assertIsInstance(mac_test.check_mac_activity(config, "claim-host"), mac_test.ActivityCheckFailed)
 
     def test_idle_alert_config_uses_shipped_values_and_rejects_invalid_overrides(self) -> None:

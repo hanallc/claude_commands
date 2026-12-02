@@ -355,6 +355,23 @@ class LinuxProcessTests(unittest.TestCase):
             self.assertEqual(linux_runner.print_slot_processes(self.mirror, include_open_files=True), 0)
         self.assertFalse(marker.exists())
 
+    def test_stale_scan_refuses_an_incomplete_live_process_inventory(self) -> None:
+        with mock.patch.object(linux_runner, "PROC_ROOT", self.proc):
+            for pid, missing in ((201, "fd"), (202, "status"), (203, "stat")):
+                with self.subTest(missing=missing):
+                    self.process(pid, cwd=self.root)
+                    process = self.proc / str(pid)
+                    if missing != "fd":
+                        (process / "fd").mkdir()
+                        (process / missing).unlink()
+                    marker = self.marker()
+                    self.assertEqual(linux_runner.print_slot_processes(self.mirror, include_open_files=True),
+                                     linux_runner.SLOT_PROCESSES_UNRESOLVED)
+                    self.assertTrue(marker.is_file())
+                    shutil.rmtree(process)
+            self.assertEqual(linux_runner.print_slot_processes(self.mirror, include_open_files=True), 0)
+            self.assertFalse((self.mirror / ".linux-run.json").exists())
+
     def deny_reads(self, *, environ: tuple[int, ...] = (), cwd: tuple[int, ...] = (),
                    cmdline: tuple[int, ...] = ()) -> None:
         read_bytes = Path.read_bytes

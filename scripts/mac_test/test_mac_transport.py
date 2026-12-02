@@ -1,7 +1,10 @@
 """Check the status printed by a command over SSH."""
 from __future__ import annotations
 
+from contextlib import ExitStack, redirect_stderr
+import io
 import subprocess
+import sys
 import unittest
 
 from scripts.mac_test import mac_transport
@@ -41,3 +44,14 @@ class MacCommandTests(unittest.TestCase):
         self.assertIsInstance(result, mac_transport.MacCommandExited)
         assert isinstance(result, mac_transport.MacCommandExited)
         self.assertEqual(result.output, body)
+
+    def test_stream_requires_a_complete_status_line(self) -> None:
+        for reply, expected in ((b"notice\rmac_exit=0\n", 255), (b"mac_exit=0\r", 255),
+                                (b"mac_exit=0", 255), (b"notice\r\nmac_exit=0\r\n", 0)):
+            with self.subTest(reply=reply), ExitStack() as ssh, redirect_stderr(io.StringIO()):
+                command = [sys.executable, "-c", f"import sys; sys.stdout.buffer.write({reply!r})"]
+                remote = mac_transport.RemoteRun()
+                output: list[str] = []
+                self.assertEqual(mac_transport.stream_remote(command, remote, ssh, write=output.append), expected)
+                self.assertIs(remote.state, mac_transport.RemoteState.LIVE if expected else mac_transport.RemoteState.EXITED)
+                self.assertEqual("".join(output), reply.decode().replace("\r\n", "\n"))

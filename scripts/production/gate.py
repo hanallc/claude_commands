@@ -3058,7 +3058,7 @@ def promote_mac(args: GateArguments, main_repo: Path, published: promotion.Publi
     try:
         result = mac_transport.run_mac_command([args.ssh, args.mac_host], remote,
             lambda argv: subprocess.run(argv, cwd=main_repo, stdin=subprocess.DEVNULL, capture_output=True,
-                                        text=True, check=False, timeout=25),
+                                        check=False, timeout=25),
             marker=mac_transport.MacStatusMarker.FAST_FORWARD)
     except (GateRefused, KeyboardInterrupt, OSError, subprocess.SubprocessError) as error:
         raise GateRefused(f"main promoted to {promoted}; Mac fast-forward failed: {error}") from error

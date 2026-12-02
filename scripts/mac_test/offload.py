@@ -1700,9 +1700,7 @@ class ProcessController:
                     self.attempt_evidence.traffic.transfers[-1]["complete"] = False
                 return COMMAND_TIMED_OUT
             self.observe_command(arguments, stdout, stderr)
-            return CommandOutput(process.returncode,
-                stdout.decode(errors=errors).replace("\r\n", "\n").replace("\r", "\n"),
-                stderr.decode(errors=errors).replace("\r\n", "\n").replace("\r", "\n"))
+            return CommandOutput(process.returncode, stdout.decode(errors=errors), stderr.decode(errors=errors))
         finally:
             with owner._capture_lock:
                 owner.active = IDLE_PROCESS
@@ -1791,17 +1789,18 @@ class ProcessController:
                 else:
                     received_bytes += len(raw_line.encode("utf-8"))
                     line = raw_line
-                line = line.replace("\r\n", "\n").replace("\r", "\n")
-                marker = line.rstrip("\r\n")
+                line = line.replace("\r\n", "\n")
+                marker = line[:-1] if line.endswith("\n") else ""
                 if marker.startswith("mac_trim="):
                     print(line, end="", flush=True)
                     continue
                 if origin is RunStream.SSH:
-                    if disconnect is None and eligibility.ssh_transport_failed(marker):
+                    diagnostic = line.removesuffix("\n")
+                    if disconnect is None and eligibility.ssh_transport_failed(diagnostic):
                         disconnect = MacSshDisconnected(
-                            time.time(), time.monotonic(), eligibility.ssh_keepalive_expired(marker))
-                    if not ssh_local_error and eligibility.ssh_local_error(marker):
-                        ssh_local_error = marker
+                            time.time(), time.monotonic(), eligibility.ssh_keepalive_expired(diagnostic))
+                    if not ssh_local_error and eligibility.ssh_local_error(diagnostic):
+                        ssh_local_error = diagnostic
                     print(line, end="", flush=True)
                     continue
                 identity = self.claim_identity
@@ -3303,7 +3302,7 @@ def fetch_folder(
             return FetchFailed("the Mac folder size could not be read")
         if size.output.strip() == "fetch=missing":
             return FetchMissing()
-        measured = re.fullmatch(r"fetch_kib=([0-9]+)\n?", size.output)
+        measured = re.fullmatch(r"fetch_kib=([0-9]+)\r?\n", size.output)
         if measured is None:
             return FetchFailed("the Mac folder size was not usable")
         kib = int(measured.group(1))
@@ -3516,20 +3515,27 @@ def retire_fixed_offload_fence(fence: Path) -> Generator[None]:
         fence.unlink(missing_ok=True)
 
 
-def check_fixed_folder_clearance(checkout: Path, target: str) -> None:
-    """Check open files while the caller holds the folder and fence locks."""
+def capture_fixed_folder_scan(command: list[str]) -> CommandOutput:
+    """Capture the scan receipt with its original line boundaries."""
     from scripts.lib import process_supervisor
 
+    timeout = eligibility.read_target_settings().number("leftover_timeout_s")
+    with process_supervisor.launch(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=False,
+                                  pass_fds=build_folders.held_build_folder_descriptors()) as scan:
+        output, errors = scan.communicate(timeout=timeout)
+        return CommandOutput(scan.wait(0), output.decode(errors="replace"), errors.decode(errors="replace"))
+
+
+def check_fixed_folder_clearance(checkout: Path, target: str) -> None:
+    """Check open files while the caller holds the folder and fence locks."""
     selector = mirror_selector_script(KnownRepository(checkout.parent.name), target,
                                       saved_checkout=RecordedOffloadCheckout(checkout), include_open_files=True)
     command = ["sh", "-c", selector + "\n" + SELECT_LEFTOVERS + COUNT_LEFTOVERS]
-    timeout = eligibility.read_target_settings().number("leftover_timeout_s")
     try:
-        result = process_supervisor.run(command, timeout=timeout,
-                                        pass_fds=build_folders.held_build_folder_descriptors())
+        result = capture_fixed_folder_scan(command)
     except subprocess.TimeoutExpired as error:
         raise BlockingIOError(f"{checkout}: the clearance scan timed out") from error
-    if result.returncode or not isinstance(parse_leftover_check(result.stdout), LeftoversEnded):
+    if result.status or result.stderr or not isinstance(parse_leftover_check(result.stdout), LeftoversEnded):
         detail = result.stderr.strip() or "the checkout can still have work"
         raise BlockingIOError(f"{checkout}: {detail}")
 
@@ -3583,27 +3589,23 @@ def recover_fixed_offload_folder(record: SavedOffloadFolder, repository: MirrorS
             selector = mirror_selector_script(repository, target, slot, saved_checkout=folder,
                                               include_open_files=isinstance(recovery, ReclaimIdleFixedFolder))
             command = ["sh", "-c", selector + "\n" + checks]
-            descriptors = build_folders.held_build_folder_descriptors()
             if isinstance(recovery, ReclaimIdleFixedFolder):
-                from scripts.lib import process_supervisor
-
-                timeout = eligibility.read_target_settings().number("leftover_timeout_s")
                 try:
-                    result = process_supervisor.run(command, timeout=timeout, pass_fds=descriptors)
+                    result = capture_fixed_folder_scan(command)
                 except subprocess.TimeoutExpired as error:
                     raise BlockingIOError(f"{record.path}: the saved attempt scan timed out") from error
-                if result.stderr:
-                    print(result.stderr, file=sys.stderr, end="", flush=True)
             else:
                 raw = subprocess.run(command, stdout=subprocess.PIPE,
-                                        check=False, pass_fds=descriptors)
-                result = subprocess.CompletedProcess(command, raw.returncode, raw.stdout.decode(errors="replace"))
+                                     check=False, pass_fds=build_folders.held_build_folder_descriptors())
+                result = CommandOutput(raw.returncode, raw.stdout.decode(errors="replace"), "")
             output = result.stdout
-            if result.returncode or not isinstance(parse_leftover_check(output), LeftoversEnded):
+            if result.status or result.stderr or not isinstance(parse_leftover_check(output), LeftoversEnded):
                 if isinstance(recovery, ReclaimIdleFixedFolder):
+                    if result.stderr:
+                        print(result.stderr, file=sys.stderr, end="", flush=True)
                     raise BlockingIOError(f"{record.path}: the saved attempt can still have work")
                 print(output, end="", flush=True)
-                return result.returncode
+                return result.status
         if recovery is not SavedFolderRecovery.OBSERVE:
             if recovery is SavedFolderRecovery.CLEAR:
                 _ = locks.enter_context(retire_fixed_offload_fence(fence))

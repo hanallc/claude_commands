@@ -1657,12 +1657,13 @@ def check_mac_activity(config: MacTestConfig, host: str) -> MacActivity:
         result = subprocess.run(
             arguments,
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            text=True, check=False, timeout=10,
+            check=False, timeout=10,
         )
+        stdout, stderr = result.stdout.decode(), result.stderr.decode()
         ledger = transfer_bytes.active_transfers.get()
         if isinstance(ledger, transfer_bytes.TransferLedger):
-            ledger.observe("ssh_activity", arguments, result.stdout, result.stderr)
-        return result
+            ledger.observe_bytes("ssh_activity", arguments, result.stdout, result.stderr)
+        return subprocess.CompletedProcess(arguments, result.returncode, stdout, stderr)
 
     prefix = ["ssh", "-o", "BatchMode=yes", "-o", f"ConnectTimeout={config.connect_timeout_s:g}", host]
     try:

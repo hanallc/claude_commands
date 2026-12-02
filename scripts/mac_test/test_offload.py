@@ -436,6 +436,12 @@ class RunnerCompletionTests(unittest.TestCase):
             "received_bytes": len(wire.encode("utf-8")), "complete": True,
         }])
 
+        for reply in (b"mac_exit=0\r", b"mac_exit=0", b"mac_exit=0\r\r\n"):
+            with (self.subTest(reply=reply), fixture_ssh_process(reply, b"", 0) as process,
+                  mock.patch.object(subprocess, "Popen", return_value=process), redirect_stdout(io.StringIO())):
+                self.assertIsInstance(
+                    offload.ProcessController().stream_mac_run(["ssh", "fixture", "run"]), offload.MissingMacStatus)
+
 
     def test_mac_keepalive_reports_the_first_missed_answer(self) -> None:
         diagnostic = b"Timeout, server fixture-mac not responding.\n"
@@ -1434,33 +1440,37 @@ class FixedFolderRouteTests(unittest.TestCase):
 
     def test_stale_fixed_folder_keeps_a_checkout_with_an_open_file(self) -> None:
         write_mac_target_registry(self.root, "mac_test.conf")
-        identity = claim_state.ClaimIdentity("old", "episode", "attempt")
-        state = offload.fixed_folder_record(identity, "mac", "open-file").path
-        with mock.patch.object(sys, "stdin", io.StringIO("+")), redirect_stdout(io.StringIO()):
-            self.assertEqual(mac_queue_worker.hold_offload_folder("mac", "hana", "demo", state), 1)
-        record = Path.home() / state
         marker = build_folders.copy_keep_file(self.checkout)
         data = self.checkout / "open-data"
-        _ = data.write_text("held data")
         tools = self.root / "bin"
         tools.mkdir()
         write_stdlib_tool(tools / "pgrep", "raise SystemExit(1)\n")
-        write_stdlib_tool(tools / "lsof", f'''
-import sys
-if "-d" not in sys.argv:
-    print({f"p{os.getpid()}\nf3\nn{data}"!r})
-''')
         path = str(tools) + os.pathsep + os.environ["PATH"]
-        with data.open(), mock.patch.dict(os.environ, {"PATH": path}):
-            with self.assertRaisesRegex(BlockingIOError, "saved attempt can still have work"):
-                _ = offload.recover_idle_fixed_offload_folder(self.checkout, "mac")
-            self.assertTrue(record.with_suffix(".lock").exists())
-            self.assertEqual(marker.read_text().strip(), str(record))
-            self.assertTrue(record.exists())
+        for case, contents in (
+            ("open-file", f'if "-d" not in sys.argv:\n    print({f"p{os.getpid()}\nf3\nn{data}"!r})\n'),
+            ("warning", 'print("lsof: incomplete process inventory", file=sys.stderr)\n'),
+            ("partial", 'print("p812\\nf3\\nn/outside")\nraise SystemExit(1)\n'),
+        ):
+            with self.subTest(case=case):
+                identity = claim_state.ClaimIdentity("old", "episode", "attempt")
+                state = offload.fixed_folder_record(identity, "mac", case).path
+                record = Path.home() / state
+                with mock.patch.object(sys, "stdin", io.StringIO("+")), redirect_stdout(io.StringIO()):
+                    self.assertEqual(mac_queue_worker.hold_offload_folder("mac", "hana", "demo", state), 1)
+                _ = data.write_text("held data")
+                write_stdlib_tool(tools / "lsof", "import sys\n" + contents)
+                with data.open(), mock.patch.dict(os.environ, {"PATH": path}):
+                    with self.assertRaisesRegex(BlockingIOError, "saved attempt can still have work"):
+                        _ = offload.recover_idle_fixed_offload_folder(self.checkout, "mac")
+                    self.assertTrue(record.with_suffix(".lock").exists())
+                    self.assertEqual(marker.read_text().strip(), str(record))
+                    self.assertTrue(record.exists())
+                offload.clear_fixed_folder_record(offload.SavedOffloadFolder(record))
 
     def test_holder_checks_open_files_before_acknowledging_clearance(self) -> None:
-        for open_file in (True, False):
-            with self.subTest(open_file=open_file), ExitStack() as files:
+        for open_file, warning in ((True, ""), (False, ""), (False, "lsof: incomplete process inventory")):
+            with self.subTest(open_file=open_file, warning=warning), ExitStack() as files:
+                blocked = open_file or bool(warning)
                 identity = claim_state.ClaimIdentity("old", "episode", "attempt")
                 state = offload.fixed_folder_record(identity, "mac", f"completion-{open_file}").path
                 record = Path.home() / state
@@ -1482,6 +1492,8 @@ for lock in ({str(self.checkout.with_suffix(".lock"))!r}, {str(record.with_suffi
         sys.exit("the clearance scan must hold both locks")
 if Path({str(trace)!r}).exists():
     print({f"p{os.getpid()}\nf3\nn{data}"!r})
+if warning := {warning!r}:
+    print(warning, file=sys.stderr)
 ''')
                 handshake = io.StringIO("+\n")
 
@@ -1494,18 +1506,19 @@ if Path({str(trace)!r}).exists():
                     return answer
 
                 with mock.patch.object(sys.stdin, "read", side_effect=read), redirect_stdout(io.StringIO()) as output:
-                    if open_file:
-                        with self.assertRaisesRegex(BlockingIOError, "the checkout can still have work"):
+                    if blocked:
+                        with self.assertRaisesRegex(BlockingIOError, warning or "the checkout can still have work"):
                             _ = mac_queue_worker.hold_offload_folder("mac", "hana", "demo", state)
                     else:
                         self.assertEqual(mac_queue_worker.hold_offload_folder("mac", "hana", "demo", state), 0)
-                self.assertEqual("build_folder_cleared\n" in output.getvalue(), not open_file)
-                self.assertEqual(record.exists(), open_file)
-                self.assertEqual(record.with_suffix(".lock").exists(), open_file)
-                self.assertEqual(marker.exists(), open_file)
-                if open_file:
+                self.assertEqual("build_folder_cleared\n" in output.getvalue(), not blocked)
+                self.assertEqual(record.exists(), blocked)
+                self.assertEqual(record.with_suffix(".lock").exists(), blocked)
+                self.assertEqual(marker.exists(), blocked)
+                if blocked:
                     files.close()
-                    trace.unlink()
+                    trace.unlink(missing_ok=True)
+                    write_stdlib_tool(self.root / "selectors/lsof", "raise SystemExit(0)\n")
                     offload.clear_fixed_folder_record(offload.SavedOffloadFolder(record))
 
     def test_stale_fixed_folder_stops_scan_children_at_the_deadline(self) -> None:
@@ -1941,14 +1954,23 @@ else:
         self.assertEqual(list(dispatch.rglob("*.folder")), [])
 
     def test_fetch_refuses_a_size_after_the_status_receipt(self) -> None:
-        self.fixture["fetch_answer"] = "rc=0\nfetch_kib=12"
+        for reply in ("rc=0\nfetch_kib=12", "fetch_kib=12\rrc=0"):
+            with self.subTest(reply=reply):
+                self.fixture["fetch_answer"] = reply
+                self.sync_fixture()
+
+                result = self.command(runner_options=("--fetch", "report"))
+
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("fetch=failed", self.result_path.read_text().splitlines())
+                self.assertFalse((self.state_directory / "fetched/call-17").exists())
+
+        self.fixture["fetch_answer"] = "fetch_kib=12\r\nrc=0\r"
         self.sync_fixture()
-
-        result = self.command(runner_options=("--fetch", "report"))
-
+        result = self.command(runner_options=("--fetch", "report"), call_id="fetch-crlf")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("fetch=failed", self.result_path.read_text().splitlines())
-        self.assertFalse((self.state_directory / "fetched/call-17").exists())
+        self.assertIn("fetch=fetched", self.result_path.read_text().splitlines())
+        self.assertEqual((self.state_directory / "fetched/fetch-crlf/report/shot.png").read_text(), "image bytes")
 
     def test_offload_refuses_a_registration_killed_after_the_start_mark_before_rsync(self) -> None:
         self.assert_offload_refuses_killed_registration(FixedRegistrationKillPoint.BEFORE_GIT)

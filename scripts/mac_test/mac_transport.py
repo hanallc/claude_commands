@@ -10,7 +10,7 @@ import os
 import shlex
 import subprocess
 import sys
-from typing import TextIO, cast
+from typing import BinaryIO, cast
 
 from scripts.lib import conf
 from scripts.mac_test import eligibility
@@ -110,7 +110,7 @@ def recover_smoke_over_ssh(host: str, episode: str) -> int:
             f" smoke-recover {shlex.quote(episode)}")
     try:
         result = run_mac_command(["ssh", *eligibility.mac_ssh_options(), host], work,
-                                 lambda argv: subprocess.run(argv, capture_output=True, text=True, check=False))
+                                 lambda argv: subprocess.run(argv, capture_output=True, check=False))
     except (OSError, UnicodeError, ValueError) as error:
         print(error, file=sys.stderr)
         return 4
@@ -221,11 +221,12 @@ printf 'mac_stopped=%s\\n' "$group"
     settings = eligibility.probe_settings(conf.read("mac_test"))
     try:
         result = subprocess.run(["ssh", *eligibility.ssh_options(settings), placement.host,
-                                 "/bin/zsh -c " + shlex.quote(script)], capture_output=True, text=True,
+                                 "/bin/zsh -c " + shlex.quote(script)], capture_output=True,
                                 timeout=grace + settings.probe_timeout_s)
     except subprocess.TimeoutExpired:
         return False
-    return result.returncode == 0 and result.stdout.strip() == f"mac_stopped={remote.group}"
+    receipt = f"mac_stopped={remote.group}".encode("ascii")
+    return result.returncode == 0 and result.stdout in (receipt + b"\n", receipt + b"\r\n")
 
 
 def stop_command(process: subprocess.Popen[str] | subprocess.Popen[bytes]) -> None:
@@ -248,21 +249,23 @@ def stream_remote(command: list[str], remote: RemoteRun, ssh: contextlib.ExitSta
 
     remote.state is EXITED only when the Mac reported the exit status of the work.
     """
-    process = ssh.enter_context(subprocess.Popen(
-        command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8", errors="replace"))
+    process = ssh.enter_context(subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE))
     _ = ssh.callback(stop_command, process)
     remote.state = RemoteState.LIVE
     assert process.stdout is not None
     last = ""
-    for line in cast(TextIO, process.stdout):
-        if line.startswith("mac_group=") and line.removeprefix("mac_group=").strip().isdigit():
-            remote.group = int(line.removeprefix("mac_group="))
+    for raw in cast(BinaryIO, process.stdout):
+        line = raw.decode(errors="replace").replace("\r\n", "\n")
+        group = line.removeprefix("mac_group=").removesuffix("\n")
+        if line.startswith("mac_group=") and line.endswith("\n") and group.isdigit():
+            remote.group = int(group)
             continue
         write(line)
-        last = line.rstrip("\n")
+        last = line
     ssh_status = process.wait()
-    if last.startswith("mac_exit=") and last.removeprefix("mac_exit=").isdigit():
-        status = int(last.removeprefix("mac_exit="))
+    code = last.removeprefix("mac_exit=").removesuffix("\n")
+    if last.startswith("mac_exit=") and last.endswith("\n") and code.isdigit():
+        status = int(code)
         remote.state = RemoteState.EXITED
         if descriptor := os.environ.get(MAC_GATE_EXIT_STATUS_FD):
             _ = os.write(int(descriptor), f"{status}\n".encode("ascii"))

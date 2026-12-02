@@ -21,7 +21,7 @@ ALLOW = {
      "transport_failed = reply.returncode == 255 and any(map(eligibility.ssh_transport_failed, "
      + "errors.decode(errors='replace').splitlines()))"),
     ("scripts/mac_test/mac_transport.py", "stop_remote",
-     "return result.returncode == 0 and result.stdout.strip() == f'mac_stopped={remote.group}'"),
+     "return result.returncode == 0 and result.stdout in (receipt + b'\\n', receipt + b'\\r\\n')"),
     ("scripts/mac_test/mac_queue_run.py", "read_smoke_result", "result.returncode or not result.stdout"),
     ("scripts/production/mac_run.sh", "<shell>",
      'short_ssh "$probe_timeout" true 2>/dev/null || { print "mac unreachable"; exit 3 }'),
@@ -101,18 +101,22 @@ def statement_text(node: ast.AST, parents: dict[ast.AST, ast.AST]) -> str:
 def python_status_reads(source: str, path: str) -> Iterator[tuple[str, int, str]]:
     tree = ast.parse(source, filename=path)
     mac_file = Path(path).name in MAC_FILES
-    module_aliases: dict[str, str] = {}
+    tree_parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+    scope_aliases: dict[ast.AST, dict[str, str]] = {}
     for block in ast.walk(tree):
         if not isinstance(block, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             continue
         scope = "<module>" if isinstance(block, ast.Module) else block.name
         nodes = list(block_nodes(block))
-        aliases = module_aliases.copy()
+        parent = tree_parents.get(block)
+        while parent is not None and parent not in scope_aliases:
+            parent = tree_parents.get(parent)
+        aliases = scope_aliases[parent].copy() if parent is not None else {}
         for node in nodes:
             if isinstance(node, ast.ImportFrom) and node.level == 0 and node.module == "subprocess":
                 aliases.update((alias.asname or alias.name, alias.name) for alias in node.names)
-        if isinstance(block, ast.Module):
-            module_aliases = aliases
+        if not isinstance(block, ast.ClassDef):
+            scope_aliases[block] = aliases
         bindings: list[tuple[ast.AST, ast.AST]] = []
         for node in nodes:
             if isinstance(node, ast.Assign):
@@ -206,12 +210,16 @@ class MacSshStatusGuardTests(unittest.TestCase):
         self.assertEqual(exceptions, ALLOW)
 
     def test_status_guard_finds_keyword_arguments_and_shell_status_reads(self) -> None:
-        for imported, call in (("", "subprocess.run"), ("import subprocess as sp\n", "sp.run"),
-                               ("from subprocess import run as r\n", "r")):
-            with self.subTest(call=call):
-                source = imported + f'result = {call}(args=["ssh", "mac", "work"])\nif result.returncode:\n    pass'
-                line = 3 if imported else 2
-                self.assertEqual(list(python_status_reads(source, "file.py")), [("<module>", line, "result.returncode")])
+        for imported, call, prefix, indent, scope, line in (
+            ("", "subprocess.run", "", "", "<module>", 2),
+            ("import subprocess as sp\n", "sp.run", "", "", "<module>", 3),
+            ("from subprocess import run as r\n", "r", "", "", "<module>", 3),
+            ("", "r", "def outer():\n    from subprocess import run as r\n    def inner():\n", "        ", "inner", 5),
+        ):
+            with self.subTest(call=call, scope=scope):
+                source = (imported + prefix + f'{indent}result = {call}(args=["ssh", "mac", "work"])\n'
+                          + f'{indent}if result.returncode:\n{indent}    pass')
+                self.assertEqual(list(python_status_reads(source, "file.py")), [(scope, line, "result.returncode")])
         self.assertEqual(list(shell_status_reads('ssh "$host" work && echo done', "file.sh")),
                          [("<shell>", 1, 'ssh "$host" work && echo done')])
         source = 'ssh "$host" work\nstatus=$?'

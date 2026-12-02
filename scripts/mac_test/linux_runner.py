@@ -432,7 +432,7 @@ def slot_processes(mirror: Path, proc_root: Path = PROC_ROOT, *,
 
 
 def check_open_checkout_files(checkout: Path, proc_root: Path) -> None:
-    """Refuse clearance when a process still has a checkout file open."""
+    """Refuse clearance if a process has an open checkout file or its inventory is incomplete."""
     root = checkout.resolve()
     own_uid = os.getuid()
     for process in proc_root.iterdir():
@@ -446,11 +446,19 @@ def check_open_checkout_files(checkout: Path, proc_root: Path) -> None:
                 try:
                     target = Path(os.readlink(fd).removesuffix(' (deleted)'))
                 except (FileNotFoundError, ProcessLookupError):
-                    continue
+                    try:
+                        _ = fd.lstat()
+                    except (FileNotFoundError, ProcessLookupError):
+                        continue
+                    raise SlotProcessesUnresolved(f'process {process.name} has an unreadable file descriptor') from None
                 if target.is_absolute() and target.is_relative_to(root):
                     raise SlotProcessesUnresolved('a process has a checkout file open')
-        except (FileNotFoundError, ProcessLookupError):
-            continue
+        except (FileNotFoundError, ProcessLookupError) as error:
+            try:
+                _ = process.stat()
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+            raise SlotProcessesUnresolved(f'process {process.name} has an incomplete file inventory') from error
 
 
 def print_slot_processes(mirror: Path, *, require_boot_identity: bool = False, include_open_files: bool = False) -> int:

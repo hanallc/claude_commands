@@ -3051,7 +3051,7 @@ def remove_remote_mirror(mirror: RemoteMirror, *,
     command += '; copies_status=$?; printf "\\nrc=%s\\n" "$copies_status"; exit "$copies_status"'
     try:
         answer = mac_transport.run_mac_command(["ssh", "-o", "BatchMode=yes", mirror.host], command,
-            lambda argv: subprocess.run(argv, capture_output=True, text=True, timeout=allowance),
+            lambda argv: subprocess.run(argv, capture_output=True, timeout=allowance),
             marker=mac_transport.MacStatusMarker.RC)
     except subprocess.TimeoutExpired as error:
         raise RemoteHostUnreachable(f"{mirror.host}:{mirror.path}: {error}") from error
