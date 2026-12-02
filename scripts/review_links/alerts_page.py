@@ -255,7 +255,7 @@ STYLE = '''<style>[hidden]{display:none!important}
 main{max-width:1640px}
 .dot{display:inline-block;width:8px;height:8px;border-radius:50%;flex:none}
 .dot.green{background:#4fb477}.dot.yellow{background:var(--warning)}.dot.red{background:var(--error)}
-.alerts-roll{list-style:none;margin:0 0 18px;padding:0;border:1px solid var(--line);background:var(--card);border-radius:8px;max-width:/* Page list width */}
+.alerts-roll{list-style:none;margin:0 0 18px;padding:0;border:1px solid var(--line);background:var(--card);border-radius:8px;box-sizing:border-box;max-width:/* Page list width */}
 .alerts-roll li{border-bottom:1px solid var(--line)}.alerts-roll li:last-child{border-bottom:0}
 .alerts-roll .overall,.alerts-roll .line{display:flex;align-items:center;gap:10px;padding:8px 14px;font-size:13.5px}
 .alerts-roll .overall{font-weight:600;font-size:14px}
