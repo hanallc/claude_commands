@@ -3154,6 +3154,7 @@ NO_LAUNCH_CLEANUP = NoLaunchCleanup()
 class WorkerResume:
     step: BusyPass | UnsubmittedAssignment | NoOwnPass
     detached: str = ""
+    context: str = ""
 
 
 def _resume_launcher(opened: worker_panes.OpenWorker, resume: WorkerResume, *,
@@ -3179,7 +3180,8 @@ def _resume_launcher(opened: worker_panes.OpenWorker, resume: WorkerResume, *,
         if not status.idle:
             return DispatchEvidenceUnknown("The worker must be idle to receive its resume message")
     text = (launcher_prompt(row.id, step.dispatch_id, step.command) + ("\n" + detached if detached else "")
-            if isinstance(step, UnsubmittedAssignment) else resume_message("", own_pass=step, detached=detached))
+            if isinstance(step, UnsubmittedAssignment) else resume_message(
+                "", context=resume.context, own_pass=step, detached=detached))
     submit = (client.prompt if isinstance(on_submission, NoLaunchCleanup) else
               partial(client.prompt, on_submission=on_submission))
     submit(pane_id, text, target=str(recipient.current_session))
@@ -3649,6 +3651,7 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
                             failed(state.row, reason, notice=f"anomaly: {name}: {reason}")
                             continue
                         state = fresh
+                    result_park = None
                     if isinstance(evidence, detached_runs.WorkerResultReceipt):
                         if recovery in (CompletionRecovery.PENDING_CLOSE, CompletionRecovery.WAITING_ON_RUNS):
                             failed(state.row, recovery.value, notice=f"{name}: {recovery.value}")
@@ -3662,19 +3665,24 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
                                 or not _accepted_result_assignment(state.row, passed, evidence)):
                             failed(state.row, "The result or assignment evidence changed during restore")
                             continue
-                        if not isinstance(state, worker_panes.OpenWorker) or state.status not in (
-                                herdr.AgentStatus.WORKING, herdr.AgentStatus.RUNNING):
-                            failed(state.row, "The result arrived", action=RestoreFailureAction.INSPECT_WORKER)
-                            continue
                         if progress_history.parked_worker_pass(passed):
-                            park = worker_panes.ParkWaitingPass(run, evidence.assignment.instance, evidence.assignment.completion)
-                            if not clear_result_park(state.row, park):
+                            result_park = worker_panes.ParkWaitingPass(
+                                run, evidence.assignment.instance, evidence.assignment.completion)
+                        if isinstance(state, worker_panes.OpenWorker):
+                            if state.status not in (herdr.AgentStatus.WORKING, herdr.AgentStatus.RUNNING):
+                                failed(state.row, "The result arrived", action=RestoreFailureAction.INSPECT_WORKER)
+                                continue
+                            if result_park is not None and not clear_result_park(state.row, result_park):
                                 failed(state.row, "The worker pass changed before park clearance")
                                 continue
-                        if isinstance(report, RestoreReport):
-                            report.restored.add(state.row.id)
-                        continue
-                    if recovery is not CompletionRecovery.PENDING_CLOSE and parked:
+                            if isinstance(report, RestoreReport):
+                                report.restored.add(state.row.id)
+                            continue
+                        context = ("The detached run result is in this conversation.\n"
+                                   f"Read the result. End your final reply with `DONE {evidence.assignment.completion}` "
+                                   "on a separate line.")
+                        plan = WorkerResume(BusyPass(evidence.assignment.instance), context=context)
+                    elif recovery is not CompletionRecovery.PENDING_CLOSE and parked:
                         if isinstance(state, worker_panes.ClosedWorker):
                             if isinstance(report, RestoreReport):
                                 report.skipped[state.row.id] = "The worker remains parked for its result"
@@ -3695,7 +3703,7 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
                         elif isinstance(report, RestoreReport):
                             report.skipped[state.row.id] = "The park marker cleared for the next worker turn"
                         continue
-                    if recovery is CompletionRecovery.WAITING_ON_REPLY:
+                    elif recovery is CompletionRecovery.WAITING_ON_REPLY:
                         if isinstance(state, worker_panes.ClosedWorker):
                             fresh = read_locked_pane(current, current_holder, current_record, observed_rows)
                             if not isinstance(fresh, (worker_panes.OpenWorker, worker_panes.StoppedWorker,
@@ -3717,10 +3725,10 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
                                 if isinstance(closed, worker_panes.Closed):
                                     changed = True
                                     continue
-                    if recovery in pending_completion:
+                    if plan is None and recovery in pending_completion:
                         failed(state.row, recovery.value, notice=f"{name}: {recovery.value}")
                         continue
-                    if recover_first:
+                    if plan is None and recover_first:
                         plan = _resume_needed(state, (run, *held_runs), current_record)
                     if isinstance(plan, DispatchEvidenceUnknown):
                         failed(state.row, plan.reason, notice=f"anomaly: {name}: {plan.reason}")
@@ -3754,7 +3762,8 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
                         continue
                     if (workers_held and not isinstance(state, worker_panes.OpenWorker)
                             and isinstance(staff.backend(state.row), staff.CodexBackend)):
-                        if isinstance(plan, WorkerResume) and plan.detached:
+                        if isinstance(evidence, detached_runs.WorkerResultReceipt) or (
+                                isinstance(plan, WorkerResume) and plan.detached):
                             failed(state.row, "No-worker mode keeps this worker stopped",
                                    notice=f"{name}: not resumed: no-worker mode")
                         elif isinstance(report, RestoreReport):
@@ -3765,15 +3774,21 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
                     resume = _resume_launcher
                     on_review_submission: Callable[[], object] = lambda: None
                     if not isinstance(state, worker_panes.OpenWorker):
-                        role = worker_panes.dispatch_role(state.row)
-                        if held := worker_panes.start_hold(partial(worker_panes.resume_launch_kind, role, state.row),
-                                                           launch_account):
+                        role: WorkerRole | worker_panes.WorkerRoleUnavailable = worker_panes.dispatch_role(state.row)
+                        policy = (worker_panes.parked_launch_policy(state.row, passed) if result_park is not None else
+                                  worker_panes.UseRolePolicy.CURRENT)
+                        if isinstance(policy, progress_history.ParkedLaunchUnavailable):
+                            failed(state.row, policy.value, action=RestoreFailureAction.INSPECT_WORKER)
+                            continue
+                        if held := worker_panes.start_hold(
+                                lambda: policy.settings.kind if isinstance(policy, worker_panes.LaunchPolicy) else
+                                worker_panes.resume_launch_kind(role, state.row), launch_account):
                             reason = held.refusal()
                             failed(state.row, reason, ExitCode.REFUSED, notice=f"{name}: {reason}")
                             continue
                         before = rows_before_launch()
                         result = worker_panes.start_or_resume(parent, worker_name, role,
-                            account=launch_account, lock=hold, runs=runs, codex=codex, selection=selection)
+                            account=launch_account, lock=hold, runs=runs, codex=codex, selection=selection, policy=policy)
                         arm_launch_cleanup(cleanup, before, result)
                         if not isinstance(result, worker_panes.OpenWorker):
                             code, reason = _startup_failure(result)
@@ -3798,6 +3813,9 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
                         continue
                     resume_sent = True
                     _ = cleanup.pop_all()
+                    if result_park is not None and not clear_result_park(row, result_park):
+                        failed(row, "The worker pass changed before park clearance")
+                        continue
                     # Only the report counts restored workers; it counts one after the worker accepts the assignment.
                     if (isinstance(plan, WorkerResume) and isinstance(plan.step, UnsubmittedAssignment)
                             and isinstance(report, RestoreReport)):

@@ -49,6 +49,7 @@ from scripts.production.production_doc import EnrolledPaths
 from scripts.production.staff_test_support import fixture_member, fixture_session, record_fixture_claude_start, fixture_runtime_id, fixture_worker
 from scripts.lib import atomic_file, conf, file_lock, models_registry, process_group, process_start, process_stop, unit_runs
 from scripts.lib.fork_test_support import ForkChildren
+from scripts.lib.resume_message import BusyPass
 from scripts.lib.unit_runs_test_support import start_new_command
 from scripts.lib.transcript_test_support import compressed_copy
 from scripts.lib.transcripts import open_transcript
@@ -885,6 +886,64 @@ class WorkerCommandTests(unittest.TestCase):
                 finally:
                     _ = case.doCleanups()
 
+    def test_restore_resumes_a_stopped_or_closed_worker_after_result_delivery(self) -> None:
+        parent = self.fixture.parent.id
+        world = self.fixture.world
+        self.agent.finish_after = 1
+        for pane_state in ("stopped", "closed"):
+            with self.subTest(pane_state=pane_state):
+                name = "result-" + pane_state
+                self.assertIs(self.dispatch(name), worker.DispatchSubmission.SUBMITTED)
+                pane, assignment = self.agent.submitted[-1]
+                row = self.agent.row(pane)
+                passed = worker_panes.worker_pass(row, self.run_dir)
+                instance = str(passed["instance_id"])
+                completion = pass_recorder.dispatch_delivery(passed).completion_id
+                path, record = self.detached_record(row, name)
+                record.update(pane_dispatch_id=instance, exit_code=0, delivery="deferred: the worker was busy",
+                              finished_at=datetime.now(timezone.utc).isoformat())
+                atomic_file.write_text_atomic(path, json.dumps(record))
+                world.locations[pane]["agent_status"] = "idle"
+
+                def accept_input(*arguments: str, deadline: float = math.inf) -> str:
+                    result = world_run(*arguments, deadline=deadline)
+                    if arguments[:2] == ("agent", "prompt") and (
+                            f"Detached run: {name}\n" in arguments[3] or f"DONE {completion}" in arguments[3]):
+                        self.agent.append(arguments[2], "user", arguments[3])
+                        world.locations[arguments[2]]["agent_status"] = "working"
+                    return result
+
+                world_run = world.run
+                with patch.object(world, "run", new=accept_input):
+                    self.assertEqual(detached_runs.deliver(record, detached_runs.CompletedCommand(0)),
+                                     f"sent: worker {name} at {pane}")
+                    self.assertIsInstance(detached_runs.read_worker_result_receipt(worker_lifecycle.read_json_object(path)),
+                                          detached_runs.WorkerResultReceipt)
+                    if pane_state == "stopped":
+                        self.assertTrue(world.stop(row, world))
+                    else:
+                        world.remove_pane(pane)
+                    before = len(self.fixture.prompts())
+                    started: dict[staff.StaffId, str] = {}
+                    report = worker.RestoreReport()
+                    self.assertIs(worker.restore(parent, only=frozenset({row.id}), started_panes=started, report=report),
+                                  worker.ExitCode.OK, report.failures)
+
+                self.assertEqual(report.restored, {row.id})
+                reopened = started[row.id]
+                self.assertEqual(self.agent.row(reopened).current_session, row.current_session)
+                prompts = [command for command in self.fixture.prompts()[before:]
+                           if f"DONE {completion}" in command[3] or f"Detached run: {name}\n" in command[3]]
+                continuation, = prompts
+                self.assertEqual(continuation[2], reopened)
+                self.assertIn(f"DONE {completion}", continuation[3])
+                self.assertEqual(self.agent.submitted[-1], (pane, assignment))
+                self.agent.append(reopened, "assistant", f"The result passed.\nDONE {completion}")
+                world.locations[reopened]["agent_status"] = "done"
+                self.assertIs(self.finish(name), turn_end.TurnOutcome.DONE)
+                self.assertEqual(worker_panes.worker_pass(row, self.run_dir)["status"], "completed")
+                self.assertIs(self.dispatch(name), worker.DispatchSubmission.SUBMITTED)
+
     def test_restore_rejects_incomplete_result_receipt_evidence(self) -> None:
         for evidence in ("partial input", "missing digest", "invalid digest", "empty saved stage",
                          "current stage lost", "malformed outer record", "different terminal"):
@@ -1169,6 +1228,16 @@ class WorkerCommandTests(unittest.TestCase):
                 self.assertIn("changed before park clearance", failure.failures[row.id][1])
                 self.assertEqual(sent, [])
                 self.assertEqual(self.fixture.world.launches[before:], [])
+                return
+            if evidence.endswith(("closed", "stopped")):
+                report = worker.RestoreReport()
+                self.assertIs(restore(report), worker.ExitCode.OK, report.failures)
+                self.assertEqual(report.restored, {row.id})
+                self.assertFalse(progress_history.parked_worker_pass(worker_panes.worker_pass(row, self.run_dir)))
+                _, = [text for _, text in sent if f"DONE {deliver.completion_id}" in text]
+                self.assertEqual(len(self.fixture.world.launches), before + 1)
+                if parked:
+                    self.assertIn(saved_launch.model, self.fixture.world.requests[-1][1])
                 return
             for _attempt in range(2):
                 report = worker.RestoreReport()
@@ -1491,7 +1560,12 @@ class WorkerCommandTests(unittest.TestCase):
             self.assertIs(result, worker.ExitCode.OK, report.failures)
             self.assertEqual(report.restored, {row.id})
             self.assertEqual([step.step for step in steps], [worker.UnsubmittedAssignment(expected_pass, expected_command)])
-        elif evidence in ("idle", "closed"):
+        elif evidence == "closed":
+            self.assertIs(result, worker.ExitCode.OK, report.failures)
+            self.assertEqual(report.restored, {row.id})
+            self.assertEqual([step.step for step in steps], [BusyPass(active.instance_id)])
+            self.assertEqual(len(self.fixture.world.launches), launches + 1)
+        elif evidence == "idle":
             self.assertIs(result, worker.ExitCode.UNCERTAIN, report.failures)
             self.assertEqual(report.restored, set())
             self.assertEqual(steps, [])
