@@ -2802,7 +2802,7 @@ Each landing order reads two keys from `config/build_admission.conf`.
 - `landing_merge_max_passes` starts at `2` and accepts whole numbers from zero. Zero disables promotion.
   With the landing hold on, a landing test can still start ahead of a held waiter.
 
-Run `scripts/lib/py -m scripts.lint.memory_admit landing-waits --since <time>` for the memory wait report.
+Run `scripts/lib/py -m scripts.production.landing_waits --since <time>` for the memory wait report.
 Use Unix seconds or an ISO 8601 time with a UTC offset.
 The report counts steps that arrived at or after that time and have a complete memory wait.
 It prints count, median, and maximum in seconds for verified landing tests and unit steps.

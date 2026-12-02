@@ -3115,9 +3115,6 @@ def main() -> None:
     try:
         if len(sys.argv) == 3 and sys.argv[1] == "tripwire":
             check_memory_reading(Path(sys.argv[2]))
-        elif sys.argv[1:2] == ["landing-waits"]:
-            since = land_runs.landing_wait_since_argument(sys.argv[2:])
-            print(landing_wait_report(admission_dir(store.root()), since))
         else:
             raise ValueError("admission actions use queue_place.py")
     except LiveMemoryReading as error:

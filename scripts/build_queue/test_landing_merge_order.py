@@ -5,11 +5,11 @@ from __future__ import annotations
 import io
 import json
 import os
-import sys
 import unittest
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, redirect_stdout
 from collections.abc import Generator, Mapping
 from dataclasses import replace
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import override
 from unittest.mock import patch
@@ -23,7 +23,7 @@ from scripts.build_queue.queue_fixture import write_process
 from scripts.build_queue.scope_activity import LiveBuildRun
 from scripts.lib import conf
 from scripts.lint import memory_admit as gate
-from scripts.production import staff
+from scripts.production import landing_waits, staff
 from scripts.production.land_runs import NATEMERGE_STAFF_ID
 
 
@@ -478,14 +478,14 @@ class LandingMergeOrderTests(unittest.TestCase):
                 "reservation_id": str(pid), "need": GIB, "need_source": "measured",
                 "is_head": True, "wait_seconds": wait, **mark,
             }, now)
-        output = io.StringIO()
-        with (patch("sys.stdout", output),
-              patch.object(sys, "argv", ["memory_admit.py", "landing-waits", "--since", str(now - 60)])):
-            gate.main()
-        self.assertEqual(output.getvalue().splitlines(), [
-            "Group\tCount\tMedian (s)\tMax (s)",
-            "Landing tests\t2\t14.0\t16.0",
-            "Landing tests before (by session)\t1\t30.0\t30.0",
-            "Unit steps\t2\t15.0\t20.0",
-            "The report excludes older sessions for unmarked landing tests.",
-        ])
+        cutoff = now - 60
+        for since in (str(cutoff), datetime.fromtimestamp(cutoff, UTC).isoformat()):
+            with self.subTest(since=since), redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(landing_waits.main(["--since", since]), 0)
+                self.assertEqual(output.getvalue().splitlines(), [
+                    "Group\tCount\tMedian (s)\tMax (s)",
+                    "Landing tests\t2\t14.0\t16.0",
+                    "Landing tests before (by session)\t1\t30.0\t30.0",
+                    "Unit steps\t2\t15.0\t20.0",
+                    "The report excludes older sessions for unmarked landing tests.",
+                ])
