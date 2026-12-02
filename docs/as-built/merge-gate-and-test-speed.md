@@ -832,7 +832,8 @@ The launcher gives `node` the `type_checker_heap_mib` heap limit from `gate.conf
 A box with no `node` or `sh` installs nothing.
 The AWS result check accepts one type check job only when the request names `type_dirs`.
 Other AWS gate runs check types on natedev, as before.
-When a target returns no type check (no tools, a failed install, or an unread natedev version), natedev runs it after the target's result.
+When an AWS box returns no type check (no tools, a failed install, or an unread natedev version), natedev runs it after the box result.
+The Mac Linux guest refuses the run when it cannot install the type checker, for example when `type_checker_heap_mib` is not usable.
 A green run sends `nightly.result`, with the tests shown as `not part of this check`.
 A red run uses the nightly red path: each author unit gets its type diagnostics, and the production owner gets the notice.
 The notice says that the run checks types only. A types-only red does not write or remove the full-required marker.
