@@ -2890,7 +2890,7 @@ def execute_gate_worker(folder: Path, worker: Callable[[], GateWorker]) -> int:
     try:
         _ = gate.SuiteMode(word)
     except ValueError:
-        reason = f'The tested commit sends the old run word {word!r}. Merge main first.'
+        reason = f"The tested commit sends the run word '{word}', which main does not read. Merge main first."
         save(folder / 'outcome.json', {'status': gate_dispatch.RUN_WORD_REFUSED, 'reason': reason})
         return 0
     outcome: dict[str, object]

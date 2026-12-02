@@ -7340,6 +7340,12 @@ done
                 mac_disk_exclusions=disk_exclusions, retry_notices=retry_notices)
         saved = self.assignments.get(self.current_assignments.get(request.episode, ""))
         if saved is not None:
+            report = saved.terminal_report
+            if (saved.assignment.destination.provider == "scaler"
+                    and isinstance(report, placement.TerminalAttemptReport)
+                    and isinstance(report.outcome, placement.AttemptCancelled)
+                    and saved.retry == placement.DoNotRetry(report.outcome.reason)):
+                return self._placement_status(saved.assignment, report.outcome.reason, check_lifetime=False)
             state = self._assignment_state(saved, keys)
             if isinstance(state, placement.ClosedAssignment) and saved.assignment.destination.provider == "local":
                 return self._placement_status(saved.assignment, state.reason)
@@ -8148,6 +8154,15 @@ done
                 return False
         except (OSError, ValueError):
             return False
+        settlement = journal.settle(binding.claim, holder)
+        if not isinstance(settlement, placement.DispatchPathPending):
+            # Settlement fences the workers. Read the final list of worker folders.
+            try:
+                record = journal.read()
+            except (OSError, ValueError):
+                return False
+            if (record.binding, record.holder, record.state) != (binding, holder, settlement):
+                return False
         refusal = None
         if record.folders and (isinstance(report, placement.NoTerminalReport)
                                or not isinstance(report.outcome, placement.AttemptCompleted)):
@@ -8158,7 +8173,6 @@ done
                       else placement.TerminalAttemptReport(refusal,
                           placement.DispatchPathPending("launch settlement is pending"), self.clock.now()))
             saved = replace(saved, terminal_report=report, retry=placement.DoNotRetry(refusal.reason))
-        settlement = journal.settle(binding.claim, holder)
         if isinstance(settlement, placement.DispatchPathPending):
             key = execution_identity.attempt_key(assignment.episode, assignment.attempt)
             if refusal is not None:
@@ -8183,7 +8197,8 @@ done
                 and (refusal is not None or isinstance(report.outcome, placement.AttemptCompleted)
                      or settlement == "no launch" and isinstance(report.outcome, placement.PrelaunchRefused)
                      or settlement == "no launch" and isinstance(report.outcome, placement.AttemptCancelled)
-                     and isinstance(report.path, placement.DispatchPathSettled))):
+                     and (isinstance(report.path, placement.DispatchPathSettled)
+                          or saved.retry == placement.DoNotRetry(report.outcome.reason)))):
             terminal = replace(report, path=path)
         elif (settlement == "no launch" and isinstance(report, placement.TerminalAttemptReport)
                 and isinstance(report.outcome, placement.AttemptDeclined)):
@@ -8703,6 +8718,9 @@ done
                     terminal = placement.TerminalAttemptReport(outcome, path, received_at)
                     retry = saved.retry
                     if isinstance(outcome, execution_identity.HanaCommandAdmissionRefused):
+                        retry = placement.DoNotRetry(outcome.reason)
+                    elif (assignment.destination.provider == "scaler" and isinstance(outcome, placement.AttemptCancelled)
+                          and isinstance(path, placement.DispatchPathPending)):
                         retry = placement.DoNotRetry(outcome.reason)
                     elif isinstance(outcome, placement.PrelaunchRefused) and not isinstance(retry, placement.RetryAt):
                         retry = placement.retry_decision(assignment.destination, outcome.reason, terminal.received_at)
