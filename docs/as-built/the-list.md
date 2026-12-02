@@ -146,6 +146,27 @@ Any staff session can run the queue commands. The item log names the caller.
   `state` is Working, Queued or New. `place` counts from 1 in the Queued part and is null in the other parts.
   `work_group` and `mark` are null when empty. `top` is true for the producer's top priority item.
 
+### Owner move
+
+`scripts/production/owner_move.py --out <folder>` reads the List and changes no record (List 1103 Phase 3).
+It writes `<holder>.md` for each showrunner or producer that owns open items.
+- Each row proposes an owner: the member that the unit field names by name or staff ID, else the holder.
+- A unit of the item's own holder wins over a unit of the same name elsewhere.
+- A unit field that names no single unit or showrunner keeps the holder and gets a note.
+- A New item with a new owner goes to Queued. A Working item stays Working. Other states stay until the marks phase.
+- The Owner cell holds the name, or the path (`show/unit`) when two members have the same name.
+
+It writes `producers.md`: each open item whose producer field disagrees with `producer_map.producer_for` of the owner after the move.
+Each holder corrects its Owner and State cells. morty settles the producer rows.
+
+`owner_move.py --write <folder>` applies the corrected lists, except `producers.md`, as the List keeper.
+- It checks every row first. One bad owner or state refuses the write, and no record changes.
+- A row can only keep its state or move New or Working to Queued. It skips a Closed item.
+- A state that changed after the dry run (the Now cell) stays as it is. The row sets only the owner, and the result names it.
+- In item number order, it sets each new owner and puts each Queued item at the bottom of its owner's queue.
+- It changes no producer field. morty changes a producer field on a producer's word.
+- A rerun changes nothing.
+
 ## Go requests
 
 The List stores a Go request in the item's `asks` field with `kind` set to `go`.

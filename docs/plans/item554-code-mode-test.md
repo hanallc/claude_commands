@@ -5,6 +5,11 @@ Two units get this same brief, word for word: `code-on` (code mode on, no Remote
 Each unit works on its own branch and does not read the other unit's branch, worktree or messages.
 Workers have no capacity: each director writes the code, runs the tests and does the reviews directly.
 
+## Delegation Context
+
+- **Project:** `~/.claude` review links, List 554
+- **Project started:** 2026-12-01T23:34:11.388+00:00
+
 ## The task
 
 Source: investigation I100 (follow-up of List 495). All four cases are in `scripts/review_links/serve.py` (line numbers of Nov 27; read the current code).
