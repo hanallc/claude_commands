@@ -4684,7 +4684,7 @@ font-weight:700}
 .list-log-toggle[aria-expanded="true"] .list-chevron{transform:rotate(90deg)}
 .list-log-fold{margin-top:10px;padding:12px 16px;border:1px solid var(--line);border-radius:10px;background:var(--card)}
 .list-log-fold>.list-log-panel{contain:none}.list-log-fold>.list-log-panel>h3{display:none}
-.list-log-fold .list-log-scroll{max-height:560px}
+.list-log-fold .list-log-scroll{max-height:var(--list-log-max-height)}
 .item-links .link-table,.list-changes .link-table{display:grid;grid-template-columns:minmax(0,1fr) 62px 116px 104px 64px;
 column-gap:12px;list-style:none;padding:0;margin:0 0 16px;font-size:14px}
 .link-table>li{display:grid;grid-column:1/-1;grid-template-columns:subgrid;align-items:center;padding:5px 0;
@@ -4947,7 +4947,7 @@ border:1px solid var(--line);border-radius:6px;overflow-wrap:anywhere}
 .list-producer-column{width:80px}.list-state-column{width:14%}.list-eta-column{width:82px}.list-tags-column{width:100px}
 @media(min-width:961px){
 .list-number-column{width:70px}
-.list-next-step-column{width:21%}
+.list-state-column{width:var(--list-state-width,14%)}.list-next-step-column{width:var(--list-next-width,21%)}
 .list-table th,.list-table th button{font-size:13px;font-weight:600;color:var(--ink-2);text-transform:none;letter-spacing:0}
 .list-table thead th:not(:has(button)){padding:0 8px;vertical-align:middle}
 .list-table .list-row>td{padding:13px 8px 14px}
@@ -5006,6 +5006,10 @@ border:1px solid var(--line);border-radius:6px;overflow-wrap:anywhere}
 .link-table .link-order{width:100%;min-height:28px;border-radius:7px;font-size:13px}
 .link-table>li.link-add{display:grid;padding:10px 0 0;border-top:1px solid var(--line);margin:0}
 .link-table>li.link-add .link-add-field{grid-column:1/4}
+/* A phone hides the ETA column: the head keeps State over its column, and the Link row is one line of its own. */
+@media(max-width:640px){.item-links[data-linked-items] .link-table{grid-template-columns:minmax(0,1fr) auto auto auto}
+ .item-links .link-table>li.link-head>:nth-child(2){display:block}
+ .link-table>li.link-add{display:flex;align-items:center;gap:8px}.link-table>li.link-add .link-order{width:auto}}
 .link-table>li.link-add :is(input,select,[data-link-add-submit]){height:32px;min-height:32px;border-radius:8px;font-size:14px}
 .link-table>li.link-add [data-link-add-submit]{display:inline-flex;align-items:center;justify-content:center;justify-self:end;
  margin:0;padding:0 10px;border:1px solid #55534d;background:var(--hover);color:var(--ink);line-height:1;font-weight:500}
@@ -6273,6 +6277,7 @@ async function refreshListOverlay(item,view,{focusButton,changeKey,reason,snapsh
    if(replaceDetails){
     form?.retainDraft?.();
     detail.replaceChildren(...incoming.childNodes);
+    keepOpenLogs(detail);
     row.dataset.detailRevision=revision;
     showListState(row,snapshot.dataset.state);
     for(const name of ['unreadChange','changeAnswerTime','unreadAnswer','unreadDelivery']){
@@ -6592,6 +6597,7 @@ function replaceListDetail(detail,text,{retainLinkedItems=true}={}){
  const sequence=retainLinkedItems ? detail.querySelector('[data-sequence]') : null;
  const opened=openLinkedChanges(detail);
  detail.innerHTML=text;
+ keepOpenLogs(detail);
  restoreLinkedChanges(detail,opened);
  if(linked && !detail.querySelector('[data-linked-items]')) detail.querySelector('.list-item-fields')?.after(linked);
  if(sequence && !detail.querySelector('[data-sequence]')){
@@ -6721,8 +6727,20 @@ function sizeListColumns(){
  if(!numberWidth) return;
  const tableWidth=table.getBoundingClientRect().width;
  const headingWidth=4.5*parseFloat(getComputedStyle(document.documentElement).fontSize);
- const ownerWidth=Math.min(Math.max(headingWidth,ownerNameWidth+16),tableWidth*.24);
+ const ownerName=Math.max(headingWidth,ownerNameWidth+16);
+ if(!matchMedia('(min-width:961px)').matches){
+  content.style.setProperty('--list-owner-width',Math.min(ownerName,tableWidth*.24)+'px');
+  return;
+ }
+ // Studio redesign: the Item column is the widest. Owner, State and Next step share the room
+ // that the fixed columns leave, so Item stays the widest at each desktop width.
+ const fixedWidth=['number','producer','eta','tags'].reduce((sum,name)=>
+  sum+table.querySelector('.list-'+name+'-column').getBoundingClientRect().width,0);
+ const ownerWidth=Math.min(ownerName,(tableWidth-fixedWidth)*.25);
+ const room=tableWidth-fixedWidth-ownerWidth;
  content.style.setProperty('--list-owner-width',ownerWidth+'px');
+ content.style.setProperty('--list-state-width',room*.24+'px');
+ content.style.setProperty('--list-next-width',room*.36+'px');
 }
 addEventListener('resize',sizeListColumns);
 function bindListControls(){
@@ -8389,6 +8407,7 @@ function applyListSnapshot(fresh){
   for(const name of ['src','srcset']) next?.setAttribute(name,picture.getAttribute(name));
  }
  restoreEvidenceDetails(fresh);
+ keepOpenLogs(fresh);
  keepClosedRows(fresh);
  const key=tableView.openItem?.dataset.key;
  const nextItem=key && rowIn(fresh,key);
@@ -9042,12 +9061,25 @@ async function saveLinkedItem(key,signed,action,words,request,showError){
  return saved;
 }
 /** Item 1084: the log is folded under the buttons; one click opens or folds it. */
-function toggleItemLog(button){
- const fold=document.getElementById(button.getAttribute('aria-controls'));
- if(!fold) return;
- const open=button.getAttribute('aria-expanded')!=='true';
+const openLogs=new Set();
+function showItemLog(button,open){
+ const fold=button.nextElementSibling;
+ if(!fold?.matches('.list-log-fold')) return;
  button.setAttribute('aria-expanded',String(open));
  fold.hidden=!open;
+}
+function toggleItemLog(button){
+ const key=recordFromDetail(button)?.dataset.key,open=button.getAttribute('aria-expanded')!=='true';
+ showItemLog(button,open);
+ if(!key) return;
+ if(open) openLogs.add(key); else openLogs.delete(key);
+}
+// A refresh or a save replaces the detail; an open log stays open.
+function keepOpenLogs(root){
+ for(const button of root.querySelectorAll('[data-log-toggle]')){
+  const key=recordFromDetail(button)?.dataset.key;
+  if(key && openLogs.has(key)) showItemLog(button,true);
+ }
 }
 async function unlinkListItem(button){
  const item=recordFromDetail(button);

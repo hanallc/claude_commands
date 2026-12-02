@@ -616,9 +616,10 @@ if(example.search){
 }
 if(example.filterOn){
  reset().click();
- const all=chip('owner','all');
+ // L1018: the Owner chips are in the Owner pop-up, so the Owner pill is the first filter.
+ const all=chip('owner','all'),ownerPill=document.querySelector('[data-picker="owner"] [data-picker-open]');
  check(!words.value && !blocked() && all.getAttribute('aria-pressed')==='true'
-  && document.activeElement===all,'Show all items resets the filters and focuses the first filter.');
+  && document.activeElement===ownerPill,'Show all items resets the filters and focuses the first filter.');
  check(!empty() && rows.every(row=>!row.hidden),'Show all items reveals every row.');
 }
 ''')
@@ -1033,10 +1034,10 @@ if(example.filterOn){
  // Item 941 gives each state pill its own color, so the accent comes from --accent.
  const accent=document.createElement('span');accent.style.color='var(--accent)';links().append(accent);
  const accentColor=getComputedStyle(accent).color;accent.remove();
- check(longTitle!==document.activeElement && titleStyle.color===accentColor &&
-  titleStyle.textDecorationLine==='underline','The unfocused link uses the accent color and an underline.');
- check(['color','fontSize','fontWeight','textDecorationLine'].every(field=>titleStyle[field]===topStyle[field]),
-  'The linked item uses the same style as the Top priority link.');
+ // List 1088: the linked table shows a bold number link with no underline, in the color of the Top priority link.
+ check(longTitle!==document.activeElement && titleStyle.color===accentColor && titleStyle.color===topStyle.color &&
+  titleStyle.textDecorationLine==='none' && titleStyle.fontWeight==='600',
+  'The unfocused link is a bold number in the accent color with no underline.');
  refreshMarkup=FRESH_PAGE;
  dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
  await flush();
@@ -1063,7 +1064,7 @@ if(example.filterOn){
                                              open_number=494, window_size=(width, 900))
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
-    def test_browser_studio_description_edits_scrolls_and_keeps_a_narrow_log(self) -> None:
+    def test_browser_studio_description_edits_scrolls_and_the_folded_log_ends_the_item(self) -> None:
         long_words = "\n".join(f"Line {number} of the ask." for number in range(1, 21))
         item = self.add("Describe the ask", number=1)
         item = the_list.update(MORTY.id, item.id, {"description": long_words}, source="morty")
@@ -1073,10 +1074,12 @@ if(example.filterOn){
             self.assertEqual(self.title_eval(browser, """
 (() => {
  const detail=recordDetails(titleRow(1)),box=detail.querySelector('[data-description-text]');
- const log=detail.querySelector('.list-panel').lastElementChild.getBoundingClientRect().width;
- return [box.scrollHeight>box.clientHeight,getComputedStyle(box).overflowY,Math.round(log)];
+ // Item 1084: the folded log is the last line of the one column.
+ const last=detail.querySelector('.list-panel-column>div').lastElementChild;
+ const log=last.matches('.list-log-fold') && last.hidden && last.previousElementSibling.matches('[data-log-toggle]');
+ return [box.scrollHeight>box.clientHeight,getComputedStyle(box).overflowY,log];
 })()
-"""), [True, "auto", 340])
+"""), [True, "auto", True])
             section = "recordDetails(titleRow(1)).querySelector('[data-description]')"
             _ = self.title_eval(browser, f"{section}.querySelector('[data-edit-description]').click()")
             self.assertEqual(self.title_eval(browser, f"""
@@ -1473,8 +1476,9 @@ new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve
  check(link?.textContent==='#1' && link.parentElement?.textContent==='#1 Check the last result' &&
   link.closest('li')?.querySelector('.list-state')?.textContent==='Closed','The middle item shows the Closed target and its title.');
  const linkStyle=getComputedStyle(link),sourceLinkStyle=getComputedStyle(recordDetails(source).querySelector('[data-list-linked-card]'));
- check(link!==document.activeElement && linkStyle.color===sourceLinkStyle.color && linkStyle.textDecorationLine==='underline',
-  'The unfocused overlay link keeps the link color and underline.');
+ check(link!==document.activeElement && linkStyle.color===sourceLinkStyle.color &&
+  linkStyle.textDecorationLine===sourceLinkStyle.textDecorationLine,
+  'The unfocused overlay link keeps the link color and decoration of the linked table.');
  link.click();await until(()=>recordDetails(opened())?.querySelector('.list-log'));
  check(opened().dataset.number==='1' && recordDetails(opened()).textContent.includes('The leaf log is complete.') &&
   !recordDetails(opened()).querySelector('[data-feedback-form]') && closedReads.join()==='L2,L1','The target replaces the overlay item.');
@@ -2027,10 +2031,10 @@ window.fetch=()=>new Promise(resolve=>{
  const pill=()=>picker.querySelector('[data-picker-value]').textContent+' '+picker.querySelector('[data-picker-count]').textContent;
  const first=rows.find(row=>row.dataset.number==='1');
  const title=first.querySelector('[data-label="Item"]');
- const review=title.querySelector('[data-tag-row][data-list-tag="review flow"]');
- // Item 941: the type icon, the title and the tag chips fill the Item cell.
+ const review=first.querySelector('[data-label="Tags"] [data-tag-row][data-list-tag="review flow"]');
+ // List 1088: the Item cell holds the type icon and the title; the Tags column holds the tag chips.
  check(title.querySelector('strong').textContent==='Item 1' && review && title.querySelector('.list-type') &&
-       title.children.length===3,'Tag chips are under the title.');
+       !title.querySelector('[data-tag-row]'),'Tag chips are in the Tags column.');
  check(pop.hidden && pill()==='All 6' && pressed(all) && all.querySelector('b').textContent==='6' &&
        tag('review flow').querySelector('b').textContent==='3' && tag('keyboard').querySelector('b').textContent==='2',
        'The Tag pill shows All and the pop-up has each tag with its count: '+pill());
@@ -4911,7 +4915,7 @@ window.fetch=()=>new Promise(resolve=>{
     def test_question_item_log_shows_no_field_that_repeats_the_question(self) -> None:
         """List 1029: the log of a question item does not repeat the words of the question."""
         words = "Why is the memory chart empty for the active build?"
-        item = self.add("Why is the memory chart empty")
+        item = self.add("Why is the memory chart empty", item_type=the_list.ItemType.QUESTION)
         item = the_list.update(MORTY.id, item.id, {"description": words, "next_step": "Read the chart."}, source="morty")
         question = replace(item, native_question=the_list.NativeQuestionItem(
             the_list.QuestionItemKind.FROM_NATE, "submission/question/repeat"))
@@ -4925,14 +4929,14 @@ window.fetch=()=>new Promise(resolve=>{
         self.assertIn(words, ordinary)
 
     def test_open_item_body_shows_no_state_section(self) -> None:
-        """List 1030: the state pill in the row shows the state; the open item body does not repeat it."""
+        """List 1030 and 1087: the row shows the state and the ETA; the open item body repeats neither."""
         root = self.root / "reviews"
         item = self.add("Show the state once", the_list.ItemState.WORKING)
         detail = list_page.render_item_detail(root, list_page.ListRecord(MORTY.id, item),
                                               status=change_page.DeliveryStatus(root),
                                               review_records=list_page.LinkedReviewRead.FROM_DISK).decode()
         self.assertNotIn('class="list-field-state"', detail)
-        self.assertIn('class="list-field-eta"', detail)
+        self.assertNotIn('class="list-field-eta"', detail)
 
     def test_legacy_log_text_renders_with_a_new_field_change(self) -> None:
         item = self.add("Keep the original log")
@@ -5048,23 +5052,23 @@ window.fetch=()=>new Promise(resolve=>{
         self.assertRegex(markup, r'\bstyle="(?:[^"]*;)?--list-log-max-height:9rem[;"]')
         probe = r'''<script>
 document.querySelector('.list-toggle').click();
-const panel=document.querySelector('.list-panel'),[left,right]=panel.children;
-const log=right.querySelector('.list-log-scroll');
-const logStyle=getComputedStyle(log);
-const desktop=innerWidth>600,box=log.getBoundingClientRect();
+const panel=document.querySelector('.list-panel'),toggle=panel.querySelector('[data-log-toggle]');
+toggle.click();
+const log=panel.querySelector('.list-log-fold .list-log-scroll');
+const logStyle=getComputedStyle(log),box=log.getBoundingClientRect(),bounds=panel.getBoundingClientRect();
 const rem=parseFloat(getComputedStyle(document.documentElement).fontSize);
 const failures=[];
 if(logStyle.overflowY!=='auto' || log.scrollHeight<=log.clientHeight)
  failures.push('The log scrolls in its own area.');
-const ink=getComputedStyle(right.querySelector('h3')).color;
+const sample=document.createElement('span');sample.style.color='var(--ink-3)';log.append(sample);
+const ink=getComputedStyle(sample).color;sample.remove();
 if(logStyle.scrollbarColor!==ink+' rgba(0, 0, 0, 0)')
  failures.push('The log uses the theme for the thumb and shows the panel color through the track.');
-if(desktop && !(box.left>left.getBoundingClientRect().right && box.bottom<=panel.getBoundingClientRect().bottom &&
- panel.getBoundingClientRect().height<innerHeight))
- failures.push('On a desktop the log sits beside the details and ends with the panel. Panel height: '+
-  panel.getBoundingClientRect().height+' px. Viewport height: '+innerHeight+' px.');
-if(!desktop && Math.abs(log.clientHeight-9*rem)>1)
- failures.push('On a narrow page the log is 9rem tall from the config. Found '+log.clientHeight+' px.');
+// Item 1084: the open log is under its button, inside the one column of the item.
+if(!(box.top>toggle.getBoundingClientRect().bottom && box.left>=bounds.left && box.right<=bounds.right))
+ failures.push('The open log is under its button and inside the item.');
+if(Math.abs(log.clientHeight-9*rem)>1)
+ failures.push('The log is 9rem tall from the config. Found '+log.clientHeight+' px.');
 const result=document.createElement('p');result.id='probe-results';
 result.textContent=JSON.stringify(failures);
 document.body.append(result);
@@ -5082,6 +5086,7 @@ document.body.append(result);
             _ = the_list.update(MORTY.id, item.id, {"next_step": "The newest step."}, source="morty")
             fresh = self.render_card_fixture(self.root / "reviews").decode()
         steps = r"""
+ recordDetails(row).querySelector('[data-log-toggle]').click();
  const log=recordDetails(row).querySelector('.list-log-scroll');
  row.scrollIntoView({block:'start',behavior:'instant'});
  scrollBy({top:-40,behavior:'instant'});
@@ -5095,6 +5100,8 @@ document.body.append(result);
  await flush();
  const freshLog=recordDetails(row).querySelector('.list-log-scroll');
  check(freshLog.querySelectorAll('[data-log-index]').length>entries,'The refresh adds the new log entry.');
+ check(recordDetails(row).querySelector('[data-log-toggle]').getAttribute('aria-expanded')==='true' &&
+  !freshLog.closest('.list-log-fold').hidden,'The refresh keeps the log open.');
  check(row.getBoundingClientRect().top===top,
   'The open row keeps its place. Expected '+top+' px, found '+row.getBoundingClientRect().top+' px.');
  const entry=freshLog.querySelector('[data-log-index="'+index+'"]');
@@ -5118,6 +5125,7 @@ document.body.append(result);
             saved = self.render_card_fixture(self.root / "reviews").decode()
         setup = r"""
  const scrolledLog=()=>{
+  recordDetails(row).querySelector('[data-log-toggle]').click();
   const log=recordDetails(row).querySelector('.list-log-scroll');
   log.scrollTop=Math.round(log.scrollHeight/2);
   const top=log.getBoundingClientRect().top;
@@ -7863,8 +7871,11 @@ window.fetch=async(_path,options={})=>{
   const pick=selector=>recordDetails(item).querySelector(selector);
   const box=rectangle(pick('[data-feedback-form] textarea'));
   const remove=rectangle(pick('[value=remove]')),park=rectangle(pick('[data-later-toggle]'));
-  check(pick('[data-feedback-form] textarea').rows===4 && remove.bottom<box.top,'four lines below the controls');
-  check(near(remove.left,box.left) && near(park.right,box.right) && near(remove.top,park.top),'one aligned control row');
+  // List 1088: the text box and the buttons are one box; the buttons sit in its bottom bar.
+  const composer=rectangle(pick('.list-composer'));
+  check(pick('[data-feedback-form] textarea').rows===4 && remove.top>box.bottom,'four lines above the controls');
+  check(near(remove.top,park.top) && remove.left>composer.left && park.right<composer.right && remove.bottom<composer.bottom,
+   'one control row inside the box');
   check(pick('[value=unpark]').hidden===(item===other),'Unpark only shows on the parked item');
   check(pick('[data-parked-detail]').hidden===(item===other),'parking line only shows on the parked item');
   const padding=item===row ? '6px' : '12px';
@@ -7878,7 +7889,8 @@ window.fetch=async(_path,options={})=>{
    check(recordDetails(item).querySelectorAll('[data-parked-detail]:not([hidden])').length===1,
     'The expanded row shows one parking line.');
    pick('[data-later-toggle]').click();
-   check(near(rectangle(pick('[data-later-menu]')).right,box.right),'picker aligns with the text box');
+   const menu=rectangle(pick('[data-later-menu]')),later=rectangle(pick('.list-park'));
+   check(near(menu.right,later.right) && menu.bottom<=later.top,'picker opens above Park at its right edge');
    pick('[data-later-toggle]').click();
   }
  }
@@ -8365,10 +8377,11 @@ window.fetch=async(_path,options={})=>{
  const draggedTop=currentTop();
  await frame();
  const scrollAfterDrag=scrollY;
- check(main.firstElementChild===firstContent && scrollAfterDrag===240-space,
-  'The drag removes the top space and keeps the resulting scroll position.');
+ // The new rows can give the space a fraction of a pixel; the page scrolls by whole pixels.
+ check(main.firstElementChild===firstContent && Math.abs(scrollAfterDrag-(240-space))<1,
+  'The drag removes the top space and keeps the resulting scroll position. Space: '+space+' px, scroll: '+scrollAfterDrag+'.');
  if(!FINISH_IMMEDIATELY){
-  check(currentTop()===draggedTop,'Removing the top space keeps the row at the pixel selected by the drag.');
+  check(Math.abs(currentTop()-draggedTop)<1,'Removing the top space keeps the row at the pixel selected by the drag.');
   animation.currentTime=duration*.75;
   await frame();
   check(clip.getBoundingClientRect().height<heightBeforeDrag && currentTop()<draggedTop &&
@@ -9233,7 +9246,7 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
                                                   review_records=list_page.LinkedReviewRead.FROM_DISK).decode()
             found = re.search(r'<section class="list-field-description".*?</section>', detail, re.S)
             assert found is not None
-            self.assertLess(detail.index(found[0]), detail.index('class="list-field-eta"'))
+            self.assertLess(detail.index(found[0]), detail.index('data-log-toggle'))
             return found[0]
 
         shown = section(item)
@@ -11816,10 +11829,13 @@ try{
 const rows=['owner','producer','show'].map(name=>document.querySelector('[data-filter-row="'+name+'"]'));
 const left=row=>row.querySelector('button').getBoundingClientRect().left;
 const ownerChips=[...rows[0].querySelectorAll('button')];
-check(new Set(ownerChips.map(button=>button.getBoundingClientRect().top)).size>1,
- 'The owner chips wrap onto more than one line.');
+// L1018: the Owner chips are in the Owner pop-up; the Filter line takes the place of the Owner row.
+check(rows[0].closest('[data-picker="owner"] [data-picker-pop]')!==null,'The owner chips are in the Owner pop-up.');
+const filterLine=document.querySelector('.list-filter-line');
+const lines=[filterLine,rows[1],rows[2]];
 const rowLeft=row=>row.getBoundingClientRect().left;
-check(rows.every(row=>Math.abs(rowLeft(row)-rowLeft(rows[0]))<1) && Math.abs(left(rows[2])-left(rows[0]))<1
+const ownerPill=filterLine.querySelector('.list-picker-pill').getBoundingClientRect().left;
+check(lines.every(row=>Math.abs(rowLeft(row)-rowLeft(filterLine))<1) && Math.abs(left(rows[2])-ownerPill)<1
  && Math.abs(left(rows[1])-rowLeft(rows[1]))<1,'The filter rows align and the picture tabs start at the row edge.');
 const ownerName=number=>document.querySelector('[data-number="'+number+'"] .list-owner-name');
 check(ownerName(16).textContent==='spacetimebuilds','The owner name without hyphens shows in full.');
@@ -11828,15 +11844,18 @@ check(ownerName(1).textContent==='cargo-liner-style-modules','The full cargo-lin
 check(parts(ownerName(2)).slice(0,-1).every(part=>part.textContent.endsWith('-')),
  'The long owner name breaks into parts at hyphens.');
 if(innerWidth>960){
- const width=label=>document.querySelector('[data-number="1"] td[data-label="'+label+'"]').getBoundingClientRect().width;
- check(Math.abs(width('Next step')-width('Item')*23/17)<1,
-  'Item and Next step share the available width in their original proportion.');
+ const cells=[...document.querySelectorAll('[data-number="1"] td[data-label]')];
+ const width=label=>cells.find(cell=>cell.dataset.label===label).getBoundingClientRect().width;
+ // Studio redesign: the Item column is the widest, also with a long owner name.
+ check(cells.every(cell=>cell.dataset.label==='Item' || cell.getBoundingClientRect().width<width('Item')) &&
+  width('Next step')>width('State'),'The Item column is the widest, and Next step is wider than State. '
+  +JSON.stringify(cells.map(cell=>[cell.dataset.label,Math.round(cell.getBoundingClientRect().width)])));
 }
 const producerBounds=()=>rows[1].getBoundingClientRect();
 const wordsBounds=()=>document.getElementById('list-search').getBoundingClientRect();
 const producerBox=producerBounds(),words=wordsBounds();
 check(innerWidth===VIEWPORT_WIDTH,'The page uses the requested viewport width.');
-check(words.bottom<=rows[0].getBoundingClientRect().top,'Search is above Owner.');
+check(words.bottom<=filterLine.getBoundingClientRect().top,'Search is above the Filter line.');
 if(innerWidth>640){
  const side=document.querySelector('.studio-side').getBoundingClientRect();
  const count=document.querySelector('[data-list-count]').getBoundingClientRect();

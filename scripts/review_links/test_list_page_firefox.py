@@ -1053,6 +1053,8 @@ async function inspect(){
  waitingLink.scrollIntoView({block:'center',behavior:'instant'});
  const waitingCard=await readCard(waitingLink);
  const waitingTop=waitingRow.getBoundingClientRect().top;
+ // A phone shows the card full screen, and the List reflows under it at the full width.
+ const reflows=matchMedia('(max-width:680px)').matches;
  check(dialog.open && waitingCard.querySelector('[data-key="'+waitingKey+'"][data-state="Waiting"]'),
   'The summary opens the linked Waiting card.');
  check(heading()==='Item 113 · Check the linked reviews that are waiting',
@@ -1063,9 +1065,11 @@ async function inspect(){
  check(!waitingCard.querySelector('[data-review-body] section').getClientRects().length,
   'The body hides the section that repeats the title.');
  dialog.querySelector('button').click();
- check(!dialog.open && win.recordIsOpen(waitingRow) && doc.activeElement===waitingLink &&
-  Math.abs(waitingRow.getBoundingClientRect().top-waitingTop)<1,
-  'Close keeps the item open at its scroll position and focuses its link.');
+ check(!dialog.open && win.recordIsOpen(waitingRow) && doc.activeElement===waitingLink,
+  'Close keeps the item open and focuses its link.');
+ const closedTop=waitingRow.getBoundingClientRect().top;
+ check(reflows ? closedTop>=0 && closedTop<win.innerHeight : Math.abs(closedTop-waitingTop)<1,
+  'Close keeps the item at its scroll position. Expected '+waitingTop+' px, found '+closedTop+' px.');
  const unlinked=waitingLink.cloneNode();
  doc.body.append(unlinked);
  win.addEventListener('click',event=>{

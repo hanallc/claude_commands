@@ -1787,6 +1787,7 @@ The List discards a result if a newer snapshot has replaced its source.
 The open row's log scrolls in its own area.
 The log is folded under the buttons (List 1084). Select **Log N** to open or fold it.
 The open log is at most `list_log_max_height_rem` tall, which each render reads.
+A refresh or a save that replaces the item keeps an open log open.
 A refresh, a save result, a sort or a filter change keeps the log's first visible entry at the same place.
 Opening a List item leaves its unread state unchanged.
 After a lost Park or Close reply, The List reads the current row state.
@@ -2158,7 +2159,9 @@ Linked counts use only the selected cards, including selected parked cards.
 The List number column and the Review ID column use the shared no-wrap rule.
 
 On desktop, the List sizes the Owner column to the widest owner name within the available space.
-The #, Producer, ETA and Tags columns have fixed narrow widths; State and Next step take a share; Item takes the rest (List 1088).
+The #, Producer, ETA and Tags columns have fixed narrow widths (List 1088).
+Above 960 px, Owner takes at most a quarter of the room that these columns leave.
+State takes 24% and Next step 36% of the rest, and Item takes the remainder, so Item is the widest column at each width.
 On desktop and phone, owner names wrap at hyphens first.
 A segment wraps within a word only if the segment exceeds the available width.
 
@@ -2386,6 +2389,7 @@ The Studio shows **Linked items** in the detail of an open item with Related or 
 The heading shows how many links point to Closed items and how many links exist.
 The section is a table in number order with the columns Item, State, ETA and Order (List 1088).
 Each row ends with an **Unlink** button that shows the Kill icon of the Builds page (List 1090).
+On a page 640 px wide or less, the table hides the ETA column and the Link row is one line under the table.
 After Unlink, a fading Undo line takes the place of the row.
 The last row of the table links another item (List 1089).
 Type a number or words, choose a match, choose Related or After, and select **Link**.

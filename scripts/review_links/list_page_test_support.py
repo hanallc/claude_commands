@@ -1705,6 +1705,7 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
  const toast=()=>detail().querySelector('[data-studio-question-update]');
  const oldLog=detail().querySelector('.list-log').textContent;
  const previousMark=detail().querySelector('.question-unread');
+ const earlierWords=previousMark?.closest('h3')?.nextElementSibling?.textContent;
  const content=document.querySelector('[data-list]');
  const replaced=new Promise(resolve=>{
   const observer=new MutationObserver(()=>{
@@ -1731,8 +1732,14 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
  if(CHECK_MARK){
   check(reply()?.closest('.page-question').querySelector('.question-unread')?.textContent==='New',
    'Show marks the new filed reply New.');
-  check(detail().querySelector('.question-unread')?.textContent===previousMark?.textContent,
-   'Show keeps the mark on the earlier answer.');
+  // Item 1087: the open item shows the newest answer. An earlier answer keeps its mark on its card,
+  // or it moves to the log.
+  const shownCard=reply()?.closest('.page-question');
+  const earlierCard=[...detail().querySelectorAll('.page-question')]
+   .find(card=>card!==shownCard && card.textContent.includes(earlierWords));
+  check(earlierCard ? earlierCard.querySelector('.question-unread')?.textContent===previousMark?.textContent
+   : detail().querySelector('.list-log').textContent.includes(earlierWords),
+   'Show keeps the mark on the earlier answer, or moves the answer to the log.');
  }
 """.replace('UPDATED_PAGE', json.dumps(updated).replace('<', r'\u003c')).replace(
             'NEW_WORDS', json.dumps(incoming.answer.text)).replace('READ_REFUSAL', json.dumps(refusal)).replace(
@@ -2075,6 +2082,8 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
   methods.push(args[1]?.method || 'GET');return Reflect.apply(fetch,receiver,args);
  }});
  refreshMarkup=fixture.saved;
+ // Item 1084: the log is folded under its button. Open it before the save: the row in motion takes no click.
+ if(!parks) recordDetails(prior).querySelector('[data-log-toggle]').click();
  submit(parks ? 'park-until-delivered' : 'unpark',recordDetails(prior).querySelector('[data-feedback-form]'));
  if(parks) editOther();
  else recordDetails(prior).querySelector('.list-log-scroll').focus();
