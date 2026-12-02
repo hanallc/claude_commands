@@ -118,7 +118,6 @@ def retain_children[**Arguments](
 
 class ConversationPauseFixture(unittest.TestCase):
     run_in_subprocess: ClassVar[bool] = False
-    fixture_root: ClassVar[Path]
     fixture_snapshot: ClassVar[Path]
     root: Path = Path()
     notifier_root: Path = Path()
@@ -141,19 +140,21 @@ class ConversationPauseFixture(unittest.TestCase):
     def setUpClass(cls) -> None:
         directory = tempfile.TemporaryDirectory(prefix="conversation-pause-test-")
         cls.addClassCleanup(directory.cleanup)
-        cls.fixture_root = Path(directory.name) / "case"
+        built = Path(directory.name) / "case"
         cls.fixture_snapshot = Path(directory.name) / "snapshot"
         builder = cls()
-        builder.root = cls.fixture_root
+        builder.root = built
         builder.build_fixture()
-        _ = shutil.copytree(cls.fixture_root, cls.fixture_snapshot)
-        shutil.rmtree(cls.fixture_root)
+        _ = shutil.copytree(built, cls.fixture_snapshot)
+        shutil.rmtree(built)
 
     @override
     def setUp(self) -> None:
-        _ = shutil.copytree(self.fixture_snapshot, self.fixture_root)
-        self.addCleanup(shutil.rmtree, self.fixture_root)
-        self.root = self.fixture_root
+        # Each test gets its own root: a detached hook child that outlives its test writes
+        # only into that test's root, never into the root of the next test.
+        self.root = Path(tempfile.mkdtemp(prefix="case-", dir=self.fixture_snapshot.parent))
+        self.addCleanup(shutil.rmtree, self.root)
+        _ = shutil.copytree(self.fixture_snapshot, self.root, dirs_exist_ok=True)
         self.bind_environment()
         _ = self.enterContext(isolated_staff_file(self.root / "staff.json", self.environment))
         _ = self.showrunner_timer("demo")
