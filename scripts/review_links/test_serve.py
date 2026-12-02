@@ -17929,6 +17929,8 @@ class ServerAddressHealthTests(unittest.TestCase):
         _ = self.enterContext(patch.object(time, "monotonic", side_effect=lambda: self.elapsed))
         _ = self.enterContext(patch.object(serve, "tailscale_ip", side_effect=self.read_address))
         _ = self.enterContext(patch.object(review_page.ReviewSnapshotCache, "start"))
+        # These tests check the address only; a Studio render reads settings that the fixture does not hold.
+        _ = self.enterContext(patch.object(studio_cache.StudioPageCache, "start"))
         # The restart tests exercise scans of loaded modules.
         _ = self.enterContext(patch.object(serve, "loaded_module_stamps", return_value={}))
         observations = self

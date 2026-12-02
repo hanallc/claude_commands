@@ -228,6 +228,23 @@ class StudioPageCacheTests(unittest.TestCase):
             self.assertTrue(case.renderer.rendered.wait(10))
             case.cache.close()
         self.assertEqual(case.renderer.queries, ["show=answered", "", ""])
+    def test_close_waits_for_a_render_in_progress_and_a_closed_worker_renders_nothing(self) -> None:
+        case = self.fixture(interval=0.01)
+        case.renderer.go.clear()
+        with periods(60):
+            case.cache.start()
+            self.assertTrue(case.renderer.started.wait(10))
+            release = threading.Timer(0.2, case.renderer.go.set)
+            release.start()
+            case.cache.close()
+            self.assertEqual(case.renderer.renders, 1)
+            release.join()
+            closed = self.fixture(interval=0.01)
+            closed.cache.close()
+            closed.cache.start()
+            closed.cache.close()
+        self.assertFalse(closed.renderer.started.is_set())
+
 
 if __name__ == "__main__":
     _ = unittest.main()

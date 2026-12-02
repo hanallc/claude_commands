@@ -1821,6 +1821,7 @@ A background worker keeps the start query (no filters) and each query read in th
 The worker drops a query after its warm time, so the next read of that query renders.
 A failed render keeps no page, and the next read tries again.
 A failed start render tries again at the clock age.
+When the server closes, the worker stops and the close waits up to 5 seconds for a render in progress, so no render reads after the server closes.
 The List fixture server renders on each request.
 The page uses the shared status line in `page_frame.py`.
 The page owner button opens the shared New item dialog.
