@@ -207,10 +207,30 @@ def _gate_controllers(slice_name: str) -> Path:
     return Path(_user_runtime_directory(), "claude-gate-controllers", slice_name)
 
 
+def _remove_gate_controller_link_if_gone(path: Path) -> bool:
+    """Remove the registry link if its target folder is gone and no marker protects it."""
+    try:
+        folder = (path.parent / os.readlink(path)).parent
+        try:
+            _ = os.stat(folder)
+        except (FileNotFoundError, NotADirectoryError):
+            if path.with_suffix(".unconfirmed").is_file():
+                return False
+            path.unlink(missing_ok=True)
+        else:
+            return False
+    except OSError:
+        return False
+    with suppress(OSError, ValueError):
+        print(f"{path}: removed gate controller link because {folder} is gone", file=sys.stderr, flush=True)
+    return True
+
+
 def _gate_controller_records(slice_name: str) -> list[Path]:
     with suppress(FileNotFoundError):
         return [path for path in _gate_controllers(slice_name).iterdir()
-                if path.suffix == ".controller" and not path.with_suffix(".unconfirmed").is_file()]
+                if path.suffix == ".controller" and not path.with_suffix(".unconfirmed").is_file()
+                and not _remove_gate_controller_link_if_gone(path)]
     return []
 
 
@@ -471,8 +491,8 @@ def stop_gate_controllers(run_slice: RunSliceIdentity) -> None:
             try:
                 controller = GateController.read(path)
             except FileNotFoundError:
-                # The holder's stop removes the registry link before the record: a removed link ended.
-                if not path.is_symlink():
+                # The holder removes the registry link before the record.
+                if _remove_gate_controller_link_if_gone(path) or not path.is_symlink():
                     continue
                 raise
             controller.stop(wait_for_submission=True)

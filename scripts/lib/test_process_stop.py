@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from contextlib import ExitStack, redirect_stderr
+import errno
 from io import StringIO
 import os
 from pathlib import Path
@@ -152,8 +153,10 @@ class ProcessStopTests(unittest.TestCase):
             gone = subprocess.CompletedProcess[str]([], 1,
                 "LoadState=not-found\nActiveState=inactive\nControlGroup=\nJob=0\n", "")
             collected = False
+            collect_on_stop = False
 
             def systemctl(arguments: list[str], **_options: object) -> subprocess.CompletedProcess[str]:
+                nonlocal collected
                 self.assertEqual(arguments[:2], ["systemctl", "--user"])
                 self.assertEqual(arguments[-1], unit)
                 self.assertIs(file_lock.probe_existing_exclusive(process_stop.gate_controller_lock(root)),
@@ -162,6 +165,8 @@ class ProcessStopTests(unittest.TestCase):
                 operations.append(operation)
                 if operation == "stop":
                     self.assertEqual(arguments, ["systemctl", "--user", "stop", unit])
+                    if collect_on_stop:
+                        collected = True
                     return subprocess.CompletedProcess(arguments, 0, "", "")
                 return gone if collected else active
 
@@ -171,6 +176,24 @@ class ProcessStopTests(unittest.TestCase):
                   patch.object(process_stop, "CGROUP_ROOT", cgroups),
                   patch("scripts.lib.process_stop._cgroup_path", return_value=Path(relative) / "step.scope"),
                   patch.object(subprocess, "run", side_effect=systemctl)):
+                registry = root / "claude-gate-controllers" / run_slice.name
+                registry.mkdir(parents=True)
+                folder = root / "gate"
+                link = registry / "fixture.controller"
+                for folder_present in (False, True):
+                    with self.subTest(folder_present=folder_present), redirect_stderr(StringIO()) as errors:
+                        if folder_present:
+                            folder.mkdir()
+                        link.symlink_to(folder / link.name)
+                        try:
+                            self.assertIs(process_stop.slice_has_ended(identity), not folder_present)
+                            self.assertEqual(list(registry.iterdir()), [link] if folder_present else [])
+                            if not folder_present:
+                                self.assertEqual(len(errors.getvalue().splitlines()), 1)
+                                self.assertIn(str(link), errors.getvalue())
+                                self.assertIn(str(folder), errors.getvalue())
+                        finally:
+                            link.unlink(missing_ok=True)
                 controller = process_stop.GateController.register(unit, 10, root)
                 self.assertEqual(list(process_stop.GateController.pending_in(root)), [controller])
                 worker = {process_stop.GATE_CONTROLLER_ENV: str(controller.record)}
@@ -200,7 +223,38 @@ class ProcessStopTests(unittest.TestCase):
                     process_stop.record_gate_controller_cleanup()
                 process_stop.stop_slice(identity, 0, 0)
                 self.assertTrue(process_stop.slice_has_ended(identity))
-            self.assertEqual(operations, ["show", "stop", "show", "show", "show"])
+                self.assertEqual(operations, ["show", "stop", "show", "show", "show"])
+
+                with self.subTest(target_folder="permission denied"):
+                    operations.clear()
+                    collected = False
+                    collect_on_stop = True
+                    denied = process_stop.GateController.register(unit, 10, folder)
+                    readable = process_stop.GateController.register(unit, 10, root)
+                    with patch.dict(os.environ, {process_stop.GATE_CONTROLLER_ENV: str(readable.record)}):
+                        self.assertTrue(process_stop.start_gate_controller())
+                        process_stop.record_gate_controller_cleanup()
+                    original_stat = os.stat
+                    denied_paths = (str(denied.folder), str(denied.record))
+
+                    def stat_with_denied_controller(
+                        path: int | str | bytes | os.PathLike[str] | os.PathLike[bytes], *,
+                        dir_fd: int | None = None, follow_symlinks: bool = True,
+                    ) -> os.stat_result:
+                        if not isinstance(path, int) and os.fsdecode(path) in denied_paths:
+                            raise PermissionError(errno.EACCES, "the fixture denies controller access", path)
+                        return original_stat(path, dir_fd=dir_fd, follow_symlinks=follow_symlinks)
+
+                    with patch.object(os, "stat", new=stat_with_denied_controller):
+                        with self.assertRaisesRegex(
+                            process_stop.GateControllerStopFailed, "the fixture denies controller access",
+                        ) as raised:
+                            process_stop.stop_gate_controllers(identity)
+                        self.assertFalse(process_stop.slice_has_ended(identity))
+                    self.assertIn(str(denied.folder), str(raised.exception))
+                    self.assertEqual(operations, ["show", "stop", "show"])
+                    self.assertCountEqual(registry.glob("*.controller"),
+                                          [registry / controller.record.name, registry / denied.record.name])
 
 
 CONTROLLER_UNIT = "cloud-gate-" + "c" * 32
@@ -330,6 +384,27 @@ class GateControllerLockTests(unittest.TestCase):
               patch("scripts.lib.process_stop._gate_controller_records", return_value=[dangling]),
               self.assertRaisesRegex(process_stop.GateControllerStopFailed, "missing.controller")):
             process_stop.stop_gate_controllers(identity)
+        dangling.unlink()
+
+        folder = root / "gate"
+        folder.mkdir()
+        target = folder / "gone.controller"
+        target.touch()
+        link = registry / target.name
+        link.symlink_to(target)
+        read = process_stop.GateController.read
+
+        def read_after_removal(record: Path) -> process_stop.GateController:
+            target.unlink()
+            folder.rmdir()
+            return read(record)
+
+        with (self.subTest(folder_removed_after_listing=True),
+              patch.dict(os.environ, {"XDG_RUNTIME_DIR": str(root)}),
+              patch.object(process_stop.GateController, "read", side_effect=read_after_removal),
+              redirect_stderr(StringIO())):
+            process_stop.stop_gate_controllers(identity)
+            self.assertEqual(list(registry.iterdir()), [])
 
 
 @unittest.skipUnless(sys.platform == "linux", "run slices need Linux")
