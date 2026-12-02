@@ -287,18 +287,26 @@ class MergeCheckpointTests(MergeCheckpointFixture):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual((self.checkout / "untracked.txt").read_text(), "unrelated local note\n")
         self.assertEqual(len(self.events("send.py")), 1)
-    def test_staged_parent_file_refuses_a_handoff_before_merge_or_push(self) -> None:
+    def test_handoff_publishes_without_the_staged_showrunner_file(self) -> None:
         _ = self.child_production()
         checkpoint = self.checkpoint()
-        self.write(self.checkout, "staged.txt", "unrelated staged change\n")
-        _ = self.git("add", "staged.txt")
-        before = self.git("rev-parse", "HEAD")
+        staged_path = "staged.txt"
+        self.write(self.checkout, staged_path, "unrelated staged change\n")
+        _ = self.git("add", staged_path)
+        before = self.showrunner_state()
+
         result = self.run_handoff(checkpoint)
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("staged paths in merge checkout: staged.txt", result.stdout)
-        self.assertEqual(self.git("rev-parse", "HEAD"), before)
-        self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), before)
-        self.assertEqual(self.events("send.py"), [])
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("showrunner checkout: kept — the checkout has local changes", result.stdout)
+        tip = self.git("rev-parse", "production", cwd=self.origin)
+        self.assertEqual(self.git("rev-parse", "HEAD", cwd=self.gate_checkout), tip)
+        self.assertEqual(self.git("rev-parse", f"{tip}^2", cwd=self.origin), checkpoint)
+        self.assertEqual(self.git("ls-tree", "--name-only", tip, "--", staged_path, cwd=self.origin), "")
+        self.assertEqual(self.showrunner_state(), before)
+        self.assertEqual((self.checkout / staged_path).read_text(), "unrelated staged change\n")
+        self.assertEqual((self.state / "notified-tip").read_text(), tip)
+        self.assertEqual(len(self.events("send.py")), 1)
     def test_handoff_promotes_after_push_before_acknowledgment(self) -> None:
         self.promotions = str(self.promote)
         self.production_doc()

@@ -401,12 +401,16 @@ def open_gate_checkout(production: Production) -> GateProduction:
         if (saved_intent != f"{intent_prefix}{reason}\n"
                 or not re.fullmatch(r"checkpoint-gate:[0-9a-f]{32}", reason)):
             raise Refusal(refusal)
-    if not checkout.exists():
+    if not checkout.exists() or (reason and worktrees.empty_checkout_path(checkout)):
         if not reason:
             reason = f"checkpoint-gate:{os.urandom(16).hex()}"
             write_text_atomic(intent, f"{intent_prefix}{reason}\n")
-        _ = good(git(source, "worktree", "add", "--detach", "--lock", "--reason", reason,
-                     str(checkout), start_tip), "gate checkout")
+        try:
+            _ = build_folders.create_build_folder(build_folders.LinkedEditableRepository(
+                checkout, source, build_folders.DetachedWorktreeCommit(start_tip, reason), allow_empty=True))
+        except OSError as error:
+            raise checkpoint_gate.Stop("gate checkout", "failed", str(error),
+                                       "the showrunner will inspect the failed checkout") from error
     git_dir = Path(good(git(checkout, "rev-parse", "--absolute-git-dir"), "gate checkout"))
     top = Path(good(git(checkout, "rev-parse", "--show-toplevel"), "gate checkout"))
     owner = git_dir / "checkpoint-gate-owner"
@@ -601,13 +605,14 @@ def merged_checkpoints(production: Production, *, record: staff.StaffSnapshot | 
     record = record if record is not None else staff.snapshot()
     units = {row.worktree.path.resolve(): row.name for row in record.find(kind="unit", parent=production.owner.id)
              if not isinstance(row.worktree, staff.WorktreeUnfilled)}
-    branch = f"refs/remotes/origin/{production.merge_branch}"
-    exists = git(production.checkout, "show-ref", "--exists", branch)
-    if exists.returncode == 2:
-        branch = f"refs/heads/{production.merge_branch}"
-    else:
-        _ = good(exists, "ancestry")
-    commits = good(git(production.checkout, "rev-list", "--reverse", "--topo-order", branch), "ancestry").splitlines()
+    branches = (f"refs/heads/{production.merge_branch}", f"refs/remotes/origin/{production.merge_branch}")
+    refs = good(git(production.checkout, "show-ref", "--", *branches), "ancestry")
+    tips = [sha for sha, ref in (line.split(" ", 1) for line in refs.splitlines()) if ref in branches]
+    if not tips:
+        raise checkpoint_gate.Stop("ancestry", "failed", f"no local or origin ref for {production.merge_branch}",
+                                   "the showrunner will inspect the merge branch")
+    commits = good(git(production.checkout, "rev-list", "--reverse", "--topo-order", *tips, "--"),
+                   "ancestry").splitlines()
     ancestors = set(commits)
     found: dict[str, MergedCheckpoint] = {}
     for event in progress_history.events_for_worktrees(tuple(units), frozenset({"checkpoint"})):

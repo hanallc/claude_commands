@@ -20,6 +20,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from collections.abc import Callable
 from contextlib import nullcontext
 from unittest import mock
 from pathlib import Path, PurePosixPath
@@ -212,27 +213,39 @@ class MergeCheckpointTests(MergeCheckpointFixture):
                         self.assertEqual(self.git("rev-parse", "main", cwd=self.origin), main)
 
     def test_checkpoint_recovers_a_gate_interrupted_after_worktree_creation(self) -> None:
-        for boundary in ("before registration", "after registration"):
+        for boundary in ("before allocation", "after allocation", "after registration"):
             with self.subTest(boundary=boundary):
-                if boundary == "after registration":
+                if boundary != "before allocation":
                     shutil.rmtree(self.root)
                     _ = shutil.copytree(self.fixture_snapshot, self.root)
                     self.bind_fixture(self.root)
                 start = self.showrunner_state()
                 checkpoint = self.checkpoint()
-                git = merge_checkpoint.git
+                create_build_folder = build_folders.create_build_folder
 
-                def interrupt(checkout: Path, *arguments: str) -> subprocess.CompletedProcess[str]:
-                    if arguments[:3] != ("worktree", "add", "--detach") or str(self.gate_checkout) not in arguments:
-                        return git(checkout, *arguments)
+                def interrupt(request: build_folders.BuildFolderRequest | build_folders.BuildFolderSpec,
+                              *, on_create: build_folders.FolderCreationNotice = "untracked") -> Path:
+                    if not isinstance(request, build_folders.LinkedEditableRepository) or request.path != self.gate_checkout:
+                        return create_build_folder(request, on_create=on_create)
                     intent = self.gate_checkout.with_name(self.gate_checkout.name + ".checkpoint-gate-intent")
                     self.assertIn(str(self.checkout), intent.read_text())
+                    if boundary == "after allocation":
+                        run = cast(Callable[..., subprocess.CompletedProcess[str]], subprocess.run)
+
+                        def stop_before_git_add(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+                            if command[3:5] == ["worktree", "add"] and str(self.gate_checkout) in command:
+                                self.assertEqual(list(self.gate_checkout.iterdir()), [])
+                                raise KeyboardInterrupt
+                            return run(command, **kwargs)
+
+                        with mock.patch.object(subprocess, "run", side_effect=stop_before_git_add):
+                            self.fail(f"The gate service returned {create_build_folder(request, on_create=on_create)}")
                     if boundary == "after registration":
-                        result = git(checkout, *arguments)
-                        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                        self.assertEqual(create_build_folder(request, on_create=on_create), self.gate_checkout)
                     raise KeyboardInterrupt
 
-                with mock.patch.object(merge_checkpoint, "git", side_effect=interrupt), self.assertRaises(KeyboardInterrupt):
+                with (mock.patch.object(build_folders, "create_build_folder", side_effect=interrupt),
+                      self.assertRaises(KeyboardInterrupt)):
                     _ = self.run_checkpoint(checkpoint)
                 self.assertEqual(self.showrunner_state(), start)
                 self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), start.head)
@@ -863,7 +876,7 @@ if "-E" not in args:
                     original_git = merge_checkpoint.git
 
                     def fail_preparation(checkout: Path, *args: str) -> subprocess.CompletedProcess[str]:
-                        if checkout == self.gate_checkout and args == arguments:
+                        if checkout == self.checkout and args == arguments:
                             return subprocess.CompletedProcess(["git", *args], 1, "", "fixture gate preparation failed")
                         return original_git(checkout, *args)
 
@@ -872,6 +885,7 @@ if "-E" not in args:
                     self.assertEqual(stopped.returncode, 1, stopped.stdout + stopped.stderr)
                     self.assertIn("gate checkout: failed — stderr: fixture gate preparation failed", stopped.stdout)
                     self.assertFalse(any(call.args[1] in ("push", "ls-remote") for call in commands.call_args_list))
+                    self.assertEqual(self.events("checkpoint-test"), [])
                     self.assertEqual(self.showrunner_state(), showrunner)
                     self.assertEqual(self.git("status", "--porcelain"), "")
                     self.assertEqual((self.checkout / "local-only.txt").read_text(), "local commit must survive\n")

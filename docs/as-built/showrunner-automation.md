@@ -264,7 +264,7 @@ After the push, the gate fast-forwards the clean showrunner checkout if its tip 
 Git compares the old tip and updates the named merge branch only while HEAD still names it.
 If the checkout cannot fast-forward, the report gives the reason.
 A run that stops before publication leaves the showrunner checkout unchanged.
-Lifecycle reports and CI points read the published merge branch and use the local branch only if the tracking ref is absent.
+Lifecycle reports and CI points count checkpoints reachable from the local merge branch or its origin tracking ref.
 Resolve the staff log path relative to the main checkout.
 Removal tools protect both checkouts and their branches.
 Sync refuses incoming paths that overlap the live document, LOG, or notes.

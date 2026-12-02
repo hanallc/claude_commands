@@ -681,7 +681,7 @@ After SIGTERM or `KeyboardInterrupt`, the gate keeps the pending rollback in the
 **Showrunner checkpoint checkout.** `merge_checkpoint.py` uses a private worktree per production under the merge lock.
 The gate starts from the showrunner's committed merge branch tip and fast-forwards if origin is ahead.
 The command fetches the merge branch, then resolves checkpoint revisions in the invocation checkout.
-The command saves a creation intent before it registers the detached gate.
+The command saves a creation intent before the shared checkout service registers the detached gate with a Git worktree lock.
 If creation stops before it saves the owner record, the intent and the matching Git worktree lock prove ownership.
 The command refuses an unowned worktree and preserves its files.
 The gate checks checkpoint ancestry and runs merges and tests in the private worktree.
