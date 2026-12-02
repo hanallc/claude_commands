@@ -152,6 +152,7 @@ HEADING_STYLE = ('.page-heading{box-sizing:border-box;display:flex;align-items:c
 # Menus, tooltips and the Builds paused badge use 5 to 10. The Undo stack is above them.
 # Modal dialogs and the image zoom use the browser top layer.
 PAGE_TOP_STYLE = """
+@property --page-top-height{syntax:"*";inherits:false}
 :root{scroll-padding-top:var(--page-top-height,0px)}
 main:has(>.page-top>.page-status,>.page-top>.page-heading>h1,>div>.page-top>[data-page-top-controls]):not(.page-wide){
 max-width:1124px}
@@ -227,6 +228,7 @@ function measurePageActions(){
  const frozen=phone ? heading : top;
  const height=frozen ? frozen.getBoundingClientRect().height+parseFloat(getComputedStyle(frozen).top) : 0;
  set(root,'--page-top-height',height);
+ for(const target of document.querySelectorAll('[data-page-top-offset]')) set(target,'--page-top-height',height);
  const panel=top.parentElement;
  if(panel.id==='panel') set(panel,'scroll-padding-top',height+parseFloat(getComputedStyle(panel).paddingTop));
 }

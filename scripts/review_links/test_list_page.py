@@ -36,11 +36,11 @@ from scripts.production import (change_review, change_routing, delivery_state, i
                                 session_pane, session_staff, staff, the_list, unrouted_alert, update_registration)
 from scripts.production.staff_test_support import legacy_producer_fixture
 from scripts.production.update_registration import QuestionStaff
-from scripts.review_links import (console, go_ledger, image_store, list_page, page_frame, serve, settings_page,
+from scripts.review_links import (console, go_ledger, image_store, list_page, org_chart, page_frame, serve, settings_page,
                                   staff_names, studio_page)
 from scripts.review_links import answer_sources, change_browser, change_page, images, new_item_dialog, page_question, page_version, question_record
 from scripts.review_links import review_actions, review_items, review_link, review_page, review_submissions
-from scripts.review_links.browser_test_support import Chrome, assert_status_states
+from scripts.review_links.browser_test_support import Chrome, assert_status_states, firefox_probe_results
 from scripts.review_links.server_test_support import started_review_server
 from scripts.review_links.test_staff_names import without_role_colors
 from scripts.review_links.list_page_test_support import (ListPageFixture, MORTY, OWNER, OTHER, DWIGHT, NOW,
@@ -661,6 +661,66 @@ if(example.filterOn){
         tab = studio.split(f'data-filter-value="staff:{DWIGHT.id}"', 1)[1].split('</button>', 1)[0]
         self.assertIn(f'src="{studio_page.AVATAR_PATH}/{DWIGHT.id}/01-128.webp"', tab)
         self.assertIn('<span class="studio-name">dwight</span> <b>2</b>', tab)
+
+    @unittest.skipUnless(shutil.which("google-chrome") or shutil.which("firefox"),
+                         "Chrome or Firefox is required to check the Studio view.")
+    def test_browser_studio_restores_and_switches_the_org_chart_view(self) -> None:
+        item = self.add("Check the Studio view", number=41)
+        root = self.root / "reviews"
+        markup = self.render_card_fixture(root, include_counts=False).decode()
+        org_markup = org_chart.fragment(root, OWNER.id)
+        setup = '''<script>
+localStorage.setItem('studio-view','org-chart');
+const studioTestFetch=window.fetch.bind(window);
+window.fetch=(path,options)=>new URL(path,location.href).searchParams.has('org-chart')
+ ? Promise.resolve({ok:true,text:async()=>ORG_MARKUP})
+ : studioTestFetch(path,options);
+</script>'''.replace('ORG_MARKUP', json.dumps(org_markup).replace('<', r'\u003c'))
+        probe = r'''<script>
+(async()=>{
+ const failures=[];
+ const check=(ok,message)=>{if(!ok) failures.push(message);};
+ const button=view=>document.querySelector('[data-studio-view-button="'+view+'"]');
+ const chart=document.querySelector('[data-org-view]');
+ const parts=[...document.querySelectorAll('[data-list]>:not(.page-top),[data-page-top-controls]')]
+  .filter(node=>node.matches('[data-page-top-controls],[data-record-filters],.list-table'));
+ const hidden=node=>getComputedStyle(node).display==='none';
+ const shown=view=>button(view).getAttribute('aria-pressed')==='true';
+ const checkActiveView=view=>check(document.body.dataset.studioActiveView===view,
+  'The body names the active view '+view+'.');
+ try{
+  check(parts.length===3 && parts.every(hidden) && !hidden(chart) && !hidden(button('org-chart')) &&
+   shown('org-chart') && !shown('list'),'The saved Org chart hides the List and keeps the switch visible.');
+  button('list').click();
+  check(parts.every(node=>!hidden(node)) && hidden(chart) && shown('list') && !shown('org-chart'),
+   'List restores the rows and controls.');
+  checkActiveView('list');
+  button('org-chart').click();
+  await new Promise(resolve=>setTimeout(resolve,0));
+  check(parts.every(hidden) && !hidden(chart) && localStorage.getItem('studio-view')==='org-chart',
+   'Org chart hides the rows and saves the view.');
+  checkActiveView('org-chart');
+  chart.querySelector('.org-num').click();
+  check(parts.every(node=>!hidden(node)) && hidden(chart) && shown('list') &&
+   localStorage.getItem('studio-view')==='list','An Org chart item link restores the List view.');
+  checkActiveView('list');
+  const row=document.querySelector('[data-list-item][data-key='+CSS.escape(ITEM_KEY)+']');
+  for(let tries=0;tries<40 && !recordIsOpen(row);tries++) await new Promise(resolve=>setTimeout(resolve,25));
+  check(recordIsOpen(row) && row.getClientRects().length>0,'The linked item is open and visible in the List.');
+ }catch(error){failures.push(String(error));}
+ if(location.protocol==='file:'){
+  const result=parent.document.createElement('p');result.id='probe-results';
+  result.textContent=JSON.stringify(failures);parent.document.body.append(result);
+ }else await studioTestFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>'''.replace('ITEM_KEY', json.dumps(list_page.ListRecord(MORTY.id, item).key))
+        if shutil.which("google-chrome"):
+            with self.subTest(browser="Chrome"):
+                self.browser_actions(markup, setup, probe)
+        if shutil.which("firefox"):
+            with self.subTest(browser="Firefox"):
+                page = markup.replace('<head>', '<head>' + setup, 1).replace('</body>', probe + '</body>')
+                self.assertEqual(firefox_probe_results(page.encode()), [[]])
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required to check refresh position.")
     def test_browser_studio_refresh_keeps_open_row_below_the_grown_header(self) -> None:

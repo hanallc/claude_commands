@@ -142,7 +142,7 @@ letter-spacing:.08em;text-transform:uppercase;white-space:nowrap}
 .studio-view button{height:26px;margin:0;padding:0 12px;border:0;border-radius:7px;background:none;font-size:14px;font-weight:500;
 color:var(--ink-2)}
 .studio-view button[aria-pressed=true]{background:var(--filter-selected-bg);color:var(--filter-selected-ink,var(--ink));font-weight:600}
-body:has(.studio-view[data-view=org-chart]) :is([data-list]>:not(.page-top),[data-page-top-controls]){display:none}
+body[data-studio-active-view=org-chart] :is([data-list]>:not(.page-top),[data-page-top-controls]){display:none}
 [data-org-view]{margin-top:16px}
 @media(width > 640px){
 [data-list]>.page-top{display:grid;grid-template-columns:minmax(0,1fr) auto;column-gap:12px;align-items:center}
@@ -259,10 +259,10 @@ def view_switch() -> str:
     """The List and Org chart buttons. The saved view applies before the List shows, so the page does not flash."""
     buttons = ''.join(f'<button type="button" data-studio-view-button="{view}" aria-pressed="{str(view == "list").lower()}">'
                       + f'{label}</button>' for view, label in VIEWS)
-    return ('<div class="studio-view" role="group" aria-label="View" data-studio-view data-view="list">' + buttons + '</div>'
+    return ('<div class="studio-view" role="group" aria-label="View" data-studio-view>' + buttons + '</div>'
             + "<script>(()=>{const node=document.currentScript.previousElementSibling;let view='list';"
             + f"try{{view=localStorage.getItem('{VIEW_KEY}')==='org-chart' ? 'org-chart' : 'list';}}catch(_){{}}"
-            + "node.dataset.view=view;"
+            + "document.body.dataset.studioActiveView=view;"
             + "for(const button of node.children) button.setAttribute('aria-pressed',String(button.dataset.studioViewButton===view));"
             + "})();</script>")
 
@@ -278,10 +278,10 @@ if(orgSwitch && orgView){{
  let orgPerson='';
  try{{orgPerson=localStorage.getItem('studio-org-person') || '';}}catch(_){{}}
  let orgRead=0,orgTimer=0,orgDrag=null,orgSaves=0,orgFailure='';
- const orgShown=()=>orgSwitch.dataset.view==='org-chart';
+ const orgShown=()=>document.body.dataset.studioActiveView==='org-chart';
  const orgSeconds=()=>Number(content.dataset.refreshSeconds) || 30;
  function showStudioView(view){{
-  orgSwitch.dataset.view=view;
+  if(document.body.dataset.studioActiveView!==view) document.body.dataset.studioActiveView=view;
   for(const button of orgSwitch.children) button.setAttribute('aria-pressed',String(button.dataset.studioViewButton===view));
   orgView.hidden=view!=='org-chart';
   try{{localStorage.setItem('{VIEW_KEY}',view);}}catch(_){{}}
