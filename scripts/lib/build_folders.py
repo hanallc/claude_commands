@@ -36,6 +36,8 @@ if TYPE_CHECKING:
     from scripts.lib.conf import ConfigRead
 
 TEST_RUN_FOLDER_ENV = "DEVTOOLS_TEST_RUN_FOLDER"
+# gate.py gives each test module its own TMPDIR folder and names it in this variable.
+GATE_MODULE_FOLDER_ENV = "MERGE_GATE_MODULE_DIR"
 
 # Python's mkdtemp allocator uses this suffix.
 MKDTEMP_SUFFIX_PATTERN = r"[a-z0-9_]{8}"
@@ -569,6 +571,14 @@ def active_test_run_folder() -> Path | None:
     return Path(inherited).resolve() if inherited else None
 
 
+def _private_test_folders(root: Path) -> list[Path]:
+    """The folders in the root that only this test run uses: its run folder and its gate module folder."""
+    run = active_test_run_folder()
+    module = os.environ.get(GATE_MODULE_FOLDER_ENV)
+    folders = [run, Path(module).resolve() if module else None]
+    return [folder for folder in folders if folder is not None and folder != root and folder.is_relative_to(root)]
+
+
 def _refuse_live_root_in_test(root: Path, configured: str) -> None:
     """Refuse a fixture build root that keeps the template value and holds the test run folder: it is the live root."""
     if "CONF_DIR" not in os.environ:
@@ -617,14 +627,14 @@ def _root_for_paths(*paths: Path) -> Path:
 
     A path outside the root does not use the root, so only a path in the root gets the fixture check.
     A test socket folder under roots.system is outside the root (List 431 base red on natedev).
-    A path in the test run folder is private to the test. A direct run on natedev keeps that folder,
-    and its TMPDIR, under /build, so such a path gets no check either.
+    A path in the test run folder or the gate module folder is private to the test. On natedev both
+    folders, and the TMPDIR in them, are under /build, so such a path gets no check either.
     """
     root, configured = _configured_build_root(UseConfiguredValue.CURRENT)
     resolved = root.resolve()
-    run = active_test_run_folder()
+    private = _private_test_folders(resolved)
     if configured is not None and any((_claim_locations(path, resolved) or path.resolve() == resolved)
-                                      and not (run is not None and path.resolve().is_relative_to(run))
+                                      and not any(path.resolve().is_relative_to(folder) for folder in private)
                                       for path in paths):
         _refuse_live_root_in_test(root, configured)
     return resolved
