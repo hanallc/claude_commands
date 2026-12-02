@@ -393,6 +393,7 @@ Titles use the current staff placement and assignment role.
 ### Staff identity and admission
 
 A worker has one fixed staff id, name, parent and worktree.
+`worker.py` takes the staff id in place of the name. It changes the id to the name before it takes the worker lock.
 Its `role` records its last dispatch. Its `home` records the absolute account folder.
 `KnownWorkerRole | WorkerRoleUnknown` and `SessionHome | HomeUnknown` represent these values.
 Missing keys mean unknown. Serialization omits missing values.
@@ -709,7 +710,7 @@ A failed end retains its transition record for retry.
 `unbind-run` removes the binding without ending the role.
 `list` reports roles and problems without a network request for a local read.
 An ended identity cannot reopen.
-`[roles] new_open=false` in `config/design_roles.conf` preserves existing roles and refuses new ones.
+`new_open=false` in the `roles` group of `config/design_roles.conf` preserves existing roles and refuses new ones.
 
 A design role uses `worker.py` operations.
 `worker.py list all --json` gives each retained worker row `name`, `id`, `current_session`, `state`, `role` and `activity`.
@@ -735,7 +736,7 @@ Older id formats have no creation bound.
 The reader skips invalid lines and keeps history events absent from the current pass slots.
 Stored account history resolves only the unit group and reads its history once.
 
-The authority host comes from `[ownership]` in `config/design_roles.conf`.
+The authority host comes from the `ownership` group in `config/design_roles.conf`.
 The configured authority host owns placement.
 Both roles remain on the design's recorded host.
 Host transfer is unsupported.
@@ -788,6 +789,7 @@ The supervisor records the command exit before it starts delivery.
 After the first delivery attempt, it marks the run finished and keeps the latest delivery outcome.
 A failed push saves the send error as pending delivery.
 The finished run leaves the live-run limit and keeps its record and log.
+Pruning keeps a director's finished run for `finished_director_run_keep_seconds` (24 h) after its end, though a newer run started.
 The start lock serializes orphan scans.
 The reaper saves an ended orphan as finished before it makes one delivery attempt.
 The reaper alerts the director if a finished run still has a failed push and its supervisor is gone.
@@ -897,6 +899,10 @@ The recorder saves a verified DONE through normal completion.
 The recorder saves the canceled status, stopped outcome, reason, and notice in one state write.
 After the stop or recorder cancellation, the normal close path closes the idle pane if no live run holds it.
 Restore can close the same idle pane while a stopped reply remains pending.
+A closed or stopped pane sends no DONE, so it ends the stopped reply wait for restore, `end`, and assignment.
+An unconfirmed result stops holding the pass after its alert is sent, when the open pane is idle and its transcript has no entry after the submit. The result is never sent twice; a late arrival reaches the worker once.
+`end` also closes a stopped pane whose only hold is the DONE wait of an interrupted pass; a live run still keeps it.
+Restore skips a finished result marked `already delivered` with no receipt: the transcript proved that delivery.
 The pane close keeps the staff row and native conversation.
 The close checks the current pass under the worker lock after the recorder releases its lock.
 `worker.py answer` reports `no active pass`.

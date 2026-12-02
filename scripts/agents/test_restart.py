@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 from scripts.lib.fixture_test_support import FixtureConfiguration, set_up_fixture
-from scripts.lib.fsync_test_support import fsync_skipped
 from scripts.lint.memory_test_support import write_config_fixture
 
 from scripts.agents import remote
@@ -51,7 +50,7 @@ from scripts.whoami import agent_accounts, note_file, quota_state
 from scripts.whoami.account import Account, UnknownAccountName
 from scripts.message import codex_daemon
 from scripts.agents import member_account, shutdown_record, stop_resume, pane_record, worker_lifecycle
-from scripts.lib import conf, file_lock, models_registry, session_folder, unit_runs, resume_message
+from scripts.lib import conf, file_lock, limit_stops, models_registry, session_folder, unit_runs, resume_message
 from scripts.lib.socket_test_support import short_socket_directory
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.transcript_test_support import compressed_copy
@@ -1350,7 +1349,6 @@ class RestartTests(RestartTestCase):
     @override
     def setUp(self) -> None:
         super().setUp()
-        _ = self.enterContext(fsync_skipped())
         configuration = Path(self.enterContext(tempfile.TemporaryDirectory())) / "conf"
         restart_command_configuration().copy_to(configuration)
         _ = cast(object, self.enterContext(patch.dict(os.environ, {"CONF_DIR": str(configuration)})))
@@ -1575,6 +1573,24 @@ class RestartTests(RestartTestCase):
             self.assertEqual(restart.restart(stop_all=True), 0)
         self.assertEqual(shutdown_record.read(), [str(row.id)])
         launch.assert_called_once()
+
+    def test_a_failed_launch_passes_the_start_limit_to_the_stop_record(self) -> None:
+        self.running.clear()
+        row = self.rows[0]
+        with (patch.object(restart, "live_rows", return_value=restart.CompleteLiveRows([row])),
+              patch.object(herdr, "codex_conversations", return_value=herdr.CodexConversations(
+                  {str(row.current_session): (990100,)}, ())),
+              patch.object(restart, "stop_row", return_value=False),
+              patch.object(restart, "session_launch", return_value=("codex", {}, ["resume", str(row.current_session)])),
+              patch.object(herdr, "launch_prepared_agent", side_effect=OSError("launch failed")),
+              patch.object(limit_stops, "record_spent") as spent,
+              redirect_stdout(io.StringIO())):
+            self.assertEqual(restart.restart(stop_all=True), 0)
+        (limit, value, allowed, elapsed, work), = [cast(tuple[object, ...], stop.args) for stop in spent.call_args_list]
+        self.assertEqual((limit, value, allowed, work), (limit_stops.ConfigLimit("shutdown", "start_seconds"),
+                         conf.read("shutdown").number("start_seconds"), value,
+                         f"restart of {row.name}: codex start not confirmed"))
+        self.assertGreaterEqual(cast(float, elapsed), 0)
 
     def test_restart_reports_workers_without_finished_dispatches(self) -> None:
         owner = replace(self.rows[0], name="efficiency-unit")
@@ -5363,6 +5379,24 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
         self.assertEqual(errors.getvalue(), "")
         self.assertIn("unit-0: down: unit-0: the staff worktree is unavailable", output.getvalue().splitlines())
         self.assertEqual(shutdown_record.read(), [str(self.rows[0].id)])
+
+    def test_restart_leaves_a_code_mode_unit_alone(self) -> None:
+        self.rows = (replace(self.rows[0], code_mode=staff.CodeMode()), *self.rows[1:])
+        record = staff.StaffSnapshot(self.rows)
+        self.running.clear()
+        marked = self.rows[0]
+        for only in ((), (str(marked.id),)):
+            with self.subTest(only=only):
+                self.launches.clear()
+                shutdown_record.save([str(row.id) for row in self.rows])
+                with (patch.object(staff, "initial_snapshot", return_value=record),
+                      redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors):
+                    self.assertEqual(restart.restart(only=only), 0)
+                self.assertCountEqual([name for name, _ in self.launches],
+                                      [row.name for row in self.rows[1:]] if not only else [])
+                self.assertEqual(errors.getvalue(), f"{marked.name}: restart anomaly: {restart.CODE_MODE_REASON}; "
+                                 + "removed from the restart record\n")
+                self.assertNotIn(str(marked.id), shutdown_record.read())
 
     def test_socketless_running_sessions_restart_or_print_and_unassigned_sessions_print_once(self) -> None:
         for row in self.rows:

@@ -23,6 +23,8 @@ Check progress and answer design questions from the agreed plan. Keep time for d
 Decide on nate's behalf within your production's scope.
 Within that scope, reach other showrunners and units to get work done and make decisions.
 Each showrunner sets the merge order for its repository.
+Your top priority item goes before all other work of your productions. Move other work behind it until it is on main.
+Only nate can approve a step that delays it, in a discussion with him.
 
 Log each decision in its List item. Report it to nate with its risk in one line.
 Give that line in the same turn or in your next report.
@@ -107,10 +109,11 @@ For a legacy item, use `the_list.py update --keeper <keeper> --id L<n> --next-st
 Run an `update` command from a List message as it is.
 Use `--title`, `--done-when`, `--unit`, `--latest-status`, `--next-step`, `--eta`, `--state`, `--next-check`, `--owner`, `--related-to`, `--blocked-by`, `--needs-me-sentence`, `--evidence`, or `--add-evidence`.
 A Working item needs an owner and an ETA: a date, or `Waiting for nate`.
-Only a Working item goes to Needs me, Blocked or Paused.
-For Needs me, give `--needs-me-sentence` with one sentence on what nate does.
-For Blocked, give `--blocked-by N:Delivered` for each item it waits for.
-It goes back to Working when each one is Delivered or Closed. Other condition words keep it Blocked.
+Use `--mark` or `--clear-mark` for Needs me, Blocked, Paused or New answer.
+A mark keeps the state and queue place of a New, Queued or Working item.
+For `--mark "Needs me"`, give `--needs-me-sentence` with one sentence on what nate does.
+For `--mark Blocked`, give `--blocked-by N:Delivered` for each item it waits for.
+An After follower starts when each item before it is Delivered or Closed. Other conditions keep the Blocked mark.
 Link your item to any item with `--related-to` or `--blocked-by`, also an item of another producer. You change only your own item.
 Set Scheduled with `--state Scheduled --start <zoned ISO time> --do <words>`. Add `--repeat <RRULE>` for a series.
 Say the repeat rule in plain words before saving it. Use `--scope this|following|all` to change or remove a repeat.
@@ -119,7 +122,7 @@ Write no time in `--source`.
 Name your top priority item with `the_list.py top-priority --id L<n>`.
 Nate can change the top priority item on the Studio page.
 
-Add your own item with `the_list.py add --item-type <type> --owner <showrunner staff ID> --title <text> --source <source> --done-when <result>`.
+Add your own item with `the_list.py add --item-type <type> --owner <staff ID> --title <text> --source <source> --done-when <result>`.
 The type is one of Bug, Enhancement, Investigation, Proposal, Question or Task.
 Give your item with no type its type with `the_list.py update --id L<n> --item-type <type> --source <source>`.
 `park`, `unpark`, `close`, and `reopen` use morty's folder.
@@ -134,7 +137,7 @@ Use `the_list.py tag --id L<n> --add <tag>` or `--remove <tag>` on your own item
 Ask morty only to assign an item to a different producer.
 Ask morty to record updates and decisions that you cannot write with `the_list.py`.
 morty handles New item requests. morty reads every item at each round.
-A List item with the line "Mockup first" needs one dark desktop picture of the change on the Images page, registered with `images.py register --list-item L<n>`. Build nothing for it before nate answers the picture. A Bug or Enhancement from New item has this line unless nate chose "No mockup". Make sure that the owner sends the picture before any build starts.
+A List item with the line "Mockup first" needs one dark desktop picture of the change on the Mockups page, registered with `images.py register --list-item L<n>`. Build nothing for it before nate answers the picture. A Bug or Enhancement from New item has this line unless nate chose "No mockup". Make sure that the owner sends the picture before any build starts.
 Correct an item when morty says that its text is unclear.
 Ask the showrunner or unit for facts. Verify claims against records such as commits, staff rows, and config files.
 Name the source of each fact you report.

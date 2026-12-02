@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from contextlib import nullcontext, redirect_stdout
+from contextlib import redirect_stdout
 from functools import cached_property
 from io import StringIO
 import json
@@ -19,7 +19,7 @@ import unittest
 from unittest import mock
 
 from scripts.copies import copies
-from scripts.lib import build_folders, conf
+from scripts.lib import conf
 from scripts.mac_test import claim_state, eligibility, mac_test, offload
 from scripts.mac_test.mirror_root import MacMirrorRoot
 
@@ -86,15 +86,22 @@ class MirrorScriptTests(unittest.TestCase):
             _ = offload.probe_mac_host(
                 controller, eligibility.probe_settings(self.settings), "mac",
                 tuple(repository.name for repository in self.repositories),
-                setup_mirrors=tuple(repository.legacy_mirror_name for repository in self.repositories),
             )
         arguments = cast(Sequence[str], capture.call_args.args[0])
         return arguments[-1]
 
     def test_mac_control_scripts_do_not_match_mirror_selectors(self) -> None:
+        self.assert_control_scripts_skip_selectors(self.repositories)
+
+    def test_fixed_mac_control_scripts_do_not_match_mirror_selectors(self) -> None:
+        folder = offload.HeldOffloadFolder(Path("/private/verify builds + output/hana/mac"))
+        self.addCleanup(offload.offload_fixed_folder.reset, offload.offload_fixed_folder.set(folder))
+        self.assert_control_scripts_skip_selectors(self.repositories[:1])
+
+    def assert_control_scripts_skip_selectors(self, repositories: tuple[eligibility.KnownRepository, ...]) -> None:
         config = eligibility.read_config(self.settings.source)
-        paths = [offload.remote_mirror(repository) for repository in self.repositories]
-        patterns = [command_pattern(scope) for scope in (*self.repositories, offload.ALL_MIRRORS)]
+        paths = [offload.remote_mirror(repository) for repository in repositories]
+        patterns = [command_pattern(scope) for scope in (*repositories, offload.ALL_MIRRORS)]
         identity = claim_state.ClaimIdentity("claim", "episode", "attempt")
         fence = offload.start_fence_relative(identity, "mac").with_suffix(".lock")
         machine = "d764b59a-1a37-4c78-8a1a-9c0aa3e5962b"
@@ -110,11 +117,11 @@ class MirrorScriptTests(unittest.TestCase):
               mock.patch.object(offload, "probe_mac", return_value=offload.ProbeSnapshot(config.free_floor_gib, "mac")),
               mock.patch.object(controller, "capture", side_effect=capture)):
             self.assertEqual(offload.ensure_mac_disk_floor(
-                controller, config, self.repositories[0], offload.ProbeSnapshot(0, "mac"),
+                controller, config, repositories[0], offload.ProbeSnapshot(0, "mac"),
             ), offload.MacDiskReady(config.free_floor_gib))
         floor_sweep, = captured
         scripts: dict[str, str] = {
-            "host probe setup and scan": self.host_probe_script(),
+            "host probe and scan": self.host_probe_script(),
             "floor sweep": floor_sweep,
             "activity": mac_test.mac_activity_script(),
             "fence setup": offload.prepare_start_fence_command(identity, "mac", machine_id_timeout=1),
@@ -122,12 +129,12 @@ class MirrorScriptTests(unittest.TestCase):
             "fence holder program": offload.FENCE_HOLDER_PROGRAM,
             "fence release": offload.start_fence_command(identity, "mac", settle=True, report_holders=True),
         }
-        for repository in self.repositories:
+        for repository in repositories:
             request = offload.OffloadRequest(
                 CONFIG, repository.name, "script-test", offload.NO_RESULT_FILE, (),
                 owner="verify", holder_session="fixture-session",
             )
-            mirror = offload.request_mirror(config, request, repository)
+            mirror = offload.request_remote_folder(config, request, repository)
             cleanup = offload.remote_cleanup_command(config, request, repository)
             observe = offload.leftover_check_script(repository, fence=fence, observe=True, mirror_root=self.root)
             fetch_size = offload.fetch_size_command(repository, "mac", 1, offload.FetchFolder("target/shots"))
@@ -201,20 +208,11 @@ class MirrorScriptTests(unittest.TestCase):
             with self.subTest(test_run=len(processes) > len(other_runs)):
                 self.assertEqual(self.activity(processes), expected)
 
-    def test_mac_probe_child_decodes_the_original_path(self) -> None:
-        lines = self.host_probe_script().splitlines()
-        setup = next(line for line in lines if "prepare_mac_probe_mirrors" in line)
-        program, encoded, seconds, *_ = shlex.split(setup.partition(" -c ")[2])
-        requests = [shlex.split(line)[-1] for line in lines if line.startswith("test -f ")]
-        paths = [offload.remote_mirror(repository) for repository in self.repositories]
-        self.assertNotIn(self.root.relative, encoded)
-        for path in paths:
-            self.assertNotIn(path, encoded)
+    def test_old_mac_probe_can_still_prepare_a_mirror(self) -> None:
+        repository = self.repositories[0]
         with (tempfile.TemporaryDirectory() as home,
               mock.patch.object(Path, "home", return_value=Path(home)),
-              mock.patch.object(build_folders, "mac_mirror_hold", return_value=nullcontext()),
-              mock.patch.object(copies, "probe_remote_folder") as probe,
-              mock.patch.object(sys, "argv", ["-c", encoded, seconds, *requests]),
-              redirect_stdout(StringIO())):
-            exec(program, {})
-        self.assertEqual(probe.call_args_list, [mock.call(str(Path(home) / path)) for path in paths])
+              redirect_stdout(StringIO()) as reports):
+            offload.prepare_mac_probe_mirrors(self.root.relative, 2, [f"0:{repository.name}"])
+            self.assertTrue((Path(home) / offload.remote_mirror(repository)).is_dir())
+        self.assertEqual(reports.getvalue(), "mirror_setup=0\tready\n")

@@ -141,6 +141,48 @@ class StoreTests(unittest.TestCase):
             self.assertEqual(cast(dict[str, object], json.loads(path.read_text())), record)
             self.assertFalse(store.host_file("natedev", epoch).exists())
 
+    def test_first_append_syncs_the_parent_before_writing_the_row(self) -> None:
+        path = self.root / "natedev" / "2026-10.jsonl"
+        fsync = os.fsync
+        synced: list[tuple[Path, bytes]] = []
+
+        def record_sync(fd: int) -> None:
+            inode = os.fstat(fd)
+            target = path if os.path.samestat(inode, path.stat()) else path.parent
+            self.assertTrue(os.path.samestat(inode, target.stat()))
+            synced.append((target, path.read_bytes()))
+            fsync(fd)
+
+        with mock.patch.object(os, "fsync", side_effect=record_sync):
+            store.append_line(path, {"id": "first"})
+            store.append_line(path, {"id": "second"})
+
+        first = b'{"id":"first"}\n'
+        self.assertEqual(synced, [(path.parent, b""), (path, first), (path, first + b'{"id":"second"}\n')])
+
+    def test_failed_parent_sync_leaves_an_empty_log_for_retry(self) -> None:
+        path = self.root / "natedev" / "2026-10.jsonl"
+        row = {"id": "first"}
+        fsync = os.fsync
+        parent_syncs = 0
+
+        def fail_first_parent_sync(fd: int) -> None:
+            nonlocal parent_syncs
+            if os.path.samestat(os.fstat(fd), path.parent.stat()):
+                parent_syncs += 1
+                if parent_syncs == 1:
+                    raise OSError("fixture parent sync failed")
+            fsync(fd)
+
+        with mock.patch.object(os, "fsync", side_effect=fail_first_parent_sync):
+            with self.assertRaisesRegex(OSError, "fixture parent sync failed"):
+                store.append_line(path, row)
+            self.assertEqual(path.read_bytes(), b"")
+            store.append_line(path, row)
+
+        self.assertEqual(parent_syncs, 2)
+        self.assertEqual(path.read_bytes(), b'{"id":"first"}\n')
+
     def test_append_discards_an_unfinished_tail_before_the_next_row(self) -> None:
         path = self.root / "natedev" / "2026-10.jsonl"
         path.parent.mkdir(parents=True)

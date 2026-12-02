@@ -17,7 +17,7 @@ import json
 from dataclasses import dataclass, field, fields, is_dataclass, replace
 from datetime import UTC, datetime
 from enum import Enum, auto
-from functools import cache, partial
+from functools import cache, cached_property, partial
 from importlib import import_module
 import math
 import os
@@ -37,6 +37,7 @@ import uuid
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Callable, Literal, Protocol, cast, override
 
+from scripts.alerts import switch
 from scripts.aws_target.daily_limit import COUNTED_IN_DAILY_LIMIT, DailyLimitScope, command_daily_limit
 from scripts.aws_target.gate_pin import NO_PIN, GatePin, command_pin
 from scripts.build_queue import execution_identity
@@ -68,7 +69,6 @@ from scripts.lint import memory_admit as gate
 from scripts.message.owner_role import OWNER_NOT_RECORDED
 from scripts.build_hold import override_guard
 from scripts.production import staff
-from scripts.production.gate_routes import SuiteMode
 
 from scripts.buildlog import repository, store
 from scripts.lib import test_phase
@@ -90,6 +90,7 @@ if TYPE_CHECKING:
     from scripts.build_targets.mac_linux import GuestSshIdentity
     from scripts.mac_test import eligibility, offload
     from scripts.mac_test.claim_state import ClaimScope, HeldClaim, RemoteJobClaim
+    from scripts.production.gate_routes import SuiteMode
 
 
 
@@ -459,9 +460,11 @@ class AdmissionAlertSend:
         self.launch_gate: offload.CaptureLaunchGate = launch_gate
         self.active: threading.Lock = threading.Lock()
 
-    def send(self, recipient: str, message: str) -> bool:
+    def send(self, recipient: str, message: str, once_key: str = "") -> bool:
         token = _ALERT_SEND.set(self)
         try:
+            if once_key:
+                return send_admission_alert(recipient, message, once_key=once_key)
             return send_admission_alert(recipient, message)
         finally:
             _ALERT_SEND.reset(token)
@@ -497,6 +500,17 @@ def run_admission_sender(command: list[str], *, message: str, timeout: float) ->
     return subprocess.CompletedProcess(command, result.status, result.stdout, result.stderr)
 
 
+# The Queue reading, Placement recovery and Source refusal rows on the Alerts page (scripts/alerts/registry.py).
+READING_ALERT = 55
+PLACEMENT_ALERT = 58
+SOURCE_ALERT = 59
+# The Head with no client row on the Alerts page: the owner hears once that its run's queue client stopped (List 1188).
+NO_CLIENT_ALERT = 67
+# A live placement client asks again within one waiting pass. A client silent for two estimate refresh times
+# has stopped (List 1188). The factor is a rule of this code, not a value to tune.
+NO_CLIENT_REFRESH_TIMES = 2
+
+
 def send_admission_alert(recipient: str, message: str, *, once_key: str = "") -> bool:
     """Send an alert outside the admission pass."""
     from scripts.message import send_budget, send_result
@@ -517,7 +531,10 @@ def send_admission_alert(recipient: str, message: str, *, once_key: str = "") ->
 
 def deliver_reading_alert(sender: AdmissionAlertSend, claimed: outage_alerts.AlertClaim,
                           hold: UnreadableReadingHold, elapsed: float) -> None:
-    """Send the claimed alert outside the admission pass."""
+    """Send the claimed alert outside the admission pass. A switched-off alert counts as delivered."""
+    if not switch.allowed(READING_ALERT):
+        outage_alerts.delivered(claimed)
+        return
     message = (f"Build admission: {hold.path} is unreadable.\nReason: {hold.reason}\n"
                f"This reading has held build starts for {elapsed:g} seconds.\n"
                "Restore the reading on natedev. Admission holds starts until the reading works.")
@@ -535,7 +552,9 @@ def deliver_reading_alert(sender: AdmissionAlertSend, claimed: outage_alerts.Ale
 
 def deliver_source_refusal(alert: SourceAlert, *, send: Callable[[str, str], bool],
                            now: Callable[[], float] = time.time) -> bool:
-    """Claim and send the source alert."""
+    """Claim and send the source alert. A switched-off alert counts as delivered."""
+    if not switch.allowed(SOURCE_ALERT):
+        return True
     try:
         claimed = outage_alerts.claim(alert.key)
         if isinstance(claimed, outage_alerts.AlertClaim):
@@ -1847,6 +1866,16 @@ class _MacHostExcluded:
 type _MacStepPolicy = eligibility.KnownRepository | target_config.ExcludedTarget | placement.HostEvidenceUnavailable
 
 
+def _read_mac_mirror_root_eligibility() -> placement.AllowedHost | placement.TemporaryExclusion:
+    from scripts.mac_test import offload
+
+    try:
+        _ = offload.mac_mirror_root()
+    except conf.Unusable as error:
+        return placement.TemporaryExclusion(str(error))
+    return placement.AllowedHost()
+
+
 @dataclass(frozen=True)
 class _MacHostReading:
     observed_at: float
@@ -1855,6 +1884,10 @@ class _MacHostReading:
     claims: tuple[HeldClaim, ...]
     probed_claims: dict[Path, HeldClaim]
     probe: offload.MacHostProbeSnapshot | _MacHostExcluded
+
+    @cached_property
+    def mirror_root_eligibility(self) -> placement.AllowedHost | placement.TemporaryExclusion:
+        return _read_mac_mirror_root_eligibility()
 
 
 @dataclass(frozen=True)
@@ -2183,6 +2216,7 @@ class HostEvidenceWorker:
         with self.lock:
             if self.subscriptions.get(key) is not subscription:
                 return True
+            repeated = not guest and not dispatches_read and repeated_refusal(self.observations.get(key), evidence)
             if not guest:
                 self._publish_evidence(evidence, observed_monotonic)
             for attempt, probe, observed in dispatches_read:
@@ -2194,6 +2228,9 @@ class HostEvidenceWorker:
                 self.due[key] = time.monotonic() + self.interval
             if self.stopped.is_set():
                 return False
+            if repeated:
+                # The answer did not change, so the next due pass reads it without an early pass.
+                return True
             try:
                 os.eventfd_write(self.wake, 1)
             except OSError:
@@ -2206,6 +2243,16 @@ class HostEvidenceWorker:
         self.requested.set()
         if self.probe_controller is not None:
             self.probe_controller.close_captures()
+
+
+def repeated_refusal(previous: placement.HostEvidence | None, evidence: placement.HostEvidence) -> bool:
+    """Return whether a reading repeats the refusal before it, with only a new observation time.
+
+    A repeated refusal needs no early pass. A changed answer or an allowed host still wakes the loop at once.
+    """
+    return (isinstance(previous, placement.FreshHostEvidence) and isinstance(evidence, placement.FreshHostEvidence)
+            and not isinstance(evidence.eligibility, placement.AllowedHost)
+            and replace(previous, observed_at=evidence.observed_at) == evidence)
 
 
 def same_remote_resource(first: placement.PlacementDestination, second: placement.PlacementDestination) -> bool:
@@ -2325,6 +2372,24 @@ NO_WAIT_REPLY = NoWaitReply()
 @dataclass(frozen=True)
 class SourcesUnchanged:
     pass
+
+
+@dataclass(frozen=True)
+class PendingReload:
+    """A producer or a showrunner asked for a reload; it starts after the Ok reaches the caller (List 1066)."""
+
+    connection: Connection | NoConnection
+    actor: str
+    words: str
+
+
+@dataclass(frozen=True)
+class NoPendingReload:
+    pass
+
+
+RELOAD_ROLES = frozenset({"producer", "showrunner"})
+RELOAD_REFUSAL = "only a producer or a showrunner can reload the build queue. Send the reason to your showrunner"
 
 
 @dataclass(frozen=True)
@@ -2466,6 +2531,7 @@ SCALER_SETTLEMENT_REQUESTED = placement.AttemptDeclined("scaler settlement reque
 # A cancelled AWS claim stays current until the provider settlement closes it.
 AWS_CANCEL_PENDING = "provider settlement remains pending"
 GUEST_SETTLEMENT_REQUESTED = placement.AttemptDeclined("Mac Linux settlement requested")
+GUEST_SETTLED_WITHOUT_START = placement.PrelaunchRefused(GUEST_SETTLEMENT_REQUESTED.reason)
 # AWS is not eligible while every cloud gate slot is in use; the wait row shows this reason.
 CLOUD_SLOTS_FULL = placement.TemporaryExclusion("cloud slots full")
 
@@ -2486,6 +2552,13 @@ def _placement_history_applies(saved: records.SavedPlacementAssignment, request:
 
 def _guest_start_observed(saved: records.SavedPlacementAssignment) -> bool:
     return saved.guest_execution_observed or isinstance(saved.confirmed_guest_start, records.ConfirmedGuestStart)
+
+
+def _ssh_attempt_proved_no_start(saved: records.SavedPlacementAssignment) -> bool:
+    report = saved.terminal_report
+    return (saved.assignment.destination.provider == "ssh" and not _guest_start_observed(saved)
+            and isinstance(report, placement.TerminalAttemptReport)
+            and isinstance(report.outcome, BeforeLaunchRefusal))
 
 
 def _guest_retry_released(saved: records.SavedPlacementAssignment) -> bool:
@@ -2719,7 +2792,11 @@ class RegisteredServiceWrites:
 
 
 class StateIntents:
-    """Persist finalization before history; remove the entry only after history."""
+    """Persist finalization before history; remove the entry only after history.
+
+    clear changes memory only. The caller's next save writes the removal; a stop before it
+    finishes the entry again from its saved intent.
+    """
     def __init__(self, reservations: dict[str, ReservationRecord],
                  advance_generation: Callable[[], None], episode: str,
                  persist: Callable[[], None], fault: Callable[[str], None],
@@ -2777,7 +2854,6 @@ class StateIntents:
         del self.reservations[self.episode]
         if self.retire_verify_grant is not None:
             self.retire_verify_grant(record.reservation_id)
-        self.persist()
 
 
 @dataclass(frozen=True)
@@ -2789,7 +2865,11 @@ class ServiceEstimatedAdmission(wire.AdmitRequest):
 
 def wait_line_name(waiting: WaitingAdmission) -> str:
     """Name a queued build from its recorded owner and step."""
-    row = waiting.row
+    return row_line_name(waiting.row)
+
+
+def row_line_name(row: records.Waiter) -> str:
+    """Name a queued build from its waiter row."""
     what = codec.row_what(row.get("what", ""), row.get("step", ""))
     return codec.wait_line_name(row.get("unit", ""), row.get("session_name", ""), row.get("folder", ""), what)
 
@@ -2883,6 +2963,9 @@ class AdmissionServer:
         self.placement_replacements: ReplayLedger = ReplayLedger({})
         self.placement_requests: dict[str, wire.PlacementRequest] = {}
         self.placement_request_digests: dict[str, bytes] = {}
+        # When each waiting placement's client last asked in this load; _stopped_clients covers the loaded requests.
+        self.placement_heard_at: dict[str, float] = {}
+        self.heard_from_start: float = self.clock.now()
         self.input_event_count: int = 0
         self.pending_coordinators: dict[placement.SubmittingOwner, PendingCoordinatorEvidence] = {}
         self.assignments: dict[str, records.SavedPlacementAssignment] = {}
@@ -2938,6 +3021,9 @@ class AdmissionServer:
         self.reading_alert_send: AdmissionAlertSend = AdmissionAlertSend(self.capture_launch_gate)
         self.settlement_alert_send: AdmissionAlertSend = AdmissionAlertSend(self.capture_launch_gate)
         self.source_alert_send: AdmissionAlertSend = AdmissionAlertSend(self.capture_launch_gate)
+        self.no_client_alert_send: AdmissionAlertSend = AdmissionAlertSend(self.capture_launch_gate)
+        # The notices sent for runs whose clients are still stopped; send.py keeps each key across restarts.
+        self.no_client_notices: set[str] = set()
         self.reading_alert_needs_clear: bool = True
         self.outage_alert_needs_clear: bool = True
         self.listener_started_at: float = float("inf")
@@ -2986,6 +3072,9 @@ class AdmissionServer:
         self.inherited_listener: bool = False
         # A source change under systemd runs the new code in this process and keeps the socket.
         self.replace_in_place: bool = False
+        self.pending_reload: PendingReload | NoPendingReload = NoPendingReload()
+        # The journal line names the cause of each reload in place.
+        self.reload_cause: str = ""
         self.stopped: bool = False
         self.closed: bool = False
         self.next_pass: float = float("inf")
@@ -3138,6 +3227,8 @@ class AdmissionServer:
             steps.append(f"{key!r} (ledger-wide cleanup, queue unit: run {shlex.join(command)})")
         message = "memory admission: placement settlement requires manual recovery. " + ", ".join(steps)
         print(message, file=sys.stderr, flush=True)
+        if not switch.allowed(PLACEMENT_ALERT):
+            return
         try:
             thread = threading.Thread(target=self.settlement_alert_send.send, args=("builds", message),
                                       name="admission-settlement-alert", daemon=True)
@@ -3688,8 +3779,7 @@ class AdmissionServer:
             row, request = waiting.row, waiting.request
             owner = records.waiter_owner(row)
             if (owner not in inputs.waiter_orders or not isinstance(request, wire.AdmitRequest)
-                    or not isinstance(request.place, wire.LocalPlace) or "verify" not in row
-                    or request.profile.step == "doc"):
+                    or not isinstance(request.place, wire.LocalPlace) or "verify" not in row):
                 continue
             if limits.exempt_unit and (row.get("unit") == limits.exempt_unit or owner in inputs.run_limit_exempt_owners):
                 continue
@@ -3735,6 +3825,30 @@ class AdmissionServer:
             waiting.continuation_claim = claim
             claimed.add(owner)
 
+    def _gpu_claim_holders(self) -> dict[tuple[int, str], str]:
+        """Map each process on this host that holds a current, consumed Hana GPU claim to the claim's target."""
+        holders: dict[tuple[int, str], str] = {}
+        for saved in self.assignments.values():
+            holder = saved.holder
+            if (saved.assignment.destination.provider == "ssh" and isinstance(saved.state, placement.CurrentAssignment)
+                    and isinstance(saved.permission, placement.PermissionConsumed)
+                    and isinstance(holder, placement.ClaimHolderIdentity) and holder.host == self.host
+                    and isinstance(self._ssh_transport(saved), HanaGpuNextestTransport)):
+                holders[(holder.pid, holder.start_time)] = saved.assignment.destination.target
+        return holders
+
+    def _mark_gpu_claims(self) -> None:
+        """Mark each step whose own process holds a live Hana GPU claim; the mark ends with the claim (List 1142)."""
+        holders = self._gpu_claim_holders() if self.waiters else {}
+        for waiting in self.waiters.values():
+            request = waiting.request
+            target = (holders.get((request.owner.pid, request.owner.start_time))
+                      if isinstance(request, wire.AdmitRequest) else None)
+            if target is not None:
+                waiting.row["gpu_claim"] = target
+            else:
+                _ = waiting.row.pop("gpu_claim", None)
+
     def _held_owners(self) -> set[str]:
         return {records.waiter_owner(self.waiters[episode].row) for episode in self.local_holds if episode in self.waiters}
 
@@ -3756,16 +3870,20 @@ class AdmissionServer:
             new = wire.RunPlace(run, row["since"], request.owner, request.identity.unit,
                                 session_id=request.identity.session_id, folder=request.identity.folder)
             job = records.run_job_name(request.identity.job, request.identity.verify)
-            self.run_places[key] = self._take_place(new, row, profile_repository_name(request.profile), job, machines)
+            self.run_places[key] = self._take_place(new, row, profile_repository_name(request.profile), job, machines,
+                                                    request.identity.replaces)
 
     def _take_place(self, new: wire.RunPlace, row: records.Waiter, repository: str, job: str,
-                    machines: tuple[str, ...]) -> wire.RunPlace:
-        """Rules 13 and 20: a new run takes the oldest place of the waiting run and the held place of its key."""
+                    machines: tuple[str, ...], replaces: tuple[wire.RunIdentity, ...]) -> wire.RunPlace:
+        """Rules 13 and 20: a new run takes the oldest place of the runs it replaces and the held place of its key.
+
+        A new run with no --replace waits beside the other runs of its unit (List 590).
+        """
         config = self.last_usable_configuration
         exempt = config.policy.repository_runs.exempt_unit if isinstance(config, records.MemoryConfig) else ""
         if not new.unit or not repository or not job or new.unit == exempt:
             return new
-        waiting = self._waiting_runs(new.unit, repository, job)
+        waiting = [(place, line) for place, line in self._unit_waiting_runs(new.unit, repository) if place.run in replaces]
         key = (new.unit, repository, records.place_kind(job))
         held = [kept for kept in self.held_places
                 if (kept.unit, kept.repository, records.place_kind(kept.job)) == key]
@@ -3809,14 +3927,67 @@ class AdmissionServer:
     def _waiting_runs(self, unit: str, repository: str,
                       job: str) -> list[tuple[wire.RunPlace, status_wire.UnitPlace]]:
         """Each live run of the key that has no grant and no newer run in its place."""
+        return [(place, line) for place, line in self._unit_waiting_runs(unit, repository)
+                if records.place_kind(line.job) == records.place_kind(job)]
+
+    def _unit_waiting_runs(self, unit: str, repository: str) -> list[tuple[wire.RunPlace, status_wire.UnitPlace]]:
+        """Each live run of the unit and repository, of any job, that has no grant and no newer run in its place."""
         assigned = {request.run for request in self.placement_requests.values()
                     if request.episode in self.current_assignments}
         return [(place, line) for place in self.run_places.values()
                 if place.unit == unit and isinstance(line := place.unit_place, status_wire.UnitPlace)
-                and line.repository == repository and records.place_kind(line.job) == records.place_kind(job)
-                and line.reservations == 0
+                and line.repository == repository and line.reservations == 0
                 and isinstance(line.replaced_by, status_wire.NotReplaced) and place.run not in assigned
                 and self._live(wire.Owner(place.run.pid, place.run.start_time))]
+
+    def _replace_option_refusal(self, run: wire.RunIdentity | wire.NoRun, identity: wire.Identity,
+                      repository: str) -> wire.Refused | None:
+        """--replace names only waiting runs of the caller's unit and repository; else the new run never enters (List 590)."""
+        if not identity.replaces:
+            return None
+        if not isinstance(run, wire.RunIdentity):
+            return wire.Refused("--replace needs a build run; this step names none, so it did not enter the line")
+        if records.run_owner(run.pid, run.start_time) in self.run_places:
+            return None
+        replaceable: set[wire.RunIdentity] = ({place.run for place, _ in self._unit_waiting_runs(identity.unit, repository)}
+                                           if identity.unit else set())
+        missing = [named for named in identity.replaces if named not in replaceable]
+        if not missing:
+            return None
+        names = ", ".join(f"{named.pid}:{named.start_time}" for named in missing)
+        unit = identity.unit or "(none)"
+        return wire.Refused(f"--replace {names} names no waiting run of unit {unit} in {repository}; this run did not enter the line")
+
+    def _replaced_refusal(self, run: wire.RunIdentity) -> wire.Refused:
+        """A withdrawn run names itself as the run that took its place (List 590)."""
+        place = self.run_places.get(records.run_owner(run.pid, run.start_time))
+        withdrawn = (place is not None and isinstance(line := place.unit_place, status_wire.UnitPlace)
+                     and line.replaced_by == run)
+        return wire.Refused(status_wire.WITHDRAWN_REASON if withdrawn else status_wire.REPLACED_REASON)
+
+    def _withdraw_run(self, request: wire.RunWithdrawRequest) -> list[wire.Reply]:
+        """End one waiting run of the caller's unit; a run with a grant or of another unit stays (List 590)."""
+        key = "run-withdraw:" + request.request_id
+        previous = self.ledger.get(key)
+        if previous is not None:
+            return [previous.reply]
+        run = request.run
+        name = f"{run.pid}:{run.start_time}"
+        place = self.run_places.get(records.run_owner(run.pid, run.start_time))
+        if place is None or not request.unit or place.unit != request.unit:
+            return self._mutation_reply(key, wire.Refused(
+                f"run {name} is not a run of unit {request.unit or '(none)'} in the line"))
+        line = place.unit_place
+        if not isinstance(line, status_wire.UnitPlace) or all(
+                waiting.run != run for waiting, _ in self._unit_waiting_runs(place.unit, line.repository)):
+            return self._mutation_reply(key, wire.Refused(
+                f"run {name} has a grant or has ended; withdraw takes only a waiting run"))
+        self.run_places[records.run_owner(run.pid, run.start_time)] = replace(place, unit_place=replace(line, replaced_by=run))
+        self._end_replaced_run(run)
+        print(f"memory admission: unit {request.unit} withdrew waiting run {name}", file=sys.stderr, flush=True)
+        self.pass_stale = True
+        self._schedule_pass()
+        return self._mutation_reply(key, wire.Ok())
 
     def _replaced(self, run: wire.RunIdentity | wire.NoRun) -> bool:
         if not isinstance(run, wire.RunIdentity):
@@ -3828,7 +3999,7 @@ class AdmissionServer:
     def _end_replaced_run(self, run: wire.RunIdentity) -> None:
         """Answer each open request of a replaced run, and take its steps out of the line."""
         self._schedule_pass()
-        refused = wire.Refused(status_wire.REPLACED_REASON)
+        refused = self._replaced_refusal(run)
         episodes = {episode for episode, request in self.placement_requests.items() if request.run == run}
         for episode, waiting in tuple(self.waiters.items()):
             if isinstance(waiting.request, wire.AdmitRequest) and waiting.request.run == run:
@@ -3839,6 +4010,7 @@ class AdmissionServer:
                 key = self._placement_replacement_key(episode, submitted.owner)
                 self.placement_replacements[key] = ReplayEntry(refused, self.clock.now())
                 _ = self.placement_request_digests.pop(episode, None)
+                _ = self.placement_heard_at.pop(episode, None)
                 self._end_placement_rank(submitted)
             waiting = self.waiters.get(episode)
             if waiting is not None:
@@ -3937,7 +4109,8 @@ class AdmissionServer:
                 or not (line.failed_step or (line.reservations == 1 and line.first_status != 0))):
             return
         replaces = line.replaces + 1
-        waiting = self._waiting_runs(ended.unit, line.repository, line.job)
+        # Only the oldest waiting run of the key takes the failed place; the others keep their own (List 590).
+        waiting = sorted(self._waiting_runs(ended.unit, line.repository, line.job), key=lambda item: item[0].since)[:1]
         for place, older in waiting:
             self.run_places[records.run_owner(place.run.pid, place.run.start_time)] = replace(
                 place, since=min(place.since, ended.since),
@@ -4246,7 +4419,8 @@ class AdmissionServer:
             and gate.queue_unit(row.get("unit", ""), session, labels) == limits.exempt_unit)
         inputs = gate.build_queue_inputs(local_rows, memories, readings, now, self.priority, unowned)
         inputs = replace(inputs, pending_remote_starts=pending_remote_starts & local_owners, local_waits=local_waits,
-                         local_machine=self.host, run_limit_exempt_owners=exempt)
+                         local_machine=self.host, run_limit_exempt_owners=exempt,
+                         stopped_clients=frozenset(self._stopped_clients(now, config.policy)) & local_owners)
         represented = {(step.run.pid, step.run.start_time) for step in inputs.running
                        if isinstance(step.run, LiveBuildRun)}
         between = tuple(step for step in evidence.between
@@ -4461,6 +4635,46 @@ class AdmissionServer:
         except (OSError, ValueError, RuntimeError) as error:
             print(f"memory admission: cannot start reading alert: {error}", file=sys.stderr)
 
+    def _stopped_clients(self, now: float, policy: records.AdmissionPolicy) -> dict[str, tuple[records.Waiter, float]]:
+        """Name each waiting placement whose client stopped asking, with the time it last asked (List 1188)."""
+        refresh = policy.timing.estimate_refresh_seconds
+        limit = NO_CLIENT_REFRESH_TIMES * refresh
+        # A placement not heard since this load counts from its estimate, a time its client surely asked, so a
+        # reload does not restart the silent time. Each client still gets one refresh time to ask after the load.
+        loaded = self.heard_from_start - (NO_CLIENT_REFRESH_TIMES - 1) * refresh
+        stopped: dict[str, tuple[records.Waiter, float]] = {}
+        for episode, waiting in self.waiters.items():
+            if episode not in self.placement_requests:
+                continue
+            heard_at = self.placement_heard_at.get(episode, max(waiting.row.get("estimated_at", loaded), loaded))
+            if now - heard_at >= limit:
+                stopped[records.waiter_owner(waiting.row)] = (waiting.row, heard_at)
+        return stopped
+
+    def _check_no_client(self, inputs: records.QueueInputs, policy: records.AdmissionPolicy) -> None:
+        """Tell the owner session once when a waiting run's queue client stops (List 1188)."""
+        stopped = {f"queue-no-client:{owner}:{heard_at:.0f}": (row, heard_at)
+                   for owner, (row, heard_at) in self._stopped_clients(inputs.now, policy).items()
+                   if owner in inputs.stopped_clients}
+        self.no_client_notices &= stopped.keys()
+        for key, (row, heard_at) in stopped.items():
+            if key in self.no_client_notices:
+                continue
+            self.no_client_notices.add(key)
+            session = row.get("session_id", "")
+            if not session or not switch.allowed(NO_CLIENT_ALERT):
+                continue
+            since = datetime.fromtimestamp(heard_at, user_zone()).strftime("%H:%M %Z")
+            message = (f"Build queue: your run {row_line_name(row)} has not asked the queue since {since}.\n"
+                       "Its queue client stopped, so the run cannot start. The run keeps its place, "
+                       "and the runs behind it start.\nCheck the run. If it hangs, end it.")
+            try:
+                thread = threading.Thread(target=self.no_client_alert_send.send, args=(f"session:{session}", message),
+                                          kwargs={"once_key": key}, name="admission-no-client-alert", daemon=True)
+                thread.start()
+            except RuntimeError as error:
+                print(f"memory admission: cannot send the no-client notice: {error}", file=sys.stderr)
+
     def _pass_allowed_at(self) -> float:
         """Passes start at least min_pass_gap_seconds apart, so a burst of requests shares one pass."""
         config = self.last_usable_configuration
@@ -4554,6 +4768,7 @@ class AdmissionServer:
         self._prepare_placements(evidence_keys, remote_start_hold_seconds)
         self.local_holds = local_holds = self._local_hold_reasons()
         held_owners = self._held_owners()
+        self._mark_gpu_claims()
         captured = self._inputs(config, self.configuration.progress_profile_rank, self.configuration.peak_history_share_percent,
                                 self.configuration.progress_profile_sweep_seconds)
         inputs = replace(captured.local, verify_run_owners=self._verify_run_owners())
@@ -4573,6 +4788,7 @@ class AdmissionServer:
         for reservation in result.policy.returned_claims:
             del self.slots[reservation]
         self._check_reading_alert(inputs, result, config)
+        self._check_no_client(inputs, policy)
         self.last_inputs, self.last_result, self.last_policy = inputs, result, policy
         cloud_waiters, cloud_groups = self._cloud_waiters()
         cloud_started = self._cloud_pass(inputs, self.configuration, cloud_waiters, cloud_groups)
@@ -5302,7 +5518,7 @@ class AdmissionServer:
         if profile.step == "build":
             shape = build_shape(list(request.argv)).key
         elif profile.step in {"gate", "merge-gate"}:
-            shape = gate.merge_gate_shape(request.argv)
+            shape = gate.gate_shape(request.argv)
         else:
             shape = ""
         cloud = isinstance(request.place, wire.CloudPlace)
@@ -5323,6 +5539,15 @@ class AdmissionServer:
             record = replace(record, slot_staff=step_staff(record.queue_waiter, self.host))
         return self._freeze_test_phase_need(record, config, share_percent)
 
+    def _step_ssh_attempts_proved_no_start(self, admission: ReservationRecord) -> bool:
+        owner = placement.SubmittingOwner(self.host, admission.owner.pid, admission.owner.start_time)
+        attempts = tuple(saved for saved in self.assignments.values()
+            if saved.assignment.episode == admission.episode and saved.assignment.owner == owner
+            and saved.assignment.since == admission.queue_waiter["since"]
+            and saved.assignment.destination.provider != "local"
+            and isinstance(saved.permission, placement.PermissionConsumed))
+        return bool(attempts) and all(_ssh_attempt_proved_no_start(saved) for saved in attempts)
+
     def _save_gate_rank(self, admission: ReservationRecord, move_id: str) -> None:
         run = admission.run
         row = admission.queue_waiter
@@ -5334,10 +5559,16 @@ class AdmissionServer:
         if rank is None or rank.first_owner != admission.owner or (rank.move_id and rank.repository):
             return
         line = rank.unit_place
-        inherited = isinstance(line, status_wire.UnitPlace) and line.took_place != "" and line.reservations == 0
-        if rank.since == row["since"] or inherited:
-            self.run_places[key] = replace(rank, move_id=rank.move_id or move_id,
-                                          repository=rank.repository or row.get("repository_name", admission.repo))
+        if rank.since != row["since"]:
+            if not isinstance(line, status_wire.UnitPlace) or line.took_place == "":
+                return
+            if line.reservations != 0:
+                if (line.reservations != 1 or not isinstance(line.first_status, status_wire.NoFirstStatus)
+                        or line.first_step != _local_step(admission).key
+                        or not self._step_ssh_attempts_proved_no_start(admission)):
+                    return
+        self.run_places[key] = replace(rank, move_id=rank.move_id or move_id,
+                                      repository=rank.repository or row.get("repository_name", admission.repo))
 
     def _gate_gap_start(self, admission: ReservationRecord, now: float) -> str | None:
         """Describe a local grant during an older gate's existing memory gap."""
@@ -5453,46 +5684,52 @@ class AdmissionServer:
             self._finish_verify_grant(record.reservation_id, started=True)
         record = replace(record, ending=ending)
         self.reservations[episode] = record
-        self.persist()
-        row = reservation_row(record)
-        if isinstance(ending, (OwnerExited, NotEnding, LocalGrantReturned)):
-            lifetime = self._lifetime(record)
-            if isinstance(lifetime, gate.PopulatedStepScope):
-                self._finish_verify_grant(record.reservation_id, started=True)
-                self.persist()
-                self._watch_scope(lifetime, episode)
-                return
-            self._clear_wait_rank(record.owner, record.queue_waiter["since"], episode)
-        elif isinstance(ending, CallerRelease) and episode not in self.placement_requests:
-            self._clear_wait_rank(record.owner, record.queue_waiter["since"], episode)
-        ended_at = (step_estimator.epoch(record.finalization["ended_at"])
-                    if isinstance(record.finalization, dict) else self.clock.now())
-        if isinstance(self.system_reader, OperatingSystemReader):
-            self.system_reader.release_trace(record, ending, ended_at)
-        if record.episode.startswith("uid:"):
-            self._sample_runner(record, 0, ended_at)
-        self.progress_history.finish(record.reservation_id, ended_at, ended_at - step_estimator.HISTORY_DAYS * 86400)
-        if record.sidecar:
-            self.progress_captures.remove(Path(record.sidecar))
-        path = Path(record.path)
-        outcome, status, end_kind = finalization_outcome(ending)
-        if isinstance(ending, TokenWaiting):
-            row_waiter = record.queue_waiter.copy()
-            row_waiter["token_left_at"] = ending.left_at
-            key = _place_key(record.owner, row_waiter["since"])
-            place = self.places.get(key)
-            if place is not None:
-                if place.episode == record.episode and place.move_id:
-                    row_waiter["move_id"] = place.move_id
-                if isinstance(place.lost_launch_at, float):
-                    self.lost_move_ids.discard(place.move_id)
-            self.places[key] = waiter_place(row_waiter, record.episode, run=record.run)
-        _ = gate.finalize_reservation(path, row, outcome, datetime.fromtimestamp(ended_at, UTC), status,
-            intents=StateIntents(self.reservations, self._advance_build_history, episode, self.persist, self.fault,
-                                self.places, RegisteredServiceWrites(self.writes),
-                                retire_verify_grant=lambda reservation: self._finish_verify_grant(reservation, started=False),
-                                forget_lost_move=self.lost_move_ids.discard),
-            end_kind=end_kind)
+        # The finalization intent save also writes this ending. A stop before that save leaves no ending:
+        # a live caller repeats its release, and a gone caller's step ends as owner_gone.
+        try:
+            row = reservation_row(record)
+            if isinstance(ending, (OwnerExited, NotEnding, LocalGrantReturned)):
+                lifetime = self._lifetime(record)
+                if isinstance(lifetime, gate.PopulatedStepScope):
+                    self._finish_verify_grant(record.reservation_id, started=True)
+                    self.persist()
+                    self._watch_scope(lifetime, episode)
+                    return
+                self._clear_wait_rank(record.owner, record.queue_waiter["since"], episode)
+            elif isinstance(ending, CallerRelease) and episode not in self.placement_requests:
+                self._clear_wait_rank(record.owner, record.queue_waiter["since"], episode)
+            ended_at = (step_estimator.epoch(record.finalization["ended_at"])
+                        if isinstance(record.finalization, dict) else self.clock.now())
+            if isinstance(self.system_reader, OperatingSystemReader):
+                self.system_reader.release_trace(record, ending, ended_at)
+            if record.episode.startswith("uid:"):
+                self._sample_runner(record, 0, ended_at)
+            self.progress_history.finish(record.reservation_id, ended_at, ended_at - step_estimator.HISTORY_DAYS * 86400)
+            if record.sidecar:
+                self.progress_captures.remove(Path(record.sidecar))
+            path = Path(record.path)
+            outcome, status, end_kind = finalization_outcome(ending)
+            if isinstance(ending, TokenWaiting):
+                row_waiter = record.queue_waiter.copy()
+                row_waiter["token_left_at"] = ending.left_at
+                key = _place_key(record.owner, row_waiter["since"])
+                place = self.places.get(key)
+                if place is not None:
+                    if place.episode == record.episode and place.move_id:
+                        row_waiter["move_id"] = place.move_id
+                    if isinstance(place.lost_launch_at, float):
+                        self.lost_move_ids.discard(place.move_id)
+                self.places[key] = waiter_place(row_waiter, record.episode, run=record.run)
+            _ = gate.finalize_reservation(path, row, outcome, datetime.fromtimestamp(ended_at, UTC), status,
+                intents=StateIntents(self.reservations, self._advance_build_history, episode, self.persist, self.fault,
+                                    self.places, RegisteredServiceWrites(self.writes),
+                                    retire_verify_grant=lambda reservation: self._finish_verify_grant(reservation, started=False),
+                                    forget_lost_move=self.lost_move_ids.discard),
+                end_kind=end_kind)
+        except Exception:
+            # A release that fails before its intent save keeps its ending, so a restart finishes the step.
+            self.persist()
+            raise
         if ((started or not isinstance(ending, LocalGrantReturned)) and record.step != "doc"
                 and isinstance(record.place, wire.LocalPlace) and isinstance(record.run, wire.RunIdentity)
                 and self._run_alive(record.run)
@@ -5627,6 +5864,10 @@ class AdmissionServer:
     def _waiting_pass_interval(self) -> float:
         configuration = self.last_usable_configuration
         return configuration.waiting_pass_seconds if isinstance(configuration, records.MemoryConfig) else 0.0
+
+    def _decline_wait_seconds(self) -> float:
+        configuration = self.last_usable_configuration
+        return configuration.remote_decline_wait_seconds if isinstance(configuration, records.MemoryConfig) else 0.0
 
     def _request_host_evidence(self, request: wire.PlacementRequest,
                                destination: placement.PlacementDestination, keys: PlacementEvidenceKeys | None = None
@@ -5858,7 +6099,7 @@ class AdmissionServer:
     def _mac_step_policies(self, target: target_config.LocalTarget | target_config.SshTarget,
                            configuration: conf.ConfigRead, cycle: _MacHostProbeCycle,
                            ) -> dict[placement.HostEvidenceKey, _MacStepPolicy]:
-        """Select the mirrors required by the steps in this cycle."""
+        """Read the policy for each step in this cycle."""
         from scripts.build_targets import build_targets
         from scripts.mac_test import eligibility
 
@@ -5882,8 +6123,6 @@ class AdmissionServer:
         name = target.name
         settings = eligibility.probe_settings(configuration)
         policies = self._mac_step_policies(target, configuration, cycle)
-        setup_mirrors = sorted({policy.legacy_mirror_name for policy in policies.values()
-                                if isinstance(policy, eligibility.KnownRepository)})
         paths = claim_state.state_paths(name)
         with claim_state.locked(paths.lock, wait=False):
             probed_claims = {claim.path: claim for claim in claim_state.read_claims(paths)}
@@ -5893,7 +6132,7 @@ class AdmissionServer:
                           and isinstance(mirror := claim_state.saved_mac_repository(claim.record),
                                          claim_state.MacMirrorIdentity)})
         probe_started = time.monotonic_ns()
-        probe = self._probe_mac_host(name, settings, mirrors, setup_mirrors)
+        probe = self._probe_mac_host(name, settings, mirrors)
         with claim_state.locked(paths.lock, wait=False):
             claims, _ = claim_state.sweep_mac_replacements(paths, claim_state.read_claims(paths))
         if isinstance(probe, offload.MacHostProbeSnapshot):
@@ -5908,7 +6147,6 @@ class AdmissionServer:
         return _MacHostReading(cycle.observed_at, settings, policies, claims, probed_claims, probe)
 
     def _probe_mac_host(self, name: str, settings: eligibility.SshProbeSettings, mirrors: list[str],
-                        setup_mirrors: list[eligibility.LegacyMirrorName],
                         ) -> offload.MacHostProbeSnapshot | _MacHostExcluded:
         """Run one shared command when the host permits a probe."""
         from scripts.mac_test import eligibility, offload
@@ -5925,7 +6163,7 @@ class AdmissionServer:
             if not recover and isinstance(eligibility.read_backoff(time.time(), name), eligibility.ActiveBackoff):
                 return _MacHostExcluded("backoff")
             controller = offload.ProcessController(launch_gate=self.capture_launch_gate)
-            probe = offload.probe_mac_host(controller, settings, name, mirrors, setup_mirrors=setup_mirrors)
+            probe = offload.probe_mac_host(controller, settings, name, mirrors)
             if isinstance(eligibility.read_backoff(time.time(), name), eligibility.ActiveBackoff):
                 return _MacHostExcluded("backoff")
             if isinstance(probe, offload.UnavailableProbe):
@@ -5975,8 +6213,6 @@ class AdmissionServer:
             return target_config.ExcludedTarget(target, capacity)
         if isinstance(reading.probe, _MacHostExcluded):
             return target_config.ExcludedTarget(target, reading.probe.reason)
-        if reading.probe.setup.get(repository.legacy_mirror_name) is not offload.MacMirrorSetup.READY:
-            return target_config.ExcludedTarget(target, "copy")
         answer = build_targets.mac_disk_recovery_eligibility(
             target, reading.settings, repository, reading.probe.disk,
             partial(self._request_mac_disk_recovery, floor=offload.mac_disk_floor(reading.settings)))
@@ -6005,6 +6241,7 @@ class AdmissionServer:
         from scripts.mac_test import claim_state, mac_test, offload
         from scripts.mac_test.eligibility import recorded_step_kind
         from scripts.build_hold import build_hold
+        from scripts.production.gate_routes import SuiteMode
 
         destination = key.destination
         if destination.provider == "local":
@@ -6036,7 +6273,7 @@ class AdmissionServer:
                 eligibility = placement.FixedExclusion(str(error))
             observed_at = self.clock.now()
             if isinstance(eligibility, placement.AllowedHost):
-                mode = SuiteMode.TARGETED if SuiteMode.step(key.step) == SuiteMode.TARGETED.value else SuiteMode.GATE
+                mode = SuiteMode.TARGETED if key.step == SuiteMode.TARGETED.value else SuiteMode.GATE
                 reading = self._scaler_reading(destination.target, mode, command_daily_limit(key.command), command_pin(key.command))
                 eligibility, observed_at = reading.eligibility, reading.started_at
             return placement.FreshHostEvidence(key, observed_at, key.configuration_generation, eligibility)
@@ -6110,6 +6347,9 @@ class AdmissionServer:
                 disk_recovery = answer
             eligibility = (placement.TemporaryExclusion(answer.reason)
                 if isinstance(answer, target_config.ExcludedTarget) else placement.AllowedHost())
+            if destination.provider == "mac" and isinstance(eligibility, placement.AllowedHost):
+                eligibility = (shared.mirror_root_eligibility if isinstance(shared, _MacHostReading)
+                               else _read_mac_mirror_root_eligibility())
         paths = claim_state.state_paths(destination.target)
         if isinstance(shared, _MacHostReading):
             held = shared.claims
@@ -6310,6 +6550,7 @@ done
                 self._end_placement_rank(request)
             _ = self.placement_requests.pop(episode, None)
             _ = self.placement_request_digests.pop(episode, None)
+            _ = self.placement_heard_at.pop(episode, None)
             _ = self.prerequisites.pop(episode, None)
             _ = self.placement_eligibility.pop(episode, None)
             self._remove_waiter(self.waiters.get(episode))
@@ -6645,6 +6886,7 @@ done
         self._end_placement_rank(request)
         del self.placement_requests[request.episode]
         _ = self.placement_request_digests.pop(request.episode, None)
+        _ = self.placement_heard_at.pop(request.episode, None)
         _ = self.prerequisites.pop(request.episode, None)
         _ = self.placement_eligibility.pop(request.episode, None)
         self._remove_waiter(self.waiters.get(request.episode), claim_disposition=WaiterClaimDisposition.RETURN)
@@ -6698,8 +6940,8 @@ done
     def _target_retry(self, request: wire.PlacementRequest,
                       destination: placement.PlacementDestination, keys: PlacementEvidenceKeys
                       ) -> placement.RetryDecision | placement.EvidenceNeeded | RetryAfterAvailability:
-        if is_mac_linux_guest(destination) and any(_guest_retry_applies(saved, request)
-                                                  for saved in self.assignments.values()):
+        guest = is_mac_linux_guest(destination)
+        if guest and any(_guest_retry_applies(saved, request) for saved in self.assignments.values()):
             return placement.DoNotRetry(MAC_LINUX_START_UNCONFIRMED)
         saved = next((saved for saved in reversed(self.assignments.values())
             if saved.assignment.destination == destination and isinstance(saved.state, placement.ClosedAssignment)
@@ -6708,10 +6950,15 @@ done
             return placement.RetryAt(0)
         retry = saved.retry
         report = saved.terminal_report
+        # A guest retry after settlement can reuse the current availability reading.
         if (isinstance(retry, placement.RetryAt)
-                and (destination.provider == "scaler" or is_mac_linux_guest(destination))
+                and (destination.provider == "scaler" or guest)
                 and isinstance(report, placement.TerminalAttemptReport)
-                and isinstance(report.outcome, placement.PrelaunchRefused)):
+                and isinstance(report.outcome, placement.PrelaunchRefused)
+                and not (guest and report.outcome == GUEST_SETTLED_WITHOUT_START)):
+            # The decline wait closes the target first; after it, the target needs a reading taken after the decline.
+            if retry.deadline > self.clock.now():
+                return retry
             return RetryAfterAvailability(report.received_at, report.outcome.reason)
         if (isinstance(retry, placement.DoNotRetry) and retry.reason in placement.SETTINGS_REFUSAL_REASONS
                 and saved.state == placement.ClosedAssignment(retry.reason)):
@@ -6741,6 +6988,8 @@ done
             if isinstance(attempt.state, placement.ClosedAssignment)
             and isinstance(report, placement.TerminalAttemptReport)
             and isinstance(report.outcome, BeforeLaunchRefusal)
+            and not (report.outcome == GUEST_SETTLED_WITHOUT_START
+                     and is_mac_linux_guest(attempt.assignment.destination))
             and isinstance(attempt.provider, placement.ProviderClaimReference)
             and attempt.provider.provider == destination.provider and attempt.provider.target == destination.target
             and scopes_overlap(attempt.provider.scope, destination.scope, mac=destination.provider == "mac"))
@@ -7199,6 +7448,11 @@ done
                 mac_disk_exclusions=disk_exclusions, retry_notices=retry_notices)
         saved = self.assignments.get(self.current_assignments.get(request.episode, ""))
         if saved is not None:
+            report = saved.terminal_report
+            if (saved.aws_refusal != "none"
+                    and isinstance(report, placement.TerminalAttemptReport)
+                    and isinstance(report.outcome, placement.AttemptCancelled)):
+                return self._placement_status(saved.assignment, report.outcome.reason, check_lifetime=False)
             state = self._assignment_state(saved, keys)
             if isinstance(state, placement.ClosedAssignment) and saved.assignment.destination.provider == "local":
                 return self._placement_status(saved.assignment, state.reason)
@@ -7252,7 +7506,8 @@ done
         if isinstance(selection, placement.PinnedHost):
             selected = tuple(candidate for candidate in candidates if candidate.destination.target == selection.target)
             if selected and all(isinstance(candidate.eligibility, (placement.FixedExclusion, placement.TemporaryExclusion))
-                    and isinstance(placement.retry_decision(candidate.destination, candidate.eligibility.reason, self.clock.now()),
+                    and isinstance(placement.retry_decision(candidate.destination, candidate.eligibility.reason, self.clock.now(),
+                                                            self._decline_wait_seconds()),
                         placement.DoNotRetry) for candidate in selected):
                 reason = "; ".join(candidate.eligibility.reason for candidate in selected
                     if isinstance(candidate.eligibility, (placement.FixedExclusion, placement.TemporaryExclusion)))
@@ -8008,8 +8263,36 @@ done
         except (OSError, ValueError):
             return False
         settlement = journal.settle(binding.claim, holder)
+        if not isinstance(settlement, placement.DispatchPathPending):
+            # Settlement fences the workers. Read the final list of worker folders.
+            try:
+                record = journal.read()
+            except (OSError, ValueError):
+                return False
+            if (record.binding, record.holder, record.state) != (binding, holder, settlement):
+                return False
+        refusal: placement.AttemptCancelled | placement.PrelaunchRefused | gate_dispatch.NoWorkerRefusal = (
+            gate_dispatch.NoWorkerRefusal())
+        if (saved.aws_refusal != "none" and isinstance(report, placement.TerminalAttemptReport)
+                and isinstance(report.outcome, placement.AttemptCancelled)):
+            refusal = report.outcome
+        elif record.folders and (isinstance(report, placement.NoTerminalReport)
+                                 or not isinstance(report.outcome, placement.AttemptCompleted)):
+            refusal = gate_dispatch.worker_refusal(record.folders[-1])
+        key = execution_identity.attempt_key(assignment.episode, assignment.attempt)
+        if (isinstance(refusal, placement.AttemptCancelled) and saved.aws_refusal == "none"
+                or isinstance(refusal, placement.PrelaunchRefused)
+                and (isinstance(report, placement.NoTerminalReport)
+                     or isinstance(report.outcome, (placement.PrelaunchRefused, placement.AttemptDeclined))
+                     and report.outcome != refusal)):
+            # The worker runs main code, so its final refusal takes precedence over an old caller's retryable decline.
+            report = (replace(report, outcome=refusal) if isinstance(report, placement.TerminalAttemptReport)
+                      else placement.TerminalAttemptReport(refusal,
+                          placement.DispatchPathPending("launch settlement is pending"), self.clock.now()))
+            saved = replace(saved, terminal_report=report, retry=placement.DoNotRetry(refusal.reason),
+                            aws_refusal="worker" if isinstance(refusal, placement.AttemptCancelled) else saved.aws_refusal)
+            self.assignments[key] = saved
         if isinstance(settlement, placement.DispatchPathPending):
-            key = execution_identity.attempt_key(assignment.episode, assignment.attempt)
             settled_holder = holder
 
             def read_dispatch() -> placement.DispatchPathState:
@@ -8027,8 +8310,10 @@ done
             return False
         path = placement.DispatchPathSettled()
         if (isinstance(report, placement.TerminalAttemptReport)
-                and (isinstance(report.outcome, placement.AttemptCompleted)
-                     or settlement == "no launch" and isinstance(report.outcome, placement.PrelaunchRefused))):
+                and (isinstance(refusal, placement.AttemptCancelled) or isinstance(report.outcome, placement.AttemptCompleted)
+                     or settlement == "no launch" and isinstance(report.outcome, placement.PrelaunchRefused)
+                     or settlement == "no launch" and isinstance(report.outcome, placement.AttemptCancelled)
+                     and isinstance(report.path, placement.DispatchPathSettled))):
             terminal = replace(report, path=path)
         elif (settlement == "no launch" and isinstance(report, placement.TerminalAttemptReport)
                 and isinstance(report.outcome, placement.AttemptDeclined)):
@@ -8065,8 +8350,8 @@ done
             return wire.Refused("the attempt is not current")
         outcome = SCALER_SETTLEMENT_REQUESTED if scaler else GUEST_SETTLEMENT_REQUESTED
         saved = self._record_settlement_request(key, saved, outcome, guest_requested_by_coordinator=not scaler)
-        if scaler:
-            _ = self._settle_aws_dispatch(saved)
+        if scaler and not self._settle_aws_dispatch(saved):
+            self.persist()
         self._schedule_pass()
         return wire.Ok()
 
@@ -8092,9 +8377,9 @@ done
         episode = assignment.episode
         attempt_key = execution_identity.attempt_key(episode, assignment.attempt)
         previous = saved.terminal_report
-        resubmitted = (isinstance(previous, placement.TerminalAttemptReport)
-                       and previous.outcome == GUEST_SETTLEMENT_REQUESTED
-                       and not saved.guest_settlement_requested_by_coordinator)
+        settlement_requested = (isinstance(previous, placement.TerminalAttemptReport)
+                                and previous.outcome == GUEST_SETTLEMENT_REQUESTED)
+        inferred_request = settlement_requested and not saved.guest_settlement_requested_by_coordinator
 
         def holds_slot() -> bool:
             active = self.assignments.get(attempt_key)
@@ -8110,10 +8395,16 @@ done
             result = guest_settlement(episode, placement.scaler_attempt_number(assignment.attempt),
                 holds_slot=holds_slot,
                 legacy_holder_ended=legacy_holder_ended)
-            if (resubmitted and isinstance(result, placement.DispatchPathSettled) and not _guest_start_observed(saved)
-                    and isinstance(saved.provider, placement.ProviderClaimReference)
-                    and _guest_no_start_proven(saved.provider)):
-                return GuestNoStartSettled()
+            if (settlement_requested and isinstance(result, placement.DispatchPathSettled)
+                    and not _guest_start_observed(saved)
+                    and isinstance(saved.provider, placement.ProviderClaimReference)):
+                try:
+                    if _guest_no_start_proven(saved.provider):
+                        return GuestNoStartSettled()
+                except (OSError, conf.Unusable):
+                    # Keep the provider's settlement for an explicit request.
+                    if inferred_request:
+                        raise
             return result
 
         probe = self._dispatch_settlement_probe(saved, read_dispatch)
@@ -8130,12 +8421,16 @@ done
         report = expired.terminal_report
         # A resubmit without no-start proof cannot retry if the coordinator ends.
         may_have_started = _guest_start_observed(saved) or (
-            resubmitted and not isinstance(settlement.result, GuestNoStartSettled))
+            inferred_request and not isinstance(settlement.result, GuestNoStartSettled))
         if may_have_started and (isinstance(report, placement.NoTerminalReport)
                 or isinstance(report.outcome, placement.AttemptDeclined | placement.PrelaunchRefused)):
             report = placement.TerminalAttemptReport(
                 placement.AttemptCancelled("The Mac Linux guest ended without a verdict"),
                 placement.DispatchPathSettled(), self.clock.now())
+        elif (isinstance(settlement.result, GuestNoStartSettled)
+                and isinstance(report, placement.TerminalAttemptReport)
+                and report.outcome == GUEST_SETTLEMENT_REQUESTED):
+            report = replace(report, outcome=GUEST_SETTLED_WITHOUT_START)
         terminal = (replace(report, path=placement.DispatchPathSettled())
                     if isinstance(report, placement.TerminalAttemptReport) else self._lost_report())
         # Keep the settlement time for a reused submission after the worker forgets the attempt.
@@ -8231,13 +8526,17 @@ done
                                   persist_change=persist_change)
         elif isinstance(outcome, execution_identity.HanaCommandAdmissionRefused):
             self._close_placement(saved, outcome.reason,
-                placement.retry_decision(saved.assignment.destination, outcome, report.received_at),
+                placement.retry_decision(saved.assignment.destination, outcome, report.received_at,
+                                         self._decline_wait_seconds()),
                 persist_change=persist_change)
         elif (isinstance(outcome, (placement.PrelaunchRefused, placement.AttemptDeclined))
                 and not self._settle_hana_prelaunch(saved, report)):
+            # The queue asked for this settlement; AWS did not decline, so the run takes the next placement at once.
+            wait = 0.0 if outcome.reason == SCALER_SETTLEMENT_REQUESTED.reason else self._decline_wait_seconds()
             self._close_placement(saved, outcome.reason,
                 saved.retry if isinstance(saved.retry, placement.RetryAt) else
-                placement.retry_decision(saved.assignment.destination, outcome.reason, report.received_at),
+                placement.retry_decision(saved.assignment.destination, outcome.reason, report.received_at,
+                    wait, outcome.decline_kind if isinstance(outcome, placement.PrelaunchRefused) else "temporary"),
                 persist_change=persist_change)
 
     def _report_lost_attempt(self, request: wire.ExecutionReport, outcome: placement.AttemptLost) -> wire.DispatchStatus:
@@ -8321,8 +8620,8 @@ done
                 if isinstance(connection, Connection):
                     self._record_caller_version(request, connection, persist_change=False)
                 saved = self.assignments.get(self.current_assignments.get(request.episode, ""))
-                if saved is not None and (isinstance(saved.permission, placement.PermissionAvailable)
-                        or saved.assignment.destination.provider == "local"):
+                if saved is not None and (saved.assignment.destination.provider == "local"
+                        or isinstance(saved.permission, placement.PermissionAvailable) and saved.aws_refusal == "none"):
                     if saved.assignment.destination.provider == "local" and request.episode in self.reservations:
                         try:
                             self._end(request.episode, LocalGrantReturned())
@@ -8348,6 +8647,8 @@ done
             self.persist()
             return [wire.Ok()]
         if isinstance(request, wire.PlacementRequest):
+            if request.episode in self.placement_requests:
+                self.placement_heard_at[request.episode] = self.clock.now()
             digest = connection.placement_request_digest if isinstance(connection, Connection) else None
             if digest is None:
                 digest = hashlib.sha256(wire.encode_request(request).encode().removesuffix(b"\n")).digest()
@@ -8360,8 +8661,11 @@ done
                     and published.input_event_count == self.input_event_count
                     and published.request_digest == digest):
                 return [published.reply]
-            if self._replaced(request.run):
-                return [wire.Refused(status_wire.REPLACED_REASON)]
+            if isinstance(request.run, wire.RunIdentity) and self._replaced(request.run):
+                return [self._replaced_refusal(request.run)]
+            if (refused := self._replace_option_refusal(request.run, request.identity,
+                                              profile_repository_name(request.profile))) is not None:
+                return [refused]
             previous = self.placement_requests.get(request.episode)
             if not self._placement_owner_live(request.owner):
                 if request.owner.host == self.host and not isinstance(self.system_reader, NoSystemReader):
@@ -8405,6 +8709,7 @@ done
             self._schedule_pass()
             self.placement_requests[request.episode] = request
             self.placement_request_digests[request.episode] = digest
+            self.placement_heard_at[request.episode] = self.clock.now()
             if previous is None:
                 self.prerequisites[request.episode] = request.prerequisite
             if self._placement_waiting(request):
@@ -8482,7 +8787,8 @@ done
                 refused = replace(saved, terminal_report=terminal, provider=retained,
                                   refusal_settings=request.refusal_settings)
                 if guest or not self._settle_hana_prelaunch(refused, terminal):
-                    retry = placement.retry_decision(assignment.destination, request.reason, terminal.received_at)
+                    retry = placement.retry_decision(assignment.destination, request.reason, terminal.received_at,
+                                                     self._decline_wait_seconds())
                     if assignment.destination.provider == "scaler":
                         refused = replace(refused, retry=retry)
                         self.assignments[key] = refused
@@ -8544,11 +8850,18 @@ done
                                    and previous.outcome == GUEST_SETTLEMENT_REQUESTED else self.clock.now())
                     terminal = placement.TerminalAttemptReport(outcome, path, received_at)
                     retry = saved.retry
+                    aws_refusal = saved.aws_refusal
                     if isinstance(outcome, execution_identity.HanaCommandAdmissionRefused):
                         retry = placement.DoNotRetry(outcome.reason)
+                    elif (assignment.destination.provider == "scaler" and isinstance(outcome, placement.AttemptCancelled)
+                          and request.aws_run_word_refused):
+                        retry = placement.DoNotRetry(outcome.reason)
+                        aws_refusal = "caller"
                     elif isinstance(outcome, placement.PrelaunchRefused) and not isinstance(retry, placement.RetryAt):
-                        retry = placement.retry_decision(assignment.destination, outcome.reason, terminal.received_at)
-                    self.assignments[key] = replace(saved, terminal_report=terminal, provider=request.claim, retry=retry)
+                        retry = placement.retry_decision(assignment.destination, outcome.reason, terminal.received_at,
+                                                         self._decline_wait_seconds(), outcome.decline_kind)
+                    self.assignments[key] = replace(saved, terminal_report=terminal, provider=request.claim,
+                                                    retry=retry, aws_refusal=aws_refusal)
                 elif previous.outcome == outcome:
                     terminal = (replace(previous, path=path)
                         if isinstance(path, placement.DispatchPathSettled) else previous)
@@ -8603,6 +8916,10 @@ done
             return "queue moves require the service account"
         if isinstance(request, wire.KeptPlaceEndRequest):
             return "ending a kept place requires the service account"
+        if isinstance(request, wire.ServiceReloadRequest):
+            return "a service reload requires the service account"
+        if isinstance(request, wire.RunWithdrawRequest):
+            return "a run withdraw requires the service account"
         if isinstance(request, (wire.BuildHistoryRequest, wire.ViewRequest, wire.ExplainRequest, wire.MineRequest)):
             return ""
         key = (request.episode if isinstance(request, (wire.AdmitRequest, wire.ServiceEstimateRequest, wire.LaunchRequest))
@@ -8759,7 +9076,8 @@ done
 
     def handle_request(self, request: wire.Request, connection: Connection | NoConnection = NO_CONNECTION
                        ) -> list[wire.Reply]:
-        if self.stopped:
+        # After an accepted reload, only the new code answers, so the caller can time the reload.
+        if self.stopped or isinstance(self.pending_reload, PendingReload):
             return []
         started, cpu_started = self.clock.monotonic(), time.thread_time()
         try:
@@ -8803,6 +9121,11 @@ done
                 return [status_wire.PlacementStatusReply(saved)]
             if request.include_permission:
                 permission, report = saved.permission, saved.terminal_report
+                # Preserve the launch status for Mac Linux settlement.
+                if (is_mac_linux_guest(saved.assignment.destination)
+                        and isinstance(report, placement.TerminalAttemptReport)
+                        and report.outcome == GUEST_SETTLED_WITHOUT_START):
+                    report = replace(report, outcome=GUEST_SETTLEMENT_REQUESTED)
             else:
                 permission, report = status_wire.LAUNCH_PERMISSION_NOT_REPORTED, placement.NoTerminalReport()
             status = status_wire.KnownPlacementStatus(saved.assignment, self._assignment_state(saved), saved.provider,
@@ -8874,6 +9197,10 @@ done
             return self._move_queue(request)
         if isinstance(request, wire.KeptPlaceEndRequest):
             return self._end_kept_place(request)
+        if isinstance(request, wire.ServiceReloadRequest):
+            return [self._request_reload(request, connection)]
+        if isinstance(request, wire.RunWithdrawRequest):
+            return self._withdraw_run(request)
         key = request.episode if isinstance(request, (wire.AdmitRequest, wire.LaunchRequest)) else request.request_id
         replay = self.ledger.get(key)
         if replay is not None:
@@ -8890,8 +9217,11 @@ done
             if any(waiting.request.owner == request.owner and episode != key
                    for episode, waiting in self.waiters.items()):
                 return self._mutation_reply(key, wire.Refused("owner already has an admission episode"))
-            if isinstance(request, wire.AdmitRequest) and self._replaced(request.run):
-                return self._mutation_reply(key, wire.Refused(status_wire.REPLACED_REASON))
+            if isinstance(request, wire.AdmitRequest) and isinstance(request.run, wire.RunIdentity) and self._replaced(request.run):
+                return self._mutation_reply(key, self._replaced_refusal(request.run))
+            if isinstance(request, wire.AdmitRequest) and (refused := self._replace_option_refusal(
+                    request.run, request.identity, profile_repository_name(request.profile))) is not None:
+                return self._mutation_reply(key, refused)
             if not isinstance(request, ServiceEstimatedAdmission):
                 identity = request.identity
                 if isinstance(request, wire.AdmitRequest) and not identity.session_id and isinstance(request.session, OwningSession):
@@ -9585,15 +9915,49 @@ done
         return True
 
     def _stop_for_source_change(self, *, configuration_unusable: bool = False) -> None:
+        self.reload_cause = "for changed source " + ", ".join(str(path) for path in sorted(self.changed_sources))
+        timing = ("without waiting for changes to settle because the configuration is unusable"
+                  if configuration_unusable else "after the changes settled")
+        self._stop_to_reload(lambda action: f"source watch will {action} {timing}")
+
+    def _stop_to_reload(self, line: Callable[[str], str]) -> None:
+        """Save the state and stop; under systemd the process then runs the new code with the same socket."""
         self.persist()
         self.replace_in_place = self.inherited_listener
         action = "reload" if self.replace_in_place else "stop"
-        timing = ("without waiting for changes to settle because the configuration is unusable"
-                  if configuration_unusable else "after the changes settled")
-        print(f"memory admission: source watch will {action} {timing}", file=sys.stderr)
+        print("memory admission: " + line(action), file=sys.stderr)
         _notify(f"RELOADING=1\nMONOTONIC_USEC={time.monotonic_ns() // 1000}" if self.replace_in_place
                 else "STOPPING=1")
         self.stopped = True
+
+    def _request_reload(self, request: wire.ServiceReloadRequest,
+                        connection: Connection | NoConnection) -> wire.Ok | wire.Refused:
+        """Accept a reload from a producer or a showrunner; the reload starts after the Ok is sent (List 1066)."""
+        words = request.words.strip()
+        if not words:
+            return wire.Refused("a reload needs the reason in words; the service did not reload")
+        try:
+            row = staff.local_snapshot().by_member_reference(request.session)
+        except staff.StaffUnreadable as error:
+            return wire.Refused(f"the staff record cannot be read, so the service did not reload: {error}")
+        if row is None or row.kind not in RELOAD_ROLES:
+            return wire.Refused(RELOAD_REFUSAL)
+        print(f"memory admission: reload requested by {row.name} ({row.id}): {words}", file=sys.stderr, flush=True)
+        self.pending_reload = PendingReload(connection, row.name, words)
+        return wire.Ok()
+
+    def _start_requested_reload(self) -> None:
+        """Stop for the reload once the caller's connection has its Ok or is gone."""
+        pending = self.pending_reload
+        if not isinstance(pending, PendingReload):
+            return
+        connection = pending.connection
+        if (isinstance(connection, Connection) and connection.socket.fileno() >= 0
+                and self.connections.get(connection.socket.fileno()) is connection):
+            return
+        self.pending_reload = NoPendingReload()
+        self.reload_cause = f"requested by {pending.actor}: {pending.words}"
+        self._stop_to_reload(lambda action: f"will {action} as {pending.actor} requested")
 
     def _reload_for_unusable_configuration(self,
             configuration: gate.UsableAdmissionConfiguration | gate.UnusableAdmissionConfiguration) -> bool:
@@ -9679,6 +10043,7 @@ done
             print(f"memory admission: cannot clear outage alert: {error}", file=sys.stderr)
 
     def run_once(self, timeout: float = 0) -> None:
+        self._start_requested_reload()
         if self.stopped:
             return
         self.start()
@@ -9837,12 +10202,13 @@ done
         self.scaler_reader.close()
         for recovery in recoveries:
             recovery.controller.close_captures()
-        for recovery in recoveries:
-            recovery.thread.join()
-        for (provider, target), worker in self.host_targets.items():
-            # Other SSH and scaler workers can wait on locks outside this service.
-            if provider == "local" or provider == "mac" or target == "mac-linux":
-                worker.thread.join()
+        # A hung Mac or local worker must not block the reload past the systemd watchdog (List 1066).
+        # The threads are daemon threads, so the exec or the exit ends a thread that is still alive.
+        joins = [recovery.thread for recovery in recoveries]
+        joins.extend(worker.thread for (provider, target), worker in self.host_targets.items()
+                     # Other SSH and scaler workers can wait on locks outside this service.
+                     if provider == "local" or provider == "mac" or target == "mac-linux")
+        _join_within_watchdog(joins)
         if not isinstance(self.system_reader, NoSystemReader):
             self.system_reader.close()
         if isinstance(self.pending_priority, PendingPriorityRoster):
@@ -9850,6 +10216,7 @@ done
         self.reading_alert_send.finish()
         self.settlement_alert_send.finish()
         self.source_alert_send.finish()
+        self.no_client_alert_send.finish()
         os.close(self.reading_events)
         os.close(self.config_events)
         os.close(self.priority_events)
@@ -9869,6 +10236,17 @@ done
                 if not os.environ.get("LISTEN_FDS"):
                     self.socket_path.unlink(missing_ok=True)
         self.epoll.close()
+
+
+def _join_within_watchdog(threads: Sequence[threading.Thread]) -> None:
+    """Join each thread by one shared deadline of half the watchdog interval; without a watchdog, wait for each."""
+    watchdog = int(os.environ.get("WATCHDOG_USEC", "0"))
+    deadline = time.monotonic() + watchdog / 2_000_000 if watchdog > 0 else math.inf
+    for thread in threads:
+        thread.join(None if math.isinf(deadline) else max(0.0, deadline - time.monotonic()))
+        if thread.is_alive():
+            print(f"memory admission: {thread.name} did not end within half the watchdog interval; close continues",
+                  file=sys.stderr, flush=True)
 
 
 # These scripts retain admission functions for the lifetime of their process.
@@ -10066,6 +10444,7 @@ def export_priority(directory: Path) -> None:
                 datetime.now(UTC), status, intents=StateIntents(state.reservations,
                     advance_generation, episode, persist, _no_fault, state.places, writes),
                 end_kind=end_kind)
+            persist()
         except Exception as error:
             raise ValueError(f"cannot finalize reservation {record.reservation_id}: {error}; service state kept") from error
     path = gate.queue_priority_path(directory)
@@ -10104,7 +10483,7 @@ def main() -> int:
 
         # The AWS reading runs in a child process, so its CPU time never delays an answer of the loop thread.
         server = AdmissionServer(args.state_dir, SystemClock(), SystemReadings(), SystemProc(),
-                                 trace_policy=memory_trace.read_policy(), scaler_reader=ScalerChild())
+                                 trace_policy=memory_trace.read_policy(), scaler_reader=ScalerChild(answer_limit=_aws_call_limit))
         try:
             server.serve_forever()
         finally:
@@ -10113,8 +10492,7 @@ def main() -> int:
             # The new code takes the same socket without the systemd restart delay; a failed start restarts as before.
             os.set_inheritable(LISTEN_FD, True)
             os.environ[ADMISSION_SOURCE_RELOAD] = "1"
-            changed = ", ".join(str(path) for path in sorted(server.changed_sources))
-            print(f"memory admission: reload for changed source {changed}", file=sys.stderr, flush=True)
+            print(f"memory admission: reload {server.reload_cause}", file=sys.stderr, flush=True)
             os.execv(sys.executable, sys.orig_argv)
         return 0
     except override_guard.SharedStateWriteRefused as error:

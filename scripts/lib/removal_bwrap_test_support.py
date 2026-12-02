@@ -13,6 +13,7 @@ import subprocess
 import sys
 
 from scripts.lib import conf
+from scripts.lib.git_test_support import fixture_git_environment
 
 LINUX_PRIVATE_PATHS = tuple(Path(name) for name in ("/home", "/tmp", "/build", "/session", "/dev/shm", "/var/tmp"))
 LINUX_CHECKOUT = Path("/home/removal-source")
@@ -118,12 +119,20 @@ class RemovalSandbox:
             self.configure_mac(config)
         else:
             (self.fixture / LINUX_CHECKOUT.relative_to("/")).mkdir()
+        source = self.home / "rust" / "proof"
+        local_source = self.host_path(source)
+        git_environment = fixture_git_environment(self.fixture)
+        _ = subprocess.run(["git", "init", "-q", "--initial-branch=main", str(local_source)],
+                           env=git_environment, check=True, capture_output=True, timeout=10)
+        _ = subprocess.run(["git", "-C", str(local_source), "remote", "add", "origin",
+                            "https://example.invalid/proof.git"],
+                           env=git_environment, check=True, capture_output=True, timeout=10)
         producer = "11111111-1111-4111-8111-111111111111"
         showrunner = "33333333-3333-4333-8333-333333333333"
         unit = "22222222-2222-4222-8222-222222222222"
         _ = (self.host_path(self.home) / "staff.json").write_text(json.dumps({"schema": 2, "rows": [
             {"id": producer, "parent": None, "kind": "producer", "name": "proof",
-             "worktree": {"machine": "natedev", "path": str(self.home / "rust" / "proof"), "state": "present"}},
+             "worktree": {"machine": "natedev", "path": str(source), "state": "present"}},
             {"id": showrunner, "parent": None, "kind": "showrunner", "name": "proof"},
             {"id": unit, "parent": showrunner, "kind": "unit", "name": "unit", "unit_type": "direct"},
         ]}))
@@ -190,10 +199,14 @@ printf '1 0 launchd\n%s 1 %s\n' "$PPID" "$REMOVAL_PROOF_CALLER_ARGS"
         return self.run(str(checkout / "scripts/lib/py"), str(checkout / script), *arguments)
 
     def run(self, *arguments: str) -> subprocess.CompletedProcess[str]:
+        git = shutil.which("git")
+        if git is None:
+            raise AssertionError("removal proof requires git on PATH")
         env = {
             "HOME": str(self.home), "CONF_DIR": str(self.home / "config"), "TMPDIR": str(self.temporary),
             "STAFF_FILE": str(self.home / "staff.json"), "BUILD_HOLD_DIR": str(self.home / "holds"),
-            "PATH": "/run/current-system/sw/bin:/usr/bin:/bin:/usr/sbin:/sbin", "LANG": "C.UTF-8",
+            "PATH": f"{Path(git).resolve().parent}:/run/current-system/sw/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+            "LANG": "C.UTF-8", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
             "CLAUDE_PYTHON": str(Path(sys.executable).resolve()), "USER_ZONE": "UTC",
             "PYTHONDONTWRITEBYTECODE": "1", "LINT_SWEEP_BUDGET_GIB": "24",
             "CLAUDE_DISABLE_DATACLASS_CODE_CACHE": "1",

@@ -789,11 +789,12 @@ function fixtureUndo(){
 
 STATUS_PAGES = (
     ("accounts", "Accounts", "users", "Accounts", 45),
+    ("alerts", "Alerts", "bell", "Alerts", 45),
     ("aws", "AWS", "cloud", "AWS", 3900),
     ("aws_machines", "AWS Machines", "server", "AWS Machines", 3900),
     ("builds", "Builds", "hammer", "Builds", 15),
     ("disks", "Disks", "hard-drive", "Disks", 600),
-    ("images", "Images", "image", "Images", 45),
+    ("images", "Mockups", "image", "Mockups", 45),
     ("list", "List", "list-checks", "The List", 45),
     ("review", "Review", "inbox", "Review", 45),
 )
@@ -1001,10 +1002,17 @@ window.fetch=async(url,options={})=>{
   check(titleBox.x===mainBox.x+32 && headingBox.y===32,'the title starts at the shared column edge');
   const searchField=main.querySelector('[data-review] #list-search');
   const search=searchField?.getBoundingClientRect();
+  // The Studio view switch shares the status row at its right end (List 1103).
+  const viewSwitch=main.querySelector('.page-top>[data-studio-view]')?.getBoundingClientRect();
   if(search){
    check(lineBox.x===titleBox.x && search.top===headingBox.bottom+8,'the status and search row follows the title');
    check(lineBox.right<=search.left && Math.abs((lineBox.top+lineBox.bottom)-(search.top+search.bottom))<2,
     'the live status and search share the row');
+  }else if(viewSwitch?.width){
+   check(lineBox.x===titleBox.x && viewSwitch.top===headingBox.bottom+8,'the status and view switch row follows the title');
+   check(lineBox.right<=viewSwitch.left && Math.abs(viewSwitch.right-headingBox.right)<1
+    && Math.abs((lineBox.top+lineBox.bottom)-(viewSwitch.top+viewSwitch.bottom))<2,
+    'the live status and the view switch share the row, with the switch at its right end');
   }else{
    check(lineBox.x===titleBox.x && lineBox.y===headingBox.bottom+8,'the line follows the title row in the same column');
    check(lineBox.width===headingBox.width,'the line uses the full title row width');
@@ -1013,8 +1021,11 @@ window.fetch=async(url,options={})=>{
    'the title uses the shared size and weight');
   check(getComputedStyle(line).fontSize==='14px' && getComputedStyle(line).lineHeight==='21px',
    'the line uses the shared font');
-  const frozen=header.querySelector('[data-page-top-controls]')?.getBoundingClientRect();
-  if(frozen) check(Math.abs(frozen.top-lineBox.bottom-20)<1,'the frozen controls follow the status row by 20 pixels');
+  const frozenNode=header.querySelector('[data-page-top-controls]'),frozen=frozenNode?.getBoundingClientRect();
+  // The row above can hold more than the status, such as the Studio view switch (List 1103).
+  const rowAbove=Math.max(lineBox.bottom,...[...header.children].filter(node=>node!==frozenNode && node.getClientRects().length
+   && frozen && node.getBoundingClientRect().bottom<=frozen.top).map(node=>node.getBoundingClientRect().bottom));
+  if(frozen) check(Math.abs(frozen.top-rowAbove-20)<1,'the frozen controls follow the row above them by 20 pixels');
   const lowerSpace=header.getBoundingClientRect().bottom-Math.max(lineBox.bottom,search?.bottom ?? 0,frozen?.bottom ?? 0)
    +parseFloat(getComputedStyle(header).marginBottom);
   check(Math.abs(lowerSpace-(search ? 12 : 20))<1,'the header keeps the expected space below its last row');

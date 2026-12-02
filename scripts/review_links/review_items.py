@@ -5,7 +5,7 @@ from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime
-from enum import StrEnum
+from enum import Enum, StrEnum
 from functools import lru_cache
 from importlib import import_module
 import json
@@ -51,7 +51,12 @@ SourceFailureFiler = Callable[[str, str], None]
 """File one Bug for a source label and its failure reason."""
 
 
-class ReviewSourceStamps(list[Path]):
+class SourceFailureReport(Enum):
+    NOTICE_ONLY = 'show and log a notice'
+    FILE_BUG = 'show and log a notice and file a Bug'
+
+
+class ReviewSourceStamps(record_store.DerivedSources):
     """Record each source and its parent before a snapshot reads them."""
     def __init__(self, failure_filer: SourceFailureFiler | None = None) -> None:
         super().__init__()
@@ -78,7 +83,8 @@ class ReviewSourceStamps(list[Path]):
                 elif path.suffix == '.md' and path.is_file():
                     yield path
 
-    def skipped(self, path: Path, entry: str, error: Exception) -> None:
+    def skipped(self, path: Path, entry: str, error: Exception, *,
+                report: SourceFailureReport = SourceFailureReport.FILE_BUG) -> None:
         if path not in self.before_read:
             self.append(path)
         # The path names the file, so the last key part names the record in every reader.
@@ -87,7 +93,11 @@ class ReviewSourceStamps(list[Path]):
         self.notices[path, entry] = utf8_display(f'Could not load {label}.')
         reason = utf8_display(f'Could not load {label}: {error}')
         log_source_failure(state_root(), reason)
-        if self.failure_filer is None:
+        if isinstance(error, record_store.GitHistoryUnreadable):
+            # One Git fault reaches each document in the repository, so the report names the repository once.
+            label = str(error.repository)
+            reason = utf8_display(f'Could not read the Git history in {label}: {error.detail}')
+        if self.failure_filer is None or report is SourceFailureReport.NOTICE_ONLY:
             return
         try:
             self.failure_filer(label, reason)
@@ -98,7 +108,8 @@ class ReviewSourceStamps(list[Path]):
     def append(self, path: Path, /) -> None:
         super().append(path)
         if path not in self.before_read:
-            self.before_read[path] = source_stamp(path)
+            self.before_read[path] = stamp = source_stamp(path)
+            self.note_folder(path, stamp)
 
     @override
     def extend(self, paths: Iterable[Path], /) -> None:
@@ -118,8 +129,9 @@ class LinkedReviewSourceStamps(ReviewSourceStamps):
         self.retry_without_stamps: bool = False
 
     @override
-    def skipped(self, path: Path, entry: str, error: Exception, *, retry: bool = True) -> None:
-        super().skipped(path, entry, error)
+    def skipped(self, path: Path, entry: str, error: Exception, *,
+                report: SourceFailureReport = SourceFailureReport.FILE_BUG, retry: bool = True) -> None:
+        super().skipped(path, entry, error, report=report)
         self.retry_without_stamps |= retry
 
 
@@ -1322,14 +1334,15 @@ def issue_item(issue: Issue, owner: staff.StaffId, members: staff.StaffSnapshot,
     issue = Issue(proposal_path(issue.path), issue.fields)
     row = proposals_table.issue_row(issue, members, sources=sources)
     key = proposal_record_key(issue.path)
+    proposer = proposal_issue.proposal_proposer(issue, members)
     if not isinstance(row.progress, proposal_issue.AwaitingApproval):
         filed = moment(issue.value('date_created') or '1970-01-01', zone)
-        return proposal_item(key, issue, owner, staff.StaffId(issue.value('proposed_by') or owner),
+        return proposal_item(key, issue, owner, proposer or owner,
                              issue.path.stem, filed, members)
     after = prerequisite(issue.path, row.entry.after) if prerequisite is not None and row.entry.after else ''
     entry = replace(row.entry, after=after)
     filed = aware(entry.since, zone) if entry.since is not None else datetime(1970, 1, 1, tzinfo=zone)
-    return proposal_item(key, issue, owner, staff.StaffId(issue.value('proposed_by')), issue.path.stem, filed,
+    return proposal_item(key, issue, owner, proposer, issue.path.stem, filed,
                          members, entry, 'proposal-'+owner)
 
 
@@ -1379,15 +1392,16 @@ def sent_proposal_origin(issue: Issue, sources: list[Path] | None = None) -> new
     return new_item_dialog.NoReviewSubmission()
 
 
-def proposal_belongs_to(issue: Issue, owner: staff.StaffId, proposers: set[staff.StaffId], *, sent: bool) -> bool:
-    proposer = staff.StaffId(issue.value('proposed_by'))
+def proposal_belongs_to(issue: Issue, owner: staff.StaffId, proposers: set[staff.StaffId],
+                        members: staff.StaffSnapshot, *, sent: bool) -> bool:
+    proposer = proposal_issue.proposal_proposer(issue, members)
     legacy_owner = '' if sent else (owner if proposer in proposers else proposer)
     return proposal_issue.proposal_owner(issue, legacy_owner) == owner
 
 
 def read_proposal_prerequisite(path: Path, dependency: str, owner: staff.StaffId,
                                proposers: set[staff.StaffId], retained: Path | None,
-                               sources: list[Path] | None) -> str:
+                               sources: list[Path] | None, members: staff.StaffSnapshot) -> str:
     """Check the sibling and the path retained by the snapshot."""
     def eligible(candidate: Path) -> bool:
         matches = False
@@ -1396,7 +1410,7 @@ def read_proposal_prerequisite(path: Path, dependency: str, owner: staff.StaffId
                 return False
             other = Issue(candidate, record_store.read_header(candidate, sources=sources, strict=True))
             sent = isinstance(sent_proposal_origin(other, sources), new_item_dialog.ReviewSubmission)
-            matches = (sent or is_open_proposal(other)) and proposal_belongs_to(other, owner, proposers, sent=sent)
+            matches = (sent or is_open_proposal(other)) and proposal_belongs_to(other, owner, proposers, members, sent=sent)
         return matches
 
     matching = (retained,) if retained is not None and retained.stem == dependency else ()
@@ -1485,7 +1499,7 @@ def proposal_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], *,
             return
         for scope in dict.fromkeys(candidates):
             owner = scopes[scope]
-            if not proposal_belongs_to(issue, owner, proposers[owner], sent=sent):
+            if not proposal_belongs_to(issue, owner, proposers[owner], members, sent=sent):
                 continue
             references[scope].setdefault(issue.path.stem, set()).add(issue.path)
             if proposal_state(issue) in states:
@@ -1510,7 +1524,7 @@ def proposal_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], *,
                 def prerequisite(path: Path, dependency: str) -> str:
                     if exact:
                         return read_proposal_prerequisite(path, dependency, owner, proposers[owner],
-                                                          retained_prerequisite, sources)
+                                                          retained_prerequisite, sources, members)
                     matching = references[scope].get(dependency, set())
                     return proposal_prerequisite(path, dependency, matching.__contains__, matching)
                 item = issue_item(issue, owner, members, zone=zone, sources=sources, prerequisite=prerequisite)
@@ -1767,12 +1781,12 @@ def read_sent_proposal(selection: ExactReviewRecord, previous: Issue, members: s
             or origin.request_id != prior.request_id
             or issue.value('proposal_id') != previous.value('proposal_id')):
         raise ReviewRecordMissing('This item is no longer on the list.')
-    owner = staff.StaffId(proposal_issue.proposal_owner(issue, ''))
+    owner = proposal_issue.proposal_owner(issue, '')
     if not owner:
         raise ReviewRecordMissing('This item no longer has a recipient.')
     def prerequisite(path: Path, dependency: str) -> str:
         proposers = {owner, *(member.id for member in members.find(kind='unit', parent=owner))}
-        return read_proposal_prerequisite(path, dependency, owner, proposers, selection.prerequisite, sources)
+        return read_proposal_prerequisite(path, dependency, owner, proposers, selection.prerequisite, sources, members)
 
     zone = user_zone()
     item, = with_later([issue_item(issue, owner, members, zone=zone, sources=sources, prerequisite=prerequisite)], sources, zone=zone)

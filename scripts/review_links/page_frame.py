@@ -10,6 +10,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
+from functools import cache
 from itertools import count
 from pathlib import Path
 
@@ -46,7 +47,7 @@ def snapshot_generation() -> str:
     return _snapshot_generation
 
 
-OWNER_PAGES = frozenset(("accounts", "aws", "builds", "disks", "images", "list", "aws_machines", "placement_disk",
+OWNER_PAGES = frozenset(("accounts", "alerts", "aws", "builds", "disks", "images", "list", "aws_machines", "placement_disk",
                          "rebuilds", "review", "settings", "studio"))
 TITLE_ELEMENT = re.compile(rb"<h1(?=[\s>])[^>]*>.*?</h1>", re.DOTALL)
 STATUS_ELEMENT = re.compile(rb'\s*<p class="page-status"(?=[\s>])[^>]*>.*?</p>', re.DOTALL)
@@ -151,6 +152,7 @@ HEADING_STYLE = ('.page-heading{box-sizing:border-box;display:flex;align-items:c
 # Menus, tooltips and the Builds paused badge use 5 to 10. The Undo stack is above them.
 # Modal dialogs and the image zoom use the browser top layer.
 PAGE_TOP_STYLE = """
+@property --page-top-height{syntax:"*";inherits:false}
 :root{scroll-padding-top:var(--page-top-height,0px)}
 main:has(>.page-top>.page-status,>.page-top>.page-heading>h1,>div>.page-top>[data-page-top-controls]):not(.page-wide){
 max-width:1124px}
@@ -226,6 +228,7 @@ function measurePageActions(){
  const frozen=phone ? heading : top;
  const height=frozen ? frozen.getBoundingClientRect().height+parseFloat(getComputedStyle(frozen).top) : 0;
  set(root,'--page-top-height',height);
+ for(const target of document.querySelectorAll('[data-page-top-offset]')) set(target,'--page-top-height',height);
  const panel=top.parentElement;
  if(panel.id==='panel') set(panel,'scroll-padding-top',height+parseFloat(getComputedStyle(panel).paddingTop));
 }
@@ -366,6 +369,32 @@ def icon_svg(name: str) -> str:
         raise ValueError(f"unsupported console icon: {name}")
     source = (ICONS / f"{name}.svg").read_text(encoding="utf-8")
     return source[source.index("<svg"):].replace("<svg", '<svg aria-hidden="true" focusable="false"', 1)
+
+
+@dataclass(frozen=True)
+class ItemTypeArtwork:
+    reference: str
+    symbol: str
+
+
+@cache
+def _item_type_artwork(name: str) -> ItemTypeArtwork:
+    start, _, rest = icon_svg(name).partition(">")
+    shapes, _, _ = rest.partition("</svg>")
+    return ItemTypeArtwork(reference=f'{start}><use href="#item-type-{name}"/></svg>',
+                           symbol=f'<symbol id="item-type-{name}" viewBox="0 0 24 24">{shapes}</symbol>')
+
+
+def item_type_icon(name: str) -> str:
+    """Draw an icon from the page's item type symbols."""
+    return _item_type_artwork(name).reference
+
+
+def item_type_symbols() -> str:
+    """Define the icons for all item types, including rows loaded later."""
+    symbols = ''.join(_item_type_artwork(name).symbol for name, _ in ITEM_TYPE_STYLES.values())
+    return ('<svg width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false">'
+            + symbols + '</svg>')
 
 
 def title(text: str, page: str, version: str = "", *, status_companion: str = "",

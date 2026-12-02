@@ -143,6 +143,7 @@ from io import StringIO
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, NamedTuple, NoReturn, NotRequired, TextIO, TypedDict, cast, get_args, overload
 
+from scripts.alerts import registry, switch
 from scripts.herdr.place import HerdrPlace
 from scripts.agents import remote as machine_routes
 from scripts.herdr import herdr_types, message_proof as _message_proof
@@ -4350,7 +4351,7 @@ def _relay_settings(directory: Path, message: Message, payload: str, approved: P
     expected = directory / "expected.json"
     write_atomic(expected, json.dumps({"to": message.to, "message": payload,
                                        "summary": quote_sender_lines(message.summary)}))
-    guard = shlex.join([sys.executable, "-I", "-c", RELAY_TOOL_GUARD, str(expected), str(approved)])
+    guard = shlex.join([sys.executable, "-I", "-S", "-c", RELAY_TOOL_GUARD, str(expected), str(approved)])
     return json.dumps({
         "env": {"CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS": "1"},
         "hooks": {"PreToolUse": [{"matcher": "SendMessage",
@@ -4830,7 +4831,7 @@ with TemporaryDirectory(prefix="claude-send-", dir="/tmp") as directory:
     print(directory, flush=True)
     sys.stdin.buffer.read()
 """
-    with subprocess.Popen([sys.executable, "-I", "-c", program], stdin=subprocess.PIPE,
+    with subprocess.Popen([sys.executable, "-I", "-S", "-c", program], stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE, text=True, start_new_session=True) as cleanup:
         assert cleanup.stdout is not None
         directory = cast(TextIO, cleanup.stdout).readline().strip()
@@ -5315,6 +5316,8 @@ def user(message: Message, need: Need, action: UserAction, timeout: float, *, an
     if code == 4:
         return Result("held", err.removesuffix("\n") or out.removesuffix("\n"))
     if code == 0:
+        if out.startswith("pushover: skipped: "):
+            return Result("skipped", out.removeprefix("pushover: skipped: ").removesuffix("\n"))
         kept = next((line.removeprefix("pushover: kept: ") for line in out.splitlines()
                      if line.startswith("pushover: kept: ")), "")
         for line in out.splitlines():
@@ -6089,7 +6092,24 @@ def delivered_text(message: Message, entry_id: str) -> str:
                         "\n\n" + message.text, message.stamp, review_batch=message.review_batch)
 
 
+# The GitHub keys cold and Refused or needs go rows on the Alerts page (scripts/alerts/registry.py).
+KEYS_COLD_ALERT = 34
+REFUSED_ALERT = 41
+SWITCHED_TEXTS = {"github.keys_cold": KEYS_COLD_ALERT, AUTO_MODE_TEXT: REFUSED_ALERT, NEEDS_GO_TEXT: REFUSED_ALERT,
+                  **registry.NIXOS_ALERT_NUMBERS}
+
+
+def switched_off(options: Options) -> Result | None:
+    """The skip of a user push whose alert the Alerts page switched off, else None."""
+    number = SWITCHED_TEXTS.get(options.text_id) if options.to == USER else None
+    if number is None or switch.allowed(number):
+        return None
+    return Result("skipped", f"the Alerts page switched alert {number} off")
+
+
 def send(options: Options) -> Result:
+    if (off := switched_off(options)) is not None:
+        return off
     try:
         review_hold.sweep_legacy_reviews(staff.local_snapshot)
     except (OSError, ValueError, staff.StaffRefused) as error:
@@ -7365,7 +7385,9 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
     elif not remote_producer and not isinstance(route, CodexPaneRecipient):
         # An undelivered emergency releases its claim for a later attempt.
         # Other queued or kept messages retain their claims until delivery.
-        if (key is not None and not refused and not unproved_claude and held is None
+        # A copy the repeat guard holds keeps its claim, so the key window skips the next copies.
+        guard_held = isinstance(result, RepeatGuardHeld) and not emergency
+        if (key is not None and not refused and not unproved_claude and held is None and not guard_held
                 and isinstance(claim_result, ClaimGranted)
                 and not isinstance(result, (UncertainRelayDelivery, WorkerMessageUnconfirmed))
                 and ((emergency and result.outcome != "sent")
@@ -7376,7 +7398,7 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
                 forget_sent(push_identity, started)
         elif (key is not None and not refused and held is None and isinstance(claim_result, ClaimGranted)
               and not isinstance(result, RecordedDeliveryAcceptance)
-              and result.outcome in {"sent", "queued", "kept", "replaced", "skipped"}):
+              and (guard_held or result.outcome in {"sent", "queued", "kept", "replaced", "skipped"})):
             accept_sent(key, attempt_recipient.value, started, delivered=result.outcome == "sent", push=push_identity)
     if message.to == USER and (result.outcome == "failed" or (result.outcome == "held" and isinstance(result.failure, FailedPush))):
         result = user_failure(message, options.action, result, options.need, options.text_id)

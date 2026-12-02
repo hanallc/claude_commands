@@ -31,9 +31,12 @@ class FreeSpaceTest(unittest.TestCase):
                 _ = free_space.free_bytes("/Users/fixture")
 
     def test_linux_reads_statvfs(self) -> None:
-        stat = os.statvfs("/")
-        with mock.patch.object(sys, "platform", "linux"):
-            self.assertEqual(free_space.free_bytes("/") // stat.f_frsize, stat.f_bavail)
+        # A fixed statvfs reply: the real disk changes while other tests write to it.
+        stat = os.statvfs_result((1048576, 4096, 100, 50, 7, 10, 5, 5, 0, 255))
+        with (mock.patch.object(sys, "platform", "linux"),
+              mock.patch.object(os, "statvfs", return_value=stat) as statvfs):
+            self.assertEqual(free_space.free_bytes("/fixture"), 7 * 4096)
+        statvfs.assert_called_once_with("/fixture")
 
     def test_the_shell_form_runs_the_same_words(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

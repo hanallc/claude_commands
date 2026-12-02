@@ -117,10 +117,10 @@ def _limit_value(line: str) -> Decimal | None:
 def highest_daily_limit(changes: Sequence[LimitChange], current: Decimal, day: str) -> Decimal:
     """The highest daily limit in force on one UTC day."""
     start = int(datetime.combine(date.fromisoformat(day), time(), UTC).timestamp())
-    before = [change for change in changes if change.at < start]
-    after = [change for change in changes if change.at >= start]
-    at_start = before[-1].new if before else after[0].old if after else current
-    return max([at_start, *(change.new for change in after if change.at < start + 86400)])
+    before = [change for change in changes if change.at <= start]
+    after = [change for change in changes if start < change.at < start + 86400]
+    at_start = before[-1].new if before else changes[0].old if changes else current
+    return max([at_start, *(change.new for change in after)])
 
 
 def spend_from(inputs: measurement.MeasurementInputs, snapshot: measurement.AwsMeasurement | aws_config.MeasurementUnavailable,

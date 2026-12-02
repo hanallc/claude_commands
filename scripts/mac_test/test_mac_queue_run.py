@@ -20,10 +20,15 @@ import time
 from typing import BinaryIO, TextIO, cast
 import unittest
 from unittest import mock
+from uuid import uuid4
 
 from scripts.direct.wait_for_test_state import wait_until
-from scripts.lib import build_folders, conf, removal_guard, scratch
+from scripts.lib import build_copies, build_folders, conf, removal_guard, scratch
+from scripts.lib.build_copies_test_support import (FixedRegistrationKillPoint, fixed_registration_snapshot,
+                                                   kill_fixed_registration, private_copy_config)
 from scripts.lib.checkout_test_support import write_stdlib_tool
+from scripts.lib.git_test_support import commit_repository
+from scripts.lib.in_process_test_support import call_main
 from scripts.lib.process_group import send_process_group, signal_descendant
 from scripts.lib.python_startup.sitecustomize import startup_pythonpath
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -31,7 +36,7 @@ from scripts.build_hold import override_guard
 from scripts.build_hold.test_override_guard import installed_script
 from scripts.lint import tmp_sweep
 from scripts.lint import sweep
-from scripts.mac_test import eligibility, floor_claims, mac_queue_run, mac_test, mac_transport
+from scripts.mac_test import eligibility, floor_claims, mac_queue_run, mac_queue_worker, mac_test, mac_transport
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.production import staff
 from scripts.production.staff_test_support import fixture_runtime_id
@@ -198,40 +203,8 @@ with os.fdopen(os.dup(int(sys.argv[sys.argv.index("--caller-fd") + 1])), "rb") a
 
 
 def run_in_process(command: list[str], environment: dict[str, str]) -> subprocess.CompletedProcess[str]:
-    """Run the queue command in this process; the results match a child run of the same command.
-
-    Descriptors 1 and 2 go to private files for the run, so the output of each child process is kept too.
-    """
-    with ExitStack() as stack:
-        files = [stack.enter_context(tempfile.TemporaryFile()) for _ in range(2)]
-        streams = [stack.enter_context(open(file.fileno(), "w", encoding="utf-8", buffering=1, closefd=False))
-                   for file in files]
-        _ = sys.stdout.flush()
-        _ = sys.stderr.flush()
-        saved = [os.dup(1), os.dup(2)]
-        try:
-            _ = os.dup2(files[0].fileno(), 1)
-            _ = os.dup2(files[1].fileno(), 2)
-            with (mock.patch.dict(os.environ, environment, clear=True), redirect_stdout(streams[0]),
-                  redirect_stderr(streams[1])):
-                try:
-                    status = mac_queue_run.main(command[3:])
-                except SystemExit as error:
-                    if isinstance(error.code, str):
-                        print(error.code, file=sys.stderr)
-                    status = error.code if isinstance(error.code, int) else 1 if error.code is not None else 0
-                streams[0].flush()
-                streams[1].flush()
-        finally:
-            _ = os.dup2(saved[0], 1)
-            _ = os.dup2(saved[1], 2)
-            os.close(saved[0])
-            os.close(saved[1])
-        output: list[str] = []
-        for file in files:
-            _ = file.seek(0)
-            output.append(file.read().decode())
-    return subprocess.CompletedProcess(command, status, output[0], output[1])
+    """Run the `python -m scripts.mac_test.mac_queue_run` command in this process, with the result of a child run."""
+    return call_main(mac_queue_run.main, [mac_queue_run.__file__, *command[3:]], env=environment)
 
 
 def end_queue_fixture(process: ManagedProcess[str] | ManagedProcess[bytes] | subprocess.Popen[str] | subprocess.Popen[bytes],
@@ -289,6 +262,131 @@ class QueueRunTests(unittest.TestCase):
 
     def events(self, root: Path) -> list[list[str]]:
         return [line.split("\x1f")[:-1] for line in (root / "events").read_text().splitlines()]
+
+    def test_smoke_uses_a_fixed_registration_staging_name(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        private = private_copy_config(root)
+        source = root / "source"
+        source.mkdir()
+        placement = f"{uuid4().hex}/{uuid4().hex}"
+        with mock.patch.dict(os.environ, {**private.environment, "HOME": str(root), "MAC_PLACEMENT": placement}):
+            _ = subprocess.run(["git", "init", "-q", str(source)], check=True, capture_output=True)
+            _ = subprocess.run(["git", "-C", str(source), "remote", "add", "origin", "https://example.test/widget.git"],
+                               check=True, capture_output=True)
+            _ = (source / "tracked").write_text("source")
+            revision = commit_repository(source, "source")
+            with build_folders.fixed_repository_build_folder("widget", machine="mac", unit="verify") as folder:
+                (folder / "target").mkdir()
+                _ = (folder / "target/cache").write_text("Cargo output")
+            with (mock.patch("scripts.agents.remote.this_machine", return_value="mac"),
+                  mock.patch.object(sys, "stdin", io.StringIO("+")),
+                  mock.patch.object(build_folders, "linked_build_checkout",
+                                    wraps=build_folders.linked_build_checkout) as verify,
+                  redirect_stdout(io.StringIO())):
+                command = [sys.executable, "-c", "pass"]
+                result = mac_queue_worker.run_smoke_folder(source, "verify", revision, "", "", "fixture", command)
+            self.assertEqual(result, 4)
+            stage = source / ".git/mac-smoke-worktree"
+            verify.assert_any_call(stage / "checkout", source)
+            self.assertFalse(stage.exists())
+            self.assertEqual((folder / "target/cache").read_text(), "Cargo output")
+
+    def test_smoke_refuses_current_and_legacy_staging_before_writing_records(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        private = private_copy_config(root)
+        source = root / "source"
+        source.mkdir()
+        episode = uuid4().hex
+        placement = f"{episode}/{uuid4().hex}"
+        with mock.patch.dict(os.environ, {**private.environment, "HOME": str(root), "MAC_PLACEMENT": placement}):
+            _ = subprocess.run(["git", "init", "-q", str(source)], check=True, capture_output=True)
+            _ = subprocess.run(["git", "-C", str(source), "remote", "add", "origin", "https://example.test/widget.git"],
+                               check=True, capture_output=True)
+            _ = (source / "tracked").write_text("source")
+            revision = commit_repository(source, "source")
+            folder = root / "build/widget/mac"
+            (folder / "target").mkdir(parents=True)
+            _ = (folder / "target/cache").write_text("Cargo output")
+            _ = (folder / "local-work").write_text("fixed folder work")
+            stage = source / ".git/mac-smoke-worktree"
+            legacy = folder.parent / ".smoke-git-previous"
+            for path in (stage, legacy):
+                path.mkdir()
+                _ = (path / "data").write_bytes(b"saved work")
+            record_dir = mac_queue_worker.smoke_folder_record(episode).parent
+            record_dir.mkdir(parents=True)
+            _ = (record_dir / f"{uuid4().hex}.json").write_bytes(b"previous run")
+            before = fixed_registration_snapshot(root / "build", source, record_dir)
+            output = io.StringIO()
+            with (mock.patch("scripts.agents.remote.this_machine", return_value="mac"),
+                  mock.patch.object(sys, "stdin", io.StringIO("+")),
+                  redirect_stdout(output),
+                  self.assertRaises(build_folders.IncompleteFixedRegistration) as refused):
+                _ = mac_queue_worker.run_smoke_folder(source, "retry", revision, "", "", "fixture", [])
+            message = str(refused.exception)
+            self.assertIn(f"  staging folder: {stage}", message)
+            self.assertIn(f"  staging folder: {legacy}", message)
+            self.assertEqual(output.getvalue(), "")
+            self.assertEqual(fixed_registration_snapshot(root / "build", source, record_dir), before)
+
+    def test_smoke_refuses_a_registration_killed_after_the_start_mark(self) -> None:
+        self.assert_smoke_refuses_killed_registration(FixedRegistrationKillPoint.BEFORE_GIT)
+
+    def test_smoke_refuses_a_registration_killed_during_rescue(self) -> None:
+        self.assert_smoke_refuses_killed_registration(FixedRegistrationKillPoint.DURING_RESCUE)
+
+    def assert_smoke_refuses_killed_registration(self, point: FixedRegistrationKillPoint) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        private = private_copy_config(root)
+        source = root / "source"
+        source.mkdir()
+        episode = uuid4().hex
+        placement = f"{episode}/{uuid4().hex}"
+        with mock.patch.dict(os.environ, {**private.environment, "HOME": str(root), "MAC_PLACEMENT": placement}):
+            _ = subprocess.run(["git", "init", "-q", str(source)], check=True, capture_output=True)
+            _ = subprocess.run(["git", "-C", str(source), "remote", "add", "origin", "https://example.test/widget.git"],
+                               check=True, capture_output=True)
+            _ = (source / "tracked").write_bytes(b"source")
+            revision = commit_repository(source, "source")
+            folder = root / "build/widget/mac"
+            kill_fixed_registration(source, folder, revision, os.environ, point)
+            record = mac_queue_worker.smoke_folder_record(episode)
+            attempt = source / ".git/mac-linux-folder.retry"
+            before = fixed_registration_snapshot(root / "build", source, record.parent, attempt)
+            output = io.StringIO()
+            with (mock.patch("scripts.agents.remote.this_machine", return_value="mac"), redirect_stdout(output),
+                  self.assertRaises(build_folders.IncompleteFixedRegistration) as refused):
+                _ = mac_queue_worker.run_smoke_folder(source, "retry", revision, "", "", "fixture", [])
+            self.assertIn(f"  registration start mark: {build_folders.lease_path(folder)}", str(refused.exception))
+            self.assertEqual(output.getvalue(), "")
+            self.assertEqual(fixed_registration_snapshot(root / "build", source, record.parent, attempt), before)
+
+    def test_rows_81_82_smoke_refuses_untracked_directories_before_checkout(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        private = private_copy_config(root)
+        source = root / "source"
+        source.mkdir()
+        placement = f"{uuid4().hex}/{uuid4().hex}"
+        with mock.patch.dict(os.environ, {**private.environment, "HOME": str(root), "MAC_PLACEMENT": placement}):
+            _ = subprocess.run(["git", "init", "-q", str(source)], check=True, capture_output=True)
+            _ = subprocess.run(["git", "-C", str(source), "remote", "add", "origin", "https://example.test/widget.git"],
+                               check=True, capture_output=True)
+            _ = (source / "tracked").write_text("source")
+            revision = commit_repository(source, "source")
+            with build_folders.fixed_repository_build_folder("widget", machine="mac", unit="verify") as folder:
+                build_copies.prepare_fixed_checkout(source, folder, revision, reserved=("target",))
+                tracked = folder / "tracked"
+                _ = tracked.write_text("local edits")
+                notes = folder / "notes"
+                notes.mkdir()
+                _ = (notes / "proof").write_text("working data")
+            with (mock.patch("scripts.agents.remote.this_machine", return_value="mac"),
+                  mock.patch.object(sys, "stdin", io.StringIO("+")),
+                  redirect_stdout(io.StringIO()),
+                  self.assertRaisesRegex(ValueError, "untracked folders")):
+                _ = mac_queue_worker.run_smoke_folder(source, "verify", revision, "", "", "fixture", ["/usr/bin/true"])
+            self.assertEqual(tracked.read_text(), "local edits")
+            self.assertEqual((notes / "proof").read_text(), "working data")
 
     def write_block(self, path: Path, *, expired: bool = False, ci: mac_test.CiSwitch = "not_configured",
                     session: str = "holder-session") -> None:

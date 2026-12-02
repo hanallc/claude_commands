@@ -89,7 +89,7 @@ def images_root(root: Path) -> Path:
 
 
 def page_url() -> str:
-    """Return the fixed Images page path; the console's browser token signs its deletes."""
+    """Return the fixed Mockups page path; the console's browser token signs its deletes."""
     _ = change_page.console_folder(review_link.review_root().resolve())
     return PAGE_PATH
 
@@ -657,10 +657,10 @@ def render(status: change_page.DeliveryStatus, *, held_bodies: Callable[[], tupl
     refresh_seconds = settings.number("page_refresh_seconds")
     waiting_text = page_frame.QUESTION_WAITING.format(owner_role="owner")
     request_timeout = settings.whole("page_request_timeout_seconds")
-    content = (STYLE + page_frame.title("Images", "images", SCRIPT_VERSION)
+    content = (STYLE + page_frame.title("Mockups", "images", SCRIPT_VERSION)
                + page_frame.action_failure("image-action-failure")
                + f'<p hidden data-image-waiting role="status">{waiting_text}</p>'
-               + '<div data-image-layout><nav data-image-groups aria-label="Image groups"></nav>'
+               + '<div data-image-layout><nav data-image-groups data-page-top-offset aria-label="Image groups"></nav>'
                + f'<div><div data-images data-refresh-seconds="{refresh_seconds}"'
                + f' data-handled-answers="{" ".join(handled)}"'
                + f' {card_motion.attributes()} data-request-timeout-seconds="{request_timeout}"'
@@ -673,7 +673,7 @@ def render(status: change_page.DeliveryStatus, *, held_bodies: Callable[[], tupl
                + _answer_form("", "", "", rows, question=False) + '</article></template>'
                + '<noscript>Enable JavaScript to answer on an image.</noscript>'
                + f'<script>{SCRIPT}</script>')
-    return page_frame.rendered(change_page.document(content, "Images"), started, read_at, sequence=sequence)
+    return page_frame.rendered(change_page.document(content, "Mockups"), started, read_at, sequence=sequence)
 
 
 def image_form(body: str, token: str) -> tuple[str, str, dict[str, list[str]]]:
@@ -1500,9 +1500,9 @@ SCRIPT_VERSION = page_version.script_version(*VERSION_PARTS)
 
 
 def main(arguments: list[str]) -> int:
-    parser = argparse.ArgumentParser(description="Register an image for the console's Images page, or delete one.")
+    parser = argparse.ArgumentParser(description="Register an image for the console's Mockups page, or delete one.")
     actions = parser.add_subparsers(dest="action", required=True)
-    add = actions.add_parser("register", help="copy an image, a before and after pair, or a sequence to the Images page")
+    add = actions.add_parser("register", help="copy an image, a before and after pair, or a sequence to the Mockups page")
     _ = add.add_argument("--image", type=Path, action="append", default=[],
                          help="the image file to copy; repeat it with --name for a sequence")
     _ = add.add_argument("--name", action="append", default=[], help="the name of each sequence image, in --image order")
