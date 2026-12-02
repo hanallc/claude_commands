@@ -1208,7 +1208,7 @@ The due time uses the latest successful or failed read, plus `cost_explorer_inte
 The service reads `tick_interval_s` from `hana_aws.conf`.
 The notice names the last read, the due time, and the last successful read in the user's time zone.
 The check skips the notice when AWS is off, the UTC day reaches its read limit, or the refused key record holds calls.
-The next read ends the overdue streak.
+The next recorded account refresh ends the overdue streak.
 It saves the lookback days before it saves the older days.
 It logs a save error for an older day and continues with the other days.
 The query groups costs and quantities by usage type.

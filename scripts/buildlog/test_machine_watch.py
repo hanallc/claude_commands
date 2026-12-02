@@ -603,6 +603,19 @@ class MachineWatchTests(NotificationGuardedTestCase):
         saved = sorted(path.stem for path in self.paths.state.glob("*.json"))
         self.assertEqual(saved, ["hana-gpu", "mac-linux"])
 
+    def test_an_absent_aws_ledger_is_quiet_and_a_damaged_ledger_is_reported(self) -> None:
+        directory = target_config.ssh_target_state_directory("aws")
+        with (mock.patch.object(machine_watch, "watch_machine"), mock.patch.object(mac_idle, "watch_once"),
+              redirect_stderr(io.StringIO()) as errors):
+            machine_watch.watch_once(self.paths, START)
+            directory.mkdir(parents=True, exist_ok=True)
+            machine_watch.watch_once(self.paths, START)
+            self.assertEqual(errors.getvalue(), "")
+            _ = (directory / "cost-ledger.json").write_text('{"version":2,"charge_refresh_at":false}\n')
+            machine_watch.watch_once(self.paths, START)
+        self.assertIn("AWS cost read check failed: ledger evidence is unavailable: charge_refresh_at", errors.getvalue())
+        self.assertEqual(self.commands, [])
+
     def test_minute_sample_runs_the_watch_on_natedev(self) -> None:
         _ = write_config_fixture(self.root / "config/build_admission.conf")
         with mock.patch.object(sample, "sample", return_value=sample.SampleTaken(1000, "natedev")), \
