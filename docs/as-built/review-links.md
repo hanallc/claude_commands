@@ -1824,6 +1824,8 @@ A failed start render tries again at the clock age.
 Each process keeps the List items it decodes (`the_list.load`), by path.
 A read opens each file again and decodes it only when its text or the user zone changed.
 An item with a legacy repeat takes its run allowance from the settings, so it is not kept.
+One render reads the state root and finds each List folder and its link target once (`record_store.shared_record_folders`).
+A staff move shows on the next render.
 The List fixture server renders on each request.
 The page uses the shared status line in `page_frame.py`.
 The page owner button opens the shared New item dialog.

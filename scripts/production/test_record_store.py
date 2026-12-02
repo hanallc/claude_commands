@@ -229,6 +229,27 @@ class NumberedRecordsTests(unittest.TestCase):
             self.assertEqual(store.read("R1"), record_store.RecordText(fields, body))
             self.assertEqual(store.field("R1", "description"), text)
 
+    def test_shared_record_folders_read_the_state_root_and_each_link_once(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        first, second = root / "first", root / "second"
+        (first / "keeper" / "list").mkdir(parents=True)
+        (first / "alias").symlink_to(first / "keeper")
+        self.enterContext(patch.dict(os.environ, {"SHOWRUNNER_STATE_DIR": str(first)}))
+        keeper = record_store.NumberedRecords(staff.StaffId("keeper"), "list", "L", "list item", ValueError)
+        alias = record_store.NumberedRecords(staff.StaffId("alias"), "list", "L", "list item", ValueError)
+        invalid = record_store.NumberedRecords(staff.StaffId(".."), "list", "L", "list item", ValueError)
+        expected = (keeper.folder(), alias.folder(), record_store.folder_identity(alias.folder()))
+        self.assertEqual(expected[2], (first / "keeper" / "list").resolve())
+        with record_store.shared_record_folders():
+            os.environ["SHOWRUNNER_STATE_DIR"] = str(second)
+            self.assertEqual((keeper.folder(), alias.folder(), record_store.folder_identity(alias.folder())), expected)
+            with patch.object(Path, "resolve", side_effect=AssertionError("resolve")):
+                self.assertEqual(record_store.folder_identity(alias.folder()), expected[2])
+            with self.assertRaisesRegex(ValueError, "invalid owner staff id"):
+                _ = invalid.folder()
+        self.assertEqual(keeper.folder(), second / "keeper" / "list")
+        self.assertEqual(record_store.folder_identity(alias.folder()), (second / "alias" / "list").resolve())
+
     def test_shared_record_headers_match_uncached_reads_until_a_file_changes(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(patch.dict(os.environ, {"SHOWRUNNER_STATE_DIR": str(root / "state")}))

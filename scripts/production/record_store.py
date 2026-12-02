@@ -865,6 +865,39 @@ def shared_record_headers() -> Generator[None]:
             _save_headers(cache.entries)
 
 
+@dataclass(frozen=True)
+class _FolderMemo:
+    root: Path
+    folders: dict[tuple[str, str], Path]
+    identities: dict[Path, Path]
+
+
+_folder_memo: ContextVar[_FolderMemo | None] = ContextVar("_folder_memo", default=None)
+
+
+@contextmanager
+def shared_record_folders() -> Generator[None]:
+    """Read the state root and each record folder once in the scope (List 713).
+
+    The Studio page asks for List folders about 4,300 times in each render. A staff move shows on the next render.
+    """
+    token = _folder_memo.set(_FolderMemo(state_root(), {}, {}))
+    try:
+        yield
+    finally:
+        _folder_memo.reset(token)
+
+
+def folder_identity(folder: Path) -> Path:
+    """Return the folder with its links resolved, once for each folder in a shared scope."""
+    memo = _folder_memo.get()
+    if memo is None:
+        return folder.resolve()
+    if (identity := memo.identities.get(folder)) is None:
+        identity = memo.identities[folder] = folder.resolve()
+    return identity
+
+
 def _selected_fields(fields: dict[str, list[str]], keys: frozenset[str]) -> dict[str, list[str]]:
     """Copy the fields, so that a caller that changes its result does not change the saved header."""
     return {key: list(values) for key, values in fields.items() if not keys or key in keys}
@@ -1276,9 +1309,15 @@ class NumberedRecords:
         return re.fullmatch(re.escape(self.prefix) + r"[1-9][0-9]*", identity) is not None
 
     def folder(self) -> Path:
+        memo = _folder_memo.get()
+        if memo is not None and (saved := memo.folders.get((self.owner, self.collection))) is not None:
+            return saved
         if not self.owner or Path(self.owner).name != self.owner or self.owner in (".", ".."):
             raise self.error_type("invalid owner staff id")
-        return state_root() / self.owner / self.collection
+        folder = (state_root() if memo is None else memo.root) / self.owner / self.collection
+        if memo is not None:
+            memo.folders[(self.owner, self.collection)] = folder
+        return folder
 
     def path(self, identity: str) -> Path:
         if not self.valid_id(identity):
