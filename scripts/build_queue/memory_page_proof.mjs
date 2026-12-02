@@ -2950,6 +2950,11 @@ try {
               const left = Math.floor(Math.min(tipBox.left, rowBox.left, chartBox.left));
               const top = Math.floor(Math.min(tipBox.top, rowBox.top, chartBox.top));
               return {width:${width}, tooltip:[tipBox.width,tipBox.height], longest:${longestTipLine}(card, labels),
+                // Each line as [label, label width, value width], and each other cell as [class, width], for a failure message.
+                lineWidths:labels.map(label => [label.textContent.slice(0, 24), Math.round(bounds(label).width),
+                  Math.round(label.nextElementSibling ? bounds(label.nextElementSibling).width : 0)]),
+                otherWidths:[...card.children].filter(cell => !['DT','DD'].includes(cell.tagName) || cell.matches('.caption, .long, .program-memory'))
+                  .map(cell => [cell.className || cell.tagName, Math.round(bounds(cell).width), cell.scrollWidth]),
                 labelWidth:bounds(labels[0]).width, split, wrapped,
                 tracks:getComputedStyle(card).gridTemplateColumns,
                 belowRow:tipBox.top >= Math.max(rowBox.bottom,chartBox.bottom),
@@ -2993,8 +2998,9 @@ try {
             if (width === 1440) {
               assert.deepEqual(layout.wrapped, [], 'The desktop tooltip must use one line for each label and the title.');
               assert.ok(layout.textWidth[0] <= 576.5, 'The desktop tooltip must be at most 36rem wide. ' + JSON.stringify(layout.textWidth));
-              assert.ok(Math.abs(layout.tooltip[0] - Math.min(576, layout.longest)) <= 1,
-                'The desktop tooltip must be as wide as its longest line. ' + JSON.stringify([layout.tooltip[0], layout.longest]));
+              assert.ok(Math.abs(layout.textWidth[0] - Math.min(576, layout.longest)) <= 1,
+                'The desktop tooltip must be as wide as its longest line. ' + JSON.stringify({card:layout.textWidth,
+                  tip:layout.tooltip[0], longest:layout.longest, tracks:layout.tracks, lines:layout.lineWidths, other:layout.otherWidths}));
               assert.deepEqual(layout.chartScale, [1, 1], 'The desktop charts must draw at their own width, so text keeps its size.');
             }
             if (capture) {
