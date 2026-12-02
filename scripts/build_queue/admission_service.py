@@ -17,7 +17,7 @@ import json
 from dataclasses import dataclass, field, fields, is_dataclass, replace
 from datetime import UTC, datetime
 from enum import Enum, auto
-from functools import cache, partial
+from functools import cache, cached_property, partial
 from importlib import import_module
 import math
 import os
@@ -1866,6 +1866,16 @@ class _MacHostExcluded:
 type _MacStepPolicy = eligibility.KnownRepository | target_config.ExcludedTarget | placement.HostEvidenceUnavailable
 
 
+def _read_mac_mirror_root_eligibility() -> placement.AllowedHost | placement.TemporaryExclusion:
+    from scripts.mac_test import offload
+
+    try:
+        _ = offload.mac_mirror_root()
+    except conf.Unusable as error:
+        return placement.TemporaryExclusion(str(error))
+    return placement.AllowedHost()
+
+
 @dataclass(frozen=True)
 class _MacHostReading:
     observed_at: float
@@ -1874,6 +1884,10 @@ class _MacHostReading:
     claims: tuple[HeldClaim, ...]
     probed_claims: dict[Path, HeldClaim]
     probe: offload.MacHostProbeSnapshot | _MacHostExcluded
+
+    @cached_property
+    def mirror_root_eligibility(self) -> placement.AllowedHost | placement.TemporaryExclusion:
+        return _read_mac_mirror_root_eligibility()
 
 
 @dataclass(frozen=True)
@@ -2517,6 +2531,7 @@ SCALER_SETTLEMENT_REQUESTED = placement.AttemptDeclined("scaler settlement reque
 # A cancelled AWS claim stays current until the provider settlement closes it.
 AWS_CANCEL_PENDING = "provider settlement remains pending"
 GUEST_SETTLEMENT_REQUESTED = placement.AttemptDeclined("Mac Linux settlement requested")
+GUEST_SETTLED_WITHOUT_START = placement.PrelaunchRefused(GUEST_SETTLEMENT_REQUESTED.reason)
 # AWS is not eligible while every cloud gate slot is in use; the wait row shows this reason.
 CLOUD_SLOTS_FULL = placement.TemporaryExclusion("cloud slots full")
 
@@ -2537,6 +2552,13 @@ def _placement_history_applies(saved: records.SavedPlacementAssignment, request:
 
 def _guest_start_observed(saved: records.SavedPlacementAssignment) -> bool:
     return saved.guest_execution_observed or isinstance(saved.confirmed_guest_start, records.ConfirmedGuestStart)
+
+
+def _ssh_attempt_proved_no_start(saved: records.SavedPlacementAssignment) -> bool:
+    report = saved.terminal_report
+    return (saved.assignment.destination.provider == "ssh" and not _guest_start_observed(saved)
+            and isinstance(report, placement.TerminalAttemptReport)
+            and isinstance(report.outcome, BeforeLaunchRefusal))
 
 
 def _guest_retry_released(saved: records.SavedPlacementAssignment) -> bool:
@@ -2941,7 +2963,7 @@ class AdmissionServer:
         self.placement_replacements: ReplayLedger = ReplayLedger({})
         self.placement_requests: dict[str, wire.PlacementRequest] = {}
         self.placement_request_digests: dict[str, bytes] = {}
-        # When each waiting placement's client last asked; a request loaded at start counts from the start.
+        # When each waiting placement's client last asked in this load; _stopped_clients covers the loaded requests.
         self.placement_heard_at: dict[str, float] = {}
         self.heard_from_start: float = self.clock.now()
         self.input_event_count: int = 0
@@ -4615,12 +4637,16 @@ class AdmissionServer:
 
     def _stopped_clients(self, now: float, policy: records.AdmissionPolicy) -> dict[str, tuple[records.Waiter, float]]:
         """Name each waiting placement whose client stopped asking, with the time it last asked (List 1188)."""
-        limit = NO_CLIENT_REFRESH_TIMES * policy.timing.estimate_refresh_seconds
+        refresh = policy.timing.estimate_refresh_seconds
+        limit = NO_CLIENT_REFRESH_TIMES * refresh
+        # A placement not heard since this load counts from its estimate, a time its client surely asked, so a
+        # reload does not restart the silent time. Each client still gets one refresh time to ask after the load.
+        loaded = self.heard_from_start - (NO_CLIENT_REFRESH_TIMES - 1) * refresh
         stopped: dict[str, tuple[records.Waiter, float]] = {}
         for episode, waiting in self.waiters.items():
             if episode not in self.placement_requests:
                 continue
-            heard_at = self.placement_heard_at.get(episode, self.heard_from_start)
+            heard_at = self.placement_heard_at.get(episode, max(waiting.row.get("estimated_at", loaded), loaded))
             if now - heard_at >= limit:
                 stopped[records.waiter_owner(waiting.row)] = (waiting.row, heard_at)
         return stopped
@@ -5513,6 +5539,15 @@ class AdmissionServer:
             record = replace(record, slot_staff=step_staff(record.queue_waiter, self.host))
         return self._freeze_test_phase_need(record, config, share_percent)
 
+    def _step_ssh_attempts_proved_no_start(self, admission: ReservationRecord) -> bool:
+        owner = placement.SubmittingOwner(self.host, admission.owner.pid, admission.owner.start_time)
+        attempts = tuple(saved for saved in self.assignments.values()
+            if saved.assignment.episode == admission.episode and saved.assignment.owner == owner
+            and saved.assignment.since == admission.queue_waiter["since"]
+            and saved.assignment.destination.provider != "local"
+            and isinstance(saved.permission, placement.PermissionConsumed))
+        return bool(attempts) and all(_ssh_attempt_proved_no_start(saved) for saved in attempts)
+
     def _save_gate_rank(self, admission: ReservationRecord, move_id: str) -> None:
         run = admission.run
         row = admission.queue_waiter
@@ -5524,10 +5559,16 @@ class AdmissionServer:
         if rank is None or rank.first_owner != admission.owner or (rank.move_id and rank.repository):
             return
         line = rank.unit_place
-        inherited = isinstance(line, status_wire.UnitPlace) and line.took_place != "" and line.reservations == 0
-        if rank.since == row["since"] or inherited:
-            self.run_places[key] = replace(rank, move_id=rank.move_id or move_id,
-                                          repository=rank.repository or row.get("repository_name", admission.repo))
+        if rank.since != row["since"]:
+            if not isinstance(line, status_wire.UnitPlace) or line.took_place == "":
+                return
+            if line.reservations != 0:
+                if (line.reservations != 1 or not isinstance(line.first_status, status_wire.NoFirstStatus)
+                        or line.first_step != _local_step(admission).key
+                        or not self._step_ssh_attempts_proved_no_start(admission)):
+                    return
+        self.run_places[key] = replace(rank, move_id=rank.move_id or move_id,
+                                      repository=rank.repository or row.get("repository_name", admission.repo))
 
     def _gate_gap_start(self, admission: ReservationRecord, now: float) -> str | None:
         """Describe a local grant during an older gate's existing memory gap."""
@@ -6058,7 +6099,7 @@ class AdmissionServer:
     def _mac_step_policies(self, target: target_config.LocalTarget | target_config.SshTarget,
                            configuration: conf.ConfigRead, cycle: _MacHostProbeCycle,
                            ) -> dict[placement.HostEvidenceKey, _MacStepPolicy]:
-        """Select the mirrors required by the steps in this cycle."""
+        """Read the policy for each step in this cycle."""
         from scripts.build_targets import build_targets
         from scripts.mac_test import eligibility
 
@@ -6082,8 +6123,6 @@ class AdmissionServer:
         name = target.name
         settings = eligibility.probe_settings(configuration)
         policies = self._mac_step_policies(target, configuration, cycle)
-        setup_mirrors = sorted({policy.legacy_mirror_name for policy in policies.values()
-                                if isinstance(policy, eligibility.KnownRepository)})
         paths = claim_state.state_paths(name)
         with claim_state.locked(paths.lock, wait=False):
             probed_claims = {claim.path: claim for claim in claim_state.read_claims(paths)}
@@ -6093,7 +6132,7 @@ class AdmissionServer:
                           and isinstance(mirror := claim_state.saved_mac_repository(claim.record),
                                          claim_state.MacMirrorIdentity)})
         probe_started = time.monotonic_ns()
-        probe = self._probe_mac_host(name, settings, mirrors, setup_mirrors)
+        probe = self._probe_mac_host(name, settings, mirrors)
         with claim_state.locked(paths.lock, wait=False):
             claims, _ = claim_state.sweep_mac_replacements(paths, claim_state.read_claims(paths))
         if isinstance(probe, offload.MacHostProbeSnapshot):
@@ -6108,7 +6147,6 @@ class AdmissionServer:
         return _MacHostReading(cycle.observed_at, settings, policies, claims, probed_claims, probe)
 
     def _probe_mac_host(self, name: str, settings: eligibility.SshProbeSettings, mirrors: list[str],
-                        setup_mirrors: list[eligibility.LegacyMirrorName],
                         ) -> offload.MacHostProbeSnapshot | _MacHostExcluded:
         """Run one shared command when the host permits a probe."""
         from scripts.mac_test import eligibility, offload
@@ -6125,7 +6163,7 @@ class AdmissionServer:
             if not recover and isinstance(eligibility.read_backoff(time.time(), name), eligibility.ActiveBackoff):
                 return _MacHostExcluded("backoff")
             controller = offload.ProcessController(launch_gate=self.capture_launch_gate)
-            probe = offload.probe_mac_host(controller, settings, name, mirrors, setup_mirrors=setup_mirrors)
+            probe = offload.probe_mac_host(controller, settings, name, mirrors)
             if isinstance(eligibility.read_backoff(time.time(), name), eligibility.ActiveBackoff):
                 return _MacHostExcluded("backoff")
             if isinstance(probe, offload.UnavailableProbe):
@@ -6175,8 +6213,6 @@ class AdmissionServer:
             return target_config.ExcludedTarget(target, capacity)
         if isinstance(reading.probe, _MacHostExcluded):
             return target_config.ExcludedTarget(target, reading.probe.reason)
-        if reading.probe.setup.get(repository.legacy_mirror_name) is not offload.MacMirrorSetup.READY:
-            return target_config.ExcludedTarget(target, "copy")
         answer = build_targets.mac_disk_recovery_eligibility(
             target, reading.settings, repository, reading.probe.disk,
             partial(self._request_mac_disk_recovery, floor=offload.mac_disk_floor(reading.settings)))
@@ -6311,6 +6347,9 @@ class AdmissionServer:
                 disk_recovery = answer
             eligibility = (placement.TemporaryExclusion(answer.reason)
                 if isinstance(answer, target_config.ExcludedTarget) else placement.AllowedHost())
+            if destination.provider == "mac" and isinstance(eligibility, placement.AllowedHost):
+                eligibility = (shared.mirror_root_eligibility if isinstance(shared, _MacHostReading)
+                               else _read_mac_mirror_root_eligibility())
         paths = claim_state.state_paths(destination.target)
         if isinstance(shared, _MacHostReading):
             held = shared.claims
@@ -6901,8 +6940,8 @@ done
     def _target_retry(self, request: wire.PlacementRequest,
                       destination: placement.PlacementDestination, keys: PlacementEvidenceKeys
                       ) -> placement.RetryDecision | placement.EvidenceNeeded | RetryAfterAvailability:
-        if is_mac_linux_guest(destination) and any(_guest_retry_applies(saved, request)
-                                                  for saved in self.assignments.values()):
+        guest = is_mac_linux_guest(destination)
+        if guest and any(_guest_retry_applies(saved, request) for saved in self.assignments.values()):
             return placement.DoNotRetry(MAC_LINUX_START_UNCONFIRMED)
         saved = next((saved for saved in reversed(self.assignments.values())
             if saved.assignment.destination == destination and isinstance(saved.state, placement.ClosedAssignment)
@@ -6911,10 +6950,12 @@ done
             return placement.RetryAt(0)
         retry = saved.retry
         report = saved.terminal_report
+        # A guest retry after settlement can reuse the current availability reading.
         if (isinstance(retry, placement.RetryAt)
-                and (destination.provider == "scaler" or is_mac_linux_guest(destination))
+                and (destination.provider == "scaler" or guest)
                 and isinstance(report, placement.TerminalAttemptReport)
-                and isinstance(report.outcome, placement.PrelaunchRefused)):
+                and isinstance(report.outcome, placement.PrelaunchRefused)
+                and not (guest and report.outcome == GUEST_SETTLED_WITHOUT_START)):
             # The decline wait closes the target first; after it, the target needs a reading taken after the decline.
             if retry.deadline > self.clock.now():
                 return retry
@@ -6947,6 +6988,8 @@ done
             if isinstance(attempt.state, placement.ClosedAssignment)
             and isinstance(report, placement.TerminalAttemptReport)
             and isinstance(report.outcome, BeforeLaunchRefusal)
+            and not (report.outcome == GUEST_SETTLED_WITHOUT_START
+                     and is_mac_linux_guest(attempt.assignment.destination))
             and isinstance(attempt.provider, placement.ProviderClaimReference)
             and attempt.provider.provider == destination.provider and attempt.provider.target == destination.target
             and scopes_overlap(attempt.provider.scope, destination.scope, mac=destination.provider == "mac"))
@@ -8334,9 +8377,9 @@ done
         episode = assignment.episode
         attempt_key = execution_identity.attempt_key(episode, assignment.attempt)
         previous = saved.terminal_report
-        resubmitted = (isinstance(previous, placement.TerminalAttemptReport)
-                       and previous.outcome == GUEST_SETTLEMENT_REQUESTED
-                       and not saved.guest_settlement_requested_by_coordinator)
+        settlement_requested = (isinstance(previous, placement.TerminalAttemptReport)
+                                and previous.outcome == GUEST_SETTLEMENT_REQUESTED)
+        inferred_request = settlement_requested and not saved.guest_settlement_requested_by_coordinator
 
         def holds_slot() -> bool:
             active = self.assignments.get(attempt_key)
@@ -8352,10 +8395,16 @@ done
             result = guest_settlement(episode, placement.scaler_attempt_number(assignment.attempt),
                 holds_slot=holds_slot,
                 legacy_holder_ended=legacy_holder_ended)
-            if (resubmitted and isinstance(result, placement.DispatchPathSettled) and not _guest_start_observed(saved)
-                    and isinstance(saved.provider, placement.ProviderClaimReference)
-                    and _guest_no_start_proven(saved.provider)):
-                return GuestNoStartSettled()
+            if (settlement_requested and isinstance(result, placement.DispatchPathSettled)
+                    and not _guest_start_observed(saved)
+                    and isinstance(saved.provider, placement.ProviderClaimReference)):
+                try:
+                    if _guest_no_start_proven(saved.provider):
+                        return GuestNoStartSettled()
+                except (OSError, conf.Unusable):
+                    # Keep the provider's settlement for an explicit request.
+                    if inferred_request:
+                        raise
             return result
 
         probe = self._dispatch_settlement_probe(saved, read_dispatch)
@@ -8372,12 +8421,16 @@ done
         report = expired.terminal_report
         # A resubmit without no-start proof cannot retry if the coordinator ends.
         may_have_started = _guest_start_observed(saved) or (
-            resubmitted and not isinstance(settlement.result, GuestNoStartSettled))
+            inferred_request and not isinstance(settlement.result, GuestNoStartSettled))
         if may_have_started and (isinstance(report, placement.NoTerminalReport)
                 or isinstance(report.outcome, placement.AttemptDeclined | placement.PrelaunchRefused)):
             report = placement.TerminalAttemptReport(
                 placement.AttemptCancelled("The Mac Linux guest ended without a verdict"),
                 placement.DispatchPathSettled(), self.clock.now())
+        elif (isinstance(settlement.result, GuestNoStartSettled)
+                and isinstance(report, placement.TerminalAttemptReport)
+                and report.outcome == GUEST_SETTLEMENT_REQUESTED):
+            report = replace(report, outcome=GUEST_SETTLED_WITHOUT_START)
         terminal = (replace(report, path=placement.DispatchPathSettled())
                     if isinstance(report, placement.TerminalAttemptReport) else self._lost_report())
         # Keep the settlement time for a reused submission after the worker forgets the attempt.
@@ -9068,6 +9121,11 @@ done
                 return [status_wire.PlacementStatusReply(saved)]
             if request.include_permission:
                 permission, report = saved.permission, saved.terminal_report
+                # Preserve the launch status for Mac Linux settlement.
+                if (is_mac_linux_guest(saved.assignment.destination)
+                        and isinstance(report, placement.TerminalAttemptReport)
+                        and report.outcome == GUEST_SETTLED_WITHOUT_START):
+                    report = replace(report, outcome=GUEST_SETTLEMENT_REQUESTED)
             else:
                 permission, report = status_wire.LAUNCH_PERMISSION_NOT_REPORTED, placement.NoTerminalReport()
             status = status_wire.KnownPlacementStatus(saved.assignment, self._assignment_state(saved), saved.provider,

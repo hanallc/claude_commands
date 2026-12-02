@@ -1568,7 +1568,10 @@ The sender prints each send outcome header to the journal.
 A waiting placement whose client stopped asking keeps its place, but it holds no row behind it (List 1188).
 A live placement client asks again each waiting pass. The service keeps the time of each client's last request in memory.
 A client that has not asked for 2 × `estimate_refresh_seconds` has stopped. The factor 2 is a rule of the code, not a setting.
-After a service start, a loaded placement counts from the start time.
+A service start or reload keeps no request times. A loaded placement counts from the later of its estimate time
+and the load time less one `estimate_refresh_seconds`. Its client surely asked at its estimate time, so a reload
+does not restart the silent time. Each client still gets one refresh time after a load to ask again.
+Limit: after each load a dead head stops no sooner than one refresh time later, so loads closer than that, without end, keep it.
 The pass gives such rows to the walk in `QueueInputs.stopped_clients`. The walk does not make such a row the queue head or the first held row.
 The row cannot start, so it takes no memory. When its client asks again, the row is the head again at once.
 The service tells the owner session one time for each stop, through `send_admission_alert` with a once key.

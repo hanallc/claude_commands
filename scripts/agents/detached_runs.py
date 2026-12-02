@@ -4568,8 +4568,52 @@ def command_record_exit(args: argparse.Namespace) -> int:
     return 0
 
 
+@dataclass(frozen=True)
+class RunIdRecords:
+    """The records of one bare run id in the open run folders of the local staff file."""
+
+    searched: tuple[Path, ...]
+    found: tuple[Path, ...]
+
+
+def _run_id_records(run_id: str) -> RunIdRecords:
+    """Look for `<run id>.json` in the detached runs folder of each open run in the staff file."""
+    folders = sorted({row.run.path for row in staff.local_snapshot().rows if isinstance(row.run, staff.OpenRun)})
+    searched = tuple(Path(folder) / DETACHED_RUNS_DIR for folder in folders)
+    return RunIdRecords(searched, tuple(runs / f"{run_id}.json" for runs in searched
+                                        if (runs / f"{run_id}.json").is_file()))
+
+
+def _stop_record(argument: str) -> Path | None:
+    """Resolve a record path or a bare run id; print the refusal when neither names one record."""
+    path = Path(argument).resolve()
+    run_id = Path(argument).name.removesuffix(".json")
+    if path.is_file():
+        return path
+    if "/" in argument or not run_id:
+        print(f"detached_runs: no run record at {path}", file=sys.stderr)
+        return None
+    try:
+        records = _run_id_records(run_id)
+    except (OSError, staff.StaffUnreadable) as error:
+        print(f"detached_runs: cannot read the open runs to find run {run_id}: {error}", file=sys.stderr)
+        return None
+    if len(records.found) == 1:
+        return records.found[0].resolve()
+    if records.found:
+        places = "\n".join(f"  {found}" for found in records.found)
+        print(f"detached_runs: more than one record for run {run_id}; pass one record path:\n{places}", file=sys.stderr)
+        return None
+    places = "\n".join(f"  {runs}" for runs in records.searched) or "  (the staff file has no open run)"
+    print(f"detached_runs: no record for run {run_id} in the open runs of the staff file; searched:\n{places}",
+          file=sys.stderr)
+    return None
+
+
 def command_stop(args: argparse.Namespace) -> int:
-    path = Path(str(getattr(args, "record", ""))).resolve()
+    path = _stop_record(str(getattr(args, "record", "")))
+    if path is None:
+        return 1
     try:
         if stop_command(path, str(getattr(args, "reason", ""))):
             print(f"stopped {path.stem}: its result comes from the supervisor")
@@ -4629,7 +4673,7 @@ def main(argv: list[str] | None = None) -> int:
     deferred.set_defaults(handler=command_deliver_deferred)
     stop = verbs.add_parser("stop", help="stop a running command; its supervisor delivers the stopped result")
     _ = stop.add_argument("--reason", required=True, help="the Stop reason line of the result")
-    _ = stop.add_argument("record")
+    _ = stop.add_argument("record", help="the run record path, or a bare run id of an open run in the staff file")
     stop.set_defaults(handler=command_stop)
     reap = verbs.add_parser("reap", help="end the running records whose supervisor is gone")
     _ = reap.add_argument("--session-dir", required=True)

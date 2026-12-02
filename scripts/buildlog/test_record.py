@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import fcntl
 from functools import cached_property
 from dataclasses import replace
 from contextlib import closing
@@ -1619,6 +1620,33 @@ printf '%s\n' "$BUILDLOG_TARGET_FOLDER"
         self.assertIs(record["cached"], False)
         self.assertNotEqual(record["id"], CALL_ID)
         self.assertIsNone(record["run_id"])
+
+    def test_write_call_reopens_a_month_log_replaced_before_its_lock(self) -> None:
+        path = store.host_file(store.host_name(), START)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _ = path.write_text('{"id":"old"}\n{"id":"unfinished"}')
+        retired = path.with_name("retired.jsonl")
+        os.link(path, retired)
+        replacement = path.with_name("replacement.jsonl")
+        _ = replacement.write_text('{"id":"migrated"}\n')
+        flock = fcntl.flock
+
+        def replace_before_first_lock(fd: int, operation: int) -> None:
+            if replacement.exists():
+                self.assertTrue(os.path.samestat(os.fstat(fd), path.stat()))
+                with path.open("rb") as writer:
+                    flock(writer.fileno(), fcntl.LOCK_EX)
+                    os.replace(replacement, path)
+            flock(fd, operation)
+
+        with (mock.patch.object(recorder, "who", return_value={}),
+              mock.patch.object(recorder, "git_facts", return_value={}),
+              mock.patch.object(fcntl, "flock", side_effect=replace_before_first_lock) as lock):
+            recorder.write_call(START, {}, record_id=CALL_ID)
+
+        self.assertEqual(lock.call_count, 2)
+        self.assertEqual([row["id"] for row in store.locked_rows(path)], ["migrated", CALL_ID])
+        self.assertEqual(retired.read_text(), '{"id":"old"}\n{"id":"unfinished"}')
 
     def test_call_records_cargo_token_wait_separately_from_total_wait(self) -> None:
         result = self.record(
