@@ -392,6 +392,7 @@ The local target also reads the `/build:hold` holds in force. An unreadable hold
 An SSH target also reads its block and one switch in its settings file: `offload` for a macOS target, `enabled` for another target.
 Only an explicit `off` counts. A missing `enabled.<machine>` key, an unusable value or an unreadable record counts as in use.
 A missing live settings file or a missing switch key reads the committed file, as the router does, so the committed `offload` value counts.
+If both the live and committed settings lack the switch, the settings check counts the target as in use without a warning.
 A block is a lease that a showrunner gives to one session. It does not count when its holder asks.
 `mac.locked` in `send.py` asks with its `sender=` value, so the block holder still reaches the user.
 For a Mac that is off on purpose, `send.py` prints `SKIPPED: the Mac is off on purpose (<reason>)` and exits 0.

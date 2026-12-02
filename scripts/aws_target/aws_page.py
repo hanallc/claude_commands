@@ -97,14 +97,22 @@ class SpendTile(TypedDict):
     note: str
     # nate's words for the runs outside the daily limit; absent on a day with none.
     title: NotRequired[str]
-    # The label under `usd` when the day has runs outside the daily limit, and the amount beside it.
+    # The label under `usd`, and the amount outside the daily limit beside it; absent on a card with no spend.
     inside: NotRequired[str]
     outside: NotRequired['OutsidePart']
+    breakdown: NotRequired[list['SpendRow']]
 
 
 class OutsidePart(TypedDict):
     usd: str
     label: str
+
+
+class SpendRow(TypedDict):
+    label: str
+    usd: str
+    # 'sub' is a part of the row above it; 'total' is the sum of the plain rows.
+    kind: Literal['', 'sub', 'total']
 
 
 class LateBillData(TypedDict):
@@ -421,39 +429,59 @@ def without_prices(table: spot_table.Table) -> spot_table.Table:
                    rows=tuple(tuple(row[index] for index in keep) for row in table.rows))
 
 
-def day_tile(label: str, day: str, spend: aws_spend.Spend, limit: bool) -> SpendTile:
+def card_tile(label: str, card: aws_spend.CardSpend, note: str, words: Sequence[str] = ()) -> SpendTile:
+    """One spend card as nate approved it in picture 58b35fc5f5fd (List 1023)."""
+    used, fixed, booked = (amount.quantize(Decimal('0.01')) for amount in (card.used, card.fixed, card.booked))
+    total = f'${used + fixed + booked:.2f}'
+    tile: SpendTile = {
+        'label': label, 'usd': total, 'note': note, 'inside': 'inside the daily limit',
+        'outside': {'usd': f'${card.outside:.2f}', 'label': 'outside the daily limit'},
+        'breakdown': [{'label': 'Used', 'usd': f'${used:.2f}', 'kind': ''},
+                      {'label': 'Fixed', 'usd': f'${fixed:.2f}', 'kind': ''},
+                      {'label': 'Hana storage', 'usd': f'${card.hana_storage:.2f}', 'kind': 'sub'},
+                      {'label': 'Booked rest of running machines', 'usd': f'${booked:.2f}', 'kind': ''},
+                      {'label': 'Total', 'usd': total, 'kind': 'total'}]}
+    if words:
+        tile['title'] = 'Outside the daily limit: ' + '; '.join(words)
+    return tile
+
+
+def day_tile(label: str, day: str, spend: aws_spend.Spend, *, past: bool = False,
+             limit_changes: Sequence[aws_spend.LimitChange] = ()) -> SpendTile:
+    """A past day shows the AWS bill so far and the highest daily limit of that day (List 1042)."""
     found = next((row for row in spend.days if row.day == day), None)
     if found is None:
         return {'label': label, 'usd': '—', 'note': f'UTC {day}: no spend day yet'}
-    source = 'estimate' if found.source != 'AWS bill' else 'provisional bill' if found.provisional_bill else 'bill'
-    of_limit = f' of the ${spend.daily_limit:.2f} daily limit' if limit else ''
+    if found.provisional_bill or (past and found.bill_so_far is not None):
+        source = 'AWS bill so far (it can still change), of'
+    else:
+        source = 'AWS bill of' if found.source == 'AWS bill' else 'estimate of'
+    limit = aws_spend.highest_daily_limit(limit_changes, spend.daily_limit, day) if past else spend.daily_limit
+    of_limit = f'{source} the ${limit:.2f} daily limit' + (' (the highest limit that day)' if past else '')
     outside = found.outside_daily_limit
-    if not outside.runs:
-        return {'label': label, 'usd': f'${found.usd:.2f}', 'note': f'UTC {day}, {source}{of_limit}. {found.runs} gate runs.'}
-    # bob, List 930: the large number is the cost that counts for the daily limit; the note gives the rest.
-    counted = max(found.usd - outside.usd, Decimal(0))
-    # nate approved image 6dab54f1c383: the inside and outside amounts side by side, the same size.
-    return {'label': label, 'usd': f'${counted:.2f}',
-            'note': f'UTC {day}, {source}{of_limit}. {found.runs - outside.runs} gate runs inside the limit, '
-                    + f'{outside.runs} outside. Day total ${found.usd:.2f}.',
-            'title': 'Outside the daily limit: ' + '; '.join(outside.words),
-            'inside': 'inside the daily limit',
-            'outside': {'usd': f'${outside.usd:.2f}', 'label': 'outside the daily limit'}}
+    runs = (f'{found.runs} gate runs.' if not outside.runs
+            else f'{found.runs - outside.runs} gate runs inside the limit, {outside.runs} outside.')
+    return card_tile(label, aws_spend.day_card(found, bill_so_far=past), f'UTC {day}, {of_limit}. {runs}',
+                     outside.words)
 
 
-def spend_data(spend: aws_spend.Spend | aws_config.MeasurementUnavailable, now: int, pace_days: int) -> SpendData:
-    """Today, yesterday and the month to date, as the buildlog report shows them."""
+def spend_data(spend: aws_spend.Spend | aws_config.MeasurementUnavailable, now: int, pace_days: int,
+               limit_changes: Sequence[aws_spend.LimitChange] = ()) -> SpendData:
+    """Today, yesterday and the month to date, each split as nate's List 1023 picture shows."""
     if isinstance(spend, aws_config.MeasurementUnavailable):
         return {'unavailable': f'AWS spend unavailable: {spend.reason}.', 'tiles': [], 'forecast': ''}
     today = datetime.fromtimestamp(now, UTC).date()
-    tiles = [day_tile('Today', today.isoformat(), spend, True),
-             day_tile('Yesterday', (today - timedelta(days=1)).isoformat(), spend, True)]
+    tiles = [day_tile('Today', today.isoformat(), spend),
+             day_tile('Yesterday', (today - timedelta(days=1)).isoformat(), spend, past=True, limit_changes=limit_changes)]
     month = aws_spend.month_spend(spend.days, today, pace_days)
     if month is None:
         tiles.append({'label': 'Month to date', 'usd': '—', 'note': f'UTC {today:%Y-%m}: no billed day yet'})
         return {'unavailable': '', 'tiles': tiles, 'forecast': ''}
-    tiles.append({'label': 'Month to date', 'usd': f'${month.to_date:.2f}',
-                  'note': f'UTC {today:%Y-%m}, of the ${spend.monthly_limit:.2f} monthly limit.'})
+    words = tuple(dict.fromkeys(words for day in spend.days if day.day.startswith(f'{today:%Y-%m}')
+                                for words in day.outside_daily_limit.words))
+    tiles.append(card_tile('Month to date', aws_spend.month_card(spend.days, today),
+                           f'UTC {today:%Y-%m}, of the ${spend.monthly_limit:.2f} monthly limit. '
+                           + 'The monthly limit counts both amounts.', words))
     forecast = (f'Month forecast: ${month.forecast:.2f} at ${month.pace:.2f} a day, the average of the last '
                 + f'{month.billed_days} billed days. 32-CPU gate compute is {month.gate_share:.0%} of the spend on those days.')
     return {'unavailable': '', 'tiles': tiles, 'forecast': forecast}
@@ -724,8 +752,10 @@ def publish(directory: Path, now: int, folder: Path, *, settings_path: Path | No
     started = time.perf_counter()
     configuration = conf.read(settings_path) if settings_path else conf.read_or_repository('aws_target')
     today = datetime.fromtimestamp(now, UTC).date().isoformat()
-    read = aws_spend.read_spend(settings_path or conf.path('aws_target'), directory, now, today)
-    spend = spend_data(read, now, configuration.whole('spend_pace_days'))
+    source = settings_path or conf.path('aws_target')
+    read = aws_spend.read_spend(source, directory, now, today)
+    # One git log read of the settings file, about 50 ms: the daily limits of Yesterday (List 1042).
+    spend = spend_data(read, now, configuration.whole('spend_pace_days'), aws_spend.daily_limit_changes(source))
     try:
         spending = aws_config.read_settings(configuration)
         watched = ledger.CostLedger(directory).read_charge_watch(spending, now)
