@@ -1447,6 +1447,7 @@ The run count includes each launch attempt once.
 Each tile with runs divides the unrounded total by its run count.
 The Today chart uses accrued charges inside the daily limit, and the month chart includes all accrued charges.
 Both charts include Cost Explorer fees.
+The month chart adds recorded fees to estimates and uses saved AWS bill totals as recorded.
 The charts show the limit and extend a line fitted to the saved spend points.
 A forecast at or above the limit says "over the limit".
 The payload keeps the earlier breakdown, note, and forecast for pages that are already open.

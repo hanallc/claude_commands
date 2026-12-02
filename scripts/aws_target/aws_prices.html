@@ -482,8 +482,9 @@ function drawSpendChart(chart) {
   limit.style.top = `${limitY / height * 100}%`;
   const box = element("div", undefined, "spend-chart");
   box.append(plot, limit);
+  const over = chart.over_limit ?? (chart.trend_end >= chart.limit);
   const forecast = element("div", chart.forecast,
-    chart.trend_end >= chart.limit ? "spend-chart-forecast over" : "spend-chart-forecast");
+    over ? "spend-chart-forecast over" : "spend-chart-forecast");
   return [box, forecast];
 }
 

@@ -363,31 +363,41 @@ class AwsPageSpendCardTests(unittest.TestCase):
         self.assertEqual((monthly_chart['points'][1], monthly_chart['points'][-1]), ((1, 1.5), (12, 18)))
         self.assertEqual((monthly_chart['limit'], monthly_chart['forecast']),
                          (400, 'Forecast $1116.00 at Dec 31, over the limit'))
-        for daily_limit, monthly_limit, day_words, month_words in (
-                ('25', '1117', 'Forecast $24.00 inside the limit at 24:00 UTC', 'Forecast $1116.00 at Dec 31'),
-                ('24', '1116', 'Forecast $24.00 at 24:00 UTC, over the limit', 'Forecast $1116.00 at Dec 31, over the limit')):
+        for hours, inside_usd, daily_limit, monthly_limit, day_words, month_words in (
+                (12, '12', '25', '1117', 'Forecast $24.00 inside the limit at 24:00 UTC', 'Forecast $1116.00 at Dec 31'),
+                (12, '12', '24', '1116', 'Forecast $24.00 at 24:00 UTC, over the limit', 'Forecast $1116.00 at Dec 31, over the limit'),
+                (1, '.7625', '18.30', '1000', 'Forecast $18.30 at 24:00 UTC, over the limit', 'Forecast $939.30 at Dec 31')):
             with self.subTest(daily_limit=daily_limit, monthly_limit=monthly_limit):
-                with_limits = replace(spend, daily_limit=Decimal(daily_limit), monthly_limit=Decimal(monthly_limit))
-                day_tile, _, month_tile = aws_page.spend_data(with_limits, now, 3)['tiles']
+                end = start + hours * 3600
+                inside, outside = day.intervals
+                today = replace(day, intervals=(replace(inside, end=end, usd=Decimal(inside_usd)),
+                                                replace(outside, end=end, usd=Decimal(hours) / 2)))
+                with_limits = replace(spend, days=(today, billed), daily_limit=Decimal(daily_limit),
+                                      monthly_limit=Decimal(monthly_limit))
+                day_tile, _, month_tile = aws_page.spend_data(with_limits, end, 3)['tiles']
                 daily_chart, monthly_chart = day_tile.get('chart'), month_tile.get('chart')
                 assert daily_chart is not None and monthly_chart is not None
                 self.assertEqual(daily_chart['forecast'], day_words)
                 self.assertEqual(monthly_chart['forecast'], month_words)
-        for fee, historic_fee, day_end, month_end, day_forecast, month_forecast in (
-                ('0', '0', 12, 20, '$24.00', '$417.95'), ('1', '.25', 13, 21.25, '$26.54', '$447.33')):
-            with self.subTest(fee=fee, historic_fee=historic_fee):
+        for source, saved_usd, fee, historic_fee, prior_total, day_end, day_forecast, month_forecast in (
+                ('AWS bill', '2', '0', '0', 2, 12, '$24.00', '$417.95'),
+                ('estimate', '2', '1', '.25', 2.25, 13, '$26.54', '$447.33'),
+                ('AWS bill', '2.25', '1', '.25', 2.25, 13, '$26.54', '$447.33')):
+            with self.subTest(source=source, fee=fee, historic_fee=historic_fee):
                 fee_at = start + 86400 + 6 * 3600
                 today = replace(day, day='2026-12-02', query_usd=Decimal(fee), intervals=(
                     *(replace(charge, start=charge.start + 86400, end=charge.end + 86400) for charge in day.intervals),
                     ledger.ChargedInterval(fee_at, fee_at, Decimal(fee), 'query', 'explorer')))
-                yesterday = replace(billed, day='2026-12-01', query_usd=Decimal(historic_fee))
-                day_tile, _, month_tile = aws_page.spend_data(replace(spend, days=(today, yesterday)), now + 86400, 3)['tiles']
+                yesterday = replace(billed, day='2026-12-01', source=source, query_usd=Decimal(historic_fee),
+                                    groups=(ledger.SpendGroupCost('compute', Decimal(saved_usd)),))
+                month_spend = replace(spend, days=(today, yesterday, billed))
+                day_tile, _, month_tile = aws_page.spend_data(month_spend, now + 86400, 3)['tiles']
                 daily_chart, monthly_chart = day_tile.get('chart'), month_tile.get('chart')
                 assert daily_chart is not None and monthly_chart is not None
                 self.assertEqual(daily_chart['points'][-1], (12, day_end))
                 self.assertEqual(daily_chart['forecast'], f'Forecast {day_forecast} at 24:00 UTC, over the limit')
-                self.assertEqual(monthly_chart['points'][1], (24, 2 + float(historic_fee)))
-                self.assertEqual(monthly_chart['points'][-1], (36, month_end))
+                self.assertEqual(monthly_chart['points'][1], (24, prior_total))
+                self.assertEqual(monthly_chart['points'][-1], (36, prior_total + day_end + 6))
                 self.assertEqual(monthly_chart['forecast'], f'Forecast {month_forecast} at Dec 31, over the limit')
         empty = aws_page.spend_data(aws_spend.NO_SPEND, now, 3)['tiles']
         self.assertEqual([(tile.get('period'), tile.get('status')) for tile in empty],

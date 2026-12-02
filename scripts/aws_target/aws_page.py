@@ -19,7 +19,7 @@ from decimal import Decimal
 from enum import Enum, StrEnum
 from html import escape
 from pathlib import Path
-from statistics import linear_regression, median
+from statistics import median
 from typing import Literal, NotRequired, TypedDict
 
 from scripts.aws_target import cloud_gate, config as aws_config, console_help, ledger, quota_amounts, quota_requests, run_cost, spend as aws_spend, spot_table
@@ -132,6 +132,7 @@ class SpendChart(TypedDict):
     limit: float
     trend_start: float
     trend_end: float
+    over_limit: bool
     forecast: str
 
 
@@ -507,25 +508,32 @@ def day_tile(label: str, day: str, spend: aws_spend.Spend, *, past: bool = False
     return tile
 
 
-def hourly_spend_points(charges: Sequence[ledger.ChargedInterval], now: int) -> list[tuple[float, float]]:
-    """Sample accrued USD from the start of the UTC day."""
+def hourly_spend_points(charges: Sequence[ledger.ChargedInterval], now: int) -> list[tuple[int, Decimal]]:
+    """Sample accrued USD at elapsed seconds from the start of the UTC day."""
     start = now - now % 86400
     if not charges or now == start:
         return []
     times = (*range(start, now, 3600), now)
-    return [((at - start) / 3600, float(ledger.period_cost(charges, start, at))) for at in times]
+    return [(at - start, ledger.period_cost(charges, start, at)) for at in times]
 
 
-def spend_chart(points: list[tuple[float, float]], end_hour: int, limit: Decimal, end_label: str, *, daily: bool) -> SpendChart:
+def spend_chart(points: list[tuple[int, Decimal]], end_hour: int, limit: Decimal, end_label: str, *, daily: bool) -> SpendChart:
     """Fit the forecast line to the saved spend points."""
-    hours, amounts = zip(*points, strict=True)
-    fit = linear_regression(hours, amounts)
-    forecast = fit.intercept + fit.slope * end_hour
-    limit_usd = float(limit)
-    words = ' inside the limit' if daily and forecast < limit_usd else ''
-    over = ', over the limit' if forecast >= limit_usd else ''
-    return {'points': points, 'end_hour': end_hour, 'limit': limit_usd,
-            'trend_start': fit.intercept, 'trend_end': forecast,
+    count = len(points)
+    time_sum = sum(at for at, _ in points)
+    amount_sum = sum((usd for _, usd in points), Decimal(0))
+    variance = count * sum(at * at for at, _ in points) - time_sum * time_sum
+    covariance = count * sum((at * usd for at, usd in points), Decimal(0)) - time_sum * amount_sum
+    denominator = count * variance
+    intercept = amount_sum * variance - time_sum * covariance
+    projection = intercept + end_hour * 3600 * count * covariance
+    # Compare before division so a rounded slope cannot move the forecast below the limit.
+    over_limit = projection >= limit * denominator
+    forecast = projection / denominator
+    words = ' inside the limit' if daily and not over_limit else ''
+    over = ', over the limit' if over_limit else ''
+    return {'points': [(at / 3600, float(usd)) for at, usd in points], 'end_hour': end_hour, 'limit': float(limit),
+            'trend_start': float(intercept / denominator), 'trend_end': float(forecast), 'over_limit': over_limit,
             'forecast': f'Forecast ${forecast:.2f}{words} at {end_label}{over}'}
 
 
@@ -559,16 +567,18 @@ def spend_data(spend: aws_spend.Spend | aws_config.MeasurementUnavailable, now: 
     tile['period'] = period
     tile['readout'] = {'kind': 'month', 'runs': runs, 'total_usd': f'${card.total_usd:.2f}',
                        'per_run': spend_per_run(card.total_usd, runs)}
-    points = [(0.0, 0.0)]
+    points = [(0, Decimal(0))]
     accrued = Decimal(0)
     for day in month_days:
         day_of_month = date.fromisoformat(day.day).day
         if day_of_month == today.day:
-            points.extend(((day_of_month - 1) * 24 + hour, float(accrued) + amount)
-                          for hour, amount in hourly_spend_points(today_charges, now) if hour > 0)
+            points.extend(((day_of_month - 1) * 86400 + at, accrued + amount)
+                          for at, amount in hourly_spend_points(today_charges, now) if at > 0)
             break
-        accrued += day.usd + day.query_usd
-        points.append((float(day_of_month * 24), float(accrued)))
+        accrued += day.usd
+        if day.source != 'AWS bill':
+            accrued += day.query_usd
+        points.append((day_of_month * 86400, accrued))
     if len(points) > 1:
         last_day = today.replace(day=calendar.monthrange(today.year, today.month)[1])
         tile['chart'] = spend_chart(points, last_day.day * 24, spend.monthly_limit, f'{last_day:%b} {last_day.day}', daily=False)
