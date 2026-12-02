@@ -62,7 +62,7 @@ from scripts.production.gate_modules import GateRefused
 from scripts.production.gate_routes import GatePlacementIncomplete, GateTookNoRun
 from scripts.direct.wait_for_test_state import wait_until
 from scripts.copies import copies
-from scripts.lib import atomic_file, conf, process_stop
+from scripts.lib import atomic_file, conf, limit_stops, process_stop
 from scripts.lib.build_steps import CLAIM_FAILURE_SUFFIX, GATE_PRELAUNCH_REFUSED_STATUS, GATE_UNSETTLED_LAUNCH_STATUS
 from scripts.lib.checkout_test_support import copy_runtime, write_stdlib_tool
 from scripts.lib.file_lock import LockResult
@@ -810,10 +810,19 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
             self.advance(31)
             self.assertIsInstance(cloud_gate.availability(), cloud_gate.Available)
 
+    def lifetime_stops(self) -> list[tuple[str, float]]:
+        """The work and value of each lifetime_minutes line in the fixture limit stop record."""
+        path = self.root / 'state-home' / limit_stops.RECORD_NAME
+        lines = [ledger.mapping(cast(object, json.loads(line))) for line in path.read_text().splitlines()] if path.exists() else []
+        return [(str(line['work']), float(str(line['value']))) for line in lines
+                if line['limit'] == 'cloud_gate.conf lifetime_minutes']
+
     @override
     def setUp(self) -> None:
         super().setUp()
-        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"BUILDLOG_DIR": str(self.root / "buildlog")})))
+        # A limit stop line goes to the fixture state folder, never to the live record.
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"BUILDLOG_DIR": str(self.root / "buildlog"),
+                                                                      "XDG_STATE_HOME": str(self.root / "state-home")})))
         override_fixture_settings(self.root / "gate.conf", "gate_time_limit_factor=2")
         override_fixture_settings(self.root / "test_times.conf", "slowest.claude_commands.runs=3\ngate_failure_log_kib=4")
         # The fixture keeps two sizes, so the shipped type list can change without these cases.
@@ -899,6 +908,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertFalse(append_pending)
         self.assertEqual(outcome, {'status': 'fallback', 'reason': 'The gate request expired before launch'})
         self.assertEqual(self.fake.launches, [])
+        self.assertEqual(self.lifetime_stops(), [(f"cloud gate attempt {self.request['attempt']}: launch refused", 20)])
         self.assertEqual(ledger.GateSpendingReader(self.state).read_launch_history().records[-1], appended)
 
     def test_gate_startup_skips_rows_that_spending_rejects(self) -> None:
@@ -1208,6 +1218,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         with mock.patch.object(time, 'monotonic', side_effect=lambda: self.now), redirect_stdout(StringIO()):
             outcome = worker.execute(folder, request, self.deployment)
         self.assertEqual(outcome, {'status': 'fallback', 'reason': 'The instance expired without a final result'})
+        self.assertEqual(self.lifetime_stops(), [('cloud gate attempt expires: box stopped without a final result', 20)])
         rows = [ledger.mapping(cast(object, json.loads(line)))
                 for line in (self.state / 'cloud-gate-launches.jsonl').read_text().splitlines()]
         launched, expired = (next(row for row in rows if row['result'] == result) for result in ('launched', 'expired'))

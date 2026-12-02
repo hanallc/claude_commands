@@ -45,7 +45,7 @@ from scripts.build_queue import (admission_client, admission_protocol as wire, c
     queue_place, remote_use, snapshot_codec)
 from scripts.build_queue.admission_wire import CloudGroup, NoCloudGroup, NO_CLOUD_GROUP
 from scripts.build_queue.placement import Available as Available, Unavailable as Unavailable
-from scripts.lib import cancellation, git_index, process_stop
+from scripts.lib import cancellation, git_index, limit_stops, process_stop
 from scripts.build_targets import target_config
 from scripts.buildlog import index as buildlog_index, store
 from scripts.lib import conf
@@ -159,6 +159,15 @@ def retryable_cloud_failure(outcome: dict[str, object]) -> RetryableCloudFailure
 
 def settings() -> conf.ConfigRead:
     return conf.read_or_repository('cloud_gate')
+
+
+LIFETIME_LIMIT = limit_stops.ConfigLimit('cloud_gate', 'lifetime_minutes')
+
+
+def record_lifetime_stop(request: dict[str, object], stop: str) -> None:
+    """Write one limit stop line: the lifetime of this gate attempt stopped or refused its work."""
+    limit_stops.record(LIFETIME_LIMIT, settings().whole('lifetime_minutes'),
+                       f"cloud gate attempt {ledger.text(request, 'attempt')}: {stop}")
 
 
 @dataclass(frozen=True)
@@ -1361,6 +1370,7 @@ class GateWorker:
             self.size_vcpus = vcpus
             if not fresh_assignment and self.clock() >= expires:
                 self.book.resolve_gate(attempt, ledger.GateAbsent(int(self.clock())))
+                record_lifetime_stop(request, 'launch refused')
                 return CloudDeclined(GATE_REQUEST_EXPIRED_BEFORE_LAUNCH)
             launch_json = json.dumps(arguments)
             try:
@@ -1385,6 +1395,7 @@ class GateWorker:
                             sent_at = self.clock()
                             if sent_at > latest_launch:
                                 if earlier_call_may_have_launched:
+                                    record_lifetime_stop(request, 'launch refused')
                                     return CloudDeclined(GATE_REQUEST_EXPIRED_BEFORE_LAUNCH)
                                 break
                             try:
@@ -1454,6 +1465,7 @@ class GateWorker:
                 save(path, {**saved_order, 'variant': offset + 1})
         self.book.resolve_gate(ledger.text(request, 'attempt'), ledger.GateAbsent(int(self.clock())))
         if skipped_for_time:
+            record_lifetime_stop(request, 'launch refused')
             return CloudDeclined(GATE_REQUEST_EXPIRED_BEFORE_LAUNCH)
         return CloudDeclined('Spot capacity is unavailable in every configured region')
 
@@ -1705,6 +1717,7 @@ class GateWorker:
                 if not row:
                     self.record_launch(request, ledger.text(arguments, 'InstanceType'), '', run_cost.EXPIRED_RESULT,
                                        'The instance expired without a final result')
+                    record_lifetime_stop(request, 'box stopped without a final result')
                     raise ValueError('The instance expired without a final result')
             finally:
                 with cancellation.defer_cleanup_signals():
