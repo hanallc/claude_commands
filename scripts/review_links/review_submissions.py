@@ -36,8 +36,8 @@ from scripts.production.issues import Issue
 from scripts.production.production_doc import WRAPPED, Refusal
 from scripts.production.record_store import SubmissionConflict as SubmissionConflict, SubmissionError as SubmissionError
 from scripts.review_links import (
-    image_store, list_draft, new_item_dialog, page_frame, reply_proofs, reply_tokens, review_events, review_later,
-    review_link,
+    delivery_stops, image_store, list_draft, new_item_dialog, page_frame, reply_proofs, reply_tokens, review_events,
+    review_later, review_link,
 )
 from scripts.review_links.new_item_dialog import (
     KEY_PREFIX as KEY_PREFIX, NATIVE_ID_PREFIX, check_recipient_id,
@@ -63,6 +63,7 @@ LEGACY_DRAFT_BINDING = re.compile(r"(r2-[0-9a-f]{32})-.+")
 BROWSER_DRAFT_BINDING = re.compile(r"(r6-[0-9a-f]{32})-.+")
 PAGE_SCREENSHOT = ImageReference("000000000000", "image.png")
 REVIEW_SAVE_BUG_TITLE = "Review save failed"
+REVIEW_LOAD_BUG_TITLE = "Review could not load a file"
 
 
 def is_draft_id(value: object) -> bool:
@@ -81,11 +82,12 @@ class ReviewSaveFailure:
     reason: str
     words: str
     attempt: str
+    title: str = REVIEW_SAVE_BUG_TITLE
 
     @property
     def cause(self) -> str:
         reason = json.dumps(self.reason, ensure_ascii=False)
-        return f"{REVIEW_SAVE_BUG_TITLE}\n\nPage: {self.page}\nRefusal: {reason}\n"
+        return f"{self.title}\n\nPage: {self.page}\nRefusal: {reason}\n"
 
     def record_words(self) -> str:
         return f"{self.cause}Card: {self.card}\n\nYour words\n\n{self.words}"
@@ -110,11 +112,11 @@ def file_review_save_bug(failure: ReviewSaveFailure, owner: staff.StaffId,
     with investigation.recipient_locks(owner):
         for path in investigation.review_record_paths(owner, strict=True):
             header = record_store.read_header(path, keys=frozenset(('kind', 'title')), strict=True)
-            if header.get('kind') != ['bug'] or header.get('title') != [REVIEW_SAVE_BUG_TITLE]:
+            if header.get('kind') != ['bug'] or header.get('title') != [failure.title]:
                 continue
             record = investigation.read_review_record(path)
             if (not isinstance(record.submission, ReviewSubmission)
-                    or not record.question.startswith(f"{REVIEW_SAVE_BUG_TITLE}\n\nPage: ")):
+                    or not record.question.startswith(f"{failure.title}\n\nPage: ")):
                 continue
             if record.submission.request_id == request_id or any(
                     event.words.startswith(attempt_log) for event in record.log):
@@ -1790,6 +1792,7 @@ class NewItemRoutingOptions(TypedDict):
     assignees: list[AssigneeOption]
     page_owner: staff.StaffId
     page_owner_reason: str
+    row_recipient_reason: str
     page_assignee: staff.StaffId
 
 
@@ -1858,7 +1861,9 @@ def new_item_routing(page: str, settings: conf.ConfigRead, members: staff.StaffS
                  and _page_owner_is_active(row, members)}
     # Old List requests have no preferred producer. The Studio uses its page owner.
     key = f"page.{page}.owner"
-    designated = staff.StaffId(settings.values(key).get(key, "")) if page != "list" else staff.StaffId("")
+    label_key = f"page.{page}.label"
+    values = settings.values(key, label_key) if page and page != "list" else {}
+    designated = staff.StaffId(values.get(key, ""))
     producer = producers.get(designated)
     owner = assignees.get(designated) or producer
     if producer is not None:
@@ -1868,15 +1873,21 @@ def new_item_routing(page: str, settings: conf.ConfigRead, members: staff.StaffS
         if isinstance(mapped, staff.StaffRow):
             producer = producers.get(mapped.id)
     reason = ""
+    row_reason = ""
     if owner is not None and producer is not None:
         reason = (f"{producer.name} owns this page." if producer.id == owner.id
                   else f"{producer.name} is the producer of {owner.name}, the owner of this page.")
+        label = values.get(label_key) or page.replace("_", " ").title()
+        row_cause = (f"{producer.name} owns the {label} page" if producer.id == owner.id
+                     else f"{producer.name} is the producer of {owner.name}, and {owner.name} owns the {label} page")
+        row_reason = f"(why {producer.name}? because {row_cause})"
     parent = staff.ReportsTo(owner.id) if owner is not None else None
     ordered = sorted(assignees.values(), key=lambda row: (row != owner, row.parent != parent, row.name.casefold()))
     return NewItemRoutingOptions(
         recipients=[_recipient_option(row, members) for row in producers.values()],
         assignees=[AssigneeOption(id=row.id, name=row.name) for row in ordered],
         page_owner=producer.id if producer is not None else staff.StaffId(""), page_owner_reason=reason,
+        row_recipient_reason=row_reason,
         page_assignee=owner.id if owner is not None and page != "studio" else staff.StaffId(""))
 
 
@@ -2161,6 +2172,8 @@ def deliver_list_notices(root: Path, draft_id: new_item_dialog.ScheduledDraftId,
                 if deliver(notice, saved.id, f"new-item:{draft_id.value}:{notice.role}"):
                     saved = replace(saved, confirmed=(*saved.confirmed, notice.recipient))
                     _write_location(receipt, saved)
+        if saved.pending_notices:
+            delivery_stops.record(tries, f"New item notice {draft_id.value}", len(saved.pending_notices))
         for notice in saved.pending_notices:
             unrouted_alert.notify(
                 root, f"List of {saved.claim.keeper}", {"#": saved.id, "Change": notice.text},

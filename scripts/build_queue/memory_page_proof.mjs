@@ -559,6 +559,7 @@ try {
   let killHoldSeconds = 0;
   let killUndone = false;
   let submittedItem;
+  const rowRecipientReason = '(why bob? because bob is the producer of builds, and builds owns the Builds page)';
   let queueFixture = null;
   let queuePost;
   let queuePostCount = 0;
@@ -590,9 +591,10 @@ try {
           res.end(JSON.stringify({id:'Q1'}));
         }
       } else {
+        const page = new URL(req.url, 'http://localhost').searchParams.get('page');
         res.end(JSON.stringify({token:'proof-token',recipients:[
-          {id:'fixture-hana',name:'hana',proposal:true}, {id:'fixture-builds',name:'builds',proposal:true}
-        ]}));
+          {id:'fixture-hana',name:'hana',proposal:true}, {id:'fixture-bob',name:'bob',proposal:true}
+        ], ...(page === 'builds' ? {page_owner:'fixture-bob', row_recipient_reason:rowRecipientReason} : {})}));
       }
       return;
     }
@@ -1134,7 +1136,7 @@ try {
             ['admin-console','builds','role.unit-director','role.showrunner'],
           ]);
           assert.deepEqual(measured.map(({machine,icons}) => [machine,...icons]), [
-            ['natedev','#machine-linux'], ['mac-linux','#machine-linux','#machine-apple'], ['mac','#machine-apple'],
+            ['natedev','#machine-linux'], ['mac-linux','#machine-apple','#machine-linux'], ['mac','#machine-apple'],
           ]);
           assert.deepEqual([...measured, waiting].map(row => row.vcpus), [String(local.vcpus),'8','12',null]);
           assert.deepEqual(measured.map(row => row.memory), ['seg-used','seg-remote','seg-remote']);
@@ -2092,7 +2094,7 @@ try {
           const machineGraphics = {
             'natedev':['#machine-linux', null],
             'mac':['#machine-apple', null],
-            'mac-linux':['#machine-linux', '#machine-apple'],
+            'mac-linux':['#machine-apple', '#machine-linux'],
             'aws':['#machine-cloud', '#machine-linux'],
             'claude-aws':['#machine-cloud', '#machine-linux'],
             'hana-aws':['#machine-cloud', '🌸'],
@@ -2877,6 +2879,20 @@ try {
       }
 
       async function checkRunningTip(navigate, evaluate, call, desktopWidth) {
+        // nate, 12-01 (List 1086), bob 22:20: the tooltip is as wide as its longest line plus its padding.
+        // The values share one column, so the longest line is the larger of the title with its status
+        // and the widest label plus the widest value. The charts and captions are not lines.
+        const longestTipLine = `((card, labels) => {
+          // A cell is measured at its max-content width with its padding, so a value that wraps at the width limit
+          // counts at its full length. A Range with white-space: nowrap is not enough: Chrome still breaks a folder at its <wbr>.
+          const size = cell => { const width = cell.style.width; cell.style.width = 'max-content';
+            const full = cell.getBoundingClientRect().width; cell.style.width = width; return full; };
+          const pad = cell => parseFloat(getComputedStyle(cell).paddingLeft) + parseFloat(getComputedStyle(cell).paddingRight);
+          const [title, ...fields] = labels.filter(label => label.nextElementSibling?.tagName === 'DD');
+          const titleLine = size(title) + size(title.nextElementSibling);
+          const fieldLine = Math.max(...fields.map(size)) + Math.max(...fields.map(label => size(label.nextElementSibling)));
+          return Math.max(titleLine, fieldLine) + pad(card);
+        })`;
         const source = base.walk.find(row => row.queued && !row.ci);
         assert.ok(source);
         const key = 'row:running-tip';
@@ -2934,7 +2950,13 @@ try {
               };
               const left = Math.floor(Math.min(tipBox.left, rowBox.left, chartBox.left));
               const top = Math.floor(Math.min(tipBox.top, rowBox.top, chartBox.top));
-              return {width:${width}, tooltip:[tipBox.width,tipBox.height], labelWidth:bounds(labels[0]).width, split, wrapped,
+              return {width:${width}, tooltip:[tipBox.width,tipBox.height], longest:${longestTipLine}(card, labels),
+                // Each line as [label, label width, value width], and each other cell as [class, width], for a failure message.
+                lineWidths:labels.map(label => [label.textContent.slice(0, 24), Math.round(bounds(label).width),
+                  Math.round(label.nextElementSibling ? bounds(label.nextElementSibling).width : 0)]),
+                otherWidths:[...card.children].filter(cell => !['DT','DD'].includes(cell.tagName) || cell.matches('.caption, .long, .program-memory'))
+                  .map(cell => [cell.className || cell.tagName, Math.round(bounds(cell).width), cell.scrollWidth]),
+                labelWidth:bounds(labels[0]).width, split, wrapped,
                 tracks:getComputedStyle(card).gridTemplateColumns,
                 belowRow:tipBox.top >= Math.max(rowBox.bottom,chartBox.bottom),
                 fits:tipBox.left >= 0 && tipBox.right <= document.documentElement.clientWidth &&
@@ -2977,6 +2999,9 @@ try {
             if (width === 1440) {
               assert.deepEqual(layout.wrapped, [], 'The desktop tooltip must use one line for each label and the title.');
               assert.ok(layout.textWidth[0] <= 576.5, 'The desktop tooltip must be at most 36rem wide. ' + JSON.stringify(layout.textWidth));
+              assert.ok(Math.abs(layout.textWidth[0] - Math.min(576, layout.longest)) <= 1,
+                'The desktop tooltip must be as wide as its longest line. ' + JSON.stringify({card:layout.textWidth,
+                  tip:layout.tooltip[0], longest:layout.longest, tracks:layout.tracks, lines:layout.lineWidths, other:layout.otherWidths}));
               assert.deepEqual(layout.chartScale, [1, 1], 'The desktop charts must draw at their own width, so text keeps its size.');
             }
             if (capture) {
@@ -2986,6 +3011,35 @@ try {
               await writeFile(comparison ? resolve(comparison) : join(folder,'after-dark.png'),Buffer.from(shot.data,'base64'));
             }
           }
+          const contents = [
+            ['long title', {unit:'screen-population-diagnostics', name:'screen-population-diagnostics nextest hana',
+              title:{unit:'screen-population-diagnostics',step:'nextest hana'}, caller:'screen-population-diagnostics',
+              run_folder:{...run.run_folder, path:'/home/fixture/worktrees/hana/spd'}}],
+            // The content of the approved picture (image cc96b29d35f6, 15:17 EST Dec 1).
+            ['approved picture', {unit:'trunk', name:'trunk nextest hana', title:{unit:'trunk',step:'nextest hana'}, caller:'trunk',
+              started_at:fixtureTime-60, progress:{...run.progress, done:842, total:843, percent:99.9},
+              run_folder:{...run.run_folder, path:'/home/fixture/worktrees/hana/trunk/p212'}}]];
+          await call('Emulation.setDeviceMetricsOverride',{width:1440,height:1400,deviceScaleFactor:1,mobile:false});
+          for (const [content, change] of contents) {
+            servedReading = {...base, walk:[{...run, ...change}], waiters:[], held_places:[]};
+            await navigate('memory_live.html');
+            const line = await evaluate(`(() => {
+              const row = document.querySelector('.wrow[data-tip="${key}"]').getBoundingClientRect();
+              showTip('${key}', row.left + 200, row.bottom + 8);
+              const card = document.querySelector('#tip').firstElementChild;
+              const labels = [...card.querySelectorAll(':scope > dt')];
+              const oneLine = cell => { const range = document.createRange(); range.selectNodeContents(cell);
+                return range.getClientRects().length <= 1 || range.getBoundingClientRect().height <= parseFloat(getComputedStyle(cell).lineHeight); };
+              return {content:'${content}', width:card.getBoundingClientRect().width, longest:${longestTipLine}(card, labels),
+                title:labels[0].textContent, wrapped:[...labels, card.querySelector(':scope > dd.title')].filter(cell => !oneLine(cell))
+                  .map(cell => cell.textContent)};
+            })()`);
+            if (runningTipProof) console.log(JSON.stringify(line));
+            assert.deepEqual(line.wrapped, [], 'The title and each label must stay on one line. ' + JSON.stringify(line));
+            assert.ok(Math.abs(line.width - line.longest) <= 1,
+              'The running tooltip must be as wide as its longest line. ' + JSON.stringify(line));
+          }
+          servedReading = {...base, walk:[run], waiters:[], held_places:[]};
           // The 1440 tooltip is about 643 px tall, so a 540 px window is shorter than the tooltip.
           await call('Emulation.setDeviceMetricsOverride',{width:1440,height:540,deviceScaleFactor:1,mobile:false});
           await navigate('memory_live.html');
@@ -5857,7 +5911,7 @@ try {
             clearTimeout(timer);
           }
         };
-        const openRowAsk = () => rowAskStep('Load New item recipients', `(async () => {
+        const openRowAsk = (selector = gateButton) => rowAskStep('Load New item recipients', `(async () => {
           const dialog = document.querySelector('#review-new-item');
           const loaded = new Promise(resolve => {
             const options = dialog.querySelector('[data-recipients]');
@@ -5866,21 +5920,25 @@ try {
             });
             observer.observe(options, {childList:true});
           });
-          document.querySelector(${gateButton}).click();
+          const button = document.querySelector(${selector});
+          button.click();
           await loaded;
           const preview = dialog.querySelector('.new-item-evidence .tip');
           const tooltip = document.createElement('template');
-          tooltip.innerHTML = tooltipHtml(proofTip('row', ${gateIndex}), latest);
+          tooltip.innerHTML = tooltipHtml(button.closest('tr').dataset.tip, latest);
           const bounds = dialog.getBoundingClientRect();
+          const reason = dialog.querySelector('[data-owner-reason]');
           return {open:dialog.matches(':modal'),
-            recipient:dialog.querySelector('[name="recipient_id"]:checked').value,
+            recipient:dialog.querySelector('[name="recipient_id"]:checked')?.value,
+            reason:reason.hidden ? '' : reason.firstElementChild.textContent,
             kind:dialog.querySelector('[name="kind"]:checked').value, sameTip:preview.isEqualNode(tooltip.content.firstElementChild),
             fits:bounds.left >= 0 && bounds.right <= innerWidth && bounds.top >= 0 && bounds.bottom <= innerHeight,
             evidence:dialog.querySelector('.new-item-evidence').textContent};
         })()`);
         const checkRowAsk = dialog => {
           assert.deepEqual({...dialog,evidence:undefined},
-            {open:true,recipient:'fixture-builds',kind:'question',sameTip:true,fits:true,evidence:undefined});
+            {open:true,recipient:'fixture-bob',reason:rowRecipientReason,kind:'question',
+              sameTip:true,fits:true,evidence:undefined});
           assert.ok(dialog.evidence.includes(gateAbout) && dialog.evidence.includes('Overall memory'));
         };
         const submitRowAsk = async row => {
@@ -5897,7 +5955,8 @@ try {
             return {closedAtSend,id:detail.id};
           })()`);
           assert.deepEqual(result, {closedAtSend:true,id:'Q1'});
-          assert.equal(submittedItem.recipient_id, 'fixture-builds');
+          assert.equal(submittedItem.recipient_id, 'fixture-bob');
+          assert.equal(submittedItem.page, undefined);
           assert.equal(submittedItem.words, 'Can we check this gate?');
           const evidence = submittedItem.evidence;
           assert.equal(evidence.kind, 'build-step');
@@ -5913,6 +5972,10 @@ try {
         checkRowAsk(await openRowAsk());
         if (rowAskComparison) await capture('after-dialog-dark','#review-new-item');
         await submitRowAsk(gateRow);
+
+        const waiting = await openRowAsk("'tr.wait .row-add'");
+        assert.deepEqual([waiting.recipient, waiting.reason], ['fixture-bob', rowRecipientReason]);
+        await evaluate("document.querySelector('dialog:modal [data-cancel]').click()");
 
         const evidenceReading = structuredClone(gateReading);
         const evidenceRow = evidenceReading.walk[gateIndex];

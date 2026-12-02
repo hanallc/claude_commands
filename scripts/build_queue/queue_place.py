@@ -28,7 +28,7 @@ from scripts.build_queue import admission_records
 from scripts.build_queue import program_start as startup
 from scripts.build_queue import step_estimator
 from scripts.lint import memory_admit
-from scripts.build_queue import admission_client, admission_protocol as wire, placement
+from scripts.build_queue import admission_client, admission_protocol as wire
 import uuid
 
 
@@ -56,7 +56,6 @@ class RepositoryProgramRow:
 
 CLAUDE_PROGRAM_ROW = ClaudeProgramRow()
 _SCOPE_TRACE_SAMPLING = wire.ScopeTraceSampling()
-_NO_HELD_PLACE = placement.NoProviderClaim()
 
 
 class ProgramPurpose(Enum):
@@ -635,7 +634,6 @@ class PlaceSetup:
 def place_setup(program: str | Sequence[str], repo: Path, *, batch: bool = False,
                 sizing: admission_records.HistoryPeakSizing | ConfiguredFirstPeak = CONFIGURED_FIRST_PEAK,
                 trace_sampling: wire.TraceSampling = _SCOPE_TRACE_SAMPLING,
-                held_place: placement.ProviderClaimReference | placement.NoProviderClaim = _NO_HELD_PLACE,
                 row: ClaudeProgramRow | RepositoryProgramRow = CLAUDE_PROGRAM_ROW
                 ) -> Generator[PlaceSetup]:
     """Use full commands for purpose selection; retain named batch reservations.
@@ -687,7 +685,7 @@ def place_setup(program: str | Sequence[str], repo: Path, *, batch: bool = False
                     list(arguments) or [name], str(repo), owner, since, str(sidecar), episode, profile)
                 if isinstance(row, RepositoryProgramRow):
                     request = replace(request, identity=replace(request.identity, verify=admission_records.NotVerifyCall()))
-                return replace(request, trace_sampling=trace_sampling, held_place=held_place)
+                return replace(request, trace_sampling=trace_sampling)
             request = refresh
         yield PlaceSetup(temporary, sidecar, config, purpose, arguments, request)
 
@@ -697,12 +695,10 @@ def queue_place(program: str | Sequence[str], repo: Path, *, batch: bool = False
                 sizing: admission_records.HistoryPeakSizing | ConfiguredFirstPeak = CONFIGURED_FIRST_PEAK,
                 before_check: Callable[[], None] = no_hold_wait,
                 trace_sampling: wire.TraceSampling = _SCOPE_TRACE_SAMPLING,
-                held_place: placement.ProviderClaimReference | placement.NoProviderClaim = _NO_HELD_PLACE,
                 row: ClaudeProgramRow | RepositoryProgramRow = CLAUDE_PROGRAM_ROW) -> Generator[QueuePlace]:
     """Wait for the reservation of the program in the queue, and hold it while the program runs."""
     # The reservation ends before its folder: the service can read the sidecar until release.
-    with (place_setup(program, repo, batch=batch, sizing=sizing, trace_sampling=trace_sampling,
-                      held_place=held_place, row=row) as setup,
+    with (place_setup(program, repo, batch=batch, sizing=sizing, trace_sampling=trace_sampling, row=row) as setup,
           ExitStack() as reservation):
         grant: HeldReservation | UnreservedProgram = UnreservedProgram()
         if setup.request is not None:
