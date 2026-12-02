@@ -6332,7 +6332,7 @@ print('200', end='')
         # Without natedev's type checker version, the box gets no type check and natedev runs it.
         self.assertEqual(unread.keys(), plain.keys())
 
-    def test_only_a_merge_gate_records_used_reads_and_only_before_the_first_green_one_of_the_day(self) -> None:
+    def test_only_a_gate_records_used_reads_and_only_before_the_first_green_one_of_the_day(self) -> None:
         with mock.patch.object(gate, 'used_reads_due', return_value=True), redirect_stdout(StringIO()) as output:
             due = cloud_gate.prepare_request(self.repo, self.root / 'due', gate.SuiteMode.GATE, 1800)
             targeted = cloud_gate.prepare_request(self.repo, self.root / 'targeted', gate.SuiteMode.TARGETED, 1800)

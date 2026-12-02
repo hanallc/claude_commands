@@ -5863,28 +5863,46 @@ class PaneRunDeliveryTests(unittest.TestCase):
         self.assertEqual(sum("Result delivery is unconfirmed." in text for _, text in self.notices[notices:]), 1)
 
     def test_a_worker_stop_delivers_the_result_and_keeps_its_pass(self) -> None:
-        row = self.fixture.worker("impl", family="codex")
-        pane = "w1:p1"
-        self.fixture.world.add(row, pane, family="codex")
-        dispatch, reply = self.begin_pane_pass(row)
-        active = progress_history.active_dispatch(row.id, self.run_dir)
-        self.assertIsInstance(active, progress_history.ActiveDispatch)
-        record = self.record(row)
-        record.update(pid=DEAD_PID, command_group=DEAD_PID, command_started="private-start",
-                      pane_dispatch_id=dispatch)
-        record["worker"] = "former-worker-name"
-        path = Path(record["log"]).with_suffix(".json")
-        write_text_atomic(path, json.dumps(record))
         reason = "The newer check replaces this run."
-        pid, _, arguments = self.fixture.world.foreground[pane]
+        cases = (("command group", "impl", "w1:p1", self.assert_worker_group_stop),
+                 ("run slice", "slice-owner", "w1:p2", self.assert_worker_slice_stop))
+        for stop, worker_name, pane, stop_and_supervise in cases:
+            with self.subTest(stop=stop):
+                if stop == "run slice" and not process_stop.supported():
+                    self.skipTest("pidfd stop needs Linux")
+                self.inputs.clear()
+                self.notices.clear()
+                row = self.fixture.worker(worker_name, family="codex")
+                self.fixture.world.add(row, pane, family="codex")
+                dispatch, reply = self.begin_pane_pass(row)
+                active = progress_history.active_dispatch(row.id, self.run_dir)
+                self.assertIsInstance(active, progress_history.ActiveDispatch)
+                record = self.record(row, run_id=worker_name)
+                record.update(pid=DEAD_PID, pane_dispatch_id=dispatch)
+                path = Path(record["log"]).with_suffix(".json")
+                pid, _, arguments = self.fixture.world.foreground[pane]
 
-        def caller_arguments(current: int) -> list[str]:
-            return arguments if current == pid else ["python"]
+                def caller_arguments(current: int) -> list[str]:
+                    return arguments if current == pid else ["python"]
 
-        with (patch.dict(os.environ, {"CODEX_THREAD_ID": row.current_session, "CLAUDE_CODE_SESSION_ID": ""}),
-              patch.object(pane_record, "process_parent", return_value=pid),
-              patch.object(pane_record, "process_arguments", side_effect=caller_arguments),
-              patch.object(detached_run_process, "supervisor_match", return_value=True),
+                with (patch.dict(os.environ, {"CODEX_THREAD_ID": row.current_session, "CLAUDE_CODE_SESSION_ID": ""}),
+                      patch.object(pane_record, "process_parent", return_value=pid),
+                      patch.object(pane_record, "process_arguments", side_effect=caller_arguments)):
+                    stop_and_supervise(path, record, reason)
+
+                (target, text), = self.inputs
+                self.assertEqual(target, pane)
+                self.assertIn("Result: STOPPED (exit 143)", text)
+                self.assertIn(f"Stop reason: {reason}", text)
+                self.assertEqual(progress_history.active_dispatch(row.id, self.run_dir), active)
+                self.assertIn(pane, self.fixture.world.locations)
+                self.assertEqual(self.notices, [])
+                self.assertFalse(reply.exists())
+
+    def assert_worker_group_stop(self, path: Path, record: detached_runs.RunRecord, reason: str) -> None:
+        record.update(command_group=DEAD_PID, command_started="private-start", worker="former-worker-name")
+        write_text_atomic(path, json.dumps(record))
+        with (patch.object(detached_run_process, "supervisor_match", return_value=True),
               patch.object(process_start, "process_start", return_value=process_start.Started("private-start")),
               patch.object(detached_runs, "_signal_stopped_command") as signal_group,
               contextlib.redirect_stdout(io.StringIO())):
@@ -5921,14 +5939,42 @@ class PaneRunDeliveryTests(unittest.TestCase):
         saved = worker_lifecycle.read_json_object(path)
         self.assertEqual((saved.get("status"), saved.get("exit_code")), ("finished", 143))
         self.assertFalse(path.with_suffix(detached_runs.PENDING_STOP_SUFFIX).exists())
-        (target, text), = self.inputs
-        self.assertEqual(target, pane)
-        self.assertIn("Result: STOPPED (exit 143)", text)
-        self.assertIn(f"Stop reason: {reason}", text)
-        self.assertEqual(progress_history.active_dispatch(row.id, self.run_dir), active)
-        self.assertIn(pane, self.fixture.world.locations)
-        self.assertEqual(self.notices, [])
-        self.assertFalse(reply.exists())
+
+    def assert_worker_slice_stop(self, path: Path, record: detached_runs.RunRecord, reason: str) -> None:
+        cgroups = self.fixture.root / "cgroups"
+        scope = cgroups / "builds.slice/builds-detached.slice/builds-detached-workerstop.slice"
+        scope.mkdir(parents=True)
+        events = scope / "cgroup.events"
+        _ = events.write_text("populated 1\n")
+        identity: process_stop.RunSliceIdentity = {
+            "unit": scope.name, "path": "/" + str(scope.relative_to(cgroups)),
+            "device": scope.stat().st_dev, "inode": scope.stat().st_ino,
+        }
+        record["command_slice"] = identity
+        write_text_atomic(path, json.dumps(record))
+
+        def finish_scope(_directory: int, _scope: process_stop.RunSliceIdentity) -> None:
+            _ = events.write_text("populated 0\n")
+
+        with (patch.object(process_stop, "CGROUP_ROOT", cgroups),
+              patch.object(process_stop, "_term_slice", side_effect=finish_scope),
+              patch.object(process_stop, "release_slice"),
+              patch.object(detached_run_process, "supervises", return_value=True),
+              patch.object(turn_end, "stop_pass", wraps=turn_end.stop_pass) as stop_pass):
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertTrue(detached_runs.stop_command(path, reason))
+            with self.subTest("saved owner stop"):
+                stopped = detached_run_record.read_detached_record(path)
+                self.assertEqual(stopped.get("stop_reason"), reason)
+                self.assertIs(stopped.get("stop_pass_requested"), True)
+                self.assertIs(stopped.get("self_stop"), True)
+            with (patch.object(detached_runs, "_run", return_value=143),
+                  patch.object(detached_runs, "scope_prefix", return_value=[])):
+                self.assertEqual(detached_runs.main(["supervise", str(path)]), 0)
+            stop_pass.assert_not_called()
+
+        saved = detached_run_record.read_detached_record(path)
+        self.assertNotIn("finished: the pane pass", saved.get("delivery", ""))
 
     def test_unreadable_stop_preserves_the_normal_result_after_empty_slice(self) -> None:
         row = self.fixture.worker("impl", family="codex")
@@ -6024,7 +6070,8 @@ class PaneRunDeliveryTests(unittest.TestCase):
             return
 
         _ = self.enterContext(patch.object(process_stop, "CGROUP_ROOT", cgroups))
-        with patch.object(process_stop, "_term_slice", side_effect=finish_scope):
+        with (patch.object(process_stop, "_term_slice", side_effect=finish_scope),
+              patch.object(detached_runs, "_stop_caller_is_owner", return_value=False)):
             if interrupted:
                 with self.assertRaisesRegex(SystemExit, "fixture stopper died after TERM"):
                     _ = detached_runs.stop_command(path, reason)
