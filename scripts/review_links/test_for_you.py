@@ -1162,6 +1162,8 @@ class ForYouTests(unittest.TestCase):
                     _ = command, timeout
                     return ""
 
+                # write_changes skips a file with the same text, so new spacing makes it publish the same list.
+                _ = changes.write_text(json.dumps(json.loads(changes.read_text(encoding="utf-8")), indent=1))
                 with patch.object(os, "replace", side_effect=replace_with_lock):
                     rebuild_row.write(self.config, skip_probes, clock=lambda: 10_000_000_000)
                     rebuild_row.write_changes(self.config, skip_active_probes)
