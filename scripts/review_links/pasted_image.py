@@ -105,21 +105,18 @@ function readImage(file) {
   reader.readAsDataURL(file);
  });
 }
-document.addEventListener('input', event => {
- const box = event.target.closest?.('textarea[__ATTRIBUTE__]');
- if (box) preview(box);
-});
-document.addEventListener('paste', async event => {
- const box = event.target.closest?.('textarea[__ATTRIBUTE__]');
- if (!box || box.disabled || box.readOnly) return;
- const files = [...(event.clipboardData?.files || [])].filter(file => file.type.startsWith('image/'));
- if (!files.length) return;
- event.preventDefault();
+function acceptsImage(box) {
+ return box instanceof HTMLTextAreaElement && box.matches('[__ATTRIBUTE__]') &&
+  !box.matches(':disabled,[readonly]');
+}
+async function attachImages(target, files, append = false) {
+ const box = target();
+ if (!acceptsImage(box)) return false;
  const {status} = partsOf(box);
- if (files.some(file => !TYPES.includes(file.type))) { status.textContent = 'Paste PNG, JPEG, GIF or WebP images.'; return; }
+ if (files.some(file => !TYPES.includes(file.type))) { status.textContent = 'Paste PNG, JPEG, GIF or WebP images.'; return false; }
  if (files.some(file => !file.size || file.size > LIMIT)) {
   status.textContent = `Paste an image of at most ${LIMIT} bytes.`;
-  return;
+  return false;
  }
  status.textContent = 'Saving the image…';
  try {
@@ -128,13 +125,33 @@ document.addEventListener('paste', async event => {
                                         body: JSON.stringify({media_type: file.type, base64_data: await readImage(file)})});
    const reply = await response.json().catch(() => null);
    if (!response.ok || typeof reply?.path !== 'string') throw new Error(reply?.error || 'The image was not saved.');
-   insert(box, PREFIX + reply.path);
+   const current = target();
+   if (!acceptsImage(current)) throw new Error('The feedback box is unavailable.');
+   if (append) current.setSelectionRange(current.value.length, current.value.length);
+   insert(current, PREFIX + reply.path);
   }
   status.textContent = '';
+  return true;
  } catch (error) {
   status.textContent = error.message;
+  return false;
+ } finally {
+  preview(box);
  }
- preview(box);
+}
+window.pasteImage = {accepts: acceptsImage, attach: attachImages, preview,
+ status: box => parts.get(box)?.status.textContent || ''};
+document.addEventListener('input', event => {
+ const box = event.target.closest?.('textarea[__ATTRIBUTE__]');
+ if (box) preview(box);
+});
+document.addEventListener('paste', event => {
+ const box = event.target.closest?.('textarea[__ATTRIBUTE__]');
+ if (!acceptsImage(box)) return;
+ const files = [...(event.clipboardData?.files || [])].filter(file => file.type.startsWith('image/'));
+ if (!files.length) return;
+ event.preventDefault();
+ void attachImages(() => box, files);
 });
 })();</script>"""
 

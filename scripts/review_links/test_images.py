@@ -24,7 +24,10 @@ from unittest.mock import call, patch
 from urllib.parse import parse_qs, urlencode
 
 from scripts.console_text.test_support import accepting_console_text
-from scripts.review_links.browser_test_support import Chrome, assert_status_states, firefox_probe_results, firefox_until_complete, newer_script_reload_results
+from scripts.review_links.browser_test_support import (
+    Chrome, MarionetteFirefox, assert_status_states, firefox_probe_results, firefox_until_complete,
+    newer_script_reload_results, shared_firefox,
+)
 from scripts.review_links.test_staff_names import without_role_colors
 from scripts.lib import atomic_file, conf, file_lock, process_start
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -3050,6 +3053,139 @@ class ImagesServerTests(ImagesFixture):
         thread.start()
         self.addCleanup(thread.join, TEST_HANG_GUARD_SECS)
         self.addCleanup(server.shutdown)
+
+    def crop_fixture(self) -> str:
+        _ = subprocess.run(
+            ["magick", "-size", "1000x600", "gradient:#bed7f2-#315c32", str(self.shot)],
+            check=True, timeout=5)
+        _ = self.register("Crop this image")
+        return f"http://127.0.0.1:{self.port}{images.PAGE_PATH}"
+
+    def open_crop(self, browser: MarionetteFirefox) -> None:
+        result = browser.command("WebDriver:ExecuteAsyncScript", {"args": [], "script": """
+const done=arguments[0], link=document.querySelector('[data-images] a[data-image-zoom]');
+const dialog=document.querySelector('[data-image-zoom-dialog]'), photo=dialog.querySelector('img');
+const tool=name=>dialog.querySelector('[data-image-zoom-tool='+name+']');
+link.click();
+photo.decode().then(()=>{
+ tool('crop').click();
+ const box=dialog.querySelector('[data-image-zoom-crop-box]');
+ done([dialog.open,tool('crop').getAttribute('aria-label'),tool('crop').title,
+       box.querySelectorAll('[data-crop-edge]').length,document.activeElement===box]);
+},error=>done(String(error)));
+"""})
+        self.assertEqual(result, {"value": [True, "Crop", "Crop", 8, True]})
+
+    def crop_rect(self, browser: MarionetteFirefox, selector: str = "[data-image-zoom-crop-box]"
+                  ) -> tuple[float, float, float, float]:
+        values = cast(list[float], browser.script("""
+const {left,top,right,bottom}=document.querySelector(arguments[0]).getBoundingClientRect();
+return [left,top,right,bottom];
+""", [selector]))
+        left, top, right, bottom = values
+        return left, top, right, bottom
+
+    def drag_crop(self, browser: MarionetteFirefox, x: float, y: float, dx: int, dy: int) -> None:
+        _ = browser.command("WebDriver:PerformActions", {"actions": [{
+            "type": "pointer", "id": "crop-pointer", "parameters": {"pointerType": "mouse"},
+            "actions": [
+                {"type": "pointerMove", "origin": "viewport", "x": round(x), "y": round(y), "duration": 0},
+                {"type": "pointerDown", "button": 0},
+                {"type": "pointerMove", "origin": "viewport", "x": round(x) + dx, "y": round(y) + dy, "duration": 90},
+                {"type": "pointerUp", "button": 0},
+            ],
+        }]})
+
+    def use_crop(self, browser: MarionetteFirefox) -> object:
+        return browser.command("WebDriver:ExecuteAsyncScript", {"args": [], "script": r"""
+const done=arguments[0], field=document.querySelector('[data-images] textarea[name=feedback]');
+const dialog=document.querySelector('[data-image-zoom-dialog]');
+const use=dialog.querySelector('[data-image-zoom-tool=use-crop]');
+const observer=new MutationObserver(()=>{
+ if(!use.disabled && use.closest('[data-image-zoom-crop-actions]').hidden) {
+  observer.disconnect();
+  const previews=field.nextElementSibling.querySelectorAll('.paste-image-preview');
+  const preview=previews[0], photo=new Image();
+  photo.src=preview.querySelector('img').src;
+  photo.decode().then(()=>done([previews.length,photo.naturalWidth,photo.naturalHeight,
+   field.value.split('\n').filter(line=>line.startsWith('Image: ')).length,
+   preview.querySelector('button').getAttribute('aria-label'),dialog.open]),error=>done(String(error)));
+ } else if(!use.disabled) {
+  observer.disconnect();done(dialog.querySelector('[data-image-zoom-crop-status]').textContent);
+ }
+});
+observer.observe(use,{attributes:true,attributeFilter:['disabled']});
+use.click();
+"""})
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for image cropping")
+    def test_magnifier_crops_with_a_side_corner_and_move_then_attaches_one_png(self) -> None:
+        url = self.crop_fixture()
+        browser = shared_firefox()
+        with browser.single_origin_page(url, 1440, 1000):
+            browser.wait_for_load(url)
+            self.open_crop(browser)
+            photo = "[data-image-zoom-frame] img"
+            left, top, right, bottom = self.crop_rect(browser)
+            self.assertEqual((left, top, right, bottom), self.crop_rect(browser, photo))
+            scale_x, scale_y = (right - left) / 1000, (bottom - top) / 600
+
+            self.drag_crop(browser, right - 3, top + 100, -150, 24)
+            self.assertEqual(self.crop_rect(browser), (left, top, right - 150, bottom))
+
+            self.drag_crop(browser, left + 3, top + 3, 120, 96)
+            self.assertEqual(self.crop_rect(browser), (left + 120, top + 96, right - 150, bottom))
+
+            self.drag_crop(browser, left + 250, top + 200, 50, -28)
+            moved = (left + 170, top + 68, right - 100, bottom - 28)
+            self.assertEqual(self.crop_rect(browser), moved)
+            _ = browser.command("WebDriver:PerformActions", {"actions": [{
+                "type": "key", "id": "crop-keys",
+                "actions": [{"type": "keyDown", "value": "\ue013"}, {"type": "keyUp", "value": "\ue013"}],
+            }]})
+            key_box = self.crop_rect(browser)
+            self.assertAlmostEqual(key_box[1], moved[1] - scale_y, delta=0.05)
+            self.assertAlmostEqual(key_box[3], moved[3] - scale_y, delta=0.05)
+
+            _ = browser.script("document.querySelector('[data-image-zoom-tool=larger]').click();", [])
+            zoomed = self.crop_rect(browser)
+            self.assertAlmostEqual(zoomed[2] - zoomed[0], (moved[2] - moved[0]) * 1.5, delta=0.05)
+            width = round((moved[2] - left) / scale_x) - round((moved[0] - left) / scale_x)
+            height = round((moved[3] - top) / scale_y - 1) - round((moved[1] - top) / scale_y - 1)
+            self.assertEqual(self.use_crop(browser), {"value": [1, width, height, 1, "Delete image", True]})
+            self.assertEqual(len(list((self.temporary / "review-attachments" / "pasted").glob("*.png"))), 1)
+            self.assertEqual(browser.script("""
+document.querySelector('[data-image-zoom-feedback-pane] .paste-image-remove').click();
+return [document.querySelector('[data-images] textarea').value.trim(),
+        document.querySelectorAll('[data-paste-image-name]').length];
+""", []), ["", 0])
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for image cropping")
+    def test_magnifier_cancel_crop_leaves_feedback_unchanged(self) -> None:
+        url = self.crop_fixture()
+        browser = shared_firefox()
+        with browser.single_origin_page(url, 1440, 1000):
+            browser.wait_for_load(url)
+            _ = browser.script("document.querySelector('[data-images] textarea').value='Keep this feedback.';", [])
+            self.open_crop(browser)
+            self.assertEqual(browser.script("""
+const dialog=document.querySelector('[data-image-zoom-dialog]');
+const tool=name=>dialog.querySelector('[data-image-zoom-tool='+name+']');
+const cancel=tool('cancel-crop');
+cancel.click();
+const field=document.querySelector('[data-images] textarea');
+const afterCancel=[dialog.open,cancel.title,tool('crop').getAttribute('aria-pressed'),field.value,
+ document.querySelectorAll('[data-paste-image-name]').length];
+tool('crop').click();
+document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
+const afterEscape=[dialog.open,tool('crop').getAttribute('aria-pressed'),field.value];
+tool('close').click();
+field.removeAttribute('data-paste-image');
+document.querySelector('[data-images] a[data-image-zoom]').click();
+return [...afterCancel,...afterEscape,dialog.open,tool('crop').hidden];
+""", []), [True, "Cancel crop", "false", "Keep this feedback.", 0,
+           True, "false", "Keep this feedback.", True, True])
+            self.assertFalse((self.temporary / "review-attachments" / "pasted").exists())
 
     def http(self, method: str, path: str, body: str = "", *,
              held: bool = False, request_id: str = '') -> tuple[int, str, bytes]:
