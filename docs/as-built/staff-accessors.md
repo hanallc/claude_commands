@@ -471,10 +471,11 @@ The shared pane launch builder uses `set_home`.
 | `scripts/whoami/five_hour.py` | read | snapshot |
 | `scripts/whoami/quota_alert.py` | read | snapshot, local_snapshot, CodexBackend; send.staff_named |
 | `scripts/worktree/finished_worktrees.py` | read | StaffSnapshot, PresentWorktree, StaffRefused; the snapshot comes from worktrees.staff_record |
+| `scripts/worktree/tips.py` | read | caller_identity and local_snapshot identify the unit. authority_snapshot supplies branch protection. operation_fds retains Git operation locks. |
 | `scripts/worktree/worktrees.py` | read | snapshot, StaffSnapshot, StaffAbsent, StaffRefused |
 | `~/rust/cargo-liner-handler/crates/cargo-handler/src/census/hierarchy.rs` | read | StaffFileReader reads staff.json (Rust, direct) |
 
-The table has 266 accessor rows (45 write, 220 read, and 1 owner).
+The table has 282 accessor rows (46 write, 235 read, and 1 owner).
 
 ## Approved copies
 
