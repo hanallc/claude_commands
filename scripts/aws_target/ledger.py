@@ -1973,10 +1973,14 @@ def spend_group(usage_type: str) -> str:
     return 'other'
 
 
+def _cost_explorer_request_usage(usage_type: str) -> bool:
+    return usage_type.rsplit('-', 1)[-1] == 'APIRequest'
+
+
 def _run_related_usage(usage_type: str) -> bool:
     usage = usage_type.lower()
     return spend_group(usage_type) == 'data transfer' or any(marker in usage for marker in (
-        'spotusage:', 'boxusage:', 'publicipv4:inuseaddress', 'requests-tier', 'costexplorer-apirequest',
+        'spotusage:', 'boxusage:', 'publicipv4:inuseaddress', 'requests-tier',
     ))
 
 
@@ -1984,8 +1988,11 @@ def _carried_bill_groups(bill: ChargeRead, *, idle: bool) -> tuple[SpendGroupCos
     """Carry saved usage amounts and retain unknown usage."""
     groups: dict[str, Decimal] = dict.fromkeys(SPEND_GROUPS, Decimal(0))
     for row in bill.usage_types:
-        if 'SpotUsage:' not in row.usage_type and not (idle and _run_related_usage(row.usage_type)):
-            groups[spend_group(row.usage_type)] += row.usd
+        usage_type = row.usage_type
+        if 'SpotUsage:' in usage_type or _cost_explorer_request_usage(usage_type):
+            continue
+        if not idle or not _run_related_usage(usage_type):
+            groups[spend_group(usage_type)] += row.usd
     groups['other'] += bill.actual_usd - sum((row.usd for row in bill.usage_types), Decimal(0))
     return tuple(SpendGroupCost(group, usd) for group, usd in groups.items())
 

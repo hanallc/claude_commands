@@ -379,8 +379,8 @@ class LedgerTests(CostFixture):
 
         legacy = spend.read_spend(self.settings, self.state, now, '2026-11-20')
         assert isinstance(legacy, spend.Spend)
-        # Base 740aae528 counts every dispatch without evidence of refusal.
-        self.assertEqual(legacy.days[0].usd, Decimal('2.01288'))
+        # Each dispatch without a refusal record adds its compute estimate.
+        self.assertEqual(legacy.days[0].usd, Decimal('1.99288'))
         legacy_guard = self.book.accrued_cost(self.settings, now, window='day')
         self.assertEqual(legacy_guard.cost, Decimal('.28288'))
 
@@ -404,28 +404,43 @@ class LedgerTests(CostFixture):
         self.assertEqual(sum((row.hana_reserved_hours for row in hours.values()), Decimal(0)), Decimal(0))
 
     def test_run_related_usage_stays_on_run_days_and_unknown_usage_stays_on_idle_days(self) -> None:
+        self.costs({'cost_explorer_read_usd': '.01', 'cost_explorer_interval_seconds': '86400'})
         self.inventory(self.start)
         self.observe(self.start, 'terminated')
         end = self.start + 86400
-        self.write_complete_bill_fixture(ledger.ChargeRead('2026-01-15', end, self.start, end,
+        bill = ledger.ChargeRead('2026-01-15', end, self.start, end,
             Decimal(21), Decimal(0), Decimal(0), (
                 ledger.UsageTypeCost('USE2-EBS:VolumeUsage.gp3', Decimal(1)),
                 ledger.UsageTypeCost('USE2-EBS:VolumeP-IOPS.gp3', Decimal(3)),
                 ledger.UsageTypeCost('USE2-PublicIPv4:InUseAddress', Decimal(5)),
                 ledger.UsageTypeCost('UnknownUsage', Decimal(9)),
                 ledger.UsageTypeCost('USE2-Requests-Tier1', Decimal(3)),
-            )))
+            ))
         now = end + 2 * 86400 + 7200
         with self.book.transaction() as evidence:
             evidence.gate_reservations.append(ledger.GateReservation(
                 'completed', end, end + 86400, Decimal(2), Decimal(0),
                 state=ledger.GateTerminated(end + 86400, 'fixture'), region='us-east-2'))
         settings = config.read_settings(self.settings)
-        days = {row.day: row for row in self.book.spend_days(settings, now)}
-        # The completed run uses the estimate from base 740aae528.
-        self.assertEqual(days['2026-01-16'].usd, Decimal(69))
-        self.assertEqual(days['2026-01-17'].usd, Decimal(21))
-        self.assertEqual(days['2026-01-18'].usd, Decimal(13))
+        for extra_usage, extra_carry in (
+            ((), Decimal(0)),
+            ((
+                ledger.UsageTypeCost('USE1-APIRequest', Decimal('30.84'), Decimal(3084), 'Requests'),
+                ledger.UsageTypeCost('APIRequest', Decimal('.01')),
+                ledger.UsageTypeCost('USE2-AWSSecretsManagerAPIRequest', Decimal('.25')),
+            ), Decimal('.25')),
+        ):
+            with self.subTest(extra_usage=extra_usage):
+                self.write_complete_bill_fixture(replace(bill,
+                    actual_usd=bill.actual_usd + sum(row.usd for row in extra_usage),
+                    usage_types=(*bill.usage_types, *extra_usage)))
+                days = {row.day: row for row in self.book.spend_days(settings, now)}
+                for day, base_usd in (('2026-01-16', 69), ('2026-01-17', 21), ('2026-01-18', 13)):
+                    spend_day = days[day]
+                    expected = Decimal(base_usd) + extra_carry
+                    self.assertEqual(spend_day.usd, expected, day)
+                    self.assertEqual(spend_day.query_usd, Decimal('.01'), day)
+                    self.assertEqual(sum(row.usd for row in spend_day.intervals), expected + Decimal('.01'), day)
 
     def test_dispatch_and_observed_acceptance_keep_the_original_hana_hours(self) -> None:
         self.inventory(self.start)
@@ -2157,7 +2172,8 @@ class LedgerTests(CostFixture):
         self.costs({'daily_limit_usd': '.035'})
         prior_day = datetime.fromtimestamp(self.start - 86400, UTC).date().isoformat()
         self.write_complete_bill_fixture(ledger.ChargeRead(prior_day, self.start, self.start - 86400, self.start,
-            Decimal('.01'), Decimal(0), Decimal(0)))
+            Decimal('30.85'), Decimal(0), Decimal(0),
+            (ledger.UsageTypeCost('USE1-APIRequest', Decimal('30.84'), Decimal(3084), 'Requests'),)))
         reader = ledger.GateSpendingReader(self.state)
         for at, expected in ((now, ''), (now + 1, 'daily_limit')):
             with self.subTest(at=at):
