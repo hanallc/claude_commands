@@ -97,6 +97,7 @@ class StudioPageCacheTests(unittest.TestCase):
             first = case.cache.read("")
             second = case.cache.read("")
         self.assertIs(second, first)
+        self.assertEqual(second.etag, first.etag)
         self.assertEqual(case.renderer.renders, 1)
         self.assertTrue(first.gzip_body.startswith(b"\x1f\x8b"))
 

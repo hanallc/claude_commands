@@ -39,6 +39,11 @@ def _record_read(event: str, args: tuple[object, ...]) -> None:
     if not isinstance(stamps, dict) or event not in _READ_EVENTS or not args:
         return
     target = args[0]
+    # Skip write-only files such as config read logs.
+    if event == "open" and len(args) >= 3:
+        flags = args[2]
+        if isinstance(flags, int) and flags & os.O_ACCMODE == os.O_WRONLY:
+            return
     if not isinstance(target, (str, bytes, os.PathLike)):
         return
     path = Path(os.fsdecode(target))

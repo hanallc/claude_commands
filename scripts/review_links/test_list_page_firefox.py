@@ -1451,17 +1451,15 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
 
                 class Probe(serve.ReviewLinksHandler):
                     @override
-                    def html_response(self, status: int, content: bytes, *,
-                                      delivery_pending: bool | None = None, builds_version: str = "",
-                                      content_security_policy: str = "", cache_gzip: bool = False,
-                                      prepared: bytes = b"") -> None:
-                        # The probe changes the content, so the prepared gzip copy does not apply.
-                        del prepared
-                        if self.path in (studio_page.PAGE_PATH + "?direct=1", studio_page.PAGE_PATH + "?direct=1&short=1"):
+                    def send_encoded_response(self, status: int, content: bytes, content_type: str,
+                                              headers: dict[str, str], prepared: bytes, *,
+                                              cache_gzip: bool = False) -> None:
+                        if content_type.startswith("text/html") and self.path in (
+                                studio_page.PAGE_PATH + "?direct=1", studio_page.PAGE_PATH + "?direct=1&short=1"):
                             content = content.replace(b'</body>', probe.encode() + b'</body>')
-                        super().html_response(status, content, delivery_pending=delivery_pending,
-                                              builds_version=builds_version,
-                                              content_security_policy=content_security_policy, cache_gzip=cache_gzip)
+                            prepared = b""
+                        super().send_encoded_response(status, content, content_type, headers, prepared,
+                                                      cache_gzip=cache_gzip)
 
                     @override
                     def review_response(self, content: bytes, content_type: str, prepared: bytes = b"", *,
