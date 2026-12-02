@@ -1093,13 +1093,19 @@ This preserves visible off-target members during a move.
 
 Local role counts read the registry, staff, pane launches, and worker records without writing state.
 `session_state.classify` supplies the shared unit status for the accounts board and the units table.
-An exit record takes precedence over a pause record.
-A busy or starting pane gives `busy`. Live detached work also gives `busy`.
+A pause record gives `paused`, even if the session runs.
+Live activity takes precedence over a saved exit.
+A busy or starting pane gives `busy`. A background shell or live detached work also gives `busy`.
 On Linux, live detached work comes from one /proc scan for `detached_runs.py supervise` processes.
 The read opens only the records that those supervisors name. Without /proc, it reads each record.
-Exit and pause records take priority over all activity states.
-Without a live detached run, a missing live session gives `exited`.
+Without a live session, a saved exit gives `exited`.
+A missing session with no live detached work also gives `exited`.
 Other live activity gives `idle`.
+The native Claude and Codex SessionStart hooks use `staff_start.py` to check the staff row for an exit.
+The Claude Stop dispatcher repeats the check if startup ran before staff bound the session.
+`staff.record_start()` checks the process generation and clears an older exit for the current session under the row lock.
+A resume in the current pane clears the exit before exec and restores it if exec fails.
+A confirmed producer resume or bulk restart also clears the producer's exit.
 Role counts are `busy`, `idle`, `paused`, `exited` and `total`.
 The accounts board has no activity column, the same as the cargo-handler accounts table.
 The activity of each session shows only in the cargo-handler tiles, from `cargo-handler census --json`.

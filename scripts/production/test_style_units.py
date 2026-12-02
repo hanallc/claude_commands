@@ -240,10 +240,10 @@ class StyleUnitsTests(unittest.TestCase):
         self.assertIn("| types | paused | idle |", paused)
         _ = staff.resume(self.owners["types"].id)
         self.assertEqual(render_status(), initial)
-        for name in ("names", "types"):
+        for name, expected in (("names", "idle"), ("types", "exited")):
             with self.subTest(exited=name):
                 _ = staff.exit(self.owners[name].id, "stop the unit")
-                self.assertIn(f"| {name} | exited | idle |", render_status())
+                self.assertIn(f"| {name} | {expected} | idle |", render_status())
                 _ = staff.resume(self.owners[name].id)
                 self.assertEqual(render_status(), initial)
         member = staff.by_id(self.owners["names"].id)
