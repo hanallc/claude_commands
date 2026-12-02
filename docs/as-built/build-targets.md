@@ -28,7 +28,7 @@ A held target admits only work that its hold rules permit.
   Names must be distinct and nonempty.
   Missing or unsupported kind, platform, or settings values raise `ConfigError` with the key.
   A missing settings file also raises `ConfigError`.
-  `BUILD_TARGETS_CONFIG` selects private test configuration.
+  `CONF_DIR` selects private test configuration.
 
 - `targets.py` re-exports those names, so callers import them from one place. `build_hold.py` imports `read_targets` from `target_config` directly; going through `targets` would form the import cycle `build_hold` → `targets` → `build_hold`.
 - A new `ssh` target needs a registry entry and its own settings file.
@@ -269,7 +269,7 @@ It saves no pass because a saved pass describes this machine.
 
 - An installed script writes one line to stderr and exits 2 when a guarded override is set, including an empty value.
   The guard checks `ADMISSION_SOCKET`, `CONF_DIR`, `BUILD_HOLD_DIR`, `BUILD_HOLD_RELEASE_DIR`, `MAC_TEST_STATE_DIR`, and `MAC_TEST_CONFIG`.
-  It also checks `BUILD_TARGETS_SCRIPT`, `BUILD_TARGETS_CONFIG`, and `BUILD_TARGETS_NOW`.
+  It also checks `BUILD_TARGETS_SCRIPT` and `BUILD_TARGETS_NOW`.
   It refuses a `HOME` value that differs from the account home.
   A checkout's script accepts the overrides for tests.
   Run ownership comes from the staff row's `run` field.

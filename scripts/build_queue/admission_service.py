@@ -10259,7 +10259,7 @@ def main() -> int:
 
         # The AWS reading runs in a child process, so its CPU time never delays an answer of the loop thread.
         server = AdmissionServer(args.state_dir, SystemClock(), SystemReadings(), SystemProc(),
-                                 trace_policy=memory_trace.read_policy(), scaler_reader=ScalerChild())
+                                 trace_policy=memory_trace.read_policy(), scaler_reader=ScalerChild(answer_limit=_aws_call_limit))
         try:
             server.serve_forever()
         finally:

@@ -300,6 +300,65 @@ class BuildCopiesTests(unittest.TestCase):
         for gone in (build_folders.lease_path(path), path.with_name(path.name + ".lock"), record.git_directory):
             self.assertFalse(os.path.lexists(gone), str(gone))
 
+    def record_paths(self) -> list[Path]:
+        return [record.path if not isinstance(record, build_folders.NumberedCopyRemovalPending) else record.copy.path
+                for record in build_folders.numbered_copy_records()]
+
+    def test_a_pair_left_by_a_removed_copy_folder_is_not_a_borrower(self) -> None:
+        with self.take_queue_copy() as copy:
+            path = copy.path
+        shutil.rmtree(path)
+        self.assertNotIn(path, self.record_paths())
+        self.assertTrue(build_folders.lease_path(path).exists())
+
+    def test_a_pair_whose_lock_is_held_stays_unreadable(self) -> None:
+        with self.take_queue_copy() as copy:
+            path = copy.path
+        shutil.rmtree(path)
+        descriptor = os.open(path.with_name(path.name + ".lock"), os.O_RDWR)
+        self.addCleanup(os.close, descriptor)
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        self.assertIn(path, self.record_paths())
+        self.assertFalse(build_folders.remove_copy_pair(path))
+        self.assertTrue(build_folders.lease_path(path).exists())
+
+    def test_remove_numbered_copy_removes_a_free_copy_and_its_worktree_entry(self) -> None:
+        with self.take_queue_copy() as copy:
+            path = copy.path
+        self.assertEqual(build_copies.remove_numbered_copy(path), "numbered copy")
+        for entry in (path, build_folders.lease_path(path), path.with_name(path.name + ".lock")):
+            self.assertFalse(os.path.lexists(entry), entry)
+        self.assertNotIn(str(path), self.git(self.source, "worktree", "list", "--porcelain"))
+
+    def test_remove_numbered_copy_clears_the_pair_of_a_removed_folder(self) -> None:
+        with self.take_queue_copy() as copy:
+            path = copy.path
+        shutil.rmtree(path)
+        self.assertEqual(build_copies.remove_numbered_copy(path), "lock and lease pair of a removed copy")
+        self.assertFalse(os.path.lexists(build_folders.lease_path(path)))
+        self.assertFalse(os.path.lexists(path.with_name(path.name + ".lock")))
+        self.assertNotIn(path, self.record_paths())
+
+    def test_remove_numbered_copy_refuses_a_held_copy(self) -> None:
+        with self.take_queue_copy() as copy:
+            with self.assertRaises(build_copies.BuildFolderInUse):
+                _ = build_copies.remove_numbered_copy(copy.path)
+            self.assertTrue(copy.path.is_dir())
+
+    def test_copies_remove_copy_refuses_another_units_copy(self) -> None:
+        with self.take_queue_copy() as copy:
+            path = copy.path
+        for sibling in ("other", "resources"):
+            with self.subTest(caller=sibling), mock.patch.object(copies, "caller_copy_owner", return_value=sibling):
+                with self.assertRaisesRegex(copies.CopyError, "belongs to unit 'queue'"):
+                    copies.remove_numbered_copy(path)
+        self.assertTrue(path.is_dir())
+        with (mock.patch.object(copies, "caller_copy_owner", return_value="builds"),
+              redirect_stdout(io.StringIO()) as printed):
+            copies.remove_numbered_copy(path)
+        self.assertEqual(printed.getvalue(), f"removed {path}: numbered copy\n")
+        self.assertFalse(path.exists())
+
     def test_claim_refuses_a_numbered_copy_held_by_take(self) -> None:
         with self.take_queue_copy() as copy:
             with self.assertRaisesRegex(build_copies.BuildFolderInUse, "claim lock"), (

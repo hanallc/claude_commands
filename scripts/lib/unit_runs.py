@@ -80,6 +80,24 @@ def run_owner(fields: Mapping[str, object], record: staff.StaffSnapshot) -> staf
     return RunOwnerUnrecorded("run has no unit staff owner")
 
 
+@dataclass(frozen=True)
+class RunOwnerRetired:
+    """A past run's owner has no staff row. Retirement removes the rows of a unit and its workers."""
+
+    owner: str
+
+
+def recorded_run_owner(fields: Mapping[str, object],
+                       record: staff.StaffSnapshot) -> staff.StaffRow | RunOwnerUnrecorded | RunOwnerRetired:
+    """Resolve a run owner for a scan of past runs, where a retired owner is no error."""
+    from scripts.production import staff
+
+    reference = fields.get(OWNER_FIELD)
+    if isinstance(reference, str) and reference and record.by_id(staff.StaffId(reference)) is None:
+        return RunOwnerRetired(reference)
+    return run_owner(fields, record)
+
+
 def read_run_fields(folder: Path) -> dict[str, object]:
     """Read the exact run record. A missing record has no run state."""
     try:

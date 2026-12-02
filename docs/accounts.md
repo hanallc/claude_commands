@@ -27,7 +27,7 @@ For the selected account, follow these steps.
 4. On the natedev Accounts page, click **Read now** to read the latest saved usage on each machine.
 
 A new login appears after that machine's next usage read.
-In `config/agent_notes.toml`, `mac_usage.interval_seconds` sets the Claude usage read interval on the Mac.
+In `config/agent_notes.conf`, `mac_usage.interval_seconds` sets the Claude usage read interval on the Mac.
 On natedev, `parts.notes.interval_seconds` sets the interval for scheduled notes updates, which read usage.
 A renewed login leaves the Logins part. When no login is due, the part is hidden.
 If the Mac read fails, the part shows a message while a login is due.

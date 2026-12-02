@@ -119,7 +119,7 @@ Write no time in `--source`.
 Name your top priority item with `the_list.py top-priority --id L<n>`.
 Nate can change the top priority item on the Studio page.
 
-Add your own item with `the_list.py add --item-type <type> --owner <showrunner staff ID> --title <text> --source <source> --done-when <result>`.
+Add your own item with `the_list.py add --item-type <type> --owner <staff ID> --title <text> --source <source> --done-when <result>`.
 The type is one of Bug, Enhancement, Investigation, Proposal, Question or Task.
 Give your item with no type its type with `the_list.py update --id L<n> --item-type <type> --source <source>`.
 `park`, `unpark`, `close`, and `reopen` use morty's folder.
@@ -134,7 +134,7 @@ Use `the_list.py tag --id L<n> --add <tag>` or `--remove <tag>` on your own item
 Ask morty only to assign an item to a different producer.
 Ask morty to record updates and decisions that you cannot write with `the_list.py`.
 morty handles New item requests. morty reads every item at each round.
-A List item with the line "Mockup first" needs one dark desktop picture of the change on the Images page, registered with `images.py register --list-item L<n>`. Build nothing for it before nate answers the picture. A Bug or Enhancement from New item has this line unless nate chose "No mockup". Make sure that the owner sends the picture before any build starts.
+A List item with the line "Mockup first" needs one dark desktop picture of the change on the Mockups page, registered with `images.py register --list-item L<n>`. Build nothing for it before nate answers the picture. A Bug or Enhancement from New item has this line unless nate chose "No mockup". Make sure that the owner sends the picture before any build starts.
 Correct an item when morty says that its text is unclear.
 Ask the showrunner or unit for facts. Verify claims against records such as commits, staff rows, and config files.
 Name the source of each fact you report.

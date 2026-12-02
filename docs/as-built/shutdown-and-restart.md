@@ -274,6 +274,7 @@ A layout scan retains a pane without a notice when a new Claude process in its f
 If the arguments stay unreadable after that period, the next scan reports unknown evidence once per scan run.
 
 The notes timer delegates account moves to this detached batch before any stop.
+The refusal part and the quota part both do this, so a part time limit never ends a move.
 A move stops each session at once, even during a build step, a queued run, a verify call, or a Bash tool shell.
 The stop ends each command in the session's Bash tool shells.
 A `copies.py run` or `verify.sh` call that a staff session types detaches first (List 1079).
@@ -1077,6 +1078,8 @@ The record holds only rows that a restart starts:
 - `stop --all` and scoped `held-sessions` save no worker that `worker.restore` would not start.
 - `worker.not_restored` names that worker: a Codex worker in no-worker mode, or a worker with no active dispatch and no detached run.
 - `restart` removes a saved id with no staff row or a saved worker that `worker.not_restored` names.
+- A Code Mode unit never restarts, because a normal launch cannot resume it. `stop --all` saves no Code Mode unit, and `restart` removes its saved id, also for `--only`.
+- `restart --all` does not stop a Code Mode unit. It prints one anomaly line for the unit.
 - The report names the removed entry and gives the reason.
 - `restart --dry-run` prints the same line with `would leave the restart record` and changes nothing.
 - Staff removal, `worker_panes.close`, and the Codex worker stop in `worker_capacity.py` remove IDs with `shutdown_record.forget`.
