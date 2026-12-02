@@ -11,7 +11,7 @@ import sys
 import tempfile
 import time
 import unittest
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from contextlib import AbstractContextManager, redirect_stdout
 from functools import partial
 from pathlib import Path
@@ -61,8 +61,15 @@ class FinishedFolderTests(unittest.TestCase):
         self.build = build_folders.build_root()
         self.assessed = []
 
-    def assess(self, _guard: object, path: Path, _plan: object, reason: str,
-               _uses: Mapping[str, sweep.TargetUse] | None = None) -> None:
+    def assess(self, guard: removal_guard.RemovalGuard, path: Path,
+               plan: removal_guard.RemovalList | removal_guard.ListMode, reason: str,
+               uses: Mapping[str, sweep.TargetUse] | None = None, *,
+               check_use: Callable[
+                   [Path, removal_guard.RemovalGuard, Mapping[str, sweep.TargetUse] | None], str,
+               ] = finished_output.form_folder_use,
+               on_failure: Callable[[Path, finished_output.SweepFailure], None]
+               = finished_output.ignore_sweep_failure) -> None:
+        del guard, plan, uses, check_use, on_failure
         self.assessed.append((path, reason))
 
     def sweep(self, guard: object = None) -> str:
@@ -214,8 +221,9 @@ class FinishedWorktreeTests(unittest.TestCase):
         listed = sweep.finished_worktree_rows
 
         def list_then_move_home(
-                plan: removal_guard.RemovalList | removal_guard.ListMode) -> list[sweep.FinishedWorktree]:
-            rows = listed(plan)
+                plan: removal_guard.RemovalList | removal_guard.ListMode, *,
+                scope: finished_output.SweepScope = finished_output.ALL_SWEEP_FOLDERS) -> list[sweep.FinishedWorktree]:
+            rows = listed(plan, scope=scope)
             staff = Path(os.environ["STAFF_FILE"])
             _ = staff.write_text(staff.read_text().replace(str(units / "home"), str(units / "landed")))
             return rows
