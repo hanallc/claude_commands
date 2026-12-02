@@ -26,6 +26,17 @@ from scripts.review_links import page_frame, record_table
 from scripts.review_links.browser_test_support import chrome_page_dom
 
 
+CHROME = shutil.which('google-chrome')
+
+
+def published_page_dom(destination: str, window_size: tuple[int, int]) -> str:
+    assert CHROME is not None, 'Chrome is required for the AWS table checks'
+    result = chrome_page_dom(CHROME, destination, window_size,
+                             arguments=('--no-first-run', '--host-resolver-rules=MAP * ~NOTFOUND'))
+    result.check_returncode()
+    return result.stdout
+
+
 class AwsPageQuotaHelpTests(ledger_test_support.CostFixture):
     def test_quota_help_is_closed_and_contains_the_ordered_steps_and_case_link(self) -> None:
         now = ledger_test_support.instant('2026-01-15T12:00:00Z')
@@ -395,7 +406,7 @@ class AwsPageSettledAmountsTests(ledger_test_support.CostFixture):
                                           + f'against {limit:.2f}. Look at the AWS bill for that day.'])
 
 
-@unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the AWS table checks")
+@unittest.skipUnless(CHROME, "Chrome is required for the AWS table checks")
 class AwsCombinedTableTests(PageCostFixture):
     def test_unavailable_settlement_policy_keeps_recorded_hours_on_the_page(self) -> None:
         self.replace('cost_explorer_interval_seconds', '1')
@@ -464,7 +475,8 @@ class AwsCombinedTableTests(PageCostFixture):
         events: list[dict[str, object]] = []
         for mode, times in (('gate', (3600, 360)), ('test-affected', (600, 1800))):
             for index, (size, seconds) in enumerate(zip(standard, times, strict=True)):
-                run = {'attempt': f'{mode}-{index}', 'instance_type': size, 'mode': mode, 'region': regions[0]}
+                run = {'attempt': f'{mode}-{index}', 'instance_type': size, 'mode': mode, 'region': regions[0],
+                       'gate_job': {'step': 'test-all' if mode == 'gate' else mode}}
                 events.extend(({**run, 'time': now - 60 - seconds, 'result': 'launched'},
                                {**run, 'time': now - 60, 'result': 'finished', 'gate_s': seconds - 60}))
         if blocked:
@@ -496,10 +508,8 @@ class AwsCombinedTableTests(PageCostFixture):
 })();
 </script>"""
         _ = page.write_text(page.read_text().replace('</body>', probe + '</body>', 1))
-        result = chrome_page_dom('google-chrome', page.as_uri() + query, (760, 1000),
-                                 arguments=('--no-first-run', '--host-resolver-rules=MAP * ~NOTFOUND'))
-        result.check_returncode()
-        marker = re.search(r'<p id="table-checks">(.*?)</p>', result.stdout)
+        dom = published_page_dom(page.as_uri() + query, (760, 1000))
+        marker = re.search(r'<p id="table-checks">(.*?)</p>', dom)
         assert marker is not None, 'The browser must finish the table checks.'
         self.assertEqual(unescape(marker[1]), 'passed')
 
@@ -1076,10 +1086,8 @@ class AwsPageGateTimePriceTests(ledger_test_support.CostFixture):
                                      gate_job=GATE_JOB_NOT_RECORDED)
 
         page = aws_page.publish(self.state, now, self.root / 'page', settings_path=self.settings)
-        result = chrome_page_dom('google-chrome-stable', page.as_uri(), (1400, 1000),
-                                 arguments=('--no-first-run', '--host-resolver-rules=MAP * ~NOTFOUND'))
-        result.check_returncode()
-        section = result.stdout.split('<section id="machine-sizes"', 1)[1].split('</section>', 1)[0]
+        dom = published_page_dom(page.as_uri(), (1400, 1000))
+        section = dom.split('<section id="machine-sizes"', 1)[1].split('</section>', 1)[0]
         for label in ('Test all', 'Test affected', 'Test named', 'Total'):
             self.assertIn(f'scope="colgroup">{label}</th>', section)
         rows = [match[1] for match in re.finditer(r'<tr>(.*?)</tr>', section.split('<tbody>', 1)[1])]
