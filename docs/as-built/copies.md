@@ -172,6 +172,23 @@ After pruning, it removes the unit parent if it is empty.
 It also checks those parents after it removes an ended gate test run or its remaining lock and lease pair.
 The command accepts an empty build unit folder at `/build/<repo>/<unit>`.
 It holds the unit allocation lock during removal.
+The command removes finished worktree output at `/build/<repo>/<unit>/<short>` even in report mode.
+The command and the sweep share their output checks in `scripts/lib/finished_output.py`.
+The worktree must be absent and the output must pass the sweep's lease, process use, and removal guard checks.
+The command checks again while it holds the worktree move lock, the output claim, and the output lease.
+The command records the output removal in the build log.
+For an absent build unit folder, only the retired unit's showrunner can remove its claim locks and allocation lock.
+Any showrunner can remove those locks if the staff record has no row for the unit.
+An active unit's locks stay.
+Every existing lock must be free.
+The command holds the unit claim lock and allocation lock during cleanup. It creates either lock if it is absent.
+It removes locks that it creates without writing a record or a removal line for them.
+If the lock tree changes before removal starts, the command keeps the locks that it found.
+The command syncs the lock path and caller's staff name to the build log before it unlinks a pre-existing lock.
+It then checks that the file still has the locked inode.
+If the sync or inode check fails, the command keeps that lock and stops.
+The command removes the allocation lock last.
+The command refuses symbolic links in the lock tree.
 Numbered copies, their lock files and their lease files leave only through this command, never by hand.
 `gates_root()` reads the configured build root without creating it.
 The two-day sweep lists idle numbered copies with expired use stamps for manual review.
