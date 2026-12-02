@@ -251,6 +251,8 @@ class GateFolderGuardTests(unittest.TestCase):
                    | main_fixtures | memory_mentions | aws_box | chrome_mentions)
         checkout = Path(__file__).resolve().parents[2]
         excluded = {".git", "__pycache__", "docs", "node_modules", "target", "test-runs", "typecheck-venv"}
+        # The /tune order record names each tuned key with its order number. It reads no root.
+        order_record = Path("config/settings-orders.json")
         source_suffixes = {".bash", ".conf", ".js", ".json", ".mjs", ".nix", ".py", ".rs", ".sh", ".toml",
                            ".ts", ".yaml", ".yml", ".zsh"}
         found: list[tuple[str, str]] = []
@@ -261,7 +263,7 @@ class GateFolderGuardTests(unittest.TestCase):
                 relative = path.relative_to(checkout)
                 is_source = (path.suffix in source_suffixes or relative.parts[0] == "config"
                              or not path.suffix and os.access(path, os.X_OK))
-                if path.is_symlink() or not is_source:
+                if path.is_symlink() or not is_source or relative == order_record:
                     continue
                 for line in path.read_text(errors="replace").splitlines():
                     if memory in line or gate_key in line or root_reader in line:
