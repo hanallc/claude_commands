@@ -1942,8 +1942,22 @@ def remove_trees(owner: str, repo: RepositoryScope = ALL_REPOSITORIES, *,
         raise failure_type("\n".join(failures))
 
 
-def caller_may_remove_copy(fields: Mapping[str, object]) -> bool:
-    """Accept the copy's unit, the showrunner that its lease names, or the showrunner that the unit reports to now."""
+@dataclass(frozen=True)
+class CopyRemover:
+    """The caller's staff name and the units that report to the caller now."""
+
+    name: str
+    units: frozenset[str]
+
+    def may_remove(self, fields: Mapping[str, object]) -> bool:
+        """Accept the copy's unit, the showrunner that its lease names, or the showrunner of the unit now."""
+        unit = fields.get("unit")
+        # The lease keeps the showrunner name from the day the copy was made; a unit can move to another showrunner.
+        return self.name in (unit, fields.get("showrunner")) or unit in self.units
+
+
+def caller_copy_owner() -> CopyRemover:
+    """Read the staff name of the caller's unit, or of the showrunner that the caller is, and its units."""
     from scripts.production import staff
 
     try:
@@ -1953,25 +1967,33 @@ def caller_may_remove_copy(fields: Mapping[str, object]) -> bool:
     member = rows.owner_of(staff.caller_identity())
     if member is None:
         raise CopyError("calling session has no staff row or unit owner")
-    unit = fields.get("unit")
-    if member.name in (unit, fields.get("showrunner")):
-        return True
-    # The lease keeps the showrunner name from the day the copy was made; a unit can move to another showrunner.
-    return any(row.kind == "unit" and row.name == unit and row.reports_to(member.id) for row in rows.rows)
+    return CopyRemover(member.name, frozenset(row.name for row in rows.rows
+                                              if row.kind == "unit" and row.reports_to(member.id)))
 
 
 def remove_numbered_copy(path: Path) -> None:
-    """Remove one numbered copy of the caller's unit, or of a unit that the caller runs as showrunner."""
+    """Remove one numbered copy, named folder pair or ended test run folder of the caller's units."""
     from scripts.lib import build_copies
 
+    numbered = isinstance(build_folders.parse_form(path), build_folders.BuildCopy)
+    pair = None if numbered else build_folders.leftover_pair(path)
+    if not numbered and pair is None:
+        raise CopyError(f"{path}: expected a numbered copy, a named folder pair or a test run folder")
     try:
-        fields = build_folders.folder_lease_fields(path)
+        if pair is None:
+            fields = build_folders.folder_lease_fields(path)
+        else:
+            fields = build_folders.leftover_lease_fields(path)
+            if fields.get("unit") not in (None, "", pair.unit):
+                raise CopyError(f"{path}: the lease names unit {fields.get('unit')!r}, but the path names {pair.unit!r}")
+            # A named pair or a test run lease can leave the unit empty; the path names it.
+            fields = {**fields, "unit": pair.unit}
     except (OSError, ValueError) as error:
         raise CopyError(f"{path}: cannot read the copy lease: {error}") from error
-    if not caller_may_remove_copy(fields):
+    if not caller_copy_owner().may_remove(fields):
         raise CopyError(f"{path}: the copy belongs to unit {fields.get('unit')!r}, not to the caller")
     try:
-        removed = build_copies.remove_numbered_copy(path)
+        removed = build_copies.remove_numbered_copy(path) if pair is None else build_copies.remove_leftover(pair)
     except (build_copies.BuildFolderInUse, build_copies.CopyGitFailure, OSError, ValueError,
             subprocess.SubprocessError) as error:
         raise CopyError(f"{path}: kept: {error}") from error

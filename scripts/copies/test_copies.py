@@ -95,7 +95,7 @@ class CopyRemoverTests(unittest.TestCase):
                                 ({"unit": "elsewhere", "showrunner": "old"}, False),
                                 ({"unit": "gone", "showrunner": "old"}, False)):
             with self.subTest(fields=fields):
-                self.assertEqual(copies.caller_may_remove_copy(fields), allowed)
+                self.assertEqual(copies.caller_copy_owner().may_remove(fields), allowed)
 
 
 class RunCopyTests(unittest.TestCase):

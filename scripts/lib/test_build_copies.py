@@ -306,15 +306,71 @@ class BuildCopiesTests(unittest.TestCase):
         with self.take_queue_copy() as copy:
             path = copy.path
         for sibling in ("other", "resources"):
-            with self.subTest(caller=sibling), mock.patch.object(copies, "caller_copy_owner", return_value=sibling):
+            with self.subTest(caller=sibling), mock.patch.object(copies, "caller_copy_owner",
+                                                                   return_value=copies.CopyRemover(sibling, frozenset())):
                 with self.assertRaisesRegex(copies.CopyError, "belongs to unit 'queue'"):
                     copies.remove_numbered_copy(path)
         self.assertTrue(path.is_dir())
-        with (mock.patch.object(copies, "caller_copy_owner", return_value="builds"),
+        with (mock.patch.object(copies, "caller_copy_owner", return_value=copies.CopyRemover("builds", frozenset())),
               redirect_stdout(io.StringIO()) as printed):
             copies.remove_numbered_copy(path)
         self.assertEqual(printed.getvalue(), f"removed {path}: numbered copy\n")
         self.assertFalse(path.exists())
+
+    def leftover(self, path: Path, *, lease: dict[str, object] | None, folder: bool = False) -> Path:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _ = path.with_name(path.name + ".lock").write_bytes(b"")
+        if lease is not None:
+            _ = build_folders.lease_path(path).write_text(json.dumps(lease))
+        if folder:
+            path.mkdir()
+            _ = (path / "output.txt").write_text("test output\n")
+        return path
+
+    def remove_as_queue(self, path: Path) -> str:
+        with (mock.patch.object(copies, "caller_copy_owner", return_value=copies.CopyRemover("queue", frozenset())),
+              redirect_stdout(io.StringIO()) as printed):
+            copies.remove_numbered_copy(path)
+        return printed.getvalue()
+
+    def test_copies_remove_copy_clears_named_pairs_and_ended_test_runs(self) -> None:
+        ended = subprocess.Popen(["true"])
+        _ = ended.wait(timeout=TEST_HANG_GUARD_SECS)
+        build = build_folders.build_root()
+        named = self.leftover(self.root / "workspaces/claude/queue/runfix", lease={"unit": "", "pid": ended.pid})
+        lone = self.leftover(build / "hana/queue/mainmerge", lease=None)
+        test_run = self.leftover(build / "test-runs/claude/queue/1/t-ended", folder=True,
+                                 lease={"unit": "", "pid": ended.pid})
+        for path, removed in ((named, "lock and lease pair of a removed folder"),
+                              (lone, "lock and lease pair of a removed folder"),
+                              (test_run, "test run folder of an ended process")):
+            with self.subTest(path=path):
+                self.assertEqual(self.remove_as_queue(path), f"removed {path}: {removed}\n")
+                for entry in (path, build_folders.lease_path(path), path.with_name(path.name + ".lock")):
+                    self.assertFalse(os.path.lexists(entry), entry)
+
+    def test_copies_remove_copy_keeps_a_leftover_without_proof(self) -> None:
+        build = build_folders.build_root()
+        held = self.leftover(self.root / "workspaces/claude/queue/held", lease={"unit": "", "pid": os.getpid()})
+        descriptor = os.open(held.with_name(held.name + ".lock"), os.O_RDWR)
+        self.addCleanup(os.close, descriptor)
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        live = self.leftover(build / "test-runs/claude/queue/1/t-live", folder=True, lease={"unit": "", "pid": os.getpid()})
+        present = self.leftover(build / "hana/queue/present", lease={"unit": "", "pid": os.getpid()}, folder=True)
+        other = self.leftover(build / "hana/other/runfix", lease=None)
+        named = self.leftover(build / "hana/queue/named", lease={"unit": "spare", "pid": os.getpid()})
+        for path, reason in ((held, "kept: .*lock is held"),
+                             (live, "kept: .*does not prove that the test run process has ended"),
+                             (present, "kept: .*the folder exists"),
+                             (other, "belongs to unit 'other'"),
+                             (named, "the lease names unit 'spare', but the path names 'queue'"),
+                             (self.root / "elsewhere/queue/runfix", "expected a numbered copy, a named folder pair")):
+            with self.subTest(path=path), self.assertRaisesRegex(copies.CopyError, reason):
+                _ = self.remove_as_queue(path)
+        for path in (held, live, present, other, named):
+            self.assertTrue(os.path.lexists(path.with_name(path.name + ".lock")), path)
+        for path in (live, present):
+            self.assertTrue((path / "output.txt").exists(), path)
 
     def test_claim_refuses_a_numbered_copy_held_by_take(self) -> None:
         with self.take_queue_copy() as copy:

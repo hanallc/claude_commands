@@ -3484,6 +3484,59 @@ def _release_removed_folder_at(path: Path, directory: int, *, reject_parent_link
         return FolderPairRelease.PAIR_KEPT
 
 
+@dataclass(frozen=True)
+class LeftoverPair:
+    """A named folder pair, or a test run folder, with the unit that its path names."""
+
+    path: Path
+    unit: str
+    test_run: bool
+
+
+def leftover_pair(path: Path) -> LeftoverPair | None:
+    """Read the unit from a named build output, a named worktree or a test run folder path.
+
+    The forms are <build>/<repo>/<unit>/<name>, <workspace>/<repo>/<unit>/<name> and
+    <build>/test-runs/<repo>/<unit>/<copy>/<name>. Return None for another path.
+    """
+    absolute = path.absolute()
+    try:
+        if absolute.parent.resolve() != absolute.parent:
+            return None
+        build = build_root().resolve()
+        if absolute.is_relative_to(build):
+            parts = absolute.relative_to(build).parts
+            if len(parts) == 5 and parts[0] == TEST_RUNS_NAME:
+                return LeftoverPair(absolute, _unit_name(parts[2]), test_run=True)
+            form = parse_resolved_form(absolute, build)
+            return LeftoverPair(absolute, form.unit, test_run=False) if isinstance(form, WorktreeOutput) else None
+        workspace = Path(_settings().text("roots.workspace")).expanduser().resolve()
+        if absolute.is_relative_to(workspace) and len(parts := absolute.relative_to(workspace).parts) == 3:
+            _ = _form_name(parts[0]), _short_name(parts[2])
+            return LeftoverPair(absolute, _unit_name(parts[1]), test_run=False)
+    except (OSError, ValueError, RuntimeError):
+        return None
+    return None
+
+
+def leftover_lease_fields(path: Path) -> dict[str, object]:
+    """Read the lease of a leftover pair; a lone lock has no lease, so it has no fields."""
+    try:
+        with build_folder_lock.folder_parent(path, Path(path.anchor), create=False) as directory:
+            return _read_folder_lease(path, directory)
+    except FileNotFoundError:
+        return {}
+
+
+def test_run_owner_ended(path: Path) -> bool:
+    """Check that the lease of a test run folder names a process that has ended."""
+    try:
+        with build_folder_lock.folder_parent(path, Path(path.anchor), create=False) as directory:
+            return _lease_owner_state(path, directory) is LeaseOwnerState.ENDED
+    except (OSError, ValueError):
+        return False
+
+
 class _ScratchBorrowerCheck(Protocol):
     def build_folder_has_borrowers(self, path: Path) -> bool: ...
 
