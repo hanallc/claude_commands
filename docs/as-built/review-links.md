@@ -1212,6 +1212,9 @@ The delivery message includes the cleanup result and warnings.
 A message uses retained fields if a staff read fails after a verdict.
 The server retries a delivery claim that fails before sending.
 A rebuild that started before the save must retry.
+The live console writes one journal line for each worker rebuild (List 1104).
+The line gives the rebuild count, the seconds, the CPU seconds of the rebuild thread and the cause.
+The cause is `asked`, or the count of moved sources and the first moved path.
 
 The browser filters, sorts and counts the index without a request.
 It mounts at most ninety viewport and margin summaries, plus one distant row with focus.
@@ -1843,6 +1846,8 @@ A background worker keeps the start query (no filters) and each query read in th
 The worker drops a query after its warm time, so the next read of that query renders.
 A failed render keeps no page, and the next read tries again.
 A failed start render tries again at the clock age.
+The live console writes one journal line for each render (List 1104).
+The line gives the render count, the query, the seconds, the CPU seconds and the cause: `read`, `start`, `change` or `clock`.
 Each process keeps the List items it decodes (`the_list.load`), by path.
 A read opens each file again and decodes it only when its text or the user zone changed.
 An item with a legacy repeat takes its run allowance from the settings, so it is not kept.

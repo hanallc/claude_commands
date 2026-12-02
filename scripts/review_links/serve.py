@@ -879,6 +879,10 @@ class FixtureStoreRemoved(Exception):
     """The List fixture folder was removed."""
 
 
+def journal_line(line: str) -> None:
+    print(f"review-links {line}", file=sys.stderr, flush=True)
+
+
 class ServerMode(Enum):
     LIVE = "live console"
     LIST_FIXTURE = "List fixture"
@@ -4862,10 +4866,12 @@ class ReviewLinksServer(ThreadingHTTPServer):
         self.accounts_cache: AccountsPageCache = AccountsPageCache()
         self.review_cache: review_page.ReviewSnapshotCache = ConsoleReviewSnapshotCache(
             self.root, start_worker=False, initialize_on_start=initialize_review and mode is ServerMode.LIVE,
-            staff_scope=self.staff_read_scope)
+            staff_scope=self.staff_read_scope, report=journal_line if initialize_review and mode is ServerMode.LIVE
+            else None)
         self.list_review_cache: list_page.LinkedReviewCache = list_page.LinkedReviewCache()
         self.studio_cache: studio_cache.StudioPageCache = studio_cache.StudioPageCache(
-            self.studio_build, self.studio_inputs, warm_start=initialize_review and mode is ServerMode.LIVE)
+            self.studio_build, self.studio_inputs, warm_start=initialize_review and mode is ServerMode.LIVE,
+            report=journal_line if initialize_review and mode is ServerMode.LIVE else None)
         self.new_item_token: str = secrets.token_urlsafe()
         self.kill_actions: kill_action.KillActions = kill_action.KillActions(
             self.store_folder, memory_feed.live_outside_kill_targets)
