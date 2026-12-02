@@ -101,16 +101,16 @@ class HangGuardTests(unittest.TestCase):
         timer = signal.setitimer(signal.ITIMER_REAL, 0)
         try:
             _ = signal.signal(signal.SIGALRM, return_from_alarm)
-            with patch.object(test_hang_guard, "TEST_HANG_GUARD_SECS", 0.25):
+            with patch.object(test_hang_guard, "TEST_HANG_GUARD_SECS", 1.0):
                 started = time.monotonic()
                 guard = test_hang_guard.LauncherHangGuard("guard after returning alarm", started)
                 _ = signal.setitimer(signal.ITIMER_REAL, 0.1)
                 with self.assertRaisesRegex(test_hang_guard.FixtureHang, guard.name):
                     with guard.protect():
-                        _ = threading.Event().wait(0.6)
+                        _ = threading.Event().wait(5)
             elapsed = time.monotonic() - started
-            self.assertGreaterEqual(elapsed, 0.15)
-            self.assertLess(elapsed, 1.25)
+            self.assertGreaterEqual(elapsed, 0.9)
+            self.assertLess(elapsed, 4)
             self.assertIs(signal.getsignal(signal.SIGALRM), return_from_alarm)
         finally:
             _ = signal.setitimer(signal.ITIMER_REAL, 0)
