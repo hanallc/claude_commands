@@ -4387,6 +4387,7 @@ class MacFloor:
 
 class MacOutputLocation(Enum):
     MIRROR = "a registered mirror target"
+    FIXED_CHECKOUT = "a fixed Mac checkout target"
     BUILD = "build output outside the source checkout"
     NUMBERED_COPY = "numbered copy output used to determine repository age"
 
@@ -4452,9 +4453,8 @@ def mac_build_outputs(mirror: Path) -> list[MacBuildOutput]:
 
 
 def mac_mirror_output(checkout: Path, mirror: Path) -> tuple[MacBuildOutput, ...]:
-    marker = checkout / floor_claims.MIRROR_MARK
     target = checkout / "target"
-    if (removal_guard.is_real_directory(checkout) and marker.is_file() and not marker.is_symlink()
+    if (removal_guard.is_real_directory(checkout) and build_folders.has_mac_mirror_mark(checkout)
             and removal_guard.is_real_directory(target)):
         return (MacBuildOutput(target, checkout.name, MacOutputLocation.MIRROR, mirror),)
     return ()
@@ -4602,7 +4602,7 @@ def mac_output_locks(outputs: Mapping[MacBuildOutput, MacOutputObservation],
     folders = set(paths)
     build = Path.home().resolve() / "build"
     for output in outputs:
-        if output.location is not MacOutputLocation.MIRROR:
+        if output.location in (MacOutputLocation.BUILD, MacOutputLocation.NUMBERED_COPY):
             folders.update(parent for parent in output.path.parents if parent != build and parent.is_relative_to(build))
     leases: dict[Path, build_folders.FreeFolderRemovalLease] = {}
     with ExitStack() as resources:
@@ -4803,32 +4803,45 @@ def raise_mac_open_file_limit() -> None:
 
 
 def trim_mac_run(target: Path, budget: int, recent_minutes: float, *, lint_settings: conf.ConfigRead) -> int:
-    """Trim only the registered mirror that the caller still leases.
+    """Trim output in a registered checkout that the caller still leases.
 
     The trim stops before the next Cargo group at floor_sweep_timeout_s, the time natedev waits for it.
-    A natedev caller that ends at that limit leaves no trim on the Mac that holds the mirror lease.
+    A natedev caller that ends at that limit leaves no trim on the Mac that holds the checkout lease.
     """
+    from scripts.agents import remote
+
     try:
         mac_settings = conf.read("mac_test")
         mirror = MacMirrorRoot.read(mac_settings).local_path()
         checkout = target.parent
-        if target.name != "target" or checkout.parent != mirror:
+        if target.name != "target":
             return 2
+        if checkout.parent == mirror:
+            output = MacBuildOutput(target, checkout.name, MacOutputLocation.MIRROR, mirror)
+        else:
+            try:
+                fixed = build_folders.check_fixed_repository_placement(
+                    checkout.parent.name, machine=remote.this_machine())
+            except (ValueError, StopIteration):
+                return 2
+            if checkout != fixed:
+                return 2
+            output = MacBuildOutput(target, checkout.parent.name, MacOutputLocation.FIXED_CHECKOUT,
+                                    checkout.parent.parent)
         if not target.exists():
             return 0
-        marker = checkout / floor_claims.MIRROR_MARK
-        if not marker.is_file() or marker.is_symlink():
+        if not build_folders.has_mac_mirror_mark(checkout):
             print(display_field(f"missing or invalid mirror mark (kept {target})"))
             return 1
         raise_mac_open_file_limit()
         with ExitStack() as mirror_lease:
             try:
-                _ = mirror_lease.enter_context(build_folders.mac_mirror_hold(checkout, build_folders.MacMirrorHold.UPGRADE))
+                _ = mirror_lease.enter_context(build_folders.mac_mirror_hold(checkout, build_folders.MacMirrorHold.UPGRADE,
+                    root=checkout.parent))
             except BlockingIOError:
                 print(display_field(f"repository lease is busy (kept {target})"))
                 return 1
             deadline = time.monotonic() + mac_settings.number("floor_sweep_timeout_s")
-            output = MacBuildOutput(target, checkout.name, MacOutputLocation.MIRROR, mirror)
             outputs = {output: observe_mac_output(output)}
             with mac_output_locks(outputs) as locks:
                 if isinstance(locks, MacOutputRemoval):
@@ -5953,7 +5966,7 @@ def parse_sweep_removals(rows: Iterable[dict[str, object]]) -> list[SweepRemoval
 
 
 def record_sweep_removal(target: str,
-                         cause: Literal["budget take", "floor take", "abandoned session", "finished worktree"],
+                         cause: Literal["budget take", "floor take", "abandoned session", "finished worktree", "copy release"],
                          bytes_freed: int, extent: Literal["whole", "partial"], at: float) -> bool:
     """One build-log row per target take, including when stdout is discarded."""
     from scripts.buildlog import record
@@ -6296,12 +6309,27 @@ def worktree_removed(form: build_folders.WorktreeOutput) -> bool:
             and not os.path.lexists(repository / form.unit / form.short_name))
 
 
+@dataclass(frozen=True)
+class FinishedNumberedCopy:
+    """A numbered copy selected for the guarded removal check."""
+
+    path: Path
+
+
+@dataclass(frozen=True)
+class FinishedBuildFolders:
+    worktree_outputs: tuple[Path, ...] = ()
+    numbered_copies: tuple[FinishedNumberedCopy, ...] = ()
+
+
 def finished_build_folders(root: Path, plan: removal_guard.RemovalList | removal_guard.ListMode,
-                           cutoff: float) -> list[Path]:
+                           cutoff: float) -> FinishedBuildFolders:
     """List saved copy removals and expired folders for review, and assess finished worktree output."""
+    copy_paths: set[Path] = set()
     for record in build_folders.numbered_copy_records():
         if isinstance(record, build_folders.NumberedCopyRemovalPending):
             path = record.copy.path
+            copy_paths.add(path)
             print(f"kept for a manual removal list: {path} (sweep, saved numbered copy removal)")
             if isinstance(plan, removal_guard.RemovalList):
                 _ = plan.add_manual(removal_guard.Tool.BUILD, path, root, 0, "saved numbered copy removal")
@@ -6312,6 +6340,8 @@ def finished_build_folders(root: Path, plan: removal_guard.RemovalList | removal
             continue
         if isinstance(form, build_folders.CiOutput) or not build_folders.expired_folder(path, cutoff=cutoff):
             continue
+        if isinstance(form, build_folders.BuildCopy):
+            copy_paths.add(path)
         print(f"kept for a manual removal list: {path} (sweep, expired build folder)")
         if isinstance(plan, removal_guard.RemovalList):
             _ = plan.add_manual(removal_guard.Tool.BUILD, path, root, 0, "expired build folder")
@@ -6324,33 +6354,59 @@ def finished_build_folders(root: Path, plan: removal_guard.RemovalList | removal
             uses = process_uses([str(path) for path in finished])
             for path in finished:
                 assess_whole_folder(guard, path, plan, FINISHED_REASON, uses)
-    return finished
+    return FinishedBuildFolders(tuple(finished), tuple(FinishedNumberedCopy(path) for path in sorted(copy_paths)))
+
+
+def remove_finished_numbered_copy(row: FinishedNumberedCopy, *, cutoff: float) -> int:
+    """Use the numbered copy claim to check a listed copy again before removal."""
+    from scripts.lib import build_copies
+
+    path = str(row.path)
+    status = 0
+    try:
+        size = directory_blocks(path)
+        try:
+            _ = build_copies.remove_numbered_copy(row.path, unused_before=cutoff)
+        except build_copies.CopyGitFailure as error:
+            print(f"kept Git entry for {path!r}: {removal_guard.single_line(error)}")
+            status = 1
+    except build_copies.CopyNoLongerExpired as error:
+        print(f"kept {path!r}: {error}")
+        return 0
+    except (build_copies.BuildFolderInUse, OSError, subprocess.SubprocessError) as error:
+        print(f"kept {path!r}: {removal_guard.single_line(error)}")
+        return 1
+    print(f"removed numbered copy {path!r}")
+    return status if record_sweep_removal(path, "copy release", size, "whole", time.time()) else 1
 
 
 def sweep_unused_folders(dry_run: bool, *, now: float, lint_settings: conf.ConfigRead) -> int:
     """List expired build folders, finished worktree output and finished worktrees for review.
 
     Output is finished at once when its worktree is removed. Other folders expire by their use stamp.
-    With removal.mode=remove, it also removes the free finished output and the finished worktrees.
+    With removal.mode=remove, remove free finished output, finished worktrees, and idle numbered copies.
     """
     _ = lint_settings
     root = build_folders.build_root()
     settings = conf.read_or_repository("build_folders")
     cutoff = now - settings.whole("folders.unused_days") * 86400
     plan = removal_guard.ListMode.PRINT_ONLY if dry_run else removal_guard.RemovalList(removal_guard.Tool.BUILD)
-    finished = finished_build_folders(root, plan, cutoff) if removal_guard.is_real_directory(root) else []
+    finished = finished_build_folders(root, plan, cutoff) if removal_guard.is_real_directory(root) else FinishedBuildFolders()
     worktree_rows = finished_worktree_rows(plan)
     if not isinstance(plan, removal_guard.RemovalList):
         return 0
     listing = plan.publish()
     print(f"removal list: {listing}")
-    if not (finished or worktree_rows) or settings.text("removal.mode") != "remove":
+    if not (finished.worktree_outputs or finished.numbered_copies or worktree_rows) or settings.text("removal.mode") != "remove":
         return 0
     # The published list is the record of each removal, and it exists before the first removal.
-    status = removal_guard.remove_list(listing, hashlib.sha256(listing.read_bytes()).hexdigest()) if finished else 0
+    status = (removal_guard.remove_list(listing, hashlib.sha256(listing.read_bytes()).hexdigest())
+              if finished.worktree_outputs else 0)
     # A removed worktree makes its build output finished; the next sweep removes that output.
     for row in worktree_rows:
         status |= remove_finished_worktree(row)
+    for copy in finished.numbered_copies:
+        status |= remove_finished_numbered_copy(copy, cutoff=cutoff)
     return status
 
 
