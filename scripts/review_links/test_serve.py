@@ -1677,7 +1677,7 @@ addEventListener('DOMContentLoaded', async () => {
         with patch.object(console_tune, "publish_setting", return_value=console_tune.Saved()) as publish:
             self.assertEqual(self.post(alerts_page.PAGE_PATH, "alert=4&switch=on", origin=origin),
                              (200, b'{"switch": "on"}'))
-            for body in ("alert=4&switch=maybe", "alert=4&switch=on&switch=off", "switch=on", "alert=6&switch=on"):
+            for body in ("alert=4&switch=maybe", "alert=4&switch=on&switch=off", "switch=on", "alert=9&switch=on"):
                 with self.subTest(body=body):
                     self.assertEqual(self.post(alerts_page.PAGE_PATH, body, origin=origin)[0], 400)
             self.assertEqual(self.post(alerts_page.PAGE_PATH, "alert=4&switch=off")[0], 403)
@@ -13998,7 +13998,7 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertIn(item.title.encode(), self.request(no_query.headers["location"]).body)
 
     def test_studio_serves_the_list_rows_under_picture_tabs(self) -> None:
-        _, item = self.list_keeper_item("Read the Studio page")
+        keeper, item = self.list_keeper_item("Read the Studio page")
         encoding = {"Accept-Encoding": "gzip"}
         response = self.request(studio_page.PAGE_PATH, headers=encoding)
         self.assertEqual(response.status, 200, response.body)
@@ -14010,6 +14010,30 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertIn(item.title.encode(), page)
         self.assertEqual(page.count(b'aria-label="Producer" data-filter-row="producer">'), 1)
         self.assertIn(f'data-list-path="{studio_page.PAGE_PATH}"'.encode(), page)
+        etag = response.headers["etag"]
+        self.assertIn(f'data-studio-etag="{html.escape(etag, quote=True)}"'.encode(), page)
+        refresh_headers = {**encoding, "If-None-Match": etag}
+        unchanged = self.request(studio_page.PAGE_PATH, headers=refresh_headers)
+        self.assertEqual((unchanged.status, unchanged.body, unchanged.headers["etag"]), (304, b"", etag))
+        with self.server.item_delivery(True) as check:
+            path = f"{studio_page.PAGE_PATH}?delivery={check}"
+            delivery_etag = self.request(path, headers=encoding).headers["etag"]
+            delivery = self.request(path, headers={**encoding, "If-None-Match": delivery_etag})
+        self.assertEqual((delivery.status, delivery.headers["x-item-delivery-pending"]), (200, "true"))
+        self.assertEqual(delivery.headers["etag"], delivery_etag)
+        self.assertIn(item.title.encode(), gzip.decompress(delivery.body))
+        _ = settings_page.save_theme(self.server.store_folder, "dark")
+        themed = self.request(studio_page.PAGE_PATH, headers=refresh_headers)
+        self.assertEqual(themed.status, 200)
+        self.assertNotEqual(themed.headers["etag"], etag)
+        self.assertIn(b'<html data-theme="dark" lang="en">', gzip.decompress(themed.body))
+        refresh_headers = {**encoding, "If-None-Match": themed.headers["etag"]}
+        _ = the_list.update(keeper.id, item.id, {"title": "Read the updated Studio page"}, source="morty")
+        changed = self.request(studio_page.PAGE_PATH, headers=refresh_headers)
+        self.assertEqual(changed.status, 200)
+        self.assertNotEqual(changed.headers["etag"], etag)
+        self.assertNotEqual(changed.headers["etag"], themed.headers["etag"])
+        self.assertIn(b"Read the updated Studio page", gzip.decompress(changed.body))
         review = self.request(review_page.PAGE_PATH)
         self.assertEqual(review.status, 200)
         self.assertNotIn(b'<div data-page-top-controls>', review.body)
@@ -14471,8 +14495,7 @@ addEventListener('DOMContentLoaded', async () => {
 
         visible, chips = self.list_filter_markup("?q=parked")
         self.assertEqual(visible, ["1"])
-        # Item 941: an unread answer shows under Needs me, not under Parked.
-        self.assertEqual(chips["show", "needs-me"], ("false", "1"))
+        self.assertEqual(chips["show", "answered"], ("false", "1"))
         self.assertEqual(chips["show", "parked"], ("false", "0"))
 
     def test_list_drops_a_missing_linked_item_before_counting(self) -> None:
@@ -15433,7 +15456,7 @@ addEventListener('DOMContentLoaded', async () => {
         _ = self.enterContext(patch.object(staff, "snapshot", return_value=staff.StaffSnapshot(rows)))
         _ = self.enterContext(patch.object(serve, "tailscale_ip", return_value="127.0.0.1"))
         if waiting:
-            _ = the_list.update(morty.id, item.id, {"state": the_list.ItemState.NEEDS_ME}, source="morty")
+            _ = the_list.update(morty.id, item.id, {"marks": frozenset({the_list.ItemMark.NEEDS_ME})}, source="morty")
         if producer is not None:
             with patch.object(staff, "authority_snapshot", return_value=staff.StaffSnapshot(rows)):
                 _ = the_list.move_open_producer(morty.id, item.id, morty.id, producer.id, source="morty")
@@ -15580,13 +15603,13 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual(send.call_args_list, first_send.call_args_list)
         self.assertIs(the_list.load(morty.id, item.id).parked_until, the_list.NoTimestamp.UNSET)
 
-    def test_list_go_on_the_last_ask_of_a_waiting_item_sets_working_and_sends_the_producer_one_message(self) -> None:
+    def test_list_go_on_the_last_ask_of_a_waiting_item_clears_needs_me_and_sends_the_producer_one_message(self) -> None:
         morty, unit, item, _ask, body = self.go_fixture(waiting=True)
         self.assertEqual(item.producer, morty.id)
         code, reply, delivery = self.post_go(body)
         self.assertEqual(code, 200, reply)
         fields = cast(dict[str, str], json.loads(reply))
-        self.assertEqual((fields["item_state"], fields["open_ask"], fields["unread"]), ("Working", "false", "false"))
+        self.assertEqual((fields["item_state"], fields["open_ask"], fields["unread"]), (item.state.value, "false", "false"))
         self.assertIn('<button name="action" value="top">Make top priority</button>', fields["detail_html"])
         go_id = self.go_ledger_records()[0].stem
         command = f"update --id {item.id} --source morty --next-step"
@@ -15597,18 +15620,19 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertIn(command, to_producer)
         self.assertNotIn(command, to_target)
         saved = the_list.load(morty.id, item.id)
-        self.assertEqual(saved.state, the_list.ItemState.WORKING)
+        self.assertEqual((saved.state, saved.marks), (item.state, set()))
         self.assertNotIsInstance(saved.unread_since, datetime)
         notice = the_list.feedback_requests(saved)[the_list.go_next_step_request(go_id)]
         self.assertEqual((notice.recipient, notice.state), (morty.id, "sent"))
         self.assertEqual(go_ledger.read(self.root, go_id)["sent"], {unit.id: True, morty.id: True})
 
     def test_studio_go_keeps_make_top_priority_in_the_saved_panel(self) -> None:
-        _, _, _, _, body = self.go_fixture(waiting=True, page_path=studio_page.PAGE_PATH + "#show=needs-me")
+        _, _, item, _, body = self.go_fixture(waiting=True, page_path=studio_page.PAGE_PATH + "#show=needs-me")
         code, reply, _ = self.post_go(body)
         self.assertEqual(code, 200, reply)
         fields = cast(dict[str, str], json.loads(reply))
-        self.assertEqual((fields["item_state"], fields["open_ask"]), ("Working", "false"))
+        self.assertEqual((fields["item_state"], json.loads(fields["item_marks"]), fields["open_ask"]),
+                         (item.state.value, [], "false"))
         self.assertIn('<button name="action" value="top">Make top priority</button>', fields["detail_html"])
 
     def restart_and_recover_all(self, send: Callable[..., None] | None = None) -> list[tuple[str, str]]:
@@ -15759,7 +15783,7 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertIn(f"update --id {item.id} --source bob --next-step", to_producer)
         self.assertNotIn(go_id, to_producer)
         saved = the_list.load(morty.id, item.id)
-        self.assertEqual(saved.state, the_list.ItemState.WORKING)
+        self.assertEqual((saved.state, saved.marks), (item.state, set()))
         self.assertEqual(the_list.feedback_requests(saved)[the_list.go_next_step_request(go_id)].state, "sent")
 
     def test_list_go_from_natedev_counts(self) -> None:
@@ -18639,6 +18663,10 @@ class ServerStartupTests(unittest.TestCase):
         configuration = temporary / "config"
         _ = copy_config_fixture(checkout / "config", configuration)
         _ = write_config_fixture(configuration / "console.conf", f"page.list.owner={keeper}\n")
+        build_root = temporary / "build"
+        build_root.mkdir()
+        _ = write_config_fixture(configuration / "build_folders.conf",
+                                 f"roots.build={build_root}\nroots.build.natedev={build_root}\n")
         with patch.dict(os.environ, {"SHOWRUNNER_STATE_DIR": str(store / "records"),
                                      "STAFF_FILE": str(staff_file), "CONF_DIR": str(configuration)}):
             item = the_list.add(keeper, "Private List item", owner=the_list.UnassignedOwner.NATE,
@@ -18674,7 +18702,7 @@ class ServerStartupTests(unittest.TestCase):
                     response = connection.getresponse()
                     self.assertEqual(response.status, 404)
                     _ = response.read()
-                    connection.request("GET", studio_page.PAGE_PATH)
+                    connection.request("GET", studio_page.PAGE_PATH, headers={"If-None-Match": 'W/"prior-studio"'})
                     response = connection.getresponse()
                     self.assertEqual(response.status, 200)
                     page = response.read()
@@ -18710,7 +18738,8 @@ class ServerStartupTests(unittest.TestCase):
                     response = connection.getresponse()
                     self.assertEqual(response.status, 200)
                     self.assertIn(b'"item_state": "Closed"', response.read())
-                    with scratch.copy_record_lock(store):
+                    with (patch.dict(os.environ, {"CONF_DIR": str(configuration)}),
+                          scratch.copy_record_lock(store)):
                         console_folder = store / change_page.CONSOLE_FOLDER
                         shutil.rmtree(console_folder)
                         connection.request("GET", studio_page.PAGE_PATH)

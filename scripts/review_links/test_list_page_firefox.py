@@ -583,7 +583,7 @@ class ListPageFirefoxTests(ListPageFixture):
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
     def test_browser_waiting_item_shows_the_full_panel(self) -> None:
         blocker = self.add("Wait for the guard tests", number=256)
-        item = self.add("Check design changes", the_list.ItemState.NEEDS_ME, number=262)
+        item = self.add("Check design changes", marks=frozenset({the_list.ItemMark.NEEDS_ME}), number=262)
         root = self.root / "reviews"
         status = change_page.DeliveryStatus(root)
         item = the_list.update(MORTY.id, item.id, {
@@ -1451,17 +1451,15 @@ if(direct || shot){const image=new Image();image.hidden=true;image.src='/complet
 
                 class Probe(serve.ReviewLinksHandler):
                     @override
-                    def html_response(self, status: int, content: bytes, *,
-                                      delivery_pending: bool | None = None, builds_version: str = "",
-                                      content_security_policy: str = "", cache_gzip: bool = False,
-                                      prepared: bytes = b"") -> None:
-                        # The probe changes the content, so the prepared gzip copy does not apply.
-                        del prepared
-                        if self.path in (studio_page.PAGE_PATH + "?direct=1", studio_page.PAGE_PATH + "?direct=1&short=1"):
+                    def send_encoded_response(self, status: int, content: bytes, content_type: str,
+                                              headers: dict[str, str], prepared: bytes, *,
+                                              cache_gzip: bool = False) -> None:
+                        if content_type.startswith("text/html") and self.path in (
+                                studio_page.PAGE_PATH + "?direct=1", studio_page.PAGE_PATH + "?direct=1&short=1"):
                             content = content.replace(b'</body>', probe.encode() + b'</body>')
-                        super().html_response(status, content, delivery_pending=delivery_pending,
-                                              builds_version=builds_version,
-                                              content_security_policy=content_security_policy, cache_gzip=cache_gzip)
+                            prepared = b""
+                        super().send_encoded_response(status, content, content_type, headers, prepared,
+                                                      cache_gzip=cache_gzip)
 
                     @override
                     def review_response(self, content: bytes, content_type: str, prepared: bytes = b"", *,
@@ -2301,7 +2299,7 @@ window.fetch=async(_url,options)=>{
         _ = the_list.update(MORTY.id, item.id, {"latest_status": "A newer update from morty."}, source="morty")
         refreshed = self.render_card_fixture(root, include_counts=False).decode()
         setup = r"""<script>
-history.replaceState(null,'','#show=needs-me');
+history.replaceState(null,'','#show=answered');
 const snapshot=SNAPSHOT,reads=[];
 window.fetch=async(_url,options)=>{
  if(options?.method==='POST'){
@@ -2327,13 +2325,13 @@ window.fetch=async(_url,options)=>{
   });
   await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
   check(shown.isIntersecting && reads.length===0,'Opening a visible answer sends no read.');
-  const answers=()=>document.getElementById('filter-show-needs-me');
+  const answers=()=>document.getElementById('filter-show-answered');
   const count=()=>document.querySelector('[data-list-count]').textContent;
   const checkUnread=()=>{
    check(!row().hidden && recordIsOpen(row()) && detail().querySelector('.question-unread') &&
-    detail().querySelector('[value="read"]')?.textContent==='Mark read','Needs me keeps the open unread answer.');
+    detail().querySelector('[value="read"]')?.textContent==='Mark read','Answered keeps the open unread answer.');
    check(answers().dataset.filterCount==='1' && count().startsWith('1 of 1 items shown · 1 need you'),
-    'The Needs me count agrees with the visible row.');
+    'The Answered count agrees with the visible row.');
   };
   checkUnread();
   const list=document.querySelector('[data-list]');
@@ -2438,12 +2436,12 @@ const change=async path=>{
   check(/(?:EST|EDT)$/.test(waitingQuestion?.querySelector('time[datetime]')?.textContent),
    'the waiting question shows the asked time in the user zone');
   await change('/answer');
-  await open('needs-me','','1');
+  await open('answered','','1');
   await openDetail(row());
   const unreadQuestion=recordDetails(row()).querySelector('.list-panel [data-question="Q1"]');
   check(!row().hidden && hasDot() && unreadQuestion?.textContent.includes('Which check passed?') &&
    unreadQuestion.textContent.includes('The gate passed.') && !row().querySelector('[data-open-question-note]'),
-   'Needs me shows the answer in the panel and clears the question note.');
+   'Answered shows the answer in the panel and clears the question note.');
   check(unreadQuestion?.querySelectorAll('time[datetime]').length===2 &&
    unreadQuestion.querySelector('.question-unread')?.textContent==='Unread',
    'the unread answer shows both times and the Unread mark');
@@ -2472,7 +2470,7 @@ const change=async path=>{
   check(recordIsOpen(row()) && nextQuestion(row()) && firstAnswer(row()),
    'a direct link shows both the waiting question and the first answer in the log');
   const {loggedAt}=await change('/second-answer');
-  await open('needs-me');
+  await open('answered');
   const original=row(), doc=frame.contentDocument,win=frame.contentWindow;
   let posts=0;
   const fetchList=win.fetch.bind(win);
@@ -2485,7 +2483,7 @@ const change=async path=>{
    const detail=recordDetails(current),button=detail.querySelector('[value="read"]');
    check(!current.hidden && hasDot() && detail.querySelector('[data-question="Q2"] .question-unread') &&
     recordIsOpen(current) && button?.getClientRects().length && !button.disabled &&
-    currentDoc.getElementById('filter-show-needs-me').dataset.filterCount==='1' &&
+    currentDoc.getElementById('filter-show-answered').dataset.filterCount==='1' &&
     currentDoc.querySelector('[data-list-count]').textContent==='1 of 2 items shown · 1 need you',message);
   };
   await openDetail(original);
@@ -2497,22 +2495,22 @@ const change=async path=>{
    const observer=new win.IntersectionObserver(([entry])=>{observer.disconnect();resolve(entry.isIntersecting);});
    observer.observe(answer);
   }).then(visible=>check(visible,'The answer appears in the viewport.'));
-  checkAnswers('Opening the item keeps it unread in Needs me and shows Mark read.');
+  checkAnswers('Opening the item keeps it unread in Answered and shows Mark read.');
   doc.dispatchEvent(new win.Event('visibilitychange'));
   await new Promise(resolve=>win.requestAnimationFrame(()=>win.requestAnimationFrame(resolve)));
   check(row()===original,'The open row keeps its DOM during refresh.');
   check(posts===0,'Opening and refreshing the item sends no write.');
-  checkAnswers('Refresh keeps the item unread in Needs me and shows Mark read.');
+  checkAnswers('Refresh keeps the item unread in Answered and shows Mark read.');
   doc.getElementById('filter-show-all').click();
-  doc.getElementById('filter-show-needs-me').click();
-  checkAnswers('Changing the Show filter keeps the unread item in Needs me.');
-  await open('needs-me',key);
-  checkAnswers('Reloading the open item keeps it unread in Needs me.');
+  doc.getElementById('filter-show-answered').click();
+  checkAnswers('Changing the Show filter keeps the unread item in Answered.');
+  await open('answered',key);
+  checkAnswers('Reloading the open item keeps it unread in Answered.');
   check(await act('read')==='','Mark read saves without action status.');
   check(row().hidden && !hasDot() &&
-   frame.contentDocument.getElementById('filter-show-needs-me').dataset.filterCount==='0' &&
+   frame.contentDocument.getElementById('filter-show-answered').dataset.filterCount==='0' &&
    frame.contentDocument.querySelector('[data-list-count]').textContent==='0 of 2 items shown · 0 need you',
-   'Mark read removes the item from Needs me and updates the counts.');
+   'Mark read removes the item from Answered and updates the counts.');
   await open('working',key);
   check(recordDetails(row()).querySelector('[data-log-index="Q2-answered"]').textContent.includes('The next check passed.'),
    'Mark read moves the answer to the log.');
@@ -2580,7 +2578,7 @@ const change=async path=>{
                 thread.join()
 
     def test_browser_go_closes_the_ask_and_the_item_leaves_needs_me(self) -> None:
-        added = self.add("Merge the needsme unit", the_list.ItemState.NEEDS_ME, number=1)
+        added = self.add("Merge the needsme unit", marks=frozenset({the_list.ItemMark.NEEDS_ME}), number=1)
         item = the_list.mark_read(MORTY.id, added.id, source="nate")
         _ = the_list.add_ask(MORTY.id, item.id, kind=the_list.AskKind.GO, target=OWNER.id, what="Merge needsme to main.",
                              why="The merge needs nate's go.", config=False, requester=MORTY.id, source="morty")
