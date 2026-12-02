@@ -2205,6 +2205,17 @@ print("SENT: delivered")
 
         self.assertIs(released, conversation_pause.NoPauseRecord.ABSENT)
 
+    def test_a_root_left_on_disk_does_not_stop_the_next_setup(self) -> None:
+        # bugBV: a detached child wrote into the next test's root, so its removal failed and
+        # every later setUp met that root. This root stays on disk while the next setUp runs.
+        later = type(self)("test_release_is_not_a_command_line_verb")
+        later.setUp()
+        self.addCleanup(later.doCleanups)
+
+        self.assertTrue(self.root.is_dir())
+        self.assertNotEqual(later.root, self.root)
+        self.assertTrue((later.root / "notifier.py").is_file())
+
     def test_release_is_not_a_command_line_verb(self) -> None:
         result = self.run_cli("release", SESSION)
 

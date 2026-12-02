@@ -17353,12 +17353,17 @@ addEventListener('DOMContentLoaded', async () => {
         _ = write_config_fixture(settings / "review_links.conf", "operator_login=local-node-owner")
         _ = cast(object, self.enterContext(patch.dict(os.environ, {"CONF_DIR": str(settings)})))
         peer = ("100.64.0.17", 43210)
-        whois = ["tailscale", "whois", "--json", "--proto=tcp", "100.64.0.17:43210"]
-        status = ["tailscale", "status", "--json"]
-        for user, tags, local_tags, allowed in ((52, [], [], True), (53, [], [], False),
-                                               (52, ["tag:shared"], [], False),
-                                               (52, [], ["tag:shared"], False)):
-            with self.subTest(user=user, tags=tags, local_tags=local_tags):
+        for platform, prefix, user, tags, local_tags, allowed in (
+            ("linux", ["tailscale"], 52, (), (), True),
+            ("linux", ["tailscale"], 53, (), (), False),
+            ("linux", ["tailscale"], 52, ("tag:shared",), (), False),
+            ("linux", ["tailscale"], 52, (), ("tag:shared",), False),
+            ("darwin", ["tailscale", "--socket=/var/run/tailscaled.socket"], 52, (), (), True),
+        ):
+            with (self.subTest(platform=platform, user=user, tags=tags, local_tags=local_tags),
+                  patch.object(sys, "platform", platform)):
+                whois = [*prefix, "whois", "--json", "--proto=tcp", "100.64.0.17:43210"]
+                status = [*prefix, "status", "--json"]
                 remote = subprocess.CompletedProcess(whois, 0, json.dumps(
                     {"Node": {"Tags": tags}, "UserProfile": {"ID": user, "LoginName": "fixture"}}))
                 local = subprocess.CompletedProcess(status, 0, json.dumps(
@@ -17367,6 +17372,8 @@ addEventListener('DOMContentLoaded', async () => {
                     self.assertIs(serve.builds_operator(peer), allowed)
                 self.assertEqual(run.call_args_list[0].args[0], whois)
                 self.assertEqual(run.call_count, 1 if tags else 2)
+                if not tags:
+                    self.assertEqual(run.call_args_list[1].args[0], status)
 
     def test_console_tune_requires_the_origin_and_token(self) -> None:
         key = "faster_box_max_cost_ratio"
@@ -18876,6 +18883,7 @@ class ReviewLinksConfigTests(unittest.TestCase):
             return subprocess.CompletedProcess(args, 0, json.dumps(output), "")
 
         with (patch.dict(os.environ, {"CONF_DIR": str(folder)}),
+              patch.object(sys, "platform", "linux"),
               patch.object(serve, "subprocess", Mock(wraps=subprocess, run=tailscale))):
             return serve.builds_operator(("127.0.0.1", 4242)), commands
 
