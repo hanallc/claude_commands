@@ -1912,6 +1912,7 @@ If a refresh removes an open item, its row closes.
 `/console/studio.html` reads the numbered List records when it renders.
 The live console keeps the rendered page and its gzip copy for each query (`studio_cache.py`).
 Each render has an ETag in the HTML and the response headers.
+The first refresh reads a full page and retains its rows and ETag for later refreshes.
 An unchanged refresh sends that ETag and receives `304 Not Modified` with an empty body.
 Studio keeps the displayed rows and their data time.
 The successful read keeps the status live.

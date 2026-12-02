@@ -312,13 +312,17 @@ class ListPageFixture(unittest.TestCase):
  const paint=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
  const refreshPage=()=>dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
  const fetchPage=window.fetch;
- let responseType,etag,requestedTag,change;
+ const titlePosts=[];
+ let responseType,etag,requestedTag,requestedDelta,change;
  window.fetch=async(path,options)=>{
+  if(options?.method==='POST' && options.body?.get?.('action')==='edit-title') titlePosts.push(options.body);
   const response=await fetchPage(path,options);
-  if(path===location.pathname){
+  if(path===location.pathname && options?.method!=='POST'){
    responseType=response.headers.get('Content-Type');
    etag=response.headers.get('ETag');
-   requestedTag=new Headers(options.headers).get('If-None-Match');
+   const headers=new Headers(options.headers);
+   requestedTag=headers.get('If-None-Match');
+   requestedDelta=headers.get(DELTA_HEADER);
    change=responseType===DELTA_MEDIA ? await response.clone().json() : null;
   }
   return response;
@@ -334,7 +338,14 @@ class ListPageFixture(unittest.TestCase):
   await paint();
   const top=headTop();
   check(scrollY>0 && top>0 && top<innerHeight,'The open card is visible after scrolling.');
-  let shown=document.querySelector('[data-page-status]').dataset.studioEtag;
+  const initial=document.querySelector('[data-list]');
+  refreshPage();
+  await wait(()=>!initial.isConnected);
+  await paint();
+  check(responseType.startsWith('text/html') && !requestedDelta && !requestedTag && etag,
+   'The first refresh reads a full page without a validator.');
+  const {titleRequest,titleToken}=card().dataset;
+  let shown=etag;
   for(const [step,applied,number] of [
    ['change',()=>row(3)?.querySelector('strong').textContent==='Studio item 3 changed',3],
    ['add',()=>Boolean(row(25)),25],
@@ -380,17 +391,37 @@ class ListPageFixture(unittest.TestCase):
   filter('all').click();
   check(!row(3).hidden && row(3).querySelector('strong').textContent==='Studio item 3 changed',
    'The All filter restores the task with its updated title.');
+  check(titleRequest && titleToken && card().dataset.titleRequest===titleRequest && card().dataset.titleToken===titleToken,
+   'The kept row retains its signed title request across the deltas.');
+  const title=()=>card().querySelector('[data-label="Item"] strong').textContent;
+  const editTitle=()=>{
+   card().querySelector('[data-edit-title]').click();
+   return card().querySelector('[data-title-editor]:not([hidden])');
+  };
+  const unchanged=editTitle();
+  unchanged.requestSubmit();
+  check(unchanged.hidden && title()==='Studio item 12' && titlePosts.length===0,
+   'Saving the same title leaves the title unchanged.');
+  const edit=editTitle();
+  check(edit.dataset.request===titleRequest && edit.dataset.token===titleToken,
+   'The second edit uses the same signed title request.');
+  edit.elements.title.value='Edit the kept Studio row';
+  edit.requestSubmit();
+  await wait(()=>title()==='Edit the kept Studio row');
+  check(titlePosts.length===1 && titlePosts[0].get('request').startsWith(titleRequest+'.') &&
+   titlePosts[0].get('token')===titleToken,'The kept title request saves the edit.');
  }catch(error){failures.push(String(error));}
  await fetch('/fixture/results',{method:'POST',body:JSON.stringify(failures)});
 })();
-</script>'''.replace("DELTA_MEDIA", json.dumps(studio_page.DELTA_MEDIA)).encode()
+</script>'''.replace("DELTA_MEDIA", json.dumps(studio_page.DELTA_MEDIA)).replace(
+            "DELTA_HEADER", json.dumps(studio_page.DELTA_HEADER)).encode()
 
         class Handler(serve.ReviewLinksHandler):
             @override
             def send_encoded_response(self, status: int, content: bytes, content_type: str,
                                       headers: dict[str, str], prepared: bytes, *, cache_gzip: bool = False) -> None:
                 if (self.path == studio_page.PAGE_PATH and content_type.startswith("text/html")
-                        and not self.headers.get("If-None-Match")):
+                        and self.headers.get("Sec-Fetch-Mode") == "navigate"):
                     content = content.replace(b'</body>', probe + b'</body>')
                     prepared = b''
                 super().send_encoded_response(status, content, content_type, headers, prepared, cache_gzip=cache_gzip)
@@ -454,6 +485,7 @@ class ListPageFixture(unittest.TestCase):
                 server.shutdown()
                 thread.join(TEST_HANG_GUARD_SECS)
         self.assertEqual(results, [[]])
+        self.assertEqual(the_list.load(MORTY.id, "L12").title, "Edit the kept Studio row")
 
     @classmethod
     def firefox(cls) -> MarionetteFirefox:

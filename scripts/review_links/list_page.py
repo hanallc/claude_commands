@@ -5756,7 +5756,7 @@ const studioStatus=content.querySelector('[data-page-status]');
 const studioPath=''' + json.dumps(studio_page.PAGE_PATH) + r''';
 const studioDeltaHeader=''' + json.dumps(studio_page.DELTA_HEADER) + r''';
 const studioDeltaMedia=''' + json.dumps(studio_page.DELTA_MEDIA) + r''';
-let listSaveVersion=0,shownVersion;
+let listSaveVersion=0,shownVersion=null;
 function studioTable(list){return list?.querySelector('table[aria-label="The List"]');}
 function readStudioRows(table){
  return Array.from(table.tBodies,row=>[row.dataset.key,{row:document.importNode(row,true),order:Number(row.dataset.order)}]);
@@ -5766,7 +5766,6 @@ function studioRows(list,etag){
  return table ? new Map(readStudioRows(table)) : null;
 }
 function studioVersion(etag,facts,rows){return etag ? {etag,facts,rows,saveVersion:listSaveVersion} : null;}
-shownVersion=studioVersion(studioStatus.dataset.studioEtag,pageRefreshFacts(),studioRows(content,studioStatus.dataset.studioEtag));
 function hiddenListControl(control){
  return control.closest('[data-list-item][hidden],[data-list-item] [data-detail][hidden],[data-record-motion]');
 }
@@ -9647,7 +9646,7 @@ if(versionHost && tableView.openItem?.dataset.key===versionItem){
 addEventListener('popstate',tableView.restorePlace);
 addEventListener('hashchange',tableView.restorePlace);
 const pageRefresh=createPageRefresh(refresh,()=>content.dataset.refreshSeconds,undefined,
- shownVersion && {...shownVersion.facts,answeredAt:Date.now()/1000});
+ studioStatus.dataset.studioEtag ? {...pageRefreshFacts(),answeredAt:Date.now()/1000} : undefined);
 function refreshAfterNewItem(){
  listSaveVersion++;
  refreshAfterListSave(true);

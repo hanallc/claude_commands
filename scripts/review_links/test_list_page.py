@@ -978,8 +978,15 @@ if(example.filterOn){
   detail().querySelector('.list-log') && row(1).querySelector('.list-row [data-tag-editor]') &&
   !detail().querySelector('[data-tag-editor]'),
   'Retry shows fields, log and the form; the tag field stays in the row.');
+ const draft=detail().querySelector('textarea[name="words"]');
+ draft.focus();draft.value='My unsent draft.';draft.dispatchEvent(new Event('input',{bubbles:true}));
+ const initial=document.querySelector('[data-list]');
+ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
+ await wait(()=>studioResponse===200 && !initial.isConnected);
  const words=detail().querySelector('textarea[name="words"]');
- words.focus();words.value='My unsent draft.';words.dispatchEvent(new Event('input',{bubbles:true}));
+ check(words?.value==='My unsent draft.' && reads===2,
+  'The first refresh keeps the draft without another detail read.');
+ studioResponse=undefined;
  const original=detail().firstElementChild;
  const before=document.querySelector('[data-list]');
  const status=document.querySelector('[data-page-status]');
@@ -1813,7 +1820,7 @@ window.fetch=()=>new Promise(resolve=>{
   'The first render counts one item.');
  const fetchPage=window.fetch;
  const requestedVersions=[];
- let unchanged=true;
+ let unchanged=false;
  window.fetch=(path,options)=>{
   if(path===location.pathname){
    const tag=new Headers(options.headers).get('If-None-Match');
@@ -1822,16 +1829,20 @@ window.fetch=()=>new Promise(resolve=>{
   }
   return fetchPage(path,options);
  };
- const originalTable=document.querySelector('[data-list]');
- Date.now=()=>Number(status.dataset.readAt)*1000+65000;
  const refreshPage=async()=>{
   dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
   await flush();
   await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
  };
+ refreshMarkup=INITIAL_PAGE;
  await refreshPage();
- check(requestedVersions[0]==='W/"first"','The first refresh sends the version from the page.');
- check(originalTable===document.querySelector('[data-list]') && document.querySelector('[data-number="1"]')===row,
+ check(requestedVersions[0]===null,'The first refresh requests a full page.');
+ const originalTable=document.querySelector('[data-list]'),originalRow=originalTable.querySelector('[data-number="1"]');
+ Date.now=()=>Number(status.dataset.readAt)*1000+65000;
+ unchanged=true;
+ await refreshPage();
+ check(requestedVersions[1]==='W/"first"','The next refresh sends the version of the full response.');
+ check(originalTable===document.querySelector('[data-list]') && document.querySelector('[data-number="1"]')===originalRow,
   'An unchanged refresh keeps the displayed rows.');
  check(status.dataset.state==='Live' && status.querySelector('[data-status-age]').textContent==='1 min ago' &&
   renderTime.textContent==='render 0.20 s','The successful read keeps the original data time and the status live.');
@@ -1854,7 +1865,8 @@ window.fetch=()=>new Promise(resolve=>{
  unchanged=true;
  await refreshPage();
  check(requestedVersions.at(-1)==='W/"next"','The next refresh sends the version of the new rows.');
-'''.replace('DWIGHT', json.dumps(DWIGHT.id)).replace('FRESH_PAGE', json.dumps(fresh).replace('</', '<\\/'))
+'''.replace('DWIGHT', json.dumps(DWIGHT.id)).replace('INITIAL_PAGE', json.dumps(initial).replace('</', '<\\/')).replace(
+            'FRESH_PAGE', json.dumps(fresh).replace('</', '<\\/'))
         self.browser_action_sequence(steps, add_item=False, markup=initial)
         with (self.subTest(response="delta"), tempfile.TemporaryDirectory(dir=self.root) as folder,
               patch.dict(os.environ, {"SHOWRUNNER_STATE_DIR": folder})):
@@ -10182,6 +10194,13 @@ document.body.append(result);
  show('all');await settle();
  check(closedRowReads===0,'All reads no Closed rows before the reader reaches the end.');
  const failFirst=FAIL_FIRST;
+ if(failFirst){
+  refreshMarkup=FIRST_PAGE;
+  const initial=document.querySelector('[data-list]');
+  dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
+  for(let tries=0;tries<50 && initial.isConnected;tries++) await new Promise(resolve=>setTimeout(resolve,20));
+  check(!initial.isConnected,'The full refresh sets the baseline for the unchanged read.');
+ }
  const rows=closedRowsMarkup;
  if(failFirst) closedRowsMarkup=undefined;
  document.querySelector('[data-closed-rows-end]').scrollIntoView();
@@ -10211,8 +10230,9 @@ document.body.append(result);
 '''
         for fail_first in (False, True):
             with self.subTest(fail_first=fail_first):
-                self.browser_action_sequence(steps.replace("FAIL_FIRST", json.dumps(fail_first)),
-                                             add_item=False, markup=markup, closed_rows=closed_rows)
+                self.browser_action_sequence(steps.replace("FAIL_FIRST", json.dumps(fail_first)).replace(
+                    "FIRST_PAGE", json.dumps(markup).replace("</", "<\\/")),
+                    add_item=False, markup=markup, closed_rows=closed_rows)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
     def test_browser_park_refusal_restores_unread_after_a_lost_remove(self) -> None:
