@@ -2881,8 +2881,10 @@ try {
         // The values share one column, so the longest line is the larger of the title with its status
         // and the widest label plus the widest value. The charts and captions are not lines.
         const longestTipLine = `((card, labels) => {
+          // A value that wraps at the width limit is measured on one line, as its full length.
           const natural = cell => { const range = document.createRange(); range.selectNodeContents(cell);
-            return range.getBoundingClientRect().width; };
+            const wrap = cell.style.whiteSpace; cell.style.whiteSpace = 'nowrap';
+            const width = range.getBoundingClientRect().width; cell.style.whiteSpace = wrap; return width; };
           const pad = cell => parseFloat(getComputedStyle(cell).paddingLeft) + parseFloat(getComputedStyle(cell).paddingRight);
           const size = cell => natural(cell) + pad(cell);
           const [title, ...fields] = labels.filter(label => label.nextElementSibling?.tagName === 'DD');
