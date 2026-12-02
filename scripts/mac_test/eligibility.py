@@ -54,9 +54,6 @@ NonBusyMacDeclineReason = Literal[
 ]
 
 
-LegacyMirrorName = NewType("LegacyMirrorName", str)
-
-
 RepositoryPolicyName = NewType("RepositoryPolicyName", str)
 
 
@@ -66,10 +63,6 @@ class KnownRepository:
 
     name: str
     key: str = ""
-
-    @property
-    def legacy_mirror_name(self) -> LegacyMirrorName:
-        return LegacyMirrorName(self.name)
 
     @property
     def policy_name(self) -> RepositoryPolicyName:

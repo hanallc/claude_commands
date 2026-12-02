@@ -17,7 +17,7 @@ import json
 from dataclasses import dataclass, field, fields, is_dataclass, replace
 from datetime import UTC, datetime
 from enum import Enum, auto
-from functools import cache, partial
+from functools import cache, cached_property, partial
 from importlib import import_module
 import math
 import os
@@ -1866,6 +1866,16 @@ class _MacHostExcluded:
 type _MacStepPolicy = eligibility.KnownRepository | target_config.ExcludedTarget | placement.HostEvidenceUnavailable
 
 
+def _read_mac_mirror_root_eligibility() -> placement.AllowedHost | placement.TemporaryExclusion:
+    from scripts.mac_test import offload
+
+    try:
+        _ = offload.mac_mirror_root()
+    except conf.Unusable as error:
+        return placement.TemporaryExclusion(str(error))
+    return placement.AllowedHost()
+
+
 @dataclass(frozen=True)
 class _MacHostReading:
     observed_at: float
@@ -1874,6 +1884,10 @@ class _MacHostReading:
     claims: tuple[HeldClaim, ...]
     probed_claims: dict[Path, HeldClaim]
     probe: offload.MacHostProbeSnapshot | _MacHostExcluded
+
+    @cached_property
+    def mirror_root_eligibility(self) -> placement.AllowedHost | placement.TemporaryExclusion:
+        return _read_mac_mirror_root_eligibility()
 
 
 @dataclass(frozen=True)
@@ -6062,7 +6076,7 @@ class AdmissionServer:
     def _mac_step_policies(self, target: target_config.LocalTarget | target_config.SshTarget,
                            configuration: conf.ConfigRead, cycle: _MacHostProbeCycle,
                            ) -> dict[placement.HostEvidenceKey, _MacStepPolicy]:
-        """Select the mirrors required by the steps in this cycle."""
+        """Read the policy for each step in this cycle."""
         from scripts.build_targets import build_targets
         from scripts.mac_test import eligibility
 
@@ -6086,8 +6100,6 @@ class AdmissionServer:
         name = target.name
         settings = eligibility.probe_settings(configuration)
         policies = self._mac_step_policies(target, configuration, cycle)
-        setup_mirrors = sorted({policy.legacy_mirror_name for policy in policies.values()
-                                if isinstance(policy, eligibility.KnownRepository)})
         paths = claim_state.state_paths(name)
         with claim_state.locked(paths.lock, wait=False):
             probed_claims = {claim.path: claim for claim in claim_state.read_claims(paths)}
@@ -6097,7 +6109,7 @@ class AdmissionServer:
                           and isinstance(mirror := claim_state.saved_mac_repository(claim.record),
                                          claim_state.MacMirrorIdentity)})
         probe_started = time.monotonic_ns()
-        probe = self._probe_mac_host(name, settings, mirrors, setup_mirrors)
+        probe = self._probe_mac_host(name, settings, mirrors)
         with claim_state.locked(paths.lock, wait=False):
             claims, _ = claim_state.sweep_mac_replacements(paths, claim_state.read_claims(paths))
         if isinstance(probe, offload.MacHostProbeSnapshot):
@@ -6112,7 +6124,6 @@ class AdmissionServer:
         return _MacHostReading(cycle.observed_at, settings, policies, claims, probed_claims, probe)
 
     def _probe_mac_host(self, name: str, settings: eligibility.SshProbeSettings, mirrors: list[str],
-                        setup_mirrors: list[eligibility.LegacyMirrorName],
                         ) -> offload.MacHostProbeSnapshot | _MacHostExcluded:
         """Run one shared command when the host permits a probe."""
         from scripts.mac_test import eligibility, offload
@@ -6129,7 +6140,7 @@ class AdmissionServer:
             if not recover and isinstance(eligibility.read_backoff(time.time(), name), eligibility.ActiveBackoff):
                 return _MacHostExcluded("backoff")
             controller = offload.ProcessController(launch_gate=self.capture_launch_gate)
-            probe = offload.probe_mac_host(controller, settings, name, mirrors, setup_mirrors=setup_mirrors)
+            probe = offload.probe_mac_host(controller, settings, name, mirrors)
             if isinstance(eligibility.read_backoff(time.time(), name), eligibility.ActiveBackoff):
                 return _MacHostExcluded("backoff")
             if isinstance(probe, offload.UnavailableProbe):
@@ -6179,8 +6190,6 @@ class AdmissionServer:
             return target_config.ExcludedTarget(target, capacity)
         if isinstance(reading.probe, _MacHostExcluded):
             return target_config.ExcludedTarget(target, reading.probe.reason)
-        if reading.probe.setup.get(repository.legacy_mirror_name) is not offload.MacMirrorSetup.READY:
-            return target_config.ExcludedTarget(target, "copy")
         answer = build_targets.mac_disk_recovery_eligibility(
             target, reading.settings, repository, reading.probe.disk,
             partial(self._request_mac_disk_recovery, floor=offload.mac_disk_floor(reading.settings)))
@@ -6315,6 +6324,9 @@ class AdmissionServer:
                 disk_recovery = answer
             eligibility = (placement.TemporaryExclusion(answer.reason)
                 if isinstance(answer, target_config.ExcludedTarget) else placement.AllowedHost())
+            if destination.provider == "mac" and isinstance(eligibility, placement.AllowedHost):
+                eligibility = (shared.mirror_root_eligibility if isinstance(shared, _MacHostReading)
+                               else _read_mac_mirror_root_eligibility())
         paths = claim_state.state_paths(destination.target)
         if isinstance(shared, _MacHostReading):
             held = shared.claims
