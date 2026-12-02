@@ -482,8 +482,8 @@ Cleanup clears the receipt after it removes the restart entries and update timer
 Retry with the showrunner's staff ID to continue cleanup on its session host.
 The command keeps the production document, merge branch, and conversation files.
 
-Unit rename closes the unit's own pane after its ownership checks.
-A pane already gone counts as closed.
+Unit rename retains the director pane and the worker panes.
+Copies with a saved snapshot retain their build queue place and finish in their copy.
 Checkout moves stop before moving files and resume afterward.
 The checkout coordinator excludes only its own pid from cwd holders.
 Other holders still refuse.

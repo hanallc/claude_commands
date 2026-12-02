@@ -112,7 +112,7 @@ sys.exit(launch_in_slice(Path(os.environ["UNIT_DETACHED_RECORD"]), ScopeUnit(sli
 # Its watcher reads the supervisor pipe. An end of input without "done" means that the supervisor ended
 # before the command: a kill of any kind or a crash. The watcher then runs `supervisor-gone`.
 COMMAND_GATE = ('read -r ready || exit 125; watcher_python=$1 watcher_script=$2; shift 2; '
-                + '(read -r end; [ "$end" = done ] || exec "$watcher_python" "$watcher_script" supervisor-gone '
+                + '(cd / || exit 125; read -r end; [ "$end" = done ] || exec "$watcher_python" "$watcher_script" supervisor-gone '
                 + '"$UNIT_DETACHED_RECORD") <&0 & exec 0</dev/null; exec "$@"')
 SUPERVISOR_GONE_REASON = "the supervisor ended before the command, so its watcher stopped the command"
 
@@ -138,6 +138,7 @@ class RunRecord(CommandRunRecord, TypedDict, total=False):
     push_alert_delivery: str
     push_alert_missing_director_reported: Literal[True]
     push_alert_reported_causes: list[str]
+    copies_source_released: Literal[True]
 
 
 def _valid_delivery_fields(fields: Mapping[str, object]) -> bool:
@@ -255,6 +256,37 @@ def record_lock(path: Path) -> Generator[None]:
     """Serialize supervisor updates and drain stop reasons for one record."""
     with run_file_lock(path, path.with_suffix(".record.lock")):
         yield
+
+
+def release_copies_source() -> None:
+    """Save source release for the current copies command generation."""
+    if not (record_name := os.environ.get("UNIT_DETACHED_RECORD")):
+        return
+    path = Path(record_name)
+    with record_lock(path):
+        record = _read_record(path)
+        leader = record.get("command_pid", 0)
+        if (record["status"] != "running" or os.getpgrp() != record.get("command_group")
+                or not isinstance(_saved_process(leader, record.get("command_started")), process_start.Started)):
+            return
+        command = record["command"]
+        while command:
+            launcher = Path(command[0]).name
+            if launcher == "env":
+                command = command[1:]
+                while command and command[0] in ("-C", "--chdir", "-u", "--unset"):
+                    command = command[2:]
+                while command and ("=" in command[0] or command[0] == "--"):
+                    command = command[1:]
+            elif launcher == "systemd-run" and "--scope" in command and "--" in command:
+                command = command[command.index("--") + 1:]
+            else:
+                break
+        program = parse_command_program(command)
+        if isinstance(program, OtherCommand) or program[0] != "copies.py" or program[1][:1] != ["run"]:
+            return
+        record["copies_source_released"] = True
+        write_text_atomic(path, json.dumps(record, indent=2, sort_keys=True))
 
 
 PENDING_STOP_SUFFIX = ".stop-pending"
@@ -4098,6 +4130,7 @@ def _run(command: list[str], environment: dict[str, str], log: Path) -> int:
             else:
                 with record_lock(path):
                     record = _read_record(path)
+                    _ = record.pop("copies_source_released", None)
                     record.update(command_pid=child.pid, command_group=os.getpgid(child.pid),
                                   command_started=started.start)
                     supervisor = process_start.process_start(os.getpid())

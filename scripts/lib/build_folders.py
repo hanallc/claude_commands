@@ -167,6 +167,19 @@ def git_source_claims(source: Path) -> Generator[tuple[int, ...]]:
 
 
 @contextmanager
+def checkout_snapshot_lock(git_dir: Path, *, moving: bool = False, wait: bool = False) -> Generator[bool]:
+    """Exclude a checkout move while a run copies its source."""
+    with (git_dir / "claude-source-snapshot.lock").open("a") as lock:
+        mode = fcntl.LOCK_EX if moving else fcntl.LOCK_SH
+        try:
+            fcntl.flock(lock, mode if wait else mode | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+        else:
+            yield True
+
+
+@contextmanager
 def linked_source_locks(source: Path) -> Generator[tuple[int, ...]]:
     """Hold the Git source while Git creates a worktree or shared clone."""
     source = source.expanduser().absolute()

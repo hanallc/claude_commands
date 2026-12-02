@@ -3342,6 +3342,26 @@ def scan_list_records(*, skip_unreadable: Callable[[staff.StaffId, str], bool] |
     return tuple(rows)
 
 
+def rename_unit_references(identity: staff.StaffId, old: str, new: str, *, unique: bool) -> bool:
+    """Change unit names and convert legacy owners to the fixed staff ID."""
+    changed = False
+    for row in scan_list_records():
+        if row.item.owner != old and row.item.unit != old:
+            continue
+        store = _store(row.keeper)
+        with store.locked():
+            fields, body = store.read(row.item.id)
+            updated = fields.copy()
+            if unique and fields["owner"] == old:
+                updated["owner"] = identity
+            if fields["unit"] == old and (unique or updated["owner"] == identity):
+                updated["unit"] = new
+            if updated != fields:
+                store.write(row.item.id, updated, body)
+                changed = True
+    return changed
+
+
 def tag_counts(items: Iterable[ListItem]) -> dict[Tag, int]:
     """Count the open items for each tag."""
     counts: dict[Tag, int] = {}

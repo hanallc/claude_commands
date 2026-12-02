@@ -608,6 +608,111 @@ source_check_seconds=1
         self.assertEqual(next_run.returncode, 0, next_run.stderr)
         self.assertEqual(Path(location.read_text()), first)
 
+    def test_verify_releases_its_source_before_the_remote_step_uses_the_moved_worktree(self) -> None:
+        trusted = Path.home() / "rust"
+        trusted.mkdir()
+        _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "nix_env.conf", "trusted_home_folders=rust\n")
+        storage = self.base / "build/origin/source-store/1"
+        storage.mkdir(parents=True)
+        _ = self.git(storage, "init", "-qb", "main")
+        _ = (storage / "tracked.txt").write_text("Saved source.\n")
+        _ = self.git(storage, "add", ".")
+        _ = self.git(storage, "commit", "-qm", "Save the source")
+        old = trusted / "before"
+        moved = trusted / "after"
+        _ = self.git(storage, "worktree", "add", "-qb", "before", str(old))
+        head = self.git(old, "rev-parse", "HEAD")
+        record_path = self.base / "run.json"
+        driver = self.base / "copies.py"
+        _ = driver.write_text(dedent("""\
+            import json
+            import os
+            import sys
+            import time
+            from pathlib import Path
+
+            from scripts.copies import copies
+            from scripts.lib import process_start
+
+            pid = os.getpid()
+            started = process_start.process_start(pid)
+            assert isinstance(started, process_start.Started)
+            path = Path(os.environ["UNIT_DETACHED_RECORD"])
+            path.write_text(json.dumps({
+                "run_id": path.stem, "session_dir": str(path.parent), "worker": "copies-test",
+                "staff_id": os.environ["BUILDLOG_OWNER_STAFF_ID"], "label": "Verify fixture",
+                "log": str(path.with_suffix(".log")), "started_at": time.time(), "pid": os.getppid(),
+                "director_dir": "", "done_message_file": "",
+                "status": "running", "command_pid": pid, "command_group": os.getpgid(pid),
+                "command_started": started.start, "command": [sys.executable, *sys.argv],
+            }))
+            raise SystemExit(copies.main(sys.argv[1:]))
+            """))
+        verifier = self.base / "verify.sh"
+        _ = verifier.write_text(dedent("""\
+            import json
+            import os
+            import subprocess
+            import sys
+            from pathlib import Path
+
+            sys.path.insert(0, sys.argv[2])
+            from scripts.copies import copies
+            from scripts.lib import copy_record, nix_env
+            from scripts.mac_test.offload import trusted_linux_source
+
+            print("Snapshot ready", flush=True)
+            if sys.stdin.readline() != "continue\\n":
+                raise SystemExit(2)
+            source = Path(os.environ["COPIES_STEP_SOURCE"])
+            tree = subprocess.check_output(["git", "write-tree"], cwd=source, text=True).strip()
+            caller = Path(os.environ["COPIES_STEP_REPOSITORY"])
+            git_dir = Path(os.environ["COPIES_STEP_GIT_DIR"])
+            trust = copies.SshSourceTrust(trusted_linux_source, nix_env.trusted_root, nix_env.registered_worktree)
+            with copies.remote_step_source(source, tree, caller, trust, caller_git_dir=git_dir) as checkout:
+                saved = copy_record.read_record(checkout / copy_record.RECORD)
+                assert isinstance(saved, copy_record.Registered)
+                Path(sys.argv[1]).write_text(json.dumps({
+                    "snapshot": str(source), "file": (checkout / "tracked.txt").read_text(),
+                    "source": saved.fields.get("source_path"), "commit": saved.fields.get("source_commit"),
+                }))
+            """))
+        checkout = Path(copies.__file__).resolve().parents[2]
+        output = self.base / "verify-result.json"
+        errors = self.base / "verify-errors"
+        environment = {**os.environ, "PYTHONPATH": str(checkout), "UNIT_DETACHED_RUN": "1",
+                       "UNIT_DETACHED_RECORD": str(record_path), "BUILDLOG_OWNER_STAFF_ID": self.owner_id}
+        command = [sys.executable, str(driver), "run", "--repo", str(old), "--commit", "HEAD", "--",
+                   sys.executable, str(verifier), str(output), str(checkout)]
+        with errors.open("w+") as logs, subprocess.Popen(command, cwd=old, env=environment, text=True,
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=logs, start_new_session=True) as child:
+            assert child.stdout is not None and child.stdin is not None
+            output_pipe = cast(TextIO, child.stdout)
+            try:
+                self.assertTrue(select.select([output_pipe], [], [], TEST_HANG_GUARD_SECS)[0],
+                                "Verify did not reach its snapshot.")
+                self.assertEqual(output_pipe.readline().strip(), "Snapshot ready", errors.read_text())
+                with self.subTest(check="source lease"):
+                    with build_folders.folder_removal_lease(storage, create=True, wait=False) as lease:
+                        self.assertIsInstance(lease, build_folders.HeldFolderRemovalLease)
+                with self.subTest(check="release record"):
+                    released = cast(dict[str, object], json.loads(record_path.read_text()))
+                    self.assertIs(released.get("copies_source_released"), True)
+                if sys.platform == "linux":
+                    cwd = Path(os.readlink(f"/proc/{child.pid}/cwd"))
+                    self.assertFalse(cwd.is_relative_to(old), cwd)
+                _ = self.git(storage, "worktree", "move", str(old), str(moved))
+                _ = (moved / "tracked.txt").write_text("Later edit.\n")
+                _, _ = child.communicate("continue\n", timeout=TEST_HANG_GUARD_SECS)
+                self.assertEqual(child.returncode, 0, errors.read_text())
+            finally:
+                if child.poll() is None:
+                    child.stdin.close()
+                    _ = child.wait(timeout=TEST_HANG_GUARD_SECS)
+        result = cast(dict[str, str], json.loads(output.read_text()))
+        self.assertEqual((result["file"], result["source"], result["commit"]), ("Saved source.\n", str(moved), head))
+        self.assertNotEqual(Path(result["snapshot"]), moved)
+
     def test_claude_and_codex_workers_use_their_unit_owner(self) -> None:
         unit = next(row for row in staff.local_snapshot().rows if row.kind == "unit")
         worker = fixture_worker("builds-impl", unit.id)
