@@ -22,6 +22,9 @@ The command checks saved batch records in the common Git directory and the Git d
 It keeps the tip if a record names its commit or cannot be read.
 The scan protects saved records only in this clone.
 A batch that starts after the scan can find its branch gone and refuse that item.
+A held copy with the same commit keeps the tip.
+If the command cannot read the lease of a held copy, it keeps every tip.
+It skips the lock and lease files if the lock is free and the copy folder is absent.
 A numbered copy that starts after the use check still runs because deletion removes the origin branch name and the copy holds the commit locally.
 The main publication and run end will handle the other two events in a later phase.
 

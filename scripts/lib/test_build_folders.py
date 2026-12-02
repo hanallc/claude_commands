@@ -179,6 +179,29 @@ class FolderFormTests(unittest.TestCase):
                 self.assertEqual(state.path, copy.path)
                 settings.assert_called_once()
 
+    def test_lease_inventory_checks_the_lock_when_the_copy_folder_is_absent(self) -> None:
+        path = folders.copy_path("claude", "proof", 1)
+        path.parent.mkdir(parents=True)
+        sidecar = folders.lease_path(path)
+        now = datetime.now(timezone.utc)
+        started = process_start(os.getpid())
+        assert isinstance(started, Started)
+        owner = folders.KnownFolderLease(path, os.getpid(), started.start, now, "proof", "claude", "a" * 40, now)
+        _ = sidecar.write_text(json.dumps({
+            "pid": owner.pid, "process_start": owner.process_start, "start_time": now.isoformat(),
+            "last_use": now.isoformat(), "unit": owner.unit, "repository": owner.repository,
+            "commit": owner.commit, "released": False, "ready": False,
+        }))
+        lock = path.with_suffix(".lock")
+        with lock.open("xb") as descriptor:
+            fcntl.flock(descriptor, fcntl.LOCK_EX)
+            with self.subTest(lock="held"):
+                self.assertEqual(list(folders.held_folder_leases()), [owner])
+        with self.subTest(lock="free"):
+            self.assertEqual(list(folders.held_folder_leases()), [])
+        self.assertTrue(lock.is_file())
+        self.assertTrue(sidecar.is_file())
+
     def test_reuse_retains_a_copy_with_a_changed_git_back_pointer(self) -> None:
         from scripts.lib import build_copies
 
