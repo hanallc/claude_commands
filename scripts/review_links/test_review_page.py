@@ -3072,11 +3072,20 @@ function installCardTransport(view){
                 with self.subTest(operation=operation):
                     reported.clear()
                     _ = write()
-                    self.assertTrue(reported.wait(TEST_HANG_GUARD_SECS))
-                    cache.synchronize()
-                    current = cache.get()
+                    stamp = review_page.source_stamp(path)
+                    deadline = time.monotonic() + TEST_HANG_GUARD_SECS
+                    # A report can describe an earlier write.
+                    while True:
+                        remaining = deadline - time.monotonic()
+                        self.assertTrue(remaining > 0 and reported.wait(remaining),
+                                        f'The worker did not publish the {operation} List handoff.')
+                        reported.clear()
+                        cache.synchronize()
+                        current = cache.get()
+                        full.assert_not_called()
+                        if current.source_stamps.get(path) == stamp:
+                            break
                     self.assertIn('(list handoffs:', reports[-1])
-                    full.assert_not_called()
                     expected = build(self.root)
                     self.assertEqual(current.version, expected.version)
                     self.assertNotEqual(current.version, previous.version)
