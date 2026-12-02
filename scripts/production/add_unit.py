@@ -1267,13 +1267,13 @@ def admit_unit(request: UnitLaunch, *,
     """Create the actual worktree before the row, then publish the checked config."""
     staff.validate_unit_name_for_write(request.unit_id)
     record = staff.initial_snapshot() if record is None else record
+    selected = checked_unit_member(request.production, request.unit_id, record,
+                                   identity=(session_staff.LiveSession(request.session.session_id)
+                                             if isinstance(request.session, ResumedSession) else session_staff.NO_SESSION))
     config = configuration_for(request)
     ensure_worktree(request)
     location = staff.PresentWorktree(remote.local_machine(), request.worktree.resolve())
     git_exclude.require_untracked_ignored(request.worktree, ".unit.toml", planned_pattern="/.unit.toml")
-    selected = checked_unit_member(request.production, request.unit_id, record,
-                                   identity=(session_staff.LiveSession(request.session.session_id)
-                                             if isinstance(request.session, ResumedSession) else session_staff.NO_SESSION))
     row = selected.row if isinstance(selected, staff_sources.MemberFound) else None
     if row is not None:
         row = ensure_staff_unit(request.production, request.unit_id, worktree=location, record=record,
@@ -1329,9 +1329,14 @@ def checked_unit_member(production: Production, unit: str,
             raise staff.StaffUnreadable(f"{unit}: no unique staff entry")
         row = record.by_id(reservations[0]) if reservations else None
         found = staff_sources.MemberFound(row) if row is not None else staff_sources.NoSuchMember(selector)
-    if isinstance(found, staff_sources.NoSuchMember) and isinstance(identity, session_staff.LiveSession):
-        if any(row.name == unit_names.name(unit) for row in record.find(kind="unit")):
+    if isinstance(found, staff_sources.NoSuchMember):
+        if (isinstance(identity, session_staff.LiveSession)
+                and any(row.name == unit_names.name(unit) for row in record.find(kind="unit"))):
             raise Refusal(f"{unit}: native session conflicts with retained staff identity")
+        try:
+            staff.require_available_name(unit_names.name(unit), record.all_rows)
+        except staff.StaffRefused as error:
+            raise Refusal(str(error)) from error
     if isinstance(found, staff_sources.MemberFound):
         if isinstance(found.row.worktree, staff.RemovedWorktree):
             raise Refusal(f"unit {unit} has a removed worktree. Use agents retire {found.row.id} to free the name.")

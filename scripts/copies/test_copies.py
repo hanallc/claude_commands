@@ -259,6 +259,62 @@ class CopyRemoverTests(unittest.TestCase):
                 with self.subTest(caller=caller.name, fields=fields):
                     self.assertEqual(remover.may_remove(fields), allowed)
 
+    def test_former_copy_unit_name_uses_the_current_owner(self) -> None:
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        environment: dict[str, str] = {}
+        _ = self.enterContext(isolated_staff_file(folder / "staff.json", environment))
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, environment)))
+        showrunner = fixture_member("showrunner", name="current")
+        unrelated = fixture_member("showrunner", name="unrelated")
+        unit = fixture_member("unit", name="aws-old", parent=showrunner.id)
+        renamed = staff.rename(unit.id, "aws")
+        for caller, allowed in ((renamed, True), (showrunner, True), (unrelated, False)):
+            with (self.subTest(caller=caller.name),
+                  mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": caller.current_session, "CODEX_THREAD_ID": ""})):
+                remover = copies.caller_copy_owner()
+                self.assertEqual(remover.may_remove({"unit": "aws-old", "showrunner": "previous"}), allowed)
+                self.assertEqual(remover.may_remove({"unit": "unknown", "showrunner": "previous"}), caller.kind == "showrunner")
+
+    def test_promotion_keeps_former_copy_names_reserved(self) -> None:
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        environment: dict[str, str] = {}
+        _ = self.enterContext(isolated_staff_file(folder / "staff.json", environment))
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, environment)))
+        parent = fixture_member("showrunner", name="parent")
+        unrelated = fixture_member("showrunner", name="unrelated")
+        unit = fixture_member("unit", name="aws-old", parent=parent.id)
+        _ = staff.rename(unit.id, "aws")
+        promoted = staff.promote_unit(unit.id, name="aws", parent=parent.id,
+                                      doc=staff.LiveDoc("natedev", folder / "production.md"))
+        for caller, allowed in ((unrelated, False), (promoted, True), (parent, True)):
+            with (self.subTest(caller=caller.name),
+                  mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": caller.current_session, "CODEX_THREAD_ID": ""})):
+                remover = copies.caller_copy_owner()
+                self.assertEqual(remover.may_remove({"unit": "aws-old"}), allowed)
+        with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": unrelated.current_session, "CODEX_THREAD_ID": ""}):
+            self.assertFalse(copies.caller_copy_owner().may_remove({"unit": "parent"}))
+
+    def test_former_copy_name_grants_nothing_when_another_unit_has_it(self) -> None:
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        staff_file = folder / "staff.json"
+        environment: dict[str, str] = {}
+        _ = self.enterContext(isolated_staff_file(staff_file, environment))
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, environment)))
+        parent = fixture_member("showrunner", name="parent")
+        other_parent = fixture_member("showrunner", name="other")
+        unit = fixture_member("unit", name="aws", parent=parent.id)
+        other = fixture_member("unit", name="aws-old", parent=other_parent.id)
+        document = cast(dict[str, object], json.loads(staff_file.read_text()))
+        fields = next(row for row in cast(list[dict[str, object]], document["rows"]) if row["id"] == unit.id)
+        fields["former_names"] = ["AWS-OLD"]
+        _ = staff_file.write_text(json.dumps(document))
+
+        for caller, allowed in ((unit, False), (parent, False), (other, True), (other_parent, True)):
+            with (self.subTest(caller=caller.name),
+                  mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": caller.current_session, "CODEX_THREAD_ID": ""})):
+                lease_unit = "aws-old" if allowed else "AWS-OLD"
+                self.assertEqual(copies.caller_copy_owner().may_remove({"unit": lease_unit}), allowed)
+
     def test_remove_copy_accepts_only_an_owned_empty_test_run_parent_of_a_removed_copy(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.enterContext(mock.patch.dict(os.environ, private_copy_config(root).environment))

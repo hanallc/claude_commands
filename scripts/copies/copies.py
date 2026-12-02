@@ -2030,15 +2030,14 @@ class NotShowrunner(Enum):
 
 @dataclass(frozen=True)
 class CopyRemover:
-    """The caller's staff name, the units that report to the caller now, and the gone-unit names it may not remove."""
+    """The caller's staff name, its unit names, and the names reserved from gone-unit removal."""
 
     name: str
     units: frozenset[str]
     held: frozenset[str] | NotShowrunner = NotShowrunner.CALLER
 
     def may_remove(self, fields: Mapping[str, object]) -> bool:
-        """Accept the copy's unit, the showrunner that its lease names, the showrunner of the unit now,
-        or a showrunner when no active staff row holds the unit name."""
+        """Use the lease unit's current or former name and the recorded showrunner."""
         unit = fields.get("unit")
         # The lease keeps the showrunner name from the day the copy was made; a unit can move to another showrunner.
         if self.name in (unit, fields.get("showrunner")) or unit in self.units:
@@ -2047,17 +2046,26 @@ class CopyRemover:
         return not isinstance(self.held, NotShowrunner) and name.casefold() not in self.held
 
 
+def _holds_active_copy_names(row: StaffRow) -> bool:
+    from scripts.production import staff
+
+    return not row.awaits_legacy_removal and not isinstance(row.worktree, staff.RemovedWorktree)
+
+
 def gone_unit_refusal(rows: Iterable[StaffRow], caller: StaffRow | None, unit: str) -> str:
     """Say why the caller may not act for `unit` as the showrunner of a gone unit; empty when it may.
 
     No active staff row may name the unit. The caller is a showrunner, and the one removed row of the unit,
     when it has one, reports to the caller.
     """
-    from scripts.production import staff
-
-    named = [row for row in rows if row.kind == "unit" and row.name.casefold() == unit.casefold()]
-    if any(not isinstance(row.worktree, staff.RemovedWorktree) for row in named):
-        return f"an active staff row names {unit}"
+    folded_unit = unit.casefold()
+    named: list[StaffRow] = []
+    for row in rows:
+        if _holds_active_copy_names(row):
+            if any(name.casefold() == folded_unit for name in row.current_and_former_names):
+                return f"an active staff row names {unit}"
+        elif row.kind == "unit" and row.name.casefold() == folded_unit:
+            named.append(row)
     if caller is None or caller.kind != "showrunner":
         return NotShowrunner.CALLER.value
     if named and (len(named) != 1 or not named[0].reports_to(caller.id)):
@@ -2073,15 +2081,29 @@ def caller_copy_owner() -> CopyRemover:
         rows = staff.local_snapshot()
     except staff.StaffUnreadable as error:
         raise CopyError(f"calling session has no readable staff row: {error}".replace("\n", " ")) from error
-    member = rows.owner_of(staff.caller_identity())
-    if member is None:
+    identity = staff.caller_identity()
+    caller = rows.by_member_reference(identity)
+    member = rows.owner_of(identity)
+    if caller is None or member is None:
         raise CopyError("calling session has no staff row or unit owner")
+    active_rows = tuple(row for row in rows.rows if _holds_active_copy_names(row))
+    current_owners: dict[str, set[staff.StaffId]] = {}
+    for row in active_rows:
+        current_owners.setdefault(row.name.casefold(), set()).add(row.id)
     held: frozenset[str] | NotShowrunner = NotShowrunner.CALLER
     if member.kind == "showrunner":
-        held = frozenset(row.name.casefold() for row in rows.rows
-                         if row.kind == "unit" and gone_unit_refusal(rows.rows, member, row.name))
-    return CopyRemover(member.name, frozenset(row.name for row in rows.rows
-                                              if row.kind == "unit" and row.reports_to(member.id)), held)
+        active_names = frozenset(name.casefold() for row in active_rows for name in row.current_and_former_names)
+        retired_names = (row.name.casefold() for row in rows.rows if row.kind == "unit"
+                         and isinstance(row.worktree, staff.RemovedWorktree)
+                         and row.name.casefold() not in active_names
+                         and gone_unit_refusal(rows.rows, member, row.name))
+        held = active_names.union(retired_names)
+    units = frozenset(row.name for row in rows.rows if row.kind == "unit" and row.reports_to(member.id))
+    former_names = (name for row in active_rows
+                    if row.id in (member.id, caller.id) or (member.kind == "showrunner" and row.reports_to(member.id))
+                    for name in row.former_names
+                    if all(owner == row.id for owner in current_owners.get(name.casefold(), ())))
+    return CopyRemover(member.name, units.union(former_names), held)
 
 
 def require_gone_unit_showrunner(parent: build_folders.BuildUnitParent) -> str:

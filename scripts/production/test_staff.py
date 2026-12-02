@@ -2583,6 +2583,65 @@ class StaffTests(StaffCommandTestCase):
             self.assertIn("unchanged", errors.getvalue())
             self.assertEqual(self.staff_file.read_bytes(), before)
 
+    def test_unit_rename_records_former_names_in_order(self) -> None:
+        _, unit, _ = self.tree()
+        self.assertNotIn("former_names", unit.to_json())
+        changed = staff.rename(unit.id, "registry")
+        self.assertEqual(changed.to_json().get("former_names"), [unit.name])
+        changed_again = staff.rename(unit.id, "catalog")
+        self.assertEqual(changed_again.former_names, (unit.name, "registry"))
+        self.assertEqual(staff.by_id(unit.id), changed_again)
+        self.assertEqual(staff.rename(unit.id, "catalog"), changed_again)
+
+    def test_new_unit_and_rename_refuse_reserved_unit_names(self) -> None:
+        _, unit, _ = self.tree()
+        _ = staff.rename(unit.id, "registry")
+        runner = fixture_member("showrunner", name="natedev")
+        other = fixture_member("unit", name="other", parent=runner.id)
+        for name in (unit.name.upper(), "REGISTRY"):
+            with self.subTest(name=name):
+                self.assert_refused(lambda: fixture_member("unit", name=name, parent=runner.id))
+                self.assert_refused(lambda: staff.rename(other.id, name))
+
+    def test_backfill_former_name_records_once_and_refuses_conflicts(self) -> None:
+        showrunner, unit, _ = self.tree()
+        other = fixture_member("unit", name="other", parent=showrunner.id)
+        renamed = staff.rename(unit.id, "registry")
+        arguments = ("add-former-name", unit.id, "--name=aws-unit")
+        _ = self.assert_rerun(*arguments)
+        changed = staff.by_id(unit.id)
+        assert changed is not None
+        self.assertEqual(changed, replace(renamed, former_names=("aws-unit", unit.name)))
+        with self.machine("mac"):
+            saved = self.cli("add-former-name", unit.id, "--name=aws-older", "--json")
+            self.assertFalse(self.mac_file.parent.exists())
+        older = replace(changed, former_names=("aws-older", *changed.former_names))
+        self.assertEqual(staff.StaffRow.from_json(cast(object, json.loads(saved.stdout))), older)
+        self.assertEqual(staff.by_id(unit.id), older)
+        before = self.staff_file.read_bytes()
+        for target, name in ((unit.id, other.name.upper()), (other.id, "AWS-UNIT")):
+            with self.subTest(target=target, name=name):
+                refused = self.cli("add-former-name", target, f"--name={name}", code=2)
+                self.assertIn("another staff row", refused.stderr)
+                self.assertEqual(self.staff_file.read_bytes(), before)
+
+    def test_rename_records_a_name_still_used_by_a_legacy_row(self) -> None:
+        _, unit, _ = self.tree()
+        runner = fixture_member("showrunner", name="natedev")
+        other = fixture_member("unit", name="legacy", parent=runner.id)
+        document = cast(dict[str, object], json.loads(self.staff_file.read_text()))
+        fields = next(row for row in cast(list[dict[str, object]], document["rows"]) if row["id"] == other.id)
+        fields["name"] = unit.name
+        self.write_json(self.staff_file, document)
+
+        changed = staff.rename(unit.id, "registry")
+        self.assertEqual(changed.former_names, (unit.name,))
+        self.assertEqual(staff.by_id(unit.id), changed)
+        self.assertEqual(staff.by_id(other.id), replace(other, name=unit.name))
+        changed_other = staff.rename(other.id, "catalog")
+        self.assertEqual(changed_other.former_names, (unit.name,))
+        self.assertEqual(staff.by_id(other.id), changed_other)
+
     def test_names_are_unique_within_kind_and_parent(self) -> None:
         showrunner, unit, first = self.tree()
         other = fixture_member("unit", name="other", parent=showrunner.id)
@@ -2590,7 +2649,12 @@ class StaffTests(StaffCommandTestCase):
         self.assertNotEqual(first.id, second.id)
         self.assert_refused(lambda: staff.rename(other.id, unit.name))
         another_showrunner = fixture_member("showrunner", name="natedev")
-        conflict = fixture_member("unit", name="models", parent=another_showrunner.id)
+        conflict = fixture_member("unit", name="legacy", parent=another_showrunner.id)
+        # Read an older record with the same name in two productions.
+        document = cast(dict[str, object], json.loads(self.staff_file.read_text()))
+        fields = next(row for row in cast(list[dict[str, object]], document["rows"]) if row["id"] == conflict.id)
+        fields["name"] = unit.name
+        self.write_json(self.staff_file, document)
         self.assert_refused(lambda: staff.move(conflict.id, staff.ReportsTo(showrunner.id)))
         self.assert_refused(lambda: staff.rename(another_showrunner.id, showrunner.name))
         # Promotion needs both kinds to coexist briefly under the same short name.
@@ -2729,7 +2793,7 @@ class StaffTests(StaffCommandTestCase):
     def test_rename_and_move_keep_identity_and_descendant_paths(self) -> None:
         showrunner, unit, worker = self.tree()
         renamed = staff.rename(unit.id, "registry")
-        self.assertEqual(renamed, replace(unit, name="registry"))
+        self.assertEqual(renamed, replace(unit, name="registry", former_names=(unit.name,)))
         showrunner_renamed = staff.rename(showrunner.id, "tools")
         self.assertEqual(showrunner_renamed, replace(showrunner, name="tools"))
         self.assertIsNone(staff.by_path("sdlc/models/impl1"))
@@ -3020,7 +3084,7 @@ class StaffTests(StaffCommandTestCase):
             created = staff.ensure_worker(staff.native_id(fixture_runtime_id("mac-native-worker")),
                                           "test1", unit.id)
             moved_name = staff.rename(unit.id, "registry")
-            self.assertEqual(moved_name, replace(unit, name="registry"))
+            self.assertEqual(moved_name, replace(unit, name="registry", former_names=(unit.name,)))
             self.assertEqual(staff.move(showrunner.id, staff.StaffRoot()), showrunner)
             self.assertEqual(staff.retire(created.id), created)
             self.assertIsNone(staff.by_id(created.id))
