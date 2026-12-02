@@ -5468,10 +5468,24 @@ class AdmissionServer:
         if rank is None or rank.first_owner != admission.owner or (rank.move_id and rank.repository):
             return
         line = rank.unit_place
-        inherited = isinstance(line, status_wire.UnitPlace) and line.took_place != "" and line.reservations == 0
-        if rank.since == row["since"] or inherited:
-            self.run_places[key] = replace(rank, move_id=rank.move_id or move_id,
-                                          repository=rank.repository or row.get("repository_name", admission.repo))
+        if rank.since != row["since"]:
+            if not isinstance(line, status_wire.UnitPlace) or line.took_place == "":
+                return
+            if line.reservations != 0:
+                # SSH launch permission counts before the command starts.
+                if (line.reservations != 1 or not isinstance(line.first_status, status_wire.NoFirstStatus)
+                        or line.first_step != _local_step(admission).key):
+                    return
+                owner = placement.SubmittingOwner(self.host, admission.owner.pid, admission.owner.start_time)
+                if not any(saved.assignment.episode == admission.episode
+                           and saved.assignment.owner == owner and saved.assignment.since == row["since"]
+                           and saved.assignment.destination.provider == "ssh"
+                           and isinstance(saved.permission, placement.PermissionConsumed)
+                           and isinstance(saved.state, placement.ClosedAssignment)
+                           for saved in self.assignments.values()):
+                    return
+        self.run_places[key] = replace(rank, move_id=rank.move_id or move_id,
+                                      repository=rank.repository or row.get("repository_name", admission.repo))
 
     def _gate_gap_start(self, admission: ReservationRecord, now: float) -> str | None:
         """Describe a local grant during an older gate's existing memory gap."""
