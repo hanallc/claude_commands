@@ -154,6 +154,10 @@ class ScalerIdentityMismatch(ValueError):
     pass
 
 
+class CostExplorerReadLimitReached(ValueError):
+    pass
+
+
 @dataclass(frozen=True)
 class ScalerProbeRun:
     checks: tuple[gate_probe.ProbeCheck, ...]
@@ -169,8 +173,11 @@ def run_scaler_probes(label: str, api: AwsCli, probes: Iterable[ScalerProbe], *,
         try:
             result = probe.call(api)
         except (KeyError, OSError, ValueError, AwsUnavailable, subprocess.SubprocessError) as error:
-            code = aws_error_code(error, allow_status=show_codes) if isinstance(error, AwsUnavailable) else ''
-            code = code or (type(error).__name__ if show_codes else '')
+            if isinstance(error, CostExplorerReadLimitReached):
+                code = f'not run. {error}'
+            else:
+                code = aws_error_code(error, allow_status=show_codes) if isinstance(error, AwsUnavailable) else ''
+                code = code or (type(error).__name__ if show_codes else '')
             verdict = gate_probe.ProbeVerdict.FAIL
             reason = (gate_probe.ProbeReason.SCALER_IDENTITY_MISMATCH if isinstance(error, ScalerIdentityMismatch)
                       else gate_probe.ProbeReason.CHECK_FAILED)
@@ -3175,7 +3182,6 @@ class Deployment:
         deployment_id = ledger.text(manifest, 'deployment_id')
         now = int(self.clock())
         started = datetime.fromtimestamp(now, UTC).isoformat()
-        utc_day = now - now % 86400
         nonce = uuid4().hex
         key = gpu_size_trial.GPU_TRIAL_ARTIFACT_PREFIX + 'setup-probe.json'
         input_key = gpu_size_trial.GPU_TRIAL_REQUEST_PREFIX + 'setup-probe.json'
@@ -3285,9 +3291,10 @@ class Deployment:
             _ = api.call('abort-multipart-upload', *location, '--upload-id', ledger.text(reply, 'UploadId'), service='s3api')
 
         def account_charges(api: AwsCli) -> object:
-            # The probe read counts in the same daily Cost Explorer limit as every other read (List 947).
+            now = int(self.clock())
+            utc_day = now - now % 86400
             if not ledger.CostLedger(self.directory).count_cost_explorer_read(self.settings_path, now):
-                raise ledger.ChargeReadError('The Cost Explorer daily read limit is reached', Decimal(0))
+                raise CostExplorerReadLimitReached('The Cost Explorer daily read limit is reached')
             return fetch_account_charges(api, utc_day - 86400, utc_day, now, spending.cost_explorer_read_usd)
 
         def probes() -> Iterable[ScalerProbe]:

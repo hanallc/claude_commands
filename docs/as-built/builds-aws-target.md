@@ -1199,7 +1199,11 @@ The adjustment preserves query fees and any open gate allowances or reservations
 
 Each scheduled Cost Explorer read requests the last `cost_explorer_watch_days=45` completed UTC days.
 The watch must cover at least `cost_explorer_lookback_days=7`.
-The reader makes one scheduled query each day. Only the hourly account refresh reads; a gate start and a trial reconcile the saved bills and make no paid read.
+The hourly account refresh makes scheduled reads.
+A gate start and a trial reconcile the saved bills without a paid read.
+The gate-setup probe and the hourly account refresh share the same UTC daily read limit (List 947).
+The ledger saves the count before each paid read, so a failed read still counts.
+The read that reaches the daily limit sends one notice.
 A failed read keeps the last good bill, and the next hourly refresh reads again.
 Alerts row 68 reports the first failed read in each failure streak.
 The machine watch checks for an overdue read each minute on natedev (List 947).
@@ -1847,6 +1851,7 @@ After deployment, `deploy.py up --workload merge-gates --approve-resources` chec
 Setup compares the profile's caller ARN with the stack's scaler user ARN. A mismatch fails setup.
 It reads instances, offerings, Spot prices, and quota in the home region.
 It uses the trial's Cost Explorer reader and probes local credential export.
+At the daily read limit, setup reports that the Cost Explorer check did not run and continues the other checks.
 It sends a tagged `RunInstances` DryRun with the trial launch template when a saved subnet offers the type.
 If no saved subnet offers a type, setup reports the launch as unverified for that type.
 Setup reports each wait before it retries a denied launch DryRun.

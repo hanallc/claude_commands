@@ -4668,6 +4668,37 @@ sys.exit(7)
     def test_gate_setup_fails_on_cost_explorer_denial(self) -> None:
         output = self.failed_gpu_probe_output('get-cost-and-usage', 'AccessDeniedException')
         self.assertIn('gate-setup probe: get-object inputs: pass (OK)', output)
+        self.assertEqual(ledger.CostLedger(self.state).read_snapshot().cost_explorer_reads, [self.now])
+
+    def test_gate_setup_counts_cost_explorer_and_skips_it_at_the_daily_limit(self) -> None:
+        subject, commands = self.gate_fixture()
+        self.configure('paid_calls.cost_explorer.daily_limit=2')
+        book = ledger.CostLedger(self.state)
+        probe_at = int(subject.clock())
+        hourly_at = probe_at - 1
+        _ = book.refresh_charges(self.settings, hourly_at, lambda _start, _end: ())
+        expected = [hourly_at, probe_at]
+
+        def check_count(api: aws_target.AwsCli, start: int, end: int, at: int,
+                        read_usd: Decimal) -> tuple[ledger.ChargeRead, ...]:
+            self.assertEqual(book.read_snapshot().cost_explorer_reads, expected)
+            return aws_target.fetch_account_charges(api, start, end, at, read_usd)
+
+        with (mock.patch.object(deploy, 'fetch_account_charges', side_effect=check_count) as read,
+              mock.patch.object(ledger, 'send_read_limit_notice', return_value=True) as notice):
+            with redirect_stdout(StringIO()) as first:
+                self.assertTrue(subject.gate_up(approve_resources=True))
+            self.assertIn('gate-setup probe: get-cost-and-usage: pass (OK)', first.getvalue())
+            with redirect_stdout(StringIO()) as capped:
+                self.assertFalse(subject.gate_up(approve_resources=True))
+        read.assert_called_once()
+        self.assertEqual(sum('get-cost-and-usage' in args for args in commands), 1)
+        self.assertEqual(book.read_snapshot().cost_explorer_reads, expected)
+        notice.assert_called_once_with(aws_config.read_settings(self.settings), probe_at, 2,
+                                       aws_config.MeasurementUnavailable('No account bill was read'))
+        self.assertIn('gate-setup probe: get-cost-and-usage: fail '
+                      + '(not run. The Cost Explorer daily read limit is reached)', capped.getvalue())
+        self.assertIn('gate-setup probe: get-object inputs: pass (OK)', capped.getvalue())
 
     def test_gate_setup_fails_on_input_get_denial(self) -> None:
         _ = self.failed_gpu_probe_output('get-object inputs', 'AccessDenied')

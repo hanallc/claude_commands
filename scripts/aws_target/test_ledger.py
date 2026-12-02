@@ -2540,6 +2540,21 @@ class LedgerTests(CostFixture):
         notice.assert_called_once()
         self.assertEqual(self.book.read_snapshot().cost_explorer_reads, [at, at + 5])
 
+    def test_a_paid_read_requires_a_saved_count(self) -> None:
+        self.configure('paid_calls.cost_explorer.daily_limit=1')
+        with self.book.transaction():
+            pass
+        fetch = mock.Mock()
+        with (mock.patch.object(ledger, 'write_text_atomic', side_effect=OSError('fixture disk is full')),
+              mock.patch.object(ledger, 'send_read_limit_notice', return_value=True) as notice):
+            with self.assertRaisesRegex(OSError, 'fixture disk is full'):
+                _ = self.book.refresh_charges(self.settings, self.start, fetch)
+            with self.assertRaisesRegex(OSError, 'fixture disk is full'):
+                _ = self.book.count_cost_explorer_read(self.settings, self.start)
+        fetch.assert_not_called()
+        notice.assert_not_called()
+        self.assertEqual(self.book.read_snapshot().cost_explorer_reads, [])
+
     def test_bill_settlement_requires_a_positive_whole_live_setting(self) -> None:
         key = 'cost_explorer_unchanged_reads'
         for value in ('0', '-1', '1.5'):

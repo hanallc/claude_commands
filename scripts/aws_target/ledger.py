@@ -3553,7 +3553,7 @@ class CostLedger:
         return previous, complete
 
     def saved_charges(self, settings_path: Path) -> ChargeRead | MeasurementUnavailable:
-        """Reconcile the saved bills and make no paid read; only the hourly refresh reads Cost Explorer."""
+        """Reconcile the saved bills without a paid read."""
         settings = read_settings(conf.read(settings_path))
         with self._locked() as state:
             last_good, _complete = self._recover_saved_bills(state, settings)
@@ -3640,12 +3640,9 @@ class CostLedger:
         if len(state.cost_explorer_reads) >= settings.cost_explorer_daily_limit:
             return False
         state.cost_explorer_reads.append(now)
-        try:
-            # Save the count before the read, so a read that stops before its end still counts.
-            self._save(state)
-            _ = self._write_cost_read_status(state)
-        except OSError as error:
-            print(f'aws_target: cannot save the Cost Explorer read count: {error!r}', file=sys.stderr)
+        # Save the count before the read, so an interrupted read still counts.
+        self._save(state)
+        _ = self._write_cost_read_status(state)
         if len(state.cost_explorer_reads) == settings.cost_explorer_daily_limit and not send_read_limit_notice(
                 settings, now, len(state.cost_explorer_reads), last_good):
             print('aws_target: the Cost Explorer read limit notice is not sent', file=sys.stderr)
