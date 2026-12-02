@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from scripts.build_queue import execution_identity
 from scripts.aws_target import hana_protocol
+from scripts.aws_target.daily_limit import DailyLimitScope
 from scripts.lib import test_phase
 
 from scripts.build_queue import snapshot_codec as codec
@@ -2737,6 +2738,42 @@ class LandingWaitTests(unittest.TestCase):
 
     def test_expired_cloud_reservation_leaves_aws_open_to_a_landing_test(self) -> None:
         self.check_local_landing_placement(aws_slots_full=True, cloud_change="expired")
+
+    def test_scaler_grant_refreshes_the_landing_preview_with_an_aws_slot_left(self) -> None:
+        with PlacementFixture() as fixture, mock.patch.dict(os.environ, {
+                "BUILD_TARGETS_STATE_DIR": str(fixture.root / "queue-target-state")}):
+            self.configure_wait(fixture)
+            _ = write_config_fixture(fixture.root / "build_admission.conf", "cloud_gate_slots=2\n")
+            blockers = [only_admitted(fixture.server.handle_request(
+                replace(self.gate_request(fixture), place=wire.CloudPlace("aws")))) for _ in range(2)]
+            first = aws_gate_request(fixture)
+            fixture.clock.advance(0.25)
+            landing = aws_gate_request(fixture)
+            assert isinstance(landing.profile, records.StepProfile)
+            aws, = landing.constraints.candidates
+            landing = replace(landing, route=ANY_ELIGIBLE_TARGET,
+                identity=replace(landing.identity, step="gate", job=self.ALL_TESTS),
+                profile=replace(landing.profile, repo="claude_commands", step="gate"),
+                constraints=replace(landing.constraints, candidates=(aws, local_candidate(fixture))))
+            _ = read_aws_gate_evidence(fixture, first)
+            _ = read_aws_gate_evidence(fixture, landing)
+            self.assertIsInstance(fixture.server.handle_request(first)[0], wire.PlacementWait)
+            for blocker in blockers:
+                fixture.release(blocker)
+            fixture.free(60 * GIB)
+            owner = wire.Owner(landing.owner.pid, landing.owner.start_time)
+
+            def spending(_scope: DailyLimitScope) -> placement.AllowedHost | None:
+                return None if first.episode in fixture.server.current_assignments else placement.AllowedHost()
+
+            with (mock.patch.object(service, "landing_test", return_value=service.LandingTest(owner)),
+                  mock.patch.object(land_runs, "natemerge_land",
+                                    return_value=build_hold.ProcessIdentity(owner.pid, owner.start_time)),
+                  mock.patch.object(fixture.server, "_aws_gate_spending", side_effect=spending)):
+                reply, = fixture.server.handle_request(landing)
+            self.assertIn(first.episode, fixture.server.current_assignments)
+            self.assertIsInstance(reply, wire.PlacementWait, reply)
+            self.assertNotIn(landing.episode, fixture.caller_reservations())
 
     def check_ordinary_aws_placement(self) -> None:
         with PlacementFixture() as fixture:
@@ -7708,6 +7745,38 @@ class PlacementRestartTests(unittest.TestCase):
 
 
 class CloudAdmissionTests(unittest.TestCase):
+    def test_moved_scaler_uses_the_queue_order_before_a_direct_request(self) -> None:
+        with PlacementFixture() as fixture, mock.patch.dict(
+                os.environ, {"BUILD_TARGETS_STATE_DIR": str(fixture.root / "queue-target-state")}):
+            fixture.configure(cloud_gate_slots=1)
+            blocker = only_admitted(fixture.server.handle_request(self.cloud_request(fixture)))
+            ready = aws_gate_request(fixture)
+            fixture.clock.advance(0.25)
+            direct = self.cloud_request(fixture)
+            fixture.clock.advance(0.25)
+            unread = aws_gate_request(fixture)
+            unread = replace(unread, constraints=replace(unread.constraints, session=OwningSession("unread-session")))
+            _ = read_aws_gate_evidence(fixture, ready)
+            self.assertIsInstance(fixture.server.handle_request(ready)[0], wire.PlacementWait)
+            self.assertIsInstance(fixture.server.handle_request(direct)[0], wire.Wait)
+            self.assertIsInstance(fixture.server.handle_request(unread)[0], wire.PlacementWait)
+            candidate, = fixture.server.placement_eligibility[unread.episode]
+            self.assertIsInstance(candidate.eligibility, placement.EvidenceNeeded)
+
+            line = self.reading(fixture).view.move_line
+            assert isinstance(line, records.QueueMoveLine)
+            older, newer = line.members
+            moved, = fixture.server.handle_request(wire.QueueMoveRequest(
+                "move-newer-to-head", newer.row_id, line.revision, wire.QueueHeadDrop()))
+            assert isinstance(moved, wire.QueueMoved), moved
+            self.assertEqual([row.row_id for row in moved.line.members], [newer.row_id, older.row_id])
+            fixture.release(blocker)
+            with mock.patch.object(fixture.server, "_aws_gate_spending", return_value=placement.AllowedHost()):
+                _ = fixture.run_pass()
+            self.assertIn(ready.episode, fixture.server.current_assignments)
+            self.assertNotIn(unread.episode, fixture.server.current_assignments)
+            self.assertIn(direct.episode, fixture.server.waiters)
+
     def test_direct_and_scaler_requests_share_cloud_slots_in_arrival_order(self) -> None:
         for scaler_first in (True, False):
             with self.subTest(scaler_first=scaler_first), PlacementFixture() as fixture, mock.patch.dict(

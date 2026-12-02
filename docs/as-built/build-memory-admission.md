@@ -157,8 +157,8 @@ A route that returns to natedev releases its cloud reservation before it request
 Cloud reservations need zero local memory.
 They do not consume memory room, CI room, head protection, start spacing, or progress memory.
 Local waits and cloud waits have separate admission orders.
-Direct cloud requests and scaler placements share slots in queue order.
-Within a priority rank, an older eligible AWS request gets the slot first.
+Direct cloud requests and scaler placements use the same admission order.
+The order includes the move pins for placement requests.
 The wait text includes the used slots and the slot limit.
 `cloud_gate_slots=16` sets the limit in `config/build_admission.conf`.
 The used slots count cloud reservations and current scaler assignments.
@@ -2815,6 +2815,7 @@ The hold starts when a verified landing test needs or holds a local reservation.
 The hold ends when the test releases its reservation or no longer needs a local place.
 An AWS run does not hold local steps.
 The queue applies the local hold when another request takes the last AWS slot.
+Every AWS grant invalidates the local placement preview.
 The queue keeps the waiter in its original place and shows the reason in Builds.
 The placement preview applies landing priority before it checks whether natedev can start the test.
 

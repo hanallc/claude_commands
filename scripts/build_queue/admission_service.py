@@ -1325,13 +1325,8 @@ class PendingCloudGroup:
     session_id: str = ""
 
 
-CloudQueueOrder = tuple[int, float, int, str]
-
-
-@dataclass(frozen=True)
-class CloudGrantCandidate:
-    order: CloudQueueOrder
-    members: list[WaitingAdmission]
+CLOUD_REQUEST_ROW = "cloud-request:"
+CLOUD_GROUP_ROW = "cloud-group:"
 
 
 @dataclass(frozen=True)
@@ -2579,6 +2574,7 @@ class AdmissionPassInputs:
     """Keep the local inputs and the queue order that includes held CI waiters."""
     local: records.QueueInputs
     queue_order: list[tuple[Path, records.RankedWaiter]]
+    full_order: list[tuple[Path, records.RankedWaiter]]
     ranked_waiters: list[tuple[Path, records.RankedWaiter]]
 
 
@@ -3632,6 +3628,10 @@ class AdmissionServer:
         rows: list[tuple[Path, records.RankedWaiter]] = []
         for waiting in self.waiters.values():
             if isinstance(waiting.request, wire.AdmitRequest) and isinstance(waiting.request.place, wire.CloudPlace):
+                if isinstance(waiting.request.place.group, status_wire.NoCloudGroup):
+                    row = gate.rank_waiter({**waiting.row, "move_id": CLOUD_REQUEST_ROW + waiting.request.episode},
+                                           records.NormalOrder())
+                    rows.append((self.state_dir / records.waiter_owner(row), row))
                 continue
             row = gate.rank_waiter(waiting.row, records.NormalOrder())
             run = waiting.request.run if isinstance(waiting.request, wire.AdmitRequest) else wire.NO_RUN
@@ -3643,6 +3643,13 @@ class AdmissionServer:
             row = gate.rank_waiter(self._placement_row(request), records.NormalOrder())
             row["order_since"] = self._order_since(row["since"], request.run, records.waiter_job_start(row))
             rows.append((self.state_dir / records.waiter_owner(row), row))
+        for key, pending in self.pending_cloud_groups.items():
+            group = pending.group
+            row_id = CLOUD_GROUP_ROW + key
+            row = gate.rank_waiter(records.Waiter(pid=group.coordinator.pid, start_time=group.coordinator.start_time,
+                since=group.started_at, need=0, unit=pending.unit, session_id=pending.session_id, move_id=row_id),
+                records.NormalOrder())
+            rows.append((self.state_dir / row_id, row))
         return rows
 
     @staticmethod
@@ -3676,13 +3683,15 @@ class AdmissionServer:
             return self.run_places.get(records.run_owner(place.run.pid, place.run.start_time))
         return None
 
-    def _waiter_order(self, row: records.RankedWaiter) -> tuple[int, float, float, int, float, int]:
+    def _waiter_order(self, row: records.RankedWaiter) -> tuple[int, float, tuple[int, str], float, int, float, int]:
         priority, order_since, since, pid = gate.waiter_order(row)
+        row_id = row.get("move_id", "")
+        group_order = (0, row_id) if row_id.startswith(CLOUD_GROUP_ROW) else (1, "")
         place = self._waiter_run_place(row)
         if place is not None and order_since == place.since:
             # Keep the run rank. Sort its steps by arrival time.
-            return priority, order_since, place.since, place.first_owner.pid, since, pid
-        return priority, order_since, since, pid, since, pid
+            return priority, order_since, group_order, place.since, place.first_owner.pid, since, pid
+        return priority, order_since, group_order, since, pid, since, pid
 
     def _full_queue_order(self, ranked: list[tuple[Path, records.RankedWaiter]]
                           ) -> list[tuple[Path, records.RankedWaiter]]:
@@ -3691,12 +3700,14 @@ class AdmissionServer:
 
     def _full_queue_ids(self) -> list[str]:
         """Return the full order of waiting ids and kept place ids."""
-        return self._queue_ids(self._saved_rows(self._ranked_waiters()))
+        return [row_id for row_id in self._queue_ids(self._saved_rows(self._ranked_waiters()))
+                if not row_id.startswith((CLOUD_REQUEST_ROW, CLOUD_GROUP_ROW))]
 
     def _saved_rows(self, ranked: list[tuple[Path, records.RankedWaiter]]
                     ) -> dict[str, tuple[Path, records.RankedWaiter]]:
         saved = {place.move_id for place in self.places.values() if place.move_id}
-        return {row_id: (path, row) for path, row in ranked if (row_id := row.get("move_id")) in saved}
+        return {row_id: (path, row) for path, row in ranked if (row_id := row.get("move_id", ""))
+                and (row_id in saved or row_id.startswith((CLOUD_REQUEST_ROW, CLOUD_GROUP_ROW)))}
 
     def _queue_ids(self, rows: Mapping[str, tuple[Path, records.RankedWaiter]]) -> list[str]:
         """Order the waiting ids and the kept place ids by rank, then apply the move pins (List 835)."""
@@ -3746,8 +3757,19 @@ class AdmissionServer:
         context = self._priority_context(priority,
             ((self._priority_name(row), row.get("session_id", "")) for _, row in rows))
         # Rank CI steps by runner. Publish the current step's unit.
-        return [(path, gate.rank_waiter(
-            row, gate.unit_order(self._priority_name(row), row.get("session_id", ""), context))) for path, row in rows]
+        ranked: list[tuple[Path, records.RankedWaiter]] = []
+        for path, row in rows:
+            session = row.get("session_id", "")
+            unit = self._priority_name(row)
+            row_id = row.get("move_id", "")
+            if row_id.startswith(CLOUD_GROUP_ROW):
+                key = row_id.removeprefix(CLOUD_GROUP_ROW)
+                pending = self.pending_cloud_groups[key]
+                unit = gate.queue_unit(unit, session, context.labels)
+                if unit != pending.unit:
+                    self.pending_cloud_groups[key] = replace(pending, unit=unit)
+            ranked.append((path, gate.rank_waiter(row, gate.unit_order(unit, session, context))))
+        return ranked
 
     def _current_move_line(self, rows: list[tuple[Path, records.RankedWaiter]],
                            movable: set[str]) -> records.QueueMoveLine:
@@ -4648,7 +4670,8 @@ class AdmissionServer:
             pressure, self.spacing, list(evidence.compilers), policy=config.policy)
         self._prune_runs()
         ranked = self._ranked_waiters()
-        ordered = self._visible_queue_order(self._full_queue_order(ranked))
+        full_order = self._full_queue_order(ranked)
+        ordered = self._visible_queue_order(full_order)
         unowned = self._unowned_memory(evidence, [row for row, _memory in memories])
         pending_remote_starts = frozenset(records.waiter_owner(waiting.row)
             for episode, key in self.current_assignments.items()
@@ -4692,7 +4715,7 @@ class AdmissionServer:
             self.next_progress_sweep = self.clock.monotonic() + config.running_pass_seconds
         local = self._progress_inputs(self._inputs_with_current_slots(inputs, ordered), dict(evidence.processes),
                                       config.policy, profile_rank, profile_share)
-        return AdmissionPassInputs(local, ordered, ranked)
+        return AdmissionPassInputs(local, ordered, full_order, ranked)
 
     def _refresh_direct_landing_tests(self) -> None:
         """Clear a waiting gate's landing status when its land proof ends."""
@@ -5083,12 +5106,11 @@ class AdmissionServer:
         inputs = without_owners(inputs, held_owners)
         verify_slots = self._verify_slot_requests(inputs, policy.repository_runs)
         inputs = replace(inputs, verify_slot_requests={owner: slot.run_key for owner, slot in verify_slots.items()})
-        cloud_waiters, cloud_groups = self._cloud_waiters()
-        cloud_grants = self._cloud_grant_candidates(cloud_waiters, cloud_groups, self.configuration.cloud_gate_slots)
-        inputs, deferred = self._placement_pass(inputs, captured.queue_order, self.configuration,
+        cloud_waiters, cloud_grants = self._cloud_grant_candidates(captured.full_order, self.configuration.cloud_gate_slots)
+        inputs, deferred = self._placement_pass(inputs, captured.full_order, self.configuration,
                                                 evidence_keys, cloud_grants)
-        cloud_started = any(waiting.request.episode in self.reservations for _, waiting in cloud_waiters)
-        self.last_cloud_waiters = tuple(waiting for _, waiting in cloud_waiters
+        cloud_started = any(waiting.request.episode in self.reservations for waiting in cloud_waiters)
+        self.last_cloud_waiters = tuple(waiting for waiting in cloud_waiters
                                         if self.waiters.get(waiting.request.episode) is waiting)
         self._publish_cloud_waits(inputs.now, self.configuration, self.last_cloud_waiters)
         # The placement pass rebuilds the local order from the queue order. Remove held waiters again.
@@ -5228,39 +5250,10 @@ class AdmissionServer:
         self.persist()
         return None
 
-    def _cloud_waiters(self) -> tuple[list[tuple[CloudQueueOrder, WaitingAdmission]], dict[str, CloudQueueOrder]]:
-        """Rank the connected waits and the saved groups with the same priority."""
-        waiting_cloud = [waiting for waiting in self.waiters.values()
-            if isinstance(waiting.request, wire.AdmitRequest) and isinstance(waiting.request.place, wire.CloudPlace)]
-        context = self._priority_context(self.priority, [
-            *((self._priority_name(waiting.row), waiting.row.get("session_id", "")) for waiting in waiting_cloud),
-            *((pending.unit, pending.session_id) for pending in self.pending_cloud_groups.values()),
-        ])
-        group_orders: dict[str, CloudQueueOrder] = {}
-        for key, pending in self.pending_cloud_groups.items():
-            unit = gate.queue_unit(pending.unit, pending.session_id, context.labels)
-            if unit != pending.unit:
-                self.pending_cloud_groups[key] = replace(pending, unit=unit)
-            rank = gate.priority_rank(gate.unit_order(unit, "", context))
-            group_orders[key] = (rank,
-                *status_wire.cloud_queue_time(wire.CloudPlace(pending.target, pending.group), pending.group.started_at))
-        ordered: list[tuple[CloudQueueOrder, WaitingAdmission]] = []
-        for waiting in waiting_cloud:
-            request = waiting.request
-            assert isinstance(request, wire.AdmitRequest) and isinstance(request.place, wire.CloudPlace)
-            group = request.place.group
-            if isinstance(group, status_wire.CloudGroup):
-                order = group_orders[group.key]
-            else:
-                unit = gate.unit_order(self._priority_name(waiting.row), waiting.row.get("session_id", ""), context)
-                order = (gate.priority_rank(unit), *status_wire.cloud_queue_time(request.place, waiting.row["since"]))
-            ordered.append((order, waiting))
-        return sorted(ordered, key=lambda entry: entry[0]), group_orders
-
     def _cloud_groups(self, waiting_cloud: Iterable[WaitingAdmission], slots: int
                       ) -> dict[str, list[WaitingAdmission]]:
         groups: dict[str, list[WaitingAdmission]] = {}
-        for waiting in waiting_cloud:
+        for waiting in tuple(waiting_cloud):
             request = waiting.request
             assert isinstance(request, wire.AdmitRequest) and isinstance(request.place, wire.CloudPlace)
             if isinstance(group := request.place.group, status_wire.CloudGroup):
@@ -5305,31 +5298,31 @@ class AdmissionServer:
         return (not isinstance(self.configuration, gate.UsableAdmissionConfiguration)
                 or self._cloud_slots_used() >= self.configuration.cloud_gate_slots)
 
-    def _cloud_grant_candidates(self, waiting_cloud: list[tuple[CloudQueueOrder, WaitingAdmission]],
-                                group_orders: Mapping[str, CloudQueueOrder], slots: int
-                                ) -> deque[CloudGrantCandidate]:
-        """Keep direct cloud order and offer each complete group once."""
-        groups = self._cloud_groups((waiting for _, waiting in waiting_cloud), slots)
-        disconnected = min((group_orders[key] for key in self.pending_cloud_groups if key not in groups), default=None)
-        grants: deque[CloudGrantCandidate] = deque()
-        for order, waiting in waiting_cloud:
-            request = waiting.request
-            if self.waiters.get(request.episode) is not waiting:
-                continue
-            if disconnected is not None and order >= disconnected:
-                break
-            assert isinstance(request, wire.AdmitRequest) and isinstance(request.place, wire.CloudPlace)
-            group = request.place.group
-            if isinstance(group, status_wire.CloudGroup):
-                members = groups.pop(group.key, None)
-                if members is None:
+    def _cloud_grant_candidates(self, ordered: list[tuple[Path, records.RankedWaiter]], slots: int
+                                ) -> tuple[list[WaitingAdmission], dict[str, list[WaitingAdmission]]]:
+        """An incomplete group holds the direct cloud requests behind it."""
+        groups = self._cloud_groups((waiting for waiting in self.waiters.values()
+            if isinstance(waiting.request, wire.AdmitRequest) and isinstance(waiting.request.place, wire.CloudPlace)), slots)
+        waits: list[WaitingAdmission] = []
+        grants: dict[str, list[WaitingAdmission]] = {}
+        blocked = False
+        for _, row in ordered:
+            row_id = row.get("move_id", "")
+            if row_id.startswith(CLOUD_GROUP_ROW):
+                key = row_id.removeprefix(CLOUD_GROUP_ROW)
+                pending = self.pending_cloud_groups.get(key)
+                if pending is None:
                     continue
-                if len(members) != group.size:
-                    break
+                members = groups.get(key, [])
+                blocked = blocked or len(members) != pending.group.size
+            elif row_id.startswith(CLOUD_REQUEST_ROW):
+                members = [self.waiters[row_id.removeprefix(CLOUD_REQUEST_ROW)]]
             else:
-                members = [waiting]
-            grants.append(CloudGrantCandidate(order, members))
-        return grants
+                continue
+            waits.extend(members)
+            if not blocked:
+                grants[row_id] = members
+        return waits, grants
 
     def _publish_cloud_waits(self, now: float, configuration: gate.UsableAdmissionConfiguration,
                              waiting_cloud: Iterable[WaitingAdmission]) -> None:
@@ -8023,37 +8016,18 @@ done
             preview_ordered.append((path, row))
         return without_owners(replace(inputs, ordered=preview_ordered), deferred_local), deferred_local
 
-    def _placement_pass(self, inputs: records.QueueInputs, ordered: list[tuple[Path, records.RankedWaiter]],
+    def _placement_pass(self, inputs: records.QueueInputs, full_order: list[tuple[Path, records.RankedWaiter]],
                         configuration: gate.UsableAdmissionConfiguration, keys: PlacementEvidenceKeys,
-                        cloud_grants: deque[CloudGrantCandidate]
+                        cloud_grants: Mapping[str, list[WaitingAdmission]]
                         ) -> tuple[records.QueueInputs, set[str]]:
         """Settle remote grants before the final local plan. Keep pending remote starts until their holds end."""
         policy = configuration.config.policy
         hold_for_landing = self.host == "natedev" and configuration.hold_for_landing_test
-
-        def grant_cloud_before(placement_order: CloudQueueOrder | None = None) -> bool:
-            """Grant older direct requests. Report when they fill the last slot."""
-            if not cloud_grants:
-                return False
-            used = self._cloud_slots_used()
-            slots = configuration.cloud_gate_slots
-            if used >= slots:
-                return False
-            while cloud_grants:
-                grant = cloud_grants[0]
-                if (placement_order is not None and grant.order > placement_order
-                        or used + len(grant.members) > slots):
-                    break
-                _ = cloud_grants.popleft()
-                self._admit(grant.members, configuration.config, configuration.peak_history_share_percent,
-                            cargo_folder=placement.NoCargoFolder(), verify_slots={})
-                used += len(grant.members)
-            return used == slots
-
+        ordered = self._visible_queue_order(full_order)
+        visible_ids = {row.get("move_id", "") for _, row in ordered}
         owners = {records.waiter_owner(self._placement_row(request)): request
                   for request in self.placement_requests.values() if self._placement_waiting(request)}
-        if not owners:
-            _ = grant_cloud_before()
+        if not owners and not cloud_grants:
             self.placement_holds = {}
             self.placement_hold_answers = {}
             return self._hold_for_landing_test(inputs) if hold_for_landing else inputs, set()
@@ -8067,7 +8041,7 @@ done
                           ) -> LocalPlacementPreview:
             preview_inputs, deferred = self._placement_preview_inputs(current, owners, choices)
             starts: set[str] = set()
-            if preview_inputs.ordered:
+            if owners and preview_inputs.ordered:
                 with_returns, _ = with_guest_claim_returns(preview_inputs, ordered, deferred, policy)
                 preview = self._landing_order(with_returns, policy)
                 starts = {row.owner for row in preview.result.rows if isinstance(row.admission, gate.ProposedAdmission)}
@@ -8096,27 +8070,40 @@ done
         taken: list[placement.PlacementDestination] = []
         holds: dict[tuple[str, placement.PlacementDestination], float] = {}
         answers: dict[tuple[str, placement.PlacementDestination], float] = {}
+        preview_stale = False
 
         def refresh_local_preview() -> None:
-            nonlocal inputs, choices, preview
+            nonlocal inputs, choices, preview, preview_stale
+            inputs = replace(inputs, pending_remote_starts=frozenset(pending_remote_starts),
+                             cargo_folders=cargo_folders, slots=tuple(self.slots.values()))
             if hold_for_landing:
-                inputs = self._hold_for_landing_test(replace(inputs,
-                    pending_remote_starts=frozenset(pending_remote_starts), cargo_folders=cargo_folders,
-                    slots=tuple(self.slots.values())))
+                inputs = self._hold_for_landing_test(inputs)
             choices = {owner: self._placement_choices(request) for owner, request in owners.items()
                        if owner not in removed}
             preview = preview_local(without_owners(inputs, removed), choices)
+            preview_stale = False
 
-        for _, row in ordered:
+        direct_blocked = False
+        for _, row in full_order:
+            row_id = row.get("move_id", "")
+            if row_id.startswith((CLOUD_REQUEST_ROW, CLOUD_GROUP_ROW)):
+                members = cloud_grants.get(row_id)
+                if members is not None and not direct_blocked:
+                    if self._cloud_slots_used() + len(members) > configuration.cloud_gate_slots:
+                        direct_blocked = True
+                    else:
+                        self._admit(members, configuration.config, configuration.peak_history_share_percent,
+                                    cargo_folder=placement.NoCargoFolder(), verify_slots={})
+                        preview_stale = True
+                continue
+            if row_id not in visible_ids:
+                continue
             owner = records.waiter_owner(row)
             request = owners.get(owner)
             if request is None:
                 continue
-            if any(candidate.destination.provider == "scaler" for candidate in choices[owner]):
-                rank, queued_at, _, _ = gate.waiter_order(row)
-                cloud_order: CloudQueueOrder = (rank, queued_at, 1, "")
-                if grant_cloud_before(cloud_order):
-                    refresh_local_preview()
+            if preview_stale:
+                refresh_local_preview()
             prerequisite = self.prerequisites.get(request.episode)
             initial_readiness_unchecked = (isinstance(prerequisite, placement.TokenRequired)
                 and isinstance(prerequisite.readiness, placement.TokenReadinessUnchecked))
@@ -8216,8 +8203,8 @@ done
                     if isinstance(request.purpose, placement.NormalStep):
                         self._release_unclaimed_remote_slots(request)
                     removed.add(owner)
-                if destination.provider == "scaler" and self._cloud_slots_full():
-                    refresh_local_preview()
+                if destination.provider == "scaler":
+                    preview_stale = True
                 break
             else:
                 for mac_busy_hold in waiting_for_mac_busy:
@@ -8228,7 +8215,7 @@ done
                     # A hold lasts until the next probe of the older request; it never starts again on the same reading.
                     if start is not None and hold.observed_at < start:
                         holds[(hold.episode, hold.destination)] = start
-        if grant_cloud_before():
+        if preview_stale:
             refresh_local_preview()
         self.placement_holds = holds
         self.placement_hold_answers = answers
