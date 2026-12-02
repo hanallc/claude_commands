@@ -72,6 +72,32 @@ class ProcFdGuardTests(unittest.TestCase):
         self.assert_refused("ls < /proc/./123/fd/4", "ls", "/proc/./123/fd/4")
         self.assertEqual(self.run_hook("cat /proc/123/./fdinfo/4"), "")
 
+    def test_refuses_directory_changes_into_another_process(self) -> None:
+        for program in ("cd", "pushd"):
+            for path, reader in (("/proc/123", "cat fd/4"), ("/proc/123/fd", "grep x *"),
+                                 ("/proc/./123/task/..", "cat fd/4"), ("/proc/*/./fd", "grep x *")):
+                with self.subTest(program=program, path=path):
+                    self.assert_refused(f"{program} {path} && {reader}", "cd", path)
+        self.assert_refused('cd "/proc/${pid}" && cat fd/4', "cd", "/proc/${pid}")
+        self.assert_refused("cd -- /proc/123", "cd", "/proc/123")
+        self.assertEqual(self.run_hook("cd /proc/self/fd && ls"), "")
+
+    def test_checks_grep_files_but_allows_fd_paths_as_patterns(self) -> None:
+        path = "/proc/123/fd/4"
+        for program in ("grep", "egrep", "fgrep", "ugrep", "rg"):
+            for option in ("-e ", "-e", "--regexp ", "--regexp="):
+                with self.subTest(program=program, option=option):
+                    self.assertEqual(self.run_hook(f"ls -l {path} | {program} -F {option}'{path}'"), "")
+                    self.assertEqual(self.run_hook(f"{program} -F {option}'{path}'"), "")
+            with self.subTest(program=program):
+                self.assert_refused(f"{program} -e '{path}' {path}", program, path)
+                self.assert_refused(f"{program} -F -f {path}", program, path)
+                self.assert_refused(f"{program} -F --file {path}", program, path)
+                self.assert_refused(f"{program} -F --file={path}", program, path)
+                self.assert_refused(f"{program} x -- -e {path}", program, path)
+                self.assert_refused(f"{program} -e '{path}' < {path}", program, path)
+        self.assert_refused(f"grep x --label -e {path}", "grep", path)
+
     def test_refuses_head(self) -> None:
         self.assert_refused("head -c 10 /proc/*/fd/7", "head", "/proc/*/fd/7")
 

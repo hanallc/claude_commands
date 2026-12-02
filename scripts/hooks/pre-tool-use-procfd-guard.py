@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Refuse Bash commands that access another process's file descriptors."""
+r"""Refuse Bash commands that access another process's file descriptors.
+
+The guard reads time -- ! <cmd> and env -S strings with a \_ separator
+as written.
+"""
 from __future__ import annotations
 
 try:
@@ -21,7 +25,7 @@ from scripts.copies import shell_syntax as shell
 from scripts.hooks.tool_call_text import HookPayload
 
 
-PROC_FD = re.compile(r"/+proc/+([^/]+)/+fd(?:/.*)?", re.DOTALL)
+PROC_PATH = re.compile(r"/+proc/+([^/]+)(/+fd(?:/.*)?)?", re.DOTALL)
 PID = re.compile(r"[0-9]+")
 PARAMETER = re.compile(r"\$(?:\{[^/]+\}|[A-Za-z_][A-Za-z_0-9]*|[0-9?@*#!$-])")
 ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z_0-9]*=")
@@ -30,9 +34,13 @@ BASH_PREFIXES = re.compile(r"^(?:[ \t]*(?:time(?:[ \t]+-p)?|!)(?=[ \t]|$))+(?:[ 
 ENV_SPLIT_OPTION = re.compile(r"(?:-[iv]*S(?P<short>.+)?|--split-string(?:=(?P<long>.*))?)", re.DOTALL)
 SHELL_SYNTAX = frozenset(";|&()<>\n$`#")
 SAFE_PROGRAMS = frozenset({"ls", "readlink", "realpath", "stat"})
+GREP_PROGRAMS = frozenset({"grep", "egrep", "fgrep", "ugrep", "rg"})
+GREP_FLAGS = re.compile(
+    r"-[EFHILPcilnoqsuvwxz]+|--(?:fixed-strings|ignore-case|invert-match|line-number|quiet|word-regexp)",
+)
 UNSAFE_FIND_ACTIONS = frozenset({"-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprintf", "-fls"})
-KNOWN_READERS = frozenset({
-    "grep", "egrep", "fgrep", "ugrep", "rg", "cat", "head", "tail", "less", "more", "strings",
+KNOWN_READERS = GREP_PROGRAMS | frozenset({
+    "cat", "head", "tail", "less", "more", "strings",
     "od", "xxd", "hexdump", "dd", "sed", "awk", "tac", "wc", "file", "cp", "python",
 })
 WRAPPER_VALUE_OPTIONS: dict[str, frozenset[str]] = {
@@ -72,12 +80,12 @@ def bash_command(raw: str) -> str | None:
     return command if isinstance(command, str) else None
 
 
-def is_proc_fd(word: str) -> bool:
+def is_proc_fd(word: str, *, include_process_directory: bool = False) -> bool:
     if not word.startswith("/"):
         return False
     # Keep the original spelling because an FD link can change how Linux resolves '..'.
     for path in (posixpath.normpath(word), word):
-        if (match := PROC_FD.fullmatch(path)) is not None:
+        if (match := PROC_PATH.fullmatch(path)) is not None and (match[2] or include_process_directory):
             process = match[1]
             if (PID.fullmatch(process) is not None or PARAMETER.fullmatch(process) is not None
                     or process == "$(...)" or any(symbol in process for symbol in "*?[")):
@@ -125,6 +133,27 @@ def command_words(words: list[str]) -> list[str]:
     return []
 
 
+def grep_file_words(arguments: list[str]) -> Iterator[str]:
+    """Skip explicit pattern values when the option is clear."""
+    words = iter(arguments)
+    for word in words:
+        if word in {"-e", "--regexp"}:
+            _ = next(words, "")
+        elif word.startswith(("-e", "--regexp=")):
+            continue
+        elif word in {"-f", "--file"}:
+            yield next(words, "")
+        elif word.startswith("-f/"):
+            yield word[2:]
+        else:
+            yield word
+            # An unknown option can take the next word as its value.
+            if word == "--" or (word.startswith("-") and word != "-" and "=" not in word
+                                and GREP_FLAGS.fullmatch(word) is None):
+                yield from words
+                return
+
+
 def read_in_command(words: list[str], redirects: tuple[tuple[str, str], ...] = ()) -> Iterator[ProcFdRead]:
     command = command_words(words)
     executable, *arguments = command or ["shell"]
@@ -138,13 +167,18 @@ def read_in_command(words: list[str], redirects: tuple[tuple[str, str], ...] = (
             yield ProcFdRead(program, path)
     if not command or program in SAFE_PROGRAMS:
         return
+    if program in {"cd", "pushd"}:
+        for path in arguments:
+            if is_proc_fd(path, include_process_directory=True):
+                yield ProcFdRead("cd", path)
     if program == "find":
         for option, path in pairwise(arguments):
             if option == "-files0-from" and is_proc_fd(path):
                 yield ProcFdRead(program, path)
         if UNSAFE_FIND_ACTIONS.isdisjoint(arguments):
             return
-    for word in [*arguments, *(path for _, path in targets)]:
+    operands = grep_file_words(arguments) if program in GREP_PROGRAMS else iter(arguments)
+    for word in [*operands, *(path for _, path in targets)]:
         path = word if word.startswith("/") else word.partition("=")[2]
         if is_proc_fd(path):
             yield ProcFdRead(program, path)
