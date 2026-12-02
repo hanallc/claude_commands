@@ -56,6 +56,7 @@ from xml.etree import ElementTree
 
 from scripts.aws_target import aws_page, machines_page, quota_amounts
 from scripts.accounts import login_sittings, moves
+from scripts.alerts import switch
 from scripts.agents import remote
 from scripts.agents.remote import local_machine
 from scripts.build_queue import admission_wire, kill_action, memory_feed, memory_files
@@ -79,7 +80,7 @@ from scripts.review_links import (
     reply_proofs, reply_tokens, review_link, review_submissions, studio_cache,
 )
 from scripts.review_links import (
-    accounts_page, answer_sources, change_browser, change_page, console, for_you, image_store, images, investigations_page, list_page, new_item,
+    accounts_page, alerts_page, answer_sources, change_browser, change_page, console, for_you, image_store, images, investigations_page, list_page, new_item,
     placement_disk, review_actions, review_events, review_later, review_page, review_items, send_hold, serve, settings_page, studio_page, test_review_page,
 )
 from scripts.lib import atomic_file, conf, file_lock, process_group, process_start, scratch, session_folder
@@ -1604,6 +1605,7 @@ addEventListener('DOMContentLoaded', async () => {
         document = change_page.document("<h1>Console page</h1>")
         pages = {
             "accounts": accounts_page.PAGE_PATH,
+            "alerts": alerts_page.PAGE_PATH,
             "aws": f"/aws_page/{aws_page.PAGE_NAME}",
             "aws_machines": f"/aws_page/{machines_page.PAGE_NAME}",
             "builds": f"/memory_feed/{memory_files.PAGE_NAME}",
@@ -1660,6 +1662,35 @@ addEventListener('DOMContentLoaded', async () => {
         for page, fixture in zip(pages, fixtures.values(), strict=True):
             with self.subTest(page=page):
                 self.assertEqual(fixture.results, [])
+
+    def test_alerts_page_serves_its_rows_and_saves_one_row_switch(self) -> None:
+        owner = fixture_member("producer", name="console-owner")
+        _ = write_config_fixture(conf.path("console"), f"page.alerts.owner={owner.id}\n")
+        _ = write_config_fixture(conf.path(switch.FILE), f"{switch.KEY}={switch.NONE}\n")
+        origin = f"http://127.0.0.1:{self.port}"
+        page = self.request(alerts_page.PAGE_PATH)
+        self.assertEqual(page.status, 200, page.body)
+        self.assertIn(b'data-page-owner="alerts"', page.body)
+        self.assertIn(b"data-alerts", page.body)
+        self.assertEqual(self.post(alerts_page.PAGE_PATH, "alert=4&switch=on", origin=origin)[0], 403)
+        _ = self.enterContext(patch.object(serve, "tailscale_ip", return_value="127.0.0.1"))
+        with patch.object(console_tune, "publish_setting", return_value=console_tune.Saved()) as publish:
+            self.assertEqual(self.post(alerts_page.PAGE_PATH, "alert=4&switch=on", origin=origin),
+                             (200, b'{"switch": "on"}'))
+            for body in ("alert=4&switch=maybe", "alert=4&switch=on&switch=off", "switch=on", "alert=6&switch=on"):
+                with self.subTest(body=body):
+                    self.assertEqual(self.post(alerts_page.PAGE_PATH, body, origin=origin)[0], 400)
+            self.assertEqual(self.post(alerts_page.PAGE_PATH, "alert=4&switch=off")[0], 403)
+        publish.assert_called_once()
+        self.assertEqual(publish.call_args.args, (switch.FILE, switch.KEY, "none"))
+        with patch.object(console_tune, "publish_setting", return_value=console_tune.SaveFailed("tune refused")):
+            self.assertEqual(self.post(alerts_page.PAGE_PATH, "alert=4&switch=off", origin=origin),
+                             (503, b'{"reason": "tune refused"}'))
+        mark = {"level": "urgent", "name": "1 alert active"}
+        with (patch.object(alerts_page, "nav_alert", return_value=mark),
+              patch.object(console, "for_you_payload", return_value={"available": True, "count": 0, "entries": []})):
+            reply = self.request("/console/for-you.json?view=console")
+        self.assertEqual(cast(dict[str, object], json.loads(reply.body))["alerts"], mark)
 
     def test_placement_disk_page_reads_its_file_on_each_request(self) -> None:
         owner = fixture_member("producer", name="console-owner")
@@ -16749,7 +16780,8 @@ addEventListener('DOMContentLoaded', async () => {
                     _ = state.write_bytes(contents)
                     reply = self.request(path)
                     self.assertEqual(reply.status, 200)
-                    self.assertEqual(json.loads(reply.body), {
+                    payload = cast(dict[str, object], json.loads(reply.body))
+                    self.assertEqual({key: value for key, value in payload.items() if key != "alerts"}, {
                         "available": True, "count": 0, "entries": [],
                         "accounts_quota": {"level": "none", "name": ""},
                     })
@@ -18443,6 +18475,13 @@ class ServerCodeHealthTests(unittest.TestCase):
 
 class ServerCodeRestartTests(unittest.TestCase):
     def test_a_changed_module_restarts_the_same_process_and_answers_a_request_sent_during_the_restart(self) -> None:
+        self.check_code_restart(inherit_child=False)
+
+    @unittest.skipUnless(sys.platform == "linux", "The child exit check needs Linux pidfds.")
+    def test_code_restart_reaps_a_child_from_the_old_process_image(self) -> None:
+        self.check_code_restart(inherit_child=True)
+
+    def check_code_restart(self, *, inherit_child: bool) -> None:
         source = Path(__file__).resolve().parents[2]
         checkout = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="review-restart-test-")))
         server_file = checkout / "scripts/review_links/serve.py"
@@ -18460,7 +18499,9 @@ class ServerCodeRestartTests(unittest.TestCase):
         driver = checkout / "driver.py"
         _ = driver.write_text('''import importlib.util
 import os
+import subprocess
 import sys
+import threading
 import time
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -18484,11 +18525,21 @@ spec.loader.exec_module(module)
 class ObservedServer(serve.ReviewLinksServer):
     def __init__(self, address, root, *, initialize_review=False):
         super().__init__(address, root, initialize_review=initialize_review)
+        first_start = "REVIEW_TEST_PORT" not in os.environ
         os.environ["REVIEW_TEST_PORT"] = str(self.server_port)
         line = f"{os.getpid()} {module.VALUE} {self.server_port}"
         with (checkout / "starts.txt").open("a") as output:
             output.write(line + "\\n")
         print(line, file=sys.__stdout__, flush=True)
+        if first_start and os.environ['REVIEW_TEST_INHERIT_CHILD'] == '1':
+            sys.stdin.readline()
+            def run_child():
+                with subprocess.Popen([sys.executable, "-IS", "-c", "import sys; sys.stdin.read()"],
+                                      stdin=subprocess.PIPE) as child:
+                    print(f"child {child.pid}", file=sys.__stdout__, flush=True)
+                    child.wait()
+
+            threading.Thread(target=run_child, daemon=True).start()
 
 serve.ReviewLinksServer = ObservedServer
 with patch.object(record_store, "configured_review_vaults", return_value=()), redirect_stdout(sys.stderr):
@@ -18502,8 +18553,9 @@ with patch.object(record_store, "configured_review_vaults", return_value=()), re
             cwd=source, env={**os.environ, "CONF_DIR": str(checkout), "REVIEW_LINKS_ROOT": str(root),
                                "SHOWRUNNER_STATE_DIR": str(checkout / "state"),
                                "STAFF_FILE": str(checkout / "staff.json"),
+                               "REVIEW_TEST_INHERIT_CHILD": str(int(inherit_child)),
                                "CLAUDE_PYTHON": sys.executable},
-            stdout=subprocess.PIPE, stderr=errors, text=True,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors, text=True,
         )
 
         def stop_child() -> None:
@@ -18528,8 +18580,19 @@ with patch.object(record_store, "configured_review_vaults", return_value=()), re
         first = read_start()
         self.assertEqual(first[0], child.pid)
         self.assertEqual(first[1], "before")
-        _ = module_file.write_text("VALUE = 'after_code_change'\n")
         assert child.stdout is not None
+        poller = select.poll() if inherit_child else None
+        if poller is not None:
+            assert child.stdin is not None
+            _ = child.stdin.write("start child\n")
+            child.stdin.flush()
+            self.assertTrue(select.select([child.stdout], [], [], TEST_HANG_GUARD_SECS)[0])
+            label, pid = cast(str, child.stdout.readline()).split()
+            self.assertEqual(label, "child")
+            descriptor = os.pidfd_open(int(pid))
+            self.addCleanup(os.close, descriptor)
+            poller.register(descriptor, select.POLLHUP)
+        _ = module_file.write_text("VALUE = 'after_code_change'\n")
         ready, _, _ = select.select([child.stdout], [], [], TEST_HANG_GUARD_SECS)
         self.assertEqual(ready, [child.stdout], errors_path.read_text())
         self.assertEqual(cast(str, child.stdout.readline()).split(), ["restarting", str(first[0])])
@@ -18546,6 +18609,10 @@ with patch.object(record_store, "configured_review_vaults", return_value=()), re
             during.close()
         second = read_start()
         self.assertEqual(second, (first[0], "after_code_change", first[2]))
+        if poller is not None:
+            events = poller.poll(3000)
+            self.assertTrue(events and events[0][1] & select.POLLHUP,
+                            "the child from the old process image still belongs to the server")
         self.assertEqual((checkout / "starts.txt").read_text().splitlines(),
                          [f"{pid} {value} {port}" for pid, value, port in (first, second)])
         connection = HTTPConnection("127.0.0.1", second[2], timeout=TEST_HANG_GUARD_SECS)

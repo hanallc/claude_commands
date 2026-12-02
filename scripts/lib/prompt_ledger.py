@@ -30,6 +30,7 @@ from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import TypedDict, cast
 
+from scripts.alerts import switch
 from scripts.lib import conf
 
 GENESIS = "0" * 64
@@ -253,7 +254,13 @@ class Index:
         return any(abs(recorded - moment) <= window for recorded in self.times[(session_id, digest(prompt))])
 
 
+# The Prompt ledger row on the Alerts page (scripts/alerts/registry.py).
+LEDGER_ALERT = 44
+
+
 def alert(breaks: Sequence[Break]) -> None:
+    if not switch.allowed(LEDGER_ALERT):
+        return
     first = breaks[0]
     where = f"{first.file} line {first.line}" if first.file else f"line {first.line}"
     text = (f"prompt record: the daily chain check found {len(breaks)} breaks. First: {where}, {first.reason}. "

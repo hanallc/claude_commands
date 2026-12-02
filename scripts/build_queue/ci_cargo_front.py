@@ -31,7 +31,7 @@ from scripts.build_queue import queue_place
 from scripts.build_queue import step_estimator
 from scripts.buildlog import parse
 from scripts.lib import cancellation, process_stat
-from scripts.lib.descendants import adopt_descendants
+from scripts.lib.descendants import adopt_descendants, reap_exited_children
 
 
 PR_SET_PDEATHSIG = 1
@@ -202,10 +202,7 @@ def run_cargo(command: str, arguments: Sequence[str], child_path: str, shared_fo
                             cleanup.close()
                         finally:
                             try:
-                                while os.waitpid(-1, os.WNOHANG)[0]:
-                                    pass
-                            except ChildProcessError:
-                                pass
+                                reap_exited_children()
                             finally:
                                 held.status = status
         return status if status >= 0 else 128 - status
