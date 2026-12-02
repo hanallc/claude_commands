@@ -10,7 +10,7 @@ import secrets
 import sys
 import threading
 import time
-from collections import ChainMap, Counter
+from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, tzinfo
@@ -2625,8 +2625,8 @@ def render_item_detail(root: Path, entry: ListRecord, *, status: change_page.Del
     names = staff_names.StaffNames(staff.snapshot())
     changes = item_changes(entry, review_page.read_linked_changes(root, set(item.reviews), names.members, zone=user_zone()))
     change_answers = changes.unread_answers()
-    if isinstance(review_records, review_page.PublishedReviewRecords) and item.state is not the_list.ItemState.CLOSED:
-        review_records = ChainMap(review_records, review_records.list_only)
+    if isinstance(review_records, review_page.ReviewCardRecords) and item.state is not the_list.ItemState.CLOSED:
+        review_records = review_records.for_list_detail(review_detail_keys(item))
     reviews: ReviewRecords = (linked_reviews(root, names.members, review_records, (item,))
                               if review_detail_keys(item, change_keys=changes.keys) else {})
     visibility = (the_list.question_visibility(entry.keeper, item, status)

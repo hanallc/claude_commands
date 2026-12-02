@@ -3056,7 +3056,7 @@ function installCardTransport(view){
         before = review_page.build_snapshot(self.root)
         _ = the_list.link(keeper, identity, (key,), source='test')
         after = review_page.build_snapshot(self.root)
-        list_only = cast(Mapping[str, review_items.ReviewItem], getattr(after.records, 'list_only', {}))
+        list_only = after.list_detail_records
         self.assertIn(key, list_only)
         self.assertEqual(list_only[key].state, review_items.ReviewState.DONE)
         self.assertNotIn(key, after.records)
@@ -3075,27 +3075,162 @@ function installCardTransport(view){
         review_list = self.fixture.review_list
         build = review_page.build_snapshot
 
-        def list_only(snapshot: review_page.ReviewSnapshot) -> Mapping[str, review_items.ReviewItem]:
-            return cast(Mapping[str, review_items.ReviewItem], getattr(snapshot.records, 'list_only', {}))
-
         _ = the_list.link(keeper, identity, (key,), source='test')
         with patch.object(review_page, 'build_snapshot', wraps=build) as full:
             linked = cache.rebuild(before, path)
         full.assert_not_called()
-        self.assertIn(key, list_only(linked))
-        original = list_only(linked)[key].title
+        self.assertIn(key, linked.list_detail_records)
+        original = linked.list_detail_records[key].title
         self.assertIn(review_list, linked.source_stamps)
 
         replacement = 'Updated title for the completed change'
         _ = review_list.write_text(review_list.read_text().replace(original, replacement))
         changed = cache.rebuild(linked, review_list)
-        self.assertEqual(list_only(changed)[key].title, replacement)
+        self.assertEqual(changed.list_detail_records[key].title, replacement)
 
         _ = the_list.unlink(keeper, identity, (key,), source='test')
         with patch.object(review_page, 'build_snapshot', wraps=build) as full:
             unlinked = cache.rebuild(changed, path)
         full.assert_not_called()
-        self.assertNotIn(key, list_only(unlinked))
+        self.assertNotIn(key, unlinked.list_detail_records)
+
+    def completed_list_investigation(self) -> tuple[staff.StaffId, str, str, Path]:
+        owner = self.fixture.unit.id
+        report = investigation.file(owner, 'Original cause', 'Why did it stop?',
+                                    waiting_why='The owner must complete the investigation.')
+        _ = investigation.answer(owner, report.id, 'The cause is known.')
+        _ = investigation.mark_read(owner, report.id)
+        path = investigation.review_record_path(owner, report.id)
+        keeper = fixture_member('producer', name='morty').id
+        key = f'investigation/{owner}/{report.id}'
+        item = the_list.add(keeper, 'Follow up on the investigation', owner=owner, source='test', changes={})
+        _ = the_list.link(keeper, item.id, (key,), source='test')
+        return keeper, item.id, key, path
+
+    def test_worker_republishes_a_linked_investigation_and_list_link(self) -> None:
+        class FixtureCache(review_page.ReviewSnapshotCache):
+            def after_write(self, path: Path) -> review_page.ReviewSnapshot:
+                stamp = review_page.source_stamp(path)
+                with self._condition:
+                    if not self._condition.wait_for(
+                            lambda: self.get().source_stamps.get(path) == stamp, timeout=TEST_HANG_GUARD_SECS):
+                        raise AssertionError(f'The worker did not publish the change to {path}.')
+                    return self.get()
+
+        keeper, identity, key, path = self.completed_list_investigation()
+        row = the_list.folder(keeper) / f'{identity}.md'
+        cache = FixtureCache(self.root, start_worker=False, interval=0.02)
+        self.addCleanup(cache.close)
+        status = change_page.DeliveryStatus(self.root)
+
+        def detail(snapshot: review_page.ReviewSnapshot) -> bytes:
+            item = the_list.load(keeper, identity)
+            return list_page.render_item_detail(self.root, list_page.ListRecord(keeper, item), status=status,
+                                                review_records=snapshot.records)
+
+        original = path.read_bytes()
+        self.assertIn(b'Reviews done', detail(cache.get()))
+        _ = path.write_bytes(original.replace(b'Original cause', b'Updated cause'))
+        cache.start()
+        updated = cache.after_write(path)
+        self.assertEqual(updated.list_detail_records[key].title, 'Updated cause')
+        with patch.object(list_page, 'read_linked_reviews', wraps=list_page.read_linked_reviews) as read:
+            self.assertIn(b'Reviews done', detail(updated))
+        read.assert_not_called()
+        _ = the_list.unlink(keeper, identity, (key,), source='test')
+        unlinked = cache.after_write(row)
+        self.assertNotIn(b'Reviews done', detail(unlinked))
+        _ = the_list.link(keeper, identity, (key,), source='test')
+        relinked = cache.after_write(row)
+        self.assertEqual(relinked.list_detail_records[key].title, 'Updated cause')
+
+    def test_unreadable_list_only_investigation_has_the_disk_read_notice(self) -> None:
+        _, _, key, path = self.completed_list_investigation()
+        original = path.read_bytes()
+        invalid = re.sub(rb'(?m)^question_length: .*$', b'question_length: "invalid"', original)
+        self.assertNotEqual(invalid, original)
+        _ = path.write_bytes(invalid)
+        members = staff.snapshot()
+        sources = review_items.ReviewSourceStamps()
+        with patch.object(review_items, 'log_source_failure'):
+            disk = list_page.read_linked_reviews(self.root, members=members, sources=sources)
+            snapshot = review_page.build_snapshot(self.root)
+        self.assertNotIn(key, {item.key for item in disk})
+        notice = f'Could not load {path}.'
+        self.assertIn(notice, sources.notices.values())
+        self.assertIn(notice, snapshot.notices)
+
+    def test_malformed_linked_question_keeps_the_full_read_notice_and_other_records(self) -> None:
+        keeper, identity, report, _ = self.completed_list_investigation()
+        key = self.question()
+        path = self.question_path(key)
+        _ = the_list.link(keeper, identity, (key,), source='test')
+        text = path.read_text()
+        closed = text.replace('status: open\n', 'status: closed\n', 1)
+        self.assertNotEqual(text, closed)
+        invalid = re.sub(r'(?m)^registration: .*$', 'registration: {bad', closed)
+        self.assertNotEqual(invalid, closed)
+        _ = path.write_text(invalid)
+        sources = review_items.ReviewSourceStamps()
+        with patch.object(review_items, 'log_source_failure'):
+            disk = list_page.read_linked_reviews(self.root, members=staff.snapshot(), sources=sources)
+            snapshot = review_page.build_snapshot(self.root)
+        notice = f'Could not load {path}.'
+        self.assertIn(notice, sources.notices.values())
+        self.assertIn(notice, snapshot.notices)
+        self.assertNotIn(key, {item.key for item in disk})
+        self.assertNotIn(key, snapshot.list_detail_records)
+        self.assertIn(report, snapshot.list_detail_records)
+
+    def test_duplicate_linked_investigation_uses_the_full_read_order(self) -> None:
+        _, _, key, current = self.completed_list_investigation()
+        archived = current.parent / 'archive' / current.name
+        archived.parent.mkdir()
+        contents = current.read_text()
+        filed = investigation.read_review_record(current).filed
+        _ = archived.write_text(contents.replace(filed, '2025-01-01T12:00:00+00:00', 1)
+                               .replace('Original cause', 'Archived cause'))
+        sources = review_items.ReviewSourceStamps()
+        disk = list_page.read_linked_reviews(self.root, members=staff.snapshot(), sources=sources)
+        matches = [item for item in disk if item.key == key]
+        self.assertEqual([review_items.source_path(item) for item in matches], [archived, current])
+        snapshot = review_page.build_snapshot(self.root)
+        self.assertEqual(snapshot.list_detail_records[key], matches[-1])
+
+    def test_list_only_review_does_not_change_the_browser_version(self) -> None:
+        keeper, identity, key = self.done_change_and_list_item()
+        before = review_page.build_snapshot(self.root)
+        _ = the_list.link(keeper, identity, (key,), source='test')
+        after = review_page.build_snapshot(self.root)
+        path = the_list.folder(keeper) / f'{identity}.md'
+        refreshed = review_page.refresh_list_handoffs(
+            before, {path: review_page.source_stamp(path)}, review_root=self.root)
+        self.assertEqual(after.version, before.version)
+        self.assertEqual(refreshed.version, before.version)
+
+    def test_temporary_state_file_does_not_rebuild_the_snapshot(self) -> None:
+        class FixtureCache(review_page.ReviewSnapshotCache):
+            def saw_stamp(self, path: Path, stamp: record_store.FileStamp) -> bool:
+                with self._condition:
+                    return self._condition.wait_for(
+                        lambda: self.get().source_stamps[path] == stamp, timeout=TEST_HANG_GUARD_SECS)
+
+        keeper, identity, key = self.done_change_and_list_item()
+        _ = the_list.link(keeper, identity, (key,), source='test')
+        cache = FixtureCache(self.root, start_worker=False, interval=0.02)
+        self.addCleanup(cache.close)
+        root = record_store.state_root()
+        path = root / 'temporary-fixture-file'
+        previous = cache.get().source_stamps[root]
+        path.touch()
+        path.unlink()
+        stamp = review_page.source_stamp(root)
+        self.assertNotEqual(stamp, previous)
+        with patch.object(review_page, 'build_snapshot', wraps=review_page.build_snapshot) as build:
+            cache.start()
+            self.assertTrue(cache.saw_stamp(root, stamp))
+            cache.synchronize()
+            build.assert_not_called()
 
     def test_snapshot_worker_updates_review_for_new_changed_and_removed_list_handoffs(self) -> None:
         keeper = self.prepare_list_handoff('C1', 'C2')
