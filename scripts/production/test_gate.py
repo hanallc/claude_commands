@@ -277,8 +277,11 @@ class GateFolderGuardTests(unittest.TestCase):
         }
         # List 806: the test reads the shared memory files of test Chrome; it names no gate root.
         chrome_mentions = {("scripts/review_links/test_browser_test_support.py", 'DEV_SHM = "' + memory + '/"')}
+        # The List 527 migration reads the configured root to find retained gate fixtures.
+        word_migration = {("scripts/production/migrate_gate_words.py",
+                           f'temporary = {{build_folders.{root_reader}().resolve(), Path("/tmp").resolve()}}')}
         allowed = (move_worker | guest_parent | guest_isolation | removal_isolation | move_fixtures
-                   | main_fixtures | memory_mentions | aws_box | chrome_mentions)
+                   | main_fixtures | memory_mentions | aws_box | chrome_mentions | word_migration)
         checkout = Path(__file__).resolve().parents[2]
         excluded = {".git", "__pycache__", "docs", "node_modules", "target", "test-runs", "typecheck-venv"}
         # The /tune order record names each tuned key with its order number. It reads no root.
