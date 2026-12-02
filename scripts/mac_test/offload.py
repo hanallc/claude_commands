@@ -1933,7 +1933,7 @@ class ProcessController:
         return MissingMacStatus(f"runner exited with status {exit_status} without a final status")
 
     def keep_mirror_observation(self) -> None:
-        """Record the restriction before a mirror launch can refuse."""
+        """Record the restriction before a mirror copy or launch."""
         if isinstance(identity := self.claim_identity, claim_state.ClaimIdentity):
             path = pending_start_path(self.claim_target, identity, scope_key=self.claim_scope_key)
             write_text_atomic(path, MIRROR_OBSERVATION_ONLY)
@@ -4017,6 +4017,7 @@ def claimed_run(
             return DeclinedMacRun("disk", elapsed_seconds(started), disk.cause)
         if isinstance(disk, SweepShort):
             return declined("disk", started)
+        controller.keep_mirror_observation()
         copy_started = time.monotonic()
         copied = copy_tree_with_key(controller, config, request, repository)
         if isinstance(copied, TreeCopyFailed):
@@ -4106,7 +4107,6 @@ def claimed_run(
             command = fenced_start_command(identity, request.target, command, scope_key=controller.claim_scope_key,
                                            retain_fence=fixed_folder or post_fetch_cleanup)
         arguments = [*ssh_prefix(config), f"(\n{command}\n) 2>&1"]
-        controller.keep_mirror_observation()
         try:
             remote_status = (controller.stream_mac_run(arguments, CleanupAfterVerdict(after_verdict_seconds(config, request)))
                              if routed_mac_command else controller.stream_mac_run(arguments))

@@ -2876,6 +2876,42 @@ select.select([], [], [], 2)
         self.assertEqual(attempt["cleanup"], "unconfirmed")
         self.assertIsNone(attempt["unresolved_count"])
 
+    def test_copy_refusal_with_lost_clearance_keeps_takeover_read_only(self) -> None:
+        _, holder = self.install_fixed_folder_ssh(drop_clearance=True)
+        self.copy_refusal_stub(12, "copies: /mirror/hana: busy; held by a live claim", "rsync error: code 12")
+        self.fixture["cleanup_lines"] = ["leftovers=1", "rc=0"]
+        self.sync_fixture()
+        stub = self.bin_directory / "command-stub"
+        observed = self.stub_directory / "copy-observation"
+        pending_starts = shlex.quote(str(self.state_directory / "pending-starts"))
+        _ = stub.write_text(stub.read_text().replace('    exit "$rsync_status"',
+            f"    cat {pending_starts}/* > {shlex.quote(str(observed))}\n" + '    exit "$rsync_status"'))
+
+        result = self.process_command(runner_options=("--target", "mac"))
+
+        self.assertEqual(result.returncode, 75, result.stdout + result.stderr)
+        self.assert_wire("lost", "cleanup_unconfirmed")
+        self.assertEqual(holder.read_text(), "clearance lost")
+        self.assertEqual(len(self.events_for("rsync")), 1)
+        self.assertEqual(self.leftover_events(), [])
+        claim = claim_state.read_run(self.claim_file)
+        assert not isinstance(claim, claim_state.NoRun)
+        paths = claim_state.StatePaths(self.state_directory, "mac")
+        pending = claim_state.claim_pending_start(paths, self.claim_file, claim)
+        self.clear_events()
+
+        retry = self.command(runner_options=("--target", "mac"), subprocess_cli=True)
+
+        self.assertEqual(retry.returncode, 75, retry.stdout + retry.stderr)
+        self.assert_wire("declined", "busy")
+        self.assertTrue(self.claim_file.exists())
+        self.assertEqual(self.events_for("rsync"), [])
+        takeover, = self.leftover_events()
+        self.assertNotIn('kill "$leftover_pid"', takeover["args"][-1])
+        self.assertNotIn('kill -9 "$leftover_pid"', takeover["args"][-1])
+        self.assertEqual(observed.read_text(), offload.MIRROR_OBSERVATION_ONLY)
+        self.assertEqual(pending.read_text(), offload.MIRROR_OBSERVATION_ONLY)
+
     def copy_refusal_stub(self, status: int, first_line: str, second_line: str) -> None:
         """Make the fixture rsync print two stderr lines and exit with the status."""
         self.fixture["rsync_status"] = status
