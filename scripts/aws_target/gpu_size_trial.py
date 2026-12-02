@@ -26,6 +26,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import time
 import tomllib
 from typing import cast, final
 from uuid import uuid4
@@ -55,6 +56,9 @@ WRAPPER = Path(__file__).with_name('gpu_trial_wrapper.py')
 ARCHIVE_PROFILE = 'gpu-size-trial-archive'
 NEXTEST_INFRASTRUCTURE_EXIT = 125
 NEXTEST_LOG_TAIL_CHUNK_BYTES = 64 * 1024
+GPU_PROGRESS_UPLOAD_TIMEOUT_SECONDS = 20
+PENDING_END_NOTICE = 'end of the machine requested, not yet confirmed'
+EARLIER_GPU_BOOKING_OPEN = 'An earlier GPU trial booking remains open. Complete cleanup for that run, then retry.'
 # Use the upper limits for expiry_schedule_minutes and expiry_timeout_s in cloud_gate.conf.
 MAX_GATE_EXPIRY_INTERVAL_MINUTES = 60
 MAX_GATE_EXPIRY_FUNCTION_SECONDS = 60
@@ -322,6 +326,13 @@ def check_nextest_pass(stdout: str, stderr: str, arguments: Sequence[str]) -> No
     for name, exact in nextest_name_filters(arguments):
         if not any(name == test if exact else name in test for test in test_names):
             raise ValueError('The Hana GPU result has no passing test for the filter ' + name)
+
+
+def read_complete_result(path: Path) -> dict[str, object] | None:
+    if not path.is_file():
+        return None
+    result = read_json(path)
+    return result if result.get('status') == 'complete' else None
 
 
 def nextest_result(document: dict[str, object], attempt: str, manifest: Mapping[str, object]) -> HanaGpuNextestResult:
@@ -601,6 +612,16 @@ def require_cleanup_trial(folder: Path, trial_id: str) -> None:
         reason = 'The saved trial ID differs from the manifest'
     report_kept_run_inputs(folder, reason)
     raise ValueError(reason)
+
+
+def keep_comparison_inputs(folder: Path, mode: HanaGpuRequest | GpuSizeComparison) -> bool:
+    if not isinstance(mode, GpuSizeComparison):
+        return False
+    error = folder / 'run-error.json'
+    if not error.is_file() or read_json(error).get('reason') != EARLIER_GPU_BOOKING_OPEN:
+        return False
+    online = folder / 'online.json'
+    return not online.exists() or read_json(online).get('uploaded') is not True
 
 
 def manifest_file_version(status: os.stat_result) -> tuple[int, int, int, int, int]:
@@ -1306,19 +1327,28 @@ def assigned_gpu_cleanup_confirmed(trial: str) -> bool:
     directory = target_config.ssh_target_state_directory('aws')
     try:
         with (directory / 'gpu-size-trial/controller.lock').open('rb') as lock:
-            # The worker holds this lock across regional retries.
             fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
             rows = [row for row in ledger.CostLedger(directory).read_snapshot().gate_reservations
                     if isinstance(row.trial, ledger.GateTrialBudget) and row.trial.trial_id == trial]
             return bool(rows) and all(not ledger.gate_is_open(row) for row in rows)
-    except (OSError, ledger.LedgerUnavailable):
+    except (OSError, ValueError):
         return False
 
 
 def stop_assigned_gpu_service(trial: str) -> int:
-    if not assigned_gpu_cleanup_pending(trial) or assigned_gpu_cleanup_confirmed(trial):
+    command = ['systemctl', '--user']
+    if not assigned_gpu_cleanup_pending(trial):
+        command.append('--no-block')
+    elif assigned_gpu_cleanup_confirmed(trial):
         return 0
-    return cloud_gate.run_user_service(['systemctl', '--user', 'stop', gpu_service_name(trial)])
+    unit = gpu_service_name(trial) + '.service'
+    stopped = subprocess.run([*command, 'stop', unit], stderr=subprocess.PIPE, text=True, check=False,
+                             env=process_stop.user_systemd_environment())
+    if stopped.returncode == 5:
+        return 0
+    if stopped.stderr:
+        _ = sys.stderr.write(stopped.stderr)
+    return stopped.returncode
 
 
 def start_service(folder: Path, directory: Path, settings_path: Path,
@@ -1339,6 +1369,19 @@ def start_service(folder: Path, directory: Path, settings_path: Path,
             command = ['--working-directory=' + str(ROOT) if arg.startswith('--working-directory=') else arg
                        for arg in command]
         return execute(command)
+
+
+def upload_gpu_progress(root: Path, links: dict[str, object], step: str, line: str = '') -> None:
+    url = links.get('progress')
+    if not isinstance(url, str):
+        return
+    try:
+        path = root / 'progress.json'
+        write_json(path, {'step': step, 'at': int(time.time()), 'line': line})
+        _ = subprocess.run(['curl', '--fail', '--silent', '--max-time', str(GPU_PROGRESS_UPLOAD_TIMEOUT_SECONDS),
+                            '-T', str(path), url], check=True, stderr=subprocess.DEVNULL)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
 
 
 def run_hana_nextest(root: Path, source: Path, manifest: dict[str, object], links: dict[str, object],
@@ -1362,8 +1405,38 @@ def run_hana_nextest(root: Path, source: Path, manifest: dict[str, object], link
         command = [cargo, 'nextest', 'run', *locked, *offline,
                    '--target-dir', str(target), '--no-tests', 'fail', '--color', 'never',
                    '--message-format', 'libtest-json', '--message-format-version', '0.1', *arguments]
+    progress_seconds = int(str(links['progress_seconds']))
+    step = 'build start'
+    tail_bytes = 4096
+    nextest_start = re.compile(rb'^[ \t]*Starting \d+ tests? across', re.MULTILINE)
+    stderr_offset = 0
+    partial_line = b''
     with (root / 'stdout').open('w+b') as stdout, (root / 'stderr').open('w+b') as stderr:
-        status = subprocess.run(command, cwd=source, env=environment, stdout=stdout, stderr=stderr).returncode
+        upload_gpu_progress(root, links, step)
+        with subprocess.Popen(command, cwd=source, env=environment, stdout=stdout, stderr=stderr) as process:
+            while True:
+                try:
+                    status = process.wait(timeout=progress_seconds)
+                    break
+                except subprocess.TimeoutExpired:
+                    try:
+                        descriptor = stderr.fileno()
+                        end = os.fstat(descriptor).st_size
+                        # Read stderr without moving the cargo file position.
+                        if step == 'build start':
+                            new_stderr = os.pread(descriptor, end - stderr_offset, stderr_offset)
+                            stderr_offset += len(new_stderr)
+                            pending = partial_line + new_stderr
+                            if nextest_start.search(pending):
+                                step = 'test start'
+                            else:
+                                partial_line = pending[pending.rfind(b'\n') + 1:]
+                        tail = os.pread(descriptor, min(end, tail_bytes), max(0, end - tail_bytes))
+                    except OSError:
+                        tail = b''
+                    lines = tail.decode('utf-8', errors='replace').splitlines()
+                    line = next((line.strip()[:200] for line in reversed(lines) if line.strip()), '')
+                    upload_gpu_progress(root, links, step, line)
         if status < 0:
             raise ValueError(f'Cargo {verb or "nextest"} stopped on signal {-status}')
         if status == 4 and not verb:
@@ -1379,6 +1452,7 @@ GUEST = r'''
 root = Path('/var/lib/gpu-size-trial')
 os.chdir(root)
 links = read_json(root / 'links.json')
+upload_gpu_progress(root, links, 'runner start')
 manifest = read_json(root / 'manifest.json')
 
 
@@ -1447,11 +1521,12 @@ finally:
 def guest_program() -> str:
     definitions = (mapping, read_json, write_json, open_regular_input, digest, checked, hardware_vulkan, trial_environment,
                    _trial_entry, remove_trial_folder, archive_arguments, junit_config, no_publish, measure_machine, string_list,
-                   verify_hana_nextest, run_hana_nextest)
+                   verify_hana_nextest, upload_gpu_progress, run_hana_nextest)
     return ('from __future__ import annotations\n'
             + 'from pathlib import Path\nfrom collections.abc import Callable, Generator, Mapping, Sequence\n'
             + 'from contextlib import contextmanager\n'
             + 'from typing import cast\nimport hashlib, json, os, re, shlex, shutil, subprocess, sys, tarfile, time\n'
+            + f'GPU_PROGRESS_UPLOAD_TIMEOUT_SECONDS = {GPU_PROGRESS_UPLOAD_TIMEOUT_SECONDS}\n'
             + '\n'.join(inspect.getsource(definition) for definition in definitions) + GUEST)
 
 
@@ -1472,7 +1547,13 @@ root=/var/lib/gpu-size-trial
 [ ! -e "$root/imported" ] || exit 0
 mkdir -p "$root"
 exec >> "$root/boot.log" 2>&1
+progress_url={shlex.quote(links['progress'])}
+progress() {{
+    printf '{{"step":"%s","at":%s,"line":""}}\\n' "$1" "$(date +%s)" > "$root/progress.json" || return 0
+    curl --fail --silent --max-time {GPU_PROGRESS_UPLOAD_TIMEOUT_SECONDS} -T "$root/progress.json" "$progress_url" || true
+}}
 boot=$(date +%s)
+progress boot
 curl --fail --silent --max-time {max(1, stop_at - int(links['started']))} {shlex.quote(links['payload'])} -o "$root/payload.tar" 2>/dev/null ||
     {{ echo "Download GPU payload failed"; exit 1; }}
 echo {shlex.quote(links['payload_sha256'] + '  /var/lib/gpu-size-trial/payload.tar')} | sha256sum -c -
@@ -1480,9 +1561,11 @@ tar -xf "$root/payload.tar" -C "$root"
 curl --fail --silent --max-time {max(1, stop_at - int(links['started']))} {shlex.quote(links['closure'])} -o "$root/closure.export" 2>/dev/null ||
     {{ echo "Download GPU closure failed"; exit 1; }}
 echo {shlex.quote(links['closure_sha256'] + '  /var/lib/gpu-size-trial/closure.export')} | sha256sum -c -
+progress import
 import_start=$(date +%s)
 nix-store --import < "$root/closure.export"
 import_end=$(date +%s)
+progress reboot
 cat > "$root/links.json" <<'GPU_LINKS'
 {json.dumps(links)}
 GPU_LINKS
@@ -1698,8 +1781,9 @@ def save_online_trial(path: Path, online: dict[str, object]) -> None:
 @final
 class GpuTrialWorker:
     """Run sequential boxes with durable bookings and shared gate cleanup."""
-    def __init__(self, gates: cloud_gate.GateWorker) -> None:
+    def __init__(self, gates: cloud_gate.GateWorker, *, report_pending_end: bool = True) -> None:
         self.gates = gates
+        self.report_pending_end = report_pending_end
 
     def select_region(self, deployment: dict[str, object], limits: TrialLimits) -> dict[str, object]:
         values = conf.read_or_repository('cloud_gate')
@@ -1740,12 +1824,21 @@ class GpuTrialWorker:
             used += vcpus
         return max(Decimal(0), quota - used)
 
-    def require_no_open_gpu_trial(self, *, current_attempt: str = '') -> None:
-        # The Hana GPU queue slot limits concurrent runs. available_gpu_vcpus reads the GPU Spot quota.
-        if any(isinstance(row.trial, ledger.GateTrialBudget)
-               and row.attempt != current_attempt and ledger.gate_is_open(row)
-               for row in self.gates.book.read_snapshot().gate_reservations):
-            raise ValueError('An earlier GPU trial booking remains open. Complete cleanup for that run, then retry.')
+    def earlier_gpu_trial_open(self, trial_id: str) -> bool:
+        return any(isinstance(row.trial, ledger.GateTrialBudget) and row.trial.trial_id != trial_id
+                   and ledger.gate_is_open(row) for row in self.gates.book.read_snapshot().gate_reservations)
+
+    def wait_for_earlier_gpu_trials(self, trial_id: str, deadline: float) -> None:
+        poll_seconds = cloud_gate.settings().whole('gpu_size_trial_result_poll_s')
+        announced = False
+        while self.earlier_gpu_trial_open(trial_id):
+            remaining = deadline - self.gates.clock()
+            if remaining <= 0:
+                raise ValueError(EARLIER_GPU_BOOKING_OPEN)
+            if not announced:
+                print('waits for the confirmed end of the last GPU machine', flush=True)
+                announced = True
+            self.gates.pause(min(poll_seconds, remaining))
 
     def select_nextest_offer(self, deployment: dict[str, object], prices: dict[str, Decimal], *,
                              lifetime_minutes: int, root_gib: int, extra_allowance: Decimal, request: HanaGpuRequest,
@@ -1922,6 +2015,8 @@ class GpuTrialWorker:
         closure_key = gpu_closure_key(closure_hash) if online.get('closure_by_sha256') else prefix + '/closure.export'
         links = {'payload': url('GET', prefix + '/payload.tar'), 'closure': url('GET', closure_key),
                  'finished': url('PUT', result_prefix + '/finished.json'),
+                 'progress': url('PUT', result_prefix + '/progress.json'),
+                 'progress_seconds': str(cloud_gate.settings().whole('gpu_size_trial.progress_seconds')),
                  'payload_sha256': str(online['payload_sha256']), 'closure_sha256': closure_hash,
                  'instance_type': str(request['instance_type']), 'started': str(request['started'])}
         if isinstance(nextest_request(manifest), HanaGpuRequest):
@@ -1948,6 +2043,38 @@ class GpuTrialWorker:
             attempts.append(cloud_gate.GateCleanupAttempt(reservation, read_json(path) if recorded else {},
                                                           not recorded and (box / 'request.json').is_file()))
         return cloud_gate.cleanup_attempts(attempts, self.gates)
+
+    def recover_comparison_box(self, folder: Path, box: Path, trial_id: str, booking: ledger.GateReservation) -> bool:
+        outcome_path = box / 'outcome.json'
+        if outcome_path.exists():
+            if ledger.gate_is_open(booking) and not self.cleanup(folder):
+                cloud_gate.save(folder / 'online-result.json', {'trial': trial_id, 'status': 'cleanup pending'})
+                return False
+            return True
+        result_path = box / 'result.json'
+        if isinstance(booking.state, (ledger.GateLaunchPending, ledger.GateAbsent)) and result_path.is_file():
+            result = read_json(result_path)
+            if result.get('status') == 'refused':
+                if isinstance(booking.state, ledger.GateLaunchPending):
+                    self.gates.book.resolve_gate(booking.attempt, ledger.GateAbsent(int(self.gates.clock())))
+                cloud_gate.save(outcome_path, result)
+                return True
+        if not self.cleanup(folder):
+            raise ValueError('The previous GPU box termination remains unconfirmed')
+        cloud_gate.save(outcome_path, {'status': 'incomplete', 'reason': 'The service restarted'})
+        return True
+
+    def recover_open_comparison_boxes(self, folder: Path, trial_id: str) -> bool:
+        online = read_json(folder / 'online.json')
+        if online.get('trial') != trial_id:
+            raise ValueError('The saved trial ID differs from the manifest')
+        sizes = {online_gpu_attempt_id(online, size): size for size in string_list(online['types'])}
+        for booking in self.open_trial_bookings(trial_id):
+            if booking.attempt in sizes:
+                box = gpu_box(folder, trial_id, sizes[booking.attempt], booking.attempt)
+                if not self.recover_comparison_box(folder, box, trial_id, booking):
+                    return False
+        return True
 
     def download_result(self, bucket: str, key: str, path: Path) -> bool:
         return gpu_object_exists(self.gates.api, bucket, key) and self.gates.download(bucket, key, path)
@@ -1986,7 +2113,8 @@ class GpuTrialWorker:
     def collect_nextest(self, box: Path, request: dict[str, object], online: dict[str, object],
                         poll_seconds: int) -> None:
         attempt = ledger.text(request, 'attempt')
-        key = f'artifacts/gpu-size-trial/{attempt}/finished.json'
+        prefix = GPU_TRIAL_ARTIFACT_PREFIX + attempt
+        key = prefix + '/finished.json'
         path = box / 'finished.json'
         bucket = ledger.text(online, 'bucket')
         stop_at = ledger.instant(request, 'stop_at')
@@ -1996,23 +2124,55 @@ class GpuTrialWorker:
             remaining = stop_at - self.gates.clock()
             if remaining > 0:
                 self.gates.pause(min(poll_seconds, remaining))
-        if not self.download_result(bucket, key, path):
-            raise ValueError('The Hana GPU box reached its stop time without a result')
+        if self.download_result(bucket, key, path):
+            return
+        progress = box / 'progress.json'
+        try:
+            if self.download_result(bucket, prefix + '/progress.json', progress):
+                record = read_json(progress)
+                step = ledger.text(record, 'step')
+                minutes = (ledger.instant(record, 'at') - ledger.instant(request, 'started')) // 60
+                line = record.get('line')
+                if not isinstance(line, str):
+                    raise ValueError('The GPU progress record has an invalid line')
+                detail = f'last step: {step} at {minutes} min after launch'
+                if line:
+                    detail += f' ({line})'
+            else:
+                detail = 'the box sent no progress'
+        except (AwsUnavailable, OSError, ValueError) as error:
+            detail = f'the progress record could not be read ({error})'
+        raise ValueError(f'The Hana GPU box reached its stop time without a result; {detail}')
 
-    def execute(self, folder: Path, deployment: dict[str, object]) -> None:
+    def execute(self, folder: Path, deployment: dict[str, object], *, assigned: bool = False) -> None:
         folder = host_trial_folder(folder)
-        with held_trial(folder):
+        with held_trial(folder), ExitStack() as controller:
             prepared = validate_prepared(folder)
             trial_id = prepared.identity.trial_id
+            mode = nextest_request(prepared.fields)
+            lock_directory = self.gates.book.directory / 'gpu-size-trial'
             require_cleanup_trial(folder, trial_id)
             try:
+                receipt = folder / 'online-result.json'
+                if not receipt.exists() or read_json(receipt).get('status') == 'cleanup pending':
+                    if (isinstance(mode, GpuSizeComparison) and (folder / 'online.json').is_file()
+                            and self.open_trial_bookings(trial_id)):
+                        with control_lock(lock_directory):
+                            if not self.recover_open_comparison_boxes(folder, trial_id):
+                                return
+                    limits = hana_nextest_limits(mode) if isinstance(mode, HanaGpuRequest) else settings()
+                    wait_deadline = self.gates.clock() + limits.lifetime_minutes * 60
+                    self.wait_for_earlier_gpu_trials(trial_id, wait_deadline)
+                _ = controller.enter_context(control_lock(lock_directory))
+                if assigned:
+                    confirm_assigned_gpu_service(folder.name)
                 self.run_trial(folder, deployment, prepared.fields)
             except Exception as error:
                 cloud_gate.save(folder / 'run-error.json', {'status': 'failed', 'reason': str(error)})
                 raise
             finally:
                 require_cleanup_trial(folder, trial_id)
-                if not self.open_trial_bookings(trial_id):
+                if not self.open_trial_bookings(trial_id) and not keep_comparison_inputs(folder, mode):
                     remove_run_inputs(folder, self.gates.clock(), prepared.identity)
 
     def run_trial(self, folder: Path, deployment: dict[str, object], manifest: dict[str, object]) -> None:
@@ -2043,7 +2203,6 @@ class GpuTrialWorker:
             root_gib = cloud_gate.settings().whole('gpu_size_trial_root_gib')
             selection: dict[str, object] = {}
             if isinstance(mode, HanaGpuRequest):
-                self.require_no_open_gpu_trial()
                 limits = hana_nextest_limits(mode)
             else:
                 limits = settings()
@@ -2058,7 +2217,8 @@ class GpuTrialWorker:
                       'prices': {key: str(value) for key, value in limits.spot_max_usd_per_hour.items()}}
             if isinstance(mode, GpuSizeComparison):
                 cloud_gate.save(path, online)
-        if (folder / 'online-result.json').exists():
+        receipt = folder / 'online-result.json'
+        if receipt.exists() and read_json(receipt).get('status') != 'cleanup pending':
             return
 
         def rank_trial_offers(request: HanaGpuRequest, excluded_regions: Sequence[str] = ()
@@ -2074,6 +2234,16 @@ class GpuTrialWorker:
 
         ranked_offers: tuple[EligibleHanaGpuOffer, ...] = ()
         if isinstance(mode, HanaGpuRequest):
+            if not starting_trial:
+                trial_id = ledger.text(online, 'trial')
+                first_booking = next((
+                    row for row in self.gates.book.read_snapshot().gate_reservations
+                    if isinstance(row.trial, ledger.GateTrialBudget) and row.trial.trial_id == trial_id
+                ), None)
+                if first_booking is None:
+                    _ = online.pop('stop_at', None)
+                else:
+                    online['stop_at'] = first_booking.expires - HANA_EXPIRY_MARGIN_SECONDS
             if starting_trial:
                 ranked = rank_trial_offers(mode)
                 if isinstance(ranked, NoEligibleHanaGpuOffer):
@@ -2145,15 +2315,20 @@ class GpuTrialWorker:
         self.artifacts(folder, online)
         trial_id = ledger.text(online, 'trial')
         region = ledger.text(regional, 'region')
-        for size in cast(list[str], online['types']):
+        sizes = string_list(online['types'])
+        for index, size in enumerate(sizes):
             price = mapping(online['prices'])[size]
             attempt = online_gpu_attempt_id(online, size)
             box = gpu_box(folder, trial_id, size, attempt)
             box.mkdir(parents=True, exist_ok=True)
-            if (box / 'outcome.json').exists():
-                continue
             result_path = box / 'result.json'
             previous = next((row for row in self.gates.book.read_snapshot().gate_reservations if row.attempt == attempt), None)
+            if isinstance(mode, GpuSizeComparison) and previous is not None:
+                if not self.recover_comparison_box(folder, box, trial_id, previous):
+                    return
+                continue
+            if (box / 'outcome.json').exists():
+                continue
             if previous is not None:
                 if isinstance(previous.state, (ledger.GateLaunchPending, ledger.GateAbsent)) and result_path.is_file():
                     result = read_json(result_path)
@@ -2161,22 +2336,11 @@ class GpuTrialWorker:
                     if isinstance(mode, HanaGpuRequest) and isinstance(code, str) and code in HANA_GPU_OFFER_REFUSALS:
                         if isinstance(previous.state, ledger.GateLaunchPending):
                             self.gates.book.resolve_gate(attempt, ledger.GateAbsent(int(self.gates.clock())))
-                        request_path = box / 'request.json'
-                        if 'stop_at' not in online and request_path.is_file():
-                            online['stop_at'] = ledger.instant(read_json(request_path), 'stop_at')
                         raise cloud_gate.AwsServiceFailure('run-instances', code, first_attempt=True)
-                    if isinstance(mode, GpuSizeComparison) and result.get('status') == 'refused':
-                        if isinstance(previous.state, ledger.GateLaunchPending):
-                            self.gates.book.resolve_gate(attempt, ledger.GateAbsent(int(self.gates.clock())))
-                        cloud_gate.save(box / 'outcome.json', result)
-                        continue
                 if not self.cleanup(folder):
                     raise ValueError('The previous GPU box termination remains unconfirmed')
-                if isinstance(mode, HanaGpuRequest):
-                    self.finish_nextest(folder, box, size, attempt, manifest)
-                    return
-                cloud_gate.save(box / 'outcome.json', {'status': 'incomplete', 'reason': 'The service restarted'})
-                continue
+                self.finish_nextest(folder, box, size, attempt, manifest)
+                return
             maximum = conf.decimal(str(price))
             if isinstance(mode, HanaGpuRequest):
                 if size not in allowed_types:
@@ -2193,6 +2357,7 @@ class GpuTrialWorker:
                     cloud_gate.save(box / 'outcome.json', {'status': offer})
                     continue
                 subnet = offer.subnet
+            self.gates.charges()
             now = int(self.gates.clock())
             lifetime = int(str(online['lifetime_minutes'])) * 60
             expires = now + lifetime
@@ -2211,9 +2376,6 @@ class GpuTrialWorker:
                 stop_at = min(expires - 300, tag_expires - 1)
             if stop_at <= now:
                 raise ValueError('The GPU trial lifetime is too short for the expiry schedule')
-            if isinstance(mode, HanaGpuRequest) and 'stop_at' not in online:
-                online['stop_at'] = stop_at
-                save_online_trial(path, online)
             account = conf.read(self.gates.settings_path)
             root_gib = int(str(online['root_gib']))
             poll_seconds = gate_settings.whole('gpu_size_trial_result_poll_s')
@@ -2226,13 +2388,14 @@ class GpuTrialWorker:
                     raise ValueError(gpu_box_extra_refusal(extra_cost, extra_allowance))
             request: dict[str, object] = {'attempt': attempt, 'trial': online['trial'], 'mode': 'gpu-size-trial',
                 'commit': manifest['commit'], 'instance_type': size, 'started': now, 'expires': expires, 'stop_at': stop_at}
-            cloud_gate.save(box / 'request.json', request)
             reservation = ledger.GateReservation(attempt, now, reservation_expires, maximum,
                 extra_allowance,
                 instance_type=size, region=region, mode='gpu-size-trial', root_gib=root_gib,
                 trial=ledger.GateTrialBudget(str(online['trial']), conf.decimal(str(online['limit_usd']))),
                 daily_limit=mode.daily_limit if isinstance(mode, HanaGpuRequest) else COUNTED_IN_DAILY_LIMIT)
-            self.gates.charges()
+            if self.earlier_gpu_trial_open(trial_id):
+                raise ValueError(EARLIER_GPU_BOOKING_OPEN)
+            cloud_gate.save(box / 'request.json', request)
             decision = self.gates.book.reserve_gate(self.gates.settings_path, reservation)
             if not isinstance(decision, ledger.GateReserved):
                 reason = decision.reason
@@ -2240,6 +2403,8 @@ class GpuTrialWorker:
                 print('GPU size trial stopped: ' + reason, flush=True)
                 cloud_gate.save(folder / 'online-result.json', {'trial': online['trial'], 'status': 'budget stop', 'reason': reason})
                 return
+            if isinstance(mode, HanaGpuRequest) and 'stop_at' not in online:
+                online['stop_at'] = decision.reservation.expires - HANA_EXPIRY_MARGIN_SECONDS
             launch_failed = False
             first_error: BaseException | None = None
             try:
@@ -2249,12 +2414,17 @@ class GpuTrialWorker:
                     root_gib, gpu_user_data(links, str(manifest['system']), str(manifest['toolchain']), tag_expires, stop_at))
                 arguments = launch.arguments(regional, subnet, account.text('root_device_name'), policy)
                 vcpus = largest_gate_vcpus((size,))
+                bookings = self.open_trial_bookings(trial_id)
+                if any(row.attempt != attempt for row in bookings):
+                    raise ValueError(EARLIER_GPU_BOOKING_OPEN)
+                if not any(isinstance(row.state, ledger.GateLaunchPending)
+                           and isinstance(row.cleanup, ledger.GateCleanupNotStarted) for row in bookings):
+                    raise ledger.LedgerUnavailable('The gate booking cannot launch a box')
                 if isinstance(mode, HanaGpuRequest):
                     if self.available_gpu_vcpus(region, vcpus) < vcpus:
                         raise ValueError('The selected Hana GPU offer no longer fits the available Spot quota')
                     if isinstance(self.price_zone(regional, size, maximum, (subnet,)), str):
                         raise ValueError('The selected Hana GPU Spot price is unavailable or above the cap')
-                    self.require_no_open_gpu_trial(current_attempt=attempt)
                     gate_settings = cloud_gate.settings()
                     poll_seconds = gate_settings.whole('gpu_size_trial_result_poll_s')
                     extra_cost = gpu_box_extra_cost(gate_settings, conf.read(self.gates.settings_path), region,
@@ -2295,19 +2465,26 @@ class GpuTrialWorker:
             finally:
                 cleanup_error = 'GPU box termination remains unconfirmed; the next box cannot launch'
                 try:
-                    terminated = self.cleanup(folder)
+                    cleanup_confirmed = self.cleanup(folder)
                 except Exception as cleanup_failure:
                     if first_error is not None:
                         raise ValueError(f'{first_error}. {cleanup_failure}. {cleanup_error}') from first_error
                     raise
-                if not terminated and not launch_failed:
+                if not cleanup_confirmed and not launch_failed:
                     if first_error is not None:
                         raise ValueError(f'{first_error}. {cleanup_error}') from first_error
-                    raise ValueError(cleanup_error)
+                    saved_result = box / 'finished.json' if isinstance(mode, HanaGpuRequest) else result_path
+                    if read_complete_result(saved_result) is None:
+                        raise ValueError(cleanup_error)
+                    if self.report_pending_end:
+                        print(PENDING_END_NOTICE, flush=True)
             if isinstance(mode, HanaGpuRequest):
                 self.finish_nextest(folder, box, size, attempt, manifest)
                 return
             cloud_gate.save(box / 'outcome.json', read_json(result_path))
+            if not cleanup_confirmed and index + 1 < len(sizes):
+                cloud_gate.save(folder / 'online-result.json', {'trial': trial_id, 'status': 'cleanup pending'})
+                return
         cloud_gate.save(folder / 'online-result.json', {'trial': online['trial'], 'status': 'complete'})
 
 
@@ -2340,39 +2517,40 @@ def online_main(arguments: Sequence[str]) -> int:
     configuration = conf.read(settings_path)
     api = AwsCli(configuration.text('credentials_profile'), configuration.text('region'),
                  cloud_gate.settings().number('api_timeout_s'), gpu_aws_executor(execute_command))
+    assigned = cast(bool, args.assigned)
+    # The assigned caller reports the pending end with the result.
     worker = GpuTrialWorker(cloud_gate.GateWorker(api, ledger.CostLedger(directory), settings_path,
-                                                folder / 'reservation.cgroup'))
-    with control_lock(directory / 'gpu-size-trial'):
-        try:
-            if cleanup is not None:
-                with held_trial(folder):
-                    trial_id = ledger.text(read_json(folder / 'manifest.json'), 'trial')
-                    try:
-                        confirmed = worker.cleanup(folder)
-                    finally:
-                        if not (folder / 'online-result.json').exists() and not (folder / 'run-error.json').exists():
-                            cloud_gate.save(folder / 'run-error.json', {'status': 'failed',
-                                'reason': 'The online worker ended before it saved a final result'})
-                    if not confirmed:
-                        return 1
-                    require_cleanup_trial(folder, trial_id)
-                    prepared = validate_prepared(folder, allow_removed_before_upload=True)
-                    if prepared.identity.trial_id != trial_id:
-                        reason = 'The manifest trial ID changed during cloud cleanup'
-                        report_kept_run_inputs(folder, reason)
-                        raise ValueError(reason)
+        folder / 'reservation.cgroup'), report_pending_end=not assigned)
+    try:
+        if cleanup is not None:
+            with control_lock(directory / 'gpu-size-trial'), held_trial(folder):
+                trial_id = ledger.text(read_json(folder / 'manifest.json'), 'trial')
+                try:
+                    confirmed = worker.cleanup(folder)
+                finally:
+                    if not (folder / 'online-result.json').exists() and not (folder / 'run-error.json').exists():
+                        cloud_gate.save(folder / 'run-error.json', {'status': 'failed',
+                            'reason': 'The online worker ended before it saved a final result'})
+                if not confirmed:
+                    return 1
+                require_cleanup_trial(folder, trial_id)
+                prepared = validate_prepared(folder, allow_removed_before_upload=True)
+                if prepared.identity.trial_id != trial_id:
+                    reason = 'The manifest trial ID changed during cloud cleanup'
+                    report_kept_run_inputs(folder, reason)
+                    raise ValueError(reason)
+                mode = nextest_request(prepared.fields)
+                if not keep_comparison_inputs(folder, mode):
                     remove_run_inputs(folder, worker.gates.clock(), prepared.identity)
-                    if isinstance(nextest_request(prepared.fields), HanaGpuRequest):
-                        cloud_gate.save(cleanup_receipt(folder), {'trial': folder.name})
-                    return 0
-            deployment = gate_deployment(directory / 'gate-deployment.json', api.region)
-            if cast(bool, args.assigned):
-                confirm_assigned_gpu_service(folder.name)
-            worker.execute(folder, deployment)
-            return 0
-        except (OSError, ValueError, KeyError, AwsUnavailable, subprocess.SubprocessError) as error:
-            print('GPU size trial refused: ' + str(error), file=sys.stderr)
-            return 1
+                if isinstance(mode, HanaGpuRequest):
+                    cloud_gate.save(cleanup_receipt(folder), {'trial': folder.name})
+                return 0
+        deployment = gate_deployment(directory / 'gate-deployment.json', api.region)
+        worker.execute(folder, deployment, assigned=assigned)
+        return 0
+    except (OSError, ValueError, KeyError, AwsUnavailable, subprocess.SubprocessError) as error:
+        print('GPU size trial refused: ' + str(error), file=sys.stderr)
+        return 1
 
 
 @dataclass(frozen=True)
@@ -2427,28 +2605,39 @@ def run_nextest(repo: Path, commit: str, request: HanaGpuRequest, *,
 
         directory = target_config.ssh_target_state_directory('aws')
         settings = conf.path('aws_target')
+        error = folder / 'run-error.json'
+        cleanup_pending = False
         if isinstance(launch, AssignedHanaGpuLaunch):
             status = start_service(folder, directory, settings, service, assigned=True)
             if not assigned_gpu_cleanup_confirmed(launch.trial):
-                if assigned_gpu_cleanup_pending(launch.trial):
-                    raise ValueError('The Hana GPU service has no cleanup confirmation')
-                remove_unstarted_inputs()
-                raise ValueError(f'The Hana GPU service did not start (status {status})')
+                cleanup_pending = assigned_gpu_cleanup_pending(launch.trial)
+                if not cleanup_pending:
+                    remove_unstarted_inputs()
+                    if error.is_file():
+                        raise ValueError(ledger.text(read_json(error), 'reason'))
+                    raise ValueError(f'The Hana GPU service did not start (status {status})')
         else:
             status = start_service(folder, directory, settings, service)
         receipt = folder / 'online-result.json'
-        if receipt.is_file():
-            outcome = read_json(receipt)
-            if outcome.get('status') != 'complete':
-                raise ValueError(str(outcome.get('reason', 'The Hana GPU worker did not complete')))
+        outcome = read_json(receipt) if receipt.is_file() else None
+        if outcome is not None and outcome.get('status') == 'complete':
             size = ledger.text(outcome, 'instance_type')
             if size not in request.instance_types:
                 raise ValueError('The Hana GPU result has the wrong instance type')
             attempt = ledger.text(outcome, 'attempt')
             manifest = read_json(folder / 'manifest.json')
             box = gpu_box(folder, ledger.text(manifest, 'trial'), size, attempt)
-            return nextest_result(read_json(box / 'finished.json'), attempt, manifest)
-        error = folder / 'run-error.json'
+            finished = box / 'finished.json'
+            document = read_complete_result(finished) if cleanup_pending else read_json(finished)
+            if document is not None:
+                result = nextest_result(document, attempt, manifest)
+                if cleanup_pending:
+                    print(PENDING_END_NOTICE, file=sys.stderr, flush=True)
+                return result
+        if cleanup_pending:
+            raise ValueError('The Hana GPU service has no cleanup confirmation')
+        if outcome is not None:
+            raise ValueError(str(outcome.get('reason', 'The Hana GPU worker did not complete')))
         if error.is_file():
             raise ValueError(ledger.text(read_json(error), 'reason'))
         remove_unstarted_inputs()

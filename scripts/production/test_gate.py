@@ -305,11 +305,6 @@ class GateFolderGuardTests(unittest.TestCase):
             ("scripts/mac_test/test_offload.py",
              '+ f"' + gate_key + '={home / \'gate.fixture\'}\\n")'),
             ("scripts/build_targets/test_mac_linux.py",
-             "+ f'" + gate_key + ".mac-linux={self.gate_root}\\n')"),
-            ("scripts/build_targets/test_mac_linux.py",
-             "_ = write_config_fixture(config, f'roots.build=~/{name}\\n" + gate_key
-             + '.mac-linux={self.root / "guest-gate-root"}\\n\')'),
-            ("scripts/build_targets/test_mac_linux.py",
              "hidden = Path(self.enterContext(tempfile.TemporaryDirectory(dir='" + memory + "')))"),
             ("scripts/build_targets/test_mac_linux.py",
              "shared = Path(self.enterContext(tempfile.TemporaryDirectory(dir='" + memory + "')))"),

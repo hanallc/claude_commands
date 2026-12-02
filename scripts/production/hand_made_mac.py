@@ -1,25 +1,24 @@
-"""The Mac route of hand made: copy the checkout to its Mac mirror, check the files there, and run the argv.
+"""Copy, check, and run a hand-made command in the fixed Mac checkout.
 
-The copy is the offload mirror sync: copies.remote_rsync into the Mac mirror of the repository, under the
-mirror lease, with the offload SSH options and with the git-ignored files left out as offload does. In the
-same SSH command, before the start, the Mac applies the parity rule to each word (start_script). The program
-gets a clean environment: the Mac values of PROGRAM_VARIABLES, with PATH set to MAC_PROGRAM_FOLDERS.
-The run obeys the Mac block like every other Mac kind. It sets no signal handler.
+The offload holder protects the checkout through the copy and execution.
+The Mac checks each word before it runs the command in a clean environment.
 """
 from __future__ import annotations
 
 from collections.abc import Callable, Generator
 from contextlib import AbstractContextManager, ExitStack, contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import os
 from pathlib import Path
 import re
 import shlex
+import signal
 import subprocess
 import time
 
 from scripts.build_hold.owning_session import owning_session
 from scripts.build_queue import admission_protocol as wire
+from scripts.build_queue.placement import PlacementAssignment
 from scripts.mac_test import claim_state, eligibility, floor_claims, mac_test, mac_transport
 from scripts.mac_test.mac_transport import MacPlacement, RemoteRun, RemoteState
 from scripts.production.hand_made_route import (PROGRAM_VARIABLES, Line, MachineFailed, MachineRun, Output, Placed,
@@ -53,12 +52,11 @@ def ssh_stream(command: list[str], remote: RemoteRun, ssh: ExitStack, write: Cal
 
 
 @dataclass(frozen=True)
-class MirrorUse:
-    """The Mac mirror of the checkout, under its lease."""
-    # The mirror folder, relative to the Mac home folder.
+class MacCheckoutUse:
+    """The Mac checkout and the functions that protect its use."""
     path: str
-    # The shell text that runs a command on the Mac under the mirror lease.
     use: Callable[[str], str]
+    confirm_stop: Callable[[], None] = lambda: None
 
 
 def ignored_paths(repo: Path) -> tuple[str, ...]:
@@ -87,37 +85,66 @@ def left_out(name: str, ignored: tuple[str, ...]) -> bool:
 
 
 @contextmanager
-def copied_checkout(repo: Path, host: str) -> Generator[MirrorUse]:
-    """Copy the checkout into its Mac mirror, as offload does, and hold the mirror lease until the end."""
+def copied_checkout(repo: Path, assignment: PlacementAssignment) -> Generator[MacCheckoutUse]:
+    """Copy source under the fixed Mac checkout holder."""
     from scripts.copies import copies
     from scripts.mac_test import offload
 
-    repository = eligibility.repository_identity(repo)
-    if not isinstance(repository, eligibility.KnownRepository):
-        raise MachineFailed("the checkout has no repository name for a Mac mirror")
-    # Offload leaves the git-ignored files out of the mirror, so its --delete keeps them; a copy of them stays.
-    ignored = ignored_paths(repo)
+    resolved = claim_state.mac_repository_identity(str(repo))
+    saved = resolved.claim_repository() if isinstance(resolved, claim_state.ResolvedMacMirror) else resolved
+    if not isinstance(saved, claim_state.MacRepositoryIdentity):
+        raise MachineFailed("the checkout has no Mac claim identity")
+    repository = eligibility.KnownRepository(saved.mirror_name, saved.key)
+    target = assignment.destination.target
+    controller = offload.ProcessController(rsync_stall_limit=offload.RsyncStallLimit.UNLIMITED)
     with ExitStack() as lease:
         try:
-            options = offload.ssh_options(eligibility.read_connection_settings())
-            mirror = copies.RemoteMirror(copies.source_owner(repo), copies.SelectedRepository(repository.name), host,
-                                         offload.remote_mirror(repository), offload.holder_session())
-            copies.precheck_copy_owner(mirror.owner)
-            _ = lease.enter_context(copies.remote_lease(mirror))
-            with offload.mirror_exclude_file(ignored) as excludes:
-                arguments = offload.mac_floor_rsync(mirror.path, copies.remote_rsync(repo, mirror, excludes, options))
-                copy = subprocess.run(arguments,
-                                      stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False)
-            if copy.returncode != 0:
-                detail = copy.stderr.strip().splitlines()
-                raise MachineFailed(f"the copy to the Mac mirror failed: {detail[-1] if detail else copy.returncode}")
-            copies.register_remote(mirror)
-        except (copies.CopyError, OSError, ValueError) as error:
-            raise MachineFailed(f"the copy to the Mac mirror failed: {error}") from error
-        def use(command: str) -> str:
-            return offload.after_mac_floor_group(mirror.path, copies.remote_use_command(mirror, command))
+            config = eligibility.read_config(eligibility.configured_ssh_target(target).settings)
+            if config.host != assignment.destination.host:
+                raise MachineFailed("the Mac assignment host changed")
+            request = offload.OffloadRequest(repo, "", assignment.episode, offload.NoResultFile(), (),
+                copies.source_owner(repo), claim_state.session_id(assignment.session), target=target,
+                kind="run", placement=offload.AssignedOffloadRequest(assignment))
+            copies.precheck_copy_owner(request.owner)
+            root_token = offload.offload_mirror_root.set(offload.mac_mirror_root())
+            _ = lease.callback(offload.offload_mirror_root.reset, root_token)
+            _ = lease.enter_context(copies.remote_lease(offload.request_mirror(config, request, repository)))
+            claim = offload.claim_for_run(controller, config, request, repository, mac_repository=saved)
+            if isinstance(claim, (offload.TakenOverMacClaim, offload.TakeoverHostUnreadable)):
+                offload.give_back_claim(controller, target)
+            if not isinstance(claim, offload.FreshMacClaim):
+                raise MachineFailed("the Mac checkout claim is unavailable")
+            _ = lease.callback(offload.finish_offload_claim, controller, target,
+                               deadline=offload.CommandTimeLimit(config.leftover_timeout_s))
+            request = replace(request, slot=claim.slot)
+            folder = lease.enter_context(offload.remote_fixed_folder(controller, config, request, repository))
 
-        yield MirrorUse(mirror.path, use)
+            def confirm_stop() -> None:
+                controller.fixed_clearance = offload.FixedOffloadClearance.PERMITTED
+
+            confirm_stop()
+            if not isinstance(offload.probe_mac(controller, config, repository, target, claim.slot), offload.ProbeSnapshot):
+                raise MachineFailed("the Mac checkout probe failed")
+            with offload.interrupt_handlers(controller), controller.own_captures():
+                if not offload.copy_tree(controller, config, request, repository):
+                    raise MachineFailed(controller.copy_failure_detail or "the Mac source copy failed")
+            copies.precheck_copy_owner(request.owner)
+            identity = controller.claim_identity
+            assert isinstance(identity, claim_state.ClaimIdentity)
+            fence = offload.dispatch_fence_setup(identity, target, controller.claim_scope_key)
+        except offload.OffloadInterrupted as interrupted:
+            if interrupted.signal_number == signal.SIGINT:
+                raise KeyboardInterrupt from None
+            raise SystemExit(128 + interrupted.signal_number) from None
+        except (copies.CopyError, OSError, ValueError, subprocess.SubprocessError) as error:
+            raise MachineFailed(f"the Mac checkout is unavailable: {error}") from error
+
+        def use(command: str) -> str:
+            return (fence + offload.INHERIT_DISPATCH_FENCE + "exec "
+                    + offload.after_mac_floor_group(folder.path, copies.remote_use_command(folder, command)))
+
+        controller.fixed_clearance = offload.FixedOffloadClearance.PENDING
+        yield MacCheckoutUse(folder.path, use, confirm_stop)
 
 
 @dataclass(frozen=True)
@@ -125,7 +152,7 @@ class MacTransport:
     """The SSH calls of the Mac route; tests give their own."""
     stream: Callable[[list[str], RemoteRun, ExitStack, Callable[[str], None]], int] = ssh_stream
     stop: Callable[[MacPlacement, RemoteRun], bool] = mac_transport.stop_remote
-    mirror: Callable[[Path, str], AbstractContextManager[MirrorUse]] = copied_checkout
+    checkout: Callable[[Path, PlacementAssignment], AbstractContextManager[MacCheckoutUse]] = copied_checkout
 
 
 def mac_folder(folder: str) -> str:
@@ -180,7 +207,7 @@ def mac_refusal(program: Program) -> str:
     return "" if os.path.normpath(repo / first) in checked else f"the first word {first} is not a checked file"
 
 
-def start_script(mirror: str, program: Program, placement: MacPlacement) -> str:
+def start_script(checkout_path: str, program: Program, placement: MacPlacement) -> str:
     """The Mac zsh text that applies the parity rule, and starts the program with a clean environment.
 
     The parity rule: the Mac runs only a file that natedev read, or a program in a system folder. For each word:
@@ -199,8 +226,10 @@ def start_script(mirror: str, program: Program, placement: MacPlacement) -> str:
     def refuse(reason: str) -> str:
         return f"{{ print -r -- {shlex.quote(REFUSED + reason)}; exit 1 }}"
 
+    from scripts.mac_test.offload import remote_home_path
+
     lines = ["setopt no_equals",
-             "cd -- " + mac_folder("~/" + mirror) + " || exit 1",
+             "cd -- " + remote_home_path(checkout_path) + " || exit 1",
              "system=(" + shlex.join(MAC_SYSTEM_FOLDERS) + ")",
              "folders=(" + " ".join(map(mac_folder, MAC_PROGRAM_FOLDERS)) + ")",
              "compiled=(" + " ".join(COMPILED_STARTS) + ")",
@@ -241,10 +270,10 @@ def start_script(mirror: str, program: Program, placement: MacPlacement) -> str:
     return "\n".join(lines) + "\n"
 
 
-def mac_work(placement: MacPlacement, mirror: MirrorUse, program: Program) -> str:
+def mac_work(placement: MacPlacement, checkout: MacCheckoutUse, program: Program) -> str:
     """The Mac shell text of the run; the Mac stderr joins the stdout, so the log gets both in order."""
-    script = start_script(mirror.path, program, placement)
-    return "exec 2>&1\n" + mirror.use(f"exec {MAC_ZSH} -c " + shlex.quote(script))
+    script = start_script(checkout.path, program, placement)
+    return "exec 2>&1\n" + checkout.use(f"exec {MAC_ZSH} -c " + shlex.quote(script))
 
 
 def check_block() -> None:
@@ -364,20 +393,23 @@ def mac_route(line: Line, placed: Placed, program: Program, transport: MacTransp
     check_block()
     assignment = placed.assignment
     placement = MacPlacement(assignment.destination.host, assignment.episode, assignment.attempt)
-    with transport.mirror(program.repo, placement.host) as mirror, ExitStack() as ssh:
-        command = mac_transport.wrapped_command(placement.host, mac_work(placement, mirror, program), "")
-        mac = MacRun(placement, command, transport, ssh)
+    with transport.checkout(program.repo, assignment) as checkout, ExitStack() as ssh:
+        mac = MacRun(placement, [], transport, ssh)
         try:
+            mac.command = mac_transport.wrapped_command(placement.host, mac_work(placement, checkout, program), "")
             yield mac
         except MachineFailed:
             if not mac.stopped():
                 raise Refused(STILL_LIVE) from None
+            checkout.confirm_stop()
             raise
         except BaseException as error:
             if mac.stopped():
+                checkout.confirm_stop()
                 line.close(placed, None, f"the Mac run stopped: {error or type(error).__name__}")
             else:
                 note(STILL_LIVE)
             raise
-        _ = mac.stopped()
+        if mac.stopped():
+            checkout.confirm_stop()
         line.close(placed, mac.status, "" if mac.status is not None else "the Mac run did not start")

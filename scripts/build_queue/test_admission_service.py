@@ -3409,7 +3409,7 @@ class LocalHoldPlacementTests(unittest.TestCase):
                 mac_test.write_json(paths.claims / "hana.json", cleanup)
                 mac_test.write_json(paths.claims / "replaced.json", {**replaced, "claim_id": "new"})
                 return offload.CommandOutput(0,
-                    "free_gib=60\nhost=fixture-mac\nrc=0\nmirror_setup=0\tready\n"
+                    "free_gib=60\nhost=fixture-mac\nrc=0\n"
                     + "mirror_process=0\t41\told-kept-start\nmirror_process=1\t42\told-replaced-start\n", "")
 
             return capture
@@ -3469,7 +3469,7 @@ class LocalHoldPlacementTests(unittest.TestCase):
                 disk_ready.set()
                 return offload.CommandOutput(0, "", "")
             free = 60 if disk_ready.is_set() else 59
-            return offload.CommandOutput(0, f"free_gib={free}\nhost=fixture-mac\nrc=0\nmirror_setup=0\tready\n", "")
+            return offload.CommandOutput(0, f"free_gib={free}\nhost=fixture-mac\nrc=0\n", "")
 
         def start_thread(thread: threading.Thread) -> None:
             start(thread)
@@ -3645,7 +3645,7 @@ class LocalHoldPlacementTests(unittest.TestCase):
                                      template="mac_test")
             low_floor = replace(fixture.other_key(), settings=placement.ExplicitProviderSettings(settings))
             server.host_requests[low_floor] = server.host_requests[fixture.other_key()]
-            fixture.probe.reply(offload.CommandOutput(0, "free_gib=45\nhost=fixture-mac\nrc=0\nmirror_setup=0\tready\n", ""))
+            fixture.probe.reply(offload.CommandOutput(0, "free_gib=45\nhost=fixture-mac\nrc=0\n", ""))
             _ = fixture.subscribe(low_floor)
             fresh = fixture.readings.get(timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
             assert isinstance(fresh, placement.FreshHostEvidence)

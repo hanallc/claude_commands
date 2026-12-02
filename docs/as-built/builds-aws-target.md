@@ -1864,7 +1864,16 @@ Metadata, results, and logs remain for comparison.
 A restart uses saved hashes and uploaded inputs when upload completed.
 A failure before upload requires a new preparation.
 
-The service confirms termination before another launch.
+Cleanup reports the last known states for each region with unconfirmed terminations.
+Cleanup stops querying AWS when less than `result_poll_s` remains before its deadline.
+The worker saves a complete result if termination is still pending.
+The assigned Hana caller returns the saved result and reports pending termination on stderr.
+The queue retains the claim until cleanup is confirmed.
+The booking stays open until reconciliation confirms termination.
+A size trial saves the current box result and waits for cleanup before it can resume with another box.
+A Hana worker checks for earlier open GPU bookings before offer selection and again before launch.
+The worker checks every `gpu_size_trial_result_poll_s` seconds while it waits.
+The preparation wait has its own deadline. The launch wait uses the stop time from booking.
 The guest stops five minutes before the lifetime ends.
 The expiry tag triggers two minutes before the lifetime ends.
 `ExecStopPost` cleans known boxes and uncertain launches.
@@ -2205,6 +2214,7 @@ If only the runner dies, the GPU service can continue until the trial expires.
 The guest shuts down by the booking start time plus `hana_gpu_lifetime_minutes` from `config/cloud_gate.conf`.
 The gate expiry job uses the same deadline and the reservation allows 67 additional minutes for delivery and retries.
 The queue retains the claim until cleanup confirms termination or the ledger confirms that all bookings for the trial are closed.
+The executor reports that the command ended while machine termination is still pending.
 A settled infrastructure refusal releases the slot.
 A `HanaCommandAdmissionRefused` result prevents another attempt on the target for the same placement request.
 The queue gets a settled refusal only after the exact claim is free.

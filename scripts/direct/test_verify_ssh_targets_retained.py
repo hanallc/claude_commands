@@ -6,6 +6,7 @@ from collections.abc import Generator
 from contextlib import contextmanager
 import json
 import os
+import shutil
 from pathlib import Path
 import subprocess
 import sys
@@ -18,6 +19,7 @@ from scripts.build_targets import test_ssh_eligibility as eligibility_support
 from scripts.build_queue import admission_protocol as wire, admission_records, admission_service as service, placement
 from scripts.build_queue.admission_test_support import caller_provider_controls
 from scripts.direct import verify_ssh_targets_test_support as support
+from scripts.direct.verify_mac_offload_test_support import FIXED_FOLDER_HOLDER
 from scripts.direct.verify_ssh_targets_test_support import VerifySshTargetsFixture
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -44,8 +46,15 @@ class VerifySshRetainedTests(VerifySshTargetsFixture):
         self.check_lost_mac("post-fetch-cleanup-timeout", status=42)
 
     def test_per_unit_mac_post_fetch_cleanup_timeout_keeps_the_start_fence(self) -> None:
-        settings = Path(self.environment["CONF_DIR"]) / "build_folders.conf"
-        _ = write_config_fixture(settings, "forms.build.mac=per-unit\n")
+        local_config = Path(self.environment["CONF_DIR"])
+        mac_config = self.root / "remote-config"
+        mac_config.mkdir()
+        for settings in local_config.glob("*.conf"):
+            _ = shutil.copyfile(settings, mac_config / settings.name)
+        _ = write_config_fixture(mac_config / "build_folders.conf", "forms.build.mac=per-repository\n")
+        _ = write_config_fixture(local_config / "build_folders.conf", "forms.build.mac=per-unit\n")
+        self.write_executable(self.bin_directory / "fixed-folder-holder",
+            f"import os\nos.environ['CONF_DIR'] = {str(mac_config)!r}\n" + FIXED_FOLDER_HOLDER)
         self.check_lost_mac("post-fetch-cleanup-timeout", status=42)
 
     def test_mac_check_cleanup_timeout_preserves_the_failed_verdict(self) -> None:
