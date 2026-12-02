@@ -35,7 +35,7 @@ from scripts.lib import atomic_file, conf, main_publish, operation_deadline
 from scripts.lib.user_zone import shown_time
 from scripts.message import send_result, session_send
 from scripts.notify import review
-from scripts.production import change_review, delivery_state, go_notice, investigation, list_exchange, new_item_answer, record_store, repeat_rule, session_pane, staff, the_list, update_registration
+from scripts.production import change_review, delivery_state, go_notice, investigation, list_exchange, new_item_answer, queue_order, record_store, repeat_rule, session_pane, staff, the_list, update_registration
 from scripts.production.staff_test_support import legacy_producer_fixture
 from scripts.production.staff_rows_test_support import OWNER, OTHER, RUNNER
 from scripts.review_links import change_page, go_ledger, list_page, new_item_dialog, question_record, review_items, review_submissions, staff_names
@@ -4765,6 +4765,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
             ("closing_words", " ", " "),
             ("needs_me_sentence", "first\nsecond", "first\nsecond"),
             ("item_type", "Unknown", "Unknown"),
+            ("work_group", "first\nsecond", "first\nsecond"),
         )
         self.assertEqual({field for field, _, _ in cases}, set(the_list.LogFields.__annotations__))
         for field, native, stored in cases:
@@ -5834,6 +5835,92 @@ the_list.fire_scheduled(timedelta(minutes=2))
                              record_store.state_root() / "outstanding" / f"{MORTY.id}.json")
             self.assertEqual(investigation.state_root(), record_store.state_root())
 
+    def queue_rows(self, owner: staff.StaffId) -> list[tuple[the_list.ItemState, int | None, str, str | None]]:
+        rows = the_list.owner_queue(owner, the_list.records(MORTY.id), staff.snapshot())
+        return [(row.part, row.place, row.item.id, row.mark) for row in rows]
+
+    def test_queue_keeps_one_order_for_each_owner(self) -> None:
+        first, second, third, fresh = (self.add(title) for title in ("First", "Second", "Third", "Fresh"))
+        other = the_list.add(MORTY.id, "Other owner", owner=OWNER.id, source="nate", changes={})
+        for item in (first, second, other):
+            self.assertIs(the_list.queue_item(MORTY.id, item.id, top=False, source="runner").state,
+                          the_list.ItemState.QUEUED)
+        _ = the_list.queue_item(MORTY.id, third.id, top=True, source="runner")
+        the_list.move_before(MORTY.id, second.id, third.id)
+        changes: the_list.ItemChanges = {"eta": START.date() + timedelta(days=1), "work_group": "phases-l1103"}
+        started = the_list.start_item(MORTY.id, first.id, changes, source="runner")
+        self.assertEqual((started.state, started.work_group), (the_list.ItemState.WORKING, "phases-l1103"))
+        working, queued, new = the_list.ItemState.WORKING, the_list.ItemState.QUEUED, the_list.ItemState.NEW
+        self.assertEqual(self.queue_rows(RUNNER.id), [(working, None, first.id, None), (queued, 1, second.id, None),
+                                                      (queued, 2, third.id, None), (new, None, fresh.id, None)])
+        self.assertEqual(self.queue_rows(OWNER.id), [(queued, 1, other.id, None)])
+        # The item goes back to the queue: it drops its work group and goes to the bottom.
+        _ = the_list.queue_item(MORTY.id, first.id, top=False, source="runner")
+        self.assertEqual(the_list.load(MORTY.id, first.id).work_group, "")
+        self.assertEqual([row[2] for row in self.queue_rows(RUNNER.id)], [second.id, third.id, first.id, fresh.id])
+
+    def test_queue_json_has_the_fixed_read_format(self) -> None:
+        queued, fresh = self.add("Queued item"), self.add("New item")
+        _ = the_list.queue_item(MORTY.id, queued.id, top=False, source="runner")
+        _ = the_list.make_top_priority(MORTY.id, fresh.id)
+        self.assertEqual(self.command("queue", "--owner", RUNNER.id, "--json")[0], 0)
+        read = cast(object, json.loads(self.command("queue", "--owner", RUNNER.id, "--json")[1]))
+        self.assertEqual(read, {"owner": RUNNER.id, "items": [
+            {"id": queued.id, "title": "Queued item", "state": "Queued", "place": 1, "work_group": None,
+             "mark": None, "top": False},
+            {"id": fresh.id, "title": "New item", "state": "New", "place": None, "work_group": None,
+             "mark": None, "top": True}]})
+        self.assertEqual(self.command("queue", "--owner", OWNER.id), (0, "The queue is empty.\n", ""))
+
+    def test_queue_read_leaves_out_question_items(self) -> None:
+        task = self.add("A task")
+        _ = self.add("Question: why is a unit paused", changes={"item_type": the_list.ItemType.QUESTION})
+        self.assertEqual(self.queue_rows(RUNNER.id), [(the_list.ItemState.NEW, None, task.id, None)])
+
+    def test_queue_read_shows_old_wait_states_as_marks_in_working(self) -> None:
+        cases: dict[the_list.ItemState, the_list.ItemChanges] = {
+            the_list.ItemState.NEEDS_ME: {"state": the_list.ItemState.NEEDS_ME, "needs_me_sentence": "Pick a plan."},
+            the_list.ItemState.BLOCKED: {"state": the_list.ItemState.BLOCKED},
+            the_list.ItemState.PAUSED: {"state": the_list.ItemState.PAUSED}}
+        items = {state: self.add(state.value, changes=changes) for state, changes in cases.items()}
+        self.assertEqual(self.queue_rows(RUNNER.id), [(the_list.ItemState.WORKING, None, item.id, state.value)
+                                                      for state, item in items.items()])
+        with self.assertRaisesRegex(the_list.ListError, "Only a New, Queued or Working item can go to a queue"):
+            _ = the_list.queue_item(MORTY.id, items[the_list.ItemState.PAUSED].id, top=False, source="runner")
+
+    def test_queue_commands_refuse_moves_outside_the_queue_rules(self) -> None:
+        queued, fresh = self.add("Queued item"), self.add("New item")
+        _ = the_list.queue_item(MORTY.id, queued.id, top=False, source="runner")
+        with self.assertRaisesRegex(the_list.ListError, f"Both items must be Queued for {RUNNER.id}. {fresh.id} is New"):
+            the_list.move_before(MORTY.id, queued.id, fresh.id)
+        code, _, errors = self.command("update", "--id", fresh.id, "--state", "Queued", "--source", "morty")
+        self.assertEqual((code, errors.strip()), (1, "the_list: " + the_list.QUEUE_COMMAND))
+        with self.assertRaisesRegex(the_list.ListError, "A Working item needs an owner and an ETA"):
+            _ = the_list.start_item(MORTY.id, fresh.id, {}, source="runner")
+        _ = the_list.close(MORTY.id, fresh.id, "Not needed.", source="nate")
+        with self.assertRaisesRegex(the_list.ListError, "reopen the Closed item"):
+            _ = the_list.queue_item(MORTY.id, fresh.id, top=False, source="runner")
+
+    def test_a_showrunner_session_queues_and_starts_its_items(self) -> None:
+        item = self.add()
+        with patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": RUNNER.current_session}):
+            self.assertEqual(self.command("queue", str(item.number), "--top"), (0, f"{item.id} Queued for {RUNNER.id}\n", ""))
+            self.assertEqual(self.command("start", item.id, "--eta", "Waiting for nate", "--work-group", "phases-l1103"),
+                             (0, f"{item.id} Working\n", ""))
+        saved = the_list.load(MORTY.id, item.id)
+        self.assertEqual((saved.state, saved.work_group, saved.log[-1].source),
+                         (the_list.ItemState.WORKING, "phases-l1103", RUNNER.name))
+        self.assertEqual(queue_order.read(RUNNER.id), ())
+
+
+    def test_start_takes_no_time_yet_and_update_keeps_its_rule(self) -> None:
+        started, updated = self.add("Started item"), self.add("Updated item")
+        no_time: the_list.ItemChanges = {"eta": the_list.EtaStatus.NO_TIME_YET}
+        saved = the_list.start_item(MORTY.id, started.id, no_time, source="runner")
+        self.assertEqual((saved.state, saved.eta), (the_list.ItemState.WORKING, the_list.EtaStatus.NO_TIME_YET))
+        code, _, errors = self.command("update", "--id", updated.id, "--state", "Working", "--eta", "No time yet",
+                                       "--source", "morty")
+        self.assertEqual((code, errors.strip()), (1, "the_list: " + the_list.WORKING_FIELDS))
 
 if __name__ == "__main__":
     _ = unittest.main()
