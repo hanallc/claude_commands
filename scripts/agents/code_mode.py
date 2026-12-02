@@ -9,11 +9,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
 
+from scripts.herdr.pane_launch import CODE_MODE_ENV as CODE_MODE_ENV
 from scripts.lib import atomic_file, file_lock
 from scripts.lib.transcripts import config_dirs, transcript_lines, transcript_paths
 from scripts.production import staff
 
-CODE_MODE_ENV = "CLAUDE_CODE_EXPERIMENTAL_CODE_MODE"
 START_SCREEN_KEYS = ("codeModeCaveatsAcceptedV1", "codeModeAutoModeCaveatAcceptedV1")
 
 
