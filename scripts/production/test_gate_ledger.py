@@ -379,7 +379,7 @@ class MergeGateLedgerTests(MergeGateFixture):
                 self.assertEqual(self.pass_records()[-1]["kind"], "full")
 
     @gate_suites("lib", "hooks")
-    def test_merge_gate_runs_all_modules_on_a_small_change(self) -> None:
+    def test_gate_runs_all_modules_on_a_small_change(self) -> None:
         subject, _ = self.prepare_affected_subject()
         first = self.run_gate("--tests-only", "--full")
         self.assertEqual(first.returncode, 0, first.stdout + first.stderr)

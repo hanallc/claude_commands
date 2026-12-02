@@ -4714,7 +4714,7 @@ class ProgressKeepAsideTests(unittest.TestCase):
         second: admission_records.Reservation = {**first, "filters": list(reversed(first["filters"]))}
         self.assertEqual(gate.reservation_profile_key(first, "host"), gate.reservation_profile_key(second, "host"))
 
-    def test_a_late_merge_gate_profile_lowers_only_the_remaining_keep_aside(self) -> None:
+    def test_a_late_gate_profile_lowers_only_the_remaining_keep_aside(self) -> None:
         row = self.reservation("gate", need=4 * GIB)
         reading = admission_records.MeasuredMemory(9 * GIB, swap_bytes=5 * GIB,
             anonymous=admission_records.AnonymousRunUse(GIB))
@@ -5184,7 +5184,7 @@ class ProcessRunUseTests(unittest.TestCase):
         self.assertEqual(place.peak_bytes, 6 * GIB)
         self.assertEqual(int(path.with_suffix(".max").read_text()), 6 * GIB)
 
-    def test_merge_gate_context_holder_without_a_scope_gets_a_cap_value(self) -> None:
+    def test_gate_context_holder_without_a_scope_gets_a_cap_value(self) -> None:
         from scripts.build_queue.queue_place import queue_place
 
         self.fixture.configure(**{"program_first_peak_gib.gate": 6})

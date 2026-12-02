@@ -1403,7 +1403,7 @@ raise SystemExit(1)
         self.assertFalse(any(".venv" in arg for arg in all_args))
         self.assertIn("test: ok", result.process.stdout)
 
-    def test_red_merge_gate_uses_the_unpushed_tip_and_checks_the_base_after_rollback(self) -> None:
+    def test_red_gate_uses_the_unpushed_tip_and_checks_the_base_after_rollback(self) -> None:
         self.production_doc(merge_tests_line="- **Merge tests:** `env HERDR_BIN=/nonexistent/herdr "
                             + "python3 scripts/production/gate.py --checkout . --tests-only`")
         self.env["BUILDLOG_UNIT"] = "fixture-merge-unit"
@@ -1546,7 +1546,7 @@ raise SystemExit(1)
         with mock.patch.object(checkpoint_gate, "subprocess", mock.Mock(run=run)):
             return self.run_checkpoint(checkpoint, *arguments).process, gates
 
-    def test_outside_daily_limit_words_reach_each_merge_gate_command(self) -> None:
+    def test_outside_daily_limit_words_reach_each_gate_command(self) -> None:
         """The first gate, its rerun and the base check take nate's words (List 1095)."""
         words = "nate: linus merge runs may break the cap"
         result, gates = self.gate_words(self.checkpoint(), OUTSIDE_DAILY_LIMIT_FLAG, words, red=True)

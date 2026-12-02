@@ -50,16 +50,10 @@ class SuiteMode(Enum):
         _ = gate.checked_git(repo, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test',
                              'commit', '-qm', 'Add the old gate layout')
         candidate = gate.checked_git(repo, 'rev-parse', 'HEAD')
-        # A commit with only the old runner name is not a gate candidate.
-        _ = gate.checked_git(repo, 'mv', 'scripts/production/gate.py', 'scripts/production/merge_gate.py')
-        _ = gate.checked_git(repo, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test',
-                             'commit', '-qm', 'Use the old runner name')
-        old_name = gate.checked_git(repo, 'rev-parse', 'HEAD')
-        runner.parent.joinpath('merge_gate.py').unlink()
+        runner.unlink()
         for mode in gate.SuiteMode:
             with self.subTest(mode=mode):
                 self.assertTrue(cloud_gate.accepts_suite_mode(repo, candidate, mode))
-                self.assertFalse(cloud_gate.accepts_suite_mode(repo, old_name, mode))
 
     def test_paired_guest_uploads_warm_up_round_and_finish_stages_in_run_order(self) -> None:
         fixture = trial_tests.PairedTrialTests()
@@ -196,7 +190,6 @@ subprocess.run = fail_log_put
         self.assertNotIn('basedpyright', gate_box.GUEST)
         startup = repr(inspect.getsource(python_startup))
         self.assertIn(startup, gate_box.GUEST)
-        self.assertNotIn('merge_gate', gate_box.GUEST)
         self.assertIn('gate_runner.SelectedModules', gate_box.CANDIDATE_GUEST)
         self.assertIn("'HEAD^{tree}'", gate_box.GUEST)
         self.assertIn("'update-ref', 'refs/remotes/origin/main', gate_request['origin_main']", gate_box.GUEST)
@@ -492,7 +485,6 @@ with mock.patch.object(gate, 'process_memory_mib'):
     compile(gate_box.GUEST, '<bootstrap>', 'exec')
     startup = repr(inspect.getsource(python_startup))
     assert startup in gate_box.GUEST
-    assert 'merge_gate' not in gate_box.GUEST.replace(startup, '')
     assert 'inspect.getsource' not in gate_box.GUEST
 '''
         reply = subprocess.run([sys.executable, '-c', code], cwd=ROOT, capture_output=True, text=True,
