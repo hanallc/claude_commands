@@ -2987,18 +2987,19 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
             for counter in (started_counter, finished_counter, finished_counter)])
         use = remote_use.read(sidecar)
         assert isinstance(use, remote_use.RemoteUse)
-        self.assertEqual((use.vcpus, use.used, use.pid, use.at, use.region),
-                         (worker.size_vcpus, 2 << 30, 4321, self.now, worker.box_region))
+        self.assertEqual((use.vcpus, use.used, use.pid, use.at, use.region, use.cpu),
+                         (worker.size_vcpus, 2 << 30, 4321, self.now, worker.box_region, remote_use.BoxCpu(50.0, 50.0)))
         self.assertGreater(worker.size_vcpus, 0)
         self.assertTrue(worker.box_region)
 
-    def test_box_use_reads_the_newest_memory_line_and_the_gate_pid_or_reports_them_unknown(self) -> None:
-        self.assertEqual(cloud_gate.log_box_use(''), (remote_use.UnknownUse(), remote_use.PidNotReported()))
+    def test_box_use_reads_the_newest_memory_line_the_gate_pid_and_the_cpu_or_reports_them_unknown(self) -> None:
+        self.assertEqual(cloud_gate.log_box_use(''),
+                         (remote_use.UnknownUse(), remote_use.PidNotReported(), remote_use.CpuNotReported()))
         text = ('2026-11-29T05:00:00Z stage=tests start\ngate_pid=77\n'
                 + '2026-11-29T05:00:05Z loadavg=1 processes=9 cpu_busy_percent=1.00 memory_used_bytes=100\n'
-                + '2026-11-29T05:00:10Z loadavg=1 processes=9 cpu_busy_percent=1.00 memory_used_bytes=300\n'
+                + '2026-11-29T05:00:10Z loadavg=1 processes=9 cpu_busy_percent=88.00 memory_used_bytes=300\n'
                 + ' 12  0.1  900 python3 gate_pid=5 memory_used_bytes=9\n')
-        self.assertEqual(cloud_gate.log_box_use(text), (300, 77))
+        self.assertEqual(cloud_gate.log_box_use(text), (300, 77, remote_use.BoxCpu(88.0, 44.5)))
 
     def test_request_publishes_module_count_before_the_box_starts(self) -> None:
         sidecar = self.root / 'first-counter.cgroup'

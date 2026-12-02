@@ -356,6 +356,9 @@ class SentReports:
                     self.digests = {str(key): value for key, value in cast(dict[object, object], saved).items()
                                     if isinstance(value, str)}
 
+    def already_sent(self, recipient: str, text: str) -> bool:
+        return self.digests.get(recipient) == hashlib.sha256(text.encode()).hexdigest()
+
     def send(self, recipient: str, text: str) -> bool:
         digest = hashlib.sha256(text.encode()).hexdigest()
         if self.digests.get(recipient) == digest:
@@ -433,18 +436,21 @@ def stop(*, repeat: bool = False) -> int:
                     print(line, flush=True)
                 if sweep.active():
                     delivered = sent.send(str(parent.id), text) and delivered
+    known_faults = False
     if faults and sweep.active():
         heading = "Codex worker stop is incomplete. A Codex worker that still runs can spend credits."
         text = "\n".join([heading, *faults])
         for line in [heading, *faults]:
             print(line, file=sys.stderr, flush=True)
         recipient = showrunners.load_settings()["faults_to"]
+        # A repeat with the same faults is no new failure: a failed unit each pass stops a NixOS rebuild.
+        known_faults = sent.already_sent(recipient, text)
         if sweep.active():
             delivered = sent.send(recipient, text) and delivered
     sent.save()
     if not sweep.active():
         print("No-worker mode ended during the stop.", flush=True)
-    return 0 if delivered and not faults else 1
+    return 0 if delivered and (not faults or known_faults) else 1
 
 
 def _account_report(scope: ExhaustedAccountCleanup, request: str) -> tuple[int, AccountCleanupReport]:

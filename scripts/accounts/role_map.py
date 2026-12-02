@@ -368,7 +368,7 @@ class _StdinOverride(TypedDict, total=False):
 def ssh_role_map(arguments: tuple[str, ...], *, machine: str = ROLE_MAP_HOST,
                  lease: RequestChannelLease | NoRequestChannelLease = NoRequestChannelLease.INHERIT_STDIN) -> str:
     """Run an Accounts command on the other machine."""
-    timeout = float(conf.read("accounts").whole("role_map_timeout_seconds"))
+    configured = timeout = float(conf.read("accounts").whole("role_map_timeout_seconds"))
     command = "~/.claude/scripts/lib/py ~/.claude/scripts/accounts/accounts.py " + shlex.join(arguments)
     ssh = ("ssh", "-o", "BatchMode=yes")
     stdin: _StdinOverride = {}
@@ -381,7 +381,14 @@ def ssh_role_map(arguments: tuple[str, ...], *, machine: str = ROLE_MAP_HOST,
             ssh = (*ssh, "-T", "-S", "none")
             timeout = min(timeout, lease.seconds)
         # run kills and reaps SSH on timeout before the caller can release its claims.
-        result = subprocess.run((*ssh, machine, command), capture_output=True, text=True, timeout=timeout, **stdin)
+        try:
+            result = subprocess.run((*ssh, machine, command), capture_output=True, text=True, timeout=timeout, **stdin)
+        except subprocess.TimeoutExpired:
+            if timeout == configured:
+                from scripts.lib import limit_stops
+                limit_stops.record(limit_stops.ConfigLimit("accounts", "role_map_timeout_seconds"), configured,
+                                   f"accounts {arguments[0] if arguments else 'command'} on {machine}")
+            raise
     if result.returncode:
         message = next((line.strip() for line in reversed(result.stderr.splitlines()) if line.strip()),
                        "remote role map command failed")

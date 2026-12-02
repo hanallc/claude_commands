@@ -51,7 +51,7 @@ from scripts.whoami import agent_accounts, note_file, quota_state
 from scripts.whoami.account import Account, UnknownAccountName
 from scripts.message import codex_daemon
 from scripts.agents import member_account, shutdown_record, stop_resume, pane_record, worker_lifecycle
-from scripts.lib import conf, file_lock, models_registry, session_folder, unit_runs, resume_message
+from scripts.lib import conf, file_lock, limit_stops, models_registry, session_folder, unit_runs, resume_message
 from scripts.lib.socket_test_support import short_socket_directory
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.transcript_test_support import compressed_copy
@@ -1575,6 +1575,24 @@ class RestartTests(RestartTestCase):
             self.assertEqual(restart.restart(stop_all=True), 0)
         self.assertEqual(shutdown_record.read(), [str(row.id)])
         launch.assert_called_once()
+
+    def test_a_failed_launch_passes_the_start_limit_to_the_stop_record(self) -> None:
+        self.running.clear()
+        row = self.rows[0]
+        with (patch.object(restart, "live_rows", return_value=restart.CompleteLiveRows([row])),
+              patch.object(herdr, "codex_conversations", return_value=herdr.CodexConversations(
+                  {str(row.current_session): (990100,)}, ())),
+              patch.object(restart, "stop_row", return_value=False),
+              patch.object(restart, "session_launch", return_value=("codex", {}, ["resume", str(row.current_session)])),
+              patch.object(herdr, "launch_prepared_agent", side_effect=OSError("launch failed")),
+              patch.object(limit_stops, "record_spent") as spent,
+              redirect_stdout(io.StringIO())):
+            self.assertEqual(restart.restart(stop_all=True), 0)
+        (limit, value, allowed, elapsed, work), = [cast(tuple[object, ...], stop.args) for stop in spent.call_args_list]
+        self.assertEqual((limit, value, allowed, work), (limit_stops.ConfigLimit("shutdown", "start_seconds"),
+                         conf.read("shutdown").number("start_seconds"), value,
+                         f"restart of {row.name}: codex start not confirmed"))
+        self.assertGreaterEqual(cast(float, elapsed), 0)
 
     def test_restart_reports_workers_without_finished_dispatches(self) -> None:
         owner = replace(self.rows[0], name="efficiency-unit")

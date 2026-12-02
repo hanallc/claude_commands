@@ -37,6 +37,8 @@ With `--name` and no package, the example's member supplies its required feature
 prevents a saved pass. `--tree` requires `--saved`.
 
 Builds can run on any eligible target. A remote build prints `binary: <target>:<path>`.
+A build under `copies.py run` compiles in a numbered copy and prints the copy's binary.
+The next build in that copy can replace the file.
 Use `--local "<why>"` for a Linux-only test or a binary that must run on natedev.
 Name the Linux requirement or the local launch. The command refuses a reservation reason.
 Use `/build:mac block <why>` for a Mac hold only on Nate's explicit request.
