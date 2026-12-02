@@ -1425,13 +1425,13 @@ def _run(action: str) -> int:
 
 def main() -> int:
     if sys.argv[1:] == ["session-start"]:
-        from scripts.production import staff
+        from scripts.hooks import staff_start
 
         payload = cast(object, json.load(sys.stdin))
         if isinstance(payload, dict):
             fields = cast(dict[str, object], payload)
             if fields.get("hook_event_name") == "SessionStart" and isinstance(session := fields.get("session_id"), str):
-                staff.record_hook_start(session, "codex")
+                staff_start.record_hook_start(session, "codex")
         return 0
     if len(sys.argv) != 2 or sys.argv[1] not in {"install", "check", "remove-showrunner-guard"}:
         print("usage: codex_hooks.py <install|check|remove-showrunner-guard>", file=sys.stderr)

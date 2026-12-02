@@ -22,7 +22,7 @@ from scripts.agents import pane_record  # noqa: E402
 from scripts.herdr import herdr, herdr_types, pane_launch
 from scripts.lib import claude_flags
 from scripts.production import session_staff, staff  # noqa: E402
-from scripts.hooks import staff_session_identity  # noqa: E402
+from scripts.hooks import staff_session_identity, staff_start  # noqa: E402
 
 
 class HookInput(TypedDict, total=False):
@@ -67,7 +67,7 @@ def main() -> None:
     fields = cast(dict[str, object], raw)
     session_id = fields.get("session_id")
     if isinstance(session_id, str) and session_id:
-        staff.record_hook_start(session_id, "claude")
+        staff_start.record_hook_start(session_id, "claude")
     payload = cast(HookInput, cast(object, fields))
     pane_id = environment.get("HERDR_PANE_ID", "")
     if environment.get("HERDR_ENV") != "1" or not pane_id:

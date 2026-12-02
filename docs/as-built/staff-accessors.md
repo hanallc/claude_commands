@@ -280,6 +280,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/hooks/showrunner_footer.py` | read | snapshot |
 | `scripts/hooks/showrunner_guard.py` | read | by_current_session, find, LiveDoc |
 | `scripts/hooks/staff_session_identity.py` | write | initial_snapshot, native_id, runtime_id, update_current_session |
+| `scripts/hooks/staff_start.py` | write | local_snapshot, runtime_id, native_id, record_start |
 | `scripts/hooks/stop-direct-continue.py` | read | local_by_current_session, unit_command, local_snapshot; active_dispatch reads the worker's fixed staff ID |
 | `scripts/hooks/user-prompt-submit-conversation-pause.py` | read | StaffSnapshot (type); conversation_pause.session_staff reads the row |
 | `scripts/lib/build_copies.py` | read | local_snapshot, RemovedWorktree, StaffUnreadable |

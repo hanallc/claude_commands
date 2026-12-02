@@ -571,9 +571,9 @@ def main() -> NoReturn:
     except ValueError:
         parsed = {}
     if event == "stop" and isinstance(session := parsed.get("session_id"), str):
-        from scripts.production import staff
+        from scripts.hooks import staff_start
 
-        staff.record_hook_start(session, "claude")
+        staff_start.record_hook_start(session, "claude")
     tool_name = cast(ToolEventPayload, cast(object, parsed)).get("tool_name", "")
     hooks = [spec for spec in EVENTS[event] if spec.matcher is None or re.fullmatch(spec.matcher, tool_name)]
     modules = _shared_dependencies(hooks)

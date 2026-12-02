@@ -1362,7 +1362,7 @@ class CodexHookInstallerTests(unittest.TestCase):
         installed = self.run_installer("install")
         self.assertEqual(installed.returncode, 0, installed.stdout + installed.stderr)
         for event, original in narrow.items():
-            self.assertEqual(self.groups(event), [*original, STE_GROUP, *([QUEUE_GROUP] if event == "SessionStart" else [])])
+            self.assertEqual(self.groups(event), [*original, *LIFECYCLE_GROUPS[event]])
         contexts = [entry for entry in self.listed_handlers() if entry["command"] == STE_COMMAND]
         self.assertEqual([(entry["matcher"], entry["trustStatus"]) for entry in contexts],
                          [("startup|resume", "untrusted"), ("*", "trusted"),

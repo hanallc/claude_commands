@@ -1648,6 +1648,8 @@ def _exec_in_own_pane(tab: herdr.TabSession, entry: pane_launch.NativePaneLaunch
     os.chdir(entry["cwd"])
     record = staff.initial_snapshot()
     row = record.by_member_reference(entry["session_id"])
+    if row is not None and isinstance(row.exited, staff.Exited):
+        _ = staff.resume(str(row.id))
     selected_home = (staff.SessionHome(implicit.config_dir) if isinstance(implicit, pane_launch.ImplicitClaudeHome)
                      else staff.SessionHome(Path(environment["CODEX_HOME" if kind == "codex" else "CLAUDE_CONFIG_DIR"]).absolute()))
     if row is not None and row.home != selected_home:
@@ -1667,6 +1669,8 @@ def _exec_in_own_pane(tab: herdr.TabSession, entry: pane_launch.NativePaneLaunch
     except OSError:
         if row is not None and row.home != selected_home and isinstance(row.home, staff.SessionHome):
             _ = staff.set_home(row.id, row.home)
+        if row is not None and isinstance(row.exited, staff.Exited):
+            _ = staff.set_hold(str(row.id), row.exited)
         raise
 
 
@@ -1975,6 +1979,8 @@ def _resume(session: str, *, why: str = "resumed by name", to: str | None = None
         if len(members) == 1:
             member = members[0]
             with staff.row_operation(str(member.id)):
+                if member.kind == "producer" and isinstance(member.exited, staff.Exited):
+                    _ = staff.resume(str(member.id))
                 if (isinstance(_move_resume.get(), ResumeOutsideMove) and not isinstance(member.paused, staff.Paused)
                         and not isinstance(member.resume_pending, staff.ResumePending)):
                     shutdown_record.remove_started([str(member.id)])

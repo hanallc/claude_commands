@@ -3405,35 +3405,6 @@ def record_start(proof: ProvedSessionStart) -> None:
             _record_session_start(proof.staff_id, proof.native_id, started_at)
 
 
-def record_hook_start(session: str, family: Literal["claude", "codex"]) -> None:
-    """Read a native hook's process only when its staff row has an exit."""
-    import subprocess
-    from scripts.lib import agent_program
-    from scripts.message import session_records as sessions
-
-    try:
-        row = local_snapshot().by_current_session(session)
-        if row is None or not isinstance(row.exited, Exited):
-            return
-        pane = import_module("scripts.agents.pane_record")
-        arguments = cast(Callable[[int], list[str]], pane.process_arguments)
-        parent = cast(Callable[[int], int], pane.process_parent)
-        is_agent = agent_program.is_claude_process if family == "claude" else agent_program.is_codex_process
-        pid = os.getppid()
-        for _ in range(32):
-            if pid <= 1 or not (started := sessions.process_start(pid)):
-                return
-            if is_agent(arguments(pid)):
-                if family != "claude" or runtime_id(pid) == session:
-                    record_start(ProvedSessionStart(row.id, native_id(session), SessionProcessGeneration(pid, started)))
-                return
-            pid = parent(pid)
-    except (StaffAbsent, StaffSlotBusy, ProcessLookupError):
-        return
-    except (OSError, ValueError, IndexError, subprocess.SubprocessError, StaffRefused) as error:
-        print(f"staff start: {error}", file=sys.stderr)
-
-
 def resume(reference: str) -> StaffRow:
     """Remove the pause or exit record."""
     return set_hold(reference, Active())
