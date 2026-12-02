@@ -310,6 +310,11 @@ def _git_file_location(path: Path, entry: str) -> str:
     return location.strip()
 
 
+def linked_registration_path(worktree: Path, entry: str) -> Path:
+    """Read the registration path from the held worktree's Git file."""
+    return Path(os.path.normpath(worktree / _git_file_location(worktree / ".git", entry)))
+
+
 def worktree_back_pointer(registration: Path, *, parent: int) -> Path:
     """Read the checkout that a worktree registration names."""
     pointer = registration / "gitdir"

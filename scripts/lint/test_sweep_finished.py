@@ -330,7 +330,8 @@ class FinishedNumberedCopyTests(unittest.TestCase):
 
                 with mock.patch.object(build_copies, "_git", side_effect=failure) as git:
                     status, printed = self.run_sweep("remove")
-                git.assert_called_once_with(self.source, "worktree", "prune")
+                git.assert_called_once_with(mock.ANY, "--git-dir", mock.ANY, "worktree", "prune",
+                                            pass_fds=mock.ANY, env=mock.ANY)
                 self.assertEqual(status, 1, printed)
                 self.assertIn(f"removed numbered copy {str(path)!r}\n", printed)
                 kept, = (line for line in printed.splitlines() if line.startswith(f"kept Git entry for {str(path)!r}: "))

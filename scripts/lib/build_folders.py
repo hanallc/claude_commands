@@ -2239,10 +2239,30 @@ class NumberedCopySource:
 
 
 @dataclass(frozen=True)
+class SavedRegistrationRemoval:
+    """Identify the registration stage and its original worktrees directory."""
+
+    stage: StagedRemoval
+    worktrees: CopyDirectoryIdentity
+    phase: RegistrationRemovalPhase
+
+
+class RegistrationRemovalPhase(Enum):
+    AWAITING_RENAME = auto()
+    READY_TO_UNLINK = auto()
+
+
+class NumberedRegistrationRemoval(Enum):
+    UNSTAGED = auto()
+    REMOVED = auto()
+
+
+@dataclass(frozen=True)
 class NumberedCopyRemovalPending:
     """The copy owner has started deleting this exact copy."""
 
     copy: NumberedCopySource
+    registration: NumberedRegistrationRemoval | SavedRegistrationRemoval = NumberedRegistrationRemoval.UNSTAGED
 
 
 @dataclass(frozen=True)
@@ -2316,6 +2336,102 @@ def _copy_git_checkout(path: Path, common: Path, common_identity: CopyDirectoryI
     return checkout
 
 
+def _hold_copy_common(path: Path, identity: CopyDirectoryIdentity, opened: ExitStack) -> AuthorizedRemovalParent:
+    parent = opened.enter_context(authorized_removal_parent(path, root=path.parent))
+    common = opened.enter_context(parent.open_child(path.name, parent.check_entry(path.name)))
+    if CopyDirectoryIdentity.from_stat(os.fstat(common.directory)) != identity:
+        raise RemovalTreeChanged(f"{path}: the saved common Git directory changed")
+    return common
+
+
+def _hold_copy_worktrees(path: Path, common: AuthorizedRemovalParent, opened: ExitStack) -> AuthorizedRemovalParent:
+    if path.parent != common.path / "worktrees":
+        raise ValueError("copy Git directory is outside the source repository")
+    return opened.enter_context(common.open_child("worktrees", common.check_entry("worktrees")))
+
+
+def _hold_copy_registration(path: Path, common: AuthorizedRemovalParent, opened: ExitStack) -> AuthorizedRemovalParent:
+    worktrees = _hold_copy_worktrees(path, common, opened)
+    return opened.enter_context(worktrees.open_child(path.name, worktrees.check_entry(path.name)))
+
+
+def check_copy_back_pointer(registration: AuthorizedRemovalParent, checkout: Path) -> None:
+    target = registration.read_file("gitdir").strip()
+    if not target or Path(os.path.normpath(registration.path / target)) != checkout / ".git":
+        raise ValueError("copy Git back-pointer names a different checkout")
+
+
+def _check_copy_git_links(tree: AuthorizedRemovalParent, registration: AuthorizedRemovalParent,
+                          common: AuthorizedRemovalParent) -> None:
+    location = registration.read_file("commondir").strip()
+    if (not location or Path(os.path.normpath(registration.path / location)) != common.path
+            or common.path.is_relative_to(tree.path)):
+        raise ValueError("copy Git common directory changed")
+    check_copy_back_pointer(registration, tree.path)
+
+
+@dataclass(frozen=True)
+class HeldNumberedCopyGit:
+    """Keep the saved registration and its common directory open during removal."""
+
+    common: AuthorizedRemovalParent
+    registration: AuthorizedRemovalParent
+
+
+@contextmanager
+def hold_numbered_copy_worktrees(copy: NumberedCopySource) -> Generator[AuthorizedRemovalParent]:
+    """Hold the saved common Git directory and its worktrees directory."""
+    with ExitStack() as opened:
+        common = _hold_copy_common(copy.common_directory, copy.common_identity, opened)
+        worktrees = _hold_copy_worktrees(copy.git_directory, common, opened)
+        worktrees.check_current(copy.git_directory)
+        yield worktrees
+
+
+@contextmanager
+def hold_numbered_copy_git(copy: NumberedCopySource) -> Generator[HeldNumberedCopyGit]:
+    with ExitStack() as opened:
+        common = _hold_copy_common(copy.common_directory, copy.common_identity, opened)
+        registration = _hold_copy_registration(copy.git_directory, common, opened)
+        if CopyDirectoryIdentity.from_stat(os.fstat(registration.directory)) != copy.git_identity:
+            raise RemovalTreeChanged(f"{copy.git_directory}: the saved Git registration changed")
+        yield HeldNumberedCopyGit(common, registration)
+
+
+def check_numbered_copy_git(copy: NumberedCopySource, parent: AuthorizedRemovalParent,
+                            held: HeldNumberedCopyGit) -> None:
+    status = parent.check_entry(copy.path.name)
+    if CopyDirectoryIdentity.from_stat(status) != copy.checkout_identity:
+        raise RemovalTreeChanged(f"{copy.path}: the numbered copy changed")
+    with parent.scan_child(copy.path.name, status) as tree:
+        if git_files.linked_registration_path(tree.path, tree.read_file(".git")) != held.registration.path:
+            raise RemovalTreeChanged(f"{copy.path}: the Git registration changed")
+        _check_copy_git_links(tree, held.registration, held.common)
+
+
+def _registration_identity_fields(identity: CopyDirectoryIdentity) -> dict[str, int]:
+    return {"device": identity.device, "inode": identity.inode}
+
+
+def _numbered_registration_removal(copy: NumberedCopySource, fields: Mapping[str, object]) -> (
+        NumberedRegistrationRemoval | SavedRegistrationRemoval):
+    if fields.get("registration_removed") == _registration_identity_fields(copy.git_identity):
+        return NumberedRegistrationRemoval.REMOVED
+    if "registration_removal" not in fields:
+        return NumberedRegistrationRemoval.UNSTAGED
+    raw = fields["registration_removal"]
+    if not isinstance(raw, dict):
+        raise ValueError("invalid Git registration removal record")
+    saved = cast(dict[str, object], raw)
+    stage = StagedRemoval.read(saved)
+    ready = saved.get("ready_to_unlink")
+    if (stage is None or CopyDirectoryIdentity(stage.device, stage.inode) != copy.git_identity
+            or type(ready) is not bool):
+        raise ValueError("invalid Git registration removal record")
+    phase = RegistrationRemovalPhase.READY_TO_UNLINK if ready else RegistrationRemovalPhase.AWAITING_RENAME
+    return SavedRegistrationRemoval(stage, _recorded_directory(saved, "worktrees"), phase)
+
+
 def _copy_identity_fields(fields: dict[str, object], copy: NumberedCopySource) -> None:
     fields.update(copy_path=str(copy.path.absolute()), source_path=str(copy.source),
                   copy_device=copy.checkout_identity.device, copy_inode=copy.checkout_identity.inode,
@@ -2354,25 +2470,30 @@ def _validate_numbered_copy_record(path: Path, form: BuildCopy, directory: int,
             raise ValueError("copy Git directory is outside the source repository")
         record = NumberedCopySource(path, source, commit, identity, git_directory,
                                     _recorded_directory(fields, "git"), common, common_identity)
-        return NumberedCopyRemovalPending(record)
+        return NumberedCopyRemovalPending(record, _numbered_registration_removal(record, fields))
     current = (os.stat(path.name, dir_fd=directory, follow_symlinks=False) if parent is None
                else parent.check_entry(path.name))
     if identity != CopyDirectoryIdentity.from_stat(current):
         raise ValueError("copy directory identity changed")
-    with ExitStack() as checked:
-        if parent is not None:
-            child = checked.enter_context(parent.scan_child(path.name, current))
-            if not stat.S_ISREG(child.check_entry(".git").st_mode):
-                raise ValueError("copy Git file changed")
+    if parent is None:
         checkout = _copy_git_checkout(path, common, common_identity)
-    if git_files.at(source).common_dir != common:
-        raise ValueError("copy source changed")
-    git_identity = CopyDirectoryIdentity.from_stat(checkout.git_dir_status)
+        if git_files.at(source).common_dir != common:
+            raise ValueError("copy source changed")
+        git_directory = checkout.git_dir
+        git_identity = CopyDirectoryIdentity.from_stat(checkout.git_dir_status)
+    else:
+        with ExitStack() as opened:
+            child = opened.enter_context(parent.scan_child(path.name, current))
+            git_directory = git_files.linked_registration_path(child.path, child.read_file(".git"))
+            common_folder = _hold_copy_common(common, common_identity, opened)
+            registration = _hold_copy_registration(git_directory, common_folder, opened)
+            _check_copy_git_links(child, registration, common_folder)
+            git_identity = CopyDirectoryIdentity.from_stat(os.fstat(registration.directory))
     if fields.get("ready") is not False or "git_directory" in fields:
-        if (checkout.git_dir != _recorded_path(fields, "git_directory")
+        if (git_directory != _recorded_path(fields, "git_directory")
                 or git_identity != _recorded_directory(fields, "git")):
             raise ValueError("copy Git directory identity changed")
-    return NumberedCopySource(path, source, commit, identity, checkout.git_dir, git_identity, common, common_identity)
+    return NumberedCopySource(path, source, commit, identity, git_directory, git_identity, common, common_identity)
 
 
 def numbered_copy_record(path: Path, *, parent: AuthorizedRemovalParent | None = None) -> NumberedCopyRecord:
@@ -2613,6 +2734,31 @@ def mark_numbered_copy_removal(copy: NumberedCopySource, *, parent: AuthorizedRe
         _copy_identity_fields(fields, copy)
         fields["removing"] = True
         _publish_lease(path, directory, fields)
+
+
+def save_numbered_registration_removal(copy: NumberedCopySource, parent: AuthorizedRemovalParent,
+                                      removal: SavedRegistrationRemoval | Literal[NumberedRegistrationRemoval.REMOVED]) -> None:
+    """Sync the registration removal state while the copy lock is held."""
+    import json
+
+    path = copy.path
+    parent.check_current(path)
+    _current_copy_lock(path, parent.directory)
+    fields = _read_folder_lease(path, parent.directory, authorized=parent)
+    form = _record_numbered_copy_path(path)
+    record = _validate_numbered_copy_record(path, form, parent.directory, fields, parent=parent)
+    if not isinstance(record, NumberedCopyRemovalPending) or record.copy != copy:
+        raise RemovalTreeChanged(f"{path}: the saved removal changed")
+    if isinstance(removal, SavedRegistrationRemoval):
+        fields["registration_removal"] = {
+            **removal.stage.fields(), "worktrees_device": removal.worktrees.device,
+            "worktrees_inode": removal.worktrees.inode,
+            "ready_to_unlink": removal.phase is RegistrationRemovalPhase.READY_TO_UNLINK,
+        }
+    else:
+        _ = fields.pop("registration_removal", None)
+        fields["registration_removed"] = _registration_identity_fields(copy.git_identity)
+    write_checked_removal_text(parent, lease_path(path).name, json.dumps(fields) + "\n")
 
 
 NUMBERED_COPY_LOCK_ENV = "NUMBERED_COPY_LOCK_FD"
@@ -4926,7 +5072,10 @@ def copy_build_folder(spec: BuildFolderSpec) -> Generator[Path]:
             _release_build_folder(path)
 
 
-def _unlink_transient_lock(lease: HeldFolderRemovalLease) -> None:
+def _unlink_transient_lock(lease: HeldFolderRemovalLease, *, require_current_parent: bool = False) -> None:
+    if require_current_parent and (not build_folder_lock.parent_current(lease.folder, lease.directory)
+                                   or _parent_has_symlink(lease.folder.parent)):
+        return
     if build_folder_lock.lock_current(lease.folder, lease.directory, lease.descriptor):
         os.unlink(lease.folder.name + ".lock", dir_fd=lease.directory)
 
@@ -5114,7 +5263,7 @@ def _folder_has_expired(path: Path, directory: int, cutoff: float, form: FolderF
                 fields = _read_folder_lease(path, directory, authorized=parent)
                 return (fields.get("ready") is False
                         and _lease_time(fields.get("last_use")).timestamp() <= cutoff
-                        and isinstance(_numbered_copy_record(path, form, directory), NumberedCopySource))
+                        and isinstance(_numbered_copy_record(path, form, directory, parent=parent), NumberedCopySource))
             except (OSError, ValueError, RuntimeError):
                 return False
         return stat.S_ISREG(stamp.st_mode) and stamp.st_mtime <= cutoff
@@ -5153,12 +5302,14 @@ def release_removed_folder(path: Path, *, parent: AuthorizedRemovalParent,
         if not isinstance(lease, HeldFolderRemovalLease):
             return FolderPairRelease.LOCK_HELD
         if lease.created:
-            _ = locks.callback(_unlink_transient_lock, lease)
+            _ = locks.callback(_unlink_transient_lock, lease, require_current_parent=True)
+        if not build_folder_lock.parent_current(path, directory) or _parent_has_symlink(path.parent):
+            return FolderPairRelease.PAIR_KEPT
         identities = lease.sidecar_identities()
         if before_release is not None:
             before_release(path)
         _check_removal_sidecars(path, parent)
-        removed = lease.unlink_matching_sidecars(identities, checked_parent=True)
+        removed = lease.unlink_matching_sidecars(identities, reject_parent_links=True)
         if present <= removed and lock_name in removed:
             return FolderPairRelease.RELEASED
         if removed:

@@ -1,10 +1,11 @@
 """Numbered copies retain work, reuse files, and enforce their locks."""
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, ExitStack, redirect_stderr, redirect_stdout
 import fcntl
+from inspect import signature
 import io
 import json
 import os
@@ -26,6 +27,7 @@ from scripts.copies import copies
 from scripts.lib import build_copies, build_folder_lock, build_folders, conf, copy_record, file_lock, git_files, git_rescue, scratch, session_folder
 from scripts.lib.build_copies_test_support import fixed_registration_snapshot, private_copy_config
 from scripts.lib.descendants import adopt_descendants
+from scripts.lib.fork_test_support import ForkChildren
 from scripts.lib.git_test_support import commit_repository
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.lib.process_group import send_process_group
@@ -351,12 +353,39 @@ class BuildCopiesTests(unittest.TestCase):
         with (mock.patch.object(build_copies, "_git", side_effect=failure) as git,
               self.assertRaises(build_copies.CopyGitFailure) as raised):
             _ = build_copies.remove_numbered_copy(path)
-        git.assert_called_once_with(self.source, "worktree", "prune")
+        git.assert_called_once_with(mock.ANY, "--git-dir", mock.ANY, "worktree", "prune", pass_fds=mock.ANY, env=mock.ANY)
         self.assertIs(raised.exception, failure)
         self.assertFalse(path.exists())
         self.assertFalse(parent.exists())
         self.assertFalse(parent.parent.exists())
         self.assertTrue(parent.parent.parent.is_dir())
+
+    def test_numbered_copy_prune_holds_the_claim_and_uses_the_original_git_directory(self) -> None:
+        with self.take_queue_copy() as copy:
+            path = copy.path
+        record = build_folders.numbered_copy_record(path)
+        assert isinstance(record, build_folders.NumberedCopySource)
+        moved = self.root / "original-source"
+        replacement = self.root / "replacement-source"
+        replacement.mkdir()
+        _ = self.git(replacement, "init", "-q")
+        run_git = build_copies._git  # pyright: ignore[reportPrivateUsage]
+
+        def swap_source(source: Path, *arguments: str, pass_fds: Sequence[int] = (),
+                        env: Mapping[str, str] | None = None) -> str:
+            self.assertEqual(arguments[-2:], ("worktree", "prune"))
+            with (self.assertRaises(build_folders.BuildFolderClaimHeld),
+                  build_folders.build_folder_claim_lock(path, build_folders.build_root(), exclusive=True)):
+                self.fail("the prune did not hold the copy claim")
+            _ = self.source.rename(moved)
+            _ = replacement.rename(self.source)
+            return run_git(source, *arguments, pass_fds=pass_fds, env=env)
+
+        with mock.patch.object(build_copies, "_git", side_effect=swap_source) as prune:
+            _ = build_copies.remove_numbered_copy(path)
+        prune.assert_called_once()
+        self.assertFalse((moved / record.git_directory.relative_to(self.source)).exists())
+        self.assertTrue((self.source / ".git/HEAD").is_file())
 
     def test_remove_numbered_copy_clears_the_pair_of_a_removed_folder(self) -> None:
         with self.take_queue_copy() as copy:
@@ -427,6 +456,63 @@ class BuildCopiesTests(unittest.TestCase):
         self.assertTrue(record.git_directory.is_dir())
         self.assertEqual(self.git(moved, "rev-parse", "HEAD"), self.base)
         self.assertIsInstance(build_folders.numbered_copy_record(path), build_folders.NumberedCopyRemovalPending)
+
+    def test_saved_copy_removal_keeps_the_intent_when_the_common_directory_moves(self) -> None:
+        with self.take_queue_copy() as copy:
+            path = copy.path
+        record = build_folders.numbered_copy_record(path)
+        assert isinstance(record, build_folders.NumberedCopySource)
+        with build_folders.folder_removal_lease(path):
+            build_folders.mark_numbered_copy_removal(record)
+            shutil.rmtree(path)
+        moved = record.common_directory.with_name("moved-git")
+        _ = record.common_directory.rename(moved)
+
+        result, = build_copies.release_unit_copies(path.parent)
+
+        self.assertIsInstance(result, build_copies.KeptCopy)
+        self.assertTrue((moved / record.git_directory.relative_to(record.common_directory)).is_dir())
+        self.assertEqual(build_folders.numbered_copy_record(path), build_folders.NumberedCopyRemovalPending(record))
+        self.assertTrue(path.with_suffix(".lock").exists())
+
+    def test_saved_copy_removal_finishes_after_the_registration_is_unlinked(self) -> None:
+        with self.take_queue_copy() as copy:
+            path = copy.path
+        record = build_folders.numbered_copy_record(path)
+        assert isinstance(record, build_folders.NumberedCopySource)
+        delete = build_folders.CheckedRemovalTree.remove
+
+        def stop_after_unlink(tree: build_folders.CheckedRemovalTree, *, repair_access: bool = False) -> None:
+            delete(tree, repair_access=repair_access)
+            if tree.source == record.git_directory:
+                os.kill(os.getpid(), signal.SIGKILL)
+
+        def interrupted_removal() -> int:
+            with mock.patch.object(build_folders.CheckedRemovalTree, "remove", stop_after_unlink):
+                _ = build_copies.release_unit_copies(path.parent)
+            return 0
+
+        with ForkChildren() as children:
+            result = children.start(interrupted_removal).result()
+        self.assertEqual(result.returncode, -signal.SIGKILL, result.stderr)
+        self.assertFalse(path.exists())
+        self.assertFalse(record.git_directory.exists())
+        self.assertIsInstance(build_folders.numbered_copy_record(path), build_folders.NumberedCopyRemovalPending)
+
+        worktrees = record.git_directory.parent
+        moved = worktrees.with_name("worktrees-moved")
+        _ = worktrees.rename(moved)
+        worktrees.mkdir()
+        kept, = build_copies.release_unit_copies(path.parent)
+        self.assertIsInstance(kept, build_copies.KeptCopy)
+        self.assertTrue(build_folders.lease_path(path).is_file())
+        worktrees.rmdir()
+        _ = moved.rename(worktrees)
+
+        self.assertEqual(build_copies.release_unit_copies(path.parent), [build_copies.ReleasedCopy(path, 0)])
+        for entry in (build_folders.lease_path(path), path.with_suffix(".lock"),
+                      record.git_directory.with_suffix(".lock"), *worktrees.glob(".removing-*")):
+            self.assertFalse(os.path.lexists(entry), entry)
 
     def test_remove_numbered_copy_refuses_a_held_copy(self) -> None:
         with self.take_queue_copy() as copy:
@@ -1289,6 +1375,16 @@ with folders.temporary_build_folder(request) as path:
                 self.assertNotIn(path, [entry.path for entry in self.unused_build_folders()])
         with build_copies.claim_unused_build_folder(path):
             self.assertTrue(checkout.is_dir())
+
+    def test_busy_mark_check_refuses_conflicting_git_evidence(self) -> None:
+        with self.take_queue_copy() as copy:
+            path = copy.path
+        source = build_folders.numbered_copy_record(path)
+        assert isinstance(source, build_folders.NumberedCopySource)
+        check = signature(build_copies._busy_mark_check)  # pyright: ignore[reportPrivateUsage]
+        with build_folders.hold_numbered_copy_git(source) as held, ExitStack() as locks:
+            with self.assertRaises(TypeError):
+                _ = check.bind(path, None, locks, copy_git=held)
 
     def test_repository_with_p_prefix_still_lists_numbered_copies(self) -> None:
         _ = self.git(self.source, "remote", "set-url", "origin", "git@example.invalid:group/p-abcd1234.git")

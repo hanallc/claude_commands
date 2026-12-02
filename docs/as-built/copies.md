@@ -157,12 +157,16 @@ Each copy is checked under its claim lock with `build_copies.claim_unused_build_
 A held copy, a copy with a keep file, or a copy with a live borrower stays, and the command prints `kept <path>: <reason>`.
 A released copy loses its folder, its `.lease.json` and `.lock` files, and its `.git/worktrees` entry.
 The lease records the removal before the delete, so a later `remove` finishes an interrupted release.
+The remover saves the registration stage and the identity of its `worktrees` directory before unlink.
+Recovery uses the held common Git directory to verify the stage and the absence of the original registration.
 Each release prints `removed <path>`.
 Each completed release writes a `sweep_trim` row with the `copy release` cause and the `whole` extent.
 
 `copies.py remove --copy <path>` removes one numbered copy of the caller's unit, or of a unit that the caller runs as showrunner.
 It removes the copy and its Git worktree entry under the claim lock, and it refuses a busy, kept, borrowed or unverified copy.
+It reads the Git link files and runs Git prune through the held directories.
 When the copy folder is gone, it removes only the lock and lease pair, under the free lock.
+Before each sidecar unlink, it checks that the requested path still names the held parent.
 The command also accepts a direct test run at `/build/<repo>/<unit>/<short>/test-runs/<name>` or its remaining lock and lease pair.
 It removes the direct test run only when the lease proves that the owner process has ended.
 The command accepts a named gate parent at `/build/test-runs/<repo>/<unit>/<name>` when the name identifies a worktree output.
@@ -176,7 +180,6 @@ It holds the unit allocation lock during removal.
 The shared remover resolves the root alias and opens the root.
 It opens each component below the root with `O_NOFOLLOW`.
 It checks the current ancestry of the held build root before staging.
-Root identity protection starts when the root descriptor opens. Keep the root configuration stable during that step.
 The remover protects against concurrent parent moves, renames, permanent replacements, and symbolic links that replace a parent.
 It checks owner evidence through the open lease record.
 It uses `AuthorizedRemovalParent` to stage, delete, and recover a checked tree.
@@ -185,16 +188,26 @@ The guest gate passes the root identity and guest mount ID to each module proces
 Each removal authority holds one mount snapshot.
 Startup and saved-intent recovery scope the snapshot to the staged target.
 Parent pruning checks mount IDs through the removal authority.
+Mac smoke upload cleanup uses the same authority and records the staged bundle for recovery.
+The worker resolves the configured upload root before it creates the episode directory.
+Recovery uses that authority to remove the original upload lock after the bundle is gone.
+The worker saves the smoke result with the status removal intent before it stages the status folder.
+The worker flushes the smoke result to stdout before it removes the saved result or its intent.
 On Linux, the scan probes directories, entries on another device, and entries below a target with a listed mount.
 A mount beside the target does not add probes to the scan.
 The remover probes each sidecar before use.
-Keep mounts stable for the lifetime of the authority, including mounts moved into the target.
-On macOS, the exit check detects a mount table change. Deletion can occur before that check.
 On Linux, Git children use the inherited worktree and metadata directories through `/proc/self/fd`.
 On macOS, `F_GETPATH` gives the pathname of each held directory.
 The remover opens each path with `O_NOFOLLOW` and checks its device and inode before and after each Git or Cargo child.
 A mismatch keeps the source or its removal intent.
-Participating writers must honor the removal locks through deletion. A transient swap of the index, HEAD, or refs can change Git evidence.
+
+Removal limits
+
+- Root identity protection starts when the root descriptor opens. Keep the root configuration stable during that step.
+- Keep mounts stable for the lifetime of the authority, including mounts moved into the target. On macOS, the exit check can detect a change after deletion.
+- On macOS, Git prune reopens the pathname from `F_GETPATH` after the first identity check. A replacement can redirect Git prune before the final check detects it.
+- Participating writers must honor the removal locks through deletion. A transient swap of the index, HEAD, or refs can change Git evidence.
+
 Native macOS verification must cover these operations.
 
 - Linked Git review and rescue

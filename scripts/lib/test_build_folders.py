@@ -2569,6 +2569,32 @@ locks.probe_retry_seconds=0.005
                 contents = "replacement\n" if action == "replace-lock" else "original\n"
                 self.assertEqual(lock.read_text(), contents)
 
+    def test_release_removed_folder_rechecks_the_parent_before_each_unlink(self) -> None:
+        current = self.root / "parent"
+        moved = self.root / "moved"
+        current.mkdir()
+        path = current / "tree"
+        lease = path.with_suffix(".lease.json")
+        lock = path.with_suffix(".lock")
+        _ = lease.write_text("lease\n")
+        _ = lock.write_text("original\n")
+        real_unlink = os.unlink
+
+        def unlink(name: str, *, dir_fd: int | None = None) -> None:
+            real_unlink(name, dir_fd=dir_fd)
+            if name == lease.name:
+                _ = current.rename(moved)
+                current.mkdir()
+                _ = lease.write_text("replacement lease\n")
+                _ = lock.write_text("replacement lock\n")
+
+        with (mock.patch.object(os, "unlink", side_effect=unlink),
+              folders.authorized_removal_parent(path) as parent):
+            self.assertIs(folders.release_removed_folder(path, parent=parent), folders.FolderPairRelease.PARTIAL)
+        self.assertEqual((moved / lock.name).read_text(), "original\n")
+        self.assertEqual(lease.read_text(), "replacement lease\n")
+        self.assertEqual(lock.read_text(), "replacement lock\n")
+
     def test_move_name_cleanup_keeps_a_replacement_lease(self) -> None:
         old = self.root / "old"
         old.mkdir()

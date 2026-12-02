@@ -55,6 +55,7 @@ from scripts.lib import build_folders, conf, conf_reads, free_space, session_fol
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.build_copies_test_support import FixedRegistrationKillPoint, fixed_registration_snapshot, kill_fixed_registration
 from scripts.lib.checkout_test_support import copy_runtime, write_stdlib_tool
+from scripts.lib.fork_test_support import ForkChildren
 from scripts.production.cli_fixture import invoke_cli
 from scripts.production import staff
 from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, isolated_staff_file
@@ -1376,21 +1377,67 @@ class FixedFolderRouteTests(unittest.TestCase):
     def test_smoke_recovery_removes_an_interrupted_bundle_retirement(self) -> None:
         episode = "d" * 32
         record = mac_queue_worker.smoke_folder_record(episode)
-        upload = self.root / f"smoke.bundle.{episode}" / "smoke.bundle"
+        uploads = self.root / "uploads"
+        uploads.mkdir()
+        alias = self.root / "upload-alias"
+        alias.symlink_to(uploads, target_is_directory=True)
+        _ = write_config_fixture(self.root / "production.conf", f"mac_run_bundle={alias / 'smoke.bundle'}\n")
+        upload = alias / f"smoke.bundle.{episode}" / "smoke.bundle"
         upload.parent.mkdir()
         _ = upload.write_text("fixture bundle")
-        write_text_atomic(record, json.dumps({"checkout": str(self.checkout), "launch": "", "bundle": str(upload)}))
+        launch = self.root / "launch"
+        launch.touch()
+        keep = build_folders.copy_keep_file(self.checkout)
+        token = mac_queue_worker.smoke_launch_token(self.checkout, episode)
+        with build_folders.fixed_repository_build_folder("hana", machine="mac", unit="demo") as checkout:
+            self.assertEqual(checkout, self.checkout)
+            write_text_atomic(record, json.dumps({"checkout": str(checkout), "launch": str(launch), "bundle": str(upload)}))
+            write_text_atomic(keep, str(record) + "\n")
+            token.touch()
 
-        with mock.patch.object(shutil, "rmtree", side_effect=OSError("interrupted removal")):
-            with self.assertRaisesRegex(OSError, "interrupted removal"):
+        installed = self.root / "installed/scripts"
+        (installed / "production").mkdir(parents=True)
+        _ = shutil.copy2(Path(mac_queue_worker.__file__).resolve().parents[1] / "production/mac_run.sh",
+                         installed / "production/mac_run.sh")
+        (installed / "lib").mkdir()
+        proof = installed / "lib/py"
+        _ = proof.write_text('#!/bin/sh\n[ "$2" = stop-checkout ] && [ "$3" = "$FIXTURE_CHECKOUT" ] || exit 4\n'
+                             + 'printf "%s\\n" "hana-instances: checkout clear"\n')
+        proof.chmod(0o755)
+
+        def stop_before_removal(*, repair_access: bool) -> None:
+            self.assertFalse(repair_access)
+            os.kill(os.getpid(), signal.SIGKILL)
+
+        def interrupted_cleanup() -> int:
+            with mock.patch.object(build_folders.CheckedRemovalTree, "remove", side_effect=stop_before_removal):
                 mac_queue_worker.clear_smoke_bundle(upload, episode)
+            return 0
 
+        with mock.patch.dict(os.environ, {"TMPDIR": str(alias)}), ForkChildren() as children:
+            result = children.start(interrupted_cleanup).result()
+        self.assertEqual(result.returncode, -signal.SIGKILL, result.stderr)
+
+        intent = uploads / f".{upload.parent.name}.smoke-removal.json"
+        lock = uploads / (upload.parent.name + ".lock")
         self.assertFalse(upload.parent.exists())
-        retired, = self.root.glob(f"*{episode}*")
-        self.assertEqual((retired / upload.name).read_text(), "fixture bundle")
-        self.assertEqual(mac_queue_worker.recover_smoke_folder(episode), 0)
+        self.assertTrue(record.is_file())
+        self.assertTrue(intent.is_file())
+        self.assertTrue(lock.is_file())
+        self.assertTrue(keep.is_file())
+        [staged] = [path for path in uploads.glob(".removing-*") if path.is_dir()]
+        self.assertEqual((staged / upload.name).read_text(), "fixture bundle")
+
+        with (mock.patch.object(mac_queue_worker, "__file__", str(installed / "mac_test/mac_queue_worker.py")),
+              mock.patch.dict(os.environ, {"FIXTURE_CHECKOUT": str(self.checkout), "TMPDIR": str(alias)})):
+            self.assertEqual(mac_queue_worker.recover_smoke_folder(episode), 0)
         self.assertFalse(record.exists())
-        self.assertFalse(retired.exists())
+        self.assertFalse(intent.exists())
+        self.assertFalse(lock.exists())
+        self.assertFalse(keep.exists())
+        self.assertFalse(token.exists())
+        self.assertFalse(launch.exists())
+        self.assertFalse(any(uploads.glob(".removing-*")))
 
     def test_delayed_offload_recovery_cannot_scan_the_next_build(self) -> None:
         state = Path("state/claim.folder")
@@ -1491,7 +1538,11 @@ class FixedFolderRouteTests(unittest.TestCase):
         ref = subprocess.check_output(["git", "-C", str(incoming), "symbolic-ref", "HEAD"], text=True).strip()
         source_bundle = self.root / "source bundle"
         episode = "a" * 32
-        bundle = self.root / f"remote bundle.{episode}" / "remote bundle"
+        upload_root = self.root / "uploads"
+        upload_root.mkdir()
+        upload_alias = self.root / "upload-alias"
+        upload_alias.symlink_to(upload_root, target_is_directory=True)
+        bundle = upload_alias / f"remote bundle.{episode}" / "remote bundle"
         _ = RUN_SUBPROCESS(["git", "-C", str(incoming), "bundle", "create", str(source_bundle), ref], check=True)
         target = self.checkout / "target"
         target.mkdir(parents=True)
@@ -1521,6 +1572,8 @@ class FixedFolderRouteTests(unittest.TestCase):
                         elif line == f"mac_smoke_upload={episode}\n".encode():
                             self.assertEqual(build_folders.build_folder_state(self.checkout), "held")
                             self.assertFalse(bundle.exists())
+                            saved = cast(dict[str, object], json.loads(mac_queue_worker.smoke_folder_record(episode).read_text()))
+                            self.assertEqual(saved["bundle"], str(upload_root / bundle.parent.name / bundle.name))
                             _ = shutil.copyfile(source_bundle, bundle)
                             _ = child.stdin.write(b"\n")
                             child.stdin.flush()
