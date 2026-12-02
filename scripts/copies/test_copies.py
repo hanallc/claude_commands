@@ -478,6 +478,21 @@ class GoneUnitLockTests(unittest.TestCase):
         self.assertIn("an active staff row names old", errors)
         self.assert_locks_stay()
 
+    def test_remove_copy_keeps_locks_when_only_the_local_record_shows_removal(self) -> None:
+        self.record_unit(retired=False)
+        authority = staff.snapshot()
+        (unit,) = authority.find(kind="unit")
+        active = unit.worktree
+        assert isinstance(active, staff.PresentWorktree)
+        _ = staff.set_worktree(unit.id, staff.RemovedWorktree(active.machine, active.path), expected=active)
+
+        with mock.patch.object(staff, "authority_snapshot", return_value=authority):
+            status, _, errors = self.remove(self.showrunner_session)
+
+        self.assertNotEqual(status, 0)
+        self.assertIn("an active staff row names old", errors)
+        self.assert_locks_stay()
+
     def test_remove_copy_keeps_locks_while_the_unit_folder_exists(self) -> None:
         self.record_unit()
         self.unit.mkdir(parents=True)

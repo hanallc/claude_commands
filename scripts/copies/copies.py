@@ -2046,8 +2046,8 @@ def require_gone_unit_showrunner(parent: build_folders.BuildUnitParent) -> str:
     unit = parent.unit
     prefix = f"{parent.path}: kept: "
     try:
-        record = staff.local_snapshot()
-    except staff.StaffUnreadable as error:
+        record = staff.snapshot()
+    except (OSError, UnicodeError, conf.Unusable, staff.StaffRefused, staff.StaffNotFound) as error:
         raise CopyError(prefix + f"cannot read staff: {error}") from error
     rows = [row for row in record.rows if row.kind == "unit" and row.name.casefold() == unit.casefold()]
     if any(not isinstance(row.worktree, staff.RemovedWorktree) for row in rows):
