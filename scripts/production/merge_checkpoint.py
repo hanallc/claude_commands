@@ -32,7 +32,6 @@ from functools import partial
 from pathlib import Path, PurePath, PurePosixPath
 from types import FrameType
 from typing import NamedTuple, cast
-from uuid import uuid4
 
 from scripts.buildlog import record as build_record, store as build_store
 from scripts.copies import copies
@@ -1221,11 +1220,10 @@ def prepare_checkpoint(production: ProductionDocument, merge_head: str, *, publi
     return tuple(output.splitlines())
 
 
-def push_git(production: ProductionDocument, tested_tip: str | bool) -> str:
-    """Push a fixed commit. A boolean selects rollback for a direct call."""
+def push_git(production: ProductionDocument, tested_tip: str) -> str:
+    """Push the tested commit. The push never reads the checkout HEAD."""
     checkout = production.checkout
-    tip = tested_tip if isinstance(tested_tip, str) else good(git(checkout, "rev-parse", "HEAD"), "push")
-    before_merge_tip = good(git(checkout, "rev-parse", f"{tip}^1"), "push") if tested_tip is True else ""
+    tip = tested_tip
 
     def run_push(source: Path, *args: str) -> str:
         branch = production.merge_branch
@@ -1242,7 +1240,7 @@ def push_git(production: ProductionDocument, tested_tip: str | bool) -> str:
                                            "complete the behavior check and send the checkpoint again") from error
         return good(git(source, *args), "push")
 
-    with push_rollback(production, before_merge_tip, expected_tip=tip):
+    with push_rollback(production, "", expected_tip=tip):
         require_live_files_clear(checkout, tip, "push")
         promotion.push_checkpoint(production, tip, run_push=run_push)
     checkpoint_gate.report("push", "ok", f"{production.merge_branch} pushed at {tip}")
@@ -1459,67 +1457,38 @@ def run_validation_push(command: list[str], checkout: Path, log: Path, environme
         return output.read()
 
 
-def validation_formatter_tip(production: ProductionDocument, start_tip: str, action: str) -> str:
-    """Identify the last formatter commit when this validator owns every ref update after the start."""
-    ref = f"refs/heads/{production.merge_branch}"
-    result = git(production.checkout, "reflog", "show", "--format=%H%x09%gs", ref)
-    if result.returncode:
-        return ""
-    tip = ""
-    for entry in result.stdout.splitlines():
-        commit, _, subject = entry.partition("\t")
-        if commit == start_tip:
-            return tip
-        if not subject.startswith(action + ": "):
-            break
-        tip = tip or commit
-    return ""
+def push_validate(production: ProductionDocument, fix_commit: str, log: Path, cancel_prior: bool = False,
+                  *, tested_tip: str) -> str:
+    """Validate the tested tip in a private copy and publish that exact commit.
 
-
-def push_validate(production: ProductionDocument, fix_commit: str, may_undo: bool, log: Path,
-                  cancel_prior: bool = False, *, tested_tip: str = "") -> str:
+    No step reads the checkout HEAD. A commit added to the checkout after the tests never reaches origin.
+    """
     script = checkpoint_gate.tool("validate_and_push.sh", Path.home() / ".claude/scripts/validate_and_push/validate_and_push.sh",
                   "MERGE_CHECKPOINT_VALIDATE_AND_PUSH")
     command = [script, "--quick", "--to", production.merge_branch,
                "--fix-commit", fix_commit]
     if cancel_prior:
         command.append("--cancel-prior")
-    before_merge_tip = good(git(production.checkout, "rev-parse", "HEAD^1"), "push") if may_undo else ""
-    with push_rollback(production, before_merge_tip, expected_tip=tested_tip) as rollback:
-        try:
-            paths = production_doc.resolve_production_paths(production.doc)
-        except production_doc.ProductionPathsError as error:
-            raise checkpoint_gate.Stop("push", "held", str(error), "repair the production paths") from error
-        base = (require_tested_tip(production, tested_tip) if tested_tip
-                else good(git(production.checkout, "rev-parse", "HEAD"), "push"))
+    with push_rollback(production, "", expected_tip=tested_tip) as rollback:
+        base = require_tested_tip(production, tested_tip)
         require_live_files_clear(production.checkout, base, "push")
         environment = main_push_lock.held_environment(production.checkout)
         environment["PRODUCTION_INTEGRATION_PUSH"] = promotion.integration_push_script(production)
-        if isinstance(paths, production_doc.EnrolledPaths):
-            tip = validate_checkpoint_copy(production, base, command, log)
-            rollback.expected_tip = tip
-            push = ["bash", str(Path(script).resolve().with_name("push_direct.sh"))]
-            environment.update(PUSH_TARGET_BRANCH=production.merge_branch, CI_VALIDATED_BASE=base,
-                               CANCEL_PRIOR=str(cancel_prior).lower())
-            try:
-                publication = run_validation_push([*push, "--publish-only", tip], production.checkout, log, environment)
-            except ValidationPushFailed as error:
-                error.formatter_tip = tip
-                raise
-            published = publication.splitlines()[-1].split() if publication else []
-            if len(published) != 2 or published[1] not in ("pushed", "contained"):
-                raise checkpoint_gate.Stop("push", "failed", "validation returned no publication receipt",
-                                           "inspect origin before retrying")
-            _ = run_validation_push([*push, "--follow-published", *published], production.checkout, log, environment)
-        else:
-            action = f"checkpoint validation {uuid4().hex}"
-            environment["GIT_REFLOG_ACTION"] = action
-            try:
-                _ = run_validation_push(command, production.checkout, log, environment)
-            except ValidationPushFailed as error:
-                error.formatter_tip = validation_formatter_tip(production, base, action)
-                raise
-            tip = good(git(production.checkout, "rev-parse", "HEAD"), "push")
+        tip = validate_checkpoint_copy(production, base, command, log)
+        rollback.expected_tip = tip
+        push = ["bash", str(Path(script).resolve().with_name("push_direct.sh"))]
+        environment.update(PUSH_TARGET_BRANCH=production.merge_branch, CI_VALIDATED_BASE=base,
+                           CANCEL_PRIOR=str(cancel_prior).lower())
+        try:
+            publication = run_validation_push([*push, "--publish-only", tip], production.checkout, log, environment)
+        except ValidationPushFailed as error:
+            error.formatter_tip = tip
+            raise
+        published = publication.splitlines()[-1].split() if publication else []
+        if len(published) != 2 or published[1] not in ("pushed", "contained"):
+            raise checkpoint_gate.Stop("push", "failed", "validation returned no publication receipt",
+                                       "inspect origin before retrying")
+        _ = run_validation_push([*push, "--follow-published", *published], production.checkout, log, environment)
     checkpoint_gate.report("push", "ok", f"validated and pushed {tip}")
     return tip
 
@@ -2011,7 +1980,7 @@ def publish_checkpoint(request: MergeRequest, log_folder: Path, tested_tip: str)
         return push_git(request.production, tested_tip)
     return push_validate(request.production,
                          f"ci({request.production.name}): format fixes after {request.unit.name} phase {request.phase}",
-                         False, log_folder / f"merge_{request.commit[:7]}_push.log", request.cancel_prior,
+                         log_folder / f"merge_{request.commit[:7]}_push.log", request.cancel_prior,
                          tested_tip=tested_tip)
 
 
@@ -3324,7 +3293,7 @@ def run_handoff(request: ChildHandoffRequest) -> int:
                 else:
                     tip = push_validate(request.production,
                                         f"ci({request.production.name}): format fixes after {request.child.name} style hand-off",
-                                        False, request.scratch / f"merge_{checkpoint[:7]}_push.log", tested_tip=tested_tip)
+                                        request.scratch / f"merge_{checkpoint[:7]}_push.log", tested_tip=tested_tip)
             report_pushed_worktrees(request.production, present=True)
             published = promote_handoff(request, merge_head, tip)
         finish_handoff_promotion(request, merge_head, published)

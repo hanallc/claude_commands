@@ -204,7 +204,8 @@ exec {git} "$@"
 """
                     self.executable(self.bin / "git", merge_wrapper.replace("__ON_MERGE__", 'kill -KILL "$PPID"'))
                 cause = "fatal: CI discovery failed after publication"
-                formatter_edit = "partial formatter edit\n"
+                # An operator edit in the checkout makes the rollback fail; validation itself runs in a copy.
+                formatter_edit = "operator edit\n"
                 self.executable(self.bin / "validate_and_push.sh", STUB + f"""
 import signal
 import subprocess
@@ -220,7 +221,7 @@ if not {partial!r} and not first_attempt.is_file():
     os.kill(os.getppid(), signal.SIGKILL)
 else:
     if {rollback_fails!r}:
-        Path({path!r}).write_text({formatter_edit!r})
+        Path({str(self.checkout / path)!r}).write_text({formatter_edit!r})
     print("=== STEP: taplo ===", flush=True)
     print("error: invalid TOML", file=sys.stderr, flush=True)
     print("  ┌─ {path}:2:5", file=sys.stderr, flush=True)

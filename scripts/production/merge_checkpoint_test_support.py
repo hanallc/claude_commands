@@ -205,6 +205,14 @@ if name == "verify.sh":
             raise SystemExit(status)
 if (state / ("fail-" + name)).exists():
     raise SystemExit(1)
+if name == "push_direct.sh" and args[:1] == ["--publish-only"]:
+    # Publish the exact commit as push_direct.sh does, and print its receipt.
+    import subprocess
+    target = "refs/heads/" + os.environ["PUSH_TARGET_BRANCH"]
+    subprocess.run(["git", "push", "origin", args[1] + ":" + target], check=True, capture_output=True,
+                   timeout=TEST_HANG_GUARD_SECS)
+    print(args[1], "pushed")
+    raise SystemExit(0)
 if name == "basedpyright":
     print("0 errors, 0 warnings, 0 notes", flush=True)
     print("venv .venv subdirectory not found in venv path " + os.getcwd() + ".", file=sys.stderr)
@@ -424,6 +432,9 @@ class MergeCheckpointFixture(unittest.TestCase):
         (home / "rust/hanadocs/change-review").mkdir(parents=True)
         home_stubs = self.root / "home-stubs"
         home_stubs.mkdir()
+        # The validate push starts push_direct.sh with bash, so a shell script starts the Python stub.
+        self.executable(home_stubs / "push_direct.sh", STUB)
+        self.executable(self.bin / "push_direct.sh", f'#!/bin/sh\nexec {shlex.quote(str(home_stubs / "push_direct.sh"))} "$@"\n')
         for relative, name in ((".claude/scripts/direct", "verify.sh"),
                                (".claude/scripts/validate_and_push", "validate_and_push.sh"),
                                (".claude/scripts/production", "review_regime.py")):

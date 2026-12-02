@@ -345,9 +345,12 @@ Sync refuses incoming paths that overlap the live document, LOG, or notes.
      Admission uses `BUILDLOG_UNIT` or the calling session's unit from the staff record.
      Before publication, check that the merge checkout and branch still point to the tested tip.
      A moved tip cancels publication with status 77 and keeps the local changes.
+     No publication step reads the checkout HEAD (List 1122).
      The direct Git push uses the checked commit ID as the source.
-     A failed validation can roll back formatter commits from this run.
-     The branch reflog must show only updates from this validation since the checked commit.
+     `ValidateAndPush` validates the checked commit in a private copy with `--validate-only`.
+     A formatter commit from that copy enters the checkout only by fast-forward from the checked commit.
+     Then `push_direct.sh --publish-only <tip>` publishes that exact commit, and `--follow-published` follows its CI run.
+     A commit added to the checkout during the tests or the validation cancels publication with status 77.
      `parse_merge_tests` reads backticked entries before the first unquoted parenthesis and splits them with `shlex`.
      Each word expands home and environment variables.
      A remaining `$VAR` or an unavailable executable refuses the command by name.
@@ -388,7 +391,7 @@ Sync refuses incoming paths that overlap the live document, LOG, or notes.
      Preparation failure restores the tip before this run when origin still has its old tip.
      An interrupted promotion and a child handoff use the same test loop.
      Each caller retains its own rollback rule for a failed push.
-     `ValidateAndPush` uses `validate_and_push.sh --quick --to <merge branch>` with the configured fix subject and optional `--cancel-prior`.
+     `ValidateAndPush` uses `validate_and_push.sh --quick --to <merge branch> --validate-only` with the configured fix subject and optional `--cancel-prior`.
      Local promotion fast-forwards each main checkout to the pushed tip and keeps its waiting setting rows live.
      Before it moves the checkout that the running code imports from, `code_pin.pin_before_move` pins later `scripts` imports to that checkout's start commit.
      So a step after the promotion never imports a new module beside old modules in memory. A checkout with local changes under `scripts` is not pinned.

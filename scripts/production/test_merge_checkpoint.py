@@ -13,6 +13,7 @@ from scripts.production import staff
 
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -743,8 +744,9 @@ if "-E" not in args:
             "validation rollback": ("rustfmt", f"error: formatter failed\n --> {rust_file}:2:5"),
             "long diagnostic": ("rustfmt", "error: " + "unexpected closing delimiter in this block; " * 12
                                 + f"\n --> {rust_file}:2:5"),
+            # rustfmt names the absolute path in the validation copy.
             "rustfmt missing module": ("rustfmt", "Error writing files: failed to resolve mod `alpha`: "
-                                       + f"{self.checkout / rust_file} does not exist"),
+                                       + f"@CWD@/{rust_file} does not exist"),
             "cargo-mend warning": ("cargo-mend", f"warning: unused variable\n --> {rust_file}:2:5"),
             "git fatal": ("direct push to production", "fatal: the remote end hung up unexpectedly"),
             "branch moved": ("direct push to production", "merge branch moved during validation"),
@@ -815,7 +817,7 @@ if "-E" not in args:
                                       if failure == "validation rollback" else "")
                     self.executable(self.bin / "validate_and_push.sh", STUB + f"""
 print("=== STEP: {step} ===", flush=True)
-{formatter_edit}print({diagnostic!r}, flush=True)
+{formatter_edit}print({diagnostic!r}.replace("@CWD@", os.getcwd()), flush=True)
 print({validation!r}, flush=True)
 print({progress!r}, file=sys.stderr, flush=True)
 raise SystemExit(1)
@@ -857,26 +859,23 @@ exec {shlex.quote(real_git)} "$@"
                                       result.process.stdout)
                     self.assertNotIn(progress, result.process.stdout)
                     notices = [line for line in result.process.stdout.splitlines() if line.startswith("send ")]
-                    if failure in ("validation rollback", "git fatal", "branch moved"):
+                    if failure in ("git fatal", "branch moved"):
                         self.assertEqual(notices, ["send alpha: the showrunner will inspect the failed command"])
                     else:
                         self.assertEqual(notices, [f"send alpha: repair the push failure in {rust_file} "
                                                    + "and send a new checkpoint"])
-                    self.assertIn(f"=== STEP: {step} ===\n{diagnostic}\n{validation}\n{progress}\n",
-                                  push_log.read_text())
+                    logged = f"=== STEP: {step} ===\n{diagnostic}\n{validation}\n{progress}\n"
+                    self.assertRegex(push_log.read_text(), "[^\n]+".join(map(re.escape, logged.split("@CWD@"))))
                     if failure == "validation rollback":
-                        self.assertIn("rollback failed", result.process.stdout)
-                        self.assertIn("not uptodate", result.process.stdout)
-                        self.assertEqual((self.checkout / rust_file).read_text(), "partial formatter edit\n")
-                        self.assertEqual(self.git("merge-base", "--is-ancestor", checkpoint, "HEAD"), "")
+                        # The partial formatter edit stays in the validation copy.
+                        self.assertFalse((self.checkout / rust_file).exists())
                 if failure == "final-fetch":
                     self.assertIn("test: ok", result.process.stdout)
                     self.assertIn("fixture final fetch failed", result.process.stdout)
                     tested_tip = (self.state / "tested-tip").read_text()
                     self.assertEqual(self.git("merge-base", "--is-ancestor", checkpoint, tested_tip), "")
                     self.assertEqual(self.git("merge-base", "--is-ancestor", main, tested_tip), "")
-                if failure != "validation rollback":
-                    self.assertEqual(self.git("rev-parse", "HEAD"), before)
+                self.assertEqual(self.git("rev-parse", "HEAD"), before)
                 self.assertEqual((self.checkout / "local-only.txt").read_text(), "local commit must survive\n")
                 self.assertEqual(self.git("rev-parse", "refs/heads/production", cwd=self.origin), remote)
                 self.assertEqual(self.git("rev-parse", "refs/heads/main", cwd=self.origin), main)
@@ -1488,7 +1487,9 @@ raise SystemExit(1)
         self.assertEqual(self.git("log", "-1", "--format=%s"), "Operator commit during base check")
         self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), result.before)
 
-    def assert_moved_merge_tip_cancels_publication(self, *, move_during_retest: bool, retest_status: int = 0) -> None:
+    def assert_moved_merge_tip_cancels_publication(self, *, move_during_retest: bool, retest_status: int = 0,
+                                                    push: str = "git") -> None:
+        self.push = push
         self.production_doc(merge_tests_line="- **Merge tests:** `python3 scripts/production/gate.py "
                             + "--checkout . --tests-only`")
         checkpoint = self.checkpoint()
@@ -1517,9 +1518,13 @@ raise SystemExit(1)
         self.assertEqual(self.git("rev-parse", "HEAD^"), tested[-1])
         self.assertEqual(self.git("log", "-1", "--format=%s"), "Operator commit during tests")
         self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), result.before)
+        self.assertEqual(self.events("validate_and_push.sh") + self.events("push_direct.sh"), [])
 
     def test_copied_gate_cancels_publication_when_the_merge_tip_moves(self) -> None:
         self.assert_moved_merge_tip_cancels_publication(move_during_retest=False)
+
+    def test_validated_push_cancels_publication_when_the_merge_tip_moves(self) -> None:
+        self.assert_moved_merge_tip_cancels_publication(move_during_retest=False, push="validate_and_push")
 
     def test_copied_gate_cancels_publication_when_the_retested_tip_moves(self) -> None:
         self.assert_moved_merge_tip_cancels_publication(move_during_retest=True)

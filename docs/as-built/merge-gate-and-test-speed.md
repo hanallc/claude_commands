@@ -1274,6 +1274,7 @@ Rollback and result-record errors appear after the notices.
 Each run starts a fresh shared test log. Tests after main moves append to the same log.
 Publication rollback checks the live origin before it restores the tip.
 It also removes unpublished formatter commits.
+Validation runs in a private copy, so a failed validation leaves no formatter commit in the checkout.
 
 Shrink and as-built items use their commit subject's plan slug within the configured plan folder.
 Subjects without the closing-item format retain the configured plan.
@@ -1283,7 +1284,7 @@ Ancestry holds on a root commit, a tree change, a conflict, or a configured cust
 The hold names the first such commit by its short hash and subject.
 A row that repeats a checkpoint in the batch receives instructions to resume it alone.
 
-`test_merge_checkpoint_batch.py` checks fresh and resumed red batches, formatter rollback, and the next queued item.
+`test_merge_checkpoint_batch.py` checks fresh and resumed red batches, operator commits during validation, and the next queued item.
 `test_merge_checkpoint_rerun.py` covers shared publication and recovery after interruption.
 
 Findings-ledger tests remain in `scripts/direct/test_findings.py`, with `findings_test_support.py` restoring one private fixture seed at the same path for each case. Commands execute the real CLI in-process with a fresh module namespace, so every invocation rereads configuration and all ledger, event, parser and locking code stays active. Stable-ID persistence across invocations and unusable-configuration cases retain real Python subprocesses. All original test bodies and assertions are retained.

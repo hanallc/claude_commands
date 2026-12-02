@@ -1513,7 +1513,7 @@ raise SystemExit(1)
         self.assertEqual(next_item.returncode, 0, next_item.stdout + next_item.stderr)
         _ = self.assert_landed(start, [beta])
 
-    def test_formatter_commit_rolls_back_when_validation_fails(self) -> None:
+    def test_a_failed_validation_keeps_its_formatter_commit_out_of_the_checkout(self) -> None:
         self.promotions = str(self.promote)
         self.push = "validate_and_push"
         self.production_doc()
@@ -1524,7 +1524,6 @@ raise SystemExit(1)
 import subprocess
 trigger = Path("src/formatter-trigger.txt")
 if not trigger.is_file():
-    subprocess.run(["git", "push", "origin", "production"], check=True, timeout=TEST_HANG_GUARD_SECS)
     raise SystemExit(0)
 trigger.write_text("formatted\n")
 subprocess.run(["git", "commit", "-am", "Format alpha"], check=True, timeout=TEST_HANG_GUARD_SECS)
@@ -1540,9 +1539,9 @@ raise SystemExit(1)
         result = self.land_batch([self.batch_line("alpha", "2", alpha), self.batch_line("beta", "2", beta)])
 
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        # Validation runs in a private copy, so its formatter commit never enters the checkout.
         formatter = (self.state / "formatter-tip").read_text()
-        self.assertEqual(self.git("show", "-s", "--format=%s", formatter), "Format alpha")
-        self.assertEqual(self.git("show", f"{formatter}:src/formatter-trigger.txt"), "formatted again")
+        self.assertNotEqual(merge_checkpoint.git(self.checkout, "cat-file", "-e", f"{formatter}^{{commit}}").returncode, 0)
         self.assertIn("error: invalid TOML", result.stdout)
         notices = [line for line in result.stdout.splitlines() if line.startswith("send ")]
         self.assertEqual([line.split(":", 1)[0] for line in notices], ["send alpha", "send beta"])
@@ -1552,37 +1551,32 @@ raise SystemExit(1)
         self.assertEqual(next_item.returncode, 0, next_item.stdout + next_item.stderr)
         _ = self.assert_landed(start, [beta])
 
-    def test_formatter_rollback_keeps_an_intervening_operator_commit(self) -> None:
+    def test_an_operator_commit_during_batch_validation_never_reaches_origin(self) -> None:
         self.push = "validate_and_push"
         self.production_doc()
         start = self.git("rev-parse", "HEAD")
         alpha = self.checkpoint("src/formatter-trigger.txt", "format this\n")
         beta = self.beta_checkpoint("src/beta.txt", "clean beta change\n")
+        # List 1122: an operator commits in the showrunner checkout while validation runs in its copy.
         write_stdlib_tool(self.bin / "validate_and_push.sh", VALIDATION_STUB + r'''
-import os
 import subprocess
-trigger = Path("src/formatter-trigger.txt")
-trigger.write_text("formatted\n")
+Path("src/formatter-trigger.txt").write_text("formatted\n")
 subprocess.run(["git", "commit", "-am", "Format alpha"], check=True, timeout=TEST_HANG_GUARD_SECS)
-operator_env = dict(os.environ)
-operator_env.pop("GIT_REFLOG_ACTION", None)
-subprocess.run(["git", "commit", "--allow-empty", "-m", "Operator commit"], env=operator_env,
+''' + f'''
+subprocess.run(["git", "-C", {str(self.checkout)!r}, "commit", "--allow-empty", "-m", "Operator commit"],
                check=True, timeout=TEST_HANG_GUARD_SECS)
-trigger.write_text("formatted again\n")
-subprocess.run(["git", "commit", "-am", "Format again"], check=True, timeout=TEST_HANG_GUARD_SECS)
-print("=== STEP: taplo ===", flush=True)
-print("error: invalid TOML", file=sys.stderr, flush=True)
-raise SystemExit(1)
 ''')
 
         result = self.land_batch([self.batch_line("alpha", "2", alpha), self.batch_line("beta", "2", beta)])
 
         self.assertEqual(result.returncode, 77, result.stdout + result.stderr)
-        self.assertEqual(self.git("log", "-3", "--format=%s").splitlines(),
-                         ["Format again", "Operator commit", "Format alpha"])
+        self.assertIn("publication cancelled because the tree changed", result.stdout)
+        self.assertEqual(self.git("log", "-1", "--format=%s"), "Operator commit")
+        self.assertNotIn("Format alpha", self.git("log", "--format=%s"))
         self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), start)
+        self.assertEqual(self.events("push_direct.sh"), [])
 
-    def test_formatter_rollback_requires_the_merge_branch(self) -> None:
+    def test_a_branch_switch_during_validation_cancels_publication(self) -> None:
         for switch in self.batch_cases(("-c operator", "--detach")):
             with self.subTest(switch=switch):
                 self.push = "validate_and_push"
@@ -1590,19 +1584,19 @@ raise SystemExit(1)
                 start = self.git("rev-parse", "HEAD")
                 alpha = self.checkpoint("src/formatter-trigger.txt", "format this\n")
                 beta = self.beta_checkpoint("src/beta.txt", "clean beta change\n")
+                # An operator switches the showrunner checkout while validation runs in its copy.
                 write_stdlib_tool(self.bin / "validate_and_push.sh", VALIDATION_STUB + r'''
 import subprocess
 Path("src/formatter-trigger.txt").write_text("formatted\n")
 subprocess.run(["git", "commit", "-am", "Format alpha"], check=True, timeout=TEST_HANG_GUARD_SECS)
 ''' + f'''
-subprocess.run(["git", "switch", *{switch.split()!r}], check=True, timeout=TEST_HANG_GUARD_SECS)
-raise SystemExit(1)
+subprocess.run(["git", "-C", {str(self.checkout)!r}, "switch", *{switch.split()!r}], check=True, timeout=TEST_HANG_GUARD_SECS)
 ''')
 
                 result = self.land_batch([self.batch_line("alpha", "2", alpha), self.batch_line("beta", "2", beta)])
 
                 self.assertEqual(self.git("rev-parse", "HEAD"), self.git("rev-parse", "production"))
-                self.assertEqual(self.git("show", "-s", "--format=%s", "HEAD"), "Format alpha")
+                self.assertNotIn("Format alpha", self.git("log", "--format=%s"))
                 self.assertEqual(self.git("branch", "--show-current"), "operator" if switch == "-c operator" else "")
                 self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), start)
                 self.assertEqual(result.returncode, 77, result.stdout + result.stderr)

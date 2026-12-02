@@ -96,13 +96,42 @@ class MergeCheckpointTests(MergeCheckpointFixture):
         self.assertEqual(self.git("rev-parse", "refs/heads/production", cwd=self.origin), result.before)
         self.assertEqual(self.events("validate_and_push.sh"), [[
             "--quick", "--to", "production", "--fix-commit",
-            "ci(example): format fixes after alpha phase 2",
+            "ci(example): format fixes after alpha phase 2", "--validate-only",
         ]])
+        self.assertEqual(self.events("push_direct.sh"), [])
         self.assertEqual(self.events("review_regime.py"), [])
+
+    def test_a_commit_added_during_validation_never_reaches_origin(self) -> None:
+        # List 1122: validation runs in a private copy, and the push names the tested commit.
+        self.push = "validate_and_push"
+        self.production_doc()
+        self.executable(self.bin / "validate_and_push.sh", STUB + f'''
+import subprocess
+subprocess.run(["git", "-C", {str(self.checkout)!r}, "commit", "--allow-empty", "-m", "Operator commit during validation"],
+               check=True, capture_output=True, timeout=TEST_HANG_GUARD_SECS)
+''')
+        result = self.run_checkpoint(self.checkpoint())
+        self.assertEqual(result.process.returncode, 77, result.process.stdout + result.process.stderr)
+        self.assertIn("publication cancelled because the tree changed", result.process.stdout)
+        self.assertEqual(self.git("log", "-1", "--format=%s"), "Operator commit during validation")
+        self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), result.before)
+        self.assertEqual(self.events("push_direct.sh"), [])
+
+    def test_a_validated_push_publishes_the_tested_commit(self) -> None:
+        self.push = "validate_and_push"
+        self.production_doc()
+        result = self.run_checkpoint(self.checkpoint())
+        self.assertEqual(result.process.returncode, 0, result.process.stdout + result.process.stderr)
+        tip = self.git("rev-parse", "HEAD")
+        self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), tip)
+        self.assertEqual([call[:2] for call in self.events("push_direct.sh")],
+                         [["--publish-only", tip], ["--follow-published", tip]])
+
     def test_cancel_prior_reaches_validate_and_push_only_when_requested(self) -> None:
         self.push = "validate_and_push"
         self.production_doc()
-        self.executable(self.bin / "validate_and_push.sh", STUB + '''
+        # The publication holds the main push lock; validation runs alone in its private copy.
+        self.executable(self.root / "home-stubs/push_direct.sh", STUB + '''
 with (state / "validation-locks").open("a") as output:
     output.write(os.environ.get("MAIN_PUSH_LOCK_HELD", "missing") + "\\n")
 ''')
@@ -338,7 +367,6 @@ with (state / "refreshed-test-locks").open("a") as output:
                 with self.assertRaises(checkpoint_gate.Stop) as stopped:
                     if may_undo:
                         _ = merge_checkpoint.prepare_checkpoint(production, before)
-                        _ = merge_checkpoint.push_git(production, True)
                     else:
                         _ = merge_checkpoint.refresh_pushed_tip(production, before)
                 error = stopped.exception
