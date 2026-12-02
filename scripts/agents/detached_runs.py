@@ -2271,6 +2271,9 @@ def restore_result_evidence(
         if record["status"] != "finished":
             continue
         delivery = record.get("delivery", "")
+        # The transcript proved this delivery; with no receipt, no pane input remains to confirm.
+        if receipt is MissingWorkerResultReceipt.ABSENT and delivery.startswith("already delivered: "):
+            continue
         saved_pass = receipt.assignment if isinstance(receipt, WorkerResultReceipt) else ResultWithoutPass.OUTSIDE
         if isinstance(link, str) and link != instance:
             linked_to_saved_pass = link == (saved_pass.instance if isinstance(saved_pass, ResultSubmissionPass) else "")
