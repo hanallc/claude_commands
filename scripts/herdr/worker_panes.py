@@ -1077,6 +1077,27 @@ def transcript_shows_turn_end_without_result(source: Path, identity: str, run_id
         return False
 
 
+def transcript_quiet_since(source: Path, identity: str, attempted_at: float) -> bool:
+    """Check that the transcript the send recorded has no entry after the attempt."""
+    if not source.is_absolute() or not identity:
+        return False
+    try:
+        if file_lock.device_key(source) != identity:
+            return False
+        records = worker_admission.transcript_records(
+            source, boundary=worker_admission.TranscriptRecordBoundary.COMPLETE_LINES_WITH_TAIL)
+        for fields in records:
+            if isinstance(fields, worker_admission.TornTranscriptRecord):
+                return False
+            # Entries without a time are session metadata, never input.
+            at = rollouts.parse_timestamp(fields.get("timestamp"))
+            if at is not None and at.timestamp() > attempted_at:
+                return False
+        return file_lock.device_key(source) == identity
+    except (OSError, ValueError, OverflowError, subprocess.SubprocessError):
+        return False
+
+
 def _transcript_messages(row: staff.StaffRow) -> list[str] | Kept:
     try:
         backend = staff.backend(row)

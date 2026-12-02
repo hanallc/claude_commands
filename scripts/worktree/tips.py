@@ -271,12 +271,19 @@ def batch_use(repository: Path, commit: str) -> str:
     return ""
 
 
-def live_use(repository: Path, owner: staff.StaffRow, commit: str) -> str:
+def copy_use(commit: str) -> str:
+    """Check for a held copy of the commit or an unknown lease."""
     for lease in build_folders.held_folder_leases():
         if isinstance(lease, build_folders.UnknownFolderLease):
             return f"cannot read the copy lease at {lease.path}: {lease.reason}"
         if lease.commit == commit:
             return f"numbered copy {lease.path} holds the commit"
+    return ""
+
+
+def live_use(repository: Path, owner: staff.StaffRow, commit: str) -> str:
+    if reason := copy_use(commit):
+        return reason
     if land_runs.holds(land_runs.running_lands(), commit):
         return "a running checkpoint names the commit"
     places = land_queue.places()
