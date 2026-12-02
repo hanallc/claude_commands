@@ -1029,9 +1029,13 @@ class CpuUse(TypedDict):
 
 
 class CpuShare(TypedDict):
-    """The percent of its whole machine's CPU that a running row uses now, and the mean over the run when known."""
+    """The latest percent of machine CPU and the run mean, when available."""
     now: float
     average: NotRequired[float]
+
+
+def box_cpu_share(cpu: remote_use.BoxCpu) -> CpuShare:
+    return {"now": cpu.now, "average": cpu.average}
 
 
 class MachineRun(TypedDict):
@@ -1335,6 +1339,7 @@ class MacBuildRow(RowQueueNotes, NamedQueueRow, RunFolderField):
     kind: Literal["mac-build"]
     row_owner: QueueRowName
     cpu: NotRequired[CpuUse]
+    cpu_share: NotRequired[CpuShare]
     row_step: str
     repository: str
     gate_label: str
@@ -2011,6 +2016,8 @@ def mac_work_row(build: queue_view.MacBuild, reading: queue_view.MacBuildReading
             row["because_parts"] = placement_notes["because_parts"]
     if isinstance(build.cpu_seconds, float):
         row["cpu"] = {"seconds": build.cpu_seconds}
+    if isinstance(cpu := reading.cpu.share_for(build.pid, build.started_at), remote_use.BoxCpu):
+        row["cpu_share"] = box_cpu_share(cpu)
     return row
 
 
@@ -4240,6 +4247,8 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                         and admission_records.guest_memory_fresh(sample.read_at, memory_now)):
                     remote_row["used"] = gib(sample.resident_bytes)
                     remote_row["read_at"] = sample.read_at
+                    if isinstance(sample.cpu, remote_use.BoxCpu):
+                        remote_row["cpu_share"] = box_cpu_share(sample.cpu)
                 if step.mac_placement:
                     guest_placements.add(step.mac_placement)
             elif scaler is not None:
@@ -4248,7 +4257,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                     remote_row["read_at"] = step.remote_use.at
                 if isinstance(step.remote_use, remote_use.RemoteUse) and isinstance(box_cpu := step.remote_use.cpu,
                                                                                   remote_use.BoxCpu):
-                    remote_row["cpu_share"] = {"now": box_cpu.now, "average": box_cpu.average}
+                    remote_row["cpu_share"] = box_cpu_share(box_cpu)
                 if placed is None:
                     scaler_only = RunsOn((scaler["target"],))
                     remote_row["runs_on"] = scaler_only.text()
@@ -4771,6 +4780,7 @@ def main(argv: Sequence[str]) -> int:
                             and not admission_records.guest_memory_fresh(row["read_at"], payload["error_at"])):
                         expired: RunRow = {**row, "used": admission_records.RunUseUnavailable("remote memory is unavailable")}
                         _ = expired.pop("read_at")
+                        _ = expired.pop("cpu_share", None)
                         payload["walk"][index] = expired
         write_text_atomic(target, page_json(payload), new_file_mode=0o644)
         if args.once:

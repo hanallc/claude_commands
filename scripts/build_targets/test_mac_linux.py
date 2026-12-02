@@ -31,12 +31,12 @@ from unittest.mock import Mock, call, patch
 
 from scripts.aws_target import cloud_gate
 from scripts.build_hold.owning_session import OwningSession
-from scripts.build_queue import admission_client, admission_protocol as wire, admission_records, admission_wire, execution_identity, first_step, mac_run, placement, progress_profile, queue_place
+from scripts.build_queue import admission_client, admission_protocol as wire, admission_records, admission_wire, execution_identity, first_step, mac_run, placement, progress_profile, queue_place, remote_use
 from scripts.build_queue.admission_jobs import GATE_JOB_NOT_RECORDED, GateJobNotRecorded, StepJob
 from scripts.build_queue.snapshot_codec import UNKNOWN_CALLER
 from scripts.build_targets import build_targets, mac_linux, target_config
 from scripts.build_targets.mac_linux import send_guest_execution
-from scripts.buildlog import machine_facts, store, treekey
+from scripts.buildlog import machine_facts, sample as machine_sample, store, treekey
 from scripts.copies import copies
 from scripts.lib import atomic_file, build_folders, conf, process_group, process_start, scratch
 from scripts.lib import build_copies_test_support
@@ -824,6 +824,31 @@ class GuestEntryTests(unittest.TestCase):
         record = cast(dict[str, object], json.loads(line.removeprefix(prefix)))
         self.assertNotIn('read_at', record)
         self.assertIsNone(read_memory(99, proc))
+
+    def test_guest_cpu_reports_the_latest_sample_and_the_attempt_mean(self) -> None:
+        proc = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        stats = iter(("cpu 10 0 0 80 10 0 0 0 9 0\n",
+                      "cpu 30 0 0 150 20 0 0 0 99 0\n",
+                      "cpu 110 0 0 170 20 0 0 0 999 0\n"))
+        read_ticks = machine_sample.read_cpu_ticks
+
+        def fixture_ticks(path: Path) -> machine_sample.CpuTicks | machine_sample.Unmeasured:
+            _ = path.write_text(next(stats, "cpu 110 0 0 170 20 0 0 0 999 0\n"))
+            return read_ticks(path)
+
+        read_fd, write_fd = os.pipe()
+        self.addCleanup(os.close, write_fd)
+        with (os.fdopen(read_fd, 'rb', buffering=0) as pipe,
+              patch.object(mac_linux, 'PROC_ROOT', proc),
+              patch.object(machine_sample, 'read_cpu_ticks', fixture_ticks),
+              patch.object(mac_linux, 'guest_resident_bytes', return_value=1),
+              patch.object(admission_records, 'GUEST_MEMORY_INTERVAL_SECONDS', 0.05),
+              mac_linux.report_guest_memory('fixture-attempt', write_fd, Lock())):
+            for expected in (None, {'now': 20.0, 'average': 20.0}, {'now': 80.0, 'average': 50.0}):
+                self.assertTrue(select.select([pipe], [], [], 3)[0])
+                line = pipe.readline().removeprefix(mac_linux.GUEST_MEMORY.encode())
+                report = admission_records.parse_guest_memory_report(line)
+                self.assertEqual(report.get('cpu'), expected)
 
     def test_guest_memory_drops_a_sample_when_the_reply_pipe_is_full(self) -> None:
         read_fd, write_fd = os.pipe()
@@ -2843,7 +2868,8 @@ fi
     def test_guest_memory_stream_stamps_only_the_armed_attempt_with_natedev_time(self) -> None:
         sidecar = self.root / 'placement.cgroup'
         now = 200_000.0
-        sample = {'attempt': 'stream-attempt', 'resident_bytes': 2 << 30, 'read_at': now + 120}
+        sample = {'attempt': 'stream-attempt', 'resident_bytes': 2 << 30, 'read_at': now + 120,
+                  'cpu': {'now': 80.0, 'average': 50.0}}
         records = (sample, {**sample, 'attempt': 'old'}, {**sample, 'resident_bytes': -1})
         reply = '\n'.join(mac_linux.GUEST_MEMORY + json.dumps(record) for record in records)
         start = mac_linux.run_start_line('stream-attempt')
@@ -2856,6 +2882,9 @@ fi
         self.assertEqual((result.returncode, result.stdout), (0, b'reply\n'))
         saved = cast(object, json.loads(admission_records.guest_memory_path(sidecar).read_bytes()))
         self.assertEqual(saved, {**sample, 'attempt': self.placed.attempt, 'read_at': now})
+        self.assertEqual(admission_records.read_guest_memory(sidecar, self.placed.attempt, now),
+                         admission_records.ConfirmedGuestMemory(self.placed.attempt, 2 << 30, now,
+                                                                remote_use.BoxCpu(80.0, 50.0)))
 
     def test_guest_ignores_progress_lines_in_module_stderr(self) -> None:
         sidecar = self.root / 'placement.cgroup'

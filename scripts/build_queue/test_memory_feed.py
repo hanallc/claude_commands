@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from scripts.review_links.browser_test_support import assert_status_states
 from scripts.build_queue import admission_records, admission_service, execution_identity, limits_view, placement, queue_evidence, queue_wait
+from scripts.build_queue.remote_use import BoxCpu, CpuNotReported
 from scripts.build_queue import snapshot_codec as codec
 from scripts.build_queue.test_queue_view import with_converted_executions
 
@@ -61,6 +62,7 @@ from scripts.build_queue.scope_activity import (RunningServiceJob, IdleService, 
 from scripts.herdr import herdr
 from scripts.lint import test_memory_admit as memory_tests
 from scripts.lint.memory_test_support import write_pressure_reading
+from scripts.mac_test import mac_cpu
 from scripts.lib import atomic_file, build_folders, conf, test_hang_guard, waits
 from scripts.lib.conf_fixture import write_session_retries_fixture
 from scripts.lib.build_copies_test_support import write_private_build_roots
@@ -89,6 +91,7 @@ STEVIE_OUTPUT = memory_feed.stevie_output
 STEVE_JOURNAL = memory_feed.steve_journal
 FIXTURE_GUEST_REPORT_SECONDS = 2
 FIXTURE_GUEST_START_LIMIT = mac_linux.TRANSFER_ALLOWANCE_SECONDS + FIXTURE_GUEST_REPORT_SECONDS
+FIXTURE_GUEST_CPU_NOT_REPORTED = CpuNotReported()
 UNIT_LABELS_FOR = unit_labels.unit_labels_for
 STEVIE = Path("/fixture/bin/stevie")
 FIXTURE_MACHINE = "fixture"
@@ -1824,11 +1827,12 @@ process.stdout.write($("leftover-rows").innerHTML);
     def guest_gate_page(self, *, unconfirmed_age: float = FIXTURE_GUEST_START_LIMIT,
                         memory_age: float | None = None, memory_attempt: str = "guest-attempt",
                         vcpus: int | None = None, unit: str = "", what: str = "",
-                        owner: unit_labels.UnitLabels | None = None) -> memory_feed.MemoryPage:
+                        owner: unit_labels.UnitLabels | None = None,
+                        cpu: BoxCpu | CpuNotReported = FIXTURE_GUEST_CPU_NOT_REPORTED) -> memory_feed.MemoryPage:
         base = captured_reading()
         now = base.explanation.now
         memory = admission_records.GuestMemoryUnavailable() if memory_age is None else admission_records.ConfirmedGuestMemory(
-            attempt=memory_attempt, resident_bytes=admission_records.GIB * 3 // 2, read_at=now - memory_age)
+            attempt=memory_attempt, resident_bytes=admission_records.GIB * 3 // 2, read_at=now - memory_age, cpu=cpu)
         confirmed = admission_records.ConfirmedGuest("guest-attempt", memory,
             vcpus if vcpus is not None else admission_records.GuestCpuCountUnavailable())
         guest = GatePlacementStep("gate-session", "fixture gate", "gate", "/fixture/claude_commands", 0,
@@ -1950,9 +1954,10 @@ process.stdout.write($("leftover-rows").innerHTML);
 
     def test_guest_memory_uses_the_mac_fields_outside_the_queue_cap(self) -> None:
         baseline = self.guest_gate_page()
-        for age in (2, admission_records.GUEST_MEMORY_MAX_AGE_SECONDS):
-            with self.subTest(age=age):
-                page = self.guest_gate_page(memory_age=age)
+        cpu = BoxCpu(80.0, 50.0)
+        for age, share in ((2, cpu), (2, CpuNotReported()), (admission_records.GUEST_MEMORY_MAX_AGE_SECONDS, cpu)):
+            with self.subTest(age=age, cpu=share):
+                page = self.guest_gate_page(memory_age=age, cpu=share)
                 self.assertEqual(page["ram"], baseline["ram"])
                 self.assertEqual(page["taken"], baseline["taken"])
                 self.assertEqual(page["used"], baseline["used"])
@@ -1960,11 +1965,19 @@ process.stdout.write($("leftover-rows").innerHTML);
                 pending, = (row for row in page["walk"] if row.get("guest_unconfirmed"))
                 self.assertIsInstance(pending.get("used"), admission_records.RunUseUnavailable)
                 self.assertNotIn("read_at", pending)
+                self.assertNotIn("cpu_share", pending)
                 if age < admission_records.GUEST_MEMORY_MAX_AGE_SECONDS:
                     self.assertEqual((row.get("used"), row.get("read_at")), (1.5, page["read_at"] - age))
+                    expected = {"now": 80.0, "average": 50.0} if isinstance(share, BoxCpu) else None
+                    self.assertEqual(row.get("cpu_share"), expected)
+                    if expected is not None:
+                        payload = cast(dict[str, object], json.loads(memory_feed.page_json(page)))
+                        _tips, table = self.render_assignment_table(payload)
+                        self.assertIn('<td class="cpu">80%<span class="cpu-average">avg 50%</span></td>', table)
                 else:
                     self.assertIsInstance(row.get("used"), admission_records.RunUseUnavailable)
                     self.assertNotIn("read_at", row)
+                    self.assertNotIn("cpu_share", row)
 
     def test_guest_memory_cannot_attach_to_a_different_attempt(self) -> None:
         with self.assertRaisesRegex(ValueError, "guest memory does not match the confirmed attempt"):
@@ -2992,6 +3005,20 @@ process.stdout.write(JSON.stringify({
                                               unit_labels.UnitLabels("mac caller", "unregistered session"),
                                               names=read_step_names())
                 self.assertEqual(row.get("cpu"), expected)
+
+    def test_native_mac_row_shows_a_cpu_share_for_its_run(self) -> None:
+        build = queue_view.MacBuild(90082, "/private/hana", 10, "cargo nextest run", "hana")
+        share = BoxCpu(80.0, 50.0)
+        for runs, expected in (
+            ((mac_cpu.MacRunCpu(build.pid, build.started_at, share, 2),), {"now": 80.0, "average": 50.0}),
+            ((mac_cpu.MacRunCpu(build.pid, build.started_at - 1, share, 2),), None),
+            ((), None),
+        ):
+            with self.subTest(runs=runs):
+                reading = queue_view.MacBuildReading(20, (build,), cpu=mac_cpu.MacCpuReading(runs=runs))
+                row = memory_feed.mac_work_row(build, reading, unit_labels.UnitLabels("mac caller"),
+                                               names=read_step_names())
+                self.assertEqual(row.get("cpu_share"), expected)
 
     def test_a_running_step_cpu_adds_the_sccache_compiles_of_its_scope(self) -> None:
         """List 661: the scope cpu.stat plus the compiles that the sccache server ran for the scope."""
