@@ -34,6 +34,8 @@ Codex review prompts also include section 3's command block.
 
    Run only commands that finish within one call. Never make an empty write_stdin poll.
    From a read-only worker, run single test functions directly. Never start a detached run.
+   A direct unittest run refuses more than one test function. Run a whole module through the queue:
+   `copies.py run ... -- scripts/lib/py scripts/production/gate.py --tests-only --module <suite>/<file>.py`.
    Send longer test work to a worker with write access.
    From a worker with write access, start longer commands as detached runs.
    Use each verify.sh line as listed. It detaches itself.

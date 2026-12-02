@@ -14,7 +14,19 @@ Review links let a session on natedev or on the Mac show files to the user in a 
 | `/etc/nixos/modules/common/review-links.nix` | The shared job `nate.jobs.review-links` for both machines. |
 | `/etc/nixos/modules/linux/review-links.nix` | The natedev restart settings and the firewall line. |
 
-Run the tests from the repository root with `~/.claude/scripts/lib/py -m unittest discover -s scripts/review_links -p 'test_*.py'`. They need Python 3.12 or later.
+Run the tests through the queue from the repository root. Use Python 3.12 or later.
+
+```sh
+(
+  set --
+  for file in scripts/review_links/test_*.py; do
+    set -- "$@" --module "${file#scripts/}"
+  done
+  ~/.claude/scripts/lib/py ~/.claude/scripts/copies/copies.py run \
+    --repo "$PWD" --commit HEAD --apply-uncommitted "$PWD" -- \
+    scripts/lib/py scripts/production/gate.py --tests-only "$@"
+)
+```
 
 The flow:
 
@@ -650,17 +662,12 @@ A known zero uses a quiet button and shows `No actions required.` in the panel.
 That function returns `/console/rebuilds.html`.
 `?page=rebuilds` still selects that page for commit details.
 The shell refreshes its grouped details while that page is visible.
-The status line shows session counts under `Review:`.
-The question count includes questions from staff that wait for Nate's answer.
-The same count includes questions from Nate that wait for the session's answer.
+The status line shows only the session's adhoc review items under `Review:` (List 1096, nate 2026-12-01).
+With no adhoc item, the status line has no `Review:` row.
 Review saves the delivery recipient with each pending follow-up.
-The footer uses that recipient for the count.
-For older follow-ups without a saved recipient, the footer uses the question's relay.
-Older questions from New item use the record owner.
 Ask question in Review sends to the showrunner.
 Followup on the legacy Questions form uses the question's relay.
-When staff answer a question from Nate, Review shows the answer under Responses and the footer count drops.
-The List's other-page counts include only questions that wait for Nate.
+When staff answer a question from Nate, Review shows the answer under Responses.
 The status line names waiting rebuilds and counts other open actions under `For you:`.
 `assignment.py` reads both rows before it replaces itself with jq.
 The Mac requests `/console/for-you.json?view=count` for the rebuild machines and counts without command text.
@@ -760,8 +767,7 @@ After that, a new link to the item shows no row until the snapshot arrives.
 Closing the row returns focus to its toggle when focus was in the open row.
 The open row's log scrolls in its own area, like the List log, with the same `list_log_max_height_rem` limit.
 A refresh, a detail load, or a save result keeps the log's first visible entry at the same place.
-The question and answer show below the log, in the log column.
-The log then keeps at least 8 rem of height.
+The question cards show at the top of the open item, above the fields (List 1087).
 
 The For you Type chip follows All.
 It uses the same action reader as the console notifier.
@@ -1157,6 +1163,11 @@ Files such as the console's news record do not trigger a build when they share a
 The background worker checks source timestamps every half second.
 Each input of a build has a timestamp, so the worker has no timed full check.
 The inputs include each change image folder, the reply proof folder, the configuration files and each document's `.git` entry.
+A moved timestamp starts a build only when a read can change (List 1104).
+A moved folder with the same entry names and inodes reads the same, so the worker keeps the snapshot with the new timestamp.
+A moved Git ref reads the same when the commits that it adds or drops do not change the document.
+Another moved Git input runs the history read again, and a changed result starts a build.
+Each other moved timestamp starts a build.
 A complete update replaces the current snapshot.
 Requests retain the current snapshot during an update.
 The server starts recovery before the snapshot worker.
@@ -1796,8 +1807,9 @@ If the row closes with an action result, the page notice keeps the result until 
 The footer gets fresh counts from the other pages on each refresh.
 The List discards a result if a newer snapshot has replaced its source.
 The open row's log scrolls in its own area.
-On a desktop, the log ends with the details beside it.
-On a narrow page, the log is at most `list_log_max_height_rem` tall, which each render reads.
+The log is folded under the buttons (List 1084). Select **Log N** to open or fold it.
+The open log is at most `list_log_max_height_rem` tall, which each render reads.
+A refresh or a save that replaces the item keeps an open log open.
 A refresh, a save result, a sort or a filter change keeps the log's first visible entry at the same place.
 Opening a List item leaves its unread state unchanged.
 After a lost Park or Close reply, The List reads the current row state.
@@ -1887,7 +1899,8 @@ The result names the type and assignee.
 It includes the List number if the server filed a row.
 For a new filing to a showrunner or unit, it also names the producer.
 
-The columns are #, Owner, Producer, Item, State, Next step, ETA, and Update.
+The columns are #, Owner, Producer, Item, State, Next step, ETA, and Tags (List 1088).
+The Tags column has no sort control.
 The Producer cell shows the name of the record's producer.
 A one-time Scheduled row shows its start below the state.
 A repeated row shows the rule and the next start, or **No next run**.
@@ -1898,7 +1911,8 @@ The sentence is the record field `needs_me_sentence`: one line that says the one
 The open item shows the same **You:** sentence as its first section, in a box with the Needs me color (`list_page.needs_me_html`).
 A Blocked row shows **Waits for item N** below its state, in the Blocked color; more items show as **items N and M**.
 A Closed row shows — as its next step.
-On desktop, the ETA cell stays on one line and shows an ellipsis if the text is too long.
+The ETA cell shows the date on one line and the time under it (List 1088).
+On desktop, each ETA line shows an ellipsis if the text is too long.
 Hover or focus on the ETA to see the full text.
 On a phone, the ETA wraps to show the full text in the row.
 Past times and past range end times use the same warning color as Check overdue.
@@ -1914,15 +1928,15 @@ The page uses the order from the latest server response.
 A column button sorts all matching items by its values.
 A second click reverses that order.
 
-By default, the List starts with All selected in the Owner, Producer, Tag, Type, and Show rows.
-The rows go in this order: Tag, Owner, Type, Show.
+By default, the List starts with All selected in the Owner, Producer, Tag, Type, and Show filters.
+The rows go in this order: the Filter line with Owner and Tag, then Type, then Show.
 The Type row has All, then one chip for each type with its icon: Bug, Enhancement, Investigation, Proposal, Question and Task.
 The last chip, No type, has no icon and counts the items with no type. It shows only while an item has no type (item 753); a saved No type place then reads as All.
 A type and a Show chip together show only the items that match both.
 Each Type chip counts the items that match the other filters.
 The address stores the type as `type`, and the server applies it before the first paint.
 Owner and Producer list staff in name order after All and omit every trailing `-unit` from names.
-If the resulting name is empty, the chip shows the original staff ID.
+If the resulting name is empty, the choice shows the original staff ID.
 The address keeps the original staff IDs, including `all` when it identifies a staff member.
 The words box aligns with the right edge of the Top priority band.
 When the box contains text, it uses the same accent as a selected chip.
@@ -1935,25 +1949,25 @@ The List ignores form text that the browser restores without an input event.
 The chip order is All, New, Working, Needs me, Answered, Blocked, Paused, Delivered, and Parked (item 941).
 The List includes a Closed question item while it has an unread answer.
 
-Tags appear as small filled pills under each item title, below the unit words. Each pill starts with #, for example #proposal.
-The Tag row counts open items that match the words and the other filters.
+The Tags cell of each row shows the item's tags as small filled pills, for example `proposal` (List 1088).
+The Tag pop-up counts open items that match the words and the other filters. The most used tag comes first.
 The server applies the `tag` query before the first paint.
 The server and browser ignore query tags that contain control characters or lone surrogates.
-Select a chip in the Tag row or under a title to filter the items.
+Select a tag in the Tag pop-up or in a Tags cell to filter the items.
 Each item must have every selected tag.
-Type the first letters of a tag to find it in the suggestions.
-Select All in the Tag row to clear the tag selection.
+Type part of a tag in the pop-up box to show only the tags that contain it. Enter selects the first one.
+Select All in the pop-up, or the X on the Tag pill, to clear the tag selection.
 
-Opening an item creates its Tags section from a shared template.
+The Tags cell of each row also holds the tag field. The open item has no Tags section.
+The field binds at its first focus, and a click in the field does not open or close the row.
 The editor reuses signed List action data when the item has it.
-Otherwise, it requests signed data for the keeper and item when the item opens.
-The Tags section appears before Links.
-Type a tag and press Enter, or select a suggestion.
+Otherwise, it requests signed data for the keeper and item when the field gets focus.
+Type a tag in the field and press Enter, or select a suggestion.
 The suggestions show matching tags first and offer Create for a new tag.
 The field keeps focus after a save.
 The field shows the tag validation error for invalid text.
 Tags cannot contain Unicode control characters (`Cc`) or lone surrogates (`Cs`).
-Select × to remove a tag, or press Backspace in the empty field to remove the last tag.
+Point at a tag and select its ×, or press Backspace in the empty field, to remove a tag.
 The editor offers Undo only for a removal that the server confirms.
 If another session already removed the tag, the editor shows the current tags.
 Select Undo before the notice fades to add the tag again.
@@ -1996,7 +2010,8 @@ So a load under another chip or at the top of All draws only the open rows.
 Until they load, the chip counts and the total count them from their filter values in `data-closed-rows`.
 A refresh keeps the Closed rows it read while `data-closed-version` stays the same; else it reads them again.
 The State cell shows the parking end time or delivery condition under the saved state.
-An unread item shows a dot. The total does not count unread items.
+The row shows no unread dot (List 1088). An unread answer shows **New answer** under the state.
+The total does not count unread items.
 Each chip count reflects the words box and the filters in the other rows.
 The server applies the address query filters before the first paint. Python and the script share one filter rule and one list of address names.
 Each source first expands its legacy names (`showrunner` to `owner`, `show=unread` to All). Then, for each name the server reads (`LIST_QUERY_FIELDS`), the query wins when the query and the fragment both name it. A value that only the fragment names applies after load.
@@ -2166,7 +2181,9 @@ Linked counts use only the selected cards, including selected parked cards.
 The List number column and the Review ID column use the shared no-wrap rule.
 
 On desktop, the List sizes the Owner column to the widest owner name within the available space.
-Item and Next step share the remaining width in their original proportion.
+The #, Producer, ETA and Tags columns have fixed narrow widths (List 1088).
+Above 960 px, Owner takes at most a quarter of the room that these columns leave.
+State takes 24% and Next step 36% of the rest, and Item takes the remainder, so Item is the widest column at each width.
 On desktop and phone, owner names wrap at hyphens first.
 A segment wraps within a word only if the segment exceeds the available width.
 
@@ -2185,7 +2202,21 @@ One match function ignores case for every field.
 Parked items also match the word `Parked`.
 The address retains the owner, producer, status chip, search, column, and direction.
 
-A row opens to show its latest status, completion condition, item links, and log.
+A row opens to show one column (List 1084, 1087 and 1088):
+1. the latest status card or the newest question card;
+2. the description, Next step and Done when;
+3. the Linked items, the Links and the other sections;
+4. the words box and the buttons;
+5. the folded log.
+The Log row spans the open item and uses the same chevron as the rows.
+The latest status card is the only accent card. The description has no box border.
+The open row and its body are one block, with one accent bar on the left side.
+The open item shows the newest question card and each question that waits for nate; the log holds the others (List 1087).
+A question that is newer than the latest status comes first, and the status card does not show.
+On a question item the status card shows after the question card.
+The words box and the item buttons are one box (List 1088).
+**Tell <producer>** is the filled button and **Ask question** is second; the other buttons are quiet.
+The parking note stands next to **Unpark** and **Park**.
 In the Studio, write `Run this command:` in its own Next step paragraph.
 Leave a blank line and put one command in the final paragraph.
 Use one code fence to include blank lines in the command.
@@ -2205,8 +2236,6 @@ Each URL row shows a link label, the oldest source field, and the full URL.
 The Links section uses the original question time after the question closes.
 The section is absent when the item has no jumps or URLs.
 The log shows its newest entry first.
-On a wide page, the log is to the right of the current fields.
-On a narrow page, the log is below the current fields.
 A refresh restores open Evidence Details by item and log entry.
 Each Details summary has a stable ID based on its item and log entry.
 Each log writer saves a typed event.
@@ -2261,7 +2290,7 @@ Bold delimiters require adjacent text and a valid whitespace or punctuation boun
 Bold content is nonempty and cannot start or end with whitespace or `/`.
 Delimiters between word characters or slashes stay literal, so `src/**/test/**/file.py` stays literal while `**read/write**` becomes bold.
 Mark read appears only when the item has an unread update.
-Mark read clears the dot and adds a log entry.
+Mark read clears the unread state and adds a log entry.
 If the item has an unread answer, Mark read acknowledges all shown updates.
 The item keeps its state, and Mark read saves no automatic next-step notice.
 Without an unread answer, Mark read sets an unparked Needs me item to Working if it has no open question or ask.
@@ -2286,7 +2315,7 @@ Two updates with the same time keep separate identities.
 Ask question and Tell add no read entry when the form shows no unread update.
 The POST response includes the current unread state.
 The form keeps its signed update until a page refresh shows a new snapshot.
-The page clears the dot and Mark read button when that state is false.
+The page clears the unread state and the Mark read button when that state is false.
 It restores both controls when the response reports a new unread update.
 Mark read, Park, and Close release the link to the item.
 If the item stops matching the filters, it starts to fade as soon as the user submits the action.
@@ -2380,7 +2409,16 @@ An unread answer appears in the panel with the question, both times, and an Unre
 Mark read clears the signed update shown by the form.
 The Studio shows **Linked items** in the detail of an open item with Related or After links.
 The heading shows how many links point to Closed items and how many links exist.
-The section is a table in number order with the columns Item, On main, ETA, State and Order, and an **Unlink** button.
+The section is a table in number order with the columns Item, State, ETA and Order (List 1088).
+Each row ends with an **Unlink** button that shows the Kill icon of the Builds page (List 1090).
+On a page 640 px wide or less, the table hides the ETA column and the Link row is one line under the table.
+After Unlink, a fading Undo line takes the place of the row.
+The last row of the table links another item (List 1089).
+Type a number or words, choose a match, choose Related or After, and select **Link**.
+The **Link** button has a border, and its right edge lines up with the Unlink buttons.
+The ETA column fits `No time yet` on one line.
+The matches come from the page rows, without the item and its links.
+`the_list.save_link_item` saves the link. It refuses the item itself, an item already linked and a missing item.
 The **Order** choice makes a link **Related** or **After** (List 941).
 A Related link is a `related_to` entry. An After link is a `blocked_by` entry with the condition Delivered.
 After makes a New or Working item Blocked until the item before it is Delivered, Repaired, Done or Closed.
@@ -2395,10 +2433,10 @@ The open item shows **this item**. A done item is dimmed. On a phone, the steps 
 `the_list.after_links` keeps an index of the After links of each List folder and reads again only the changed records.
 Linked items and Changes use the same table: 14 px text, 11 px column heads and small state badges.
 The item number is the link. The title follows it in plain text.
-On main shows **on main** when the item is Repaired, Delivered or Done, or was one of those before it closed.
-`the_list.reached_main` is the one rule for this column.
-An item that is not on main shows **not yet** and its ETA, as a short time; a range shows its end.
-A Closed item that never reached main shows — in both columns.
+State shows **✓ on main** under the badge when the item is Repaired, Delivered or Done, or was one of those before it closed.
+`the_list.reached_main` is the one rule for this mark.
+An open item that is not on main shows the date of its ETA; the date's title holds the full time, and a range shows its end.
+An item on main or Closed shows — as its ETA.
 The page uses the records it already reads for the snapshot.
 A related link appears in Linked items. Links shows blockers and URLs.
 A full snapshot replaces the links that an action response kept, even when the last link is gone.
@@ -2583,7 +2621,7 @@ A second press sends no request.
 The page applies the saved state and parking status from the response.
 The page uses the saved parking condition to update the labels in the row summary and its open detail.
 A refusal restores the last confirmed item state, parking status, and unread state together.
-The unread state includes the Update sort key.
+The unread state includes the unread key of the row.
 If Mark read, Ask question, or Tell loses its response, the page restores the unread flag from before the request.
 The page opens the restored row and shows the reason there.
 The restored row slides back into view.
@@ -2656,7 +2694,7 @@ A repeated POST retries a pending request without adding another pending log ent
 Sent and alerted requests do not send again.
 A process claim prevents concurrent sends of one request without holding the List lock during delivery.
 Delivery is at least once; a crash after a send but before its saved result can cause another send.
-The Update cell shows a notice only when delivery fails.
+The State cell shows a notice only when delivery fails.
 The Log keeps the sent record.
 The log and retry use the original recipient after reassignment.
 The page retains draft words, dates, actions, request IDs, and tokens during a refresh.
@@ -2668,7 +2706,7 @@ A successful send clears the saved request ID and only the text that the user se
 Each successful POST returns a fresh signed request ID for the next action.
 A retry retains its original request ID.
 The form disables its action controls while the request runs.
-An unread update shows a dot and marks the navigation entry as new.
+An unread update marks the navigation entry as new.
 The navigation key includes the record ID and update time.
 The page uses `page_refresh_seconds` and the shared refresh helper.
 The List keeps its save and dialog guards when the typing guard releases a refresh.
@@ -2687,9 +2725,9 @@ A failed or timed-out counts request keeps waiting rows on “Checking linked re
 A refresh lets an active counts request finish.
 The response updates linked Review status only when the row version matches the request and the response.
 If a row starts waiting for linked Review status during a request, the List starts a follow-up when that request ends.
-The counts strip uses the status line readers for questions, changes, and rebuilds.
-Each count links to its existing page.
-The strip omits proposals and efficiencies.
+The counts strip shows only the waiting rebuilds (List 1096, nate 2026-12-01).
+The rebuilds count links to the Rebuilds page.
+With no waiting rebuild, the strip is absent.
 Closed items show no check text in the page or CLI.
 
 #### Asks for nate's Go
@@ -2699,7 +2737,7 @@ A producer opens it with `the_list.py ask` ([The List: `the_list.py`](showrunner
 An open ask whose target has a staff row puts the item in Needs me, also during an active park.
 An open ask whose target has no staff row shows no box and does not hold the item.
 `the_list.answerable_asks` is the one rule for both: the page boxes, Needs me, Mark read and the Go use it.
-Mark read on an item with an open ask that shows a box clears the dot and keeps the state.
+Mark read on an item with an open ask that shows a box clears the unread state and keeps the state.
 It sends a message to the producer when the words box contains text.
 The open row shows one box for each open ask, above the item fields.
 The box has a warning border and a heading: “Needs your go” or “Needs your approval”.
@@ -2805,7 +2843,11 @@ The page title is The Studio.
 `list_page.render` provides the rows, filters, script and status line.
 The Studio menu entry uses `list_page.waiting_updates` for its New badge.
 The first news request moves the saved List seen set to Studio and keeps any unread updates.
-The Tag and Owner chips follow the Producer picture tabs.
+One Filter line follows the Producer picture tabs (List 1018). It holds the Owner pill and the Tag pill.
+Each pill shows its name, the selected value and the count of items.
+A click on a pill opens a pop-up with a box to type and each choice with its count.
+A choice closes the pop-up. Escape, a click outside the pop-up and Tab away also close it.
+A selected pill shows an X that clears it. The Studio has no row of owner chips.
 Search sits at the right of the picture tabs when the row has room, and the count line sits under Search.
 Search and the count line move below the tabs when the row has no room.
 The Top priority band follows these filters and scrolls with the page.
@@ -2814,12 +2856,14 @@ A render failure gives a 503 page with **The Studio page is not available.** and
 
 Each row shows the item type as one icon before the title (item 941).
 `the_list.item_type` reads the type: the stored `item_type`, else the report kind, else a question.
-An item with none of these has no type and shows no icon. There is no default type.
+Only a record from before the type field can have none of these. It shows no icon until type-move gives it a type.
 A failed change is a Bug and a validation is a Task.
 Each new item gets a type. `the_list.py add` requires `--item-type`, and a producer changes it with `update --item-type`.
+`the_list.add` gives a call with no type and no report or question the type word of its title, else `likely_type`.
 A Studio filing takes the type of its kind or of its title word, such as `Enhancement:`.
 A change review item is a Task, a scheduled item is a Task, and an account fault is a Bug.
 A change of type only keeps the unread mark of the item, as a tag change does.
+A Closed item takes `update --item-type` and stays Closed. Each other change to a Closed item needs a reopen first.
 morty runs `the_list.py type-move` to give each item with no type its most likely type (item 753).
 It writes nothing without `--write`, and it lists each item under its type.
 `the_list.likely_type` reads the title with rule words, and type-move and the List 753 backfill both use it:
@@ -2835,6 +2879,8 @@ The backfill gives each new change item its likely type; a change row that a uni
 `page_frame.ITEM_TYPE_STYLES` holds the icon and color of each type for the rows and the New item dialog.
 Each state has its own pill color: New gray, Working blue, Needs me amber, Blocked red, Paused violet,
 Delivered green and Closed dim gray.
+A state pill is soft filled and has no outline (List 1088).
+A bug or enhancement report shows `Since <time>` under its state: the time the item entered that state (List 406).
 
 An expanded item shows a Lucide pencil after its title if the item is open.
 Select the pencil to edit the title. The box opens with the cursor after the title and no text selected, so a first drag selects part of the title.
@@ -2856,7 +2902,6 @@ An open item shows a pencil after the heading. Select it to edit the description
 Select **Save** or press Ctrl+Enter to save. Press Escape or select **Cancel** to discard the edit.
 The save uses the signed List update path and records the `description` field with source `nate`.
 The save refuses a description that changed after the page showed it.
-On a wide screen the log column of the detail is 340 px wide, so the fields get the rest of the width.
 
 The tabs are the List Producer filter: `record_table.chip_row('Producer', ...)` with `data-filter-row="producer"`.
 The tabs use `staff:<id>` values and the `#producer=<id>` fragment.
@@ -3065,6 +3110,11 @@ The fallback preserves the route for recovery if the keeper returns before the c
 The pending delivery marker remains if row verification or fallback saving fails.
 A reply to the native question or a Studio follow-up changes the item from **Working** to **Answered**.
 An **Answered** question item shows **Make it a work item ▾** after **Mark read**.
+The open question item shows the words of the question one time (List 1029, nate 2026-12-01).
+The question card shows the question, so the body omits a description with the same words.
+A latest status that repeats the question shows `Answered by <name>.` or nothing.
+The log omits each field whose value is the question or its start.
+The open item body has no State section; the state pill in the row shows the state (List 1030).
 The menu lists Bug, Enhancement, Investigation, Proposal and Efficiency.
 A choice keeps the item number, its words and its log.
 The item becomes an ordinary item in **Working**, and its unread mark clears.

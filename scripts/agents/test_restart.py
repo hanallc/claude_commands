@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 from scripts.lib.fixture_test_support import FixtureConfiguration, set_up_fixture
-from scripts.lib.fsync_test_support import fsync_skipped
 from scripts.lint.memory_test_support import write_config_fixture
 
 from scripts.agents import remote
@@ -1350,7 +1349,6 @@ class RestartTests(RestartTestCase):
     @override
     def setUp(self) -> None:
         super().setUp()
-        _ = self.enterContext(fsync_skipped())
         configuration = Path(self.enterContext(tempfile.TemporaryDirectory())) / "conf"
         restart_command_configuration().copy_to(configuration)
         _ = cast(object, self.enterContext(patch.dict(os.environ, {"CONF_DIR": str(configuration)})))

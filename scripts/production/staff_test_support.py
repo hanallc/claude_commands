@@ -13,7 +13,6 @@ import shutil
 import signal
 import socket
 import subprocess
-from scripts.lib.process_supervisor import launch as start_staff_owner
 from subprocess import run as run_fixture_git
 import sys
 import tempfile
@@ -34,12 +33,8 @@ from typing import Literal, TextIO, TypedDict, cast, override
 from unittest import mock
 from uuid import NAMESPACE_URL, uuid5
 
-from scripts.lib.py_floor_test_support import interpreter_cache_environment
-from scripts.lib import process_group
 from scripts.lib.atomic_file import write_text_atomic
-from scripts.lib.git_test_support import fixture_git_environment
-from scripts.lib.socket_test_support import short_socket_directory
-from scripts.production import fake_ssh, staff
+from scripts.production import staff
 from scripts.herdr import pane_launch
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.agents import pane_record, remote
@@ -146,7 +141,7 @@ def _prepare_fixture_session(identity: str, backend: staff.ClaudeBackend | staff
 
 def fixture_session(identity: str, backend: staff.ClaudeBackend | staff.CodexBackend) -> None:
     """Create the private session file that supplies the worker family."""
-    path = _prepare_fixture_session(identity, backend)
+    path =_prepare_fixture_session(identity, backend)
     path.touch(exist_ok=True)
     if isinstance(backend, staff.CodexBackend):
         home = fixture_account_home(backend.codex_home)
@@ -551,7 +546,7 @@ def recorded_unit(showrunner: str, unit: str, worktree: Path, doc: Path, *,
 
 def showrunner_launch(row: staff.StaffRow, session_id: str, environment: dict[str, str]) -> None:
     """Pin timer identities when several fixture timers share one production doc."""
-    launch = pane_record.launch(f"fixture:{session_id}", session_id, str(CHECKOUT), {}, ["claude", "-n", row.name])
+    launch =pane_record.launch(f"fixture:{session_id}", session_id, str(CHECKOUT), {}, ["claude", "-n", row.name])
     with mock.patch.object(pane_record, "RECORD_DIR", Path(environment["HERDR_PANE_RECORD_DIR"])):
         pane_record.write("agents", launch)
 
@@ -901,6 +896,8 @@ def owner_ssh_in_process(fake: Path, run: Callable[..., subprocess.CompletedProc
 
     The answer is the one that the fake ssh program gives. The warm owner still runs the staff command in its own child.
     """
+    from scripts.production import fake_ssh
+
     def route(args: object, *positional: object, **options: object) -> subprocess.CompletedProcess[str]:
         stdin = options.get("stdin")
         text = options.get("input")
@@ -931,6 +928,8 @@ class SharedStaffOwner:
 
     @cached_property
     def port(self) -> str:
+        from scripts.lib.process_supervisor import launch as start_staff_owner
+
         close_token = secrets.token_hex()
         script = self.root / "fake-staff-owner.py"
         write_text_atomic(script, STAFF_OWNER_SERVER)
@@ -944,6 +943,8 @@ class SharedStaffOwner:
         port = ""
 
         def stop() -> None:
+            from scripts.lib import process_group
+
             deadline = time.monotonic() + TEST_HANG_GUARD_SECS
             try:
                 if port:
@@ -990,6 +991,9 @@ class StaffTestCase(unittest.TestCase):
 
     @override
     def setUp(self) -> None:
+        from scripts.lib.git_test_support import fixture_git_environment
+        from scripts.lib.py_floor_test_support import interpreter_cache_environment
+
         _ = self.enterContext(redirect_stdout(io.StringIO()))
         _ = self.enterContext(redirect_stderr(io.StringIO()))
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -1285,6 +1289,8 @@ class StaffTestCase(unittest.TestCase):
 
     @contextmanager
     def lock_notice(self, lock: Path) -> Generator[socket.socket]:
+        from scripts.lib.socket_test_support import short_socket_directory
+
         with short_socket_directory() as directory, socket.socket(socket.AF_UNIX) as listener:
             path = Path(directory) / "operation-notice.sock"
             listener.bind(str(path))
