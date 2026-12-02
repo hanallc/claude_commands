@@ -320,7 +320,7 @@ class RemoteCopiesTests(unittest.TestCase):
         for lease in (b"", b"\xff"):
             _ = build_folders.lease_path(folder).write_bytes(lease)
             with (self.subTest(lease=lease),
-                  mock.patch.object(build_folders, "build_root", return_value=self.root / "new-build"),
+                  build_folders.use_build_root(self.root / "new-build"),
                   mock.patch.object(floor_claims, "read_claims", return_value=floor_claims.ClaimSnapshot(frozenset())),
                   mock.patch.object(build_folders.CheckedRemovalTree, "remove",
                                     side_effect=AssertionError("The fixed checkout reached deletion")),

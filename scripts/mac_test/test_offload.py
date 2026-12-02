@@ -1615,10 +1615,10 @@ class OffloadCommandTests(OffloadCommandFixture):
                                  template="build_folders")
 
     def install_real_fixed_folder_transport(self, *, hold_receiver: bool = False, delay_cleanup: bool = False) -> None:
-        _ = write_config_fixture(self.root / "build_folders.conf",
-                                 "forms.build.mac=per-repository\nroots.build=~/build\nroots.build.natedev=~/build\n")
+        _ = write_config_fixture(self.root / "build_folders.conf", "forms.build.mac=per-repository\n")
         _ = (self.root / "machines.conf").write_text("aliases=mac\nmac.platform=linux\nmac.hosts=fixture\n")
         home = Path(self.environment["HOME"])
+        self.use_build_root(self.root / "build_folders.conf", home / "build")
         installed = home / ".claude"
         copy_runtime(installed, configuration=False)
         source = self.repository / "source.txt"
@@ -1755,20 +1755,20 @@ else:
         self.install_real_fixed_folder_transport()
         home = Path(self.environment["HOME"])
         source = self.repository
-        folder = home / "build/hana/mac"
+        folder = self.build_root / "hana/mac"
         revision = subprocess.check_output(["git", "-C", str(source), "rev-parse", "HEAD"], text=True).strip()
         kill_fixed_registration(source, folder, revision, {**os.environ, **self.environment}, point)
         records = home / ".local/state/mac-test/dispatch-fences"
         smoke = home / ".local/state/mac-queue/smoke-folders"
         attempt = source / ".git/mac-linux-folder.retry"
-        before = fixed_registration_snapshot(home / "build", source, records, smoke, attempt)
+        before = fixed_registration_snapshot(self.build_root, source, records, smoke, attempt)
 
         result = self.command(call_id="fixed-holder-killed", subprocess_cli=True)
 
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertIn(f"  registration start mark: {build_folders.lease_path(folder)}", result.stdout)
         self.assertFalse((self.stub_directory / "rsync-started").exists(), result.stdout)
-        self.assertEqual(fixed_registration_snapshot(home / "build", source, records, smoke, attempt), before)
+        self.assertEqual(fixed_registration_snapshot(self.build_root, source, records, smoke, attempt), before)
 
     def test_delayed_post_fetch_cleanup_cannot_remove_the_next_build_output(self) -> None:
         self.install_real_fixed_folder_transport(delay_cleanup=True)

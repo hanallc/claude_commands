@@ -130,28 +130,36 @@ class OffloadCommandTests(SeededCleanupFixture):
         self.assertFalse(self.claim_file.exists())
         self.assertNotIn("Traceback", result.stdout + result.stderr)
 
-    def test_completed_run_keeps_the_claim_when_the_cleanup_timeout_becomes_unusable(self) -> None:
-        for value in ("broken", "0", "nan"):
-            with self.subTest(leftover_timeout_s=value):
-                self.reset_leftover_case()
-                result = self.command_with_changed_cleanup_timeout(value)
-                admission = caller_admission(self, self.root, self.environment)
-                # Force the settings read that raced the command's completion.
-                with admission.loop_turn():
-                    self.assertTrue(admission.server.placement_requests)
-                    for request in admission.server.placement_requests.values():
-                        for candidate in request.constraints.candidates:
-                            _ = admission.server.host_evidence_key(request, candidate.destination)
-                    _ = admission.run_pass()
-                self.assertEqual(eligibility.read_connection_settings(self.config_path).leftover_timeout_s, 10)
-                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                self.assert_wire("passed", "")
-                self.assertTrue(self.claim_file.exists())
-                self.assertEqual(self.remote_claim()["remote_host"], "mac")
-                self.assertEqual(self.leftover_events(), [])
-                self.assertIn("leftover_timeout_s", result.stderr)
-                self.assertIn("stays busy", result.stderr)
-                self.assertNotIn("Traceback", result.stdout + result.stderr)
+    # One test for each value: the kept claim keeps the Mac grant of its case open, so the cases cannot share one queue.
+    def test_completed_run_keeps_the_claim_when_the_cleanup_timeout_is_broken(self) -> None:
+        self.assert_unusable_cleanup_timeout_keeps_the_claim("broken")
+
+    def test_completed_run_keeps_the_claim_when_the_cleanup_timeout_is_zero(self) -> None:
+        self.assert_unusable_cleanup_timeout_keeps_the_claim("0")
+
+    def test_completed_run_keeps_the_claim_when_the_cleanup_timeout_is_nan(self) -> None:
+        self.assert_unusable_cleanup_timeout_keeps_the_claim("nan")
+
+    def assert_unusable_cleanup_timeout_keeps_the_claim(self, value: str) -> None:
+        self.reset_leftover_case()
+        result = self.command_with_changed_cleanup_timeout(value)
+        admission = caller_admission(self, self.root, self.environment)
+        # Force the settings read that raced the command's completion.
+        with admission.loop_turn():
+            self.assertTrue(admission.server.placement_requests)
+            for request in admission.server.placement_requests.values():
+                for candidate in request.constraints.candidates:
+                    _ = admission.server.host_evidence_key(request, candidate.destination)
+            _ = admission.run_pass()
+        self.assertEqual(eligibility.read_connection_settings(self.config_path).leftover_timeout_s, 10)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assert_wire("passed", "")
+        self.assertTrue(self.claim_file.exists())
+        self.assertEqual(self.remote_claim()["remote_host"], "mac")
+        self.assertEqual(self.leftover_events(), [])
+        self.assertIn("leftover_timeout_s", result.stderr)
+        self.assertIn("stays busy", result.stderr)
+        self.assertNotIn("Traceback", result.stdout + result.stderr)
 
     def test_leftover_check_uses_connection_settings_and_the_recorded_host(self) -> None:
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, self.environment)))

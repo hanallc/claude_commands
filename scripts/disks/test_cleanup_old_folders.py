@@ -53,8 +53,8 @@ class CleanupTests(unittest.TestCase):
         # The test runner overrides the Git config to stop detached maintenance. Cleanup refuses an override.
         _ = os.environ.pop("GIT_CONFIG_COUNT", None)
         _ = (base / "build_folders.conf").write_text(
-            f"roots.build={self.build}\nroots.gate={self.gate}\n# range: 0.001..60\nlocks.probe_wait_seconds=0.25\n"
-            + "# range: 0.001..1\nlocks.probe_retry_seconds=0.005\n")
+            f"roots.build={self.build}\nroots.gate={self.gate}\n# range: 0.001..1\nlocks.probe_retry_seconds=0.005\n"
+            + "# range: 0.001..60\nlocks.probe_wait_seconds=0.25\n")
         _ = self.enterContext(mock.patch.object(
             cleanup_old_folders, "local_machine", return_value=cleanup_old_folders.Machine.NATEDEV))
         _ = self.enterContext(mock.patch.object(cleanup_old_folders, "read_gate_device", return_value=FIXTURE_GATE_DEVICE))

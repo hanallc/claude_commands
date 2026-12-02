@@ -1996,7 +1996,7 @@ class FixedFolderRemovalRules:
         if not isinstance(settings.settings, dict):
             raise RemovalTreeChanged(f"{settings.source}: cannot read the fixed build folder rules")
         # The scan only identifies the root; the fixture root check runs where a path is claimed or removed.
-        build = _build_root_path(_configured_build_root(settings)[0])
+        build = _build_root_path(_configured_build_root(UseConfiguredValue.CURRENT)[0])
         fixed_machines: set[str] = set()
         prefix = "forms.build."
         for key in settings.settings:

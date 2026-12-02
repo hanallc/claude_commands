@@ -472,7 +472,7 @@ class OffloadCommandFixture(unittest.TestCase):
         write_mac_target_registry(self.root, self.config_path.name)
         home = self.root / "home"
         copies = copies_environment(self.root, configuration=self.config_path.parent)
-        self.use_build_root(Path(copies["CONF_DIR"]) / "build_folders.conf", self.root / "build.fixture")
+        self.use_build_root(Path(copies["CONF_DIR"]) / "build_folders.conf", home / "build.fixture")
         _ = write_config_fixture(self.config_path.parent / "copies.conf", "owner.verify=verify\n")
         install_saved_folder_recovery(home)
         self.environment = {
@@ -939,13 +939,13 @@ raise SystemExit(offload.main())
             self.assertTrue(mac_test.run_is_live(decoded))
 
     def use_build_root(self, settings: Path, root: Path) -> None:
-        """Point every build root at the folder; its dot proves that the leftover selectors escape it."""
+        """Point every build root at the folder under HOME; its dot proves that the leftover selectors escape it."""
         write_private_build_roots(settings, root)
         self.build_root = root
 
     def reset_leftover_case(self) -> None:
         """Give each case its own claim state and fixed build folder."""
-        case = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="leftovers-", dir=self.root)))
+        case =Path(self.enterContext(tempfile.TemporaryDirectory(prefix="leftovers-", dir=self.root)))
         home = case / "home"
         install_saved_folder_recovery(home)
         state = case / "state"
@@ -955,7 +955,7 @@ raise SystemExit(offload.main())
         self.state_directory = state
         self.claim_file = Path(self.environment["MAC_TEST_FIXTURE_CLAIM_FILE"])
         self.environment.update(HOME=str(home), MAC_TEST_STATE_DIR=str(state))
-        self.use_build_root(Path(self.environment["CONF_DIR"]) / "build_folders.conf", case / "build.fixture")
+        self.use_build_root(Path(self.environment["CONF_DIR"]) / "build_folders.conf", home / "build.fixture")
         self.clear_events()
         for name in ("run-started", "cleanup-called", "selector-events.jsonl", "selector-answer", "fixed-checkout"):
             (self.stub_directory / name).unlink(missing_ok=True)
