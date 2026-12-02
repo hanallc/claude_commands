@@ -24,17 +24,17 @@ from datetime import datetime
 from pathlib import Path
 from typing import cast
 
-from scripts.lib import conf, conf_reads, git_files
+from scripts.copies import copies
+from scripts.lib import conf, conf_reads, git_files, process_group
 from scripts.lib.process_failure import failure_detail
 from scripts.lib.user_zone import user_zone
-from scripts.production import production_doc, record_store, staff, unit_lookup
+from scripts.production import production_doc, record_store, session_staff, unit_lookup
 from scripts.style import style_config, style_ledger, style_plan, style_reader, style_rules, style_stage_times
 from scripts.style.style_selection_compare_support import (
     MeasurementReport, Scenario, ScenarioReport, SelectionEffects, Trial, WarmupStatus,
     differences, effect_files, ledger_rows, normalize_reply, quote_identifier, read_scope_measurement, reply_kind,
     summarize_trials,
 )
-from scripts.style.unit_files import unit_worktrees
 from scripts.style.unit_plans import unit_plan_path
 
 COMPARE_LOG = "selection_compare.log"
@@ -119,23 +119,26 @@ def copy_worktree(checkout: git_files.Checkout, target: Path, documents: set[Pat
             copy_entry(path, target / path.relative_to(checkout.toplevel))
 
 
-def copy_git_directory(source: Path, target: Path, root: Path) -> SharedObjects:
-    """Keep the original refs, worktree indexes and private state beside shared objects."""
-    _ = git(source.parent, "clone", "--quiet", "--shared", "--mirror", "--", str(source), str(target))
-    for entry in target.iterdir():
-        if entry.name != "objects":
-            if entry.is_dir() and not entry.is_symlink():
-                shutil.rmtree(entry)
-            else:
-                entry.unlink()
+def copy_git_metadata(source: Path, target: Path, *, exclude: tuple[str, ...] = ()) -> None:
+    """Copy Git control files, including the index and worktree pointers."""
+    target.mkdir(exist_ok=True)
     for entry in source.iterdir():
-        if entry.name == "objects" or entry.name.endswith(".lock"):
+        if entry.name in exclude or entry.name.endswith(".lock"):
             continue
         destination = target / entry.name
         if entry.is_dir() and not entry.is_symlink():
             _ = shutil.copytree(entry, destination, symlinks=True, ignore=shutil.ignore_patterns("*.lock"))
         else:
             copy_entry(entry, destination)
+
+
+def copy_git_directory(source: Path, target: Path, root: Path) -> SharedObjects:
+    """Create a private object store and keep the source's Git control files."""
+    copy_git_metadata(source, target, exclude=("objects",))
+    with tempfile.TemporaryDirectory(dir=root) as temporary:
+        seed = Path(temporary)
+        _ = copies.git(seed, "init", "--quiet", "--bare", "--template=")
+        _ = (seed / "objects").rename(target / "objects")
     alias = root / "shared-objects" / target.name
     alias.mkdir(parents=True)
     return SharedObjects(source / "objects", alias)
@@ -159,14 +162,14 @@ def copy_checkouts(root: Path, paths: set[Path], documents: set[Path]) -> tuple[
         if checkout.common_dir not in mounts:
             objects.append(copy_git_directory(checkout.common_dir, mount(checkout.common_dir), root))
         if checkout.git_dir != checkout.common_dir and not checkout.git_dir.is_relative_to(checkout.common_dir):
-            _ = shutil.copytree(checkout.git_dir, mount(checkout.git_dir), symlinks=True)
+            copy_git_metadata(checkout.git_dir, mount(checkout.git_dir))
     return tuple(sorted(mounts.values(), key=lambda entry: entry.live.parts)), tuple(objects)
 
 
-def proposal_folders(record: staff.StaffSnapshot, database: Path, configured: Path) -> tuple[Path, ...]:
+def proposal_folders(resolver: session_staff.RowResolver, database: Path, configured: Path) -> tuple[Path, ...]:
     """Give proposal writers private folders at their recorded paths."""
     kind = record_store.RecordKind.PROPOSAL
-    folders = {folder for owner, member in record_store.store_owners(kind, record).items()
+    folders = {folder for owner, member in record_store.store_owners(kind, resolver.record).items()
                for folder in record_store.known_folders(kind, owner, document=record_store.local_document(member))}
     folders.add(configured)
     with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)) as connection:
@@ -228,10 +231,8 @@ def freeze_folders(root: Path, mounts: tuple[MountedCopy, ...], proposals: tuple
 
 def snapshot(root: Path, repo: Path, unit: str, live: style_ledger.LedgerLocation) -> SelectionSnapshot:
     tip = git(repo, "rev-parse", "HEAD").decode().strip()
-    record = staff.snapshot()
-    config = style_config.config_for_unit(unit, record)
-    with staff.supplied_snapshot(record):
-        rows = unit_worktrees(config.route.doc)
+    resolver, config, rows = style_plan.refill_inputs(unit)
+    record = resolver.record
     row = next((row for row in rows if row.unit == unit or row.staff_id == unit), None)
     if row is None:
         raise style_ledger.LedgerError(f"{unit}: no local unit worktree")
@@ -249,7 +250,7 @@ def snapshot(root: Path, repo: Path, unit: str, live: style_ledger.LedgerLocatio
             if other == row:
                 raise
     for peer in peers:
-        if isinstance(peer.worktree, staff.PresentWorktree) and (peer.worktree.path / ".git").exists():
+        if isinstance(peer.worktree, session_staff.PresentWorktree) and (peer.worktree.path / ".git").exists():
             paths.add(peer.worktree.path.resolve())
     plan = unit_plan_path(row.unit, row.worktree).resolve()
     location = Path("ledger") / live.database.parent.name / live.database.name
@@ -261,7 +262,7 @@ def snapshot(root: Path, repo: Path, unit: str, live: style_ledger.LedgerLocatio
     mounts, objects = copy_checkouts(root, paths, documents)
     staff_file = root / "staff.json"
     _ = staff_file.write_text(record.encode(), encoding="utf-8")
-    proposals = proposal_folders(record, database, style_config.proposals_folder(config.route.doc))
+    proposals = proposal_folders(resolver, database, style_config.proposals_folder(config.route.doc))
     vault = (Path.home() / "rust/hanadocs").resolve()
     state = record_store.state_root().resolve()
     mounts = freeze_folders(root, mounts, proposals, catalog, vault, state)
@@ -331,7 +332,7 @@ def selection_process(command: list[str], environment: dict[str, str]) -> subpro
                 output, errors = child.communicate()
             except BaseException:
                 try:
-                    os.killpg(child.pid, signal.SIGKILL)
+                    process_group.send_process_group(child.pid, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
                 raise
@@ -374,8 +375,11 @@ class SelectionView:
 def selection_view(saved: SelectionSnapshot, folder: Path, private: Path,
                    source: style_config.ReaderSource, bwrap: str) -> SelectionView:
     arguments = [bwrap, "--die-with-parent", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"]
-    # The gate places fixtures in /dev/shm. The private /dev hides that directory.
-    arguments.extend(("--ro-bind-try", "/dev/shm", "/dev/shm"))
+    # The private device mount can hide the caller's temporary folder.
+    temporary = folder.parent
+    devices = Path("/dev")
+    if temporary.is_relative_to(devices) and temporary != devices:
+        arguments.extend(("--ro-bind", str(temporary), str(temporary)))
     arguments.extend(("--overlay-src", "/tmp", "--tmp-overlay", "/tmp"))
     arguments.extend(("--bind", str(private), str(private)))
     for objects in saved.objects:
@@ -664,7 +668,7 @@ def main(argv: list[str], *, trial_scope: TrialScope = run_trial_scope) -> int:
     except SelectionInterrupted as stop:
         return 128 + stop.signum
     except (OSError, ValueError, sqlite3.Error, subprocess.CalledProcessError,
-            production_doc.Refusal, style_reader.ReaderError) as error:
+            copies.CopyError, production_doc.Refusal, style_reader.ReaderError) as error:
         print(f"selection_compare: {error}", file=sys.stderr)
         return 2
     return 0

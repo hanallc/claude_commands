@@ -13,7 +13,6 @@ from dataclasses import dataclass, replace
 from enum import Enum
 from functools import lru_cache
 from importlib import import_module
-import json
 import math
 import os
 from pathlib import Path
@@ -746,6 +745,8 @@ def _committed_files(source: Path) -> Iterator[str]:
         return
     revisions: tuple[str, ...] = ()
     if recovery := os.environ.get(RECOVERY_COMMITS_ENV):
+        import json
+
         commits = cast(dict[str, str], json.loads(recovery))
         if not (commit := commits.get(str(checkout.resolve()))):
             return

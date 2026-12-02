@@ -2689,7 +2689,7 @@ class PhaseTextInputs:
 
 
 def _pin_rule_files(plan: Path, texts: tuple[style_ledger.PinnedRuleText, ...], *,
-                    write: Callable[[Path, bytes], None] = atomic_write) -> dict[str, Path]:
+                    write: Callable[[Path, bytes], None]) -> dict[str, Path]:
     """Prepare each missing or changed rule file beside the plan."""
     rule_paths = {pinned.rule_id: plan.parent.parent / "rules" / (pinned.blob + ".md") for pinned in texts}
     for pinned in texts:
@@ -2720,12 +2720,12 @@ def write_phase(ledger: style_ledger.Ledger, ticket: style_ledger.TicketRecord, 
     if ticket["kind"] == "proposal":
         held = ledger.named_held(ticket["finding_ids"])
     cells = ledger.proposal_cells(ticket["id"]) if ticket["kind"] == "proposal" else ()
-    rule_paths = _pin_rule_files(plan, texts)
+    rule_paths = _pin_rule_files(plan, texts, write=atomic_write)
     waived = _waived_ticket_findings(ledger, ticket, rule_paths)
     review = ticket_review_scope(ledger.repo, ticket, held) if ticket["kind"] == "proposal" else ReviewScope.PRODUCTION
     needs_by_finding = {identity: ledger.finding_needs(identity) for identity in ticket["finding_ids"]}
     _write_phase_text(ticket, plan, text, PhaseTextInputs(texts, held, file_windows, crate_targets, cells, waived,
-                                                          review, needs_by_finding))
+                                                          review, needs_by_finding), write=atomic_write)
 
 
 def _phase_findings(ledger: style_ledger.Ledger, values: Iterable[object]) -> tuple[style_ledger.HeldFinding, ...]:
@@ -2772,7 +2772,7 @@ def write_rust_phase(ledger: style_ledger.Ledger, ticket: style_ledger.TicketRec
 
 
 def _write_phase_text(ticket: style_ledger.TicketRecord, plan: Path, text: str, inputs: PhaseTextInputs, *,
-                      write: Callable[[Path, bytes], None] = atomic_write) -> None:
+                      write: Callable[[Path, bytes], None]) -> None:
     phase = phase_text(ticket, inputs.texts, plan, delegation_context(text), inputs.held, inputs.file_windows,
                        inputs.crate_targets, inputs.cells, inputs.waived, inputs.review,
                        needs_by_finding=inputs.needs_by_finding)
@@ -3975,12 +3975,18 @@ def _discard_finished_phases(ledger: style_ledger.Ledger, plan: Path, original: 
     return text
 
 
-def _next_phase(unit: str, plan: Path, repo: Path, run: Path | NoWorkerDispatch) -> NextPhase:
-    plan, repo = plan.expanduser().resolve(), repo.expanduser().resolve()
+def refill_inputs(unit: str) -> tuple[session_staff.RowResolver, style_config.StyleRepositoryConfig, tuple[UnitWorktree, ...]]:
+    """Read the refill configuration and worktrees from one staff snapshot."""
     resolver = session_staff.RowResolver(staff.snapshot())
     config = style_config.config_for_unit(unit, resolver.record)
+    return resolver, config, unit_worktrees(config.route.doc, resolver=resolver)
+
+
+def _next_phase(unit: str, plan: Path, repo: Path, run: Path | NoWorkerDispatch) -> NextPhase:
+    plan, repo = plan.expanduser().resolve(), repo.expanduser().resolve()
+    resolver, config, worktrees = refill_inputs(unit)
     doc = config.route.doc
-    row = next((row for row in unit_worktrees(doc, resolver=resolver) if row.unit == unit), None)
+    row = next((row for row in worktrees if row.unit == unit), None)
     if row is None:
         raise style_ledger.LedgerError(f"{unit}: no staff row under {doc}")
     expected = unit_plan_path(unit, row.worktree).resolve()
