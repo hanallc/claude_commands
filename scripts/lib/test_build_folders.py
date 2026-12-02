@@ -131,7 +131,8 @@ class FolderFormTests(unittest.TestCase):
               self.assertRaisesRegex(folders.InvalidFolderForm,
                                      "Git timed out after 10 s while reading the origin URL: waiting for Git config")):
             _ = folders.repo_word(self.root)
-        with (mock.patch.object(folders, "repository_git_timeout", side_effect=ValueError("invalid git_timeout_seconds")),
+        with (mock.patch("scripts.buildlog.repository.repository_git_timeout",
+                         side_effect=ValueError("invalid git_timeout_seconds")),
               mock.patch.object(subprocess, "run") as git,
               self.assertRaisesRegex(folders.InvalidFolderForm, "Git timeout setting.*invalid git_timeout_seconds")):
             _ = folders.repo_word(self.root)
