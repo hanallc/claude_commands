@@ -714,7 +714,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         region = 'us-east-2'
         self.advance(0.25)
         config = self.root / 'cloud_gate.conf'
-        override_fixture_settings(config, 'instance_types=m7a.4xlarge')
+        override_fixture_settings(config, 'instance_types.default=m7a.4xlarge')
         numeric_settings(config, {'capacity_cooldown_seconds': '30'})
         regional = {**ledger.rows(self.deployment, 'regions')[0], 'region': region, 'image': 'fixture-image'}
         cloud_gate.save(directory / 'gate-deployment.json', {**self.deployment, 'regions': [regional]})
@@ -742,7 +742,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         directory = self.state
         region = 'us-east-2'
         self.advance(0.25)
-        override_fixture_settings(self.root / 'cloud_gate.conf', 'instance_types=m7a.4xlarge')
+        override_fixture_settings(self.root / 'cloud_gate.conf', 'instance_types.default=m7a.4xlarge')
         regional = {**ledger.rows(self.deployment, 'regions')[0], 'region': region, 'image': 'fixture-image'}
         cloud_gate.save(directory / 'gate-deployment.json', {**self.deployment, 'regions': [regional]})
         cloud_gate.save(directory / 'spot-prices.json', {'regions': [
@@ -836,7 +836,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         # The fixture keeps two sizes, so the shipped type list can change without these cases.
         override_fixture_settings(self.root / 'cloud_gate.conf',
             '# one of: on, off\nenabled=on\n'
-            + 'instance_types=m7a.8xlarge m7a.4xlarge\nspot_max_usd_per_hour=0.8\n'
+            + 'instance_types.default=m7a.8xlarge m7a.4xlarge\nspot_max_usd_per_hour=0.8\n'
             + 'attempt_allowance_usd=0.02\nlaunch_reply_tries=2\n')
         self.now = float(instant('2026-01-15T01:00:00+00:00'))
         self.book = ledger.CostLedger(self.state)
@@ -882,7 +882,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
 
     def test_gate_keeps_startup_reserve_when_the_journal_grows_during_read(self) -> None:
         self.record_gate_startup()
-        override_fixture_settings(self.root / 'cloud_gate.conf', 'instance_types=m7a.8xlarge')
+        override_fixture_settings(self.root / 'cloud_gate.conf', 'instance_types.default=m7a.8xlarge')
         margin = cloud_gate.settings().number('result_margin_s')
         self.request['expires'] = int(self.now + 400 + 30 + margin + 1)
         cloud_gate.save(self.folder / 'request.json', self.request)
@@ -896,7 +896,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
             nonlocal append_pending
             store.append_line(path, {'time': self.now - 1, 'result': 'refused'})
             append_pending = True
-            return gate_record.GateTimeLimit(800)
+            return gate_record.GateTimeLimit(800, 2.0)
 
         def append_before_stat(fd: int) -> os.stat_result:
             nonlocal append_pending
@@ -926,7 +926,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
 
     def test_gate_ranks_again_after_the_journal_grows(self) -> None:
         self.reserve_gate_for_ranking()
-        override_fixture_settings(self.root / 'cloud_gate.conf', 'instance_types=m7a.8xlarge')
+        override_fixture_settings(self.root / 'cloud_gate.conf', 'instance_types.default=m7a.8xlarge')
         path = self.book.launch_history_path
         store.append_line(path, {'time': self.now - 1, 'result': 'refused'})
         journal = path.stat()
@@ -1041,7 +1041,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         history_limits = {64: 1200, 32: 580, 16: 400}
 
         def history(vcpus: int, *_arguments: object) -> gate_record.GateTimeLimit:
-            return gate_record.GateTimeLimit(history_limits[vcpus])
+            return gate_record.GateTimeLimit(history_limits[vcpus], 2.0)
 
         def transport(arguments: Sequence[str], **options: object) -> subprocess.CompletedProcess[str]:
             if 'export-credentials' in arguments and self.now == started:
@@ -1066,7 +1066,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
 
         def history(vcpus: int, *_arguments: object) -> gate_record.GateTimeLimit:
             self.advance(1201 if vcpus == 32 else 175)
-            return gate_record.GateTimeLimit(200)
+            return gate_record.GateTimeLimit(200, 2.0)
 
         with (mock.patch.object(gate, 'read_time_limit', side_effect=history) as read_history,
               mock.patch.object(cloud_gate, 'gate_startup_seconds') as read_startup):
@@ -1092,7 +1092,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
 
         worker = cloud_gate.GateWorker(AwsCli('fixture', 'fixture-region', 1, execute=transport),
             self.book, self.settings, self.folder / 'reservation.cgroup', clock=lambda: self.now, pause=self.advance)
-        with (mock.patch.object(gate, 'read_time_limit', return_value=gate_record.GateTimeLimit(889)) as history,
+        with (mock.patch.object(gate, 'read_time_limit', return_value=gate_record.GateTimeLimit(889, 2.0)) as history,
               redirect_stdout(StringIO())):
             outcome = worker.execute(self.folder, self.request, self.deployment)
         self.assertEqual(history.call_args_list,
@@ -1107,7 +1107,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         margin = cloud_gate.settings().number('result_margin_s')
         self.request['expires'] = int(self.now + 400 + 60 + margin + 1)
         cloud_gate.save(self.folder / 'request.json', self.request)
-        with mock.patch.object(gate, 'read_time_limit', return_value=gate_record.GateTimeLimit(800)):
+        with mock.patch.object(gate, 'read_time_limit', return_value=gate_record.GateTimeLimit(800, 2.0)):
             self.assertEqual(self.execute()['status'], 'complete')
         self.assertEqual(len(self.fake.launches), 1)
         self.assertEqual(cloud_gate.read(self.folder / 'launch.json')['gate_time_limit_s'], 800)
@@ -1146,7 +1146,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         margin = cloud_gate.settings().number('result_margin_s')
         self.request['expires'] = int(self.now + 400 + margin + 1)
         cloud_gate.save(self.folder / 'request.json', self.request)
-        with mock.patch.object(gate, 'read_time_limit', return_value=gate_record.GateTimeLimit(800)):
+        with mock.patch.object(gate, 'read_time_limit', return_value=gate_record.GateTimeLimit(800, 2.0)):
             self.assertEqual(self.execute()['status'], 'complete')
         self.assertEqual(len(self.fake.launches), 1)
         self.assertEqual(cloud_gate.read(self.folder / 'launch.json')['gate_time_limit_s'], 800)
@@ -1167,7 +1167,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                 worker = cloud_gate.GateWorker(AwsCli('fixture', 'fixture-region', 30, execute=self.fake),
                     self.book, self.settings, folder / 'reservation.cgroup', clock=lambda: self.now, pause=self.advance)
                 self.now = created + 1200 - remaining
-                with (mock.patch.object(gate, 'read_time_limit', return_value=gate_record.GateTimeLimit(limit)),
+                with (mock.patch.object(gate, 'read_time_limit', return_value=gate_record.GateTimeLimit(limit, 5.0)),
                       mock.patch.object(cloud_gate, 'gate_startup_seconds', return_value=startup)):
                     outcome = worker.execute(folder, request, self.deployment)
                 self.assertEqual(outcome, {'status': 'fallback', 'reason': 'The gate request expired before launch'})
@@ -1182,7 +1182,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.request['retry_launch'] = {'variant': 0, 'variants': variants}
         self.fake.refusals = ['InsufficientInstanceCapacity'] * 3
 
-        with mock.patch.object(gate, 'read_time_limit', return_value=gate_record.GateTimeLimit(200)) as history:
+        with mock.patch.object(gate, 'read_time_limit', return_value=gate_record.GateTimeLimit(200, 2.0)) as history:
             self.assertEqual(self.execute()['status'], 'complete')
 
         self.assertEqual([launch['InstanceType'] for launch in self.fake.launches],
@@ -1202,7 +1202,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
 
         worker = cloud_gate.GateWorker(AwsCli('fixture', 'fixture-region', 1, execute=transport),
             self.book, self.settings, self.folder / 'reservation.cgroup', clock=lambda: self.now, pause=self.advance)
-        with (mock.patch.object(gate, 'read_time_limit', return_value=gate_record.GateTimeLimit(889)),
+        with (mock.patch.object(gate, 'read_time_limit', return_value=gate_record.GateTimeLimit(889, 2.0)),
               redirect_stdout(StringIO())):
             outcome = worker.execute(self.folder, self.request, self.deployment)
         self.assertEqual(outcome, {'status': 'fallback', 'reason': 'The gate request expired before launch'})
@@ -1277,6 +1277,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                 worker = cloud_gate.GateWorker(AwsCli('build-scaler', 'fixture-region', 1, execute=transport),
                     self.book, self.settings, folder / 'reservation.cgroup', clock=lambda: self.now, pause=advance_to_deadline)
                 with (mock.patch.object(time, 'monotonic', side_effect=lambda: self.now),
+                      mock.patch.object(limit_stops, 'record', wraps=limit_stops.record) as stop,
                       redirect_stdout(StringIO()) as output):
                     outcome = worker.execute(folder, request, self.deployment)
                 self.assertTrue(fake.terminated)
@@ -1284,12 +1285,14 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                 self.assertEqual(sum('list-objects-v2' in command for command in fake.commands),
                                  {'spot-during-list': 3, 'ec2-recovered': 6}.get(attempt, 2))
                 if attempt == 'spot-boot-log-timeout':
+                    stop.assert_not_called()
                     self.assertEqual(outcome, {'status': 'box-failed', 'reason': 'fixture boot failed'})
                     downloads = [command[command.index('--key') + 1].rsplit('/', 1)[-1]
                                  for command in fake.commands if 'get-object' in command]
                     self.assertEqual(downloads, ['gate.log', 'boot-error.json', 'gate.log'])
                     continue
                 if stopped or attempt == 'spot-during-list':
+                    stop.assert_not_called()
                     self.assertEqual(outcome, {
                         'status': 'interrupted', 'interruption_code': 'Server.SpotInstanceTermination',
                         'reason': 'The instance stopped without a final result (Server.SpotInstanceTermination)'})
@@ -1298,6 +1301,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                 if attempt == 'ec2-recovered':
                     self.assertEqual(output.getvalue().count('Cloud gate poll skipped:'), 5)
                 self.assertEqual(outcome['status'], 'complete')
+                stop.assert_called_once_with(limit_stops.ConfigLimit('gate', 'gate_time_limit_factor'), 2.0, 'gate commit')
                 row = cloud_gate.outcome_result(folder, outcome)
                 cloud_gate.validate_result(row, request)
                 run = gate_box.decode_run(row['gate'])
@@ -1337,7 +1341,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                 (id, started_at, step, vcpus, max_jobs, status, aborted, selection, wall_s, modules_run)
                 VALUES ('normal', '2026-01-01', 'gate', 32, 32, 0, 0, 'full', 1, 1)""").close()
         for arrival in ('before-poll', 'at-stop', 'at-stop-log-timeout', 'ec2-timeout', 'at-deadline',
-                        'ec2-outage-limit', 'boot-and-result'):
+                        'ec2-outage-limit', 'boot-and-result', 'box-lifetime', 'rounded-lifetime', 'box-time-limit'):
             with self.subTest(arrival=arrival):
                 folder = self.root / arrival
                 folder.mkdir()
@@ -1346,8 +1350,14 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                 fake = FakeGateAws()
                 fake.has_result = False
                 fake.log = 'Runner: 1 modules, whole machine, 32 CPUs\nStarting module: fixture/test_ok.py\n'
-                fake.result = {**self.result(), 'attempt': arrival}
+                box_stopped = arrival in ('box-lifetime', 'rounded-lifetime', 'box-time-limit')
+                fake.result = {**self.result(124 if box_stopped else 0), 'attempt': arrival}
                 ledger.mapping(fake.result['record'])['id'] = 'gate-' + arrival
+                if box_stopped:
+                    limit = {'box-lifetime': 1, 'rounded-lifetime': 1.999999, 'box-time-limit': 2}[arrival]
+                    fake.result['history_limit_stopped'] = arrival == 'box-time-limit'
+                    ledger.mapping(fake.result['gate'])['time_limit_report'] = (
+                        f'time limit: limit {limit:g} s; elapsed 2.000 s; running modules: fixture/test_ok.py')
                 poll_s = 12 if arrival == 'ec2-outage-limit' else 3
                 numeric_settings(self.root / 'cloud_gate.conf', {'result_poll_s': str(poll_s), 'observe_outage_s': '10'})
                 if arrival == 'ec2-outage-limit':
@@ -1358,6 +1368,8 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                     self.advance(seconds)
                     pauses.append(seconds)
                     if arrival in ('before-poll', 'ec2-timeout', 'ec2-outage-limit', 'boot-and-result'):
+                        fake.has_result = True
+                    if box_stopped:
                         fake.has_result = True
                     if arrival == 'ec2-timeout':
                         fake.describe_errors = [subprocess.TimeoutExpired('aws ec2 describe-instances', 1)]
@@ -1386,12 +1398,27 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
 
                 worker = cloud_gate.GateWorker(AwsCli('build-scaler', 'fixture-region', 1, execute=transport),
                     self.book, self.settings, folder / 'reservation.cgroup', clock=lambda: self.now, pause=result_arrives)
-                with mock.patch.object(time, 'monotonic', side_effect=lambda: self.now):
+                read_time_limit = gate.read_time_limit
+
+                def read_before_config_edit(vcpus: int, modules: Sequence[str], jobs: int,
+                                            targeted: bool) -> gate_record.GateTimeLimit | gate_record.NoGateTimeLimit:
+                    budget = read_time_limit(vcpus, modules, jobs, targeted)
+                    if arrival == 'box-time-limit':
+                        override_fixture_settings(self.root / 'gate.conf', 'gate_time_limit_factor=3')
+                    return budget
+
+                with (mock.patch.object(time, 'monotonic', side_effect=lambda: self.now),
+                      mock.patch.object(gate, 'read_time_limit', side_effect=read_before_config_edit),
+                      mock.patch.object(limit_stops, 'record') as stop):
                     outcome = worker.execute(folder, request, self.deployment)
                 self.assertEqual(pauses, [poll_s])
                 self.assertFalse(fake.describe_errors)
                 self.assertEqual(sum('list-objects-v2' in command for command in fake.commands), 2)
                 self.assertTrue(fake.terminated)
+                if arrival == 'box-time-limit':
+                    stop.assert_called_once_with(limit_stops.ConfigLimit('gate', 'gate_time_limit_factor'), 2.0, 'gate commit')
+                else:
+                    stop.assert_not_called()
                 if arrival == 'boot-and-result':
                     self.assertEqual(outcome, {'status': 'box-failed', 'reason': 'fixture boot failed'})
                     self.assertFalse((folder / cloud_gate.RESULT_FILE).exists())
@@ -1401,6 +1428,10 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                 result = cloud_gate.outcome_result(folder, outcome)
                 cloud_gate.validate_result(result, request)
                 run = gate_box.decode_run(result['gate'])
+                if box_stopped:
+                    self.assertFalse(run.passed)
+                    self.assertEqual(run.jobs[0].returncode, 124)
+                    continue
                 self.assertTrue(run.passed, run.time_limit_report)
                 self.assertEqual(run.time_limit_report, '')
                 if arrival in ('at-stop', 'at-stop-log-timeout'):
@@ -1424,7 +1455,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
 
     def steering_fixture(self) -> tuple[cloud_gate.GateWorker, list[cloud_gate.GateLaunchVariant]]:
         types = ('m7a.8xlarge', 'c7a.8xlarge', 'm7a.4xlarge')
-        text_setting(self.root / 'cloud_gate.conf', 'instance_types', ' '.join(types))
+        text_setting(self.root / 'cloud_gate.conf', 'instance_types.default', ' '.join(types))
         numeric_settings(self.root / 'cloud_gate.conf', {'remote_region_transfer_usd': '0',
             'gate_wait_usd_per_minute': '0'})
         path = self.root / 'cloud_gate.conf'
@@ -1693,7 +1724,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
 
     def test_a_type_and_region_above_max_gate_minutes_is_not_tried(self) -> None:
         worker, variants = self.steering_fixture()
-        first, second, third = conf.read(self.root / 'cloud_gate.conf').words('instance_types')
+        first, second, third = conf.read(self.root / 'cloud_gate.conf').words('instance_types.default')
         cap = conf.read(self.root / 'cloud_gate.conf').whole('max_gate_minutes') * 60
         # The third type is the cheapest per run, but its median gate time is one minute above the cap.
         self.variant_prices(variants, {(row.region, row.instance_type, row.zone): '.1' if row.instance_type == third else '.5'
@@ -1726,7 +1757,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
     def test_every_type_above_max_gate_minutes_falls_back_before_launch(self) -> None:
         cap = conf.read(self.root / 'cloud_gate.conf').whole('max_gate_minutes') * 60
         self.gate_history([(size, ledger.text(region, 'region'), cap + 60)
-                           for size in conf.read(self.root / 'cloud_gate.conf').words('instance_types')
+                           for size in conf.read(self.root / 'cloud_gate.conf').words('instance_types.default')
                            for region in ledger.rows(self.deployment, 'regions')])
         with redirect_stdout(StringIO()) as output:
             self.assertEqual(self.execute()['status'], 'fallback')
@@ -1736,7 +1767,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
 
     def test_the_lowest_spot_price_per_hour_wins_over_a_lower_cost_per_run(self) -> None:
         worker, variants = self.steering_fixture()
-        first, _second, third = conf.read(self.root / 'cloud_gate.conf').words('instance_types')
+        first, _second, third = conf.read(self.root / 'cloud_gate.conf').words('instance_types.default')
         # The third type costs less per hour but runs twice as long, so it costs more per run.
         self.variant_prices(variants, {(row.region, row.instance_type, row.zone): '.3' if row.instance_type == third else '.5'
                                        for row in variants})
@@ -1749,7 +1780,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
 
     def test_a_full_cheapest_region_falls_to_the_next_cheapest(self) -> None:
         worker, variants = self.steering_fixture()
-        first, second, _third = conf.read(self.root / 'cloud_gate.conf').words('instance_types')
+        first, second, _third = conf.read(self.root / 'cloud_gate.conf').words('instance_types.default')
         self.variant_prices(variants, {(row.region, row.instance_type, row.zone):
             '.1' if row.region == 'us-west-2' else '.2' if row.instance_type == second else '.3' for row in variants})
         self.west_quota(64)
@@ -1765,7 +1796,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         worker, variants = self.steering_fixture()
         self.variant_prices(variants, {})
         ranked = worker.rank_variants(variants, 'gate')
-        types = conf.read(self.root / 'cloud_gate.conf').words('instance_types')
+        types = conf.read(self.root / 'cloud_gate.conf').words('instance_types.default')
         self.assertEqual([row.instance_type for row in ranked if row.region == 'us-east-2'], [size for size in types for _ in range(2)])
 
     def test_absent_stale_or_invalid_prices_preserve_configured_order(self) -> None:
@@ -1958,7 +1989,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                     cloud_gate.append_launch(self.state, {'time': self.now, 'attempt': 'other-attempt',
                         'result': 'refused', 'error_code': refusal, 'region': 'us-east-2',
                         'instance_type': 'm7a.8xlarge'}, gate_job=GATE_JOB_NOT_RECORDED)
-                text_setting(self.root / 'cloud_gate.conf', 'instance_types', 'm7a.8xlarge c7a.8xlarge m7a.4xlarge')
+                text_setting(self.root / 'cloud_gate.conf', 'instance_types.default', 'm7a.8xlarge c7a.8xlarge m7a.4xlarge')
                 prices = ({('us-west-2', 'm7a.8xlarge', 'us-west-2b'): '.1'} if next_index == 1 else
                           {('us-west-2', 'c7a.8xlarge', 'us-west-2a'): '.1',
                            ('us-west-2', 'm7a.8xlarge', 'us-west-2a'): '.2'})
@@ -1984,7 +2015,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                 if refusal == 'MaxSpotInstanceCountExceeded':
                     self.advance(31)
                 self.variant_prices(variants, {('us-west-2', 'c7a.8xlarge', 'us-west-2a'): '.001'})
-                text_setting(self.root / 'cloud_gate.conf', 'instance_types', 'm7a.4xlarge')
+                text_setting(self.root / 'cloud_gate.conf', 'instance_types.default', 'm7a.4xlarge')
                 before = len(self.fake.launches)
                 with mock.patch.object(worker, 'rank_variants', side_effect=AssertionError('The order must remain saved')):
                     self.assertEqual(worker.launch(folder, request, self.deployment), 'i-fixture')
@@ -2195,7 +2226,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertNotIn('instance', saved)
         self.assertEqual(saved['arguments'], {'ClientToken': 'attempt-4', 'InstanceType': 'm7a.8xlarge'})
         path = self.root / 'cloud_gate.conf'
-        _ = path.write_text(re.sub(r'(?m)^instance_types=.*$', 'instance_types=m7a.4xlarge', path.read_text()))
+        _ = path.write_text(re.sub(r'(?m)^instance_types\.default=.*$', 'instance_types.default=m7a.4xlarge', path.read_text()))
         self.assertEqual(worker.execute(self.folder, self.request, self.deployment)['status'], 'complete')
         query, = (args for args in self.fake.commands if 'Name=client-token,Values=attempt-4' in args)
         self.assertEqual(query[query.index('--region') + 1], 'us-west-2')
@@ -2269,6 +2300,24 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertTrue(rows)
         self.assertEqual({row.get(BOX_TYPE_PIN) for row in rows}, {'m7a.8xlarge'})
         self.assertNotIn(REGION_PIN, rows[0])
+
+    def test_a_normal_run_never_launches_a_type_allowed_for_testing(self) -> None:
+        # List 1051: a refused default type does not move a normal run to a testing type.
+        override_fixture_settings(self.root / 'cloud_gate.conf',
+                                  'instance_types.default=m7a.8xlarge\ninstance_types.allowed_for_testing=m7a.4xlarge\n')
+        self.fake.refusals = ['An error occurred (UnauthorizedOperation) when calling the RunInstances operation: fixture']
+        with redirect_stdout(StringIO()):
+            self.assertEqual(self.execute()['status'], gate_dispatch.AWS_CLOSED)
+        self.assertEqual([launch['InstanceType'] for launch in self.fake.launches], ['m7a.8xlarge'])
+
+    def test_a_pinned_run_launches_a_type_allowed_for_testing(self) -> None:
+        # List 1051: the default list never limits a --box-type run.
+        override_fixture_settings(self.root / 'cloud_gate.conf',
+                                  'instance_types.default=m7a.8xlarge\ninstance_types.allowed_for_testing=m7a.4xlarge\n')
+        self.request[BOX_TYPE_PIN] = 'm7a.4xlarge'
+        with redirect_stdout(StringIO()):
+            self.assertEqual(self.execute()['status'], 'complete')
+        self.assertEqual({launch['InstanceType'] for launch in self.fake.launches}, {'m7a.4xlarge'})
 
     def test_pin_with_no_deployed_row_declines_before_launch(self) -> None:
         self.request[REGION_PIN] = 'fixture-other-region'
@@ -2547,7 +2596,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertEqual(self.book.read_snapshot().gate_reservations[0].region, 'us-west-2')
 
     def test_quota_refusal_can_launch_in_another_pool_in_the_same_region(self) -> None:
-        text_setting(self.root / 'cloud_gate.conf', 'instance_types', 'm7a.8xlarge c7a.8xlarge g6.8xlarge')
+        text_setting(self.root / 'cloud_gate.conf', 'instance_types.default', 'm7a.8xlarge c7a.8xlarge g6.8xlarge')
         self.fake.refusals = ['VcpuLimitExceeded']
         self.assertEqual(self.execute()['status'], 'complete')
         choices = [(row['InstanceType'], ledger.rows(row, 'NetworkInterfaces')[0]['SubnetId'])
@@ -4017,7 +4066,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
 
     def test_unauthorized_launch_records_absence_at_once(self) -> None:
         # With no other type left, the refusal ends the launch.
-        text_setting(self.root / 'cloud_gate.conf', 'instance_types', 'm7a.4xlarge')
+        text_setting(self.root / 'cloud_gate.conf', 'instance_types.default', 'm7a.4xlarge')
         self.fake.refusals = ['An error occurred (UnauthorizedOperation) when calling the RunInstances operation: fixture']
         self.assertEqual(self.execute()['status'], gate_dispatch.AWS_CLOSED)
         self.assertEqual(len(self.fake.launches), 1)
@@ -4779,7 +4828,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                 ledger.UsageTypeCost('USE2-SpotUsage:m7a.8xlarge', Decimal('.1'), Decimal(1), 'Hrs'),
                 ledger.UsageTypeCost('USW2-SpotUsage:m7a.8xlarge', Decimal('.5'), Decimal(1), 'Hrs')))
         path = self.root / 'cloud_gate.conf'
-        _ = path.write_text(re.sub(r'(?m)^instance_types=.*$', 'instance_types=m7a.8xlarge', path.read_text()))
+        _ = path.write_text(re.sub(r'(?m)^instance_types\.default=.*$', 'instance_types.default=m7a.8xlarge', path.read_text()))
         _ = path.write_text(re.sub(r'(?m)^(regions|spot_candidate_regions)=.*$',
                                   r'\1=us-east-2 us-west-2', path.read_text()))
         worker = cloud_gate.GateWorker(AwsCli('fixture', 'us-east-2', 1, execute=self.fake), self.book,
@@ -6092,8 +6141,8 @@ print('200', end='')
                        lower_limit_on_resume: bool = False, lost_log: str = '') -> tuple[cloud_gate.CloudDeclined | cloud_gate.CloudCompleted,
                                                                list[Path], list[FakeGateAws]]:
         values = cloud_gate.settings()
-        size = values.words('instance_types')[0]
-        text_setting(self.root / 'cloud_gate.conf', 'instance_types', size)
+        size = values.words('instance_types.default')[0]
+        text_setting(self.root / 'cloud_gate.conf', 'instance_types.default', size)
         regions = values.words('regions')
         deployment: dict[str, object] = {'deployment_id': 'fixture', 'bucket': 'fixture-bucket', 'revision': 'fixture-revision',
             'regions': [{'region': region, 'template': 'fixture-template', 'version': '1', 'image': 'fixture-image',
