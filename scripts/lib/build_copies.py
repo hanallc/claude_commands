@@ -69,7 +69,7 @@ class CopyRepositoryMismatch(ValueError):
 
 
 class CopyGitFailure(RuntimeError):
-    """A Git command for the copy failed or timed out."""
+    """A Git command or registration cleanup for the copy failed."""
 
 
 def _git(source: Path, *arguments: str, pass_fds: Sequence[int] = (), accepted: tuple[int, ...] = (0,)) -> str:
@@ -649,7 +649,10 @@ def _finish_claimed_removal(copy: build_folders.NumberedCopySource, known_missin
                 or record.copy != copy):
             raise BuildFolderInUse(f"{path}: the saved removal changed")
         _recover_copy_stage(record, lease.directory, known_missing)
-        _remove_worktree_entry(copy, known_missing)
+        try:
+            _remove_worktree_entry(copy, known_missing)
+        except FileNotFoundError as error:
+            raise CopyGitFailure(str(error)) from error
     if not build_folders.remove_build_folder(path, wait=False):
         raise BuildFolderInUse(f"{path}: the guarded removal kept the copy records")
 
