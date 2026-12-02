@@ -62,7 +62,7 @@ from scripts.copies.copies_test_support import copies_environment
 from scripts.mac_test.offload_test_commands import install_nextest_log_writer
 from scripts.mac_test.offload_test_support import (
     CLAIM_STUB, CommandEvent, OffloadCommandFixture, FILTER, FIXED_FOLDER_HOLDER, FIXTURE_MIRROR_ROOT,
-    HANA, HANA_COMMAND_PATTERN, split_mac_run_command, write_mac_target_registry,
+    HANA, HANA_COMMAND_PATTERN, hold_fixture_offload_folder, split_mac_run_command, write_mac_target_registry,
 )
 from scripts.mac_test.test_floor_sweep import install_floor_sweep_stub
 from scripts.lib.py_floor_test_support import seed_interpreter_cache
@@ -452,6 +452,7 @@ class RunnerCompletionTests(unittest.TestCase):
             request = offload.OffloadRequest(root, "hana", "call", result_file, (),
                                              owner="verify", holder_session="fixture")
             controller = offload.ProcessController()
+            hold_fixture_offload_folder(self, root / "build/hana/mac")
             with (
                 mock.patch.dict(os.environ, copies_environment(root)),
                 mock.patch.object(eligibility, "configured_ssh_target", return_value=configured),
@@ -698,7 +699,15 @@ class CompletedRunSyncTests(unittest.TestCase):
             mock.patch.object(subprocess, "Popen", side_effect=AssertionError("No child process expected")),
             redirect_stdout(output),
         ):
-            result = offload.claimed_run(controller, config, request, eligibility.KnownRepository("hana"), 1)
+            folder = offload.HeldOffloadFolder(root / "build/hana/mac")
+            token = offload.offload_fixed_folder.set(folder)
+            try:
+                result = offload.claimed_run(controller, config, request, eligibility.KnownRepository("hana"), 1)
+                self.assertIs(controller.fixed_clearance, offload.FixedOffloadClearance.PERMITTED)
+                released.assert_not_called()
+            finally:
+                offload.offload_fixed_folder.reset(token)
+            _ = offload.finish_offload_claim(controller, target)
         expected = offload.PassedOnMac(4) if status == 0 else offload.FailedOnMac(status, 4)
         self.assertEqual(result, expected)
         released.assert_called_once_with(controller, target)
@@ -785,6 +794,7 @@ class OffloadSettingsTests(unittest.TestCase):
                 self.assertEqual(offload.after_verdict_seconds(config, replace(request, nextest_words=words)), 10)
 
     def test_mac_command_sends_repository_identity_only_when_nonempty(self) -> None:
+        hold_fixture_offload_folder(self, self.root / "build/hana/mac")
         config = eligibility.read_config(self.settings)
         request = offload.OffloadRequest(self.root, "hana", "fixture-call", offload.NO_RESULT_FILE, (), owner="verify", holder_session="fixture-session")
         for key in ("https://example.com/team/hana", "git-root:/source with spaces/hana", ""):
@@ -832,6 +842,7 @@ class OffloadSettingsTests(unittest.TestCase):
                 self.assertEqual(config.mirror_busy_backoff_s, 37)
 
     def test_explicit_mac_settings_cannot_bypass_the_nextest_summary_limit(self) -> None:
+        hold_fixture_offload_folder(self, self.root / "build/hana/mac")
         request = offload.OffloadRequest(self.root, "hana", "log-limit", offload.NO_RESULT_FILE, (),
                                         owner="verify", holder_session="fixture-session")
         ceiling = conf.read(nextest_log.DEFAULT_SETTINGS).whole(nextest_log.SUMMARY_BYTES)
@@ -854,6 +865,7 @@ class OffloadSettingsTests(unittest.TestCase):
                     _ = offload.remote_test_command(config, request, HANA)
 
     def test_explicit_mac_settings_use_host_only_nextest_limits(self) -> None:
+        hold_fixture_offload_folder(self, self.root / "build/hana/mac")
         host = conf.local_host_key_name()
         source = self.settings.read_text()
         for key, value in ((nextest_log.TAIL_BYTES, 36), (nextest_log.SUMMARY_BYTES, 52)):
@@ -2206,18 +2218,25 @@ select.select([], [], [], 2)
         self.assert_declined(result, "repo")
         self.assertEqual(self.events(), [])
 
+    def mac_probe_events(self) -> list[CommandEvent]:
+        return [event for event in self.events_for("ssh") if "\nprobe_status=$?\n" in event["args"][-1]]
+
+    def assert_probe_and_settlement_use_the_same_fence(self) -> None:
+        probe, settlement = self.events_for("ssh")
+        self.assertEqual(self.mac_probe_events(), [probe])
+        self.assertIn("dispatch_start_settled=", probe["args"][-1])
+        self.assertIn("dispatch_start_settled=", settlement["args"][-1])
+        assert "claim" in probe
+        claim = probe["claim"]
+        identity = claim_state.ClaimIdentity(claim["claim_id"], claim["episode"], claim["attempt"])
+        for event in (probe, settlement):
+            self.assertIn(offload.pending_start_key(identity), event["args"][-1])
+
     def test_unreachable_status_sets_backoff_without_a_second_probe(self) -> None:
         self.fixture["probe_status"] = 255
         self.sync_fixture()
         self.assert_declined(self.command(), "unreachable")
-        probe, settlement = self.events_for("ssh")
-        self.assertNotIn("dispatch_start_settled=", probe["args"][-1])
-        self.assertIn("dispatch_start_settled=", settlement["args"][-1])
-        self.assertIn("claim", probe)
-        assert "claim" in probe
-        claim = probe["claim"]
-        identity = claim_state.ClaimIdentity(claim["claim_id"], claim["episode"], claim["attempt"])
-        self.assertIn(offload.pending_start_key(identity), settlement["args"][-1])
+        self.assert_probe_and_settlement_use_the_same_fence()
 
         self.clear_events()
         self.assert_declined(self.command(), "backoff")
@@ -2231,10 +2250,10 @@ select.select([], [], [], 2)
         result = self.command()
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertTrue((self.stub_directory / "probe-started").exists())
-        self.assertEqual(len(self.events_for("ssh")), 2)
+        self.assertEqual(len(self.mac_probe_events()), 1)
+        _ = self.remote_lint_event()
 
     def test_probe_timeout_declines_as_unreachable(self) -> None:
-        self.config["probe_timeout_s"] = "0.1"
         self.fixture["hold_probe"] = True
         self.sync_config()
         self.sync_fixture()
@@ -2244,25 +2263,20 @@ select.select([], [], [], 2)
 
         def communicate(process: subprocess.Popen[str], input: str | None = None,
                         timeout: float | None = None) -> tuple[str, str]:
-            if timeout == 0.1:
+            arguments = cast(Sequence[str], process.args)
+            if "\nprobe_status=$?\n" in arguments[-1]:
+                assert timeout is not None
                 self.wait_for_path(self.stub_directory / "probe-started")
-                raise subprocess.TimeoutExpired(process.args, 0.1)
+                raise subprocess.TimeoutExpired(process.args, timeout)
             return original_communicate(process, input, timeout)
 
         with mock.patch.object(original_launch, "communicate", communicate):
             result = self.command(separate_stderr=True)
         self.assert_declined(result, "unreachable")
-        self.assertRegex(result.stderr, r"^mac_test: could not reach the Mac: .*0\.1.*\n$")
+        self.assertRegex(result.stderr, r"^mac_test: could not reach the Mac: .*300.*\n$")
         self.assertRegex(result.stderr, r"(?i)tim(?:e|ed).*out|limit|finish")
         self.assertTrue((self.stub_directory / "probe-started").exists())
-        probe, settlement = self.events_for("ssh")
-        self.assertNotIn("dispatch_start_settled=", probe["args"][-1])
-        self.assertIn("dispatch_start_settled=", settlement["args"][-1])
-        self.assertIn("claim", probe)
-        assert "claim" in probe
-        claim = probe["claim"]
-        identity = claim_state.ClaimIdentity(claim["claim_id"], claim["episode"], claim["attempt"])
-        self.assertIn(offload.pending_start_key(identity), settlement["args"][-1])
+        self.assert_probe_and_settlement_use_the_same_fence()
 
     def test_probe_without_final_status_declines_as_unreachable(self) -> None:
         self.fixture["probe_lines"] = self.fixture["probe_lines"][:-1]
@@ -2270,14 +2284,7 @@ select.select([], [], [], 2)
         result = self.command(separate_stderr=True)
         self.assert_declined(result, "unreachable")
         self.assertEqual(result.stderr, "mac_test: could not reach the Mac: the probe answer could not be read\n")
-        probe, settlement = self.events_for("ssh")
-        self.assertNotIn("dispatch_start_settled=", probe["args"][-1])
-        self.assertIn("dispatch_start_settled=", settlement["args"][-1])
-        self.assertIn("claim", probe)
-        assert "claim" in probe
-        claim = probe["claim"]
-        identity = claim_state.ClaimIdentity(claim["claim_id"], claim["episode"], claim["attempt"])
-        self.assertIn(offload.pending_start_key(identity), settlement["args"][-1])
+        self.assert_probe_and_settlement_use_the_same_fence()
 
     def test_failed_probe_prints_collapsed_ssh_error_before_unreachable_decline(self) -> None:
         self.fixture["probe_status"] = 255
@@ -2300,7 +2307,8 @@ select.select([], [], [], 2)
         result = self.command()
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assert_wire("passed", "")
-        self.assertEqual(len(self.events_for("ssh")), 2)
+        self.assertEqual(len(self.mac_probe_events()), 1)
+        _ = self.remote_lint_event()
         self.assertEqual(len(self.events_for("rsync")), 1)
 
     def test_linux_ssh_refuses_before_placement_or_commands(self) -> None:
@@ -2320,6 +2328,7 @@ select.select([], [], [], 2)
         self.assertEqual(self.events(), [])
 
     def test_run_settings_selects_alternate_host_and_budget_over_environment_default(self) -> None:
+        hold_fixture_offload_folder(self, self.root / "build/hana/mac")
         alternate = self.root / "alternate settings.conf"
         values = {**self.config, "host": "alternate-mac", "mac_budget_gib.hana": "8"}
         _ = write_config_fixture(alternate, "".join(f"{key}={value}\n" for key, value in values.items()),
@@ -2368,16 +2377,18 @@ select.select([], [], [], 2)
                     result = self.command(settings=settings, runner_options=options, direct_placement=True)
                     self.assertEqual(result.returncode, 0, result.stdout)
                     self.assert_wire("passed", "")
-                    ssh = self.events_for("ssh")
-                    self.assertEqual(ssh[0]["args"][-2], "alternate-mac")
-                    self.assertEqual(ssh[1]["args"][-2], "alternate-mac")
-                    self.assertIn("LINT_SWEEP_BUDGET_GIB=8", ssh[1]["args"][-1])
-                    remote_words, _ = split_mac_run_command(ssh[1]["args"][-1])
+                    probe, = self.mac_probe_events()
+                    run = self.remote_lint_event()
+                    self.assertEqual(probe["args"][-2], "alternate-mac")
+                    self.assertEqual(run["args"][-2], "alternate-mac")
+                    self.assertIn("LINT_SWEEP_BUDGET_GIB=8", run["args"][-1])
+                    remote_words, _ = split_mac_run_command(run["args"][-1])
                     lint_index = remote_words.index("~/.claude/scripts/lint/lint")
                     self.assertIn("MACOSX_DEPLOYMENT_TARGET=14.0", remote_words)
                     self.assertLess(remote_words.index("MACOSX_DEPLOYMENT_TARGET=14.0"), lint_index)
                     self.assertEqual(remote_words[lint_index + 1 :], ["nextest"])
-                    self.assertIn("alternate-mac:.local/state/mac-test/test-mirror/hana/", self.events_for("rsync")[0]["args"])
+                    checkout = (self.stub_directory / "fixed-checkout").read_text().strip()
+                    self.assertEqual(self.events_for("rsync")[0]["args"][-1], f"alternate-mac:{checkout}/")
                     continue
                 observed: list[tuple[eligibility.OffloadConfig, offload.OffloadRequest]] = []
 
@@ -2397,7 +2408,7 @@ select.select([], [], [], 2)
                 with mock.patch.dict(os.environ, self.environment, clear=True):
                     prefix = offload.ssh_prefix(config)
                     remote = offload.remote_test_command(config, request, HANA)
-                    mirror = offload.request_mirror(config, request, HANA)
+                    mirror = offload.request_remote_folder(config, request, HANA)
                     copied = copies.remote_rsync(self.repository, mirror, self.root / "excludes",
                                                   offload.ssh_options(config.connection))
                 self.assertEqual(prefix[-1], "alternate-mac")
@@ -2407,7 +2418,7 @@ select.select([], [], [], 2)
                 self.assertIn("MACOSX_DEPLOYMENT_TARGET=14.0", remote_words)
                 self.assertLess(remote_words.index("MACOSX_DEPLOYMENT_TARGET=14.0"), lint_index)
                 self.assertEqual(remote_words[lint_index + 1 :], ["nextest"])
-                self.assertIn("alternate-mac:.local/state/mac-test/test-mirror/hana/", copied)
+                self.assertEqual(copied[-1], f"alternate-mac:{self.root / 'build/hana/mac'}/")
 
     def test_low_disk_declines_after_probe(self) -> None:
         install_floor_sweep_stub(self)
@@ -2709,14 +2720,7 @@ select.select([], [], [], 2)
         self.assert_declined(result, "copy: rsync: rsync: destination denied; rsync error: code 23")
         self.assert_claimed_commands()
         self.assertEqual(len(self.events_for("rsync")), 1)
-        probe, settlement = self.events_for("ssh")
-        self.assertNotIn("dispatch_start_settled=", probe["args"][-1])
-        self.assertIn("dispatch_start_settled=", settlement["args"][-1])
-        self.assertIn("claim", probe)
-        assert "claim" in probe
-        claim = probe["claim"]
-        identity = claim_state.ClaimIdentity(claim["claim_id"], claim["episode"], claim["attempt"])
-        self.assertIn(offload.pending_start_key(identity), settlement["args"][-1])
+        self.assert_probe_and_settlement_use_the_same_fence()
 
         self.assertNotIn("holder", self.wire_result())
         self.assertFalse((self.state_directory / "mirror-busy-hana.until").exists())
@@ -2772,6 +2776,7 @@ select.select([], [], [], 2)
         self.assertIn("-rlpc", commands[-1])
 
     def test_each_mac_verb_keeps_arguments_and_names_its_claim(self) -> None:
+        hold_fixture_offload_folder(self, self.root / "build/hana/mac")
         self.write_portable_workspace()
         self.config["mac_skip.hana"] = "test(skip-this)"
         self.sync_config()
@@ -2781,7 +2786,7 @@ select.select([], [], [], 2)
                 if verb == "nextest":
                     result = self.command(*words, verb=verb)
                     self.assertEqual(result.returncode, 0, result.stdout)
-                    remote = self.events_for("ssh")[-1]["args"][-1]
+                    remote = self.remote_lint_event()["args"][-1]
                     # The local claim is read by rsync before remote execution.
                     held = self.events_for("rsync")[-1]
                     self.assertTrue(held["claimed"])
@@ -2807,6 +2812,7 @@ select.select([], [], [], 2)
         self.assertEqual(self.events_for("rsync")[-1].get("what"), "check workspace")
 
     def test_exit_four_is_no_tests_only_for_nextest(self) -> None:
+        hold_fixture_offload_folder(self, self.root / "build/hana/mac")
         self.write_portable_workspace()
         self.fixture["run_status_line"] = "mac_exit=4"
         self.sync_fixture()
@@ -2844,6 +2850,7 @@ select.select([], [], [], 2)
                     self.assert_wire("failed", "")
 
     def test_non_test_verbs_never_apply_nextest_skip_words_or_start_a_copy(self) -> None:
+        hold_fixture_offload_folder(self, self.root / "build/hana/mac")
         self.write_portable_workspace()
         self.config["mac_skip.hana"] = "test(skip-this)"
         self.sync_config()
@@ -2852,7 +2859,7 @@ select.select([], [], [], 2)
                 if verb == "check":
                     result = self.command("-E", "leave-this-argument", verb=verb)
                     self.assertEqual(result.returncode, 0, result.stdout)
-                    remote = self.events_for("ssh")[-1]["args"][-1]
+                    remote = self.remote_lint_event()["args"][-1]
                     self.assertFalse(self.events_for("rsync")[-1].get("copy_claim"))
                 else:
                     with mock.patch.dict(os.environ, self.environment, clear=True):
@@ -2991,7 +2998,7 @@ select.select([], [], [], 2)
         result = self.command(*words, runner_options=("--run-id", "123:456"))
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assert_wire("passed", "")
-        remote = self.events_for("ssh")[-1]["args"][-1]
+        remote = self.remote_lint_event()["args"][-1]
         remote_words, _ = split_mac_run_command(remote)
         lint_index = remote_words.index("~/.claude/scripts/lint/lint")
         self.assertIn("MACOSX_DEPLOYMENT_TARGET=14.0", remote_words)
@@ -3011,10 +3018,11 @@ select.select([], [], [], 2)
         self.environment.update({"NO_COLOR": "1", "TERM": "xterm-256color", "TERM_PROGRAM": "verify"})
         for copy in (False, True):
             with self.subTest(copy=copy):
+                self.clear_events()
                 result = self.command(copy=copy, runner_options=("--env", "NO_COLOR", "--env", "TERM", "--env", "TERM_PROGRAM"))
                 self.assertEqual(result.returncode, 0, result.stdout)
                 self.assert_wire("passed", "")
-                remote = shlex.split(self.events_for("ssh")[-1]["args"][-1])
+                remote, _ = split_mac_run_command(self.remote_lint_event()["args"][-1])
                 for name in ("NO_COLOR", "TERM", "TERM_PROGRAM"):
                     self.assertIn(name + "=" + self.environment[name], remote)
 
@@ -3233,7 +3241,7 @@ select.select([], [], [], 2)
         self.sync_config()
         result = self.command("-E", FILTER, filter_run=True)
         self.assertEqual(result.returncode, 0, result.stdout)
-        remote = self.events_for("ssh")[-1]["args"][-1]
+        remote = self.remote_lint_event()["args"][-1]
         remote_words, cleanup = split_mac_run_command(remote)
         self.assertIn("mac_cleanup=", cleanup)
         self.assertIn(f"({FILTER}) & not (test(slow) | test(gpu))", remote_words)

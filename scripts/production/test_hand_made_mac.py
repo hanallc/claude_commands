@@ -23,7 +23,7 @@ from unittest import mock
 from scripts.build_queue.placement import PlacementAssignment
 from scripts.build_targets.target_config import SshTarget
 from scripts.copies import copies
-from scripts.lib import build_folders
+from scripts.lib import build_folders, process_supervisor
 from scripts.lint import sweep
 from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE_SECONDS, config_environment, write_config_fixture
 from scripts.mac_test import claim_state, eligibility, mac_test, offload
@@ -709,26 +709,22 @@ class CopiedCheckoutTests(unittest.TestCase):
             signal.raise_signal(signal.SIGINT)
             self.fail("The transfer continued after SIGINT.")
 
-        with subprocess.Popen([sys.executable, "-c", "import signal; signal.pause()"],
-                              start_new_session=True) as child:
-            try:
-                with (mock.patch.object(offload, "ignored_paths", return_value=()),
-                      mock.patch.object(child, "communicate", side_effect=interrupt),
-                      mock.patch.object(subprocess, "Popen", return_value=child) as spawn,
-                      mock.patch.object(hand_made_mac, "check_block"),
-                      mock.patch.object(hand_made_mac, "mac_work") as mac_command):
-                    with self.assertRaises(KeyboardInterrupt):
-                        with hand_made_mac.mac_route(FakeLine(repo), placed, program):
-                            self.fail("The Mac command started.")
-                    self.assertEqual(child.returncode, -signal.SIGKILL)
-                    mac_command.assert_not_called()
-                    spawn.assert_called_once()
-                    self.assertTrue(cast(bool, spawn.call_args.kwargs["start_new_session"]))
-                    arguments = cast(list[str], spawn.call_args.args[0])
-                    self.assertEqual(arguments[0], "rsync")
-                    self.assertFalse(any(word.startswith("--timeout=") for word in arguments), arguments)
-            finally:
-                child.kill()
+        with process_supervisor.launch([sys.executable, "-c", "import signal; signal.pause()"]) as child:
+            with (mock.patch.object(offload, "ignored_paths", return_value=()),
+                  mock.patch.object(child, "communicate", side_effect=interrupt),
+                  mock.patch.object(subprocess, "Popen", return_value=child) as spawn,
+                  mock.patch.object(hand_made_mac, "check_block"),
+                  mock.patch.object(hand_made_mac, "mac_work") as mac_command):
+                with self.assertRaises(KeyboardInterrupt):
+                    with hand_made_mac.mac_route(FakeLine(repo), placed, program):
+                        self.fail("The Mac command started.")
+                self.assertEqual(child.wait(timeout=5), -signal.SIGKILL)
+                mac_command.assert_not_called()
+                spawn.assert_called_once()
+                self.assertTrue(cast(bool, spawn.call_args.kwargs["start_new_session"]))
+                arguments = cast(list[str], spawn.call_args.args[0])
+                self.assertEqual(arguments[0], "rsync")
+                self.assertFalse(any(word.startswith("--timeout=") for word in arguments), arguments)
 
 
 @final

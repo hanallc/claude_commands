@@ -32,7 +32,7 @@ from unittest import mock
 SCRIPTS = Path(__file__).resolve().parents[1]
 
 from scripts.mac_test import eligibility, claim_state, mac_test, offload
-from scripts.mac_test.offload_test_support import split_mac_run_command
+from scripts.mac_test.offload_test_support import hold_fixture_offload_folder, split_mac_run_command
 from scripts.build_hold import owning_session as session_owner
 from scripts.build_targets import targets
 from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE, config_environment, write_config_fixture
@@ -553,6 +553,7 @@ class RepositoryClaimTests(unittest.TestCase):
             self.assertEqual(len(state.jobs), 2)
 
     def test_mac_skip_keeps_legacy_filters_when_linux_filter_support_expands(self) -> None:
+        hold_fixture_offload_folder(self, self.root / "build/hana/mac")
         identity = eligibility.KnownRepository("hana", "https://github.com/nate/hana")
         settings = self.root / "mac.conf"
         _ = write_config_fixture(settings, settings.read_text() + "mac_skip.hana=test(gpu)\n",

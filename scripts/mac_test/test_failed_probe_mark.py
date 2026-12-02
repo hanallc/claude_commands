@@ -25,6 +25,7 @@ from scripts.build_queue import admission_protocol as wire, admission_service as
 from scripts.build_queue.admission_test_support import caller_admission
 from scripts.build_targets import build_targets, target_config, targets
 from scripts.direct.verify_lint_scope_test_support import VerifyLintScopeFixture
+from scripts.direct.verify_mac_offload_test_support import FIXED_FOLDER_HOLDER
 from scripts.lib import build_folders
 from scripts.lib.process_group import open_descendant_pidfd
 from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE, write_config_fixture
@@ -697,6 +698,10 @@ class StepRecoveryTests(VerifyLintScopeFixture):
             'import json, os, sys\nfrom pathlib import Path\n'
             + 'with Path(os.environ["PACKAGE_ROOT"], "script-copies").open("a") as output:\n'
             + '    output.write(json.dumps(sys.argv[1:]) + "\\n")\n')
+        build_root = self.root.with_name("mac-build")
+        _ = write_config_fixture(self.root / "build_folders.conf",
+            f"roots.build={build_root}\nroots.build.natedev={build_root}\nforms.build.mac=per-repository\n")
+        self.write_executable(self.root / "bin/fixed-folder-holder", FIXED_FOLDER_HOLDER)
         self.write_executable(self.root / "bin/ssh", r'''
 import json
 import os
@@ -705,6 +710,9 @@ import subprocess
 import sys
 root = Path(os.environ["PACKAGE_ROOT"])
 command = sys.argv[-1]
+if "mac_queue_run.py hold-offload-folder " in command:
+    holder = str(root / "bin/fixed-folder-holder")
+    os.execv(holder, [holder, command])
 if command == "true":
     raise SystemExit(0)
 if command.startswith("printf") and ".build-target-script-commit" in command:
