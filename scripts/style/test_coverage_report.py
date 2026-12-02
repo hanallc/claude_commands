@@ -193,10 +193,10 @@ class CoverageReportTests(unittest.TestCase):
                                "value", "count", definition.blob, "40001").finding_id
 
     def staff_units(self, *units: str) -> None:
-        doc = self.repo / ".git/tool-based-ui-production.md"
+        doc = self.repo / ".fixture-tool-based-ui-production.md"
         doc.parent.mkdir(parents=True, exist_ok=True)
         _ = doc.write_text(f"# Style production\n- **Kind:** style\n- **Branch point:** main\n"
-                           + f"- **Merge branch:** style/main\n- **Showrunner checkout:** {self.repo}\n")
+                           + "- **Merge branch:** style/main\n")
         assignments = tuple(style_config.StyleUnitAssignment(
             next((unit for unit in units if unit == family or unit.endswith("-" + family)), f"sample-style-{family}"),
             (family,)) for family in cast(tuple[rules.Family, ...], ("names", "types", "values", "modules")))
@@ -207,12 +207,22 @@ class CoverageReportTests(unittest.TestCase):
             _ = unit_membership("sample-style", unit)
 
 
+    def test_report_skips_both_style_branch_names_without_a_registration(self) -> None:
+        _ = self.git("branch", "style/main")
+        _ = self.git("branch", "sample-style-worktree")
+        self.sync(style_branch="sample-style-worktree")
+
+        self.assertIn(f"synced main {self.tip[:7]}", self.report().stdout)
+
+        _ = self.git("branch", "-m", "main", "z-parent")
+        self.assertIn(f"synced z-parent {self.tip[:7]}", self.report().stdout)
+
     def test_report_reads_configured_units_without_a_family_suffix(self) -> None:
         self.sync()
         with style_ledger.open_ledger(self.repo) as ledger:
             self.assertEqual(coverage_report.production(ledger, self.tip).units, ())
             self.staff_units("cargo-liner-style")
-            doc = self.repo / ".git/tool-based-ui-production.md"
+            doc = self.repo / ".fixture-tool-based-ui-production.md"
             write_style_units(doc, (style_config.StyleUnitAssignment(
                 "cargo-liner-style", ("names", "types", "values", "modules")),))
             for kind in ("style", "product"):

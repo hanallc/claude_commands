@@ -18,6 +18,7 @@ from scripts.style.ledger_test_support import DEFAULT_STYLE_ASSIGNMENTS, style_s
 from scripts.style.style_config import (
     ParentUnitRoute, StyleConfigError, StyleRepositoryConfig, StyleShowrunnerRoute, StyleUnitAssignment,
 )
+from scripts.herdr.missing_binary import MISSING_HERDR_BIN
 
 
 @dataclass(frozen=True)
@@ -41,9 +42,9 @@ class StyleConfigTests(unittest.TestCase):
         self.repo = self.root / "repo"
         self.repo.mkdir()
         self.doc = self.repo / "production.md"
-        self.enterContext(mock.patch.dict(os.environ, {"HOME": str(self.root), "HERDR_BIN": "/nonexistent/herdr"}))
+        self.enterContext(mock.patch.dict(os.environ, {"HOME": str(self.root), "HERDR_BIN": MISSING_HERDR_BIN}))
         _ = self.enterContext(isolated_staff_file(self.root / "staff.json", {}))
-        self.git("init", "-q", "--initial-branch=cargo-liner-style")
+        self.git("init", "-q", "--initial-branch=integration/main")
         self.git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
                  "commit", "-qm", "Create fixture", "--allow-empty")
 
@@ -52,8 +53,8 @@ class StyleConfigTests(unittest.TestCase):
 
     def document(self, kind: str = "style", table: str = "") -> None:
         _ = self.doc.write_text(
-            f"# Production\n- **Kind:** {kind}\n- **Merge branch:** integration/main\n" +
-            f"- **Showrunner checkout:** {self.repo}\n- **Branch point:** refs/heads/product/main\n" + table)
+            f"# Production\n- **Kind:** {kind}\n" +
+            "- **Branch point:** refs/heads/product/main\n" + table)
 
     def read(self) -> StyleRepositoryConfig:
         return style_config.read_config(self.doc)
@@ -173,9 +174,10 @@ class StyleConfigTests(unittest.TestCase):
         combined = (StyleUnitAssignment("cargo-liner-style", ("names", "values", "types", "modules")),)
         for assignments in (DEFAULT_STYLE_ASSIGNMENTS, combined):
             with self.subTest(assignments=assignments), style_staff_fixture(self.root, self.repo, assignments):
-                config = style_config.read_config(self.repo / ".git/style-production.md")
+                document = self.repo / ".fixture-style-production.md"
+                config = style_config.read_config(document)
                 self.assertEqual(config.assignments, assignments)
-                parent = recorded_showrunner("sample-style", self.repo / ".git/style-production.md")
+                parent = recorded_showrunner("sample-style", document)
                 for assignment in assignments:
                     self.assertEqual(len([row for row in staff.initial_snapshot().find(kind="unit", parent=parent.id)
                                           if row.name == assignment.unit]), 1)
@@ -186,6 +188,7 @@ class StyleConfigTests(unittest.TestCase):
             with self.subTest(reader=reader), mock.patch.dict(os.environ, {"CONF_DIR": str(self.root)}):
                 _ = config.write_text(
                     f"# one of: python, rust\nreader={reader.value}\n"
+                    + "# one of: python, rust\nselection=python\n# one of: python, rust\nmembership=python\n"
                     + "# whole: 1..\nprotocol=7\n# text:\nminimum_version=2.3.4\n")
                 self.assertEqual(style_config.refill_reader(), reader)
                 self.assertEqual(style_config.reader_protocol(), 7)

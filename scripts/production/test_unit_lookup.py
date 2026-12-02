@@ -25,6 +25,7 @@ from scripts.production import fake_unit_host
 from scripts.production import showrunners
 from scripts.production import unit_lookup
 from scripts.herdr import herdr, herdr_types, pane_launch
+from scripts.herdr.fake_herdr_test_support import PROCESS_RUN_PROGRAM, fake_herdr_in_process
 from scripts.message import sessions
 from scripts.production.fake_unit_host import HostedUnit, labeled
 from scripts.message.sessions import SessionRecord
@@ -230,6 +231,7 @@ class UnitLookupTests(unittest.TestCase):
         _ = showrunner_relationship("show")
         self.enterContext(mock.patch.dict(os.environ, self.environment))
         _ = self.enterContext(mock.patch.object(showrunners, "NOTIFIER_STATE_DIR", self.root / "notifier"))
+        self.enterContext(fake_herdr_in_process())
 
     def hosts(self, units: dict[str, HostedUnit]) -> None:
         fake_unit_host.write(self.environment, list(units.values()))
@@ -920,7 +922,8 @@ print(observed.row.id)
         self.herdr_session()
         self.claude("current", "")
         run = subprocess.run
-        with mock.patch("shutil.which", return_value=None), mock.patch.object(subprocess, "run", wraps=run) as commands:
+        with (mock.patch.object(herdr, "run_program", PROCESS_RUN_PROGRAM), mock.patch("shutil.which", return_value=None),
+              mock.patch.object(subprocess, "run", wraps=run) as commands):
             found = unit_lookup.every_labeled_session()
         self.assertEqual(list(found.units["show"]), ["trunk"])
         self.assertTrue(commands.call_args_list)
@@ -1393,6 +1396,28 @@ print(observed.row.id)
         self.assertIs(unit_lookup.run_state(worktree), UnitState.RUNNING)
         _ = self.record("second", worktree, 2.0, "phase_started", "run_finished")
         self.assertIs(unit_lookup.run_state(worktree), UnitState.RUN_FINISHED)
+
+    def test_run_state_uses_the_real_path_for_a_saved_worktree_alias(self) -> None:
+        current, old = self.root / "current", self.root / "old"
+        current.mkdir()
+        old.symlink_to(current, target_is_directory=True)
+        _ = self.record("old-path", current, 1.0, "run_finished")
+        row = staff.snapshot().unit_by_worktree(remote.local_machine(), current)
+        assert row is not None
+        _ = staff.set_worktree(row.id, staff.PresentWorktree(remote.local_machine(), old), expected=row.worktree)
+        states = unit_lookup.read_run_states()
+        self.assertEqual(set(states.records), {str(current)})
+        self.assertIs(states.state(old), UnitState.RUN_FINISHED)
+        self.assertIs(states.state(current), UnitState.RUN_FINISHED)
+
+    def test_a_run_of_a_retired_unit_does_not_stop_the_other_states(self) -> None:
+        tree = self.root / "trunk"
+        _ = self.record("live", tree, 1.0, "run_finished")
+        retired = {"owner_staff_id": "da82452f-3640-4dec-b6c5-0c783d77e79f", "event_type": "run_started", "run_started_at": 2.0}
+        _ = (self.root / "history/runs/retired.jsonl").write_text(json.dumps(retired) + "\n", encoding="utf-8")
+        states = unit_lookup.read_run_states()
+        self.assertEqual(set(states.records), {str(tree.resolve())})
+        self.assertIs(states.state(tree), UnitState.RUN_FINISHED)
 
     def test_run_records_that_cannot_be_read_are_an_error_not_a_state(self) -> None:
         (self.root / "history/runs/unreadable.jsonl").mkdir(parents=True)

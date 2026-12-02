@@ -35,6 +35,26 @@ gpt-5.6-sol=low,medium,high,xhigh,max,ultra
 codex_service_tier=fast
 ```
 
+`[compact_windows]` sets the Claude auto-compact window for producer, showrunner, unit, or worker.
+`scripts/lib/autocompact.py` validates a token count from 100k to 1M.
+A valid count adds `--autocompact <tokens>` to the launch.
+Shell reviews use the worker key from the launch configuration.
+A Herdr resume by session ID uses the registered role unless the caller supplies `--autocompact`.
+An explicit Herdr resume reads one launch configuration from the target environment after direnv.
+It uses that configuration for the model and role window.
+When a launch already has its model and the registry read fails, the launcher reports one anomaly.
+The launch keeps the supplied model and omits the configured window option.
+A unit session's record from `add_unit --autocompact` takes precedence over the unit key.
+A readable unit record still applies when the registry is unreadable.
+The value `auto` or an absent key leaves the window to Claude.
+An invalid role key or an invalid value for the launched role prints one `anomaly:` line.
+An invalid role value leaves the window to Claude.
+
+```ini
+[compact_windows]
+producer=300000
+```
+
 Options sections hold launch flags instead of agent rows.
 `[<function>.options]` can set `codex_service_tier` and `codex_service_tier.<subtask>`.
 It can also set `claude_account` and `claude_account.<subtask>`: the Claude launch account, `workers` (the default) or `caller`. `agent_exec.sh` runs a `caller` task on the caller's own account; `[direct.options] claude_account.simplify=caller` keeps the /simplify review there.
@@ -68,7 +88,8 @@ A Claude launch turns that word into the newest model of the family; see [Claude
 It first writes the changed rows live: it replays them against the latest text under an exclusive writer lock.
 It preserves unrelated edits, file mode, comments, and spacing.
 The live write never waits for the main push lock, so the new value is in effect at once.
-Publication follows the write. A failed publication keeps the rows live and fails with `the rows are live; main does not have them yet`, as `/tune` exits 2 after its live write.
+Publication follows the write. While a merge holds a `showrunner-merge-*.lock`, the save returns `DEFERRED` and does not publish: the merge push adds the rows to main.
+A failed publication keeps the rows live and fails with `the rows are live; main does not have them yet`.
 The notes timer then publishes them through `publish_pending`.
 It returns the live text after publication. The `store` command builds `configuration_shell` from that text without a second read.
 
@@ -96,8 +117,9 @@ Pending rows replay onto the fetched registry, so a registry commit from another
 It never waits for main, so a landing that holds main never delays the caller.
 The quota alert's `edit_registry` uses this mode for its role routing.
 `sync_codex_catalog.sh` uses it on Linux; the Mac runs no notes timer and publishes its catalog rows in place.
-`publish_pending(registry)` commits and pushes the rows that HEAD does not have.
+`publish_pending(registry, *, leave_to_merge=False)` commits and pushes the rows that HEAD does not have.
 It returns `False` at once when another process holds the main push lock.
+With `leave_to_merge`, it also returns `False` while a merge runs; the notes timer passes it.
 Each quota part of the notes timer calls it through `live_settings.publish_waiting()`.
 Exhaustion reports that the file is edited but not shared.
 Local integration uses fast-forward only.
@@ -107,8 +129,9 @@ It never deletes catalog rows or moves family targets backwards.
 
 ### Configuration lifetimes
 
-`models_registry.py` owns the path resolver and the only registry parser.
-An explicit `--registry` selects the path before `registry_path()` supplies `MODELS_CONFIG_FILE` or the default path.
+`registry_rows.py` owns the path resolver and the registry parser. `models_registry.py` re-exports both.
+An explicit `--registry` takes precedence over `registry_path()`.
+The resolver checks `MODELS_CONFIG_FILE`, then `CONF_DIR/models.conf`, then `~/.claude/config/models.conf`.
 Bash passes a set `MODELS_CONFIG_FILE` explicitly, even when the shell variable is not exported.
 An explicit caller argument wins over that shell variable.
 
@@ -286,8 +309,15 @@ An ad hoc Astra review starts through `assign.sh --target consultation-pane --op
 `side_pane.py` supplies pane functions for Astra consultations without a staff row.
 Its command interface retains `send` and `close`.
 A managed Astra review starts through `assign.sh --role review --operation astra-review`.
-`worker.py` adds, assigns, and ends the reviewer.
-The pane transport keeps the hold while `assign.sh` runs; after a failed end, the staff row is the record of the reviewer.
+Managed reviewers for the same caller take turns opening their panes under the caller's staff row lock.
+The startup lock waits until its holder releases it or exits.
+Pane opening and the first Codex turn use their own time limits.
+The wait for the caller's staff row uses `operation_lock_seconds`.
+If the row wait times out, the launcher names the row and its holder when available.
+Both locks release before dispatch.
+Each reviewer uses its own worker lock through submission.
+Reviews can run in parallel after submission.
+The reviewer's role hold stays active until completion. After a failed close, the staff row remains the record of the reviewer.
 
 ### Catalog sync (`scripts/agents/sync_codex_catalog.sh`)
 

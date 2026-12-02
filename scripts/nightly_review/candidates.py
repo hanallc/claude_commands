@@ -36,9 +36,13 @@ import os
 import re
 import socket
 import sys
+from collections.abc import Callable
 from datetime import datetime
+from importlib import import_module
 from pathlib import Path
-from typing import NamedTuple
+from typing import NamedTuple, cast
+
+from scripts.console_text import check as console_text
 
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib import conf
@@ -47,6 +51,10 @@ from scripts.lib import urgency  # noqa: E402
 from scripts.lib.user_zone import user_zone  # noqa: E402
 from scripts.production import staff
 from scripts.review_links import efficiency_reviews, review_events
+
+
+# The List item side imports the Review reader, which imports this module.
+DECISION_ITEMS = "scripts.review_links.decision_items"
 
 
 def state_root() -> Path:
@@ -286,6 +294,8 @@ def record(report: Path) -> int:
                                              + r"(?: \[gain/week: [^\]]+\])?(?: \[by: [^\]]+\])? — (?:proposed|deferred|accepted|declined|done|relayed)(?:[ ,].*)?")
                 if any(complete_record.fullmatch(line) is not None for line in known):
                     continue
+                console_text.require((candidate.title, candidate.scope, candidate.gain_text),
+                                     "efficiency candidate")
                 # A stopped append can leave just the heading or part of its final state.
                 known = [line for line in known if not candidate.line.startswith(line) or not line]
                 known.append(candidate.line)
@@ -297,7 +307,7 @@ def record(report: Path) -> int:
                 write_text_atomic(ledger, "\n".join(known) + "\n")
             open_candidates = ordered(known)
             write_note(table(open_candidates) if open_candidates else "no open candidates")
-    except OSError as error:
+    except (ValueError, OSError) as error:
         print(f"candidates: {error}", file=sys.stderr)
         return 1
     return 0
@@ -320,8 +330,18 @@ class OutcomeRefused(ValueError):
 def record_outcome(identity: str, state: str, applied: str, ledger: Path, *, waiting_why: str = "") -> tuple[bool, str]:
     """Write one candidate's outcome on its own ledger line; E<n> is the line's number.
 
-    Returns whether the line changed, and the line.
+    A final outcome also closes the line's List item. Returns whether the line changed, and the line.
     """
+    changed, line = _write_outcome(identity, state, applied, ledger, waiting_why=waiting_why)
+    if state != "deferred":
+        close_line = cast(Callable[[Path, int, str], None], import_module(DECISION_ITEMS).close_ledger_line)
+        found = EFFICIENCY_ID.match(identity)
+        assert found is not None
+        close_line(ledger, int(found["number"]) - 1, line)
+    return changed, line
+
+
+def _write_outcome(identity: str, state: str, applied: str, ledger: Path, *, waiting_why: str = "") -> tuple[bool, str]:
     reason = review_events.require_waiting_why(waiting_why) if state == "deferred" else ""
     found = EFFICIENCY_ID.match(identity)
     assert found is not None
@@ -334,6 +354,7 @@ def record_outcome(identity: str, state: str, applied: str, ledger: Path, *, wai
         if not unchanged and open_candidate(line) is None:
             raise OutcomeRefused(f"E{index + 1} is not an open candidate in {ledger}")
         if reason:
+            console_text.require(reason, "efficiency candidate", refusal=OutcomeRefused)
             _ = efficiency_reviews.record(ledger, f"E{found['number']}", "Deferred: " + reason, review_events.KeepMark(),
                                           who="filer", waiting_why=reason)
         if unchanged:

@@ -1,7 +1,8 @@
 """Measure each configured drive into the Disks page data file.
 
 One measure at a time: a second call while a measure runs exits at once.
-Each drive's dust walk runs at the lowest CPU priority under a memory cap.
+Each drive's du walk runs at the lowest CPU priority under a memory cap.
+du holds only the folders on its current path, so its memory does not grow with the number of files.
 The drives run at the same time.
 """
 from __future__ import annotations
@@ -13,6 +14,7 @@ import re
 import shutil
 import socket
 import subprocess
+import sys
 import time
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -24,7 +26,7 @@ from typing import NotRequired, TypedDict, cast
 from scripts.buildlog import disk, filesystem
 from scripts.disks import disks_page
 from scripts.disks.disks_page import DATA_FILE, LOCK_FILE
-from scripts.lib import conf, file_lock
+from scripts.lib import conf, file_lock, process_stop
 from scripts.lib.atomic_file import write_text_atomic
 
 LOCK_BUSY_EXIT = 3
@@ -68,7 +70,9 @@ class Mount:
 
 
 def read_mounts(table: Path = MOUNT_TABLE) -> tuple[Mount, ...]:
-    """This machine's mounts in mount order, or none where the system has no mount table, as on the Mac."""
+    """Read the mounts in mount order from the Linux table or a supplied file."""
+    if sys.platform != "linux" and table == MOUNT_TABLE:
+        return ()
     try:
         lines = table.read_text(encoding="utf-8").splitlines()
     except OSError:
@@ -82,7 +86,7 @@ def read_mounts(table: Path = MOUNT_TABLE) -> tuple[Mount, ...]:
 
 def drive_path(path: PurePath, mounts: Sequence[Mount]) -> PurePath:
     """Where the measure finds a path. A path under a mount of a subfolder, such as /session on natedev,
-    is measured under the mount of its whole file system, such as /build/session."""
+    is measured under the mount of its whole file system, such as /home/natepiano/session."""
     # The last mount at a point covers the earlier ones.
     holding = max(((len(mount.point.parts), index, mount) for index, mount in enumerate(mounts)
                    if mount.point == path or mount.point in path.parents), default=None)
@@ -146,34 +150,34 @@ Runner = Callable[[Sequence[str], int], subprocess.CompletedProcess[str]]
 
 
 def run_command(argv: Sequence[str], timeout_seconds: int) -> subprocess.CompletedProcess[str]:
-    if shutil.which("dust") is None:
-        raise FileNotFoundError("dust is not on PATH")
+    if shutil.which("du") is None:
+        raise FileNotFoundError("du is not on PATH")
     return subprocess.run(argv, capture_output=True, text=True, timeout=timeout_seconds, check=False)
 
 
-def dust_command(mount: str, settings: MeasureSettings) -> list[str]:
-    """Walk one filesystem with dust under a memory cap at the lowest CPU priority."""
-    return ["systemd-run", "--user", "--scope", "--quiet", "-p", f"MemoryMax={settings.memory_max}", "--",
-            "nice", "-n", "19", "dust", "-x", "-D", "-j", "-P", "-o", "b",
-            "-z", str(settings.keep_bytes - 1),  # Dust keeps sizes above this value, so include the floor.
-            "-d", str(settings.max_depth), "-n", str(settings.max_lines),
-            "--config", str(Path(__file__).with_name("dust.toml")), mount]
+# du exits 1 when it cannot read some folders; it still prints the sizes of all that it read.
+UNREADABLE_FOLDERS_EXIT = 1
 
 
-class DustFolder(TypedDict):
-    name: str
-    size: str
-    children: list[DustFolder]
+def walk_command(mount: str, settings: MeasureSettings) -> list[str]:
+    """Walk one filesystem with du under a memory cap at the lowest CPU priority.
+
+    du lists each folder of at least keep_bytes, in bytes of disk use, one entry per NUL.
+    """
+    return ["systemd-run", "--user", "--scope", "--quiet", "--collect",
+            *process_stop.scope_slice_args(), "-p", f"MemoryMax={settings.memory_max}", "--",
+            "nice", "-n", "19", "du", "-x", "-B1", "-t", str(settings.keep_bytes),
+            "-d", str(settings.max_depth), "-0", mount]
 
 
-def parse_dust(output: str) -> dict[str, int]:
+def parse_du(output: str, max_lines: int) -> dict[str, int]:
+    """Read the du entries, "<bytes>\t<path>", and keep the max_lines largest folders."""
     sizes: dict[str, int] = {}
-    pending = [cast(DustFolder, json.loads(output))]
-    while pending:
-        folder = pending.pop()
-        sizes[os.path.normpath(folder["name"])] = int(folder["size"].removesuffix("B"))
-        pending.extend(folder["children"])
-    return sizes
+    for entry in output.split("\0"):
+        if entry:
+            size, path = entry.split("\t", 1)
+            sizes[os.path.normpath(path)] = int(size)
+    return dict(sorted(sizes.items(), key=lambda item: -item[1])[:max_lines])
 
 
 def folder_tree(mount: str, sizes: dict[str, int], keep_bytes: int) -> Folder:
@@ -242,18 +246,18 @@ def measure_drive(mount: str, settings: MeasureSettings, floors: dict[int, int |
     drive["used"], drive["free"] = usage.used, usage.free
     drive["floor"] = floors.get(device)
     try:
-        result = runner(dust_command(mount, settings), settings.timeout_seconds)
+        result = runner(walk_command(mount, settings), settings.timeout_seconds)
     except subprocess.TimeoutExpired:
         drive["error"] = f"the measure stopped after {settings.timeout_seconds} seconds"
         return drive
     except OSError as error:
         drive["error"] = f"the measure did not start: {error}"
         return drive
-    if result.returncode != 0 or not result.stdout.strip():
+    if result.returncode not in (0, UNREADABLE_FOLDERS_EXIT) or not result.stdout.strip("\0\n"):
         last = (result.stderr.strip().splitlines() or ["no output"])[-1]
-        drive["error"] = f"dust exited {result.returncode}: {last}"
+        drive["error"] = f"du exited {result.returncode}: {last}"
         return drive
-    sizes = parse_dust(result.stdout)
+    sizes = parse_du(result.stdout, settings.max_lines)
     drive["tree"] = folder_tree(mount, sizes, settings.keep_bytes)
     return drive
 

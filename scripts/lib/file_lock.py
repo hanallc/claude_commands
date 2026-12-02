@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import fcntl
 import os
-from collections.abc import Generator
+import stat
+import time
+from collections.abc import Collection, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import Enum
@@ -14,11 +16,35 @@ from typing import Literal
 PROC_LOCKS = "/proc/locks"
 # Read again because the kernel can omit a line when another lock ends.
 PROC_LOCKS_READS = 3
+# The pause between tries of a lock with a time limit; flock has no timed wait.
+LOCK_RETRY_SECONDS = 0.05
 
 
 class LockResult(Enum):
     ACQUIRED = "acquired"
     BUSY = "busy"
+
+
+class LockAvailability(Enum):
+    AVAILABLE = "available"
+    HELD = "held"
+
+
+def probe_existing_exclusive(path: Path) -> LockAvailability:
+    """Probe the lock without waiting or creating a file."""
+    try:
+        descriptor = os.open(path, os.O_WRONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return LockAvailability.AVAILABLE
+    try:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            raise OSError(f"{path}: expected a regular lock file")
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return LockAvailability.HELD
+    finally:
+        os.close(descriptor)
+    return LockAvailability.AVAILABLE
 
 
 @dataclass(frozen=True)
@@ -71,6 +97,27 @@ def exclusive(path: Path, *, wait: bool = True) -> Generator[LockResult]:
 
 
 @contextmanager
+def exclusive_within(path: Path, seconds: float) -> Generator[LockResult]:
+    """Take the lock within `seconds`, or yield BUSY when a holder keeps it longer."""
+    deadline = time.monotonic() + seconds
+    with path.open("a", encoding="utf-8") as stream:
+        while True:
+            try:
+                fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    yield LockResult.BUSY
+                    return
+                time.sleep(min(LOCK_RETRY_SECONDS, remaining))
+        try:
+            yield LockResult.ACQUIRED
+        finally:
+            fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+
+
+@contextmanager
 def claude_config_lock(path: Path) -> Generator[None]:
     """Wait for the kernel lock until the current holder releases it."""
     with path.with_name(path.name + ".lock").open("a", encoding="utf-8") as lock:
@@ -96,17 +143,25 @@ def held_flock_keys(locks: str = PROC_LOCKS) -> dict[str, int]:
     return held
 
 
+def held_flock_pids(keys: Collection[str], locks: str | None = None, *, reads: int = PROC_LOCKS_READS) -> dict[str, int]:
+    """Map held flock keys to pids from up to `reads` table reads; stop when each asked key is seen.
+
+    One read can omit a held lock while another lock ends, so a missing key is read again.
+    None reads the kernel table. A failed read raises OSError.
+    """
+    held: dict[str, int] = {}
+    for _ in range(reads):
+        for key, pid in (held_flock_keys() if locks is None else held_flock_keys(locks)).items():
+            _ = held.setdefault(key, pid)
+        if all(key in held for key in keys):
+            break
+    return held
+
+
 def lock_holder(lock: str, locks: str = PROC_LOCKS, *, reads: int = PROC_LOCKS_READS) -> int | None:
     """Read the flock holder pid; repeat when the kernel omits a holder line."""
     try:
         device = device_key(lock)
+        return held_flock_pids((device,), locks, reads=reads).get(device)
     except OSError:
         return None
-    for _ in range(reads):
-        try:
-            held = held_flock_keys(locks)
-        except OSError:
-            return None
-        if device in held:
-            return held[device]
-    return None

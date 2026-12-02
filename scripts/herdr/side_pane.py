@@ -17,7 +17,7 @@ from typing import Literal, cast, final, get_args
 
 from scripts.herdr import herdr, pane_launch, worker_panes
 from scripts.herdr import herdr_types
-from scripts.lib import conf, nix_env
+from scripts.lib import conf, limit_stops, nix_env
 from scripts.production import staff
 from scripts.agents import stop_resume
 
@@ -177,14 +177,14 @@ def open(label: str, policy: worker_panes.LaunchPolicy, *, question: str = "", c
     if isinstance(current, StoppedSidePane):
         destination = herdr.ExistingPane(current.pane, current.terminal)
     else:
-        ratio = config.number("WORKER_SPLIT_RATIO")
+        ratio = config.number("worker_split_ratio")
         destination = herdr.SplitPane(caller.pane, "right", ratio, label)
     arguments = worker_panes.launch_arguments(policy, "", cwd)
     if policy.settings.kind == "claude":
         arguments.extend(["-n", label])
     launched = herdr.launch_prepared_agent(client.session, destination, prepared, policy.settings.kind,
         arguments, herdr.NoOpeningPrompt(),
-        int(config.number("PANE_AGENT_START_SECONDS") * 1000), agent=label)
+        int(config.number("pane_agent_start_seconds") * 1000), agent=label)
     if isinstance(launched.outcome, herdr.PromptNotSubmitted):
         return _note(client, launched.pane, launched.outcome.reason)
     fresh = client.panes()
@@ -194,7 +194,7 @@ def open(label: str, policy: worker_panes.LaunchPolicy, *, question: str = "", c
         text = f"{question}\n{caller.reply_command}" if isinstance(delivery, worker_panes.ReplyToCaller) else question
         client.prompt_terminal(result.pane, result.terminal, text)
         if policy.settings.kind == "codex":
-            deadline = monotonic() + config.number("PANE_AGENT_START_SECONDS")
+            deadline = monotonic() + config.number("pane_agent_start_seconds")
             while True:
                 try:
                     _ = client.native_pane_process(result.pane, "codex", max(0, deadline - monotonic()))
@@ -247,10 +247,13 @@ def close(label: str) -> ClosedSidePane | SidePaneCloseUnavailable:
         if not herdr.check_target(process, action="signal"):
             return _close_unavailable(client, current.pane, "agent process is unproved")
         os.kill(process.pid, signal.SIGTERM)
-        deadline = monotonic() + stop_resume.stop_grace_seconds()
+        grace = stop_resume.stop_grace_seconds()
+        deadline = monotonic() + grace
         while not isinstance(client.pane_activity(current.pane), herdr.PaneAtShell):
             remaining = deadline - monotonic()
             if remaining <= 0:
+                limit_stops.record(limit_stops.ConfigLimit("shutdown", "stop_grace_seconds"), grace,
+                                   f"side pane {current.pane} close: agent pid {process.pid} still ran after SIGTERM")
                 return _close_unavailable(client, current.pane, "agent has not ended")
             _ = Event().wait(min(0.1, remaining))
     fresh = [pane for pane in client.panes() if pane.get("terminal_id") == current.terminal]

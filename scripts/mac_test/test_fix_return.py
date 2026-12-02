@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 from importlib import reload
 import io
 import json
@@ -18,7 +18,8 @@ from typing import Literal, cast, override
 from unittest.mock import patch
 
 from scripts.lib import berth_board
-from scripts.lint.memory_test_support import config_environment
+from scripts.lib.git_test_support import NO_DETACHED_MAINTENANCE
+from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE_SECONDS, config_environment
 from scripts.mac_test import eligibility, fix_return, offload
 from scripts.mac_test.offload_test_commands import write_shell
 from scripts.lib import test_hang_guard
@@ -45,8 +46,8 @@ exec "$FIX_TEST_RSYNC" "${words[@]}"
 
 def git_environment() -> dict[str, str]:
     environment = {name: value for name, value in os.environ.items()
-                   if not name.startswith("GIT_") and name not in ("BASH_ENV", "STAFF_CONFIG")}
-    return {**environment, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+                   if not name.startswith("GIT_") and name != "BASH_ENV"}
+    return {**environment, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1", **NO_DETACHED_MAINTENANCE}
 
 
 def git(root: Path, *words: str) -> None:
@@ -60,8 +61,13 @@ def commit_all(root: Path) -> None:
 
 def reservation(reservation_id: str, root: Path, branch: str, *scopes: str,
                 status: Literal["blocking", "clear"] = "blocking", lifecycle: str = "active",
-                protected_tip: str = "") -> berth_board.Reservation:
-    return berth_board.Reservation(reservation_id, "lint", root, branch, scopes, lifecycle, status, protected_tip)
+                protected_tip: str = "", merge_extent: berth_board.MergeExtent | None = None,
+                source_kind: str = "explicit") -> berth_board.Reservation:
+    return berth_board.Reservation(
+        reservation_id, "lint", root, branch, scopes, lifecycle, status, protected_tip,
+        merge_extent=merge_extent if merge_extent is not None else berth_board.MergeProtected(scopes),
+        source_kind=source_kind,
+    )
 
 
 def head(root: Path) -> str:
@@ -149,7 +155,7 @@ class ReturnFixTests(unittest.TestCase):
 
     def return_fix(self, sent: offload.TreeKey) -> fix_return.FixResult:
         config = eligibility.OffloadConfig(
-            enabled=True, connection=eligibility.SshConnectionSettings(HOST, 6, 10), probe_timeout_s=1,
+            enabled=True, connection=eligibility.SshConnectionSettings(HOST, 6, 10, UNREACHABLE_WAIT_FIXTURE_SECONDS), probe_timeout_s=1,
             unreachable_backoff_s=300, free_floor_gib=1, default_target_budget_gib="24", values={},
         )
         request = offload.OffloadRequest(
@@ -198,9 +204,13 @@ class ReturnFixTests(unittest.TestCase):
         sent = offload.read_tree_key(self.worktree)
         self.fix_the_mirror()
         result = self.return_fix(sent)
-        self.assertEqual(result, fix_return.FixApplied(("a.rs",), (), (
-            fix_return.Withheld("c.rs", "other-2 (theirs)"), fix_return.Withheld("b.rs", ""))))
+        assert isinstance(result, fix_return.FixApplied), result
+        self.assertEqual((result.changed, result.removed), (("a.rs",), ()))
+        self.assertEqual([(item.path, item.holder) for item in result.withheld],
+                         [("c.rs", "other-2 (theirs)"), ("b.rs", "")])
+        self.assertEqual(result.withheld[1].fix, ("--- worktree/b.rs", "+++ fixed/b.rs", "@@ -1 +0,0 @@", "-fn b() {}"))
         self.assertEqual(fix_return.fix_word(result), "withheld")
+        self.assertFalse(fix_return.fix_passed(result))
         self.assertEqual((self.worktree / "a.rs").read_text(), "pub(crate) fn a() {}\n")
         self.assertFalse((self.worktree / "c.rs").exists())
         self.assertEqual((self.worktree / "b.rs").read_text(), "fn b() {}\n")
@@ -382,6 +392,29 @@ class HoldFilterTests(unittest.TestCase):
             ("src/held.rs", "src/free.rs", "src/clear.rs"), ("src/gone.rs",)))
         self.assertEqual(withheld, (fix_return.Withheld("src/foreign.rs", "other-2 (theirs)"),))
 
+    def test_foreign_holder_uses_merge_protection(self) -> None:
+        coverage = "crates/cargo-style/src/coverage/comparison.rs"
+        changes = fix_return.MirrorChanges((coverage, "Cargo.lock"), ())
+        own = reservation("own-1", self.ROOT, "mine", "tree:.", merge_extent=berth_board.MergeEmpty())
+        protected = berth_board.MergeProtected(("file:Cargo.lock",))
+        for extent in (protected, berth_board.MergeUnavailable(protected, "worktree unavailable")):
+            with self.subTest(extent=extent):
+                foreign = reservation("other-2", Path("/fixture/other"), "theirs", "tree:crates/cargo-style",
+                                      merge_extent=extent)
+                kept, withheld = fix_return.hold_filter(self.ROOT, changes, berth_board.Board((own, foreign)))
+                self.assertEqual(kept, fix_return.MirrorChanges((coverage,), ()))
+                self.assertEqual(withheld, (fix_return.Withheld("Cargo.lock", "other-2 (theirs)"),))
+
+    def test_active_plan_shrink_keeps_its_declared_protection(self) -> None:
+        kept, withheld = self.hold(
+            reservation("own-1", self.ROOT, "mine", "tree:src"),
+            reservation("other-2", Path("/fixture/other"), "theirs", "file:src/foreign.rs",
+                        merge_extent=berth_board.MergeEmpty(), source_kind="plan_shrink"),
+        )
+        self.assertEqual(kept, fix_return.MirrorChanges(
+            ("src/held.rs", "src/free.rs", "src/clear.rs"), ("src/gone.rs",)))
+        self.assertEqual(withheld, (fix_return.Withheld("src/foreign.rs", "other-2 (theirs)"),))
+
     def test_own_file_scope_keeps_a_path_another_worktree_also_holds(self) -> None:
         # hana: the startup reservation and the caller's own reservation both name the file.
         kept, withheld = self.hold(
@@ -424,22 +457,57 @@ class HoldFilterTests(unittest.TestCase):
     def test_unconfigured_board_keeps_every_path(self) -> None:
         self.assertEqual(fix_return.hold_filter(self.ROOT, self.CHANGES, UNCONFIGURED), (self.CHANGES, ()))
 
-    def test_withheld_lines_name_the_holder_and_the_check(self) -> None:
+    def test_withheld_lines_name_the_holder_the_findings_and_the_check(self) -> None:
         result = fix_return.FixApplied(("src/held.rs",), (), (
-            fix_return.Withheld("src/foreign.rs", "other-2 (theirs)"),
+            fix_return.Withheld("src/foreign.rs", "other-2 (theirs)", ("@@ -1 +1 @@", "-fn f() {}", "+pub(crate) fn f() {}")),
             fix_return.Withheld("src/free.rs", ""), fix_return.Withheld("src/also.rs", "")))
         self.assertEqual(fix_return.withheld_lines(result), [
             "not written: src/foreign.rs is held by reservation other-2 (theirs)",
-            "not written: no reservation holds src/free.rs, src/also.rs; "
-            + "run `cargo-berth check src/free.rs src/also.rs`, then run lint again",
+            "  @@ -1 +1 @@",
+            "  -fn f() {}",
+            "  +pub(crate) fn f() {}",
+            "not written: no reservation holds src/free.rs",
+            "not written: no reservation holds src/also.rs",
+            "not written: run `cargo-berth check src/free.rs src/also.rs`, then run lint again",
+            "lint fails: the worktree keeps the findings above in 3 files",
         ])
         self.assertFalse(fix_return.fix_passed(result))
         self.assertEqual(fix_return.fix_word(result), "withheld")
 
-    def test_foreign_only_withheld_passes(self) -> None:
+    def test_foreign_only_withheld_fails(self) -> None:
         result = fix_return.FixApplied((), (), (fix_return.Withheld("src/foreign.rs", "other-2 (theirs)"),))
-        self.assertTrue(fix_return.fix_passed(result))
-        self.assertEqual(fix_return.fix_word(result), "applied")
+        self.assertFalse(fix_return.fix_passed(result))
+        self.assertEqual(fix_return.fix_word(result), "withheld")
+        self.assertEqual(fix_return.withheld_lines(result, "verify.sh: ", "."),
+                         ["verify.sh: not written: src/foreign.rs is held by reservation other-2 (theirs).",
+                          "verify.sh: lint fails: the worktree keeps the findings above in 1 file."])
+
+    def test_mac_report_names_the_unwritten_fix_and_does_not_say_passed(self) -> None:
+        result = fix_return.FixApplied(("a.rs",), (), (
+            fix_return.Withheld("b.rs", "other-2 (theirs)", ("@@ -1 +1 @@", "-fn b() {}", "+pub(crate) fn b() {}")),))
+        with redirect_stdout(io.StringIO()) as output:
+            offload.report_fix(result)
+        self.assertEqual(output.getvalue().splitlines(), [
+            "mac_test: the Mac fix pass wrote 1 file into the worktree and could not write the fixes below",
+            "mac_test: not written: b.rs is held by reservation other-2 (theirs)",
+            "  @@ -1 +1 @@",
+            "  -fn b() {}",
+            "  +pub(crate) fn b() {}",
+            "mac_test: lint fails: the worktree keeps the findings above in 1 file",
+        ])
+
+    def test_withheld_fix_is_the_diff_from_the_worktree_file(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root, staging = Path(folder) / "worktree", Path(folder) / "staging"
+            for base, text in ((root, "use a::b;\nfn f() {}\n"), (staging, "use a;\nfn f() {}\n")):
+                (base / "src").mkdir(parents=True)
+                _ = (base / "src/x.rs").write_text(text, encoding="utf-8")
+            self.assertEqual(fix_return.withheld_fix(root, staging, "src/x.rs"),
+                             ("--- worktree/src/x.rs", "+++ fixed/src/x.rs", "@@ -1 +1 @@", "-use a::b;", "+use a;"))
+            _ = (staging / "src/x.rs").write_text("".join(f"line {index}\n" for index in range(60)), encoding="utf-8")
+            fix = fix_return.withheld_fix(root, staging, "src/x.rs")
+            self.assertEqual(len(fix), fix_return.WITHHELD_FIX_LINES + 1)
+            self.assertTrue(fix[-1].endswith("more diff lines"), fix[-1])
 
 
 class LocalCopyTests(unittest.TestCase):
@@ -500,8 +568,11 @@ class LocalCopyTests(unittest.TestCase):
         _ = (made.tree / "ws/src/new.rs").write_text("fn new() {}\n")
         _ = (made.tree / "out.log").write_text("log\n")
         result = fix_return.return_copy(self.worktree, made.folder, made.allocation_id, self.read)
-        self.assertEqual(result, fix_return.FixApplied(("ws/src/held.rs", "ws/src/new.rs"), ("ws/src/gone.rs",), (
-            fix_return.Withheld("ws/src/foreign.rs", "other-2 (theirs)"), fix_return.Withheld("ws/src/free.rs", ""))))
+        assert isinstance(result, fix_return.FixApplied), result
+        self.assertEqual((result.changed, result.removed), (("ws/src/held.rs", "ws/src/new.rs"), ("ws/src/gone.rs",)))
+        self.assertEqual([(item.path, item.holder, item.fix[-2:]) for item in result.withheld], [
+            ("ws/src/foreign.rs", "other-2 (theirs)", ("-fn foreign() {}", "+pub(crate) fn foreign() {}")),
+            ("ws/src/free.rs", "", ("-fn free() {}", "+pub(crate) fn free() {}"))])
         self.assertFalse(fix_return.fix_passed(result))
         self.assertEqual(self.text("ws/src/held.rs"), "pub(crate) fn held() {}\n")
         self.assertEqual(self.text("ws/src/new.rs"), "fn new() {}\n")
@@ -511,13 +582,15 @@ class LocalCopyTests(unittest.TestCase):
         self.assertFalse((self.worktree / "out.log").exists())
         self.assertFalse(made.folder.exists())
 
-    def test_foreign_only_fix_passes_and_writes_nothing(self) -> None:
+    def test_foreign_only_fix_fails_and_writes_nothing(self) -> None:
         made = self.copy()
         _ = (made.tree / "ws/src/foreign.rs").write_text("pub(crate) fn foreign() {}\n")
         result = fix_return.return_copy(self.worktree, made.folder, made.allocation_id, self.read)
         self.assertEqual(result, fix_return.FixApplied((), (), (
-            fix_return.Withheld("ws/src/foreign.rs", "other-2 (theirs)"),)))
-        self.assertTrue(fix_return.fix_passed(result))
+            fix_return.Withheld("ws/src/foreign.rs", "other-2 (theirs)", (
+                "--- worktree/ws/src/foreign.rs", "+++ fixed/ws/src/foreign.rs", "@@ -1 +1 @@",
+                "-fn foreign() {}", "+pub(crate) fn foreign() {}")),)))
+        self.assertFalse(fix_return.fix_passed(result))
         self.assertEqual(self.text("ws/src/foreign.rs"), "fn foreign() {}\n")
 
     def test_unchanged_copy_is_none(self) -> None:

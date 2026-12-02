@@ -45,20 +45,34 @@ from scripts.build_queue.admission_wire import (
     Identity as Identity,
     CallerCode as CallerCode,
     AdmitRequest as AdmitRequest,
+    ScopeTraceSampling as ScopeTraceSampling,
+    ProcessTreeTraceSampling as ProcessTreeTraceSampling,
+    TraceSampling as TraceSampling,
+    SessionNotSent as SessionNotSent,
     ServiceEstimateRequest as ServiceEstimateRequest,
-    RepositorySlotRequest as RepositorySlotRequest,
-    RepositorySlotWaiting as RepositorySlotWaiting,
-    RepositorySlotReady as RepositorySlotReady,
-    RepositorySlotExpired as RepositorySlotExpired,
+    VerifyRunSlotRequest as VerifyRunSlotRequest,
+    VerifyRunSlotWaiting as VerifyRunSlotWaiting,
     LaunchRequest as LaunchRequest,
     ReleaseRequest as ReleaseRequest,
+    ReleaseEnding as ReleaseEnding,
     WidthRequest as WidthRequest,
     BuildHistoryRequest as BuildHistoryRequest,
     ViewRequest as ViewRequest,
     ExplainRequest as ExplainRequest,
     MineRequest as MineRequest,
+    QueueMoveRequest as QueueMoveRequest,
+    QueueDrop as QueueDrop,
+    QueueHeadDrop as QueueHeadDrop,
+    QueueUndoRequest as QueueUndoRequest,
+    KeptPlaceEndRequest as KeptPlaceEndRequest,
+    ServiceReloadRequest as ServiceReloadRequest,
+    RunWithdrawRequest as RunWithdrawRequest,
+    QueueMoved as QueueMoved,
+    QueueMoveConflict as QueueMoveConflict,
     PrioritySetRequest as PrioritySetRequest,
     PriorityClearRequest as PriorityClearRequest,
+    WordsNotGiven as WordsNotGiven,
+    WORDS_NOT_GIVEN as WORDS_NOT_GIVEN,
     TokenWaitRequest as TokenWaitRequest,
     CloudSlotWait as CloudSlotWait,
     Wait as Wait,
@@ -80,6 +94,7 @@ from scripts.build_queue.admission_wire import (
     ClaimFailure as ClaimFailure,
     ConsumePermission as ConsumePermission,
     ExecutionReport as ExecutionReport,
+    SettlementRequest as SettlementRequest,
     PlacementWait as PlacementWait,
     PlacementResourceWait as PlacementResourceWait,
     PlacementEvidenceWait as PlacementEvidenceWait,
@@ -126,22 +141,13 @@ class CloudRow:
 
 
 @dataclass(frozen=True)
-class RepositorySlotRow:
-    """A transient repository slot wait appears beside queued memory waits."""
-    owner: Owner
-    identity: Identity
-    since: float
-    machine: str
-    wait: RepositorySlotWaiting
-
-
-@dataclass(frozen=True)
 class CloudQueueRead(records.QueueRead):
-    """The queue reading includes cloud rows, slot capacity, and stale push counts."""
+    """The queue reading includes cloud rows, slot capacity, used slots, and stale push counts."""
     cloud: tuple[CloudRow, ...] = ()
     cloud_slots: int = 0
     cloud_gate_stale_pushes: int = field(kw_only=True)
-    repository_slots: tuple[RepositorySlotRow, ...] = ()
+    # Used slots count cloud places and current scaler assignments, as admission counts them.
+    cloud_slots_used: int = field(default=0, kw_only=True)
 
 
 @dataclass(frozen=True)

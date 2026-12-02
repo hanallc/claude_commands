@@ -32,10 +32,9 @@ from dataclasses import asdict, dataclass, field
 from subprocess import Popen
 from typing import Literal, cast
 
-from scripts.lib import conf_reads
+from scripts.lib import conf
 from scripts.lib.atomic_file import write_text_atomic
 
-CONFIG = _WORKER_PATH.parents[2] / "config/send_repeat_guard.conf"
 NOTICE_SENDER = "send-repeat-guard"
 
 
@@ -50,6 +49,7 @@ class Limits:
     notice_timeout_seconds: int
     drain_timeout_seconds: int
     notice_max_age_seconds: int
+    notice_retry_seconds: int
 
 
 @dataclass(frozen=True)
@@ -67,27 +67,18 @@ def warn(reason: str) -> None:
 
 
 def configuration() -> Limits | GuardUnavailable:
-    """Read at use. A bad config fails open, without invented code defaults."""
-    path = Path(os.environ.get("SEND_REPEAT_CONFIG", str(CONFIG)))
+    """Read the guard limits. Keep delivery enabled when recovery fails."""
     try:
-        values: dict[str, int] = {}
-        for line in conf_reads.read_text(path).splitlines():
-            line = line.split("#", 1)[0].strip()
-            if not line:
-                continue
-            key, separator, value = line.partition("=")
-            if not separator or key.strip() in values:
-                raise ValueError("expected unique key=value lines")
-            values[key.strip()] = int(value.strip())
-        if set(values) != set(Limits.__dataclass_fields__) or any(value <= 0 for value in values.values()):
-            raise ValueError("all configured limits must be positive integers")
-        if values["repeat_count"] < 3:
-            raise ValueError("repeat_count must allow the first two copies")
-        return Limits(**values)
-    except (OSError, ValueError, TypeError) as error:
-        reason = f"{path}: {error}"
+        with conf.diagnostics(report=False) as diagnostics:
+            settings = conf.read("send_repeat_guard")
+            limits = Limits(**{key: settings.whole(key) for key in Limits.__dataclass_fields__})
+    except conf.Unusable as error:
+        reason = str(error)
         warn(reason)
         return GuardUnavailable(reason)
+    for diagnostic in diagnostics:
+        print(diagnostic, file=sys.stderr)
+    return limits
 
 
 def normalize(text: str) -> str:
@@ -137,6 +128,8 @@ class Notice:
     id: str = ""
     status: Literal["pending", "claimed", "delivered", "queued", "unknown"] = "pending"
     created: float = 0
+    # The drain time of the last finished delivery attempt; 0 before the first attempt.
+    attempted: float = 0
 
 
 @dataclass
@@ -326,7 +319,7 @@ def decode(text: str) -> SenderState:
         state.notices.append(Notice(kind, string(item["text"]),
             number(item["first"]), number(item["last"]), int(number(item["copies"], integer=True)),
             int(number(item["receivers"], integer=True)), string(item["id"]),
-            status, number(item.get("created", item["last"]))))
+            status, number(item.get("created", item["last"])), number(item.get("attempted", 0))))
     state.holds = [number(value) for value in cast(list[object], holds)]
     # Sender-wide rate episodes are obsolete, including their pending notices.
     _ = state.floods.pop("rate", None)
@@ -530,6 +523,8 @@ def drain(root: Path, deliver: Callable[[SenderState, Notice, Limits], NoticeOut
 
     Unknown/interrupted delivery retries: at-least-once accepts a rare duplicate
     after provider acceptance, rather than silently losing an owner notice.
+    A finished attempt that did not deliver waits notice_retry_seconds before the next one,
+    because each send of a flooding sender starts a drain.
     """
     limits = configuration()
     if isinstance(limits, GuardUnavailable):
@@ -558,7 +553,8 @@ def drain(root: Path, deliver: Callable[[SenderState, Notice, Limits], NoticeOut
                                       if item.first == notice.first and item.text == notice.text), None)
                         if notice.status == "claimed":
                             notice.status = "unknown"
-                        if notice.status in ("pending", "unknown"):
+                        waiting = notice.attempted > 0 and at - notice.attempted < limits.notice_retry_seconds
+                        if notice.status in ("pending", "unknown") and not waiting:
                             if flood is not None:
                                 notice.copies, notice.receivers, notice.last = flood.count, len(flood.receivers), flood.last
                             pending.append(notice)
@@ -587,6 +583,7 @@ def drain(root: Path, deliver: Callable[[SenderState, Notice, Limits], NoticeOut
                         for saved in latest.notices:
                             if (saved.id, saved.kind) == (notice.id, notice.kind):
                                 saved.status = "pending" if outcome == "failed" else outcome
+                                saved.attempted = at
                         write_text_atomic(locked_path, json.dumps(asdict(latest)))
             except Exception as error:
                 warn(f"{path.name}: {error}")

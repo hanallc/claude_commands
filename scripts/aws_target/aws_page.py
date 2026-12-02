@@ -7,7 +7,7 @@ except FileNotFoundError:
 
 import argparse
 from collections import defaultdict
-from collections.abc import Sequence, Set
+from collections.abc import Mapping, Sequence, Set
 import json
 import os
 import sys
@@ -21,14 +21,27 @@ from pathlib import Path
 from statistics import median
 from typing import Literal, NotRequired, TypedDict
 
-from scripts.aws_target import cloud_gate, config as aws_config, console_help, ledger, quota_requests, run_cost, spend as aws_spend, spot_table
+from scripts.aws_target import cloud_gate, config as aws_config, console_help, ledger, quota_amounts, quota_requests, run_cost, spend as aws_spend, spot_table
 from scripts.lib import conf
 from scripts.lib.atomic_file import write_text_atomic
-from scripts.review_links import console_theme, page_frame, review_link
+from scripts.lib.build_steps import read_step_names
+from scripts.review_links import console_theme, page_frame, record_table, review_link
 
 PAGE_NAME = 'aws_prices.html'
 # The user's order for the region filter, 2026-11-15: the groups in this order, then each group A to Z.
 REGION_GROUPS = ('us', 'eu', 'ap', 'ca', 'sa')
+# The names the AWS console gives each region.
+AWS_REGION_NAMES = {
+    'us-east-1': 'US East (N. Virginia)', 'us-east-2': 'US East (Ohio)',
+    'us-west-1': 'US West (N. California)', 'us-west-2': 'US West (Oregon)',
+    'ca-central-1': 'Canada (Central)', 'sa-east-1': 'South America (São Paulo)',
+    'eu-central-1': 'Europe (Frankfurt)', 'eu-west-1': 'Europe (Ireland)', 'eu-west-2': 'Europe (London)',
+    'eu-west-3': 'Europe (Paris)', 'eu-south-1': 'Europe (Milan)', 'eu-south-2': 'Europe (Spain)',
+    'eu-north-1': 'Europe (Stockholm)', 'ap-south-1': 'Asia Pacific (Mumbai)',
+    'ap-northeast-1': 'Asia Pacific (Tokyo)', 'ap-northeast-2': 'Asia Pacific (Seoul)',
+    'ap-northeast-3': 'Asia Pacific (Osaka)', 'ap-southeast-1': 'Asia Pacific (Singapore)',
+    'ap-southeast-2': 'Asia Pacific (Sydney)',
+}
 
 
 def region_filter_key(region: str) -> tuple[int, str]:
@@ -66,6 +79,7 @@ class SnapshotLine(TypedDict):
 class RunCostData(TypedDict):
     scope: str
     label: str
+    noun: str
     explanation: str
     tables: list[TableData]
     # Keep the standard Gate table at index 0 for pages that are already open.
@@ -81,6 +95,26 @@ class SpendTile(TypedDict):
     label: str
     usd: str
     note: str
+    # nate's words for the runs outside the daily limit; absent on a day with none.
+    title: NotRequired[str]
+    # The label under `usd` when the day has runs outside the daily limit, and the amount beside it.
+    inside: NotRequired[str]
+    outside: NotRequired['OutsidePart']
+
+
+class OutsidePart(TypedDict):
+    usd: str
+    label: str
+
+
+class LateBillData(TypedDict):
+    # Empty when no settled day changed later; the page then hides the section.
+    summary: str
+    # Day, first amount, newest amount and change, oldest day first.
+    rows: list[list[str]]
+
+
+NO_LATE_BILL: LateBillData = {'summary': '', 'rows': []}
 
 
 class SpendData(TypedDict):
@@ -140,7 +174,7 @@ class LaunchRowEvidence(Enum):
 
 
 def classify_launch_row(
-    row: dict[str, object], requested_attempts: Set[str],
+    row: Mapping[str, object], requested_attempts: Set[str],
 ) -> LaunchRowEvidence | NormalLaunchRefusal | OtherLaunchRefusal:
     """A fallback counts only when its ID identifies an attempt without a launch request."""
     result = row.get('result')
@@ -207,7 +241,8 @@ class QuotaRequestColumns(TypedDict):
 
 class GpuQuotaSummary(TypedDict):
     target_vcpus: int
-    regions_by_outcome: dict[QuotaRequestOutcome, list[str]]
+    # Each region whose newest G and VT request AWS still shows open, in every row, shown or not.
+    open_regions: list[str]
 
 
 class QuotaHistoryData(TypedDict):
@@ -248,9 +283,14 @@ class PageData(TypedDict):
     render_seconds: float
     launch_state: LaunchState
     spend: SpendData
-    settled_notes: list[str]
+    # A Spend line for each day that a late bill change put over the daily limit.
+    limit_notes: list[str]
+    late_bill: LateBillData
     # Every region a table shows, for the region filter.
     regions: list[str]
+    region_names: dict[str, str]
+    # The request amounts the user saved on the page, by type group and region.
+    quota_amounts: quota_amounts.Amounts
     snapshot: list[SnapshotLine]
     prices: list[TableRowsData]
     placement_scores: TableData
@@ -368,7 +408,8 @@ def gate_time_price_table(comparisons: Sequence[run_cost.GateTimeComparison]) ->
                '32 vCPU break-even (USD/min)')
     rows = tuple((row.region, *cells(row.small), *cells(row.large), break_even(row))
                  for row in sorted(comparisons, key=lambda row: region_filter_key(row.region)))
-    return spot_table.Table('32-vCPU merge gate break-even', headers, frozenset((2, 3, 4, 6, 7, 8, 9)), rows, 'rows')
+    gate = read_step_names().shown('gate')
+    return spot_table.Table(f'32-vCPU {gate} break-even', headers, frozenset((2, 3, 4, 6, 7, 8, 9)), rows, 'rows')
 
 
 def without_prices(table: spot_table.Table) -> spot_table.Table:
@@ -386,7 +427,18 @@ def day_tile(label: str, day: str, spend: aws_spend.Spend, limit: bool) -> Spend
         return {'label': label, 'usd': '—', 'note': f'UTC {day}: no spend day yet'}
     source = 'estimate' if found.source != 'AWS bill' else 'provisional bill' if found.provisional_bill else 'bill'
     of_limit = f' of the ${spend.daily_limit:.2f} daily limit' if limit else ''
-    return {'label': label, 'usd': f'${found.usd:.2f}', 'note': f'UTC {day}, {source}{of_limit}. {found.runs} gate runs.'}
+    outside = found.outside_daily_limit
+    if not outside.runs:
+        return {'label': label, 'usd': f'${found.usd:.2f}', 'note': f'UTC {day}, {source}{of_limit}. {found.runs} gate runs.'}
+    # bob, List 930: the large number is the cost that counts for the daily limit; the note gives the rest.
+    counted = max(found.usd - outside.usd, Decimal(0))
+    # nate approved image 6dab54f1c383: the inside and outside amounts side by side, the same size.
+    return {'label': label, 'usd': f'${counted:.2f}',
+            'note': f'UTC {day}, {source}{of_limit}. {found.runs - outside.runs} gate runs inside the limit, '
+                    + f'{outside.runs} outside. Day total ${found.usd:.2f}.',
+            'title': 'Outside the daily limit: ' + '; '.join(outside.words),
+            'inside': 'inside the daily limit',
+            'outside': {'usd': f'${outside.usd:.2f}', 'label': 'outside the daily limit'}}
 
 
 def spend_data(spend: aws_spend.Spend | aws_config.MeasurementUnavailable, now: int, pace_days: int) -> SpendData:
@@ -407,51 +459,60 @@ def spend_data(spend: aws_spend.Spend | aws_config.MeasurementUnavailable, now: 
     return {'unavailable': '', 'tiles': tiles, 'forecast': forecast}
 
 
-def launch_state(records: Sequence[dict[str, object]], gate_switch: cloud_gate.CloudGateSetting) -> LaunchState:
+def launch_state(records: Sequence[Mapping[str, object]], gate_switch: aws_config.AwsSwitch) -> LaunchState:
     """Show the switch state or the latest launch evidence."""
-    if gate_switch is cloud_gate.CloudGateSwitch.OFF:
+    if isinstance(gate_switch, aws_config.AwsOff):
         return {'kind': 'off'}
-    if isinstance(gate_switch, cloud_gate.InvalidCloudGateSwitch):
+    if isinstance(gate_switch, aws_config.AwsSwitchUnusable):
         return {'kind': 'invalid'}
+    return launch_evidence(records)
+
+
+def launch_evidence(records: Sequence[Mapping[str, object]]) -> NoLaunchEvidence | LaunchesWorking | LaunchesRefused:
+    """Read the rows newest first. The newest good launch ends the read; the refusals after it are the current run.
+
+    A capacity or price refusal does not end the run. The run starts at its oldest refusal and shows the newest code.
+    """
     requested_attempts = {attempt for row in records if row.get('result') in ('launched', 'refused')
                           and isinstance(attempt := row.get('attempt'), str) and attempt}
-    counted_refusals: set[str] = set()
-    state: LaunchState = {'kind': 'no-evidence'}
-    for row in sorted(records, key=lambda row: float(str(row['time']))):
+    latest_attempt_at: float | None = None
+    last_good_at: float | None = None
+    refusals: list[tuple[float, OtherLaunchRefusal, object]] = []
+    for row in reversed(sorted(records, key=lambda row: float(str(row['time'])))):
         evidence = classify_launch_row(row, requested_attempts)
+        if evidence is LaunchRowEvidence.NO_ATTEMPT:
+            continue
         at = float(str(row['time']))
+        if latest_attempt_at is None:
+            latest_attempt_at = at
         if evidence is LaunchRowEvidence.LAUNCHED:
-            state = {'kind': 'working', 'last_good_at': at, 'latest_attempt_at': at}
-            counted_refusals.clear()
-        elif isinstance(evidence, NormalLaunchRefusal):
-            if state['kind'] != 'no-evidence':
-                state['latest_attempt_at'] = at
-        elif isinstance(evidence, OtherLaunchRefusal):
-            attempt = row.get('attempt')
-            count = state['count'] if state['kind'] == 'refused' else 0
-            if not isinstance(attempt, str) or attempt not in counted_refusals:
-                count += 1
-                if isinstance(attempt, str) and attempt:
-                    counted_refusals.add(attempt)
-            refused: LaunchesRefused = {
-                'kind': 'refused', 'code': evidence, 'latest_attempt_at': at,
-                'reason': LAUNCH_REFUSAL_REASONS.get(evidence, 'The launch could not proceed.'),
-                'first_at': state['first_at'] if state['kind'] == 'refused' else at,
-                'count': count,
-            }
-            if state['kind'] == 'working':
-                refused['last_good_at'] = state['last_good_at']
-            elif state['kind'] == 'refused' and 'last_good_at' in state:
-                refused['last_good_at'] = state['last_good_at']
-            state = refused
-    return state
+            last_good_at = at
+            break
+        if isinstance(evidence, OtherLaunchRefusal):
+            refusals.append((at, evidence, row.get('attempt')))
+    if latest_attempt_at is None:
+        return {'kind': 'no-evidence'}
+    if not refusals:
+        if last_good_at is None:
+            return {'kind': 'no-evidence'}
+        return {'kind': 'working', 'last_good_at': last_good_at, 'latest_attempt_at': latest_attempt_at}
+    # One attempt with several refusal rows counts once. A row without an attempt ID counts by itself.
+    named = {attempt for _, _, attempt in refusals if isinstance(attempt, str) and attempt}
+    count = len(named) + sum(not (isinstance(attempt, str) and attempt) for _, _, attempt in refusals)
+    code = refusals[0][1]
+    refused: LaunchesRefused = {
+        'kind': 'refused', 'code': code, 'latest_attempt_at': latest_attempt_at,
+        'reason': LAUNCH_REFUSAL_REASONS.get(code, 'The launch could not proceed.'),
+        'first_at': refusals[-1][0], 'count': count,
+    }
+    if last_good_at is not None:
+        refused['last_good_at'] = last_good_at
+    return refused
 
 
 class QuotaRequestOutcome(StrEnum):
     GRANTED = 'granted'
     OPEN = 'open'
-    CLOSED_NOT_GRANTED = 'closed, not granted'
-    CLOSED_QUOTA_UNKNOWN = 'closed, quota unknown'
     STATUS_UNKNOWN = 'status unknown'
 
 
@@ -463,9 +524,6 @@ def quota_request_outcome(request: quota_requests.QuotaRequest, applied: Decimal
                           wanted: Decimal) -> QuotaRequestOutcome:
     if isinstance(applied, Decimal) and applied >= wanted:
         return QuotaRequestOutcome.GRANTED
-    if request.status in quota_requests.CLOSED_QUOTA_REQUEST_STATUSES:
-        return (QuotaRequestOutcome.CLOSED_NOT_GRANTED if isinstance(applied, Decimal)
-                else QuotaRequestOutcome.CLOSED_QUOTA_UNKNOWN)
     if request.status is quota_requests.QuotaRequestStatus.UNKNOWN:
         return QuotaRequestOutcome.STATUS_UNKNOWN
     return QuotaRequestOutcome.OPEN
@@ -496,15 +554,16 @@ def quota_request_note(reason: str) -> str:
 
 def quota_request_columns(reading: quota_requests.QuotaRequestReading,
                           applied: Decimal | AppliedQuotaUnavailable, now: int) -> QuotaRequestColumns:
-    if isinstance(reading, quota_requests.QuotaRequest):
+    # The columns show only a request that AWS has not closed.
+    if isinstance(reading, quota_requests.QuotaRequest) and reading.status not in quota_requests.CLOSED_QUOTA_REQUEST_STATUSES:
         wanted = reading.requested_vcpus
         outcome = quota_request_outcome(reading, applied, wanted)
         columns: QuotaRequestColumns = {'wanted': f'{wanted:f}', 'request': outcome, 'age': quota_request_age(reading, now)}
-        if outcome in (QuotaRequestOutcome.CLOSED_QUOTA_UNKNOWN, QuotaRequestOutcome.STATUS_UNKNOWN):
+        if outcome is QuotaRequestOutcome.STATUS_UNKNOWN:
             columns.update(request='not measured', detail=outcome)
         return columns
     unavailable: QuotaRequestColumns = {'wanted': '—', 'request': 'not measured', 'age': '—'}
-    if isinstance(reading, quota_requests.NoQuotaRequest):
+    if isinstance(reading, quota_requests.NoQuotaRequest | quota_requests.QuotaRequest):
         unavailable['request'] = '—'
     elif isinstance(reading, quota_requests.QuotaRequestReadFailed):
         unavailable['detail'] = 'request read failed'
@@ -521,34 +580,30 @@ def quota_history_data(tables: spot_table.SpotTables, now: int) -> QuotaHistoryD
          for row, numbers in zip(table.rows, table.values, strict=True)}
         for table in tables.quotas
     )
-    regions_by_outcome: dict[QuotaRequestOutcome, list[str]] = {
-        QuotaRequestOutcome.GRANTED: [],
-        QuotaRequestOutcome.OPEN: [],
-        QuotaRequestOutcome.CLOSED_NOT_GRANTED: [],
-    }
-    needed = Decimal(tables.gpu_quota_needed)
+    open_regions: list[str] = []
     data: QuotaHistoryData = {'standard': {}, 'gpu': {},
-                             'gpu_summary': {'target_vcpus': tables.gpu_quota_needed,
-                                             'regions_by_outcome': regions_by_outcome}}
+                             'gpu_summary': {'target_vcpus': tables.gpu_quota_needed, 'open_regions': open_regions}}
     for history in tables.quota_requests:
         region = history.region
-        applied = gpu[region]
         request = history.gpu
         data['standard'][region] = quota_request_columns(history.standard, standard[region], now)
-        data['gpu'][region] = quota_request_columns(request, applied, now)
-        if isinstance(applied, Decimal) and applied >= needed:
-            regions_by_outcome[QuotaRequestOutcome.GRANTED].append(region)
-        elif isinstance(request, quota_requests.QuotaRequest) and request.requested_vcpus >= needed:
-            outcome = quota_request_outcome(request, applied, needed)
-            if outcome in regions_by_outcome:
-                regions_by_outcome[outcome].append(region)
+        data['gpu'][region] = quota_request_columns(request, gpu[region], now)
+        if (isinstance(request, quota_requests.QuotaRequest)
+                and request.status not in quota_requests.CLOSED_QUOTA_REQUEST_STATUSES
+                and request.status is not quota_requests.QuotaRequestStatus.UNKNOWN):
+            open_regions.append(region)
     return data
+
+
+GATE_SWITCH_ON = aws_config.AwsOn()
 
 
 def page_data(tables: spot_table.SpotTables, spend: SpendData, now: int,
               placement_readings: Sequence[ledger.SpotPlacementReading] = (), *,
-              launch_records: Sequence[dict[str, object]] = (), settled_notes: Sequence[str] = (),
-              gate_switch: cloud_gate.CloudGateSetting = cloud_gate.CloudGateSwitch.ON) -> PageData:
+              launch_records: Sequence[Mapping[str, object]] = (), limit_notes: Sequence[str] = (),
+              late_bill: LateBillData = NO_LATE_BILL,
+              gate_switch: aws_config.AwsSwitch = GATE_SWITCH_ON,
+              saved_amounts: quota_amounts.Amounts | None = None) -> PageData:
     # The billed hours table can add a region that is no longer a candidate.
     placement = placement_score_table(tuple(read.region for read in tables.regions), placement_readings, now)
     regions = {row[0] for row in placement.rows} | tables.hours.checked_regions
@@ -566,8 +621,11 @@ def page_data(tables: spot_table.SpotTables, spend: SpendData, now: int,
         'render_seconds': 0.0,
         'launch_state': launch_state(launch_records, gate_switch),
         'spend': spend,
-        'settled_notes': list(settled_notes),
+        'limit_notes': list(limit_notes),
+        'late_bill': late_bill,
         'regions': sorted(regions, key=region_filter_key),
+        'region_names': {region: AWS_REGION_NAMES[region] for region in regions if region in AWS_REGION_NAMES},
+        'quota_amounts': saved_amounts or quota_amounts.empty(),
         'snapshot': [{'region': region, 'text': text} for region, text in tables.snapshot_rows],
         'prices': [table_rows_data(table) for table in tables.prices],
         'placement_scores': table_data(placement),
@@ -575,7 +633,8 @@ def page_data(tables: spot_table.SpotTables, spend: SpendData, now: int,
         'quota_history': quota_history_data(tables, now),
         'cached_spot_status': {read.region: 'read failed' if read.failure else 'old'
                                for read in tables.regions if read.failure or read.stale},
-        'runs': [{'scope': costs.scope.name, 'label': costs.scope.label, 'explanation': costs.explanation,
+        'runs': [{'scope': costs.scope.name, 'label': costs.scope.label, 'noun': costs.scope.noun,
+                  'explanation': costs.explanation,
                   'tables': [table_data(without_prices(table)) for table in costs.tables],
                   'prices': [table_rows_data(costs.gate_prices)],
                   'estimates': [{'region': entry.region, 'summary': costs.summary_of(entry)} for entry in costs.estimates],
@@ -600,22 +659,64 @@ def quota_help() -> str:
     return '<ol>' + ''.join(steps) + f'</ol>\n<p>{escape(console_help.WRONG_ACCOUNT)}</p>'
 
 
-def settled_amount_notes(watched: Sequence[ledger.WatchedChargeDay]) -> tuple[str, ...]:
-    unchanged = 0
-    changes: list[str] = []
-    for day in watched:
-        settlement = day.settlement
-        if isinstance(settlement, ledger.SettledChargeUnchanged):
-            unchanged += 1
-        elif isinstance(settlement, ledger.SettledChargeChanged):
-            changes.append(settlement.display_line(day.day))
-    settled = unchanged + len(changes)
-    if not settled:
-        return ()
-    checked = datetime.fromtimestamp(max(day.checked_at for day in watched), UTC)
-    summary = (f'Settled AWS amounts: {unchanged} of {settled} did not change after they settled '
-               + f'(checked {checked:%b} {checked.day}).')
-    return (summary, *changes)
+def changed_days(watched: Sequence[ledger.WatchedChargeDay]) -> list[tuple[str, ledger.SettledChargeChanged]]:
+    return sorted((day.day, settlement) for day in watched
+                  if isinstance(settlement := day.settlement, ledger.SettledChargeChanged))
+
+
+def late_bill_data(watched: Sequence[ledger.WatchedChargeDay]) -> LateBillData:
+    """Summarize the settled days that AWS changed later; nate approved the section on Dec 1 (List 1085)."""
+    changed = changed_days(watched)
+    if not changed:
+        return NO_LATE_BILL
+    settled = sum(isinstance(day.settlement, (ledger.SettledChargeUnchanged, ledger.SettledChargeChanged))
+                  for day in watched)
+    total = sum((change.difference_usd for _, change in changed), Decimal(0))
+    largest_day, largest = max(changed, key=lambda item: abs(item[1].difference_usd))
+    return {'summary': f'{len(changed)} of {settled} settled days changed later: {total:+.2f} in total, '
+                       + f'the largest {largest.difference_usd:+.2f} on {largest_day}.',
+            'rows': [[day, f'{change.settled_usd:.2f}', f'{change.newest_usd:.2f}', f'{change.difference_usd:+.2f}']
+                     for day, change in changed]}
+
+
+def late_limit_notes(watched: Sequence[ledger.WatchedChargeDay], limit: Decimal) -> list[str]:
+    """Name each day that a late bill change put over the daily limit: the one late change with an action."""
+    return [f'{day} went over the daily limit after AWS settled it: USD {change.newest_usd:.2f} against '
+            + f'{limit:.2f}. Look at the AWS bill for that day.'
+            for day, change in changed_days(watched) if change.settled_usd <= limit < change.newest_usd]
+
+
+def waiting_quota_requests(directory: Path) -> str:
+    """Render the saved requests without calling AWS."""
+    try:
+        snapshot = quota_requests.read(directory)
+        if not snapshot.requests:
+            return ''
+        as_of = quota_requests.shown_time(snapshot.read_at)
+        rows: list[str] = []
+        for request in snapshot.requests:
+            quota_url = escape(console_help.quota_page_url(request.region, request.quota_code))
+            updated = escape(quota_requests.shown_time(request.updated_at))
+            rows.append(
+                f'<tr><td>{escape(request.region)}</td>'
+                + f'<td><a href="{quota_url}">{escape(request.quota_name)}</a></td>'
+                + f'<td class="n">{escape(request.asked_vcpus)}</td><td>{escape(request.status)}</td>'
+                + f'<td>{updated}</td></tr>')
+    except FileNotFoundError:
+        command = f'<code>{escape(console_help.QUOTA_STATUS_COMMAND)}</code>'
+        return '<p>' + escape(console_help.NO_SAVED_QUOTA_REQUESTS).format(command=command) + '</p>'
+    except (OSError, ValueError, OverflowError):
+        return '<p>' + escape(console_help.QUOTA_REQUESTS_READ_FAILURE) + '</p>'
+    case_list = f'<a href="{escape(console_help.CASE_LIST_URL)}">{escape(console_help.CASE_LIST_LABEL)}</a>'
+    intro = (escape(console_help.QUOTA_RECORD_TIME).format(time=escape(as_of)) + ' '
+             + escape(console_help.QUOTA_CASE_STATUS).format(case_list=case_list))
+    headers = ''.join(f'<th class="n">{escape(title)}</th>' if index == 2 else f'<th>{escape(title)}</th>'
+                      for index, title in enumerate(console_help.QUOTA_REQUEST_COLUMNS))
+    return ('<section class="card quota-requests" aria-labelledby="waiting-quota-title">'
+            + f'<h3 id="waiting-quota-title">{escape(console_help.WAITING_QUOTA_HEADING)}</h3>'
+            + f'<p>{intro}</p>'
+            + '<div class="scroll"><table><thead><tr>' + headers
+            + '</tr></thead><tbody>' + ''.join(rows) + '</tbody></table></div></section>')
 
 
 def publish(directory: Path, now: int, folder: Path, *, settings_path: Path | None = None) -> Path:
@@ -626,9 +727,11 @@ def publish(directory: Path, now: int, folder: Path, *, settings_path: Path | No
     read = aws_spend.read_spend(settings_path or conf.path('aws_target'), directory, now, today)
     spend = spend_data(read, now, configuration.whole('spend_pace_days'))
     try:
-        watched = ledger.CostLedger(directory).read_charge_watch(aws_config.read_settings(configuration), now)
+        spending = aws_config.read_settings(configuration)
+        watched = ledger.CostLedger(directory).read_charge_watch(spending, now)
+        limit_notes = late_limit_notes(watched, spending.daily_limit_usd)
     except (OSError, ValueError):
-        watched = ()
+        watched, limit_notes = (), []
     try:
         placement = ledger.read_spot_placement_scores(directory)
     except (OSError, ValueError, KeyError) as error:
@@ -637,19 +740,29 @@ def publish(directory: Path, now: int, folder: Path, *, settings_path: Path | No
     values = cloud_gate.settings()
     gate_pricing = run_cost.read_gate_pricing_inputs(directory, now, values, configuration)
     tables = spot_table.spot_tables(directory, now, settings_path=settings_path, gate_pricing=gate_pricing)
-    data = page_data(tables, spend, now, placement, launch_records=ledger.CostLedger(directory).launches(),
-                     settled_notes=settled_amount_notes(watched), gate_switch=cloud_gate.launch_switch(values))
-    comparisons = run_cost.merge_gate_comparisons(directory, now, values, configuration, gate_pricing=gate_pricing)
+    try:
+        saved_amounts = quota_amounts.read(directory)
+    except (OSError, ValueError) as error:
+        print(f'aws_page: saved quota request amounts unavailable: {error}', file=sys.stderr)
+        saved_amounts = None
+    data = page_data(tables, spend, now, placement, launch_records=gate_pricing.launch_records,
+                     limit_notes=limit_notes, late_bill=late_bill_data(watched),
+                     gate_switch=aws_config.aws_switch(values),
+                     saved_amounts=saved_amounts)
+    comparisons = run_cost.gate_comparisons(directory, now, values, configuration, gate_pricing=gate_pricing)
     gate_time_price = table_data(gate_time_price_table(comparisons))
     regions = sorted(set(data['regions']).union(row[0] for row in gate_time_price['rows']), key=region_filter_key)
     gate_time_data = {'table': gate_time_price, 'regions': regions}
     source = console_theme.with_theme(Path(__file__).with_name(PAGE_NAME).read_text(encoding='utf-8'))
+    requests = waiting_quota_requests(directory)
+    source = record_table.with_empty_result(source)
     # A '</' in a cell must not end the script element.
     data['render_seconds'] = time.perf_counter() - started
     page = (page_frame.template(source, 'AWS', 'aws')
+            .replace('__AWS_PRICES_DATA__', json.dumps(data).replace('</', '<\\/'), 1)
             .replace('__AWS_QUOTA_HELP__', quota_help(), 1)
-            .replace('__AWS_PRICES_DATA__', json.dumps(data).replace('</', '<\\/'))
-            .replace('__AWS_GATE_TIME_DATA__', json.dumps(gate_time_data).replace('</', '<\\/')))
+            .replace('__AWS_GATE_TIME_DATA__', json.dumps(gate_time_data).replace('</', '<\\/'), 1)
+            .replace('__AWS_QUOTA_REQUESTS__', requests, 1))
     page_path = folder / PAGE_NAME
     folder.mkdir(parents=True, exist_ok=True)
     write_text_atomic(page_path, page, new_file_mode=0o644)

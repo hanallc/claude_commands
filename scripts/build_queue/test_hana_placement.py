@@ -19,7 +19,7 @@ from unittest import mock
 
 from scripts.build_queue import execution_identity
 from scripts.build_queue import admission_client, admission_protocol as wire, admission_records as records, admission_service as service, placement
-from scripts.build_queue.test_placement import (
+from scripts.build_queue.placement_test_support import (
     PlacementFixture, ManualEvidenceWorker, placement_request, publish_candidate, assignment_for, adopt_assignment,
     consume_permission, coordinator_holder, hana_policy_request, local_candidate,
 )
@@ -33,7 +33,7 @@ from scripts.build_targets import target_config
 from scripts.buildlog import store
 from scripts.lib import atomic_file, conf, process_start
 from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
-from scripts.lint.memory_test_support import write_config_fixture
+from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE, write_config_fixture
 from scripts.mac_test import claim_state, eligibility, mac_test, offload
 
 
@@ -131,7 +131,9 @@ class HanaQueueTests(unittest.TestCase):
             _ = fixture.run_pass()
             _ = fixture.connect(request).replies()
             self.assertTrue(published.wait(TEST_HANG_GUARD_SECS))
-            assignment = assignment_for(fixture, request)
+            reply, = fixture.connect(request).replies()
+            assert isinstance(reply, wire.Assignment), reply
+            assignment = reply.assignment
             holder = coordinator_holder(assignment)
             self.assertIsInstance(hana_placement.claim_assigned(assignment, holder, controller), hana_placement.HanaClaimPending)
             tick((1, 1) if warm else (1, 1, 1, 1))
@@ -334,7 +336,7 @@ class HanaQueueTests(unittest.TestCase):
                 target.settings, hana_box.ProviderNotInstalled())
             controller.register(IDENTITY)
             original = placement_request(fixture)
-            scope = claim_state.RepositoryScope('hana', 'fixture-repository', 1)
+            scope = claim_state.RepositoryScope('hana', 'fixture-repository')
             destination = placement.PlacementDestination('ssh', target.name, 'fixture-hana', scope, 1)
             request = replace(original, prerequisite=placement.TokenNotRequired(),
                 constraints=replace(original.constraints, command=('cargo', 'check'), command_kind='check',
@@ -361,7 +363,7 @@ class HanaQueueTests(unittest.TestCase):
                 'claim_id': reference.claim_id, 'episode': reference.episode, 'attempt': reference.attempt,
                 'pid': holder.pid, 'proc_start': holder.start_time, 'what': 'Hana judgment', 'worktree': str(fixture.root),
                 'since': '2024-01-01T00:00:00+00:00', 'submitting_session': claim_state.session_id(assignment.session),
-                'repo_name': scope.name, 'repo_key': scope.key, 'slot': scope.slot, 'remote_host': destination.host,
+                'repo_name': scope.name, 'repo_key': scope.key, 'remote_host': destination.host,
             }
             controller.bind_execution(reference.claim_id)
             execution_fixture = test_hana_execution.HanaExecutionTests()
@@ -615,14 +617,14 @@ class HanaQueueTests(unittest.TestCase):
         with PlacementFixture() as fixture, mock.patch.object(service, 'HostEvidenceWorker', ManualEvidenceWorker):
             target = hana_target(fixture)
             install_hana_spending_settings(target.settings)
-            repo_key = 'https://github.com/natepiano/hana'
+            repo_key = 'https://github.com/hanallc/hana'
             with target.settings.open('a') as settings:
                 _ = settings.write(f'execution_transport=hana-control\nrepository_identity={repo_key}\nkinds=check,lint\n'
                                    + '# whole: 1..\nmax_steps=1\n')
             original = placement_request(fixture)
             assert isinstance(original.profile, records.StepProfile)
             destination = placement.PlacementDestination('ssh', target.name, 'fixture-hana',
-                claim_state.RepositoryScope('hana', repo_key, 1), 1)
+                claim_state.RepositoryScope('hana', repo_key), 1)
             request = replace(original, profile=replace(original.profile, step='check'),
                 prerequisite=placement.TokenNotRequired(),
                 constraints=replace(original.constraints, command=('cargo', 'check'), command_kind='check',
@@ -853,6 +855,37 @@ class HanaQueueTests(unittest.TestCase):
             self.assertTrue(fixture.server.pass_stale)
             self.assertEqual(fixture.server.host_observations[key], updated)
 
+    def test_worker_wakes_the_loop_only_for_a_changed_or_allowed_reading(self) -> None:
+        with PlacementFixture() as fixture:
+            request = placement_request(fixture)
+            key = fixture.server.host_evidence_key(request, request.constraints.candidates[0].destination)
+            assert isinstance(key, placement.HostEvidenceKey)
+            at = fixture.clock.now() - 60
+            refusal = placement.TemporaryExclusion('daily_limit')
+            answers = [placement.FreshHostEvidence(key, at, 'boot', refusal),
+                       placement.FreshHostEvidence(key, at + 1, 'boot', refusal),
+                       placement.FreshHostEvidence(key, at + 2, 'boot', placement.TemporaryExclusion('busy')),
+                       placement.FreshHostEvidence(key, at + 3, 'boot', placement.AllowedHost()),
+                       placement.FreshHostEvidence(key, at + 4, 'boot', placement.AllowedHost())]
+            remaining = list(answers)
+            wake = os.eventfd(0, os.EFD_NONBLOCK | os.EFD_CLOEXEC)
+            self.addCleanup(os.close, wake)
+            worker = service.HostEvidenceWorker(key, lambda _key: remaining.pop(0), fixture.clock, wake, 3600)
+            self.addCleanup(worker.close)
+            woken: list[bool] = []
+            for index, answer in enumerate(answers):
+                if index:
+                    worker.expedite(key)
+                deadline = time.monotonic() + TEST_HANG_GUARD_SECS
+                while worker.evidence(key) != answer and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertEqual(worker.evidence(key), answer)
+                try:
+                    woken.append(os.eventfd_read(wake) > 0)
+                except BlockingIOError:
+                    woken.append(False)
+            self.assertEqual(woken, [True, False, True, True, True])
+
 
 class HanaGpuQueueTests(unittest.TestCase):
     def test_pinned_route_reports_settled_refusal_without_local_fallback(self) -> None:
@@ -872,13 +905,13 @@ class HanaGpuQueueTests(unittest.TestCase):
         with PlacementFixture() as fixture:
             settings = fixture.root / 'cloud_gate.conf'
             repository = 'https://github.com/fixture/hana'
-            _ = settings.write_text('execution_transport=hana-gpu\nhana_gpu_route_enabled=on\n'
+            _ = settings.write_text('enabled=on\nexecution_transport=hana-gpu\nhana_gpu_route_enabled=on\n'
                 + f'hana_gpu_repository={repository}\nhana_gpu_instance_types=g6.2xlarge\n'
                 + 'hana_gpu_selections=hana_mimesis_tools:shader_variants\n# range: 1..60\napi_timeout_s=30\n')
             _ = (fixture.root / 'build_targets.conf').write_text(
                 'targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n'
                 + 'pinned_targets=hana-gpu\nkind.hana-gpu=ssh\nplatform.hana-gpu=linux\n'
-                + 'settings.hana-gpu=cloud_gate.conf\n')
+                + 'settings.hana-gpu=cloud_gate.conf\n' + UNREACHABLE_WAIT_FIXTURE)
             account = target_config.ssh_target_state_directory('aws')
             account.mkdir(parents=True)
             _ = (account / 'gate-deployment.json').write_text('{"gpu_instance_types":["g6.2xlarge"]}')
@@ -949,7 +982,7 @@ class HanaGpuQueueTests(unittest.TestCase):
                     assert isinstance(answer, wire.FirstAuthorization)
                     return answer
 
-                def decline(_repo: Path, _commit: str, _request: gpu_size_trial.HanaGpuNextestRequest, *,
+                def decline(_repo: Path, _commit: str, _request: gpu_size_trial.HanaGpuRequest, *,
                             launch: gpu_size_trial.AssignedHanaGpuLaunch) -> gpu_size_trial.HanaGpuNextestResult:
                     launch.before_service()
                     gpu_size_trial.confirm_assigned_gpu_service(launch.trial)

@@ -10,7 +10,7 @@ The daily build report (`buildlog report [day]`) shows four costs:
 1. The Rebuilds section groups compile time by crate count and compares nextest compile time with test time.
 2. A temporary table compares daily test build time with fixed baselines.
 3. The `scratch (temp folders)` row groups builds in temporary folders across callers.
-4. The Disk table shows space for `~/rust`, `/tmp`, two CI runners, other files, and free space against the sweep's floor.
+4. The Disk table shows space for fixed folders and the current Hana CI runners. It also shows disk capacity.
 
 The buildlog tests write to a temporary log and do not scan real disks.
 They do not add records to the real build log.
@@ -23,8 +23,8 @@ They do not add records to the real build log.
 | --- | --- |
 | `scripts/direct/verify.sh` | `take_test_targets` reads the saved metadata answer into `TEST_SELECTION`; the `test` arm uses that selection. |
 | `scripts/direct/verify_metadata.py` | Answers `test-targets` from the call's saved Cargo metadata. |
-| `scripts/buildlog/report.py` | `report()` assembles the day. `rebuilds_section` with the rebuild-bin constants, `PACKAGE_PATTERN`, `KnownCrateStep`, `RebuildTiming`, `PackageRebuilds`, `rebuild_bin`, `known_crate_steps`, `rebuild_timings`, `rebuild_rows`, `whole_percent`, `nextest_rebuild_lines`, `rebuild_package`, `package_rebuild_rows`; `SCRATCH`, `GROUP_AS_SCRATCH`, `SCRATCH_LABEL`, `kind_section`, `summary` for scratch rows; `test_builds_section`; `disk_section`. |
-| `scripts/buildlog/disk.py` | The Disk rows (`FOLDERS`), the walk (`measure`), the floor (`read_floor`, `InvalidFloor`), the snapshot file, and the directories outside the build caches that the disk-floor alerts read (`docs/as-built/build-memory-admission.md`). |
+| `scripts/buildlog/report.py` | `report()` assembles the day. `rebuilds_section` uses the rebuild-bin constants, `RebuildClasses`, `PACKAGE_PATTERN`, `KnownCrateStep`, `RebuildTiming`, `PackageRebuilds`, `known_crate_steps`, `rebuild_timings`, `rebuild_rows`, `whole_percent`, `nextest_rebuild_lines`, `rebuild_package` and `package_rebuild_rows`. `moments_section` uses `RebuildClasses` for its p50 groups. `SCRATCH`, `GROUP_AS_SCRATCH`, `SCRATCH_LABEL`, `kind_section` and `summary` give the scratch rows. `test_builds_section` and `disk_section` show test builds and disk use. |
+| `scripts/buildlog/disk.py` | Disk folders (`scanned_folders`), disk measurement (`measure`), the disk floor (`read_floor`), and the snapshot file. Disk floor alerts use the snapshot's directory sizes outside the build caches. |
 | `scripts/buildlog/filesystem.py` | `FilesystemUsage` and `filesystem_usage(path)`, shared by `disk.py` and the 60 s sample. |
 | `scripts/buildlog/index.py` | `build_keys(argv) -> CargoBuildKey \| NonCargoBuild` and the step build-key columns (Rebuilds section). |
 | `scripts/buildlog/cli.py` | `buildlog disk`, listed in the usage docstring. |
@@ -61,21 +61,21 @@ Every average carries a `p95` beside it, by nearest rank (`nearest_rank(values, 
 
 ### Rebuilds section
 
-`rebuilds_section(connection, day)` emits `### Rebuilds`; `report()` calls it directly after `waiting_section(...)`.
+`report()` calls `rebuilds_section(connection, day, classes)` immediately after `waiting_lines(waits)`. The function emits `### Rebuilds`.
 
 **Steps and times.** `known_crate_steps` reads the day's (`ON_DAY`) `steps` rows with `step <> 'sweep'` and a known `crates_compiled` into `KnownCrateStep` rows. Compile is cargo's own `finished_s` (its "Finished … in" time; NULL counts as 0 and leaves the step's compile time unknown). Other is duration minus compile, floored at 0 per step. `RebuildTiming` sums both for a group of steps (`rebuild_timings` builds one per bin). Shares are whole percent through `whole_percent`, `0%` when the total is 0.
 
-**Bins.** `rebuild_bin(crates_compiled, warm)` is the one definition of rebuild bins. `warm` comes from `warm_step_clause()`, the one warm rule, which `known_crate_steps` and `profile_step_durations` select in SQL. A step is warm when earlier finished steps (`finished_s` not null) on the same host, with the same `target_folder` and `build_base` and an earlier `started_at_us`, over all indexed history, together cover every item in its `build_items`. A step with a null key is never warm. `--bins`, `--tests`, `--examples` and `--benches` cover their named members. `--all-targets` covers every item except `--doc`, and also `[]`. Otherwise only `[]` covers `[]`.
+**Bins.** `RebuildClasses.label(crates_compiled, warm)` is the one definition of rebuild bins. `known_crate_steps` and `profile_step_durations` get `warm` from `warm_step_clause()` in SQL. That clause is the one warm rule. The clause checks all indexed steps with an earlier `started_at_us` and a known `finished_s`. These steps must share the host, `target_folder`, and `build_base`. Together they must cover every item in `build_items` for the current step. A step with a null key is never warm. `--bins`, `--tests`, `--examples` and `--benches` cover their named members. `--all-targets` covers every item except `--doc`. It also covers `[]`. In other cases, only `[]` covers `[]`.
 
-| Crates compiled | Label constant | Label |
+| Crates compiled at the shipped value of 3 | Label source | Label |
 | --- | --- | --- |
 | 0 | `NO_REBUILD_LABEL` | `none` |
-| 1–3, warm | `EDITED_CRATE_LABEL` | `edited crate (1–3 crates)` |
-| 4–49, warm | `CASCADE_LABEL` | `cascade (4–49 crates)` |
+| 1–3, warm | `RebuildClasses.edited_label` | `edited crate (1–3 crates)` |
+| 4–49, warm | `RebuildClasses.cascade_label` | `cascade (4–49 crates)` |
 | 1–49, not warm | `FIRST_BUILD_LABEL` | `first build here (1–49 crates)` |
 | 50+ | `COLD_BUILD_LABEL` | `cold (50+ crates)` |
 
-The edges are `NO_REBUILD_CRATES = 0`, `EDITED_CRATE_MAX_CRATES = 3` and `CASCADE_MAX_CRATES = 49`; `EDITED_CRATE_MIN_CRATES`, `CASCADE_MIN_CRATES` and `COLD_BUILD_MIN_CRATES` derive from them, and each label is built from its edges. `REBUILD_LABELS` holds the labels in order. Code compares against the named labels, never a tuple index.
+`RebuildClasses` reads `report.max_edited_crates` from `config/buildlog.conf` at first use. All sections of a report share the same instance. The config accepts whole values from 1 through 48. The edited-crate range starts at 1. The cascade range starts one crate above the configured maximum and ends at 49. `RebuildClasses.labels()` returns the five labels in table order.
 
 **Recorded build identity.** Step rows keep `compiled_crate_names` in counted log order, including repeats, with the same length as `crates_compiled`; both are null when compilation was not measured. `target_dir` is the absolute, resolved `CARGO_TARGET_DIR` path, or `"unset"` (`record.TARGET_DIR_UNSET`). `repo_identity` is the repository key from `repository.repository_key` (the origin remote through `repository.remote_identity`, the one key rule admission also uses; else `git-root:<first root commit>`), or `"unknown"` (`store.UNKNOWN_IDENTITY`). The index stores those fields and derives `target_folder` (an absolute `target_dir`, else `worktree`, else `cwd`), `build_base` (cargo command, profile, target set, package scope and features), `build_items` (sorted target selectors; `[]` is the default selection), and `started_at_us` (UTC epoch microseconds). Non-cargo steps have null `build_base` and `build_items`. The index `steps_build_history (host, target_folder, build_base, started_at_us)` serves the warm rule.
 
@@ -86,7 +86,7 @@ Missing matching history puts a step that compiled 1–49 crates in `first build
 **Layout**, top to bottom:
 
 - `nextest: <compile> compiling, <other> running tests (<n>% compiling).` (`nextest_rebuild_lines`), summed over the day's nextest steps, then a blank line. With no nextest step both are left out.
-- The table `Rebuild | Steps | Compile | Other | Total | Share of compile | Share of time` (`rebuild_rows`): all five bins in `REBUILD_LABELS` order, always present; an empty bin shows `0` steps and `—` in every other cell. Share of compile is the bin's compile over all bins' compile; share of time is the bin's total over all bins' total. Directly beneath it: `Source: steps with a known crate count; compile is cargo's own "Finished … in" time, other is the rest of the step. Edited-crate and cascade rows count only steps whose folder had built the same target with the same features before.`
+- `rebuild_rows` prints the columns `Rebuild | Steps | Compile | Other | Total | Share of compile | Share of time`. It shows all five bins in the order from `RebuildClasses.labels()`. An empty bin shows `0` steps and `—` in the remaining data cells. Share of compile is the bin's compile over all bins' compile. Share of time is the bin's total over all bins' total. Directly below the table: `Source: steps with a known crate count; compile is cargo's own "Finished … in" time, other is the rest of the step. Edited-crate and cascade rows count only steps whose folder had built the same target with the same features before.`
 - Only when warm edited-crate nextest steps exist: the title `Edited-crate rebuilds by package (nextest):`, a blank line, the table `Package | Steps | p50 | p95 | Compile` (`package_rebuild_rows`), and directly beneath it `Source: warm nextest steps that compiled 1–3 crates (the edited-crate row), by the first package(…) in the test filter; p50 and p95 are of compile time.` The package table counts only warm steps. The rows are the top 5 packages by compile, ties by name. A step's package is the first `PACKAGE_PATTERN` (`package\(([^)&|\s]+)\)`) match in its argv (`rebuild_package`), else `(unknown)`. p50 and p95 come from `nearest_rank()` over the package's steps with a known compile time (`PackageRebuilds`), `—` when there are none; Compile is the package's total.
 
 ### Test target selection
@@ -120,21 +120,37 @@ The index, report, Mac outcome reader, and step estimator read the recorded pack
 
 The walk is too slow for report time, so a job measures and the report reads.
 
-**Measuring.** `buildlog disk` runs `disk.write_snapshot(disk.snapshot())` and prints nothing on success. `snapshot()` reads the floor first. Without a newer walk request, `snapshot()` walks when no full previous snapshot exists. Otherwise, it walks when the last walk is at least `DISK_WALK_MINUTES` old and the hour is `DISK_WALK_HOUR` in the user's zone. Other runs refresh free and used space only and set `capacity_measured_at`. Folder freshness uses `measured_at`; a capacity refresh does not refresh folder sizes. A large unnamed fall requests one walk through `disk-walk-request.json`. A request newer than the last walk permits a walk outside the configured hour. The request needs recent floor records with the same held roots and filesystem. The floor sweep deletes the request after it sends the folder growth follow-up. `write_snapshot` writes `<store.root()>/disk.json.tmp` and renames it over `disk.json` (`store.DISK_NAME`). A malformed floor raises `InvalidFloor` before any walk. The command prints `buildlog disk: <key> in <config> must be a non-negative number of GiB` to stderr. It exits 1 and keeps the previous `disk.json`.
+**Measuring.** `buildlog disk` runs `disk.write_snapshot(disk.snapshot())` and prints nothing on success. `snapshot()` reads the floor first. Without a newer walk request, `snapshot()` walks when no full previous snapshot exists. Otherwise, it walks when the last walk is at least `disk_walk_minutes` old and the hour is `disk_walk_hour` in the user's zone. Other runs refresh free and used space only and set `capacity_measured_at`. Folder freshness uses `measured_at`; a capacity refresh does not refresh folder sizes. A large unnamed fall requests one walk through `disk-walk-request.json`. A request newer than the last walk permits a walk outside the configured hour. The request needs recent floor records with the same held roots and filesystem. The floor sweep deletes the request after it sends the folder growth follow-up. `write_snapshot` writes `<store.root()>/disk.json.tmp` and renames it over `disk.json` (`store.DISK_NAME`). A malformed floor raises `InvalidFloor` before any walk. The command prints `buildlog disk: <key> in <config> must be a non-negative number of GiB` to stderr. It exits 1 and keeps the previous `disk.json`.
+
+Before a full walk, `snapshot()` sets CPU nice to 19. On Linux it also requests the idle I/O class. It continues if the request fails.
+
+`FOLDERS` holds the fixed rows for `~/rust`, `~/.local/state`, and `/tmp`.
+`scanned_folders()` adds the numbered Hana CI folders and the scratch folder if it is separate.
+The drive walk uses the fixed label `CI runner <N>` for each of those CI folders.
+It lists each CI folder once, under its unit.
+
+`drive_rows()` measures each top-level directory under `build_folders.build_root()`.
+A repository has a `main` or `ci` directory, or a unit with a directory and its `.lock` or `.lease.json` file.
+The walk lists each repository's units and each unit's immediate folders. It lists `main` as a leaf.
+Folders such as `sccache` and `test-runs` each get one row.
+Each parent adds its child totals to the size of its loose entries. A child row names its parent in `within`.
+
+When the build root is a separate mount, `<root> other` shows used space minus the top-level drive totals, with a minimum of zero.
+On Linux the drive walk excludes nested mounts listed in `/proc/self/mountinfo`.
+An existing Cargo output gets a separate row if its resolved path is outside the build root and the fixed folders.
+The row uses the saved path as its label.
+`SCCACHE_DIR` can add a row for a cache outside the build root. The drive walk covers caches inside the root.
 
 ```python
-FOLDERS = [("~/rust", "~/rust"), ("/tmp", "/tmp"),
-           ("CI runner 1", "/var/lib/hana-ci/hana-linux-1"),
-           ("CI runner 2", "/var/lib/hana-ci/hana-linux-2")]
-
 class DiskRow(TypedDict):
     label: str
     bytes: int
+    within: NotRequired[str]
 
 class MeasuredDiskSnapshot(TypedDict):
     measured_at: str     # store.utc_iso, stamped after the walk
     host: str            # store.host_name(), the short name
-    rows: list[DiskRow]  # FOLDERS order
+    rows: list[DiskRow]  # Measurement order
     used: int
     free: int
     floor: int | None    # bytes; None when lint.conf sets none
@@ -146,13 +162,20 @@ def measure(folders: list[tuple[str, str]], usage: Callable[[], FilesystemUsage]
             previous: PreviousOutsideMeasurement = NO_EARLIER_OUTSIDE_MEASUREMENT) -> MeasuredDiskSnapshot
 ```
 
-`DiskSnapshot`, what `read_snapshot` returns, has the same keys with the last three `NotRequired`, so a `disk.json` written before they existed still reads. The Disk table uses only the first six; the three outside-cache keys (directories one and two levels under each `FOLDERS` entry holding at least 1 GiB outside cargo target dirs, with growth since `previous_measured_at`) serve the disk-floor alerts in `scripts/lint/sweep.py` (`docs/as-built/build-memory-admission.md`).
+`read_snapshot` returns a `DiskSnapshot` and can read older snapshots that lack the last three fields above.
+The disk floor alerts in `scripts/lint/sweep.py` use these three fields.
+They track growth since `previous_measured_at` for directories one or two levels below a measured folder.
+The snapshot includes these directories when they hold at least 1 GiB outside Cargo target directories.
 
-`measure` expands `~` and walks the rows in order with one `seen: set[sweep.InodeKey]` passed to every `sweep.directory_blocks(path, seen)` call, then measures the outside-cache directories, then calls `usage()` once, then stamps `measured_at`. A row's size is allocated blocks (`st_blocks * 512`, symlinks not followed), each `(st_dev, st_ino)` counted once across all rows: a file hard-linked into two rows counts in the first. `directory_blocks` skips any directory or entry it cannot read; called without `seen`, it counts per directory, as the sweep's own doc-index sizing does.
+The walk uses one inode set for the drive and external rows. It excludes child folders when measuring the parent's loose entries.
+Each file or symbolic link contributes its allocated blocks (`st_blocks * 512`).
+The first folder measured for an inode gets its size. The walk skips entries it cannot read and does not follow symbolic links.
+The outside-cache report measures growth from the fixed folders, Cargo mappings, and `SCCACHE_DIR` with its own inode set.
+The snapshot stamps `measured_at` after the walk and the root filesystem usage reading.
 
 `filesystem.filesystem_usage(path)` is a frozen `FilesystemUsage(used, free, total, device, device_name)` from `os.statvfs` and `os.stat`: used is `(f_blocks - f_bfree) * f_frsize`, free is `f_bavail * f_frsize`, the numbers `df -B1 /` prints as Used and Avail; total is `f_blocks * f_frsize`, and the device is the path's `st_dev` as `major:minor` with its block name. `disk.py` and `sample.py` both import it from `filesystem.py`, which imports neither `sweep` nor `record`.
 
-`read_floor() -> int | None` reads lint.conf (`LINT_CONFIG_FILE`, else `~/.claude/config/lint.conf`) through `scripts/lib/conf.py`, and takes `sweep_free_floor_gib.<host>`, else `sweep_free_floor_gib`, through `sweep.floor_bytes`, with the host from `socket.gethostname()` as the sweep reads it.
+`read_floor() -> int | None` reads lint.conf (`conf.path("lint")`, so `CONF_DIR` selects a test folder) through `scripts/lib/conf.py`, and takes `sweep_free_floor_gib.<host>`, else `sweep_free_floor_gib`, through `sweep.floor_bytes`, with the host from `socket.gethostname()` as the sweep reads it.
 
 **Rendering.** `disk_section()` takes no connection and no day. `disk.read_snapshot()` returns the parsed `disk.json`, or None when it is missing or not JSON; None leaves the section out (the Mac, or before the job's first run). Otherwise:
 
@@ -161,10 +184,12 @@ def measure(folders: list[tuple[str, str]], usage: Callable[[], FilesystemUsage]
 
 | Where | Size |
 |---|--:|
-| ~/rust | … GiB |
-| /tmp | … GiB |
+| /build/hana | … GiB |
+| /build/hana/ci | … GiB |
 | CI runner 1 | … GiB |
 | CI runner 2 | … GiB |
+| ~/rust | … GiB |
+| /tmp | … GiB |
 | other | … GiB |
 | free (floor 500.0 GiB) | … GiB |
 
@@ -177,7 +202,9 @@ After a capacity refresh, the report shows both times:
 Folder sizes measured by the buildlog disk job at 03:14 EDT; free and used space at 12:14 EDT: allocated blocks, each hard-linked file once.
 ```
 
-`other` is used minus the sum of the rows, clamped at zero. The free label is `free` alone when the floor is None. The time goes through `sync_time`, which adds the date when it is not today.
+The report keeps walk order, with each parent before its children.
+If the snapshot has no filesystem capacity rows, `other` is used space minus the rows without `within`, with a minimum of zero.
+The free label is `free` alone when the floor is None. `sync_time` adds the date for a measurement from a previous day.
 
 ### Test log isolation
 
@@ -185,19 +212,19 @@ Folder sizes measured by the buildlog disk job at 03:14 EDT; free and used space
 
 ## Invariants
 
-- A test never reaches `~/.local/state/buildlog` and never walks the real disks. The suite needs no `BUILDLOG_DIR` from its caller; importing `test_index` sets it. Disk tests hand `measure` fake trees and run `snapshot()` only with `FOLDERS`, the walk and `filesystem_usage` patched.
+- Disk tests use a temporary build root for CI discovery. They pass temporary trees to `measure` and replace the fixed folders for tests of `snapshot()`.
 - A new `test_*.py` imports `test_index` or calls `use_test_log()`; `LogIsolationTests` fails until it does.
 - `store.py` carries no test-only default location.
 - `verify.sh test` builds under `--workspace`, never `-p <pkg>`. The selection decides what builds; `-E 'package(<pkg>)'` and the `--filter` union decide what runs.
 - The package's integration tests stay in its test build.
 - A temp-folder step is counted, never dropped: one scratch row per kind, and in every summary.
 - The report never walks the disk; it reads `disk.json` only. `buildlog disk` is its one writer and replaces it by rename, so a reader sees a whole snapshot, old or new.
-- Every inode counts once across all Disk rows, in `FOLDERS` order, through one shared `seen`; `other` is used minus the rows, clamped at zero.
+- The measurement counts each inode once across all Disk rows. When the report shows `other`, it subtracts the rows from used space and applies a minimum of zero.
 - `disk.json` stays at the log root beside `sync.json`. `buildlog sync` pushes only this host's folder and natedev's `ci/`, and pulls only the `record.SYNC_HOSTS` folders, so the snapshot never reaches the Mac, and the Mac's report has no Disk section.
 - `report.py` keeps one style: `table()`, `seconds()`, `count()`, `gib()`. Times carry their zone, and their date when not today.
 - Nothing sits directly under a report table but its one `Source:` line, which carries any explanation of the table: the Waiting, both Rebuilds, the Power profile and both Tests per edit tables have that line, and so does any new table; every other table ends at the next blank line (Memory pressure and Test builds put their `Source:` line under the heading, above the table).
 - `report.warm_step_clause()` is the one warm rule. Order step rows by `started_at_us`, never by the `started_at` text: the log mixes `.mmmZ`, `.ffffff+00:00` and `+00:00` endings.
-- `rebuild_bin` and its edge constants are the one definition of rebuild bins; the labels derive from the edges, and code compares against the named labels, never a tuple index.
+- `RebuildClasses.label()` is the one definition of rebuild bins. The rebuild table, the package table and the moments p50 groups use it. The labels come from the edges, and code compares against the named labels, never a tuple index.
 - The test-builds table stays until the user calls the result settled.
 
 ## Calibration / gotchas
@@ -234,7 +261,19 @@ Folder sizes measured by the buildlog disk job at 03:14 EDT; free and used space
   )
   ```
 - In a worktree, `./scripts/buildlog/buildlog` execs the live `~/.claude` CLI; render the worktree's report with `scripts/lib/py scripts/buildlog/cli.py report <day>`.
-- `test_report.py` has no `sys.path` setup and runs only under `~/.claude/scripts/lib/py -m unittest discover -s scripts/buildlog -p 'test_*.py'`.
+- Run the Buildlog suite through the queue from the repository root.
+
+  ```sh
+  (
+    set --
+    for file in scripts/buildlog/test_*.py; do
+      set -- "$@" --module "${file#scripts/}"
+    done
+    ~/.claude/scripts/lib/py ~/.claude/scripts/copies/copies.py run \
+      --repo "$PWD" --commit HEAD --apply-uncommitted "$PWD" -- \
+      scripts/lib/py scripts/production/gate.py --tests-only "$@"
+  )
+  ```
 - `disk.py` imports `scripts.lint.sweep` by package name and changes no `sys.path`.
 - `basedpyright scripts/buildlog` exits 0 when clean. Its summary reads `0 errors, 0 warnings, 0 notes`.
 
@@ -253,7 +292,7 @@ Folder sizes measured by the buildlog disk job at 03:14 EDT; free and used space
 - **Usage read once, after the walk.** It puts used as close to the rows in time as the walk allows, and `measured_at` marks when the numbers were complete.
 - **Floor read before the walk.** A malformed lint.conf fails in milliseconds instead of after a minute's walk, and the last good snapshot stays.
 - **Reuse the sweep's walk and config reader.** One block counter and one lint.conf parser; the floor shown is the one the sweep enforces, against free measured the same way (`f_bavail`).
-- **These four rows.** They are where builds write: worktrees and their targets under `~/rust`, scratch clones and session folders under `/tmp`, and the two CI runners' trees. Everything else is `other`.
+- **CI runner rows.** The build folder model supplies these rows so the report follows changes to the runner folders.
 - **natedev only.** The user scoped the Disk table to natedev; the Mac is not measured.
 
 

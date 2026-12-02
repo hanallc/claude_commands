@@ -7,6 +7,7 @@ import errno
 import json
 import os
 from pathlib import Path
+import select
 import subprocess
 import tempfile
 import threading
@@ -24,6 +25,7 @@ from scripts.direct.verify_hold_wait_test_support import (
     release_registered_call,
 )
 from scripts.direct.wait_for_test_state import wait_until
+from scripts.lib import process_supervisor
 from scripts.lib.shell_test_support import shell_function
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
@@ -54,7 +56,7 @@ class VerifyHoldWaitTests(VerifyHoldWaitFixture):
 
     def test_local_admission_waits_for_release_notifications_instead_of_sleeping(self) -> None:
         from scripts.build_targets import build_targets
-        from scripts.direct.local_release_wait import LocalReleaseEvents
+        from scripts.lib.release_waiter import LocalReleaseEvents
 
         self.hold()
         def grant_on_notification(_seconds: float) -> None:
@@ -89,38 +91,38 @@ class VerifyHoldWaitTests(VerifyHoldWaitFixture):
         self.assertEqual(read_cycle_file(self.cycle_file)["entries"], [])
 
     def test_local_release_waiter_keeps_linux_notifications(self) -> None:
-        from scripts.direct import local_release_wait
+        from scripts.lib import release_waiter
 
         holders = self.fixture.root / "event-holders"
         release = self.fixture.root / "event-release"
         holders.mkdir()
         release.mkdir()
         with mock.patch.object(time, "sleep", side_effect=AssertionError("Linux must use notifications")), \
-             local_release_wait.local_release_waiter(holders, release) as waiter:
-            self.assertIsInstance(waiter, local_release_wait.LocalReleaseEvents)
+             release_waiter.local_release_waiter(holders, release) as waiter:
+            self.assertIsInstance(waiter, release_waiter.LocalReleaseEvents)
             waiter.arm()
             _ = (holders / "owner").write_text("released")
             waiter.wait(TEST_HANG_GUARD_SECS)
 
     def test_local_release_waiter_polls_when_kernel_lacks_inotify(self) -> None:
-        from scripts.direct import local_release_wait
+        from scripts.lib import release_waiter
 
         for unavailable in (errno.ENOSYS, errno.ENOTSUP):
             with self.subTest(errno=unavailable), \
-                 mock.patch.object(local_release_wait, "LocalReleaseEvents", side_effect=OSError(unavailable, "unavailable")), \
+                 mock.patch.object(release_waiter, "LocalReleaseEvents", side_effect=OSError(unavailable, "unavailable")), \
                  mock.patch.object(time, "sleep") as polling:
-                with local_release_wait.local_release_waiter(self.fixture.root, self.fixture.root) as waiter:
-                    self.assertIsInstance(waiter, local_release_wait.IntervalReleasePolling)
+                with release_waiter.local_release_waiter(self.fixture.root, self.fixture.root) as waiter:
+                    self.assertIsInstance(waiter, release_waiter.IntervalReleasePolling)
                     waiter.arm()
                     waiter.wait(15)
                 polling.assert_called_once_with(15)
 
     def test_local_release_waiter_does_not_hide_resource_errors(self) -> None:
-        from scripts.direct import local_release_wait
+        from scripts.lib import release_waiter
 
-        with mock.patch.object(local_release_wait, "LocalReleaseEvents", side_effect=OSError(errno.EMFILE, "exhausted")), \
+        with mock.patch.object(release_waiter, "LocalReleaseEvents", side_effect=OSError(errno.EMFILE, "exhausted")), \
              self.assertRaises(OSError) as failed:
-            _ = local_release_wait.local_release_waiter(self.fixture.root, self.fixture.root)
+            _ = release_waiter.local_release_waiter(self.fixture.root, self.fixture.root)
         self.assertEqual(failed.exception.errno, errno.EMFILE)
 
     def test_fixture_releases_a_call_when_a_scanned_directory_disappears(self) -> None:
@@ -169,10 +171,85 @@ class PlacementWaitModeTests(unittest.TestCase):
             self.assertEqual(calls.read_text().splitlines(), [
                 "one evidence", "one resource", "one resource", "two evidence", "three resource"])
 
+    def assert_missing_fixture_ends_wait(self, script: str) -> str:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            fixture = root / "fixture"
+            fixture.touch()
+            ready = root / "ready"
+            calls = root / "calls"
+            environment = {**os.environ, "FIXTURE": str(fixture),
+                           "READY": str(ready), "CALLS": str(calls)}
+            command = r"""
+set -euo pipefail
+exec 3<&0
+wait_fixture() {
+    if [[ -s "$CALLS" ]]; then
+        printf 'repeat\n' >> "$CALLS"
+        exit 74
+    fi
+    printf 'attempt\n' >> "$CALLS"
+    : > "$READY"
+    read -r -u 3
+    [[ -e "$FIXTURE" ]] || return 73
+}
+"""
+            with process_supervisor.launch(["bash", "-c", command + script], env=environment,
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as process:
+                wait_until(ready.exists, root, processes=(process,))
+                fixture.unlink()
+                assert process.stdin is not None
+                _ = process.stdin.write("\n")
+                process.stdin.flush()
+                output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
+                self.assertEqual(process.returncode, 73, output + errors)
+                self.assertEqual(calls.read_text().splitlines(), ["attempt"])
+                return output
+
+    def test_placement_wait_propagates_a_deleted_fixture_failure(self) -> None:
+        source = Path(__file__).with_name("verify.sh").read_text()
+        script = "\n".join((
+            "PY=wait_fixture LOCAL_RELEASE_WAIT_SCRIPT=wait BUILDLOG_CALL_ID=call",
+            "PHASE_RESOURCE_WAIT='' PLACEMENT_WAIT_MEMORY=0 PLACEMENT_EVIDENCE_EPISODE=''",
+            "HOLD_WAITER_PID='' PLACEMENT_EPISODE=one STEP_TARGET_TABLE='' PINNED_TARGET=''",
+            "release_token() { :; }",
+            "check_routing_hold() { :; }",
+            "placement_attempts=0",
+            "placement_once() { (( ++placement_attempts == 1 )) && return 78; return 74; }",
+            "start_routing_wait() { :; }",
+            "build_hold_nothing_held() { return 0; }",
+            shell_function(source, "wait_for_placement"),
+            shell_function(source, "route_test"),
+            "status=0; route_test || status=$?",
+            'printf "waiter=%s\n" "$HOLD_WAITER_PID"; exit "$status"',
+        ))
+        self.assertEqual(self.assert_missing_fixture_ends_wait(script), "waiter=\n")
+
+    def test_token_wait_propagates_a_deleted_pause_fixture_failure(self) -> None:
+        source = Path(__file__).with_name("verify.sh").read_text()
+        script = "\n".join((
+            "TOKEN_USED=1 TOKEN_HELD=0 TOKEN_SUPERSEDED=0 TOKEN_WAIT_NOTE_MIN=5",
+            "TOKEN_FIRST_WAIT_DONE=0 TOKEN_WAIT_HOLD_CHECK='' TOKEN_WAITER_FILE=$FIXTURE.waiter",
+            "buildlog_check_nested_step() { :; }",
+            "sync_token_state() { :; }",
+            "token_wait_clock() { TOKEN_CLOCK_NOW=0; }",
+            "count_token_waiters_ahead() { TOKEN_WAITERS_AHEAD=1; }",
+            "phase_wait_start() { :; }",
+            "phase_wait_finish() { :; }",
+            "token_wait_note() { :; }",
+            "sleep() { wait_fixture; }",
+            shell_function(source, "token_wait_left"),
+            shell_function(source, "acquire_token"),
+            "status=0; acquire_token || status=$?",
+            '[[ ! -e "$TOKEN_WAITER_FILE" ]] || exit 75',
+            'exit "$status"',
+        ))
+        self.assertEqual(self.assert_missing_fixture_ends_wait(script), "")
+
 
 class ReleaseDeadlineTests(unittest.TestCase):
     def test_wait_returns_by_its_deadline_when_irrelevant_events_never_stop(self) -> None:
-        from scripts.direct.local_release_wait import LocalReleaseEvents
+        from scripts.lib.release_waiter import LocalReleaseEvents
 
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary) / "watched"
@@ -202,6 +279,13 @@ class ReleaseDeadlineTests(unittest.TestCase):
 
 class OpenLogWaitTests(unittest.TestCase):
     def test_shared_wait_reads_a_line_before_the_writer_closes(self) -> None:
+        cases = (("open log", self.assert_wait_reads_open_log),
+                 ("guardian status", self.assert_wait_reads_guardian_status))
+        for source, check in cases:
+            with self.subTest(source=source):
+                check()
+
+    def assert_wait_reads_open_log(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)
             log = directory / "output.log"
@@ -230,6 +314,41 @@ class OpenLogWaitTests(unittest.TestCase):
             finally:
                 close.set()
                 worker.join(TEST_HANG_GUARD_SECS)
+
+    def assert_wait_reads_guardian_status(self) -> None:
+        command = ["sh", "-c", "exit 7"]
+        report_after_check = """
+"$@" &
+child=$!
+wait "$child"
+status=$?
+printf '%s\\n' "$child"
+read -r release
+printf '%s\\n' "$status"
+"""
+        with tempfile.TemporaryDirectory() as temporary, subprocess.Popen(
+                ["sh", "-c", report_after_check, "guardian", *command],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=False) as guardian:
+            directory = Path(temporary) / "state"
+            directory.mkdir()
+            release, reports = guardian.stdin, guardian.stdout
+            assert release is not None and reports is not None
+            self.assertTrue(select.select([reports], [], [], TEST_HANG_GUARD_SECS)[0],
+                            "The guardian must report the reaped child.")
+            pid = int(cast(bytes, reports.readline()))
+            status = process_supervisor.StatusPipe(os.dup(reports.fileno()))
+            with process_supervisor.ManagedProcess(command, guardian, process_supervisor.OwnershipWriter(-1),
+                                                   status, pid, text=False) as process:
+                def exited() -> bool:
+                    exit_status = process.poll()
+                    release.close()
+                    return exit_status is not None
+
+                try:
+                    wait_until(exited, directory, timeout=5, processes=(process,))
+                    self.assertEqual(process.returncode, 7)
+                finally:
+                    release.close()
 
 
 if __name__ == "__main__":

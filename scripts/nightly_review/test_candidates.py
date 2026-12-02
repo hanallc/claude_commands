@@ -81,8 +81,7 @@ class CandidatesTests(unittest.TestCase):
         configuration = self.root / "config"
         configuration.mkdir()
         _ = write_config_fixture(configuration / "nightly_review.conf",
-                                 "review_modes=config rust messages\ncommand_path=~/.claude/commands/nightly_review.md\n"
-                                 + "title_characters=90\nmessage_sample_rows=20\nstate_folder=nightly-review\n")
+                                 "title_characters=90\nstate_folder=nightly-review\n")
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"CONF_DIR": str(configuration)})))
         self.note = self.root / "nightly improvement list.md"
         with contextlib.ExitStack() as environment:
@@ -98,6 +97,24 @@ class CandidatesTests(unittest.TestCase):
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             code = candidates.main(arguments)
         return code, out.getvalue(), err.getvalue()
+
+    def test_record_refuses_a_draft_before_writing_any_candidate(self) -> None:
+        report = self.root / "2026-10-12" / "report.md"
+        report.parent.mkdir()
+        revision = "# Check the display sooner\n**Target:** Display\n**Also found:**\n"
+        _ = report.write_text(revision + "- **Read /tmp/proof.txt.**\n")
+        code, _, errors = self.run_main(["record", str(report)])
+        self.assertEqual(code, 1)
+        self.assertIn("Revise the efficiency candidate draft. omit-file-path: /tmp/proof.txt", errors)
+        ledger = self.root / "ledger.md"
+        self.assertFalse(ledger.exists())
+        self.assertFalse(self.note.exists())
+
+        _ = report.write_text(revision + "- **Keep the display visible.**\n")
+        code, _, errors = self.run_main(["record", str(report)])
+        self.assertEqual(code, 0, errors)
+        self.assertIn("Check the display sooner", ledger.read_text())
+        self.assertIn("Keep the display visible", ledger.read_text())
 
     def test_record_repairs_an_interrupted_last_heading_before_queueing_it(self) -> None:
         report = self.root / "2026-10-12/report.md"
@@ -691,22 +708,17 @@ class NightlyReviewConfigTests(unittest.TestCase):
                 _ = settings.write_text("# whole: 1..\ntitle_characters=5\n")
                 self.assertEqual(candidates.escaped("A longer title", conf.read("nightly_review").whole("title_characters")), "A lo…")
 
-    def test_shipped_config_supplies_the_settings_used_by_nightly_review(self) -> None:
+    def test_shipped_config_supplies_the_settings_used_by_the_candidate_list(self) -> None:
         folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
         path = folder / "nightly_review.conf"
         _ = write_config_fixture(path)
         settings = conf.read(path)
         values = settings.values()
-        for key in ("state_directory", "state_folder", "sessions_directory", "review_modes", "note_path",
-                    "primary_showrunner_name", "command_path"):
+        for key in ("state_directory", "state_folder", "note_path"):
             with self.subTest(key=key):
                 self.assertEqual(settings.text(key), values[key])
-        for key in ("message_sample_rows", "title_characters"):
-            with self.subTest(key=key):
-                self.assertEqual(settings.whole(key), int(values[key]))
-        for key in ("sample_timeout_overhead_seconds", "message_history_hours"):
-            with self.subTest(key=key):
-                self.assertEqual(settings.number(key), float(values[key]))
+        self.assertEqual(settings.whole("title_characters"), int(values["title_characters"]))
+        self.assertEqual(sorted(values), ["note_path", "state_directory", "state_folder", "title_characters"])
 
 if __name__ == "__main__":
     _ = unittest.main()

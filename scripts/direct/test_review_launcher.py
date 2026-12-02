@@ -14,7 +14,7 @@ import unittest
 from scripts.direct import review_launcher_test_support as support
 from contextlib import ExitStack
 from concurrent.futures import ThreadPoolExecutor
-from scripts.direct.local_release_wait import IntervalReleasePolling
+from scripts.lib.release_waiter import IntervalReleasePolling
 from pathlib import Path
 from typing import cast
 import json
@@ -37,7 +37,7 @@ class ReviewLauncherPassTests(support.ReviewLauncherFixture):
         session = self.start_implementation("registry-snapshot")
         self.finish_implementation(session)
         environment = self.environment()
-        probe = RegistryReadProbe(self.root, Path(environment["MODELS_CONFIG_FILE"]))
+        probe = RegistryReadProbe(self.root, (Path(environment["CONF_DIR"]) / "models.conf"))
         result = subprocess.run(self.review_command(session, "contract", ""),
                                 env=probe.environment(environment), capture_output=True, text=True,
                                 timeout=TEST_HANG_GUARD_SECS)
@@ -60,7 +60,7 @@ class ReviewLauncherPassTests(support.ReviewLauncherFixture):
                         _ = (accounts.account_dir("claude2") / ".claude.json").write_text(json.dumps({
                             "oauthAccount": {"emailAddress": "review@example.invalid"}}))
                     environment.update(claude_catalog_environment(self.root / ".claude2", {"opus": expected_model}))
-                registry = Path(environment["MODELS_CONFIG_FILE"])
+                registry = (Path(environment["CONF_DIR"]) / "models.conf")
                 _ = write_registry(registry, {"assignments": {"direct": "claude"},
                     "direct.claude": {"review": "opus:high"},
                     "claude.agents": {"opus": "high", "sonnet": "low"}})
@@ -84,12 +84,7 @@ print(json.dumps({"type": "result", "result": "No findings."}))
                 _ = shutil.copy2(scripts / "lib/nix_env.py", self.root / "scripts/lib/nix_env.py")
                 _ = helper.write_text('''#!/usr/bin/env bash
 set -euo pipefail
-python3 - <<'EDIT'
-import os
-from pathlib import Path
-path = Path(os.environ["MODELS_CONFIG_FILE"])
-path.write_text(os.environ["NEXT_REVIEW_REGISTRY"])
-EDIT
+printf '%s' "$NEXT_REVIEW_REGISTRY" > "$CONF_DIR/models.conf"
 exec bash "''' + str(agent_exec) + '''" "$@"
 ''')
                 recorded = self.root / "review-agent.json"
@@ -396,7 +391,7 @@ exec bash "''' + str(agent_exec) + '''" "$@"
     def test_codex_reviewers_must_use_assign(self) -> None:
         session = self.start_implementation("codex-refused")
         self.finish_implementation(session)
-        registry = self.root / ".claude/config/models.conf"
+        registry = self.root / "models.conf"
         _ = registry.write_text(registry.read_text().replace("direct=claude", "direct=codex"))
         phase = session / "phases/3"
         phase.mkdir(parents=True, exist_ok=True)

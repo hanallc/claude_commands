@@ -619,6 +619,32 @@ class AppliedCheckTests(unittest.TestCase):
         self.assertEqual(check("old_name", "new_name", "src/lib.rs", "fn new_name() {}\n"), NoAppliedCheck("rename"))
 
 
+class SplitDestinationTests(unittest.TestCase):
+    def test_resolves_the_named_destination_to_a_repository_path(self) -> None:
+        cases = (
+            ("crates/port/src/scan/recurse.rs", "collect.rs", "crates/port/src/scan/collect.rs"),
+            ("crates/port/src/scan.rs", "src/collect.rs", "crates/port/src/collect.rs"),
+            ("crates/port/src/tests/a.rs", "tests/b.rs", "crates/port/tests/b.rs"),
+            ("crates/port/src/scan.rs", "benches/collect.rs", "crates/port/benches/collect.rs"),
+            ("crates/port/src/scan.rs", "examples/collect.rs", "crates/port/examples/collect.rs"),
+            ("crates/port/src/scan.rs", "crates/port/src/collect.rs", "crates/port/src/collect.rs"),
+            ("crates/port/src/scan/nested/scan/a.rs", "scan/b.rs", "crates/port/src/scan/nested/scan/b.rs"),
+            ("crates/outer/src/inner/src/a.rs", "new/b.rs", "crates/outer/src/inner/src/new/b.rs"),
+            ("tools/nested/a.rs", "tools/b.rs", "tools/b.rs"),
+            ("tools/nested/a.rs", "support/b.rs", "support/b.rs"),
+            ("src/a.rs", "tests/b.rs", "tests/b.rs"),
+        )
+        for path, name, expected in cases:
+            with self.subTest(path=path, name=name):
+                self.assertEqual(approved_renames.stated_split_destinations(
+                    "restructure", path, f"Move the function into {name}."), (expected,))
+
+        self.assertEqual(approved_renames.stated_split_destinations(
+            "restructure", "crates/cargo-port/src/enrichment.rs",
+            "Move language_enrichment_job unchanged into scan/language_stats/collect.rs beside language_measurement_job."),
+            ("crates/cargo-port/src/scan/language_stats/collect.rs",))
+
+
 class FileRenameTests(unittest.TestCase):
     def test_a_binding_with_division_is_an_item_rename(self) -> None:
         rename = approved_renames.classify_rename("src/lib.rs", "let old = total / count;", "let new = total / count;")
@@ -1132,27 +1158,6 @@ class BindingRenameTests(unittest.TestCase):
                          ("alert-count", "fresh-count"), ("alert.rs", "fresh.rs"), ("alertx", "freshx")):
             with self.subTest(old=old):
                 self.assertFalse(self.prove(source, edited.replace(old, new), 3, "alert").explained)
-
-
-class MachineRuleTests(unittest.TestCase):
-    def test_machine_rule_contract_rejects_extra_conditions_in_body_or_metadata(self) -> None:
-        from scripts.style.git_process import run_git
-        original = approved_renames.TYPE_NAMED_PARAMETER_RULE
-        for text, allowed in ((original, True), (original + "Only in functions returning bool.\n", False),
-                              (original.replace("input_scope: file", "input_scope: file\nonly_return: bool"), False)):
-            with self.subTest(text=text):
-                blob = run_git(("git", "hash-object", "--stdin"), input=text.encode()).stdout.decode().strip()
-                self.assertEqual(isinstance(approved_renames.machine_rename_rule(blob),
-                                           approved_renames.TypeNamedParameterRule), allowed)
-
-    def test_type_named_parameter_proof_requires_a_current_direct_named_type(self) -> None:
-        for annotation, allowed in (("&ImplItem", True), ("&mut ImplItem", True),
-                                    ("&crate::ImplItem", True), ("&OtherType", False),
-                                    ("Vec<ImplItem>", False), ("impl Trait", False)):
-            with self.subTest(annotation=annotation):
-                source = "fn changed(item: " + annotation + ") { inspect(item); }\n"
-                pair = BindingRename(1, source.strip(), "item", "impl_item")
-                self.assertEqual(isinstance(approved_renames.type_named_parameter(source, pair), RenameDeclaration), allowed)
 
 
 if __name__ == "__main__":

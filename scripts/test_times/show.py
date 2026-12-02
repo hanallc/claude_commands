@@ -13,30 +13,36 @@ from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
+from hashlib import sha256
 import json
 import math
 import os
 from pathlib import Path
+import re
 import sqlite3
 import statistics
+import subprocess
 import sys
 from typing import TYPE_CHECKING, Literal, cast
 
 if TYPE_CHECKING:
-    from scripts.buildlog import index as index, parse, store, treekey
+    from scripts.buildlog import index as index, parse, repository, store, treekey
     from scripts.buildlog.mac_outcome import DURATION_NOT_RECORDED, DurationNotRecorded
 else:
     from scripts.buildlog import index
     from scripts.buildlog import parse
+    from scripts.buildlog import repository
     from scripts.buildlog import store
     from scripts.buildlog import treekey
     from scripts.buildlog.mac_outcome import DURATION_NOT_RECORDED, DurationNotRecorded
 
 TOOL_REPOSITORY = Path(__file__).resolve().parents[2]
-from scripts.lib import conf, file_lock
+from scripts.lib import conf, file_lock, git_files
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.terminal_cells import print_table, seconds
 from scripts.lib.user_zone import user_zone
+from scripts.production.gate_modules import discover_test_modules
+from scripts.test_times.gate_record import TYPE_CHECK_JOB
 
 # Each AWS gate host name starts with this prefix; `top --host aws` selects every such host.
 AWS_HOST_PREFIX = "ip-"
@@ -140,51 +146,231 @@ def mebibytes(value: float) -> str:
     return f"{value:.3f}"
 
 
-def top(connection: sqlite3.Connection, host: str, limit: int, repo: Path) -> None:
-    from scripts.production.gate_modules import discover_test_modules, test_module_name
-    from scripts.test_times.gate_record import TYPE_CHECK_JOB
+def ranking_git(repo: Path, *arguments: str, input_text: str | None = None,
+                missing_ok: bool = False) -> str:
+    """Read Git history without fetching missing objects."""
+    result = subprocess.run(
+        ["git", "--no-optional-locks", "-C", str(repo), *arguments],
+        input=input_text, capture_output=True, text=True, check=False, timeout=treekey.GIT_TIMEOUT_S,
+        env={**os.environ, **treekey.NO_FETCH_ENVIRONMENT},
+    )
+    if result.returncode == 1 and missing_ok:
+        return ""
+    if result.returncode:
+        raise ValueError(result.stderr.strip() or f"git {arguments[0]} failed")
+    return result.stdout
 
-    modules = {(suite, test_module_name(repo, suite, path))
+
+def resolve_run_commits(repo: Path, revisions: set[str]) -> dict[str, str]:
+    """Resolve recorded commit IDs in one Git batch."""
+    names = sorted(revision for revision in revisions if re.fullmatch(r"[0-9a-fA-F]{4,64}", revision))
+    if not names:
+        return {}
+    replies = ranking_git(repo, "cat-file", "--batch-check", input_text="\n".join(names) + "\n")
+    resolved: dict[str, str] = {}
+    for name, reply in zip(names, replies.splitlines(), strict=True):
+        commit, kind, *_ = reply.split()
+        if kind == "commit":
+            resolved[name] = commit
+    return resolved
+
+
+def merge_base_times(repo: Path, main: str, commits: set[str]) -> dict[str, int | None]:
+    """Find the merge-base times for unmeasured commits with one graph walk."""
+    tips = sorted(commits)
+    graph = ranking_git(repo, "rev-list", "--topo-order", "--timestamp", "--parents", "--stdin",
+                        input_text="\n".join([main, *tips]) + "\n")
+    main_ancestors = {main}
+    pending = {tip: 1 << number for number, tip in enumerate(tips)}
+    covered: dict[str, int] = {}
+    ages: dict[str, int | None] = dict.fromkeys(tips)
+    ambiguous: set[str] = set()
+    for line in graph.splitlines():
+        stamp, commit, *parents = line.split()
+        bits = pending.pop(commit, 0)
+        blocked = covered.pop(commit, 0)
+        if commit in main_ancestors:
+            main_ancestors.update(parents)
+            # Each bit names a run. An earlier base masks its ancestors for that run.
+            while bits:
+                bit = bits & -bits
+                tip = tips[bit.bit_length() - 1]
+                if ages[tip] is not None:
+                    ambiguous.add(tip)
+                ages[tip] = int(stamp)
+                bits ^= bit
+                blocked |= bit
+        for parent in parents:
+            if blocked:
+                covered[parent] = covered.get(parent, 0) | blocked
+            if bits or blocked:
+                pending[parent] = (pending.get(parent, 0) | bits) & ~covered.get(parent, 0)
+
+    # Git chooses the base when a run has several equally good common ancestors.
+    for tip in ambiguous:
+        base = ranking_git(repo, "merge-base", tip, main).strip()
+        ages[tip] = int(ranking_git(repo, "show", "-s", "--format=%ct", base).strip())
+    return ages
+
+
+def top_cache_root() -> Path:
+    return Path(os.environ.get("XDG_CACHE_HOME", str(Path.home() / ".cache"))) / "claude" / "test-times"
+
+
+def run_code_ages(repo: Path, revisions: set[str]) -> dict[str, int | None]:
+    """Cache known merge-base times for the main commit and shallow boundary."""
+    if not revisions:
+        return {}
+    main = ranking_git(repo, "rev-parse", "--verify", "--quiet", "refs/remotes/origin/main^{commit}",
+                       missing_ok=True).strip()
+    if not main:
+        return {}
+    resolved = resolve_run_commits(repo, revisions)
+    shallow_file = git_files.locate(repo).common_dir / "shallow"
+    try:
+        shallow = sha256(shallow_file.read_bytes()).hexdigest()
+    except FileNotFoundError:
+        shallow = ""
+    path = top_cache_root() / "gate-top-code-age.json"
+    ages: dict[str, int] = {}
+    try:
+        payload = cast(object, json.loads(path.read_text()))
+        if isinstance(payload, dict):
+            document = cast(dict[str, object], payload)
+            saved = document.get("times")
+            if document.get("main") == main and document.get("shallow") == shallow and isinstance(saved, dict):
+                ages = {commit: age for commit, age in cast(dict[str, object], saved).items()
+                        if type(age) is int}
+    except (OSError, ValueError):
+        pass
+    missing = set(resolved.values()) - ages.keys()
+    found = merge_base_times(repo, main, missing) if missing else {}
+    known = {commit: age for commit, age in found.items() if age is not None}
+    if known:
+        ages.update(known)
+        try:
+            write_text_atomic(path, json.dumps({"main": main, "shallow": shallow, "times": ages}) + "\n")
+        except OSError:
+            pass
+    return {name: ages.get(commit) for name, commit in resolved.items()}
+
+
+TOP_ATTEMPTS_QUERY = """
+    SELECT m.run_id, m.started_at, m.suite, m.module, m.attempt, m.restart, m.times_missing,
+           m.wall_s, m.cpu_s, m.peak_mib, m.status, m.tests_run, m.tests_s, r.aborted,
+           r.slow_test_s
+    FROM gate_modules m JOIN gate_runs r ON r.id = m.run_id
+"""
+
+
+def top_histories(connection: sqlite3.Connection, repo: Path, modules: set[tuple[str, str]], count: int,
+                  host_test: str, host_value: str, checkouts: list[str], oldest: str
+                  ) -> tuple[dict[tuple[str, str], list[ModuleAttempt]], dict[str, int | None]]:
+    """Read the newest code first and return module histories with the run code times."""
+    placeholders = ", ".join("?" for _ in checkouts)
+    runs = query(connection, f"""
+        SELECT id, sha, started_at FROM gate_runs
+        WHERE host {host_test} ? AND checkout IN ({placeholders}) AND aborted = 0 AND started_at >= ?
+    """, (host_value, *checkouts, oldest))
+    if not runs:
+        return {}, {}
+    ages = run_code_ages(repo, {str(row["sha"]) for row in runs})
+    code_times = {str(row["id"]): ages.get(str(row["sha"])) for row in runs}
+
+    def order(row: dict[str, object]) -> tuple[bool, int, str, str]:
+        age = code_times[str(row["id"])]
+        return age is not None, age or 0, str(row["started_at"]), str(row["id"])
+
+    run_ids = [str(row["id"]) for row in sorted(runs, key=order, reverse=True)]
+    positions = {run_id: position for position, run_id in enumerate(run_ids)}
+    histories: dict[tuple[str, str], list[ModuleAttempt]] = defaultdict(list)
+    # A full run usually fills one slot for nearly every module.
+    for run_id in run_ids[:count]:
+        seen: set[tuple[str, str]] = set()
+        for row in query_rows(connection, TOP_ATTEMPTS_QUERY + f"""
+            WHERE m.run_id = ? AND m.host {host_test} ? AND m.started_at >= ?
+              AND m.restart = '' AND m.status = 0
+            ORDER BY m.suite, m.module, m.attempt
+        """, (run_id, host_value, oldest)):
+            key = str(row["suite"]), str(row["module"])
+            if key in modules and key not in seen:
+                seen.add(key)
+                histories[key].append(ModuleAttempt.from_row(row))
+
+    if len(run_ids) > count:
+        starts = [str(row["started_at"]) for row in runs]
+        time_bounds = min(starts), max(starts)
+        for folder, filename in modules:
+            key = folder, filename
+            history = histories.get(key, [])
+            if len(history) == count:
+                continue
+            candidates: dict[int, dict[str, object]] = {}
+            for row in query_rows(connection, TOP_ATTEMPTS_QUERY + f"""
+                WHERE m.suite = ? AND m.module = ? AND m.host {host_test} ?
+                  AND m.started_at BETWEEN ? AND ? AND m.restart = '' AND m.status = 0
+                ORDER BY m.attempt
+            """, (folder, filename, host_value, *time_bounds)):
+                position = positions.get(str(row["run_id"]))
+                if position is not None and position >= count and position not in candidates:
+                    candidates[position] = row
+            for position in sorted(candidates)[:count - len(history)]:
+                histories[key].append(ModuleAttempt.from_row(candidates[position]))
+    return histories, code_times
+
+
+def showrunner_checkout(name: str) -> Path:
+    # Load staff and production documents only for a non-AWS module ranking.
+    from scripts.production import session_staff, staff
+    from scripts.production.production_doc import Refusal
+
+    try:
+        found = session_staff.MemberSources(()).member(session_staff.ShowrunnerMember(name), staff.snapshot())
+    except staff.StaffAbsent as error:
+        raise ValueError(f"no staff record for showrunner {name!r}") from error
+    if isinstance(found, session_staff.NoSuchMember):
+        raise ValueError(f"showrunner {name!r} is missing from the staff record")
+    document = found.row.doc
+    if isinstance(document, staff.DocUnfilled):
+        raise ValueError(f"showrunner {name!r} has no production document in the staff record")
+    try:
+        return session_staff.showrunner_folder(document.path, machine=document.machine)
+    except Refusal as error:
+        raise ValueError(str(error)) from error
+
+
+def top(connection: sqlite3.Connection, host: str, limit: int, repo: Path) -> None:
+    scripts = repo / "scripts"
+    modules = {(suite, path.relative_to(scripts).as_posix().split("/", 1)[1])
                for suite, path in discover_test_modules(repo)}
     config = conf.read("test_times")
-    count = config.whole("TOP_RUNS")
-    host_test, host_value, checkout_key = (("LIKE", AWS_HOST_PATTERN, "TOP_AWS_CHECKOUT") if host == AWS_HOSTS
-                                           else ("=", host, "TOP_CHECKOUT"))
-    checkout = Path(config.text(checkout_key)).expanduser().resolve()
-    checkouts = [str(row["checkout"]) for row in query(connection,
-                 f"SELECT DISTINCT checkout FROM gate_runs WHERE host {host_test} ?", (host_value,))
-                 if Path(str(row["checkout"])).expanduser().resolve() == checkout]
+    count = config.whole("slowest.claude_commands.runs")
+    if host == AWS_HOSTS:
+        host_test, host_value = "LIKE", AWS_HOST_PATTERN
+        checkout = Path(config.text("slowest.claude_commands.aws_checkout")).expanduser().resolve()
+        checkouts = [str(row["checkout"]) for row in query(connection,
+                     "SELECT DISTINCT checkout FROM gate_runs WHERE host LIKE ?", (host_value,))
+                     if Path(str(row["checkout"])).expanduser().resolve() == checkout]
+    else:
+        host_test, host_value = "=", host
+        checkouts = [str(showrunner_checkout(config.text("slowest.claude_commands.showrunner")))]
     checkout_parameters = ", ".join(["?"] * len(checkouts))
-    oldest = cutoff(config.whole("TOP_MAX_AGE_DAYS"))
-    histories: list[list[ModuleAttempt]] = []
-    type_history: list[ModuleAttempt] = []
-    for folder, filename in sorted(modules | {TYPE_CHECK_JOB}):
-        history: list[ModuleAttempt] = []
-        seen: set[str] = set()
-        for row in query_rows(connection, MODULE_ATTEMPTS_QUERY + f"""
-            WHERE m.suite = ? AND m.module = ? AND m.host {host_test} ? AND m.restart = ''
-              AND m.status = 0 AND r.aborted = 0 AND r.checkout IN ({checkout_parameters})
-              AND m.started_at >= ?
-            ORDER BY m.started_at DESC, m.run_id DESC, m.attempt ASC
-        """, (folder, filename, host_value, *checkouts, oldest)):
-            attempt = ModuleAttempt.from_row(row)
-            if attempt.run_id in seen:
-                continue
-            seen.add(attempt.run_id)
-            history.append(attempt)
-            if len(history) == count:
-                break
-        if (folder, filename) == TYPE_CHECK_JOB:
-            type_history = history
-        elif history:
-            histories.append(history)
-    unmeasured = [f"{folder}/{filename}"
-                  for folder, filename in sorted(modules - {history[0].key for history in histories})]
+    oldest = cutoff(config.whole("slowest.nextest.max_age_days"))
+    histories, code_times = top_histories(connection, repo, modules, count, host_test, host_value, checkouts, oldest)
+    type_rows = query(connection, TOP_ATTEMPTS_QUERY + f"""
+        WHERE m.suite = ? AND m.module = ? AND m.host {host_test} ? AND m.restart = ''
+          AND m.status = 0 AND m.started_at >= ? AND r.aborted = 0
+          AND r.checkout IN ({checkout_parameters})
+        ORDER BY m.started_at DESC, m.run_id DESC, m.attempt
+        LIMIT 1
+    """, (*TYPE_CHECK_JOB, host_value, oldest, *checkouts))
+    unmeasured = [f"{folder}/{filename}" for folder, filename in sorted(modules - histories.keys())]
     ranked = sorted(((statistics.median(attempt.cpu_s for attempt in history), history)
-                     for history in histories), key=lambda item: (-item[0], item[1][0].name))[:limit]
+                     for history in histories.values()), key=lambda item: (-item[0], item[1][0].name))[:limit]
     output: list[list[str]] = []
+    zone = user_zone()
     for rank, (median, history) in enumerate(ranked, 1):
-        last = history[0]
+        last = max(history, key=lambda attempt: (attempt.started_at, attempt.run_id))
         tests_run = str(last.tests_run)
         slowest = ""
         if last.times_missing:
@@ -193,15 +379,17 @@ def top(connection: sqlite3.Connection, host: str, limit: int, repo: Path) -> No
             tests = kept_tests(connection, last)
             if tests:
                 slowest = f"{tests[0].test} {seconds(tests[0].duration_s)} s"
+        code_time = code_times[last.run_id]
+        code_date = "unknown" if code_time is None else datetime.fromtimestamp(code_time, zone).strftime("%m-%d")
         output.append([str(rank), last.name, seconds(median),
                        seconds(statistics.median(attempt.wall_s for attempt in history)), seconds(last.wall_s),
-                       tests_run, slowest, str(len(history))])
+                       tests_run, slowest, str(len(history)), code_date])
     print_table(["rank", "suite/module", "median CPU s", "median s", "last s", "tests run",
-                 "slowest kept test", "runs counted"], output, "no modules recorded yet")
+                 "slowest kept test", "runs counted", "code date"], output, "no modules recorded yet")
     if output:
         print(f"{len(output)} modules; sum of median CPU {seconds(sum(item[0] for item in ranked))} s")
-    if type_history:
-        last_type = type_history[0]
+    if type_rows:
+        last_type = ModuleAttempt.from_row(type_rows[0])
         print(f"{last_type.name} runs nightly, so it is not ranked: "
               + f"last run {seconds(last_type.cpu_s)} CPU s, {seconds(last_type.wall_s)} s")
     if unmeasured:
@@ -242,7 +430,7 @@ def nextest_top(connection: sqlite3.Connection, host: str, limit: int, repo: Pat
         JOIN tests t ON t.step_id = s.id
         WHERE s.repo_identity = ? AND s.host = ? AND s.started_at >= ?
         ORDER BY s.started_at
-    """, (identity, host, cutoff(config.whole("TOP_MAX_AGE_DAYS")))):
+    """, (identity, host, cutoff(config.whole("slowest.nextest.max_age_days")))):
         binary, name = str(row["binary"]), str(row["test"])
         key = binary, name
         if key not in histories:
@@ -295,8 +483,6 @@ def suite(connection: sqlite3.Connection, host: str, folder: str, days: int) -> 
 
 
 def module(connection: sqlite3.Connection, host: str, name: str, runs: int) -> None:
-    from scripts.test_times.gate_record import TYPE_CHECK_JOB
-
     folder, filename = name.split("/", 1)
     attempts = [ModuleAttempt.from_row(row) for row in query(connection, MODULE_ATTEMPTS_QUERY + """
         WHERE m.host = ? AND m.suite = ? AND m.module = ?
@@ -374,6 +560,56 @@ def test(connection: sqlite3.Connection, host: str, text: str, runs: int) -> Non
                 output, f"no tests recorded matching {text}")
 
 
+def main_line(repo: Path) -> tuple[str, frozenset[str]]:
+    """Name the origin/main tip and the commits on its first-parent line.
+
+    A run is a run of main only when main pointed at its exact commit. A candidate tip that a merge took later
+    is an ancestor of main but is not on this line.
+    """
+    tip = ranking_git(repo, "rev-parse", "--verify", "refs/remotes/origin/main^{commit}").strip()
+    return tip, frozenset(ranking_git(repo, "rev-list", "--first-parent", tip).split())
+
+
+def run_place(host: str) -> str:
+    return "aws" if host.startswith(AWS_HOST_PREFIX) or "compute.internal" in host else host
+
+
+def reds(connection: sqlite3.Connection, repo: Path, text: str, days: int) -> None:
+    """Split red results of matching tests into runs of main and runs of candidate tips."""
+    since = cutoff(days)
+    tip, main = main_line(repo)
+    print(f"main line: first parents of origin/main {tip[:10]}", file=sys.stderr)
+    rows = query(connection, """
+        SELECT t.started_at, t.run_id, r.host, r.sha, t.suite, t.module, t.test, t.status
+        FROM gate_tests t JOIN gate_runs r ON r.id = t.run_id
+        WHERE instr(t.test, ?) > 0 AND t.status IN ('fail', 'error') AND t.started_at >= ?
+        ORDER BY t.started_at, t.run_id, t.module, t.test
+    """, (text, since))
+    keys = sorted({(str(row["suite"]), str(row["module"])) for row in rows})
+    module_runs = {key: {(str(run["run_id"]), str(run["sha"])) for run in query(connection, """
+        SELECT m.run_id, r.sha FROM gate_modules m JOIN gate_runs r ON r.id = m.run_id
+        WHERE m.suite = ? AND m.module = ? AND m.started_at >= ?
+    """, (*key, since))} for key in keys}
+    commits = resolve_run_commits(repo, {str(row["sha"]) for row in rows}
+                                  | {sha for runs in module_runs.values() for _, sha in runs})
+
+    def on_main(sha: object) -> bool:
+        return commits.get(str(sha), "") in main
+
+    output = [[local_time(str(row["started_at"])), run_place(str(row["host"])), str(row["run_id"]),
+               str(row["sha"])[:10], "main" if on_main(row["sha"]) else "candidate",
+               f"{row['suite']}/{row['module']}", str(row["test"]), str(row["status"])] for row in rows]
+    print_table(["start", "place", "run", "sha", "role", "suite/module", "test", "status"],
+                output, f"no red results in {days} days for tests matching {text}")
+    for suite, module in keys:
+        red = [row for row in rows if (row["suite"], row["module"]) == (suite, module)]
+        main_red = {str(row["run_id"]) for row in red if on_main(row["sha"])}
+        candidate_red = {str(row["run_id"]) for row in red} - main_red
+        main_runs = sum(on_main(sha) for _, sha in module_runs[(suite, module)])
+        print(f"{suite}/{module}: red in {len(main_red)} of {main_runs} main runs; "
+              + f"red in {len(candidate_red)} candidate runs.")
+
+
 TREND_CACHE_VERSION = 4
 TREND_CACHE_NAME = "gate-trend.json"
 TREND_HEADERS = ["day", "runs", "CPU mean", "CPU p95", "wall mean", "wall p95",
@@ -445,6 +681,7 @@ def refresh_trend_index() -> None:
 
 def gate_costs() -> dict[str, Decimal | CostNotRecorded]:
     """Join reservations to runs and price confirmed lifetimes with applied rates."""
+    # Load the AWS cost code only for the trend report.
     from scripts.aws_target import ledger
     from scripts.build_targets import target_config
 
@@ -499,7 +736,7 @@ def trend_day(connection: sqlite3.Connection, day: date,
 def trend(connection: sqlite3.Connection, days: int) -> None:
     """Read finished days from the cache and compute the other days."""
     today = datetime.now(user_zone()).date()
-    settle = conf.read("test_times").number("TREND_SETTLE_MINUTES") * 60
+    settle = conf.read("test_times").number("trend_settle_minutes") * 60
     costs = gate_costs()
     rows: list[TrendDay] = []
     with file_lock.exclusive(store.root() / (TREND_CACHE_NAME + ".lock")):
@@ -523,7 +760,7 @@ def trend(connection: sqlite3.Connection, days: int) -> None:
         print("no gate runs recorded yet")
     for (place, selection), daily_rows in sorted(
             groups.items(), key=lambda item: (item[0][0], item[0][1] != "full")):
-        label = "targeted tests" if selection == "affected" else "merge gates"
+        label = "targeted tests" if selection == "affected" else "full suite runs"
         print(f"{place} {label}")
         headers = TREND_HEADERS + (["median modules run"] if selection == "affected" else [])
         rendered: list[tuple[str, ...]] = []
@@ -550,7 +787,7 @@ def positive(value: str) -> int:
     return number
 
 
-ReportCommand = Literal["top", "suites", "suite", "module", "test", "trend"]
+ReportCommand = Literal["top", "suites", "suite", "module", "test", "reds", "trend"]
 
 
 @dataclass(init=False)
@@ -571,8 +808,9 @@ def arguments(argv: list[str]) -> ReportRequestArguments:
     _ = top_parser.add_argument("--limit", type=positive, default=20)
     _ = top_parser.add_argument("--repo", type=Path, default=Path.cwd())
     _ = top_parser.add_argument("--host", default=store.host_name())
-    trend_parser = subcommands.add_parser("trend", help="show daily CPU, wall time and cost for targeted tests and merge gates")
-    _ = trend_parser.add_argument("--days", type=positive, default=conf.read("test_times").whole("TREND_DAYS"))
+    trend_parser = subcommands.add_parser("trend",
+        help="show daily CPU, wall time and cost for targeted tests and full suite runs")
+    _ = trend_parser.add_argument("--days", type=positive, default=conf.read("test_times").whole("trend_days"))
     suites_parser = subcommands.add_parser("suites", help="show gate runs")
     _ = suites_parser.add_argument("--days", type=positive, default=7)
     suite_parser = subcommands.add_parser("suite", help="show one folder suite")
@@ -584,6 +822,11 @@ def arguments(argv: list[str]) -> ReportRequestArguments:
     test_parser = subcommands.add_parser("test", help="find kept test names by substring")
     _ = test_parser.add_argument("subject", metavar="text")
     _ = test_parser.add_argument("--runs", type=positive, default=20)
+    reds_parser = subcommands.add_parser(
+        "reds", help="split red results of matching tests into runs of main and runs of candidate tips")
+    _ = reds_parser.add_argument("subject", metavar="text")
+    _ = reds_parser.add_argument("--days", type=positive, default=7)
+    _ = reds_parser.add_argument("--repo", type=Path, default=TOOL_REPOSITORY)
     if not argv or argv[0].startswith("--") and argv[0] != "--help":
         argv = ["top", *argv]
     request = parser.parse_args(argv, namespace=ReportRequestArguments())
@@ -664,8 +907,6 @@ def main(argv: list[str] | None = None) -> int:
         host = store.host_name()
         match request.command:
             case "top":
-                from scripts.buildlog import repository
-
                 repo = request.repo.expanduser().resolve()
                 repo = Path(treekey.worktree(str(repo)) or str(repo))
                 identity = repository.repository_key(str(repo))
@@ -673,7 +914,11 @@ def main(argv: list[str] | None = None) -> int:
                     print(f"repository identity unavailable for {repo}", file=sys.stderr)
                     return 1
                 if identity == repository.repository_key(str(TOOL_REPOSITORY)):
-                    top(connection, request.host, request.limit, repo)
+                    try:
+                        top(connection, request.host, request.limit, repo)
+                    except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+                        print(f"module ranks unavailable: {error}", file=sys.stderr)
+                        return 1
                 else:
                     nextest_top(connection, request.host, request.limit, repo, identity)
             case "trend":
@@ -686,6 +931,12 @@ def main(argv: list[str] | None = None) -> int:
                 module(connection, host, request.subject, request.runs)
             case "test":
                 test(connection, host, request.subject, request.runs)
+            case "reds":
+                try:
+                    reds(connection, request.repo.expanduser().resolve(), request.subject, request.days)
+                except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+                    print(f"red results unavailable: {error}", file=sys.stderr)
+                    return 1
         rows_as_of(connection)
     refresh_after_report()
     return 0

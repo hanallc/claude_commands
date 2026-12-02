@@ -15,9 +15,10 @@ from functools import cached_property
 from pathlib import Path
 from typing import TypedDict, cast, override
 
-from scripts.direct.recorder_fixture import LauncherFixture, communicate_launcher, configure_launcher_fixture, launcher_environment, prepare_launcher_runtime
+from scripts.lib.process_supervisor import ManagedProcess
+from scripts.direct.recorder_fixture import LauncherFixture, configure_launcher_fixture, launcher_environment, prepare_launcher_runtime
 
-from scripts.lint.memory_test_support import config_environment, write_config_fixture
+from scripts.lint.memory_test_support import copy_config_file_fixture, config_environment, write_config_fixture
 
 
 DIRECT_DIR = Path(__file__).parent
@@ -26,49 +27,64 @@ AGENTS_DIR = DIRECT_DIR.parent / "agents"
 
 # The wrapper calls this as: <task> readonly <working_dir> <prompt> <findings> <log>.
 # The Claude stub can wait, fail, or edit files to test the launcher.
-STUB_AGENT_EXEC = """#!/usr/bin/env bash
+# Bash does the work, so a launcher run starts no Python. Python starts only for the
+# STUB_REVIEW_FINISH_FILE wait, and for a call record with an argument outside printable ASCII.
+# A success does not exit, so the lines that a test adds to the stub run after it.
+STUB_AGENT_EXEC = r"""#!/usr/bin/env bash
 set -euo pipefail
-"${BASH_SOURCE[0]%/*}/../lib/py" - "$@" <<'PYAGENT'
-import json
-import os
-import signal
-import subprocess
-import sys
-from pathlib import Path
-
-_, task, access, working, prompt_file, findings, log = sys.argv
-session = Path(os.environ['UNIT_RUN_DIR'])
-def stopped(signum, frame):
-    if os.environ.get('STUB_REVIEW_DONE_FILE'):
-        Path(os.environ['STUB_REVIEW_DONE_FILE']).touch()
-    raise SystemExit(128 + signum)
-signal.signal(signal.SIGTERM, stopped)
-prompt = Path(prompt_file).read_text()
-(session / 'agent_prompt_received.txt').write_text(prompt)
-if os.environ.get('STUB_AGENT_CALLS'):
-    with Path(os.environ['STUB_AGENT_CALLS']).open('a') as calls:
-        calls.write(json.dumps(sys.argv[1:]) + '\\n')
-if os.environ.get('STUB_EXPECT_PREPARED_STYLE'):
-    diff_line = next(line for line in prompt.splitlines() if line.startswith('- Diff '))
-    (session / 'prepared_at_dispatch.diff').write_bytes(Path(diff_line.split(': ', 1)[1]).read_bytes())
-Path(findings).write_text(os.environ.get('STUB_FINDINGS', 'No findings.\\n'))
-Path(log).write_text('stub agent log\\n')
-if os.environ.get('TEST_WORKER_STARTED'):
-    Path(os.environ['TEST_WORKER_STARTED']).touch()
-if os.environ.get('STUB_REVIEW_FINISH_FILE'):
-    with open(Path(os.environ['TEST_WAIT_HELPER_DIR']).parent / 'lib/package_root.py') as package_root: exec(package_root.read(), {"__file__": package_root.name})
-    from scripts.direct.wait_for_test_state import wait_for_file
-    wait_for_file(Path(os.environ['STUB_REVIEW_FINISH_FILE']))
-if os.environ.get('STUB_REVIEW_EDIT'):
-    Path(os.environ['STUB_REVIEW_EDIT']).write_text('changed by reviewer\\n')
-if os.environ.get('STUB_REVIEW_COMMIT'):
-    for arguments in (['add', '.'], ['commit', '-m', 'reviewer edit']):
-        subprocess.run(['git', '-c', 'user.name=Review Test', '-c',
-                        'user.email=review@example.com', *arguments], cwd=working, check=True)
-if os.environ.get('STUB_REVIEW_DONE_FILE'):
-    Path(os.environ['STUB_REVIEW_DONE_FILE']).touch()
-sys.exit(1 if os.environ.get('STUB_TURN_FAILURE') else 0)
-PYAGENT
+py="${BASH_SOURCE[0]%/*}/../lib/py"
+waiter=""
+stopped() {
+  [[ -z "$waiter" ]] || kill "$waiter" 2>/dev/null || true
+  [[ -z "${STUB_REVIEW_DONE_FILE:-}" ]] || touch -- "$STUB_REVIEW_DONE_FILE"
+  exit 143
+}
+trap stopped TERM
+# Write the arguments as json.dumps(sys.argv[1:]) writes them.
+call_record() {
+  local LC_ALL=C argument line=""
+  for argument in "$@"; do
+    if [[ "$argument" == *[![:print:]]* ]]; then
+      "$py" -c 'import json, sys; print(json.dumps(sys.argv[1:]))' "$@"
+      return
+    fi
+    argument=${argument//\\/\\\\}
+    argument=${argument//\"/\\\"}
+    line+=${line:+, }\"$argument\"
+  done
+  printf '[%s]\n' "$line"
+}
+(( $# == 6 )) || { echo "stub agent: 6 arguments expected, $# received" >&2; exit 1; }
+working=$3 prompt_file=$4 findings=$5 log=$6
+session=${UNIT_RUN_DIR?}
+cp -- "$prompt_file" "$session/agent_prompt_received.txt"
+[[ -z "${STUB_AGENT_CALLS:-}" ]] || call_record "$@" >> "$STUB_AGENT_CALLS"
+if [[ -n "${STUB_EXPECT_PREPARED_STYLE:-}" ]]; then
+  diff_line=""
+  while IFS= read -r text || [[ -n "$text" ]]; do
+    if [[ "$text" == "- Diff "* ]]; then diff_line=$text; break; fi
+  done < "$prompt_file"
+  [[ "$diff_line" == *": "* ]] || { echo "stub agent: the prompt has no '- Diff <name>: <path>' line" >&2; exit 1; }
+  cp -- "${diff_line#*": "}" "$session/prepared_at_dispatch.diff"
+fi
+if [[ -n "${STUB_FINDINGS+set}" ]]; then printf '%s' "$STUB_FINDINGS"; else printf 'No findings.\n'; fi > "$findings"
+printf 'stub agent log\n' > "$log"
+[[ -z "${TEST_WORKER_STARTED:-}" ]] || touch -- "$TEST_WORKER_STARTED"
+if [[ -n "${STUB_REVIEW_FINISH_FILE:-}" ]]; then
+  # The wait runs in the background, so a SIGTERM stops the stub at once.
+  "$py" "${TEST_WAIT_HELPER_DIR?}/wait_for_test_state.py" "$STUB_REVIEW_FINISH_FILE" &
+  waiter=$!
+  wait "$waiter"
+  waiter=""
+fi
+[[ -z "${STUB_REVIEW_EDIT:-}" ]] || printf 'changed by reviewer\n' > "$STUB_REVIEW_EDIT"
+if [[ -n "${STUB_REVIEW_COMMIT:-}" ]]; then
+  review_git=(git -C "$working" -c "user.name=Review Test" -c user.email=review@example.com)
+  "${review_git[@]}" add .
+  "${review_git[@]}" commit -m "reviewer edit"
+fi
+[[ -z "${STUB_REVIEW_DONE_FILE:-}" ]] || touch -- "$STUB_REVIEW_DONE_FILE"
+[[ -z "${STUB_TURN_FAILURE:-}" ]] || exit 1
 """
 
 
@@ -123,9 +139,9 @@ class ReviewLauncherFixture(LauncherFixture):
         self.prepare_project(
             "feature/review", "review_prompt.md", "Review the diff.\n",
             (
-                "UNIT_PROGRESS_INTERVAL_SECONDS=180",
-                "UNIT_COMPACT_ABOVE_TOKENS=100000",
-                "ROUTING_FROM_ROUND=4", "ASTRA_AFTER_FAILED_FIXES=2",
+                "unit_progress_interval_seconds=180",
+                "unit_compact_above_tokens=100000",
+                "routing_from_round=4", "astra_after_failed_fixes=2",
                 "",
             ), MODELS_REGISTRY,
         )
@@ -177,7 +193,7 @@ class ReviewLauncherFixture(LauncherFixture):
                          self.root / "scripts/production/fast_track.py")
         config = self.root / "config"
         config.mkdir(exist_ok=True)
-        _ = shutil.copy2(DIRECT_DIR.parents[1] / "config/fast_track.conf", config / "fast_track.conf")
+        _ = copy_config_file_fixture(DIRECT_DIR.parents[1] / "config/fast_track.conf", config / "fast_track.conf")
         for name in ("review.sh", "tag_inventory.py"):
             _ = shutil.copy2(DIRECT_DIR / name, direct_dir / name)
         configure_launcher_fixture(direct_dir / "review.sh")
@@ -207,7 +223,6 @@ class ReviewLauncherFixture(LauncherFixture):
         environment["CODEX_THREAD_ID"] = self.staff_parent
         environment["PYTHONPATH"] = str(DIRECT_DIR.resolve().parent / "lib/python_startup")
         _ = environment.pop("STAFF_ID", None)
-        environment["LINT_CONFIG_FILE"] = str(self.root / "lint.conf")
         environment["UNIT_EARLY_POLL_SECS"] = "0.01"
         environment["TEST_WAIT_HELPER_DIR"] = str(DIRECT_DIR.resolve())
         environment["FAST_TRACK_STATE_DIR"] = str(self.root / "fast-track-state")
@@ -226,11 +241,15 @@ class ReviewLauncherFixture(LauncherFixture):
             check=False, capture_output=True, text=True, env=environment, timeout=test_hang_guard.TEST_HANG_GUARD_SECS,
         )
 
-    def finish_early_launcher(self, process: subprocess.Popen[str], ready: Path,
+    def finish_early_launcher(self, process: ManagedProcess[str], ready: Path,
                               finish: Path, timeout: float = test_hang_guard.TEST_HANG_GUARD_SECS) -> tuple[str, str]:
         ready.touch()
         finish.touch()
-        return communicate_launcher(process, timeout)
+        try:
+            return process.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            process.close()
+            raise
 
     @override
     def recorder(self, *arguments: str) -> None:
@@ -323,8 +342,8 @@ class ReviewLauncherFixture(LauncherFixture):
                 (self.root / filename).read_text(encoding="utf-8").splitlines()]
 
     def trace_pass_recorder(self, environment: dict[str, str]) -> None:
-        recorder = self.review_script.parent / "progress_history.py"
-        _ = recorder.rename(recorder.with_name("progress_history_real.py"))
+        recorder = self.review_script.parent / "pass_record.py"
+        _ = recorder.rename(recorder.with_name("pass_record_real.py"))
         _ = recorder.write_text('''import json
 import os
 from pathlib import Path
@@ -333,7 +352,7 @@ import sys
 if sys.argv[1] in ("start-pass", "finish-pass"):
     with Path(os.environ["STUB_PASS_CALLS"]).open("a") as calls:
         calls.write(json.dumps({"verb": sys.argv[1], "argv": sys.argv[2:]}) + "\\n")
-os.execv(sys.executable, [sys.executable, str(Path(__file__).with_name("progress_history_real.py")), *sys.argv[1:]])
+os.execv(sys.executable, [sys.executable, str(Path(__file__).with_name("pass_record_real.py")), *sys.argv[1:]])
 ''', encoding="utf-8")
         calls = self.root / "pass-calls.jsonl"
         calls.touch()

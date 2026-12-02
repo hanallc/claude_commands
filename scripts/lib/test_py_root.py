@@ -5,10 +5,13 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
-import tarfile
 import unittest
+from typing import cast
 
+from scripts.lib import conf
+from scripts.lib.build_copies_test_support import write_private_build_roots
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
 
@@ -43,39 +46,52 @@ def load_tests(loader, tests, pattern):
     return tests
 '''
 COPY_TARGETED_RUN = COPY_IMPORT_AUDIT + '''
-import runpy
 from unittest import mock
-from scripts.production import merge_gate
+from scripts.copies import copies
+from scripts.production import gate
 root = Path(os.environ['EXPECTED_CHECKOUT'])
+os.environ['BUILDLOG_PREPARED_COPY'] = str(root.resolve())
+os.environ['GATE_STATE_DIR'] = str(root / 'gate-state')
+os.environ['GATE_PASSED_DIR'] = str(root / 'gate-passes')
 def selected_suite(repo, *args, **kwargs):
-    assert kwargs['mode'] is merge_gate.SuiteMode.TARGETED_TEST
-    return merge_gate.run_suites(repo, machine=merge_gate.WholeMachine(),
-        selected=merge_gate.SelectedModules(('scripts/build_targets/test_copy_imports.py',)),
+    assert kwargs['mode'] is gate.SuiteMode.TARGETED
+    return gate.run_suites(repo, machine=gate.WholeMachine(),
+        selected=gate.SelectedModules(('scripts/build_targets/test_copy_imports.py',)),
         mode=kwargs['mode'])
-sys.argv = [str(root / 'scripts/production/targeted_test.py'), '--repo', str(root)]
-with mock.patch.object(merge_gate, 'run_gate_suites', side_effect=selected_suite):
+sys.argv = [str(root / 'scripts/production/gate.py'), '--affected', '--repo', str(root)]
+with (mock.patch.object(copies, 'take_prepared_gate_handoff', return_value=True),
+      mock.patch.object(gate, 'run_gate_suites', side_effect=selected_suite)):
     try:
-        runpy.run_path(sys.argv[0], run_name='__main__')
+        raise SystemExit(gate.main())
     finally:
         audit()
 '''
-COPY_DETACHED_RUN = '''import argparse, os, sys
+COPY_DETACHED_RUN = '''import json, os, sys, time
 from pathlib import Path
 from unittest import mock
 from scripts.agents import detached_runs
 
 root = Path(os.environ['EXPECTED_CHECKOUT'])
 record_path = root / 'detached.json'
-record = dict(status='running', pid=os.getpid(), session_dir=str(root), worker='fixture-test',
-              staff_id='fixture-staff', log=str(root / 'detached.log'),
-              command=[sys.executable, *sys.argv[1:]])
+# The supervisor saves the record itself, so the probe keeps a real record file.
+_ = record_path.write_text(json.dumps(dict(
+    run_id='detached', status='running', session_dir=str(root), worker='fixture-test',
+    staff_id='fixture-staff', label='copy imports', command=[sys.executable, *sys.argv[1:]],
+    log=str(root / 'detached.log'), started_at=time.time(), pid=os.getpid(),
+    director_dir=str(root), done_message_file=str(root / 'done.md'))))
 # Simulate a supervisor that inherited the root from an older launcher.
 os.environ['PYTHONPATH'] = str(Path(__file__).parent)
-with (mock.patch.object(detached_runs, '_read_record', side_effect=lambda path: record.copy()),
-      mock.patch.object(detached_runs, '_write_record', side_effect=lambda path, value: record.update(value) or value),
-      mock.patch.object(detached_runs, '_finish_record'),
-      mock.patch.object(detached_runs, 'deliver_in_fresh_process', return_value=0)):
+
+def deliver_result(path):
+    record = json.loads(path.read_text())
+    record['delivery'] = 'sent: private fixture'
+    path.write_text(json.dumps(record))
+    return 0
+
+with (mock.patch.object(detached_runs, '_finish_record'),
+      mock.patch.object(detached_runs, 'deliver_in_fresh_process', side_effect=deliver_result)):
     status = detached_runs.main(['supervise', str(record_path)])
+record = json.loads(record_path.read_text())
 print(Path(record['log']).read_text())
 assert status == 0 and record['exit_code'] == 0, record
 '''
@@ -106,20 +122,22 @@ class PythonRootTests(unittest.TestCase):
 
     def test_old_revision_uses_its_own_scripts_with_the_new_shim(self) -> None:
         repository = Path(__file__).resolve().parents[2]
+        shim = Path("scripts/lib/py")
+        module = Path("scripts/build_targets/execution_transport.py")
         with tempfile.TemporaryDirectory() as directory:
-            folder = Path(directory)
-            archive = folder / "HEAD.tar"
-            _ = subprocess.run(["git", "archive", "847e0da3f", "-o", str(archive)],
-                               cwd=repository, check=True, timeout=30)
-            checkout = folder / "HEAD"
-            checkout.mkdir()
-            with tarfile.open(archive) as source:
-                source.extractall(checkout, filter="data")
-            self.assertFalse((checkout / "scripts/lib/python_startup/sitecustomize.py").exists())
-            output = self.run_shim(repository / "scripts/lib/py", ["-c",
-                "from scripts.build_targets import test_aws_status; print(test_aws_status.__file__)"],
+            checkout = Path(directory).resolve() / "old-checkout"
+            for relative in (shim, module):
+                destination = checkout / relative
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                _ = shutil.copy2(repository / relative, destination)
+            self.assertTrue((checkout / shim).is_file())
+            self.assertFalse((checkout / "scripts/lib/python_startup").exists())
+            for package in ("scripts", "scripts/lib", "scripts/build_targets"):
+                self.assertFalse((checkout / package / "__init__.py").exists(), package)
+            output = self.run_shim(repository / shim, ["-c",
+                "from scripts.build_targets import execution_transport; print(execution_transport.__file__)"],
                 checkout, dict(os.environ))
-            self.assertEqual(Path(output).resolve(), checkout / "scripts/build_targets/test_aws_status.py")
+            self.assertEqual(Path(output).resolve(), checkout / module)
 
     def test_separator_preserves_a_filename_that_starts_with_a_dash(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -207,6 +225,30 @@ class PythonRootTests(unittest.TestCase):
                                            Path("/"), environment)
                     self.assertEqual(output, "loaded")
 
+    def test_chained_hook_and_callback_do_not_import_typing(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            shim = self.checkout(base / "selected", "selected")
+            hook = base / "hook"
+            hook.mkdir()
+            _ = (hook / "sitecustomize.py").write_text(
+                "from sitecustomize import after_startup\n"
+                + "after_startup(lambda: print('callback ran'))\n",
+                encoding="utf-8",
+            )
+            startup = shim.parent / "python_startup"
+            result = subprocess.run(
+                [sys.executable, "-c", "import sys; print('typing' in sys.modules)"],
+                cwd=shim.parents[2],
+                env={"PYTHONPATH": os.pathsep.join((str(startup), str(hook))), "PYTHONNOUSERSITE": "1"},
+                capture_output=True,
+                text=True,
+                timeout=TEST_HANG_GUARD_SECS,
+            )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr, "")
+        self.assertEqual(result.stdout.splitlines(), ["callback ran", "False"])
+
     def test_isolated_script_loads_the_root_without_inherited_paths_or_user_site(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -221,6 +263,48 @@ class PythonRootTests(unittest.TestCase):
             environment = {**os.environ, "PYTHONPATH": str(inherited), "XDG_CACHE_HOME": str(root / "cache")}
             output = self.run_shim(shim, ["--isolated", str(script)], Path("/"), environment)
             self.assertEqual(json.loads(output), ["selected", None, 1])
+
+    def isolated_hook_globals(self, shim: Path, root: Path) -> dict[str, str]:
+        """Run an isolated script and return the hook globals that the hook body saw, as repr strings."""
+        script = shim.parents[1] / "example/hook_globals.py"
+        _ = script.write_text(
+            "import json, sys\nhook = sys.modules['_devtools_python_startup']\n"
+            + "names = ('__name__', '__file__', '__cached__', '__loader__', '__package__', '__spec__', 'MARK')\n"
+            + "values = {name: repr(hook.__dict__.get(name, 'missing')) for name in names}\n"
+            + "values['temporary entry'] = repr('_shim_python_startup' in sys.modules)\n"
+            + "print(json.dumps(values))\n")
+        environment = {**os.environ, "XDG_CACHE_HOME": str(root / "cache")}
+        output = self.run_shim(shim, ["--isolated", str(script)], Path("/"), environment)
+        return cast(dict[str, str], json.loads(output))
+
+    def test_isolated_hook_without_bytecode_gets_the_run_path_globals_and_writes_none(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            shim = self.checkout(root / "selected", "selected")
+            startup = shim.with_name("python_startup")
+            values = self.isolated_hook_globals(shim, root)
+            self.assertEqual(values, {
+                "__name__": repr("_shim_python_startup"), "__file__": repr(str(startup / "sitecustomize.py")),
+                "__cached__": "None", "__loader__": "None", "__package__": repr(""), "__spec__": "None",
+                "MARK": repr("missing"), "temporary entry": "False"})
+            self.assertFalse((startup / "__pycache__").exists())
+
+    def test_isolated_hook_runs_a_changed_source_and_not_its_old_bytecode(self) -> None:
+        import compileall
+        import py_compile
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            shim = self.checkout(root / "selected", "selected")
+            hook = shim.with_name("python_startup") / "sitecustomize.py"
+            # As in a gate: the bytecode checks the hash of its source.
+            self.assertTrue(compileall.compile_file(hook, quiet=2,
+                                                    invalidation_mode=py_compile.PycInvalidationMode.CHECKED_HASH))
+            self.assertEqual(self.isolated_hook_globals(shim, root)["MARK"], repr("missing"))
+            stamp = hook.stat()
+            _ = hook.write_text(hook.read_text() + "MARK = 'changed source'\n")
+            os.utime(hook, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+            self.assertEqual(self.isolated_hook_globals(shim, root)["MARK"], repr("changed source"))
 
     def test_startup_hook_sees_native_arguments_and_children_inherit_no_checkout_paths(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -319,10 +403,13 @@ class PythonRootTests(unittest.TestCase):
             base = Path(directory)
             selected, other = base / "copy", base / "other"
             for checkout in (selected, other):
-                _ = shutil.copytree(repository / "scripts", checkout / "scripts",
-                                    ignore=shutil.ignore_patterns("__pycache__"))
+                # The copy keeps the bytecode, so each child loads a module and does not compile it. A checked-hash .pyc
+                # stays valid because the source bytes are the same; a time-based .pyc stays valid because copytree keeps the times.
+                # Python names each loaded module by its path in the copy, so the audit still sees only the copy.
+                _ = shutil.copytree(repository / "scripts", checkout / "scripts")
                 _ = (checkout / "scripts/build_targets/test_copy_imports.py").write_text(COPY_IMPORT_TEST)
             _ = shutil.copytree(repository / "config", selected / "config")
+            write_private_build_roots(selected / "config/build_folders.conf", base, conf.local_host_key_name())
             wrapper = selected / "targeted_probe.py"
             _ = wrapper.write_text(COPY_TARGETED_RUN)
             detached = other / "detached_probe.py"

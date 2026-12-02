@@ -9,6 +9,8 @@ import sys
 import json
 from pathlib import Path
 from typing import cast, final
+from scripts.lib.process_group import open_descendant_pidfd
+from scripts.lib.fixture_test_support import set_up_fixture
 from scripts.direct.verify_mac_offload_test_support import VerifyMacOffloadFixture, VERIFY as VERIFY
 import os
 import signal
@@ -52,26 +54,26 @@ class VerifyMacCopyOwnershipTests(VerifyMacOffloadFixture):
         with self.subTest(launch="direct"):
             self.check_natedev_copy_result(self)
         with self.subTest(launch="copies"):
-            fixture = VerifyMacOffloadFixture()
-            fixture.setUp()
-            self.addCleanup(fixture.doCleanups)
+            fixture = set_up_fixture(self.addCleanup, VerifyMacOffloadFixture())
             real_git = shutil.which("git")
             assert real_git is not None
             shutil.rmtree(fixture.root / ".git")
             git = fixture.bin_directory / "git"
             git.unlink()
             git.symlink_to(real_git)
-            for arguments in (("init", "-qb", "main"), ("add", "Cargo.toml", "src"),
+            origin = fixture.root / "origin.git"
+            for arguments in (("init", "--bare", "-qb", "main", str(origin)),
+                              ("init", "-qb", "main"), ("add", "Cargo.toml", "src"),
                               ("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
-                               "commit", "-qm", "Prepare the watcher fixture")):
+                               "commit", "-qm", "Prepare the watcher fixture"),
+                              ("remote", "add", "origin", str(origin)), ("push", "origin", "main")):
                 _ = subprocess.run([real_git, *arguments], cwd=fixture.root, env=fixture.environment,
                                    capture_output=True, check=True, timeout=TEST_HANG_GUARD_SECS)
             launcher = fixture.root / "verify-copy.sh"
             copy_cli = VERIFY.parents[1] / "copies/copies.py"
             command = shlex.join((sys.executable, str(copy_cli), "run", "--repo", str(fixture.root),
-                                  "--commit", "HEAD", "--", "bash", "-c", 'exec bash "$VERIFY_SCRIPT" "$@"', "verify"))
+                                  "--commit", "HEAD", "--", "bash", str(fixture.verify_script)))
             fixture.write_executable(launcher, '#!/bin/bash\nexec ' + command + ' "$@"\n')
-            fixture.environment["VERIFY_SCRIPT"] = str(fixture.verify_script)
             fixture.verify_script = launcher
             runner = staff.caller_identity()
             with mock.patch.dict(os.environ, fixture.environment), isolated_staff_file(fixture.root / "staff.json", {}):
@@ -91,8 +93,9 @@ class VerifyMacCopyOwnershipTests(VerifyMacOffloadFixture):
             watcher = int(next(line.split()[1] for line in status if line.startswith("PPid:")))
             self.assertIn(watcher, processes_carrying(fixture.child_marker()))
             state, = Path(fixture.environment["VERIFY_STEPS_DIR"]).glob("*.state")
-            os.kill(watcher, signal.SIGSTOP)
+            descriptor = open_descendant_pidfd(watcher)
             try:
+                signal.pidfd_send_signal(descriptor, signal.SIGSTOP)
                 _ = release.write_text("release\n")
                 wait_until(lambda: state.read_text().strip() == "local_noncompiling", state.parent,
                            timeout=30, processes=(process,))
@@ -100,7 +103,10 @@ class VerifyMacCopyOwnershipTests(VerifyMacOffloadFixture):
                 self.assertEqual(build_folders.build_folder_state(folder), "free",
                                  "the live Mac watcher keeps the completed step's folder")
             finally:
-                os.kill(watcher, signal.SIGCONT)
+                try:
+                    signal.pidfd_send_signal(descriptor, signal.SIGCONT)
+                finally:
+                    os.close(descriptor)
         else:
             _ = release.write_text("release\n")
         output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)

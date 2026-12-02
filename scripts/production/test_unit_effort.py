@@ -24,6 +24,7 @@ from scripts.production.fake_unit_host import HostedUnit
 from scripts.production.unit_effort import Ready, Skipped
 
 from scripts.lib import models_registry  # noqa: E402
+from scripts.lib.conf_fixture import write_session_retries_fixture
 from scripts.production.staff_test_support import StaffTestCase, isolated_staff_file, fixture_runtime_id, fixture_member
 
 RULE_TOP = "──── review ──────────"
@@ -76,6 +77,7 @@ class UnitEffortTests(unittest.TestCase):
         self.records = self.root / "sessions"
         self.records.mkdir()
         self.registry = self.root / "models.conf"
+        write_session_retries_fixture(self.registry.parent)
         _ = write_registry(self.registry, {'assignments': {'production': 'claude'}, 'production.claude': {'director': 'opus:xhigh'}, 'claude.agents': {'opus': 'low,medium,high,xhigh,max'}})
         _ = (self.root / "herdr-responses.json").write_text(json.dumps({"default": {"code": 0, "stdout": '{"sessions": []}'}}))
         synced = self.root / "catalog-sync-success"
@@ -88,7 +90,7 @@ class UnitEffortTests(unittest.TestCase):
             "CONVERSATION_PAUSE_STATE_DIR": str(self.root / "conversation-pause"),
             "FAKE_HERDR_LOG": str(self.root / "herdr.log"),
             "FAKE_HERDR_RESPONSES": str(self.root / "herdr-responses.json"),
-            "NOTIFIER_SESSIONS_DIR": str(self.records), "MODELS_CONFIG_FILE": str(self.registry),
+            "NOTIFIER_SESSIONS_DIR": str(self.records), "CONF_DIR": str(self.registry.parent),
             "CODEX_CONFIG_FILE": str(self.root / "codex.toml"),
             "CODEX_MODELS_CACHE_FILE": str(self.root / "models.json"),
             "CODEX_CATALOG_SYNC_STATE_FILE": str(synced)}))

@@ -11,6 +11,7 @@ import time
 from zoneinfo import ZoneInfo
 
 from scripts.aws_target import hana_guest, ledger, remote
+from scripts.aws_target.config import AwsOn, aws_switch
 from scripts.lib import conf
 
 
@@ -65,10 +66,18 @@ def _read_start_settings(configuration: conf.ConfigRead, *, enabled: bool, permi
         configuration.value('gp3_usd_per_gib_month', _positive_amount), permit_max_seconds)
 
 
+def _hana_on(configuration: conf.ConfigRead) -> bool:
+    """Read the Hana switch through aws_switch: an unattended reader counts an invalid value as off.
+
+    On natedev, the enabled value that hana_guest.read_settings gives is not used."""
+    return isinstance(aws_switch(configuration), AwsOn)
+
+
 def read_settings(configuration: conf.ConfigRead) -> PermitSettings:
     """Read spending and guest safety limits before execution."""
     safety = hana_guest.read_settings(configuration)
-    start = _read_start_settings(configuration, enabled=safety.enabled, permit_max_seconds=safety.permit_max_seconds)
+    start = _read_start_settings(configuration, enabled=_hana_on(configuration),
+                                 permit_max_seconds=safety.permit_max_seconds)
     return PermitSettings(start.enabled, start.region, start.instance_type, start.fallback_instance_types,
         start.spot_max_usd_per_hour, start.root_gib, start.data_gib, start.daily_budget_usd,
         start.gp3_usd_per_gib_month, start.permit_max_seconds, safety.guard_grace_seconds)
@@ -78,6 +87,12 @@ def read_settings(configuration: conf.ConfigRead) -> PermitSettings:
 class PermitIssued:
     permit: hana_guest.WorkPermit
     exposure: ledger.HanaComputeExposure
+
+
+# The refusal reason of the Hana daily budget.
+HANA_BUDGET_REFUSAL = 'hana_daily_budget_usd'
+# The refusal reasons that save a limit notice.
+_LIMIT_REFUSALS = ledger.LIMIT_REASONS | {HANA_BUDGET_REFUSAL}
 
 
 @dataclass(frozen=True)
@@ -169,7 +184,7 @@ class _PlacementPreview:
             self.cached = _NoPlacementPreview()
             with conf.diagnostics() as configuration_warnings:
                 permit = hana_guest.read_permit_window(configuration)
-                settings = _read_start_settings(configuration, enabled=permit.enabled,
+                settings = _read_start_settings(configuration, enabled=_hana_on(configuration),
                                                 permit_max_seconds=permit.permit_max_seconds)
                 try:
                     max_age = configuration.whole('preview_max_age_s')
@@ -195,10 +210,18 @@ def preview_placement_start(book: ledger.CostLedger, account: Path, configuratio
 class HanaSpending[Settings: StartPermitSettings]:
     """Serialize permits and lifecycle evidence with the account ledger."""
 
-    def __init__(self, book: ledger.CostLedger, account_settings: Path, settings: Settings):
+    def __init__(self, book: ledger.CostLedger, account_settings: Path, settings: Settings, *,
+                 notify: Callable[[ledger.LimitEvent], bool] | None = None):
         self.book: ledger.CostLedger = book
         self.account_settings: Path = account_settings
         self.settings: Settings = settings
+        self.notify: Callable[[ledger.LimitEvent], bool] | None = notify
+
+    def _notified[Result](self, now: int, result: Result) -> Result:
+        """Send the limit notice of a budget refusal after the ledger lock is released."""
+        if isinstance(result, PermitRefused) and result.reason in _LIMIT_REFUSALS:
+            self.book.deliver_limit_notices(self.account_settings, now, self.notify)
+        return result
 
     def _check(self, state: ledger.LedgerEvidence, now: int, *, placement_preview: bool = False
                ) -> PermitRefused | ledger.SpendingAllowed:
@@ -212,12 +235,20 @@ class HanaSpending[Settings: StartPermitSettings]:
         daily, _monthly = ledger.spending_periods(ledger.hana_intervals(
             state, now, policy.box_minimum_seconds, reserve=True), ZoneInfo('UTC'))
         today = datetime.fromtimestamp(now, ZoneInfo('UTC')).date().isoformat()
-        if any(usd > self.settings.daily_budget_usd for day, usd in daily.items() if day >= today):
-            return PermitRefused('hana_daily_budget_usd')
+        over = [(day, usd) for day, usd in daily.items() if day >= today and usd > self.settings.daily_budget_usd]
+        if over:
+            if not placement_preview:
+                day, usd = over[0]
+                ledger.record_limit_event(state, policy, ledger.HANA_DAILY_PERIOD, day, usd,
+                                          self.settings.daily_budget_usd, now)
+            return PermitRefused(HANA_BUDGET_REFUSAL)
         return decision
 
     def reserve_storage(self, now: int) -> StorageReserved | PermitRefused:
         """Reserve retained storage before provisioning the box."""
+        return self._notified(now, self._reserve_storage(now))
+
+    def _reserve_storage(self, now: int) -> StorageReserved | PermitRefused:
         if not self.settings.enabled:
             return PermitRefused('Hana is disabled')
         with self.book.transaction() as state:
@@ -300,6 +331,9 @@ class HanaSpending[Settings: StartPermitSettings]:
 
     def check_start(self, now: int, generation: int) -> StartReserved | PermitRefused:
         """Recheck an existing reservation before a start or permit mutation."""
+        return self._notified(now, self._check_start(now, generation))
+
+    def _check_start(self, now: int, generation: int) -> StartReserved | PermitRefused:
         if not self.settings.enabled:
             return PermitRefused('Hana is disabled')
         with self.book.transaction() as state:
@@ -331,6 +365,12 @@ class HanaSpending[Settings: StartPermitSettings]:
     def _reserve_compute(self, now: int, expires: int, *, expected_generation: int, approved_setup: bool = False,
                          before_commit: Callable[[ledger.HanaComputeExposure], None] | None = None
                          ) -> StartReserved | PermitRefused:
+        return self._notified(now, self._reserve_compute_locked(now, expires, expected_generation=expected_generation,
+                                                                approved_setup=approved_setup, before_commit=before_commit))
+
+    def _reserve_compute_locked(self, now: int, expires: int, *, expected_generation: int, approved_setup: bool,
+                                before_commit: Callable[[ledger.HanaComputeExposure], None] | None
+                                ) -> StartReserved | PermitRefused:
         if not self.settings.enabled and not approved_setup:
             return PermitRefused('Hana is disabled')
         if type(now) is not int or type(expires) is not int or now < 0 or not 0 < expires - now <= self.settings.permit_max_seconds:

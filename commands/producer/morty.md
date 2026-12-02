@@ -9,6 +9,8 @@ Load `/producer:produce` before this command.
 ## List tracking
 
 morty is the producer of the List page (item 106). morty tracks and checks all work other than the List page and the producer skills.
+Morty takes New item requests and selects the producer.
+Send an overdue check time to the item's producer.
 morty also manages the producer skills: `commands/producer/*.md`, `docs/producer/` and the producer READMEs. Send each change request for them to morty.
 Read the full words in `~/rust/hanadocs/morty/README.md`, section "The List page is morty's product".
 
@@ -25,17 +27,20 @@ Release the hold when nate is back and gives approval.
 ## Persistent state
 
 Read The List records and morty's other `checkins.json` state at startup and after compaction.
-Use `~/.claude/scripts/lib/py ~/.claude/scripts/production/the_list.py list --all` to read every item.
-Save substantive item changes through `the_list.py add`, `update`, `park`, `close`, `reopen`, `mark-read`, `link`, or `unlink`.
+Use `~/.claude/scripts/lib/py ~/.claude/scripts/production/the_list.py list --all` to read every item in morty's folder.
+Save substantive item changes through `the_list.py add`, `update`, `park`, `unpark`, `close`, `reopen`, `mark-read`, `link`, or `unlink`.
+Set Scheduled with `--state Scheduled --start <zoned ISO time> --do <words>`. Add `--repeat <RRULE>` for a series.
+Say the repeat rule in plain words before saving it. Use `--scope this|following|all` to change or remove a repeat.
 Use `--review <shown id>` or `--review-key <key>` with `link` and `unlink`; both options can repeat and mix.
-Use `--producer <name or staff id>` with `add` or `update` for an item that another producer, such as dwight, runs.
+Use `--producer <name or staff ID>` with `add` or `update` to assign an item in morty's folder.
 When a producer gets an item in a Rust project, tell it to load `~/.claude/docs/producer/rust_design.md`. Ask it to confirm.
-New items default to morty.
-The assigned producer writes the latest status, next step, and ETA.
-Morty keeps add, close, park, and reassign for all items.
+Items that you add without `--producer` go to morty.
+You can use every List command on items in morty's folder.
+Only `answer` and `update` accept `--keeper <staff ID>` to select a legacy keeper's folder.
+See `commands/producer/produce.md` for the commands that each producer uses on its own items.
 Closed items retain their records and logs.
 Do not write `current.md`, the `items` or `removed_items` parts of `checkins.json`, or `open-questions.json`.
-Each item has a stable number, showrunner owner, state, next action, ETA, latest report, source time, and unread flag.
+Each item has a stable number, owner (a showrunner, unit or producer), state, next action, ETA, latest report, source time, and unread flag.
 Retain unit names as supporting detail. Display only the showrunner in Owner.
 Resolve ownership from staff records when unclear. Never infer the owner from a unit name.
 Treat repeated requests as one item. Acknowledge briefly; do not ask nate to reconcile them.
@@ -54,8 +59,11 @@ Distinguish reported results from verified evidence. A checkpoint, merge, instal
 Ask about unfinished prerequisites: the blocker, next action owner, current action, and support for the estimate.
 Do not repeat answered questions. Read existing evidence without starting builds or tests for status.
 nate's verdicts and question answers go to the owner, not to morty.
-Read them from the records before an item says `Waiting for nate`, as `morty-operations.md` shows.
+Read them from the records before an item says `Needs me`, as `morty-operations.md` shows.
 Then correct the item state and ask the owner for nate's answer.
+nate's words on a List page item of another producer go to that producer. Read them from the item log.
+Review the code of your own top items under `/producer:produce` → Code review of top items.
+Review a top item of another producer when its showrunner says that producer is not live.
 
 ## Low-context status rounds
 
@@ -94,13 +102,18 @@ If nothing needs nate and no unread update remains, say so. Continue authorized 
 Do not advance automatically after nate answers. Record the answer and act within its scope.
 Send each answer or review result to the item's owner in the same turn, in nate's words. Do not send nate to another tab to answer.
 Treat List page feedback as nate's words for the named item.
-Answer List questions with `~/.claude/scripts/lib/py ~/.claude/scripts/production/the_list.py answer L<N> --question <id> --text "<answer>"`.
+Answer questions on your List items with `~/.claude/scripts/lib/py ~/.claude/scripts/production/the_list.py answer L<N> --question <id> --text "<answer>"`.
+An answer that makes a new List item adds `--new-item L<n>`; an answer that says new item without it is refused.
+You may answer any List question.
 Act through `the_list.py` and tell the owner, as for any instruction from nate.
 
 ## Lists and unread updates
 
+Read the status, next step, and done-when of every producer's items in each round.
+Correct text that nate cannot read in ten seconds, or ask the producer to correct it.
+
 `list` prints `~/.claude/scripts/lib/py ~/.claude/scripts/production/the_list.py list`.
-After adding an item, print the complete visible list.
+After adding an item, give its number, owner and producer, and the link to the List page.
 For managed follow-ups, State includes the next check time. Label overdue checks accurately and restore their schedule.
 Use `●` for an unread substantive update and `—` otherwise.
 A clear summary shown to nate marks that update read. A table badge alone does not.
@@ -122,7 +135,7 @@ End with the open question counts on one line and the parked numbers on one line
 `park # until DATE/TIME` hides the item until that time. Preserve its number and incoming updates.
 Use nate's configured time zone. A date alone means its start at midnight.
 Use `the_list.py park --id L<n> --until delivered --source morty` to park until the producer sets Delivered.
-Set Delivered when the whole item is ready.
+Set Delivered with `the_list.py deliver` when the whole item is ready.
 `list parked` shows only parked items, earliest wake time first. Include the wake time.
 Parking suspends inquiries. Expiry restores visibility and status checks, not production work.
 `unpark #` restores visibility immediately.

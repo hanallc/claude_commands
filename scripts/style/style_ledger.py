@@ -18,6 +18,8 @@ import re
 import sqlite3
 import subprocess
 import sys
+import tempfile
+import time
 import tomllib
 import uuid
 from collections import Counter, defaultdict, deque
@@ -34,9 +36,10 @@ from types import TracebackType
 from typing import Concatenate, Literal, TypedDict, cast
 
 from scripts.production.issues import Issue, frontmatter
-from scripts.lib import build_folders
+from scripts.lib import build_folders, conf
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.git_blob import git_blob_id
+from scripts.lib.user_zone import user_zone
 from scripts.production import staff, session_staff
 
 from scripts.style.git_process import (CheckCouldNotRun as CheckCouldNotRun, GitReadFailed as GitReadFailed,
@@ -49,7 +52,6 @@ from scripts.style import declarations
 from scripts.style import finding_sites
 from scripts.style.finding_sites import (FilingEligibleWithoutHistory as FilingEligibleWithoutHistory,
                            FindingAnchor as FindingAnchor, NeedsJudgment as NeedsJudgment,
-                           RenameJudgmentSite as RenameJudgmentSite,
                            SiteEvidence as SiteEvidence, UnchangedSite as UnchangedSite)
 from scripts.style import style_rules
 from scripts.style import style_config
@@ -91,6 +93,9 @@ LintTool = Literal["clippy", "mend", "rustfmt"]
 ProcessedTipReason = Literal["linted", "own hand-off"]
 # How long every ledger connection waits for another writer's lock before it fails.
 BUSY_TIMEOUT_SECONDS = 30
+# Beside the ledger: one line per membership=rust refill that compares the Rust and Python sites.
+MEMBERSHIP_COMPARE = "membership_compare.log"
+MEMBERSHIP_DIFFERENCES = "membership_compare_differences.log"
 TICKET_NUMBER = re.compile(r"[1-9][0-9]*")
 FINDING_REPLACEMENT_GUIDANCE = (
     "The After text replaces the whole Before span. Supply the full replacement, never the old wording with a new line added. "
@@ -202,13 +207,13 @@ class ChangedBeforeLock(LedgerError):
     """Rows a writer read before its write lock changed before it took the lock."""
 
 
-# How many times a writer reads, then takes the write lock, before rows that keep changing refuse.
-LOCK_ATTEMPTS = 3
-
-
 def retry_on_change[T](attempt: Callable[[], T]) -> T:
     """Run attempt again while the rows it read change before its write lock; the last change refuses."""
-    for _ in range(LOCK_ATTEMPTS - 1):
+    try:
+        attempts = conf.read("style_ledger").whole("write.lock_attempts")
+    except conf.Unusable as error:
+        raise LedgerError(str(error)) from error
+    for _ in range(attempts - 1):
         try:
             return attempt()
         except ChangedBeforeLock:
@@ -240,6 +245,14 @@ class ListedSite:
     crate: str
     line: int
     text: str
+
+
+def _site_order(site: ListedSite) -> tuple[str, str, int, str]:
+    return site.rule, site.path, site.line, site.text
+
+
+def _site_line(site: ListedSite) -> str:
+    return f"{site.rule} {site.path}:{site.line} {site.text!r}"
 
 
 @dataclass(frozen=True)
@@ -2552,6 +2565,35 @@ def _replaced_triggers(statements: str) -> str:
     return "".join(f"DROP TRIGGER IF EXISTS {name};" for name in names) + "\n" + statements + "\n"
 
 
+# The tables whose rows `cargo style` never reads: the Python refill memo and the schema version.
+LEDGER_REVISION_EXEMPT_PREFIX = "refill_"
+LEDGER_REVISION_EXEMPT_TABLES = ("schema_version", "ledger_revision")
+# A random non-negative 63-bit value; `cargo style` reads it as an unsigned integer.
+LEDGER_REVISION_VALUE = "(random() & 9223372036854775807)"
+# Every other table at schema 52. A table added later adds its triggers in its own migration.
+LEDGER_REVISION_TABLES = (
+    "blocked_finding_needs", "bulk_refusals", "bulk_workspace_tickets", "finding_needs", "fold_withdrawals",
+    "handoffs", "held_cell_corrections", "held_findings", "invalidated_held_judgments", "judgments", "lint_runs",
+    "listed_rules", "listed_sites", "processed_tips", "reconciliation", "rename_dispositions",
+    "rename_gate_refusals", "rename_outer_binding_blocks", "rule_body_withdrawals", "rule_candidates",
+    "rule_generations", "rule_texts", "sync", "sync_waits", "ticket_batch_owners", "ticket_counter",
+    "ticket_finding_yields", "ticket_predecessors", "ticket_proposals", "ticket_publications",
+    "ticket_reservations", "ticket_widened_paths", "ticket_yields", "tickets",
+)
+
+
+def _ledger_revision_triggers(tables: Iterable[str]) -> str:
+    """Give the stored ledger version a new random value on each insert, update and delete.
+
+    `cargo style` keys its stored summaries by this version, so every writer must change it. A random
+    value, not a count, also changes when a ledger is replaced by an older copy and written again.
+    """
+    return "\n".join(
+        f"CREATE TRIGGER IF NOT EXISTS ledger_revision_{table}_{event.lower()} AFTER {event} ON {table} BEGIN "
+        + f"UPDATE ledger_revision SET revision={LEDGER_REVISION_VALUE} WHERE id=1; END;"
+        for table in tables for event in ("INSERT", "UPDATE", "DELETE"))
+
+
 MIGRATIONS = {
     1: """
         CREATE TABLE judgments (
@@ -2677,7 +2719,7 @@ MIGRATIONS = {
     23: """
         ALTER TABLE processed_tips ADD COLUMN reason TEXT NOT NULL DEFAULT 'linted';
     """,
-    # Findings a bulk rename batch released to ordinary tickets, with the refusal reason (bulk_rename.py).
+    # Record each released finding and its refusal reason.
     24: """
         CREATE TABLE IF NOT EXISTS bulk_refusals (
             finding_id TEXT NOT NULL, ticket TEXT NOT NULL, reason TEXT NOT NULL, at TEXT NOT NULL,
@@ -2926,6 +2968,13 @@ MIGRATIONS = {
             PRIMARY KEY(ticket, finding_id)
         );
     """,
+    # The stored ledger version that keys the summaries of `cargo style`.
+    52: """
+        CREATE TABLE IF NOT EXISTS ledger_revision (
+            id INTEGER PRIMARY KEY CHECK (id = 1), revision INTEGER NOT NULL
+        );
+    """ + f"INSERT OR IGNORE INTO ledger_revision VALUES (1, {LEDGER_REVISION_VALUE});\n"
+        + _ledger_revision_triggers(LEDGER_REVISION_TABLES),
 }
 
 
@@ -3078,6 +3127,7 @@ class Ledger:
                  common_directory: Path | UnresolvedGitCommonDirectory = _UNRESOLVED_GIT_COMMON_DIRECTORY) -> None:
         self.repo: Path = repo
         self._reader_source: style_config.ReaderSource = style_config.refill_reader()
+        self._membership_source: style_config.ReaderSource = style_config.refill_membership()
         self._reader_word_class: style_reader.NameWordClass = style_reader.names_word_class(self._search_locale())
         self._maintain_judgments: bool = access == LedgerAccess.READ_WRITE
         self._maintaining_cell: bool = False
@@ -3134,6 +3184,8 @@ class Ledger:
         self._reader_missing_blobs: set[str] = set()
         self._search_domains: dict[tuple[str, tuple[str, ...]], SearchDomain] = {}
         self._commit_files: dict[tuple[str, str], bytes | Folder | MissingFile] = {}
+        # The same bytes by blob id, so a file that no commit changed is read once for every commit.
+        self._blob_bytes: dict[str, bytes] = {}
         self._binding_proofs: dict[tuple[str, str, str], BindingProof] = {}
         self._parsed_files: dict[tuple[str, str], DeclaredFile] = {}
         self._declared_blobs: dict[str, DeclaredFile] = {}
@@ -4380,21 +4432,6 @@ class Ledger:
                         pending.append(identity)
         return tuple(YieldedFinding(identity, reason) for identity, reason in reasons.items())
 
-    def bulk_ticket(self, id: str) -> TicketRecord:
-        """The assigned proposal ticket a bulk batch may edit."""
-        ticket = self._ticket(id)
-        if ticket["kind"] != "proposal" or ticket["state"] != "assigned":
-            raise LedgerError(f"{id}: bulk rename requires an assigned proposal ticket")
-        return ticket
-
-    def bulk_findings(self, id: str) -> tuple[HeldFinding, ...]:
-        """The bulk ticket's findings, each still filed and held by this ticket."""
-        ticket = self.bulk_ticket(id)
-        findings = tuple(self._held(identity) for identity in ticket["finding_ids"])
-        if any(not isinstance(finding.state, Filed) or finding.build_ticket != BuildTicket(id) for finding in findings):
-            raise LedgerError(f"{id}: a bulk finding is no longer filed under this build ticket")
-        return findings
-
     def bulk_refusals(self, ticket: str) -> tuple[BulkRefusal, ...]:
         rows = cast(list[tuple[str, str, str, str]], self._connection.execute(
             "SELECT finding_id,ticket,reason,at FROM bulk_refusals WHERE ticket=? ORDER BY finding_id", (ticket,),
@@ -4955,7 +4992,10 @@ class Ledger:
         """
         if not ticket["base"]:
             raise LedgerError(f"{ticket['id']}: changed paths require a ticket base")
-        style_tip = self._style_branch_tip()[1]
+        return self._ticket_changed_paths(ticket, end, self._style_branch_tip()[1])
+
+    def _ticket_changed_paths(self, ticket: TicketRecord, end: str, style_tip: str) -> frozenset[str]:
+        """Read ticket_changed_paths for a ticket with a base, with a style tip the caller already resolved."""
         peers = cast(list[tuple[str]], self._connection.execute(
             "SELECT peer.checkpoint FROM ticket_predecessors p JOIN tickets peer "
             + "ON peer.id=CASE WHEN p.ticket=? THEN p.predecessor ELSE p.ticket END "
@@ -5003,8 +5043,9 @@ class Ledger:
             crates = tuple(sorted({crate for commit in trees for crate in self._tip(commit).crate_dirs}, key=len, reverse=True))
             prior, current = (self._reserve_references(self.open_ticket_reservation(ticket), trees)
                               for ticket in (predecessor, successor))
-            waiting = prior.paths | self.ticket_changed_paths(predecessor, ends[0])
-            selected = current.paths | self.ticket_changed_paths(successor, ends[1])
+            # The branch check below refuses the pair if the style tip moved after this read.
+            waiting = prior.paths | self._ticket_changed_paths(predecessor, ends[0], style_tip)
+            selected = current.paths | self._ticket_changed_paths(successor, ends[1], style_tip)
             overlap = ((waiting & protected_ticket_files(selected, crates))
                        | (selected & protected_ticket_files(waiting, crates))
                        | prior.crate_overlap(current, waiting, selected))
@@ -5111,7 +5152,7 @@ class Ledger:
         )
 
     def _record_build_checks(self, checks: tuple[tuple[str, BuiltEntryEvidence], ...]) -> tuple[FindingNotBuilt, ...]:
-        """Apply merge check outcomes inside the caller's transaction."""
+        """Record the build evidence inside the caller's transaction."""
         now = _now()
         not_built: list[FindingNotBuilt] = []
         for finding_id, evidence in checks:
@@ -5526,7 +5567,7 @@ class Ledger:
         return tuple(self._held(finding_id) for (finding_id,) in rows)
 
     def recheck_merged_findings(self) -> tuple[FindingNotBuilt, ...]:
-        """Apply current merge checks to filed findings with merged proposal tickets."""
+        """Check the build evidence for filed findings with merged proposal tickets."""
         with self.git_operation("held recheck-merged"), self._connection:
             _ = self._connection.execute("BEGIN IMMEDIATE")
             rows = cast(list[tuple[str, str]], self._connection.execute(
@@ -6105,7 +6146,7 @@ class Ledger:
         return OuterBindingBlocked(f"rename blocked by outer binding {name!r} at line {line}", name, line, text)
 
     def judged_commit(self, finding: HeldFinding) -> JudgedCommit | NoJudgedCommit:
-        """Judging-ticket completion for merge checks; use finding_anchor to read source coordinates."""
+        """Read the judging result for build verification. Use finding_anchor to read source coordinates."""
         return self._judged_from(self._judging_ticket(finding.ticket))
 
     def _finding_history(self, finding: HeldFinding) -> FindingSourceHistory:
@@ -6969,7 +7010,13 @@ class Ledger:
             if blob:
                 self._finding_objects.add(blob)
         if key not in self._commit_files:
-            self._commit_files[key] = self._file_at(commit, path)
+            blob = self._tip(commit).blobs.get(path, "")
+            content = self._blob_bytes.get(blob) if blob else None
+            if content is None:
+                content = self._file_at(commit, path)
+                if blob and isinstance(content, bytes):
+                    self._blob_bytes[blob] = content
+            self._commit_files[key] = content
         return self._commit_files[key]
 
     def _declared_blob(self, blob: str, source: str) -> DeclaredFile:
@@ -7918,6 +7965,7 @@ class Ledger:
                     if not self._judgment_objects_available((blob,)):
                         _ = _git_bytes(self.repo, "cat-file", "blob", blob)
         for blob, content in contents:
+            self._blob_bytes[blob] = content
             for key in coordinates[blob]:
                 self._commit_files[key] = content
             try:
@@ -8098,38 +8146,6 @@ class Ledger:
                   finding.kind, finding.before, finding.after, finding.ticket,
                   asdict(finding.follow), asdict(self._finding_history(finding)))
         return hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
-
-    def rename_judgment_site(self, finding: HeldFinding, at: str) -> RenameJudgmentSite | NeedsJudgment:
-        """Offer only changed owners/lines for a fresh proof, preserving every history barrier.
-
-        This does not judge a rename. The shared executor must still prove rule applicability,
-        references and all safety constraints before publishing fresh evidence.
-        """
-        evidence = self._site_proof(finding, at)
-        if not isinstance(evidence, NeedsJudgment):
-            return NeedsJudgment("site does not require a fresh judgment")
-        if evidence.reason not in {"unchanged source site not proved",
-                                   "enclosing item, owner, imports or original inputs changed"}:
-            return evidence
-        definition = next((rule for rule in self._load_rules() if rule.rule_id == base_rule(finding.rule)), None)
-        if definition is None or definition.blob != finding.rule_blob:
-            return NeedsJudgment("rule changed since judged")
-        if definition.name != "prefer-type-named-fields-and-bindings" or finding.kind != "rename":
-            return NeedsJudgment("rule applicability is not machine-checkable")
-        tip = self._tip(at)
-        try:
-            self._check_cell_path(definition, finding.path, tip)
-        except LedgerError as error:
-            return NeedsJudgment(str(error))
-        anchor = self.finding_anchor(finding)
-        if isinstance(anchor, NeedsJudgment):
-            return anchor
-        # Use the shared diff mapper, including replacement hunks. A location is only a
-        # candidate: no coordinate mapping by itself licenses changed code.
-        mapped = self._outside_mapping(anchor.commit, tip.commit, finding.path, anchor.line)
-        if not isinstance(mapped, declarations.MappedDeclaration):
-            return NeedsJudgment("current declaration location is unproved")
-        return RenameJudgmentSite(FindingAnchor(tip.commit, mapped.path, mapped.line))
 
     def _declaration_outcome(self, finding: HeldFinding, tip: RepositoryTip, rust_files: frozenset[str],
                              approved: Callable[[Path], bool], renames: tuple[BuiltRename, ...],
@@ -8572,6 +8588,8 @@ class Ledger:
     def _release_declaration_commit(self, commit: str) -> None:
         """Release historical bytes and comparison data after their findings finish."""
         self._commit_files = {key: value for key, value in self._commit_files.items() if key[0] != commit}
+        kept = {id(value) for value in self._commit_files.values()}
+        self._blob_bytes = {blob: value for blob, value in self._blob_bytes.items() if id(value) in kept}
         self._item_bodies = {key: value for key, value in self._item_bodies.items() if key[0] != commit}
         self._name_sites = {key: value for key, value in self._name_sites.items() if key[0] != commit}
         self._outside_bodies = {key: value for key, value in self._outside_bodies.items() if key[0] != commit and key[2] != commit}
@@ -8595,6 +8613,7 @@ class Ledger:
             self._declared_blobs.clear()
             self._active_declarations.clear()
             self._commit_files.clear()
+            self._blob_bytes.clear()
             self._item_bodies.clear()
             self._name_sites.clear()
             self._outside_diffs.clear()
@@ -9249,7 +9268,22 @@ class Ledger:
                 # Keep a legacy successful listed view until its tip or rule inputs change.
                 self._listed_site_observation = observation
                 return
+        if self._membership_source == style_config.ReaderSource.RUST:
+            started = time.monotonic()
+            listed = self._rust_listed_sites(tip, checkout, pins)
+            rust_seconds = time.monotonic() - started
+            with self._connection:
+                self._store_listed_sites(tip, definitions, listed)
+            self._listed_site_observation = observation
+            self._compare_listed_sites(tip, definitions, catalog, listed, rust_seconds)
+            return
+        sites = self._python_listed_sites(tip, definitions, catalog)
+        with self._connection:
+            self._store_listed_sites(tip, definitions, sites)
+        self._listed_site_observation = observation
 
+    def _python_listed_sites(self, tip: RepositoryTip, definitions: Sequence[Rule], catalog: str) -> set[ListedSite]:
+        """Enumerate every listing rule's sites at `tip` in Python; the fact cache it fills is committed."""
         # Pre-filter rules share the Rust and generator path universe.
         sites: set[ListedSite] = set()
         facts = RefillFacts(self._connection, str(self.git_common_directory(self.repo)), catalog)
@@ -9288,18 +9322,65 @@ class Ledger:
                     sites.add(ListedSite(definition.rule_id, candidate.file, tip.crate(candidate.file),
                                          candidate.line, candidate.text))
             facts.finish()
-            blobs = {rule.rule_id: rule.blob for rule in definitions}
-            _ = self._connection.execute("DELETE FROM listed_rules WHERE tip=?", (tip.commit,))
-            _ = self._connection.executemany(
-                "INSERT INTO listed_rules(rule,rule_blob,tip) VALUES (?,?,?)",
-                [(rule.rule_id, rule.blob, tip.commit) for rule in definitions],
-            )
-            _ = self._connection.executemany(
-                "INSERT INTO listed_sites(rule,rule_blob,tip,path,line,text) VALUES (?,?,?,?,?,?)",
-                [(site.rule, blobs[site.rule], tip.commit, site.path, site.line, site.text)
-                 for site in sorted(sites, key=lambda site: (site.rule, site.path, site.line, site.text))],
-            )
-        self._listed_site_observation = observation
+        return sites
+
+    def _compare_listed_sites(self, tip: RepositoryTip, definitions: Sequence[Rule], catalog: str,
+                              listed: set[ListedSite], rust_seconds: float) -> None:
+        """Append one line that compares the stored Rust sites with the Python enumeration at the same tip.
+
+        nate, 2026-12-01, for membership=rust: "we should definitely measure and compare as we go".
+        """
+        started = time.monotonic()
+        try:
+            python = self._python_listed_sites(tip, definitions, catalog)
+        except LedgerError as error:
+            outcome = f"python failed: {error}"
+            python_part = "python failed"
+        else:
+            python_only, rust_only = python - listed, listed - python
+            outcome = ("same" if not python_only and not rust_only
+                       else f"differ: {len(python_only)} only in python, {len(rust_only)} only in rust")
+            python_part = f"python {len(python)} sites"
+            if python_only or rust_only:
+                differences = [f"python only {_site_line(site)}" for site in sorted(python_only, key=_site_order)]
+                differences += [f"rust only {_site_line(site)}" for site in sorted(rust_only, key=_site_order)]
+                with (self.database.parent / MEMBERSHIP_DIFFERENCES).open("a", encoding="utf-8") as log:
+                    _ = log.write(f"tip {tip.commit}\n" + "".join(f"  {line}\n" for line in differences))
+        python_seconds = time.monotonic() - started
+        stamp = datetime.now(user_zone()).isoformat(timespec="seconds")
+        line = (f"{stamp} tip {tip.commit[:10]} {python_part} {python_seconds:.2f} s "
+                + f"rust {len(listed)} sites {rust_seconds:.2f} s {outcome}\n")
+        with (self.database.parent / MEMBERSHIP_COMPARE).open("a", encoding="utf-8") as log:
+            _ = log.write(line)
+
+    def _rust_listed_sites(self, tip: RepositoryTip, checkout: Path,
+                           pins: tuple[tuple[str, str], ...]) -> set[ListedSite]:
+        """Take every listing rule's sites from `cargo style sites --all` at the tip that Python resolved."""
+        try:
+            listed = style_reader.read_listed_rules(self.repo, self.database, checkout, tip.commit)
+        except style_reader.ReaderError as error:
+            raise LedgerError(f"cargo style sites: {error}") from error
+        if listed.tip != tip.commit:
+            raise LedgerError(f"cargo style sites listed tip {listed.tip}, but the refill reads {tip.commit}")
+        if listed.rule_pins != dict(pins) or set(listed.sites) != set(listed.rule_pins):
+            raise LedgerError(f"cargo style sites listed rules {sorted(listed.rule_pins.items())}, "
+                              + f"but the refill reads {list(pins)}")
+        return {ListedSite(rule, site.path, tip.crate(site.path), site.line, site.text)
+                for rule, rows in listed.sites.items() for site in rows}
+
+    def _store_listed_sites(self, tip: RepositoryTip, definitions: Sequence[Rule], sites: set[ListedSite]) -> None:
+        """Replace the listed markers and sites of `tip`; the caller holds the transaction."""
+        blobs = {rule.rule_id: rule.blob for rule in definitions}
+        _ = self._connection.execute("DELETE FROM listed_rules WHERE tip=?", (tip.commit,))
+        _ = self._connection.executemany(
+            "INSERT INTO listed_rules(rule,rule_blob,tip) VALUES (?,?,?)",
+            [(rule.rule_id, rule.blob, tip.commit) for rule in definitions],
+        )
+        _ = self._connection.executemany(
+            "INSERT INTO listed_sites(rule,rule_blob,tip,path,line,text) VALUES (?,?,?,?,?,?)",
+            [(site.rule, blobs[site.rule], tip.commit, site.path, site.line, site.text)
+             for site in sorted(sites, key=lambda site: (site.rule, site.path, site.line, site.text))],
+        )
 
     def _listed_sites(self, rule: str, tip: RepositoryTip) -> tuple[ListedSite, ...]:
         rows = cast(list[tuple[str, int, str]], self._connection.execute(
@@ -10050,28 +10131,90 @@ class NoSplitRecorded:
     """The unit has no completed split scan."""
 
 
-def require_split_table(repo: Path) -> None:
+def require_split_table(database: Path) -> None:
     """Refuse an old stored schema before a split scans its backup."""
-    database = ledger_location(repo).database
-    with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True,
+    with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True,
                                 timeout=BUSY_TIMEOUT_SECONDS)) as connection:
         if not connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='refill_results'").fetchone():
             raise LedgerError("ledger has no refill_results (schema below 25)")
 
 
-def record_split(repo: Path, unit: str, split: RecordedSplit, *,
-                 busy_timeout_seconds: float = BUSY_TIMEOUT_SECONDS) -> None:
-    """Save a complete split without changing the last refill result."""
-    database = ledger_location(repo).database
-    with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=rw", uri=True,
-                                timeout=busy_timeout_seconds)) as connection, connection:
-        _ = connection.execute(
-            "INSERT INTO refill_results(unit,at,outcome,split_at,ready,changed,structure,other) "
-            + "VALUES (?,'','',?,?,?,?,?) ON CONFLICT(unit) DO UPDATE SET "
-            + "split_at=excluded.split_at,ready=excluded.ready,changed=excluded.changed,"
-            + "structure=excluded.structure,other=excluded.other",
-            (unit, split.measured_at, split.ready, split.changed, split.structure, split.other),
-        )
+class SplitTimedOut(TimeoutError):
+    """The split has used all of its time."""
+
+
+@dataclass(frozen=True)
+class SplitDeadline:
+    at: float
+    timeout_minutes: float
+    clock: Callable[[], float] = time.monotonic
+
+    def timeout_error(self) -> SplitTimedOut:
+        return SplitTimedOut(f"time limit of {self.timeout_minutes:g} min reached")
+
+    def remaining_seconds(self) -> float:
+        remaining = self.at - self.clock()
+        if remaining <= 0:
+            raise self.timeout_error()
+        return remaining
+
+
+def record_split(repo: Path, unit: str, split: RecordedSplit) -> None:
+    """Save a complete split for a repository."""
+    database = ledger_location(repo).database.resolve()
+    with closing(sqlite3.connect(database.as_uri() + "?mode=rw", uri=True,
+                                timeout=BUSY_TIMEOUT_SECONDS)) as connection, connection:
+        _upsert_split(connection, unit, split)
+
+
+def record_split_at(database: Path, unit: str, split: RecordedSplit, *, deadline: SplitDeadline) -> None:
+    """Use the deadline until commit starts, then report the commit result."""
+    _ = deadline.remaining_seconds()
+    with closing(sqlite3.connect(database.as_uri() + "?mode=rw", uri=True, timeout=0)) as connection:
+        remaining = deadline.remaining_seconds()
+        busy_ms = int(1000 * min(BUSY_TIMEOUT_SECONDS, remaining))
+        _ = connection.execute(f"PRAGMA busy_timeout = {busy_ms}")
+        # The ledger uses rollback journaling. An exclusive lock covers both the write and commit.
+        try:
+            _ = connection.execute("BEGIN EXCLUSIVE")
+        except sqlite3.OperationalError as error:
+            # SQLite rounds the busy timeout to milliseconds.
+            if remaining <= BUSY_TIMEOUT_SECONDS and error.sqlite_errorcode == sqlite3.SQLITE_BUSY:
+                raise deadline.timeout_error() from error
+            raise
+        _ = deadline.remaining_seconds()
+        _ = connection.execute("PRAGMA busy_timeout = 0")
+        _upsert_split(connection, unit, split)
+        _ = deadline.remaining_seconds()
+        connection.commit()
+
+
+def _upsert_split(connection: sqlite3.Connection, unit: str, split: RecordedSplit) -> None:
+    _ = connection.execute(
+        "INSERT INTO refill_results(unit,at,outcome,split_at,ready,changed,structure,other) "
+        + "VALUES (?,'','',?,?,?,?,?) ON CONFLICT(unit) DO UPDATE SET "
+        + "split_at=excluded.split_at,ready=excluded.ready,changed=excluded.changed,"
+        + "structure=excluded.structure,other=excluded.other",
+        (unit, split.measured_at, split.ready, split.changed, split.structure, split.other),
+    )
+
+
+def atomic_write(path: Path, data: bytes) -> None:
+    """Replace the file with the data in one rename, so a reader sees the old or the new bytes only."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.", delete=False) as temporary:
+        staged = Path(temporary.name)
+        try:
+            _ = temporary.write(data)
+            temporary.flush()
+            os.fsync(temporary.fileno())
+        except BaseException:
+            staged.unlink(missing_ok=True)
+            raise
+    try:
+        os.replace(staged, path)
+    finally:
+        staged.unlink(missing_ok=True)
 
 
 def publication_path(repo: Path, name: str) -> Path:
@@ -10239,8 +10382,10 @@ def _wake_sync_waiters(repo: Path, ticket_id: str) -> None:
         print("style_ledger: wake: " + " ".join(str(error).splitlines()))
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
+@lru_cache(maxsize=None)
+def _parser(prog: str) -> argparse.ArgumentParser:
+    """Build the command parser once per program name; parsing does not change it."""
+    parser = argparse.ArgumentParser(prog=prog, description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     migrate = commands.add_parser("migrate-staff-ids")
     _ = migrate.add_argument("--repo", required=True)
@@ -10359,6 +10504,11 @@ def main() -> None:
                     actor = command.add_mutually_exclusive_group(required=True)
                     _ = actor.add_argument("--ticket", default="")
                     _ = actor.add_argument("--person", default=None)
+    return parser
+
+
+def main() -> None:
+    parser = _parser(os.path.basename(sys.argv[0]))
     args = parser.parse_args(namespace=LedgerArguments())
     if not args.repo:
         parser.error("--repo is required")

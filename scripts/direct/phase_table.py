@@ -2,10 +2,13 @@
 """Build and render a unit run's plan-phase table from durable events."""
 
 from __future__ import annotations
+
 try:
     with open(__file__[:__file__.rfind("/") + 1] + "../lib/package_root.py") as _package_root: exec(_package_root.read(), {"__file__": _package_root.name})
 except FileNotFoundError:
     pass
+
+from scripts.direct import pass_record as pass_recorder
 
 import argparse
 import fcntl
@@ -28,7 +31,7 @@ from scripts.direct import plan_history, recorder_state
 from scripts.lib import unit_runs
 from scripts.lib.user_zone import user_zone
 from scripts.production import session_staff, staff, unit_config, unit_names
-from scripts.production.production_doc import Refusal, production_field
+from scripts.production.production_doc import Refusal
 from scripts.agents import remote
 
 # The finding_opened event schema uses these severities. Importing findings to
@@ -44,6 +47,7 @@ class Production(NamedTuple):
 
 def read_production(path: Path, *, resolver: session_staff.RowResolver | None = None) -> Production:
     from scripts.production import unit_lookup
+    from scripts.production.production_doc import EnrolledPaths, ProductionPathsError, resolve_production_paths
 
     resolver = resolver if resolver is not None else session_staff.RowResolver(staff.snapshot())
     try:
@@ -53,14 +57,17 @@ def read_production(path: Path, *, resolver: session_staff.RowResolver | None = 
     doc = resolver.production_doc(owner)
     if not isinstance(doc, session_staff.ProductionDoc):
         raise Refusal(f"cannot read production doc: {path}: {owner.name}: {doc.reason}")
+    branch = resolver.merge_branch(owner)
+    if isinstance(branch, session_staff.BranchUnreadable):
+        raise Refusal(f"{doc.path}: {branch.reason}")
     try:
-        lines = doc.path.read_text(encoding="utf-8").splitlines()
-    except (OSError, UnicodeError) as error:
-        raise Refusal(f"cannot read production doc: {path}: {error}") from error
-    _ = production_field(lines, "Merge branch")
-    _ = production_field(lines, "Showrunner checkout")
-    if Path(production_field(lines, "Log")).is_absolute():
-        raise Refusal("production Log must be relative to Showrunner checkout")
+        enrolled = doc.machine == remote.local_machine() and isinstance(resolve_production_paths(doc.path), EnrolledPaths)
+    except ProductionPathsError as error:
+        raise Refusal(str(error)) from error
+    if not enrolled:
+        binding = session_staff.showrunner_log_binding(doc.path, owner.showrunner_log)
+        if doc.machine == remote.local_machine():
+            _ = session_staff.showrunner_log(doc.path, binding, session_staff.showrunner_folder(doc.path))
     return Production(doc.path, owner.name, user_zone())
 
 
@@ -517,7 +524,7 @@ def _open_instance(
         )
         eta: StatedEta | ProjectedEta | EtaUnavailable
         eta = stated_event.eta
-        now = datetime.fromtimestamp(plan_history.now_epoch(), UTC)
+        now = datetime.fromtimestamp(pass_recorder.now_epoch(), UTC)
         if eta.time < now:
             delay = now - eta.time
             eta_range = eta.range
@@ -1138,7 +1145,7 @@ def _build_phase_record(
         typical = UnknownDuration()
     gap_samples = _gap_samples(run_events)
     gap = int(statistics.median(gap_samples)) if gap_samples else 0
-    now = datetime.fromtimestamp(plan_history.now_epoch(), UTC)
+    now = datetime.fromtimestamp(pass_recorder.now_epoch(), UTC)
     gap_before_first = isinstance(current, OpenPhase)
     previous_finish = now
     if isinstance(current, OpenPhase):
@@ -1186,7 +1193,7 @@ def _build_phase_record(
     return PhaseRecord(
         plan=plan_path,
         updated=datetime.fromtimestamp(
-            plan_history.now_epoch(), UTC
+            pass_recorder.now_epoch(), UTC
         ),
         current=current,
         phases=rows,

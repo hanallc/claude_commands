@@ -2,13 +2,14 @@
 from __future__ import annotations
 
 from scripts.lib.py_floor_test_support import interpreter_cache_environment
+from scripts.lib.helper_tree_test_support import FIXTURE_OWNER
 from scripts.lib import cancellation, test_phase
 
 from scripts.build_queue.queue_fixture import write_memory_config
 
 from collections import Counter
-from collections.abc import Callable, Generator
-from contextlib import ExitStack, contextmanager
+from collections.abc import Callable, Generator, Iterable, Mapping, MutableMapping
+from contextlib import AbstractContextManager, ExitStack, contextmanager, suppress
 from datetime import UTC, datetime
 from dataclasses import dataclass, replace
 import errno
@@ -32,15 +33,16 @@ from typing import ClassVar, cast, override
 
 from scripts.lint import memory_admit as gate
 
-from scripts.lint.memory_test_support import admission_policy_fixture, config_environment, fake_memory_readings, gate_isolation_environment, write_pressure_reading
+from scripts.lint.memory_test_support import (
+    admission_policy_fixture, fake_memory_readings, gate_isolation_environment, write_pressure_reading,
+)
 from scripts.build_queue import admission_protocol as wire
 from scripts.build_queue import admission_records as records
+from scripts.build_queue import named_machines
 from scripts.build_queue import admission_service as service
-from scripts.build_queue import placement
-from scripts.mac_test import claim_state, mac_test
-from scripts.build_hold import build_hold
+from scripts.build_queue import placement, queue_snapshot
+from scripts.mac_test import claim_state
 from scripts.build_hold.owning_session import NoOwningSession, OwningSession
-from scripts.build_targets import build_targets
 from scripts.build_queue.queue_fixture import blocking_slot, fixture_reservation, write_process, write_scope
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS, LauncherHangGuard
 from scripts.lib.socket_test_support import short_socket_directory
@@ -50,7 +52,9 @@ GIB = records.GIB
 DEFAULT_WIDTH = records.RequestedTestWidth(8)
 DEFAULT_CALL = test_phase.CallRecord("call-1")
 FIXTURE_POLICY = admission_policy_fixture()
-SERVING_POLL_SECONDS = 0.05
+# run_once wakes for each scheduled pass and each socket, eventfd or watch event, and loop_turn
+# wakes it for a test thread. This cap only bounds an idle turn.
+SERVING_POLL_SECONDS = 1.0
 
 
 class FakeClock:
@@ -133,11 +137,15 @@ class ObservedAdmissionServer(service.AdmissionServer):
     def __init__(self, state_dir: Path, clock: service.Clock, readings: service.Readings,
                  proc: service.Proc, *, fault: Callable[[str], None], socket_path: Path,
                  check_access: Callable[[str], None], before_admission: Callable[[], None],
-                 host_probe: Callable[[placement.HostEvidenceKey], placement.HostEvidence] | None = None) -> None:
+                 host_probe: Callable[[placement.HostEvidenceKey], placement.HostEvidence] | None = None,
+                 job_start_reader: Callable[[wire.Owner], records.CiJobStart] | None = None,
+                 caller_role: Callable[[int], named_machines.CallerRole] | None = None,
+                 mac_queue_caller: Callable[[int], bool] | None = None) -> None:
         self.check_access: Callable[[str], None] = check_access
         self.before_admission: Callable[[], None] = before_admission
         self.wake_lock: threading.Lock = threading.Lock()
-        super().__init__(state_dir, clock, readings, proc, fault=fault, socket_path=socket_path, host_probe=host_probe)
+        super().__init__(state_dir, clock, readings, proc, fault=fault, socket_path=socket_path, host_probe=host_probe,
+                         job_start_reader=job_start_reader, caller_role=caller_role, mac_queue_caller=mac_queue_caller)
 
     @override
     def close(self) -> None:
@@ -244,17 +252,19 @@ class ObservedAdmissionServer(service.AdmissionServer):
 
 class TestProcesses:
     """Real pidfds with private resident-memory files."""
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, *, private: bool = False, private_child_starts: bool = False) -> None:
         self.path: Path = path
+        self.private: bool = private
         path.mkdir(parents=True, exist_ok=True)
-        self.children: list[subprocess.Popen[bytes]] = []
+        self.private_child_starts: bool = private_child_starts
+        self.children: dict[int, subprocess.Popen[bytes]] = {}
         self.starts: dict[int, str] = {}
         self.fixture_owners: dict[int, str] = {}
 
     def spawn(self, used: int = GIB) -> wire.Owner:
         child = subprocess.Popen(["sleep", "300"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        self.children.append(child)
-        start = records.process_start_time(child.pid)
+        self.children[child.pid] = child
+        start = str(child.pid) if self.private or self.private_child_starts else records.process_start_time(child.pid)
         if start is None:
             raise RuntimeError("child has no process start time")
         self.starts[child.pid] = start
@@ -271,8 +281,20 @@ class TestProcesses:
         return gate.process_table(self.path)
 
     def owner_start(self, pid: int) -> service.LiveOwnerIdentity | service.OwnerProcessGone:
-        start = self.fixture_owners[pid] if pid in self.fixture_owners else records.process_start_time(pid)
+        if self.private:
+            start = self.starts.get(pid)
+        elif self.private_child_starts and (child := self.children.get(pid)) is not None:
+            start = self.starts[pid] if child.poll() is None else None
+        else:
+            start = self.fixture_owners[pid] if pid in self.fixture_owners else records.process_start_time(pid)
         return service.OwnerProcessGone() if start is None else service.LiveOwnerIdentity(start)
+
+    def owner_process(self, pid: int) -> service.OwnerProcessReading:
+        if self.private_child_starts and pid in self.children:
+            if isinstance(self.owner_start(pid), service.OwnerProcessGone):
+                return service.OwnerProcessGone()
+            return service.linux_owner_process(pid, self.path)
+        return service.linux_owner_process(pid, self.path if self.private else Path("/proc"))
 
     def pidfd(self, pid: int) -> int:
         return os.pidfd_open(os.getpid() if pid in self.fixture_owners else pid)
@@ -281,12 +303,15 @@ class TestProcesses:
         return gate.reservation_lifetime(row, owner_live)
 
     def kill(self, owner: wire.Owner) -> None:
-        child = next(child for child in self.children if child.pid == owner.pid)
+        child = self.children[owner.pid]
         child.kill()
         _ = child.wait(timeout=TEST_HANG_GUARD_SECS)
+        if self.private:
+            del self.starts[owner.pid]
+            (self.path / str(owner.pid) / "stat").unlink()
 
     def close(self) -> None:
-        for child in self.children:
+        for child in self.children.values():
             if child.poll() is None:
                 child.kill()
             _ = child.wait(timeout=TEST_HANG_GUARD_SECS)
@@ -297,6 +322,7 @@ class PrivateReadings:
     def __init__(self, root: Path) -> None:
         self.root: Path = root
         self.host_path: Path = root / "meminfo"
+        self.pressure_path: Path = root / "pressure"
         self.counts: Counter[str] = Counter()
 
     def host(self) -> records.HostMemory | records.ReadingUnavailable:
@@ -308,7 +334,11 @@ class PrivateReadings:
 
     def pressure(self, host: records.HostMemory, policy: records.AdmissionPolicy) -> records.Pressure:
         self.counts["pressure"] += 1
-        return gate.read_pressure(host, policy=policy)
+        return gate.read_pressure(host, policy=policy, pressure_path=self.pressure_path)
+
+    def build_space(self, floor: int) -> records.NoBuildSpaceHold:
+        self.counts[f"build_space:{floor}"] += 1
+        return records.NoBuildSpaceHold()
 
     def compilers(self) -> list[records.StepMemory]:
         self.counts["compilers"] += 1
@@ -351,57 +381,138 @@ class SocketPeer:
         self.socket.close()
 
 
+class RefillMark(threading.local):
+    clear_pending: bool = False
+
+
+class FixedSystemReader:
+    """Publish private evidence without an operating-system reader."""
+    def __init__(self, latest: service.SystemEvidence) -> None:
+        self.latest: service.SystemEvidence = latest
+        self.plans: list[service.SystemReadingPlan] = []
+        self.requests: int = 0
+
+    def update(self, plan: service.SystemReadingPlan) -> None:
+        self.plans.append(plan)
+
+    def request_read(self) -> None:
+        self.requests += 1
+
+    def raise_failure(self) -> None:
+        pass
+
+    def close(self) -> None:
+        pass
+
+
+class GaplessRefill:
+    """A patch.dict exit calls clear() and then update(); the clear waits for that update, so no reader sees an empty environment."""
+    def __init__(self, environ: MutableMapping[str, str]) -> None:
+        self.environ: MutableMapping[str, str] = environ
+        self.mark: RefillMark = RefillMark()
+
+    def clear(self) -> None:
+        """The clear waits for the next update() from this thread, so a direct os.environ.clear() keeps the environment while a fixture is open."""
+        self.mark.clear_pending = True
+
+    def update(self, values: Mapping[str, str] | Iterable[tuple[str, str]] = (), /, **keywords: str) -> None:
+        cleared, self.mark.clear_pending = self.mark.clear_pending, False
+        target = dict(values, **keywords)
+        for key, value in target.items():
+            self.environ[key] = value
+        if cleared:
+            for key in [key for key in self.environ if key not in target]:
+                # Another thread can remove the same key first.
+                with suppress(KeyError):
+                    del self.environ[key]
+
+
+class LoopAccess:
+    """Hold the private loop between its turns. Each entry is a loop_turn, so a sleeping loop wakes at once."""
+    def __init__(self, turn: Callable[[], AbstractContextManager[None]]) -> None:
+        self.turn: Callable[[], AbstractContextManager[None]] = turn
+        self.held: threading.local = threading.local()
+
+    def __enter__(self) -> None:
+        turns = cast(list[AbstractContextManager[None]], self.held.__dict__.setdefault("turns", []))
+        turn = self.turn()
+        turn.__enter__()
+        turns.append(turn)
+
+    def __exit__(self, *_details: object) -> None:
+        _ = cast(list[AbstractContextManager[None]], self.held.turns).pop().__exit__(None, None, None)
+
+
 class AdmissionFixture(ExitStack):
     """Every server test uses this temporary state, socket, clock and owner set."""
     def __init__(self, *, root: Path | None = None, log_dir: Path | None = None,
-                 skip_idle_spacing: bool = False) -> None:
+                 state_dir: Path | None = None, skip_idle_spacing: bool = False, private: bool = False,
+                 private_child_starts: bool = False) -> None:
         super().__init__()
         if not hasattr(os, "pidfd_open") or not Path("/sys/fs/cgroup/cgroup.controllers").exists():
             raise unittest.SkipTest("admission service needs Linux pidfd and cgroup v2")
-        if configuration := os.environ.get("CONF_DIR"):
-            _ = config_environment(Path(configuration))
         self.root: Path = root if root is not None else Path(self.enter_context(tempfile.TemporaryDirectory()))
-        self.temporary: Path = self.root / "tmp"
-        self.temporary.mkdir(parents=True, exist_ok=True)
-        # AF_UNIX addresses have a small byte limit; TMPDIR may be a deep merge checkout.
-        self.socket_dir: Path = Path(self.enter_context(
-            short_socket_directory()))
-        self.state_dir: Path = (log_dir if log_dir is not None else self.root / "log") / "admission"
-        self.state_dir.mkdir(parents=True, exist_ok=True)
-        self.socket_path: Path = self.socket_dir / "admission.sock"
-        self.scenery_reservations: set[str] = set()
-        self.skip_idle_spacing: bool = skip_idle_spacing
-        self.clock: FakeClock = FakeClock()
-        self.fault: Faults = Faults()
-        self.proc: TestProcesses = TestProcesses(self.root / "proc")
-        _ = self.callback(self.proc.close)
-        pressure = self.root / "pressure"
-        if not pressure.exists():
-            write_pressure_reading(pressure)
-        memory = ({"BUILDLOG_MEMINFO": str(self.root / "meminfo"),
-                   "BUILDLOG_MEMORY_PRESSURE": str(self.root / "pressure")}
-                  if (self.root / "meminfo").exists() else fake_memory_readings(
-                      self.root, available_kib=60 * GIB // 1024, total_kib=60 * GIB // 1024))
-        environment = {**gate_isolation_environment(self.root), **memory,
-            "BUILDLOG_BUILDS_CGROUP": str(self.root / "builds.slice"),
-            "BUILDLOG_LIVE_MEMORY_TRIPWIRE": str(self.root / "live-memory-reads.jsonl"),
-            "LINT_CONFIG_READER": str(Path(__file__).resolve().parents[1] / "lint/lint_config.sh"),
-            "ADMISSION_SOCKET": str(self.socket_path), "BUILDLOG_DIR": str(self.state_dir.parent),
-            "BUILDLOG_PROC": str(self.proc.path), "LINT_CONFIG_FILE": str(self.root / "lint.conf"),
-            "BUILDLOG_RUN": "",
-            "NOTIFY_SOCKET": "", "LISTEN_FDS": "",
-            "NOTIFIER_SESSIONS_DIR": str(self.root / "sessions"), "USER_ZONE": "UTC",
-            "HOME": str(self.root), "TMPDIR": str(self.temporary),
-            **interpreter_cache_environment(self.root / "cache")}
-        self.enter_context(mock.patch.dict(os.environ, environment))
-        if not (self.root / "build_admission.conf").exists():
-            write_memory_config(self.root / "build_admission.conf")
-        self.readings: PrivateReadings = PrivateReadings(self.root)
-        self.turn_gate: threading.Lock = threading.Lock()
-        self.loop_access: threading.RLock = threading.RLock()
-        self.serving_active: threading.Event = threading.Event()
-        self.loop_permission: threading.local = threading.local()
         try:
+            self.enter_context(mock.patch.dict(os.environ, gate_isolation_environment(self.root)))
+            self.temporary: Path = self.root / "tmp"
+            self.temporary.mkdir(parents=True, exist_ok=True)
+            logs = log_dir if log_dir is not None else self.root / "log"
+            self.state_dir: Path = state_dir if state_dir is not None else logs / "admission"
+            self.state_dir.mkdir(parents=True, exist_ok=True)
+            self.scenery_reservations: set[str] = set()
+            self.skip_idle_spacing: bool = skip_idle_spacing
+            self.clock: FakeClock = FakeClock()
+            self.fault: Faults = Faults()
+            self.proc: TestProcesses = TestProcesses(self.root / "proc", private=private,
+                                                    private_child_starts=private_child_starts)
+            _ = self.callback(self.proc.close)
+            pressure = self.root / "pressure"
+            if not pressure.exists():
+                write_pressure_reading(pressure)
+            memory = ({"BUILDLOG_MEMINFO": str(self.root / "meminfo"),
+                       "BUILDLOG_MEMORY_PRESSURE": str(self.root / "pressure")}
+                      if (self.root / "meminfo").exists() else fake_memory_readings(
+                          self.root, available_kib=60 * GIB // 1024, total_kib=60 * GIB // 1024))
+            environment = {**memory,
+                "BUILD_TARGETS_STATE_DIR": str(self.root / "target-state"),
+                "GATE_STATE_DIR": str(self.root / "gate-state"),
+                "BUILDLOG_BUILDS_CGROUP": str(self.root / "builds.slice"),
+                "BUILDLOG_LIVE_MEMORY_TRIPWIRE": str(self.root / "live-memory-reads.jsonl"),
+                "LINT_CONFIG_READER": str(Path(__file__).resolve().parents[1] / "lint/lint_config.sh"),
+                "BUILDLOG_DIR": str(logs),
+                "BUILDLOG_PROC": str(self.proc.path),
+                "BUILDLOG_RUN": "",
+                "NOTIFY_SOCKET": "", "LISTEN_FDS": "",
+                "NOTIFIER_SESSIONS_DIR": str(self.root / "sessions"), "USER_ZONE": "UTC",
+                "HOME": str(self.root), "TMPDIR": str(self.temporary),
+                **interpreter_cache_environment(self.root / "cache")}
+            refill = GaplessRefill(os.environ)
+            _ = self.enter_context(mock.patch.object(os.environ, "clear", refill.clear))
+            _ = self.enter_context(mock.patch.object(os.environ, "update", refill.update))
+            self.enter_context(mock.patch.dict(os.environ, environment))
+            _ = os.environ.pop("BUILD_TARGETS_STATE_DIR", None)
+            (self.root / ".local/state").mkdir(parents=True, exist_ok=True)
+            # Use private settings for socket allocation. AF_UNIX limits the path length.
+            self.socket_dir: Path = Path(self.enter_context(short_socket_directory()))
+            self.socket_path: Path = self.socket_dir / "admission.sock"
+            os.environ["ADMISSION_SOCKET"] = str(self.socket_path)
+            if not (self.root / "build_admission.conf").exists():
+                write_memory_config(self.root / "build_admission.conf")
+            self.readings: PrivateReadings = PrivateReadings(self.root)
+            self.turn_gate: threading.Lock = threading.Lock()
+            # The loop holds loop_lock while it waits for events. A test thread takes it only through
+            # loop_turn or loop_access, which wake the loop first.
+            self.loop_lock: threading.RLock = threading.RLock()
+            self.loop_access: LoopAccess = LoopAccess(self.loop_turn)
+            self.serving_active: threading.Event = threading.Event()
+            self.loop_permission: threading.local = threading.local()
+            # The job start of each CI front pid; a fixture never reads a real runner process.
+            self.job_starts: dict[int, records.CiJobStart] = {}
+            # The test process has no Claude session chain; a test that checks List 845 sets its own role.
+            self.caller_role: Callable[[int], named_machines.CallerRole] = (
+                lambda pid: named_machines.ShowrunnerCaller("fixture showrunner"))
+            # The test process runs no mac_queue_run.py; a test of the Mac queue route sets its own answer.
+            self.mac_queue_caller: Callable[[int], bool] = lambda pid: False
             self.server: ObservedAdmissionServer = self.new_server()
         except BaseException:
             self.close()
@@ -411,10 +522,16 @@ class AdmissionFixture(ExitStack):
     def new_server(self, *, start: bool = True) -> ObservedAdmissionServer:
         server = ObservedAdmissionServer(self.state_dir, self.clock, self.readings, self.proc,
                                          fault=self.fault, socket_path=self.socket_path, check_access=self.require_loop_turn,
-                                         before_admission=self.advance_idle_spacing, host_probe=self.read_provider)
+                                         before_admission=self.advance_idle_spacing, host_probe=self.read_provider,
+                                         job_start_reader=self.read_job_start,
+                                         caller_role=lambda pid: self.caller_role(pid),
+                                         mac_queue_caller=lambda pid: self.mac_queue_caller(pid))
         if start:
             server.start()
         return server
+
+    def read_job_start(self, owner: wire.Owner) -> records.CiJobStart:
+        return self.job_starts.get(owner.pid, records.NO_JOB_START)
 
     def read_provider(self, key: placement.HostEvidenceKey) -> placement.HostEvidence:
         return placement.HostEvidenceUnavailable(key, self.clock.now(), "the fixture has no provider transport")
@@ -436,10 +553,10 @@ class AdmissionFixture(ExitStack):
             previous = real_monotonic()
             try:
                 while not stopped.is_set():
-                    current = real_monotonic()
-                    self.clock.advance(current - previous)
-                    previous = current
                     with self.loop_turn():
+                        current = real_monotonic()
+                        self.clock.advance(current - previous)
+                        previous = current
                         self.server.run_once(SERVING_POLL_SECONDS)
             except BaseException as error:
                 failures.append(error)
@@ -483,7 +600,7 @@ class AdmissionFixture(ExitStack):
         try:
             if depth == 0 and self.serving_active.is_set() and not getattr(self.loop_permission, "serves_loop", False):
                 self.server.wake_loop()
-            if not self.loop_access.acquire(timeout=TEST_HANG_GUARD_SECS):
+            if not self.loop_lock.acquire(timeout=TEST_HANG_GUARD_SECS):
                 raise AssertionError(f"the private admission loop did not yield within {TEST_HANG_GUARD_SECS} seconds")
         finally:
             if depth == 0:
@@ -493,7 +610,7 @@ class AdmissionFixture(ExitStack):
             yield
         finally:
             self.loop_permission.depth -= 1
-            self.loop_access.release()
+            self.loop_lock.release()
 
     def configure(self, **seconds: float) -> None:
         write_memory_config(self.root / "build_admission.conf", **{name: str(value) for name, value in seconds.items()})
@@ -667,7 +784,7 @@ class AdmissionFixture(ExitStack):
 
     def hold_starts(self, *, unreadable: bool = False) -> None:
         """Hold new starts without creating a running reservation."""
-        path = self.root / "pressure"
+        path = self.readings.pressure_path
         if unreadable:
             path.unlink()
         else:
@@ -720,7 +837,8 @@ class AdmissionFixture(ExitStack):
             capture_output=True, timeout=3, check=False)
         if probe.returncode:
             raise unittest.SkipTest("real transient scope needs a user systemd manager")
-        child: subprocess.Popen[bytes] = subprocess.Popen(["systemd-run", "--user", "--scope", "--quiet", "--expand-environment=no", f"--unit={unit}",
+        child: subprocess.Popen[bytes] = subprocess.Popen([
+            "systemd-run", "--user", "--scope", "--quiet", "--collect", "--expand-environment=no", f"--unit={unit}",
             "sh", "-c", "echo $$; sleep 300 & wait"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         def stop() -> None:
             _ = subprocess.run(["systemctl", "--user", "stop", unit], capture_output=True,
@@ -980,6 +1098,13 @@ def reply_bytes(reply: wire.Reply) -> bytes:
     return wire.encode_reply(reply).encode()
 
 
+def publish_fixture_view(directory: Path, reading: records.QueueRead, written_at: float,
+                         pass_interval: float = 30) -> None:
+    directory.mkdir(parents=True, exist_ok=True)
+    queue_snapshot.write_view_snapshot(directory, written_at, written_at + pass_interval,
+                                       reply_bytes(wire.ViewReply(reading)))
+
+
 def queue_decision(available: int, total: int | records.UnknownHostTotal, need: int,
                    running: list[records.StepMemory], pressure: records.Pressure = records.NO_PRESSURE_HOLD,
                    *, policy: records.AdmissionPolicy = FIXTURE_POLICY) -> records.AdmissionDecision:
@@ -1057,6 +1182,8 @@ def private_provider_evidence(fixture: AdmissionFixture, key: placement.HostEvid
                               paths: claim_state.StatePaths,
                               eligibility: placement.HostEligibility = PRIVATE_HOST_ALLOWED) -> PrivateHostEvidence:
     """Read only the fixture's provider records and checked local process identities."""
+    from scripts.mac_test import mac_test
+
     adopted: list[placement.AdoptedProviderClaim] = []
     cleanup: list[placement.RetainedCleanupClaim] = []
     with claim_state.locked(paths.lock):
@@ -1066,12 +1193,15 @@ def private_provider_evidence(fixture: AdmissionFixture, key: placement.HostEvid
     diagnostic: placement.BusyProviderDiagnostic | placement.NoProviderDiagnostic = placement.NO_PROVIDER_DIAGNOSTIC
     scope = None
     if key.destination.provider == "local":
+        from scripts.build_hold import build_hold
+        from scripts.build_targets import build_targets
+
         directory = fixture.root / "build-hold"
         owner = key.local_hold_owner
         lineage = (build_targets.read_caller_lineage(fixture.proc.path, owner.pid, owner.start_time)
                    if isinstance(owner, placement.SubmittingOwner) and owner.host == fixture.server.host
                    else build_targets.UnavailableCallerLineage("the local caller identity is unavailable"))
-        blocking = build_targets.hold_waited_on(build_hold.natedev_holds(directory), key.session, directory, lineage)
+        blocking = build_targets.hold_waited_on(build_hold.home_holds(directory), key.session, directory, lineage)
         if not isinstance(blocking, build_targets.NoBlockingHold):
             eligibility = placement.TemporaryExclusion("blocked")
             try:
@@ -1084,7 +1214,7 @@ def private_provider_evidence(fixture: AdmissionFixture, key: placement.HostEvid
         block = mac_test.blocking_claim_block(paths, key.session)
         if not isinstance(block, mac_test.NoMacBlock):
             eligibility = placement.TemporaryExclusion("blocked")
-        scope = claim_state.target_claim_scope(paths, key.repository)
+        scope = claim_state.target_claim_scope(paths, key.repository) if claims else None
     generation = ""
     controller = paths.directory / "controller.json"
     if controller.exists():
@@ -1243,7 +1373,10 @@ def caller_admission(test: unittest.TestCase, root: Path, environment: dict[str,
 
     fixture.server.host_probe = provider
     _ = environment.setdefault("LINT_CONFIG_READER", os.environ["LINT_CONFIG_READER"])
-    for key in ("XDG_CACHE_HOME", "USER_ZONE", "ADMISSION_SOCKET", "LINT_CONFIG_FILE", "BUILDLOG_PROC", "BUILDLOG_MEMINFO",
+    if not records.owner_given(environment):
+        # A child process with no owner says the fixture started it, so the queue never refuses it.
+        environment["CLAUDE_SESSION_NAME"] = FIXTURE_OWNER
+    for key in ("XDG_CACHE_HOME", "USER_ZONE", "ADMISSION_SOCKET", "BUILDLOG_PROC", "BUILDLOG_MEMINFO",
                 "BUILDLOG_MEMORY_PRESSURE", "BUILDLOG_BUILDS_CGROUP", "BUILDLOG_CI_CGROUP", "BUILDLOG_LIVE_MEMORY_TRIPWIRE"):
         environment[key] = os.environ[key]
     _ = fixture.enter_context(fixture.serving())

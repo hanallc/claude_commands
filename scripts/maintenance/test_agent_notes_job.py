@@ -14,11 +14,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 from threading import Event
 from typing import cast, override
-from unittest.mock import patch
+from unittest.mock import ANY, patch
 
+from scripts.lib.git_test_support import fixture_git_environment
+from scripts.lint.memory_test_support import write_config_fixture
 from scripts.maintenance import agent_notes_job as job
 from scripts.maintenance import vault_commit
-from scripts.maintenance.settings import Part, Schedule, settings
+from scripts.maintenance.settings import InvalidPartSchedule, Part, Schedule, settings
+from scripts.maintenance.test_vault_save import job_config_fixture
 from scripts.production.staff_test_support import isolated_staff_file, unit_membership
 
 
@@ -31,38 +34,78 @@ class JobTests(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
-        self.config = self.root / "job.toml"
+        self.config = self.root / "agent_notes.conf"
         _ = self.enterContext(isolated_staff_file(self.root / "staff.json", {}))
-        _ = self.config.write_text((job.ROOT / "config/agent_notes.toml").read_text())
+        _ = write_config_fixture(self.config, job_config_fixture())
         self.enterContext(patch.dict(os.environ, {
-            "XDG_STATE_HOME": str(self.root), "AGENT_NOTES_JOB_CONFIG": str(self.config)}))
+            **fixture_git_environment(self.root),
+            "XDG_STATE_HOME": str(self.root), "CONF_DIR": str(self.root)}, clear=True))
 
     def test_refusal_part_hands_moves_to_the_detached_batch_before_stopping(self) -> None:
         from scripts.accounts import refusal_watch, moves
         from scripts.agents import stop_resume
         from scripts.herdr import turn_end
-
-        decision = "fixture-decision"
+        from scripts.message import sessions
 
         def refusal_pass(**_options: object) -> list[str]:
             results = stop_resume.move_sessions(["member"], "claude5", why="auto: head", cause="auto",
-                                               source_accounts={"member": "claude4"}, batch_id=decision)
+                                               source_accounts={"member": "claude4"})
             self.assertEqual(results, [stop_resume.MoveHandedOff("member")])
             return []
 
         with (patch.dict(os.environ, {"HOME": str(self.root)}),
               patch.object(refusal_watch, "run", side_effect=refusal_pass),
               patch.object(stop_resume, "_detach") as detach,
+              patch.object(stop_resume, "_tab_of", side_effect=stop_resume.SessionNotFound),
+              patch.object(stop_resume, "running_on_account", return_value=sessions.SessionNotLive()),
               patch.object(stop_resume, "_stop") as stop,
               patch.object(moves, "append_move") as append,
               patch.object(turn_end, "report_quota_refusals", return_value=[]) as quota_refusals):
-            batch = moves.move_batch_id(decision, "claude5", frozenset({"member"}))
             self.assertEqual(job._perform(Part.REFUSALS), 0)  # pyright: ignore[reportPrivateUsage]
         quota_refusals.assert_called_once_with()
         stop.assert_not_called()
         append.assert_not_called()
         detach.assert_called_once_with(["batch", "--target", "claude5", "--why", "auto: head", "--cause", "auto",
-            "--warn-seconds", "0", "--move-id", batch, "--source-account", "member=claude4", "--", "member"], "move")
+            "--warn-seconds", "0", "--request-id", ANY,
+            "--source-account", "member=claude4", "--", "member"], "move", log=ANY, log_fd=ANY)
+
+    def test_quota_part_hands_its_automatic_move_to_a_detached_batch(self) -> None:
+        from scripts.accounts import accounts, moves
+        from scripts.agents import stop_resume
+        from scripts.lib import live_settings, mac_wake
+        from scripts.message import sessions
+        from scripts.whoami import agent_accounts, agent_notes, note_file, quota_alert, usage_store
+
+        def quota_pass(*_notes: object, **_options: object) -> list[str]:
+            results = stop_resume.move_sessions(["member"], "claude5", why="claude4 at 90%", cause="auto",
+                                               source_accounts={"member": "claude4"})
+            self.assertEqual(results, [stop_resume.MoveHandedOff("member")])
+            return ["moved"]
+
+        output = io.StringIO()
+        with (patch.dict(os.environ, {"HOME": str(self.root)}),
+              patch.object(agent_accounts, "observe_workers_home"),
+              patch.object(accounts, "claude_account_selection"),
+              patch.object(agent_notes, "timer_usage_signature"),
+              patch.object(usage_store, "recent_timer_usage", return_value=None),
+              patch.object(quota_alert, "codex_alert_pass", return_value=[]),
+              patch.object(agent_notes, "watch_usage", return_value=[]),
+              patch.object(note_file, "read_notes", return_value=[]),
+              patch.object(quota_alert, "alert", side_effect=quota_pass),
+              patch.object(live_settings, "publish_waiting", return_value=[]),
+              patch.object(mac_wake, "start", return_value=[]),
+              patch.object(stop_resume, "_detach") as detach,
+              patch.object(stop_resume, "_tab_of", side_effect=stop_resume.SessionNotFound),
+              patch.object(stop_resume, "running_on_account", return_value=sessions.SessionNotLive()),
+              patch.object(stop_resume, "_stop") as stop,
+              patch.object(moves, "append_move") as append,
+              redirect_stdout(output)):
+            self.assertEqual(job._perform(Part.QUOTA), 0)  # pyright: ignore[reportPrivateUsage]
+        self.assertEqual(output.getvalue(), "moved\n")
+        stop.assert_not_called()
+        append.assert_not_called()
+        detach.assert_called_once()
+        self.assertEqual(cast(list[str], detach.call_args.args[0])[:3], ["batch", "--target", "claude5"])
 
     def test_successful_parts_are_saved_and_a_rerun_retries_only_the_failure(self) -> None:
         def part(name: Part, _cadence: Schedule, _deadline: float) -> job.PartResult:
@@ -91,7 +134,9 @@ class JobTests(unittest.TestCase):
             if name in (Part.QUOTA, Part.PACER):
                 self.assertTrue(notes_done.is_set())
             if name is Part.VAULT:
-                self.assertEqual(finished, set(Part) - {Part.VAULT})
+                self.assertEqual(finished, set(Part) - {Part.VAULT, Part.VAULT_SAVE})
+            if name is Part.VAULT_SAVE:
+                self.assertEqual(finished, set(Part) - {Part.VAULT_SAVE})
             finished.add(name)
             if name is Part.NOTES:
                 notes_done.set()
@@ -119,12 +164,55 @@ class JobTests(unittest.TestCase):
         self.assertLessEqual(calls[0], after)
         self.assertEqual(output.getvalue(), "fixture sitting reminder\nfixture safety reminder\n")
 
+    def test_notes_part_prints_a_role_activity_error_and_still_succeeds(self) -> None:
+        from scripts.accounts import account_faults, accounts, role_activity
+        from scripts.whoami import agent_notes
+
+        reading = accounts.StatusReading((), (), (), timezone.utc, datetime.now(timezone.utc))
+        with (patch.object(agent_notes, "update", return_value=["fixture note"]),
+              patch.object(accounts, "read_status", return_value=reading),
+              patch.object(role_activity, "sample", side_effect=OSError("disk\nfull")) as sample,
+              patch.object(account_faults, "run") as faults,
+              redirect_stdout(io.StringIO()) as output):
+            self.assertEqual(job._perform(Part.NOTES), 0)  # pyright: ignore[reportPrivateUsage]
+        sample.assert_called_once_with(reading, ANY)
+        faults.assert_not_called()
+        self.assertEqual(output.getvalue(), "fixture note\nrole activity: disk full\n")
+
+    def test_notes_part_on_natedev_passes_the_same_reading_to_the_fault_watch(self) -> None:
+        from scripts.accounts import account_faults, accounts, role_activity
+        from scripts.agents import remote
+        from scripts.whoami import agent_notes
+
+        reading = accounts.StatusReading((), ("* fixture fault",), (), timezone.utc, datetime.now(timezone.utc),
+                                         hand_steps=("* fixture login",))
+        with (patch.object(agent_notes, "update", return_value=[]),
+              patch.object(accounts, "read_status", return_value=reading),
+              patch.object(role_activity, "sample"),
+              patch.object(remote, "this_machine", return_value="natedev"),
+              patch.object(account_faults, "run", side_effect=ValueError("fixture\nList")) as faults,
+              redirect_stdout(io.StringIO()) as output):
+            self.assertEqual(job._perform(Part.NOTES), 0)  # pyright: ignore[reportPrivateUsage]
+        faults.assert_called_once_with(("* fixture fault",), ("* fixture login",), ANY, timezone.utc)
+        self.assertEqual(output.getvalue(), "account faults: fixture List\n")
+
+    def test_notes_part_on_the_mac_files_no_fault_bug(self) -> None:
+        from scripts.accounts import account_faults, accounts, role_activity
+        from scripts.agents import remote
+        from scripts.whoami import agent_notes
+
+        reading = accounts.StatusReading((), ("* fixture fault",), (), timezone.utc, datetime.now(timezone.utc))
+        with (patch.object(agent_notes, "update", return_value=[]),
+              patch.object(accounts, "read_status", return_value=reading),
+              patch.object(role_activity, "sample"),
+              patch.object(remote, "this_machine", return_value="mac"),
+              patch.object(account_faults, "run") as faults):
+            self.assertEqual(job._perform(Part.NOTES), 0)  # pyright: ignore[reportPrivateUsage]
+        faults.assert_not_called()
+
     def test_logins_part_uses_its_configured_interval_and_deadline_in_the_job(self) -> None:
-        original = self.config.read_text()
         self.assertEqual(settings().parts[Part.LOGINS], Schedule(120, 45))
-        _ = self.config.write_text(original.replace(
-            "[parts.logins]\ninterval_seconds = 120\ntimeout_seconds = 45",
-            "[parts.logins]\ninterval_seconds = 17\ntimeout_seconds = 9"))
+        _ = write_config_fixture(self.config, "parts.logins.interval_seconds=17\nparts.logins.timeout_seconds=9\n")
         calls: list[tuple[Part, Schedule]] = []
 
         def part(name: Part, cadence: Schedule, _deadline: float) -> job.PartResult:
@@ -157,6 +245,14 @@ class JobTests(unittest.TestCase):
         with patch.object(job, "run_part", side_effect=part):
             self.assertTrue(all(result.outcome is job.Outcome.SUCCESS for result in job.run_job()))
         self.assertTrue(logins_started.is_set())
+
+    def test_folder_size_part_calls_the_check(self) -> None:
+        from scripts.maintenance import folder_size
+
+        with (patch.dict(os.environ, {"HOME": str(self.root)}),
+              patch.object(folder_size, "run") as check):
+            self.assertEqual(job._perform(Part.FOLDER_SIZE), 0)  # pyright: ignore[reportPrivateUsage]
+        check.assert_called_once_with()
 
     def vault_git(self, *arguments: str) -> str:
         return subprocess.run(
@@ -257,6 +353,23 @@ class JobTests(unittest.TestCase):
         self.assertEqual((good.outcome, good.exit_code, good.output.strip()), (job.Outcome.SUCCESS, 0, "completed"))
         self.assertEqual((bad.outcome, bad.exit_code), (job.Outcome.TIMED_OUT, 124))
         self.assertLess(bad.seconds, 2)
+        [stop] = self.limit_stops()
+        self.assertEqual((stop["limit"], stop["value"], stop["work"]),
+                         ("agent_notes.conf parts.notes.timeout_seconds", 0.2, "agent-notes part notes ended"))
+
+    def test_a_part_after_the_job_limit_records_the_job_limit(self) -> None:
+        result = job.run_part(Part.QUOTA, Schedule(1, 300), time.monotonic() - 1)
+        self.assertEqual((result.outcome, result.exit_code), (job.Outcome.TIMED_OUT, 124))
+        [stop] = self.limit_stops()
+        self.assertEqual((stop["limit"], stop["value"], stop["work"]),
+                         ("agent_notes.conf job.timeout_seconds", settings().job.timeout_seconds,
+                          "agent-notes part quota not started"))
+
+    def limit_stops(self) -> list[dict[str, object]]:
+        from scripts.lib import limit_stops
+
+        text = (self.root / limit_stops.RECORD_NAME).read_text(encoding="utf-8")
+        return [cast(dict[str, object], json.loads(line)) for line in text.splitlines()]
 
     def test_unexpected_part_exits_still_fail_the_job(self) -> None:
         script = self.root / "part.py"
@@ -270,17 +383,61 @@ class JobTests(unittest.TestCase):
             self.assertEqual(job.perform(Part.VAULT), 0)
 
     def test_runtime_configuration_controls_each_parts_interval_and_deadline(self) -> None:
-        original = self.config.read_text()
-        _ = self.config.write_text(original.replace("timeout_seconds = 60", "timeout_seconds = 0.5"))
-        self.assertEqual(settings().parts[Part.NOTES].timeout_seconds, 0.5)
+        _ = write_config_fixture(self.config, "parts.notes.timeout_seconds=0.5\n")
+        self.assertEqual(settings().parts[Part.NOTES], Schedule(120, 0.5))
         def result(part: Part, _cadence: Schedule, _deadline: float) -> job.PartResult:
             return job.PartResult(part, job.Outcome.SUCCESS, 0, 0)
-        with patch.object(job, "run_part", side_effect=result):
+        with patch.object(job, "run_part", side_effect=result), patch.object(time, "time", return_value=1000):
             _ = job.run_job()
-        _ = self.config.write_text(original.replace("interval_seconds = 120", "interval_seconds = 0.000000001"))
-        with patch.object(job, "run_part", side_effect=result) as run:
+        intervals = "".join(f"parts.{part.value}.interval_seconds=1\n" for part in Part if part is not Part.VAULT_SAVE)
+        _ = write_config_fixture(self.config, intervals + "parts.vault_save.interval_seconds=61\n")
+        with patch.object(job, "run_part", side_effect=result) as run, patch.object(time, "time", return_value=1061):
             _ = job.run_job()
         self.assertEqual(run.call_count, len(Part))
+
+    def test_vault_save_validates_interval(self) -> None:
+        for invalid in (59, 3601):
+            with self.subTest(interval=invalid):
+                _ = write_config_fixture(self.config, f"parts.vault_save.interval_seconds={invalid}\n")
+                result = settings().parts[Part.VAULT_SAVE]
+                self.assertIsInstance(result, InvalidPartSchedule)
+                assert isinstance(result, InvalidPartSchedule)
+                self.assertIn(f"parts.vault_save.interval_seconds='{invalid}': outside range 60..3600", result.reason)
+        _ = write_config_fixture(self.config, "parts.vault_save.interval_seconds=73\nparts.vault_save.timeout_seconds=150\n")
+        with patch.object(job, "run_part") as run:
+            def complete(part: Part, _cadence: Schedule, _deadline: float) -> job.PartResult:
+                return job.PartResult(part, job.Outcome.SUCCESS, 0, 0)
+
+            run.side_effect = complete
+            with patch.object(time, "time", return_value=2000):
+                _ = job.run_job()
+            run.reset_mock()
+            with patch.object(time, "time", return_value=2072):
+                _ = job.run_job()
+            run.assert_not_called()
+            with patch.object(time, "time", return_value=2073):
+                _ = job.run_job()
+            run.assert_called_once()
+            self.assertEqual(run.call_args.args[:2], (Part.VAULT_SAVE, Schedule(73, 150)))
+
+    def test_an_invalid_part_schedule_leaves_other_parts_running(self) -> None:
+        def launch(part: Part, _cadence: Schedule, _deadline: float) -> job.PartResult:
+            return job.PartResult(part, job.Outcome.SUCCESS, 0, 0)
+
+        for invalid in Part:
+            with self.subTest(part=invalid):
+                _ = write_config_fixture(self.config, job_config_fixture() + f"parts.{invalid.value}.interval_seconds=0\n")
+                with (patch.dict(os.environ, {"XDG_STATE_HOME": str(self.root / invalid.value)}),
+                      patch.object(job, "run_part", side_effect=launch) as run):
+                    results = {result.part: result for result in job.run_job()}
+                    forced = job.run_now(invalid)
+                failed = results[invalid]
+                self.assertEqual(failed.outcome, job.Outcome.FAILED)
+                self.assertIn(f"[parts.{invalid.value}]", failed.output)
+                self.assertEqual(forced, failed)
+                self.assertEqual({part for part, result in results.items() if result.outcome is job.Outcome.SUCCESS},
+                                 set(Part) - {invalid})
+                self.assertEqual(run.call_count, len(Part) - 1)
 
 
 if __name__ == "__main__":

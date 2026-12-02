@@ -7,10 +7,13 @@ Without `--production`, the caller's staff row names the production.
 The phase and task come from the unit's run records.
 """
 from __future__ import annotations
+
 try:
     with open(__file__[:__file__.rfind("/") + 1] + "../lib/package_root.py") as _package_root: exec(_package_root.read(), {"__file__": _package_root.name})
 except FileNotFoundError:
     pass
+
+from scripts.direct import pass_record as pass_recorder
 
 import hashlib
 import json
@@ -155,41 +158,67 @@ def eta_plan_cell(record: object, *, now: float, zone: ZoneInfo) -> str:
     return display_cells.NONE
 
 
+class _PendingEta(NamedTuple):
+    at: datetime
+    stated: float
+    instance: str
+
+    def has_competing_attempt(self, instance: str, finished: set[str]) -> bool:
+        if self.instance:
+            return bool(instance) and instance != self.instance
+        return instance in finished
+
+
 def pending_eta_cell(events: list[dict[str, object]], open_phase_ids: tuple[str, ...], land: land_queue.LandView, *,
                      unit: str, now: float, zone: ZoneInfo, completed_phase_ids: tuple[str, ...] = ()) -> str:
     """Name promises with no later finish, sent work, or open row."""
-    targets: dict[str, tuple[datetime, float]] = {}
+    targets: dict[str, _PendingEta] = {}
     instances: dict[str, str] = {}
+    checkpoints: dict[str, dict[str, set[str]]] = {}
+    finished: set[str] = set()
     for event in events:
         kind = event.get("event_type")
-        instance = str(event.get("phase_instance_id", ""))
+        instance = pass_recorder.string(event.get("phase_instance_id"))
         phase_id = str(event.get("phase_id") or instances.get(instance, ""))
         if kind == "phase_started":
             instances[instance] = phase_id
+            if (promise := targets.get(phase_id)) is not None and not promise.instance:
+                targets[phase_id] = promise._replace(instance=instance)
         elif kind in ("phase_finished", "checkpoint"):
-            _ = targets.pop(phase_id, None)
+            if kind == "checkpoint" and (commit := pass_recorder.string(event.get("checkpoint_commit"))):
+                checkpoints.setdefault(phase_id, {}).setdefault(instance, set()).add(commit.lower())
+            promise = targets.get(phase_id)
+            if promise is not None and not promise.has_competing_attempt(instance, finished):
+                del targets[phase_id]
+            if kind == "phase_finished" and instance:
+                finished.add(instance)
         elif kind == "eta_stated":
             target = str(event.get("eta_phase_id", phase_id))
             at, stated = event.get("eta_at"), event.get("timestamp_epoch")
             if (target and target not in open_phase_ids and target not in completed_phase_ids
                     and isinstance(at, int | float)):
-                targets[target] = (datetime.fromtimestamp(at, UTC), float(stated) if isinstance(stated, int | float) else 0.0)
-    results: dict[str, float] = {}
+                targets[target] = _PendingEta(datetime.fromtimestamp(at, UTC),
+                                              float(stated) if isinstance(stated, int | float) else 0.0,
+                                              instance if target == phase_id else "")
     for result in land.results.values():
-        if result["unit"] != unit:
+        owner, phase_id, commit = checkpoint_result_key(result)
+        promise = targets.get(phase_id)
+        if owner != unit or promise is None:
+            continue
+        if any(promise.has_competing_attempt(instance, finished) and land_runs.holds(commits, commit)
+               for instance, commits in checkpoints.get(phase_id, {}).items()):
             continue
         try:
             at = datetime.fromisoformat(result["time"]).timestamp()
         except ValueError:
             continue
-        results[result["phase"]] = max(results.get(result["phase"], at), at)
+        if at > promise.stated:
+            del targets[phase_id]
     parts: list[str] = []
-    for phase_id, (promise, stated) in targets.items():
-        if results.get(phase_id, stated) > stated:
-            continue
-        text = f"phase {phase_id}: {short_time(promise, now=now, zone=zone)}"
-        if now > promise.timestamp():
-            text += " · late " + elapsed_text(now - promise.timestamp())
+    for phase_id, promise in targets.items():
+        text = f"phase {phase_id}: {short_time(promise.at, now=now, zone=zone)}"
+        if now > promise.at.timestamp():
+            text += " · late " + elapsed_text(now - promise.at.timestamp())
         parts.append(text)
     return " · ".join(parts) or display_cells.NONE
 
@@ -328,8 +357,8 @@ def _director_shells(view: CensusView | census.CensusFailed, unit: live_units.Li
 
     candidates = view.sessions.get(conversation, [])
     if isinstance(generation, session_staff.ProvedProcessGeneration):
-        process = census.CensusProcessIdentity(generation.pid, generation.started)
-        matches = [row for row in candidates if row.machine == machine and row.process == process]
+        matches = [row for row in candidates
+                   if row.machine == machine and row.pid == generation.pid and row.process_start == generation.started]
         if matches:
             shells = tuple(shell for row in matches for shell in row.shells)
             if shells or _checked_activity(unit) != "shell":
@@ -642,16 +671,19 @@ def unit_lands(unit: str, land: land_queue.LandView, *, open_sent: dict[str, Pha
 def completed_unit_phases(events: Sequence[dict[str, object]]) -> dict[str, PhaseSentWork]:
     """Read completed phases and their sent work from their latest instances."""
     instances: dict[str, str] = {}
+    latest: dict[str, str] = {}
     phases: dict[str, list[dict[str, object]]] = {}
     completed: set[str] = set()
     for event in events:
         kind = event.get("event_type")
-        phase = str(event.get("phase_id") or instances.get(str(event.get("phase_instance_id", "")), ""))
+        instance = str(event.get("phase_instance_id", ""))
+        phase = str(event.get("phase_id") or instances.get(instance, ""))
         if kind == "phase_started":
-            instances[str(event.get("phase_instance_id", ""))] = phase
+            instances[instance] = phase
+            latest[phase] = instance
             phases[phase] = []
             completed.discard(phase)
-        if phase in phases and phase not in completed:
+        if latest.get(phase) == instance and (phase not in completed or kind == "checkpoint"):
             phases[phase].append(event)
             if kind == "phase_finished" and event.get("status") == "completed":
                 completed.add(phase)
@@ -1128,6 +1160,34 @@ def resource_wait_task(work: str, wait: phase_waits.PhaseWait, *, unit: str,
     return TaskLine(work, wait_state_text(wait, snapshot=snapshot, now=now, zone=zone), "own_wait" if own else "waiting")
 
 
+def worker_tasks(work: str, event: dict[str, object], worker: census.CensusWorker) -> tuple[TaskLine, ...]:
+    """Describe the worker's recorded work."""
+    role = role_words(str(event.get("pass_kind", "")), worker.name)
+    runs = [run for run in worker.runs if run.state == "running"]
+    if runs:
+        return tuple(TaskLine(work, f"{role} runs {run.label}", "running") for run in runs)
+    if any(run.state == "finished_queued" for run in worker.runs):
+        return (TaskLine(work, "Worker finished; director has not read the result", "result"),)
+    if worker.runs:
+        return (TaskLine(work, "Worker activity not recorded", "unexplained"),)
+    if worker.status == "busy":
+        return (TaskLine(work, f"{role} runs it", "running"),)
+    return ()
+
+
+def as_built_tasks(events: list[dict[str, object]], workers: tuple[census.CensusWorker, ...]) -> tuple[TaskLine, ...]:
+    """Show the run's open as-built passes."""
+    work = pass_recorder.AS_BUILT_TITLE
+    tasks: list[TaskLine] = []
+    for event in open_passes(events):
+        if event.get("phase_id") != pass_recorder.AS_BUILT_PHASE:
+            continue
+        worker = next((row for row in workers if row.staff_id == event.get("worker_id")), None)
+        observed = worker_tasks(work, event, worker) if worker is not None else ()
+        tasks.extend(observed or (TaskLine(work, "Worker activity not recorded", "unexplained"),))
+    return tuple(tasks)
+
+
 def phase_tasks(phase: phase_table.OpenPhase, events: list[dict[str, object]], *, unit: str,
                 workers: tuple[census.CensusWorker, ...], snapshot: staff.StaffSnapshot,
                 now: float, zone: ZoneInfo) -> tuple[TaskLine, ...]:
@@ -1156,17 +1216,7 @@ def phase_tasks(phase: phase_table.OpenPhase, events: list[dict[str, object]], *
                 tasks.append(resource_wait_task(work, wait, unit=unit, snapshot=snapshot, now=now, zone=zone))
                 used_waits.add(index)
             continue
-        role = role_words(str(event.get("pass_kind", "")), worker.name)
-        runs = [run for run in worker.runs if run.state == "running"]
-        if runs:
-            tasks.extend(TaskLine(work, f"{role} runs {run.label}", "running")
-                         for run in runs)
-        elif any(run.state == "finished_queued" for run in worker.runs):
-            tasks.append(TaskLine(work, "Worker finished; director has not read the result", "result"))
-        elif worker.runs:
-            tasks.append(TaskLine(work, "Worker activity not recorded", "unexplained"))
-        elif worker.status == "busy":
-            tasks.append(TaskLine(work, f"{role} runs it", "running"))
+        tasks.extend(worker_tasks(work, event, worker))
     for index, wait in enumerate(waits):
         if index not in used_waits:
             tasks.append(resource_wait_task(work, wait, unit=unit, snapshot=snapshot, now=now, zone=zone))
@@ -1392,11 +1442,15 @@ def phase_dependency(events: list[dict[str, object]], phase: str) -> waits_on.Ph
     if instance is None:
         return waits_on.PhaseNotStarted()
     attempt: list[dict[str, object]] = []
+    completed = False
     for event in events:
-        if event.get("phase_instance_id") == instance:
+        if event.get("phase_instance_id") != instance:
+            continue
+        kind = event.get("event_type")
+        if not completed or kind == "checkpoint":
             attempt.append(event)
-            if event.get("event_type") == "phase_finished" and event.get("status") == "completed":
-                break
+        if kind == "phase_finished" and event.get("status") == "completed":
+            completed = True
     sent = phase_sent_work(attempt)
     if isinstance(sent, SentCommit):
         hold = next((wait for wait in phase_waits.unit_waits(events) if wait.target == phase), phase_waits.NO_UNIT_WAIT)
@@ -1410,7 +1464,7 @@ def table(units: list[live_units.LiveUnit], records: dict[str, object], *,
           columns: int | None = None, repository: Path = REPOSITORY) -> str:
     """Build each unit's state once for its status row, block and summary bucket."""
     snapshot = plan_history.staff_record() if snapshot is None else snapshot
-    now = plan_history.now_epoch() if now is None else now
+    now = pass_recorder.now_epoch() if now is None else now
     zone = user_zone() if zone is None else zone
     view = census_view(census_read)
     evidence: dict[Path, RepositoryEvidence] = {}
@@ -1452,9 +1506,6 @@ def table(units: list[live_units.LiveUnit], records: dict[str, object], *,
         if path not in run_histories:
             run_histories[path] = plan_history.read_run_history(path)
         return run_histories[path]
-
-    def read_run(path: Path) -> list[dict[str, object]]:
-        return read_history(path).events
 
     def read_plan(path: Path) -> list[plan_history.PlanPhase]:
         if path not in plans:
@@ -1568,6 +1619,7 @@ def table(units: list[live_units.LiveUnit], records: dict[str, object], *,
     owner_machine = remote.local_machine()
     no_workers = quota_state.no_worker_mode()
     states: list[UnitBoardState] = []
+    unavailable: list[str] = []
     table_rows: list[tuple[str, ...]] = []
     show_plan_eta = False
     for index, unit in sorted(enumerate(units), key=lambda pair: pair[1].unit.casefold()):
@@ -1582,6 +1634,7 @@ def table(units: list[live_units.LiveUnit], records: dict[str, object], *,
         status = director_status(unit)
         busy = status == "busy"
         run_events: list[dict[str, object]] = []
+        active_run = False
         phases: tuple[phase_table.OpenPhase, ...] = ()
         queue: UnitWorkQueue | UnreadableWorkQueue = UnreadableWorkQueue()
         workers: tuple[census.CensusWorker, ...] = ()
@@ -1591,13 +1644,18 @@ def table(units: list[live_units.LiveUnit], records: dict[str, object], *,
             hold = hold_text(member, now=now, zone=zone)
             run = newest.get(member.id)
             if run is not None:
-                run_events = read_run(run.path)
+                history_read = read_history(run.path)
+                run_events = history_read.events
+                if isinstance(history_read, plan_history.IncompleteRunHistory):
+                    unavailable.append(f"run history for {unit.unit}")
                 open_phases: list[dict[str, object]] = []
                 if (isinstance(member.run, staff.OpenRun) and member.run.path.name == run.path.stem
                         and not run_is_finished(run_events)):
+                    active_run = True
                     try:
                         open_phases = recorder_state.read_open_phases(member.run.path)
-                    except ValueError as error:
+                    except (OSError, ValueError) as error:
+                        unavailable.append(f"run phases for {unit.unit}")
                         session_staff.report_anomaly(str(error))
                 planless = not plan_phase_rows(record_fields(record))
                 if planless:
@@ -1674,6 +1732,8 @@ def table(units: list[live_units.LiveUnit], records: dict[str, object], *,
         tasks = tuple(task for phase in phases if isinstance(open_sent[phase.phase], NoSentWork)
                       for task in phase_tasks(phase, run_events, unit=unit.unit, workers=workers, snapshot=snapshot,
                                                now=now, zone=zone))
+        if active_run:
+            tasks += as_built_tasks(run_events, workers)
         shells = _director_shells(view, unit, owner_machine)
         shell_work_unproved = isinstance(shells, UnprovedDirectorShellWork)
         if not shell_work_unproved:
@@ -1688,6 +1748,8 @@ def table(units: list[live_units.LiveUnit], records: dict[str, object], *,
             fallback = next_item.first.reason
         readable = (not isinstance(queue, UnreadableWorkQueue) and "unavailable" not in record_fields(record)
                     and not isinstance(view, census.CensusFailed))
+        if "unavailable" in record_fields(record):
+            unavailable.append(f"plan for {unit.unit}")
         current = max((phase for phase in phases if isinstance(open_sent[phase.phase], NoSentWork)),
                       key=lambda phase: phase.started, default=None)
         current_work = work_name(current.phase, current.title) if current is not None else ""
@@ -1699,6 +1761,8 @@ def table(units: list[live_units.LiveUnit], records: dict[str, object], *,
     counts = {bucket: sum(state.bucket == bucket for state in states) for bucket in buckets}
     summary = " · ".join(f"{bucket} {counts[bucket]}" for bucket in buckets if bucket != "unknown" or counts[bucket])
     summary += f" · {len(states)} units"
+    if unavailable:
+        summary += "\nUnavailable sources · " + ", ".join(dict.fromkeys(unavailable)) + "."
     if not states:
         return summary
     return "\n\n".join((summary, status_table(table_rows, machines=bool(machines), show_plan_eta=show_plan_eta,
@@ -1730,7 +1794,7 @@ def production_records(doc: Path) -> dict[str, object]:
                     except phase_table.NoPlan as error:
                         plans[path] = {"unavailable": str(error)}
                 records[member.name] = plans[path]
-        except ValueError as error:
+        except (OSError, ValueError) as error:
             records[member.name] = {"unavailable": str(error)}
     return records
 
@@ -1770,7 +1834,7 @@ def send_anomalies(lines: tuple[str, ...]) -> None:
         return
     try:
         settings = conf.read("production")
-        target = settings.text("UNIT_ANOMALIES_TO")
+        target = settings.text("unit_anomalies_to")
         repeat_minutes = settings.number("units_anomaly_repeat_minutes")
         message = "\n".join(lines)
         key = "unit-anomalies:" + hashlib.sha256(message.encode("utf-8")).hexdigest()[:12]
@@ -1815,7 +1879,10 @@ def main(arguments: list[str], columns: int | None = None) -> int:
                     records = (cast(dict[str, object], json.loads(phase_table.show_production(doc)))
                                if style else production_records(doc))
                     listing = sessions.result()
-                    census_read = tiles.result() if tiles is not None else census.CensusFailed("style production")
+                    try:
+                        census_read = tiles.result() if tiles is not None else census.CensusFailed("style production")
+                    except (OSError, ValueError) as error:
+                        census_read = census.CensusFailed(f"Worker census unavailable: {error}")
                     units = sorted(listing.units, key=lambda unit: unit.unit.casefold())
                 configured: set[str] = set()
                 if not style and style_config.has_style_units(doc.read_text().splitlines()):

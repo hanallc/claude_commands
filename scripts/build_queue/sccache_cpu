@@ -1,0 +1,33 @@
+#!/bin/sh
+# cargo runs this as its rustc-wrapper: `sccache_cpu <rustc> <arguments>` (List 661).
+# sccache runs each compile in its server, outside the build. This wrapper gives
+# sccache a copy of a small program in place of rustc. The copy runs rustc and
+# records its CPU time for the build (rustc_cpu.py).
+# sccache keeps the facts of a compiler by its path. With one path for two rustc
+# versions, a 1.99 compile got a 1.100 rlib from the cache. So each rustc file
+# gets its own copy, named by its path, inode, size and change time. The copy
+# does not change the cache key: a compile through it hits the plain rustc entry.
+VERSION=1
+real=$1
+shift
+here=$(cd "$(dirname "$0")" && pwd) || exec sccache "$real" "$@"
+# A rustup proxy is one path for many rustc versions: use the toolchain's own rustc.
+case $(readlink -f "$real" 2>/dev/null) in
+  */rustup)
+    sysroot=$("$real" --print sysroot 2>/dev/null) && [ -x "$sysroot/bin/rustc" ] || exec sccache "$real" "$@"
+    real=$sysroot/bin/rustc
+    ;;
+esac
+facts=$(stat -L -c '%i %s %Y' "$real" 2>/dev/null || stat -L -f '%i %z %m' "$real" 2>/dev/null) ||
+  exec sccache "$real" "$@"
+id=$(printf '%s %s %s\n' "$VERSION" "$real" "$facts" | cksum | cut -d ' ' -f 1)
+folder="$HOME/.local/state/rustc-cpu/compilers/$id"
+copy="$folder/rustc"
+if [ ! -x "$copy" ]; then
+  # Write the copy beside its place, then move it there, so no compile reads half a copy.
+  mkdir -p "$folder" &&
+    printf '#!/bin/sh\nexec python3 -I %s %s "$@"\n' "'$here/rustc_cpu.py'" "'$real'" > "$copy.$$" &&
+    chmod +x "$copy.$$" && mv -f "$copy.$$" "$copy" || exec sccache "$real" "$@"
+fi
+# exec keeps this pid, so the sccache client is RUSTC_CPU_CLIENT.
+RUSTC_CPU_CARGO=$PPID RUSTC_CPU_CLIENT=$$ exec sccache "$copy" "$@"

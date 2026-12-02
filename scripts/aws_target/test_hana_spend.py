@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import redirect_stderr
 from dataclasses import replace
 from datetime import UTC, datetime
 from decimal import Decimal
+import io
 import json
 import subprocess
 from typing import cast, override
@@ -29,7 +31,7 @@ class HanaSpendTests(CostFixture):
         private = self.root / 'hana_aws.conf'
         install_hana_spending_settings(private)
         self.workload = hana_spend.read_settings(conf.read(private))
-        self.costs({'daily_limit_usd': '35', 'limit_reserve_usd': '0'})
+        self.costs({'daily_limit_usd': '35'})
         self.book = ledger.CostLedger(self.state)
         self.book.record_inventory(ledger.ResourceInventory(self.start, (), 'private inventory', builder_removed=True))
         self.book.observe(ledger.InstanceObservation(self.start, 'terminated', 'private account inventory'))
@@ -62,11 +64,29 @@ class HanaSpendTests(CostFixture):
                 with self.assertRaisesRegex(ValueError, 'distinct types and no empty items'):
                     _ = hana_spend.read_settings(conf.read(configuration))
 
+    def test_an_invalid_switch_counts_as_off(self) -> None:
+        configuration = self.root / 'hana_aws.conf'
+        committed = configuration.read_text()
+        self.assertEqual(committed.count('enabled=on'), 1)
+        _ = configuration.write_text(committed.replace('enabled=on', 'enabled=of'))
+        with (mock.patch.object(conf, '_committed_files', return_value=iter((committed,))),
+              redirect_stderr(io.StringIO())):
+            self.assertFalse(hana_spend.read_settings(conf.read(configuration)).enabled)
+
     def test_hana_budget_refuses_start_and_saves_no_exposure(self) -> None:
         self.controller.settings = replace(self.workload, daily_budget_usd=self.workload.storage_usd_per_month / 60)
         self.assertEqual(self.issue(self.start), hana_spend.PermitRefused('hana_daily_budget_usd'))
         self.assertEqual(self.book.read_snapshot().hana_compute, [])
         self.assertEqual(self.book.read_snapshot().hana_storage, [])
+
+    def test_hana_budget_refusal_sends_one_limit_notice_each_day(self) -> None:
+        self.controller.settings = replace(self.workload, daily_budget_usd=self.workload.storage_usd_per_month / 60)
+        day = datetime.fromtimestamp(self.start, UTC).date().isoformat()
+        for _attempt in range(2):
+            self.assertEqual(self.issue(self.start), hana_spend.PermitRefused('hana_daily_budget_usd'))
+        self.assertEqual([event.event_id for event in self.book.read_snapshot().events], [f'daily Hana:{day}'])
+        self.assertEqual([(notice.event_id, notice.period) for notice in self.limit_notices],
+                         [(f'daily Hana:{day}', ledger.HANA_DAILY_PERIOD)])
 
     def test_gate_spend_and_hana_share_the_unchanged_account_limit(self) -> None:
         account = config.read_settings(self.settings)
@@ -80,7 +100,7 @@ class HanaSpendTests(CostFixture):
         self.assertEqual(config.read_settings(self.settings).daily_limit_usd, account.daily_limit_usd)
 
     def test_check_start_refuses_after_a_gate_launch_appears_during_pricing(self) -> None:
-        self.costs({'daily_limit_usd': '5', 'limit_reserve_usd': '0'})
+        self.costs({'daily_limit_usd': '5'})
         day = self.start - 86400
         bill = ledger.ChargeRead(datetime.fromtimestamp(day, UTC).date().isoformat(), self.start,
             day, self.start, Decimal(10), Decimal(0), Decimal(0),

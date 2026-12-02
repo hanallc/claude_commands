@@ -12,28 +12,40 @@ _STARTED_AT = time.perf_counter()
 startup_cpu_s = 0.0
 __unittest = True
 
+import gc
+
+if __name__ == "__main__":
+    # Runner startup objects live until the process ends, so a collection over them is wasted work.
+    gc.disable()
+
 import ctypes
 import json
 import os
 import fcntl
-from collections.abc import Callable, Generator, Sequence
+from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from functools import wraps
-from inspect import currentframe
+from inspect import currentframe, getsource, signature
 from pathlib import Path
 import resource
 import select
+import shutil
 import signal
 import stat
+import struct
+import subprocess
 import sys
 import tempfile
 from types import FrameType, MethodType, TracebackType
-from typing import TYPE_CHECKING, ClassVar, Literal, Protocol, TypedDict, cast, final, override
+from typing import TYPE_CHECKING, ClassVar, Final, Literal, Protocol, TypedDict, cast, final, override
 import unittest
 import unittest.case as unittest_case
 
+from scripts.lib.python_startup.sitecustomize import UnverifiedGateParent, checkout_root, gate_parent
+
 if TYPE_CHECKING:
+    from scripts.lib.testing_folders import PreparedTestRunsParent
     from scripts.test_times.gate_record import TestStatus, TestTime
 
 
@@ -203,6 +215,463 @@ class RepositoryReadAudit:
             return
 
 
+# Used reads (List 780).
+# Record the repository files and folders that a test module uses, with its child processes.
+#
+# The record has three sources:
+# 1. An audit hook in the test process and in each Python child. It logs file reads, imports, folder
+#    listings and the files that a started command names. A read inside a copy function is a copy, not a use.
+# 2. An inotify watch on the module temporary folder, in the runner supervisor. It sees the file reads of
+#    every child, a shell or a compiled program too, in the copies that the tests make.
+# 3. The supervisor maps each path to a repository path and writes the list as `used_reads` in the
+#    module times. A path in a copy maps to the longest repository path that ends the same way.
+#
+# A record that can be incomplete (a full event queue or a watch that cannot be added) is not written,
+# so the module has no record and a selection keeps it.
+#
+# The record costs about 14% of the test CPU, so only a module run with RECORD_USED_READS=1 records.
+# The AWS merge gate sets it until the first green merge gate of the day (bob, List 643, Dec 1).
+
+USED_READS_LOG: Final = "USED_READS_LOG"
+RECORD_USED_READS: Final = "RECORD_USED_READS"
+TIMES_KEY: Final = "used_reads"
+
+IN_MOVED_TO: Final = 0x00000080
+IN_CLOSE_NOWRITE: Final = 0x00000010
+IN_CREATE: Final = 0x00000100
+IN_Q_OVERFLOW: Final = 0x00004000
+IN_ISDIR: Final = 0x40000000
+IN_NONBLOCK: Final = os.O_NONBLOCK
+IN_CLOEXEC: Final = os.O_CLOEXEC
+WATCH_MASK: Final = IN_CLOSE_NOWRITE | IN_CREATE | IN_MOVED_TO
+EVENT_HEADER: Final = struct.Struct("iIII")
+
+
+def install_used_read_log(roots: tuple[str, ...], log: str) -> None:
+    """Log each repository or temporary path that this process reads, imports, lists or starts.
+
+    The function holds its own imports, because the Python child startup file holds a copy of its source.
+    """
+    import os
+    import stat
+    import sys
+
+    # Tests mock these functions, so the hook keeps the real ones from install time.
+    open_file, write_file, descriptor_status = os.open, os.write, os.fstat
+    read_link, current_directory = os.readlink, os.getcwd
+    file_status, is_regular, decode = os.stat, stat.S_ISREG, os.fsdecode
+    normalize, join = os.path.normpath, os.path.join
+    prefixes = tuple(root.rstrip("/") + "/" for root in roots)
+    written: set[str] = set()
+    state = {"descriptor": -1, "device": -1, "inode": -1}
+    write_flags = os.O_WRONLY | os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_TRUNC | os.O_EXCL
+    copy_names = frozenset({"copy_file", "copy_with_bytecode", "copy_config_file_fixture"})
+
+    def under_roots(path: str) -> bool:
+        return path.startswith(prefixes) or path in roots
+
+    def emit(kind: str, path: str) -> None:
+        entry = f"{kind}\t{path}"
+        if entry in written:
+            return
+        written.add(entry)
+        # A child can close the kept descriptor and get its number for another file, such as a lock.
+        # So the hook writes only when the number still names its log, and opens the log again if not.
+        # It opens the log once in most processes, because each open runs the other audit hooks.
+        try:
+            status = descriptor_status(state["descriptor"]) if state["descriptor"] >= 0 else None
+        except OSError:
+            status = None
+        if status is None or (status.st_dev, status.st_ino) != (state["device"], state["inode"]):
+            state["descriptor"] = open_file(log, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_CLOEXEC, 0o600)
+            status = descriptor_status(state["descriptor"])
+            state["device"], state["inode"] = status.st_dev, status.st_ino
+        _ = write_file(state["descriptor"], (entry + "\n").encode("utf-8", "surrogateescape"))
+
+    def is_file(path: str) -> bool:
+        try:
+            return is_regular(file_status(path).st_mode)
+        except OSError:
+            return False
+
+    def absolute(value: object, cwd: str) -> str:
+        if isinstance(value, int):
+            return read_link(f"/proc/self/fd/{value}")
+        if isinstance(value, (str, bytes, os.PathLike)):
+            text = decode(value)
+            return normalize(text if text.startswith("/") else join(cwd, text))
+        return ""
+
+    def frames() -> tuple[bool, bool]:
+        """Tell whether a copy function or the import system makes this call."""
+        # inspect and typing cost each Python child startup time, so the hook imports neither.
+        frame = sys._getframe()  # pyright: ignore[reportPrivateUsage]  # documented CPython API; inspect.currentframe wraps it
+        copy = imports = False
+        try:
+            while frame is not None:
+                code = frame.f_code
+                if code.co_filename.endswith("/shutil.py") or code.co_name in copy_names:
+                    copy = True
+                elif code.co_filename == "<frozen importlib._bootstrap_external>":
+                    imports = True
+                frame = frame.f_back
+        finally:
+            del frame
+        return copy, imports
+
+    def audit(event: str, arguments: tuple[object, ...]) -> None:
+        if event not in {"open", "os.scandir", "os.listdir", "subprocess.Popen"}:
+            return
+        try:
+            cwd = current_directory()
+            if event == "open":
+                mode, flags = arguments[1:3]
+                if (not isinstance(flags, int) or flags & write_flags
+                        or isinstance(mode, str) and (not mode.startswith("r") or "+" in mode)):
+                    return
+                path = absolute(arguments[0], cwd)
+                if not under_roots(path) or not is_file(path):
+                    return
+                copy, _ = frames()
+                if not copy:
+                    emit("f", path)
+            elif event == "subprocess.Popen":
+                command = arguments[1]
+                values: list[object] = [*command] if isinstance(command, (list, tuple)) else [command]
+                directory = absolute(arguments[2], cwd) if arguments[2] is not None else cwd
+                for value in values:
+                    if not isinstance(value, (str, bytes, os.PathLike)):
+                        continue
+                    path = absolute(value, directory)
+                    if under_roots(path) and is_file(path):
+                        emit("f", path)
+                if any(decode(value) == "ls-files" for value in values
+                       if isinstance(value, (str, bytes, os.PathLike))) and under_roots(directory):
+                    # git ls-files lists the whole tree under its folder.
+                    emit("r", directory)
+            else:
+                path = absolute(arguments[0] if arguments[0] is not None else cwd, cwd)
+                if not under_roots(path):
+                    return
+                copy, imports = frames()
+                if not copy and not imports:
+                    emit("d", path)
+        except Exception:
+            # An error in a hook stops the audited call, so observation must never raise.
+            return
+
+    sys.addaudithook(audit)
+
+
+def imported_files(roots: tuple[str, ...]) -> list[str]:
+    """Name the source file of each loaded module under the roots."""
+    prefixes = tuple(root.rstrip("/") + "/" for root in roots)
+    files: list[str] = []
+    for module in list(sys.modules.values()):
+        file = getattr(module, "__file__", None)
+        if isinstance(file, str) and os.path.normpath(file).startswith(prefixes):
+            files.append(os.path.normpath(file))
+    return files
+
+
+def log_imports(roots: tuple[str, ...], log: str) -> None:
+    """Add the loaded modules to the log, also those that the runner loaded before the hook."""
+    with open(log, "a", encoding="utf-8", errors="surrogateescape") as output:
+        for file in imported_files(roots):
+            _ = output.write(f"f\t{file}\n")
+
+
+@final
+class NoChildReadWatch:
+    """The run records no used reads: it is not a gate module, or the gate gave no times file."""
+
+
+@final
+class ChildReadWatch:
+    """Watch a folder tree for the files that any process reads in it."""
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        self.libc = ctypes.CDLL(None, use_errno=True)
+        self.descriptor = cast(int, self.libc.inotify_init1(IN_NONBLOCK | IN_CLOEXEC))
+        if self.descriptor < 0:
+            raise OSError(ctypes.get_errno(), "cannot start the read watch")
+        self.folders: dict[int, str] = {}
+        self.reads: set[str] = set()
+        self.complete = True
+        self.add_tree(str(root))
+
+    def add(self, folder: str) -> bool:
+        watch = cast(int, self.libc.inotify_add_watch(self.descriptor, os.fsencode(folder), WATCH_MASK))
+        if watch < 0:
+            # A folder that went away holds no later read; any other failure loses reads.
+            if ctypes.get_errno() != 2:
+                self.complete = False
+            return False
+        self.folders[watch] = folder
+        return True
+
+    def add_tree(self, folder: str) -> None:
+        if not self.add(folder):
+            return
+        try:
+            entries = list(os.scandir(folder))
+        except OSError:
+            return
+        for entry in entries:
+            if entry.is_dir(follow_symlinks=False):
+                self.add_tree(entry.path)
+            elif entry.is_file(follow_symlinks=False):
+                # A file made before its folder had a watch may have been read already.
+                self.reads.add(entry.path)
+
+    def drain(self) -> None:
+        while True:
+            try:
+                data = os.read(self.descriptor, 1 << 16)
+            except BlockingIOError:
+                return
+            offset = 0
+            while offset < len(data):
+                watch, mask, _, length = cast(tuple[int, int, int, int], EVENT_HEADER.unpack_from(data, offset))
+                name = data[offset + EVENT_HEADER.size:offset + EVENT_HEADER.size + length].split(b"\0", 1)[0]
+                offset += EVENT_HEADER.size + length
+                if mask & IN_Q_OVERFLOW:
+                    self.complete = False
+                    continue
+                folder = self.folders.get(watch)
+                if folder is None or not name:
+                    continue
+                path = os.path.join(folder, os.fsdecode(name))
+                if mask & IN_ISDIR:
+                    if mask & (IN_CREATE | IN_MOVED_TO):
+                        self.add_tree(path)
+                elif mask & IN_CLOSE_NOWRITE:
+                    self.reads.add(path)
+
+    def close(self) -> None:
+        os.close(self.descriptor)
+
+
+def repository_path(path: str, repository: str, temporary: str, *, folder: bool) -> str | None:
+    """Map an absolute path to a repository path, or None when no repository entry matches."""
+    exists = os.path.isdir if folder else os.path.isfile
+    if path == repository:
+        return "/"
+    in_repository = path.startswith(repository + "/")
+    if not in_repository and not path.startswith(temporary + "/"):
+        return None
+    parts = path[len(repository if in_repository else temporary) + 1:].split("/")
+    if not folder and len(parts) >= 2 and parts[-2] == "__pycache__":
+        # A compiled file stands for its source file.
+        parts = [*parts[:-2], parts[-1].split(".", 1)[0] + ".py"]
+    if in_repository:
+        relative = "/".join(parts)
+    else:
+        relative = next(("/".join(parts[start:]) for start in range(len(parts))
+                         if exists(os.path.join(repository, *parts[start:]))), "")
+        if not relative:
+            return None
+    if relative.split("/", 1)[0] in {"config", ".git"} or not exists(os.path.join(repository, relative)):
+        return None
+    return relative.rstrip("/") + "/" if folder else relative
+
+
+def used_paths(entries: Iterable[str], watched: Iterable[str], repository: str, temporary: str) -> list[str]:
+    """Join the log and the watch into sorted repository paths.
+
+    A listed folder ends with "/", and a folder listed with its whole tree ends with "/**".
+    """
+    used: set[str] = set()
+    for line in entries:
+        kind, _, path = line.partition("\t")
+        mapped = repository_path(path, repository, temporary, folder=kind in {"d", "r"})
+        if mapped is not None:
+            used.add(mapped + "**" if kind == "r" else mapped)
+    for path in watched:
+        mapped = repository_path(path, repository, temporary, folder=False)
+        if mapped is not None:
+            used.add(mapped)
+    return sorted(used)
+
+
+def add_used_reads(times: Path, log: Path, watch: ChildReadWatch, repository: Path) -> None:
+    """Add the record to the module times; leave the times unchanged when the record can be incomplete."""
+    temporary = ""
+    try:
+        watch.drain()
+        if not watch.complete or not times.is_file():
+            return
+        decoded = cast(object, json.loads(times.read_text(encoding="utf-8")))
+        if not isinstance(decoded, dict):
+            return
+        entries = log.read_text(encoding="utf-8", errors="surrogateescape").splitlines() if log.is_file() else []
+        record = cast_record(cast(dict[object, object], decoded))
+        record[TIMES_KEY] = used_paths(entries, watch.reads, os.path.realpath(repository),
+                                       os.path.realpath(watch.root))
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=times.parent,
+                                         prefix=f".{times.name}.", delete=False) as handle:
+            temporary = handle.name
+            json.dump(record, handle)
+            _ = handle.write("\n")
+        os.replace(temporary, times)
+    except (OSError, ValueError) as error:
+        print(f"used reads not written: {' '.join(str(error).splitlines())}", file=sys.stderr)
+    finally:
+        if temporary:
+            Path(temporary).unlink(missing_ok=True)
+
+
+def cast_record(decoded: dict[object, object]) -> dict[str, object]:
+    return {str(key): value for key, value in decoded.items()}
+
+
+def record_roots(repository: Path, temporary: Path) -> tuple[str, ...]:
+    """Give the repository and temporary roots in each spelling that a path can use."""
+    return tuple(dict.fromkeys((os.path.realpath(repository), os.path.abspath(repository), os.path.realpath(temporary),
+                                os.path.abspath(temporary))))
+
+
+def start_watch(module_folder: Path, log: Path) -> ChildReadWatch | NoChildReadWatch:
+    """Watch the module folder and name the log for the test process and its Python children."""
+    if ("TEST_TIMES_OUT" not in os.environ or os.environ.get(RECORD_USED_READS) != "1"
+            or not sys.platform.startswith("linux")):
+        return NoChildReadWatch()
+    try:
+        watch = ChildReadWatch(module_folder)
+    except OSError as error:
+        print(f"used reads not recorded: {' '.join(str(error).splitlines())}", file=sys.stderr)
+        return NoChildReadWatch()
+    os.environ[USED_READS_LOG] = str(log)
+    return watch
+
+
+def install_live_config_guard(folder: str, violation_log: str, startup_hook: str) -> None:
+    """Reject Python writes to the live config and record the first attempt."""
+    canonical = os.path.realpath
+
+    def entry_path(path: str) -> str:
+        parent, name = os.path.split(path.rstrip(os.sep) or os.sep)
+        return os.path.normpath(os.path.join(canonical(parent), name))
+
+    roots = (entry_path(folder), canonical(folder))
+    prefixes = tuple(root.rstrip(os.sep) + os.sep for root in roots)
+    reported = False
+    write_flags = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND
+
+    def descriptor_path(descriptor: int) -> str:
+        if sys.platform == "darwin":
+            # macOS uses command 50 for F_GETPATH.
+            raw = fcntl.fcntl(descriptor, 50, bytes(1024)).split(b"\0", 1)[0]
+            return os.fsdecode(raw)
+        return os.readlink(f"/proc/self/fd/{descriptor}")
+
+    def check(value: object, directory_fd: object = -1, *, follow_entry: bool) -> None:
+        nonlocal reported
+        try:
+            if isinstance(value, int):
+                path = descriptor_path(value)
+            elif isinstance(value, (str, bytes)):
+                path = os.fsdecode(value)
+                if not os.path.isabs(path) and isinstance(directory_fd, int) and directory_fd >= 0:
+                    path = os.path.join(descriptor_path(directory_fd), path)
+            else:
+                return
+            absolute = path if os.path.isabs(path) else os.path.join(os.getcwd(), path)
+            resolved = canonical(absolute) if follow_entry else entry_path(absolute)
+        except (OSError, ValueError):
+            return
+        if resolved in roots or resolved.startswith(prefixes):
+            if not os.path.isfile(startup_hook):
+                return
+            if not reported:
+                try:
+                    with open(violation_log, "a", encoding="utf-8", errors="backslashreplace") as log:
+                        _ = log.write(f"{absolute}\n")
+                except FileNotFoundError:
+                    if not os.path.isfile(startup_hook):
+                        return
+                    raise
+                reported = True
+            raise AssertionError(f"Test attempted to write live configuration at {absolute}")
+
+    def check_entry(value: object, directory_fd: object = -1) -> None:
+        check(value, directory_fd, follow_entry=False)
+
+    def audit(event: str, arguments: tuple[object, ...]) -> None:
+        if event == "open":
+            path, _, flags = arguments
+            # The event omits dir_fd. The working directory may be wrong.
+            if isinstance(flags, int) and flags & write_flags and isinstance(path, (str, bytes)) and os.path.isabs(path):
+                exclusive = flags & os.O_CREAT and flags & os.O_EXCL
+                check(path, follow_entry=not (flags & os.O_NOFOLLOW or exclusive))
+        elif event in {"os.rename", "os.link"}:
+            check_entry(arguments[0], arguments[2])
+            check_entry(arguments[1], arguments[3])
+        elif event == "os.symlink":
+            check_entry(arguments[1], arguments[2])
+        elif event in {"os.mkdir", "os.remove", "os.rmdir", "shutil.rmtree", "os.chmod", "os.chown", "os.utime"}:
+            check_entry(arguments[0], arguments[-1])
+        elif event in {"os.setxattr", "os.removexattr"}:
+            check_entry(arguments[0])
+        elif event == "os.truncate":
+            check(arguments[0], follow_entry=True)
+
+    sys.addaudithook(audit)
+
+
+@contextmanager
+def guard_live_config(folder: Path, startup_folder: Path, violation_log: Path) -> Generator[None]:
+    """Use the same guard in the runner and its Python child processes."""
+    folder = folder.absolute()
+    violation_log = violation_log.absolute()
+    hook = startup_folder.absolute() / "sitecustomize.py"
+    used_log = os.environ.get(USED_READS_LOG, "")
+    roots = record_roots(Path(__file__).absolute().parents[2], Path(os.environ.get("TMPDIR", "/tmp")))
+    used_hook = ("\n" + getsource(install_used_read_log)
+                 + f"\ninstall_used_read_log({roots!r}, {used_log!r})\n") if used_log else ""
+    _ = hook.write_text(
+        """from __future__ import annotations
+import fcntl
+import os
+import sys
+from importlib.machinery import PathFinder
+from importlib.util import module_from_spec
+
+""" + getsource(install_live_config_guard)
+        + f"\ninstall_live_config_guard({str(folder)!r}, {str(violation_log)!r}, __file__)\n"
+        + used_hook
+        + """
+# Keep the primary hook registered while the next hook runs.
+directory = os.path.realpath(os.path.dirname(__file__))
+search = iter(sys.path)
+for entry in search:
+    if os.path.realpath(entry) == directory:
+        break
+spec = PathFinder.find_spec("sitecustomize", list(search))
+if spec is not None and spec.loader is not None:
+    module = module_from_spec(spec)
+    if __file__ == sys.modules["sitecustomize"].__file__:
+        sys.modules["sitecustomize"] = module
+    spec.loader.exec_module(module)
+""", encoding="utf-8")
+    previous = os.environ.get("PYTHONPATH")
+    os.environ["PYTHONPATH"] = (str(hook.parent) if previous is None
+                                else os.pathsep.join((str(hook.parent), previous)))
+    install_live_config_guard(str(folder), str(violation_log), str(hook))
+    try:
+        yield
+    finally:
+        if previous is None:
+            _ = os.environ.pop("PYTHONPATH", None)
+        else:
+            os.environ["PYTHONPATH"] = previous
+        hook.unlink(missing_ok=True)
+        if violation_log.exists():
+            with violation_log.open(encoding="utf-8") as log:
+                raise AssertionError(f"Test attempted to write live configuration at {log.readline().rstrip()}")
+
+
 @dataclass(frozen=True)
 class TimesOutput:
     path: Path
@@ -232,6 +701,9 @@ else:
 
 
 class TimedResult(TimedResultBase):
+    shift_directory: ClassVar[Path | None] = None
+    select_shift_log: ClassVar[Callable[[str], str] | None] = None
+
     def __init__(self, stream: TestOutput, descriptions: bool, verbosity: int,
                  *, durations: int | None = None) -> None:
         super().__init__(stream, descriptions, verbosity, durations=durations)
@@ -241,6 +713,8 @@ class TimedResult(TimedResultBase):
         self.test_labels: dict[str, str] = {}
         self.cpu_times: dict[str, float] = {}
         self.test_cpu_started: float = 0.0
+        self.shift_log: Path | None = None
+        self.previous_shift_log: str = ""
 
     @override
     def startTest(self, test: unittest.TestCase) -> None:
@@ -248,12 +722,24 @@ class TimedResult(TimedResultBase):
         self.open_test = OpenTest(test.id())
         self.test_labels[test.id()] = test.id().removeprefix(type(test).__module__ + ".")
         super().startTest(test)
+        select_log = TimedResult.select_shift_log
+        if self.shift_directory is not None and select_log is not None:
+            self.shift_log = self.shift_directory / f"shift-{self.testsRun}"
+            self.previous_shift_log = select_log(str(self.shift_log))
 
     @override
     def stopTest(self, test: unittest.TestCase) -> None:
         self.cpu_times[test.id()] = cpu_seconds() - self.test_cpu_started
-        super().stopTest(test)
-        self.open_test = NoOpenTest()
+        try:
+            super().stopTest(test)
+        finally:
+            self.open_test = NoOpenTest()
+            select_log = TimedResult.select_shift_log
+            if self.shift_log is not None and select_log is not None:
+                _ = select_log(self.previous_shift_log)
+                failed = self.outcomes.get(test.id()) in ("fail", "error", "unexpected_success")
+                finish_shift_log(self.shift_log, test.id(), self.stream.writeln, failed=failed)
+                self.shift_log = None
 
     def record_outcome(self, test: unittest.TestCase, status: TestStatus) -> None:
         if isinstance(self.open_test, OpenTest):
@@ -355,6 +841,78 @@ def test_times(result: TimedResult) -> list[TestTime]:
     return rows
 
 
+def finish_shift_log(log: Path, label: str, write: Callable[[str], None], *, failed: bool) -> None:
+    """Print the distinct shifted reads only when the call fails."""
+    try:
+        if failed and log.is_file():
+            reads = sorted(set(log.read_text(encoding="utf-8").splitlines()))
+            if reads:
+                write(f"Shifted configuration reads for {label}")
+                for read in reads:
+                    write(f"  {read}")
+    except (OSError, UnicodeError):
+        pass
+    finally:
+        try:
+            log.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+@contextmanager
+def trace_fixture_shifts(name: str, index: int) -> Generator[None]:
+    """Give each unittest setup call its own shift read log."""
+    directory, select_log = TimedResult.shift_directory, TimedResult.select_shift_log
+    if directory is None or select_log is None or not name.startswith(("setUpModule (", "setUpClass (")):
+        yield
+        return
+    log = directory / f"shift-fixture-{index}"
+    previous = select_log(str(log))
+    failed = False
+    try:
+        yield
+    except unittest.SkipTest:
+        raise
+    except Exception:
+        failed = True
+        raise
+    finally:
+        _ = select_log(previous)
+        finish_shift_log(log, name, lambda line: print(line, file=sys.stderr), failed=failed)
+
+
+@contextmanager
+def preserve_child_shift_log(shift_environment: Callable[[], dict[str, str]]) -> Generator[None]:
+    """Pass the active read log through subprocess environment replacements."""
+    popen = subprocess.Popen
+    initialize = cast(Callable[..., None], popen.__init__)
+    parameters = tuple(signature(initialize).parameters)
+    env_index = parameters.index("env") - 1
+
+    @wraps(initialize)
+    def launch(process: object, *arguments: object, **options: object) -> None:
+        if additions := shift_environment():
+            positional = len(arguments) > env_index
+            supplied = arguments[env_index] if positional else options.get("env")
+            if supplied is not None or any(os.environ.get(key) != value for key, value in additions.items()):
+                inherited = os.environ if supplied is None else supplied
+                environment = dict(cast(Mapping[str | bytes, str | bytes], inherited))
+                for key, value in additions.items():
+                    _ = environment.pop(os.fsencode(key), None)
+                    environment[key] = value
+                if positional:
+                    arguments = (*arguments[:env_index], environment, *arguments[env_index + 1:])
+                else:
+                    options["env"] = environment
+        initialize(process, *arguments, **options)
+
+    setattr(popen, "__init__", launch)
+    try:
+        yield
+    finally:
+        setattr(popen, "__init__", initialize)
+
+
 @contextmanager
 def fixture_measures(suite: unittest.TestSuite | unittest.TestCase
                      ) -> Generator[list[FixtureMeasure], None, None]:
@@ -376,7 +934,8 @@ def fixture_measures(suite: unittest.TestSuite | unittest.TestCase
             cpu = cpu_seconds()
             started = time.perf_counter()
             try:
-                return function()
+                with trace_fixture_shifts(name, len(rows)):
+                    return function()
             finally:
                 depth -= 1
                 rows.append({"kind": "fixture", "test": name,
@@ -513,7 +1072,82 @@ class TimedRunner(unittest.TextTestRunner):
         return result
 
 
-def main() -> None:
+@dataclass(frozen=True)
+class GateModuleLease:
+    root: Path
+
+
+@dataclass(frozen=True)
+class UnleasedGateJob:
+    """A gate job without a module lease. The runner keeps its folder leases in the gate's TMPDIR."""
+
+
+@dataclass(frozen=True)
+class DirectModuleRun:
+    """A direct run. The runner keeps its folder leases in the test-runs folder of the start_dir checkout.
+
+    A checkout without a modeled output uses `$TMPDIR/test-runs` instead.
+    """
+    parent: PreparedTestRunsParent
+
+
+RunnerFolderOwner = GateModuleLease | UnleasedGateJob | DirectModuleRun
+
+
+def runner_folder_owner(start_dir: Path) -> RunnerFolderOwner:
+    if root := os.environ.pop("MERGE_GATE_MODULE_DIR", ""):
+        return GateModuleLease(Path(root))
+    if not isinstance(gate_parent(), UnverifiedGateParent):
+        return UnleasedGateJob()
+    from scripts.lib import git_files
+    from scripts.lib.testing_folders import prepare_test_runs_parent, use_test_runs_parent
+
+    try:
+        checkout = git_files.locate(start_dir).toplevel
+    except git_files.GitFilesError:
+        checkout = Path(checkout_root(str(start_dir)) or start_dir)
+    parent = prepare_test_runs_parent(checkout)
+    use_test_runs_parent(parent)
+    return DirectModuleRun(parent)
+
+
+@contextmanager
+def runner_folder(owner: RunnerFolderOwner, name: str) -> Generator[Path]:
+    if isinstance(owner, GateModuleLease):
+        folder = owner.root / name
+        creator = os.getpid()
+        folder.mkdir(mode=0o700)
+        try:
+            yield folder
+        finally:
+            # The supervisor reaps all descendants before it removes the folders.
+            if os.getpid() == creator:
+                try:
+                    shutil.rmtree(folder)
+                except FileNotFoundError:
+                    pass
+                except PermissionError:
+                    from scripts.lib import build_folders
+
+                    build_folders.remove_folder(folder)
+    elif isinstance(owner, DirectModuleRun):
+        from scripts.lib import build_folders
+
+        request = build_folders.UniqueBuildFolder(f"{name}-", build_folders.ExplicitBuildParent(owner.parent))
+        with build_folders.temporary_build_folder(request) as folder:
+            yield folder
+    else:
+        from scripts.lib import build_folders
+
+        with build_folders.tool_folder(name) as folder:
+            yield folder
+
+
+def main(owner: RunnerFolderOwner, run_root: Path) -> None:
+    # The record switch is for this runner alone: start_watch read it before the test process started.
+    # A test that starts gate code or a nested runner must not inherit the gate's recording state.
+    _ = os.environ.pop(RECORD_USED_READS, None)
+    violation_log = (owner.root if isinstance(owner, GateModuleLease) else run_root) / "live-config-writes"
     try:
         from scripts.lib import conf_reads
     except ImportError:
@@ -521,23 +1155,24 @@ def main() -> None:
 
         if find_spec("scripts.lib.conf_reads") is not None:
             raise
-        run_module(NoConfigReadLog())
+        run_module(NoConfigReadLog(), run_root, violation_log)
         return
 
-    from scripts.lib import build_folders
-
-    with build_folders.tool_folder("config-reads") as temporary:
-        log = Path(temporary) / "reads"
+    with ExitStack() as cleanup:
+        temporary = (owner.root / "config-reads" if isinstance(owner, GateModuleLease)
+                     else cleanup.enter_context(runner_folder(owner, "config-reads")))
+        log = temporary / "reads"
         log.touch()
-        with conf_reads.record_reads(log):
-            run_module(log)
+        TimedResult.shift_directory = log.parent
+        TimedResult.select_shift_log = conf_reads.set_shift_read_log
+        previous = conf_reads.set_shift_read_log(str(log.parent / "shift-module"))
+        _ = cleanup.callback(conf_reads.set_shift_read_log, previous)
+        with conf_reads.record_reads(log), preserve_child_shift_log(conf_reads.shift_child_environment):
+            run_module(log, run_root, violation_log)
 
 
-def run_module(config_log: Path | NoConfigReadLog) -> None:
-    if len(sys.argv) != 3:
-        print("usage: module_run.py <start_dir> <pattern>", file=sys.stderr)
-        sys.exit(2)
-    start_dir, pattern = sys.argv[1:]
+def run_module(config_log: Path | NoConfigReadLog, run_root: Path, violation_log: Path) -> None:
+    start_dir, pattern, *tests = sys.argv[1:]
     output = os.environ.pop("TEST_TIMES_OUT", None)
     TimedRunner.destination = NoTimesOutput() if output is None else TimesOutput(Path(output), config_log)
     try:
@@ -551,13 +1186,25 @@ def run_module(config_log: Path | NoConfigReadLog) -> None:
                     if all(part.isidentifier() for part in parts):
                         candidates.append(parts)
             names.append(".".join(max(candidates, key=len, default=(path.stem,))))
-        if isinstance(TimedRunner.destination, TimesOutput):
-            TimedRunner.scanned_folders = set()
-            TimedRunner.read_contents = set()
-            sys.addaudithook(RepositoryReadAudit(Path(__file__).absolute().parents[2], TimedRunner.scanned_folders,
-                                                TimedRunner.read_contents))
-        suite = unittest.defaultTestLoader.loadTestsFromNames(names)
-        result = TimedRunner(warnings=None if cast(list[str], sys.warnoptions) else "default").run(suite)
+        if tests:
+            # A gate rerun names the failed tests of its module.
+            names = [f"{module}.{test}" for module in names for test in tests]
+        # The guard reads this file, so the read audit starts after it.
+        with guard_live_config(Path.home() / ".claude" / "config", run_root, violation_log):
+            if isinstance(TimedRunner.destination, TimesOutput):
+                TimedRunner.scanned_folders = set()
+                TimedRunner.read_contents = set()
+                sys.addaudithook(RepositoryReadAudit(Path(__file__).absolute().parents[2], TimedRunner.scanned_folders,
+                                                    TimedRunner.read_contents))
+            used_log = os.environ.get(USED_READS_LOG, "")
+            roots = record_roots(Path(__file__).absolute().parents[2],
+                                            Path(os.environ.get("TMPDIR", "/tmp")))
+            if used_log:
+                install_used_read_log(roots, used_log)
+            suite = unittest.defaultTestLoader.loadTestsFromNames(names)
+            result = TimedRunner(warnings=None if cast(list[str], sys.warnoptions) else "default").run(suite)
+            if used_log:
+                log_imports(roots, used_log)
         sys.exit(1 if not result.wasSuccessful() else 5 if result.testsRun == 0 and not result.skipped else 0)
     except SystemExit:
         if "scripts.message.session_send_test_support" in sys.modules:
@@ -570,31 +1217,52 @@ def run_module(config_log: Path | NoConfigReadLog) -> None:
 
 
 @contextmanager
-def private_run_roots() -> Generator[Callable[[], None]]:
-    """Keep imported run roots and child processes under one private folder."""
-    from scripts.lib import build_folders
+def private_run_roots(owner: RunnerFolderOwner) -> Generator[Path]:
+    """Keep imported run roots and child processes under one private folder, and stop detached Git maintenance.
 
-    names = ("SCRATCH_ROOT", "ASTRA_REVIEW_DIR")
+    A commit starts detached maintenance, which writes in .git/objects after the commit returns.
+    A fixture folder removal at that time fails. This command-line config stays in force when a test
+    sets GIT_CONFIG_GLOBAL; a test that drops the GIT_ variables adds git_test_support.NO_DETACHED_MAINTENANCE.
+    """
+    count = int(os.environ.get("GIT_CONFIG_COUNT", "0"))
+    git_config = {"GIT_CONFIG_COUNT": str(count + 1), f"GIT_CONFIG_KEY_{count}": "maintenance.auto",
+                  f"GIT_CONFIG_VALUE_{count}": "false"}
+    names = ("SCRATCH_ROOT", "ASTRA_REVIEW_DIR", *git_config)
     previous = {name: os.environ[name] for name in names if name in os.environ}
     with ExitStack() as cleanup:
-        root = cleanup.enter_context(build_folders.tool_folder("test-run-roots"))
+        root = cleanup.enter_context(runner_folder(owner, "test-run-roots"))
+        if isinstance(owner, GateModuleLease):
+            _ = cleanup.enter_context(runner_folder(owner, "config-reads"))
         try:
-            os.environ.update(SCRATCH_ROOT=str(root / "scratch"), ASTRA_REVIEW_DIR=str(root / "astra"))
-            yield cleanup.close
+            os.environ.update(git_config, SCRATCH_ROOT=str(root / "scratch"), ASTRA_REVIEW_DIR=str(root / "astra"))
+            yield root
         finally:
             for name in names:
                 _ = os.environ.pop(name, None)
             os.environ.update(previous)
 
 
-def run_with_descendant_cleanup(cleanup_run_roots: Callable[[], None]) -> None:
+def start_collection() -> None:
+    """Keep runner startup objects out of later collections, then collect test objects as usual.
+
+    A collection skips frozen objects, so a forked test child keeps their memory pages shared.
+    """
+    gc.freeze()
+    gc.enable()
+
+
+def run_with_descendant_cleanup(
+        owner: RunnerFolderOwner, cleanup: ExitStack,
+        run: Callable[[RunnerFolderOwner, Path], None] = main) -> None:
     """Use kernel events while the supervisor reaps every adopted descendant."""
     global startup_cpu_s
     from scripts.lib.descendants import adopt_descendants
 
     if not adopt_descendants():
-        main()
+        start_collection()
+        run(owner, cleanup.enter_context(private_run_roots(owner)))
         return
+    parent = gate_parent(consume=True)
     libc = ctypes.CDLL(None, use_errno=True)
     watched = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGCHLD)
     blocked = signal.pthread_sigmask(signal.SIG_BLOCK, watched)
@@ -607,17 +1275,21 @@ def run_with_descendant_cleanup(cleanup_run_roots: Callable[[], None]) -> None:
     if signal_fd < 0:
         raise OSError(ctypes.get_errno(), "cannot watch runner signals")
     parent_fds: list[int] = []
-    parent = os.environ.pop("MERGE_GATE_PARENT_PID", "")
-    if parent:
+    if not isinstance(parent, UnverifiedGateParent):
         # No test child exists before the parent-death handoff completes.
-        parent_fds.append(os.pidfd_open(int(parent)))
+        parent_fds.append(os.pidfd_open(int(parent.pid)))
         if cast(int, libc.prctl(1, 0, 0, 0, 0)) != 0:
             raise OSError(ctypes.get_errno(), "cannot watch the gate parent")
+    run_root = cleanup.enter_context(private_run_roots(owner))
+    watch = (start_watch(owner.root, run_root / "used-reads.log") if isinstance(owner, GateModuleLease)
+             else NoChildReadWatch())
+    watch_fds = [watch.descriptor] if isinstance(watch, ChildReadWatch) else []
     usage = resource.getrusage(resource.RUSAGE_SELF)
     supervisor = os.getpid()
+    start_collection()
     test_pid = os.fork()
     if test_pid == 0:
-        for descriptor in [signal_fd, *parent_fds]:
+        for descriptor in [signal_fd, *parent_fds, *watch_fds]:
             os.close(descriptor)
         if cast(int, libc.prctl(1, signal.SIGKILL, 0, 0, 0)) != 0:
             raise OSError(ctypes.get_errno(), "cannot set the test parent death signal")
@@ -626,14 +1298,16 @@ def run_with_descendant_cleanup(cleanup_run_roots: Callable[[], None]) -> None:
         startup_cpu_s = usage.ru_utime + usage.ru_stime
         _ = signal.signal(signal.SIGCHLD, previous_sigchld)
         _ = signal.pthread_sigmask(signal.SIG_SETMASK, blocked)
-        main()
+        run(owner, run_root)
         return
     status = 0
     received = 0
     test_fd = os.pidfd_open(test_pid)
     try:
         while True:
-            ready, _, _ = select.select([signal_fd, test_fd, *parent_fds], [], [])
+            ready, _, _ = select.select([signal_fd, test_fd, *parent_fds, *watch_fds], [], [])
+            if isinstance(watch, ChildReadWatch) and watch.descriptor in ready:
+                watch.drain()
             if any(descriptor in ready for descriptor in parent_fds):
                 received = signal.SIGKILL
                 break
@@ -670,9 +1344,13 @@ def run_with_descendant_cleanup(cleanup_run_roots: Callable[[], None]) -> None:
         for descriptor in [signal_fd, test_fd, *parent_fds]:
             os.close(descriptor)
     exit_code = os.waitstatus_to_exitcode(status)
+    if isinstance(watch, ChildReadWatch):
+        add_used_reads(Path(os.environ["TEST_TIMES_OUT"]), run_root / "used-reads.log", watch,
+                                  Path(__file__).absolute().parents[2])
+        watch.close()
+    cleanup.close()
     if received or exit_code < 0:
         number = received or -exit_code
-        cleanup_run_roots()
         if number not in (signal.SIGKILL, signal.SIGSTOP):
             _ = signal.signal(number, signal.SIG_DFL)
         os.kill(os.getpid(), number)
@@ -682,5 +1360,9 @@ def run_with_descendant_cleanup(cleanup_run_roots: Callable[[], None]) -> None:
 
 
 if __name__ == "__main__":
-    with private_run_roots() as cleanup_run_roots:
-        run_with_descendant_cleanup(cleanup_run_roots)
+    if len(sys.argv) < 3:
+        print("usage: module_run.py <start_dir> <pattern> [<class>.<test> ...]", file=sys.stderr)
+        sys.exit(2)
+    folder_owner = runner_folder_owner(Path(sys.argv[1]).resolve())
+    with ExitStack() as runner_cleanup:
+        run_with_descendant_cleanup(folder_owner, runner_cleanup)

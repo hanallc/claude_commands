@@ -14,9 +14,10 @@ except FileNotFoundError:
 import argparse
 import itertools
 import os
+import shlex
 import subprocess
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from scripts.herdr import herdr, pane_launch
@@ -30,10 +31,13 @@ from scripts.production.showrunners import registered_showrunners, require_compl
 from scripts.accounts import accounts  # noqa: E402
 from scripts.whoami import account  # noqa: E402
 from scripts.production import staff  # noqa: E402
+from scripts.lib import claude_flags, models_registry
 from scripts.lib import names as display_names  # noqa: E402
 
 USAGE = "usage: herdr_sessions.py list [--on <host>] | sort-tabs | attach <name> | focus <name> | attach-remote <host> <name> | start [--name N] [--cwd D] [-- <claude args>] | resume <name> --session-id ID --cwd D [--config-dir D] [--restore] [--prompt-file P] [--attach] [-- <claude args>]"
 REMOTE_LIST_TIMEOUT = 15
+SERVER_RESTORE_TIMEOUT_MS = 90_000
+REMOTE_FOCUS_TIMEOUT = SERVER_RESTORE_TIMEOUT_MS // 1000 + REMOTE_LIST_TIMEOUT
 
 
 @dataclass(frozen=True)
@@ -66,20 +70,27 @@ def _remote_list(host: RemoteHost) -> int:
 
 
 def _attach_remote(host: RemoteHost, name: str) -> int:
-    """Show tab `name` on the host, then attach to the host's shared session."""
-    result = subprocess.run(
-        ["ssh", host.target, "~/.claude/scripts/lib/py", "~/.claude/scripts/herdr/herdr_sessions.py", "focus", name],
-        capture_output=True, text=True, check=False, timeout=REMOTE_LIST_TIMEOUT,
-    )
+    """Restore the server if needed, focus the tab, and attach with the local client."""
+    try:
+        result = subprocess.run(
+            ["ssh", host.target, "~/.claude/scripts/lib/py",
+             "~/.claude/scripts/herdr/herdr_sessions.py", "focus", shlex.quote(name)],
+            capture_output=True, text=True, check=False, timeout=REMOTE_FOCUS_TIMEOUT,
+        )
+    except subprocess.TimeoutExpired:
+        print(f"herdr_sessions: {host.target}: remote focus timed out after {REMOTE_FOCUS_TIMEOUT} seconds",
+              file=sys.stderr)
+        return 1
     if result.returncode:
         reason = " ".join(result.stderr.split()) or "no error message"
         print(f"herdr_sessions: {host.target}: {reason}", file=sys.stderr)
         return 1
-    if not result.stdout.strip():
+    shared = result.stdout.strip()
+    if not shared:
         print(f"herdr_sessions: {host.target}: remote session is unknown", file=sys.stderr)
         return 1
     binary = herdr.herdr_binary()
-    os.execvp(binary, [binary, "--remote", host.target, "--session", result.stdout.strip()])
+    os.execvp(binary, [binary, "--remote", host.target, "--session", shared, "--remote-keybindings", "local"])
 
 
 class LaunchOptions(argparse.Namespace):
@@ -107,13 +118,12 @@ def _tab_pane(name: str) -> str:
 
 
 def _attach(pane: str) -> None:
-    shared = herdr.shared_session()
+    client = herdr.Herdr(herdr.shared_session())
     try:
-        herdr.Herdr(shared).focus_tab_of(pane)
+        client.focus_tab_of(pane)
     except (herdr_types.HerdrFailure, OSError) as error:
         print(f"herdr_sessions: focus failed: {error}", file=sys.stderr)
-    binary = herdr.herdr_binary()
-    os.execvp(binary, [binary, "session", "attach", shared])
+    os.execvp(client.binary, client.argv("client"))
 
 
 def _launch(verb: str, arguments: list[str]) -> int:
@@ -156,7 +166,7 @@ def _launch(verb: str, arguments: list[str]) -> int:
         except OSError as error:
             print(f"herdr_sessions: {options.name}: prompt file is unreadable: {error}", file=sys.stderr)
     shared = herdr.shared_session()
-    _ = herdr.restore_server(shared, 90_000, session_kind=session_kind)
+    _ = herdr.restore_server(shared, SERVER_RESTORE_TIMEOUT_MS, session_kind=session_kind)
     panes = herdr.Herdr(shared).panes()
     record = staff.initial_snapshot()
     entries = pane_launch.read(pane_launch.record_directory() / f"{shared}.json")
@@ -169,11 +179,26 @@ def _launch(verb: str, arguments: list[str]) -> int:
         herdr.generated_session_name(folder.name, str(suffix)) for suffix in itertools.count(1))
         if candidate not in taken)
     if verb == "resume":
-        claude_arguments.extend(["--resume", options.session_id])
-    claude_arguments.extend(["-n", name])
-    launched = herdr.launch_agent(shared, name, name, str(folder), pane_environment,
-        kind="claude", agent=name, agent_arguments=claude_arguments, opening=opening, timeout_ms=90_000,
-        unset_environment=frozenset(unset_variables))
+        prepared = herdr.prepare_session_environment(options.session_id, str(folder), pane_environment,
+                                                     frozenset(unset_variables))
+        if isinstance(prepared, herdr.nix_env.Refused):
+            raise herdr_types.HerdrFailure(prepared.reason)
+        values = claude_flags.parse_claude_flags(claude_arguments).values
+        member = record.by_member_reference(options.session_id) if "--autocompact" not in values else None
+        if member is not None or values.keys() & pane_launch.MODEL_FLAGS:
+            configuration = models_registry.optional_launch_snapshot(prepared.env)
+            prepared = replace(prepared, model_configuration=configuration)
+            if member is not None and member.kind != "session":
+                claude_arguments.extend(models_registry.compact_window_arguments(
+                    member.kind, session_id=options.session_id, configuration=configuration))
+        claude_arguments.extend(["--resume", options.session_id, "-n", name])
+        launched = herdr.launch_prepared_agent(shared, herdr.NewTab(name, name), prepared,
+            kind="claude", agent=name, agent_arguments=claude_arguments, opening=opening, timeout_ms=90_000)
+    else:
+        claude_arguments.extend(["-n", name])
+        launched = herdr.launch_agent(shared, name, name, str(folder), pane_environment,
+            kind="claude", agent=name, agent_arguments=claude_arguments, opening=opening, timeout_ms=90_000,
+            unset_environment=frozenset(unset_variables))
     if isinstance(launched, herdr.nix_env.Refused):
         raise herdr_types.HerdrFailure(launched.reason)
     pane, outcome = launched.pane, launched.outcome
@@ -241,12 +266,15 @@ def _main(argv: list[str]) -> int:
             return _remote_list(host)
         try:
             return _attach_remote(host, argv[3])
-        except (herdr_types.HerdrFailure, OSError, subprocess.TimeoutExpired) as error:
+        except OSError as error:
             print(f"herdr_sessions: {host.target}: attach failed: {' '.join(str(error).split())}", file=sys.stderr)
             return 1
     if len(argv) > 1 and argv[1] in ("start", "resume"):
         try:
             return _launch(argv[1], argv[2:])
+        except herdr.RebootLockBusy as error:
+            print(error, file=sys.stderr)
+            return 1
         except (herdr_types.HerdrFailure, OSError, ValueError) as error:
             print(f"herdr_sessions: {error}", file=sys.stderr)
             return 1
@@ -258,7 +286,7 @@ def _main(argv: list[str]) -> int:
         if not any(session["name"] == shared for session in herdr.live_sessions()):
             if argv[1] == "list":
                 return 0
-            _ = herdr.restore_server(shared, 90_000, session_kind=herdr.security_session())
+            _ = herdr.restore_server(shared, SERVER_RESTORE_TIMEOUT_MS, session_kind=herdr.security_session())
         if argv[1] == "sort-tabs":
             for label in herdr.Herdr(shared).sort_tabs().labels:
                 print(f"herdr_sessions: {label}: tab with several panes; order kept")
@@ -280,6 +308,9 @@ def _main(argv: list[str]) -> int:
         with herdr.observation_snapshot():
             _list_panes(herdr.Herdr(shared), staff.initial_snapshot())
         return 0
+    except herdr.RebootLockBusy as error:
+        print(error, file=sys.stderr)
+        return 1
     except (herdr_types.HerdrFailure, OSError) as error:
         print(f"herdr_sessions: {error}", file=sys.stderr)
         return 3

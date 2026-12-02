@@ -169,12 +169,12 @@ Other prompts carry the Three Gods and Type Design Contract under <WritePromptCo
 </LongLivedWorkers>
 
 <CoreContract>
-- Never modify unrelated files. The unit director may make a worktree, and its branch, for its own workers, with `scripts/worktree/make_worktree.sh`.
-  The unit's staff row keeps its one home worktree;
-  where a worker works stays in its run record, not in staff. The director
-  removes each worktree it made when that work ends. In the home worktree, the
-  only branch the run may create is the remote branch <PushCheckpoint/> pushes;
-  never switch to an existing branch.
+- Never modify unrelated files. The unit director creates a separate worktree with `worktrees.py make <repo word> <unit> <short-name>`.
+  The unit's staff row keeps its home worktree. The run record keeps the worker's checkout.
+  When the work ends, run `~/.claude/scripts/lib/py ~/.claude/scripts/worktree/worktrees.py remove <path>`.
+  Send the reported paths to the showrunner as a removal list.
+  In the home worktree, create only the branch that <PushCheckpoint/> pushes.
+  Never switch to an existing branch.
 - The unit director does not write implementation code unless the user explicitly asks.
   Exceptions: <FastTrack/>, <NoWorkerMode/>, and agreed doc-only/trivial post-review fixes.
 - `single` never commits. Loop and verbose modes create one
@@ -234,6 +234,8 @@ turn's final line names which one**:
 `— holding: waiting on <what is running>` · `gate: <name>` · `decision: <question>` ·
 `blocked: <cause>` · `done: run summary emitted`
 
+In idle update mode (<IdleUpdate/>), a turn with no text for nate carries this line only.
+
 The closed list:
 
 - **waiting** — a background dispatch, verification, smoke run, or style pass is
@@ -253,8 +255,14 @@ The closed list:
 - **blocked** — a hard stop this command defines: a structural check that blocks
   checkpoint, a refused tool call, a launch failure that survived
   <WorkerLaunchFailure/>'s retry. With no showrunner, alert the user to an auto-mode
-  refusal with `send.py --to user --text-id auto_mode.refused` and its `--value`s (read the send rule in `send.py --help`),
-  and to a wait for the user to type a go with `send.py --to user --text-id session.needs_go`.
+  refusal with `send.py --to user --text-id auto_mode.refused` and its `--value`s.
+  Read the send rule in `send.py --help`.
+  If you have no showrunner, have the item's producer open the Go ask with
+  `the_list.py ask LN --kind go --target "<staff id>" --what "<change>" --why "<reason>"`.
+  Then send `send.py --to user --text-id session.needs_go
+  --value "session=<session>" --value "item=N"`.
+  Use the number in place of `N`.
+  If the item has several Go boxes, add `--value "ask=<ask id>"`.
   An update to an earlier user push on the same subject reuses that push's `--key`,
   so silence keeps only the newest. A `--need blocked` push with a live earlier one
   on its key is skipped: first `send.py retire --to user --from <sender> --key <key>`.
@@ -296,12 +304,13 @@ calls run in the foreground. Unqualified worker script names below resolve
 under that directory. This avoids half-applied durable-state writes.
 
 - Run pane assignments in the foreground. They return after submission.
-- Run `verify.sh final` through its detached verification path.
+- A typed `verify.sh` call or `copies.py run` detaches by itself (List 1079).
+  It returns at once, and its result arrives as your next message.
+  A stop or move of your session does not end it. Never wrap it in another program; that call runs attached.
 - Each folder or file you make on another machine (the Mac) needs automatic removal. Use a `with` block or a `scratch.py` task with an end. Never use a fixed path such as `~/.cache`.
 - Saved run output (traces, captures, logs) stays under a few GB: read each run
-  and delete it before the next. A disk-floor sweeper keeps 300 GiB free on `/`
-  by deleting only the shortfall, least recently used build output first, never
-  from a target a build holds; build trial merges in your own worktree as usual.
+  and delete it before the next. No job frees disk space automatically;
+  build trial merges in your own worktree as usual.
   Ask natedev for room before a run that
   must keep more. Put this rule in every worker and helper prompt that saves
   output. User, 2026-10-04: 300 GB of traces cost 235 GiB of caches.
@@ -334,10 +343,10 @@ For Python test runs, pass `--kind python-tests` before `--`.
 To limit memory for the detached command, use this scope form.
 
 ```sh
-systemd-run --user --scope -q -p MemoryMax=<cap> -- <command>
+systemd-run --user --scope --collect -q -p MemoryMax=<cap> -- <command>
 ```
 
-`start` checks for a live twin before it applies `config/detached_runs.conf` `LIVE_RUN_LIMIT` to that worker.
+`start` checks for a live twin before it applies `config/detached_runs.conf` `live_run_limit` to that worker.
 At the limit, exit 4 starts nothing and names the live runs on stderr.
 Wait for a run's result as the next message, or put more files in one run.
 Exit 3 means the caller has no registered worker route; only that exit permits attached execution.
@@ -384,11 +393,10 @@ Read `~/.claude/docs/direct/codex_dispatch_wait.md` in full when the director is
 Run every `verify.sh` call as one plain command,
 `bash ~/.claude/scripts/direct/verify.sh --session-dir "${SESSION_DIR}" <command> [<package>] [flags]`,
 with no env prefix, redirect or trailing command: the settings allow rule
-matches only that shape, and the task notification already carries its exit
-code. For `verify.sh final`, launch under <ToolingContract/> so `verify.sh`
-opens its own progress window, and tell the user what is running. Claude ends
-the turn and resumes from a task message; Codex applies
-<CodexDispatchWait/>.
+matches only that shape. The call detaches under <ToolingContract/>, and its
+result message carries the exit code. For `verify.sh final`, `verify.sh` opens
+its own progress window; tell the user what is running. Claude ends the turn
+and resumes from the result message; Codex applies <CodexDispatchWait/>.
 </BackgroundVerificationContract>
 
 
@@ -473,7 +481,7 @@ Use `<YYYY-MM-DDTHH:MM>` for a later day.
 State the time the recorder printed.
 
 Before every Codex poll, set `${PROGRESS_INTERVAL_SECONDS}` from
-`UNIT_PROGRESS_INTERVAL_SECONDS` in `~/.claude/config/direct.conf`.
+`unit_progress_interval_seconds` in `~/.claude/config/direct.conf`.
 It sets the Codex poll timeout. A missing or non-positive integer is an error;
 tell the user to set it. No timer sends reports: a report comes only when
 someone asks (2026-10-19).
@@ -504,7 +512,7 @@ Record each wait and hold, so the units board names the reason. User, 2026-11-15
   `--reason` says until what: `the user checks the review page`. Use the `--kind` of whoever keeps it.
 - Close the record with `progress_history.py finish-wait --session-dir "${SESSION_DIR}" --wait-id <id>` when the reason ends.
   `start-phase` of the target and the end of the run close it.
-- A wait for a worker, a gate, a build slot or build memory needs no record here; its own tools record it.
+- The tools record waits for workers, gates, numbered copies, and build memory.
 </WaitRecord>
 
 A requested status check — `/unit:report`, or a user or showrunner asking —
@@ -526,6 +534,10 @@ Read `~/.claude/docs/direct/authorization.md` in full when an action needs user 
 `<DecisionEconomy/>` is defined by this import, shared with every session:
 
 @~/.claude/docs/decision_criteria.md
+
+Your text to nate while he is away follows this import:
+
+@~/.claude/docs/idle_update.md
 
 <DecisionRouting>
 For every decision raised by review, repair, or phase review:
@@ -756,7 +768,7 @@ while another phase is open.
 already have been cleared by the validated successful release. If either state
 survives, the phase is not complete and this section must not run.
 
-In `single`, also run `finish-run --status completed`, then run <RunAsBuilt/>,
+In `single`, also run <RunAsBuilt/>, then run `finish-run --status completed`,
 apply <RetainPhaseReservation/>, report that no checkpoint release was
 attempted, run `bash ~/.claude/scripts/direct/end_session.sh`, and end. Other
 modes continue.

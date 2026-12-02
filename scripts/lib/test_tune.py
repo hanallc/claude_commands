@@ -1,13 +1,12 @@
 """An approved value change is validated, committed alone, pushed and pulled or queued."""
 from __future__ import annotations
 
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import chdir, redirect_stderr, redirect_stdout
 import io
 import os
 from pathlib import Path
 import fcntl
 import shlex
-import socket
 import subprocess
 import sys
 import time
@@ -15,11 +14,23 @@ from typing import override
 import unittest
 from unittest import mock
 
-from scripts.lib import conf, live_settings, main_publish, models_registry, tune, waiting_rows
+from scripts.lib import conf, live_settings, main_publish, main_push_lock, models_registry, tune, waiting_rows
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.test_main_publish import PublicationTestCase, pending_rows
+from scripts.production import promotion, staff
 
 SCRIPT = Path(__file__).with_name("tune.py")
+
+
+def member(identity: str, kind: staff.Kind, name: str) -> staff.StaffRow:
+    return staff.StaffRow(staff.StaffId(identity), kind, name, staff.StaffRoot(), current_session=staff.StaffId(identity))
+
+
+DWIGHT = member("920b0a64-6eee-479e-8c07-e03e4dcd4ef6", "producer", "dwight")
+BOB = member("2c1f7d2e-5a43-4a3e-9d0b-6f1f2b9e8c11", "producer", "bob")
+MODELS = member("f5636030-6745-4ff4-aeda-4c2773d18da8", "unit", "models")
+MEMBERS = staff.StaffSnapshot((DWIGHT, BOB, MODELS))
+MAP_HEADER = "# Map a showrunner or unit to the producer it reports to.\n"
 
 
 class TuneTests(PublicationTestCase):
@@ -32,11 +43,35 @@ class TuneTests(PublicationTestCase):
             program.chmod(0o755)
 
     def run_tune(self, *arguments: str) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(
-            [sys.executable, str(SCRIPT), *arguments], cwd=self.repository.checkout,
-            env=self.repository.env, capture_output=True, text=True, check=False,
-            timeout=TEST_HANG_GUARD_SECS,
-        )
+        """Run the tune command in this process with the command line's environment and folder.
+
+        The locked-main test starts the script itself, so the command line start keeps its test.
+        """
+        output, errors = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, self.repository.env, clear=True), chdir(self.repository.checkout), \
+                redirect_stdout(output), redirect_stderr(errors):
+            status = tune.main(list(arguments))
+        return subprocess.CompletedProcess([str(SCRIPT), *arguments], status, output.getvalue(), errors.getvalue())
+
+    def publish(self) -> subprocess.CompletedProcess[str]:
+        """Publish the waiting rows the way the next merge or the notes timer does after a Save."""
+        output = io.StringIO()
+        with mock.patch.dict(os.environ, self.repository.env, clear=True), redirect_stdout(output):
+            try:
+                lines = live_settings.publish(self.repository.checkout, wait=True) or []
+            except (main_publish.Refusal, OSError) as error:
+                return subprocess.CompletedProcess(["publish"], 2, output.getvalue(),
+                                                   f"publish: {' '.join(str(error).split())}\n")
+        return subprocess.CompletedProcess(["publish"], 0, output.getvalue() + "".join(f"{line}\n" for line in lines), "")
+
+    def save_then_publish(self, *arguments: str) -> subprocess.CompletedProcess[str]:
+        """Run the tune command, then publish its waiting row as the next merge or the notes timer does."""
+        saved = self.run_tune(*arguments)
+        if saved.returncode:
+            return saved
+        published = self.publish()
+        return subprocess.CompletedProcess([str(SCRIPT), *arguments], published.returncode, saved.stdout + published.stdout,
+                                           saved.stderr + published.stderr)
 
     def snapshot(self) -> tuple[str, str, str, bytes, int, bytes]:
         repo = self.repository
@@ -58,7 +93,6 @@ class TuneTests(PublicationTestCase):
             with (self.subTest(key=key, saved=saved), mock.patch.object(conf, 'path', return_value=source),
                     mock.patch.object(main_publish, 'checkout_of', return_value=self.repository.checkout),
                     mock.patch.object(live_settings, 'stage_save', return_value=saved),
-                    mock.patch.object(live_settings, 'publish', return_value=[]),
                     mock.patch.object(live_settings, 'start_readers', return_value=[]),
                     mock.patch.object(live_settings, 'write_mac', return_value='Mac updated'),
                     redirect_stdout(io.StringIO()) as output):
@@ -68,9 +102,14 @@ class TuneTests(PublicationTestCase):
                 'The Hana image is now stale. Build and register a current Hana image.'), expected)
 
     def test_invalid_file_key_value_or_empty_approval_refuses_without_changing_anything(self) -> None:
+        repo = self.repository
+        _ = repo.config.write_text(repo.config.read_text() + "\n# Label\nlabel=main\n")
+        _ = repo.git(repo.checkout, "commit", "-qam", "Add the label fixture")
+        _ = repo.git(repo.checkout, "push", "-q", "origin", "main")
         cases = (
             ("missing", "amount", "3", "valid reason", "approved"),
             ("example", "missing", "3", "valid reason", "approved"),
+            ("example", "AMOUNT", "3", "valid reason", "approved"),
             ("example", "amount", "0", "valid reason", "approved"),
             ("example", "amount", "11", "valid reason", "approved"),
             ("example", "amount", "bad", "valid reason", "approved"),
@@ -82,24 +121,35 @@ class TuneTests(PublicationTestCase):
             ("example", "amount", "3", "   ", "approved"),
             ("example", "amount", "3", "valid reason", ""),
             ("example", "amount", "3", "valid reason", "   "),
+            ("example", "label", "main\u2028[extra]", "valid reason", "approved"),
         )
         for file, key, value, why, approval in cases:
             with self.subTest(file=file, key=key, value=value, why=why, approval=approval):
                 before = self.snapshot()
                 result = self.run_tune(file, key, value, "--why", why, "--user-words", approval)
                 self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                if key == "AMOUNT":
+                    self.assertEqual(result.stderr, "tune: configuration key 'AMOUNT' must be lower case\n")
                 self.assertEqual(self.snapshot(), before)
                 self.assertFalse(self.repository.ssh_log.exists())
                 self.assertFalse((self.repository.root / "state").exists())
 
-    def test_approved_change_commits_only_its_file_with_reason_and_user_trailer_then_pulls_mac(self) -> None:
+    def test_approved_change_waits_then_its_publication_commits_only_its_file_and_pulls_mac(self) -> None:
         repo = self.repository
         before = repo.config.read_text()
+        head, remote = repo.head(), repo.remote_tip()
         _ = (repo.checkout / "other.txt").write_text("unrelated staged edit\n")
         _ = repo.git(repo.checkout, "add", "other.txt")
         result = self.run_tune("example", "amount", "3", "--why", "Keep builds responsive",
                                "--user-words", "yes set it to 3")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("main: waiting; the next merge or the notes timer adds this row", result.stdout)
+        self.assertEqual((repo.head(), repo.remote_tip()), (head, remote))
+        self.assertIn("amount=3", repo.config.read_text())
+        self.assertNotIn("git fetch -q --no-write-fetch-head", repo.ssh_log.read_text())
+        self.assertEqual([change.value for change in self.waiting()], ["3"])
+        published = self.publish()
+        self.assertEqual(published.returncode, 0, published.stdout + published.stderr)
         self.assertEqual(repo.config.read_text(), before.replace("amount=2", "amount=3"))
         self.assertEqual(repo.git(repo.checkout, "log", "-1", "--format=%s"), "tune(example): amount 2 -> 3")
         message = repo.git(repo.checkout, "log", "-1", "--format=%B")
@@ -123,7 +173,7 @@ class TuneTests(PublicationTestCase):
         zone_commit = repo.head()
         self.assertNotEqual(zone_commit, repo.remote_tip())
 
-        result = self.run_tune("example", "amount", "3", "--why", "Approved tuning",
+        result = self.save_then_publish("example", "amount", "3", "--why", "Approved tuning",
                                "--user-words", "yes")
 
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -146,7 +196,7 @@ class TuneTests(PublicationTestCase):
         for value in ("#123456", "#abcdef"):
             with self.subTest(value=value):
                 previous_commit = repo.head()
-                result = self.run_tune("statusline", "account.claude1", value, "--why", "Chosen account color",
+                result = self.save_then_publish("statusline", "account.claude1", value, "--why", "Chosen account color",
                                        "--user-words", f"Save claude1 color {value}")
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 expected = f"account.claude1={value} # account color\n"
@@ -187,7 +237,7 @@ class TuneTests(PublicationTestCase):
                 self.assertEqual(color_file.read_text(), original)
                 self.assertEqual(self.snapshot(), baseline)
                 self.assertFalse(repo.ssh_log.exists())
-        result = self.run_tune("statusline", key, value, *approval)
+        result = self.save_then_publish("statusline", key, value, *approval)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         expected = f"{original}\n{key}={value}\n"
         self.assertEqual(color_file.read_text(), expected)
@@ -211,7 +261,7 @@ class TuneTests(PublicationTestCase):
         _ = repo.git(repo.root, "clone", "-q", "-b", "main", str(repo.origin), str(peer))
         key, value = "model.gpt-6.2-sol", "#304050"
         override = f"{key}.mac=#506070\n"
-        with mock.patch.dict(os.environ, {**repo.env, "MODELS_CONFIG_FILE": str(models)}, clear=True):
+        with mock.patch.dict(os.environ, {**repo.env, "CONF_DIR": str(models.parent)}, clear=True):
             saved = live_settings.stage_save(live_settings.WaitingChange(
                 "statusline", key, value, "tune(statusline): save model color"))
             assert isinstance(saved, live_settings.StagedSave)
@@ -237,8 +287,7 @@ class TuneTests(PublicationTestCase):
         _ = models.write_text("[codex.agents]\ngpt-6.2-sol=high\ngpt-6.2-sol.preview=high\n")
         colors = config / "statusline.conf"
         keys = ("model.gpt-6.2-sol", "model.gpt-6.2-sol.preview")
-        with mock.patch.dict(os.environ, {**repo.env, "CONF_DIR": str(config),
-                                         "MODELS_CONFIG_FILE": str(models)}, clear=True):
+        with mock.patch.dict(os.environ, {**repo.env, "CONF_DIR": str(config)}, clear=True):
             for order in (keys, keys[::-1]):
                 with self.subTest(order=order):
                     _ = colors.write_text("")
@@ -280,12 +329,12 @@ class TuneTests(PublicationTestCase):
         pending_key, pending_value = "model.gpt-6.2-astra", "#506070"
         mac_catalog = mac / "config/models.conf"
         _ = mac_catalog.write_text("[codex.agents]\ngpt-6.2-sol=high\ngpt-6.2-astra=high\n")
-        mac_env = {**repo.env, "CONF_DIR": str(mac_catalog.parent), "MODELS_CONFIG_FILE": str(mac_catalog),
+        mac_env = {**repo.env, "CONF_DIR": str(mac_catalog.parent),
                    "XDG_STATE_HOME": str(mac / "state")}
         with mock.patch.dict(os.environ, mac_env, clear=True):
             self.assertEqual(live_settings.main(["statusline", key, value]), 0)
             self.assertEqual(live_settings.main(["statusline", pending_key, pending_value]), 0)
-        result = self.run_tune("statusline", key, value, "--why", "Chosen model color", "--user-words", "Save the color")
+        result = self.save_then_publish("statusline", key, value, "--why", "Chosen model color", "--user-words", "Save the color")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         _ = repo.git(mac, "fetch", "-q", "origin", "main")
         _ = mac_catalog.write_text("[codex.agents]\n")
@@ -298,13 +347,122 @@ class TuneTests(PublicationTestCase):
         self.assertEqual(repo.git(mac, "rev-parse", "HEAD"), repo.remote_tip())
         self.assertEqual((mac / relative).read_text(), f"{original}{key}={value}\n{pending_key}={pending_value}\n")
 
+    def commit_producer_map(self) -> Path:
+        repo = self.repository
+        rows = repo.config.with_name("producer_map.conf")
+        _ = rows.write_text(MAP_HEADER)
+        _ = repo.git(repo.checkout, "add", "config/producer_map.conf")
+        _ = repo.git(repo.checkout, "commit", "-qm", "producer map fixture")
+        _ = repo.git(repo.checkout, "push", "-q", "origin", "main")
+        return rows
+
+    def test_only_a_staff_row_can_be_added_to_the_producer_map(self) -> None:
+        repo = self.repository
+        rows = self.commit_producer_map()
+        baseline = self.snapshot()
+        with (mock.patch.dict(os.environ, repo.env, clear=True),
+                mock.patch.object(staff, "snapshot", return_value=MEMBERS)):
+            for stem, key, value in (
+                ("producer_map", DWIGHT.id, BOB.id),
+                ("producer_map", "models", BOB.id),
+                ("producer_map", MODELS.id, MODELS.id),
+                ("producer_map", MODELS.id, "bob"),
+                ("example", MODELS.id, BOB.id),
+            ):
+                with self.subTest(stem=stem, key=key, value=value), self.assertRaises(conf.Unusable):
+                    _ = live_settings.stage_save(live_settings.WaitingChange(stem, key, value, "refused"))
+                self.assertEqual(rows.read_text(), MAP_HEADER)
+                self.assertEqual(self.snapshot(), baseline)
+        self.assertEqual(self.waiting(), [])
+
+    def test_a_producer_map_row_is_live_and_on_main_with_its_name_comment(self) -> None:
+        repo = self.repository
+        rows = self.commit_producer_map()
+        peer = repo.root / "peer"
+        _ = repo.git(repo.root, "clone", "-q", "-b", "main", str(repo.origin), str(peer))
+        with (mock.patch.dict(os.environ, repo.env, clear=True),
+                mock.patch.object(staff, "snapshot", return_value=MEMBERS)):
+            saved = live_settings.stage_save(live_settings.WaitingChange(
+                "producer_map", MODELS.id, BOB.id, "tune(producer_map): models reports to bob"))
+            assert isinstance(saved, live_settings.StagedSave)
+            self.assertEqual(saved.replaced_value, "")
+            self.assertEqual(rows.read_text(), f"{MAP_HEADER}{MODELS.id} = {BOB.id}  # models = bob\n")
+            self.assertTrue(live_settings.write_mac("producer_map", MODELS.id, BOB.id, order=saved.order))
+            # An unrelated commit reaches main first; the waiting row and its comment stay live across the pull.
+            _ = (peer / "other.txt").write_text("peer\n")
+            _ = repo.git(peer, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                         "commit", "-qam", "Peer change")
+            _ = repo.git(peer, "push", "-q", "origin", "main")
+            self.assertEqual(live_settings.publish(repo.checkout, wait=True), ["main: pushed", "mac: pulled"])
+            remapped = live_settings.stage_save(live_settings.WaitingChange(
+                "producer_map", MODELS.id, DWIGHT.id, "tune(producer_map): models reports to dwight"))
+            assert isinstance(remapped, live_settings.StagedSave)
+            self.assertEqual(remapped.replaced_value, BOB.id)
+            self.assertEqual(live_settings.publish(repo.checkout, wait=True), ["main: pushed", "mac: pulled"])
+        self.assertIn(shlex.join(["--name-comment", "# models = bob", "producer_map", MODELS.id, BOB.id]),
+                      repo.ssh_log.read_text())
+        expected = f"{MAP_HEADER}{MODELS.id} = {DWIGHT.id}  # models = dwight\n"
+        self.assertEqual(rows.read_text(), expected)
+        self.assertEqual(repo.git(repo.origin, "show", "main:config/producer_map.conf"), expected.rstrip("\n"))
+        self.assertEqual(repo.git(repo.origin, "show", "main:other.txt"), "peer")
+        self.assertEqual(self.waiting(), [])
+
+    def test_the_mac_writes_the_name_comment_from_natedev(self) -> None:
+        repo = self.repository
+        rows = self.commit_producer_map()
+        with (mock.patch.dict(os.environ, {**repo.env, live_settings.SAVE_ORDER_ENV: "1"}, clear=True),
+                mock.patch("platform.system", return_value="Darwin"),
+                mock.patch.object(staff, "snapshot", side_effect=AssertionError("the Mac reads no staff record"))):
+            self.assertEqual(live_settings.main(["--name-comment", "# models = bob", "producer_map", MODELS.id, BOB.id]), 0)
+        self.assertEqual(rows.read_text(), f"{MAP_HEADER}{MODELS.id} = {BOB.id}  # models = bob\n")
+
+    def test_natedev_checks_a_row_even_with_a_name_comment(self) -> None:
+        repo = self.repository
+        rows = self.commit_producer_map()
+        errors = io.StringIO()
+        with (mock.patch.dict(os.environ, repo.env, clear=True), mock.patch("platform.system", return_value="Linux"),
+                mock.patch.object(staff, "snapshot", return_value=MEMBERS), redirect_stderr(errors)):
+            self.assertEqual(live_settings.main(["--name-comment", "# dwight = bob", "producer_map", DWIGHT.id, BOB.id]), 1)
+            self.assertEqual(rows.read_text(), MAP_HEADER)
+            self.assertEqual(live_settings.main(["--name-comment", "# wrong = names", "producer_map", MODELS.id, BOB.id]), 0)
+        self.assertIn("not the staff id of an active showrunner or unit", errors.getvalue())
+        self.assertEqual(rows.read_text(), f"{MAP_HEADER}{MODELS.id} = {BOB.id}  # models = bob\n")
+
+    def test_a_waiting_remap_keeps_its_name_comment_across_a_pull(self) -> None:
+        repo = self.repository
+        rows = self.commit_producer_map()
+        published = f"{MAP_HEADER}{MODELS.id} = {BOB.id}  # models = bob\n"
+        _ = rows.write_text(published)
+        _ = repo.git(repo.checkout, "commit", "-qam", "Map models to bob")
+        _ = repo.git(repo.checkout, "push", "-q", "origin", "main")
+        peer = repo.root / "peer"
+        _ = repo.git(repo.root, "clone", "-q", "-b", "main", str(repo.origin), str(peer))
+        remapped = f"{MAP_HEADER}{MODELS.id} = {DWIGHT.id}  # models = dwight\n"
+        with (mock.patch.dict(os.environ, repo.env, clear=True),
+                mock.patch.object(staff, "snapshot", return_value=MEMBERS)):
+            saved = live_settings.stage_save(live_settings.WaitingChange(
+                "producer_map", MODELS.id, DWIGHT.id, "tune(producer_map): models reports to dwight"))
+            assert isinstance(saved, live_settings.StagedSave)
+            _ = (peer / "other.txt").write_text("peer\n")
+            _ = repo.git(peer, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                         "commit", "-qam", "Peer change")
+            _ = repo.git(peer, "push", "-q", "origin", "main")
+            _ = repo.git(repo.checkout, "fetch", "-q", "origin", "main")
+            waiting_rows.move_to(repo.checkout, "origin/main")
+            self.assertEqual(rows.read_text(), remapped)
+            self.assertEqual(repo.git(repo.checkout, "show", "HEAD:other.txt"), "peer")
+            self.assertEqual(live_settings.publish(repo.checkout, wait=True), ["main: pushed", "mac: pulled"])
+        self.assertEqual(rows.read_text(), remapped)
+        self.assertEqual(repo.git(repo.origin, "show", "main:config/producer_map.conf"), remapped.rstrip("\n"))
+        self.assertEqual(self.waiting(), [])
+
     def test_an_intermediate_pull_keeps_the_newer_live_save_and_its_receipt(self) -> None:
         repo = self.repository
         mac = repo.root / "mac"
         _ = repo.git(repo.root, "clone", "-q", "--branch", "main", str(repo.origin), str(mac))
         mac_env = {**repo.env, "CONF_DIR": str(mac / "config"), "XDG_STATE_HOME": str(mac / "state")}
         for value in ("3", "4"):
-            result = self.run_tune("example", "amount", value, "--why", "Approved tuning", "--user-words", "yes")
+            result = self.save_then_publish("example", "amount", value, "--why", "Approved tuning", "--user-words", "yes")
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         _ = repo.git(mac, "fetch", "-q", "origin", "main")
         sends = [shlex.split(line) for line in repo.ssh_log.read_text().splitlines() if "live_settings.py" in line]
@@ -337,7 +495,7 @@ class TuneTests(PublicationTestCase):
             first = saved.replaced_value
         self.assertEqual(first, "2")
         self.assertEqual(repo.head(), original)
-        second = self.run_tune("example", "amount", "2", *args)
+        second = self.save_then_publish("example", "amount", "2", *args)
         self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
         self.assertEqual(repo.git(repo.checkout, "diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD"),
                          waiting_rows.ORDER_PATH)
@@ -364,6 +522,7 @@ class TuneTests(PublicationTestCase):
                 pending.save()
             self.assertIn("amount=2", repo.config.read_text())
             self.assertEqual(tune.main(args), 0, output.getvalue())
+            _ = live_settings.publish(repo.checkout, wait=True)
         self.assertIn("live now: amount=2", output.getvalue())
         self.assertIn("amount=2", repo.config.read_text())
         self.assertEqual(repo.git(repo.checkout, "diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD"),
@@ -376,18 +535,19 @@ class TuneTests(PublicationTestCase):
             for clock, value in ((400, "3"), (200, "4")):
                 with mock.patch.object(time, "time_ns", return_value=clock):
                     self.assertEqual(tune.main(["example", "amount", value, *args]), 0, output.getvalue())
+                _ = live_settings.publish(repo.checkout, wait=True)
                 orders = waiting_rows.published_orders(repo.checkout, "HEAD")
                 self.assertEqual(orders["example"]["amount"], int(value) - 2)
                 self.assertEqual(self.waiting(), [])
 
-    def test_already_set_value_prints_one_line_without_a_write_and_completes_the_mac_pull(self) -> None:
+    def test_already_set_value_prints_one_line_without_a_write(self) -> None:
         before = self.snapshot()
         result = self.run_tune("example", "amount", "2", "--why", "Already approved", "--user-words", "yes")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, "already amount=2\n")
         self.assertEqual(result.stderr, "")
         self.assertEqual(self.snapshot(), before)
-        self.assertIn("git fetch -q --no-write-fetch-head", self.repository.ssh_log.read_text())
+        self.assertFalse(self.repository.ssh_log.exists())
 
     def waiting(self) -> list[live_settings.WaitingChange]:
         with mock.patch.dict(os.environ, self.repository.env, clear=True), pending_rows() as journal:
@@ -404,7 +564,7 @@ class TuneTests(PublicationTestCase):
         self.assertEqual(self.waiting(), [])
         self.assertIn("amount=2", repo.config.read_text())
 
-        retry = self.run_tune(*args)
+        retry = self.save_then_publish(*args)
         self.assertEqual(retry.returncode, 0, retry.stderr)
         self.assertIn("amount=3", repo.git(repo.origin, "show", "main:config/example.conf"))
         self.assertEqual(self.waiting(), [])
@@ -414,21 +574,19 @@ class TuneTests(PublicationTestCase):
         lock = (repo.checkout / ".git/main-push.lock").open("a")
         self.addCleanup(lock.close)
         fcntl.flock(lock, fcntl.LOCK_EX)
-        running = subprocess.Popen(
+        # This check starts the script itself, so the command line start keeps its test.
+        done = subprocess.run(
             [sys.executable, str(SCRIPT), "example", "amount", "3", "--why", "Approved tuning", "--user-words", "yes"],
-            cwd=repo.checkout, env=repo.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        deadline = time.monotonic() + TEST_HANG_GUARD_SECS
-        while not (repo.ssh_log.exists() and "live_settings.py" in repo.ssh_log.read_text()) \
-                and running.poll() is None and time.monotonic() < deadline:
-            time.sleep(0.05)
-        self.assertIsNone(running.poll())
+            cwd=repo.checkout, env=repo.env, capture_output=True, text=True, check=False, timeout=TEST_HANG_GUARD_SECS)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertEqual(done.stdout.splitlines()[:2], ["live now: amount=3", "mac: live now: amount=3"])
+        self.assertIn("main: waiting; the next merge or the notes timer adds this row", done.stdout)
         self.assertIn("amount=3", repo.config.read_text())
-        self.assertIn("amount=2", repo.git(repo.checkout, "show", "HEAD:config/example.conf"))
+        self.assertIn("amount=2", repo.git(repo.origin, "show", "main:config/example.conf"))
         self.assertIn(shlex.join(["example", "amount", "3"]), repo.ssh_log.read_text())
         fcntl.flock(lock, fcntl.LOCK_UN)
-        output, errors = running.communicate(timeout=TEST_HANG_GUARD_SECS)
-        self.assertEqual(running.returncode, 0, output + errors)
-        self.assertEqual(output.splitlines()[:2], ["live now: amount=3", "mac: live now: amount=3"])
+        published = self.publish()
+        self.assertEqual(published.returncode, 0, published.stdout + published.stderr)
         self.assertIn("amount=3", repo.git(repo.origin, "show", "main:config/example.conf"))
         self.assertEqual(repo.git(repo.checkout, "status", "--porcelain=v1"), "")
         self.assertEqual(self.waiting(), [])
@@ -438,9 +596,15 @@ class TuneTests(PublicationTestCase):
         _ = (repo.checkout / "other.txt").write_text("unrelated local commit\n")
         _ = repo.git(repo.checkout, "commit", "-qam", "unrelated work")
         result = self.run_tune("example", "amount", "3", "--why", "Approved tuning", "--user-words", "yes")
-        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
-        self.assertIn("amount=3 stays live; main does not have it", result.stderr)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("main: waiting; the next merge or the notes timer adds this row", result.stdout)
         self.assertIn("amount=3", repo.config.read_text())
+        self.assertEqual([change.value for change in self.waiting()], ["3"])
+        with mock.patch.dict(os.environ, repo.env, clear=True), \
+                mock.patch.object(models_registry, "publish_pending", return_value=False):
+            refused = live_settings.publish_waiting()
+        self.assertTrue(any(line.startswith("settings not on main yet:") and "other commit" in line
+                            for line in refused), refused)
         self.assertEqual([change.value for change in self.waiting()], ["3"])
         _ = repo.git(repo.checkout, "reset", "-q", "--keep", "HEAD^")
         with mock.patch.dict(os.environ, repo.env, clear=True), \
@@ -452,6 +616,67 @@ class TuneTests(PublicationTestCase):
         with mock.patch.dict(os.environ, repo.env, clear=True), \
                 mock.patch.object(models_registry, "publish_pending", return_value=False):
             self.assertEqual(live_settings.publish_waiting(), [])
+
+    def test_the_notes_pass_leaves_waiting_rows_to_a_running_merge(self) -> None:
+        repo = self.repository
+        result = self.run_tune("example", "amount", "3", "--why", "Approved tuning", "--user-words", "yes")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        remote = repo.remote_tip()
+        with mock.patch.dict(os.environ, repo.env, clear=True), \
+                mock.patch.object(models_registry, "publish_pending", return_value=False):
+            with main_push_lock.merge_lock(repo.checkout, "fixture"), redirect_stdout(io.StringIO()):
+                lines = live_settings.publish_waiting()
+            self.assertEqual(lines, ["settings wait for the running merge, which adds them to main"])
+            self.assertEqual(repo.remote_tip(), remote)
+            self.assertEqual([change.value for change in self.waiting()], ["3"])
+            self.assertEqual(live_settings.publish_waiting(), ["main: pushed", "mac: pulled"])
+        self.assertIn("amount=3", repo.git(repo.origin, "show", "main:config/example.conf"))
+        self.assertEqual(self.waiting(), [])
+
+    def test_a_merge_promotion_publishes_waiting_rows_inside_its_lock_hold(self) -> None:
+        repo = self.repository
+        result = self.run_tune("example", "amount", "3", "--why", "Approved tuning", "--user-words", "yes")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        real_publish = live_settings.publish
+        contended: list[bool] = []
+
+        def publish_under_hold(checkout: Path, *, wait: bool) -> list[str] | None:
+            with (repo.checkout / ".git/main-push.lock").open("a") as other:
+                try:
+                    fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    contended.append(True)
+                else:
+                    fcntl.flock(other, fcntl.LOCK_UN)
+            return real_publish(checkout, wait=wait)
+
+        with mock.patch.dict(os.environ, repo.env, clear=True), \
+                mock.patch.object(live_settings, "publish", side_effect=publish_under_hold), \
+                mock.patch.object(models_registry, "publish_pending", return_value=False), \
+                redirect_stdout(io.StringIO()) as output:
+            tip = repo.head()
+            published = promotion.publish_legacy_main(repo.checkout, tip, lambda _approved: None)
+        self.assertEqual(published, promotion.PublishedMain(tip))
+        self.assertEqual(contended, [True])
+        self.assertIn("settings: ok — main: pushed; mac: pulled", output.getvalue())
+        self.assertIn("amount=3", repo.git(repo.origin, "show", "main:config/example.conf"))
+        self.assertEqual(self.waiting(), [])
+
+    def test_a_failed_publication_in_a_merge_promotion_leaves_the_promotion_green(self) -> None:
+        repo = self.repository
+        result = self.run_tune("example", "amount", "3", "--why", "Approved tuning", "--user-words", "yes")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        tip, remote = repo.head(), repo.remote_tip()
+        with mock.patch.dict(os.environ, repo.env, clear=True), \
+                mock.patch.object(live_settings, "publish", side_effect=main_publish.Refusal("main: rejected")), \
+                mock.patch.object(models_registry, "publish_pending", return_value=False), \
+                redirect_stdout(io.StringIO()) as output:
+            published = promotion.publish_legacy_main(repo.checkout, tip, lambda _approved: None)
+        self.assertEqual(published, promotion.PublishedMain(tip))
+        self.assertIn("settings: warning — settings not on main yet: main: rejected; the notes timer tries again",
+                      output.getvalue())
+        self.assertEqual(repo.remote_tip(), remote)
+        self.assertEqual([change.value for change in self.waiting()], ["3"])
 
     def test_a_superseded_waiting_value_gets_no_commit_and_the_newest_value_reaches_main(self) -> None:
         repo = self.repository
@@ -486,7 +711,7 @@ class TuneTests(PublicationTestCase):
 
     def test_ambiguous_base_key_refuses_without_a_write_and_names_both_lines(self) -> None:
         repo = self.repository
-        host = socket.gethostname().split(".", 1)[0]
+        host = conf.local_host_key_name()
         original = (
             "# whole: 1..10\namount=2\n# whole: 1..10\n"
             + f"amount.{host}=5 # host capacity\namount.{host}=8 # ignored duplicate\n"
@@ -514,7 +739,7 @@ class TuneTests(PublicationTestCase):
         _ = repo.config.write_text(original)
         _ = repo.git(repo.checkout, "commit", "-qam", "host configuration")
         _ = repo.git(repo.checkout, "push", "-q", "origin", "main")
-        result = self.run_tune("example", host_key, "6", "--why", "Approved host capacity", "--user-words", "yes")
+        result = self.save_then_publish("example", host_key, "6", "--why", "Approved host capacity", "--user-words", "yes")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(repo.config.read_text(), original.replace(f"{host_key}=5", f"{host_key}=6"))
         self.assertEqual(repo.git(repo.checkout, "log", "-1", "--format=%s"), f"tune(example): {host_key} 5 -> 6")
@@ -535,7 +760,7 @@ class TuneTests(PublicationTestCase):
 
     def test_repeating_a_successful_change_is_also_a_no_write_rerun(self) -> None:
         arguments = ("example", "amount", "3", "--why", "Approved tuning", "--user-words", "yes")
-        first = self.run_tune(*arguments)
+        first = self.save_then_publish(*arguments)
         self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
         before = self.snapshot()
         ssh_before = self.repository.ssh_log.read_bytes()
@@ -543,9 +768,7 @@ class TuneTests(PublicationTestCase):
         self.assertEqual(repeated.returncode, 0, repeated.stderr)
         self.assertEqual(repeated.stdout, "already amount=3\n")
         self.assertEqual(self.snapshot(), before)
-        ssh_after = self.repository.ssh_log.read_bytes()
-        self.assertTrue(ssh_after.startswith(ssh_before))
-        self.assertIn(b"git fetch -q --no-write-fetch-head", ssh_after[len(ssh_before):])
+        self.assertEqual(self.repository.ssh_log.read_bytes(), ssh_before)
 
     def reject_push(self) -> Path:
         hook = self.repository.origin / "hooks/pre-receive"
@@ -553,11 +776,11 @@ class TuneTests(PublicationTestCase):
         hook.chmod(0o755)
         return hook
 
-    def test_same_value_rerun_publishes_a_previously_rejected_push_without_a_new_commit(self) -> None:
+    def test_the_next_publication_sends_a_previously_rejected_push_without_a_new_commit(self) -> None:
         repo = self.repository
         hook = self.reject_push()
         arguments = ("example", "amount", "3", "--why", "Approved tuning", "--user-words", "yes")
-        first = self.run_tune(*arguments)
+        first = self.save_then_publish(*arguments)
         self.assertNotEqual(first.returncode, 0, first.stdout + first.stderr)
         self.assertNotEqual(repo.remote_tip(), repo.head())
         self.assertEqual(repo.mac_pulls(), 0)
@@ -565,55 +788,53 @@ class TuneTests(PublicationTestCase):
         head = repo.head()
         contents = repo.config.read_bytes(), repo.config.stat().st_mtime_ns
         hook.unlink()
-        repeated = self.run_tune(*arguments)
+        repeated = self.publish()
         self.assertEqual(repeated.returncode, 0, repeated.stdout + repeated.stderr)
-        self.assertEqual(repeated.stdout, "already amount=3\n")
         self.assertEqual(repo.head(), head)
         self.assertEqual(repo.remote_tip(), head)
         self.assertEqual((repo.config.read_bytes(), repo.config.stat().st_mtime_ns), contents)
         self.assertIn("git fetch -q --no-write-fetch-head", repo.ssh_log.read_text())
 
-    def test_same_value_rerun_reports_a_push_that_is_still_rejected(self) -> None:
+    def test_the_next_publication_reports_a_push_that_is_still_rejected(self) -> None:
         repo = self.repository
         _ = self.reject_push()
         arguments = ("example", "amount", "3", "--why", "Approved tuning", "--user-words", "yes")
-        first = self.run_tune(*arguments)
+        first = self.save_then_publish(*arguments)
         self.assertNotEqual(first.returncode, 0, first.stdout + first.stderr)
         before = self.snapshot()
-        repeated = self.run_tune(*arguments)
+        repeated = self.publish()
         self.assertNotEqual(repeated.returncode, 0, repeated.stdout + repeated.stderr)
-        self.assertTrue(repeated.stdout.startswith("already amount=3\n"))
         self.assertEqual(self.snapshot(), before)
         self.assertEqual(repo.mac_pulls(), 0)
 
-    def test_same_value_rerun_completes_a_mac_pull_interrupted_after_push(self) -> None:
+    def test_the_next_publication_completes_a_mac_pull_interrupted_after_push(self) -> None:
         repo = self.repository
         arguments = ["example", "amount", "3", "--why", "Approved tuning", "--user-words", "yes"]
         with mock.patch.dict(os.environ, repo.env, clear=True), \
                 mock.patch.object(main_publish, "pull_mac", side_effect=KeyboardInterrupt), \
                 redirect_stdout(io.StringIO()), self.assertRaises(KeyboardInterrupt):
-            _ = tune.main(arguments)
+            self.assertEqual(tune.main(arguments), 0)
+            _ = live_settings.publish(repo.checkout, wait=True)
         self.assertEqual(repo.head(), repo.remote_tip())
         self.assertEqual(repo.mac_pulls(), 0)
         self.assertFalse((repo.root / "state/mac.json").exists())
         before = self.snapshot()
-        repeated = self.run_tune(*arguments)
+        repeated = self.publish()
         self.assertEqual(repeated.returncode, 0, repeated.stdout + repeated.stderr)
-        self.assertEqual(repeated.stdout, "already amount=3\n")
         self.assertEqual(self.snapshot(), before)
         self.assertIn("git fetch -q --no-write-fetch-head", repo.ssh_log.read_text())
 
-    def test_same_value_rerun_retries_a_queued_mac_pull_and_clears_the_queue(self) -> None:
+    def test_the_next_publication_retries_a_queued_mac_pull_and_clears_the_queue(self) -> None:
         repo = self.repository
         offline = repo.root / "OFFLINE"
         _ = offline.write_text("")
         arguments = ("example", "amount", "3", "--why", "Approved tuning", "--user-words", "yes")
-        first = self.run_tune(*arguments)
+        first = self.save_then_publish(*arguments)
         self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
         self.assertTrue((repo.root / "state/mac.json").exists())
         before = self.snapshot()
         offline.unlink()
-        repeated = self.run_tune(*arguments)
+        repeated = self.publish()
         self.assertEqual(repeated.returncode, 0, repeated.stdout + repeated.stderr)
         self.assertEqual(self.snapshot(), before)
         self.assertFalse((repo.root / "state/mac.json").exists())
@@ -624,7 +845,7 @@ class TuneTests(PublicationTestCase):
         _ = repo.git(repo.checkout, "commit", "-qam", "unrelated work")
         remote = repo.remote_tip()
         head = repo.head()
-        result = self.run_tune("example", "amount", "3", "--why", "Approved tuning", "--user-words", "yes")
+        result = self.save_then_publish("example", "amount", "3", "--why", "Approved tuning", "--user-words", "yes")
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
         self.assertIn("other commit", result.stderr)
         self.assertEqual(repo.head(), head)
@@ -654,7 +875,7 @@ class TuneTests(PublicationTestCase):
         with mock.patch.dict(os.environ, repo.env, clear=True), \
                 mock.patch.object(subprocess, "run", side_effect=network), \
                 redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
-            status = tune.main(arguments)
+            status = self.save_then_publish(*arguments).returncode
         self.assertEqual(status, 2)
         self.assertEqual((repo.head(), repo.remote_tip()), (head, remote))
         self.assertIn("amount=3", repo.config.read_text())
@@ -662,7 +883,7 @@ class TuneTests(PublicationTestCase):
         with mock.patch.dict(os.environ, repo.env, clear=True), \
                 mock.patch.object(subprocess, "run", side_effect=network), \
                 redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
-            status = tune.main(arguments)
+            status = self.save_then_publish(*arguments).returncode
         self.assertEqual(status, 2)
         self.assertNotEqual(repo.head(), repo.remote_tip())
         self.assertEqual(repo.mac_pulls(), 0)
@@ -670,7 +891,7 @@ class TuneTests(PublicationTestCase):
         with mock.patch.dict(os.environ, repo.env, clear=True), \
                 mock.patch.object(subprocess, "run", side_effect=network), \
                 redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
-            status = tune.main(arguments)
+            status = self.save_then_publish(*arguments).returncode
             pending = main_publish.read_queue()
         self.assertEqual(status, 0)
         self.assertEqual(repo.head(), repo.remote_tip())
@@ -686,7 +907,7 @@ class TuneTests(PublicationTestCase):
     def test_asleep_mac_keeps_the_pushed_change_in_the_shared_zone_queue(self) -> None:
         repo = self.repository
         _ = (repo.root / "OFFLINE").write_text("")
-        result = self.run_tune("example", "amount", "3", "--why", "Approved tuning", "--user-words", "yes")
+        result = self.save_then_publish("example", "amount", "3", "--why", "Approved tuning", "--user-words", "yes")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(repo.remote_tip(), repo.head())
         queued_lines = [line for line in result.stdout.splitlines() if "queued" in line.lower()]
@@ -718,10 +939,11 @@ class TuneTests(PublicationTestCase):
         for value in ("#af875f", "part#fragment"):
             with self.subTest(value=value), mock.patch.dict(os.environ, repo.env, clear=True), \
                     mock.patch("platform.system", return_value="Darwin"), \
-                    mock.patch.object(tune, "_forward", return_value=0) as forward:
+                    mock.patch.object(main_publish, "forward", return_value=0) as forward:
                 arguments = ["statusline", "account.claude1", value, "--why", "Chosen color", "--user-words", "Save"]
                 self.assertEqual(tune.main(arguments), 0)
-                forward.assert_called_once_with(arguments, repo.env.get("ZONE_SSH") or "ssh")
+                forward.assert_called_once_with("lib/tune.py", arguments, label="tune",
+                                                ssh_program=repo.env.get("ZONE_SSH") or "ssh")
 
 
 if __name__ == "__main__":
