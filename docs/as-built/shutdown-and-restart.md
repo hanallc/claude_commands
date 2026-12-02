@@ -590,10 +590,13 @@ A Claude compaction summary is one block. A Codex compaction summary is encrypte
 The reader finds transcripts through `scripts/lib/transcripts.py` and reads from the end of the file in windows that double.
 `config/catch_up.conf` sets the default block count, the characters kept from one message, the tool line length and the first read window. Times use the user's zone.
 
-`scripts/agents/catch_up.py NATIVE_ID --user-prompts --near ISO_TIME [--minutes N]` reads typed prompts from the saved transcript.
+`scripts/agents/catch_up.py NATIVE_ID --user-prompts --near ISO_TIME [--minutes N]` reads prompts from the saved transcript.
+`nate_turns.transcript_prompts` reads Claude prompts typed between turns and during a turn.
+It includes old human queue attachments without a command ID.
 `near_minutes` in `config/catch_up.conf` sets the default window on each side of `ISO_TIME` to 10 minutes.
 If `ISO_TIME` has no offset, the reader uses the user's time zone.
 The reader prints each prompt in full with its time in the user's zone, in `%m-%d %H:%M:%S` format.
+It prints Claude prompts in time order and uses the time on the queued attachment when available.
 It skips tool results, hook text, system reminders and messages from other sessions.
 
 ### Create a producer
