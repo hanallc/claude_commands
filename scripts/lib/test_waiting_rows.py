@@ -1,6 +1,7 @@
 """A checkout moves to a new main and keeps each live setting row that main does not have yet."""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import chdir, redirect_stderr
 import fcntl
 import io
@@ -13,6 +14,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+from threading import Event
 from typing import cast, override
 import unittest
 from unittest import mock
@@ -540,6 +542,31 @@ class WaitingRowsTests(unittest.TestCase):
         self.assertEqual((self.checkout / path).read_text(), STATUSLINE)
         with waiting_rows.locked_journal(waiting_rows.journal_path()) as journal:
             self.assertEqual(journal.accepted["statusline"][key], waiting_rows.AcceptedOrder(2))
+
+    def test_a_checkout_move_waits_for_a_placement_reader(self) -> None:
+        relative = "config/example.conf"
+        target = self.peer_change(relative, "amount=2", "amount=3")
+        head = self.output("rev-parse", "HEAD").strip()
+        lock_path = waiting_rows.journal_path().with_name("checkout-move.lock")
+        lock_path.parent.mkdir(parents=True)
+        started = Event()
+
+        def move() -> None:
+            started.set()
+            waiting_rows.move_to(self.checkout, target, fast_forward=True)
+
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            with lock_path.open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_SH)
+                result = worker.submit(move)
+                self.assertTrue(started.wait(timeout=TEST_HANG_GUARD_SECS))
+                with self.assertRaises(TimeoutError):
+                    result.result(timeout=1)
+                self.assertEqual(self.output("rev-parse", "HEAD").strip(), head)
+                self.assertEqual((self.checkout / relative).read_text(), SETTINGS)
+            result.result(timeout=TEST_HANG_GUARD_SECS)
+        self.assertEqual(self.output("rev-parse", "HEAD").strip(), target)
+        self.assertEqual((self.checkout / relative).read_text(), SETTINGS.replace("amount=2", "amount=3"))
 
     def test_a_failed_ref_update_leaves_the_move_ready_to_retry(self) -> None:
         path = self.checkout / "config/example.conf"
