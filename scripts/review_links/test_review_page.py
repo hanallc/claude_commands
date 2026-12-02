@@ -53,7 +53,7 @@ from scripts.production import change_review, change_routing, footer_counts, inv
 from scripts.review_links import answer_sources, change_browser, change_page, console, for_you, page_frame, record_table, review_items, review_page
 from scripts.review_links import image_store, page_version, question_path, question_record, reply_proofs, review_link
 from scripts.review_links import decision_items, list_page, send_hold, test_change_page
-from scripts.review_links import efficiency_reviews, new_item_dialog, reply_tokens, review_actions, review_events, review_later, review_submissions
+from scripts.review_links import efficiency_reviews, new_item_dialog, reply_tokens, review_actions, review_events, review_later, review_save_bug, review_submissions
 from scripts.review_links.browser_test_support import (
     FIREFOX_TEST_PREFS, UNDO_ACTION_SCRIPT, assert_status_states, firefox_probe_results, newer_script_reload_results,
     shared_firefox,
@@ -2160,6 +2160,17 @@ function installCardTransport(view){
                 self.assertEqual((entry['sourceOwner'], entry['sourceName']), (unit.id, unit.name))
                 details = snapshot.body(key).decode()
                 self.assertIn(f'Owner: {owner_html} · Source: {unit_html}</p>', details)
+
+    def test_each_worker_build_writes_one_report_line_with_its_count_seconds_and_cause(self) -> None:
+        lines: list[str] = []
+        cache = review_page.ReviewSnapshotCache(self.root, report=lines.append)
+        self.addCleanup(cache.close)
+        _ = cache.get()
+        built = len(lines)
+        cache.invalidate()
+        cache.synchronize()
+        self.assertEqual(len(lines), built + 1)
+        self.assertRegex(lines[built], rf'^Review build {built + 1}: \d+\.\d\d s, CPU \d+\.\d\d s \(asked\)$')
 
     def test_send_rejects_a_snapshot_built_before_publication(self) -> None:
         owner = self.ready_submission_recipient()
@@ -5901,7 +5912,7 @@ return (Math.max(ink, fill) + 0.05) / (Math.min(ink, fill) + 0.05);
         ):
             with (self.subTest(case=case),
                   staff.supplied_snapshot(staff.StaffSnapshot((*members.all_rows, same_name, service_name))),
-                  patch.object(for_you, 'read', return_value=for_you.ForYouSnapshot((), ()))):
+                  patch.object(for_you, 'read', return_value=for_you.ForYouSnapshot((), (), members=staff.snapshot()))):
                 page, initial = self.browser_snapshot([
                     replace(action_item, owner=staff.StaffId(selected), source_unit=staff.StaffId(selected))])
                 _, fresh = self.browser_snapshot([
@@ -5919,7 +5930,7 @@ return (Math.max(ink, fill) + 0.05) / (Math.min(ink, fill) + 0.05);
         manual = replace(automatic, key=f'action/{uuid4()}', completion='manual')
         rebuild = replace(automatic, key='rebuild/natedev', kind='rebuild')
         done_button = b'<button data-send-receiver="" name="outcome" value="done"'
-        with patch.object(for_you, 'read', return_value=for_you.ForYouSnapshot((automatic, manual, rebuild), ())):
+        with patch.object(for_you, 'read', return_value=for_you.ForYouSnapshot((automatic, manual, rebuild), (), members=staff.snapshot())):
             snapshot = review_page.build_snapshot(self.root)
             markup = snapshot.body(automatic.key)
             self.assertIn(b'<dt>Completion</dt><dd>Automatic</dd>', markup)
@@ -5945,7 +5956,7 @@ return (Math.max(ink, fill) + 0.05) / (Math.min(ink, fill) + 0.05);
         withdrawn = replace(opened, key=f'action/{uuid4()}', title='Withdrawn action', status='withdrawn')
         rebuild = replace(opened, key='rebuild/natedev', kind='rebuild', title='Rebuild natedev', completion='automatic')
         unavailable = for_you.UnavailableSource('action bad.json', 'The record is unreadable.', partial=True)
-        actions = for_you.ForYouSnapshot((opened, completed, withdrawn, rebuild), (unavailable,))
+        actions = for_you.ForYouSnapshot((opened, completed, withdrawn, rebuild), (unavailable,), members=staff.snapshot())
         with patch.object(for_you, 'read', return_value=actions):
             payload = console.for_you_payload()
             snapshot = review_page.build_snapshot(self.root)
@@ -7303,7 +7314,7 @@ window.fetch=async(url,options)=>{
                    if item.key == other_question or item.type == review_items.ReviewType.CHANGE else item
                    for item in review_items.read(self.root)]
         with (patch.object(review_items, 'read', return_value=records),
-              patch.object(for_you, 'read', return_value=for_you.ForYouSnapshot((opened, completed), ()))):
+              patch.object(for_you, 'read', return_value=for_you.ForYouSnapshot((opened, completed), (), members=staff.snapshot()))):
             markup = browser_markup(self.root, show='all')
         probe = r'''<script>
 (async()=>{
@@ -7689,12 +7700,27 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
         # The unreadable row filed one Review source Bug, which the same move puts on the List (L592).
         extra, = (found for found in moved if found != destination)
         rows = the_list.records(keeper.id)
-        self.assertEqual([found.title for found in rows if found.number == extra.number], ["Review save failed"])
+        self.assertEqual([found.title for found in rows if found.number == extra.number], [review_submissions.REVIEW_LOAD_BUG_TITLE])
         self.assertEqual([found for found in rows if found.number != extra.number], [row])
         closed = investigation.load(native.owner, native.id)
         self.assertIs(closed.list_move, investigation.NoListMove.ABSENT)
         self.assertIs(closed.state, investigation.InvestigationState.READ)
         self.assertEqual([event.words for event in closed.log if review_items.list_move_event(event)], ["moved to List item 1"])
+
+    def test_one_git_history_fault_files_one_review_source_bug(self) -> None:
+        keeper = fixture_member("producer", name="morty")
+        repository = self.root / "repository"
+        sources = review_items.ReviewSourceStamps(review_save_bug.file_source_failure)
+        detail = "fatal: bad object refs/heads/gone"
+        with self.assertLogs(review_items.__name__, level="WARNING"):
+            for name in ("one", "two", "three"):
+                doc = repository / f"{name}.md"
+                sources.skipped(doc, f"docs/{name}", record_store.GitHistoryUnreadable(doc, repository, detail))
+        # List 1133: each document keeps its notice, and the repository fault files one Bug with its own title.
+        self.assertEqual(len(sources.notices), 3)
+        bug, = investigation.records(keeper.id)
+        self.assertEqual(bug.title, review_submissions.REVIEW_LOAD_BUG_TITLE)
+        self.assertIn(f"Could not read the Git history in {repository}: {detail}", bug.question)
 
     def test_pending_bug_move_keeps_the_card_and_hides_receipted_reply_copies(self) -> None:
         from scripts.review_links import answer_sources

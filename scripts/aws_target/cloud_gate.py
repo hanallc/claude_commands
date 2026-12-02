@@ -34,7 +34,7 @@ from uuid import uuid4
 
 from scripts.aws_target import admin_secrets, gate_box, gate_dispatch, gate_source, key_refusal, ledger, run_cost, s3_presign
 from scripts.aws_target.aws_cli import aws_error_code
-from scripts.aws_target.aws_target import AwsCli, AwsUnavailable, control_lock, fetch_account_charges
+from scripts.aws_target.aws_target import AwsCli, AwsUnavailable, control_lock
 from scripts.aws_target.config import (AwsOn, account_settings_path, aws_switch, cloud_gate_off_reason, gate_deployment,
     gate_regions, read_settings)
 from scripts.aws_target.daily_limit import (COUNTED_IN_DAILY_LIMIT, OUTSIDE_DAILY_LIMIT, DailyLimitScope, OutsideDailyLimit,
@@ -45,7 +45,7 @@ from scripts.build_queue import (admission_client, admission_protocol as wire, c
     queue_place, remote_use, snapshot_codec)
 from scripts.build_queue.admission_wire import CloudGroup, NoCloudGroup, NO_CLOUD_GROUP
 from scripts.build_queue.placement import Available as Available, Unavailable as Unavailable
-from scripts.lib import cancellation, git_index, process_stop
+from scripts.lib import cancellation, git_index, limit_stops, process_stop
 from scripts.build_targets import target_config
 from scripts.buildlog import index as buildlog_index, store
 from scripts.lib import conf
@@ -159,6 +159,15 @@ def retryable_cloud_failure(outcome: dict[str, object]) -> RetryableCloudFailure
 
 def settings() -> conf.ConfigRead:
     return conf.read_or_repository('cloud_gate')
+
+
+LIFETIME_LIMIT = limit_stops.ConfigLimit('cloud_gate', 'lifetime_minutes')
+
+
+def record_lifetime_stop(request: dict[str, object], stop: str) -> None:
+    """Write one limit stop line: the lifetime of this gate attempt stopped or refused its work."""
+    limit_stops.record(LIFETIME_LIMIT, settings().whole('lifetime_minutes'),
+                       f"cloud gate attempt {ledger.text(request, 'attempt')}: {stop}")
 
 
 @dataclass(frozen=True)
@@ -827,18 +836,9 @@ class GateWorker:
         remote_use.publish(self.sidecar, remote_use.RemoteUse(vcpus, used, pid, self.clock(), region=self.box_region,
                                                                spot=self.spot, cpu=cpu))
 
-    def charges(self, record_query: Callable[[Decimal], None] = lambda _fee: None) -> None:
-        now = int(self.clock())
-        def fetch(start: int, end: int) -> tuple[ledger.ChargeRead, ...]:
-            policy = read_settings(self.settings_path)
-            try:
-                readings = fetch_account_charges(self.api, start, end, now, policy.cost_explorer_read_usd)
-            except ledger.ChargeReadError as error:
-                record_query(error.query_usd)
-                raise
-            record_query(sum((reading.query_usd for reading in readings), Decimal(0)))
-            return readings
-        _ = self.book.refresh_charges(self.settings_path, now, fetch)
+    def charges(self) -> None:
+        """Use the saved bills; a gate makes no Cost Explorer read, so the hourly refresh is the only paid read."""
+        _ = self.book.saved_charges(self.settings_path)
 
     def upload(self, bucket: str, key: str, path: Path) -> None:
         _ = self.api.call('put-object', '--bucket', bucket, '--key', key, '--body', str(path), service='s3api')
@@ -1103,10 +1103,11 @@ class GateWorker:
 
     def rank_variants(self, variants: Sequence[GateLaunchVariant], mode: str,
                       live_prices: Sequence[ledger.RegionalSpotPrice] = (), *,
-                      outside_daily_limit: bool = False) -> list[GateLaunchVariant]:
+                      outside_daily_limit: bool = False,
+                      request_expiry: int | None = None) -> list[GateLaunchVariant]:
         """Prefer available capacity, then a type with few runs, then the lowest Spot USD per hour, then the type order.
 
-        A type with fewer than min_runs_per_type finished runs of this kind in run_cost_days comes first, so
+        A type with fewer than min_runs_per_instance_type finished runs of this kind in run_cost_days comes first, so
         each type gets run evidence. A run outside the daily limit keeps the price order.
         Skip variants with a latest expiry or a median box time above max_gate_minutes."""
         values = settings()
@@ -1114,10 +1115,12 @@ class GateWorker:
         def type_rank(variant: GateLaunchVariant) -> int:
             return types.index(variant.instance_type) if variant.instance_type in types else len(types)
         policy = conf.read(self.settings_path)
-        now = self.clock()
         max_age = policy.whole('price_max_age_seconds')
         cooldown = values.whole('capacity_cooldown_seconds')
-        history = run_cost.read_placement_run_history(self.book.directory, now, values, policy, self.api.region)
+        source = (self.book.directory if request_expiry is None else
+                  ledger.GateSpendingReader(self.book.directory).read_ranking_launch_history(request_expiry, self.clock))
+        now = self.clock()
+        history = run_cost.read_placement_run_history(source, now, values, policy, self.api.region)
         zones = history.cooling_zones
         cap = values.whole('max_gate_minutes')
         evidence = history.run_history.evidence
@@ -1133,7 +1136,7 @@ class GateWorker:
             snapshot = ledger.LedgerEvidence()
         quotas = gate_quota_capacity(self.book.directory, snapshot, now,
                                      max_age=max_age, cooldown=cooldown)
-        min_runs = 0 if outside_daily_limit else values.whole('min_runs_per_type')
+        min_runs = 0 if outside_daily_limit else values.whole('min_runs_per_instance_type')
         type_runs = run_cost.finished_runs_by_type(history.run_history, mode)
         def capacity_order(variant: GateLaunchVariant) -> tuple[bool, bool, bool, bool]:
             key = (variant.region, variant.instance_type, variant.zone)
@@ -1151,7 +1154,7 @@ class GateWorker:
                   else sorted(eligibility.variants, key=capacity_order))
         if ranked and type_runs[first := ranked[0].instance_type] < min_runs:
             print(f'Cloud gate places this run on {first}: it has {type_runs[first]} finished {mode} runs '
-                  + f'in run_cost_days; min_runs_per_type={min_runs}.', flush=True)
+                  + f'in run_cost_days; min_runs_per_instance_type={min_runs}.', flush=True)
         return ranked
 
     def launch_switch(self, request: dict[str, object]) -> AwsOn | CloudDeclined:
@@ -1231,6 +1234,7 @@ class GateWorker:
         if not variants and not resuming:
             self.book.resolve_gate(ledger.text(request, 'attempt'), ledger.GateAbsent(int(self.clock())))
             return CloudDeclined(f'No deployed gate subnet matches {pin.words()}')
+        expires = ledger.instant(request, 'expires')
         if not resuming:
             if 'retry_launch' in request:
                 launch = ledger.mapping(request['retry_launch'])
@@ -1238,7 +1242,8 @@ class GateWorker:
                 readings = self.live_spot_prices(variants)
                 live_prices = [price for reading in readings if reading.used for price in reading.prices]
                 variants = self.rank_variants(variants, gate.SuiteMode.step(ledger.text(request, 'mode')), live_prices,
-                                              outside_daily_limit=OUTSIDE_DAILY_LIMIT in request)
+                                              outside_daily_limit=OUTSIDE_DAILY_LIMIT in request,
+                                              request_expiry=expires)
                 if not variants:
                     self.book.resolve_gate(ledger.text(request, 'attempt'), ledger.GateAbsent(int(self.clock())))
                     return CloudDeclined(NO_GATE_RUN_TIME_VARIANT)
@@ -1261,7 +1266,6 @@ class GateWorker:
             and row.get('error_code') in run_cost.QUOTA_REFUSALS
         }
         fresh_assignment = request.get('placement_claim') is not None
-        expires = ledger.instant(request, 'expires')
 
         @cache
         def startup_seconds() -> float | GateStartupUnmeasured:
@@ -1361,6 +1365,7 @@ class GateWorker:
             self.size_vcpus = vcpus
             if not fresh_assignment and self.clock() >= expires:
                 self.book.resolve_gate(attempt, ledger.GateAbsent(int(self.clock())))
+                record_lifetime_stop(request, 'launch refused')
                 return CloudDeclined(GATE_REQUEST_EXPIRED_BEFORE_LAUNCH)
             launch_json = json.dumps(arguments)
             try:
@@ -1385,6 +1390,7 @@ class GateWorker:
                             sent_at = self.clock()
                             if sent_at > latest_launch:
                                 if earlier_call_may_have_launched:
+                                    record_lifetime_stop(request, 'launch refused')
                                     return CloudDeclined(GATE_REQUEST_EXPIRED_BEFORE_LAUNCH)
                                 break
                             try:
@@ -1454,6 +1460,7 @@ class GateWorker:
                 save(path, {**saved_order, 'variant': offset + 1})
         self.book.resolve_gate(ledger.text(request, 'attempt'), ledger.GateAbsent(int(self.clock())))
         if skipped_for_time:
+            record_lifetime_stop(request, 'launch refused')
             return CloudDeclined(GATE_REQUEST_EXPIRED_BEFORE_LAUNCH)
         return CloudDeclined('Spot capacity is unavailable in every configured region')
 
@@ -1705,6 +1712,7 @@ class GateWorker:
                 if not row:
                     self.record_launch(request, ledger.text(arguments, 'InstanceType'), '', run_cost.EXPIRED_RESULT,
                                        'The instance expired without a final result')
+                    record_lifetime_stop(request, 'box stopped without a final result')
                     raise ValueError('The instance expired without a final result')
             finally:
                 with cancellation.defer_cleanup_signals():

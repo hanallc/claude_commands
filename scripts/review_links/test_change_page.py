@@ -40,9 +40,10 @@ from uuid import uuid4
 from scripts.review_links.browser_test_support import (
     UNDO_ACTION_SCRIPT, assert_status_states, firefox_probe_results, firefox_until_complete, newer_script_reload_results,
 )
+from scripts.review_links.test_for_you import comparison_cache_details
 from scripts.review_links.test_staff_names import without_role_colors
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
-from scripts.lib import atomic_file, conf, scratch, urgency
+from scripts.lib import atomic_file, conf, limit_stops, scratch, urgency
 from scripts.message import send_result
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.lib.py_floor_test_support import seed_interpreter_cache
@@ -1800,6 +1801,21 @@ class ChangePageTests(unittest.TestCase):
             failures = change_page.send_with_retries("fixture", (runner.id,), "Saved answer", 1, 0, key="review:fixture")
         self.assertEqual(failures, [change_page.DeliveryFailure(runner.id, "send.py: the roster entry cannot receive messages")])
 
+    def test_the_last_failed_try_records_one_delivery_tries_stop(self) -> None:
+        runner = staff.snapshot().by_path("page-owner")
+        assert runner is not None
+        refused = subprocess.CompletedProcess([], 2, "", "send.py: the roster entry cannot receive messages")
+        state = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        with (patch.dict(os.environ, {"XDG_STATE_HOME": str(state)}),
+              patch.object(change_page, "send_message", new=SEND_MESSAGE),
+              patch.object(subprocess, "run", return_value=refused)):
+            _ = change_page.send_with_retries("fixture", (runner.id,), "Saved answer", 2, 0, key="review:fixture")
+        # List 1124: the limit that stopped the send writes one line to the shared stop record.
+        line, = (state / limit_stops.RECORD_NAME).read_text(encoding="utf-8").splitlines()
+        stop = cast(dict[str, object], json.loads(line))
+        self.assertEqual((stop["limit"], stop["value"], stop["work"], stop["count"]),
+                         ("review_links.conf delivery_tries", 2, "Review delivery review:fixture", 1))
+
     def test_a_busy_key_or_a_missing_header_alerts_after_the_last_try(self) -> None:
         runner = staff.snapshot().by_path("page-owner")
         assert runner is not None
@@ -2505,12 +2521,11 @@ class ChangePageTests(unittest.TestCase):
                     "d" * 40, ("/etc/nixos", "main", "natedev", "MacBook-Pro"),
                     "/nix/store/" + "1" * 32 + "-natedev", "/nix/store/" + "2" * 32 + "-mac")
                 running = "/nix/store/running-mac"
-                details = {**asdict(expected), "running_system_probes": {"mac": True},
-                           "running_system_paths": {"mac": running}}
-                _ = cache.write_text(f"rebuild mac\n{2 ** 40}\n{configuration}\n{json.dumps(details)}\n")
+                probes = rebuild_row.RunningSystemProbes(mac=True)
+                details = comparison_cache_details(expected, {"mac": running}, probes)
+                _ = cache.write_text(f"rebuild mac\n{2 ** 40}\n{configuration}\n{details}\n")
                 mac_answer = rebuild_row.RebuildAnswer(
-                    ("mac",), False, expected, compared=("mac",), probes=rebuild_row.RunningSystemProbes(mac=True),
-                    running_paths={"mac": running})
+                    ("mac",), False, expected, compared=("mac",), probes=probes, running_paths={"mac": running})
                 comparison = rebuild_row.ComparedChanges(running, "b" * 40, expected.commit, (
                     rebuild_row.Change("c" * 40, "2026-11-12T10:00:00+00:00", "Apply the Mac settings.", ""),
                     rebuild_row.Change("e" * 40, "2026-11-12T14:30:00+00:00", "memory: <defer> defrag", owner.id),

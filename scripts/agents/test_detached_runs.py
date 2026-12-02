@@ -29,7 +29,7 @@ from weakref import ref
 from collections.abc import Callable, Generator, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from importlib import import_module
 from pathlib import Path
 from threading import Barrier, Event, current_thread
@@ -46,7 +46,8 @@ from scripts.astra import astra_roles
 from scripts.buildlog import treekey
 from scripts.build_hold import build_hold, hold_enforcer, shared_state_defaults
 from scripts.direct import progress_history, recorder_state
-from scripts.lib import atomic_file, conf, process_group, process_start, process_stop, transcripts, unit_runs
+from scripts.lib import (atomic_file, conf, process_group, process_start, process_stop, session_call, transcripts,
+                         unit_runs)
 from scripts.lib.unit_runs_test_support import start_new_command
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.conf_fixture import write_session_retries_fixture
@@ -66,6 +67,8 @@ from scripts.production import staff, session_staff, test_worker, unit_lookup, w
 from scripts.production.staff_test_support import StaffTestCase, fixture_member, fixture_runtime_id, fixture_session
 
 WORKER = "unit-impl"
+# A finished fixture run ended before the keep age of a director run.
+OLD_END = "2026-11-10T21:00:00+00:00"
 THREAD_ONE = fixture_runtime_id("detached-run-thread-one")
 THREAD_TWO = fixture_runtime_id("detached-run-thread-two")
 LASTING_THREAD = fixture_runtime_id("detached-run-lasting-thread")
@@ -786,6 +789,44 @@ class DetachedRunsTests(unittest.TestCase):
                     self.assertIn(f"{original}: a matching run has no owner staff ID", errors.getvalue())
                     self.assertEqual(original.read_bytes(), legacy_before)
 
+    def test_a_director_without_a_run_folder_starts_in_its_run_or_its_staff_folder(self) -> None:
+        # List 1079: a unit director's copies.py and verify.sh calls detach and name no run folder.
+        director = detached_runs.DirectorCaller(self.unit.name, self.unit.id)
+
+        def started_folder() -> Path:
+            with (patch.object(detached_runs, "caller_from_environment", return_value=director),
+                  self.supervisor_spawns() as spawn, contextlib.redirect_stdout(io.StringIO())):
+                self.assertEqual(detached_runs.main(["start", "--", "director-check"]), 0)
+            path = Path(cast(list[str], spawn.call_args.args[0])[-1])
+            self.assertEqual(worker_lifecycle.read_json_object(path)["staff_id"], self.unit.id)
+            path.unlink()
+            return path.parent.parent
+
+        with self.subTest(folder="no open run"):
+            self.assertEqual(started_folder(), unit_runs.staff_run_folder(self.unit.id).resolve())
+        with self.subTest(folder="open run"):
+            _ = staff.set_run(self.unit.id, staff.OpenRun(self.session))
+            self.assertEqual(started_folder(), self.session.resolve())
+
+    def test_a_claude_call_that_its_session_did_not_type_runs_attached(self) -> None:
+        # List 1079: a program that runs verify.sh needs its result, so only a typed Claude call detaches.
+        director = detached_runs.DirectorCaller(self.unit.name, self.unit.id)
+        start = ["start", "--session-call", "4242", "--", "typed-check"]
+        for codex, typed, expected in (("", False, detached_runs.NOT_A_DETACHED_WORKER), ("", True, 0),
+                                       (THREAD_ONE, False, 0)):
+            with (self.subTest(codex=bool(codex), typed=typed), patch.dict(os.environ, {"CODEX_THREAD_ID": codex}),
+                  patch.object(session_call, "typed_by_session", return_value=typed) as check,
+                  patch.object(detached_runs, "caller_from_environment", return_value=director),
+                  self.supervisor_spawns() as spawn, contextlib.redirect_stdout(io.StringIO())):
+                self.assertEqual(detached_runs.main(start), expected)
+                self.assertEqual(spawn.call_count, int(expected == 0))
+                if codex:
+                    check.assert_not_called()
+                else:
+                    check.assert_called_once_with(4242)
+            for path in unit_runs.staff_run_folder(self.unit.id).glob(f"{detached_runs.DETACHED_RUNS_DIR}/*.json"):
+                path.unlink()
+
     def test_start_reports_the_run_when_prune_fails(self) -> None:
         self.assert_start_reports_the_run_when_prune_fails(PermissionError("fixture cannot delete a run log"))
 
@@ -925,10 +966,10 @@ class DetachedRunsTests(unittest.TestCase):
         self.assertFalse(paths[0].exists())
 
     def finished_run(self, run_id: str, worker: str = WORKER, **fields: object) -> Path:
-        """A finished record with its log and lock files."""
+        """A finished record with its log and lock files. It ended before the keep age unless a field says otherwise."""
         path = self.record(["fixture", run_id]).replace(self.session / detached_runs.DETACHED_RUNS_DIR / f"{run_id}.json")
         self.update_record(path, **{"run_id": run_id, "worker": worker, "status": "finished", "exit_code": 0,
-                                    "log": str(path.with_suffix(".log")), **fields})
+                                    "log": str(path.with_suffix(".log")), "finished_at": OLD_END, **fields})
         for name in (f"{run_id}.log", f"{run_id}.record.lock", f".{run_id}.delivery.lock"):
             _ = (path.parent / name).write_text("output", encoding="utf-8")
         return path
@@ -1477,6 +1518,27 @@ class DetachedRunsTests(unittest.TestCase):
                 self.assertEqual(guard.result(worker), [path.stem])
             self.assertFalse(path.exists())
             self.assertFalse(pending_stop.exists())
+
+    def test_prune_keeps_a_director_run_until_its_age_limit_though_a_newer_run_started(self) -> None:
+        runs = self.session / detached_runs.DETACHED_RUNS_DIR
+        ended = datetime.now(timezone.utc)
+        keep = conf.read("detached_runs").whole("finished_director_run_keep_seconds")
+        recent = self.finished_run("director-recent", worker="director", staff_id="", started_at=1.0,
+                                   finished_at=(ended - timedelta(seconds=60)).isoformat())
+        unstamped = self.finished_run("director-unstamped", worker="director", staff_id="", started_at=2.0,
+                                      finished_at=None)
+        old = self.finished_run("director-old", worker="director", staff_id="", started_at=3.0,
+                                finished_at=(ended - timedelta(seconds=keep + 60)).isoformat())
+        _ = self.finished_run("director-new", worker="director", staff_id="", started_at=4.0, status="running")
+        self.assertEqual(detached_runs.prune_finished(runs), [old.stem])
+        self.assertEqual(self.run_files(old.stem), [])
+        for kept in (recent, unstamped):
+            self.assertEqual(self.run_files(kept.stem), [f".{kept.stem}.delivery.lock", f"{kept.stem}.json",
+                                                         f"{kept.stem}.log", f"{kept.stem}.record.lock"])
+        # The record's last write stands in for an absent end time.
+        stale = time.time() - keep - 60
+        os.utime(unstamped, (stale, stale))
+        self.assertEqual(detached_runs.prune_finished(runs), [unstamped.stem])
 
     def test_prune_without_staff_keeps_records_with_staff_owners(self) -> None:
         runs = self.session / detached_runs.DETACHED_RUNS_DIR
@@ -2214,6 +2276,11 @@ sys.exit(1)
 
     @unittest.skipUnless(process_stop.supported(), "pidfd stop needs Linux")
     def test_slice_stop_waits_for_nested_step_scopes(self) -> None:
+        from scripts.lib import limit_stops
+
+        # The Builds TERM grace ran out: one limit stop line names the slice.
+        grace_stop = [call(limit_stops.ConfigLimit("shutdown", "stop_grace_seconds"), 2.0,
+                           "run slice builds-detached-r1.slice still ran after SIGTERM")]
         for outcome in ("TERM", "KILL", "scan error", "resume", "EPERM", "still populated",
                         "natural", "cleanup interrupted", "unreadable", "missing", "replaced",
                         "Builds KILL", "gate at Builds freeze", "gate before Builds KILL",
@@ -2374,6 +2441,7 @@ sys.exit(1)
                       patch.object(process_stop, "CGROUP_ROOT", cgroups),
                       patch.object(process_stop, "release_slice"),
                       patch.object(detached_runs, "_scope_stop_graces", return_value=(2.0, 3.0)),
+                      patch.object(limit_stops, "record") as limit_stop,
                       patch.object(time, "monotonic", side_effect=lambda: now),
                       patch.object(process_stop, "_wait_slice_event", side_effect=advance),
                       patch.object(os, "pidfd_open", side_effect=open_pidfd),
@@ -2394,6 +2462,7 @@ sys.exit(1)
                             _ = detached_runs.stop_command(path, "fixture stop", stop_notice_id="notice")
                         self.assertEqual(send_term.call_args_list,
                                          [call(ANY, signal.SIGTERM), call(ANY, signal.SIGKILL)])
+                        self.assertEqual(limit_stop.call_args_list, grace_stop)
                         self.assertEqual(kill.read_text(), "0\n")
                         self.assertIn("703\n", (step / "cgroup.procs").read_text())
                         self.assertEqual(freezer.read_text(), "0\n")
@@ -2405,6 +2474,7 @@ sys.exit(1)
                             self.assertTrue(detached_runs.stop_command(path, "fixture stop", stop_notice_id="notice"))
                             self.assertEqual(send_term.call_args_list,
                                              [call(ANY, signal.SIGTERM), call(ANY, signal.SIGKILL)])
+                            self.assertEqual(limit_stop.call_args_list, grace_stop)
                             self.assertEqual(kill.read_text(), "0\n")
                             self.assertTrue(process_stop.slice_has_ended(published))
                         elif outcome == "gate at Builds freeze":
@@ -2416,6 +2486,8 @@ sys.exit(1)
                             with self.assertRaises(detached_runs.BuildsSliceStopRefused):
                                 _ = detached_runs.stop_command(path, "fixture stop", stop_notice_id="notice")
                             send_term.assert_called_once_with(ANY, signal.SIGTERM)
+                            # The TERM grace ran out before the freeze check refused the KILL.
+                            limit_stop.assert_called_once()
                         else:
                             self.assertEqual(detached_runs.reap_orphans(str(self.session)), [])
                             send_term.assert_not_called()
@@ -4393,8 +4465,12 @@ class PaneRunDeliveryTests(unittest.TestCase):
               patch.object(treekey, "tree_key", return_value="private-tree"),
               patch.object(subprocess, "Popen", return_value=SimpleNamespace(pid=0)) as spawn,
               contextlib.redirect_stdout(io.StringIO()) as output):
-            self.assertEqual(detached_runs.main(["start", "--", "private-land"]), detached_runs.NOT_A_DETACHED_WORKER)
-            spawn.assert_not_called()
+            # List 1079: a director that names no run folder starts in its open run or its staff folder.
+            self.assertEqual(detached_runs.main(["start", "--", "private-land"]), 0, output.getvalue())
+            spawn.assert_called_once()
+            started, = (detached_runs.director_run_folder(director.id) / detached_runs.DETACHED_RUNS_DIR).glob("*.json")
+            self.assertEqual(cast(detached_runs.RunRecord, json.loads(started.read_text()))["staff_id"], director.id)
+            started.unlink()
             for session in (self.run_dir, no_recorder):
                 with self.subTest(session=session):
                     spawn.reset_mock()
@@ -4457,6 +4533,9 @@ class PaneRunDeliveryTests(unittest.TestCase):
         runs = self.run_dir / detached_runs.DETACHED_RUNS_DIR
         remaining = {path.stem for path in paths if path.exists()}
         self.assertTrue(remaining)
+        for path in paths:
+            if path.exists():
+                write_text_atomic(path, json.dumps({**worker_lifecycle.read_json_object(path), "finished_at": OLD_END}))
         self.assertEqual(set(detached_runs.prune_finished(runs)), remaining)
         self.assertTrue(all(not path.exists() and not path.with_suffix(".log").exists() for path in paths))
 

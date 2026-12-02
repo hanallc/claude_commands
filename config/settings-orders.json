@@ -11,7 +11,7 @@
   },
   "aws_target": {
     "accounting_zone": 8,
-    "daily_limit_usd": 48,
+    "daily_limit_usd": 70,
     "limit_reserve_usd": 56
   },
   "build_admission": {

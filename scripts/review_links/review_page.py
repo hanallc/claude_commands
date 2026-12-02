@@ -605,7 +605,9 @@ def build_snapshot(root: Path) -> ReviewSnapshot:
                     reply_proofs.folder(), root / settings_page.SETTINGS_FILE))
     zone = user_zone()
     token,initial = change_browser.browser_manifest(folder)
-    members = staff.snapshot()
+    sources.extend(for_you.source_paths())
+    actions = for_you.read(skipped_action=lambda path, error: sources.skipped(path, '', error))
+    members = actions.members
     names = staff_names.StaffNames(members)
     sources.extend(urgency.state_dir().glob('*.json'))
     records: dict[str, ReviewItem] = {}
@@ -618,9 +620,7 @@ def build_snapshot(root: Path) -> ReviewSnapshot:
                               include_filed=True, retain_moved_questions=True)
     items.extend(moved_report_evidence(members, sources, zone))
     items = review_items.apply_list_handoffs(items, zone, sources=sources, members=members)
-    sources.extend(for_you.source_paths())
     action_folder = ActionStore().folder
-    actions = for_you.read(members=members, skipped_action=lambda path, error: sources.skipped(path, '', error))
     for row in actions.rows:
         if row.status not in ('done', 'withdrawn'):
             with guard_source(action_folder, sources, entry=row.key):
@@ -756,6 +756,9 @@ class ReviewSnapshotCache:
     start_worker: bool = True
     initialize_on_start: bool = False
     staff_scope: Callable[[], AbstractContextManager[None]] = field(default=nullcontext, kw_only=True)
+    # The live console writes one line for each worker build: its count, seconds, CPU seconds and cause (List 1104).
+    report: Callable[[str], None] | None = field(default=None, kw_only=True)
+    _builds: int = field(default=0, init=False)
     _snapshot: ReviewSnapshot | SnapshotUnavailable = field(default_factory=SnapshotUnavailable,init=False)
     _condition: threading.Condition = field(default_factory=threading.Condition,init=False)
     _save_lock: threading.Lock = field(default_factory=threading.Lock,init=False)
@@ -1092,6 +1095,15 @@ class ReviewSnapshotCache:
         if self._thread.ident is not None:
             self._thread.join(5)
 
+    def _timed_build(self, cause: str) -> ReviewSnapshot:
+        started, cpu = time.monotonic(), time.thread_time()
+        fresh = build_snapshot(self.root)
+        self._builds += 1
+        if self.report is not None:
+            seconds, cpu_seconds = time.monotonic() - started, time.thread_time() - cpu
+            self.report(f"Review build {self._builds}: {seconds:.2f} s, CPU {cpu_seconds:.2f} s ({cause})")
+        return fresh
+
     def _update(self) -> None:
         last_failure: str | None = None
         while not self._stop.is_set():
@@ -1123,7 +1135,7 @@ class ReviewSnapshotCache:
                 if not (self.root/change_page.CONSOLE_FOLDER/change_browser.MANIFEST).exists():
                     _ = change_page.console_folder(self.root)
                 with self.staff_scope():
-                    fresh = build_snapshot(self.root)
+                    fresh = self._timed_build(f"{len(moved)} moved, first {next(iter(moved))}" if moved else "asked")
                 with self._save_lock, self._condition:
                     if self._snapshot is not snapshot or self._generation != generation:
                         self._wake.set()

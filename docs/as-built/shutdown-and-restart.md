@@ -276,7 +276,11 @@ If the arguments stay unreadable after that period, the next scan reports unknow
 The notes timer delegates account moves to this detached batch before any stop.
 The refusal part and the quota part both do this, so a part time limit never ends a move.
 A move stops each session at once, even during a build step, a queued run, a verify call, or a Bash tool shell.
-The resumed session must do its interrupted work again.
+The stop ends each command in the session's Bash tool shells.
+A `copies.py run` or `verify.sh` call that a staff session types detaches first (List 1079).
+`detached_runs.py` runs it outside the session, so it keeps running and keeps its queue place.
+Its result reaches the resumed session as a message.
+The resumed session must do its other interrupted work again.
 A later group account selection applies to the next stop attempt.
 The batch writes its output to its move log.
 The supervisor needs a restart request; an exited child alone does not cause a restart.
