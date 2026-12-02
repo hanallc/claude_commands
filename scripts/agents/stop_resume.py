@@ -497,10 +497,14 @@ def _confirm_producer_opening(request: ProducerFirstStart, opening: PendingProdu
                 raise ValueError("a resend requires a malformed Codex rollout line")
             if not resend and isinstance(cursor.readability, UnprovedCodexRollout):
                 raise OSError(reason(cursor.readability))
+            start_seconds = conf.read("shutdown").number("start_seconds")
+            began = monotonic()
             proof = client.submit_opening_prompt(pending.pane, herdr.OpeningPrompt(
                 text, transcript, cursor=cursor, resend_once=resend),
-                opening.since, int(conf.read("shutdown").number("start_seconds") * 1000))
+                opening.since, int(start_seconds * 1000))
             if isinstance(proof, herdr.PromptNotSubmitted):
+                _record_start_spent(start_seconds, start_seconds, began,
+                                    f"opening prompt of producer {request.name}: not confirmed")
                 state = cursor.readability
                 raise OSError(reason(state) if isinstance(state, UnprovedCodexRollout) and not resend else proof.reason)
         _write_producer_reservation(request, replace(pending, opening=ConfirmedProducerOpening(identity)))
@@ -644,11 +648,19 @@ def _first_producer_resume(request: ProducerFirstStart, *, opening: PendingProdu
             client.run_in_pane(pending.pane, ["eval", herdr.agent_alias_script(kind, {}) + shell_setup], terminal=pending.terminal)
             folder_member = (session_folder.Member(str(member.id), member.name) if isinstance(member, staff.StaffRow)
                              else session_folder.FolderOwner.UNSTAFFED)
-            outcome = herdr.start_agent(client.session, pending.pane, kind,
-                trust_arguments(kind, str(request.folder), arguments), herdr.NoOpeningPrompt(),
-                int(conf.read("shutdown").number("start_seconds") * 1000), agent=request.name,
-                claude_pane=herdr.ClaudePaneLaunch(folder_member, pending.terminal))
+            start_seconds = conf.read("shutdown").number("start_seconds")
+            started_at = monotonic()
+            work = f"first start of producer {request.name}: {kind} start not confirmed"
+            try:
+                outcome = herdr.start_agent(client.session, pending.pane, kind,
+                    trust_arguments(kind, str(request.folder), arguments), herdr.NoOpeningPrompt(),
+                    int(start_seconds * 1000), agent=request.name,
+                    claude_pane=herdr.ClaudePaneLaunch(folder_member, pending.terminal))
+            except Exception:
+                _record_start_spent(start_seconds, start_seconds, started_at, work)
+                raise
             if isinstance(outcome, herdr.PromptNotSubmitted):
+                _record_start_spent(start_seconds, start_seconds, started_at, work)
                 raise OSError(outcome.reason)
         entry = client.producer_admission_launch(pending.pane, kind)
         home = pane_launch.config_home(entry, record=staff.StaffSnapshot(()))
@@ -1560,8 +1572,11 @@ def _start_session(tab: herdr.TabSession, entry: pane_launch.NativePaneLaunch, a
         print(f"{entry['session_id']}: prompt identity anomaly: observed {identity}", file=sys.stderr)
         return live
     opening = herdr.OpeningPrompt(message, transcript, cursor=cursor)
-    outcome = client.submit_opening_prompt(tab.pane_id, opening, launched_at, int(operation_deadline.remaining(start_seconds) * 1000))
+    allowed = operation_deadline.remaining(start_seconds)
+    began = monotonic()
+    outcome = client.submit_opening_prompt(tab.pane_id, opening, launched_at, int(allowed * 1000))
     if isinstance(outcome, herdr.PromptNotSubmitted):
+        _record_start_spent(start_seconds, allowed, began, f"resume message to session {identity}: not confirmed")
         print(f"{identity}: prompt anomaly: {outcome.reason}", file=sys.stderr)
     return live
 
@@ -2110,11 +2125,19 @@ def _resume_once(session: str, *, why: str, to: str | None = None, requester: st
             if isinstance(prepared, nix_env.Refused):
                 raise OSError(str(prepared))
             attempt_pane = tab.pane_id
-            launched = herdr.launch_prepared_agent(client.session, herdr.ExistingPane(tab.pane_id, ""), prepared, kind,
-                trust_arguments(kind, entry["cwd"], resume_arguments(entry)), herdr.NoOpeningPrompt(),
-                int(operation_deadline.remaining(conf.read("shutdown").number("start_seconds")) * 1000),
-                agent=entry["name"] or identity, client=client)
+            start_seconds = conf.read("shutdown").number("start_seconds")
+            allowed = operation_deadline.remaining(start_seconds)
+            began = monotonic()
+            work = f"resume of Codex session {identity}: start not confirmed"
+            try:
+                launched = herdr.launch_prepared_agent(client.session, herdr.ExistingPane(tab.pane_id, ""), prepared, kind,
+                    trust_arguments(kind, entry["cwd"], resume_arguments(entry)), herdr.NoOpeningPrompt(),
+                    int(allowed * 1000), agent=entry["name"] or identity, client=client)
+            except Exception:
+                _record_start_spent(start_seconds, allowed, began, work)
+                raise
             if isinstance(launched.outcome, herdr.PromptNotSubmitted):
+                _record_start_spent(start_seconds, allowed, began, work)
                 raise herdr_types.HerdrFailure(launched.outcome.reason)
             if message:
                 client.prompt(tab.pane_id, message, target=identity)
@@ -2206,6 +2229,12 @@ class DetachedStartupUnconfirmed(OSError):
 def _record_detached_start_stop(task: str) -> None:
     limit_stops.record(limit_stops.CodeLimit("scripts/agents/stop_resume.py _DETACHED_START_SECONDS"),
                        _DETACHED_START_SECONDS, f"detached {task} start not confirmed")
+
+
+def _record_start_spent(start_seconds: float, allowed: float, began: float, work: str) -> None:
+    """Record a herdr start or prompt that failed after it used the time shutdown start_seconds gave it."""
+    limit_stops.record_spent(limit_stops.ConfigLimit("shutdown", "start_seconds"), start_seconds, allowed,
+                             monotonic() - began, work)
 
 
 def _with_options(command: list[str], *options: str) -> list[str]:

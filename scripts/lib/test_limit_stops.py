@@ -53,6 +53,16 @@ class LimitStopsTests(unittest.TestCase):
         self.assertEqual((second["machine"], second["limit"]),
                          ("natedev", "scripts/agents/stop_resume.py _DETACHED_START_SECONDS"))
 
+    def test_a_spent_call_records_only_when_this_limit_set_its_time_and_it_used_it(self) -> None:
+        limit = limit_stops.ConfigLimit("shutdown", "start_seconds")
+        limit_stops.record_spent(limit, 20, 20, 19.5, "quick failure")
+        limit_stops.record_spent(limit, 20, 12, 12, "outer deadline set the time")
+        self.assertFalse((self.root / "state" / limit_stops.RECORD_NAME).exists())
+        limit_stops.record_spent(limit, 20, 20, 20, "resume of Codex session a: start not confirmed")
+        [line] = self.lines()
+        self.assertEqual((line["limit"], line["value"], line["work"]),
+                         ("shutdown.conf start_seconds", 20, "resume of Codex session a: start not confirmed"))
+
     def test_a_failed_write_prints_one_anomaly_and_returns(self) -> None:
         _ = (self.root / "state").write_text("not a folder", encoding="utf-8")
         errors = io.StringIO()

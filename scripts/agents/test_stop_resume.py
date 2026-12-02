@@ -311,6 +311,9 @@ class WorkerResumeTests(unittest.TestCase):
         self.assertNotIn("ended with no result", prompt)
 
 
+NO_PROMPT_SUBMISSION = herdr.PromptSubmissionNotRequired()
+
+
 @final
 class StopResumeTests(unittest.TestCase):
     def test_named_producer_stop_holds_until_a_confirmed_resume(self) -> None:
@@ -1577,7 +1580,9 @@ class StopResumeTests(unittest.TestCase):
         tab = stop_resume._tab_of(identity, names=LaunchNames(staff.StaffSnapshot(())))  # pyright: ignore[reportPrivateUsage]
         self.assertEqual(tab, stop_resume.SessionNotFound(identity))
 
-    def resume_codex_staff(self, observed: herdr.LiveConversation | herdr.UnknownConversation) -> tuple[stop_resume.ResumeResult, Mock, Mock, Mock, str]:
+    def resume_codex_staff(self, observed: herdr.LiveConversation | herdr.UnknownConversation,
+                           outcome: herdr.PromptSubmissionNotRequired | herdr.PromptNotSubmitted = NO_PROMPT_SUBMISSION,
+                           ) -> tuple[stop_resume.ResumeResult, Mock, Mock, Mock, str]:
         identity = self.entry["session_id"]
         _ = write_registry(self.root / "configuration/models.conf", {"producers": {"alpha": "codex:gpt-test:high"}}, update=True)
         row = staff.StaffRow(staff.StaffId("codex-holder"), "producer", "alpha", staff.STAFF_ROOT,
@@ -1603,12 +1608,22 @@ class StopResumeTests(unittest.TestCase):
               patch.object(accounts, "codex_home_label", return_value="codex1"),
               patch.object(herdr, "prepare_session_environment", return_value=herdr.PreparedAgentEnvironment(
                   self.root, {"CODEX_HOME": str(self.root / ".codex1")})),
-              patch.object(herdr, "launch_prepared_agent", return_value=herdr.AgentLaunched(
-                  "w1:p2", herdr.PromptSubmissionNotRequired())) as launch,
+              patch.object(herdr, "launch_prepared_agent", return_value=herdr.AgentLaunched("w1:p2", outcome)) as launch,
               patch.object(self.client, "prompt") as prompt,
               redirect_stderr(io.StringIO()) as errors):
             result = stop_resume.resume("alpha", to="codex1")
         return result, launch, prompt, source_label, errors.getvalue()
+
+    def test_an_unconfirmed_codex_resume_passes_the_start_limit_to_the_stop_record(self) -> None:
+        with patch.object(limit_stops, "record_spent") as spent:
+            result, _launch, prompt, _label, _errors = self.resume_codex_staff(
+                herdr.LiveConversation("codex", (456,)), herdr.PromptNotSubmitted("start not confirmed"))
+        self.assertNotIsInstance(result, stop_resume.ClaudeUp)
+        prompt.assert_not_called()
+        (limit, value, allowed, elapsed, work), = [cast(tuple[object, ...], stop.args) for stop in spent.call_args_list]
+        self.assertEqual((limit, value, allowed, work), (limit_stops.ConfigLimit("shutdown", "start_seconds"), 20.0, 20.0,
+                         f"resume of Codex session {self.entry['session_id']}: start not confirmed"))
+        self.assertGreaterEqual(cast(float, elapsed), 0)
 
     def test_codex_staff_resume_uses_native_prompt_delivery(self) -> None:
         result, launch, prompt, _label, _errors = self.resume_codex_staff(herdr.LiveConversation("codex", (456,)))

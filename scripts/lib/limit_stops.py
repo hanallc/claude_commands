@@ -93,6 +93,16 @@ def record(limit: Limit, value: float, work: str, *, machine: str = "", count: i
         print(f"limit stop not recorded: {limit.name()}: {work}: {error}", file=sys.stderr)
 
 
+def record_spent(limit: Limit, value: float, allowed: float, elapsed: float, work: str) -> None:
+    """Record a failed call that this limit stopped: it set the call's time and the call used that time.
+
+    `allowed` is the time the caller gave the call, `elapsed` the time the call took on the caller's clock.
+    A shorter outer deadline set `allowed` when it is below `value`; that stop is not this limit's.
+    """
+    if allowed >= value and elapsed >= int(allowed * 1000) / 1000:
+        record(limit, value, work)
+
+
 def _stop_line(value: object) -> StopLine | None:
     if not isinstance(value, dict):
         return None
