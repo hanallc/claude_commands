@@ -700,7 +700,8 @@ class StepRecoveryTests(VerifyLintScopeFixture):
             + '    output.write(json.dumps(sys.argv[1:]) + "\\n")\n')
         build_root = self.root.with_name("mac-build")
         _ = write_config_fixture(self.root / "build_folders.conf",
-            f"roots.build={build_root}\nroots.build.natedev={build_root}\nforms.build.mac=per-repository\n")
+            f"roots.build={build_root}\nroots.build.natedev={build_root}\n"
+            + f"roots.gate={self.root / 'gate'}\nforms.build.mac=per-repository\n")
         self.write_executable(self.root / "bin/fixed-folder-holder", FIXED_FOLDER_HOLDER)
         self.write_executable(self.root / "bin/ssh", r'''
 import json
