@@ -35,8 +35,8 @@ from uuid import uuid4
 from scripts.aws_target import admin_secrets, gate_box, gate_dispatch, gate_source, key_refusal, ledger, run_cost, s3_presign
 from scripts.aws_target.aws_cli import aws_error_code
 from scripts.aws_target.aws_target import AwsCli, AwsUnavailable, control_lock
-from scripts.aws_target.config import (AwsOn, account_settings_path, aws_switch, cloud_gate_off_reason, gate_deployment,
-    gate_regions, read_settings)
+from scripts.aws_target.config import (AwsOn, account_settings_path, allowed_gate_types, aws_switch, cloud_gate_off_reason,
+    gate_deployment, gate_regions, read_settings)
 from scripts.aws_target.daily_limit import (COUNTED_IN_DAILY_LIMIT, OUTSIDE_DAILY_LIMIT, DailyLimitScope, OutsideDailyLimit,
                                            daily_limit_scope)
 from scripts.aws_target.gate_pin import BOX_TYPE_PIN, NO_PIN, REGION_PIN, GatePin, saved_pin
@@ -253,7 +253,7 @@ def availability(mode: gate.SuiteMode = gate.SuiteMode.GATE, daily_limit: DailyL
             deployment = {**deployment, 'regions': [{**deployment, 'region': deployment.get('region', policy.text('region'))}]}
         regions = [{**row, 'subnets': row.get('subnets', [])} for row in ledger.rows(deployment, 'regions')
                    if row.get('image') and row.get('template')]
-        variants = run_cost.deployed_gate_variants({**deployment, 'regions': regions}, values.words('instance_types')).variants
+        variants = run_cost.deployed_gate_variants({**deployment, 'regions': regions}, pin.gate_types(values)).variants
         if not variants:
             return Unavailable('image or stack is absent for configured gate types')
         variants = tuple(variant for variant in variants if pin.admits(variant))
@@ -1151,7 +1151,7 @@ class GateWorker:
         if not variants:
             return ()
         values = settings()
-        sizes = values.words('instance_types')
+        sizes = tuple(dict.fromkeys(row.instance_type for row in variants))
         regions = tuple(dict.fromkeys(row.region for row in variants))
         deployed = {(row.region, row.instance_type, row.zone) for row in variants}
         started = time.monotonic()
@@ -1200,7 +1200,7 @@ class GateWorker:
         each type gets run evidence. A run outside the daily limit keeps the price order.
         Skip variants with a latest expiry or a median box time above max_gate_minutes."""
         values = settings()
-        types = values.words('instance_types')
+        types = allowed_gate_types(values)
         def type_rank(variant: GateLaunchVariant) -> int:
             return types.index(variant.instance_type) if variant.instance_type in types else len(types)
         policy = conf.read(self.settings_path)
@@ -1311,7 +1311,8 @@ class GateWorker:
             self.box_zone = str(launch.get('zone', ''))
             return ledger.text(launch, 'instance') if launch.get('instance') else self._recover_launch(path, launch, request)
         private_source = request.get('source_form') == gate_source.SOURCE_FORM
-        sizes = settings().words('instance_types')
+        pin = saved_pin(request)
+        sizes = pin.gate_types(settings())
         deployed = run_cost.deployed_gate_variants(deployment, sizes)
         if 'instance_types' in deployment:
             if deployed.unsupported_types:
@@ -1320,7 +1321,6 @@ class GateWorker:
             if len(deployed.unsupported_types) == len(sizes) and not resuming:
                 self.book.resolve_gate(ledger.text(request, 'attempt'), ledger.GateAbsent(int(self.clock())))
                 return CloudDeclined('The stack allows no configured gate type; run deploy.py up', 'aws_closed')
-        pin = saved_pin(request)
         variants: Sequence[GateLaunchVariant] = tuple(variant for variant in deployed.variants if pin.admits(variant))
         if not variants and not resuming:
             self.book.resolve_gate(ledger.text(request, 'attempt'), ledger.GateAbsent(int(self.clock())))
