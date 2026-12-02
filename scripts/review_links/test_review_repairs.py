@@ -1,12 +1,10 @@
 """Check the Review contracts reported in the first review."""
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 import json
 import shutil
-import subprocess
-import tempfile
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import cast, override
@@ -14,11 +12,26 @@ import unittest
 from urllib.parse import parse_qs, urlencode, urlsplit
 from unittest.mock import patch
 
-from scripts.lib import urgency
+from scripts.lib import conf, urgency
 from scripts.lib.user_zone import user_zone
-from scripts.production import change_review, footer_counts, investigation, next_item, staff, update_registration
+from scripts.lint.memory_test_support import write_config_fixture
+from scripts.production import change_review, footer_counts, investigation, next_item, staff, the_list, update_registration
 from scripts.production.production_doc import read_production
-from scripts.review_links import change_page, console, review_actions, review_items, review_page, test_review_page
+from scripts.production.staff_test_support import fixture_member
+from scripts.review_links import change_page, console, list_page, review_actions, review_items, review_page, test_review_page
+from scripts.review_links import question_record
+from scripts.review_links.browser_test_support import firefox_until_complete
+
+
+CHIP_PROBE_SCRIPT = r"""
+const reviewChips=(row,doc=document)=>[...doc.querySelectorAll('[data-filter-row="'+row+'"] [data-filter-value]')];
+const reviewChip=(row,value,doc=document)=>reviewChips(row,doc).find(button=>button.dataset.filterValue===value);
+const pressedChip=(row,doc=document)=>reviewChips(row,doc).find(button=>button.getAttribute('aria-pressed')==='true');
+const ownerValue=id=>id ? 'staff:'+id : 'all';
+const ownerChip=id=>reviewChip('owner',ownerValue(id));
+const visibleOwners=()=>reviewChips('owner').filter(button=>!button.hidden);
+const showCount=(value,doc=document)=>reviewChip('show',value,doc)?.dataset.filterCount;
+"""
 
 
 class ReviewRepairsTests(unittest.TestCase):
@@ -37,12 +50,12 @@ class ReviewRepairsTests(unittest.TestCase):
         _ = ledger.write_text(proposed+'\n- 2026-11-02 tests: Shipped — accepted; related item — proposed\n')
         _ = fixture.production.write_text(fixture.production.read_text()+f'- **Efficiency ledger:** `{ledger}`\n')
         items = [item for item in review_items.read(self.case.root) if item.type == review_items.ReviewType.EFFICIENCY]
-        self.assertEqual([item.state for item in items],[review_items.ReviewState.FOR_YOU,review_items.ReviewState.DONE])
+        self.assertEqual([item.state for item in items],[review_items.ReviewState.OPEN,review_items.ReviewState.DONE])
         self.assertEqual(footer_counts.efficiency(fixture.production),1)
         queue = next_item.read_queue('efficiency',fixture.production)
         self.assertEqual([entry.item for entry in queue.entries],[proposed])
         selected = review_items.read_kind(review_items.ReviewType.EFFICIENCY,fixture.production,staff.snapshot())
-        self.assertEqual([item.state for item in selected],[review_items.ReviewState.FOR_YOU,review_items.ReviewState.DONE])
+        self.assertEqual([item.state for item in selected],[review_items.ReviewState.OPEN,review_items.ReviewState.DONE])
 
     def test_review_retains_the_change_queue_pin_and_move(self) -> None:
         fixture = self.case.fixture
@@ -80,23 +93,40 @@ class ReviewRepairsTests(unittest.TestCase):
         for key,action in cases:
             with self.subTest(action=action):
                 delivery,_ = review_page.submit(self.case.root,self.case.body(key,action,'Keep these words.'),self.case.status)
+                assert isinstance(delivery, (change_page.MessageDelivery, change_page.NoMessageDelivery))
                 change_page.deliver(delivery,self.case.status)
                 item = next(item for item in review_items.read(self.case.root) if item.key == key)
                 self.assertEqual(item.state,review_items.ReviewState.DONE)
                 self.assertTrue(any('Keep these words.' in entry.words for entry in item.log))
 
-    def test_investigation_feedback_uses_the_shared_retry_and_owner_alert(self) -> None:
-        ready = self.case.investigation()
+    def test_investigation_feedback_uses_the_shared_retry_and_showrunner_alert(self) -> None:
+        producer = fixture_member("producer", name="bob")
+        runner = staff.snapshot().by_path("page-owner")
+        assert runner is not None
+        _ = write_config_fixture(conf.path("review_links"), "unrouted_alert_recipient=page-owner\n")
+        record = investigation.file(producer.id, "Why did the gate stop?", "Read the gate log.",
+                                    waiting_why="The owner must complete the investigation.")
+        ready = investigation.answer(record.owner, record.id, "The test failed. The repair is ready.")
         key = f'investigation/{ready.owner}/{ready.id}'
         delivery,_ = review_page.submit(self.case.root,self.case.body(key,'feedback','Check the next report.'),self.case.status)
         calls: list[str] = []
-        def send(_recipient: staff.StaffId, _sender: str, message: str) -> None:
+        targets: list[staff.StaffId] = []
+        keys: list[str] = []
+
+        def send(recipient: staff.StaffId, _sender: str, message: str, *, key: str, **_options: str) -> None:
             calls.append(message)
+            targets.append(recipient)
+            keys.append(key)
             if not message.startswith('Change review delivery needs attention'):
                 raise RuntimeError('fixture send failed')
+
         with patch.object(change_page,'send_to_staff',side_effect=send):
+            assert isinstance(delivery, change_page.MessageDelivery)
             change_page.deliver(delivery,self.case.status)
         self.assertEqual(len(calls),4)
+        self.assertEqual(targets, [producer.id] * 3 + [runner.id])
+        self.assertEqual(len(set(keys[:3])), 1)
+        self.assertNotEqual(keys[0], keys[-1])
         self.assertIn('Check the next report.',calls[-1])
         self.assertIn('Last error: fixture send failed',calls[-1])
         self.assertEqual(next(item.state for item in review_items.read(self.case.root) if item.key == key),review_items.ReviewState.DONE)
@@ -117,12 +147,14 @@ class ReviewRepairsTests(unittest.TestCase):
             assert isinstance(waiting.source, review_items.UnownedQuestionSource)
             before = waiting.source.record.path.read_bytes()
             self.assertEqual(waiting.actions, ())
-            form = review_page.form(waiting, change_page.ReviewBrowser('fixture-token'))
-            self.assertIn('value="later">Later', form)
+            form = review_page.form(waiting, change_page.ReviewBrowser('fixture-token'),
+                                    conf.read('review_links').whole('review_words_rows'), 'fixture-revision')
+            self.assertIn('aria-haspopup="menu" aria-expanded="false" data-later-toggle>Later', form)
+            self.assertIn('value="later">Save', form)
             for action in ('answer', 'feedback', 'question'):
                 with self.subTest(action=action):
                     self.assertNotIn(f'value="{action}"', form)
-                    with self.assertRaises(change_page.AnswerRefused):
+                    with self.assertRaises(question_record.AnswerRefused):
                         _ = review_page.submit(self.case.root, self.case.body(key, action, 'Use the new case.'), self.case.status)
                     self.assertEqual(waiting.source.record.path.read_bytes(), before)
 
@@ -161,6 +193,7 @@ class ReviewRepairsTests(unittest.TestCase):
                     waiting = next(item for item in review_items.read(case.root) if item.key == key)
                     self.assertEqual(waiting.state, review_items.ReviewState.WAITING)
                     delivery, _ = review_page.submit(case.root, case.body(key, action, 'Use the new case.'), case.status)
+                    assert isinstance(delivery, change_page.MessageDelivery)
                     change_page.deliver(delivery, case.status)
                     updated = next(item for item in review_items.read(case.root) if item.key == key)
                     expected = review_items.ReviewState.WAITING if action == 'question' else review_items.ReviewState.DONE
@@ -178,7 +211,7 @@ class ReviewRepairsTests(unittest.TestCase):
                 finally:
                     case.doCleanups()
 
-    def test_recovery_sends_only_the_action_that_replaced_the_pending_request(self) -> None:
+    def test_recovery_sends_only_the_current_request(self) -> None:
         for kind in review_items.REVIEW_TYPES:
             with self.subTest(kind=kind):
                 case = test_review_page.ReviewPageTests('runTest')
@@ -194,18 +227,28 @@ class ReviewRepairsTests(unittest.TestCase):
                     else:
                         proposal, efficiency = case.decisions()
                         key = proposal if kind == review_items.ReviewType.PROPOSAL else efficiency
-                    old, _ = review_page.submit(case.root, case.body(key, 'question', 'OBSOLETE_REQUEST'), case.status)
-                    _, _ = review_page.submit(case.root, case.body(key, 'feedback', 'CURRENT_ACTION'), case.status)
+                    old, _ = review_page.submit(case.root, case.body(key, 'question', 'FIRST_REQUEST'), case.status)
+                    if kind == review_items.ReviewType.CHANGE:
+                        with self.assertRaisesRegex(question_record.AnswerRefused, 'already with the showrunner'):
+                            _, _ = review_page.submit(case.root, case.body(key, 'feedback', 'SECOND_REQUEST'), case.status)
+                        expected_text, excluded_text = 'FIRST_REQUEST', 'SECOND_REQUEST'
+                        expected_state = review_items.ReviewState.WAITING
+                    else:
+                        _, _ = review_page.submit(case.root, case.body(key, 'feedback', 'SECOND_REQUEST'), case.status)
+                        expected_text, excluded_text = 'SECOND_REQUEST', 'FIRST_REQUEST'
+                        expected_state = review_items.ReviewState.DONE
                     restarted = change_page.DeliveryStatus(case.root)
                     change_page.recover_pending(restarted)
                     messages = tuple(case.fixture.messages)
-                    self.assertEqual(len(messages), 2 if kind == review_items.ReviewType.CHANGE else 1)
-                    self.assertTrue(all('CURRENT_ACTION' in text and 'OBSOLETE_REQUEST' not in text for _, _, text in messages))
+                    self.assertEqual(len(messages), 1)
+                    self.assertIn(expected_text, messages[0][2])
+                    self.assertNotIn(excluded_text, messages[0][2])
+                    assert isinstance(old, change_page.MessageDelivery)
                     change_page.deliver(old, case.status)
                     change_page.recover_pending(restarted)
                     self.assertEqual(tuple(case.fixture.messages), messages)
                     updated = next(item for item in review_items.read(case.root) if item.key == key)
-                    self.assertEqual(updated.state, review_items.ReviewState.DONE)
+                    self.assertEqual(updated.state, expected_state)
                 finally:
                     case.doCleanups()
 
@@ -247,20 +290,30 @@ class ReviewRepairsTests(unittest.TestCase):
 
     def test_automation_docs_name_review_and_only_answer_ready_counts(self) -> None:
         source = (Path(__file__).parents[2]/'docs/as-built/showrunner-automation.md').read_text()
-        self.assertIn('The status line counts only answer-ready investigations after questions.',source)
+        self.assertIn('The terminal footer shows no investigations count.', source)
         self.assertNotIn('The status line counts open and answer-ready investigations',source)
         self.assertNotIn('Questions page',source)
         self.assertNotIn('Investigations page',source)
 
-    def browser(self, markup: str, probe: str, place: str = '/') -> list[str]:
+    def browser(self, markup: str, probe: str, place: str = '/', width: int = 1440) -> list[str]:
         results: list[list[str]] = []
         complete = threading.Event()
+        probe_timeout = 60
         case = self.case
-        document = markup.replace('</body>','<img hidden src="/complete"><script>'+probe+'</script></body>').encode()
+        markup=markup.replace('<head>','<head><script>'+test_review_page.BODY_READY_SCRIPT+'</script>',1)
+        document = markup.replace('</body>', '<img hidden src="/complete"><script>'
+                                  + CHIP_PROBE_SCRIPT + probe + '</script></body>').encode()
 
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self) -> None:
                 route = urlsplit(self.path)
+                if route.path == '/complete':
+                    if complete.wait(probe_timeout):
+                        self.send_response(204)
+                        self.end_headers()
+                    else:
+                        self.send_error(504, 'The Review probe did not report a result.')
+                    return
                 if route.path in ('/console/changes.html', '/console/questions.html', '/console/investigations.html'):
                     self.send_response(303)
                     self.send_header('Location', review_page.legacy_url(route.path, route.query))
@@ -275,7 +328,12 @@ class ReviewRepairsTests(unittest.TestCase):
                         page = review_actions.delivery_page(item, case.status)
                         question = case.status.slots(page, page.rows[0]).question
                     identity = question.question_id if isinstance(question, change_page.OpenQuestion) else ''
-                    _ = change_page.answer_item(key,'The owner checked the next case.',identity,case.status)
+                    if isinstance(item.source, review_items.ChangeSource):
+                        _ = change_page.answer_item(key,'The owner checked the next case.',identity,case.status)
+                    else:
+                        # Keep the legacy Review card when the List cannot accept the answer.
+                        with patch.object(the_list, 'file_exchanges', side_effect=OSError('The List save failed.')):
+                            _ = change_page.answer_item(key,'The owner checked the next case.',identity,case.status)
                 if self.path in ('/problem', '/passed'):
                     row, verdict = ('C1', 'not works: The spacing differs.') if self.path == '/problem' else ('C2', 'works')
                     page = change_page.ReviewPage(case.fixture.review_list, case.fixture.production, (row,), '')
@@ -283,25 +341,73 @@ class ReviewRepairsTests(unittest.TestCase):
                     assert isinstance(validation, (change_page.DeliveryIntent, change_page.ValidationRequested))
                     _ = change_review.save_verdict(case.fixture.review_list, row, verdict, case.fixture.production,
                                                    validation_id=validation.attempt)
+                if route.path == '/validation-list':
+                    fields = parse_qs(route.query)
+                    key = 'page-owner/'+fields['row'][0]
+                    members = staff.snapshot()
+                    records = list_page.records()
+                    record = next((entry.item for entry in records if key in entry.item.reviews), None)
+                    reviews = {item.key: item for item in review_items.read(case.root, members=members)}
+                    owner = members.by_id(record.owner) if record is not None and not isinstance(
+                        record.owner, the_list.UnassignedOwner) else None
+                    now = the_list.now()
+                    detail = list_page.review_links(record, reviews, now) if record is not None else ''
+                    started = list_page.report_state_time(record, now) if record is not None else ''
+                    verdict = next((item.get('Verdict', '') for item in change_review.review_rows(case.fixture.review_list)
+                                    if item['#'] == fields['row'][0]), '')
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'application/json')
+                    self.end_headers()
+                    _ = self.wfile.write(json.dumps({
+                        'kind': record.report.kind if record is not None and isinstance(record.report, the_list.ListReport) else '',
+                        'owner': owner.name if owner is not None else '', 'detail': detail, 'verdict': verdict, 'started': started,
+                    }).encode())
+                    return
+                fields = parse_qs(route.query)
+                snapshot = review_page.build_snapshot(case.root) if route.path in ('/fresh', review_page.PAGE_PATH) else None
                 self.send_response(200)
                 self.send_header('Content-Type','text/html; charset=utf-8')
+                if snapshot is not None and 'body' in fields:
+                    self.send_header('X-Review-Version', snapshot.version)
                 self.end_headers()
-                if self.path == '/complete':
-                    _ = complete.wait(25)
-                elif self.path.startswith('/fresh') or self.path.startswith('/console/review.html'):
-                    _ = self.wfile.write(review_page.render(case.root, show=parse_qs(route.query).get('show', ['open'])[0]))
+                if snapshot is not None:
+                    if 'body' in fields:
+                        _ = self.wfile.write(snapshot.body(fields['body'][0]))
+                    elif 'index' in fields:
+                        _ = self.wfile.write(snapshot.index_response())
+                    elif 'version' in fields:
+                        _ = self.wfile.write(json.dumps({'version':snapshot.version,'facts':snapshot.facts()}).encode())
+                    else:
+                        _ = self.wfile.write(snapshot.render(show=fields.get('show',['open'])[0]))
                 else:
                     _ = self.wfile.write(document)
 
             def do_POST(self) -> None:
                 body = self.rfile.read(int(self.headers['Content-Length']))
                 if self.path == '/action':
-                    delivery,answer = review_page.submit(case.root,body.decode(),case.status)
-                    change_page.deliver(delivery,case.status)
-                    self.send_response(200)
-                    self.send_header('Content-Type','application/json')
-                    self.end_headers()
-                    _ = self.wfile.write(json.dumps({'answer':answer}).encode())
+                    cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
+                    saved = cache.save(body.decode(), case.status)
+                    result: dict[str, object] = {'answer': saved.answer, 'words_saved': saved.words_saved,
+                                                 'version': saved.version}
+                    if isinstance(saved.item, review_items.ReviewItem):
+                        later = saved.item.times.later
+                        state = review_items.ReviewState.DONE if review_items.on_list(saved.item) else saved.item.state
+                        result.update(state=state, later=0 if isinstance(later, review_items.NoLaterTime)
+                                      else later.timestamp()*1000)
+                    if isinstance(saved.detail, review_page.ClosedReviewDetail):
+                        result['detail_closed'] = True
+                    try:
+                        content = json.dumps(result).encode()
+                        self.send_response(200)
+                        self.send_header('Content-Type','application/json')
+                        self.send_header('Content-Length', str(len(content)))
+                        self.end_headers()
+                        _ = self.wfile.write(content)
+                        self.wfile.flush()
+                    finally:
+                        assert isinstance(saved.delivery, (change_page.MessageDelivery, change_page.NoMessageDelivery))
+                        delivery = change_page.finish_verdict_cleanup(saved.delivery, case.status)
+                        change_page.deliver(delivery, case.status)
                     return
                 results.append(cast(list[str],json.loads(body)))
                 complete.set()
@@ -316,37 +422,287 @@ class ReviewRepairsTests(unittest.TestCase):
             thread = threading.Thread(target=server.serve_forever,daemon=True)
             thread.start()
             try:
-                with tempfile.TemporaryDirectory(dir=self.case.fixture.temporary) as profile:
-                    done = subprocess.run(['firefox','--headless','--no-remote','--profile',profile,
-                        '--window-size','1440,1100','--screenshot',str(self.case.fixture.temporary/'repair.png'),
-                        f'http://127.0.0.1:{server.server_port}'+place],capture_output=True,text=True,timeout=35)
-                self.assertEqual(done.returncode,0,done.stderr)
+                self.assertTrue(firefox_until_complete(f'http://127.0.0.1:{server.server_port}'+place, complete,
+                                                       window_size=(width, 1100), timeout=probe_timeout),
+                                'The Review probe did not report a result.')
             finally:
+                complete.set()
                 server.shutdown()
                 thread.join(5)
-        self.assertEqual(len(results),1)
+        self.assertEqual(len(results),1,'The Review probe must post one result.')
         return results[0]
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_owner_chips_count_reset_restore_and_refresh(self) -> None:
+        _ = self.case.question('Which layout should we use?')
+        _ = self.case.question('Which color should we use?')
+        waiting = self.case.investigation(False)
+        setup = """<script>
+const nativeFetch=fetch;
+window.fetch=(url,options)=>{
+ const target=new URL(url,location.href);
+ return nativeFetch(options?.method==='POST' || !target.search ? url : '/fresh'+target.search,options);
+};
+</script>"""
+        markup = review_page.render(self.case.root).decode().replace('<head>', '<head>'+setup, 1)
+        probe = r'''
+(async()=>{
+ const failures=[],check=(ok,label)=>{if(!ok) failures.push(label);};
+ const count=value=>ownerChip(value)?.dataset.filterCount;
+ const pressed=value=>ownerChip(value)?.getAttribute('aria-pressed')==='true';
+ const address=()=>new URLSearchParams(location.hash.slice(1));
+ const navigate=async params=>{
+  const changed=new Promise(resolve=>addEventListener('hashchange',resolve,{once:true}));
+  location.hash=new URLSearchParams(params);await changed;
+ };
+ try{
+  const group=document.querySelector('[role="group"][aria-label="Owner"]');
+  check(group?.querySelector('[data-filter-value]')===ownerChip('') && pressed('') &&
+   visibleOwners().every(button=>button.type==='button' && button.tabIndex===0 && button.querySelector('b')),
+   'Owner uses native chips with All first and pressed.');
+  const search=document.querySelector('#list-search');
+  check(reviewChip('type','question').hidden,'Questions are absent from the Review Type choices.');
+  await navigate({type:'question',show:'open'});
+  check(count('')==='2' && count(PAGE_OWNER)==='2',
+   'Owner counts use the selected Type. All '+count('')+', page owner '+count(PAGE_OWNER)+'.');
+  search.value='layout';search.dispatchEvent(new Event('input'));
+  check(count('')==='1' && count(PAGE_OWNER)==='1','Owner counts use the words filter.');
+  ownerChip(PAGE_OWNER)?.click();
+  check(pressed(PAGE_OWNER) && count('')==='1' && address().get('owner')===PAGE_OWNER,
+   'An Owner chip sets the address and leaves the All count unchanged.');
+  await navigate({owner:UNIT_OWNER,type:'investigation',show:'open'});
+  check(pressed(UNIT_OWNER) && address().get('owner')===UNIT_OWNER,'The address restores the Owner chip.');
+  check(pressed(UNIT_OWNER) && !ownerChip(UNIT_OWNER)?.hidden && count(UNIT_OWNER)==='0' && count('')==='0',
+   'The selected owner stays visible with zero in another Show.');
+  const previous=document.querySelector('[data-review]');
+  ownerChip(UNIT_OWNER)?.focus();
+  const refreshed=new Promise(resolve=>previous.addEventListener('review-refreshed',resolve,{once:true}));
+  dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
+  await refreshed;
+  check(pressed(UNIT_OWNER) && count(UNIT_OWNER)==='0' && document.activeElement===ownerChip(UNIT_OWNER),
+   'Refresh keeps the selected Owner chip, its count and its focus.');
+  const unitChip=ownerChip(UNIT_OWNER);
+  await navigate({owner:UNIT_OWNER,type:'question',show:'open'});
+  check(pressed('') && !address().get('owner') && unitChip && unitChip===ownerChip(UNIT_OWNER) && unitChip.hidden,
+   'A Type without the selected owner resets to All and hides the same chip. Owner '+address().get('owner')+'.');
+ }catch(error){failures.push(String(error));}
+ await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();'''
+        probe = probe.replace('UNIT_OWNER', json.dumps(str(waiting.owner))).replace(
+            'PAGE_OWNER', json.dumps(str(next(row.id for row in staff.snapshot().rows if row.name == 'page-owner'))))
+        self.assertEqual(self.browser(markup, probe), [])
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_legacy_source_owner_does_not_limit_owner_chip_counts(self) -> None:
+        first = self.case.legacy_investigation()
+        owner = fixture_member('showrunner', name='second-owner')
+        second = investigation.file(
+            owner.id, 'Why did the second gate stop?', 'Read the log.',
+            waiting_why='The owner must complete the investigation.')
+        with patch.object(the_list, 'file_exchanges', side_effect=OSError('The List save failed.')):
+            _ = investigation.answer(second.owner, second.id, 'The repair is ready.')
+        _ = self.case.investigation(False)
+        probe = r'''
+(()=>{
+ const failures=[],check=(ok,label)=>{if(!ok) failures.push(label);};
+ const counts=()=>['',FIRST,SECOND].map(value=>ownerChip(value)?.dataset.filterCount).join('|');
+ const address=()=>new URLSearchParams(location.hash.slice(1));
+ const rows=()=>[...document.querySelectorAll('[data-list-item]:not([hidden])')];
+ check(ownerChip(FIRST)?.getAttribute('aria-pressed')==='true' && address().get('source-owner')===FIRST &&
+  rows().length===1 && rows()[0].dataset.sourceOwner===FIRST,'The legacy link keeps its selected owner and source.');
+ check(counts()==='2|1|1','Expected Owner counts 2|1|1, got '+counts()+'.');
+ ownerChip(SECOND)?.click();
+ check(ownerChip(SECOND)?.getAttribute('aria-pressed')==='true' && !address().has('source-owner') &&
+  rows().length===1 && rows()[0].dataset.sourceOwner===SECOND,'The second chip selects its matching row.');
+ void fetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();'''.replace('FIRST', json.dumps(str(first.owner))).replace('SECOND', json.dumps(str(second.owner)))
+        place = '/#'+urlencode({'legacy':'investigation', 'owner':first.owner, 'show':'not-read',
+                                 'type':'investigation', 'q':'gate'})
+        self.assertEqual(self.browser(test_review_page.browser_markup(self.case.root), probe, place), [])
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_refresh_keeps_the_selected_owner_and_focus_without_matches(self) -> None:
+        without_owner = test_review_page.browser_markup(self.case.root)
+        ready = self.case.legacy_investigation()
+        before = test_review_page.browser_markup(self.case.root)
+        key = f'investigation/{ready.owner}/{ready.id}'
+        until = datetime.now(user_zone()) + timedelta(days=1)
+        body = self.case.body(key, 'later') + '&' + urlencode({'later':until.isoformat()})
+        _ = review_page.submit(self.case.root, body, self.case.status)
+        with_hidden_owner = test_review_page.browser_markup(self.case.root)
+        setup = r"""<script>
+const nativeFetch=fetch;
+window.fetch=(url,options)=>options?.method==='POST' ? nativeFetch(url,options) :
+ Promise.resolve(new Response(FRESH));
+</script>"""
+        probe = r'''
+(async()=>{
+ const failures=[],check=(ok,label)=>{if(!ok) failures.push(label);};
+ const owner=ownerChip(OWNER);
+ owner.focus();
+ check(document.activeElement===owner && owner.getAttribute('aria-pressed')==='true' &&
+  owner.querySelector('b').textContent==='1','The selected Owner starts focused with one match.');
+ const previous=document.querySelector('[data-review]');
+ const refreshed=new Promise(resolve=>previous.addEventListener('review-refreshed',resolve,{once:true}));
+ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
+ await refreshed;
+ const replacement=ownerChip(OWNER),all=ownerChip('');
+ check(replacement?.getAttribute('aria-pressed')==='true' && !replacement.hidden &&
+  replacement.querySelector('b').textContent==='0' && all.querySelector('b').textContent==='0' &&
+  !document.querySelector('[data-list-item]:not([hidden])'),'Refresh keeps the selected Owner visible with zero matches.');
+ check(new URLSearchParams(location.hash.slice(1)).get('owner')===OWNER,'The address keeps the selected Owner.');
+ check(document.activeElement===replacement,'Refresh keeps focus on the selected Owner.');
+ await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();'''
+        place = '/#'+urlencode({'owner':ready.owner, 'show':'open', 'type':'investigation'})
+        for reason, fresh in (('owner absent', without_owner), ('last row deferred', with_hidden_owner)):
+            with self.subTest(reason=reason):
+                script = setup.replace('FRESH', json.dumps(fresh).replace('</', '<\\/'))
+                markup = before.replace('<head>', '<head>'+script, 1)
+                check = probe.replace('OWNER', json.dumps(str(ready.owner)))
+                self.assertEqual(self.browser(markup, check, place), [])
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_refresh_focuses_selected_owner_when_another_chip_disappears(self) -> None:
+        selected = self.case.legacy_investigation()
+        fresh = test_review_page.browser_markup(self.case.root)
+        other = fixture_member('showrunner', name='second-owner')
+        _ = investigation.file(
+            other.id, 'Why did the second gate stop?', 'Read the log.',
+            waiting_why='The owner must complete the investigation.')
+        setup = r"""<script>
+const nativeFetch=fetch;
+window.fetch=(url,options)=>options?.method==='POST' ? nativeFetch(url,options) :
+ Promise.resolve(new Response(FRESH));
+</script>""".replace('FRESH', json.dumps(fresh).replace('</', '<\\/'))
+        markup = test_review_page.browser_markup(self.case.root).replace('<head>', '<head>'+setup, 1)
+        probe = r'''
+(async()=>{
+ const failures=[],check=(ok,label)=>{if(!ok) failures.push(label);};
+ const pressed=button=>button?.getAttribute('aria-pressed')==='true';
+ ownerChip(OTHER).focus();
+ check(document.activeElement===ownerChip(OTHER) && pressed(ownerChip(SELECTED)) && !pressed(ownerChip(OTHER)),
+  'The other chip has focus while the selected chip stays pressed.');
+ const previous=document.querySelector('[data-review]');
+ const refreshed=new Promise(resolve=>previous.addEventListener('review-refreshed',resolve,{once:true}));
+ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
+ await refreshed;
+ check(!ownerChip(OTHER) && pressed(ownerChip(SELECTED)) && new URLSearchParams(location.hash.slice(1)).get('owner')===SELECTED,
+  'Refresh removes the other chip and keeps the selected owner.');
+ check(document.activeElement===ownerChip(SELECTED),
+  'Expected focus on the pressed Owner chip, got '+(document.activeElement.id || document.activeElement.tagName)+'.');
+ await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();'''.replace('SELECTED', json.dumps(str(selected.owner))).replace('OTHER', json.dumps(str(other.id)))
+        place = '/#'+urlencode({'owner':selected.owner, 'show':'open', 'type':'investigation'})
+        self.assertEqual(self.browser(markup, probe, place), [])
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_index_refresh_and_owner_constraints(self) -> None:
+        _ = self.case.question()
+        ready = self.case.legacy_investigation()
+        _ = self.case.investigation(False)
+        setup = '''<script>const nativeFetch=fetch;window.setInterval=()=>0;
+window.fetch=(url,options={})=>nativeFetch(options.method==='POST'?'/action':'/fresh'+new URL(url,location.href).search,options);
+</script>'''
+        probe = r'''
+(async()=>{
+ const failures=[],check=(ok,label)=>{if(!ok) failures.push(label);};
+ const nextView=()=>new Promise(resolve=>document.querySelector('[data-review]').addEventListener('review-refreshed',resolve,{once:true}));
+ const refresh=async()=>{const loaded=nextView();dispatchEvent(new MessageEvent('message',{
+  source:parent,origin:location.origin,data:'console-shown'}));await loaded;};
+ const show=async value=>{
+  const chip=reviewChip('show',value);
+  if(chip.getAttribute('aria-pressed')==='true') return;
+  chip.click();await new Promise(resolve=>requestAnimationFrame(resolve));
+ };
+ const count=value=>Number(showCount(value));
+ const selectedOwner=()=>pressedChip('owner');
+ const chooseOwner=value=>ownerChip(value).click();
+
+  const type=async value=>{
+   const button=reviewChip('type',value);
+   if(!button.hidden){button.click();return;}
+   const params=new URLSearchParams(location.hash.slice(1));params.set('type',value);
+   const changed=new Promise(resolve=>addEventListener('hashchange',resolve,{once:true}));
+   location.hash=params;await changed;
+  };
+ const search=value=>{const field=document.querySelector('#list-search');field.value=value;field.dispatchEvent(new Event('input'));};
+ const save=async form=>{
+  const complete=new Promise(resolve=>{
+   const observer=new MutationObserver(()=>{if(!form.dataset.sending){observer.disconnect();resolve();}});
+   observer.observe(form,{attributes:true,attributeFilter:['data-sending']});
+  });form.elements.feedback.value='Check the next case.';
+  form.requestSubmit(form.querySelector('[value="question"]'));await complete;
+ };
+ try{
+  check(Number(showCount('Done'))===0,'Done has no rows for these records.');
+  for(const [id,selected] of [['C1','all'],['C2','open']]){
+   await show('open');const before=count('open'),all=count('all');
+   const key='page-owner/'+id,row=document.querySelector('[data-key="'+key+'"]');
+   row.querySelector('.list-toggle').click();await save(await readyReviewCard(row));
+   await show(selected);await nativeFetch('/owner-answer?item='+encodeURIComponent(key));await refresh();
+   check(count('open')===before && count('all')===all,
+    'F005: the fresh index restores the counts after an owner answer in '+selected);
+   await show('open');
+   check(!document.querySelector('[data-key="'+key+'"]').hidden,
+    'F005: Open shows the owner answer after refresh from '+selected);
+  }
+  const navigated=new Promise(resolve=>addEventListener('hashchange',resolve,{once:true}));
+  location.hash=new URLSearchParams({legacy:'investigation',owner:'unknown',type:'investigation',show:'not-read'});
+  await navigated;
+  const address=new URLSearchParams(location.hash.slice(1));
+  check(selectedOwner().dataset.filterValue==='all' && ownerChip('').textContent==='All 1' && count('open')===1 &&
+   !address.get('owner') && !address.has('source-owner') &&
+   document.querySelectorAll('[data-list-item]:not([hidden])').length===1,
+   'F006: hash navigation clears every owner constraint before it counts');
+  chooseOwner(UNIT_OWNER);await show('all');
+  check(selectedOwner().dataset.filterValue===ownerValue(UNIT_OWNER) && selectedOwner().textContent===UNIT_NAME+' 2' &&
+   count('open')===1 && count('all')===2,
+   'F007: the owner stays selected across Open and All.');
+  await show('open');
+  check(selectedOwner().textContent===UNIT_NAME+' 1',
+   'F007: the owner chip counts only the Open records.');
+  check(!ownerChip(UNIT_OWNER).hidden,
+   'F007: Owner lists matching type and words across every Show');
+  await type('question');
+  check(selectedOwner().dataset.filterValue==='all' && visibleOwners().length===2 &&
+   visibleOwners()[1].dataset.ownerName==='page-owner' &&
+   !new URLSearchParams(location.hash.slice(1)).get('owner'),
+   'F007: an owner without the selected type resets to All and hides its chip');
+  await show('open');type('investigation');chooseOwner(UNIT_OWNER);search('no matching title');
+  const owner=ownerChip(UNIT_OWNER);
+  owner.focus();
+  await refresh();
+  check(selectedOwner()===owner && document.activeElement===owner && visibleOwners().length===2 &&
+   owner.querySelector('b').textContent==='0' && ownerChip('').textContent==='All 0' && count('open')===0,
+   'F007: refresh keeps the selected Owner and its focus when the search has no matches.');
+ }catch(error){failures.push(String(error));}
+ await nativeFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();'''
+        probe = probe.replace('UNIT_OWNER', json.dumps(str(ready.owner))).replace(
+            'UNIT_NAME', json.dumps(review_items.name(ready.owner, staff.snapshot())))
+        for width in (1440, 390):
+            with self.subTest(width=width):
+                markup = review_page.render(self.case.root).decode().replace('<head>', '<head>'+setup, 1)
+                self.assertEqual(self.browser(markup, probe, width=width), [])
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_showrunner_check_stays_out_of_open_after_refresh_and_returns_only_for_a_problem(self) -> None:
+        decisions = self.case.decisions()
         question = self.case.question()
-        ready = self.case.investigation()
+        ready = self.case.legacy_investigation()
         markup = review_page.render(self.case.root).decode()
         setup = '''<script>const nativeFetch=fetch;window.setInterval=()=>0;
-window.fetch=(url,options={})=>{
+let allowReviewRefresh=Promise.resolve();
+window.fetch=async(url,options={})=>{
+ if(options.method!=='POST') await allowReviewRefresh;
  return nativeFetch(options.method==='POST'?'/action':'/fresh'+new URL(url,location.href).search,options);
 };</script>'''
         markup = markup.replace('<head>','<head>'+setup,1)
         probe = r'''
 (async()=>{
  const failures=[],check=(ok,text)=>{if(!ok) failures.push(text);};
- const nextView=()=>new Promise(resolve=>{
-  const previous=document.querySelector('[data-review]');
-  const observer=new MutationObserver(()=>{
-   if(document.querySelector('[data-review]')!==previous){observer.disconnect();resolve();}
-  });
-  observer.observe(document.body,{childList:true,subtree:true});
- });
+ const nextView=()=>new Promise(resolve=>document.querySelector('[data-review]').addEventListener('review-refreshed',resolve,{once:true}));
  const row=id=>document.querySelector('[data-key="page-owner/'+id+'"]');
  const refresh=async()=>{const loaded=nextView();dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));await loaded;};
  const save=async(form,value)=>{
@@ -356,57 +712,119 @@ window.fetch=(url,options={})=>{
   });
   form.requestSubmit(form.querySelector('[value="'+value+'"]'));await complete;
  };
- const show=async value=>{const field=document.getElementById('list-show');if(field.value===value) return;const loaded=nextView();field.value=value;field.dispatchEvent(new Event('change'));await loaded;};
+ const show=async value=>{
+  const chip=reviewChip('show',value);
+  if(chip.getAttribute('aria-pressed')==='true') return;
+  chip.click();await new Promise(resolve=>requestAnimationFrame(resolve));
+ };
  try{
-  row('C1').querySelector('.list-toggle').click();
-  const form=row('C1').querySelector('form');await save(form,'validate');
-  check(row('C1').hidden,'the saved check leaves Open');
-  await refresh();check(!row('C1') || row('C1').hidden,'a refresh keeps the waiting check out of Open');
-  await show('Waiting');check(!row('C1').hidden,'Waiting can show the active check');await show('open');
-  await nativeFetch('/problem');await refresh();check(!row('C1').hidden,'a problem returns to For you');
-  row('C2').querySelector('.list-toggle').click();
-  const second=row('C2').querySelector('form');await save(second,'validate');
-  await nativeFetch('/passed');await refresh();check(!row('C2') || row('C2').hidden,'a passed check stays out of Open');
-  await show('Done');check(!row('C2').hidden && row('C2').dataset.state==='Done','a passed check records Done');
-  await show('all');row('C3').querySelector('.list-toggle').click();
-  const third=row('C3').querySelector('form');await save(third,'works');
-  check(row('C3').hidden,'F010: Works leaves All');
-  for(let pass=0;pass<2;pass++){
-   await refresh();
-   for(const choice of ['open','For you','Waiting','Done','all']){
-    await show(choice);check(!row('C3') || row('C3').hidden,'F010: refresh keeps Works hidden in '+choice);
-   }
-  }
-  const keys=QUESTION_KEYS;
-  for(const key of keys){
+  const count=value=>Number(showCount(value));
+  const counts=()=>['open','all'].map(count);
+  const onList=async id=>(await nativeFetch('/validation-list?row='+id)).json();
+  const ask=async key=>{
    await show('open');
    const asked=()=>document.querySelector('[data-key="'+key+'"]');
    asked().querySelector('.list-toggle').click();
-   const asking=asked().querySelector('form');asking.elements.feedback.value='Check the next case.';
+   const asking=await readyReviewCard(asked());asking.elements.feedback.value='Check the next case.';
+   const openBeforeAsk=count('open');
    await save(asking,'question');
-   check(asked().hidden,'F021: Ask question leaves Open for '+key);
+   check(count('open')===openBeforeAsk-1,'F021: Ask question reduces the Open count for '+key);
+   if(STAYS_OPEN.includes(key)) asked().querySelector('.list-toggle').click();
+   check(!asked() || asked().hidden,'F021: Ask question leaves Open for '+key);
    for(let pass=0;pass<2;pass++){
-    await refresh();check(!asked() || asked().hidden,'F021: Waiting stays hidden after refresh for '+key);
+    await refresh();check(!asked() || asked().hidden,'F021: the sent request stays out of Open after refresh for '+key);
    }
    await nativeFetch('/owner-answer?item='+encodeURIComponent(key));await refresh();
-   check(!asked().hidden && asked().dataset.state==='For you','F021: the owner answer returns '+key);
+   check(!asked().hidden && asked().dataset.state==='Open','F021: the owner answer returns '+key);
+  };
+  await ask('page-owner/C1');
+  row('C1').querySelector('.list-toggle').click();
+  const form=await readyReviewCard(row('C1'));
+  check(count('Done')===0,'Done has no rows for these records.');
+  const before=counts();
+  await save(form,'validate');
+  check(JSON.stringify(counts())===JSON.stringify(before.map(count=>count-1)),
+   'A save removes the validation from Open and All.');
+  check(!row('C1') || row('C1').hidden,'The saved check leaves Open.');
+  await refresh();
+  check(!row('C1') || row('C1').hidden,'A refresh keeps the active check out of Open.');
+  check(JSON.stringify(counts())===JSON.stringify(before.map(count=>count-1)),
+   'F001: Refresh keeps the saved counts.');
+  await show('all');
+  check(!row('C1') || row('C1').hidden,'The saved check leaves All.');
+  const pending=await onList('C1');
+  check(pending.kind==='Validation' && pending.owner==='page-owner' &&
+   pending.detail.includes('review waiting on others') && pending.detail.includes('data-list-review-card') &&
+   pending.started.includes('<time'),
+   'The List shows the pending validation, its owner, and its start time.');
+  await show('open');
+  await nativeFetch('/problem');await refresh();
+  check(!row('C1') || row('C1').hidden,'The problem stays out of Review Open.');
+  const problem=await onList('C1');
+  check(problem.kind==='Validation' && problem.detail.includes('Validation result') &&
+   problem.detail.includes('The spacing differs.'),'The List shows the validation problem.');
+  row('C2').querySelector('.list-toggle').click();
+  const second=await readyReviewCard(row('C2'));await save(second,'validate');
+  const beforePass=counts();
+  await nativeFetch('/passed');await refresh();
+  check(!row('C2') || row('C2').hidden,'A passed check stays out of Open.');
+  check(JSON.stringify(counts())===JSON.stringify(beforePass),'A passed check stays out of the Review counts.');
+  await show('all');
+  check(!row('C2') || row('C2').hidden,'A passed check stays out of All.');
+  const passed=await onList('C2');
+  check(passed.kind==='Validation' && passed.verdict==='works' && !passed.detail.includes('Validation result'),
+   'The saved validation passed without a problem.');
+  row('C3').querySelector('.list-toggle').click();
+  const third=await readyReviewCard(row('C3'));
+  const [openBeforeWorks,allBeforeWorks]=counts();
+  let resumeRefresh;
+  allowReviewRefresh=new Promise(resolve=>{resumeRefresh=resolve;});
+  try{
+   await save(third,'works');
+   check(!row('C3') || row('C3').hidden,'F010: Works leaves All');
+   const [open,all]=counts();
+   check(open===openBeforeWorks-1 && all===allBeforeWorks-1,
+    'F010: Save removes the completed item from the Open and All counts before refresh.');
+   await show('open');
+   check(!row('C3') || row('C3').hidden,'F010: Save removes the completed item from Open before refresh.');
+  }finally{resumeRefresh();}
+  for(let pass=0;pass<2;pass++){
+   await refresh();
+   for(const choice of ['open','all']){
+    await show(choice);check(!row('C3') || row('C3').hidden,'F010: refresh keeps Works hidden in '+choice);
+   }
+   const [open,all]=counts();
+   check(open===openBeforeWorks-1 && all===allBeforeWorks-1,
+    'F010: refresh keeps completed work out of the counts.');
   }
+  const keys=QUESTION_KEYS;
+  for(const key of keys) await ask(key);
   location.hash=new URLSearchParams({owner:UNIT_OWNER,show:'open',type:'investigation'});
   await new Promise(resolve=>addEventListener('hashchange',resolve,{once:true}));
-  const investigation=document.querySelector('[data-key="'+keys.at(-1)+'"]');
-  investigation.querySelector('.list-toggle').click();await save(investigation.querySelector('form'),'read');
+  const investigation=()=>document.querySelector('[data-key="'+keys.at(-1)+'"]');
+  const selectedOwner=()=>pressedChip('owner');
+  check(selectedOwner()===ownerChip(UNIT_OWNER),'The investigation owner starts selected.');
+  investigation().querySelector('.list-toggle').click();
+  await readyReviewCard(investigation());
+  const latest=()=>recordDetails(investigation())?.textContent.includes('The owner checked the next case.');
+  const deadline=performance.now()+8000;
+  while(!latest() && performance.now()<deadline) await new Promise(resolve=>requestAnimationFrame(resolve));
+  check(latest(),'The row shows the current answer before marking it read.');
+  await save(await readyReviewCard(investigation()),'read');
   await refresh();
-  const owner=document.getElementById('list-owner');
-  check(owner.value===UNIT_OWNER && owner.selectedOptions[0]?.textContent===UNIT_NAME+' (0)',
-   'F002: the selected unit Owner remains with a zero count after its last Open row disappears');
-  check(!document.querySelector('[data-list-item]:not([hidden])'),'F002: the empty unit filter stays active');
-  await show('Done');
-  check(document.getElementById('list-owner').value===UNIT_OWNER,
-   'F002: the unit Owner remains selected when Done returns its record');
+  check(selectedOwner().dataset.filterValue===ownerValue(UNIT_OWNER) && selectedOwner().textContent===UNIT_NAME+' 0' &&
+    ownerChip('').textContent==='All 0' && counts()[0]===0,
+   'Review keeps the selected Owner with zero after its last Open row disappears.');
+  check(!document.querySelector('[data-list-item]:not([hidden])'),'the selected type and Show still have no rows');
+  await show('all');
+  check(ownerChip('').textContent==='All 0' && counts().every(count=>count===0) &&
+    !document.querySelector('[data-list-item]:not([hidden])'),
+   'All excludes the completed investigation from the rows and counts.');
  }catch(error){failures.push(String(error));}
  await nativeFetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();'''
-        probe = probe.replace('QUESTION_KEYS',json.dumps([question,'page-owner/C1',f'investigation/{ready.owner}/{ready.id}']))
+        probe = probe.replace('QUESTION_KEYS',json.dumps([question,*decisions,f'investigation/{ready.owner}/{ready.id}']))
+        probe = probe.replace('STAYS_OPEN', json.dumps(['page-owner/C1', decisions[0]]))
         probe = probe.replace('UNIT_OWNER', json.dumps(str(ready.owner))).replace(
             'UNIT_NAME', json.dumps(review_items.name(ready.owner, staff.snapshot())))
         self.assertEqual(self.browser(markup,probe),[])
@@ -414,13 +832,13 @@ window.fetch=(url,options={})=>{
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_legacy_list_count_links_keep_the_review_owner(self) -> None:
         question_key = self.case.question()
-        ready = self.case.investigation()
+        ready = self.case.legacy_investigation()
         _ = self.case.investigation(False)
-        read = self.case.investigation()
+        read = self.case.legacy_investigation()
         _ = investigation.mark_read(read.owner, read.id)
         members = staff.snapshot()
         owner = next(row for row in members.rows if row.name == 'page-owner')
-        _ = investigation.file(owner.id, 'Another owner', 'Read its log.')
+        _ = investigation.file(owner.id, 'Another owner', 'Read its log.', waiting_why='The owner must complete the investigation.')
         markup = console.render(console.read_pages(),console.read_rebuilds()).decode()
         probe = r'''
 (async()=>{
@@ -440,16 +858,26 @@ window.fetch=(url,options={})=>{
   check(filters.get('type')==='question','the alias keeps the question type');
   const rows=[...frame.contentDocument.querySelectorAll('[data-list-item]')].filter(row=>!row.hidden);
   check(rows.length===1 && rows[0].dataset.type==='question','the Review filters select the owner question');
-  check(frame.contentDocument.getElementById('list-owner').value===OWNER,'the owner name resolves to its staff ID');
+  check(pressedChip('owner',frame.contentDocument).dataset.filterValue===ownerValue(OWNER),'the owner name resolves to its staff ID');
   const cases=CASES;
   for(const entry of cases){
    const legacy=document.createElement('iframe');legacy.src=entry.url;
    const loaded=new Promise(resolve=>legacy.addEventListener('load',resolve,{once:true}));document.body.append(legacy);await loaded;
    const page=legacy.contentDocument;await loadedView(page,entry.show);
-   check(page.getElementById('list-show').value===entry.show,'F012: legacy Show '+entry.url);
+   check(pressedChip('show',page).dataset.filterValue===entry.show,'F012: legacy Show '+entry.url);
    const visible=[...page.querySelectorAll('[data-list-item]')].filter(row=>!row.hidden);
    check(visible.length===entry.count && visible.every(row=>row.dataset.type===entry.type),'F012: legacy records '+entry.url);
-   if(entry.item) check(!page.querySelector('[data-key="'+entry.item+'"] [data-detail]').hidden,'F012: legacy row opens its card');
+   if(entry.owner) check(pressedChip('owner',page).dataset.filterValue===ownerValue(entry.owner) &&
+    visible.every(row=>row.dataset.sourceOwner===entry.owner),'F012: the legacy link keeps its owner.');
+   if(entry.type==='investigation') check(showCount('Done',page)==='0' && !page.querySelector('[data-state="Done"]'),
+    'F012: the legacy link shows only active states.');
+   if(entry.item){
+    const item=page.querySelector('[data-list-item][data-key="'+entry.item+'"]');
+    const summary=item?.querySelector('.list-toggle'),detail=item?.querySelector('[data-detail]');
+    check(summary?.getAttribute('aria-expanded')==='true' && detail && !detail.hidden &&
+     pressedChip('owner',page)?.dataset.filterValue===ownerValue(item.dataset.owner),
+     'F012: the legacy row opens in its row with the review owner kept.');
+   }
    legacy.remove();
   }
  }catch(error){failures.push(String(error));}
@@ -460,13 +888,13 @@ window.fetch=(url,options={})=>{
                  {'url':'/console/changes.html?type=questions#'+urlencode({'showrunner':'page-owner','row':question_key}),
                   'show':'open','count':1,'type':'question','item':question_key}]
         cases.extend({'url':'/console/investigations.html#'+urlencode({'owner':ready.owner,'show':old}),
-                      'show':new,'count':count,'type':'investigation','item':''}
-                     for old,new,count in (('not-read','open',2),('answer ready','For you',1),
-                                           ('open','Waiting',1),('read','Done',1),('all','all',3)))
+                      'show':new,'count':count,'type':'investigation','item':'','owner':str(ready.owner)}
+                     for old,new,count in (('not-read','open',1),('answer ready','open',1),
+                                           ('open','open',1),('read','open',1),('all','all',2)))
         cases.extend(({'url':'/console/investigations.html#'+urlencode({'owner':owner.id,'show':'all'}),
-                       'show':'all','count':1,'type':'investigation','item':''},
+                       'show':'all','count':1,'type':'investigation','item':'','owner':str(owner.id)},
                       {'url':'/console/investigations.html#'+urlencode({'owner':ready.owner}),
-                       'show':'open','count':2,'type':'investigation','item':''},
+                       'show':'open','count':1,'type':'investigation','item':'','owner':str(ready.owner)},
                       {'url':'/console/changes.html?'+urlencode({'type':'changes','showrunner':'page-owner','row':'page-owner/C2'}),
                        'show':'open','count':3,'type':'change','item':'page-owner/C2'},
                       {'url':'/console/questions.html#'+urlencode({'showrunner':'page-owner','row':question_key}),
@@ -479,20 +907,27 @@ window.fetch=(url,options={})=>{
  const failures=[];
  try{
   const frame=[...document.querySelectorAll('iframe')].find(frame=>!frame.hidden);
-  if(!frame.contentDocument.querySelector('[data-review]')) await new Promise(resolve=>frame.addEventListener('load',resolve,{once:true}));
+  const count=value=>showCount(value,frame.contentDocument);
+  const deadline=performance.now()+8000;
+  while(!count('open') || !count('all')){
+   if(performance.now()>deadline) throw new Error('F012: Review did not populate the filtered counts.');
+   await new Promise(resolve=>requestAnimationFrame(resolve));
+  }
   const page=frame.contentDocument;
-  if(page.querySelector('[data-review]').dataset.show!=='Done') await new Promise(resolve=>{
-   const observer=new MutationObserver(()=>{
-    if(page.querySelector('[data-review]').dataset.show==='Done'){observer.disconnect();resolve();}
-   });
-   observer.observe(page.body,{childList:true,subtree:true});
-  });
+  const place=new URLSearchParams(frame.contentWindow.location.hash.slice(1));
   const rows=[...page.querySelectorAll('[data-list-item]')].filter(row=>!row.hidden);
-  if(page.getElementById('list-show').value!=='Done' || rows.length!==1 || rows[0].dataset.state!=='Done')
-   failures.push('F012: the console alias retains Read and its exact owner');
+  if(place.get('show')!=='open' || place.get('source-owner')!==INVESTIGATION_OWNER ||
+   pressedChip('show',page).dataset.filterValue!=='open' ||
+   pressedChip('owner',page).dataset.filterValue!==ownerValue(INVESTIGATION_OWNER) ||
+   rows.length!==1 || rows[0].dataset.key!==READY_KEY || rows[0].dataset.sourceOwner!==INVESTIGATION_OWNER ||
+   page.querySelector('[data-key="'+READ_KEY+'"],[data-state="Done"]') ||
+   count('open')!=='1' || count('all')!=='2' || count('Done')!=='0')
+   failures.push('F012: the Read alias opens Open for its owner and excludes the completed record.');
  }catch(error){failures.push(String(error));}
  await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
-})();'''
+})();'''.replace('INVESTIGATION_OWNER', json.dumps(str(ready.owner))).replace(
+            'READY_KEY', json.dumps(f'investigation/{ready.owner}/{ready.id}')).replace(
+            'READ_KEY', json.dumps(f'investigation/{read.owner}/{read.id}'))
         place = '/?'+urlencode({'page':'investigations','at.investigations':'/console/investigations.html#'+urlencode({'owner':ready.owner,'show':'read'})})
         self.assertEqual(self.browser(markup, alias_probe, place), [])
 

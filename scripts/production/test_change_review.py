@@ -4,9 +4,12 @@ Every test works in a temporary git repository and a temporary list; none reads 
 """
 from __future__ import annotations
 
+from scripts.console_text.test_support import accepting_console_text
 from scripts.production.staff_test_support import foreign_hostname
 
+import errno
 import fcntl
+import hashlib
 import io
 import json
 import os
@@ -18,20 +21,24 @@ import sys
 import tempfile
 import threading
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
-from collections.abc import Callable
-from datetime import date, datetime
-from dataclasses import replace
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from collections.abc import Callable, Generator
+from datetime import UTC, date, datetime
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import TextIO, cast, override
+from typing import ClassVar, TextIO, cast, override
 from unittest import mock
+from uuid import UUID
 
 
-from scripts.production import change_review
-from scripts.lib import copy_record, file_lock
+from scripts.production import change_review, record_store, the_list
+from scripts.lib import conf, copy_record, file_lock, main_push_lock, session_folder
+from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.checkout_test_support import write_python_tool
+from scripts.lib.git_test_support import fixture_git_environment
+from scripts.lint.memory_test_support import config_environment
 from scripts.production import (
-    showrunners, staff, change_routing, merge_checkpoint, session_staff, production_doc, unit_config, unit_lookup,
+    showrunners, staff, change_routing, delivery_state, merge_checkpoint, session_staff, production_doc, unit_config, unit_lookup,
 )
 from scripts.agents import remote
 from scripts.production.production_doc import Production
@@ -39,11 +46,15 @@ from zoneinfo import ZoneInfo
 from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, recorded_showrunner, recorded_unit
 from scripts.production import showrunner_tree
 from scripts.production.change_review import Invisible, Malformed, Visible
-from scripts.review_links import image_store
+from scripts.production.change_review_test_support import (
+    fixture_image, fixture_row_image, pictured_changes, pictured_publication, pictured_review_lines,
+)
+from scripts.review_links import change_page, console, image_store, review_events, review_later
 
 # Importable once change_review has put scripts/lib on the path.
 from scripts.lib import scratch
 from scripts.lib import urgency
+from scripts.worktree import worktree_records, worktrees
 from scripts.lib.fork_test_support import ForkChild, ForkChildren
 from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
 from scripts.production.cli_fixture import invoke_cli
@@ -73,26 +84,48 @@ GRID = Visible("The grid fades more gently", "Run `hana` in a natedev terminal",
 SEE = f"Change-Review: {GRID.change} | {GRID.check} | {GRID.see}"
 GRID_WITH_IMAGE = replace(GRID, image="012345abcdef")
 SEE_WITH_IMAGE = SEE + " | image " + GRID_WITH_IMAGE.image
-# A production doc as the vault records it; a write never reads the doc itself.
-PRODUCTION = Path.home() / "worktrees/demo-trunk/docs/plans/demo-production.md"
+DEMO_DOC = Path("worktrees/demo-trunk/docs/plans/demo-production.md")
+PRODUCTION = Path.home() / DEMO_DOC
 DOC = "demo"
 DEMO_ID = fixture_runtime_id("showrunner::demo")
+KEEPER_ID = staff.StaffId(fixture_runtime_id("producer::review-keeper"))
+
+
+def register_list_keeper() -> None:
+    _ = fixture_member("producer", name="review-keeper", runtime_id=KEEPER_ID)
 
 
 def setUpModule() -> None:
-    """The pin on the row `show` printed and the scratch folders a verdict removes are in a temporary
-    folder, never ~/.local/state/next, /tmp/claude/scratch or ~/rust/repro."""
+    """Keep the verdict state and scratch folders in the module fixture."""
     unittest.enterModuleContext(foreign_hostname())
-    folder = tempfile.TemporaryDirectory()
-    unittest.addModuleCleanup(folder.cleanup)
+    folder = Path(tempfile.mkdtemp(prefix="change-review-fixture-")).resolve()
+    unittest.addModuleCleanup(shutil.rmtree, folder)
+    home = folder / "home"
+    home.mkdir()
+    environment = staff.child_environment(fixture_git_environment(folder))
+    for key in ("BASH_ENV", "CLAUDE_CONFIG_DIR", "CLAUDE_CODE_SESSION_ID", "CODEX_HOME",
+                "CODEX_SESSION_ID", "CODEX_THREAD_ID", "UNIT_RUN_DIR"):
+        _ = environment.pop(key, None)
     unittest.enterModuleContext(mock.patch.dict(os.environ, {
-        "STAFF_FILE": str(Path(folder.name) / "staff.json"), "NEXT_STATE_DIR": folder.name,
-        "REVIEW_LINKS_ROOT": f"{folder.name}/reviews",
-        "UNIT_HISTORY_DIR": f"{folder.name}/history", copy_record.ROOT_ENV: f"{folder.name}/scratch",
-        scratch.VISIBLE_ROOT_ENV: f"{folder.name}/repro"}))
+        **environment,
+        **config_environment(folder / "config"),
+        "HOME": str(home), "XDG_CONFIG_HOME": str(home / ".config"),
+        "NOTIFIER_SESSIONS_DIR": str(folder / "session-records"), session_folder.ROOT_ENV: str(folder / "sessions"),
+        "STAFF_FILE": str(folder / "staff.json"), "NEXT_STATE_DIR": str(folder),
+        "REVIEW_LINKS_ROOT": str(folder / "links"), "CHANGE_REVIEW_DIR": str(folder),
+        "SHOWRUNNER_STATE_DIR": str(folder / "showrunner-state"),
+        "UNIT_HISTORY_DIR": str(folder / "history"), copy_record.ROOT_ENV: str(folder / "scratch"),
+        copy_record.COPIES_ENV: str(folder / "copies"),
+        scratch.HOLDS_ENV: str(folder / "holds.json")}, clear=True))
+
+    unittest.enterModuleContext(accepting_console_text())
+    unittest.enterModuleContext(mock.patch.dict(os.environ, {"NOTIFY_STATE_DIR": str(folder / "notify")}))
+    _ = unittest.enterModuleContext(mock.patch.object(sys.modules[__name__], "PRODUCTION", home / DEMO_DOC))
     _ = fixture_member("showrunner", name="fixture")
     _ = fixture_member("showrunner", name="demo", runtime_id=DEMO_ID,
                        doc=staff.LiveDoc(remote.local_machine(), PRODUCTION))
+    register_list_keeper()
+    _ = (folder / "config" / "console.conf").write_text(f"page.list.owner={KEEPER_ID}\n")
     _ = unittest.enterModuleContext(mock.patch.object(showrunners, "timer_docs", return_value={}))
 
 
@@ -103,8 +136,6 @@ def producer_rows(root: Path, documents: dict[str, Path], lists: dict[Path, str]
     for name, doc in documents.items():
         runners[name] = fixture_member("showrunner", name=name, doc=staff.LiveDoc(remote.local_machine(), doc))
         text = doc.read_text() if doc.exists() else f"# {name}\n"
-        if "**Showrunner checkout:**" not in text:
-            text += f"\n- **Showrunner checkout:** `{root}`\n"
         if "**Change review:**" not in text:
             text += f"- **Change review:** `{next(iter(lists))}`\n"
         _ = doc.write_text(text)
@@ -145,7 +176,34 @@ def producer_rows(root: Path, documents: dict[str, Path], lists: dict[Path, str]
         _ = path.write_text(text)
 
 
+@dataclass(frozen=True)
+class FixtureTemplate:
+    """One built fixture root, copied into each later test root of the same class."""
+    folder: Path
+    built_root: str
+    naming_files: tuple[str, ...]
+    unit: staff.StaffId
+
+    @classmethod
+    def save(cls, root: Path, unit: staff.StaffId) -> FixtureTemplate:
+        folder = Path(tempfile.mkdtemp(prefix="change-review-template-"))
+        _ = subprocess.run(["cp", "-a", f"{root}/.", str(folder)], check=True)
+        # Absolute paths of the build root are in staff.json, the doc, git remotes and clone reflogs.
+        naming = tuple(str(path.relative_to(folder)) for path in folder.rglob("*")
+                       if path.is_file() and not path.is_symlink() and str(root).encode() in path.read_bytes())
+        return cls(folder, str(root), naming, unit)
+
+    def restore(self, root: Path) -> None:
+        _ = subprocess.run(["cp", "-a", f"{self.folder}/.", str(root)], check=True)
+        for name in self.naming_files:
+            path = root / name
+            _ = path.write_bytes(path.read_bytes().replace(self.built_root.encode(), str(root).encode()))
+
+
 class ProducerFixture(unittest.TestCase):
+    # A class that sets no other per-test state before setUp copies the first built fixture.
+    copies_fixture: ClassVar[bool] = False
+    fixture_template: ClassVar[FixtureTemplate | None] = None
     root: Path = Path()
     repo: Path = Path()
     doc: Path = Path()
@@ -166,7 +224,27 @@ class ProducerFixture(unittest.TestCase):
         self.listing = self.root / "change-review - top.md"
         self.enterContext(mock.patch.dict(os.environ, {"STAFF_FILE": str(self.root / "staff.json"),
             "CHANGE_REVIEW_DIR": str(self.root), "REVIEW_LINKS_ROOT": str(self.root / "links"),
-            "NEXT_STATE_DIR": str(self.root / "next"), "UNIT_HISTORY_DIR": str(self.root / "history")}))
+            "SHOWRUNNER_STATE_DIR": str(self.root / "state"),
+            "NEXT_STATE_DIR": str(self.root / "next"), "UNIT_HISTORY_DIR": str(self.root / "history"),
+            "GIT_AUTHOR_DATE": "2026-11-13T12:00:00Z", "GIT_COMMITTER_DATE": "2026-11-13T12:00:00Z"}))
+        # The first test of a class builds the fixture with real git; each later test copies it.
+        template = type(self).__dict__.get("fixture_template")
+        if not self.copies_fixture:
+            self.build_fixture()
+        elif isinstance(template, FixtureTemplate):
+            template.restore(self.root)
+            self.fixture_paths()
+            unit = staff.by_id(template.unit)
+            assert unit is not None
+            self.unit = unit
+        else:
+            self.build_fixture()
+            template = FixtureTemplate.save(self.root, self.unit.id)
+            type(self).addClassCleanup(shutil.rmtree, template.folder)
+            type(self).fixture_template = template
+        register_list_keeper()
+
+    def build_fixture(self) -> None:
         _ = self.git("init", "-b", "main")
         _ = self.git("config", "user.name", "Producer fixture")
         _ = self.git("config", "user.email", "producer@example.invalid")
@@ -177,15 +255,18 @@ class ProducerFixture(unittest.TestCase):
         _ = self.git("push", "origin", "main")
         self.unit = self.branch_unit("new", "unit", "old-branch", "old-plan.md")
         _ = self.doc.write_text(f"# Top\n- **Repository:** `{self.repo}`\n- **Merge branch:** `main`\n"
-            + f"- **Showrunner checkout:** `{self.repo}`\n- **Change review:** `{self.listing}`\n")
+            + f"- **Change review:** `{self.listing}`\n")
+
+    def fixture_paths(self) -> None:
+        """Set the paths that the fixture build moves, after a copy restores the fixture."""
 
     def branch_unit(self, unit: str, folder: str, branch: str, plan: str) -> staff.StaffRow:
         row = recorded_unit("top", unit, self.root / folder, self.doc, plan=plan)
         _ = subprocess.run(["git", "-C", str(self.root / folder), "checkout", "-q", "-B", branch], check=True)
         return row
 
-    def git(self, *arguments: str) -> str:
-        return subprocess.run(["git", "-C", str(self.repo), *arguments], capture_output=True,
+    def git(self, *arguments: str, cwd: Path | None = None) -> str:
+        return subprocess.run(["git", "-C", str(cwd or self.repo), *arguments], capture_output=True,
                               text=True, check=True).stdout.strip()
 
     def record_unit_commit(self, checkpoint: str, unit: str) -> None:
@@ -206,14 +287,104 @@ class ProducerFixture(unittest.TestCase):
     def merge(self, name: str = "old-branch", change: str = "A visible change") -> str:
         _ = self.git("checkout", "-b", name)
         _ = self.git("commit", "--allow-empty", "-m",
-            f"checkpoint({name}): change\n\nChange-Review: {change} | Read | Proof")
+            pictured_review_lines(f"checkpoint({name}): change\n\nChange-Review: {change} | Read | Proof"))
         self.record_unit_commit(self.git("rev-parse", "HEAD"), name)
         _ = self.git("checkout", "main")
         _ = self.git("merge", "--no-ff", name, "-m", f"Merge {name} into main")
         _ = self.git("push", "origin", "main")
         return self.git("rev-parse", "HEAD")
 
-class ProducerWriterTests(ProducerFixture):
+class ProducerImageRequirementTests(ProducerFixture):
+    copies_fixture: ClassVar[bool] = True
+    def test_add_refuses_a_visible_row_without_an_image(self) -> None:
+        code, output, error = run("add", "--production", "top", "--change", "No image", "--check", "Read", "--see", "Proof")
+        self.assertEqual((code, output), (1, ""))
+        self.assertIn("change_review.py image --image <png>", error)
+        self.assertIn("--output <text file>", error)
+        self.assertFalse(self.listing.exists())
+
+    def test_edit_requires_an_image_and_never_clears_an_existing_image(self) -> None:
+        _ = self.listing.write_text(LIST)
+        before = self.listing.read_bytes()
+        arguments = ("edit", "--production", "top", "--list", str(self.listing), "--row", "C76",
+                     "--change", "Edited", "--check", "Read", "--see", "Proof")
+        code, output, error = run(*arguments)
+        self.assertEqual((code, output), (1, ""))
+        self.assertIn("C76", error)
+        self.assertIn("change_review.py image --image <png>", error)
+        self.assertEqual(self.listing.read_bytes(), before)
+        image = fixture_image()
+        self.assertEqual(run(*arguments, "--image", image)[0], 0)
+        self.assertEqual(run(*arguments)[0], 0)
+        self.assertEqual(change_review.pending(self.listing)[0][change_review.IMAGE], image)
+
+    def test_batch_names_every_imageless_row_and_writes_nothing(self) -> None:
+        _ = self.listing.write_text(LIST)
+        before = self.listing.read_bytes(), self.listing.stat().st_mtime_ns
+        batch_file = self.root / "batch.json"
+        _ = batch_file.write_text(json.dumps([
+            {"op": "edit", "production": "top", "list": str(self.listing), "row": row,
+             "change": "Edited", "check": "Read", "see": "Proof"}
+            for row in ("C76", "C77")]))
+        with mock.patch.object(change_review, "write_text_atomic") as write:
+            code, output, error = run("batch", "--file", str(batch_file))
+        self.assertEqual((code, output), (1, ""))
+        for index, row in enumerate(("C76", "C77")):
+            self.assertIn(f"batch item {index}: {row}:", error)
+        self.assertIn("change_review.py image --image <png>", error)
+        self.assertEqual((self.listing.read_bytes(), self.listing.stat().st_mtime_ns), before)
+        write.assert_not_called()
+
+class NativeVerdictTests(unittest.TestCase):
+    def test_withdraw_preserves_a_pending_verdict_until_recovery_delivers_it(self) -> None:
+        from scripts.review_links import change_page, review_page, test_review_page
+
+        case = test_review_page.ReviewPageTests('runTest')
+        case.setUp()
+        self.addCleanup(case.doCleanups)
+        delivery, _ = review_page.submit(case.root, case.body('page-owner/C1', 'works', 'Clear numbers'), case.status)
+        assert isinstance(delivery, change_page.MessageDelivery)
+        listing = delivery.page.review_list
+        record = case.status.path(delivery.page, delivery.row)
+        before = listing.read_bytes(), record.read_bytes()
+        arguments = ('withdraw', '--production', 'page-owner', '--list', str(listing),
+                     '--row', delivery.row, '--reason', 'The change was reverted')
+        self.assertEqual(run(*arguments), (1, '', 'C1 has a pending verdict message. Withdraw it after delivery.\n'))
+        self.assertEqual((listing.read_bytes(), record.read_bytes()), before)
+        read_text = Path.read_text
+
+        def read(path: Path, encoding: str | None = None, errors: str | None = None) -> str:
+            if path == record:
+                raise PermissionError('fixture record is unreadable')
+            return read_text(path, encoding=encoding, errors=errors)
+
+        with mock.patch.object(Path, 'read_text', new=read):
+            code, output, error = run(*arguments)
+        self.assertEqual((code, output), (1, ''))
+        self.assertIn('fixture record is unreadable', error)
+        self.assertEqual((listing.read_bytes(), record.read_bytes()), before)
+
+        for damaged in (b'{', b'{"verdict":{"state":"pending"}}',
+                        b'{"kind":"verdict","state":"pending","attempt":""}'):
+            with self.subTest(damaged=damaged):
+                _ = record.write_bytes(damaged)
+                code, output, error = run(*arguments)
+                self.assertEqual((code, output), (1, ''))
+                self.assertIn('cannot read its verdict delivery record', error)
+                self.assertEqual((listing.read_bytes(), record.read_bytes()), (before[0], damaged))
+            _ = listing.write_bytes(before[0])
+        _ = record.write_bytes(before[1])
+        self.assertEqual(case.fixture.messages, [])
+
+        change_page.recover_pending(change_page.DeliveryStatus(case.root))
+        self.assertCountEqual([recipient for recipient, _, _ in case.fixture.messages],
+                              ['builder-unit', 'page-owner'])
+        for _, _, message in case.fixture.messages:
+            self.assertIn('C1: works: Clear numbers', message)
+        self.assertEqual(run(*arguments)[0], 0)
+        row = next(row for row in change_review.review_rows(listing) if row['#'] == delivery.row)
+        self.assertEqual(row['Verdict'], 'withdrawn')
+
     def test_native_verdict_keeps_the_exchange_locked_until_the_list_save(self) -> None:
         from scripts.review_links import change_page, review_page, test_review_page
 
@@ -224,18 +395,17 @@ class ProducerWriterTests(ProducerFixture):
         assert isinstance(delivery, change_page.MessageDelivery)
         change_page.deliver(delivery, case.status)
         lock = case.root/'.review-link-delivery.lock'
-        record_verdict = change_review.record_verdict
+        record_verdict = cast(Callable[..., object], change_review.record_verdict)
         blocked: list[bool] = []
 
-        def replace_before_write(path: Path, row: str, verdict: str, day: date, production: Path, *,
-                                 report_warning: Callable[[str], None]) -> change_review.VerdictRecorded | change_review.VerdictAlreadyRecorded | change_review.VerdictConflict:
+        def replace_before_write(*args: object, **kwargs: object) -> object:
             with file_lock.exclusive(lock, wait=False) as held:
                 blocked.append(held == file_lock.LockResult.BUSY)
                 if held == file_lock.LockResult.ACQUIRED:
                     case.status.write_slots(delivery.page, delivery.row,
                         change_page.DeliverySlots(change_page.NoDelivery(), change_page.NoDelivery(),
                             change_page.OpenQuestion('replacement', 'A newer question.', change_page.NoDelivery())))
-            return record_verdict(path, row, verdict, day, production, report_warning=report_warning)
+            return record_verdict(*args, **kwargs)
 
         with mock.patch.object(change_review, 'record_verdict', side_effect=replace_before_write):
             result = change_review.save_verdict(delivery.page.review_list, delivery.row, 'works', case.fixture.production,
@@ -246,8 +416,41 @@ class ProducerWriterTests(ProducerFixture):
         self.assertEqual(next(row['Verdict'] for row in change_review.review_rows(delivery.page.review_list)
                               if row['#'] == delivery.row), 'works')
 
+    def test_validation_fault_reopens_a_change_without_a_review_log(self) -> None:
+        from scripts.review_links import review_items, test_review_page
+
+        case = test_review_page.ReviewPageTests('runTest')
+        case.setUp()
+        self.addCleanup(case.doCleanups)
+        listing = case.fixture.review_list
+        sent = {'attempt': 'check-id', 'state': 'sent', 'feedback': 'Check the spacing.'}
+        for row, fields, identity in (
+            ('C1', {'validation': sent}, 'check-id'),
+            ('C2', {'kind': 'validation', **sent}, 'check-id'),
+            ('C3', {'feedback': 'Check the spacing.'}, ''),
+        ):
+            with self.subTest(row=row):
+                pending = next(item for item in change_review.pending(listing) if item['#'] == row)
+                self.assertFalse(pending.get('Review log'))
+                record = change_routing.delivery_path(case.root, listing, row)
+                record.parent.mkdir(parents=True, exist_ok=True)
+                handed_at = '2026-11-16T12:49:08-05:00'
+                _ = record.write_text(json.dumps({**fields, 'waiting_why': 'The showrunner checks the spacing.',
+                                                  'handed_at': handed_at}))
+                result = change_review.save_verdict(listing, row, 'not works: the spacing differs',
+                                                   case.fixture.production, validation_id=identity)
+                self.assertIsInstance(result, change_review.VerdictSaved)
+                item = next(item for item in review_items.read(case.root) if item.key == f'page-owner/{row}')
+                self.assertEqual(item.state, review_items.ReviewState.OPEN)
+                self.assertIn(row, [pending['#'] for pending in change_review.pending(listing)])
+                self.assertEqual(item.log[-1].words, 'Check found a problem: not works: the spacing differs')
+                slots = change_routing.delivery_slots(record)
+                self.assertFalse(slots.validation_requested)
+                self.assertEqual(slots.waiting_why, 'The showrunner checks the spacing.')
+                self.assertEqual(cast(dict[str, object], json.loads(record.read_text())).get('handed_at'), handed_at)
+
     def test_native_verdict_uses_the_current_validation_id(self) -> None:
-        from scripts.review_links import change_page, review_items, review_page, test_review_page
+        from scripts.review_links import change_page, question_record, review_items, review_page, test_review_page
 
         for verdict in ('works', 'not works: the spacing differs'):
             for supplied in ('missing', 'old', 'current'):
@@ -256,16 +459,19 @@ class ProducerWriterTests(ProducerFixture):
                     case.setUp()
                     try:
                         key = 'page-owner/C1'
-                        old, _ = review_page.submit(case.root, case.body(key, 'validate', 'Check the old case.'), case.status)
-                        assert isinstance(old, change_page.MessageDelivery)
-                        change_page.deliver(old, case.status)
-                        current, _ = review_page.submit(case.root, case.body(key, 'validate', 'Check the new case.'), case.status)
+                        current, _ = review_page.submit(
+                            case.root, case.body(key, 'validate', 'Check the current case.'), case.status)
                         assert isinstance(current, change_page.MessageDelivery)
                         change_page.deliver(current, case.status)
                         listing = current.page.review_list
                         record = case.status.path(current.page, current.row)
                         before = listing.read_bytes(), record.read_bytes()
-                        identity = '' if supplied == 'missing' else old.attempt if supplied == 'old' else current.attempt
+                        messages = list(case.fixture.messages)
+                        with self.assertRaisesRegex(question_record.AnswerRefused, 'already with the showrunner'):
+                            _ = review_page.submit(case.root, case.body(key, 'validate', 'Check a second case.'), case.status)
+                        self.assertEqual((listing.read_bytes(), record.read_bytes(), case.fixture.messages),
+                                         (*before, messages))
+                        identity = {'missing': '', 'old': 'old-validation-id', 'current': current.attempt}[supplied]
                         arguments = ('verdict', '--production', 'page-owner', '--list', str(listing),
                                      '--row', 'C1', '--verdict', verdict)
                         if supplied != 'current':
@@ -288,7 +494,7 @@ class ProducerWriterTests(ProducerFixture):
                             code, _, errors = run(*arguments, '--validation', identity)
                             self.assertEqual((code, errors), (0, ''))
                         updated = next(item for item in review_items.read(case.root) if item.key == key)
-                        self.assertEqual(updated.state, review_items.ReviewState.DONE if verdict == 'works' else review_items.ReviewState.FOR_YOU)
+                        self.assertEqual(updated.state, review_items.ReviewState.DONE if verdict == 'works' else review_items.ReviewState.OPEN)
                         if verdict != 'works':
                             before = listing.read_bytes(), record.read_bytes()
                             stale = change_review.save_verdict(listing, 'C1', 'works', case.fixture.production, validation_id=identity)
@@ -301,21 +507,56 @@ class ProducerWriterTests(ProducerFixture):
                     finally:
                         case.doCleanups()
 
-    def test_native_verdict_refuses_a_superseded_validation(self) -> None:
-        from scripts.review_links import change_page, review_page, test_review_page
+    def test_linked_validation_works_retry_confirms_the_saved_verdict(self) -> None:
+        from scripts.review_links import change_page, test_review_page
+
+        case = test_review_page.ReviewPageTests('runTest')
+        case.setUp()
+        self.addCleanup(case.doCleanups)
+        page = case.fixture.page
+        listing = page.review_list
+        written, = change_review.append_rows(
+            listing, pictured_changes([Visible('Fix spacing', 'Open the menu', 'Check the spacing')]),
+            date(2026, 11, 1), '', page.production, producers=[case.fixture.unit.id], record=staff.snapshot(),
+            bind_items=True)
+        row = change_review.row_id(written)
+        attempt = case.status.begin(page, row, 'validation', 'Check the spacing.')
+        case.status.record(change_page.MessageDelivery(page, row, (), '', attempt))
+        verdict = 'works: The spacing is correct.'
+        args = ('verdict', '--production', 'page-owner', '--list', str(listing), '--row', row, '--verdict', verdict)
+        self.assertEqual(run(*args, '--validation', attempt)[0], 0)
+        self.assertFalse(case.status.slots(page, row).validation_requested)
+        record = case.status.path(page, row)
+        before = listing.read_bytes(), record.read_bytes()
+        code, output, errors = run(*args, '--validation', attempt)
+        self.assertEqual((code, errors), (0, ''))
+        self.assertIn('already has this verdict', output)
+        self.assertEqual(run(*args, '--validation', 'another-check')[0], 1)
+        batch = case.fixture.temporary / 'batch.json'
+        _ = batch.write_text(json.dumps([{'op': 'verdict', 'production': 'page-owner', 'list': str(listing),
+                                          'row': row, 'verdict': verdict, 'validation': attempt}]))
+        code, output, errors = run('batch', '--file', str(batch))
+        self.assertEqual((code, errors), (0, ''))
+        self.assertIn('already has this verdict', output)
+        self.assertEqual((listing.read_bytes(), record.read_bytes()), before)
+
+    def test_native_verdict_keeps_validation_when_a_second_question_is_refused(self) -> None:
+        from scripts.review_links import change_page, question_record, review_page, test_review_page
 
         case = test_review_page.ReviewPageTests('runTest')
         case.setUp()
         self.addCleanup(case.doCleanups)
         key = 'page-owner/C1'
-        old, _ = review_page.submit(case.root, case.body(key, 'validate', 'Check the old case.'), case.status)
-        change_page.deliver(old, case.status)
-        current, _ = review_page.submit(case.root, case.body(key, 'question', 'Check the new case.'), case.status)
+        current, _ = review_page.submit(case.root, case.body(key, 'validate', 'Check the current case.'), case.status)
         assert isinstance(current, change_page.MessageDelivery)
         change_page.deliver(current, case.status)
         listing = current.page.review_list
         record = case.status.path(current.page, current.row)
-        before = listing.read_bytes(), record.read_bytes()
+        before = listing.read_bytes(), record.read_bytes(), list(case.fixture.messages)
+        with self.assertRaisesRegex(question_record.AnswerRefused, 'already with the showrunner'):
+            _ = review_page.submit(case.root, case.body(key, 'question', 'Check a second case.'), case.status)
+        self.assertEqual((listing.read_bytes(), record.read_bytes(), case.fixture.messages), before)
+
         reason = 'this question id does not match the current question'
         result = change_review.save_verdict(listing, 'C1', 'works', case.fixture.production)
         self.assertIsInstance(result, change_review.VerdictRefused)
@@ -325,11 +566,17 @@ class ProducerWriterTests(ProducerFixture):
         code, output, errors = run('verdict', '--production', 'page-owner', '--list', str(listing),
                                    '--row', 'C1', '--verdict', 'works')
         self.assertEqual((code, output, errors.strip()), (1, '', reason))
-        self.assertEqual((listing.read_bytes(), record.read_bytes()), before)
-        request = case.status.slots(current.page, current.row).question
-        assert isinstance(request, change_page.OpenQuestion)
-        self.assertTrue(change_page.answer_item(key, 'The new case passes.', request.question_id, case.status))
+        self.assertEqual((listing.read_bytes(), record.read_bytes(), case.fixture.messages), before)
 
+        result = change_review.save_verdict(listing, 'C1', 'works', case.fixture.production,
+                                            validation_id=current.attempt)
+        self.assertIsInstance(result, change_review.VerdictSaved)
+        self.assertEqual(next(row['Verdict'] for row in change_review.review_rows(listing) if row['#'] == 'C1'),
+                         'works')
+
+
+class ProducerWriterTests(ProducerFixture):
+    copies_fixture: ClassVar[bool] = True
     def test_output_capture_adds_an_image_to_add_edit_and_batch_rows(self) -> None:
         output = self.root / "output.txt"
         _ = output.write_text("All checks passed\n", encoding="utf-8")
@@ -442,6 +689,146 @@ class ProducerWriterTests(ProducerFixture):
         self.assertFalse((self.root / "links" / image_store.CHANGE_FOLDER / old).exists())
         self.assertTrue(image_store.change_image(self.root / "links", after[change_review.IMAGE]))
 
+    def test_edit_and_verdict_keep_an_image_named_by_another_review_row(self) -> None:
+        for action in ("edit", "verdict"):
+            for location in ("same", "sibling", "configured", "declared"):
+                with self.subTest(action=action, location=location):
+                    folder = self.root / f"{action}-{location}"
+                    folder.mkdir()
+                    configured = folder / "configured"
+                    configured.mkdir()
+                    first = folder / "change-review - first.md"
+                    second = (first if location == "same" else configured / "change-review - second.md"
+                              if location == "configured" else folder / "other" / "custom.md"
+                              if location == "declared" else folder / "change-review - second.md")
+                    document = self.root / "top.md"
+                    if location == "declared":
+                        _ = document.write_text(f"# Top\n- **Change review:** `{second}`\n")
+                    else:
+                        _ = document.write_text(f"# Top\n- **Change review:** `{first}`\n")
+                    shared = fixture_image()
+                    with mock.patch.dict(os.environ, {"CHANGE_REVIEW_DIR": str(configured)}):
+                        for path, title in ((first, "First"), (second, "Second")):
+                            _ = change_review.append_rows(path, [Visible(title, "Read", "Proof", image=shared)],
+                                date(2026, 11, 17), "", self.doc, record=staff.snapshot())
+                        second_row = "C2" if second == first else "C1"
+                        if action == "edit":
+                            _ = change_review.edit_row(first, "C1", change_review.KeepRowText(), date(2026, 11, 17),
+                                                       self.doc, image=fixture_image())
+                        else:
+                            _ = change_review.record_verdict(first, "C1", "works", date(2026, 11, 17), self.doc)
+                        remaining = next(row for row in change_review.pending(second) if row["#"] == second_row)
+                        self.assertEqual(remaining[change_review.IMAGE], shared)
+                        self.assertTrue(image_store.change_image(self.root / "links", shared))
+                        _ = change_review.record_verdict(second, second_row, "works", date(2026, 11, 17), self.doc)
+                        self.assertEqual(image_store.change_image(self.root / "links", shared), "")
+
+    def test_image_cleanup_and_row_writers_share_one_lock(self) -> None:
+        for operation in ("add", "edit", "batch"):
+            for first_operation in ("cleanup", "writer"):
+                with self.subTest(operation=operation, first=first_operation):
+                    folder = self.root / f"race-{operation}-{first_operation}"
+                    first = folder / "cleanup" / "change-review - first.md"
+                    second = folder / "writer" / "change-review - second.md"
+                    day = date(2026, 11, 17)
+                    shared = fixture_image()
+                    other = fixture_image()
+                    _ = self.doc.write_text(f"# Top\n- **Change review:** `{first}`\n")
+                    with mock.patch.dict(os.environ, {"CHANGE_REVIEW_DIR": str(second.parent)}):
+                        _ = change_review.append_rows(first, [Visible("First", "Read", "Proof", image=shared)],
+                            day, "", self.doc, record=staff.snapshot())
+                        _ = change_review.append_rows(second, [Visible("Second", "Read", "Proof", image=other)],
+                            day, "", self.doc, record=staff.snapshot())
+                        target = "C2" if operation == "add" else "C1"
+                        batch_file = folder / "batch.json"
+                        _ = batch_file.write_text(json.dumps([{"op": "edit", "production": "top",
+                            "list": str(second), "row": target, "image": shared}]))
+                        reached = threading.Event()
+                        writer_errors: list[Exception] = []
+                        cleanup_errors: list[Exception] = []
+
+                        def write_row() -> None:
+                            try:
+                                if operation == "add":
+                                    _ = change_review.append_rows(second,
+                                        [Visible("Concurrent", "Read", "Proof", image=shared)],
+                                        day, "", self.doc, record=staff.snapshot())
+                                elif operation == "edit":
+                                    _ = change_review.edit_row(second, target, change_review.KeepRowText(),
+                                                              day, self.doc, image=shared)
+                                else:
+                                    _ = change_review.batch(batch_file)
+                            except Exception as error:
+                                writer_errors.append(error)
+                            finally:
+                                if threading.current_thread() is contender:
+                                    reached.set()
+
+                        def cleanup() -> None:
+                            try:
+                                _ = change_review.record_verdict(first, "C1", "works", day, self.doc)
+                            except Exception as error:
+                                cleanup_errors.append(error)
+                            finally:
+                                if threading.current_thread() is contender:
+                                    reached.set()
+
+                        contender = threading.Thread(target=write_row if first_operation == "cleanup" else cleanup)
+                        flock = fcntl.flock
+                        remove = image_store.remove_change
+                        publish = write_text_atomic
+
+                        def observe_lock(descriptor: int, operation: int) -> None:
+                            if threading.current_thread() is contender and operation == fcntl.LOCK_EX:
+                                try:
+                                    flock(descriptor, operation | fcntl.LOCK_NB)
+                                except BlockingIOError:
+                                    reached.set()
+                                else:
+                                    return
+                            flock(descriptor, operation)
+
+                        def start_contender() -> None:
+                            contender.start()
+                            self.assertTrue(reached.wait(TEST_HANG_GUARD_SECS),
+                                            "The concurrent operation did not reach its lock or finish.")
+
+                        def remove_after_scan(root: Path, identity: str) -> None:
+                            if first_operation == "cleanup" and identity == shared:
+                                start_contender()
+                            remove(root, identity)
+
+                        def publish_after_check(path: Path, text: str) -> None:
+                            if first_operation == "writer" and path == second:
+                                start_contender()
+                            publish(path, text)
+
+                        with (mock.patch.object(fcntl, "flock", side_effect=observe_lock),
+                              mock.patch.object(image_store, "remove_change", side_effect=remove_after_scan),
+                              mock.patch.object(change_review, "write_text_atomic", side_effect=publish_after_check)):
+                            try:
+                                if first_operation == "cleanup":
+                                    cleanup()
+                                else:
+                                    write_row()
+                            finally:
+                                if contender.ident is not None:
+                                    contender.join(TEST_HANG_GUARD_SECS)
+                        self.assertFalse(contender.is_alive(), "The concurrent operation did not release its locks.")
+                        self.assertEqual(cleanup_errors, [])
+                        rows = change_review.pending(second)
+                        for row in rows:
+                            self.assertTrue(image_store.change_image(self.root / "links", row[change_review.IMAGE]),
+                                            f"{row['#']} names a deleted image.")
+                        if first_operation == "cleanup":
+                            self.assertEqual(len(writer_errors), 1)
+                            self.assertIsInstance(writer_errors[0], change_review.ChangeReviewError)
+                            self.assertIn(target, str(writer_errors[0]))
+                            self.assertIn(f"image {shared} is unavailable", str(writer_errors[0]))
+                        else:
+                            self.assertEqual(writer_errors, [])
+                            self.assertEqual(next(row for row in rows if row["#"] == target)[change_review.IMAGE], shared)
+
     def test_edit_image_keeps_text_validation_and_accepts_a_complete_text_edit(self) -> None:
         _ = self.listing.write_text(LIST, encoding="utf-8")
         shot = self.root / "shot.png"
@@ -459,34 +846,55 @@ class ProducerWriterTests(ProducerFixture):
         self.assertTrue(image_store.change_image(self.root / "links", row[change_review.IMAGE]))
 
     def test_a_missing_image_does_not_add_an_empty_image_column(self) -> None:
-        output = io.StringIO()
-        with redirect_stdout(output):
+        with self.assertRaisesRegex(change_review.ChangeReviewError, "image abcdef012345 is unavailable"):
             _ = change_review.append_rows(self.listing, [Visible("Preview", "Read", "Proof", image="abcdef012345")],
                 date(2026, 11, 15), "", self.doc, producers=[self.unit.id], record=staff.snapshot())
-        self.assertEqual(output.getvalue(), "change review: no image abcdef012345; row C1 has no image\n")
-        self.assertNotIn(change_review.IMAGE, change_review.pending(self.listing)[0])
+        self.assertFalse(self.listing.exists())
 
-    def test_add_image_and_both_verdicts_remove_only_the_change_image(self) -> None:
+    def test_both_verdicts_keep_images_only_on_list_linked_rows(self) -> None:
         shot = self.root / "shot.png"
         _ = shot.write_bytes(b"fixture image")
-        for verdict in ("works", "return"):
-            with self.subTest(verdict=verdict):
-                code, output, errors = run("add", "--repo", str(self.repo), "--production", "top",
-                    "--change", "Preview", "--check", "Read", "--see", "The image", "--image", str(shot))
-                self.assertEqual((code, errors), (0, ""))
-                row = output.strip().splitlines()[-1]
-                pending = next(item for item in change_review.pending(self.listing) if item["#"] == row)
-                identity = pending[change_review.IMAGE]
-                folder = self.root / "links" / image_store.CHANGE_FOLDER / identity
-                self.assertTrue(folder.is_dir())
-                _ = change_review.record_verdict(self.listing, row, verdict, date(2026, 11, 15), self.doc)
-                self.assertFalse(folder.exists())
-                reviewed = next(item for item in change_review.review_rows(self.listing) if item["#"] == row)
-                self.assertEqual(reviewed.get(change_review.IMAGE, ""), "")
+        day = date(2026, 11, 15)
+        root = self.root / "links"
+        for linked in (False, True):
+            for verdict in ("works", "return"):
+                with self.subTest(linked=linked, verdict=verdict):
+                    identity = image_store.register_change(shot)
+                    written, = change_review.append_rows(
+                        self.listing, [Visible(f"Preview for {verdict}", "Read", "The image", image=identity)],
+                        day, "", self.doc, producers=[self.unit.id], record=staff.snapshot(), bind_items=linked)
+                    row = change_review.row_id(written)
+                    pending = next(item for item in change_review.pending(self.listing) if item["#"] == row)
+                    self.assertEqual(pending[change_review.IMAGE], identity)
+                    self.assertEqual(bool(pending.get(change_review.ITEM)), linked)
+                    self.assertTrue(image_store.change_image(root, identity))
+
+                    result = change_review.record_verdict(self.listing, row, verdict, day, self.doc)
+
+                    self.assertIsInstance(result, change_review.VerdictRecorded)
+                    reviewed = next(item for item in change_review.review_snapshot(self.listing).reviewed if item["#"] == row)
+                    self.assertEqual(reviewed.get(change_review.IMAGE, ""), identity if linked else "")
+                    self.assertEqual(bool(image_store.change_image(root, identity)), linked)
+                    self.assertEqual((root / image_store.CHANGE_FOLDER / identity).exists(), linked)
+
+    def test_verdict_reports_failed_image_cleanup_after_the_write(self) -> None:
+        shot = self.root / "shot.png"
+        _ = shot.write_bytes(b"fixture image")
+        identity = image_store.register_change(shot)
+        day = date(2026, 11, 15)
+        _ = change_review.append_rows(self.listing, [Visible("Preview", "Read", "The image", image=identity)],
+            day, "", self.doc, producers=[self.unit.id], record=staff.snapshot())
+        warnings: list[str] = []
+        with mock.patch.object(image_store, "remove_change", side_effect=PermissionError("The image cannot be removed.")):
+            result = change_review.record_verdict(self.listing, "C1", "works", day, self.doc, report_warning=warnings.append)
+        self.assertIsInstance(result, change_review.VerdictRecorded)
+        self.assertEqual(change_review.review_snapshot(self.listing).reviewed[0]["Verdict"], "works")
+        warning, = warnings
+        self.assertIn("Image cleanup failed", warning)
 
     def test_open_cells_follow_staff_changes_without_rewriting_review_history(self) -> None:
-        _ = change_review.append_rows(self.listing, [Visible("Unit", "Read", "Proof"),
-            Visible("Production", "Read", "Proof"), Visible("Reviewed", "Read", "Proof")],
+        _ = change_review.append_rows(self.listing, pictured_changes([Visible("Unit", "Read", "Proof"),
+            Visible("Production", "Read", "Proof"), Visible("Reviewed", "Read", "Proof")]),
             date(2026, 11, 4), "", self.doc,
             producers=[self.unit.id, change_review.UnknownProducer(), self.unit.id], record=staff.snapshot())
         _ = change_review.record_verdict(self.listing, "C3", "works", date(2026, 11, 4), self.doc)
@@ -537,7 +945,7 @@ class ProducerWriterTests(ProducerFixture):
         _ = self.git("checkout", "-b", "checkpoints")
         for name in ("branch-b", "branch-a"):
             _ = self.git("commit", "--allow-empty", "-m",
-                         f"checkpoint({name}): change\n\nChange-Review: {name} | Read | Proof")
+                         pictured_review_lines(f"checkpoint({name}): change\n\nChange-Review: {name} | Read | Proof"))
             self.record_unit_commit(self.git("rev-parse", "HEAD"), name)
         _ = self.git("checkout", "main")
         _ = self.git("merge", "--no-ff", "checkpoints", "-m", "Merge checkpoints into main")
@@ -592,7 +1000,7 @@ class ProducerWriterTests(ProducerFixture):
                                   expected=retired.worktree)
             _ = self.git("checkout", "-b", "legacy-owner")
             _ = self.git("commit", "--allow-empty", "-m",
-                         "checkpoint(legacy): change\n\nChange-Review: Legacy owner | Read | Live unit")
+                         pictured_review_lines("checkpoint(legacy): change\n\nChange-Review: Legacy owner | Read | Live unit"))
             checkpoint = self.git("rev-parse", "HEAD")
             history = self.root / "history/runs/legacy.jsonl"
             _ = history.write_text(json.dumps({"schema_version": 1, "event_type": "checkpoint",
@@ -628,7 +1036,7 @@ class ProducerWriterTests(ProducerFixture):
         _ = self.git("checkout", "-b", "checkpoints")
         for name in ("external-branch", "old-plan", "old"):
             _ = self.git("commit", "--allow-empty", "-m",
-                         f"checkpoint({name}): change\n\nChange-Review: {name} | Read | Proof")
+                         pictured_review_lines(f"checkpoint({name}): change\n\nChange-Review: {name} | Read | Proof"))
             self.record_unit_commit(self.git("rev-parse", "HEAD"), name)
         _ = self.git("checkout", "main")
         _ = self.git("merge", "--no-ff", "checkpoints", "-m", "Merge checkpoints into main")
@@ -647,7 +1055,7 @@ class ProducerWriterTests(ProducerFixture):
         _ = self.git("checkout", "-b", "old-branch")
         for name, change in (("old-branch", "First"), ("a (b)", "Unmatched"), ("old-branch", "Last")):
             _ = self.git("commit", "--allow-empty", "-m",
-                         f"checkpoint({name}): change\n\nChange-Review: {change} | Read | Proof")
+                         pictured_review_lines(f"checkpoint({name}): change\n\nChange-Review: {change} | Read | Proof"))
             self.record_unit_commit(self.git("rev-parse", "HEAD"), name)
         _ = self.git("checkout", "main")
         _ = self.git("merge", "--no-ff", "old-branch", "-m", "Merge all into main")
@@ -662,7 +1070,7 @@ class ProducerWriterTests(ProducerFixture):
 
 
     def test_a_verdict_preserves_the_producer_for_a_returning_row(self) -> None:
-        _ = change_review.append_rows(self.listing, [change_review.Visible("Return", "Read", "Proof")],
+        _ = change_review.append_rows(self.listing, pictured_changes([change_review.Visible("Return", "Read", "Proof")]),
             date(2026, 11, 2), "", self.doc, producers=[self.unit.id], record=staff.snapshot())
         _ = change_review.record_verdict(self.listing, "C1", "not works", date(2026, 11, 2), self.doc)
         row = change_review.review_snapshot(self.listing).reviewed[0]
@@ -706,7 +1114,7 @@ class ProducerWriterTests(ProducerFixture):
         with self.subTest(subject="queue(7): queued change"):
             _ = self.git("checkout", "-b", "queue-unit")
             _ = self.git("commit", "--allow-empty", "-m",
-                         "queue(7): queued change\n\nChange-Review: Queued change | Read | Queue result")
+                         pictured_review_lines("queue(7): queued change\n\nChange-Review: Queued change | Read | Queue result"))
             _ = self.git("checkout", "main")
             _ = self.git("merge", "--no-ff", "queue-unit", "-m", "Merge queue-unit into main")
             _ = self.git("push", "origin", "main")
@@ -721,11 +1129,11 @@ class ProducerWriterTests(ProducerFixture):
         with self.subTest(subject="checkpoint(old-branch): final change"):
             _ = self.git("checkout", "-b", "draft-unit")
             _ = self.git("commit", "--allow-empty", "-m",
-                         "fix(unit): draft change\n\nChange-Review: Draft change | Draft check | Draft result")
+                         pictured_review_lines("fix(unit): draft change\n\nChange-Review: Draft change | Draft check | Draft result"))
             _ = self.git("commit", "--allow-empty", "-m",
-                         "checkpoint(old-branch): final change\n\nChange-Review: Final change | Read | Final result")
+                         pictured_review_lines("checkpoint(old-branch): final change\n\nChange-Review: Final change | Read | Final result"))
             _ = self.git("commit", "--allow-empty", "-m",
-                         "queue(7): later change\n\nChange-Review: Queued later | Read | Later result")
+                         pictured_review_lines("queue(7): later change\n\nChange-Review: Queued later | Read | Later result"))
             _ = self.git("checkout", "main")
             _ = self.git("merge", "--no-ff", "draft-unit", "-m", "Merge draft-unit into main")
             _ = self.git("push", "origin", "main")
@@ -740,7 +1148,7 @@ class ProducerWriterTests(ProducerFixture):
             with self.subTest(location=location):
                 _ = self.git("checkout", "-b", f"producer-{location}")
                 _ = self.git("commit", "--allow-empty", "-m",
-                             f"queue(8): delivery\n\nChange-Review: {location} | Read | Fixed producer")
+                             pictured_review_lines(f"queue(8): delivery\n\nChange-Review: {location} | Read | Fixed producer"))
                 _ = self.git("checkout", "main")
                 _ = self.git("merge", "--no-ff", f"producer-{location}", "-m", "Merge delivery")
                 _ = self.git("push", "origin", "main")
@@ -778,7 +1186,7 @@ class ProducerWriterTests(ProducerFixture):
                                     (self.root / "unit" / "src", self.unit.id), (self.repo, ""), (self.root, "")):
             with self.subTest(directory=directory), redirect_stdout(io.StringIO()):
                 result = change_review.main(["add", "--repo", str(directory), "--production", "top",
-                    "--list", str(self.listing), "--change", str(directory), "--check", "Read", "--see", "Proof"])
+                    "--list", str(self.listing), "--change", "Check the producer", "--check", "Read", "--see", "Proof", "--image", fixture_image()])
                 self.assertEqual(result, 0)
                 self.assertEqual(change_review.pending(self.listing)[-1]["Producer"], expected)
 
@@ -787,7 +1195,7 @@ class ReviewKindTest(unittest.TestCase):
     def test_set_kind_is_recorded_once_and_survives_the_verdict_with_its_proof(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "change-review - sample.md"
-            _ = change_review.append_rows(path, [GRID], date(2026, 11, 1), "abc12345", PRODUCTION, record=staff.snapshot())
+            _ = change_review.append_rows(path, pictured_changes([GRID]), date(2026, 11, 1), "abc12345", PRODUCTION, record=staff.snapshot())
             self.assertEqual(run("set-kind", "--production", DOC, "--list", str(path), "--row", "C1",
                                  "--kind", "Read only")[0], 0)
             row = change_review.review_rows(path)[0]
@@ -906,17 +1314,18 @@ class ListTest(unittest.TestCase):
         _ = self.path.write_text(LIST, encoding="utf-8")
 
     def test_rows_take_the_next_number_in_the_whole_file_and_end_the_table(self) -> None:
-        rows = change_review.append_rows(self.path, [Visible("A | B", "Look", "It"), Visible("C", "D.", "E")],
+        rows = change_review.append_rows(self.path, pictured_changes([Visible("A | B", "Look", "It"), Visible("C", "D.", "E")]),
                                          date(2026, 10, 14), "61b65bbf", PRODUCTION, record=staff.snapshot())
-        self.assertEqual(rows, [f"| C81 | A \\| B | 2026-10-14 · 61b65bbf | not yet | Look. You see: It | {DEMO_ID} |  |",
-                                f"| C82 | C | 2026-10-14 · 61b65bbf | not yet | D. You see: E | {DEMO_ID} |  |"])
+        images = [row[change_review.IMAGE] for row in change_review.pending(self.path)[-2:]]
+        self.assertEqual(rows, [f"| C81 | A \\| B | 2026-10-14 · 61b65bbf | not yet | Look. You see: It | {DEMO_ID} |  | {images[0]} |",
+                                f"| C82 | C | 2026-10-14 · 61b65bbf | not yet | D. You see: E | {DEMO_ID} |  | {images[1]} |"])
         lines = self.path.read_text(encoding="utf-8").splitlines()
-        self.assertEqual(lines[lines.index("| C77 | Fonts redraw | 2026-10-14 | not yet | Change a font | | |") + 1], rows[0])
+        self.assertEqual(lines[lines.index("| C77 | Fonts redraw | 2026-10-14 | not yet | Change a font | | | |") + 1], rows[0])
 
     def test_a_list_without_the_section_is_refused_and_left_alone(self) -> None:
         _ = self.path.write_text("# list\n", encoding="utf-8")
         self.assertRaises(change_review.ChangeReviewError, change_review.append_rows, self.path,
-                          [Visible("A", "B", "C")], date(2026, 10, 14), "abc", PRODUCTION, record=staff.snapshot())
+                          pictured_changes([Visible("A", "B", "C")]), date(2026, 10, 14), "abc", PRODUCTION, record=staff.snapshot())
         self.assertEqual(self.path.read_text(encoding="utf-8"), "# list\n")
 
     def test_a_row_with_only_a_separator_raises_a_named_review_error(self) -> None:
@@ -1155,12 +1564,12 @@ class StampTest(unittest.TestCase):
 
     def test_every_row_writer_preserves_pipes_through_sorting_and_the_saved_verdict(self) -> None:
         item = Visible("Use A | B", "Print A | B", "A | B appears")
-        _ = change_review.append_rows(self.path, [item], date(2026, 11, 2), "abc12345", PRODUCTION, record=staff.snapshot())
+        _ = change_review.append_rows(self.path, pictured_changes([item]), date(2026, 11, 2), "abc12345", PRODUCTION, record=staff.snapshot())
         _ = change_review.set_row_kind(self.path, "C1", "See in action", PRODUCTION)
         edited = Visible("Use C | D", r"grep 'C\|D'", "C | D appears")
-        _ = change_review.edit_row(self.path, "C1", edited, date(2026, 11, 2), PRODUCTION)
+        _ = change_review.edit_row(self.path, "C1", edited, date(2026, 11, 2), PRODUCTION, image=fixture_row_image(self.path, "C1"))
         _ = change_review.mark_row(self.path, "C1", datetime(2026, 11, 2, 12), PRODUCTION)
-        _ = change_review.append_rows(self.path, [item], date(2026, 11, 2), "def12345", PRODUCTION, record=staff.snapshot())
+        _ = change_review.append_rows(self.path, pictured_changes([item]), date(2026, 11, 2), "def12345", PRODUCTION, record=staff.snapshot())
         before = change_review.review_snapshot(self.path)
         self.assertEqual(before.pending[0]["Change"], edited.change)
         self.assertEqual(before.pending[0][change_review.CHECK], edited.how())
@@ -1171,14 +1580,14 @@ class StampTest(unittest.TestCase):
         self.assertEqual(after.pending[0]["Change"], item.change)
 
     def test_a_malformed_cell_count_is_refused_before_a_snapshot_can_misroute_a_row(self) -> None:
-        _ = change_review.append_rows(self.path, [Visible("A", "B", "C")], date(2026, 11, 2), "", PRODUCTION, record=staff.snapshot())
+        _ = change_review.append_rows(self.path, pictured_changes([Visible("A", "B", "C")]), date(2026, 11, 2), "", PRODUCTION, record=staff.snapshot())
         text = self.path.read_text().replace("| A |", "| A | extra |")
         _ = self.path.write_text(text)
         with self.assertRaisesRegex(change_review.ChangeReviewError, "C1 has the wrong number of cells"):
             _ = change_review.review_snapshot(self.path)
 
     def test_page_and_save_readers_refuse_the_same_malformed_review_rows(self) -> None:
-        _ = change_review.append_rows(self.path, [Visible("A", "B", "C")], date(2026, 11, 2), "", PRODUCTION, record=staff.snapshot())
+        _ = change_review.append_rows(self.path, pictured_changes([Visible("A", "B", "C")]), date(2026, 11, 2), "", PRODUCTION, record=staff.snapshot())
         for reviewed in (False, True):
             with self.subTest(reviewed=reviewed):
                 if reviewed:
@@ -1194,7 +1603,7 @@ class StampTest(unittest.TestCase):
                 _ = self.path.write_text(original)
 
     def test_a_write_moves_date_modified_and_keeps_a_listed_production_in_either_form(self) -> None:
-        _ = change_review.append_rows(self.path, [Visible("A", "B", "C")], date(2026, 10, 15), "",
+        _ = change_review.append_rows(self.path, pictured_changes([Visible("A", "B", "C")]), date(2026, 10, 15), "",
                                       Path("~/worktrees/demo-trunk/docs/plans/demo-production.md"), record=staff.snapshot())
         self.assertEqual(self.frontmatter(), [
             "---", 'date_created: "[[2026-10-14]]"', 'date_modified: "[[2026-10-15]]"', "productions:",
@@ -1203,7 +1612,7 @@ class StampTest(unittest.TestCase):
     def test_a_new_production_is_added_after_the_listed_ones(self) -> None:
         other = Path.home() / "rust/cargo-liner/docs/child-production.md"
         _ = fixture_member("showrunner", name="child", doc=staff.LiveDoc(remote.local_machine(), other))
-        _ = change_review.append_rows(self.path, [Visible("A", "B", "C")], date(2026, 10, 15), "", other, record=staff.snapshot())
+        _ = change_review.append_rows(self.path, pictured_changes([Visible("A", "B", "C")]), date(2026, 10, 15), "", other, record=staff.snapshot())
         _ = change_review.record_verdict(self.path, "C1", "works", date(2026, 10, 16), other)
         self.assertEqual(self.frontmatter()[2:6], [
             'date_modified: "[[2026-10-16]]"', "productions:", f'  - "{PRODUCTION}"',
@@ -1211,7 +1620,7 @@ class StampTest(unittest.TestCase):
 
     def test_a_list_without_frontmatter_gains_it_on_its_next_write(self) -> None:
         _ = self.path.write_text(change_review.BODY, encoding="utf-8")
-        _ = change_review.append_rows(self.path, [Visible("A", "B", "C")], date(2026, 10, 15), "", PRODUCTION, record=staff.snapshot())
+        _ = change_review.append_rows(self.path, pictured_changes([Visible("A", "B", "C")]), date(2026, 10, 15), "", PRODUCTION, record=staff.snapshot())
         self.assertEqual(self.frontmatter(), [
             "---", 'date_created: "[[2026-10-15]]"', 'date_modified: "[[2026-10-15]]"', "productions:",
             '  - "~/worktrees/demo-trunk/docs/plans/demo-production.md"', "showrunner: natedev", "---"])
@@ -1227,6 +1636,25 @@ def run(*arguments: str) -> tuple[int, str, str]:
     with redirect_stdout(output), redirect_stderr(error):
         code = change_review.main(list(arguments))
     return code, output.getvalue(), error.getvalue()
+
+
+def run_with_image(*arguments: str) -> tuple[int, str, str]:
+    """Supply an image explicitly for existing add and edit fixtures."""
+    if arguments[0] not in ("add", "edit"):
+        return run(*arguments)
+    image = ""
+    if arguments[0] == "edit":
+        options = change_review.CommandLine()
+        for flag, attribute in (("--production", "production"), ("--list", "list"), ("--row", "row")):
+            if flag in arguments:
+                setattr(options, attribute, arguments[arguments.index(flag) + 1])
+        try:
+            target = change_review.resolve_row(options.row, production=options.production,
+                                               review_list=Path(options.list) if options.list else None)
+            image = fixture_row_image(target.path, target.row)
+        except (change_review.ChangeReviewError, OSError):
+            return run(*arguments)
+    return run(*arguments, "--image", image or fixture_image())
 
 
 def run_review_child(arguments: list[str], environment: dict[str, str]) -> int:
@@ -1264,30 +1692,43 @@ def origin_commits(root: Path) -> tuple[Path, str, str]:
 
 
 class ReadyListTests(ProducerFixture):
+    copies_fixture: ClassVar[bool] = True
     repo: Path = Path()
+    doc: Path = Path()
     promotion: Path = Path()
     listing: Path
 
     @override
-    def setUp(self) -> None:
-        super().setUp()
-        seed = self.repo
+    def build_fixture(self) -> None:
+        super().build_fixture()
         source = self.root / "source"
         _ = self.git("clone", "--branch", "main", str(self.root / "origin.git"), str(source))
         self.repo = source
+        self.doc = source / self.doc.name
         _ = self.git("config", "user.name", "Ready fixture")
         _ = self.git("config", "user.email", "ready@example.invalid")
-        _ = self.doc.write_text(self.doc.read_text().replace(str(seed), str(source)))
         self.promotion = self.root / "promotion"
         _ = self.git("clone", "--branch", "main", str(self.root / "origin.git"), str(self.promotion))
         _ = self.git("checkout", "-b", "integration")
         _ = self.git("push", "origin", "integration")
-        _ = self.doc.write_text(self.doc.read_text().replace("`main`", "`integration`"))
+        _ = self.doc.write_text(f"# Top\n- **Change review:** `{self.listing}`\n")
+        _ = recorded_showrunner("top", self.doc)
 
-    def merge_change(self, lines: str, *, branch: str = "old-branch", day: str = "2099-01-01T12:00:00Z") -> str:
+    @override
+    def fixture_paths(self) -> None:
+        self.repo = self.root / "source"
+        self.doc = self.repo / self.doc.name
+        self.promotion = self.root / "promotion"
+
+    def production_checkout(self, branch: str) -> Path:
+        checkout = self.root / branch
+        _ = self.git("worktree", "add", str(checkout), branch)
+        return checkout
+
+    def merge_change(self, lines: str, *, branch: str = "old-branch", day: str = "2026-11-13T12:00:00Z") -> str:
         _ = self.git("checkout", "-b", branch)
         environment = {**os.environ, "GIT_AUTHOR_DATE": day, "GIT_COMMITTER_DATE": day}
-        message = f"checkpoint({branch}): visible change\n\n{lines}"
+        message = pictured_review_lines(f"checkpoint({branch}): visible change\n\n{lines}")
         for arguments in (("commit", "--allow-empty", "-m", message),
                           ("checkout", "integration"), ("merge", "--no-ff", branch, "-m", f"Merge {branch} into integration")):
             result = subprocess.run(["git", "-C", str(self.repo), *arguments], env=environment,
@@ -1320,10 +1761,11 @@ class ReadyListTests(ProducerFixture):
         merged = self.merge_change("Change-Review: Ready change | Read | Ready\n"
                                    + "Change-Review: Held change | Read | Live | after restart")
         self.promote()
+        image = fixture_image()
 
         with self.subTest(command="add"):
             result = run("add", "--production", "top", "--repo", str(self.repo),
-                         "--change", "Manual change", "--check", "Read", "--see", "Manual")
+                         "--change", "Manual change", "--check", "Read", "--see", "Manual", "--image", image)
             self.assertEqual(result, (0, "C2\n", ""))
         with self.subTest(command="list-ready"):
             code, output, error = self.ready()
@@ -1334,13 +1776,34 @@ class ReadyListTests(ProducerFixture):
             self.assertEqual((code, error), (0, ""))
             self.assertIn("Held change", output)
 
+        rows = change_review.pending(self.listing)
         self.assertEqual([(row["Change"], row["Review log"], row["Notes"], row[change_review.CHECK])
-                          for row in change_review.pending(self.listing)], [
+                          for row in rows], [
             ("Earlier change", "Earlier review", "Earlier note", "Read"),
             ("Manual change", "", "", "Read. You see: Manual"),
             ("Ready change", "", "", "Read. You see: Ready"),
             ("Held change", "", "", "Read. You see: Live"),
         ])
+        self.assertEqual(rows[1][change_review.IMAGE], image)
+
+    def test_list_ready_saves_both_rows_when_the_second_item_fails(self) -> None:
+        create = the_list.add_change_item
+
+        def add(title: str, *, owner: staff.StaffId, review_key: str, source: str) -> str:
+            self.assertEqual([row["Item"] for row in change_review.pending(self.listing)], ["", ""])
+            if review_key == "top/C2":
+                raise OSError("The List write failed.")
+            return create(title, owner=owner, review_key=review_key, source=source)
+
+        _ = self.merge_change("Change-Review: First | Read | First result\nChange-Review: Second | Read | Second result")
+        self.promote()
+        with mock.patch.object(the_list, "add_change_item", side_effect=add):
+            code, _, warning = self.ready()
+        self.assertEqual(code, 0, warning)
+        rows = change_review.pending(self.listing)
+        self.assertEqual([(row["Change"], row["Item"]) for row in rows], [("First", "L1"), ("Second", "")])
+        self.assertEqual(len(warning.splitlines()), 1)
+        self.assertIn("top/C2: Item stays empty.", warning)
 
     def test_list_ready_and_live_keep_images_and_report_a_missing_image(self) -> None:
         shot = self.root / "shot.png"
@@ -1351,9 +1814,10 @@ class ReadyListTests(ProducerFixture):
             + "Change-Review: Missing | Read | Missing result | image abcdef012345")
         self.promote()
         code, output, errors = self.ready()
-        self.assertEqual((code, errors), (0, ""))
-        self.assertIn("change review: no image abcdef012345; row C2 has no image", output)
-        self.assertEqual([row.get(change_review.IMAGE, "") for row in change_review.pending(self.listing)], [identity, ""])
+        self.assertEqual(code, 0)
+        self.assertIn("image abcdef012345 is unavailable", errors)
+        self.assertEqual(output.count("| C"), 1)
+        self.assertEqual([row[change_review.IMAGE] for row in change_review.pending(self.listing)], [identity])
         self.assertEqual(self.live(merged)[0], 0)
         self.assertEqual(change_review.pending(self.listing)[-1][change_review.IMAGE], identity)
 
@@ -1391,6 +1855,57 @@ class ReadyListTests(ProducerFixture):
                 self.assertEqual((original / source["file"]).read_bytes(), expected.read_bytes())
         assert "before" in pair
         self.assertEqual((images / pair["id"] / pair["before"]).read_bytes(), before.read_bytes())
+
+    def test_list_ready_covers_a_line_whose_images_page_picture_is_approved(self) -> None:
+        images = self.root / "links" / image_store.IMAGES_FOLDER
+        saved = datetime(2026, 11, 20, 17, tzinfo=UTC).timestamp()
+        identities: dict[str, str] = {}
+        for name, answer in (("approved", image_store.APPROVED_ANSWER), ("held", image_store.APPROVED_ANSWER),
+                             ("feedback", "your image is not approved. The feedback follows.")):
+            shot = self.root / f"{name}.png"
+            _ = shot.write_bytes(f"{name} image".encode())
+            record = image_store.register_file(shot, images, name)
+            answers = image_store.new_answers(record)
+            answers["attempts"] = {"review:1": {"message": f"{image_store.ANSWER_PREFIX}{answer}\nWords.",
+                                                "answered": [], "recipients": ["unit"], "confirmed": ["unit"]}}
+            image_store.write_answers(images, answers)
+            shutil.rmtree(images / record["id"])
+            os.utime(images / f".review-link-image-answers-{record['id']}.json", (saved, saved))
+            identities[name] = record["id"]
+        _ = self.merge_change(f"Change-Review: Approved | Read | Result | image {identities['approved']}\n"
+            + f"Change-Review: Held | Read | Later | after restart | image {identities['held']}\n"
+            + f"Change-Review: Feedback | Read | Result | image {identities['feedback']}")
+        self.promote()
+        code, output, errors = self.ready()
+        self.assertEqual(code, 0)
+        for name in ("approved", "held"):
+            self.assertIn(f"covered: image {identities[name]} approved 2026-11-20", output)
+        self.assertIn(f"image {identities['feedback']} is unavailable", errors)
+        self.assertEqual(change_review.pending(self.listing), [])
+
+    def test_list_ready_covers_a_checkpoint_that_the_merge_of_an_edited_row_brought(self) -> None:
+        _ = self.listing.write_text("""## To review
+
+| # | Change | Merged | Review log | How to check | Notes |
+| --- | --- | --- | --- | --- | --- |
+""", encoding="utf-8")
+        _ = self.git("checkout", "-b", "unit-a")
+        _ = self.git("commit", "--allow-empty", "-m",
+                     pictured_review_lines("checkpoint(unit-a): change\n\nChange-Review: First words | Read | Result"))
+        self.record_unit_commit(self.git("rev-parse", "HEAD"), "unit-a")
+        _ = self.git("checkout", "-b", "other", "integration")
+        _ = self.git("merge", "--no-ff", "unit-a", "-m", "Merge unit-a into other")
+        brought = self.git("rev-parse", "HEAD")
+        _ = self.git("checkout", "integration")
+        _ = self.git("merge", "--no-ff", "unit-a", "-m", "Merge unit-a into integration")
+        _ = self.git("merge", "--no-ff", "other", "-m", "Merge other into integration")
+        _ = self.git("push", "origin", "integration")
+        self.promote()
+        with self.listing.open("a", encoding="utf-8") as listing:
+            _ = listing.write(f"| C1 | Edited words | 2026-11-13 · {brought[:8]} | | Read | |\n")
+        code, _, errors = self.ready()
+        self.assertEqual((code, errors), (0, ""))
+        self.assertEqual([row["Change"] for row in change_review.pending(self.listing)], ["Edited words"])
 
     def test_a_separate_promotion_makes_the_source_clone_add_each_row_once(self) -> None:
         merged = self.merge_change("Change-Review: First | Read | First result\n"
@@ -1430,7 +1945,7 @@ class ReadyListTests(ProducerFixture):
             queued = recorded_unit("other", "queued", self.root / "queued", other_doc)
             _ = self.git("checkout", "-b", "queued-change")
             _ = self.git("commit", "--allow-empty", "-m",
-                         "queue(7): queued change\n\nChange-Review: Queued | Read | Queue result")
+                         pictured_review_lines("queue(7): queued change\n\nChange-Review: Queued | Read | Queue result"))
             checkpoint = self.git("rev-parse", "HEAD")
             history = self.root / "history/runs/queued.jsonl"
             history.parent.mkdir(parents=True, exist_ok=True)
@@ -1454,7 +1969,7 @@ class ReadyListTests(ProducerFixture):
         with self.subTest(identity="recorded during publication"):
             _ = self.git("checkout", "-b", "queued-again")
             _ = self.git("commit", "--allow-empty", "-m",
-                         "queue(7): another change\n\nChange-Review: Queued again | Read | Queue result")
+                         pictured_review_lines("queue(7): another change\n\nChange-Review: Queued again | Read | Queue result"))
             _ = self.git("checkout", "integration")
             _ = self.git("merge", "--no-ff", "queued-again", "-m", "Merge old-branch into integration")
             merged = self.git("rev-parse", "HEAD")
@@ -1484,14 +1999,15 @@ class ReadyListTests(ProducerFixture):
                 branch = f"repair-{owner_record}"
                 _ = self.git("checkout", "-b", branch)
                 _ = self.git("commit", "--allow-empty", "-m",
-                             f"checkpoint(unrelated-slug): visible change\n\nChange-Review: {branch} | Read | Proof")
+                             pictured_review_lines(f"checkpoint(unrelated-slug): visible change\n\nChange-Review: {branch} | Read | Proof"))
                 if owner_record == "inner-unrecorded":
                     _ = self.git("checkout", "-b", f"side-{branch}")
                     _ = self.git("commit", "--allow-empty", "-m",
-                                 f"checkpoint(other): visible change\n\nChange-Review: side-{branch} | Read | Other result")
+                                 pictured_review_lines(f"checkpoint(other): visible change\n\nChange-Review: side-{branch} | Read | Other result"))
                     _ = self.git("checkout", branch)
                     _ = self.git("merge", "--no-ff", f"side-{branch}", "-m", "Merge another unit")
-                _ = self.git("commit", "--allow-empty", "-m", "fix: repair\n\nChange-Review: none — fixture repair")
+                _ = self.git("commit", "--allow-empty", "-m", pictured_review_lines("fix: repair\n\nChange-Review: none — fixture repair"))
+
                 tip = self.git("rev-parse", "HEAD")
                 history = self.root / f"history/runs/{branch}.jsonl"
                 owner = ({"main_agent": {"session_id": self.unit.current_session}} if owner_record == "legacy-session"
@@ -1534,7 +2050,7 @@ class ReadyListTests(ProducerFixture):
         self.promote()
         self.assertEqual(self.ready()[0], 0)
         _ = change_review.edit_row(self.listing, "C1", Visible("Edited words", "Read", "Result"),
-                                   date(2026, 11, 7), self.doc)
+                                   date(2026, 11, 7), self.doc, image=fixture_row_image(self.listing, "C1"))
         written = self.listing.read_bytes()
         self.assertEqual(self.ready(), (0, "", ""))
         self.assertEqual([row["Change"] for row in change_review.pending(self.listing)], ["Edited words"])
@@ -1545,14 +2061,14 @@ class ReadyListTests(ProducerFixture):
         _ = self.git("checkout", "-b", "old-branch")
         for branch, words in (("other-branch", "Other change"), ("old-branch", "Original words")):
             _ = self.git("commit", "--allow-empty", "-m",
-                         f"checkpoint({branch}): visible change\n\nChange-Review: {words} | Read | Result")
+                         pictured_review_lines(f"checkpoint({branch}): visible change\n\nChange-Review: {words} | Read | Result"))
             self.record_unit_commit(self.git("rev-parse", "HEAD"), branch)
         _ = self.git("checkout", "integration")
         _ = self.git("merge", "--no-ff", "old-branch", "-m", "Merge both units into integration")
         merged = self.git("rev-parse", "HEAD")
         _ = self.git("push", "origin", "integration")
         self.promote()
-        _ = change_review.append_rows(self.listing, [Visible("Edited words", "Read", "Result")],
+        _ = change_review.append_rows(self.listing, pictured_changes([Visible("Edited words", "Read", "Result")]),
                                       date(2026, 11, 7), merged[:8], self.doc,
                                       producers=[self.unit.id], record=staff.snapshot())
         code, output, error = self.ready()
@@ -1568,7 +2084,7 @@ class ReadyListTests(ProducerFixture):
         other = staff.StaffId("other-producer")
         for second_step in ("restart", "deploy"):
             with self.subTest(second_step=second_step):
-                changes = [change_review.PublicationChange(item, change_review.UnresolvedSource(), producer, "checkpoint", "")
+                changes = [pictured_publication(change_review.PublicationChange(item, change_review.UnresolvedSource(), producer, "checkpoint", ""))
                            for producer, item in (
                                (self.unit.id, Visible("First held", "Read", "Result", change_review.AfterStep("restart"))),
                                (other, Visible("Other held", "Read", "Result", change_review.AfterStep("deploy"))),
@@ -1579,9 +2095,9 @@ class ReadyListTests(ProducerFixture):
                 self.listing.unlink(missing_ok=True)
                 edited = [Visible(f"Edited words {index}", "Read", "Result") for index in range(4)]
                 record = staff.snapshot()
-                _ = change_review.append_rows(self.listing, edited, date(2026, 11, 7), "abcdef12", self.doc,
+                _ = change_review.append_rows(self.listing, pictured_changes(edited), date(2026, 11, 7), "abcdef12", self.doc,
                                               producers=[other, self.unit.id, self.unit.id, self.unit.id], record=record)
-                _ = change_review.append_rows(self.listing, changes, date(2026, 11, 7), "abcdef123456", self.doc,
+                _ = change_review.append_rows(self.listing, pictured_changes(changes), date(2026, 11, 7), "abcdef123456", self.doc,
                                               record=record, repo=self.repo, merge_changes=changes)
                 expected = ["Second held"] if second_step == "restart" else ["First held", "Second held"]
                 self.assertEqual([row["Change"] for row in change_review.pending(self.listing)],
@@ -1591,19 +2107,19 @@ class ReadyListTests(ProducerFixture):
         for producer, row_producer in ((self.unit.id, ""), (change_review.UnknownProducer(), self.unit.id),
                                       (change_review.UnknownProducer(), "")):
             with self.subTest(producer=producer, row_producer=row_producer):
-                change = change_review.PublicationChange(Visible("Original words", "Read", "Result"),
-                    change_review.UnresolvedSource(), producer, "checkpoint", "")
+                change = pictured_publication(change_review.PublicationChange(Visible("Original words", "Read", "Result"),
+                    change_review.UnresolvedSource(), producer, "checkpoint", ""))
                 self.listing.unlink(missing_ok=True)
                 record = staff.snapshot()
-                _ = change_review.append_rows(self.listing, [Visible("Edited words", "Read", "Result")],
+                _ = change_review.append_rows(self.listing, pictured_changes([Visible("Edited words", "Read", "Result")]),
                                               date(2026, 11, 7), "abcdef12", self.doc,
                                               producers=[staff.StaffId(row_producer)], record=record)
-                added = change_review.append_rows(self.listing, [change], date(2026, 11, 7), "abcdef12", self.doc,
+                added = change_review.append_rows(self.listing, pictured_changes([change]), date(2026, 11, 7), "abcdef12", self.doc,
                                                   record=record, repo=self.repo, merge_changes=[change])
                 self.assertEqual(len(added), 1)
                 self.assertEqual([row["Change"] for row in change_review.pending(self.listing)],
                                  ["Edited words", "Original words"])
-                self.assertEqual(change_review.append_rows(self.listing, [change], date(2026, 11, 7), "abcdef12", self.doc,
+                self.assertEqual(change_review.append_rows(self.listing, pictured_changes([change]), date(2026, 11, 7), "abcdef12", self.doc,
                                                           record=record, repo=self.repo, merge_changes=[change]), [])
 
     def test_text_matching_reserves_its_row_before_an_edited_row_covers_another_change(self) -> None:
@@ -1612,7 +2128,7 @@ class ReadyListTests(ProducerFixture):
         self.promote()
         self.assertEqual(self.ready()[0], 0)
         _ = change_review.edit_row(self.listing, "C1", Visible("Edited first", "Read", "First result"),
-                                   date(2026, 11, 7), self.doc)
+                                   date(2026, 11, 7), self.doc, image=fixture_row_image(self.listing, "C1"))
         written = self.listing.read_bytes()
         self.assertEqual(self.ready(), (0, "", ""))
         self.assertEqual([row["Change"] for row in change_review.pending(self.listing)], ["Edited first", "Second"])
@@ -1622,11 +2138,11 @@ class ReadyListTests(ProducerFixture):
         merged = self.merge_change("Change-Review: First | Read | First result\n"
                                    + "Change-Review: Second | Read | Second result")
         self.promote()
-        _ = change_review.append_rows(self.listing, [Visible("First", "Read", "First result")],
+        _ = change_review.append_rows(self.listing, pictured_changes([Visible("First", "Read", "First result")]),
                                       date(2026, 11, 7), merged[:8], self.doc,
                                       producers=[self.unit.id], record=staff.snapshot())
         _ = change_review.edit_row(self.listing, "C1", Visible("Edited first", "Read", "First result"),
-                                   date(2026, 11, 7), self.doc)
+                                   date(2026, 11, 7), self.doc, image=fixture_row_image(self.listing, "C1"))
         code, output, error = self.ready()
         self.assertEqual((code, error), (0, ""))
         self.assertIn("C2", output)
@@ -1643,14 +2159,14 @@ class ReadyListTests(ProducerFixture):
         self.assertEqual(self.ready()[0], 0)
         self.assertEqual([row["Change"] for row in change_review.pending(self.listing)], ["Plain"])
         _ = change_review.edit_row(self.listing, "C1", Visible("Edited plain", "Read", "Ready"),
-                                   date(2026, 11, 7), self.doc)
+                                   date(2026, 11, 7), self.doc, image=fixture_row_image(self.listing, "C1"))
         code, output, error = self.live(merged)
         self.assertEqual((code, error), (0, ""))
         self.assertIn("C2", output)
         self.assertEqual([(row["#"], row["Change"]) for row in change_review.pending(self.listing)],
                          [("C1", "Edited plain"), ("C2", "Restarted")])
         _ = change_review.edit_row(self.listing, "C2", Visible("Edited restart", "Open", "New service"),
-                                   date(2026, 11, 7), self.doc)
+                                   date(2026, 11, 7), self.doc, image=fixture_row_image(self.listing, "C2"))
         written = self.listing.read_bytes()
         self.assertEqual(self.live(merged), (0, "", ""))
         self.assertEqual(self.ready(), (0, "", ""))
@@ -1663,7 +2179,7 @@ class ReadyListTests(ProducerFixture):
         self.assertEqual(self.live(merged, "deploy")[0], 0)
         self.assertEqual([row["Change"] for row in change_review.pending(self.listing)], ["Deployed"])
         _ = change_review.edit_row(self.listing, "C1", Visible("Edited deploy", "Open", "New build"),
-                                   date(2026, 11, 7), self.doc)
+                                   date(2026, 11, 7), self.doc, image=fixture_row_image(self.listing, "C1"))
         code, output, error = self.live(merged, "restart")
         self.assertEqual((code, error), (0, ""))
         self.assertIn("C2", output)
@@ -1677,7 +2193,7 @@ class ReadyListTests(ProducerFixture):
         for merged in ("", earlier[:8]):
             with self.subTest(merged=merged):
                 self.listing.unlink(missing_ok=True)
-                _ = change_review.append_rows(self.listing, [Visible("Unrelated words", "Read", "Old result")],
+                _ = change_review.append_rows(self.listing, pictured_changes([Visible("Unrelated words", "Read", "Old result")]),
                                               date(2026, 11, 7), merged, self.doc, record=staff.snapshot())
                 self.assertEqual(self.ready()[0], 0)
                 self.assertEqual([row["Change"] for row in change_review.pending(self.listing)],
@@ -1690,22 +2206,21 @@ class ReadyListTests(ProducerFixture):
         for layout in ("not-imported", "imported", "later-side-checkpoint"):
             with self.subTest(layout=layout):
                 if layout == "imported":
-                    outside_doc = self.root / "outside.md"
-                    _ = outside_doc.write_text(f"# Outside\n- **Repository:** `{self.repo}`\n"
-                        + "- **Merge branch:** `outside-integration`\n"
-                        + f"- **Change review:** `{self.root / 'change-review - outside.md'}`\n")
-                    _ = recorded_showrunner("outside", outside_doc)
                     _ = self.git("checkout", "-b", "outside-integration", "main")
                     _ = self.git("commit", "--allow-empty", "-m", "Independent outside work")
                     _ = self.git("merge", "--no-ff", "integration", "-m", "Import published work")
                     _ = self.git("push", "origin", "outside-integration")
                     _ = self.git("checkout", "integration")
+                    outside_doc = self.production_checkout("outside-integration") / "outside.md"
+                    _ = outside_doc.write_text("# Outside\n"
+                        + f"- **Change review:** `{self.root / 'change-review - outside.md'}`\n")
+                    _ = recorded_showrunner("outside", outside_doc)
                 elif layout == "later-side-checkpoint":
                     _ = self.git("checkout", "-b", "later-side", "old-branch")
                     _ = self.git("commit", "--allow-empty", "-m",
-                                 "checkpoint(old-branch): later phase\n\nChange-Review: none — fixture continuation")
-                    _ = self.git("checkout", "outside-integration")
-                    _ = self.git("merge", "--no-ff", "later-side", "-m", "Merge later phase")
+                                 pictured_review_lines("checkpoint(old-branch): later phase\n\nChange-Review: none — fixture continuation"))
+                    _ = self.git("merge", "--no-ff", "later-side", "-m", "Merge later phase",
+                                 cwd=self.root / "outside-integration")
                     _ = self.git("push", "origin", "outside-integration")
                     _ = self.git("checkout", "integration")
                 _ = self.listing.write_text(change_review.skeleton(self.listing, self.doc, change_review.today()))
@@ -1775,9 +2290,9 @@ class ReadyListTests(ProducerFixture):
         self.assertEqual(self.listing.read_bytes(), written)
 
     def test_a_child_without_a_list_uses_the_root_list_and_keeps_its_credit(self) -> None:
-        child_doc = self.root / "child.md"
-        _ = child_doc.write_text(f"# Child\n- **Repository:** `{self.repo}`\n"
-            + f"- **Showrunner checkout:** `{self.repo}`\n- **Merge branch:** `child-integration`\n")
+        _ = self.git("branch", "child-integration")
+        child_doc = self.production_checkout("child-integration") / "child.md"
+        _ = child_doc.write_text("# Child\n")
         child_unit = recorded_unit("child", "child-unit", self.root / "child-unit", child_doc, plan="child-unit.md")
         _ = recorded_showrunner("child", child_doc, parent="top")
         _ = self.enterContext(mock.patch.object(showrunners, "timer_docs", return_value={"top": self.doc, "child": child_doc}))
@@ -1788,6 +2303,204 @@ class ReadyListTests(ProducerFixture):
         self.assertEqual(row["Change"], "Child result")
         self.assertEqual(row["Producer"], child_unit.id)
         self.assertIn("  Production: child\n", change_review.describe(row) + "\n")
+
+    def hand_merged_base(self) -> tuple[Path, dict[str, staff.StaffRow]]:
+        """Two hand merges on integration, then a child production that branches from them."""
+        units: dict[str, staff.StaffRow] = {}
+        units["top"] = recorded_showrunner("top", self.doc)
+        base = (("cables-fix", "fix(cables): draw the cable\n\nChange-Review: Cable | Read | Drawn",
+                 "merge(cables): a cable stays drawn (1234567)"),
+                ("chain-b", "checkpoint(triggers): phase 2\n\nChange-Review: Fires | Read | Fired",
+                 "merge(chain-b): trigger fires survive (7654321)"))
+        for branch, message, subject in base:
+            _ = self.git("checkout", "-b", branch, "integration")
+            _ = self.git("commit", "--allow-empty", "-m", pictured_review_lines(message))
+            _ = self.git("checkout", "integration")
+            _ = self.git("merge", "--no-ff", branch, "-m", subject)
+        _ = self.git("checkout", "-b", "praxis", "integration")
+        _ = self.git("commit", "--allow-empty", "-m", pictured_review_lines("checkpoint(praxis): phase 1\n\nChange-Review: Door | Read | Opened"))
+        _ = self.git("branch", "child-integration", "integration")
+        child_checkout = self.production_checkout("child-integration")
+        child_doc = child_checkout / "child.md"
+        _ = child_doc.write_text(f"# Child\n- **Change review:** `{self.listing}`\n")
+        units["praxis"] = recorded_unit("child", "praxis", self.root / "praxis", child_doc, plan="praxis.md")
+        units["child"] = recorded_showrunner("child", child_doc, parent="top")
+        _ = self.enterContext(mock.patch.object(showrunners, "timer_docs",
+                                                return_value={"top": self.doc, "child": child_doc}))
+        _ = self.git("merge", "--no-ff", "praxis", "-m", "Merge praxis phase 1 (abcdef0) into child-integration",
+                     cwd=child_checkout)
+        change_review.record_merge_producer(change_review.KnownMergeProducer(
+            self.git("rev-parse", "HEAD", cwd=child_checkout), units["praxis"].id))
+        _ = self.git("checkout", "integration")
+        _ = self.git("push", "origin", "integration", "child-integration", "child-integration:main")
+        return child_doc, units
+
+    def test_a_child_scan_skips_the_merges_its_parent_made_before_the_fork(self) -> None:
+        child_doc, units = self.hand_merged_base()
+        _ = change_review.list_ready(self.repo, child_doc, "child-integration")
+        rows = change_review.pending(self.listing)
+        self.assertEqual([(row["Change"], row["Producer"], row["Production"]) for row in rows],
+                         [("Door", units["praxis"].id, units["child"].id)])
+
+    def test_a_hand_merge_row_names_the_merging_production_and_no_producer(self) -> None:
+        _, units = self.hand_merged_base()
+        _ = change_review.list_ready(self.repo, self.doc, "integration")
+        rows = change_review.pending(self.listing)
+        self.assertEqual([(row["Change"], row["Producer"], row["Production"]) for row in rows],
+                         [("Cable", "", units["top"].id), ("Fires", "", units["top"].id)])
+
+    def test_the_parent_scan_adds_its_own_merges_after_a_child_scan(self) -> None:
+        child_doc, _ = self.hand_merged_base()
+        _ = change_review.list_ready(self.repo, child_doc, "child-integration")
+        added = change_review.list_ready(self.repo, self.doc, "integration")
+        self.assertEqual([change_review.row_id(row) for row in added], ["C2", "C3"])
+        self.assertEqual([row["Change"] for row in change_review.pending(self.listing)], ["Door", "Cable", "Fires"])
+        before = self.listing.read_bytes()
+        self.assertEqual(change_review.list_ready(self.repo, self.doc, "integration"), [])
+        self.assertEqual(self.listing.read_bytes(), before)
+
+    def test_a_parent_scan_keeps_an_unreadable_descendant_document_in_scope(self) -> None:
+        _ = self.git("branch", "unreadable-child")
+        child_doc = self.production_checkout("unreadable-child") / "child.md"
+        _ = recorded_showrunner("unreadable-child", child_doc, parent="top")
+        _ = self.merge_change("Change-Review: Parent result | Read | Ready")
+        self.promote()
+        for state in ("missing", "invalid UTF-8"):
+            with self.subTest(state=state):
+                if state == "invalid UTF-8":
+                    _ = child_doc.write_bytes(b"\xff")
+                if self.listing.exists():
+                    self.listing.unlink()
+                code, _, error = self.ready()
+                self.assertEqual((code, error), (0, ""))
+                self.assertEqual([row["Change"] for row in change_review.pending(self.listing)], ["Parent result"])
+
+    def test_a_parent_keeps_its_merges_before_a_descendant_with_a_separate_list_forks(self) -> None:
+        child_doc, units = self.hand_merged_base()
+        child_list = self.root / "change-review - child.md"
+        _ = child_doc.write_text(child_doc.read_text().replace(str(self.listing), str(child_list)))
+        _ = self.git("branch", "middle")
+        middle_doc = self.production_checkout("middle") / "middle.md"
+        _ = middle_doc.write_text("# Middle\n")
+        middle = recorded_showrunner("middle", middle_doc, parent="top")
+        original = staff.snapshot()
+        for depth in ("child", "grandchild"):
+            for wrapped in (False, True):
+                with self.subTest(depth=depth, wrapped=wrapped):
+                    child = replace(units["child"],
+                        parent=staff.ReportsTo(middle.id if depth == "grandchild" else units["top"].id),
+                        doc=(staff.WrappedDoc(remote.local_machine(), child_doc) if wrapped
+                             else staff.LiveDoc(remote.local_machine(), child_doc)))
+                    record = replace(original, rows=tuple(child if row.id == child.id else row for row in original.rows))
+                    _ = self.listing.write_text(change_review.skeleton(self.listing, self.doc, change_review.today()))
+                    _ = child_list.write_text(change_review.skeleton(child_list, child_doc, change_review.today()))
+                    _ = change_review.list_ready(self.repo, self.doc, "integration", record=record)
+                    self.assertEqual([row["Change"] for row in change_review.pending(self.listing)], ["Cable", "Fires"])
+                    _ = change_review.list_ready(self.repo, child_doc, "child-integration",
+                                                 review_list=child_list, record=record)
+                    self.assertEqual([row["Change"] for row in change_review.pending(child_list)], ["Door"])
+
+    def test_a_child_scan_excludes_parent_and_sibling_merges(self) -> None:
+        child_doc, _ = self.hand_merged_base()
+        child_list = self.root / "change-review - child.md"
+        sibling_list = self.root / "change-review - sibling.md"
+        _ = child_doc.write_text(child_doc.read_text().replace(str(self.listing), str(child_list)))
+        _ = self.git("checkout", "-b", "sibling-unit", "integration")
+        _ = self.git("commit", "--allow-empty", "-m", pictured_review_lines("review(sibling): result\n\nChange-Review: Sibling | Read | Separate"))
+        _ = self.git("branch", "sibling-integration", "integration")
+        sibling_checkout = self.production_checkout("sibling-integration")
+        sibling_doc = sibling_checkout / "sibling.md"
+        _ = sibling_doc.write_text(f"# Sibling\n- **Change review:** `{sibling_list}`\n")
+        _ = recorded_showrunner("sibling", sibling_doc, parent="top")
+        _ = self.git("merge", "--no-ff", "sibling-unit", "-m", "Hand merge sibling", cwd=sibling_checkout)
+        _ = self.git("push", "origin", "sibling-integration")
+        _ = self.git("checkout", "integration")
+        _ = self.git("merge", "--no-ff", "sibling-integration", "-m", "Hand merge a sibling import",
+                     cwd=child_doc.parent)
+        _ = self.git("push", "origin", "child-integration", "child-integration:main")
+        _ = change_review.list_ready(self.repo, child_doc, "child-integration", review_list=child_list)
+        self.assertEqual([row["Change"] for row in change_review.pending(child_list)], ["Door"])
+        self.assertFalse(self.listing.exists())
+        self.assertFalse(sibling_list.exists())
+
+    def hand_review_merge(self, line: str, *, covered: bool = False, day: str = "2026-11-17T12:00:00Z") -> tuple[str, str, str]:
+        """Merge a review commit with an optional repair into the private production."""
+        _ = self.git("checkout", "-b", "review-unit", "integration")
+        subject = "review(rear_patch_panel): fit the panel"
+        environment = {"GIT_AUTHOR_DATE": day, "GIT_COMMITTER_DATE": day}
+        with mock.patch.dict(os.environ, environment):
+            _ = self.git("commit", "--allow-empty", "-m", f"{subject}\n\n{line}")
+            commit = self.git("rev-parse", "HEAD")
+            if covered:
+                _ = self.git("commit", "--allow-empty", "-m", "review(rear_patch_panel): repair\n\n"
+                    + f"Change-Review: Repaired | Read | Fits | image {self.review_image()}\nChange-Review-Covers: {commit}")
+            _ = self.git("checkout", "integration")
+            _ = self.git("merge", "--no-ff", "review-unit", "-m", "Hand merge a panel review")
+            merged = self.git("rev-parse", "HEAD")
+            _ = self.git("push", "origin", "integration")
+            self.promote()
+        return merged, commit, subject
+
+    def review_image(self) -> str:
+        """Register an image in the private review store."""
+        return fixture_image()
+
+    def test_list_ready_refuses_an_imageless_historical_visible_line(self) -> None:
+        merged, commit, subject = self.hand_review_merge("Change-Review: Historical | Read | Proof",
+                                                        day="2026-11-13T12:00:00Z")
+        code, output, error = self.ready()
+        self.assertEqual((code, output), (0, ""))
+        self.assertEqual(len(error.splitlines()), 1)
+        self.assertIn(f"{merged[:8]}: {commit[:8]} {subject}:", error)
+        self.assertIn("has no image", error)
+        self.assertFalse(self.listing.exists())
+
+    def test_live_refuses_an_imageless_historical_visible_line(self) -> None:
+        merged, commit, subject = self.hand_review_merge("Change-Review: Historical | Read | Proof | after restart",
+                                                        day="2026-11-13T12:00:00Z")
+        code, output, error = self.live(merged)
+        self.assertEqual((code, output), (0, ""))
+        self.assertEqual(len(error.splitlines()), 1)
+        self.assertIn(f"{merged[:8]}: {commit[:8]} {subject}:", error)
+        self.assertIn("has no image", error)
+        self.assertFalse(self.listing.exists())
+
+    def test_a_hand_merged_review_subject_adds_its_valid_line(self) -> None:
+        _ = self.hand_review_merge(f"Change-Review: Panel | Read | Fits | image {self.review_image()}")
+        code, _, error = self.ready()
+        self.assertEqual((code, error), (0, ""))
+        self.assertEqual([row["Change"] for row in change_review.pending(self.listing)], ["Panel"])
+
+    def test_a_scan_reports_a_malformed_review_line_without_a_row(self) -> None:
+        line = ("Change-Review: A closed Rounded Box jack panel is exactly as wide as its content, "
+                + "with no empty space at the right | image 441ca2002a27")
+        merged, commit, subject = self.hand_review_merge(line)
+        code, output, error = self.ready()
+        self.assertEqual((code, output), (0, ""))
+        self.assertEqual(len(error.splitlines()), 1)
+        self.assertIn(f"{merged[:8]}: {commit[:8]} {subject}:", error)
+        self.assertIn("needs three parts", error)
+        self.assertFalse(self.listing.exists())
+
+    def test_a_scan_reports_a_missing_review_image_without_a_row(self) -> None:
+        merged, commit, subject = self.hand_review_merge("Change-Review: Panel | Read | Fits")
+        code, output, error = self.ready()
+        self.assertEqual((code, output), (0, ""))
+        self.assertEqual(len(error.splitlines()), 1)
+        self.assertIn(f"{merged[:8]}: {commit[:8]} {subject}:", error)
+        self.assertIn("has no image", error)
+        self.assertFalse(self.listing.exists())
+
+    def test_a_scan_silences_a_covered_bad_review_line(self) -> None:
+        _ = self.hand_review_merge("Change-Review: Panel | image 441ca2002a27", covered=True)
+        code, _, error = self.ready()
+        self.assertEqual((code, error), (0, ""))
+        self.assertEqual([row["Change"] for row in change_review.pending(self.listing)], ["Repaired"])
+
+    def test_a_scan_does_not_report_a_commit_without_a_review_line(self) -> None:
+        _ = self.hand_review_merge("")
+        self.assertEqual(self.ready(), (0, "", ""))
+        self.assertFalse(self.listing.exists())
 
     def test_a_returned_change_gets_a_new_row_for_a_later_checkpoint_with_the_same_words(self) -> None:
         first = self.merge_change("Change-Review: Same words | Read | First result")
@@ -1819,6 +2532,23 @@ class ReadyListTests(ProducerFixture):
         self.assertEqual(self.ready()[0], 0)
         self.assertEqual(self.listing.read_bytes(), before)
 
+    def test_readiness_uses_the_moved_history_and_number(self) -> None:
+        _ = self.merge_change("Change-Review: Older | Read | Already checked\n"
+                              + "Change-Review: Next change | Read | New proof")
+        self.promote()
+        _ = self.listing.write_text(LIST)
+        record = staff.snapshot()
+        owner = unit_lookup.doc_owner(self.doc, record)
+        target = change_review.list_file("renamed")
+        _ = change_review.rename_list("top", "renamed", lambda: staff.rename(owner.id, "renamed"))
+        rows = change_review.list_ready_rows(self.repo, self.doc, "integration", record=record,
+                                             review_list=self.listing)
+        self.assertFalse(self.listing.exists())
+        self.assertEqual([(row.list_path, change_review.row_id(row.markdown)) for row in rows], [(target, "C81")])
+        snapshot = change_review.review_snapshot(target)
+        self.assertEqual(snapshot.reviewed[0]["Change"], "Older")
+        self.assertEqual([row["Change"] for row in snapshot.pending].count("Next change"), 1)
+
     def test_live_refuses_a_merge_outside_main_without_a_list_write(self) -> None:
         merged = self.merge_change("Change-Review: Restarted | Open | New service | after restart")
         _ = self.listing.write_text(LIST)
@@ -1828,11 +2558,17 @@ class ReadyListTests(ProducerFixture):
                          + "If it just landed, run git fetch and retry.\n"))
         self.assertEqual(self.listing.read_bytes(), before)
 
+    def test_readiness_reports_a_detached_production_checkout(self) -> None:
+        _ = self.listing.write_text(LIST)
+        _ = self.git("checkout", "--detach")
+        self.assertEqual(self.ready(), (1, "", f"{self.repo}: the Git checkout has a detached HEAD\n"))
+        self.assertEqual(self.listing.read_text(), LIST)
+
     def test_a_reviewed_line_does_not_hide_another_line_from_the_same_merge(self) -> None:
         merged = self.merge_change("Change-Review: Already checked | Read | Seen\n"
                                    + "Change-Review: Still new | Read | New")
         self.promote()
-        _ = change_review.append_rows(self.listing, [Visible("Already checked", "Read", "Seen")],
+        _ = change_review.append_rows(self.listing, pictured_changes([Visible("Already checked", "Read", "Seen")]),
                                       date(2026, 11, 6), merged[:8], self.doc, record=staff.snapshot())
         _ = change_review.record_verdict(self.listing, "C1", "works", date(2026, 11, 6), self.doc)
         self.assertEqual(self.ready()[0], 0)
@@ -1919,20 +2655,18 @@ class ReadyListTests(ProducerFixture):
         self.assertEqual([row["Change"] for row in change_review.pending(self.listing)], ["Concurrent"])
 
     def test_foreign_production_and_child_handoff_rows_keep_their_lists(self) -> None:
-        other_doc = self.root / "other.md"
-        other_list = self.root / "change-review - other.md"
-        _ = other_doc.write_text(f"# Other\n- **Repository:** `{self.repo}`\n"
-            + f"- **Showrunner checkout:** `{self.repo}`\n- **Merge branch:** `other-integration`\n"
-            + f"- **Change review:** `{other_list}`\n")
+        _ = self.git("branch", "other-integration")
+        other_checkout = self.production_checkout("other-integration")
+        other_doc = other_checkout / "other.md"
+        shared_list = self.root / "change-review - root.md"
+        _ = other_doc.write_text(f"# Other\n- **Change review:** `{shared_list}`\n")
         _ = recorded_unit("other", "foreign", self.root / "foreign", other_doc, plan="foreign.md")
-        root_doc = self.root / "root.md"
+        root_doc = self.production_checkout("main") / "root.md"
         _ = root_doc.write_text("# Root\n")
         _ = recorded_showrunner("root", root_doc)
         _ = recorded_showrunner("top", self.doc, parent="root")
         _ = recorded_showrunner("other", other_doc, parent="root")
-        shared_list = self.root / "change-review - root.md"
         _ = self.doc.write_text(self.doc.read_text().replace(str(self.listing), str(shared_list)))
-        _ = other_doc.write_text(other_doc.read_text().replace(str(other_list), str(shared_list)))
         self.listing = shared_list
         _ = self.git("checkout", "-b", "foreign")
         foreign_changes = (("foreign", "Foreign", ""),
@@ -1940,15 +2674,15 @@ class ReadyListTests(ProducerFixture):
                             "\nChange-Review: Foreign held | Read | Restarted other | after restart"))
         for branch, change, held in foreign_changes:
             _ = self.git("commit", "--allow-empty", "-m",
-                         f"checkpoint({branch}): other\n\nChange-Review: {change} | Read | Other{held}")
+                         pictured_review_lines(f"checkpoint({branch}): other\n\nChange-Review: {change} | Read | Other{held}"))
             self.record_unit_commit(self.git("rev-parse", "HEAD"), branch)
-        _ = self.git("checkout", "-b", "other-integration", "integration")
-        _ = self.git("merge", "--no-ff", "foreign", "-m", "Merge foreign into other-integration")
+        _ = self.git("merge", "--no-ff", "foreign", "-m", "Merge foreign into other-integration", cwd=other_checkout)
         _ = self.git("push", "origin", "other-integration")
-        foreign_merge = self.git("rev-parse", "HEAD")
+        foreign_merge = self.git("rev-parse", "HEAD", cwd=other_checkout)
         _ = self.git("checkout", "-b", "fast-forward-import", "integration")
         _ = self.git("merge", "--ff-only", "other-integration")
         _ = self.git("push", "origin", "fast-forward-import", "other-integration:main")
+        _ = self.git("checkout", "integration")
         fast_forward_list = self.root / "change-review - fast-forward.md"
         _ = fast_forward_list.write_text(change_review.skeleton(fast_forward_list, self.doc, change_review.today()))
         before = fast_forward_list.read_bytes()
@@ -1963,18 +2697,17 @@ class ReadyListTests(ProducerFixture):
                     self.assertEqual(change_review.list_ready(
                         self.repo, self.doc, "fast-forward-import", review_list=fast_forward_list), [])
                 self.assertEqual(fast_forward_list.read_bytes(), before)
-        _ = self.git("checkout", "integration")
         _ = self.git("merge", "--no-ff", "other-integration", "-m", "Merge imported checkpoints into integration")
-        child_doc = self.root / "child.md"
-        _ = child_doc.write_text(f"# Child\n- **Repository:** `{self.repo}`\n"
-            + f"- **Showrunner checkout:** `{self.repo}`\n- **Merge branch:** `child-integration`\n- **Kind:** style\n")
+        _ = self.git("branch", "child-integration")
+        child_checkout = self.production_checkout("child-integration")
+        child_doc = child_checkout / "child.md"
+        _ = child_doc.write_text("# Child\n- **Kind:** style\n")
         child_unit = recorded_unit("child", "child-unit", self.root / "child-unit", child_doc, plan="child-unit.md")
         child = recorded_showrunner("child", child_doc, parent="top")
         _ = self.git("checkout", "-b", "child-unit")
-        _ = self.git("commit", "--allow-empty", "-m", "checkpoint(child-unit): handoff\n\nChange-Review: Child | Read | Attached")
+        _ = self.git("commit", "--allow-empty", "-m", pictured_review_lines("checkpoint(child-unit): handoff\n\nChange-Review: Child | Read | Attached"))
         self.record_unit_commit(self.git("rev-parse", "HEAD"), "child-unit")
-        _ = self.git("checkout", "-b", "child-integration", "integration")
-        _ = self.git("merge", "--no-ff", "child-unit", "-m", "Merge child unit into child-integration")
+        _ = self.git("merge", "--no-ff", "child-unit", "-m", "Merge child unit into child-integration", cwd=child_checkout)
         _ = self.git("push", "origin", "child-integration")
         _ = self.git("checkout", "integration")
         _ = self.git("merge", "--no-ff", "child-integration", "-m", "Merge child hand-off into integration")
@@ -1999,10 +2732,8 @@ class ReadyListTests(ProducerFixture):
         self.assertEqual(self.ready()[0], 0)
         self.assertEqual(run("list-ready", "--repo", str(self.repo), "--production", "other")[0], 0)
         self.assertEqual(self.listing.read_bytes(), before)
-        _ = self.git("checkout", "other-integration")
-        _ = self.git("merge", "--no-ff", "origin/main", "-m", "Merge main after publication")
+        _ = self.git("merge", "--no-ff", "origin/main", "-m", "Merge main after publication", cwd=other_checkout)
         _ = self.git("push", "origin", "other-integration")
-        _ = self.git("checkout", "integration")
         cases = ((self.listing, ["Child", "Own", *(item[1] for item in foreign_changes)], merged[:8]),
                  (isolated_list, ["Child", "Own"], merged))
         for review_list, expected, checkpoint in cases:
@@ -2024,10 +2755,9 @@ class ReadyListTests(ProducerFixture):
         with self.subTest(checkpoint="queue commit in a child hand-off"):
             _ = self.git("checkout", "child-unit")
             _ = self.git("commit", "--allow-empty", "-m",
-                         "queue(7): child change\n\nChange-Review: Child queued | Read | Attached queue")
-            _ = self.git("checkout", "child-integration")
-            _ = self.git("merge", "--no-ff", "child-unit", "-m", "Merge delivery")
-            inner = self.git("rev-parse", "HEAD")
+                         pictured_review_lines("queue(7): child change\n\nChange-Review: Child queued | Read | Attached queue"))
+            _ = self.git("merge", "--no-ff", "child-unit", "-m", "Merge delivery", cwd=child_checkout)
+            inner = self.git("rev-parse", "HEAD", cwd=child_checkout)
             change_review.record_merge_producer(change_review.KnownMergeProducer(inner, child_unit.id))
             _ = self.git("checkout", "integration")
             _ = self.git("merge", "--no-ff", "child-integration", "-m", "Merge hand-off")
@@ -2052,6 +2782,7 @@ class MergedAddTests(unittest.TestCase):
     @override
     def setUp(self) -> None:
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(mock.patch.dict(os.environ, {"SHOWRUNNER_STATE_DIR": str(self.root / "list-state")}))
         self.repo, self.merged, second = origin_commits(self.root)
         self.path = self.root / "change-review.md"
         _ = self.path.write_text(LIST, encoding="utf-8")
@@ -2061,8 +2792,8 @@ class MergedAddTests(unittest.TestCase):
                            capture_output=True, text=True, check=True)
 
     def add(self, *options: str) -> tuple[int, str, str]:
-        return run("add", "--repo", str(self.repo), "--production", DOC, "--list", str(self.path),
-                   "--change", "Ready change", "--check", "Read", "--see", "The change", *options)
+        return run_with_image("add", "--repo", str(self.repo), "--production", DOC, "--list", str(self.path),
+                   "--change", "Ready change", "--check", "Read", "--see", "The change", "--image", fixture_image(), *options)
 
     def test_add_accepts_an_ancestor_of_origin_main(self) -> None:
         with mock.patch.object(change_review, "now", return_value=ADD_TIME):
@@ -2096,6 +2827,264 @@ class MergedAddTests(unittest.TestCase):
         self.assertEqual(row["Merged"], "2026-11-13 16:20")
 
 
+class JoinListsTests(unittest.TestCase):
+    root: Path = Path()
+    source: Path = Path()
+    target: Path = Path()
+    links: Path = Path()
+
+    @override
+    def setUp(self) -> None:
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.links = self.root / "links"
+        self.enterContext(mock.patch.dict(os.environ, {
+            "STAFF_FILE": str(self.root / "staff.json"), "CHANGE_REVIEW_DIR": str(self.root),
+            "REVIEW_LINKS_ROOT": str(self.links), "NEXT_STATE_DIR": str(self.root / "next"),
+            "SHOWRUNNER_STATE_DIR": str(self.root / "records"), scratch.HOLDS_ENV: str(self.root / "holds.json"),
+        }))
+        self.source, self.target = (change_review.list_file(name) for name in ("before", "after"))
+        _ = self.source.write_text("""---
+date_created: "[[2026-11-01]]"
+productions:
+  - "/shared.md"
+  - "/old.md"
+showrunner: before
+---
+
+# before showrunner: changes to review
+
+## To review
+
+| # | Change | Merged | How to check | Image |
+| --- | --- | --- | --- | --- |
+| C1 | First | 2026-11-01 | Read | |
+| C9 | Same \\| words | 2026-11-02 | Old check | |
+
+## Reviewed
+
+| # | Change | Verdict | Date |
+| --- | --- | --- | --- |
+| C40 | Closed duplicate | works | 2026-11-03 |
+""")
+        log = review_events.encode((review_events.ReviewLog(datetime.fromisoformat("2026-11-04T12:00:00+00:00"),
+                                                          "nate", "Read the new check"),))
+        _ = self.target.write_text("""---
+productions:
+  - "/new.md"
+  - "/shared.md"
+showrunner: after
+---
+
+# after showrunner: changes to review
+
+## To review
+
+| # | Change | Image | Urgency | Review log | Producer |
+| --- | --- | --- | --- | --- | --- |
+| C1 | New change | | after C2 | | unbound-producer |
+| C2 | Same \\| words | c15e81cb1cdd | | """ + log + """ | |
+| C4 | Closed duplicate | | | | |
+| C41 | Same \\| words | | | | |
+
+## Reviewed
+
+| # | Change | Verdict | Date |
+| --- | --- | --- | --- |
+| C3 | Reviewed in the new list | fine | 2026-11-04 |
+""")
+
+    def save_json(self, path: Path, content: object) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _ = path.write_text(json.dumps(content) + "\n")
+
+    def read_json(self, path: Path) -> object:
+        return cast(object, json.loads(path.read_text()))
+
+    def unrouted_alert(self, row: str) -> Path:
+        key = hashlib.sha256(json.dumps(["after", row, "No staff record for unbound-producer"]).encode()).hexdigest()
+        return self.links / change_routing.UNROUTED_FOLDER / (key + ".json")
+
+    def seed_review_state(self) -> None:
+        self.save_json(change_routing.delivery_path(self.links, self.source, "C1"), {"waiting_why": "old state"})
+        self.save_json(change_routing.delivery_path(self.links, self.source, "C9"), {"waiting_why": "duplicate"})
+        pending: change_page.StoredDeliveryIntent = {"attempt": "new-attempt", "state": "pending", "recipients": []}
+        self.save_json(change_routing.delivery_path(self.links, self.target, "C1"), {"validation": pending})
+        self.save_json(change_routing.delivery_path(self.links, self.target, "C2"),
+                       {"question": {"question_id": "1234", "text": "Which check?", "delivery": None}})
+        cleanup = change_review.PendingVerdictCleanup.for_row(self.links, self.target, "C3")
+        replace(cleanup, verdict="fine").save()
+        page = change_page.ReviewPage(self.target, self.root / "new.md", ("C1", "C2", "C4"), "original-token")
+        status = change_page.DeliveryStatus(self.links)
+        closeout = status.closeout_path(page, "C1")
+        self.save_json(closeout, {"review_list": str(self.target), "row": "C1", "messages": ["kept"]})
+        _ = status.review_save_receipt(page, "C1").write_text("new-attempt\n")
+        self.save_json(self.links / "abc123" / change_page.MANIFEST,
+                       {"review_list": str(self.target), "production": str(page.production),
+                        "rows": list(page.rows), "token": page.token})
+        self.save_json(self.links / "console" / change_page.BROWSER_MANIFEST, {"token": "browser", "initial": "after/C1"})
+        self.save_json(self.links / "console" / console.SEEN_NAME, {"review": ["before/C1", "after/C1", "after/C2"]})
+        self.save_json(self.unrouted_alert("C1"), {"sent": True, "last_try": 23})
+        self.save_json(review_later.path(), {"before/C1": "old", "after/C1": "new", "after/C2": "duplicate"})
+        self.save_json(urgency.queue_state_path("change-before"), {"current": "C1", "ended": {"C9": "old"}})
+        self.save_json(urgency.queue_state_path("change-after"), {"current": "C1", "ended": {"C1": "new"}})
+        self.save_json(urgency.queue_state_path("next-user"), {"current": "C1", "source": "change-after"})
+        self.save_json(scratch.holds_file(), {"/folder": {"task": "row:after-C2"}})
+
+    def test_join_keeps_destination_numbers_and_remaps_each_store(self) -> None:
+        self.seed_review_state()
+        other = change_review.list_file("other")
+        _ = other.write_text(self.target.read_text().replace("after C2", "after after/C1"))
+        old_bytes = self.source.read_bytes()
+        code, output, error = run("join-lists", "--from", "before", "--to", "after")
+        self.assertEqual((code, error), (0, ""))
+        self.assertIn("Rows kept: 3. Dropped: 3. Renumbered: 1. Held: 0.", output)
+        self.assertFalse(self.source.exists())
+        self.assertEqual([path.read_bytes() for path in self.root.glob(self.source.name + ".backup-*")], [old_bytes])
+
+        snapshot = change_review.review_snapshot(self.target)
+        self.assertEqual([row["#"] for row in snapshot.pending], ["C42", "C2", "C1"])
+        self.assertEqual([row["#"] for row in snapshot.reviewed], ["C4", "C3"])
+        self.assertEqual(snapshot.pending[1]["How to check"], "Old check")
+        self.assertEqual(snapshot.pending[2]["Urgency"], "after C2")
+        self.assertIn("Read the new check", snapshot.pending[1]["Review log"])
+        self.assertIn('# after showrunner: changes to review', snapshot.text)
+        self.assertIn('showrunner: after\n', snapshot.text)
+        self.assertEqual(snapshot.text.count('"/shared.md"'), 1)
+        self.assertIn('"/old.md"', snapshot.text)
+        self.assertIn('"/new.md"', snapshot.text)
+
+        self.assertEqual(self.read_json(change_routing.delivery_path(self.links, self.target, "C42")),
+                         {"waiting_why": "old state"})
+        self.assertFalse(change_routing.delivery_path(self.links, self.source, "C1").exists())
+        self.assertFalse(change_routing.delivery_path(self.links, self.source, "C9").exists())
+        slots = change_routing.delivery_slots(change_routing.delivery_path(self.links, self.target, "C1"))
+        self.assertEqual([intent.attempt for intent in slots.intents()], ["new-attempt"])
+        duplicate = change_routing.delivery_slots(change_routing.delivery_path(self.links, self.target, "C2"))
+        self.assertEqual(duplicate.waiting_why, "duplicate")
+        self.assertIsInstance(duplicate.question, delivery_state.OpenQuestion)
+        cleanup = change_review.PendingVerdictCleanup.for_row(self.links, self.target, "C3")
+        self.assertEqual(change_review.PendingVerdictCleanup.load(cleanup.intent), replace(cleanup, verdict="fine"))
+        page = change_page.page_at(self.links, "/abc123/changes.html")
+        self.assertEqual((page.rows, page.review_list), (("C1", "C2", "C4"), self.target))
+        self.assertEqual(page.token, "original-token")
+        status = change_page.DeliveryStatus(self.links)
+        self.assertEqual(status.closeout_fields(page, "C1"),
+                         {"review_list": str(self.target), "row": "C1", "messages": ["kept"]})
+        self.assertEqual(status.review_save_receipt(page, "C1").read_text(), "new-attempt\n")
+        self.assertEqual(self.read_json(self.links / "console" / console.SEEN_NAME),
+                         {"review": ["after/C42", "after/C1", "after/C2"]})
+        self.assertFalse(self.unrouted_alert("C42").exists())
+        self.assertEqual(self.read_json(self.unrouted_alert("C1")), {"sent": True, "last_try": 23})
+        self.assertEqual(self.read_json(review_later.path()), {"after/C42": "old", "after/C1": "new", "after/C2": "duplicate"})
+        self.assertFalse(urgency.queue_state_path("change-before").exists())
+        self.assertEqual(self.read_json(urgency.queue_state_path("change-after")),
+                         {"current": "C42", "ended": {"C2": "old", "C1": "new"}})
+        self.assertEqual(self.read_json(urgency.queue_state_path("next-user")),
+                         {"current": "C1", "source": "change-after"})
+        self.assertEqual(self.read_json(scratch.holds_file()), {"/folder": {"task": "row:after-C2"}})
+        self.assertEqual(change_review.pending(other)[0]["Urgency"], "after after/C1")
+
+    def test_join_dry_run_reports_remaps_without_changing_files(self) -> None:
+        self.seed_review_state()
+        before = {path: path.read_bytes() if path.is_file() else None for path in self.root.rglob("*")}
+        code, output, error = run("join-lists", "--from", "before", "--to", "after", "--dry-run")
+        self.assertEqual((code, error), (0, ""))
+        self.assertEqual([line for line in output.splitlines() if line.startswith(("keep ", "drop ", "renumber ", "join "))], [
+            "renumber before/C1 -> after/C42",
+            "join before/C9 -> after/C2",
+            "join before/C40 -> after/C4",
+            "drop after/C2 -> after/C2",
+            "drop after/C4 -> after/C4",
+            "drop after/C41 -> after/C2",
+        ])
+        self.assertIn("Rows kept: 3. Dropped: 3. Renumbered: 1. Held: 0.\n", output)
+        self.assertIn(str(change_routing.delivery_path(self.links, self.target, "C42")), output)
+        self.assertEqual({path: path.read_bytes() if path.is_file() else None for path in self.root.rglob("*")}, before)
+
+    def test_join_holds_a_reviewed_duplicate_and_keeps_the_original_open(self) -> None:
+        _ = change_review.record_verdict(self.target, "C2", "fine", date(2026, 11, 5), self.root / "new.md")
+        cleanup = change_review.PendingVerdictCleanup.for_row(self.links, self.target, "C2")
+        replace(cleanup, verdict="fine").save()
+        delivery = change_routing.delivery_path(self.links, self.target, "C2")
+        intent: change_page.StoredDeliveryIntent = {"attempt": "verdict-attempt", "state": "pending", "recipients": []}
+        self.save_json(delivery, {"verdict": intent})
+
+        for options in (("--dry-run",), ()):
+            code, output, error = run("join-lists", "--from", "before", "--to", "after", *options)
+            self.assertEqual((code, error), (0, ""))
+            self.assertIn('held before/C9 ("") and after/C2 ("fine")\n', output)
+            self.assertIn("join before/C9 -> after/C41\n", output)
+            self.assertIn("Rows kept: 3. Dropped: 2. Renumbered: 1. Held: 1.\n", output)
+        snapshot = change_review.review_snapshot(self.target)
+        self.assertEqual([row["#"] for row in snapshot.pending], ["C42", "C41", "C1"])
+        self.assertEqual(snapshot.pending[1]["How to check"], "Old check")
+        self.assertEqual(snapshot.pending[1]["Review log"], "")
+        row = next(row for row in snapshot.reviewed if row["#"] == "C2")
+        self.assertEqual((row["Change"], row["Verdict"], row["Date"]), ("Same | words", "fine", "2026-11-05"))
+        self.assertIn("Read the new check", row["Review log"])
+        self.assertEqual(change_review.PendingVerdictCleanup.load(cleanup.intent), replace(cleanup, verdict="fine"))
+        slots = change_routing.delivery_slots(delivery, strict=True)
+        self.assertEqual([item.attempt for item in slots.intents()], ["verdict-attempt"])
+
+    def test_join_holds_a_reviewed_duplicate_and_keeps_both_verdicts(self) -> None:
+        _ = change_review.record_verdict(self.target, "C4", "still broken", date(2026, 11, 6), self.root / "new.md")
+
+        code, output, error = run("join-lists", "--from", "before", "--to", "after")
+        self.assertEqual((code, error), (0, ""))
+        self.assertIn('held before/C40 ("works") and after/C4 ("still broken")\n', output)
+        self.assertIn("Rows kept: 3. Dropped: 2. Renumbered: 2. Held: 1.\n", output)
+        verdicts = [(row["#"], row["Verdict"], row["Date"]) for row in change_review.review_snapshot(self.target).reviewed
+                    if row["Change"] == "Closed duplicate"]
+        self.assertEqual(verdicts, [("C43", "works", "2026-11-03"), ("C4", "still broken", "2026-11-06")])
+
+    def test_join_drops_a_duplicate_that_is_still_to_review(self) -> None:
+        code, output, error = run("join-lists", "--from", "before", "--to", "after")
+        self.assertEqual((code, error), (0, ""))
+        self.assertIn("drop after/C2 -> after/C2\n", output)
+        self.assertIn("Rows kept: 3. Dropped: 3. Renumbered: 1. Held: 0.\n", output)
+        snapshot = change_review.review_snapshot(self.target)
+        self.assertEqual([row["#"] for row in snapshot.pending], ["C42", "C2", "C1"])
+        self.assertEqual([row["#"] for row in snapshot.reviewed], ["C4", "C3"])
+        self.assertIn("Read the new check", snapshot.pending[1]["Review log"])
+
+    def test_join_carries_cells_from_a_dropped_duplicate(self) -> None:
+        _ = self.target.write_text(self.target.read_text().replace(
+            "| after C2 |", "| |").replace("| c15e81cb1cdd | |", "| c15e81cb1cdd | after C1 |"))
+        for options in (("--dry-run",), ()):
+            code, output, error = run("join-lists", "--from", "before", "--to", "after", *options)
+            self.assertEqual((code, error), (0, ""))
+            self.assertEqual([line for line in output.splitlines() if line.startswith("carry ")], [
+                "carry image after/C2 -> after/C2",
+                "carry urgency after/C2 -> after/C2",
+                "carry review log after/C2 -> after/C2",
+            ])
+        row = change_review.review_snapshot(self.target).pending[1]
+        self.assertEqual((row["#"], row["Image"], row["Urgency"]), ("C2", "c15e81cb1cdd", "after C1"))
+
+    def test_join_preserves_a_nonempty_image_cell(self) -> None:
+        _ = self.source.write_text(self.source.read_text().replace("| Old check | |", "| Old check | 123456789abc |"))
+
+        code, output, error = run("join-lists", "--from", "before", "--to", "after")
+        self.assertEqual((code, error), (0, ""))
+        self.assertIn("drop after/C2 -> after/C2\n", output)
+        self.assertNotIn("carry image", output)
+        self.assertEqual(change_review.review_snapshot(self.target).pending[1]["Image"], "123456789abc")
+
+    def test_join_restores_list_and_delivery_files_if_the_staff_rename_fails(self) -> None:
+        self.seed_review_state()
+        before = {path: path.read_bytes() for path in self.root.rglob("*") if path.is_file()}
+
+        def fail_rename() -> None:
+            self.assertFalse(self.source.exists())
+            self.assertIn("| C1 | New change |", self.target.read_text())
+            raise OSError("staff rename failed")
+
+        with self.assertRaisesRegex(OSError, "staff rename failed"):
+            change_review.rename_list("before", "after", fail_rename)
+        self.assertEqual({path: path.read_bytes() for path in self.root.rglob("*")
+                          if path.is_file() and not path.name.endswith(".lock")}, before)
+
+
 class ChangeIdentityTests(unittest.TestCase):
     root: Path = Path()
     path: Path = Path()
@@ -2105,10 +3094,12 @@ class ChangeIdentityTests(unittest.TestCase):
     def setUp(self) -> None:
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         _ = self.enterContext(isolated_staff_file(self.root / "staff.json", {}))
+        register_list_keeper()
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
             "CHANGE_REVIEW_DIR": str(self.root), "REVIEW_LINKS_ROOT": str(self.root / "links"),
-            "NEXT_STATE_DIR": str(self.root / "next"), "SCRATCH_ROOT": str(self.root / "scratch"),
-            "SCRATCH_HOLDS": str(self.root / "holds.json")})))
+            "SHOWRUNNER_STATE_DIR": str(self.root / "list-state"),
+            "NEXT_STATE_DIR": str(self.root / "next"), copy_record.ROOT_ENV: str(self.root / "scratch"),
+            scratch.HOLDS_ENV: str(self.root / "holds.json")})))
         self.path = self.root / "change-review - natedev.md"
         top_doc = self.root / "top.md"
         self.doc = self.root / "child.md"
@@ -2180,7 +3171,7 @@ class ChangeIdentityTests(unittest.TestCase):
         _ = self.path.rename(legacy)
         _ = self.doc.write_text(f"- **Change review:** `{legacy}`\n")
         session = next(member.current_session for member in staff.snapshot().rows if member.name == "sdlc")
-        with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": session}):
+        with mock.patch.dict(os.environ, {"CODEX_THREAD_ID": session}):
             code, output, error = run("mark-important", "--row", "sdlc/C1")
         self.assertEqual((code, error), (0, ""))
         self.assertIn("C1", output)
@@ -2202,7 +3193,7 @@ class ChangeIdentityTests(unittest.TestCase):
         _ = self.path.write_text(rows)
         _ = legacy.write_text(rows)
         _ = self.doc.write_text(f"- **Change review:** `{legacy}`\n")
-        code, output, error = run("add", "--production", "sdlc", "--repo", str(self.root),
+        code, output, error = run_with_image("add", "--production", "sdlc", "--repo", str(self.root),
                                   "--change", "After the legacy row", "--check", "Read", "--see", "Text",
                                   "--urgency", "blocks", "--after", "sdlc/C41")
         self.assertEqual((code, output), (0, "C42\n"), error)
@@ -2221,15 +3212,25 @@ class ChangeIdentityTests(unittest.TestCase):
         for action, arguments in (("edit", ("--change", "Edited", "--check", "Read", "--see", "Text")),
                                   ("mark-important", ()), ("set-kind", ("--kind", "Read only"))):
             with self.subTest(action=action):
-                code, _, error = run(action, "--production", "sdlc", "--list", str(self.path),
+                code, _, error = run_with_image(action, "--production", "sdlc", "--list", str(self.path),
                                      "--row", "sdlc/C1", *arguments)
                 self.assertEqual((code, error), (0, ""))
                 self.assertIn("C1", [row["#"] for row in change_review.pending(self.path)])
                 self.assertNotIn("sdlc/C1", self.path.read_text())
-        code, output, error = run("add", "--production", "sdlc", "--list", str(self.path),
+        code, output, error = run_with_image("add", "--production", "sdlc", "--list", str(self.path),
                                   "--change", "After it", "--check", "Read", "--see", "Text", "--after", "sdlc/C1")
         self.assertEqual((code, output, error), (0, "C3\n", ""))
         self.assertIn("after C1", change_review.pending(self.path)[-1]["Urgency"])
+
+
+def _moved_log_keys(item: the_list.ListItem, old: str, new: str) -> the_list.ListItem:
+    """Return the item with one review key moved in its review link log events."""
+    def moved(entry: the_list.ItemChange) -> the_list.ItemChange:
+        if not isinstance(event := entry.what, the_list.ReviewLinksChanged):
+            return entry
+        return replace(entry, what=the_list.ReviewLinksChanged(
+            event.action, tuple(new if key == old else key for key in event.keys)))
+    return replace(item, log=tuple(map(moved, item.log)))
 
 
 class ActionTest(unittest.TestCase):
@@ -2240,62 +3241,1016 @@ class ActionTest(unittest.TestCase):
 
     @override
     def setUp(self) -> None:
-        directory = tempfile.TemporaryDirectory()
+        directory = tempfile.TemporaryDirectory(dir=os.environ["CHANGE_REVIEW_DIR"])
         self.addCleanup(directory.cleanup)
-        self.path = Path(directory.name) / "change-review.md"
+        root = Path(directory.name)
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
+            copy_record.ROOT_ENV: str(root / "scratch"),
+            scratch.HOLDS_ENV: str(root / "holds.json"),
+            "SHOWRUNNER_STATE_DIR": str(root / "list-state"),
+            "CHANGE_REVIEW_DIR": str(root),
+        })))
+        self.path = root / "change-review.md"
         _ = self.path.write_text(LIST, encoding="utf-8")
-        self.fresh = Path(directory.name) / "change-review" / "change-review - natedev.md"
+        self.fresh = root / "change-review" / "change-review - natedev.md"
 
-    def test_add_accepts_a_row_without_an_image_on_a_list_without_an_image_column(self) -> None:
-        _ = self.path.write_text("""## To review
+    def test_add_and_edit_hold_a_draft_and_store_the_revision(self) -> None:
+        for action in ("add", "edit"):
+            with self.subTest(action=action):
+                command = (action, "--production", DOC, "--list", str(self.path),
+                           "--change", "Keep the icons visible", "--see", "Both icons stay visible.")
+                if action == "edit":
+                    command += ("--row", "C76")
+                before = self.path.read_bytes()
+                code, _, errors = run_with_image(*command, "--check", "Read /tmp/icons.png.")
+                self.assertEqual(code, 1)
+                self.assertIn("Revise the change draft. omit-file-path: /tmp/icons.png", errors)
+                self.assertEqual(self.path.read_bytes(), before)
+                code, _, errors = run_with_image(*command, "--check", "Open the panel.")
+                self.assertEqual(code, 0, errors)
+                self.assertIn("Keep the icons visible", self.path.read_text())
+
+    def test_add_requires_an_image_and_adds_the_image_column_to_a_list(self) -> None:
+        original = """## To review
 
 | # | Change | Merged |
 | --- | --- | --- |
-""", encoding="utf-8")
-        self.assertEqual(run("add", "--production", DOC, "--list", str(self.path),
-                             "--change", "Manual change", "--check", "Read", "--see", "Result"), (0, "C1\n", ""))
+"""
+        _ = self.path.write_text(original, encoding="utf-8")
+        arguments = ("add", "--production", DOC, "--repo", str(self.path.parent), "--list", str(self.path),
+                     "--change", "Manual change", "--check", "Read", "--see", "Result")
+        code, output, error = run(*arguments)
+        self.assertEqual((code, output), (1, ""))
+        self.assertIn("a visible row requires an image", error)
+        self.assertEqual(self.path.read_text(encoding="utf-8"), original)
+
+        image = fixture_image()
+        with mock.patch.object(change_review, "now", return_value=ADD_TIME):
+            self.assertEqual(run(*arguments, "--image", image), (0, "C1\n", ""))
         row, = change_review.pending(self.path)
-        self.assertEqual(row["Change"], "Manual change")
-        self.assertNotIn(change_review.IMAGE, row)
+        self.assertRegex(row.pop(change_review.ADD_REQUEST), r"^[0-9a-f]{32}$")
+        self.assertEqual(row, {"#": "C1", "Change": "Manual change", "Merged": "2026-11-13 16:20",
+                               change_review.PRODUCTION: DEMO_ID, change_review.PRODUCER: "", change_review.IMAGE: image,
+                               change_review.ITEM: "L1"})
+
+    def test_add_saves_the_linked_closed_item_and_keeps_it_on_verdict(self) -> None:
+        item = the_list.add(KEEPER_ID, "Original request", owner=staff.StaffId(DEMO_ID), source="test",
+                            changes={"state": the_list.ItemState.WORKING})
+        _ = the_list.link(KEEPER_ID, item.id, ("natedev/C1",), source="test")
+        item = the_list.close(KEEPER_ID, item.id, "Finished", source="test")
+        _ = self.fresh.parent.mkdir()
+        code, output, error = run_with_image(
+            "add", "--production", DOC, "--list", str(self.fresh),
+            "--change", "Manual change", "--check", "Read", "--see", "The result.")
+        self.assertEqual((code, output, error), (0, "C1\n", ""))
+        self.assertEqual(change_review.pending(self.fresh)[0][change_review.ITEM], item.id)
+        linked = the_list.load(KEEPER_ID, item.id)
+        self.assertEqual(linked.reviews, ("natedev/C1",))
+        self.assertEqual(linked, item)
+        _ = change_review.record_verdict(self.fresh, "C1", "works", ADD_TIME.date(), PRODUCTION)
+        self.assertEqual(change_review.review_snapshot(self.fresh).reviewed[0][change_review.ITEM], item.id)
+        self.assertEqual(the_list.load(KEEPER_ID, item.id), linked)
+
+    def test_cli_failed_verdict_saves_its_words_on_the_item_in_the_row(self) -> None:
+        code, output, error = run_with_image(
+            "add", "--production", DOC, "--list", str(self.path),
+            "--change", "Manual change", "--check", "Read", "--see", "The result.")
+        self.assertEqual((code, output, error), (0, "C81\n", ""))
+        row = change_review.pending(self.path)[-1]
+        item = the_list.close(KEEPER_ID, row[change_review.ITEM], "Finished", source="test")
+        words = "The shield is missing."
+        arguments = ("verdict", "--production", DOC, "--list", str(self.path), "--row", "C81")
+        with mock.patch.object(the_list, "file_change_verdict_report", side_effect=OSError("The List write failed.")):
+            self.assertEqual(run(*arguments, "--verdict", f"not works: {words}"), (1, "", "The List write failed.\n"))
+        self.assertIn(row, change_review.pending(self.path))
+        code, _, error = run(*arguments, "--verdict", f"not works: {words}")
+        self.assertEqual((code, error), (0, ""))
+        saved, = the_list.records(KEEPER_ID, include_closed=True)
+        report = the_list.ListReport(the_list.ReportKind.CHANGE, "change-review/C81", words)
+        self.assertEqual((saved.id, saved.state, saved.closed, saved.report),
+                         (item.id, item.state, item.closed, report))
+        self.assertEqual(saved.log[-1].what, the_list.ChangeVerdict(report.evidence_key, words))
+        reviewed = change_review.review_snapshot(self.path).reviewed[0]
+        self.assertEqual((reviewed[change_review.ITEM], reviewed["Verdict"]), (item.id, f"not works: {words}"))
+        code, output, error = run(*arguments, "--verdict", f"not works: {words}")
+        self.assertEqual((code, error), (0, ""))
+        self.assertIn("already has this verdict", output)
+        self.assertEqual(the_list.load(KEEPER_ID, item.id), saved)
+
+    def test_cli_failed_verdict_skips_the_closed_item_after_unlink(self) -> None:
+        self.assertEqual(run_with_image("add", "--production", DOC, "--list", str(self.path),
+                                        "--change", "Manual change", "--check", "Read", "--see", "Result"),
+                         (0, "C81\n", ""))
+        identity = change_review.pending(self.path)[-1][change_review.ITEM]
+        _ = the_list.unlink(KEEPER_ID, identity, ("change-review/C81",), source="test")
+        closed = the_list.close(KEEPER_ID, identity, "Finished", source="test")
+        verdict = "not works: The shield is missing."
+
+        code, _, error = run("verdict", "--production", DOC, "--list", str(self.path), "--row", "C81", "--verdict", verdict)
+
+        self.assertEqual((code, error), (0, ""))
+        self.assertEqual(the_list.load(KEEPER_ID, identity), closed)
+        reviewed = change_review.review_snapshot(self.path).reviewed[0]
+        self.assertEqual((reviewed.get(change_review.ITEM, ""), reviewed["Verdict"]), ("", verdict))
+
+    def test_add_never_reads_a_list_number_from_the_row_title(self) -> None:
+        item = the_list.add(KEEPER_ID, "Existing work", owner=staff.StaffId(DEMO_ID), source="test", changes={})
+        title = f"List {item.number} rows in the report"
+        self.assertEqual(run_with_image("add", "--production", DOC, "--list", str(self.path),
+                                        "--change", title, "--check", "Read", "--see", "Result"), (0, "C81\n", ""))
+        self.assertEqual(change_review.pending(self.path)[-1]["Item"], "L2")
+
+    def test_cli_failed_verdict_follows_a_manual_link_move(self) -> None:
+        self.assertEqual(run_with_image("add", "--production", DOC, "--list", str(self.path),
+                                        "--change", "Manual change", "--check", "Read", "--see", "Result"),
+                         (0, "C81\n", ""))
+        row = change_review.pending(self.path)[-1]
+        key = "change-review/C81"
+        old = row[change_review.ITEM]
+        _ = the_list.close(KEEPER_ID, old, "Finished", source="test")
+        current = the_list.add(KEEPER_ID, "Current work", owner=staff.StaffId(DEMO_ID), source="test", changes={})
+        _ = the_list.link(KEEPER_ID, current.id, (key,), source="test")
+        closed = the_list.load(KEEPER_ID, old)
+
+        words = "The shield is missing."
+        code, _, error = run("verdict", "--production", DOC, "--list", str(self.path),
+                             "--row", "C81", "--verdict", f"not works: {words}")
+
+        self.assertEqual((code, error), (0, ""))
+        item = the_list.load(KEEPER_ID, current.id)
+        self.assertEqual((item.reviews, item.state), ((key,), current.state))
+        self.assertEqual(item.report, the_list.ListReport(the_list.ReportKind.CHANGE, key, words))
+        self.assertEqual(the_list.load(KEEPER_ID, old), closed)
+        reviewed = change_review.review_snapshot(self.path).reviewed[0]
+        self.assertEqual((reviewed[change_review.ITEM], reviewed["Verdict"]), (current.id, f"not works: {words}"))
+
+    def test_cli_failed_verdict_uses_the_open_item_with_a_legacy_duplicate_link(self) -> None:
+        self.assertEqual(run_with_image("add", "--production", DOC, "--list", str(self.path),
+                                        "--change", "Manual change", "--check", "Read", "--see", "Result"),
+                         (0, "C81\n", ""))
+        key = "change-review/C81"
+        old = change_review.pending(self.path)[-1][change_review.ITEM]
+        _ = the_list.close(KEEPER_ID, old, "Finished", source="test")
+        old_path = the_list.folder(KEEPER_ID) / f"{old}.md"
+        old_bytes = old_path.read_bytes()
+        current = the_list.add(KEEPER_ID, "Current work", owner=staff.StaffId(DEMO_ID), source="test", changes={})
+        _ = the_list.link(KEEPER_ID, current.id, (key,), source="test")
+        _ = old_path.write_bytes(old_bytes)
+        closed = the_list.load(KEEPER_ID, old)
+        self.assertEqual(closed.reviews, (key,))
+
+        words = "The shield is missing."
+        code, _, error = run("verdict", "--production", DOC, "--list", str(self.path),
+                             "--row", "C81", "--verdict", f"not works: {words}")
+
+        self.assertEqual((code, error), (0, ""))
+        self.assertEqual(the_list.load(KEEPER_ID, old), closed)
+        self.assertEqual(the_list.load(KEEPER_ID, current.id).report,
+                         the_list.ListReport(the_list.ReportKind.CHANGE, key, words))
+        reviewed = change_review.review_snapshot(self.path).reviewed[0]
+        self.assertEqual((reviewed[change_review.ITEM], reviewed["Verdict"]), (current.id, f"not works: {words}"))
+
+    def test_batch_failed_verdict_follows_the_review_link_after_all_rows_pass_checks(self) -> None:
+        self.assertEqual(run_with_image("add", "--production", DOC, "--list", str(self.path),
+                                        "--change", "Manual change", "--check", "Read", "--see", "Result"),
+                         (0, "C81\n", ""))
+        key = "change-review/C81"
+        original = change_review.pending(self.path)[-1][change_review.ITEM]
+        current = the_list.add(KEEPER_ID, "Current work", owner=staff.StaffId(DEMO_ID), source="test", changes={})
+        current = the_list.link(KEEPER_ID, current.id, (key,), source="test")
+        old_item = the_list.load(KEEPER_ID, original)
+        words = "The shield is missing."
+        verdict = f"not works: {words}"
+        entry = {"op": "verdict", "production": DOC, "list": str(self.path), "row": "C81", "verdict": verdict}
+        stale = entry | {"row": "C76", "verdict": "works", "validation": "old-check"}
+        batch = self.path.parent / "batch.json"
+        before = self.path.read_bytes()
+        _ = batch.write_text(json.dumps([entry, stale]), encoding="utf-8")
+
+        code, output, error = run("batch", "--file", str(batch))
+
+        self.assertEqual((code, output), (1, ""))
+        self.assertIn("batch item 1: this row has no open question", error)
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertEqual(the_list.load(KEEPER_ID, current.id), current)
+
+        _ = batch.write_text(json.dumps([entry]), encoding="utf-8")
+        code, _, error = run("batch", "--file", str(batch))
+        self.assertEqual((code, error), (0, ""))
+        saved = the_list.load(KEEPER_ID, current.id)
+        self.assertEqual(saved.report, the_list.ListReport(the_list.ReportKind.CHANGE, key, words))
+        self.assertEqual(saved.log[-1].what, the_list.ChangeVerdict(key, words))
+        self.assertEqual(saved.reviews, (key,))
+        self.assertEqual(the_list.load(KEEPER_ID, original), old_item)
+        reviewed = change_review.review_snapshot(self.path).reviewed[0]
+        self.assertEqual((reviewed[change_review.ITEM], reviewed["Verdict"]), (current.id, verdict))
+
+        code, output, error = run("batch", "--file", str(batch))
+        self.assertEqual((code, error), (0, ""))
+        self.assertIn("already has this verdict", output)
+        self.assertEqual(the_list.load(KEEPER_ID, current.id), saved)
+
+    def test_add_and_backfill_ignore_a_list_number_in_a_change_trailer(self) -> None:
+        item = the_list.add(KEEPER_ID, "Existing work", owner=staff.StaffId(DEMO_ID), source="test", changes={})
+        repo, _, head = origin_commits(self.path.parent)
+        title = f"List {item.number} rows in the report"
+        sha = self.reference_commit(repo, "Report rows", f"Change-Review: {title} | Read | Result", head)
+        self.assert_add_and_backfill_create_a_new_item(repo, sha, title)
+
+    def test_add_and_backfill_ignore_a_shared_image_on_another_change(self) -> None:
+        item = the_list.add(KEEPER_ID, "Existing work", owner=staff.StaffId(DEMO_ID), source="test", changes={})
+        repo, _, head = origin_commits(self.path.parent)
+        image = fixture_image()
+        own = self.reference_commit(repo, "Own change", f"Change-Review: Own change | Read | Result | image {image}", head)
+        other = self.reference_commit(repo, "Other change",
+                                      f"List {item.number}\n\nChange-Review: Other change | Read | Result | image {image}", head)
+        merge = self.reference_commit(repo, "Merge work", "", own, other)
+        self.assert_add_and_backfill_create_a_new_item(repo, merge, "Own change", image=image)
+
+    def test_add_ignores_a_commit_reference_that_backfill_proposes(self) -> None:
+        item = the_list.add(KEEPER_ID, "Existing work", owner=staff.StaffId(DEMO_ID), source="test", changes={})
+        repo, _, head = origin_commits(self.path.parent)
+        sha = self.reference_commit(repo, "Own change", f"List {item.number}", head)
+        self.assert_add_and_backfill_create_a_new_item(repo, sha, "Own change", proposal=f"{item.id} (commit text)")
+
+    def assert_add_and_backfill_create_a_new_item(self, repo: Path, sha: str, title: str, *, image: str = "",
+                                                  proposal: str = "") -> None:
+        _ = subprocess.run(["git", "-C", str(repo), "push", "origin", f"{sha}:refs/heads/main"], check=True, capture_output=True)
+        self.assertEqual(run("add", "--production", DOC, "--list", str(self.path), "--repo", str(repo), "--merged", sha,
+                             "--change", title, "--check", "Read", "--see", "Result", "--image", image or fixture_image()),
+                         (0, "C81\n", ""))
+        row = change_review.pending(self.path)[-1]
+        self.assertEqual(row["Item"], "L2")
+        text = self.path.read_text()
+        _ = self.path.write_text(text.replace(" | L2 | ", " |  | "))
+        item = the_list.load(KEEPER_ID, "L2")
+        _ = the_list.unlink(KEEPER_ID, item.id, ("change-review/C81",), source="test")
+        code, output, error = run("backfill-items", "--list", str(self.path), "--repo", str(repo))
+        self.assertEqual((code, error), (0, ""))
+        self.assertIn(f"change-review/C81 | {title} | no verdict | {proposal or 'new item: ' + title}", output)
+
+    def test_add_keeps_the_row_when_the_item_edit_fails(self) -> None:
+        with mock.patch.object(change_review, "sync_folder", side_effect=OSError("The item edit failed.")):
+            code, output, warning = run_with_image("add", "--production", DOC, "--list", str(self.path),
+                                                  "--change", "Change", "--check", "Read", "--see", "Result")
+        self.assertEqual((code, output), (0, "C81\n"))
+        self.assertEqual(change_review.pending(self.path)[-1]["Item"], "")
+        self.assertEqual(len(warning.splitlines()), 1)
+        self.assertIn("change-review/C81: Item stays empty.", warning)
+        item, = the_list.records(KEEPER_ID, include_closed=True)
+        self.assertEqual(item.reviews, ("change-review/C81",))
+
+    def test_add_reuses_the_item_with_a_direct_reverse_link(self) -> None:
+        item = the_list.add(KEEPER_ID, "Existing work", owner=staff.StaffId(DEMO_ID), source="test", changes={})
+        _ = the_list.link(KEEPER_ID, item.id, ("change-review/C81",), source="test")
+        self.assertEqual(run_with_image("add", "--production", DOC, "--list", str(self.path),
+                                        "--change", "New change", "--check", "Read", "--see", "Result"), (0, "C81\n", ""))
+        self.assertEqual(change_review.pending(self.path)[-1]["Item"], item.id)
+        self.assertEqual(len(the_list.records(KEEPER_ID, include_closed=True)), 1)
+
+    def test_add_reuses_a_review_link_created_after_a_join(self) -> None:
+        source = self.path.parent / "change-review - natedev.md"
+        target = self.path.parent / "change-review - linus.md"
+        args = ("add", "--production", DOC, "--check", "Read", "--see", "Result")
+        self.assertEqual(run_with_image(*args, "--list", str(source), "--change", "Same change"), (0, "C1\n", ""))
+        _ = target.write_text(source.read_text().replace("| C1 |", "| C2 |"))
+        with mock.patch.object(change_review, "lists_directory", return_value=self.path.parent):
+            _ = change_review.join_lists("natedev", "linus")
+        item = the_list.add(KEEPER_ID, "New work", owner=staff.StaffId(DEMO_ID), source="test", changes={})
+        item = the_list.link(KEEPER_ID, item.id, ("linus/C3",), source="test")
+        self.assertEqual(run_with_image(*args, "--list", str(target), "--change", "New change"), (0, "C3\n", ""))
+        row = change_review.pending(target)[-1]
+        self.assertEqual((row["#"], row[change_review.ITEM]), ("C3", item.id))
+        self.assertEqual(the_list.load(KEEPER_ID, item.id), item)
+        self.assertEqual(len(the_list.records(KEEPER_ID, include_closed=True)), 2)
+
+    def test_add_removes_older_links_when_it_creates_an_item_for_a_reused_key(self) -> None:
+        _ = self.path.write_text('---\njoined_rows:\n  - "change-review/C81 C76"\n---\n' + LIST)
+        older = [the_list.add(KEEPER_ID, title, owner=staff.StaffId(DEMO_ID), source="test", changes={})
+                 for title in ("Old work", "Other old work")]
+        for item in older:
+            keys = ("change-review/C81", f"another/C{item.number}")
+            encoded = json.dumps(json.dumps(keys))
+            path = the_list.folder(KEEPER_ID) / f"{item.id}.md"
+            _ = path.write_text(path.read_text().replace('reviews: "[]"', f"reviews: {encoded}"))
+            self.assertEqual(the_list.load(KEEPER_ID, item.id).reviews, keys)
+        self.assertEqual(run_with_image("add", "--production", DOC, "--list", str(self.path),
+                                        "--change", "New work", "--check", "Read", "--see", "Result"), (0, "C81\n", ""))
+        row = change_review.pending(self.path)[-1]
+        self.assertEqual(row[change_review.ITEM], "L3")
+        for item in older:
+            self.assertEqual(the_list.load(KEEPER_ID, item.id).reviews, (f"another/C{item.number}",))
+        key = "change-review/C81"
+        report = the_list.ListReport(the_list.ReportKind.VALIDATION, key, "Check the new work.")
+        destination = the_list.file_report(KEEPER_ID, report, "New work", owner=staff.StaffId(DEMO_ID),
+                                           producer=KEEPER_ID, unit="", source="test")
+        self.assertEqual(destination.number, 3)
+
+    def test_add_restores_a_displaced_link_when_the_new_item_write_fails(self) -> None:
+        _ = self.path.write_text('---\njoined_rows:\n  - "change-review/C81 C76"\n---\n' + LIST)
+        item = the_list.add(KEEPER_ID, "Old work", owner=staff.StaffId(DEMO_ID), source="test", changes={})
+        _ = the_list.link(KEEPER_ID, item.id, ("change-review/C81",), source="test")
+        record = the_list.folder(KEEPER_ID) / f"{item.id}.md"
+        before = record.read_bytes()
+        with mock.patch.object(the_list, "_save", side_effect=OSError("The List write failed.")):
+            code, output, warning = run_with_image("add", "--production", DOC, "--list", str(self.path),
+                                                   "--change", "New work", "--check", "Read", "--see", "Result")
+        self.assertEqual((code, output), (0, "C81\n"))
+        self.assertIn("change-review/C81: Item stays empty. The List write failed.", warning)
+        self.assertEqual(change_review.pending(self.path)[-1][change_review.ITEM], "")
+        self.assertEqual(record.read_bytes(), before)
+        self.assertEqual(len(the_list.records(KEEPER_ID, include_closed=True)), 1)
+
+    def test_join_moves_the_primary_item_key_with_its_row(self) -> None:
+        item = the_list.add(KEEPER_ID, "Original request", owner=staff.StaffId(DEMO_ID), source="test", changes={})
+        source = self.path.parent / "change-review - natedev.md"
+        target = self.path.parent / "change-review - linus.md"
+        _ = the_list.link(KEEPER_ID, item.id, ("natedev/C1",), source="test")
+        self.assertEqual(run_with_image("add", "--production", DOC, "--list", str(source),
+                                        "--change", "Manual change", "--check", "Read", "--see", "The result."),
+                         (0, "C1\n", ""))
+        before = the_list.load(KEEPER_ID, item.id)
+        with mock.patch.object(change_review, "lists_directory", return_value=self.path.parent):
+            _ = change_review.join_lists("natedev", "linus", dry_run=True)
+            self.assertEqual(the_list.load(KEEPER_ID, item.id), before)
+            _ = change_review.join_lists("natedev", "linus")
+        self.assertEqual(change_review.pending(target)[0][change_review.ITEM], item.id)
+        self.assertEqual(the_list.load(KEEPER_ID, item.id).reviews, ("linus/C1",))
+
+    def test_join_moves_linked_review_keys_in_the_item_log(self) -> None:
+        item = the_list.add(KEEPER_ID, "Original request", owner=staff.StaffId(DEMO_ID), source="test", changes={})
+        source = self.path.parent / "change-review - natedev.md"
+        _ = the_list.link(KEEPER_ID, item.id, ("natedev/C1",), source="test")
+        self.assertEqual(run_with_image("add", "--production", DOC, "--list", str(source),
+                                        "--change", "Manual change", "--check", "Read", "--see", "The result."),
+                         (0, "C1\n", ""))
+        with mock.patch.object(change_review, "lists_directory", return_value=self.path.parent):
+            _ = change_review.join_lists("natedev", "linus")
+        links = [entry.what for entry in the_list.load(KEEPER_ID, item.id).log
+                 if isinstance(entry.what, the_list.ReviewLinksChanged)]
+        self.assertEqual(links, [the_list.ReviewLinksChanged("Linked reviews", ("linus/C1",))])
+
+    def test_join_preserves_a_manual_link_move_with_a_stale_item_cell(self) -> None:
+        source = self.path.parent / "change-review - natedev.md"
+        self.assertEqual(run_with_image("add", "--production", DOC, "--list", str(source),
+                                        "--change", "Manual change", "--check", "Read", "--see", "Result"),
+                         (0, "C1\n", ""))
+        old = change_review.pending(source)[0][change_review.ITEM]
+        _ = the_list.close(KEEPER_ID, old, "Finished", source="test")
+        current = the_list.add(KEEPER_ID, "Current work", owner=staff.StaffId(DEMO_ID), source="test", changes={})
+        current = the_list.link(KEEPER_ID, current.id, ("natedev/C1", "another/C2"), source="test")
+        closed = the_list.load(KEEPER_ID, old)
+
+        with mock.patch.object(change_review, "lists_directory", return_value=self.path.parent):
+            _ = change_review.join_lists("natedev", "linus")
+
+        moved = replace(current, reviews=("linus/C1", "another/C2"))
+        self.assertEqual(the_list.load(KEEPER_ID, current.id), _moved_log_keys(moved, "natedev/C1", "linus/C1"))
+        self.assertEqual(the_list.load(KEEPER_ID, old), _moved_log_keys(closed, "natedev/C1", "linus/C1"))
+
+    def test_join_keeps_only_the_item_named_in_the_retained_row(self) -> None:
+        source = self.path.parent / "change-review - natedev.md"
+        target = self.path.parent / "change-review - linus.md"
+        args = ("add", "--production", DOC, "--change", "Same change", "--check", "Read", "--see", "Result")
+        for path in (source, target):
+            self.assertEqual(run_with_image(*args, "--list", str(path)), (0, "C1\n", ""))
+        kept = change_review.pending(source)[0][change_review.ITEM]
+        dropped = change_review.pending(target)[0][change_review.ITEM]
+        _ = the_list.link(KEEPER_ID, dropped, ("another/C2",), source="test")
+        with mock.patch.object(change_review, "lists_directory", return_value=self.path.parent):
+            _ = change_review.join_lists("natedev", "linus")
+
+        row, = change_review.pending(target)
+        self.assertEqual((row["#"], row[change_review.ITEM]), ("C1", kept))
+        item = the_list.load(KEEPER_ID, kept)
+        report = the_list.ListReport(the_list.ReportKind.VALIDATION, "linus/C1", "Check the change.")
+        destination = the_list.file_report(KEEPER_ID, report, item.title, owner=item.owner, producer=KEEPER_ID,
+                                           unit="", source="test")
+        self.assertEqual(destination.number, item.number)
+        self.assertEqual(the_list.load(KEEPER_ID, kept).reviews, ("linus/C1",))
+        self.assertEqual(the_list.load(KEEPER_ID, dropped).reviews, ("another/C2",))
+
+    def test_join_with_blank_item_cells_keeps_the_retained_rows_original_link(self) -> None:
+        source = self.path.parent / "change-review - natedev.md"
+        target = self.path.parent / "change-review - linus.md"
+        args = ("add", "--production", DOC, "--change", "Same change", "--check", "Read", "--see", "Result")
+        items: list[str] = []
+        for path in (source, target):
+            self.assertEqual(run_with_image(*args, "--list", str(path)), (0, "C1\n", ""))
+            identity = change_review.pending(path)[0][change_review.ITEM]
+            items.append(identity)
+            _ = path.write_text(path.read_text().replace(f" | {identity} | ", " |  | "))
+            self.assertEqual(change_review.pending(path)[0][change_review.ITEM], "")
+        kept, dropped = items
+        _ = the_list.link(KEEPER_ID, dropped, ("another/C2",), source="test")
+        with mock.patch.object(change_review, "lists_directory", return_value=self.path.parent):
+            _ = change_review.join_lists("natedev", "linus")
+
+        row, = change_review.pending(target)
+        self.assertEqual((row["#"], row[change_review.ITEM]), ("C1", ""))
+        item = the_list.load(KEEPER_ID, kept)
+        report = the_list.ListReport(the_list.ReportKind.CHANGE, "linus/C1", "The shield is missing.")
+        destination = the_list.file_report(KEEPER_ID, report, item.title, owner=item.owner, producer=KEEPER_ID,
+                                           unit="", source="test", retry=the_list.ReportRetry.UPDATE)
+        self.assertEqual(destination.number, item.number)
+        saved = the_list.load(KEEPER_ID, kept)
+        self.assertEqual((saved.reviews, saved.report), (("linus/C1",), report))
+        self.assertEqual(the_list.load(KEEPER_ID, dropped).reviews, ("another/C2",))
+
+    def test_join_does_not_copy_the_dropped_rows_stale_item_into_a_failed_verdict(self) -> None:
+        source = self.path.parent / "change-review - natedev.md"
+        target = self.path.parent / "change-review - linus.md"
+        _ = source.write_text(LIST)
+        self.assertEqual(run_with_image("add", "--production", DOC, "--list", str(target),
+                                        "--change", "Panels keep shields", "--check", "Read", "--see", "Result"),
+                         (0, "C1\n", ""))
+        stale_id = change_review.pending(target)[0][change_review.ITEM]
+        current = the_list.add(KEEPER_ID, "Current work", owner=staff.StaffId(DEMO_ID), source="test", changes={})
+        _ = the_list.link(KEEPER_ID, current.id, ("linus/C1",), source="test")
+        closed = the_list.close(KEEPER_ID, stale_id, "Finished", source="test")
+
+        with mock.patch.object(change_review, "lists_directory", return_value=self.path.parent):
+            _ = change_review.join_lists("natedev", "linus")
+        verdict = "not works: The shield is missing."
+        code, _, error = run("verdict", "--production", DOC, "--list", str(target), "--row", "C1", "--verdict", verdict)
+
+        self.assertEqual((code, error), (0, ""))
+        self.assertEqual(the_list.load(KEEPER_ID, stale_id), closed)
+        self.assertEqual(the_list.load(KEEPER_ID, current.id).reviews, ())
+        reviewed = change_review.review_snapshot(target).reviewed[0]
+        self.assertEqual((reviewed["#"], reviewed.get(change_review.ITEM, ""), reviewed["Verdict"]), ("C1", "", verdict))
+
+    def test_join_moves_the_review_link_and_keeps_the_report_key(self) -> None:
+        source = self.path.parent / "change-review - natedev.md"
+        self.assertEqual(run_with_image("add", "--production", DOC, "--list", str(source),
+                                        "--change", "Manual change", "--check", "Read", "--see", "The result."),
+                         (0, "C1\n", ""))
+        item, = the_list.records(KEEPER_ID, include_closed=True)
+        report = the_list.ListReport(the_list.ReportKind.CHANGE, "natedev/C1", "Check this again.")
+        _ = the_list.file_report(KEEPER_ID, report, item.title, owner=item.owner, producer=KEEPER_ID,
+                                 unit="", source="test")
+        with mock.patch.object(change_review, "lists_directory", return_value=self.path.parent):
+            _ = change_review.join_lists("natedev", "linus")
+        moved = the_list.load(KEEPER_ID, item.id)
+        self.assertEqual(moved.reviews, ("linus/C1",))
+        expected = replace(report, evidence_key="linus/C1", original_evidence_key="natedev/C1")
+        self.assertEqual(moved.report, expected)
+        _ = the_list.update(KEEPER_ID, item.id, {"latest_status": "Ready for another check."}, source="test")
+        self.assertEqual(the_list.load(KEEPER_ID, item.id).report, expected)
+
+    def test_join_holds_two_rows_that_each_carry_a_report(self) -> None:
+        source = self.path.parent / "change-review - natedev.md"
+        target = self.path.parent / "change-review - linus.md"
+        _ = source.write_text(LIST)
+        _ = target.write_text(LIST)
+        items: list[tuple[str, the_list.ListReport]] = []
+        for owner in ("natedev", "linus"):
+            report = the_list.ListReport(the_list.ReportKind.CHANGE, f"{owner}/C76", f"Check the change for {owner}.")
+            filed = the_list.file_report(KEEPER_ID, report, "Report", owner=staff.StaffId(DEMO_ID),
+                                         producer=KEEPER_ID, unit="", source="test")
+            items.append((f"L{filed.number}", report))
+        paths = [source, target, *the_list.folder(KEEPER_ID).glob("L*.md")]
+        before = [path.read_bytes() for path in paths]
+        with mock.patch.object(change_review, "lists_directory", return_value=self.path.parent):
+            _ = change_review.join_lists("natedev", "linus", dry_run=True)
+            self.assertEqual([path.read_bytes() for path in paths], before)
+            _ = change_review.join_lists("natedev", "linus")
+        self.assertFalse(source.exists())
+        self.assertEqual([row["#"] for row in change_review.pending(target)], ["C81", "C77", "C76"])
+        moved = replace(items[0][1], evidence_key="linus/C81", original_evidence_key="natedev/C76")
+        for (identity, report), key in zip(items, ("linus/C81", "linus/C76")):
+            saved = the_list.load(KEEPER_ID, identity)
+            self.assertEqual((saved.report, saved.reviews), (moved if key == "linus/C81" else report, (key,)))
+        kept_id, expected = items[0]
+        routed = the_list.file_report(KEEPER_ID, replace(expected, evidence_key="linus/C81"), "Report",
+                                     owner=staff.StaffId(DEMO_ID), producer=KEEPER_ID, unit="", source="test")
+        self.assertEqual(f"L{routed.number}", kept_id)
+
+    def test_verdict_written_before_a_join_reaches_the_moved_row(self) -> None:
+        source = self.path.parent / "change-review - natedev.md"
+        target = self.path.parent / "change-review - linus.md"
+        _ = source.write_text(LIST)
+        _ = target.write_text(LIST.replace("Panels keep shields", "Different change").replace("Fonts redraw", "Different fonts"))
+        with mock.patch.object(change_review, "lists_directory", return_value=self.path.parent):
+            _ = change_review.join_lists("natedev", "linus")
+            verdict = "not works: The shield is missing."
+            code, _, error = run("verdict", "--production", DOC, "--list", str(source), "--row", "C76", "--verdict", verdict)
+        self.assertEqual((code, error), (0, ""))
+        reviewed, = (row for row in change_review.review_snapshot(target).reviewed if row["Change"] == "Panels keep shields")
+        self.assertNotEqual(reviewed["#"], "C76")
+        self.assertEqual(reviewed["Verdict"], verdict)
+        self.assertEqual(change_review.joined_key("natedev/C76", folder=self.path.parent), f"linus/{reviewed['#']}")
+        self.assertEqual(next(row for row in change_review.pending(target) if row["#"] == "C76")["Change"], "Different change")
+
+    def test_join_skips_an_unreadable_unrelated_list_item(self) -> None:
+        source = self.path.parent / "change-review - natedev.md"
+        target = self.path.parent / "change-review - linus.md"
+        _ = source.write_text(LIST)
+        linked = the_list.add(KEEPER_ID, "Linked work", owner=staff.StaffId(DEMO_ID), source="test", changes={})
+        _ = the_list.link(KEEPER_ID, linked.id, ("natedev/C76",), source="test")
+        linked_path = the_list.folder(KEEPER_ID) / f"{linked.id}.md"
+        original = linked_path.read_bytes()
+        broken = linked_path.with_name("L999.md")
+        _ = broken.write_bytes(b"\xff")
+
+        with mock.patch.object(change_review, "lists_directory", return_value=self.path.parent):
+            _ = linked_path.write_bytes(original + b"\xff")
+            with self.assertRaisesRegex(the_list.IncompleteListScan, linked.id):
+                _ = change_review.join_lists("natedev", "linus")
+            _ = linked_path.write_bytes(original)
+            _ = change_review.join_lists("natedev", "linus")
+
+        self.assertFalse(source.exists())
+        self.assertTrue(target.exists())
+        self.assertEqual(the_list.load(KEEPER_ID, linked.id).reviews, ("linus/C76",))
+        self.assertEqual(broken.read_bytes(), b"\xff")
+
+    def test_join_refuses_a_damaged_item_that_links_to_a_dropped_row(self) -> None:
+        source = self.path.parent / "change-review - natedev.md"
+        target = self.path.parent / "change-review - linus.md"
+        args = ("add", "--production", DOC, "--check", "Read", "--see", "Result")
+        self.assertEqual(run_with_image(*args, "--list", str(source), "--change", "Same change"), (0, "C1\n", ""))
+        kept = change_review.pending(source)[0][change_review.ITEM]
+        _ = target.write_text(source.read_text().replace("| C1 |", "| C2 |").replace(f"| {kept} |", "|  |"))
+        item = the_list.add(KEEPER_ID, "Old work", owner=staff.StaffId(DEMO_ID), source="test", changes={})
+        _ = the_list.link(KEEPER_ID, item.id, ("linus/C2",), source="test")
+        path = the_list.folder(KEEPER_ID) / f"{item.id}.md"
+        original = path.read_bytes()
+        _ = path.write_bytes(original + b"\xff")
+        before = source.read_bytes(), target.read_bytes()
+
+        with mock.patch.object(change_review, "lists_directory", return_value=self.path.parent):
+            with self.assertRaisesRegex(the_list.IncompleteListScan, item.id):
+                _ = change_review.join_lists("natedev", "linus")
+            self.assertEqual((source.read_bytes(), target.read_bytes()), before)
+            _ = path.write_bytes(original)
+            _ = change_review.join_lists("natedev", "linus")
+
+        self.assertEqual(the_list.load(KEEPER_ID, item.id).reviews, ())
+        self.assertEqual(run_with_image(*args, "--list", str(target), "--change", "New change"), (0, "C3\n", ""))
+        self.assertNotEqual(change_review.pending(target)[-1][change_review.ITEM], item.id)
+
+    def test_join_preserves_crlf_in_list_evidence(self) -> None:
+        source = self.path.parent / "change-review - natedev.md"
+        _ = source.write_text(LIST)
+        evidence = "First line.\r\nSecond line."
+        item = the_list.add(KEEPER_ID, "Report", owner=staff.StaffId(DEMO_ID), source="test",
+                            changes={"evidence": evidence})
+        words = "Read the first line.\nRead the second line."
+        _ = the_list.file_change_verdict_report(item.id, "natedev/C76", words, title=item.title)
+        self.assertEqual(the_list.load(KEEPER_ID, item.id).evidence, evidence)
+        with mock.patch.object(change_review, "lists_directory", return_value=self.path.parent):
+            _ = change_review.join_lists("natedev", "linus")
+        moved = the_list.load(KEEPER_ID, item.id)
+        self.assertEqual((moved.evidence, moved.reviews), (evidence, ("linus/C76",)))
+        verdict = moved.log[-1].what
+        assert isinstance(verdict, the_list.ChangeVerdict)
+        self.assertEqual((verdict.evidence_key, verdict.words), ("linus/C76", words))
+
+    def test_join_keeps_destination_links_and_reports_on_their_rows(self) -> None:
+        source = self.path.parent / "change-review - natedev.md"
+        target = self.path.parent / "change-review - linus.md"
+        _ = source.write_text(LIST)
+        _ = target.write_text(LIST.replace("Panels keep shields", "Different change").replace("Fonts redraw", "Different fonts"))
+        item = the_list.add(KEEPER_ID, "Legacy work", owner=staff.StaffId(DEMO_ID), source="test", changes={})
+        _ = the_list.link(KEEPER_ID, item.id, ("linus/C76",), source="test")
+        report = the_list.ListReport(the_list.ReportKind.CHANGE, "linus/C76", "Check the change.")
+        _ = the_list.file_report(KEEPER_ID, report, item.title, owner=item.owner, producer=KEEPER_ID,
+                                 unit="", source="test")
+        other_report = the_list.ListReport(the_list.ReportKind.CHANGE, "linus/C77", "Check fonts.")
+        other = the_list.file_report(KEEPER_ID, other_report, "Report only", owner=item.owner, producer=KEEPER_ID,
+                                     unit="", source="test")
+        other_id = f"L{other.number}"
+        record = the_list.folder(KEEPER_ID) / f"{other_id}.md"
+        _ = record.write_text("".join(line for line in record.read_text().splitlines(keepends=True)
+                                      if not line.startswith("reviews: ")))
+        with mock.patch.object(change_review, "lists_directory", return_value=self.path.parent):
+            _ = change_review.join_lists("natedev", "linus")
+        rows = {row["Change"]: row["#"] for row in change_review.pending(target)}
+        self.assertEqual((rows["Different change"], rows["Different fonts"]), ("C76", "C77"))
+        self.assertNotIn(rows["Panels keep shields"], ("C76", "C77"))
+        self.assertEqual(the_list.load(KEEPER_ID, item.id).reviews, ("linus/C76",))
+        self.assertEqual(the_list.load(KEEPER_ID, item.id).report, report)
+        self.assertEqual(the_list.load(KEEPER_ID, other_id).report, other_report)
+
+    def test_add_saves_retry_id_on_an_existing_reverse_link(self) -> None:
+        item = the_list.add(KEEPER_ID, "Existing work", owner=staff.StaffId(DEMO_ID), source="test", changes={})
+        source = self.path.parent / "change-review - natedev.md"
+        _ = the_list.link(KEEPER_ID, item.id, ("natedev/C1",), source="test")
+        args = ("add", "--production", DOC, "--list", str(source), "--change", "New change",
+                "--check", "Read", "--see", "Result")
+        with mock.patch.object(change_review, "uuid4", return_value=UUID(hex="a" * 32)):
+            self.assertEqual(run_with_image(*args), (0, "C1\n", ""))
+        self.assertEqual(change_review.pending(source)[0][change_review.ITEM], item.id)
+        before = source.read_bytes()
+        with mock.patch.object(change_review, "uuid4", return_value=UUID(hex="a" * 32)):
+            self.assertEqual(run_with_image(*args), (1, "", "natedev/C1: the add request is already saved\n"))
+        self.assertEqual(source.read_bytes(), before)
+
+    def test_add_skips_an_unreadable_sibling_list(self) -> None:
+        broken = self.path.parent / "change-review - unrelated.md"
+        _ = broken.write_bytes(b"\xff")
+        args = ("add", "--production", DOC, "--list", str(self.path), "--change", "New change",
+                "--check", "Read", "--see", "Result", "--request-id", "a" * 32)
+        self.assertEqual(run_with_image(*args), (0, "C81\n", ""))
+        self.assertEqual(change_review.pending(self.path)[-1][change_review.ADD_REQUEST], "a" * 32)
+        self.assertEqual(run_with_image(*args), (1, "", "change-review/C81: the add request is already saved\n"))
+        self.assertEqual(broken.read_bytes(), b"\xff")
+
+    def test_add_retry_id_follows_the_row_through_a_join(self) -> None:
+        source = self.path.parent / "change-review - natedev.md"
+        target = self.path.parent / "change-review - linus.md"
+        args = ("add", "--production", DOC, "--change", "Original change", "--check", "Read", "--see", "Result")
+        with mock.patch.object(change_review, "uuid4", return_value=UUID(hex="b" * 32)):
+            self.assertEqual(run_with_image(*args, "--list", str(source)), (0, "C1\n", ""))
+        with mock.patch.object(change_review, "lists_directory", return_value=self.path.parent):
+            _ = change_review.join_lists("natedev", "linus")
+        before = target.read_bytes()
+        with mock.patch.object(change_review, "uuid4", return_value=UUID(hex="b" * 32)):
+            for path in (source, target):
+                with self.subTest(path=path):
+                    self.assertEqual(run_with_image(*args, "--list", str(path)),
+                                     (1, "", "linus/C1: the add request is already saved\n"))
+        self.assertFalse(source.exists())
+        self.assertEqual(target.read_bytes(), before)
+
+    def test_add_retry_accepts_the_same_image_file_after_registration(self) -> None:
+        image = self.path.parent / "change.png"
+        _ = image.write_bytes(b"private review image")
+        args = ("add", "--production", DOC, "--list", str(self.fresh), "--change", "Original change",
+                "--check", "Read", "--see", "Result", "--request-id", "d" * 32, "--image", str(image))
+        with mock.patch.object(change_review, "write_text_atomic", side_effect=OSError("test write failed")):
+            self.assertEqual(run(*args)[0], 1)
+        self.assertEqual(run(*args), (0, "C1\n", ""))
+        self.assertEqual(len(the_list.records(KEEPER_ID, include_closed=True)), 1)
+
+    def test_distinct_manual_add_succeeds_after_a_failed_row_write(self) -> None:
+        source = self.path.parent / "change-review - natedev.md"
+        args = ("add", "--production", DOC, "--list", str(source), "--check", "Read", "--see", "Result")
+        with mock.patch.object(change_review, "write_text_atomic", side_effect=OSError("test write failed")):
+            code, _, error = run_with_image(*args, "--change", "Failed change")
+        self.assertEqual(code, 1)
+        self.assertIn("Repeat the add", error)
+        self.assertFalse(source.exists())
+        self.assertEqual(the_list.records(KEEPER_ID, include_closed=True), [])
+        self.assertEqual(run_with_image(*args, "--change", "Independent change"), (0, "C1\n", ""))
+        item, = the_list.records(KEEPER_ID, include_closed=True)
+        self.assertEqual((item.title, item.reviews), ("Independent change", ("natedev/C1",)))
+
+    def test_backfill_does_not_infer_a_join_from_backup_text(self) -> None:
+        item = the_list.add(KEEPER_ID, "Existing review", owner=staff.StaffId(DEMO_ID), source="test", changes={})
+        _ = the_list.link(KEEPER_ID, item.id, ("natedev/C76",), source="test")
+        latest = self.path.parent / "change-review - linus.md"
+        backup = self.path.parent / "change-review - natedev.md.backup-20261129T194154562877"
+        content = LIST.replace("Panels keep shields | 2026-10-14", "Panels keep shields | 2026-10-14 · 4df0033a1a")
+        _ = latest.write_text(content)
+        _ = backup.write_text(content)
+        status, output, error = run("backfill-items", "--list", str(latest))
+        self.assertEqual((status, error), (0, ""))
+        self.assertIn("linus/C76 | Panels keep shields | no verdict | new item: Panels keep shields", output)
+        self.assertEqual(the_list.load(KEEPER_ID, item.id).reviews, ("natedev/C76",))
+
+    def test_backfill_rejects_a_direct_reverse_link_to_a_reused_number(self) -> None:
+        item = the_list.add(KEEPER_ID, "Existing review", owner=staff.StaffId(DEMO_ID), source="test", changes={})
+        _ = the_list.link(KEEPER_ID, item.id, ("linus/C76",), source="test")
+        latest = self.path.parent / "change-review - linus.md"
+        reused = LIST.replace("C76 | Panels keep shields", "C31 | Panels keep shields").replace(
+            "C77 | Fonts redraw", "C76 | Fonts redraw")
+        _ = latest.write_text('---\njoined_rows:\n  - "linus/C76 C31"\n---\n' + reused)
+        status, output, error = run("backfill-items", "--list", str(latest))
+        self.assertEqual((status, error), (0, ""))
+        self.assertIn("linus/C76 | Fonts redraw | no verdict | new item: Fonts redraw", output)
+        self.assertIn("linus/C31 | Panels keep shields | no verdict | new item: Panels keep shields", output)
+
+    def test_backfill_uses_a_matching_commit_when_a_join_reused_the_key(self) -> None:
+        stale = the_list.add(KEEPER_ID, "Old work", owner=staff.StaffId(DEMO_ID), source="test", changes={})
+        item = the_list.add(KEEPER_ID, "Current work", owner=staff.StaffId(DEMO_ID), source="test", changes={})
+        _ = the_list.link(KEEPER_ID, stale.id, ("change-review/C76",), source="test")
+        repo, _, head = origin_commits(self.path.parent)
+        sha = self.reference_commit(repo, "Panels keep shields", f"List {item.number}", head)
+        rows = LIST.replace("Panels keep shields | 2026-10-14", f"Panels keep shields | {sha}")
+        _ = self.path.write_text('---\njoined_rows:\n  - "change-review/C76 C77"\n---\n' + rows)
+        status, output, error = run("backfill-items", "--list", str(self.path), "--repo", str(repo))
+        self.assertEqual((status, error), (0, ""))
+        self.assertIn(f"change-review/C76 | Panels keep shields | no verdict | {item.id} (commit text)", output)
+
+    def test_backfill_rejects_a_reused_key_even_when_the_titles_match(self) -> None:
+        item = the_list.add(KEEPER_ID, "Old work", owner=staff.StaffId(DEMO_ID), source="test", changes={})
+        _ = the_list.link(KEEPER_ID, item.id, ("change-review/C76",), source="test")
+        rows = LIST.replace("| C70 | Older |", "| C70 | Panels keep shields |")
+        _ = self.path.write_text('---\njoined_rows:\n  - "change-review/C76 C70"\n---\n' + rows)
+        status, output, error = run("backfill-items", "--list", str(self.path))
+        self.assertEqual((status, error), (0, ""))
+        self.assertIn("change-review/C76 | Panels keep shields | no verdict | new item: Panels keep shields", output)
+
+    def test_backfill_trusts_a_direct_reverse_link_without_a_join_backup(self) -> None:
+        item = the_list.add(KEEPER_ID, "Existing review", owner=staff.StaffId(DEMO_ID), source="test", changes={})
+        _ = the_list.link(KEEPER_ID, item.id, ("linus/C76",), source="test")
+        latest = self.path.parent / "change-review - linus.md"
+        _ = latest.write_text(LIST)
+        status, output, error = run("backfill-items", "--list", str(latest))
+        self.assertEqual((status, error), (0, ""))
+        self.assertIn(f"linus/C76 | Panels keep shields | no verdict | {item.id} (reviews key)", output)
+
+    def test_backfill_follows_join_records_through_renumber_and_rename(self) -> None:
+        source = self.path.parent / "change-review - before.md"
+        middle = self.path.parent / "change-review - natedev.md"
+        latest = self.path.parent / "change-review - linus.md"
+        _ = source.write_text(LIST.replace("C76 | Panels keep shields", "C75 | Other change"))
+        content = LIST.replace("Panels keep shields | 2026-10-14", "Panels keep shields | 2026-10-14 · 4df0033a1a")
+        _ = middle.write_text(content)
+        with mock.patch.object(change_review, "lists_directory", return_value=self.path.parent):
+            _ = change_review.join_lists("before", "natedev")
+            _ = change_review.join_lists("natedev", "linus")
+        item = the_list.add(KEEPER_ID, "Existing review", owner=staff.StaffId(DEMO_ID), source="test", changes={})
+        _ = the_list.link(KEEPER_ID, item.id, ("before/C75",), source="test")
+        status, output, error = run("backfill-items", "--list", str(latest))
+        self.assertEqual((status, error), (0, ""))
+        moved, = [row["#"] for row in change_review.pending(latest) if row["Change"] == "Other change"]
+        self.assertNotEqual(moved, "C75")
+        self.assertIn(f"linus/{moved} | Other change | no verdict | {item.id} (reviews key)", output)
+        self.assertIn("linus/C76 | Panels keep shields | no verdict | new item: Panels keep shields", output)
+        _ = latest.write_text(latest.read_text().replace('joined_rows:\n', 'joined_rows:\n  - "before/C75 C76"\n', 1))
+        status, output, error = run("backfill-items", "--list", str(latest))
+        self.assertEqual((status, error), (0, ""))
+        self.assertIn(f"linus/{moved} | Other change | no verdict | new item: Other change", output)
+        self.assertIn("linus/C76 | Panels keep shields | no verdict | new item: Panels keep shields", output)
+
+    @staticmethod
+    def reference_commit(repo: Path, subject: str, body: str, *parents: str) -> str:
+        tree = subprocess.check_output(["git", "-C", str(repo), "rev-parse", f"{parents[0]}^{{tree}}"],
+                                       text=True).strip()
+        args = [arg for parent in parents for arg in ("-p", parent)]
+        return subprocess.check_output(["git", "-C", str(repo), "commit-tree", tree, *args,
+                                        "-m", subject, "-m", body], text=True).strip()
+
+    def test_backfill_ignores_a_merge_without_a_commit_that_matches_the_row(self) -> None:
+        item = the_list.add(KEEPER_ID, "Existing item", owner=staff.StaffId(DEMO_ID), source="test", changes={})
+        repo, first, head = origin_commits(self.path.parent)
+        other = self.reference_commit(repo, "Change push words", f"List {item.number}", first)
+        merge = self.reference_commit(repo, "Merge work", "Merge work", head, other)
+        _ = self.path.write_text(LIST.replace("Panels keep shields | 2026-10-14", f"Panels keep shields | {merge}"))
+        status, output, error = run("backfill-items", "--list", str(self.path), "--repo", str(repo))
+        self.assertEqual((status, error), (0, ""))
+        self.assertIn("change-review/C76 | Panels keep shields | no verdict | new item: Panels keep shields", output)
+
+    def test_backfill_reads_list_reference_forms_in_commit_bodies(self) -> None:
+        item = the_list.add(KEEPER_ID, "Existing item", owner=staff.StaffId(DEMO_ID), source="test", changes={})
+        repo, _, head = origin_commits(self.path.parent)
+        original = LIST.replace("| C77 | Fonts redraw | 2026-10-14 |", "| C77 | Fonts redraw | {sha} |")
+        forms = (f"List {item.number}", f"(List {item.number})", f"List {item.number} part 2",
+                 f"LIST {item.number}, {item.number}", f"List {item.number}. Phase L999999.")
+        for form in forms:
+            with self.subTest(form=form):
+                sha = self.reference_commit(repo, "Fonts redraw", form, head)
+                _ = self.path.write_text(original.format(sha=sha))
+                status, output, error = run("backfill-items", "--list", str(self.path), "--repo", str(repo))
+                self.assertEqual((status, error), (0, ""))
+                self.assertIn(f"change-review/C77 | Fonts redraw | no verdict | {item.id} (commit text)", output)
+
+    def test_backfill_rejects_numbers_without_an_explicit_list_reference(self) -> None:
+        item = the_list.add(KEEPER_ID, "Existing item", owner=staff.StaffId(DEMO_ID), source="test", changes={})
+        number = item.number
+        repo, _, head = origin_commits(self.path.parent)
+        bodies = (
+            f"Phase {item.id} adds the tool.",
+            f"AWS table review item {number} is complete.",
+            f"The replay lists {number} watchdog copies. Paths outside the phases' Owns lists: {number} recordings.",
+            f"PR #{number} passed {number} tests at {number}:30. List 999999.",
+        )
+        for body in bodies:
+            with self.subTest(body=body):
+                sha = self.reference_commit(repo, "Fonts redraw", body, head)
+                _ = self.path.write_text(LIST.replace("Fonts redraw | 2026-10-14", f"Fonts redraw | {sha}"))
+                status, output, error = run("backfill-items", "--list", str(self.path), "--repo", str(repo))
+                self.assertEqual((status, error), (0, ""))
+                self.assertIn("change-review/C77 | Fonts redraw | no verdict | new item: Fonts redraw", output)
+
+    def test_backfill_refuses_conflicting_list_numbers_in_a_matching_commit(self) -> None:
+        item = the_list.add(KEEPER_ID, "Existing item", owner=staff.StaffId(DEMO_ID), source="test", changes={})
+        repo, _, head = origin_commits(self.path.parent)
+        for other in (item.number + 1, 999999):
+            with self.subTest(other=other):
+                sha = self.reference_commit(repo, f"Fonts redraw (List {item.number})",
+                                            f"List {other}", head)
+                _ = self.path.write_text(LIST.replace("Fonts redraw | 2026-10-14", f"Fonts redraw | {sha}"))
+                status, output, error = run("backfill-items", "--list", str(self.path), "--repo", str(repo))
+                self.assertEqual((status, error), (0, ""))
+                self.assertIn("change-review/C77 | Fonts redraw | no verdict | new item: Fonts redraw", output)
+
+    def test_backfill_refuses_multiple_numbers_after_one_list_label(self) -> None:
+        first, second = [the_list.add(KEEPER_ID, title, owner=staff.StaffId(DEMO_ID), source="test", changes={})
+                         for title in ("First item", "Second item")]
+        repo, _, head = origin_commits(self.path.parent)
+        forms = (f"List {first.number}, {second.number}", f"List {first.number} and {second.number}",
+                 f"List {first.number}/{second.number}", f"List {first.number}+{second.number}",
+                 f"List {first.number} or {second.number}", f"List {first.number} & {second.number}")
+        for form in forms:
+            with self.subTest(form=form):
+                sha = self.reference_commit(repo, "Fonts redraw", form, head)
+                _ = self.path.write_text(LIST.replace("Fonts redraw | 2026-10-14", f"Fonts redraw | {sha}"))
+                status, output, error = run("backfill-items", "--list", str(self.path), "--repo", str(repo))
+                self.assertEqual((status, error), (0, ""))
+                self.assertIn("change-review/C77 | Fonts redraw | no verdict | new item: Fonts redraw", output)
+
+    def test_backfill_refuses_conflicting_list_numbers_across_matching_nested_commits(self) -> None:
+        leaf_item, nested_item, merge_item = [
+            the_list.add(KEEPER_ID, title, owner=staff.StaffId(DEMO_ID), source="test", changes={})
+            for title in ("Leaf item", "Nested merge item", "Top merge item")]
+        repo, first, head = origin_commits(self.path.parent)
+
+        leaf = self.reference_commit(repo, "Fonts redraw", f"List {leaf_item.number}", first)
+        unit = self.reference_commit(repo, "Unit change", "Unit work", first)
+        nested = self.reference_commit(repo, "Fonts redraw", f"List {nested_item.number}", unit, leaf)
+        merge = self.reference_commit(repo, "Panels keep shields", f"List {merge_item.number}, {nested_item.number}", head, nested)
+        unnamed = self.reference_commit(repo, "Merge unit", "Merge work", head, nested)
+        original = LIST.replace("Panels keep shields | 2026-10-14", f"Panels keep shields | {merge}")
+        _ = self.path.write_text(original.replace("Fonts redraw | 2026-10-14 | not yet", f"Fonts redraw | 2026-10-14 | {unnamed}"))
+        args = ("backfill-items", "--list", str(self.path), "--repo", str(repo))
+        status, output, error = run(*args)
+        self.assertEqual((status, error), (0, ""))
+        self.assertIn("change-review/C76 | Panels keep shields | no verdict | new item: Panels keep shields", output)
+        self.assertIn("change-review/C77 | Fonts redraw | no verdict | new item: Fonts redraw", output)
+
+    def test_backfill_uses_a_matching_trailer_to_skip_an_unrelated_merge_reference(self) -> None:
+        item = the_list.add(KEEPER_ID, "Existing item", owner=staff.StaffId(DEMO_ID), source="test", changes={})
+        repo, first, head = origin_commits(self.path.parent)
+        image = "012345abcdef"
+        pictured = f"Change-Review: Font redraw | Open | Fonts redraw | image {image}"
+        leaf = self.reference_commit(repo, "Update fonts", pictured, first)
+        unit = self.reference_commit(repo, "Unrelated work", "Run checks", first)
+        nested = self.reference_commit(repo, "Import fonts", "Import work", unit, leaf)
+        mixed = self.reference_commit(repo, "Merge work", f"List {item.number}", head, nested)
+        own = self.reference_commit(repo, "Merge fonts", f"List {item.number}\n\n{pictured}", head, leaf)
+        original = f"""## To review
+
+| # | Change | Merged | Image |
+| --- | --- | --- | --- |
+| C76 | Font redraw | {mixed} | {image} |
+| C77 | Font redraw | {own} | {image} |
+"""
+        _ = self.path.write_text(original)
+        status, output, error = run("backfill-items", "--list", str(self.path), "--repo", str(repo))
+        self.assertEqual((status, error), (0, ""))
+        self.assertIn("change-review/C76 | Font redraw | no verdict | new item: Font redraw", output)
+        self.assertIn(f"change-review/C77 | Font redraw | no verdict | {item.id} (commit text)", output)
+
+    def test_backfill_write_links_matches_keeps_closed_rows_out_and_opens_open_rows_once(self) -> None:
+        linked = the_list.add(KEEPER_ID, "Existing review", owner=staff.StaffId(DEMO_ID), source="test", changes={})
+        _ = the_list.link(KEEPER_ID, linked.id, ("change-review/C72",), source="test")
+        matched = the_list.add(KEEPER_ID, "Fonts", owner=staff.StaffId(DEMO_ID), source="test", changes={})
+        _ = self.path.write_text(LIST + "| C71 | Failed check | not works | 2026-10-13 |\n"
+                                 + "| C72 | Linked check | fine | 2026-10-13 |\n")
+        matches = self.path.parent / "matches.tsv"
+        _ = matches.write_text(f"key\titem\nchange-review/C77\t{matched.id}\nchange-review/C70\tnew\n")
+        args = ("backfill-items", "--write", "--list", str(self.path), "--owner", "change-review=demo",
+                "--production", DOC)
+        self.assertEqual(run(*args, "--matches", str(matches)),
+                         (0, "change-review/C76 | new open item | L3 | Bug\nchange-review/C71 | new open item | L4 | Bug\n"
+                          + "1 before the List\n2 link\n2 new open Bug\n2 new open item\n", ""))
+        opened = the_list.load(KEEPER_ID, "L3")
+        self.assertEqual((opened.title, opened.reviews, opened.state is the_list.ItemState.CLOSED, opened.item_type),
+                         ("Panels keep shields", ("change-review/C76",), False, the_list.ItemType.BUG))
+        rows = {row["#"]: row.get("Item") for row in (*change_review.review_snapshot(self.path).pending,
+                                                      *change_review.review_snapshot(self.path).reviewed)}
+        self.assertEqual(rows, {"C76": "L3", "C77": matched.id, "C70": change_review.BEFORE_LIST, "C71": "L4",
+                                "C72": linked.id})
+        self.assertEqual(run(*args), (0, "5 saved before\n", ""), "a rerun changes nothing")
+        self.assertEqual(len(the_list.records(KEEPER_ID, include_closed=True)), 4)
+
+    def test_backfill_write_finds_every_owner_before_it_writes_a_list(self) -> None:
+        first = self.path.parent / "change-review - first.md"
+        second = self.path.parent / "change-review - second.md"
+        _ = first.write_text(LIST)
+        _ = second.write_text(LIST)
+        self.assertEqual(run("backfill-items", "--write", "--production", DOC, "--owner", "first=demo"),
+                         (1, "", "second/C76: no owner; give --owner second=<name>\n"))
+        self.assertEqual((first.read_text(), second.read_text()), (LIST, LIST))
+        self.assertEqual(the_list.records(KEEPER_ID, include_closed=True), [])
+
+    def test_backfill_write_refuses_an_unsure_match_before_any_write(self) -> None:
+        _ = self.path.write_text(LIST)
+        matches = self.path.parent / "matches.tsv"
+        _ = matches.write_text("key\titem\nchange-review/C77\tunsure L28\n")
+        self.assertEqual(run("backfill-items", "--write", "--list", str(self.path), "--owner", "change-review=demo",
+                             "--production", DOC, "--matches", str(matches)),
+                         (1, "", f"{matches}: change-review/C77: write a List item such as L698, or new, not 'unsure L28'\n"))
+        self.assertEqual(the_list.records(KEEPER_ID, include_closed=True), [])
+
+    def test_backfill_write_refuses_an_unknown_owner_and_options_without_write(self) -> None:
+        _ = self.path.write_text(LIST)
+        self.assertEqual(run("backfill-items", "--write", "--production", DOC, "--list", str(self.path)),
+                         (1, "", "change-review/C76: no owner; give --owner change-review=<name>\n"))
+        self.assertEqual(run("backfill-items", "--write", "--production", DOC, "--list", str(self.path),
+                             "--owner", "change-review=nobody"),
+                         (1, "", "--owner change-review=nobody: give LIST=NAME with one showrunner or producer NAME\n"))
+        self.assertEqual(run("backfill-items", "--list", str(self.path), "--matches", "matches.tsv"),
+                         (1, "", "backfill-items takes --owner and --matches only with --write\n"))
+        self.assertEqual(run("backfill-items", "--write", "--dry-run", "--list", str(self.path)),
+                         (1, "", "backfill-items takes one of --write, --dry-run or --trial\n"))
+        self.assertEqual(the_list.records(KEEPER_ID, include_closed=True), [])
+
+    def test_backfill_trial_maps_rows_and_writes_slices_without_a_list_write(self) -> None:
+        closed = the_list.add_change_item("Shields", owner=staff.StaffId(DEMO_ID), review_key="change-review/C76",
+                                          source="test")
+        _ = the_list.close(KEEPER_ID, closed, "Change review verdict: works", source="test")
+        named = the_list.add(KEEPER_ID, "Fonts", owner=staff.StaffId(DEMO_ID), source="test", changes={})
+        _ = self.path.write_text(LIST.replace("| Change a font |", f"| Change a font, as in List {named.number} |")
+                                 + "| C71 | Failed check | not works | 2026-10-13 |\n")
+        folder = self.path.parent / "trial"
+        self.assertEqual(run("backfill-items", "--list", str(self.path), "--trial", str(folder), "--slices", "2"),
+                         (0, "change-review: 2 matched (1 reviews key, 1 row text), 2 left\n"
+                          + "2 matched, 2 left in 2 slices of 1 rows or fewer\n", ""))
+        self.assertEqual((folder / "trial.tsv").read_text().splitlines(), [
+            "key\tchange\tverdict\tcommits\titem\tmatch\tplan",
+            f"change-review/C76\tPanels keep shields\t\t\t{closed}\treviews key\tlink, item closed",
+            f"change-review/C77\tFonts redraw\t\t\t{named.id}\trow text\tlink, item open",
+            "change-review/C70\tOlder\tworks\t\t\t\tbefore the List",
+            "change-review/C71\tFailed check\tnot works\t\t\t\tnew item, open"])
+        self.assertEqual([(folder / f"slice-{number}.tsv").read_text() for number in (1, 2)],
+                         ["key\tchange\tverdict\tcommits\titem\nchange-review/C70\tOlder\tworks\t\t\n",
+                          "key\tchange\tverdict\tcommits\titem\nchange-review/C71\tFailed check\tnot works\t\t\n"])
+        self.assertEqual(len(the_list.records(KEEPER_ID, include_closed=True)), 2)
+        self.assertEqual(run("backfill-items", "--list", str(self.path), "--trial", str(folder)),
+                         (1, "", "backfill-items takes --trial and --slices together\n"))
+
+    def test_backfill_reports_links_and_verdicts_without_writing(self) -> None:
+        first = the_list.add(KEEPER_ID, "Existing review", owner=staff.StaffId(DEMO_ID), source="test", changes={})
+        first = the_list.link(KEEPER_ID, first.id, ("change-review/C76",), source="test")
+        second = the_list.add(KEEPER_ID, "Commit request", owner=staff.StaffId(DEMO_ID), source="test", changes={})
+        repo, _, head = origin_commits(self.path.parent)
+        production = repo / "demo-production.md"
+        _ = production.write_text("# Backfill production\n")
+        _ = fixture_member("showrunner", name="backfill", doc=staff.LiveDoc(remote.local_machine(), production))
+        sha = self.reference_commit(repo, "Fonts redraw", f"List {second.number}", head)
+        frontmatter = f'---\nproductions:\n  - "{production}"\n---\n'
+        original = frontmatter + LIST.replace("Fonts redraw | 2026-10-14", f"Fonts redraw | 2026-10-14 · {sha}")
+        original = original.replace("\n\n## Questions: later", "\n| C78 | New change | 2026-10-14 | | Read |\n\n## Questions: later")
+        original += ("| C71 | Failed check | Does not work | 2026-10-13 |\n"
+                     "| C72 | Other verdict | fine | 2026-10-13 |\n")
+        _ = self.path.write_text(original)
+        args = ("backfill-items", "--list", str(self.path), "--repo", str(self.path.parent))
+        expected = ("change-review/C76 | Panels keep shields | no verdict | L1 (reviews key)\n"
+                    "change-review/C77 | Fonts redraw | no verdict | L2 (commit text)\n"
+                    "change-review/C78 | New change | no verdict | new item: New change\n"
+                    "change-review/C70 | Older | works | new item: Older\n"
+                    "change-review/C71 | Failed check | Does not work | new item: Failed check\n"
+                    "change-review/C72 | Other verdict | fine | new item: Other verdict\n")
+        self.assertEqual(run(*args), (0, expected, ""))
+        self.assertEqual(run(*args, "--dry-run"), (0, expected, ""))
+        self.assertEqual(self.path.read_text(), original)
+        self.assertEqual(the_list.records(KEEPER_ID, include_closed=True), [first, second])
 
     def test_the_first_row_creates_a_missing_list_from_the_skeleton(self) -> None:
-        rows = change_review.append_rows(self.fresh, [Visible("A", "B", "C")], date(2026, 10, 15), "", PRODUCTION, record=staff.snapshot())
-        self.assertEqual(rows, [f"| C1 | A | 2026-10-15 | B. You see: C | {DEMO_ID} |  |"])
+        rows = change_review.append_rows(self.fresh, pictured_changes([Visible("A", "B", "C")]), date(2026, 10, 15), "", PRODUCTION, record=staff.snapshot())
+        image = change_review.pending(self.fresh)[0][change_review.IMAGE]
+        self.assertEqual(rows, [f"| C1 | A | 2026-10-15 | B. You see: C | {DEMO_ID} |  | {image} |"])
         self.assertEqual(self.fresh.read_text(encoding="utf-8").split("\n\n## To review")[0], "\n".join([
             "---", 'date_created: "[[2026-10-15]]"', 'date_modified: "[[2026-10-15]]"', "productions:",
             '  - "~/worktrees/demo-trunk/docs/plans/demo-production.md"', "showrunner: natedev", "---", "",
             "# natedev showrunner: changes to review", "",
             'Ask for "change review" any time to walk it one change at a time. A reviewed row moves to Reviewed '
             + "with your verdict."]))
-        self.assertIn(f"| --- | --- | --- | --- | --- | --- |\n| C1 | A | 2026-10-15 | B. You see: C | {DEMO_ID} |  |\n\n## Reviewed", self.fresh.read_text(encoding="utf-8"))
+        self.assertIn(f"| --- | --- | --- | --- | --- | --- | --- |\n| C1 | A | 2026-10-15 | B. You see: C | {DEMO_ID} |  | {image} |\n\n## Reviewed", self.fresh.read_text(encoding="utf-8"))
 
     def test_add_takes_the_next_number_and_fills_the_mac_build_column_only_where_the_table_has_one(self) -> None:
         repo, *commits = origin_commits(self.path.parent)
         merged = commits[-1][:8]
+        request = "a" * 32
         with mock.patch.object(change_review, "now", return_value=ADD_TIME):
-            self.assertEqual(run("add", "--repo", str(repo), "--production", DOC, "--list", str(self.path), "--change", "Tabs | spaces", "--check", "Look",
-                                 "--see", "It", "--merged", merged), (0, "C81\n", ""))
-        self.assertIn(f"| C81 | Tabs \\| spaces | 2026-11-13 16:20 · {merged} | not yet | Look. You see: It | {DEMO_ID} |  |\n\n## Questions",
+            self.assertEqual(run_with_image("add", "--repo", str(repo), "--production", DOC, "--list", str(self.path), "--change", "Tabs | spaces", "--check", "Look",
+                                 "--see", "It", "--merged", merged, "--request-id", request), (0, "C81\n", ""))
+        image = change_review.pending(self.path)[-1][change_review.IMAGE]
+        self.assertIn(f"| C81 | Tabs \\| spaces | 2026-11-13 16:20 · {merged} | not yet | Look. You see: It | {DEMO_ID} |  | {image} | L1 | {request} |\n\n## Questions",
                       self.path.read_text(encoding="utf-8"))
         with mock.patch.object(change_review, "now", return_value=ADD_TIME):
-            self.assertEqual(run("add", "--production", DOC, "--list", str(self.fresh), "--change", "A", "--check", "B", "--see", "C")[1], "C1\n")
+            self.assertEqual(run_with_image("add", "--production", DOC, "--list", str(self.fresh), "--change", "A", "--check", "B", "--see", "C")[1], "C1\n")
         self.assertIn("| C1 | A | 2026-11-13 16:20 | B. You see: C |", self.fresh.read_text(encoding="utf-8"))
+
+    def test_add_saves_the_row_if_the_list_has_no_active_producer(self) -> None:
+        with mock.patch.object(record_store, "list_keeper", return_value=None):
+            result = run_with_image("add", "--production", DOC, "--list", str(self.path),
+                                    "--change", "A", "--check", "B", "--see", "C")
+        self.assertEqual(result, (0, "C81\n",
+                                 "change review: change-review/C81: Item stays empty. The List has no active producer.\n"))
+        row = next(row for row in change_review.pending(self.path) if row["#"] == "C81")
+        self.assertEqual((row["Change"], row["Item"]), ("A", ""))
 
     def test_add_refuses_a_second_row_for_the_same_merge_and_change_in_a_short_or_long_hash(self) -> None:
         repo, first, second = origin_commits(self.path.parent)
         short, long_hash, other = first[:7], first[:8], second[:8]
         add = ("add", "--repo", str(repo), "--production", DOC, "--list", str(self.path), "--change", "Tabs", "--check", "Look", "--see", "It")
-        self.assertEqual(run(*add, "--merged", short)[:2], (0, "C81\n"))
+        self.assertEqual(run_with_image(*add, "--merged", short)[:2], (0, "C81\n"))
         before = self.path.read_text(encoding="utf-8")
         for merged in (long_hash, short):
             with self.subTest(merged=merged):
-                code, output, error = run(*add, "--merged", merged)
+                code, output, error = run_with_image(*add, "--merged", merged)
                 self.assertEqual((code, output), (1, ""))
                 self.assertIn(f"C81 already holds that change from merge {merged}", error)
                 self.assertEqual(self.path.read_text(encoding="utf-8"), before)
         # A different merge or change receives a new row.
-        self.assertEqual(run(*add, "--merged", other)[:2], (0, "C82\n"))
-        self.assertEqual(run(*add[:-6], "--change", "Spaces", "--check", "Look", "--see", "It", "--merged", long_hash)[:2],
+        self.assertEqual(run_with_image(*add, "--merged", other)[:2], (0, "C82\n"))
+        self.assertEqual(run_with_image(*add[:-6], "--change", "Spaces", "--check", "Look", "--see", "It", "--merged", long_hash)[:2],
                          (0, "C83\n"))
 
     def test_a_style_productions_change_is_credited_to_its_parent(self) -> None:
@@ -2309,11 +4264,11 @@ class ActionTest(unittest.TestCase):
         record = staff.snapshot()
         self.assertEqual(change_review.credited(style, record), parent)
         self.assertEqual(change_review.credited(parent, record), parent)
-        rows = change_review.append_rows(self.path, [Visible("A", "B", "C")], date(2026, 10, 27), "216c4e1d", style,
+        rows = change_review.append_rows(self.path, pictured_changes([Visible("A", "B", "C")]), date(2026, 10, 27), "216c4e1d", style,
                                          owners=[style], record=staff.snapshot())
         self.assertEqual(next(row for row in change_review.pending(self.path)
                               if row["#"] == rows[0].split()[1])["Production"], owner.id)
-        rows = change_review.append_rows(self.path, [Visible("D", "B", "C")], date(2026, 10, 27), "", style, record=staff.snapshot())
+        rows = change_review.append_rows(self.path, pictured_changes([Visible("D", "B", "C")]), date(2026, 10, 27), "", style, record=staff.snapshot())
         self.assertEqual(next(row for row in change_review.pending(self.path)
                               if row["#"] == rows[0].split()[1])["Production"], owner.id)
 
@@ -2321,20 +4276,20 @@ class ActionTest(unittest.TestCase):
         held = self.path.parent / "shown-repo"
         held.mkdir()
         with mock.patch.dict(os.environ, {scratch.HOLDS_ENV: str(self.path.parent / "holds.json")}):
-            code, output, _ = run("add", "--production", DOC, "--list", str(self.path), "--change", "A", "--check", "B",
+            code, output, _ = run_with_image("add", "--production", DOC, "--list", str(self.path), "--change", "A", "--check", "B",
                                   "--see", "C", "--hold", str(held))
             self.assertEqual(code, 0)
             row = output.splitlines()[0]
             self.assertEqual(scratch.holds()[os.path.realpath(held)]["task"], f"row:{change_review._owner(self.path)}-{row}")  # pyright: ignore[reportPrivateUsage]
 
     def test_back_to_back_adds_in_one_shell_each_append_the_next_number(self) -> None:
-        changes = [Visible("cargo-handler nests a showrunner | inside its parent", "open `cargo-handler` on natedev",
+        changes = [Visible("cargo-handler nests a showrunner | inside its parent", "Open the handler on natedev",
                            "the showrunner tile sits inside its parent"),
                    Visible("tile titles carry the role: showrunner, unit director", "read the tile titles",
                            "each title names its role"),
                    Visible("cargo-tile no longer panics at startup", "start it in a natedev terminal",
-                           "~/.config/cargo-tile/panic.log gains nothing"),
-                   Visible("cargo-berth gives each phase its own reservation", "run `cargo-berth board | grep phase`",
+                           "The panic log gains no entries"),
+                   Visible("cargo-berth gives each phase its own reservation", "Run this command: `cargo-berth board | grep phase`",
                            "one line per phase")]
         repo, *commits = origin_commits(self.path.parent)
         script = str(Path(change_review.__file__))
@@ -2346,14 +4301,14 @@ class ActionTest(unittest.TestCase):
                 for item in changes:
                     arguments = ["add", "--repo", str(repo), "--production", DOC, "--list", str(path),
                                  "--change", item.change, "--check", item.check, "--see", item.see,
-                                 "--merged", commits[-1][:8]]
+                                 "--merged", commits[-1][:8], "--image", fixture_image()]
                     if path == self.fresh and not numbers:
-                        result = subprocess.run([python, script, *arguments], capture_output=True,
+                        result = subprocess.run([python, "-m", "scripts.console_text.test_support", script, *arguments], capture_output=True,
                                                 text=True, check=True, timeout=TEST_HANG_GUARD_SECS)
                     else:
                         child = children.start(lambda arguments=arguments: run_review_child(arguments, environment))
                         result = child.result()
-                        result.check_returncode()
+                        self.assertEqual(result.returncode, 0, result.stderr)
                     numbers.append(result.stdout.strip())
                 self.assertEqual(numbers, [f"C{number}" for number in range(first, first + len(changes))])
                 rows = [row for row in change_review.pending(path) if row["#"] in numbers]
@@ -2362,34 +4317,36 @@ class ActionTest(unittest.TestCase):
 
     def test_add_refuses_an_empty_or_multi_line_part_and_writes_nothing(self) -> None:
         for change, check, see in (("", "Look", "It"), ("A", " ", "It"), ("A\nB", "Look", "It"), ("A", "Look", "")):
-            code, _, error = run("add", "--production", DOC, "--list", str(self.path), "--change", change, "--check", check,
+            code, _, error = run_with_image("add", "--production", DOC, "--list", str(self.path), "--change", change, "--check", check,
                                  "--see", see)
             self.assertEqual(code, 1)
             self.assertIn("needs one line of words", error)
         self.assertEqual(self.path.read_text(encoding="utf-8"), LIST)
 
     def test_add_without_see_is_refused_and_writes_nothing(self) -> None:
-        code, output, error = run("add", "--production", DOC, "--list", str(self.path), "--change", "A", "--check", "Look")
+        code, output, error = run_with_image("add", "--production", DOC, "--list", str(self.path), "--change", "A", "--check", "Look")
         self.assertEqual((code, output), (1, ""))
         self.assertIn("--see needs one line of words", error)
         self.assertEqual(self.path.read_text(encoding="utf-8"), LIST)
 
     def test_edit_rewrites_one_row_in_place_and_keeps_its_id_merged_cell_and_place(self) -> None:
+        image = fixture_image()
+        written = ("| C76 | Panels \\| shields stay | 2026-10-14 | not yet | Run `hana` in a natedev terminal. "
+                   + f"You see: Each panel keeps its shield | {image} |")
         self.assertEqual(run("edit", "--production", DOC, "--list", str(self.path), "--row", "C76",
                              "--change", "Panels | shields stay", "--check", "Run `hana` in a natedev terminal",
-                             "--see", "Each panel keeps its shield"),
-                         (0, "| C76 | Panels \\| shields stay | 2026-10-14 | not yet | Run `hana` in a natedev terminal. "
-                          + "You see: Each panel keeps its shield |\n", ""))
-        # The write stamps frontmatter above the list; every line below it is the list with the one row changed.
-        self.assertEqual(self.path.read_text(encoding="utf-8").split("\n---\n\n", 1)[1], LIST.replace(
-            "| C76 | Panels keep shields | 2026-10-14 | not yet | Launch Hana |",
-            "| C76 | Panels \\| shields stay | 2026-10-14 | not yet | Run `hana` in a natedev terminal. "
-            + "You see: Each panel keeps its shield |"))
+                             "--see", "Each panel keeps its shield", "--image", image), (0, written + "\n", ""))
+        expected = LIST.replace("How to check |\n", "How to check | Image |\n")
+        expected = expected.replace("| --- | --- | --- | --- | --- |\n", "| --- | --- | --- | --- | --- | --- |\n", 1)
+        expected = expected.replace("| C76 | Panels keep shields | 2026-10-14 | not yet | Launch Hana |", written)
+        expected = expected.replace("| C77 | Fonts redraw | 2026-10-14 | not yet | Change a font |",
+                                    "| C77 | Fonts redraw | 2026-10-14 | not yet | Change a font | |")
+        self.assertEqual(self.path.read_text(encoding="utf-8").split("\n---\n\n", 1)[1], expected)
 
     def test_edit_keeps_check_line_breaks_and_pipes_in_one_table_row(self) -> None:
         check = 'Steps:\r\n- Run A | B\r\n- Run C'
         see = 'Results:\n1. One\n2. Two | three'
-        code, output, error = run('edit', '--production', DOC, '--list', str(self.path), '--row', 'C76',
+        code, output, error = run_with_image('edit', '--production', DOC, '--list', str(self.path), '--row', 'C76',
                                   '--change', 'Panels keep shields', '--check', check, '--see', see)
         self.assertEqual((code, error), (0, ''))
         expected = 'Steps:\n- Run A | B\n- Run C. You see: Results:\n1. One\n2. Two | three'
@@ -2404,7 +4361,7 @@ class ActionTest(unittest.TestCase):
         for separator in ('\n', '\r\n', '\r', '\x0b', '\x0c', '\x1c', '\x1d', '\x1e', '\x85', '\u2028', '\u2029'):
             with self.subTest(separator=repr(separator)):
                 _ = self.path.write_text(LIST, encoding='utf-8')
-                code, output, error = run('edit', '--production', DOC, '--list', str(self.path), '--row', 'C76',
+                code, output, error = run_with_image('edit', '--production', DOC, '--list', str(self.path), '--row', 'C76',
                                           '--change', 'Panels keep shields', '--check', f'First{separator}- Second',
                                           '--see', 'Both remain')
                 self.assertEqual((code, error), (0, ''))
@@ -2430,7 +4387,7 @@ class ActionTest(unittest.TestCase):
 
     def test_a_multiline_check_stays_with_a_classified_row_after_a_verdict(self) -> None:
         item = Visible('Panels keep shields', '- Run A\n- Run B', 'Both remain')
-        _ = change_review.edit_row(self.path, 'C76', item, date(2026, 11, 5), PRODUCTION)
+        _ = change_review.edit_row(self.path, 'C76', item, date(2026, 11, 5), PRODUCTION, image=fixture_row_image(self.path, 'C76'))
         _ = change_review.set_row_kind(self.path, 'C76', 'See in action', PRODUCTION)
         _ = change_review.record_verdict(self.path, 'C76', 'not works', date(2026, 11, 5), PRODUCTION)
         saved = next(row for row in change_review.review_rows(self.path) if row['#'] == 'C76')
@@ -2439,14 +4396,14 @@ class ActionTest(unittest.TestCase):
 
     def test_edit_refuses_a_row_not_to_review_and_a_missing_part(self) -> None:
         for row in ("C70", "C99", "76"):
-            code, output, error = run("edit", "--production", DOC, "--list", str(self.path), "--row", row,
+            code, output, error = run_with_image("edit", "--production", DOC, "--list", str(self.path), "--row", row,
                                       "--change", "A", "--check", "B", "--see", "C")
             self.assertEqual((code, output), (1, ""), row)
             self.assertEqual(len(error.splitlines()), 1, row)
-        self.assertIn("C99 is not on the list to review", run("edit", "--production", DOC, "--list", str(self.path),
+        self.assertIn("C99 is not on the list to review", run_with_image("edit", "--production", DOC, "--list", str(self.path),
                                                               "--row", "C99", "--change", "A", "--check", "B",
                                                               "--see", "C")[2])
-        self.assertIn("--see needs one line of words", run("edit", "--production", DOC, "--list", str(self.path),
+        self.assertIn("--see needs one line of words", run_with_image("edit", "--production", DOC, "--list", str(self.path),
                                                            "--row", "C76", "--change", "A", "--check", "B")[2])
         self.assertEqual(self.path.read_text(encoding="utf-8"), LIST)
 
@@ -2474,7 +4431,7 @@ class ActionTest(unittest.TestCase):
 
     def test_the_most_urgent_row_shows_first_and_the_shown_row_stays_until_its_verdict(self) -> None:
         def add(*rank: str) -> str:
-            code, out, error = run("add", "--production", DOC, "--list", str(self.fresh), "--change", f"change {len(rank)}",
+            code, out, error = run_with_image("add", "--production", DOC, "--list", str(self.fresh), "--change", f"change {len(rank)}",
                                    "--check", "B", "--see", "C", *rank)
             self.assertEqual((code, error), (0, ""))
             return out.strip()
@@ -2505,16 +4462,17 @@ class ActionTest(unittest.TestCase):
         self.assertEqual(shown(), soon)
 
     def test_a_row_waits_for_its_prerequisite_and_a_bad_level_is_refused(self) -> None:
-        _ = run("add", "--production", DOC, "--list", str(self.path), "--change", "A", "--check", "B", "--see", "C",
+        _ = run_with_image("add", "--production", DOC, "--list", str(self.path), "--change", "A", "--check", "B", "--see", "C",
                 "--urgency", "blocks", "--after", "C77")
         text = self.path.read_text(encoding="utf-8")
         self.assertLess(text.index("| C77 |"), text.index("| C81 |"))
         self.assertLess(text.index("| C81 |"), text.index("| C76 |"))
-        self.assertIn("| Urgency | Production | Producer |\n| --- | --- | --- | --- | --- | --- | --- | --- |", text)
+        header = "| # | Change | Merged | On the Mac build | How to check | Urgency | Production | Producer | Image | Item | Add request |"
+        self.assertIn(f"{header}\n| {' | '.join(['---'] * 11)} |", text)
         self.assertIn("| C76 | Panels keep shields | 2026-10-14 | not yet | Launch Hana | |", text)
-        self.assertEqual(run("add", "--production", DOC, "--list", str(self.path), "--change", "A", "--check", "B",
+        self.assertEqual(run_with_image("add", "--production", DOC, "--list", str(self.path), "--change", "A", "--check", "B",
                              "--see", "C", "--urgency", "soon")[0], 1)
-        self.assertEqual(run("add", "--production", DOC, "--list", str(self.path), "--change", "A", "--check", "B",
+        self.assertEqual(run_with_image("add", "--production", DOC, "--list", str(self.path), "--change", "A", "--check", "B",
                              "--see", "C", "--after", "later")[0], 1)
 
     def test_a_verdict_moves_the_row_to_the_top_of_reviewed(self) -> None:
@@ -2524,6 +4482,183 @@ class ActionTest(unittest.TestCase):
         self.assertNotIn("| C76 | Panels keep shields | 2026-10-14", text.split("## Reviewed")[0])
         self.assertIn("| # | Change | Verdict | Date | Merged |", text)
         self.assertIn("| --- | --- | --- | --- | --- |\n| C76 | Panels keep shields | Works, thanks | 2026-10-15 | 2026-10-14 |\n| C70 |", text)
+
+    def test_withdraw_an_open_row_and_keep_the_users_words_and_time(self) -> None:
+        words = "The panels are back | Keep the café sign.\u2028Keep the panels.\u2029Keep the shields.\u0085Keep the fonts."
+        arguments = ("withdraw", "--production", DOC, "--list", str(self.path), "--row", "C76", "--reason", words)
+        self.enterContext(mock.patch.dict(os.environ, {"REVIEW_LINKS_ROOT": str(self.path.parent / "review-links")}))
+        folder = scratch.new(f"row:{self.path.stem}-C76", "withdraw")
+        _ = change_review.hold_for_row(self.path, "C76", [str(folder)])
+        held = os.path.realpath(folder)
+        self.assertIn(held, scratch.holds())
+        caller = showrunners.owner_for("fixture")
+        with (mock.patch.object(change_review, "now", return_value=ADD_TIME),
+              mock.patch.object(staff, "runtime_id", return_value=caller.current_session)):
+            with mock.patch.object(scratch, "end", side_effect=scratch.ScratchError("fixture cleanup failed")):
+                code, output, error = run(*arguments)
+            self.assertEqual((code, error), (0, ""))
+            self.assertIn("scratch not removed: fixture cleanup failed", output)
+            self.assertIn(held, scratch.holds())
+            before = self.path.read_bytes()
+            with mock.patch.object(scratch, "end", side_effect=conf.Unusable("fixture scratch configuration is unavailable")):
+                code, output, error = run(*arguments)
+            self.assertEqual((code, error), (0, ""))
+            self.assertIn("scratch not removed: fixture scratch configuration is unavailable", output)
+            self.assertIn(held, scratch.holds())
+            self.assertEqual(self.path.read_bytes(), before)
+            code, _, error = run(*arguments)
+            self.assertEqual(code, 0)
+        self.assertIn(f"kept for a manual removal list: {folder} (scratch,", error)
+        self.assertTrue(folder.is_dir())
+        self.assertGreater(scratch.holds()[held]["ended"], 0)
+        self.assertEqual(self.path.read_bytes(), before)
+        snapshot = change_review.review_snapshot(self.path)
+        self.assertEqual([row["#"] for row in snapshot.pending], ["C77"])
+        row = next(row for row in snapshot.reviewed if row["#"] == "C76")
+        self.assertEqual((row["Verdict"], row["Date"], row["Merged"]), ("withdrawn", "2026-11-13", "2026-10-14"))
+        self.assertIn("café", row["Review log"])
+        self.assertEqual(review_events.decode(row["Review log"]),
+                         (review_events.ReviewLog(ADD_TIME, "fixture", f"Withdrawn: {words}"),))
+
+    def test_withdraw_a_reviewed_row_and_keep_its_previous_verdict(self) -> None:
+        words = "The change was reverted"
+        with (mock.patch.object(change_review, "now", return_value=ADD_TIME),
+              mock.patch.object(staff, "runtime_id", return_value=DEMO_ID)):
+            code, _, error = run("withdraw", "--production", DOC, "--list", str(self.path),
+                                 "--row", "C70", "--reason", words)
+            self.assertEqual(code, 0, error)
+        snapshot = change_review.review_snapshot(self.path)
+        self.assertEqual([row["#"] for row in snapshot.pending], ["C76", "C77"])
+        row, = snapshot.reviewed
+        self.assertEqual((row["#"], row["Verdict"], row["Date"]), ("C70", "withdrawn", "2026-11-13"))
+        previous, withdrawal = review_events.decode(row["Review log"])
+        self.assertEqual((previous.who, previous.words, previous.time.date()), ("nate", "works", date(2026, 10, 13)))
+        self.assertEqual(withdrawal, review_events.ReviewLog(ADD_TIME, "demo", f"Withdrawn: {words}"))
+
+    def test_reopen_restores_the_queue_place_and_appends_one_event(self) -> None:
+        _ = self.path.write_text(LIST
+            .replace("How to check |\n", "How to check | Urgency | Production |\n")
+            .replace("| --- | --- | --- | --- | --- |\n", "| --- | --- | --- | --- | --- | --- | --- |\n")
+            .replace("Launch Hana |\n", f"Launch Hana | later | {DEMO_ID} |\n")
+            .replace("Change a font |\n", "Change a font | | |\n"), encoding="utf-8")
+        target = ("--production", DOC, "--list", str(self.path), "--row", "C76")
+        change_review.record_review_log(self.path, "C76", "A previous note", PRODUCTION, event_time=ADD_TIME)
+        before = change_review.pending(self.path)
+        self.assertEqual([row["#"] for row in before], ["C77", "C76"])
+        reason = "The change is ready again"
+        with (mock.patch.object(change_review, "now", return_value=ADD_TIME),
+              mock.patch.object(staff, "runtime_id", return_value=DEMO_ID)):
+            self.assertEqual(run("withdraw", *target, "--reason", "Check the new result"),
+                             (0, "demo/C76 withdrawn\n", ""))
+            withdrawn = next(row for row in change_review.review_snapshot(self.path).reviewed if row["#"] == "C76")
+            self.assertEqual(run("reopen", *target, "--reason", reason), (0, "demo/C76 reopened\n", ""))
+        snapshot = change_review.review_snapshot(self.path)
+        rows = [dict(row) for row in snapshot.pending]
+        log = rows[-1].pop("Review log")
+        _ = before[-1].pop("Review log")
+        self.assertEqual(rows, before)
+        self.assertEqual([row["#"] for row in snapshot.reviewed], ["C70"])
+        self.assertEqual(review_events.decode(log), (
+            *review_events.decode(withdrawn["Review log"]),
+            review_events.ReviewLog(ADD_TIME, "demo", f"Reopened: {reason}"),
+        ))
+
+    def test_reopen_requires_a_reason_and_refuses_an_open_row(self) -> None:
+        before = self.path.read_bytes()
+        arguments = ("reopen", "--production", DOC, "--list", str(self.path), "--row", "C76")
+        self.assertEqual(run(*arguments), (1, "", "--reason needs one line of words\n"))
+        self.assertEqual(run(*arguments, "--reason", "Try again"), (1, "", "C76 is not withdrawn\n"))
+        self.assertEqual(self.path.read_bytes(), before)
+
+    def test_reopen_keeps_the_withdrawn_rows_unit_staff_id(self) -> None:
+        runner = showrunners.owner_for(DOC)
+        unit = fixture_member("unit", name="withdrawal-owner", parent=runner.id)
+        _ = self.path.write_text(LIST
+            .replace("How to check |\n", "How to check | Production |\n")
+            .replace("| --- | --- | --- | --- | --- |\n", "| --- | --- | --- | --- | --- | --- |\n")
+            .replace("Launch Hana |\n", f"Launch Hana | {unit.id} |\n")
+            .replace("Change a font |\n", "Change a font | |\n"), encoding="utf-8")
+        before = change_review.pending(self.path)[0]
+        self.assertTrue(change_review.withdraw_row(self.path, "C76", "Fix the result", ADD_TIME, PRODUCTION))
+        withdrawn = next(row for row in change_review.review_snapshot(self.path).reviewed if row["#"] == "C76")
+        self.assertEqual(withdrawn["Production"], unit.id)
+        shown = change_review.describe(withdrawn)
+        self.assertIn(f"  Production: {DOC}", shown)
+        self.assertNotIn(unit.id, shown)
+        self.assertNotIn("Saved blank fields", shown)
+
+        change_review.reopen_row(self.path, "C76", "The result is ready", ADD_TIME, PRODUCTION)
+        reopened = change_review.pending(self.path)[0]
+        _ = reopened.pop("Review log")
+        self.assertEqual(reopened, before)
+
+    def test_reopen_uses_saved_fields_and_names_missing_fields_on_old_rows(self) -> None:
+        target = ("--production", DOC, "--list", str(self.path), "--row", "C76")
+        for rank, check, missing in (
+            ("later", "Launch Hana", ""),
+            ("", "Launch Hana", "Urgency"),
+            ("later", "", "How to check"),
+            ("", "", "Urgency, How to check"),
+        ):
+            with self.subTest(missing=missing):
+                original = f"""## To review
+
+| # | Change | Merged | How to check |
+| --- | --- | --- | --- |
+
+## Reviewed
+
+| # | Change | Verdict | Date | Merged | Urgency | How to check |
+| --- | --- | --- | --- | --- | --- | --- |
+| C76 | Panels keep shields | withdrawn | 2026-11-13 | 2026-10-14 | {rank} | {check} |
+"""
+                _ = self.path.write_text(original, encoding="utf-8")
+                code, output, error = run("reopen", *target, "--reason", "Check the result")
+                if missing:
+                    self.assertEqual((code, output, error), (
+                        1, "", f"C76: exact restoration is unavailable. Missing fields: {missing}.\n"))
+                    self.assertEqual(self.path.read_text(encoding="utf-8"), original)
+                else:
+                    self.assertEqual((code, error), (0, ""))
+                    restored, = change_review.pending(self.path)
+                    self.assertEqual((restored["Urgency"], restored["How to check"]), (rank, check))
+
+    def test_correct_withdraw_who_changes_only_the_selected_event(self) -> None:
+        target = ("--production", DOC, "--list", str(self.path), "--row", "C70")
+        with mock.patch.object(change_review, "now", return_value=ADD_TIME):
+            self.assertEqual(run("withdraw", *target, "--reason", "It was replaced")[0], 0)
+        before, = change_review.review_snapshot(self.path).reviewed
+        events = review_events.decode(before["Review log"])
+        arguments = ("correct-withdraw-who", *target, "--who", "natedev")
+        text = self.path.read_bytes()
+        self.assertEqual(run(*arguments, "--at", events[0].time.isoformat())[0], 1)
+        self.assertEqual(self.path.read_bytes(), text)
+        self.assertEqual(run(*arguments, "--at", ADD_TIME.isoformat()),
+                         (0, "change-review/C70 withdrawal author set to natedev\n", ""))
+        after, = change_review.review_snapshot(self.path).reviewed
+        self.assertEqual(review_events.decode(after.pop("Review log")),
+                         (events[0], replace(events[1], who="natedev")))
+        _ = before.pop("Review log")
+        self.assertEqual(after, before)
+
+    def test_correct_withdraw_who_finds_a_past_event_after_reopen(self) -> None:
+        row = "C76"
+        reopen_time = ADD_TIME.replace(minute=ADD_TIME.minute + 1)
+        second_time = ADD_TIME.replace(minute=ADD_TIME.minute + 2)
+        change_review.record_review_log(self.path, row, "Keep this note", PRODUCTION, event_time=ADD_TIME)
+        self.assertTrue(change_review.withdraw_row(self.path, row, "First reason", ADD_TIME, PRODUCTION))
+        change_review.reopen_row(self.path, row, "Check again", reopen_time, PRODUCTION)
+        self.assertTrue(change_review.withdraw_row(self.path, row, "Second reason", second_time, PRODUCTION))
+        change_review.correct_withdraw_who(self.path, row, second_time.isoformat(), "fixture", PRODUCTION)
+        change_review.reopen_row(self.path, row, "Check again", second_time, PRODUCTION)
+        before = change_review.pending(self.path)[0]
+        events = review_events.decode(before.pop("Review log"))
+        self.assertEqual(events[3].who, "fixture")
+        change_review.correct_withdraw_who(self.path, row, ADD_TIME.isoformat(), "demo", PRODUCTION)
+        after = change_review.pending(self.path)[0]
+        self.assertEqual(review_events.decode(after.pop("Review log")),
+                         (events[0], replace(events[1], who="demo"), *events[2:]))
+        self.assertEqual(after, before)
 
     def test_edit_and_verdict_replacement_failures_keep_the_list_and_rerun_once(self) -> None:
         for action in ("edit", "verdict"):
@@ -2541,11 +4676,11 @@ class ActionTest(unittest.TestCase):
                     real_replace(source, destination)
 
                 with mock.patch.object(os, "replace", side_effect=interrupted):
-                    code, _, error = run(*command)
+                    code, _, error = run_with_image(*command)
                 self.assertEqual(code, 1)
                 self.assertIn("list replacement stopped", error)
                 self.assertEqual(self.path.read_bytes(), before)
-                self.assertEqual(run(*command)[0], 0)
+                self.assertEqual(run_with_image(*command)[0], 0)
                 self.assertEqual(self.path.read_text().count("| C76 |"), 1)
                 self.assertEqual([row["#"] for row in change_review.pending(self.path)],
                                  ["C76", "C77"] if action == "edit" else ["C77"])
@@ -2569,13 +4704,13 @@ class ActionTest(unittest.TestCase):
                 self.assertNotIn("C76", [row["#"] for row in change_review.pending(self.path)])
                 before = self.path.read_bytes()
                 code, output, error = run(*command)
-                self.assertEqual((code, error), (0, ""))
+                self.assertEqual(code, 0)
                 self.assertIn("change-review/C76 already has this verdict (", output)
                 self.assertIn("change-review/C76 landed\n" if verdict == "works" else
                               "change-review/C76 returns to its unit (merged 2026-10-14)\n", output)
-                self.assertIn(f"removed {folder}\n", output)
-                self.assertFalse(folder.exists())
-                self.assertNotIn(os.path.realpath(folder), scratch.holds())
+                self.assertIn(f"kept for a manual removal list: {folder} (scratch, task {task} ended)", error)
+                self.assertTrue(folder.is_dir())
+                self.assertGreater(scratch.holds()[os.path.realpath(folder)]["ended"], 0)
                 self.assertEqual(self.path.read_bytes(), before)
                 self.assertEqual(self.path.read_text().split("## Reviewed")[1].count("| C76 |"), 1)
 
@@ -2588,14 +4723,14 @@ class ActionTest(unittest.TestCase):
                 with self.assertRaises(KeyboardInterrupt):
                     _ = run("verdict", "--production", DOC, "--list", str(self.path), "--row", "C76", "--verdict", "works")
             before = self.path.read_bytes()
-            code, output, error = run("verdict", "--production", DOC, "--list", str(self.path), "--row", "C76", "--verdict", "still broken")
+            code, _, error = run("verdict", "--production", DOC, "--list", str(self.path), "--row", "C76", "--verdict", "still broken")
             self.assertEqual(code, 1)
             self.assertIn('C76 has the verdict "works" from ', error)
             self.assertIn("this verdict is not recorded", error)
-            self.assertIn(f"removed {folder}", output)
+            self.assertIn(f"kept for a manual removal list: {folder} (scratch,", error)
             self.assertEqual(self.path.read_bytes(), before)
-            self.assertFalse(folder.exists())
-            self.assertNotIn(os.path.realpath(folder), scratch.holds())
+            self.assertTrue(folder.is_dir())
+            self.assertGreater(scratch.holds()[os.path.realpath(folder)]["ended"], 0)
 
     def test_missing_merge_is_explicit_for_new_and_earlier_reviewed_rows(self) -> None:
         _ = self.path.write_text(LIST.replace("Panels keep shields | 2026-10-14", "Panels keep shields |"))
@@ -2632,7 +4767,9 @@ class ActionTest(unittest.TestCase):
     def test_verdict_start_sets_the_printed_outcome_and_keeps_the_users_words(self) -> None:
         for verdict, outcome in (("okay c17 works", "change-review/C76 landed"),
                                  ("works: checked, no empty cwd", "change-review/C76 landed"),
-                                 ("not works", "change-review/C76 returns to its unit (merged 2026-10-14)")):
+                                 ("not works", "change-review/C76 returns to its unit (merged 2026-10-14)"),
+                                 ("not works: The shield is missing.",
+                                  "change-review/C76 returns to its unit (merged 2026-10-14)")):
             with self.subTest(verdict=verdict):
                 _ = self.path.write_text(LIST, encoding="utf-8")
                 self.assertEqual(run("verdict", "--production", DOC, "--list", str(self.path), "--row", "C76",
@@ -2641,19 +4778,108 @@ class ActionTest(unittest.TestCase):
                 self.assertNotIn("| C76 |", text.split("## Reviewed")[0])
                 self.assertIn(f"| C76 | Panels keep shields | {verdict} | {change_review.today().isoformat()} "
                               + "| 2026-10-14 |\n| C70 |", text)
+                self.assertEqual(the_list.records(KEEPER_ID, include_closed=True), [])
 
-    def test_a_verdict_removes_the_rows_scratch_folders_either_way(self) -> None:
-        demo = scratch.new("row:natedev-C1", "demo", visible=True)
+    def test_a_verdict_keeps_the_rows_scratch_folders_either_way(self) -> None:
+        demo = scratch.new("row:natedev-C1", "demo")
         copy = scratch.new("row:natedev-C2", "copy")
         kept = scratch.new("row:natedev-C3")
-        _ = change_review.append_rows(self.fresh, [Visible(name, "B", "C") for name in "XYZ"], date(2026, 10, 15), "",
+        _ = change_review.append_rows(self.fresh, pictured_changes([Visible(name, "B", "C") for name in "XYZ"]), date(2026, 10, 15), "",
                                       PRODUCTION, record=staff.snapshot())
         self.assertEqual(run("verdict", "--production", DOC, "--list", str(self.fresh), "--row", "C1", "--verdict", "works"),
-                         (0, f"demo/C1 landed\nremoved {demo}\n", ""))
+                         (0, "demo/C1 landed\n",
+                          f"kept for a manual removal list: {demo} (scratch, task row:natedev-C1 ended)\n"))
         self.assertEqual(run("verdict", "--production", DOC, "--list", str(self.fresh), "--row", "C2", "--verdict", "no"),
-                         (0, f"demo/C2 returns to its unit (merged 2026-10-15)\nremoved {copy}\n", ""))
-        self.assertFalse(demo.exists() or copy.exists())
+                         (0, "demo/C2 returns to its unit (merged 2026-10-15)\n",
+                          f"kept for a manual removal list: {copy} (scratch, task row:natedev-C2 ended)\n"))
+        self.assertTrue(demo.is_dir() and copy.is_dir())
         self.assertTrue(kept.is_dir())
+
+    def try_folder(self, team: str = "tryunit", row: str = "C76") -> tuple[Path, Path]:
+        """Give row C76 the Producer unit tryunit and row C77 an empty Producer cell.
+
+        Record the try folder of `team` for `row`, and return the folder and its repository.
+        """
+        unit = fixture_member("unit", name="tryunit", parent=fixture_member("showrunner", name="fixture").id)
+        _ = self.path.write_text(LIST.replace("| How to check |\n| --- | --- | --- | --- | --- |",
+                                              "| How to check | Producer |\n| --- | --- | --- | --- | --- | --- |")
+                                 .replace("| Launch Hana |", f"| Launch Hana | {unit.id} |")
+                                 .replace("| Change a font |", "| Change a font | |"), encoding="utf-8")
+        root = self.path.parent
+        origin, repo, tree = root / "origin.git", root / "repo", root / f"worktrees/repo/{team}/try-{row}"
+        for arguments in (("init", "--bare", str(origin)), ("init", "-b", "main", str(repo)),
+                          ("-C", str(repo), "commit", "--allow-empty", "-m", "base"),
+                          ("-C", str(repo), "remote", "add", "origin", str(origin)),
+                          ("-C", str(repo), "push", "-q", "origin", "main"),
+                          ("-C", str(repo), "worktree", "add", "-q", "-b", f"{team}-try-{row}", str(tree))):
+            _ = subprocess.run(["git", *arguments], check=True, capture_output=True)
+        base = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], check=True, capture_output=True,
+                              text=True).stdout.strip()
+        worktrees.write_record(worktree_records.WorktreeRecord(
+            1, str(tree), f"{team}-try-{row}", str(repo), base, "main", team, "2026-11-23T00:00:00+00:00",
+            worktree_records.RecordedWorktreeOutput(team, f"try-{row}", root / f"build/repo/{team}/try-{row}")))
+        self.addCleanup(worktree_records.record_file(tree).unlink, missing_ok=True)
+        return tree, repo
+
+    def test_a_verdict_removes_the_producers_clean_try_folder(self) -> None:
+        tree, repo = self.try_folder()
+        with mock.patch.object(worktrees, "remove_git_checkout") as remove:
+            self.assertEqual(run("verdict", "--production", DOC, "--list", str(self.path), "--row", "C76",
+                                 "--verdict", "works"), (0, "fixture/C76 landed\n", ""))
+        remove.assert_called_once_with(tree, repo)
+
+    def test_a_verdict_keeps_a_dirty_try_folder_and_names_the_command(self) -> None:
+        tree = self.try_folder()[0]
+        _ = (tree / "notes.txt").write_text("work")
+        with mock.patch.object(worktrees, "remove_git_checkout") as remove:
+            code, output, _ = run("verdict", "--production", DOC, "--list", str(self.path), "--row", "C76",
+                                  "--verdict", "no")
+        remove.assert_not_called()
+        self.assertEqual(code, 0)
+        command = shlex.join([str(Path.home() / ".claude/scripts/lib/py"),
+                              str(Path.home() / ".claude/scripts/worktree/worktrees.py"), "remove", str(tree)])
+        self.assertIn(f"{tree} kept: dirty worktree: ?? notes.txt. Save the work, then run: {command}\n", output)
+        self.assertTrue((tree / "notes.txt").is_file())
+
+    def test_an_empty_producer_removes_the_list_showrunners_try_folder_without_a_staff_read(self) -> None:
+        # The list change-review.md names the showrunner change-review.
+        tree, repo = self.try_folder("change-review", "C77")
+        with (mock.patch.object(worktrees, "remove_git_checkout") as remove,
+              mock.patch.object(change_routing, "producer_row") as producer_row):
+            code, _, _ = run("verdict", "--production", DOC, "--list", str(self.path), "--row", "C77",
+                             "--verdict", "works")
+        self.assertEqual(code, 0)
+        remove.assert_called_once_with(tree, repo)
+        producer_row.assert_not_called()
+
+    def test_a_try_folder_error_prints_its_first_line_and_the_verdict_stays(self) -> None:
+        _ = self.try_folder()
+        with mock.patch.object(worktrees, "git", side_effect=RuntimeError("fixture git failed\nsecond line")):
+            code, output, error = run("verdict", "--production", DOC, "--list", str(self.path), "--row", "C76",
+                                      "--verdict", "works")
+        self.assertEqual((code, error), (0, ""))
+        self.assertIn("\ntry folder not checked: fixture git failed\n", output)
+        self.assertNotIn("second line", output)
+        self.assertIn("| C76 | Panels keep shields | works |", self.path.read_text(encoding="utf-8"))
+
+    def test_a_try_folder_error_keeps_the_verdict_intent_for_a_retry(self) -> None:
+        _ = self.try_folder()
+        cleanup = replace(change_review.PendingVerdictCleanup.for_row(self.path.parent, self.path, "C76"), verdict="works")
+        cleanup.save()
+        with mock.patch.object(worktrees, "git", side_effect=RuntimeError("fixture git failed")):
+            self.assertEqual(cleanup.finish(lambda _: None), ["try folder not checked: fixture git failed"])
+        self.assertTrue(cleanup.intent.is_file())
+        with mock.patch.object(worktrees, "remove_git_checkout"):
+            self.assertEqual(cleanup.finish(lambda _: None), [])
+        self.assertFalse(cleanup.intent.exists())
+
+    def test_withdraw_removes_the_rows_try_folder(self) -> None:
+        tree, repo = self.try_folder()
+        with mock.patch.object(worktrees, "remove_git_checkout") as remove:
+            code, output, _ = run("withdraw", "--production", DOC, "--list", str(self.path), "--row", "C76",
+                                  "--reason", "reverted")
+        self.assertEqual((code, output), (0, "fixture/C76 withdrawn\n"))
+        remove.assert_called_once_with(tree, repo)
 
     def test_a_verdict_for_a_row_not_to_review_is_refused(self) -> None:
         for row in ("C99", "76"):
@@ -2662,13 +4888,13 @@ class ActionTest(unittest.TestCase):
             self.assertEqual(len(error.splitlines()), 1, row)
         self.assertEqual(self.path.read_text(encoding="utf-8"), LIST)
 
-    def test_row_cleanup_reports_retained_folders(self) -> None:
+    def test_row_cleanup_delegates_to_scratch(self) -> None:
         folder = self.path.parent / "retained-copy"
-        result = scratch.TaskCleanup()
-        result.kept.append(scratch.KeptFolder(folder, "it has uncommitted changes"))
-        with mock.patch.object(scratch, "end", return_value=result):
+        result = [scratch.KeptFolder(folder, "it has uncommitted changes")]
+        with mock.patch.object(scratch, "end", return_value=result) as end:
             lines = change_review.end_row_scratch(self.path, "C76")
-        self.assertEqual(lines, [f"kept {folder}: it has uncommitted changes"])
+        end.assert_called_once()
+        self.assertEqual(lines, [])
 
     def attached_lists(self) -> Path:
         earlier = self.path.with_name("change-review - child.md")
@@ -2685,12 +4911,13 @@ class ActionTest(unittest.TestCase):
         scratch_folder = scratch.new("row:child-C9", "earlier")
         current_scratch = scratch.new("row:current-C9", "current")
         self.assertEqual(run("verdict", "--production", DOC, "--row", "child/C9", "--verdict", "works"),
-                         (0, f"child/C9 landed\nremoved {scratch_folder}\n", ""))
+                         (0, "child/C9 landed\n",
+                          f"kept for a manual removal list: {scratch_folder} (scratch, task row:child-C9 ended)\n"))
         self.assertEqual(self.path.read_bytes(), before)
         self.assertNotIn("C9", {row["#"] for row in change_review.pending(earlier)})
         self.assertIn("| C9 | Earlier change | works |", earlier.read_text())
         self.assertNotIn("child/C9", earlier.read_text())
-        self.assertFalse(scratch_folder.exists())
+        self.assertTrue(scratch_folder.is_dir())
         self.assertTrue(current_scratch.exists())
 
     def test_list_named_important_mark_changes_only_that_lists_local_row(self) -> None:
@@ -2707,7 +4934,7 @@ class ActionTest(unittest.TestCase):
     def test_list_named_edit_accepts_a_matching_list_and_keeps_local_row_text(self) -> None:
         earlier = self.attached_lists()
         before = self.path.read_bytes()
-        code, output, error = run("edit", "--production", DOC, "--list", str(earlier), "--row", "child/C9",
+        code, output, error = run_with_image("edit", "--production", DOC, "--list", str(earlier), "--row", "child/C9",
                                   "--change", "Revised change", "--check", "Run it", "--see", "Revised result")
         self.assertEqual((code, error), (0, ""))
         self.assertTrue(output.startswith("| C9 | Revised change |"))
@@ -2733,7 +4960,7 @@ class ActionTest(unittest.TestCase):
         held = os.open(self.path.parent, os.O_RDONLY)
         fcntl.flock(held, fcntl.LOCK_EX)
         writers = [threading.Thread(target=change_review.append_rows,
-                                    args=(self.path, [Visible(f"Row {index}", "Look", "It")], date(2026, 10, 15), "", PRODUCTION),
+                                    args=(self.path, pictured_changes([Visible(f"Row {index}", "Look", "It")]), date(2026, 10, 15), "", PRODUCTION),
                                     kwargs={"record": staff.snapshot()})
                    for index in range(8)]
         blocked = threading.Event()
@@ -2790,6 +5017,7 @@ class CommitTest(unittest.TestCase):
     def setUp(self) -> None:
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
+        self.enterContext(mock.patch.dict(os.environ, {"SHOWRUNNER_STATE_DIR": str(Path(directory.name) / "list-state")}))
         self.repo = Path(directory.name) / "vault"
         self.repo.mkdir()
         _ = self.git("init", "-q", "-b", "main")
@@ -2810,7 +5038,8 @@ class CommitTest(unittest.TestCase):
         log = self.repo.parent / "index-leases"
         binary = shutil.which("git")
         assert binary is not None
-        write_python_tool(tools / "git", """import fcntl, os, sys
+        lease_check = tools / "git-index-lease"
+        write_python_tool(lease_check, """import fcntl, os, sys
 from pathlib import Path
 from scripts.lib import build_folders
 index = os.environ.get("GIT_INDEX_FILE", "")
@@ -2830,17 +5059,22 @@ if index and Path(index).parent.name.startswith("change-review-index"):
         output.write(build_folders.build_folder_state(folder) + "\\n")
 os.execv(""" + repr(binary) + """, [""" + repr(binary) + """, *sys.argv[1:]])
 """)
+        # Only a call with a review index can need the lease check, so the other git calls start no Python process.
+        stand_in = tools / "git"
+        _ = stand_in.write_text('#!/bin/bash\n[[ "${GIT_INDEX_FILE-}" == *change-review-index* ]] && '
+                                + f'exec {shlex.quote(str(lease_check))} "$@"\nexec {shlex.quote(binary)} "$@"\n')
+        stand_in.chmod(0o755)
         self.enterContext(mock.patch.dict(os.environ, {
             "TMPDIR": str(self.repo.parent), "PATH": str(tools) + os.pathsep + os.environ.get("PATH", ""),
         }))
         source, *commits = origin_commits(self.repo.parent)
         merged = commits[-1][:8]
-        self.assertEqual(run("add", "--production", DOC, "--list", str(self.path), "--change", "A", "--check", "B", "--see", "C"), (0, "C1\n", ""))
+        self.assertEqual(run_with_image("add", "--production", DOC, "--list", str(self.path), "--change", "A", "--check", "B", "--see", "C"), (0, "C1\n", ""))
         self.assertEqual(self.last(), ("change-review: hana add C1", ["change-review/change-review - hana.md"]))
-        self.assertEqual(run("add", "--production", DOC, "--list", str(self.path), "--change", "C", "--check", "D", "--see", "E", "--repo", str(source), "--merged", merged),
+        self.assertEqual(run_with_image("add", "--production", DOC, "--list", str(self.path), "--change", "C", "--check", "D", "--see", "E", "--repo", str(source), "--merged", merged),
                          (0, "C2\n", ""))
         self.assertEqual(self.last(), (f"change-review: hana row C2 from {merged}", ["change-review/change-review - hana.md"]))
-        _ = change_review.append_rows(self.path, [Visible("E", "F", "S"), Visible("G", "H", "S")], date(2026, 10, 15), "61b65bbf", PRODUCTION, record=staff.snapshot())
+        _ = change_review.append_rows(self.path, pictured_changes([Visible("E", "F", "S"), Visible("G", "H", "S")]), date(2026, 10, 15), "61b65bbf", PRODUCTION, record=staff.snapshot())
         self.assertEqual(self.last(), ("change-review: hana rows C3–C4 from 61b65bbf", ["change-review/change-review - hana.md"]))
         self.assertEqual(self.git("status", "--porcelain"), "")
         self.assertEqual(set(log.read_text().splitlines()), {"held"})
@@ -2848,7 +5082,7 @@ os.execv(""" + repr(binary) + """, [""" + repr(binary) + """, *sys.argv[1:]])
     def test_a_verdict_commits_the_list(self) -> None:
         for row, held in (("C1", False), ("C2", True)):
             with self.subTest(held=held):
-                _ = run("add", "--production", DOC, "--list", str(self.path), "--change", "A", "--check", "B", "--see", "C")
+                _ = run_with_image("add", "--production", DOC, "--list", str(self.path), "--change", "A", "--check", "B", "--see", "C")
                 command = ("verdict", "--production", DOC, "--list", str(self.path), "--row", row, "--verdict", "works")
                 lock = self.repo / ".git/index.lock"
                 if held:
@@ -2867,7 +5101,7 @@ os.execv(""" + repr(binary) + """, [""" + repr(binary) + """, *sys.argv[1:]])
                 self.assertIn(f"| {row} | A | works |", self.git("show", "HEAD:change-review/change-review - hana.md"))
 
     def test_unchanged_edit_keeps_list_bytes_timestamp_and_git_history(self) -> None:
-        _ = change_review.append_rows(self.path, [GRID], date(2026, 10, 15), "216c4e1d", PRODUCTION, record=staff.snapshot())
+        _ = change_review.append_rows(self.path, pictured_changes([GRID]), date(2026, 10, 15), "216c4e1d", PRODUCTION, record=staff.snapshot())
         before = self.path.read_bytes(), self.path.stat().st_mtime_ns, self.git("rev-parse", "HEAD")
         _ = change_review._edit(self.path, PRODUCTION, date(2026, 10, 20),  # pyright: ignore[reportPrivateUsage]
                                lambda lines: len(lines), lambda count: f"unchanged {count}")
@@ -2875,7 +5109,7 @@ os.execv(""" + repr(binary) + """, [""" + repr(binary) + """, *sys.argv[1:]])
         self.assertEqual(self.git("status", "--porcelain"), "")
 
     def test_verdict_rerun_commits_the_list_saved_before_the_first_commit_stopped(self) -> None:
-        _ = change_review.append_rows(self.path, [GRID], date(2026, 10, 15), "216c4e1d", PRODUCTION, record=staff.snapshot())
+        _ = change_review.append_rows(self.path, pictured_changes([GRID]), date(2026, 10, 15), "216c4e1d", PRODUCTION, record=staff.snapshot())
         previous = self.git("rev-parse", "HEAD")
         with (mock.patch.object(change_review, "_commit", side_effect=KeyboardInterrupt),
               self.assertRaises(KeyboardInterrupt)):
@@ -2894,15 +5128,15 @@ os.execv(""" + repr(binary) + """, [""" + repr(binary) + """, *sys.argv[1:]])
         self.assertIn("| C1 | " + GRID.change + " | works |", self.git("show", "HEAD:change-review/change-review - hana.md"))
 
     def test_an_edit_commits_the_list(self) -> None:
-        _ = run("add", "--production", DOC, "--list", str(self.path), "--change", "A", "--check", "B", "--see", "C")
-        _ = run("edit", "--production", DOC, "--list", str(self.path), "--row", "C1", "--change", "D", "--check", "E",
+        _ = run_with_image("add", "--production", DOC, "--list", str(self.path), "--change", "A", "--check", "B", "--see", "C")
+        _ = run_with_image("edit", "--production", DOC, "--list", str(self.path), "--row", "C1", "--change", "D", "--check", "E",
                 "--see", "F")
         self.assertEqual(self.last(), ("change-review: hana edit C1", ["change-review/change-review - hana.md"]))
         self.assertIn("| C1 | D |", self.git("show", "HEAD:change-review/change-review - hana.md"))
         self.assertEqual(self.git("status", "--porcelain"), "")
 
     def test_an_edit_does_not_filter_other_modified_files(self) -> None:
-        _ = change_review.append_rows(self.path, [GRID], date(2026, 11, 15), "", PRODUCTION,
+        _ = change_review.append_rows(self.path, pictured_changes([GRID]), date(2026, 11, 15), "", PRODUCTION,
                                       record=staff.snapshot())
         calls = self.repo.parent / "filter-calls"
         script = self.repo.parent / "count-filter.py"
@@ -2929,7 +5163,7 @@ os.execv(""" + repr(binary) + """, [""" + repr(binary) + """, *sys.argv[1:]])
             _ = path.write_text("before\nuser edit\n", encoding="utf-8")
         _ = calls.write_text("", encoding="utf-8")
 
-        result = run("edit", "--production", DOC, "--list", str(self.path), "--row", "C1",
+        result = run_with_image("edit", "--production", DOC, "--list", str(self.path), "--row", "C1",
                      "--change", "Changed", "--check", "Read", "--see", "Proof")
 
         self.assertEqual((result[0], result[2]), (0, ""))
@@ -2953,7 +5187,7 @@ os.execv(""" + repr(binary) + """, [""" + repr(binary) + """, *sys.argv[1:]])
         )
         _ = self.git("add", ".gitattributes")
         _ = self.git("commit", "-m", "Configure the list filter")
-        self.assertEqual(run("add", "--production", DOC, "--list", str(self.path),
+        self.assertEqual(run_with_image("add", "--production", DOC, "--list", str(self.path),
                              "--change", "Unclean fixture", "--check", "Read", "--see", "Proof"),
                          (0, "C1\n", ""))
         saved = self.path.read_text(encoding="utf-8")
@@ -2962,7 +5196,7 @@ os.execv(""" + repr(binary) + """, [""" + repr(binary) + """, *sys.argv[1:]])
         self.assertEqual(committed, saved.replace("Unclean fixture", "Clean fixture").strip())
 
     def test_an_edit_retries_on_the_new_head_after_a_ref_race(self) -> None:
-        _ = change_review.append_rows(self.path, [GRID], date(2026, 11, 15), "", PRODUCTION,
+        _ = change_review.append_rows(self.path, pictured_changes([GRID]), date(2026, 11, 15), "", PRODUCTION,
                                       record=staff.snapshot())
         previous = self.git("rev-parse", "HEAD")
         tree = self.git("rev-parse", "HEAD^{tree}")
@@ -2981,7 +5215,7 @@ os.execv(""" + repr(binary) + """, [""" + repr(binary) + """, *sys.argv[1:]])
             return real_run(command, capture_output=capture_output, text=text, check=check, env=env, pass_fds=pass_fds)
 
         with mock.patch.object(subprocess, "run", side_effect=move_head):
-            result = run("edit", "--production", DOC, "--list", str(self.path), "--row", "C1",
+            result = run_with_image("edit", "--production", DOC, "--list", str(self.path), "--row", "C1",
                          "--change", "After the timer", "--check", "Read", "--see", "Proof")
 
         self.assertEqual((result[0], result[2]), (0, ""))
@@ -2996,7 +5230,7 @@ os.execv(""" + repr(binary) + """, [""" + repr(binary) + """, *sys.argv[1:]])
         _ = self.git("checkout", "--orphan", "first-list")
         _ = self.git("rm", "--cached", "note.md")
 
-        self.assertEqual(run("add", "--production", DOC, "--list", str(self.path),
+        self.assertEqual(run_with_image("add", "--production", DOC, "--list", str(self.path),
                              "--change", "First", "--check", "Read", "--see", "Proof"), (0, "C1\n", ""))
 
         self.assertEqual(self.git("rev-list", "--count", "HEAD"), "1")
@@ -3007,8 +5241,8 @@ os.execv(""" + repr(binary) + """, [""" + repr(binary) + """, *sys.argv[1:]])
     def batch_lists(self) -> tuple[Path, Path]:
         paths = self.path, self.path.with_name("change-review - natedev.md")
         for path in paths:
-            _ = change_review.append_rows(path, [Visible(f"Original {index}", "Read", "Proof")
-                for index in range(1, 16)], date(2026, 11, 15), "", PRODUCTION, record=staff.snapshot())
+            _ = change_review.append_rows(path, pictured_changes([Visible(f"Original {index}", "Read", "Proof")
+                for index in range(1, 16)]), date(2026, 11, 15), "", PRODUCTION, record=staff.snapshot())
         return paths
 
     def run_batch(self, items: list[object]) -> tuple[int, str, str]:
@@ -3019,9 +5253,9 @@ os.execv(""" + repr(binary) + """, [""" + repr(binary) + """, *sys.argv[1:]])
     def test_batch_verdicts_refuse_stale_exchanges_before_any_list_write(self) -> None:
         from scripts.review_links import change_page
 
-        paths = self.batch_lists()
         root = self.repo.parent/'links'
         with mock.patch.dict(os.environ, {'REVIEW_LINKS_ROOT': str(root)}):
+            paths = self.batch_lists()
             status = change_page.DeliveryStatus(root)
             for index, state in enumerate(('question', 'old validation', 'missing validation', 'completed validation'), 1):
                 with self.subTest(state=state):
@@ -3058,9 +5292,9 @@ os.execv(""" + repr(binary) + """, [""" + repr(binary) + """, *sys.argv[1:]])
     def test_batch_verdict_accepts_the_current_validation_id_with_one_commit(self) -> None:
         from scripts.review_links import change_page
 
-        paths = self.batch_lists()
         root = self.repo.parent/'links'
         with mock.patch.dict(os.environ, {'REVIEW_LINKS_ROOT': str(root)}):
+            paths = self.batch_lists()
             status = change_page.DeliveryStatus(root)
             page = change_page.ReviewPage(paths[1], PRODUCTION, ('C1',), '')
             identity = status.begin(page, 'C1', 'validation', 'The current check.')
@@ -3071,12 +5305,45 @@ os.execv(""" + repr(binary) + """, [""" + repr(binary) + """, *sys.argv[1:]])
                 {'op': 'verdict', 'production': DOC, 'list': str(paths[1]), 'row': 'C1',
                  'verdict': 'works', 'validation': identity},
             ])
+            self.assertEqual(status.slots(page, 'C1').validation,
+                             change_page.DeliveryIntent(identity, 'validation', 'The current check.'))
         self.assertEqual((code, errors), (0, ''))
         self.assertIn('The accepted edit', output)
         self.assertIn('C1 landed', output)
         self.assertEqual(self.git('rev-list', '--count', f'{head}..HEAD'), '1')
         self.assertEqual(next(row['Change'] for row in change_review.pending(paths[0]) if row['#'] == 'C1'), 'The accepted edit')
         self.assertEqual(next(row['Verdict'] for row in change_review.review_rows(paths[1]) if row['#'] == 'C1'), 'works')
+
+    def test_batch_validation_fault_reopens_a_change_without_a_review_log(self) -> None:
+        from scripts.review_links import review_later
+
+        root = self.repo.parent/'links'
+        key = 'natedev/C1'
+        state = self.repo.parent/'showrunner-state'
+        with mock.patch.dict(os.environ, {'REVIEW_LINKS_ROOT': str(root), 'SHOWRUNNER_STATE_DIR': str(state)}):
+            paths = self.batch_lists()
+            record = change_routing.delivery_path(root, paths[1], 'C1')
+            record.parent.mkdir(parents=True, exist_ok=True)
+            _ = record.write_text(json.dumps({'feedback': 'Check the spacing.'}))
+            until = datetime.fromisoformat('2099-01-01T00:00:00-05:00')
+            review_later.save(key, until)
+            review_later.save('natedev/C2', until)
+            head = self.git('rev-parse', 'HEAD')
+            code, output, errors = self.run_batch([
+                {'op': 'edit', 'production': DOC, 'list': str(paths[0]), 'row': 'C1',
+                 'change': 'The accepted edit', 'check': 'Read', 'see': 'Proof'},
+                {'op': 'verdict', 'production': DOC, 'list': str(paths[1]), 'row': 'C1',
+                 'verdict': 'not works: the spacing differs'},
+            ])
+            remaining = review_later.times()
+        self.assertEqual((code, errors), (0, ''))
+        self.assertIn('The accepted edit', output)
+        self.assertIn('the check found a problem. The change returned to Open.', output)
+        self.assertEqual(self.git('rev-list', '--count', f'{head}..HEAD'), '1')
+        row = next(row for row in change_review.pending(paths[1]) if row['#'] == 'C1')
+        self.assertIn('Check found a problem: not works: the spacing differs', row['Review log'])
+        self.assertTrue(change_routing.waits_for_user(paths[1], row, root))
+        self.assertEqual(remaining, {'natedev/C2': until})
 
     def test_a_batch_writes_two_lists_with_one_lock_and_commit(self) -> None:
         with mock.patch.dict(os.environ, {"REVIEW_LINKS_ROOT": str(self.repo.parent / "links")}):
@@ -3188,6 +5455,24 @@ os.execv(""" + repr(binary) + """, [""" + repr(binary) + """, *sys.argv[1:]])
                 self.assertEqual(self.git("rev-parse", "HEAD"), head)
                 self.assertEqual(self.git("diff", "--cached", "--name-only"), "")
 
+    def test_a_batch_edit_of_a_missing_row_refuses_before_any_write(self) -> None:
+        paths = self.batch_lists()
+        before = {path: (path.read_bytes(), path.stat().st_mtime_ns) for path in paths}
+        head = self.git("rev-parse", "HEAD")
+        with mock.patch.object(image_store, "register_change") as register:
+            code, output, errors = self.run_batch([
+                {"op": "edit", "production": DOC, "list": str(paths[0]), "row": "C1",
+                 "change": "Must not write", "check": "Read", "see": "Proof", "image": "unused.png"},
+                {"op": "edit", "production": DOC, "list": str(paths[1]), "row": "C999",
+                 "change": "Missing", "check": "Read", "see": "Proof"},
+            ])
+            register.assert_not_called()
+        self.assertEqual((code, output), (1, ""))
+        self.assertIn("batch item 1: C999 is not on the list to review", errors)
+        self.assertEqual({path: (path.read_bytes(), path.stat().st_mtime_ns) for path in paths}, before)
+        self.assertEqual(self.git("rev-parse", "HEAD"), head)
+        self.assertEqual(self.git("diff", "--cached", "--name-only"), "")
+
     def test_a_batch_rerun_finishes_after_the_second_list_write_stops(self) -> None:
         paths = self.batch_lists()
         before = {path: path.read_bytes() for path in paths}
@@ -3243,7 +5528,7 @@ os.execv(""" + repr(binary) + """, [""" + repr(binary) + """, *sys.argv[1:]])
         _ = (self.repo / "note.md").write_text("staged edit\n", encoding="utf-8")
         _ = (self.repo / "draft.md").write_text("new\n", encoding="utf-8")
         _ = self.git("add", "note.md", "draft.md")
-        _ = run("add", "--production", DOC, "--list", str(self.path), "--change", "A", "--check", "B", "--see", "C")
+        _ = run_with_image("add", "--production", DOC, "--list", str(self.path), "--change", "A", "--check", "B", "--see", "C")
         self.assertEqual(self.last(), ("change-review: hana add C1", ["change-review/change-review - hana.md"]))
         self.assertEqual(self.git("diff", "--cached", "--name-only").splitlines(), ["draft.md", "note.md"])
         self.assertEqual(self.git("show", ":note.md"), "staged edit")
@@ -3252,14 +5537,148 @@ os.execv(""" + repr(binary) + """, [""" + repr(binary) + """, *sys.argv[1:]])
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         outside = Path(directory.name) / "change-review" / "hana.md"
-        self.assertEqual(run("add", "--production", DOC, "--list", str(outside), "--change", "A", "--check", "B", "--see", "C"), (0, "C1\n", ""))
+        self.assertEqual(run_with_image("add", "--production", DOC, "--list", str(outside), "--change", "A", "--check", "B", "--see", "C"), (0, "C1\n", ""))
         self.assertIn("| C1 | A |", outside.read_text(encoding="utf-8"))
         self.assertEqual(self.git("rev-list", "--count", "HEAD"), "1")
+
+    def ready_arguments(self, *, names: tuple[str, ...] = ("First", "Second"), rows_per_merge: int = 1) -> tuple[str, ...]:
+        self.path = self.path.with_name("change-review - commit-scan.md")
+        _ = self.enterContext(isolated_staff_file(self.repo.parent / "staff.json", {}))
+        register_list_keeper()
+        self.enterContext(mock.patch.dict(os.environ, {"CHANGE_REVIEW_DIR": str(self.path.parent)}))
+        source, _, _ = origin_commits(self.repo.parent)
+        production = source / "production.md"
+        _ = production.write_text("# Scan fixture\n"
+                                  + f"- **Change review:** `{self.path}`\n")
+        _ = fixture_member("showrunner", name="commit-scan", doc=staff.LiveDoc(remote.local_machine(), production))
+        for name in names:
+            titles = [name] if rows_per_merge == 1 else [f"{name} {number}" for number in range(1, rows_per_merge + 1)]
+            trailers = "\n".join(f"Change-Review: {title} | Read | Result" for title in titles)
+            message = pictured_review_lines(f"{name} change\n\n{trailers}")
+            for arguments in (("checkout", "-qb", name), ("commit", "-qm", message, "--allow-empty"),
+                              ("checkout", "-q", "main"), ("merge", "--no-ff", "-qm", f"Merge {name}", name)):
+                _ = subprocess.run(["git", "-C", str(source), *arguments], check=True,
+                                   capture_output=True, timeout=TEST_HANG_GUARD_SECS)
+        _ = subprocess.run(["git", "-C", str(source), "push", "origin", "main"], check=True,
+                           capture_output=True, timeout=TEST_HANG_GUARD_SECS)
+        return ("list-ready", "--repo", str(source), "--production", "commit-scan", "--merge-branch", "main")
+
+    @contextmanager
+    def hold_vault_lock(self) -> Generator[Callable[[], None]]:
+        with ForkChildren() as children:
+            ready, announce = children.pipe()
+            stop, release = children.pipe()
+
+            def hold() -> int:
+                with main_push_lock.main_push_lock(self.repo, "agent-notes"):
+                    _ = os.write(announce, b"1")
+                    return 0 if os.read(stop, 1) == b"1" else 1
+
+            child = children.start(hold, pass_fds=(announce, stop))
+            self.assertEqual(select.select([ready], [], [], TEST_HANG_GUARD_SECS)[0], [ready])
+            self.assertEqual(os.read(ready, 1), b"1")
+
+            def finish() -> None:
+                _ = os.write(release, b"1")
+                result = child.result()
+                self.assertEqual(result.returncode, 0, result.stderr)
+
+            yield finish
+
+    def test_list_ready_reports_uncommitted_writes_once_while_the_vault_lock_is_held(self) -> None:
+        arguments = self.ready_arguments()
+        with self.hold_vault_lock() as release:
+            code, output, error = run(*arguments)
+            self.assertEqual(code, 0)
+            self.assertEqual(output.count("| C"), 2)
+            self.assertEqual(len(error.splitlines()), 1, error)
+            self.assertIn("2 new rows saved. The commit attempt failed", error)
+            self.assertIn(self.path.name, error)
+            self.assertIn(os.strerror(errno.EAGAIN), error)
+            self.assertEqual(self.git("rev-list", "--count", "HEAD"), "1")
+            code, output, error = run(*arguments)
+            self.assertEqual((code, output), (0, ""))
+            self.assertEqual(len(error.splitlines()), 1, error)
+            self.assertIn("0 new rows saved. The commit attempt failed", error)
+            release()
+
+    def test_merge_publication_warns_once_and_the_next_add_commits_all_rows(self) -> None:
+        arguments = self.ready_arguments(rows_per_merge=3)
+        checkout = Path(arguments[2])
+        production = production_doc.ProductionDocument(checkout / "production.md", "commit-scan", "main",
+                                                        checkout, self.repo.parent / "log", ZoneInfo("UTC"))
+        before = self.git("rev-parse", "HEAD")
+        output, warnings = io.StringIO(), io.StringIO()
+        with self.hold_vault_lock() as release:
+            with (mock.patch.object(main_push_lock, "main_push_lock", wraps=main_push_lock.main_push_lock) as lock,
+                  redirect_stdout(output), redirect_stderr(warnings)):
+                merge_checkpoint.record_publication_changes(production)
+            lock.assert_called_once_with(self.repo, "change-review", wait=False)
+            self.assertEqual(self.git("rev-parse", "HEAD"), before)
+            release()
+        self.assertIn(f"6 row(s) added to {self.path}", output.getvalue())
+        self.assertEqual(len(warnings.getvalue().splitlines()), 1, warnings.getvalue())
+        self.assertIn(f"{self.path}: 6 new rows saved.", warnings.getvalue())
+        self.assertIn(os.strerror(errno.EAGAIN), warnings.getvalue())
+        names = {f"{name} {number}" for name in ("First", "Second") for number in range(1, 4)}
+        self.assertEqual({row["Change"] for row in change_review.pending(self.path)}, names)
+        self.assertEqual(run_with_image("add", "--production", "commit-scan", "--list", str(self.path),
+                                        "--change", "Next", "--check", "Read", "--see", "Result"), (0, "C7\n", ""))
+        self.assertEqual(self.git("rev-list", "--count", f"{before}..HEAD"), "1")
+        committed = self.git("show", f"HEAD:{self.path.relative_to(self.repo)}")
+        self.assertEqual(committed, self.path.read_text(encoding="utf-8").strip())
+        self.assertEqual(self.git("status", "--porcelain"), "")
+
+    def test_list_ready_commits_after_agent_notes_releases_the_vault_lock(self) -> None:
+        arguments = self.ready_arguments()
+        with self.hold_vault_lock() as release:
+            code, output, error = run(*arguments)
+            self.assertEqual(code, 0)
+            self.assertEqual(output.count("| C"), 2)
+            self.assertEqual(len(error.splitlines()), 1, error)
+            self.assertEqual(self.git("rev-list", "--count", "HEAD"), "1")
+            release()
+        self.assertEqual(run(*arguments), (0, "", ""))
+        self.assertEqual(self.git("rev-list", "--count", "HEAD"), "2")
+        self.assertEqual(self.git("status", "--porcelain"), "")
+        self.assertEqual([row["Change"] for row in change_review.pending(self.path)], ["First", "Second"])
+
+    def test_list_ready_warns_only_for_the_list_that_stays_uncommitted(self) -> None:
+        arguments = self.ready_arguments(names=("First", "Second", "Third"))
+        other = self.path.with_name("change-review - other.md")
+        with self.hold_vault_lock() as release:
+            lock = (self.repo / ".git" / "main-push.lock").stat()
+            real_flock = fcntl.flock
+
+            def release_after_first_attempt(descriptor: int | TextIO, operation: int) -> None:
+                try:
+                    real_flock(descriptor, operation)
+                except BlockingIOError:
+                    number = descriptor if isinstance(descriptor, int) else descriptor.fileno()
+                    if os.path.samestat(os.fstat(number), lock):
+                        release()
+                    raise
+
+            with (mock.patch.object(fcntl, "flock", release_after_first_attempt),
+                  mock.patch.object(change_review, "list_path", side_effect=[self.path, other, self.path])):
+                code, output, error = run(*arguments)
+        self.assertEqual(code, 0, error)
+        self.assertEqual(output.count("| C"), 3)
+        self.assertEqual(len(error.splitlines()), 1, error)
+        self.assertIn("2 new rows saved. The commit attempt failed", error)
+        reason = BlockingIOError(errno.EAGAIN, os.strerror(errno.EAGAIN))
+        self.assertIn(f"({reason})", error)
+        self.assertIn(str(self.path), error)
+        self.assertNotIn(other.name, error)
+        self.assertEqual(self.git("rev-list", "--count", "HEAD"), "2")
+        self.assertEqual(self.git("status", "--porcelain", "-z"), f"?? {self.path.relative_to(self.repo)}\0")
+        self.assertEqual([row["Change"] for row in change_review.pending(self.path)], ["First", "Third"])
+        self.assertEqual([row["Change"] for row in change_review.pending(other)], ["Second"])
 
     def test_a_held_index_lock_warns_writes_and_the_next_add_commits_both_rows(self) -> None:
         lock = self.repo / ".git" / "index.lock"
         _ = lock.write_text("", encoding="utf-8")
-        code, output, error = run("add", "--production", DOC, "--list", str(self.path), "--change", "A", "--check", "B", "--see", "C")
+        code, output, error = run_with_image("add", "--production", DOC, "--list", str(self.path), "--change", "A", "--check", "B", "--see", "C")
         self.assertEqual((code, output), (0, "C1\n"))
         self.assertEqual(len(error.splitlines()), 1)
         self.assertIn(f"change review: {self.path} written but not committed: ", error)
@@ -3267,7 +5686,7 @@ os.execv(""" + repr(binary) + """, [""" + repr(binary) + """, *sys.argv[1:]])
         self.assertIn("| C1 | A |", self.path.read_text(encoding="utf-8"))
         self.assertEqual(self.git("rev-list", "--count", "HEAD"), "1")
         lock.unlink()
-        self.assertEqual(run("add", "--production", DOC, "--list", str(self.path), "--change", "C", "--check", "D", "--see", "E"), (0, "C2\n", ""))
+        self.assertEqual(run_with_image("add", "--production", DOC, "--list", str(self.path), "--change", "C", "--check", "D", "--see", "E"), (0, "C2\n", ""))
         self.assertEqual(self.last(), ("change-review: hana add C2", ["change-review/change-review - hana.md"]))
         committed = self.git("show", "HEAD:change-review/change-review - hana.md")
         self.assertIn("| C1 | A |", committed)
@@ -3337,9 +5756,12 @@ class ProductionMergeCommitsTest(unittest.TestCase):
         _ = self.git("push", "-q", "origin", "other-merge")
         _ = self.git("checkout", "-q", "unit")
         _ = self.git("merge", "-q", "--no-ff", "-m", "merge other production", "origin/other-merge")
-        self.own_doc, self.other_doc = root / "own-production.md", root / "other-production.md"
+        own_checkout, other_checkout = root / "own", root / "other"
+        _ = self.git("worktree", "add", "-q", str(own_checkout), "own-merge")
+        _ = self.git("worktree", "add", "-q", str(other_checkout), "other-merge")
+        self.own_doc, self.other_doc = own_checkout / "own-production.md", other_checkout / "other-production.md"
         for doc, branch in ((self.own_doc, "own-merge"), (self.other_doc, "other-merge")):
-            _ = doc.write_text(f"- **Repository:** `{self.repo}`\n- **Merge branch:** `{branch}`\n"
+            _ = doc.write_text(f"- **Merge branch:** `{branch}`\n"
                                + f"- **Change review:** `{root / 'review.md'}`\n", encoding="utf-8")
         _ = self.enterContext(mock.patch.object(change_review, "showrunner_of",
                                                side_effect=change_review.ChangeReviewError("not running")))
@@ -3362,7 +5784,7 @@ class ProductionMergeCommitsTest(unittest.TestCase):
         self.assertEqual(change_review.missing(commits), [])
 
     def test_production_without_review_rows_keeps_its_commits_checked(self) -> None:
-        _ = self.other_doc.write_text(f"- **Repository:** `{self.repo}`\n- **Merge branch:** `other-merge`\n")
+        _ = self.other_doc.write_text("- **Merge branch:** `other-merge`\n")
         _ = self.commit("unit.py", f"checkpoint(unit): own work\n\n{SEE_WITH_IMAGE}")
         self.assertEqual([item.split()[0] for item in change_review.missing(self.commits())], [self.foreign[:8]])
 
@@ -3370,7 +5792,9 @@ class ProductionMergeCommitsTest(unittest.TestCase):
         other = self.repo.parent / "unrelated"
         other.mkdir()
         _ = self.git("init", "-q", cwd=other)
-        _ = self.other_doc.write_text(self.other_doc.read_text().replace(str(self.repo), str(other)))
+        new_doc = other / self.other_doc.name
+        _ = new_doc.write_text(self.other_doc.read_text())
+        self.other_doc = new_doc
         _ = self.commit("unit.py", f"checkpoint(unit): own work\n\n{SEE_WITH_IMAGE}")
         self.assertEqual([item.split()[0] for item in change_review.missing(self.commits())], [self.foreign[:8]])
 
@@ -3393,15 +5817,15 @@ class ProductionMergeCommitsTest(unittest.TestCase):
 
     def test_invalid_production_repository_keeps_valid_production_exclusions(self) -> None:
         own = self.commit("unit.py", f"checkpoint(unit): own work\n\n{SEE_WITH_IMAGE}")
-        invalid_doc = self.repo.parent / "invalid-production.md"
         not_git = self.repo.parent / "not-git"
         not_git.mkdir()
         for repository in (self.repo.parent / "missing-repository", not_git):
             with self.subTest(repository=repository):
-                _ = invalid_doc.write_text(f"- **Repository:** `{repository}`\n"
-                                          + "- **Merge branch:** `invalid-merge`\n"
-                                          + f"- **Change review:** `{self.repo.parent / 'review.md'}`\n",
-                                          encoding="utf-8")
+                invalid_doc = repository / "invalid-production.md"
+                if repository.is_dir():
+                    _ = invalid_doc.write_text("- **Merge branch:** `invalid-merge`\n"
+                                               + f"- **Change review:** `{self.repo.parent / 'review.md'}`\n",
+                                               encoding="utf-8")
                 commits = change_review.unit_commits(
                     self.repo, "HEAD", self.previous, "own-merge",
                     productions=lambda: (self.own_doc, invalid_doc, self.other_doc))
@@ -3722,6 +6146,19 @@ class BranchOwnerLocationTests(StaffTestCase):
         owners = change_review.unit_branches([fixture.doc])
         self.assertEqual(owners[fixture.worktree.name].production, fixture.doc)
         self.assertNotIn("director", owners)
+
+    def test_checkpoint_producer_uses_a_translated_worktree_path(self) -> None:
+        from scripts.worktree import worktree_records
+
+        fixture = self.separated_unit_folders()
+        old = fixture.worktree.with_name("former")
+        commit = "a" * 40
+        event = {"checkpoint_commit": commit, "working_dir": str(old), "unit": fixture.unit.name}
+        record = staff.snapshot()
+        with (mock.patch.object(change_review, "load_events", return_value=([event], 0)),
+              mock.patch.object(worktree_records, "resolve_saved_path", return_value=fixture.worktree) as resolve):
+            self.assertEqual(change_review.checkpoint_producers(record), {commit: (fixture.unit.id, fixture.unit.name)})
+        resolve.assert_called_once_with(old)
 
 
 if __name__ == "__main__":

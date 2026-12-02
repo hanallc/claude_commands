@@ -16,9 +16,10 @@ from datetime import timedelta
 from dataclasses import replace
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from collections.abc import Generator
+from hashlib import sha256
 from pathlib import Path
 from typing import Literal, cast, final, override
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from zoneinfo import ZoneInfo
 
 import sys
@@ -26,6 +27,8 @@ import sys
 
 GIT: str = shutil.which("git") or "git"
 
+from scripts.lib.fixture_test_support import set_up_fixture
+from scripts.lint.memory_test_support import copy_config_file_fixture
 from scripts.accounts import accounts, next_moves, outage_alerts, refusal_watch, role_map, unit_watchdog
 from scripts.accounts import test_refusal_watch as fixtures
 from scripts.production import fake_unit_host, showrunners, staff
@@ -33,15 +36,20 @@ from scripts.message import sessions as reader_sessions
 from scripts.agents.remote import local_machine
 from scripts.production.staff_test_support import isolated_staff_file, showrunner_relationship, recorded_unit
 from scripts.agents import stop_resume
+from scripts.notify.push_texts import RenderedPush
 from scripts.agents.launch_names import LaunchNames, LaunchNamesNotRead
 from scripts.agents import pane_record as hook_pane_record
 
 from scripts.agents import inventory, pane_record
 from scripts.herdr import herdr, pane_launch
-from scripts.message import sessions
-from scripts.production import unit_lookup
+from scripts.herdr.missing_binary import MISSING_HERDR_BIN
+from scripts.herdr.test_herdr import ClaudeForegroundSocket
+from scripts.message import session_records, sessions
+from scripts.production import stall_watch, unit_lookup
 from scripts.whoami import quota_alert
 from scripts.lib.atomic_file import write_text_atomic
+from scripts.lib import limit_stops
+from scripts.maintenance.settings import settings
 from scripts.whoami import agent_accounts
 NOW = fixtures.NOW
 
@@ -83,11 +91,9 @@ class UnitWatchdogTests(unittest.TestCase):
     def setUp(self) -> None:
         _ = self.enterContext(redirect_stdout(io.StringIO()))
         _ = self.enterContext(redirect_stderr(io.StringIO()))
-        self.fixture = fixtures.RefusalWatchTests()
-        self.fixture.setUp()
-        write_text_atomic(Path(os.environ["CONF_DIR"]) / "shutdown.conf",
-            (Path(__file__).resolve().parents[2] / "config/shutdown.conf").read_text())
-        self.addCleanup(self.fixture.doCleanups)
+        self.fixture = set_up_fixture(self.addCleanup, fixtures.RefusalWatchTests())
+        _ = copy_config_file_fixture(Path(__file__).resolve().parents[2] / "config/shutdown.conf",
+                                     Path(os.environ["CONF_DIR"]) / "shutdown.conf")
         self.home = self.fixture.home
         _ = self.enterContext(isolated_staff_file(self.home / "staff.json", {}))
         _ = showrunner_relationship("fixture")
@@ -106,6 +112,8 @@ class UnitWatchdogTests(unittest.TestCase):
         _ = self.enterContext(patch.object(staff, "initial_snapshot", side_effect=self.current_staff))
         _ = self.enterContext(patch.object(pane_record, "RECORD_DIR", self.home / "panes"))
         _ = self.enterContext(patch.object(hook_pane_record, "RECORD_DIR", self.home / "panes"))
+        # A stop publishes a prompt cancellation; keep it in the fixture home even when stall_watch was imported first.
+        _ = self.enterContext(patch.object(stall_watch, "STATE_DIR", self.home / "stall-watch"))
         _ = self.enterContext(patch.object(stop_resume, "resume", side_effect=self.resume))
         _ = self.enterContext(patch.object(sessions, "session_liveness", side_effect=self.session_liveness))
         _ = self.enterContext(patch.object(unit_lookup, "runs_dir", return_value=self.runs))
@@ -114,8 +122,9 @@ class UnitWatchdogTests(unittest.TestCase):
             showrunners.Showrunner(session="fixture-showrunner", socket="/fixture.sock", name="fixture", zone="UTC", doc=str(self.doc))])))
         _ = self.enterContext(patch.object(showrunners, "tell", side_effect=self.tell))
         _ = self.enterContext(patch.object(quota_alert, "tell_user", return_value=quota_alert.PushSent()))
+        _ = self.enterContext(patch.object(stop_resume, "_send_move_push"))
         _ = self.enterContext(patch.object(subprocess, "run", side_effect=self.command))
-        _ = self.enterContext(patch.object(herdr, "herdr_binary", return_value="/nonexistent/herdr"))
+        _ = self.enterContext(patch.object(herdr, "herdr_binary", return_value=MISSING_HERDR_BIN))
         _ = self.enterContext(patch.object(herdr.Herdr, "panes", return_value=[]))
         _ = self.enterContext(patch.object(herdr.Herdr, "agents", return_value=[]))
         _ = self.enterContext(patch.object(herdr.Herdr, "close_restore_placeholders"))
@@ -125,11 +134,15 @@ class UnitWatchdogTests(unittest.TestCase):
         _ = (accounts.account_dir("claude4") / ".claude.json").write_text(json.dumps({"oauthAccount": {"emailAddress": "four@example.invalid"}}))
         _ = (self.home / "notes/claude4.md").write_text("---\nlogin: four@example.invalid\n---\n")
         self.fixture.reading("four@example.invalid", 80)
+        # The units group selects the account that every unit launch below uses.
+        _ = self.fixture.groups(units="claude4")
         self.write_doc()
 
-    def session_liveness(self, identity: str) -> sessions.LiveSessionProcess | sessions.SessionNotLive:
-        return (sessions.LiveSessionProcess(self.units[identity]["pid"]) if identity in
-                {entry["sessionId"] for entry in self.fixture.live} else sessions.SessionNotLive())
+    def session_liveness(self, identity: str,
+                         ) -> sessions.LiveSessionProcess | sessions.SessionNotLive | sessions.SessionLivenessUnknown:
+        registry = sessions.read_registry()
+        with patch.object(session_records, "running_session", return_value=True):
+            return session_records.session_liveness(identity, registry)
 
     def write_doc(self) -> None:
         for name in self.units:
@@ -183,7 +196,8 @@ class UnitWatchdogTests(unittest.TestCase):
         self.fixture.live.append(sessions.SessionRecord(pid=owner["pid"], sessionId=identity, name=owner["name"],
             procStart=owner["proc_start"], messagingSocketPath="/fixture.sock", updatedAt=1, tmux="", formerNames=[]))
 
-    def tell(self, _name: str, _key: str, text: str) -> str:
+    def tell(self, _name: str, _key: str, text: str, *, sender: str = "") -> str:
+        _ = sender
         self.notices.append(text)
         return "told fixture"
 
@@ -215,11 +229,11 @@ class UnitWatchdogTests(unittest.TestCase):
                 with patch.object(staff, "snapshot", side_effect=self.current_staff):
                     unit_watchdog._finish_recovery(argv[offset + 1], argv[offset + 2], Path(argv[offset + 3]), argv[offset + 4])  # pyright: ignore[reportPrivateUsage]
 
-    def pass_at(self, minute: int, *, dry_run: bool = False) -> list[str]:
+    def pass_at(self, minute: int, *, dry_run: bool = False, exited: unit_watchdog.ExitRecovery | None = None) -> list[str]:
         if not dry_run:
             self.complete_jobs()
         with patch.object(staff, "snapshot", side_effect=self.current_staff):
-            return unit_watchdog.run(NOW + timedelta(minutes=minute), dry_run=dry_run)
+            return unit_watchdog.run(NOW + timedelta(minutes=minute), dry_run=dry_run, exited=exited)
 
     def recover_queued(self, source: unit_watchdog.RecoverySource) -> tuple[str, list[list[str]]]:
         self.commands.clear()
@@ -301,15 +315,20 @@ class UnitWatchdogTests(unittest.TestCase):
         for owner in self.units.values():
             fake_unit_host.process({"HERDR_PROC": str(proc)}, owner["pid"], 1, ["claude"], {}, cwd=self.home)
 
-        def reader_liveness(identity: str) -> reader_sessions.LiveSessionProcess | reader_sessions.SessionNotLive:
+        def reader_liveness(identity: str) -> (
+                reader_sessions.LiveSessionProcess | reader_sessions.SessionNotLive | reader_sessions.SessionLivenessUnknown):
             observed = self.session_liveness(identity)
+            if isinstance(observed, sessions.SessionLivenessUnknown):
+                return reader_sessions.SessionLivenessUnknown(observed.reason)
             return (reader_sessions.LiveSessionProcess(observed.pid) if isinstance(observed, sessions.LiveSessionProcess)
                     else reader_sessions.SessionNotLive())
 
         unread_names = LaunchNamesNotRead()
 
-        def tab(identity: str, *, names: LaunchNames | LaunchNamesNotRead = unread_names) -> herdr.TabSession:
+        def tab(reference: str, *, names: LaunchNames | LaunchNamesNotRead = unread_names) -> herdr.TabSession:
             _ = names
+            row = self.current_staff().by_member_reference(reference)
+            identity = str(row.current_session) if row is not None else reference
             return herdr.TabSession(identity, self.units[identity]["name"], "fixture", identity)
 
         def signal_claude(pid: int, requested: int) -> None:
@@ -371,21 +390,84 @@ class UnitWatchdogTests(unittest.TestCase):
         self.assertTrue(pane_record.read("shared")["alpha"].get("ended", False))
         self.assertFalse(pane_record.read("shared")["beta"].get("ended", False))
 
-    def test_failed_move_still_allows_watchdog_recovery_on_the_launch_account(self) -> None:
+    def test_failed_move_starts_watchdog_recovery_at_once_on_the_group_account(self) -> None:
         _ = self.add_unit("alpha")
+        # The launch is on claude4 and the units group selects claude2, so the result shows which one recovery uses.
+        _ = self.fixture.groups(units="claude2")
         with (self.stop_process_leaves(), patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": ""}),
+              patch.object(staff, "snapshot", side_effect=self.current_staff),
               patch.object(stop_resume, "resume", return_value=stop_resume.ResumeFailed("alpha", "never started"))):
             self.assertEqual(self.shared_move(["alpha"], "claude2", why="account move"),
                              [stop_resume.ResumePending("alpha", "claude2", "never started")])
         self.assertFalse(pane_record.read("shared")["alpha"].get("ended", False))
+        # After its row lock closes, the move hands the unit to the watchdog, which starts it on the group account.
+        self.assertEqual(len(self.pending), 1)
+        self.assertEqual(self.pending[0][self.pending[0].index("--recover") + 1], "claude2")
+        self.assertEqual(len(self.notices), 1)
         for minute in (0, 2, 4):
             _ = self.pass_at(minute)
-        self.assertEqual(self.commands, [["resume", "alpha", "--to", "claude4", "--only", "alpha"]])
+        self.assertEqual(self.commands, [["resume", "alpha", "--to", "claude2", "--only", "alpha"]])
         self.assertEqual({entry["sessionId"] for entry in self.fixture.live}, {"alpha"})
 
+    def test_move_keeps_a_unit_running_when_its_restart_cannot_be_proved(self) -> None:
+        _ = self.add_unit("alpha")
+        blocked = replace(self.marked(), registry_failures=("fixture registry unreadable",))
+        refusal = f"{stop_resume._NO_RESTART_PROOF}: fixture registry unreadable"  # pyright: ignore[reportPrivateUsage]
+        with (self.stop_process_leaves(), patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": ""}),
+              patch.object(unit_lookup, "every_labeled_session", return_value=blocked),
+              patch.object(stop_resume, "resume") as resume):
+            self.assertEqual(self.shared_move(["alpha"], "claude2", why="account move"),
+                             [stop_resume.StopFailed("alpha", refusal)])
+        resume.assert_not_called()
+        self.assertEqual({entry["sessionId"] for entry in self.fixture.live}, {"alpha"})
+        self.assertEqual(self.pending, [])
+
+    def test_live_move_holds_watchdog_recovery_until_row_release(self) -> None:
+        _ = self.add_unit("alpha")
+        self.die("alpha")
+        _ = self.pass_at(0)
+        row = self.current_staff().by_current_session("alpha")
+        assert row is not None
+        with staff.slot_operation(row.id, row.name), staff.mark_row_move(row.id, "claude2"):
+            _ = self.pass_at(2)
+            self.assertEqual(self.pending, [])
+            with patch.object(staff, "snapshot", side_effect=self.current_staff):
+                failure = unit_watchdog._restart("claude4", "alpha", row.id)  # pyright: ignore[reportPrivateUsage]
+            self.assertEqual(failure, "account move in progress")
+            self.assertEqual(self.commands, [])
+        _ = self.pass_at(4)
+        self.assertEqual(len(self.pending), 1)
+        self.complete_jobs()
+        self.assertEqual(self.commands, [["resume", "alpha", "--to", "claude4", "--only", "alpha"]])
+
+    def test_recovery_holds_the_row_from_the_liveness_read_through_the_resume(self) -> None:
+        _ = self.add_unit("alpha")
+        self.die("alpha")
+        row = self.current_staff().by_current_session("alpha")
+        assert row is not None
+
+        def liveness(_session: str) -> sessions.SessionNotLive:
+            self.assertIsInstance(staff.row_activity(row.id), staff.RowBusy)
+            return sessions.SessionNotLive()
+
+        def resume(session: str, **_options: object) -> stop_resume.ClaudeUp:
+            self.assertIsInstance(staff.row_activity(row.id), staff.RowBusy)
+            return stop_resume.ClaudeUp(session, "fixture-pane", "claude4")
+
+        with (patch.object(staff, "snapshot", side_effect=self.current_staff),
+              patch.object(sessions, "session_liveness", side_effect=liveness) as observed,
+              patch.object(stop_resume, "resume", side_effect=resume) as resumed):
+            failure = unit_watchdog._restart("claude4", row.current_session, row.id)  # pyright: ignore[reportPrivateUsage]
+        self.assertEqual(failure, "")
+        observed.assert_called_once_with(row.current_session)
+        resumed.assert_called_once_with(row.current_session, why="unit watchdog recovery", to="claude4")
+        self.assertIsInstance(staff.row_activity(row.id), staff.RowAvailable)
+
     def test_explicit_resume_after_public_stop_allows_recovery_of_a_later_crash(self) -> None:
+        from scripts.production import session_staff
+
         owner = self.add_unit("alpha")
-        self.assertEqual(accounts.group_accounts().get("units"), "claude2")
+        _ = self.fixture.groups(units="claude2")
         member = next(row for row in self.fixture.membership().find(kind="unit") if row.name == "alpha")
         record = staff.StaffSnapshot(tuple(
             replace(row, current_session=staff.StaffId(owner["session_id"])) if row.id == member.id else row
@@ -397,11 +479,14 @@ class UnitWatchdogTests(unittest.TestCase):
             environment = {**entry["environment"], "HERDR_ENV": "1", "HERDR_SESSION": "shared",
                            "HERDR_PANE_ID": tab.pane_id, "CLAUDE_CONFIG_DIR": entry["environment"]["CLAUDE_CONFIG_DIR"]}
             payload = json.dumps({"session_id": "alpha", "cwd": owner["cwd"]})
+            proof = ClaudeForegroundSocket("shared", tab.pane_id, owner["pid"])
             with (patch.dict(os.environ, environment),
+                  patch.object(herdr, "session_socket_request", side_effect=proof.request),
                   patch.object(os, "getppid", return_value=owner["pid"]),
                   patch.object(staff, "runtime_id", return_value=owner["session_id"]),
                   patch.object(sys, "stdin", io.StringIO(payload)),
-                  patch.object(hook_pane_record, "claude_arguments", return_value=stop_resume.resume_arguments(entry))):
+                  patch.object(hook_pane_record, "process_arguments",
+                               return_value=["claude", *stop_resume.resume_arguments(entry)])):
                 with self.assertRaises(SystemExit) as exited:
                     _ = runpy.run_path(str(stop_resume.SCRIPTS / "hooks/session-start-pane-record.py"), run_name="__main__")
                 self.assertEqual(exited.exception.code, 0)
@@ -412,7 +497,10 @@ class UnitWatchdogTests(unittest.TestCase):
         with self.stop_process_leaves():
             self.assertEqual(stop_resume.stop("alpha"), stop_resume.Stopped("alpha", owner["pid"]))
             self.assertTrue(pane_record.read("shared")["alpha"].get("ended", False))
+            panes = self.marked().units.get("fixture", {})
+            evidence = session_staff.SessionLabelObservations(tuple(panes.values()))
             with (patch.object(stop_resume, "_start_session", side_effect=start),
+                  patch.object(unit_lookup, "observed_session_labels", return_value=evidence),
                   patch.object(herdr.Herdr, "retitle", return_value=False) as retitle,
                   patch.object(staff, "initial_snapshot", return_value=record),
                   patch.object(stop_resume, "_detach"),
@@ -433,7 +521,7 @@ class UnitWatchdogTests(unittest.TestCase):
         self.assertEqual(self.commands, [["resume", "alpha", "--to", "claude2", "--only", "alpha"]])
         self.assertEqual({entry["sessionId"] for entry in self.fixture.live}, {"alpha"})
 
-    def test_crashed_unit_without_any_record_resumes_in_its_tab_on_the_launch_account(self) -> None:
+    def test_crashed_unit_without_any_record_resumes_in_its_tab_on_the_group_account(self) -> None:
         _ = self.add_unit("alpha")
         for path in (self.home / "shutdown").rglob("*.json"):
             path.unlink()
@@ -541,7 +629,7 @@ class UnitWatchdogTests(unittest.TestCase):
         assert isinstance(source, unit_watchdog.RecoverySource)
         return source
 
-    def test_newest_moved_launch_decides_recovery_account_after_one_tick(self) -> None:
+    def test_group_account_decides_recovery_account_after_a_moved_launch(self) -> None:
         _ = self.add_unit("alpha")
         old = pane_record.resume_launch(pane_record.read("shared")["alpha"])
         old["written_at"] = "2026-10-30T01:00:00+00:00"
@@ -557,9 +645,9 @@ class UnitWatchdogTests(unittest.TestCase):
         self.assertEqual(unit_watchdog._read_state()["alpha"]["first_seen"], NOW.isoformat())  # pyright: ignore[reportPrivateUsage]
         self.assertEqual(self.pass_at(2), [])
         self.assertEqual(len(self.pending), 1)
-        self.assertEqual(self.pending[0][self.pending[0].index("--recover") + 1], "claude2")
+        self.assertEqual(self.pending[0][self.pending[0].index("--recover") + 1], "claude4")
         _ = self.pass_at(4)
-        self.assertEqual(self.commands, [["resume", "alpha", "--to", "claude2", "--only", "alpha"]])
+        self.assertEqual(self.commands, [["resume", "alpha", "--to", "claude4", "--only", "alpha"]])
 
     def test_bad_launch_beside_crashed_unit_does_not_stop_recovery(self) -> None:
         for failure in (OSError("launch unreadable"), ValueError("launch invalid")):
@@ -587,35 +675,84 @@ class UnitWatchdogTests(unittest.TestCase):
                 self.commands.clear()
                 unit_watchdog._state_file().unlink(missing_ok=True)  # pyright: ignore[reportPrivateUsage]
 
-    def test_queued_recovery_uses_the_pane_launch_account(self) -> None:
+    def test_queued_recovery_uses_the_group_account(self) -> None:
         source = self.queued_unit()
         failure, launches = self.recover_queued(source)
         self.assertEqual(failure, "")
         self.assertEqual(len(launches), 1)
         self.assertEqual(launches[0][launches[0].index("--to") + 1], "claude4")
 
-    def test_queued_recovery_uses_its_launch_even_when_the_units_group_is_unavailable(self) -> None:
+    def test_watchdog_recovers_a_unit_after_its_only_holder_exits(self) -> None:
+        from scripts.production import session_staff
+
+        owner = self.add_unit("alpha")
+        self.die("alpha")
+        blocked = self.marked()
+        blocked.units["fixture"]["alpha"] = replace(blocked.units["fixture"]["alpha"],
+            claude=session_staff.PaneHeldByNonAgents(
+                "no foreground agent. Blocking processes are sleep (inside the shell tree)"))
+        holder_present = True
+
+        def marked() -> unit_lookup.LabeledProductions:
+            return blocked if holder_present else self.marked()
+
+        def observe(**_options: object) -> session_staff.SessionLabelObservations:
+            return session_staff.SessionLabelObservations(tuple(marked().units["fixture"].values()))
+
+        def release(_seconds: float) -> None:
+            nonlocal holder_present
+            holder_present = False
+
+        def start(tab: herdr.TabSession, entry: pane_launch.CurrentLaunch, label: str,
+                  _message: str) -> sessions.LiveSessionProcess:
+            self.assertFalse(holder_present)
+            self.assertEqual((tab.pane_id, entry["session_id"], label), ("alpha", "alpha", "claude4"))
+            self.revive("alpha", label)
+            return sessions.LiveSessionProcess(owner["pid"])
+
+        wait = Mock(side_effect=release)
+        with (self.stop_process_leaves(),
+              patch.dict(os.environ, {"HERDR_PANE_ID": ""}),
+              patch.object(unit_lookup, "every_labeled_session", side_effect=marked),
+              patch.object(unit_lookup, "observed_session_labels", side_effect=observe),
+              patch.object(stop_resume, "resume", new=self.shared_resume),
+              patch.object(stop_resume, "Event", return_value=Mock(wait=wait)),
+              patch.object(stop_resume, "_start_session", side_effect=start) as launch,
+              patch.object(stop_resume, "_watch_resume"),
+              patch.object(herdr.Herdr, "retitle", return_value=False)):
+            self.assertEqual(self.pass_at(0), [])
+            self.assertEqual(self.pass_at(2), [])
+            self.assertEqual(len(self.pending), 1)
+            self.assertTrue(holder_present)
+            _ = self.pass_at(4)
+        wait.assert_called_once_with(herdr.PANE_POLL_SECONDS)
+        launch.assert_called_once()
+        self.assertEqual({entry["sessionId"] for entry in self.fixture.live}, {"alpha"})
+
+    def test_unreadable_registry_prevents_queued_recovery(self) -> None:
+        source = self.queued_unit()
+        directory = sessions.sessions_dir()
+        iterdir = Path.iterdir
+
+        def denied(path: Path) -> Generator[Path]:
+            if path == directory:
+                raise PermissionError(path)
+            yield from iterdir(path)
+
+        with (patch.object(Path, "iterdir", new=denied),
+              patch.object(stop_resume, "resume", wraps=self.resume) as resume):
+            failure, launches = self.recover_queued(source)
+        self.assertEqual(failure, f"session registry unreadable: {directory}")
+        self.assertEqual(launches, [])
+        resume.assert_not_called()
+
+    def test_queued_recovery_keeps_its_queued_account_when_the_units_group_is_unavailable(self) -> None:
         source = self.queued_unit()
         with patch.object(accounts, "account_for_group_launch", side_effect=accounts.AccountsError("units unavailable")):
             failure, launches = self.recover_queued(source)
         self.assertEqual(failure, "")
         self.assertEqual(len(launches), 1)
         self.assertEqual(launches[0][launches[0].index("--to") + 1], "claude4")
-
-    def test_queued_recovery_keeps_the_account_of_the_latest_move_launch(self) -> None:
-        _ = self.queued_unit()
-        entry = pane_record.resume_launch(pane_record.read("shared")["alpha"])
-        entry = pane_record.launch(entry["pane_id"], entry["session_id"], entry["cwd"],
-            {"CLAUDE_CONFIG_DIR": str(accounts.account_dir("claude2"))}, ["claude", "-n", entry["name"]])
-        pane_record.write("shared", entry)
-        with patch.object(staff, "snapshot", side_effect=self.current_staff):
-            source = unit_watchdog._sources()[("fixture", "alpha")]  # pyright: ignore[reportPrivateUsage]
-        assert isinstance(source, unit_watchdog.RecoverySource)
-        failure, launches = self.recover_queued(source)
-        self.assertEqual(failure, "")
-        self.assertEqual(len(launches), 1)
-        self.assertEqual(launches[0][launches[0].index("--to") + 1], "claude2")
-
 
     def test_queued_recovery_delegates_missing_pane_creation_to_shared_resume(self) -> None:
         source = self.queued_unit()
@@ -691,6 +828,8 @@ class UnitWatchdogTests(unittest.TestCase):
 
     def test_idle_real_watcher_and_watchdog_share_the_report_scan(self) -> None:
         owner = self.add_unit("unit", label="claude2")
+        # The unit already runs on the units group account, so the pass has no move to start.
+        _ = self.fixture.groups(units="claude2")
         fresh = herdr.HerdrProcess(owner["pid"], herdr.HerdrPlace("agents", "pane"),
             {('' + 'SHOWRUNNER_' + 'UNIT'): "fixture", ('' + 'SHOWRUNNER_' + 'UNIT_ID'): "unit"}, "claude", str(self.home))
         def observed() -> unit_lookup.LabeledProductions:
@@ -770,6 +909,22 @@ class UnitWatchdogTests(unittest.TestCase):
         _ = result.write_text('"fixture evidence"')
         self.revive("unit", "claude4")
         return state, result
+
+    def test_unreadable_pane_list_preserves_the_outage_and_result(self) -> None:
+        from scripts.production import session_staff
+
+        state, result = self.finished_recovery()
+        self.die("unit")
+        every = unit_lookup.LabeledProductions({}, self.marked().members, unreadable_pane_lists=(
+            session_staff.UnreadablePaneList("agents", "pane list denied"),))
+        with patch.object(unit_lookup, "every_labeled_session", return_value=every):
+            dry_lines = self.pass_at(3, dry_run=True)
+            lines = self.pass_at(3)
+        self.assertTrue(any("pane list denied" in line for line in lines), lines)
+        self.assertFalse(any("would restart" in line for line in dry_lines), dry_lines)
+        self.assertEqual(result.read_text(), '"fixture evidence"')
+        self.assertEqual(unit_watchdog._read_state(), state)  # pyright: ignore[reportPrivateUsage]
+        self.assertEqual(len(self.pending), 1)
 
     def test_finished_recovery_keeps_evidence_when_the_second_fresh_read_is_unreadable(self) -> None:
         state, result = self.finished_recovery()
@@ -1001,6 +1156,73 @@ class UnitWatchdogTests(unittest.TestCase):
         _ = self.pass_at(4)
         self.assertEqual(len(self.pending), 30)
         self.assertEqual(self.commands, [])
+
+    def test_detached_restart_failure_sends_one_push_with_the_original_key(self) -> None:
+        _ = self.add_unit("alpha")
+        self.die("alpha")
+        self.refused.add("claude4")
+        notice = unit_watchdog.RestartFailureNotice(account="claude3", generation="original",
+                                                    session="alpha", reference="alpha")
+        exited = unit_watchdog.ExitRecovery("alpha", notice)
+        with patch.object(stop_resume, "_send_move_push", return_value=True) as push:
+            self.assertEqual(self.pass_at(0), [])
+            self.assertEqual(self.pass_at(1, exited=exited), [])
+            self.assertTrue(exited.managed)
+            self.assertEqual(len(self.pending), 1)
+            self.finish_jobs = False
+            self.assertEqual(self.pass_at(2), [])
+            push.assert_not_called()
+            self.finish_jobs = True
+            lines = self.pass_at(3)
+            self.assertTrue(any("fixture refused; retry from" in line for line in lines))
+            push.assert_called_once()
+            text, key = cast(tuple[RenderedPush, str], push.call_args.args)
+            digest = sha256("\0".join(("alpha", "claude3", "original")).encode()).hexdigest()
+            self.assertEqual(key, f"resume-ended:{digest}")
+            self.assertEqual(text.title, "alpha did not start on claude3")
+            self.assertEqual(text.message, "Action: In the natedev session, run: /agents resume alpha --to claude3")
+            _ = self.pass_at(4, exited=unit_watchdog.ExitRecovery("alpha", {**notice, "generation": "later"}))
+            push.assert_called_once()
+
+    def test_detached_restart_success_clears_the_pending_push(self) -> None:
+        _ = self.add_unit("alpha")
+        self.die("alpha")
+        notice = unit_watchdog.RestartFailureNotice(account="claude3", generation="original",
+                                                    session="alpha", reference="alpha")
+        exited = unit_watchdog.ExitRecovery("alpha", notice)
+        with patch.object(stop_resume, "_send_move_push") as push:
+            self.assertEqual(self.pass_at(0, exited=exited), [])
+            self.assertTrue(exited.managed)
+            # A reported exit starts its recovery at once.
+            self.assertEqual(len(self.pending), 1)
+            self.finish_jobs = False
+            self.assertEqual(self.pass_at(1), [])
+            self.assertEqual(len(self.pending), 1)
+            self.finish_jobs = True
+            self.assertEqual(self.pass_at(2), ["watchdog: alpha: restarted on claude4"])
+        self.assertEqual(unit_watchdog._read_state(), {})  # pyright: ignore[reportPrivateUsage]
+        push.assert_not_called()
+
+    def test_detached_restart_timeout_sends_the_pending_push(self) -> None:
+        _ = self.add_unit("alpha")
+        self.die("alpha")
+        self.finish_jobs = False
+        notice = unit_watchdog.RestartFailureNotice(account="claude3", generation="original",
+                                                    session="alpha", reference="alpha")
+        exited = unit_watchdog.ExitRecovery("alpha", notice)
+        with (patch.object(stop_resume, "_send_move_push", return_value=True) as push,
+              patch.object(limit_stops, "record") as stop):
+            self.assertEqual(self.pass_at(0), [])
+            self.assertEqual(self.pass_at(2, exited=exited), [])
+            self.assertTrue(exited.managed)
+            self.assertEqual(self.pass_at(3), [])
+            push.assert_not_called()
+            stop.assert_not_called()
+            lines = self.pass_at(8)
+            self.assertTrue(any("detached restart did not finish within its time limit" in line for line in lines))
+            push.assert_called_once()
+        stop.assert_called_once_with(limit_stops.ConfigLimit("agent_notes", "watchdog.recovery_seconds"),
+                                     settings().recovery_seconds, "unit watchdog restart of alpha")
 
     def test_gone_folder_ends_recovery_and_alerts_once(self) -> None:
         owner = self.add_unit("alpha")

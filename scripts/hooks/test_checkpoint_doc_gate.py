@@ -17,9 +17,13 @@ import tempfile
 from typing import ClassVar, cast, override
 import unittest
 from unittest import mock
+from scripts.lib.git_test_support import NO_DETACHED_MAINTENANCE
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
 HOOK = Path(__file__).with_name("pre-tool-use-checkpoint-doc-gate.py")
+# One bytecode folder serves every hook start in this module. A fresh copy has no
+# bytecode, so without it each start compiles every imported module again.
+BYTECODE = tempfile.TemporaryDirectory(prefix="checkpoint-doc-gate-bytecode-")
 CHECKPOINT = 'git commit -m "checkpoint(efficiency): phase 1"'
 DOC_COMMAND = "~/.claude/scripts/direct/verify.sh doc"
 DECIDE = cast(Callable[[str], str], runpy.run_path(str(HOOK))["decide"])
@@ -37,7 +41,7 @@ class CheckpointDocGateTests(unittest.TestCase):
         _ = (cls.seed / "Cargo.toml").write_text('[package]\nname = "sample"\nversion = "0.1.0"\n')
         _ = (cls.seed / "lib.rs").write_text("pub fn base() {}\n")
         environment = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
-        environment.update({"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"})
+        environment.update({"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1", **NO_DETACHED_MAINTENANCE})
         commands = (["init", "-q", "-b", "test"], ["add", "-A"],
                     ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false",
                      "commit", "-q", "-m", "base"])
@@ -66,9 +70,11 @@ class CheckpointDocGateTests(unittest.TestCase):
             name: value for name, value in os.environ.items()
             if not name.startswith("GIT_")
         }
-        self.environment.update({"HOME": str(home), "PYTHONDONTWRITEBYTECODE": "1",
+        # The gate turns bytecode writes off; the hook starts write to the module folder.
+        self.environment.update({"HOME": str(home), "PYTHONPYCACHEPREFIX": BYTECODE.name, "PYTHONDONTWRITEBYTECODE": "",
                                  "XDG_STATE_HOME": str(self.root / "xdg-state"),
-                                 "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"})
+                                 "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
+                                 **NO_DETACHED_MAINTENANCE})
 
     def git(self, *arguments: str) -> str:
         return subprocess.run(["git", "-C", str(self.repo), *arguments], env=self.environment,
@@ -1069,6 +1075,10 @@ assert not loaded, loaded
         self.environment["PATH"] = f"{tools}{os.pathsep}{os.environ['PATH']}"
         reason = self.assert_denied(CHECKPOINT)
         self.assertIn("fixture index read failed", reason)
+
+
+def tearDownModule() -> None:
+    BYTECODE.cleanup()
 
 
 if __name__ == "__main__":

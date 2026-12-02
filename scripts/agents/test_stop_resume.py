@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+from scripts.agents.test_support import write_machine_config
+from scripts.lint.memory_test_support import copy_config_file_fixture, config_environment, write_config_fixture
+
 from scripts.agents import remote
 from scripts.herdr import herdr_types
 
@@ -8,33 +11,45 @@ import fcntl
 import json
 import math
 import os
+import select
 import shlex
+import shutil
 import signal
+import socket
 import sqlite3
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
-from collections.abc import Callable, Generator, Mapping
+from collections.abc import Callable, Generator, Iterator, Mapping
 from contextvars import Context
 from contextlib import ExitStack, closing, contextmanager, nullcontext, redirect_stderr, redirect_stdout
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from dataclasses import replace
 from enum import Enum
+from functools import cache, partial
+from hashlib import sha256
 from pathlib import Path
-from threading import Barrier, Lock, local
+from threading import Barrier, Lock, Thread, local
 from typing import Literal, Never, cast, final, override
 from unittest.mock import Mock, call, patch
+from urllib.parse import parse_qs
+from zoneinfo import ZoneInfo
 
-from scripts.accounts import accounts, moves
-from scripts.whoami import account, agent_accounts
+from scripts.accounts import accounts, moves, role_map, worker_names
+from scripts.accounts.move_test_support import write_claude_move_credentials
+from scripts.whoami import account, agent_accounts, quota_state, usage_store
 from scripts.whoami.account_test_support import write_codex_auth
-from scripts.agents import restart, stop_resume, stop_results
-from scripts.lib import agent_program, atomic_file, conf, operation_deadline, unit_runs
+from scripts.agents import (member_account, producer_creation, producer_transfer, restart, restart_support, shutdown_record,
+                            stop_resume, stop_results)
+from scripts.lib import (agent_program, atomic_file, autocompact, conf, limit_stops, lock_holder, models_registry, operation_deadline,
+                         process_start, process_stop, unit_runs)
+from scripts.lib.conf_fixture import write_session_retries_fixture
 from scripts.lib.transcript_test_support import compressed_copy
+from scripts.lib.fixture_test_support import FixtureConfiguration
 from scripts.herdr import worker_panes
-from scripts.agents.stop_results import ClaudeStartState, StopResult
+from scripts.agents.stop_results import ClaudeStartState, StopResult, shutdown_state_root
 
 from scripts.agents.stop_results import SourceReleased, SourceReleaseUnknown
 from scripts.agents.launch_names import LaunchNames
@@ -43,15 +58,30 @@ from scripts.lib.resume_message import ClaudeChildResume
 from scripts.production.staff_test_support import StaffTestCase, fixture_member, fixture_worker, fixture_runtime_id, isolated_staff_file
 from scripts.usage import agents_log
 from scripts.herdr import herdr, pane_launch
+from scripts.worktree import worktree_links
+from scripts.herdr.test_herdr import codex_foreground_cases
 from scripts.agents import pane_record, shutdown
 from scripts.message import codex_daemon, session_records, sessions
 from scripts.message import sessions as runtime_sessions
+from scripts.notify import pushover
+from scripts.notify.phone_footer import MESSAGE_MAX, phone_message_limit
+from scripts.notify.push_texts import RenderedPush, render
 from scripts.production import unit_lookup, test_worker
 from scripts.direct import progress_history, step_record
 from scripts.lib.test_models_registry import claude_catalog_environment, write_registry
-from scripts.agents.test_pane_restore import FakeClient, fixture_launch_transcript
+from scripts.agents.test_pane_record_recovery import FakeClient, fixture_launch_transcript
+from scripts.herdr.missing_binary import MISSING_HERDR_BIN
 
 RUN_IN_PANE = herdr.Herdr.run_in_pane
+ROLE_ACCOUNT = accounts.role_account
+CHECK_MOVE_TARGET = accounts.check_move_target
+READ_CODEX_CONVERSATIONS = herdr.codex_conversations
+SAVE_PANE_RECORD = pane_record.save
+WRITE_PANE_RECORD = pane_record.write
+SEED_PANE_RECORDS = pane_record.seed
+SEND_MOVE_PUSH = stop_resume._send_move_push  # pyright: ignore[reportPrivateUsage]
+WRITE_CONFIG_FIXTURE = write_config_fixture
+WRITE_MACHINE_CONFIG = write_machine_config
 
 
 class ProducerAdmissionWorld:
@@ -65,6 +95,7 @@ class ProducerAdmissionWorld:
         self.home: Path = case.root / (".claude3" if kind == "claude" else ".codex3")
         self.arguments: list[list[str]] = []
         self.started_panes: list[str] = []
+        self.openings: list[herdr.OpeningPrompt | herdr.NoOpeningPrompt] = []
         self.environment: dict[str, str] = {}
         self.active: bool = False
         self.pane: str = "w1:p3"
@@ -80,18 +111,25 @@ class ProducerAdmissionWorld:
         return self.pane
 
     def start_agent(self, name: str, pane: str, kind: str, agent_arguments: list[str],
-                    opening: herdr.OpeningPrompt | herdr.NoOpeningPrompt, timeout_ms: int) -> herdr.PromptSubmissionNotRequired:
-        del name, opening, timeout_ms
+                    opening: herdr.OpeningPrompt | herdr.NoOpeningPrompt, timeout_ms: int, *,
+                    publication: herdr.LaunchPublicationTiming = herdr.LaunchPublicationTiming.ON_START,
+                    claude_pane: herdr.ClaudePaneLaunch | herdr.ClaudePaneData = herdr.ClaudePaneData.LOOK_UP_MEMBER,
+                    ) -> herdr.PromptSubmissionNotRequired:
+        del name, timeout_ms, publication, claude_pane
+        self.openings.append(opening)
         if kind != self.kind or pane != self.pane:
             raise AssertionError("unexpected producer launch")
         if staff.initial_snapshot().rows:
             raise AssertionError("producer entered staff before its first launch")
+        self.record_start(pane, agent_arguments)
+        return herdr.PromptSubmissionNotRequired()
+
+    def record_start(self, pane: str, agent_arguments: list[str]) -> None:
         self.arguments.append(list(agent_arguments))
         self.started_panes.append(pane)
         self.active = True
         self.case.launched.add(self.identity)
         self.case.client.native_ids[pane] = self.identity
-        return herdr.PromptSubmissionNotRequired()
 
     def process_info(self) -> dict[str, object]:
         return {"process_info": {"shell_pid": 998042, "foreground_process_group_id": 456,
@@ -107,11 +145,11 @@ def producer_first_fixture(kind: Literal["claude", "codex"]) -> Generator[Produc
         case.setUp()
         world = ProducerAdmissionWorld(case, kind)
         staff_configuration = case.root / "configuration/staff.conf"
-        atomic_file.write_text_atomic(staff_configuration, staff_configuration.read_text().replace(
-            "PRODUCER_FOLDER_ROOT=~/rust/hanadocs", "PRODUCER_FOLDER_ROOT=" + str(world.folder.parent)))
+        _ = write_config_fixture(staff_configuration, f"producer_folder_root={world.folder.parent}\n")
         configuration = case.root / "configuration/models.conf"
         _ = write_registry(configuration, {"producers": {"dwight": kind + (":opus:high" if kind == "claude" else ":gpt-test:high")}}, update=True)
         result = case.client.result
+        command = case.client.run
         program = herdr.run_program
 
         def pane_result(*arguments: str, deadline: float = math.inf) -> dict[str, object]:
@@ -125,9 +163,14 @@ def producer_first_fixture(kind: Literal["claude", "codex"]) -> Generator[Produc
                 return subprocess.CompletedProcess(argv, 0, json.dumps({"result": world.process_info()}), "")
             return program(argv, timeout, environment=environment)
 
+        def pane_command(*arguments: str) -> str:
+            if arguments == ("pane", "read", world.pane, "--source", "visible", "--format", "ansi"):
+                return "────────\n❯ \n────────"
+            return command(*arguments)
+
         def native(pid: int, family: str, reported: str | herdr.PaneNotRead = herdr.PANE_NOT_READ) -> herdr.NativeAgentProcess:
             del reported
-            if pid != 456 or family != kind or not world.active:
+            if pid != 456 or family != world.kind or not world.active:
                 raise ValueError("unexpected native producer process")
             return herdr.NativeAgentProcess(herdr.EnvironmentThread(world.identity), "generation-1", world.environment)
 
@@ -138,28 +181,38 @@ def producer_first_fixture(kind: Literal["claude", "codex"]) -> Generator[Produc
             del pane, terminal
             if len(shlex.join(command).encode()) > 4096:
                 raise herdr_types.HerdrFailure("fixture shell command exceeds the terminal input limit")
+            _, export, assignments = command[-1].rpartition("; export ")
+            if export:
+                for assignment in shlex.split(assignments):
+                    key, _, value = assignment.partition("=")
+                    world.environment[key] = value
 
         def activity(pane: str) -> herdr.PaneRunning | herdr.PaneAtShell:
-            return (herdr.PaneRunning((kind,)) if pane == "w1:p2" or (pane == world.pane and world.active)
+            return (herdr.PaneRunning((world.kind,)) if pane == "w1:p2" or (pane == world.pane and world.active)
                     else herdr.PaneAtShell())
 
         def role_account(role: str) -> accounts.AccountSelection:
-            return (accounts.NamedAccount("claude3", world.home) if role == "showrunner" else
+            return (accounts.NamedAccount("claude3", world.home) if role == "producer" else
                     accounts.CodexWorkersAccount("codex3", world.home))
 
         def conversation(identity: str, family: str = "", *, codex: herdr.CodexConversations | None = None
                          ) -> herdr.LiveConversation | herdr.StoppedConversation:
             del family, codex
-            return (herdr.LiveConversation(kind, (456,)) if world.active and identity == world.identity
+            return (herdr.LiveConversation(world.kind, (456,)) if world.active and identity == world.identity
                     else herdr.StoppedConversation())
 
         def claude_home(pid: int) -> account.ConfiguredClaudeFolder:
             del pid
-            return account.ConfiguredClaudeFolder(world.home)
+            return account.ConfiguredClaudeFolder(Path(world.environment["CLAUDE_CONFIG_DIR"]))
 
         def codex_home(pid: int) -> account.ProcessCodexHome:
             del pid
             return account.ProcessCodexHome(world.home)
+
+        def claude_liveness(identity: str) -> sessions.LiveSessionProcess | sessions.SessionNotLive | sessions.SessionLivenessUnknown:
+            if identity == world.identity and world.kind == "codex":
+                return sessions.SessionNotLive()
+            return case.observe(identity)
 
         with ExitStack() as scope:
             for boundary in (patch.object(case.client, "open_tab", side_effect=open_tab),
@@ -168,10 +221,12 @@ def producer_first_fixture(kind: Literal["claude", "codex"]) -> Generator[Produc
                     patch.object(case.client, "start_agent", side_effect=world.start_agent),
                     patch.object(case.client, "pane_activity", side_effect=activity),
                     patch.object(case.client, "result", side_effect=pane_result),
+                    patch.object(case.client, "run", side_effect=pane_command),
                     patch.object(herdr, "run_program", side_effect=run),
                     patch.object(herdr, "native_process", side_effect=native),
                     patch.object(accounts, "role_account", side_effect=role_account),
                     patch.object(herdr, "read_conversation", side_effect=conversation),
+                    patch.object(sessions, "session_liveness", side_effect=claude_liveness),
                     patch.object(account, "process_config_dir", side_effect=claude_home),
                     patch.object(account, "process_codex_home", side_effect=codex_home)):
                 _ = cast(object, scope.enter_context(boundary))
@@ -192,6 +247,27 @@ class ResumeClock(local):
     elapsed: float = 0.0
 
 
+def write_stop_resume_configuration(configuration: Path) -> None:
+    for source in (Path(__file__).resolve().parents[2] / "config").glob("*.conf"):
+        _ = write_config_fixture(configuration / source.name)
+    write_machine_config(configuration)
+    _ = write_config_fixture(configuration / "staff.conf", "producer_workspace=producers\n")
+    _ = write_config_fixture(configuration / "shutdown.conf", "start_seconds=20\nstop_grace_seconds=2\n")
+    _ = write_registry(configuration / "models.conf", {"producers": {
+        "alpha": "claude:opus:max", "renamed-alpha": "claude:opus:max",
+        "TEST-account-home": "claude:opus:max", "row-name": "claude:opus:max",
+        "own-codex": "codex:gpt-test:high"}})
+
+
+@cache
+def stop_resume_configuration() -> FixtureConfiguration:
+    """Prepare the common configuration once for the private test folders."""
+    with tempfile.TemporaryDirectory() as folder:
+        configuration = Path(folder)
+        write_stop_resume_configuration(configuration)
+        return FixtureConfiguration.capture(configuration)
+
+
 class WorkerResumeTests(unittest.TestCase):
     def test_resume_without_a_worker_record_returns_the_restored_pane(self) -> None:
         from scripts.herdr.test_worker_panes import live_detached_run
@@ -200,8 +276,8 @@ class WorkerResumeTests(unittest.TestCase):
         case.setUp()
         self.addCleanup(case.doCleanups)
         _ = write_registry(case.fixture.root / "conf/models.conf", {"assignments": {"direct": "claude"}})
-        atomic_file.write_text_atomic(case.fixture.root / "conf/shutdown.conf",
-            (Path(__file__).resolve().parents[2] / "config/shutdown.conf").read_text())
+        _ = copy_config_file_fixture(Path(__file__).resolve().parents[2] / "config/shutdown.conf",
+                                     case.fixture.root / "conf/shutdown.conf")
         opened = case.opened()
         _ = progress_history.begin_dispatch(case.run_dir, slot=opened.row.name, phase="8", role="impl",
             worker_name=opened.row.name, worker_id=opened.row.id, launcher_command=["assign.sh"],
@@ -236,8 +312,406 @@ class WorkerResumeTests(unittest.TestCase):
         self.assertNotIn("ended with no result", prompt)
 
 
+NO_PROMPT_SUBMISSION = herdr.PromptSubmissionNotRequired()
+
+
 @final
 class StopResumeTests(unittest.TestCase):
+    def test_named_producer_stop_holds_until_a_confirmed_resume(self) -> None:
+        row = fixture_member("producer", name="alpha", worktree=staff.PresentWorktree(remote.local_machine(), self.root))
+        identity = str(row.current_session)
+        held = stop_resume.StoppedOnPurpose(row.name)
+        with (patch.dict(os.environ, {"USER_ZONE": "UTC"}),
+              patch.object(stop_resume, "_stop", return_value=stop_resume.StopFailed(identity, "fixture refused")) as stop,
+              patch.object(stop_resume, "_resume_once", return_value=stop_resume.ResumeFailed(identity, "fixture refused")) as start):
+            self.assertEqual(shutdown.main(["stop", row.name]), 1)
+            self.assertEqual(shutdown_record.read(), [])
+            self.assertIsInstance(staff.snapshot().rows_by_id[row.id].exited, staff.Active)
+            stop.return_value = stop_resume.NotRunning(identity)
+            self.assertEqual(shutdown.main(["stop", row.name]), 0)
+            self.assertEqual(shutdown_record.read(), [row.id])
+            self.assertEqual(stop_resume.resume_for_upkeep(row.id), held)
+            start.assert_not_called()
+
+            self.assertEqual(shutdown.main(["resume", row.name]), 1)
+            self.assertEqual(stop_resume.resume_for_upkeep(row.id), held)
+            start.return_value = stop_resume.ClaudeUp(identity, "fixture-pane", "claude3")
+            self.assertEqual(shutdown.main(["resume", row.name]), 0)
+            self.assertIsInstance(staff.snapshot().rows_by_id[row.id].exited, staff.Active)
+            self.assertEqual(shutdown_record.read(), [])
+            self.assertIsInstance(stop_resume.resume_for_upkeep(row.id), stop_resume.ClaudeUp)
+
+            self.assertEqual(shutdown.main(["exit", row.name, "--why", "keep stopped"]), 0)
+            self.assertEqual(shutdown_record.read(), [row.id])
+            exited = staff.snapshot().rows_by_id[row.id].exited
+            self.assertIsInstance(exited, staff.Exited)
+            assert isinstance(exited, staff.Exited)
+            self.assertEqual(exited.why, "keep stopped")
+            self.assertEqual(stop_resume.resume_for_upkeep(row.id), held)
+
+    def test_stop_selects_a_worker_by_its_unit_path(self) -> None:
+        hana = fixture_member("showrunner", name="hana")
+        assembly = fixture_member("unit", name="assembly", parent=hana.id)
+        worker = fixture_member("worker", name="fix2", parent=assembly.id)
+        _ = fixture_member("worker", name="fix2", parent=fixture_member("unit", name="cables", parent=hana.id).id)
+        with (patch.object(stop_resume, "stop", return_value=stop_resume.NotRunning(worker.current_session)) as stop,
+              patch.object(stop_resume, "stop_unit_workers", return_value=[]) as stop_workers):
+            for path in ("assembly/fix2", "hana/assembly/fix2"):
+                with self.subTest(path=path), redirect_stdout(io.StringIO()):
+                    self.assertEqual(shutdown.main(["stop", path]), 0)
+                    self.assertEqual(stop.call_args.args, (str(worker.id),))
+            stop_workers.assert_not_called()
+            with self.subTest(path="hana/assembly"), redirect_stdout(io.StringIO()):
+                self.assertEqual(shutdown.main(["stop", "hana/assembly"]), 0)
+                self.assertEqual(stop_workers.call_args.args[0], assembly.id)
+                self.assertEqual(stop.call_args.args, (str(assembly.id),))
+            with redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(shutdown.main(["stop", "--dry-run", "assembly/fix2"]), 0)
+            self.assertEqual(output.getvalue(), "fix2: would stop\n")
+            stop.reset_mock()
+            other = fixture_member("unit", name="assembly", parent=fixture_member("showrunner", name="cad").id)
+            _ = fixture_member("worker", name="fix2", parent=other.id)
+            with redirect_stderr(io.StringIO()) as errors:
+                self.assertEqual(shutdown.main(["stop", "assembly/fix2"]), 2)
+            self.assertEqual(errors.getvalue(), "shutdown: StaffRefused: assembly/fix2: several staff rows match: "
+                             + "cad/assembly/fix2, hana/assembly/fix2; use the full path or the staff id\n")
+            stop.assert_not_called()
+
+    def test_stop_gives_a_path_with_no_staff_row_to_the_session_stop(self) -> None:
+        """A native session name can contain a slash, such as review/x."""
+        with (patch.object(stop_resume, "stop", return_value=stop_resume.NotRunning("review/x")) as stop,
+              redirect_stdout(io.StringIO())):
+            self.assertEqual(shutdown.main(["stop", "review/x"]), 0)
+        self.assertEqual(stop.call_args.args, ("review/x",))
+
+    def test_remote_producer_exit_stops_on_mac_and_saves_the_hold(self) -> None:
+        row = fixture_member("producer", name="alpha", worktree=staff.PresentWorktree("mac", self.root))
+        mac_state = self.root / "mac-shutdown"
+
+        def remote_stop(arguments: list[str], stdin: str, limit: remote.RemoteCallLimit) -> tuple[int, str]:
+            self.assertEqual(arguments, ["_unit-local"])
+            self.assertEqual(limit["kind"], "while link alive")
+            reply = io.StringIO()
+            with (patch.object(shutdown, "local_machine", return_value="mac"),
+                  patch.object(shutdown, "other_machine", return_value="natedev"),
+                  patch.object(remote, "local_machine", return_value="mac"),
+                  patch.dict(os.environ, {"SHUTDOWN_STATE_DIR": str(mac_state)}),
+                  patch.object(sys, "stdin", io.StringIO(stdin)), redirect_stdout(reply)):
+                code = shutdown.unit_local_command()
+            return code, reply.getvalue()
+
+        def stop_on_mac(reference: str, _kind: str = "") -> stop_resume.Stopped:
+            self.assertEqual(reference, row.id)
+            self.assertEqual(remote.local_machine(), "mac")
+            current = staff.snapshot().rows_by_id[row.id]
+            self.assertIsInstance(current.paused, staff.Paused)
+            self.assertIsInstance(current.exited, staff.Active)
+            return stop_resume.Stopped(str(row.current_session), 123)
+
+        with (patch.dict(os.environ, {"USER_ZONE": "UTC"}),
+              patch.object(shutdown, "local_machine", return_value="natedev"),
+              patch.object(shutdown, "other_machine", return_value="mac"),
+              patch.object(shutdown, "run_remote", side_effect=remote_stop) as run,
+              patch.object(stop_resume, "_stop", side_effect=stop_on_mac) as stop,
+              redirect_stdout(io.StringIO()) as output):
+            self.assertEqual(shutdown.main(["exit", row.name, "--why", "maintenance"]), 0)
+        run.assert_called_once()
+        stop.assert_called_once()
+        self.assertIn("alpha: exited", output.getvalue())
+        current = staff.snapshot().rows_by_id[row.id]
+        self.assertIsInstance(current.exited, staff.Exited)
+        assert isinstance(current.exited, staff.Exited)
+        self.assertEqual(current.exited.why, "maintenance")
+        self.assertEqual(shutdown_record.read(), [])
+        with patch.dict(os.environ, {"SHUTDOWN_STATE_DIR": str(mac_state)}):
+            self.assertEqual(shutdown_record.read(), [row.id])
+
+    def test_producer_resume_uses_first_admission_after_a_family_change(self) -> None:
+        class InterruptedResume(BaseException):
+            """The command exits before its next step."""
+
+        cases: tuple[tuple[Literal["claude", "codex"], Literal["claude", "codex"], str], ...] = (
+            ("codex", "claude", "complete"), ("claude", "codex", "complete"),
+            ("codex", "claude", "before ended write"),
+            ("codex", "claude", "before close"), ("claude", "codex", "after close"),
+            ("codex", "claude", "after launch"), ("codex", "claude", "stop refused"),
+            ("claude", "claude", "same family"), ("codex", "claude", "registry changed after selection"),
+        )
+        for previous, configured, interruption in cases:
+            with self.subTest(previous=previous, configured=configured, interruption=interruption), producer_first_fixture(previous) as world:
+                case = world.case
+                root = case.root
+                homes = {"claude": root / ".claude5", "codex": root / ".codex3"}
+                world.home = homes[previous]
+                atomic_file.write_text_atomic(accounts.groups_file(), json.dumps({"producers": "claude5"}))
+                atomic_file.write_text_atomic(worker_names.accounts_config_file(), json.dumps({"workers": "codex3"}))
+                for label in ("claude5", "codex3"):
+                    atomic_file.write_text_atomic(root / "notes" / f"{label}.md",
+                                                  f"---\nlogin: {label}@example.invalid\n---\n")
+                homes["codex"].mkdir()
+                write_codex_auth(homes["codex"], "codex3@example.invalid")
+                old_identity = world.identity
+                new_identity = fixture_runtime_id("replacement-dwight-" + configured)
+                original_close = case.client.close_tab_of
+
+                def launch(name: str, pane: str, kind: Literal["claude", "codex"], agent_arguments: list[str],
+                           opening: herdr.OpeningPrompt | herdr.NoOpeningPrompt, timeout_ms: int, *,
+                           claude_pane: herdr.ClaudePaneLaunch | herdr.ClaudePaneData = herdr.ClaudePaneData.LOOK_UP_MEMBER,
+                           ) -> herdr.PromptSubmissionNotRequired:
+                    if world.arguments:
+                        self.assertEqual((kind, pane), (configured, world.pane))
+                        self.assertEqual(case.client.closed, [world.started_panes[0]])
+                        self.assertEqual(staff.initial_snapshot().rows[0].current_session, old_identity)
+                        if interruption == "before ended write":
+                            self.assertTrue(pane_record.read_strict("agents")[world.started_panes[0]].get("ended", False))
+                        world.kind = kind
+                        world.home = homes[kind]
+                        world.identity = new_identity
+                        world.record_start(pane, agent_arguments)
+                    else:
+                        _ = world.start_agent(name, pane, kind, agent_arguments, opening, timeout_ms,
+                                              claude_pane=claude_pane)
+                    for row in case.client.rows:
+                        if row["pane_id"] == pane:
+                            row["agent_session"] = {"kind": "id", "value": world.identity}
+                    if len(world.arguments) > 1 and interruption == "after launch":
+                        raise InterruptedResume
+                    return herdr.PromptSubmissionNotRequired()
+
+                def signal_process(pid: int, number: int) -> None:
+                    self.assertEqual((pid, number, world.identity), (456, signal.SIGTERM, old_identity))
+                    world.active = False
+                    case.launched.remove(old_identity)
+                    _ = case.client.native_ids.pop(world.pane)
+                    for row in case.client.rows:
+                        if row["pane_id"] == world.pane:
+                            _ = row.pop("agent_session")
+                    if interruption == "before ended write":
+                        raise InterruptedResume
+
+                def conversation(identity: str, family: str = "", *, codex: herdr.CodexConversations | None = None
+                                 ) -> herdr.LiveConversation | herdr.StoppedConversation:
+                    del codex
+                    if world.active and identity == world.identity:
+                        self.assertIn(family, ("", world.kind))
+                        return herdr.LiveConversation(world.kind, (456,))
+                    return herdr.StoppedConversation()
+
+                def close(pane: str) -> None:
+                    self.assertFalse(world.active)
+                    if interruption == "before close":
+                        raise InterruptedResume
+                    original_close(pane)
+                    if interruption == "after close":
+                        raise InterruptedResume
+
+                def process_liveness(_pid: int, _generation: str) -> sessions.LiveSessionProcess | sessions.SessionNotLive:
+                    return sessions.LiveSessionProcess(456) if world.active else sessions.SessionNotLive()
+
+                case.kill.side_effect = signal_process
+                case.process.side_effect = process_liveness
+                with (patch.object(accounts, "role_account", ROLE_ACCOUNT),
+                      patch.object(pane_record, "save", SAVE_PANE_RECORD),
+                      patch.object(pane_record, "write", WRITE_PANE_RECORD),
+                      patch.object(pane_record, "seed", SEED_PANE_RECORDS),
+                      patch.object(herdr, "read_conversation", side_effect=conversation),
+                      patch.object(herdr, "check_native_target", return_value=True),
+                      patch.object(case.client, "start_agent", side_effect=launch)):
+                    first = stop_resume.resume("dwight")
+                    self.assertIsInstance(first, stop_resume.ClaudeUp, first)
+                    old_row = staff.initial_snapshot().rows[0]
+                    old_pane = world.pane
+                    registry = root / "configuration/models.conf"
+                    if previous != configured:
+                        setting = "claude:opus:high" if configured == "claude" else "codex:gpt-test:high"
+                        _ = write_registry(registry, {"producers": {"dwight": setting}}, update=True)
+                    if previous == configured:
+                        repeated = stop_resume.resume("dwight")
+                        self.assertIsInstance(repeated, stop_resume.ClaudeUp, repeated)
+                        assert isinstance(repeated, stop_resume.ClaudeUp)
+                        self.assertEqual(repeated.start_state, ClaudeStartState.ALREADY_RUNNING)
+                        self.assertEqual((repeated.session_id, repeated.pane_id), (old_identity, old_pane))
+                        self.assertEqual(staff.initial_snapshot().rows, (old_row,))
+                        self.assertEqual((len(case.client.opened), case.client.closed), (1, []))
+                        case.kill.assert_not_called()
+                        self.assertEqual(world.started_panes, [old_pane])
+                        self.assertFalse(stop_resume.producer_admission_record("dwight").exists())
+                        continue
+                    if interruption == "stop refused":
+                        retained = pane_record.read_strict("agents")
+                        self.assertFalse(retained[old_pane].get("ended", False))
+                        with patch.object(herdr, "check_native_target", return_value=False):
+                            refused = stop_resume.resume("dwight")
+                        self.assertEqual(refused, stop_resume.ResumeFailed("dwight", "process identity changed; no signal sent"))
+                        self.assertEqual(pane_record.read_strict("agents"), retained)
+                        self.assertEqual(case.client.closed, [])
+                        self.assertFalse(stop_resume.producer_admission_record("dwight").exists())
+                        case.kill.assert_not_called()
+                    elif interruption not in ("complete", "registry changed after selection"):
+                        with (patch.object(case.client, "close_tab_of", side_effect=close),
+                              self.assertRaises(InterruptedResume)):
+                            _ = stop_resume.resume("dwight")
+                        self.assertEqual(staff.initial_snapshot().rows, (old_row,))
+                        self.assertNotIn(old_identity, case.launched)
+                    if interruption == "before ended write":
+                        binding = pane_record.read_strict("agents")[old_pane]
+                        self.assertTrue(binding.get("producer_binding", False))
+                        self.assertFalse(binding.get("ended", False))
+                        self.assertEqual(case.client.closed, [])
+                    if interruption == "after launch":
+                        admission = stop_resume.producer_admission_record("dwight")
+                        saved = admission.read_bytes()
+                        self.assertEqual(case.launched, {new_identity})
+                        with (patch.object(staff, "runtime_id", return_value=new_identity),
+                              patch.dict(os.environ, {"HERDR_PANE_ID": world.pane}),
+                              self.assertRaisesRegex(ValueError, "Run agents resume dwight first")):
+                            _ = producer_transfer.transfer("dwight")
+                        self.assertEqual(staff.initial_snapshot().rows, (old_row,))
+                        self.assertEqual(admission.read_bytes(), saved)
+                        self.assertEqual(case.launched, {new_identity})
+                    if interruption == "registry changed after selection":
+                        _ = write_registry(registry, {"compact_windows": {"producer": "300000"}}, update=True)
+                        launch_settings = models_registry.launch_settings
+
+                        def change_registry(section: str, name: str,
+                                            family: Literal["claude", "codex", "assigned"] = "assigned", *,
+                                            configuration: models_registry.LaunchModelConfiguration
+                                            | models_registry.FreshLaunchConfiguration = models_registry.FRESH_LAUNCH_CONFIGURATION
+                                            ) -> models_registry.LaunchSettings:
+                            selected = launch_settings(section, name, family, configuration=configuration)
+                            _ = write_registry(registry, {"producers": {name: "codex:gpt-test:high"},
+                                                         "compact_windows": {"producer": "100000"}}, update=True)
+                            return selected
+
+                        with (patch.object(models_registry, "launch_settings", side_effect=change_registry),
+                              patch.object(models_registry, "launch_snapshot",
+                                           wraps=models_registry.launch_snapshot) as snapshot):
+                            result = stop_resume.resume("dwight")
+                        snapshot.assert_called_once()
+                        self.assertIsInstance(result, stop_resume.ClaudeUp, result)
+                        arguments = world.arguments[-1]
+                        window = arguments.index("--autocompact")
+                        self.assertEqual(arguments[window + 1], "300000")
+                    else:
+                        result = stop_resume.resume("dwight")
+                    self.assertIsInstance(result, stop_resume.ClaudeUp, result)
+                    assert isinstance(result, stop_resume.ClaudeUp)
+                    self.assertEqual(result.start_state, ClaudeStartState.STARTED)
+                    self.assertEqual((result.session_id, result.pane_id), (new_identity, world.pane))
+                    self.assertNotEqual(world.pane, old_pane)
+                    self.assertEqual(case.client.closed, [old_pane])
+                    self.assertEqual(case.launched, {new_identity})
+                    case.kill.assert_called_once_with(456, signal.SIGTERM)
+                    self.assertEqual(len(case.client.opened), 2)
+                    variable = "CLAUDE_CONFIG_DIR" if configured == "claude" else "CODEX_HOME"
+                    self.assertEqual(case.client.opened[1][4][variable], str(homes[configured]))
+                    self.assertEqual(len(world.arguments), 2)
+                    for argument in ("--resume", "resume", old_identity):
+                        self.assertNotIn(argument, world.arguments[1])
+                    self.assertEqual(staff.initial_snapshot().rows, (replace(old_row,
+                        current_session=staff.native_id(new_identity), home=staff.SessionHome(homes[configured])),))
+                    publication = pane_record.read("agents")
+                    self.assertNotIn(old_pane, publication)
+                    self.assertEqual(publication[world.pane].get("staff_id"), old_row.id)
+                    self.assertTrue(publication[world.pane].get("producer_binding", False))
+                    self.assertFalse(stop_resume.producer_admission_record("dwight").exists())
+
+    def test_producer_adoption_requires_the_proved_pane_owner(self) -> None:
+        with producer_first_fixture("codex") as world, codex_foreground_cases(world.folder) as cases:
+            client = world.case.client
+            world.active = True
+            world.environment = {"HERDR_SESSION": client.session, "HERDR_PANE_ID": world.pane,
+                                 "CODEX_HOME": str(world.home)}
+            client.rows.append({"pane_id": world.pane, "terminal_id": "native-terminal",
+                                "workspace_id": "w1", "label": "producer", "session_id": world.identity})
+            for case in cases:
+                with (self.subTest(case=case.name),
+                      patch.object(world, "process_info", return_value={"process_info": case.info})):
+                    if case.owner_proved:
+                        entry = stop_resume.producer_adoption_launch(world.identity, world.pane, client)
+                        self.assertEqual((entry.get("kind"), entry["session_id"], entry.get("pid")),
+                                         ("codex", world.identity, 456))
+                    else:
+                        with self.assertRaisesRegex(ValueError, "no unique native foreground process"):
+                            _ = stop_resume.producer_adoption_launch(world.identity, world.pane, client)
+
+    def test_producer_admission_refuses_an_incomplete_registry_before_reserving_a_pane(self) -> None:
+        for missing in ("session registry", "creation record"):
+            with self.subTest(missing=missing), producer_first_fixture("claude") as world:
+                if missing == "session registry":
+                    path = runtime_sessions.sessions_dir() / "unfinished.json"
+                    _ = path.write_text("{")
+                    reason = f"session registry unreadable: {path}"
+                else:
+                    machine = remote.this_machine()
+                    registry = world.case.root / "configuration/models.conf"
+                    _ = write_registry(registry, {"producer_creations": {"dwight": f"{machine}:{'1' * 32}"}}, update=True)
+                    reason = f"the creation record is on {machine}"
+                result = stop_resume.resume("dwight")
+                self.assertIsInstance(result, stop_resume.ResumeFailed)
+                assert isinstance(result, stop_resume.ResumeFailed)
+                self.assertIn(reason, result.reason)
+                self.assertEqual(world.case.client.opened, [])
+                self.assertEqual(world.arguments, [])
+
+    def test_native_restart_and_producer_admission_refuse_the_same_weekly_zero(self) -> None:
+        with producer_first_fixture("claude") as world:
+            login = "fixture-credit@example.invalid"
+            now = datetime.now(timezone.utc)
+            reset = now + timedelta(days=2)
+            _ = write_config_fixture(world.case.root / "configuration/accounts.conf",
+                "claude_credit_accounts=none\nusage_stale_minutes=10\n")
+            usage_store.write({login: {"weekly": {"left": 0, "at": now.isoformat(), "resets": reset.isoformat()}}})
+            world.home.mkdir(exist_ok=True)
+            _ = (world.home / ".claude.json").write_text(json.dumps({"oauthAccount": {"emailAddress": login}}))
+            identity = staff.StaffId(world.identity)
+            row = staff.StaffRow(identity, "session", "fixture-restart", staff.StaffRoot(), current_session=identity,
+                launch_folder=staff.SessionLaunchFolder(remote.local_machine(), world.folder),
+                home=staff.SessionHome(world.home))
+            reason = ("accounts: claude3 has credit use off and no weekly usage left. "
+                      + f"Weekly usage resets at {reset:%Y-%m-%d %H:%M %z}.")
+            with (patch.object(account, "label_for", return_value="claude3"),
+                  patch.object(accounts, "user_zone", return_value=timezone.utc),
+                  patch.object(restart, "session_launch", return_value=("claude", {}, ["--resume", world.identity])),
+                  patch.object(herdr, "prepare_session_environment",
+                               return_value=herdr.PreparedAgentEnvironment(world.folder, {})),
+                  patch.object(herdr, "launch_prepared_agent") as launch):
+                with self.assertRaises(accounts.AccountsError) as refused:
+                    _ = restart.start_row(row, staff.StaffSnapshot((row,)), world.case.client)
+                self.assertEqual(str(refused.exception), reason)
+                launch.assert_not_called()
+                self.assertEqual(stop_resume.resume("dwight"), stop_resume.ResumeFailed("dwight", reason))
+            self.assertEqual(world.arguments, [])
+            self.assertEqual(staff.initial_snapshot().rows, ())
+
+    def test_producer_first_publication_uses_the_selected_launch_configuration(self) -> None:
+        with producer_first_fixture("claude") as world:
+            registry = world.case.root / "configuration/models.conf"
+            _ = write_registry(registry, {"compact_windows": {"producer": "300000"}}, update=True)
+
+            def launch(name: str, pane: str, kind: str, agent_arguments: list[str],
+                       opening: herdr.OpeningPrompt | herdr.NoOpeningPrompt, timeout_ms: int, *,
+                       claude_pane: herdr.ClaudePaneLaunch | herdr.ClaudePaneData = herdr.ClaudePaneData.LOOK_UP_MEMBER,
+                       ) -> herdr.PromptSubmissionNotRequired:
+                outcome = world.start_agent(name, pane, kind, agent_arguments, opening, timeout_ms,
+                                            claude_pane=claude_pane)
+                _ = write_registry(registry, {"producers": {"dwight": "codex:gpt-test:high"},
+                                             "compact_windows": {"producer": "100000"}}, update=True)
+                return outcome
+
+            with (patch.object(world.case.client, "start_agent", side_effect=launch),
+                  patch.object(models_registry, "launch_snapshot", wraps=models_registry.launch_snapshot) as snapshot,
+                  patch.object(producer_creation, "require_record", wraps=producer_creation.require_record) as marker):
+                result = stop_resume.resume("dwight")
+            snapshot.assert_called_once()
+            marker.assert_called_once()
+            self.assertIsInstance(result, stop_resume.ClaudeUp, result)
+            arguments, = world.arguments
+            self.assertEqual(arguments[arguments.index("--autocompact") + 1], "300000")
+            publication = pane_record.read("agents")[world.pane]
+            self.assertTrue(publication.get("producer_binding", False))
+            self.assertEqual(staff.initial_snapshot().rows[0].current_session, world.identity)
+
     def test_configured_producer_first_start_and_live_resume_keep_one_native_conversation(self) -> None:
         for shown in (None, "old-producer-title"):
             with self.subTest(native_title=shown), producer_first_fixture("claude") as world:
@@ -305,7 +779,7 @@ class StopResumeTests(unittest.TestCase):
                 case.client.native_ids[world.pane] = world.identity
                 if location in ("registry", "two-live"):
                     directory = case.root / "sessions"
-                    directory.mkdir()
+                    directory.mkdir(exist_ok=True)
                     _ = (directory / "456.json").write_text(json.dumps({
                         "pid": 456, "sessionId": world.identity, "name": "dwight", "cwd": str(world.folder),
                         "messagingSocketPath": "", "updatedAt": 1, "procStart": "generation-1"}))
@@ -396,7 +870,7 @@ class StopResumeTests(unittest.TestCase):
                 member = staff.StaffRow(staff.StaffId("fixed-producer"), "producer", "renamed-producer", staff.StaffRoot(),
                                         current_session=staff.native_id(world.identity))
                 directory = world.case.root / "sessions"
-                directory.mkdir()
+                directory.mkdir(exist_ok=True)
                 _ = (directory / "456.json").write_text(json.dumps({
                     "pid": 456, "sessionId": world.identity, "name": "old-producer", "cwd": str(world.folder),
                     "messagingSocketPath": "", "updatedAt": 1, "procStart": "generation-1"}))
@@ -404,11 +878,29 @@ class StopResumeTests(unittest.TestCase):
                 _ = (world.home / "session_index.jsonl").write_text(json.dumps({
                     "id": world.identity, "thread_name": "old-producer"}) + "\n")
                 with patch.object(staff, "initial_snapshot", return_value=staff.StaffSnapshot((member,))), \
+                     patch.object(herdr, "process_environment", return_value={}), \
                      patch.object(herdr, "codex_conversations", return_value=herdr.CodexConversations(
                          {world.identity: (456,)} if kind == "codex" else {}, ())):
                     self.assertEqual(stop_resume.producer_conflicts(member.name, world.case.client),
                                      [(world.identity, "outside herdr")])
                     self.assertEqual(stop_resume.producer_conflicts("old-producer", world.case.client), [])
+
+    def test_reserved_producer_shell_retries_with_the_current_claude_group_account(self) -> None:
+        with producer_first_fixture("claude") as world:
+            with patch.object(world.case.client, "start_agent", side_effect=OSError("fixture launch failure")):
+                self.assertIsInstance(stop_resume.resume("dwight"), stop_resume.ResumeFailed)
+            self.assertEqual(staff.initial_snapshot().rows, ())
+            self.assertEqual(world.environment["CLAUDE_CONFIG_DIR"], str(world.home))
+            target = world.case.root / ".claude4"
+            with patch.object(accounts, "role_account", return_value=accounts.NamedAccount("claude4", target)) as select:
+                result = stop_resume.resume("dwight")
+            self.assertIsInstance(result, stop_resume.ClaudeUp, result)
+            assert isinstance(result, stop_resume.ClaudeUp)
+            select.assert_called_once_with("producer")
+            self.assertEqual((result.session_id, result.pane_id, result.account), (world.identity, "w1:p3", "claude4"))
+            self.assertEqual(world.environment["CLAUDE_CONFIG_DIR"], str(target))
+            self.assertEqual(staff.initial_snapshot().rows[0].home, staff.SessionHome(target))
+            self.assertEqual(len(world.case.client.opened), 1)
 
     def test_interrupted_producer_admission_reuses_its_live_native_conversation(self) -> None:
         lost_stages = {"lost", "replaced", "unpublished", "foreign-recovery", "native-recovery"}
@@ -432,7 +924,7 @@ class StopResumeTests(unittest.TestCase):
                 self.assertEqual(len(staff.initial_snapshot().rows), 1 if stage == "publication" else 0)
                 if stage == "named-before-retry":
                     registry = world.case.root / "sessions"
-                    registry.mkdir()
+                    registry.mkdir(exist_ok=True)
                     _ = (registry / "123.json").write_text(json.dumps({
                         "pid": 123, "sessionId": fixture_runtime_id("manual-dwight"), "name": "dwight",
                         "messagingSocketPath": "", "updatedAt": 1, "procStart": "generation-1"}))
@@ -471,8 +963,13 @@ class StopResumeTests(unittest.TestCase):
                     receipts = {path.name: path.read_text() for path in (world.case.root / "panes").glob(".producer-admission-*")}
                     with patch.dict(os.environ):
                         _ = os.environ.pop("MODELS_LAUNCH_CONFIGURATION", None)
-                        os.environ["MODELS_CONFIG_FILE"] = str(world.case.root / "absent-models.conf")
-                        failed = stop_resume.resume("dwight")
+                        registry = Path(os.environ["CONF_DIR"]) / "models.conf"
+                        saved = registry.read_bytes()
+                        registry.unlink()
+                        try:
+                            failed = stop_resume.resume("dwight")
+                        finally:
+                            _ = registry.write_bytes(saved)
                     self.assertIsInstance(failed, stop_resume.ResumeFailed, failed)
                     self.assertEqual(staff.initial_snapshot().rows, ())
                     self.assertEqual({path.name: path.read_text() for path in (world.case.root / "panes").glob(".producer-admission-*")}, receipts)
@@ -552,6 +1049,16 @@ class StopResumeTests(unittest.TestCase):
             self.assertEqual(stop_resume.stop_unit_workers(parent, staff.StaffSnapshot((row,))), ["impl: not proved stopped"])
         self.assertEqual(errors.getvalue().splitlines(), ["warning: recovered shutdown configuration",
             "impl: restart anomaly: no shell proof"])
+        record = staff.StaffSnapshot((row,))
+        with patch.object(worker_panes, "observe", side_effect=PermissionError("pane session is unreadable")):
+            with redirect_stderr(io.StringIO()) as errors:
+                self.assertEqual(stop_resume.stop_unit_workers(parent, record),
+                                 ["holder: pane session is unreadable"])
+            self.assertEqual(errors.getvalue().splitlines(), ["anomaly: holder: pane session is unreadable"])
+            with redirect_stderr(io.StringIO()) as errors:
+                self.assertEqual(stop_resume.stop_unit_workers(parent, record, report_read_failure=False),
+                                 ["holder: pane session is unreadable"])
+            self.assertEqual(errors.getvalue(), "")
 
     def test_worker_stop_proves_the_retained_pane_without_a_director_tab(self) -> None:
         parent = staff.StaffId("holder")
@@ -584,6 +1091,32 @@ class StopResumeTests(unittest.TestCase):
                     self.assertIn("pane pane", result.reason)
                     self.assertIn(f"foreground processes: {', '.join(activity.commands)}", result.reason)
 
+    def test_worker_stop_with_a_closed_pane_requires_a_complete_registry(self) -> None:
+        row = staff.StaffRow(staff.StaffId("fixed-worker"), "worker", "impl", staff.ReportsTo(staff.StaffId("holder")),
+                             current_session=staff.StaffId("native-worker"))
+        before = worker_panes.OpenWorker(row, "pane", "terminal", herdr.AgentStatus.WORKING)
+        for cause in ("missing folder", "unreadable record"):
+            registry = self.root / cause
+            unreadable = registry
+            if cause == "unreadable record":
+                registry.mkdir()
+                unreadable = registry / "unfinished.json"
+                _ = unreadable.write_text("{")
+            with (self.subTest(cause=cause),
+                  patch.dict(os.environ, {"NOTIFIER_SESSIONS_DIR": str(registry)}),
+                  patch.object(staff, "initial_snapshot", return_value=staff.StaffSnapshot((row,))),
+                  patch.object(worker_panes, "observe", return_value=[before]),
+                  patch.object(self.client, "panes", return_value=[]),
+                  patch.object(runtime_sessions, "session_liveness", side_effect=session_records.session_liveness),
+                  patch.object(stop_resume, "_stop", return_value=stop_resume.Stopped(row.current_session, 123)),
+                  patch.object(stop_resume, "_retire_prompt") as retired):
+                result = stop_resume.stop(row.id, "claude")
+            self.assertIsInstance(result, stop_resume.StopUnproved)
+            assert isinstance(result, stop_resume.StopUnproved)
+            self.assertIn(f"session registry unreadable: {unreadable}", result.reason)
+            retired.assert_not_called()
+        self.kill.assert_not_called()
+
     def test_worker_stop_rejects_an_unreadable_retained_pane(self) -> None:
         row = staff.StaffRow(staff.StaffId("fixed-worker"), "worker", "impl", staff.ReportsTo(staff.StaffId("holder")),
                              current_session=staff.StaffId("native-worker"))
@@ -594,6 +1127,55 @@ class StopResumeTests(unittest.TestCase):
               patch.object(stop_resume, "_stop", return_value=stop_resume.Stopped("native-worker", 123))):
             result = stop_resume.stop(row.id)
         self.assertIsInstance(result, stop_resume.StopFailed)
+
+    def test_recorded_codex_worker_checks_both_stop_steps_without_the_claude_registry(self) -> None:
+        identity = self.entry["session_id"]
+        home = self.root / ".codex"
+        (home / "sessions").mkdir(parents=True, exist_ok=True)
+        (home / "sessions" / f"rollout-{identity}.jsonl").touch()
+        row = staff.StaffRow(staff.StaffId("fixed-worker"), "worker", "impl", staff.ReportsTo(staff.StaffId("holder")),
+                             current_session=staff.StaffId(identity), home=staff.SessionHome(home))
+        snapshot = staff.StaffSnapshot((row,), running_sessions=frozenset())
+        self.assertEqual(snapshot.backends.get(row.id), staff.CodexBackend(home))
+        atomic_file.write_text_atomic(pane_record.record_path("agents"), "{}\n")
+        with (patch.dict(os.environ, {"NOTIFIER_SESSIONS_DIR": str(self.root / "missing-sessions")}),
+              patch.object(staff, "initial_snapshot", return_value=snapshot),
+              patch.object(worker_panes, "observe", return_value=[
+                  worker_panes.OpenWorker(row, "pane", "terminal", herdr.AgentStatus.WORKING)]),
+              patch.object(self.client, "panes", return_value=[]),
+              patch.object(runtime_sessions, "session_liveness", wraps=session_records.session_liveness) as claude,
+              patch.object(herdr, "read_conversation", wraps=herdr.read_conversation) as native):
+            self.assertIsNone(pane_record.publication_for_session(identity))
+            for reference in (row.id, row.name):
+                with self.subTest(reference=reference):
+                    native.reset_mock()
+                    self.assertEqual(stop_resume.stop(reference), stop_resume.NotRunning(identity))
+                    self.assertEqual([seen.args for seen in native.call_args_list],
+                                     [(identity, "codex"), (identity, "codex")])
+        claude.assert_not_called()
+        self.kill.assert_not_called()
+
+    def test_stopped_codex_worker_with_unknown_thread_cannot_prove_absence(self) -> None:
+        identity = self.entry["session_id"]
+        home = self.root / ".codex"
+        (home / "sessions").mkdir(parents=True, exist_ok=True)
+        (home / "sessions" / f"rollout-{identity}.jsonl").touch()
+        row = staff.StaffRow(staff.StaffId("fixed-worker"), "worker", "impl", staff.ReportsTo(staff.StaffId("holder")),
+                             current_session=staff.StaffId(identity), home=staff.SessionHome(home))
+        snapshot = staff.StaffSnapshot((row,), running_sessions=frozenset())
+        self.assertEqual(snapshot.backends.get(row.id), staff.CodexBackend(home))
+        atomic_file.write_text_atomic(pane_record.record_path("agents"), "{}\n")
+        with (patch.object(staff, "initial_snapshot", return_value=snapshot),
+              patch.object(worker_panes, "observe", return_value=[
+                  worker_panes.StoppedWorker(row, "pane", "terminal")]),
+              patch.object(self.client, "panes", return_value=[]),
+              patch.object(stop_resume, "_retire_prompt") as retired):
+            result = stop_resume.stop(row.id, codex=herdr.CodexConversations({}, ("sdlc (Codex thread unknown)",)))
+        self.assertIsInstance(result, stop_resume.StopUnproved)
+        assert isinstance(result, stop_resume.StopUnproved)
+        self.assertIn("Codex thread unknown", result.reason)
+        retired.assert_not_called()
+        self.kill.assert_not_called()
 
     def test_stopped_codex_worker_needs_no_launch_or_signal_on_a_repeated_stop(self) -> None:
         identity = self.entry["session_id"]
@@ -610,7 +1192,7 @@ class StopResumeTests(unittest.TestCase):
             return result
         with (patch.object(staff, "initial_snapshot", return_value=staff.StaffSnapshot((row,))),
               patch.object(worker_panes, "observe", return_value=[observed]),
-              patch.object(herdr, "codex_conversations", return_value=herdr.CodexConversations({}, ("sdlc (Codex thread unknown)",))),
+              patch.object(herdr, "codex_conversations", return_value=herdr.CodexConversations({}, ())),
               patch.object(stop_resume, "stop", side_effect=finish),
               patch.object(stop_resume, "_stop", wraps=stop_resume._stop) as native_stop,  # pyright: ignore[reportPrivateUsage]
               patch.object(stop_resume, "_worker_stopped", wraps=stop_resume._worker_stopped) as proof,  # pyright: ignore[reportPrivateUsage]
@@ -650,18 +1232,19 @@ class StopResumeTests(unittest.TestCase):
 
     def test_shutdown_uses_committed_values_and_keeps_the_recovery_warning(self) -> None:
         config = self.root / "committed-config"
+        write_session_retries_fixture(config)
         path = config / "shutdown.conf"
-        atomic_file.write_text_atomic(path, "# range: 5e-324..\nSTOP_GRACE_SECONDS=.2\n# range: 5e-324..\nKILL_GRACE_SECONDS=.3\n")
+        atomic_file.write_text_atomic(path, "# range: 5e-324..\nstop_grace_seconds=.2\n# range: 5e-324..\nkill_grace_seconds=.3\n")
         for args in (("init", "-q"), ("add", "shutdown.conf"),
                      ("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "settings")):
             _ = subprocess.run(["git", "-C", str(config), *args], capture_output=True, check=True)
-        atomic_file.write_text_atomic(path, "# range: 5e-324..\nSTOP_GRACE_SECONDS=bad\n# range: 5e-324..\nKILL_GRACE_SECONDS=.3\n")
+        atomic_file.write_text_atomic(path, "# range: 5e-324..\nstop_grace_seconds=bad\n# range: 5e-324..\nkill_grace_seconds=.3\n")
         self.process.side_effect = self.alive_until_kill
         self.live.return_value = sessions.LiveSessionProcess(123)
         with patch.dict(os.environ, {"CONF_DIR": str(config)}), redirect_stderr(io.StringIO()) as warnings:
             result = stop_resume.stop(self.entry["session_id"])
         self.assertIsInstance(result, stop_resume.Stopped)
-        self.assertIn("STOP_GRACE_SECONDS='bad'", warnings.getvalue())
+        self.assertIn("stop_grace_seconds='bad'", warnings.getvalue())
         self.assertAlmostEqual(self.clock.elapsed, .2)
 
     def test_worker_stops_share_the_outer_deadline_concurrently(self) -> None:
@@ -670,7 +1253,7 @@ class StopResumeTests(unittest.TestCase):
                                    current_session=staff.StaffId(f"native-{i}")) for i in range(3))
         states = [worker_panes.OpenWorker(row, row.name, row.name, herdr.AgentStatus.WORKING) for row in rows]
         config = self.root / "config"
-        atomic_file.write_text_atomic(config / "shutdown.conf", "# range: 5e-324..\nSTOP_GRACE_SECONDS=.25\n# range: 5e-324..\nKILL_GRACE_SECONDS=.5\n")
+        atomic_file.write_text_atomic(config / "shutdown.conf", "# range: 5e-324..\nstop_grace_seconds=.25\n# range: 5e-324..\nkill_grace_seconds=.5\n")
         joined = Barrier(3)
         def stop(row: staff.StaffRow, client: herdr.Herdr, *, deadline: float) -> bool:
             del row, client
@@ -696,7 +1279,7 @@ class StopResumeTests(unittest.TestCase):
             self.clock.elapsed = 0
             config = self.root / "config"
             atomic_file.write_text_atomic(config / "shutdown.conf",
-                f"# range: 5e-324..\nSTOP_GRACE_SECONDS={stop_grace}\n# range: 5e-324..\nKILL_GRACE_SECONDS={kill_grace}\n")
+                f"# range: 5e-324..\nstop_grace_seconds={stop_grace}\n# range: 5e-324..\nkill_grace_seconds={kill_grace}\n")
             def read(identity: str, _kind: str = "") -> herdr.LiveConversation:
                 self.advance(10)
                 _ = joined.wait(timeout=5)
@@ -790,14 +1373,17 @@ class StopResumeTests(unittest.TestCase):
 
     def test_unusable_shutdown_values_send_no_signal_or_start(self) -> None:
         config = self.root / "config"
-        for key in ("STOP_GRACE_SECONDS", "KILL_GRACE_SECONDS", "START_SECONDS", "STAY_SECONDS"):
-            values = {name: "1" for name in ("STOP_GRACE_SECONDS", "KILL_GRACE_SECONDS", "START_SECONDS", "STAY_SECONDS")}
+        for key in ("stop_grace_seconds", "kill_grace_seconds", "start_seconds", "stay_seconds"):
+            values = {name: "1" for name in ("stop_grace_seconds", "kill_grace_seconds", "start_seconds", "stay_seconds")}
             values[key] = "0"
             atomic_file.write_text_atomic(config / "shutdown.conf", "\n".join(f"# range: 5e-324..\n{name}={value}" for name, value in values.items()))
             with (self.subTest(key=key), patch.dict(os.environ, {"CONF_DIR": str(config)}),
                   patch.object(stop_resume, "_signal_process") as send,
                   patch.object(stop_resume, "_start_session") as start):
-                result = stop_resume.stop(self.entry["session_id"]) if "GRACE" in key else stop_resume.resume(self.entry["session_id"])
+                if key.endswith("_grace_seconds"):
+                    result = stop_resume.stop(self.entry["session_id"])
+                else:
+                    result = stop_resume.resume(self.entry["session_id"])
             self.assertIsInstance(result, (stop_resume.StopFailed, stop_resume.ResumeFailed))
             self.assertIn(key, str(result))
             self.assertIn(str(config / "shutdown.conf"), str(result))
@@ -903,7 +1489,7 @@ class StopResumeTests(unittest.TestCase):
                     else:
                         self.assertNotIn("config_dir", entry)
                     if target is None:
-                        role = "showrunner" if kind == "producer" else kind if kind in ("unit", "showrunner") else "unit"
+                        role = kind if kind in ("unit", "showrunner", "producer") else "unit"
                         selection.assert_called_once_with(role)
                     else:
                         selection.assert_not_called()
@@ -995,7 +1581,9 @@ class StopResumeTests(unittest.TestCase):
         tab = stop_resume._tab_of(identity, names=LaunchNames(staff.StaffSnapshot(())))  # pyright: ignore[reportPrivateUsage]
         self.assertEqual(tab, stop_resume.SessionNotFound(identity))
 
-    def resume_codex_staff(self, observed: herdr.LiveConversation | herdr.UnknownConversation) -> tuple[stop_resume.ResumeResult, Mock, Mock, Mock, str]:
+    def resume_codex_staff(self, observed: herdr.LiveConversation | herdr.UnknownConversation,
+                           outcome: herdr.PromptSubmissionNotRequired | herdr.PromptNotSubmitted = NO_PROMPT_SUBMISSION,
+                           ) -> tuple[stop_resume.ResumeResult, Mock, Mock, Mock, str]:
         identity = self.entry["session_id"]
         _ = write_registry(self.root / "configuration/models.conf", {"producers": {"alpha": "codex:gpt-test:high"}}, update=True)
         row = staff.StaffRow(staff.StaffId("codex-holder"), "producer", "alpha", staff.STAFF_ROOT,
@@ -1021,12 +1609,22 @@ class StopResumeTests(unittest.TestCase):
               patch.object(accounts, "codex_home_label", return_value="codex1"),
               patch.object(herdr, "prepare_session_environment", return_value=herdr.PreparedAgentEnvironment(
                   self.root, {"CODEX_HOME": str(self.root / ".codex1")})),
-              patch.object(herdr, "launch_prepared_agent", return_value=herdr.AgentLaunched(
-                  "w1:p2", herdr.PromptSubmissionNotRequired())) as launch,
+              patch.object(herdr, "launch_prepared_agent", return_value=herdr.AgentLaunched("w1:p2", outcome)) as launch,
               patch.object(self.client, "prompt") as prompt,
               redirect_stderr(io.StringIO()) as errors):
             result = stop_resume.resume("alpha", to="codex1")
         return result, launch, prompt, source_label, errors.getvalue()
+
+    def test_an_unconfirmed_codex_resume_passes_the_start_limit_to_the_stop_record(self) -> None:
+        with patch.object(limit_stops, "record_spent") as spent:
+            result, _launch, prompt, _label, _errors = self.resume_codex_staff(
+                herdr.LiveConversation("codex", (456,)), herdr.PromptNotSubmitted("start not confirmed"))
+        self.assertNotIsInstance(result, stop_resume.ClaudeUp)
+        prompt.assert_not_called()
+        (limit, value, allowed, elapsed, work), = [cast(tuple[object, ...], stop.args) for stop in spent.call_args_list]
+        self.assertEqual((limit, value, allowed, work), (limit_stops.ConfigLimit("shutdown", "start_seconds"), 20.0, 20.0,
+                         f"resume of Codex session {self.entry['session_id']}: start not confirmed"))
+        self.assertGreaterEqual(cast(float, elapsed), 0)
 
     def test_codex_staff_resume_uses_native_prompt_delivery(self) -> None:
         result, launch, prompt, _label, _errors = self.resume_codex_staff(herdr.LiveConversation("codex", (456,)))
@@ -1130,16 +1728,39 @@ class StopResumeTests(unittest.TestCase):
                       patch.object(herdr, "launch_prepared_agent") as launch,
                       redirect_stderr(io.StringIO()) as errors):
                     result = stop_resume.resume(identity, to="codex1")
-                self.assertIsInstance(result, stop_resume.ClaudeUp)
-                assert isinstance(result, stop_resume.ClaudeUp)
-                self.assertEqual(result.start_state, ClaudeStartState.ALREADY_RUNNING)
-                self.assertEqual((result.session_id, result.pane_id), (identity, "w1:p2"))
-                activity.assert_called_once_with("w1:p2")
+                assert isinstance(result, stop_resume.ResumeFailed)
+                self.assertEqual((result.session_id, result.reason), (identity,
+                    "pane w1:p2: cannot prove the reported Codex owner"))
+                activity.assert_not_called()
                 opened.assert_not_called()
                 launch.assert_not_called()
                 self.detach.assert_not_called()
                 self.assertEqual(sum(line.startswith("anomaly:") for line in errors.getvalue().splitlines()), 1)
                 self.assertIn("other-session (Codex thread unknown)", errors.getvalue())
+
+    def test_unknown_codex_resume_requires_the_proved_pane_conversation(self) -> None:
+        identity = self.saved_codex_name()
+        pane: herdr.PaneIdentity = {"pane_id": "w1:p2", "workspace_id": "w1", "session_id": identity}
+        unknown = herdr.UnknownConversation("fixture conversation is unknown")
+        with (codex_foreground_cases(self.root) as cases,
+              patch.object(herdr, "read_conversation", return_value=unknown),
+              patch.object(self.client, "pane_activity", return_value=herdr.PaneRunning(("codex",))),
+              patch.object(self.client, "panes", return_value=[pane]),
+              patch.object(self.client, "result") as report,
+              patch.object(herdr, "native_process", return_value=herdr.NativeAgentProcess(
+                  herdr.PaneSessionReport(identity), "1", {})),
+              patch.object(account, "process_codex_home", return_value=account.ProcessCodexHome(self.root / ".codex2")),
+              patch.object(accounts, "codex_home_label", return_value="codex2"),
+              redirect_stderr(io.StringIO())):
+            for case in cases:
+                with self.subTest(case=case.name):
+                    report.return_value = {"process_info": case.info}
+                    result = stop_resume.running_on_account(identity, "w1:p2", kind="codex")
+                    if case.owner_proved:
+                        assert isinstance(result, stop_resume.ClaudeUp)
+                        self.assertEqual((result.session_id, result.pid, result.account), (identity, 456, "codex2"))
+                    else:
+                        self.assertIsInstance(result, stop_resume.ResumeFailed)
 
     def test_resume_of_a_running_codex_id_keeps_its_current_account(self) -> None:
         identity = self.saved_codex_name()
@@ -1196,9 +1817,9 @@ class StopResumeTests(unittest.TestCase):
         fixture.setUp()
         self.addCleanup(fixture.doCleanups)
         pane_record.write("agents", self.entry)
+        _ = fixture.fixture_git(fixture.root, "init", "-q")
         doc = fixture.root / "production.md"
-        atomic_file.write_text_atomic(doc, f"# Production\n\n- **Merge branch:** `merge`\n"
-            + f"- **Showrunner checkout:** `{fixture.root}`\n- **Log:** `log.md`\n\n## Units\n")
+        atomic_file.write_text_atomic(doc, f"# Production\n\n- **Merge branch:** `merge`\n")
         owner = fixture_member("showrunner", name="owner", runtime_id=self.entry["session_id"],
                                doc=staff.LiveDoc(remote.local_machine(), doc))
         _ = staff.set_home(owner.id, staff.SessionHome(self.root / ".claude3"))
@@ -1249,12 +1870,18 @@ class StopResumeTests(unittest.TestCase):
             login = label + "@example.invalid"
             write_codex_auth(home, login)
             atomic_file.write_text_atomic(self.root / "notes" / f"{label}.md", f"---\nlogin: {login}\n---\n")
-        identity = self.entry["session_id"]
-        cases: tuple[tuple[staff.Kind, str, str, str], ...] = (
-            ("unit", "alpha", "claude", "claude3"),
-            ("producer", "own-codex", "codex", "codex1"))
+        recorded_identity = self.entry["session_id"]
+        launch_configuration = models_registry.launch_snapshot()
+        cases: tuple[tuple[staff.Kind, str, str, str, str], ...] = (
+            ("unit", "alpha", "claude", "claude3", recorded_identity),
+            ("producer", "own-codex", "codex", "codex1", recorded_identity),
+            ("producer", "alpha", "claude", "claude3", fixture_runtime_id("producer-without-claude-history")),
+            ("producer", "own-codex", "codex", "codex1", fixture_runtime_id("producer-without-codex-history")))
         pane_record.save("agents", {})
-        for row_kind, name, family, selected in cases:
+        for row_kind, name, family, selected, identity in cases:
+            if family == "codex" and identity == recorded_identity:
+                fixture_launch_transcript(self.root, {**self.entry, "kind": "codex",
+                    "config_dir": str(self.root / ".codex1")}, staff.StaffSnapshot(()))
             row = staff.StaffRow(staff.StaffId("fixed-row"), row_kind, name, staff.StaffRoot(),
                                  current_session=staff.StaffId(identity),
                                  unit_type=staff.UnitDetails("direct") if row_kind == "unit" else staff.NotUnit())
@@ -1265,10 +1892,12 @@ class StopResumeTests(unittest.TestCase):
                     started = False
 
                     def start_staff(member: staff.StaffRow, membership: staff.StaffSnapshot, client: herdr.Herdr,
-                                    *, target_account: str | accounts.AccountSelection) -> str:
+                                    *, target_account: str | accounts.AccountSelection,
+                                    configuration: models_registry.LaunchModelConfiguration | None = None) -> str:
                         nonlocal started
                         self.assertEqual((member, membership, client, target_account),
                                          (row, record, self.client, target or ""))
+                        self.assertEqual(configuration, launch_configuration if row_kind == "producer" else None)
                         started = True
                         return "w1:p2"
 
@@ -1277,10 +1906,14 @@ class StopResumeTests(unittest.TestCase):
                         return sessions.LiveSessionProcess(456) if family == "claude" and started else sessions.SessionNotLive()
 
                     def codex_live(reference: str, kind: str = "") -> herdr.LiveConversation | herdr.StoppedConversation:
+                        if identity != recorded_identity and not kind:
+                            self.assertEqual(reference, identity)
+                            self.assertFalse(started)
+                            return herdr.StoppedConversation()
                         self.assertEqual((reference, kind), (identity, "codex"))
                         return herdr.LiveConversation("codex", (456,)) if started else herdr.StoppedConversation()
 
-                    with (self.subTest(family=family, target=target, panes=bool(panes)),
+                    with (self.subTest(family=family, target=target, panes=bool(panes), transcript=identity == recorded_identity),
                           patch.object(staff, "initial_snapshot", return_value=record),
                           patch.object(self.client, "rows", panes),
                           patch.object(restart, "start_row", side_effect=start_staff) as start,
@@ -1291,10 +1924,14 @@ class StopResumeTests(unittest.TestCase):
                           patch.object(account, "process_codex_home", return_value=account.ProcessCodexHome(
                               self.root / f".{expected}"))):
                         result = stop_resume.resume(str(row.id), to=target)
-                    self.assertEqual(result, stop_resume.ClaudeUp(identity, "w1:p2", expected))
-                    assert isinstance(result, stop_resume.ClaudeUp)
-                    self.assertEqual(result.start_state, ClaudeStartState.STARTED)
-                    start.assert_called_once_with(row, record, self.client, target_account=target or "")
+                        self.assertEqual(result, stop_resume.ClaudeUp(identity, "w1:p2", expected))
+                        assert isinstance(result, stop_resume.ClaudeUp)
+                        self.assertEqual(result.start_state, ClaudeStartState.STARTED)
+                        if row_kind == "producer":
+                            start.assert_called_once_with(row, record, self.client, target_account=target or "",
+                                                          configuration=launch_configuration)
+                        else:
+                            start.assert_called_once_with(row, record, self.client, target_account=target or "")
 
     def test_resume_without_a_staff_row_or_pane_record_finds_no_session(self) -> None:
         identity = self.entry["session_id"]
@@ -1302,10 +1939,63 @@ class StopResumeTests(unittest.TestCase):
         result = stop_resume._resume_once(identity, why="test", names=LaunchNames(staff.StaffSnapshot(())))  # pyright: ignore[reportPrivateUsage]
         self.assertEqual(result, stop_resume.SessionNotFound(identity))
 
+    def test_kept_worker_resume_starts_only_the_director(self) -> None:
+        from scripts.production import worker
+
+        identity = staff.StaffId(self.entry["session_id"])
+        row = staff.StaffRow(identity, "unit", "alpha", staff.StaffRoot(), current_session=identity,
+                             worktree=staff.PresentWorktree(remote.local_machine(), self.root),
+                             unit_type=staff.UnitDetails("direct"))
+        record = staff.StaffSnapshot((row,))
+        up = stop_resume.ClaudeUp(identity, "w1:p2", "claude3")
+        for saved in (True, False):
+            with self.subTest(saved=saved):
+                if not saved:
+                    pane_record.save("agents", {})
+                with (patch.object(staff, "initial_snapshot", return_value=record),
+                      patch.object(stop_resume, "running_on_account", side_effect=[sessions.SessionNotLive(), up]),
+                      patch.object(stop_resume, "_start_session", return_value=sessions.LiveSessionProcess(456)) as start_pane,
+                      patch.object(stop_resume, "_watch_resume"),
+                      patch.object(worker, "resume_workers") as worker_message,
+                      patch.object(restart, "start_row", return_value="w1:p2") as start_row,
+                      patch.object(shutdown_record, "remove_started") as remove):
+                    result = stop_resume.resume(str(row.id), keep_workers=True)
+                self.assertEqual(result, up, str(result))
+                worker_message.assert_not_called()
+                remove.assert_not_called()
+                if saved:
+                    start_pane.assert_called_once()
+                    self.assertEqual(start_pane.call_args.args[3], "")
+                    start_row.assert_not_called()
+                else:
+                    start_pane.assert_not_called()
+                    start_row.assert_called_once_with(row, record, self.client, target_account="",
+                        worker_scope=restart.WorkerRestartScope.SELECTED_ROWS)
+
+    def test_stopped_paused_director_starts_without_a_second_prompt(self) -> None:
+        identity = staff.StaffId(self.entry["session_id"])
+        pause = staff.Paused("2026-11-29T21:59:00-05:00", "operator", "maintenance")
+        row = staff.StaffRow(identity, "unit", "alpha", staff.StaffRoot(), current_session=identity,
+                             worktree=staff.PresentWorktree(remote.local_machine(), self.root),
+                             unit_type=staff.UnitDetails("direct"), paused=pause)
+        up = stop_resume.ClaudeUp(identity, "w1:p2", "claude3")
+        with (patch.object(staff, "initial_snapshot", return_value=staff.StaffSnapshot((row,))),
+              patch.object(stop_resume, "running_on_account", side_effect=[sessions.SessionNotLive(), up]),
+              patch.object(stop_resume, "_start_session", return_value=sessions.LiveSessionProcess(456)) as start,
+              patch.object(stop_resume, "_watch_resume"),
+              patch.object(shutdown_record, "remove_started") as remove,
+              patch.object(worker_panes, "observe", return_value=())):
+            result = stop_resume.resume(str(row.id))
+        self.assertEqual(result, up, str(result))
+        self.assertEqual(start.call_args.args[3], "")
+        remove.assert_not_called()
+
     def test_admitted_pane_run_with_no_start_fails_after_one_attempt(self) -> None:
-        with patch.object(self.client, "run", self.start):
+        with patch.object(self.client, "run", self.start), patch.object(limit_stops, "record") as stop:
             result = stop_resume.resume("alpha", why="maintenance")
         self.assertEqual(result, stop_resume.ResumeFailed("019b3a40-4250-7000-8000-000000000102", "never started"))
+        stop.assert_called_once_with(limit_stops.ConfigLimit("shutdown", "start_seconds"), 20.0,
+                                     "resume of session 019b3a40-4250-7000-8000-000000000102: never started")
         self.assertEqual(self.start.call_count, 1)
         self.assertEqual(self.clock.elapsed, 20.0)
         self.assertEqual({invocation.args[2] for invocation in self.start.call_args_list}, {"w1:p2"})
@@ -1352,9 +2042,12 @@ class StopResumeTests(unittest.TestCase):
         target_home = self.root / ".claude4"
         self.assertEqual(row.home, staff.SessionHome(running_home))
         starts: list[str] = []
+        launch_configuration = models_registry.launch_snapshot()
 
         def started(tab: herdr.TabSession, entry: pane_launch.CurrentLaunch, label: str,
-                    _message: str) -> sessions.LiveSessionProcess:
+                    _message: str, *,
+                    configuration: models_registry.LaunchModelConfiguration) -> sessions.LiveSessionProcess:
+            self.assertEqual(configuration, launch_configuration)
             current = staff.by_id(row.id)
             assert current is not None
             self.assertEqual(current.home, staff.SessionHome(running_home))
@@ -1562,6 +2255,18 @@ class StopResumeTests(unittest.TestCase):
         self.start.assert_not_called()
         self.kill.assert_not_called()
 
+    def test_resume_accepts_the_configured_alias_for_the_local_machine(self) -> None:
+        identity = staff.StaffId(self.entry["session_id"])
+        row = staff.StaffRow(staff.StaffId("accounts"), "unit", "accounts", staff.StaffRoot(),
+            current_session=identity, worktree=staff.PresentWorktree("mac", self.root),
+            unit_type=staff.UnitDetails("direct"))
+        with (patch.object(staff, "initial_snapshot", return_value=staff.StaffSnapshot((row,))),
+              patch.object(remote, "local_machine", return_value="Nates-MacBook-Pro-2023"),
+              patch.object(remote, "this_machine", return_value="mac")):
+            result = stop_resume.resume(str(row.id))
+        self.assertIsInstance(result, stop_resume.ClaudeUp)
+        self.start.assert_called_once()
+
     def test_codex_record_uses_workers_home_without_claude_trust(self) -> None:
         _ = write_registry(self.root / "configuration/models.conf", {"producers": {"alpha": "codex:gpt-test:high"}}, update=True)
         identity = self.entry["session_id"]
@@ -1662,7 +2367,9 @@ class StopResumeTests(unittest.TestCase):
     def test_own_empty_pane_executes_the_saved_launch(self) -> None:
         self.entry["ended"] = True
         pane_record.write("agents", self.entry)
-        with (patch.dict(os.environ, {"HERDR_PANE_ID": "w1:p2"}),
+        session_root = self.root / "session"
+        session_root.mkdir(exist_ok=True)
+        with (patch.dict(os.environ, {"HERDR_PANE_ID": "w1:p2", "SESSION_TEMP_ROOT": str(session_root)}),
               patch.object(os, "chdir") as directory,
               patch.object(os, "execvpe", side_effect=SystemExit(0)) as execute):
             with self.assertRaises(SystemExit):
@@ -1670,9 +2377,13 @@ class StopResumeTests(unittest.TestCase):
         directory.assert_called_once_with(str(self.root))
         arguments = cast(list[str], execute.call_args.args[1])
         self.assertEqual(arguments[0], str(self.root / "bin" / "claude"))
+        self.assertEqual(arguments[arguments.index("--resume") + 1], self.entry["session_id"])
+        self.assertNotIn("--session-id", arguments)
         self.assertIn("resumed by name", arguments[-1])
         environment = cast(dict[str, str], execute.call_args.args[2])
         self.assertEqual(environment["CLAUDE_CONFIG_DIR"], str(cast(staff.SessionHome, pane_launch.config_home(self.entry)).path))
+        self.assertEqual(Path(environment["TMPDIR"]).parent, session_root)
+        self.assertEqual(Path(environment["TMPDIR"]).name, environment["CLAUDE_SESSION_FOLDER"])
         self.assertTrue(pane_record.read("agents")["w1:p2"].get("ended", False))
         self.start.assert_not_called()
         observed = pane_record.launch("w1:p2", self.entry["session_id"], str(self.root),
@@ -1727,8 +2438,11 @@ class StopResumeTests(unittest.TestCase):
                     del kind
                     return (herdr.LiveConversation(pane_launch.agent_kind(retained), (456,)) if identity in self.launched
                             else herdr.StoppedConversation())
+                claude_registry = (patch.object(sessions, "session_liveness", return_value=sessions.SessionNotLive())
+                                   if family == "codex" else nullcontext())
                 with (patch.dict(os.environ, {"HERDR_PANE_ID": "w1:p2"}), patch.object(os, "chdir"),
                       patch.object(pane_launch, "producer_launch_request", side_effect=observe_request),
+                      claude_registry,
                       patch.object(herdr, "read_conversation", side_effect=conversation),
                       patch.object(herdr, "native_process", return_value=herdr.NativeAgentProcess(
                           herdr.EnvironmentThread(row.current_session), "generation-1",
@@ -1822,7 +2536,9 @@ class StopResumeTests(unittest.TestCase):
             with self.subTest(target=target, registry=registry), patch.dict(os.environ):
                 if registry == "absent":
                     _ = os.environ.pop("MODELS_LAUNCH_CONFIGURATION", None)
-                    os.environ["MODELS_CONFIG_FILE"] = str(self.root / "absent-models.conf")
+                    folder = self.root / "config-without-models"
+                    _ = shutil.copytree(Path(os.environ["CONF_DIR"]), folder, ignore=shutil.ignore_patterns("models.conf"))
+                    os.environ["CONF_DIR"] = str(folder)
                 self.assertEqual(stop_resume.resume(target, to="claude4"), stop_resume.ClaudeUp(
                     identity, "w1:p2", "claude4"))
         self.start.assert_not_called()
@@ -1898,6 +2614,77 @@ class StopResumeTests(unittest.TestCase):
         self.assertEqual(arguments[arguments.index("-n") + 1], "row-name")
         self.assertEqual(arguments[arguments.index("--remote-control") + 1], "row-name")
         self.assertEqual(self.entry["name"], "alpha")
+
+        runner = fixture_member("showrunner", name="resume-runner")
+        unit = fixture_member("unit", name="resume-unit", parent=runner.id,
+                              worktree=staff.PresentWorktree(remote.local_machine(), self.root))
+        worker = fixture_worker("resume-worker", unit.id)
+        _ = staff.set_worker_role(worker.id, staff.KnownWorkerRole("impl"))
+        home = self.root / ".claude3"
+        _ = staff.set_home(worker.id, staff.SessionHome(home))
+        transcript = home / "projects/resume-worker" / f"{worker.current_session}.jsonl"
+        tab = herdr.TabSession("w1:p2", worker.name, "w1", worker.current_session)
+
+        for family, saved_model, turn_model, turn_effort, expected_model, expected_effort in (
+            ("claude", "sonnet", "opus", "", "opus", "high"),
+            ("claude", "sonnet", "opus", "xhigh", "opus", "xhigh"),
+            ("claude", "opus", "", "", "opus", "high"),
+            ("claude", "", "", "", "sonnet", "high"),
+            ("codex", "sonnet", "opus", "xhigh", "opus", "xhigh"),
+            ("codex", "opus", "", "", "opus", ""),
+        ):
+            with self.subTest(family=family, saved_model=saved_model, turn_model=turn_model, turn_effort=turn_effort):
+                _ = write_registry(self.root / "configuration/models.conf", {
+                    "assignments": {"direct": family},
+                    "direct.claude": {"impl": "sonnet:high" if family == "claude" else None},
+                }, update=True)
+                turn: dict[str, object] = {"type": "assistant", "message": {"model": turn_model}}
+                if turn_effort:
+                    turn["effort"] = turn_effort
+                atomic_file.write_text_atomic(transcript, json.dumps(turn) + "\n" if turn_model else "")
+                entry: pane_launch.CurrentLaunch = {**self.entry, "staff_id": worker.id,
+                    "session_id": worker.current_session, "model": saved_model}
+                self.launched.clear()
+                _ = stop_resume._start_session(tab, entry, "claude3", "")  # pyright: ignore[reportPrivateUsage]
+                arguments = self._typed(cast(tuple[str, ...], self.start.call_args.args))
+                self.assertEqual(arguments[arguments.index("--resume") + 1], worker.current_session)
+                model_flag = arguments.index("--model")
+                self.assertEqual(arguments[model_flag:model_flag + 2], ("--model", expected_model))
+                if expected_effort:
+                    self.assertEqual(arguments[model_flag + 2:model_flag + 4], ("--effort", expected_effort))
+                else:
+                    self.assertNotIn("--effort", arguments)
+
+    def test_a_moved_or_relaunched_member_gets_its_role_compact_window(self) -> None:
+        _ = write_registry(self.root / "configuration/models.conf", {"compact_windows": {
+            "producer": "300000", "showrunner": "250k", "worker": "200000"}}, update=True)
+        fixed = staff.StaffId(self.entry["session_id"])
+        worktree = staff.PresentWorktree(remote.local_machine(), self.root)
+
+        def resumed(kind: staff.Kind) -> list[str]:
+            owner = staff.StaffRow(fixed, kind, "row-name", staff.StaffRoot(), current_session=fixed, worktree=worktree,
+                                   unit_type=staff.NotUnit() if kind == "producer" else staff.UnitDetails("direct"))
+            with patch.object(staff, "initial_snapshot", return_value=staff.StaffSnapshot((owner,))):
+                return stop_resume.resume_arguments(self.entry)
+
+        with patch.dict(os.environ, {"HOME": str(self.root)}):
+            cases: tuple[tuple[staff.Kind, list[str]], ...] = (
+                ("producer", ["--autocompact", "300000"]), ("showrunner", ["--autocompact", "250k"]),
+                ("worker", ["--autocompact", "200000"]), ("unit", []))
+            for kind, expected in cases:
+                with self.subTest(kind=kind):
+                    arguments = resumed(kind)
+                    window = arguments.index("--autocompact") if "--autocompact" in arguments else len(arguments)
+                    self.assertEqual(arguments[window:window + 2], expected)
+                    self.assertEqual(arguments.count("--autocompact"), len(expected) // 2)
+            _ = write_registry(self.root / "configuration/models.conf", {"compact_windows": {"unit": "150k"}}, update=True)
+            for recorded, expected_window in (("", "150k"), ("400k", "400k")):
+                with self.subTest(recorded=recorded):
+                    if recorded:
+                        autocompact.record(str(fixed), recorded)
+                    arguments = resumed("unit")
+                    self.assertEqual((arguments.count("--autocompact"), arguments[arguments.index("--autocompact") + 1]),
+                                     (1, expected_window))
 
     def test_resume_reuses_the_open_shell_with_the_fixed_row_id(self) -> None:
         fixed = staff.StaffId(self.entry["session_id"])
@@ -2054,11 +2841,13 @@ class StopResumeTests(unittest.TestCase):
                             else herdr.StoppedConversation())
                 close = (patch.object(self.client, "close_tab_confirmed", return_value=False)
                          if refuse_close else nullcontext())
+                claude_registry = (patch.object(sessions, "session_liveness", return_value=sessions.SessionNotLive())
+                                   if family == "codex" else nullcontext())
                 with (herdr.pane_evidence_run() if exiting else nullcontext(),
                       patch.object(staff, "initial_snapshot", return_value=operation_record),
                       patch.object(herdr, "Herdr", side_effect=client_for),
                       patch.object(source, "close_tab_confirmed", side_effect=close_source),
-                      patch.object(herdr, "native_process", side_effect=observe_native), close,
+                      patch.object(herdr, "native_process", side_effect=observe_native), close, claude_registry,
                       patch.object(herdr, "read_conversation", side_effect=conversation),
                       patch.object(account, "process_codex_home", return_value=account.ProcessCodexHome(target_home)),
                       patch.object(herdr, "prepare_session_environment", return_value=herdr.PreparedAgentEnvironment(
@@ -2144,9 +2933,11 @@ class StopResumeTests(unittest.TestCase):
     def test_pane_command_trusts_the_codex_folder(self) -> None:
         folder = str(self.root / 'a.b "folder"')
         entry = pane_record.launch("w1:p2", "thread", folder, {"CODEX_HOME": "/account"}, ["codex"], kind="codex")
-        command = stop_resume._pane_command(  # pyright: ignore[reportPrivateUsage]
-            herdr.TabSession("w1:p2", "test", "w1", "thread"), entry, "workers")
-        self.assertEqual(command[-4:], ["-c", 'projects={' + json.dumps(folder)
+        program = str(self.root / "bin" / "codex")
+        with patch.object(agent_program, "resolve_program", return_value=program):
+            command = stop_resume._pane_command(  # pyright: ignore[reportPrivateUsage]
+                herdr.TabSession("w1:p2", "test", "w1", "thread"), entry, "workers")
+        self.assertEqual(command[-7:], [program, "-C", folder, "-c", 'projects={' + json.dumps(folder)
             + '={trust_level="trusted"}}', "resume", "thread"])
 
     def __init__(self, methodName: str = "runTest") -> None:
@@ -2183,14 +2974,12 @@ class StopResumeTests(unittest.TestCase):
     @override
     def setUp(self) -> None:
         configuration = self.root / "configuration"
-        for source in (Path(__file__).resolve().parents[2] / "config").glob("*.conf"):
-            atomic_file.write_text_atomic(configuration / source.name, source.read_text())
-        _ = write_registry(configuration / "models.conf", {"producers": {
-            "alpha": "claude:opus:max", "renamed-alpha": "claude:opus:max",
-            "TEST-account-home": "claude:opus:max", "row-name": "claude:opus:max",
-            "own-codex": "codex:gpt-test:high"}})
+        if write_config_fixture is WRITE_CONFIG_FIXTURE and write_machine_config is WRITE_MACHINE_CONFIG:
+            stop_resume_configuration().copy_to(configuration)
+        else:
+            write_stop_resume_configuration(configuration)
         _ = cast(object, self.enterContext(patch.dict(os.environ, {
-            "CONF_DIR": str(configuration), "MODELS_CONFIG_FILE": str(configuration / "models.conf")})))
+            "CONF_DIR": str(configuration)})))
         _ = self.enterContext(redirect_stderr(io.StringIO()))
         _ = self.enterContext(patch.object(accounts, "accounts_home", return_value=self.root))
         def resolved_program(tool: str, *, environment: Mapping[str, str]) -> str:
@@ -2199,6 +2988,8 @@ class StopResumeTests(unittest.TestCase):
         _ = self.enterContext(patch.object(agent_program, "resolve_program", side_effect=resolved_program))
         _ = self.enterContext(patch.object(accounts, "role_account", return_value=accounts.NamedAccount(
             "claude3", self.root / ".claude3")))
+        _ = self.enterContext(patch.object(accounts, "check_move_target", return_value=accounts.MoveTargetReady(
+            accounts.NamedAccount("claude4", self.root / ".claude4"))))
         _ = self.enterContext(patch.object(account, "process_config_dir", side_effect=self.process_account))
         _ = self.enterContext(patch.object(herdr, "repository_root", return_value=self.root))
         _ = self.enterContext(patch.object(herdr, "repository_trust_key", return_value=self.root))
@@ -2212,6 +3003,7 @@ class StopResumeTests(unittest.TestCase):
             "CLAUDE_CODE_SESSION_ID": "", "SHUTDOWN_STATE_DIR": str(self.root / "shutdown"),
         })))
         self.assertTrue(moves.store_file().is_relative_to(self.root))
+        sessions.sessions_dir().mkdir(parents=True, exist_ok=True)
         _ = self.enterContext(isolated_staff_file(self.root / "staff.json", {}))
         _ = self.enterContext(patch.object(herdr, "shared_session", return_value="agents"))
         _ = self.enterContext(patch.object(herdr, "Herdr", return_value=self.client))
@@ -2264,8 +3056,7 @@ class StopResumeTests(unittest.TestCase):
         _ = self.enterContext(patch.object(pane_record, "seed", self.seed))
         _ = self.enterContext(patch.object(stop_resume, "_detach", self.detach))
         _ = self.enterContext(patch.object(stop_resume, "_confirm_move_start", self.confirm))
-        from scripts.whoami import quota_alert
-        _ = self.enterContext(patch.object(quota_alert, "tell_user"))
+        _ = self.enterContext(patch.object(stop_resume, "_send_move_push"))
         _ = self.enterContext(patch.object(showrunners, "tell", return_value="fixture report"))
 
 
@@ -2278,7 +3069,10 @@ class StopResumeTests(unittest.TestCase):
     def advance(self, seconds: float) -> None:
         self.clock.elapsed += seconds
 
-    def observe(self, session: str) -> sessions.LiveSessionProcess | sessions.SessionNotLive | sessions.SessionLivenessUnknown:
+    def observe(self, session: str, registry: sessions.RegistryRead | None = None, *, deadline: float = math.inf
+                ) -> sessions.LiveSessionProcess | sessions.SessionNotLive | sessions.SessionLivenessUnknown:
+        if registry is not None:
+            return session_records.session_liveness(session, registry=registry, deadline=deadline)
         return sessions.LiveSessionProcess(456) if session in self.launched else cast(
             sessions.LiveSessionProcess | sessions.SessionNotLive | sessions.SessionLivenessUnknown, self.live(session))
 
@@ -2353,6 +3147,20 @@ class StopResumeTests(unittest.TestCase):
     def alive_until_kill(self, _pid: int, _generation: str) -> sessions.LiveSessionProcess | sessions.SessionNotLive:
         return (sessions.LiveSessionProcess(123) if call(123, signal.SIGKILL) not in self.kill.call_args_list
                 else sessions.SessionNotLive())
+
+    def test_a_codex_producer_tab_gets_no_claude_session_folder(self) -> None:
+        caller = str(self.root / "session" / "caller")
+        prepared = herdr.PreparedAgentEnvironment(self.root, {"TMPDIR": caller, "CODEX_HOME": "home"})
+        client = herdr.Herdr("agents")
+        with (patch.dict(os.environ, {"TMPDIR": caller, "CLAUDE_SESSION_FOLDER": "caller"}),
+              patch.object(herdr, "prepare_agent_environment", return_value=prepared),
+              patch.object(client, "open_tab", return_value="w1:p1") as open_tab,
+              patch.object(client, "pane_row", return_value={"pane_id": "w1:p1", "terminal_id": "t1"})):
+            _ = stop_resume._reserve_producer_pane(  # pyright: ignore[reportPrivateUsage]
+                stop_resume.ProducerFirstStart("alpha", self.root), "codex", self.root / ".codex", client)
+        environment = cast(dict[str, str], open_tab.call_args.args[3])
+        self.assertNotIn("TMPDIR", environment)
+        self.assertEqual(environment["CODEX_HOME"], "home")
 
     def test_review_resume_keeps_the_lens_and_task_with_the_current_folder(self) -> None:
         run = str(self.root / "worker run")
@@ -2593,6 +3401,115 @@ class StopResumeTests(unittest.TestCase):
                     else:
                         retitle.assert_not_called()
 
+    def test_stopped_unit_resume_refuses_an_unreadable_owner_report(self) -> None:
+        parent = fixture_member("showrunner", name="unit-owner")
+        row = fixture_member("unit", name="alpha", parent=parent.id, runtime_id=self.entry["session_id"],
+                             worktree=staff.PresentWorktree(remote.local_machine(), self.root))
+        with patch.object(unit_lookup, "checked_unit", return_value=unit_lookup.UnknownUnit("pane list denied")):
+            result = stop_resume.resume(str(row.id))
+        self.assertEqual(result, stop_resume.ResumeFailed(row.current_session, "pane list denied"))
+        self.start.assert_not_called()
+
+    def test_stopped_unit_resumes_when_an_unreadable_record_belongs_to_another_session(self) -> None:
+        parent = fixture_member("showrunner", name="unit-owner")
+        row = fixture_member("unit", name="alpha", parent=parent.id, runtime_id=self.entry["session_id"],
+                             worktree=staff.PresentWorktree(remote.local_machine(), self.root))
+        place = herdr.HerdrPlace("agents", self.entry["pane_id"])
+        shell = herdr.HerdrProcess(998042, place, {"CLAUDE_CODE_SESSION_ID": row.current_session},
+                                   "zsh", str(self.root))
+        directory = sessions.sessions_dir()
+        other = directory / "4242.json"
+        contents = json.dumps({"pid": 4242, "sessionId": fixture_runtime_id("other-session"), "procStart": "generation-1"})
+        _ = other.write_text(contents)
+
+        def start(*_command: str) -> str:
+            _ = (directory / "456.json").write_text(json.dumps({
+                "pid": 456, "sessionId": row.current_session, "procStart": "generation-1",
+                "name": row.name, "messagingSocketPath": "", "updatedAt": 2,
+            }))
+            return ""
+
+        self.start.side_effect = start
+        with (patch.object(time, "monotonic", lambda: self.clock.elapsed),
+              patch.object(sessions, "session_liveness", session_records.session_liveness),
+              patch.object(herdr, "live_sessions", return_value=[{"name": place.session}]),
+              patch.object(herdr, "herdr_processes", return_value=[shell])):
+            result = stop_resume.resume(str(row.id), to="claude4")
+        self.assertIsInstance(result, stop_resume.ClaudeUp, result)
+        assert isinstance(result, stop_resume.ClaudeUp)
+        self.assertEqual((result.pane_id, result.session_id, result.account), (place.pane, row.current_session, "claude4"))
+        self.assertEqual(other.read_text(), contents)
+        self.start.assert_called_once()
+
+    def test_stopped_unit_resumes_in_its_pane_with_a_detached_holder(self) -> None:
+        from scripts.production.fake_unit_host import process
+
+        parent = fixture_member("showrunner", name="unit-owner")
+        row = fixture_member("unit", name="alpha", parent=parent.id, runtime_id=self.entry["session_id"],
+                             worktree=staff.PresentWorktree(remote.local_machine(), self.root))
+        place = herdr.HerdrPlace("agents", self.entry["pane_id"])
+        shell, supervisor = 998042, 998043
+        process(os.environ, supervisor, 1, ["python3", "supervise"],
+                {"HERDR_PANE_ID": place.pane}, cwd=self.root)
+        detached = herdr.HerdrProcess(supervisor, place, {"CLAUDE_CODE_SESSION_ID": row.current_session},
+                                     "python3", str(self.root),
+                                     herdr.ProcessAncestry({supervisor: 1}, {shell: 34816, supervisor: 0}))
+        shell_process = herdr.HerdrProcess(shell, place, {"CLAUDE_CODE_SESSION_ID": row.current_session},
+                                          "zsh", str(self.root))
+        with (patch.object(herdr, "live_sessions", return_value=[{"name": place.session}]),
+              patch.object(herdr, "herdr_processes", return_value=[shell_process, detached])):
+            result = stop_resume.resume(str(row.id), to="claude4")
+        self.assertIsInstance(result, stop_resume.ClaudeUp)
+        assert isinstance(result, stop_resume.ClaudeUp)
+        self.assertEqual((result.pane_id, result.session_id, result.account), (place.pane, row.current_session, "claude4"))
+        self.assertEqual(self.start.call_args.args[:3], ("pane", "run", place.pane))
+
+    def test_stopped_unit_waits_only_for_non_agent_holders(self) -> None:
+        parent = fixture_member("showrunner", name="unit-owner")
+        row = fixture_member("unit", name="alpha", parent=parent.id, runtime_id=self.entry["session_id"],
+                             worktree=staff.PresentWorktree(remote.local_machine(), self.root))
+        place = herdr.HerdrPlace("agents", self.entry["pane_id"])
+        shell, holder = 998042, 998043
+        ancestry = herdr.ProcessAncestry({holder: shell}, {shell: 34816, holder: 34816})
+        shell_process = herdr.HerdrProcess(shell, place, {"CLAUDE_CODE_SESSION_ID": row.current_session},
+                                          "zsh", str(self.root), ancestry)
+        _ = write_config_fixture(self.root / "configuration/shutdown.conf", "holder_exit_seconds=.25\n")
+        for command, runs_agent, exits_after_wait, expected_wait in (
+                ("node", True, False, 0.0),
+                ("python3", False, False, 0.25),
+                ("python3", False, True, 0.1),
+        ):
+            with self.subTest(command=command, exits_after_wait=exits_after_wait):
+                self.clock.elapsed = 0
+                began = time.monotonic()
+                process = herdr.HerdrProcess(holder, place, {}, command, str(self.root), ancestry, runs_agent)
+                before = [shell_process, process]
+                after = [shell_process] if exits_after_wait else before
+
+                def observe(**_options: object) -> list[herdr.HerdrProcess]:
+                    return after if self.clock.elapsed else before
+
+                def clock() -> float:
+                    return began + self.clock.elapsed
+
+                with (patch.object(herdr, "live_sessions", return_value=[{"name": place.session}]),
+                      patch.object(herdr, "herdr_processes", side_effect=observe),
+                      patch.object(time, "monotonic", new=clock),
+                      patch.object(stop_resume, "monotonic", new=clock),
+                      patch.object(unit_lookup, "checked_unit", wraps=unit_lookup.checked_unit) as check):
+                    result = stop_resume.resume(str(row.id), to="claude4")
+                self.assertAlmostEqual(self.clock.elapsed, expected_wait)
+                if exits_after_wait:
+                    self.assertIsInstance(result, stop_resume.ClaudeUp)
+                    self.assertEqual(self.start.call_args.args[:3], ("pane", "run", place.pane))
+                    self.assertEqual(check.call_count, 2)
+                else:
+                    self.assertEqual(result, stop_resume.ResumeFailed(row.current_session,
+                        f"no foreground agent. Blocking processes are {command} (inside the shell tree)"))
+                    self.start.assert_not_called()
+                    self.assertEqual(check.call_count, 1 if runs_agent else 3)
+
+
     def test_recovery_fixture_rejects_an_unrecorded_resume_identity(self) -> None:
         with self.assertRaises(AssertionError):
             _ = self.pane_run("pane", "run", "w2:p3", "exec claude --resume unrecorded-session")
@@ -2605,6 +3522,7 @@ class StopResumeTests(unittest.TestCase):
         with (isolated_staff_file(path, {}),
               patch.dict(os.environ, source_environment(self.root / "sources")),
               isolated_source_readers()):
+            sessions.sessions_dir().mkdir(parents=True, exist_ok=True)
             parent = staff.ensure("showrunner", name="demo", runtime_id="019b3a40-4250-7000-8000-000000000101")
             owner = staff.ensure("unit", name="alpha", parent=staff.ReportsTo(parent.id), runtime_id=self.entry["session_id"])
             owner = staff.set_home(owner.id, staff.SessionHome(self.root / ".claude3"))
@@ -2635,8 +3553,8 @@ class StopResumeTests(unittest.TestCase):
         case.setUp()
         self.addCleanup(case.doCleanups)
         _ = case.enterContext(patch.object(pane_record, "RECORD_DIR", pane_launch.record_directory()))
-        atomic_file.write_text_atomic(case.root / "conf/shutdown.conf",
-            (Path(__file__).resolve().parents[2] / "config/shutdown.conf").read_text())
+        _ = copy_config_file_fixture(Path(__file__).resolve().parents[2] / "config/shutdown.conf",
+                                     case.root / "conf/shutdown.conf")
         owner = case.worker("selected-native")
         foreign = replace(owner, id=staff.StaffId("foreign-native"),
                           current_session=staff.StaffId("019b3a40-4250-7000-8000-000000000199"))
@@ -2879,9 +3797,13 @@ class StopResumeTests(unittest.TestCase):
         entries = moves.read_moves()
         self.assertEqual([entry["kind"] for entry in entries], ["requested", "failed"])
         self.assertEqual(entries[0]["move_id"], entries[1]["move_id"])
+        remaining = moves.pending_move_requests()
+        self.assertEqual(len(remaining), 1)
+        failed, = remaining
+        self.assertEqual(failed.request.target, "claude4")
         self.start.side_effect = None
-        self.assertEqual(stop_resume.move("alpha", "claude4", why="limit"),
-                         stop_resume.ClaudeUp("019b3a40-4250-7000-8000-000000000102", "w1:p2", "claude4"))
+        self.assertEqual(stop_resume.main(["retry"]), 0)
+        self.assertEqual(moves.pending_move_requests(), ())
         self.start.reset_mock()
         self.seed.reset_mock()
         before = pane_record.record_path("agents").read_bytes()
@@ -2902,6 +3824,10 @@ class StopResumeTests(unittest.TestCase):
                 case = StopResumeTests("runTest")
                 _ = scope.callback(case.doCleanups)
                 case.setUp()
+                continuation = scope.enter_context(patch.object(restart_support, "send_message",
+                    return_value={"kind": "sent", "how": "fixture"}))
+                _ = scope.enter_context(patch.object(quota_state, "no_worker_mode", return_value=False))
+                pause: staff.Paused | staff.Active = staff.Active()
                 if state == "pending move":
                     case.start.side_effect = herdr_types.HerdrFailure("cannot start yet")
                     self.assertIsInstance(stop_resume.move("alpha", "claude4", why="limit"), stop_resume.ResumePending)
@@ -2912,7 +3838,7 @@ class StopResumeTests(unittest.TestCase):
                         runtime_id=case.entry["session_id"],
                         worktree=staff.PresentWorktree(remote.local_machine(), case.root))
                     _ = staff.set_home(owner.id, staff.SessionHome(case.root / ".claude3"))
-                    _ = staff.pause(str(owner.id), "review")
+                    pause = staff.pause(str(owner.id), "review").paused
 
                     def launch(pane: str, command: list[str], *, terminal: str = "") -> None:
                         case.run_in_pane(pane, command, terminal=terminal)
@@ -2933,11 +3859,26 @@ class StopResumeTests(unittest.TestCase):
                     self.assertNotIn("unchanged", errors.getvalue())
                     if iteration == 0:
                         self.assertNotIn("unchanged", output.getvalue())
+                        if state == "pending move":
+                            path = moves.latest_request_path(case.entry["session_id"])
+                            self.assertTrue(path.exists())
+                            with redirect_stdout(io.StringIO()) as shown:
+                                self.assertEqual(stop_resume.main(["result"]), 0)
+                            self.assertEqual(shown.getvalue(), "No sessions need a move.\n")
+                            self.assertFalse(path.exists())
                     if state == "paused account change":
                         current = staff.by_current_session(case.entry["session_id"])
                         assert current is not None
                         self.assertEqual(current.home, staff.SessionHome(case.root / ".claude4"))
                         self.assertIsInstance(current.paused, staff.Active)
+                        self.assertEqual(current.resume_pending, staff.NoPendingResume())
+                        assert isinstance(pause, staff.Paused)
+                        continuation.assert_called_once_with(
+                            f"session:{current.current_session}", "agents lifecycle",
+                            "Continue where you stopped. Resume your existing workers. Do not open new workers.",
+                            key=pause.resume_key(current.id), recipient_kind=None, once_per_key=True)
+                    else:
+                        continuation.assert_not_called()
 
     def test_move_writes_target_trust_before_start(self) -> None:
         target = self.root / ".claude4/.claude.json"
@@ -3138,6 +4079,16 @@ class StopResumeTests(unittest.TestCase):
         self.assertIsInstance(result, stop_resume.StopFailed)
         self.kill.assert_not_called()
 
+    def test_a_move_warning_stopped_by_its_send_limit_writes_one_stop_line(self) -> None:
+        tab = herdr.TabSession("w1:p2", "alpha", "w1", "019b3a40-4250-7000-8000-000000000102")
+        with (patch.object(stop_resume, "_tab_of", return_value=tab),
+              patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired("send", 15)),
+              patch.object(limit_stops, "record") as stop,
+              self.assertRaises(subprocess.TimeoutExpired)):
+            stop_resume._warn_session("alpha", "claude3", "quota", 30)  # pyright: ignore[reportPrivateUsage]
+        stop.assert_called_once_with(limit_stops.CodeLimit("scripts/agents/stop_resume.py _WARN_SEND_SECONDS"), 15,
+                                     "account move warning to alpha")
+
     def test_stop_sends_term_then_kill_to_the_same_claude_and_only_marks_its_launch_ended(self) -> None:
         self.live.return_value = sessions.LiveSessionProcess(123)
         def signal_delivered(_pid: int, sig: int) -> None:
@@ -3146,7 +4097,10 @@ class StopResumeTests(unittest.TestCase):
                 self.process.return_value = sessions.SessionNotLive()
         self.kill.side_effect = signal_delivered
         before = {path: path.read_bytes() for path in self.root.rglob("*") if path.is_file()}
-        self.assertEqual(stop_resume.stop("alpha"), stop_resume.Stopped("019b3a40-4250-7000-8000-000000000102", 123))
+        with patch.object(limit_stops, "record") as stop:
+            self.assertEqual(stop_resume.stop("alpha"), stop_resume.Stopped("019b3a40-4250-7000-8000-000000000102", 123))
+        stop.assert_called_once_with(limit_stops.ConfigLimit("shutdown", "stop_grace_seconds"), 2.0,
+                                     "session 019b3a40-4250-7000-8000-000000000102 (pid 123) still ran after SIGTERM")
         self.assertEqual(self.kill.call_args_list, [call(123, signal.SIGTERM), call(123, signal.SIGKILL)])
         self.assertTrue(all(0 < invocation.args[0] <= 0.1
                             for invocation in cast(Mock, cast(Mock, self.wait.return_value).wait).call_args_list))
@@ -3317,7 +4271,12 @@ class StopResumeTests(unittest.TestCase):
               patch.object(herdr, "native_process", side_effect=native_process) as native):
             self.assertEqual(stop_resume.stop("stable-row"), stop_resume.Stopped(identity, 123))
         self.assertEqual(self.kill.call_args_list, [call(123, signal.SIGTERM), call(123, signal.SIGKILL)])
-        self.assertEqual(native.call_args_list, [call(123, "codex")] * 3)
+        self.assertEqual(native.call_args_list, [
+            call(123, "codex", identity),
+            call(123, "codex"),
+            call(123, "codex"),
+            call(123, "codex"),
+        ])
 
     def test_stop_finds_an_unnamed_resumed_codex_pane(self) -> None:
         identity = self.entry["session_id"]
@@ -3431,30 +4390,46 @@ class StopResumeTests(unittest.TestCase):
         from scripts.production.staff_test_support import fixture_member, isolated_staff_file
 
         _ = self.enterContext(isolated_staff_file(self.root / "staff.json", {}))
-        _ = fixture_member("producer", name="alpha", runtime_id=self.entry["session_id"])
+        alpha = fixture_member("producer", name="alpha", runtime_id=self.entry["session_id"])
         _ = cast(object, self.enterContext(patch.dict(os.environ, {"NOTIFIER_SESSIONS_DIR": str(self.root / "sessions")})))
         self.add_beta()
+
+        def confirm_start(argv: list[str], **_options: object) -> None:
+            descriptor = os.dup(int(argv[argv.index("--ready-fd") + 1]))
+            self.addCleanup(os.close, descriptor)
+            _ = os.write(descriptor, b"1")
+
         for platform in ("linux", "darwin"):
-            with self.subTest(platform=platform), patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": "019b3a40-4250-7000-8000-000000000102"}), patch.object(stop_resume, "_detach", wraps=self.real_detach), patch.object(sys, "platform", platform), patch.object(subprocess, "run", return_value=subprocess.CompletedProcess[str]([], 0, "", "")) as run, patch.object(subprocess, "Popen") as popen:
+            with (self.subTest(platform=platform),
+                  patch.object(moves, "store_file", return_value=self.root / platform / "moves.jsonl"),
+                  patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": self.entry["session_id"]}),
+                  patch.object(stop_resume, "_detach", wraps=self.real_detach),
+                  patch.object(models_registry, "launch_settings",
+                               return_value=models_registry.LaunchSettings("claude", "opus", "high", "")),
+                  patch.object(sys, "platform", platform),
+                  patch.object(subprocess, "run", return_value=subprocess.CompletedProcess[str]([], 0, "", "")) as run,
+                  patch.object(subprocess, "Popen", side_effect=confirm_start) as popen):
                 self.client.rows[0]["agent_session"] = None
                 result = stop_resume.move_sessions(["beta", "alpha"], "claude4", why="limit", warn_seconds=3, cause="auto")
-                self.assertFalse(moves.store_file().exists())
+                self.assertEqual(moves.read_moves(), [])
                 self.assertEqual(result, [stop_resume.MoveHandedOff("sid-beta"), stop_resume.MoveHandedOff("019b3a40-4250-7000-8000-000000000102")])
                 invocation = run.call_args if platform == "linux" else popen.call_args
                 self.assertIsNotNone(invocation)
                 assert invocation is not None
                 argv = cast(list[str], invocation.args[0])
                 if platform == "linux":
-                    self.assertEqual(argv[:5], ["systemd-run", "--user", "--collect", "--quiet", "--no-block"])
-                    self.assertIn("CLAUDE_CODE_SESSION_ID", argv)
+                    self.assertEqual(argv[:5], ["systemd-run", "--user", "--collect", "--quiet", "--service-type=notify"])
+                    self.assertIn("--property=UnsetEnvironment=CLAUDE_CODE_SESSION_ID", argv)
+                    self.assertLess(argv.index("--notify-systemd"), argv.index("--"))
                 else:
                     self.assertTrue(cast(bool, invocation.kwargs["start_new_session"]))
+                    self.assertLess(argv.index("--ready-fd"), argv.index("--"))
                 self.assertNotIn("CLAUDE_CODE_SESSION_ID", cast(dict[str, str], invocation.kwargs["env"]))
                 self.assertEqual(cast(object, invocation.kwargs["stdin"]), subprocess.DEVNULL)
                 self.assertIn("batch", argv)
                 self.assertEqual(argv[argv.index("--cause") + 1], "auto")
                 self.assertEqual(argv[argv.index("--target") + 1], "claude4")
-                self.assertEqual(argv[-2:], ["beta", "alpha"])
+                self.assertEqual(argv[argv.index("--") + 1:], ["sid-beta", alpha.id])
         self.kill.assert_not_called()
         self.start.assert_not_called()
 
@@ -3474,10 +4449,638 @@ class StopResumeTests(unittest.TestCase):
         self.kill.assert_not_called()
         self.start.assert_not_called()
 
+    def test_detached_self_move_respects_a_newer_move_of_the_same_session(self) -> None:
+        identity = self.entry["session_id"]
+        initial = datetime(2030, 1, 1, tzinfo=timezone.utc)
+        for newer_runs_first, clock_reversed in ((True, False), (False, False), (True, True)):
+            with self.subTest(newer_runs_first=newer_runs_first, clock_reversed=clock_reversed):
+                self.detach.reset_mock()
+                moves.store_file().unlink(missing_ok=True)
+                log = self.root / f"ordered-move-{newer_runs_first}-{clock_reversed}.log"
+                account_label = "claude2"
+                now = Mock(return_value=initial)
+                seed: moves.RequestedMove = {"kind": "requested", "tool": "claude", "at": initial.isoformat(),
+                    "subject": "unrelated", "move_id": "earlier", "why": "earlier", "window": "unknown",
+                    "from": "claude2", "to": "claude3", "scope": "session"}
+                if clock_reversed:
+                    moves.append_move(seed)
+
+                def resumed(session: str, target: str, *_args: object) -> stop_resume.ClaudeUp:
+                    nonlocal account_label
+                    account_label = target
+                    return stop_resume.ClaudeUp(session, "w1:p2", target)
+
+                with (patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": identity}),
+                      patch.object(stop_resume, "datetime", wraps=datetime, now=now),
+                      patch.object(stop_resume, "_tab_of", return_value=herdr.TabSession("w1:p2", "alpha", "w1", identity)),
+                      patch.object(stop_resume, "_record_launches"),
+                      patch.object(stop_resume, "_load_batch_modules"),
+                      patch.object(stop_resume, "_stop", return_value=stop_resume.NotRunning(identity)) as stopped,
+                      patch.object(stop_resume, "_resume_move", side_effect=resumed),
+                      patch.object(stop_resume, "_send_move_push") as send):
+                    self.assertEqual(stop_resume.move(identity, "claude4", why="first"), stop_resume.MoveHandedOff(identity))
+                    self.detach.assert_called_once()
+                    argv = cast(list[str], self.detach.call_args.args[0])
+                    _ = os.environ.pop("CLAUDE_CODE_SESSION_ID", None)
+                    stopped.assert_not_called()
+                    if newer_runs_first:
+                        now.return_value = initial + timedelta(seconds=-1 if clock_reversed else 1)
+                        self.assertIsInstance(stop_resume.move(identity, "claude3", why="second"), stop_resume.ClaudeUp)
+                        if clock_reversed:
+                            moves.append_move(moves.ConfirmedMove(kind="confirmed", tool="claude", at=initial.isoformat(),
+                                subject=seed["subject"], move_id=seed["move_id"]))
+                        now.return_value = initial + timedelta(seconds=2)
+                        self.assertEqual(stop_resume.main(["batch", "--log", str(log), *argv[1:]]), 1)
+                        stopped.assert_called_once_with(identity)
+                        self.assertEqual(log.read_text().count("not moved: a newer move ran"), 1)
+                    else:
+                        self.assertEqual(stop_resume.main(["batch", "--log", str(log), *argv[1:]]), 0)
+                        self.assertEqual(account_label, "claude4")
+                        now.return_value = initial + timedelta(seconds=1)
+                        self.assertIsInstance(stop_resume.move(identity, "claude3", why="second"), stop_resume.ClaudeUp)
+                        self.assertEqual(stopped.call_args_list, [call(identity), call(identity)])
+                    send.assert_not_called()
+                self.assertEqual(account_label, "claude3")
+                self.assertFalse(moves.latest_request_path(identity).exists())
+                self.assertEqual([entry["to"] for entry in moves.read_moves()
+                                  if entry["kind"] == "requested" and entry["move_id"] != seed["move_id"]],
+                                 ["claude3"] if newer_runs_first else ["claude4", "claude3"])
+                with self.assertRaises(FileNotFoundError):
+                    _ = moves.read_batch_result(argv[argv.index("--request-id") + 1])
+
+    def test_same_account_move_supersedes_an_older_handoff(self) -> None:
+        from scripts.agents import inventory
+
+        identity = self.entry["session_id"]
+        account_label = "claude3"
+        log = self.root / "older-move.log"
+
+        def listing() -> list[inventory.ListedSession]:
+            return [inventory.ListedSession(identity, 123, "generation-1", "alpha", "top-level",
+                                            self.root / f".{account_label}", "", "", "")]
+
+        def resumed(session: str, target: str, *_args: object) -> stop_resume.ClaudeUp:
+            nonlocal account_label
+            account_label = target
+            return stop_resume.ClaudeUp(session, "w1:p2", target)
+
+        with (patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": identity}),
+              patch.object(inventory, "listing", side_effect=listing),
+              patch.object(stop_resume, "_load_batch_modules"),
+              patch.object(stop_resume, "_record_launches"),
+              patch.object(stop_resume, "_stop", return_value=stop_resume.NotRunning(identity)) as stopped,
+              patch.object(stop_resume, "_resume_move", side_effect=resumed)):
+            self.assertEqual(stop_resume.move(identity, "claude4", why="first"), stop_resume.MoveHandedOff(identity))
+            argv = cast(list[str], self.detach.call_args.args[0])
+            latest = moves.read_latest_request(identity)
+            self.assertIsInstance(latest, moves.LatestMoveRequest)
+            _ = os.environ.pop("CLAUDE_CODE_SESSION_ID", None)
+
+            holder = ExitStack()
+            _ = holder.enter_context(staff.slot_operation(moves.native_row_key(identity), "alpha", join=False))
+
+            def operation_ends(_seconds: float) -> None:
+                # The move by hand claims the busy row before it waits, so the older handoff cannot win.
+                claim = moves.read_latest_request(identity)
+                assert isinstance(claim, moves.LatestMoveRequest)
+                self.assertNotEqual(claim, latest)
+                self.assertEqual(claim.target, "claude3")
+                holder.close()
+
+            # alpha is on claude3, so the busy move skips the quota check, the same as on a free row.
+            # Only the batch checks the target, before it resumes the stopped session.
+            with (patch("scripts.agents.stop_resume.time.sleep", side_effect=operation_ends) as waited,
+                  patch.object(accounts, "check_move_target", return_value=accounts.MoveTargetReady(
+                      accounts.NamedAccount("claude3", self.root / ".claude3"))) as checked):
+                moved = accounts.move("alpha", "claude3")
+            waited.assert_called_once()
+            checked.assert_called_once()
+            # The fixture has no live process for alpha, so the move by hand resumes it on claude3.
+            self.assertEqual(moved, accounts.MoveStarted(
+                identity, "claude3", f"{identity}: Claude is up on claude3 in w1:p2 (0.0 s)\n", "", 0))
+
+            self.assertEqual(accounts.move("alpha", "claude3"),
+                             accounts.MoveStarted(identity, "claude3", "alpha: already on claude3\n", "", 0))
+            self.assertEqual(stop_resume.main(["batch", "--log", str(log), *argv[1:]]), 1)
+            stopped.assert_called_once_with(identity)
+        self.assertEqual(account_label, "claude3")
+        self.assertFalse(moves.latest_request_path(identity).exists())
+        self.assertEqual(log.read_text().count("not moved: a newer move ran"), 1)
+
+
+    def test_group_move_clears_an_older_handoff_for_a_member_on_target(self) -> None:
+        from scripts.agents import inventory
+
+        identity = self.entry["session_id"]
+        row = fixture_member("showrunner", name="alpha", runtime_id=identity)
+        member = accounts.LiveGroupMember(identity, row.name, "showrunners", self.root / ".claude3")
+        group = accounts.GroupMoveMembers((accounts.LiveStaffMoveMember(row, member),), (), False, frozenset({identity}))
+        live = stop_resume.ClaudeUp(identity, "w1:p2", "claude3")
+        log = self.root / "older-move.log"
+        with (patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": identity}),
+              patch.object(inventory, "listing", return_value=[]),
+              patch.object(inventory, "showrunner_registrations", return_value=inventory.ShowrunnerRegistrations(())),
+              patch.object(accounts, "group_move_members", return_value=group),
+              patch.object(accounts, "claude_account_dir", return_value=self.root / ".claude3"),
+              patch.object(accounts, "set_group_account"),
+              patch.object(accounts, "group_transition", return_value=accounts.NoGroupTransition()),
+              patch.object(accounts, "current_move_account", return_value="claude3"),
+              patch.object(stop_resume, "running_on_account", return_value=stop_resume.LiveMoveSource(live, 123, "test")),
+              patch.object(member_account, "repair_home"),
+              patch.object(stop_resume, "_record_launches"),
+              patch.object(stop_resume, "_load_batch_modules"),
+              patch.object(stop_resume, "_stop", return_value=stop_resume.NotRunning(identity)) as stopped,
+              patch.object(stop_resume, "_resume_move", return_value=live) as resumed):
+            self.assertEqual(stop_resume.move(row.id, "claude4", why="first"), stop_resume.MoveHandedOff(identity))
+            argv = cast(list[str], self.detach.call_args.args[0])
+            _ = os.environ.pop("CLAUDE_CODE_SESSION_ID", None)
+            self.assertIsInstance(accounts.move_group("showrunners", "claude3"), accounts.GroupMoveStarted)
+            self.assertEqual(stop_resume.main(["batch", "--log", str(log), *argv[1:]]), 1)
+            stopped.assert_not_called()
+            resumed.assert_not_called()
+        self.assertFalse(moves.latest_request_path(identity).exists())
+        self.assertEqual(log.read_text().count("not moved: a newer move ran"), 1)
+
+    def test_busy_member_gets_a_command_when_a_peer_handoff_is_superseded(self) -> None:
+        identity = self.entry["session_id"]
+        busy = fixture_member("producer", name="busy")
+        log = self.root / "older-move.log"
+        moved = stop_resume.ClaudeUp(identity, "w1:p2", "claude3")
+        with (patch.object(stop_resume, "_tab_of", side_effect=stop_resume.SessionNotFound),
+              patch.object(stop_resume, "running_on_account", return_value=sessions.SessionNotLive()),
+              patch.object(stop_resume, "_load_batch_modules"),
+              patch.object(stop_resume, "_stop", return_value=stop_resume.NotRunning(identity)) as stopped,
+              patch.object(stop_resume, "_resume_move", return_value=moved) as resumed):
+            with (staff.slot_operation(moves.native_row_key(busy.current_session), busy.name, join=False),
+                  stop_resume.detached_moves()):
+                a, other = stop_resume.move_sessions([busy.id, identity], "claude4", why="first")
+            assert isinstance(a, moves.MoveWaitingForRow)
+            self.assertIn("Run again:", accounts.move_result_line(a))
+            self.assertEqual(a.command, moves.batch_move_command(busy.current_session, "claude4"))
+            self.assertEqual(other, stop_resume.MoveHandedOff(identity))
+            argv = cast(list[str], self.detach.call_args.args[0])
+            self.assertEqual(stop_resume.move(identity, "claude3", why="second"), moved)
+            self.assertEqual(stop_resume.main(["batch", "--log", str(log), *argv[1:]]), 1)
+            stopped.assert_called_once_with(identity)
+            self.assertEqual(resumed.call_args.args[:2], (identity, "claude3"))
+        self.assertEqual(moves.pending_move_requests(), ())
+        self.assertEqual(log.read_text().count("not moved: a newer move ran"), 1)
+
+    def test_older_child_pane_read_failure_cannot_restore_a_completed_request(self) -> None:
+        identity = self.entry["session_id"]
+        log = self.root / "older-move.log"
+        moved = stop_resume.ClaudeUp(identity, "w1:p2", "claude3")
+        with (patch.object(stop_resume, "_load_batch_modules"),
+              patch.object(stop_resume, "_send_move_push") as send,
+              patch.object(stop_resume, "_stop", return_value=stop_resume.NotRunning(identity)) as stopped,
+              patch.object(stop_resume, "_resume_move", return_value=moved)):
+            with stop_resume.detached_moves():
+                self.assertEqual(stop_resume.move(identity, "claude4", why="first"), stop_resume.MoveHandedOff(identity))
+            argv = cast(list[str], self.detach.call_args.args[0])
+            self.assertEqual(stop_resume.move(identity, "claude3", why="second"), moved)
+            with patch.object(pane_record, "read_strict", side_effect=OSError("pane read failed")):
+                self.assertEqual(stop_resume.main(["batch", "--log", str(log), *argv[1:]]), 1)
+            stalled = argv[argv.index("--request-id") + 1]
+            with redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(stop_resume.main(["retry", stalled]), 0)
+            self.assertEqual(output.getvalue().strip(), "No sessions need a move.")
+            send.assert_not_called()
+            stopped.assert_called_once_with(identity)
+        self.assertEqual(moves.pending_move_requests(), ())
+
+    def test_new_staff_membership_does_not_split_the_request_key(self) -> None:
+        identity = self.entry["session_id"]
+        log = self.root / "older-move.log"
+        write = moves.write_latest_request
+
+        def crash_after_write(native: str, request: moves.LatestMoveRequest, *, name: str = "") -> None:
+            write(native, request, name=name)
+            raise KeyboardInterrupt
+
+        with (patch.object(stop_resume, "_load_batch_modules"),
+              patch.object(stop_resume, "_stop", return_value=stop_resume.NotRunning(identity)) as stopped,
+              patch.object(stop_resume, "_resume_move", return_value=stop_resume.ClaudeUp(identity, "pane", "claude4"))):
+            with stop_resume.detached_moves():
+                self.assertEqual(stop_resume.move(identity, "claude4", why="first"), stop_resume.MoveHandedOff(identity))
+            argv = cast(list[str], self.detach.call_args.args[0])
+            _ = fixture_member("showrunner", name="alpha")
+            row = fixture_member("showrunner", name="alpha", runtime_id=identity)
+            self.assertNotEqual(row.id, identity)
+            self.assertEqual(row.current_session, identity)
+            with patch.object(moves, "write_latest_request", side_effect=crash_after_write), self.assertRaises(KeyboardInterrupt):
+                _ = stop_resume.move(row.id, "claude3", why="second")
+            self.assertEqual(stop_resume.main(["batch", "--log", str(log), *argv[1:]]), 1)
+            stopped.assert_not_called()
+        self.assertIn("not moved: a newer move ran", log.read_text())
+        request, = moves.pending_move_requests()
+        self.assertEqual(request.member.reference, identity)
+        self.assertEqual(request.request.target, "claude3")
+        self.assertEqual(list(moves.latest_request_path(identity).parent.iterdir()), [moves.latest_request_path(identity)])
+
+    def test_superseded_child_reports_no_command_while_a_newer_move_holds_the_lock(self) -> None:
+        identity = self.entry["session_id"]
+        log = self.root / "older-move.log"
+        with (patch.object(stop_resume, "_load_batch_modules"), patch.object(stop_resume, "_stop") as stopped):
+            with stop_resume.detached_moves():
+                self.assertEqual(stop_resume.move(identity, "claude4", why="first"), stop_resume.MoveHandedOff(identity))
+            argv = cast(list[str], self.detach.call_args.args[0])
+            with staff.session_operation(identity, native_key=moves.native_row_key(identity)):
+                moves.write_latest_request(identity, moves.LatestMoveRequest("b" * 32, "claude3"), name="alpha")
+                self.assertEqual(stop_resume.main(["batch", "--log", str(log), *argv[1:]]), 1)
+            stopped.assert_not_called()
+        self.assertEqual(len(log.read_text().splitlines()), 1)
+        self.assertIn("not moved: a newer move ran", log.read_text())
+        self.assertNotIn("Run again", log.read_text())
+        self.assertNotIn("batch --target", log.read_text())
+
+    def test_retry_keeps_the_request_when_the_second_pane_read_fails(self) -> None:
+        identity = self.entry["session_id"]
+        path = moves.latest_request_path(identity)
+        moves.write_latest_request(identity, moves.LatestMoveRequest("a" * 32, "claude4"), name="alpha")
+        before = path.read_bytes()
+        read = pane_record.read_strict
+        panes = pane_record.record_path("agents")
+
+        def read_damaged(owner: str) -> dict[str, pane_record.PaneLaunch]:
+            _ = panes.write_text("{")
+            return read(owner)
+
+        with (patch.object(pane_record, "read_strict", side_effect=read_damaged) as second_read,
+              patch.object(stop_resume, "_stop") as stopped, redirect_stderr(io.StringIO()) as error):
+            self.assertEqual(stop_resume.main(["retry"]), 1)
+        second_read.assert_called_once_with("agents")
+        stopped.assert_not_called()
+        self.assertEqual(len(error.getvalue().splitlines()), 1)
+        self.assertIn("could not check the pending move", error.getvalue())
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_retry_keeps_the_request_when_the_fresh_registry_process_start_is_unreadable(self) -> None:
+        identity = fixture_runtime_id("appears-after-source-read")
+        path = moves.latest_request_path(identity)
+        moves.write_latest_request(identity, moves.LatestMoveRequest("a" * 32, "claude4"), name="late-session")
+        before = path.read_bytes()
+        pid = 994813
+
+        def read_source(*_args: object, **_options: object) -> sessions.SessionNotLive:
+            self.assertEqual(session_records.session_liveness(identity), sessions.SessionNotLive())
+            _ = (sessions.sessions_dir() / f"{pid}.json").write_text(json.dumps({
+                "sessionId": identity, "pid": pid, "name": "late-session", "messagingSocketPath": "",
+                "procStart": "fixture-start", "updatedAt": 1,
+            }))
+            return sessions.SessionNotLive()
+
+        def read_process(_pid: int, signum: int) -> None:
+            self.assertEqual(signum, 0)
+
+        with (patch.object(stop_resume, "running_on_account", side_effect=read_source),
+              patch.object(session_records, "process_start", return_value=None),
+              patch.object(os, "kill", side_effect=read_process),
+              patch.object(stop_resume, "_stop") as stopped, redirect_stderr(io.StringIO()) as errors):
+            result = stop_resume.main(["retry"])
+
+        self.assertTrue(path.is_file())
+        self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(result, 1)
+        stopped.assert_not_called()
+        self.assertEqual(errors.getvalue().splitlines(), [
+            f"late-session: could not check the pending move: process identity unreadable for pid {pid}.",
+        ])
+
+    def test_legacy_result_and_retry_include_only_members_off_target(self) -> None:
+        identity = self.entry["session_id"]
+        self.add_beta()
+        beta = pane_launch.reference_id(pane_record.read_strict("agents")["w1:p4"])
+        legacy = moves.store_file().parent / "move-results" / f"{'a' * 32}.json"
+        legacy.parent.mkdir(parents=True)
+        report = json.dumps({"target": "claude4", "pending": [
+            {"reference": identity, "name": "alpha"}, {"reference": beta, "name": "beta"}]})
+        _ = legacy.write_text(report)
+        self.launched.add(beta)
+        advice = f"alpha: start a new move with {moves.batch_move_command(identity, 'claude4')}\n"
+        with redirect_stdout(io.StringIO()) as shown:
+            self.assertEqual(stop_resume.main(["result"]), 0)
+        self.assertEqual(shown.getvalue(), advice)
+        with (patch.object(stop_resume, "_stop", return_value=stop_resume.NotRunning(identity)) as stopped,
+              redirect_stdout(io.StringIO()) as retry):
+            self.assertEqual(stop_resume.main(["retry"]), 0)
+        self.assertEqual(retry.getvalue(), advice)
+        stopped.assert_not_called()
+        with redirect_stdout(io.StringIO()) as shown:
+            self.assertEqual(stop_resume.main(["result"]), 0)
+        self.assertEqual(shown.getvalue(), advice)
+        self.assertEqual(legacy.read_text(), report)
+        self.assertEqual(moves.pending_move_requests(), ())
+
+    def test_legacy_group_result_and_retry_preserve_the_group(self) -> None:
+        identity = self.entry["session_id"]
+        batch_id = "a" * 32
+        legacy = moves.store_file().parent / "move-results" / f"{batch_id}.json"
+        legacy.parent.mkdir(parents=True)
+        report = json.dumps({"group": "showrunners", "target": "claude3",
+                             "pending": [{"reference": identity, "name": "alpha"}]})
+        _ = legacy.write_text(report)
+        advice = f"alpha: start a new move with {moves.MOVE_COMMAND} batch --group showrunners -- {identity}\n"
+
+        with (patch.object(accounts, "current_move_account", return_value="claude4"),
+              patch.object(stop_resume, "_stop") as stopped):
+            for command in ("result", "retry"):
+                with self.subTest(command=command), redirect_stdout(io.StringIO()) as shown:
+                    self.assertEqual(stop_resume.main([command, batch_id]), 0)
+                    self.assertEqual(shown.getvalue(), advice)
+        stopped.assert_not_called()
+        self.assertEqual(legacy.read_text(), report)
+
+    def test_retry_names_an_invalid_file_and_moves_the_valid_member(self) -> None:
+        identity = self.entry["session_id"]
+        moves.write_latest_request(identity, moves.LatestMoveRequest("a" * 32, "claude4"), name="alpha")
+        invalid = moves.latest_request_path("invalid")
+        _ = invalid.write_text("{")
+        with (patch.object(stop_resume, "_stop", return_value=stop_resume.NotRunning(identity)) as stopped,
+              redirect_stderr(io.StringIO()) as errors):
+            self.assertEqual(stop_resume.main(["retry"]), 0)
+        self.assertEqual([line for line in errors.getvalue().splitlines() if "Could not read move request" in line],
+                         [f"Could not read move request {invalid.name}."])
+        stopped.assert_called_once_with(identity)
+        self.assertFalse(moves.latest_request_path(identity).exists())
+        self.assertEqual(invalid.read_text(), "{")
+
+    def test_retry_names_a_deeply_nested_file_and_moves_the_valid_member(self) -> None:
+        identity = self.entry["session_id"]
+        moves.write_latest_request(identity, moves.LatestMoveRequest("a" * 32, "claude4"), name="alpha")
+        invalid = moves.latest_request_path(identity).with_name("native-" + "0" * 64)
+        nested = "[" * 10_000 + "]" * 10_000
+        _ = invalid.write_text(nested)
+        with (patch.object(stop_resume, "_stop", return_value=stop_resume.NotRunning(identity)) as stopped,
+              redirect_stderr(io.StringIO()) as errors):
+            self.assertEqual(stop_resume.main(["retry"]), 0)
+        self.assertEqual([line for line in errors.getvalue().splitlines() if "Could not read move request" in line],
+                         [f"Could not read move request {invalid.name}."])
+        stopped.assert_called_once_with(identity)
+        self.assertFalse(moves.latest_request_path(identity).exists())
+        self.assertEqual(invalid.read_text(), nested)
+
+    def test_two_overlapping_retries_keep_one_request_when_the_first_fails(self) -> None:
+        identity = self.entry["session_id"]
+        moves.write_latest_request(identity, moves.LatestMoveRequest("a" * 32, "claude4"), name="alpha")
+        retry_output = io.StringIO()
+        overlap: list[int] = []
+
+        def resumed(session: str, target: str, *_args: object) -> stop_resume.ResumeFailed | stop_resume.ClaudeUp:
+            if not overlap:
+                with redirect_stdout(retry_output):
+                    overlap.append(stop_resume.main(["retry"]))
+                return stop_resume.ResumeFailed(session, "fixture start failed")
+            return stop_resume.ClaudeUp(session, "w1:p2", target)
+
+        with (patch.object(stop_resume, "_stop", return_value=stop_resume.NotRunning(identity)) as stopped,
+              patch.object(stop_resume, "_resume_move", side_effect=resumed),
+              redirect_stderr(io.StringIO())):
+            self.assertEqual(stop_resume.main(["retry"]), 1)
+            self.assertEqual(overlap, [1])
+            self.assertIn("Run again:", retry_output.getvalue())
+            saved, = moves.pending_move_requests()
+            self.assertEqual(saved.member.reference, identity)
+            self.assertNotEqual(saved.request.request_id, "a" * 32)
+            self.assertEqual(list((moves.store_file().parent / "move-results").glob("*.json")), [])
+            stopped.assert_called_once_with(identity)
+            self.assertEqual(stop_resume.main(["retry"]), 0)
+        self.assertEqual(moves.pending_move_requests(), ())
+
+    def test_staff_read_before_lock_leaves_the_request_for_retry(self) -> None:
+        row = fixture_member("showrunner", name="fixture-runner")
+        record = staff.initial_snapshot()
+        log = self.root / "move.log"
+        result = stop_resume.ClaudeUp(row.current_session, "w1:p2", "claude4")
+        with (patch.object(stop_resume, "_tab_of", side_effect=stop_resume.SessionNotFound),
+              patch.object(stop_resume, "running_on_account", return_value=sessions.SessionNotLive()),
+              patch.object(stop_resume, "_load_batch_modules"),
+              patch.object(stop_resume, "_stop", return_value=stop_resume.NotRunning(row.current_session)) as stopped,
+              patch.object(stop_resume, "_resume_move", return_value=result)):
+            with stop_resume.detached_moves():
+                self.assertIsInstance(stop_resume.move(row.id, "claude4", why="move"), stop_resume.MoveHandedOff)
+            argv = cast(list[str], self.detach.call_args.args[0])
+            saved = moves.read_latest_request(row.current_session)
+            with patch.object(staff, "initial_snapshot", side_effect=[record, staff.StaffUnreadable("failed")]):
+                self.assertEqual(stop_resume.main(["batch", "--log", str(log), *argv[1:]]), 1)
+            stopped.assert_not_called()
+            self.assertEqual(moves.read_latest_request(row.current_session), saved)
+            self.assertEqual(stop_resume.main(["retry"]), 0)
+            stopped.assert_called_once_with(row.id)
+        self.assertFalse(moves.latest_request_path(row.current_session).exists())
+
+    def test_retry_removes_a_request_for_a_missing_session(self) -> None:
+        missing = "missing-record"
+        moves.write_latest_request(missing, moves.LatestMoveRequest("a" * 32, "claude4"))
+        with (patch.object(stop_resume, "stop_target", return_value=stop_resume.SessionNotFound(missing)),
+              patch.object(stop_resume, "_stop") as stopped, redirect_stdout(io.StringIO()) as output):
+            self.assertEqual(stop_resume.main(["retry"]), 0)
+        self.assertIn("session that no longer exists", output.getvalue())
+        stopped.assert_not_called()
+        self.assertEqual(moves.pending_move_requests(), ())
+
+    def test_latest_request_wins_in_either_child_execution_order(self) -> None:
+        identity = self.entry["session_id"]
+        for newer_runs_first in (False, True):
+            with self.subTest(newer_runs_first=newer_runs_first):
+                self.detach.reset_mock()
+                moves.store_file().unlink(missing_ok=True)
+                account = "claude2"
+                log = self.root / f"handoff-order-{newer_runs_first}.log"
+
+                def resumed(session: str, target: str, *_args: object) -> stop_resume.ClaudeUp:
+                    nonlocal account
+                    account = target
+                    return stop_resume.ClaudeUp(session, "w1:p2", target)
+
+                with (patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": identity}),
+                      patch.object(stop_resume, "_load_batch_modules"),
+                      patch.object(stop_resume, "_record_launches"),
+                      patch.object(stop_resume, "_stop", return_value=stop_resume.NotRunning(identity)) as stopped,
+                      patch.object(stop_resume, "_resume_move", side_effect=resumed),
+                      patch.object(stop_resume, "_send_move_push") as send):
+                    self.assertEqual(stop_resume.move(identity, "claude4", why="first"), stop_resume.MoveHandedOff(identity))
+                    self.assertEqual(stop_resume.move(identity, "claude3", why="second"), stop_resume.MoveHandedOff(identity))
+                    older, newer = (cast(list[str], child.args[0]) for child in self.detach.call_args_list)
+                    latest = moves.LatestMoveRequest(newer[newer.index("--request-id") + 1], "claude3")
+                    self.assertEqual(moves.read_latest_request(identity), latest)
+                    self.assertFalse(moves.store_file().exists())
+                    _ = os.environ.pop("CLAUDE_CODE_SESSION_ID", None)
+                    stopped.assert_not_called()
+                    executions = ((newer, 0), (older, 1)) if newer_runs_first else ((older, 1), (newer, 0))
+                    for argv, expected in executions:
+                        self.assertEqual(stop_resume.main(["batch", "--log", str(log), *argv[1:]]), expected)
+                        if argv is older and not newer_runs_first:
+                            self.assertEqual(moves.read_latest_request(identity), latest)
+                    stopped.assert_called_once_with(identity)
+                    send.assert_not_called()
+                self.assertEqual(account, "claude3")
+                self.assertEqual(log.read_text().count("not moved: a newer move ran"), 1)
+                self.assertFalse(moves.latest_request_path(identity).exists())
+                self.assertEqual([row["kind"] for row in moves.read_journal()], ["requested", "confirmed"])
+                self.assertEqual(list((moves.store_file().parent / "move-results").glob("*.json")), [])
+
+    def test_move_handoff_does_not_read_or_change_a_corrupt_journal(self) -> None:
+        self.add_beta()
+        path = moves.store_file()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        before = (b'{"kind":"requested","at":"2026-01-01T00:00:00Z","tool":"claude",'
+                  + b'"subject":"older","move_id":"older","from":"claude2","to":"claude3","why":"\xff","window":"unknown"}\n')
+        _ = path.write_bytes(before)
+        with (stop_resume.detached_moves(), patch.object(stop_resume, "_stop") as stopped,
+              patch.object(stop_resume, "_send_move_push") as send):
+            results = stop_resume.move_sessions([self.entry["session_id"], "sid-beta"], "claude4", why="move")
+        self.detach.assert_called_once()
+        stopped.assert_not_called()
+        self.assertEqual(list((path.parent / "move-results").glob("*.json")), [])
+        send.assert_not_called()
+        self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(results, [stop_resume.MoveHandedOff(identity) for identity in (self.entry["session_id"], "sid-beta")])
+
+    def test_retry_of_a_legacy_result_cannot_reverse_a_newer_move(self) -> None:
+        identity = self.entry["session_id"]
+        state = shutdown_state_root()
+        state.mkdir()
+        child_log = state / "first.log"
+        request_ids: list[str] = []
+
+        def resumed(session: str, target: str, *_args: object) -> stop_resume.ClaudeUp | stop_resume.ResumeFailed:
+            latest = moves.read_latest_request(session)
+            assert isinstance(latest, moves.LatestMoveRequest)
+            self.assertEqual(latest.target, target)
+            request_ids.append(latest.request_id)
+            if resume.call_count == 1:
+                return stop_resume.ResumeFailed(session, "fixture start failed")
+            return stop_resume.ClaudeUp(session, "w1:p2", target)
+
+        with (patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": identity}),
+              patch.object(stop_resume, "_load_batch_modules"),
+              patch.object(stop_resume, "_record_launches"),
+              patch.object(stop_resume, "_send_move_push") as send,
+              patch.object(stop_resume, "_stop", return_value=stop_resume.NotRunning(identity)),
+              patch.object(stop_resume, "_resume_move", side_effect=resumed) as resume):
+            self.assertEqual(stop_resume.move(identity, "claude4", why="first"), stop_resume.MoveHandedOff(identity))
+            argv = cast(list[str], self.detach.call_args.args[0])
+            batch_id = argv[argv.index("--request-id") + 1]
+            _ = os.environ.pop("CLAUDE_CODE_SESSION_ID", None)
+
+            self.assertEqual(stop_resume.main(["batch", "--log", str(child_log), *argv[1:]]), 1)
+            send.assert_called_once()
+            self.assertIn("stop_resume.py retry", cast(RenderedPush, send.call_args.args[0]).values["action"])
+            self.assertTrue(moves.latest_request_path(identity).exists())
+            legacy = moves.store_file().parent / "move-results" / f"{batch_id}.json"
+            legacy.parent.mkdir()
+            before = json.dumps({"target": "claude4", "order_mark": None,
+                                 "pending": [{"reference": identity, "name": "alpha"}]})
+            _ = legacy.write_text(before)
+            with redirect_stdout(io.StringIO()) as shown:
+                self.assertEqual(stop_resume.main(["result", batch_id]), 0)
+            self.assertIn("alpha", shown.getvalue())
+            self.assertEqual(stop_resume.move(identity, "claude3", why="second"),
+                             stop_resume.ClaudeUp(identity, "w1:p2", "claude3"))
+            with redirect_stdout(io.StringIO()) as retry:
+                self.assertEqual(stop_resume.main(["retry", batch_id]), 0)
+            self.assertEqual([received.args[1] for received in resume.call_args_list], ["claude4", "claude3"])
+            self.assertEqual(retry.getvalue().splitlines(), [
+                f"alpha: start a new move with {moves.batch_move_command(identity, 'claude4')}",
+            ])
+            self.assertEqual(request_ids[0], argv[argv.index("--request-id") + 1])
+            self.assertEqual(len(set(request_ids)), 2)
+            self.assertEqual(legacy.read_text(), before)
+            self.assertFalse(moves.latest_request_path(identity).exists())
+
+    def test_fresh_group_command_moves_a_member_after_an_individual_move(self) -> None:
+        identity = self.entry["session_id"]
+        intent = moves.FollowGroupAccount("showrunners")
+        log = self.root / "group-move.log"
+
+        def resumed(session: str, target: str, *_args: object) -> stop_resume.ClaudeUp:
+            return stop_resume.ClaudeUp(session, "w1:p2", target)
+
+        with (patch.object(accounts, "current_move_account", return_value="claude4"),
+              patch.object(stop_resume, "_load_batch_modules"),
+              patch.object(stop_resume, "_record_launches"),
+              patch.object(stop_resume, "_stop", return_value=stop_resume.NotRunning(identity)),
+              patch.object(stop_resume, "_resume_move", side_effect=resumed) as resume):
+            child_requests: list[str] = []
+            for prior_move in (False, True):
+                if prior_move:
+                    self.assertIsInstance(stop_resume.move(identity, "claude3", why="individual"), stop_resume.ClaudeUp)
+                with stop_resume.detached_moves():
+                    self.assertEqual(stop_resume.move_sessions([identity], "claude4", why="group", intent=intent), [stop_resume.MoveHandedOff(identity)])
+                argv = cast(list[str], self.detach.call_args.args[0])
+                child_requests.append(argv[argv.index("--request-id") + 1])
+                self.assertEqual(stop_resume.main(["batch", "--log", str(log), *argv[1:]]), 0)
+                self.assertFalse(moves.latest_request_path(identity).exists())
+            self.assertNotEqual(child_requests[0], child_requests[1])
+            self.assertEqual([received.args[1] for received in resume.call_args_list], ["claude4", "claude3", "claude4"])
+
+    def test_attachment_and_native_move_refuse_when_the_other_holds_the_session(self) -> None:
+        from scripts.production import add_unit
+        from scripts.production.production_doc import Production, Refusal
+
+        identity = self.entry["session_id"]
+        owner = staff.StaffRow(staff.StaffId("runner"), "showrunner", "fixture", staff.StaffRoot(),
+                               current_session=staff.StaffId("runner-session"))
+        production = Production(self.root / "production.md", "fixture", "main", self.root,
+                                self.root / "unit-log.md", ZoneInfo("UTC"), owner)
+        request = add_unit.RequestedUnitLaunch(production=production, branch="fixture-unit", worktree=self.root,
+            plan=add_unit.Standby(), port=add_unit.OmittedCell(), timeout=1.0, requested_name="unit", unit="unit",
+            session=add_unit.ResumedSession(identity, self.root, add_unit.AttachRunningSession()))
+        arguments = ["--production", "fixture", "unit", "--standby", "--attach", identity, "--cwd", str(self.root)]
+        up = stop_resume.ClaudeUp(identity, "w1:p2", "claude4")
+        for move_first in (True, False):
+            with self.subTest(move_first=move_first):
+                self.kill.reset_mock()
+                moves.store_file().unlink(missing_ok=True)
+                competed: list[stop_resume.MoveResult] = []
+                attachment_errors = io.StringIO()
+
+                def attach_account(*_args: object, **_options: object) -> Never:
+                    if not move_first:
+                        competed.append(stop_resume.move(identity, "claude4", why="move"))
+                    raise Refusal("fixture reached attachment account selection")
+
+                def prove_signal_target(pid: int, kind: str, process: herdr.NativeAgentProcess) -> bool:
+                    self.assertEqual((pid, kind, process.current_identity), (123, "claude", identity))
+                    self.assertEqual(add_unit.main(arguments), 2)
+                    return True
+
+                self.process.side_effect = [sessions.LiveSessionProcess(123), sessions.SessionNotLive()]
+                with (redirect_stderr(attachment_errors),
+                      patch.object(add_unit, "launch_request", return_value=request),
+                      patch.object(add_unit, "account_for_launch", side_effect=attach_account) as select_account,
+                      patch.object(stop_resume, "_record_launches"),
+                      patch.object(stop_resume, "_tab_of", side_effect=stop_resume.SessionNotFound),
+                      patch.object(stop_resume, "stop_target", return_value=identity),
+                      patch.object(stop_resume, "running_on_account", return_value=stop_resume.LiveMoveSource(
+                          replace(up, account="claude3", pid=123), 123, "generation-1")),
+                      patch.object(herdr, "read_conversation", return_value=herdr.LiveConversation("claude", (123,))),
+                      patch.object(herdr, "check_native_target", side_effect=prove_signal_target if move_first else None,
+                                   return_value=True),
+                      patch.object(stop_resume, "_resume_move", return_value=up) as resumed):
+                    if move_first:
+                        self.assertEqual(stop_resume.move(identity, "claude4", why="move"), up)
+                        self.assertIn("another operation holds this row", attachment_errors.getvalue())
+                        select_account.assert_not_called()
+                        self.kill.assert_called_once_with(123, signal.SIGTERM)
+                        resumed.assert_called_once()
+                    else:
+                        self.assertEqual(add_unit.main(arguments), 2)
+                        self.assertEqual(len(competed), 1)
+                        self.assertIsInstance(competed[0], moves.MoveWaitingForRow)
+                        self.kill.assert_not_called()
+                        resumed.assert_not_called()
+                        self.assertEqual(moves.read_moves(), [])
+
     def test_detached_batch_uses_the_same_moves_and_logs_each_member(self) -> None:
         log = self.root / "batch.log"
-        self.live.side_effect = [sessions.LiveSessionProcess(123), sessions.LiveSessionProcess(123),
-                                 sessions.SessionNotLive(), sessions.SessionNotLive(), sessions.SessionNotLive()]
+
+        def liveness(identity: str) -> sessions.LiveSessionProcess | sessions.SessionNotLive:
+            if identity == self.entry["session_id"] and not self.kill.called:
+                return sessions.LiveSessionProcess(123)
+            return sessions.SessionNotLive()
+
+        self.live.side_effect = liveness
         self.process.side_effect = [sessions.LiveSessionProcess(123), sessions.SessionNotLive()]
         with patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": "019b3a40-4250-7000-8000-000000000102"}), patch.object(subprocess, "run") as run, patch.object(subprocess, "Popen") as popen:
             result = stop_resume.main(["batch", "--target", "claude4", "--why", "limit", "--cause", "auto", "--log", str(log), "alpha", "missing"])
@@ -3491,6 +5094,93 @@ class StopResumeTests(unittest.TestCase):
         self.seed.assert_called_once()
         run.assert_not_called()
         popen.assert_not_called()
+
+    def test_batch_restarts_once_when_module_preload_fails(self) -> None:
+        for second_failure in (False, True):
+            with self.subTest(second_failure=second_failure):
+                log = self.root / "preload.log"
+                log.unlink(missing_ok=True)
+                args = ["batch", "--target", "claude4", "--log", str(log), "alpha", "beta"]
+                preload = [ImportError("mixed modules"), AttributeError("missing symbol") if second_failure else None]
+                results = [stop_resume.ClaudeUp("alpha", "w1:p2", "claude4"),
+                           stop_resume.ClaudeUp("beta", "w1:p4", "claude4")]
+
+                def restart_batch(executable: str, command: list[str]) -> Never:
+                    self.assertEqual(executable, sys.executable)
+                    self.assertEqual(command[:2], [sys.executable, stop_resume.__file__])
+                    self.assertEqual(log.read_text(),
+                                     "batch startup: module preload failed (ImportError); restarting in a new interpreter\n")
+                    raise SystemExit(stop_resume.main(command[2:]))
+
+                with (patch.object(stop_resume, "_load_batch_modules", side_effect=preload) as load_modules,
+                      patch.object(os, "execv", side_effect=restart_batch) as execv,
+                      patch.object(stop_resume, "move_sessions", return_value=results) as move_sessions):
+                    if second_failure:
+                        with self.assertRaisesRegex(AttributeError, "missing symbol"):
+                            _ = stop_resume.main(args)
+                        move_sessions.assert_not_called()
+                    else:
+                        with self.assertRaises(SystemExit) as exited:
+                            _ = stop_resume.main(args)
+                        self.assertEqual(exited.exception.code, 0)
+                        self.assertEqual(move_sessions.call_args.args, (["alpha", "beta"], "claude4"))
+                        entries = [cast(dict[str, object], json.loads(line)) for line in log.read_text().splitlines()[1:]]
+                        self.assertEqual([entry["session_id"] for entry in entries], ["alpha", "beta"])
+                    execv.assert_called_once()
+                    self.assertEqual(load_modules.call_count, 2)
+                self.assertEqual(log.read_text().count("restarting in a new interpreter"), 1)
+
+    def check_batch_moves_across_main_change(self) -> None:
+        """Run the batch in a fresh interpreter with fake sessions."""
+        from importlib import import_module
+
+        from scripts.production import session_staff, worker
+
+        production = import_module("scripts.production")
+        self.add_beta()
+        identity = self.entry["session_id"]
+        third = pane_record.launch("w1:p6", "sid-gamma", str(self.root),
+            {"CLAUDE_CONFIG_DIR": str(self.root / ".claude3")}, ["claude", "-n", "gamma"])
+        pane_record.write("agents", third)
+        self.client.rows.append({"pane_id": "w1:p6", "terminal_id": "gamma-terminal", "label": "gamma",
+                                 "workspace_id": "w1", "agent_session": {"kind": "id", "value": "sid-gamma"}})
+        expected = [(identity, "w1:p2"), ("sid-beta", "w1:p4"), ("sid-gamma", "w1:p6")]
+        members = [member for member, _pane in expected]
+        checkout = self.root / "checkout/scripts/production"
+        checkout.mkdir(parents=True)
+        dependency = checkout / "session_staff.py"
+        dependent = checkout / "worker.py"
+        old_dependency = Path(session_staff.__file__).read_bytes()
+        old_dependent = Path(worker.__file__).read_bytes()
+        _ = dependency.write_bytes(old_dependency)
+        _ = dependent.write_bytes(old_dependent)
+
+        def publish_main(*_args: object) -> None:
+            self.assertFalse(self.launched)
+            _ = dependency.write_bytes(old_dependency + b"\nBatchRevision = 2\n")
+            _ = dependent.write_bytes(old_dependent + b"\nfrom scripts.production.session_staff import BatchRevision\n")
+
+        def stop_member(member: str) -> stop_resume.Stopped:
+            return stop_resume.Stopped(member, 123)
+
+        log = self.root / "batch.log"
+        with (patch.object(production, "__path__", [str(checkout), str(Path(session_staff.__file__).parent)]),
+              patch.object(stop_resume, "_stop", side_effect=stop_member),
+              patch.object(stop_resume, "_warn_moves", side_effect=publish_main) as published):
+            # The test fixtures import worker. Let the batch load it from the fixture checkout.
+            del sys.modules[worker.__name__]
+            delattr(production, "worker")
+            status = stop_resume.main(["batch", "--target", "claude4", "--cause", "auto", "--warn-seconds", "1",
+                                       "--log", str(log), *members])
+
+        rows = [cast(dict[str, object], json.loads(line)) for line in log.read_text().splitlines()
+                if line.startswith("{")]
+        self.assertEqual([(row["result"], row["session_id"], row.get("pane_id"), row.get("account")) for row in rows],
+                         [("ClaudeUp", member, pane, "claude4") for member, pane in expected])
+        self.assertEqual(status, 0)
+        self.assertEqual(self.launched, set(members))
+        self.assertEqual(sys.modules[worker.__name__].__file__, str(dependent))
+        published.assert_called_once()
 
 
     def test_reused_pid_generation_is_checked_before_each_signal(self) -> None:
@@ -3515,6 +5205,20 @@ class StopResumeTests(unittest.TestCase):
         self.assertEqual(stop_resume.resume("elsewhere", why="maintenance"), stop_resume.ResumeFailed("elsewhere", "unknown name"))
         self.kill.assert_not_called()
         self.start.assert_not_called()
+
+    def test_stop_without_a_target_keeps_a_denied_registry_unknown(self) -> None:
+        registry = sessions.sessions_dir()
+        iterdir = Path.iterdir
+
+        def list_folder(path: Path) -> Iterator[Path]:
+            if path == registry:
+                raise PermissionError(path)
+            return iterdir(path)
+
+        with patch.object(Path, "iterdir", new=list_folder):
+            self.assertEqual(stop_resume.stop("elsewhere"),
+                             stop_resume.StopUnproved("elsewhere", "session registry unreadable"))
+        self.kill.assert_not_called()
 
     def test_tab_labels_are_exact_and_unidentified_or_ambiguous_tabs_never_signal(self) -> None:
         self.assertEqual(stop_resume.stop("alph"), stop_resume.SessionNotFound("alph"))
@@ -3612,6 +5316,129 @@ class StopResumeTests(unittest.TestCase):
         self.assertEqual(len(self.client.prompts), 1)
         self.assertEqual(errors.getvalue(), "")
 
+    def test_resume_rereads_another_sessions_registry_write(self) -> None:
+        directory = sessions.sessions_dir()
+        rewriting = directory / "4242.json"
+        _ = rewriting.write_text("{")
+        other = fixture_runtime_id("another registry session")
+        _ = (directory / "4243.json").write_text(json.dumps({
+            "pid": 4243, "sessionId": other, "procStart": "generation-1",
+        }))
+        finished = json.dumps({"pid": 4242, "sessionId": other, "procStart": "generation-1",
+                               "name": "other", "messagingSocketPath": "", "updatedAt": 1})
+        policy = sessions.retry_policy()
+        read_text = Path.read_text
+        reads = 0
+
+        def read(path: Path, encoding: str | None = None, errors: str | None = None) -> str:
+            nonlocal reads
+            if path == rewriting:
+                reads += 1
+                if reads == policy.registry_reads + 1:
+                    _ = rewriting.write_text(finished)
+            return read_text(path, encoding=encoding, errors=errors)
+
+        identity = self.entry["session_id"]
+
+        def start(*_command: str) -> str:
+            _ = (directory / "456.json").write_text(json.dumps({
+                "pid": 456, "sessionId": identity, "procStart": "generation-1",
+                "name": "alpha", "messagingSocketPath": "", "updatedAt": 2,
+            }))
+            return ""
+
+        self.start.side_effect = start
+        with (patch.object(time, "monotonic", lambda: self.clock.elapsed),
+              patch.object(Path, "read_text", read),
+              patch.object(sessions, "session_liveness", session_records.session_liveness)):
+            result = stop_resume.resume("alpha", why="maintenance")
+        self.assertEqual(result, stop_resume.ClaudeUp(identity, "w1:p2", "claude3"))
+        self.assertGreater(reads, policy.registry_reads)
+        self.start.assert_called_once()
+
+    def test_resume_refuses_an_unreadable_possible_target_record(self) -> None:
+        identity = self.entry["session_id"]
+        path = sessions.sessions_dir() / "4242.json"
+        for contents in ("{", json.dumps({"pid": 4242, "sessionId": identity, "procStart": "generation-1"})):
+            with (self.subTest(contents=contents),
+                  patch.object(sessions, "session_liveness", session_records.session_liveness)):
+                _ = path.write_text(contents)
+                result = stop_resume.resume("alpha", why="maintenance")
+                self.assertEqual(result, stop_resume.ResumeFailed(identity, f"session registry unreadable: {path}"))
+        self.start.assert_not_called()
+
+    def test_resume_keeps_the_first_registry_error_when_the_retry_reaches_the_deadline(self) -> None:
+        identity = self.entry["session_id"]
+        first_file = sessions.sessions_dir() / "4242.json"
+        reason = f"session registry unreadable: {first_file}"
+        _ = first_file.write_text("{")
+        first = sessions.SessionLivenessUnknown(reason, (first_file,))
+        policy = sessions.SessionRetryPolicy(4, 0.125)
+        for limit, extra_delay, reads in ((0.125, 0.0, 0), (0.25, 0.125, 0), (0.25, 0.0, 1)):
+            self.clock.elapsed = 0
+
+            def sleep(delay: float) -> None:
+                self.advance(delay + extra_delay)
+
+            with (self.subTest(limit=limit, extra_delay=extra_delay),
+                  patch.object(time, "monotonic", lambda: self.clock.elapsed),
+                  patch.object(time, "sleep", side_effect=sleep),
+                  operation_deadline.within(limit),
+                  patch.object(sessions, "session_liveness", return_value=first) as observe,
+                  patch.object(sessions, "retry_policy", return_value=policy),
+                  patch.object(session_records, "retry_policy", return_value=policy),
+                  patch.object(sessions, "read_registry", wraps=sessions.read_registry) as read):
+                result = stop_resume.resume("alpha")
+            self.assertEqual(result, stop_resume.ResumeFailed(identity, reason))
+            observe.assert_called_once_with(identity)
+            self.assertEqual(read.call_count, reads)
+            self.assertLessEqual(self.clock.elapsed, limit)
+        self.start.assert_not_called()
+
+    def test_resume_keeps_the_first_registry_error_when_startup_cannot_fit_a_retry(self) -> None:
+        identity = self.entry["session_id"]
+        unreadable = sessions.sessions_dir() / "4242.json"
+        reason = f"session registry unreadable: {unreadable}"
+        _ = write_config_fixture(self.root / "configuration/shutdown.conf", "start_seconds=0.625\nstop_grace_seconds=2\n")
+        read_text = Path.read_text
+        for poll_first, registry_reads in ((False, 1), (False, 4), (True, 1), (True, 4)):
+            self.clock.elapsed = 0
+            self.launched.clear()
+            unreadable.unlink(missing_ok=True)
+            reads = 0
+
+            def start(*_command: str) -> str:
+                if not poll_first:
+                    _ = unreadable.write_text("{")
+                return ""
+
+            def sleep(delay: float) -> None:
+                if poll_first and self.clock.elapsed == 0 and delay == 0.5:
+                    _ = unreadable.write_text("{")
+                self.advance(delay)
+
+            def read(path: Path, encoding: str | None = None, errors: str | None = None) -> str:
+                nonlocal reads
+                if path == unreadable:
+                    reads += 1
+                return read_text(path, encoding=encoding, errors=errors)
+
+            self.start.side_effect = start
+            policy = sessions.SessionRetryPolicy(registry_reads, 0.75)
+            with (self.subTest(poll_first=poll_first, registry_reads=registry_reads),
+                  patch.object(time, "monotonic", lambda: self.clock.elapsed),
+                  patch.object(time, "sleep", side_effect=sleep),
+                  patch.object(Path, "read_text", read),
+                  patch.object(sessions, "session_liveness", session_records.session_liveness),
+                  patch.object(sessions, "retry_policy", return_value=policy),
+                  patch.object(session_records, "retry_policy", return_value=policy),
+                  patch.object(sessions, "read_registry", wraps=sessions.read_registry) as retry):
+                result = stop_resume.resume("alpha")
+                self.assertEqual(result, stop_resume.ResumeFailed(identity, reason))
+                self.assertEqual(reads, 1)
+                self.assertEqual(self.clock.elapsed, 0.5 if poll_first else 0)
+                retry.assert_not_called()
+
     def test_resume_reports_identity_failure_once_at_the_deadline(self) -> None:
         errors = io.StringIO()
         identity = staff.StaffId(self.entry["session_id"])
@@ -3625,14 +5452,14 @@ class StopResumeTests(unittest.TestCase):
             result = stop_resume.resume("alpha", why="maintenance")
         self.assertIsInstance(result, stop_resume.ClaudeUp)
         self.assertGreater(observed.call_count, 1)
-        self.assertEqual(self.clock.elapsed, conf.read("shutdown").number("START_SECONDS"))
+        self.assertEqual(self.clock.elapsed, conf.read("shutdown").number("start_seconds"))
         self.assertEqual(self.client.prompts, [])
         self.assertEqual(errors.getvalue().splitlines(), [
             f"{self.entry['session_id']}: prompt identity anomaly: registry unavailable"])
         self.detach.assert_called()
 
     def test_resume_prepares_the_transcript_cursor_before_launch(self) -> None:
-        path = Path(str(cast(staff.SessionHome, pane_launch.config_home(self.entry)).path)) / "projects" / "fixture" / f"{self.entry['session_id']}.jsonl"
+        path = Path(str(cast(staff.SessionHome, pane_launch.config_home(self.entry)).path)) / "projects" / worktree_links.project_folder(Path(self.entry["cwd"])) / f"{self.entry['session_id']}.jsonl"
         path.parent.mkdir(parents=True, exist_ok=True)
         _ = path.write_text('{"type":"assistant","message":{"content":"old context"}}\n')
         before = path.stat().st_size
@@ -3823,10 +5650,92 @@ class StopResumeTests(unittest.TestCase):
         self.assertEqual(self.client.closed, [])
         self.assertEqual(self.client.started, [])
 
+    def test_resume_standalone_claude_preserves_its_implicit_home(self) -> None:
+        home = self.root / "source-home"
+        home.mkdir()
+        session = self.entry["session_id"]
+        row = staff.create_session("alpha", session, staff.SessionLaunchFolder(remote.local_machine(), self.root),
+                                   staff.SessionHome(home / ".claude"))
+        entry = pane_record.launch("w1:p2", session, str(self.root), {"HOME": str(home)}, ["claude", "-n", "alpha"])
+        pane_record.write("agents", entry)
+        resumed = stop_resume.resume("alpha", why="maintenance")
+        self.assertIsInstance(resumed, stop_resume.ClaudeUp, resumed)
+        command = self._typed(cast(tuple[str, ...], self.start.call_args.args))
+        self.assertIn(f"HOME={home}", command)
+        self.assertEqual(command[command.index("CLAUDE_CONFIG_DIR") - 1], "-u")
+        self.assertFalse(any(part.startswith("CLAUDE_CONFIG_DIR=") for part in command))
+        self.assertEqual(command[command.index("exec") + 1], "claude")
+        self.assertIsInstance(herdr.claude_trust(self.root, home / ".claude.json"), herdr.Trusted)
+        self.assertEqual(staff.snapshot().by_id(row.id), row)
+
+    def test_resume_launches_in_the_saved_move_destination(self) -> None:
+        from scripts.worktree import worktrees
+
+        old = self.root / "old checkout"
+        new = self.root / "new checkout"
+        (old / "crates").mkdir(parents=True)
+        self.entry["cwd"] = str(old / "crates")
+        pane_record.write("agents", self.entry)
+        identity = worktrees.FolderIdentity.read(old)
+        _ = old.rename(new)
+        move = worktrees.WorktreeMove(old, new, "origin", "alpha", "test", worktrees.MoveOutput.LIVE_UNIT)
+        journal = worktrees.MoveJournal(move, identity, identity, "", Path(".git"), (), worktrees.MoveStage.FINISHED)
+        with patch.dict(os.environ, {"WORKTREES_STATE_DIR": str(self.root / "worktrees")}):
+            worktrees.write_move(journal)
+            result = stop_resume.resume("alpha", why="worktree move")
+        self.assertIsInstance(result, stop_resume.ClaudeUp)
+        self.start.assert_called_once()
+        command = self._typed(cast(tuple[str, ...], self.start.call_args.args))
+        self.assertEqual(command[command.index("resume") + 1], str(new / "crates"))
+
+    def test_saved_launch_resume_moves_the_conversation_to_the_moved_folder_project(self) -> None:
+        from scripts.worktree import worktrees
+
+        old = self.root / "old checkout"
+        new = self.root / "new checkout"
+        (old / "crates").mkdir(parents=True)
+        self.entry["cwd"] = str(old / "crates")
+        pane_record.write("agents", self.entry)
+        identity = self.entry["session_id"]
+        earlier = self.root / ".claude3" / "projects" / worktree_links.project_folder(old / "crates")
+        earlier.mkdir(parents=True)
+        for transcript in (self.root / ".claude3" / "projects").glob(f"*/{identity}.jsonl"):
+            _ = transcript.rename(earlier / transcript.name)
+        folder_identity = worktrees.FolderIdentity.read(old)
+        _ = old.rename(new)
+        move = worktrees.WorktreeMove(old, new, "origin", "alpha", "test", worktrees.MoveOutput.LIVE_UNIT)
+        journal = worktrees.MoveJournal(move, folder_identity, folder_identity, "", Path(".git"), (),
+                                        worktrees.MoveStage.FINISHED)
+        with patch.dict(os.environ, {"WORKTREES_STATE_DIR": str(self.root / "worktrees")}):
+            worktrees.write_move(journal)
+            result = stop_resume.resume("alpha", why="account move")
+        self.assertIsInstance(result, stop_resume.ClaudeUp)
+        destination = self.root / ".claude3" / "projects" / worktree_links.project_folder(new / "crates")
+        self.assertTrue((destination / f"{identity}.jsonl").is_file())
+        self.assertFalse((earlier / f"{identity}.jsonl").exists())
+
+    def test_resume_uses_the_saved_folder_with_an_incomplete_move_record(self) -> None:
+        from scripts.worktree import worktrees
+
+        saved = self.root / "saved checkout"
+        saved.mkdir()
+        self.entry["cwd"] = str(saved)
+        pane_record.write("agents", self.entry)
+        with patch.dict(os.environ, {"WORKTREES_STATE_DIR": str(self.root / "worktrees")}):
+            record = worktrees.move_file(saved)
+            record.parent.mkdir(parents=True)
+            _ = record.write_text("{}")
+            result = stop_resume.resume("alpha", why="worktree move")
+            _ = record.write_text(json.dumps({"old": str(saved)}))
+            self.assertEqual(worktrees.moved_launch_folder(saved), saved)
+        self.assertIsInstance(result, stop_resume.ClaudeUp)
+        self.start.assert_called_once()
+        command = self._typed(cast(tuple[str, ...], self.start.call_args.args))
+        self.assertEqual(command[command.index("resume") + 1], str(saved))
 
     def test_resume_returns_before_the_stay_window_and_detaches_its_generation(self) -> None:
         result = stop_resume.resume("alpha", why="maintenance")
-        self.assertLess(self.clock.elapsed, conf.read("shutdown").number("STAY_SECONDS"))
+        self.assertLess(self.clock.elapsed, conf.read("shutdown").number("stay_seconds"))
         self.assertIsInstance(result, stop_resume.ClaudeUp)
         arguments = cast(list[str], self.detach.call_args.args[0])
         self.assertEqual(arguments[:3], ["stay", "--session", "019b3a40-4250-7000-8000-000000000102"])
@@ -3846,55 +5755,99 @@ class StopResumeTests(unittest.TestCase):
         return result, log.read_text(encoding="utf-8")
 
     def test_detached_stay_check_alerts_on_early_exit_without_restarting(self) -> None:
-        from scripts.whoami import quota_alert
-        with patch.object(quota_alert, "tell_user") as push:
+        with patch.object(stop_resume, "_send_move_push") as push:
             result, log = self.run_stay_child()
         self.assertEqual(result, 1)
         self.assertIn("stopped 0.6 s", log)
-        self.assertLess(self.clock.elapsed, conf.read("shutdown").number("STAY_SECONDS"))
+        self.assertLess(self.clock.elapsed, conf.read("shutdown").number("stay_seconds"))
         push.assert_called_once()
+        key = sha256("\0".join([self.entry["session_id"], "claude3", "generation-1"]).encode()).hexdigest()
+        text, actual_key = cast(tuple[RenderedPush, str], push.call_args.args)
+        self.assertEqual(actual_key, f"resume-ended:{key}")
+        self.assertEqual(text.title, "alpha did not start on claude3")
+        self.assertEqual(text.message, "Action: In the natedev session, run: /agents resume alpha --to claude3")
         self.start.assert_not_called()
 
-    def test_early_exit_tells_showrunner_pushes_except_probe_and_enters_watchdog(self) -> None:
+    def test_early_exit_tells_showrunner_and_pushes_on_unsuccessful_unit_recovery(self) -> None:
         from scripts.production import showrunners, staff_sources
         from scripts.accounts import unit_watchdog
-        from scripts.notify.push_texts import RenderedPush
-        from scripts.whoami import quota_alert
         identity = staff.StaffId(self.entry["session_id"])
         owner = staff.StaffRow(identity, "unit", "alpha", staff.StaffRoot(), current_session=identity, unit_type=staff.UnitDetails("direct"))
         _ = self.enterContext(patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((owner,))))
-        for probe in (False, True):
-            for outcome in ("watchdog: alpha restarted on claude3",
-                            "watchdog: alpha: folder no longer exists; restore dropped"):
-                with self.subTest(probe=probe, outcome=outcome):
-                    self.entry["environment"]["CLAUDE_PROBE_SESSION"] = "1" if probe else "0"
-                    pane_record.write("agents", self.entry)
-                    with (patch.object(staff_sources, "unit_parent", return_value=staff_sources.UnitProduction("demo", str(self.root / "production.md"))),
-                          patch.object(showrunners, "tell", return_value="told demo") as tell,
-                          patch.object(quota_alert, "tell_user") as push,
-                          patch.object(unit_watchdog, "run", return_value=[outcome]) as recovery):
-                        result, log = self.run_stay_child(requester="other")
-                        self.assertEqual(result, 1)
-                        tell.assert_called_once()
-                        self.assertEqual(tell.call_args.args[0], "demo")
-                        line = cast(str, tell.call_args.args[2])
-                        self.assertEqual(line, f"alpha stopped 0.6 s after its move or resume to claude3; {outcome}")
-                        self.assertIn(line, log)
-                        self.assertEqual(push.call_count, 0 if probe else 1)
-                        if not probe:
-                            self.assertEqual(cast(RenderedPush, push.call_args.args[0]).values["cause"], line)
-                        recovery.assert_called_once()
-                    self.clock.elapsed = 0.0
+        cases = [
+            (False, "watchdog: alpha: restarted on claude3", None, True),
+            (False, "watchdog: alpha was down since 06:05 AST; restarted on claude4", None, True),
+            (False, "watchdog: alpha-other: restarted on claude3", None, False),
+            (False, "watchdog: demo/alpha: restart failed", None, False),
+            (False, "watchdog: alpha was down since 06:05 AST; restarted on claude4; "
+             + "retry from claude3's pane launch", None, True),
+            (False, "", None, True),
+            (False, "", None, False),
+            (False, "", herdr_types.HerdrFailure("unreadable state"), False),
+            (False, "", herdr_types.HerdrFailure("incomplete discovery"), True),
+            (True, "", None, False),
+            (True, "watchdog: demo/alpha: restart failed", None, False),
+        ]
+        for probe, outcome, error, managed in cases:
+            def run_watchdog(_now: datetime, *, dry_run: bool, exited: unit_watchdog.ExitRecovery) -> list[str]:
+                self.assertFalse(dry_run)
+                self.assertEqual(exited.identity, identity)
+                self.assertEqual(exited.notice is None, probe)
+                exited.managed = managed
+                if error is not None:
+                    raise error
+                return [outcome] if outcome else []
+
+            with self.subTest(probe=probe, outcome=outcome, error=error, managed=managed):
+                self.entry["environment"]["CLAUDE_PROBE_SESSION"] = "1" if probe else "0"
+                pane_record.write("agents", self.entry)
+                with (patch.object(staff_sources, "unit_parent", return_value=staff_sources.UnitProduction("demo", str(self.root / "production.md"))),
+                      patch.object(showrunners, "tell", return_value="told demo") as tell,
+                      patch.object(stop_resume, "_send_move_push") as push,
+                      patch.object(unit_watchdog, "run", side_effect=run_watchdog) as recovery):
+                    result, log = self.run_stay_child(requester="other")
+                self.assertEqual(result, 1)
+                recovery.assert_called_once()
+                next_step = outcome or ("watchdog reported no recovery action" if error is None else
+                                        f"watchdog could not recover it: {error}")
+                line = f"alpha stopped 0.6 s after its move or resume to claude3; {next_step}"
+                tell.assert_called_once()
+                self.assertEqual(tell.call_args.args[0], "demo")
+                self.assertEqual(tell.call_args.args[2], line)
+                self.assertIn(line, log)
+                self.assertEqual(push.call_count, int(not probe and not managed))
+                if not probe and not managed:
+                    self.assertEqual(cast(RenderedPush, push.call_args.args[0]).title, "alpha did not start on claude3")
+                self.clock.elapsed = 0.0
+
+    def test_early_exit_uses_the_session_id_for_units_with_the_same_name(self) -> None:
+        from scripts.accounts import unit_watchdog
+
+        identity = staff.StaffId(self.entry["session_id"])
+        owner = staff.StaffRow(identity, "unit", "alpha", staff.StaffRoot(), current_session=identity, unit_type=staff.UnitDetails("direct"))
+        other = staff.native_id(fixture_runtime_id("other-alpha"))
+        other_owner = replace(owner, id=other, current_session=other,
+                              parent=staff.ReportsTo(staff.native_id(fixture_runtime_id("other-parent"))))
+        with (patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((owner, other_owner))),
+              patch.object(staff_sources, "unit_parent", return_value=staff_sources.UnitProduction("demo", str(self.root / "production.md"))),
+              patch.object(showrunners, "tell"),
+              patch.object(stop_resume, "_send_move_push") as push,
+              patch.object(unit_watchdog, "run", return_value=["watchdog: alpha: restarted on claude3"])):
+            result, _log = self.run_stay_child()
+        self.assertEqual(result, 1)
+        push.assert_called_once()
+        text = cast(RenderedPush, push.call_args.args[0])
+        self.assertEqual(text.title, "alpha did not start on claude3")
+        self.assertEqual(text.message, f"Action: In the natedev session, run: /agents resume {identity} --to claude3")
 
     def test_named_probe_reports_rounded_time_account_retry_and_shutdown_sender(self) -> None:
         from scripts.production import showrunners
-        from scripts.whoami import quota_alert
         self.entry["environment"]["CLAUDE_PROBE_SESSION"] = "1"
         pane_record.write("agents", self.entry)
         with (patch.object(showrunners, "tell", _REAL_TELL),
               patch.object(showrunners, "current_address", return_value="session:requester"),
               patch.object(showrunners, "send_to_address", return_value=showrunners.NoticeDelivery(("told requester",))) as send,
-              patch.object(quota_alert, "tell_user") as push):
+              patch.object(stop_resume, "_send_move_push") as push):
             result, log = self.run_stay_child(requester="requester")
         self.assertEqual(result, 1)
         send.assert_called_once()
@@ -3908,31 +5861,41 @@ class StopResumeTests(unittest.TestCase):
 
     def test_unnamed_session_uses_its_id_in_alert_and_retry(self) -> None:
         from scripts.production import showrunners
-        from scripts.notify.push_texts import RenderedPush
-        from scripts.whoami import quota_alert
         self.entry["name"] = ""
         self.client.rows[0]["label"] = None
         pane_record.write("agents", self.entry)
         with (patch.object(showrunners, "tell", return_value="told requester") as tell,
-              patch.object(quota_alert, "tell_user") as push):
+              patch.object(stop_resume, "_send_move_push") as push):
             result, log = self.run_stay_child(requester="requester")
         self.assertEqual(result, 1)
         line = cast(str, tell.call_args.args[2])
         self.assertEqual(line, "019b3a40-4250-7000-8000-000000000102 stopped 0.6 s after its move or resume to claude3; resume it: "
                          + "agents resume 019b3a40-4250-7000-8000-000000000102 --to claude3 --why 'usage limit'")
         self.assertIn(line, log)
-        self.assertEqual(cast(RenderedPush, push.call_args.args[0]).values["cause"], line)
+        push.assert_called_once()
+        text = cast(RenderedPush, push.call_args.args[0])
+        self.assertEqual(text.title, "A session did not start on claude3")
+        self.assertEqual(text.message, "Action: In the natedev session, run: "
+                         + "/agents resume 019b3a40-4250-7000-8000-000000000102 --to claude3")
+
+    def test_restart_failure_push_command_parses_a_dash_name_and_account_with_space(self) -> None:
+        push = render("shutdown.restart_failed", session="--help", identity=self.entry["session_id"], account="claude 4")
+        arguments = shlex.split(push.message.partition("/agents ")[2])
+        with patch.object(shutdown, "_lifecycle", return_value=0) as lifecycle:
+            self.assertEqual(shutdown.main(arguments), 0)
+        lifecycle.assert_called_once()
+        options = cast(shutdown.CommandLine, lifecycle.call_args.args[0])
+        self.assertEqual((options.session, options.to), ("--help", "claude 4"))
 
     def test_no_requester_or_unit_never_tells_showrunners_and_only_pushes_non_probes(self) -> None:
         from scripts.production import showrunners
-        from scripts.whoami import quota_alert
         for probe in (False, True):
             with self.subTest(probe=probe):
                 self.entry["environment"]["CLAUDE_PROBE_SESSION"] = "1" if probe else "0"
                 pane_record.write("agents", self.entry)
                 with (patch.object(showrunners, "tell") as tell,
                       patch.object(showrunners, "tell_others") as broadcast,
-                      patch.object(quota_alert, "tell_user") as push):
+                      patch.object(stop_resume, "_send_move_push") as push):
                     result, log = self.run_stay_child()
                 self.assertEqual(result, 1)
                 self.assertIn("alpha stopped 0.6 s", log)
@@ -3943,7 +5906,6 @@ class StopResumeTests(unittest.TestCase):
 
     def test_non_unit_early_exit_tells_only_the_requesting_showrunner(self) -> None:
         from scripts.production import showrunners
-        from scripts.whoami import quota_alert
         requester = fixture_member("showrunner", name="requester",
             runtime_id="019b3a40-4250-7000-8000-000000000201")
         with (patch.object(staff, "runtime_id", return_value=requester.current_session),
@@ -3951,7 +5913,7 @@ class StopResumeTests(unittest.TestCase):
               patch.object(subprocess, "run"), patch.object(subprocess, "Popen"),
               patch.object(showrunners, "tell") as tell,
               patch.object(showrunners, "tell_others") as broadcast,
-              patch.object(quota_alert, "tell_user") as push):
+              patch.object(stop_resume, "_send_move_push") as push):
             _ = stop_resume.resume("alpha", why="maintenance")
             invocation = cast(list[str], (detach.call_args.args[0]))
             # Read the actual detached command, after _detach appends the requester.
@@ -4054,15 +6016,13 @@ class StopResumeTests(unittest.TestCase):
         self.assertEqual(self.client.closed, [])
         self.assertEqual(self.client.started, [])
 
-    def test_move_of_a_stopped_session_resumes_but_a_failed_stop_does_not(self) -> None:
+    def test_move_of_a_stopped_session_resumes_but_unreadable_liveness_refuses(self) -> None:
         self.assertEqual(stop_resume.move("alpha", "claude4", why="limit"), stop_resume.ClaudeUp("019b3a40-4250-7000-8000-000000000102", "w1:p2", "claude4"))
         self.start.reset_mock()
         self.launched.clear()
         self.live.return_value = sessions.SessionLivenessUnknown("identity unreadable")
         identity = "019b3a40-4250-7000-8000-000000000102"
-        reason = f"{identity} is not proved live or stopped: 1 processes unknown, first: "\
-            + f"{identity} (Claude session unknown: identity unreadable)"
-        self.assertEqual(stop_resume.move("alpha", "claude4", why="limit"), stop_resume.StopUnproved(identity, reason))
+        self.assertEqual(stop_resume.move("alpha", "claude4", why="limit"), stop_resume.StopFailed(identity, "identity unreadable"))
         self.start.assert_not_called()
         self.kill.assert_not_called()
 
@@ -4082,6 +6042,8 @@ class StopResumeTests(unittest.TestCase):
         for family, source, target in (("claude", "claude3", "claude4"), ("codex", "codex2", "codex1")):
             with self.subTest(family=family):
                 moves.store_file().unlink(missing_ok=True)
+                self.kill.reset_mock()
+                self.process.side_effect = [sessions.LiveSessionProcess(456), sessions.SessionNotLive()]
                 if family == "codex":
                     _ = fixture_member("producer", name="own-codex", runtime_id=identity,
                                        backend=staff.CodexBackend(self.root / f".{source}"))
@@ -4090,31 +6052,115 @@ class StopResumeTests(unittest.TestCase):
                                  environment={"CODEX_HOME": str(self.root / f".{source}")})
                     pane_record.write("agents", entry)
                 up = stop_resume.ClaudeUp(identity, "w1:p2", target)
-                source_read = (patch.object(stop_resume, "running_on_account", return_value=
-                    stop_resume.ClaudeUp(identity, "w1:p2", source)) if family == "claude" else nullcontext())
                 def process_home(pid: int) -> account.ProcessCodexHome:
                     self.assertEqual(pid, 456)
                     return account.ProcessCodexHome(self.root / f".{target if resume.called else source}")
-                with (source_read,
-                      patch.object(stop_resume, "_stop", return_value=stop_resume.NotRunning(identity)),
-                      patch.object(stop_resume, "resume", return_value=up) as resume,
+                with (patch.object(stop_resume, "resume", return_value=up) as resume,
                       patch.object(stop_resume, "_confirm_move_start", _REAL_CONFIRM_MOVE_START),
                       patch.object(sessions, "session_liveness", return_value=sessions.LiveSessionProcess(456)
                                    if family == "claude" else sessions.SessionNotLive()),
-                      patch.object(herdr, "read_conversation", return_value=herdr.LiveConversation("codex", (456,))),
+                      patch.object(herdr, "read_conversation", return_value=herdr.LiveConversation(
+                          "codex" if family == "codex" else "claude", (456,))),
+                      patch.object(herdr, "check_native_target", return_value=True),
                       patch.object(account, "process_codex_home", side_effect=process_home),
-                      patch.object(stop_resume, "_same_process", return_value=True),
+                      patch.object(stop_resume, "_check_stay", return_value=""),
                       patch.object(showrunners, "tell") as tell):
                     self.assertEqual(stop_resume.move_sessions([identity], target, why="auto: head", cause="auto",
-                        source_accounts={identity: "claude1" if family == "claude" else source}), [up])
+                        source_accounts={identity: "claude1" if family == "claude" else target}), [up])
                 entries = moves.read_moves()
                 self.assertEqual([entry["kind"] for entry in entries], ["requested", "confirmed"])
                 request = entries[0]
                 assert request["kind"] == "requested"
-                self.assertEqual((request["from"], request["to"]), ("claude1" if family == "claude" else source, target))
+                self.assertEqual((request["from"], request["to"]), (source, target))
                 self.assertEqual(request["tool"], family)
                 resume.assert_called_once_with(identity, why="auto: head", to=target, client=self.client)
                 tell.assert_not_called()
+
+    def test_move_refuses_a_failed_source_read_even_if_the_next_read_works(self) -> None:
+        identity = self.entry["session_id"]
+        failure = "fixture source registry unreadable"
+        self.live.side_effect = [sessions.SessionLivenessUnknown(failure), sessions.LiveSessionProcess(123)]
+        with (patch.object(stop_resume, "_tab_of", side_effect=stop_resume.SessionNotFound),
+              patch.object(stop_resume, "_record_launches"),
+              patch.object(stop_resume, "_stop", return_value=stop_resume.NotRunning(identity)) as stopped,
+              patch.object(stop_resume, "_resume_move", return_value=stop_resume.ClaudeUp(identity, "w1:p2", "claude4")) as resumed):
+            result = stop_resume.move_sessions([identity], "claude4", why="move", source_accounts={identity: "claude1"})
+        self.assertEqual(result, [stop_resume.StopFailed(identity, failure)])
+        live = stop_resume.running_on_account(identity, "w1:p2")
+        self.assertIsInstance(live, stop_resume.ClaudeUp)
+        assert isinstance(live, stop_resume.ClaudeUp)
+        self.assertEqual(live.account, "claude3")
+        self.assertEqual(moves.read_moves(), [])
+        stopped.assert_not_called()
+        resumed.assert_not_called()
+
+    def test_move_refuses_an_unreadable_codex_daemon_without_pane_proof(self) -> None:
+        identity = self.entry["session_id"]
+        home = self.root / ".codex2"
+        _ = fixture_member("producer", name="own-codex", runtime_id=identity, backend=staff.CodexBackend(home))
+        self.client.rows.clear()
+        daemon = codex_daemon.CodexDaemon(home, home / "daemon.sock")
+        hosted = codex_daemon.DaemonRead(daemon, [codex_daemon.DaemonSession(identity, str(self.root), "idle")])
+        failure = "fixture daemon read failed"
+        unreadable = codex_daemon.DaemonRead(hosted.owner, codex_daemon.DaemonUnreadable(failure))
+        log = self.root / "move.log"
+
+        with (patch.object(codex_daemon, "read_daemons", return_value=[unreadable]) as read,
+              patch.object(herdr, "codex_conversations", side_effect=READ_CODEX_CONVERSATIONS),
+              patch.object(stop_resume, "_tab_of", side_effect=stop_resume.SessionNotFound),
+              patch.object(stop_resume, "_record_launches"),
+              patch.object(stop_resume, "_load_batch_modules"),
+              patch.object(stop_resume, "_send_move_push"),
+              patch.object(stop_resume, "_stop", return_value=stop_resume.StopFailed(identity, "stop refused")) as stopped,
+              redirect_stderr(io.StringIO()) as errors):
+            result = stop_resume.main(["batch", "--target", "codex1", "--source-account", f"{identity}=codex2",
+                                       "--log", str(log), "--", identity])
+            self.assertEqual(result, 1)
+            self.assertTrue(read.called)
+            read.return_value = [hosted]
+            self.assertEqual(herdr.read_conversation(identity, "codex"), herdr.LiveConversation("codex", ()))
+
+        self.assertEqual(moves.read_moves(), [])
+        stopped.assert_not_called()
+        self.kill.assert_not_called()
+        self.assertEqual(errors.getvalue(), "")
+        line, = log.read_text().splitlines()
+        self.assertIn('"result": "StopFailed"', line)
+        self.assertIn(failure, line)
+
+    def test_move_cannot_stop_a_replacement_process_under_the_old_source(self) -> None:
+        identity = self.entry["session_id"]
+        for replacement_pid in (456, 123):
+            with self.subTest(replacement_pid=replacement_pid):
+                self.live.return_value = sessions.LiveSessionProcess(123)
+                self.process.side_effect = [sessions.LiveSessionProcess(replacement_pid), sessions.SessionNotLive()]
+                reads: list[str] = []
+
+                def read_account(pid: int) -> account.ConfiguredClaudeFolder:
+                    label = "claude3" if not reads else "claude2"
+                    reads.append(label)
+                    self.assertEqual(pid, 123)
+                    return account.ConfiguredClaudeFolder(self.root / f".{label}")
+
+                def replaced(_identity: str, _kind: str) -> herdr.LiveConversation:
+                    self.assertEqual(reads, ["claude3"])
+                    return herdr.LiveConversation("claude", (replacement_pid,))
+
+                with (patch.object(account, "process_config_dir", side_effect=read_account),
+                      patch.object(stop_resume, "_tab_of", side_effect=stop_resume.SessionNotFound),
+                      patch.object(stop_resume, "_record_launches"),
+                      patch.object(herdr, "read_conversation", side_effect=replaced),
+                      patch.object(herdr, "native_process", return_value=herdr.NativeAgentProcess(
+                          herdr.PaneSessionReport(identity), "replacement-generation",
+                          {"CLAUDE_CONFIG_DIR": str(self.root / ".claude2")})),
+                      patch.object(herdr, "check_native_target", return_value=True),
+                      patch.object(stop_resume, "_resume_move", return_value=stop_resume.ClaudeUp(identity, "w1:p2", "claude4")) as resume):
+                    result = stop_resume.move(identity, "claude4", why="move")
+                self.assertEqual(result, stop_resume.StopFailed(
+                    identity, "the move source process changed before the stop; no signal sent"))
+                self.kill.assert_not_called()
+                resume.assert_not_called()
+                self.assertEqual(moves.read_moves(), [])
 
     def test_move_records_and_reports_an_immediate_resume_exit(self) -> None:
         identity = self.entry["session_id"]
@@ -4140,12 +6186,19 @@ class StopResumeTests(unittest.TestCase):
                 def process_home(pid: int) -> account.ProcessCodexHome:
                     self.assertEqual(pid, 456)
                     return account.ProcessCodexHome(self.root / (f".{target}" if resumed.called else ".codex2"))
+
+                def claude_liveness(_identity: str) -> sessions.LiveSessionProcess | sessions.SessionNotLive:
+                    return (sessions.LiveSessionProcess(456) if family == "claude" and resumed.called
+                            else sessions.SessionNotLive())
+
+                def codex_liveness(_identity: str, _kind: str) -> herdr.LiveConversation | herdr.StoppedConversation:
+                    return herdr.LiveConversation("codex", (456,)) if resumed.called else herdr.StoppedConversation()
+
                 with (patch.object(stop_resume, "_stop", return_value=stop_resume.NotRunning(identity)),
                       patch.object(stop_resume, "resume", return_value=up) as resumed,
                       patch.object(stop_resume, "_confirm_move_start", _REAL_CONFIRM_MOVE_START),
-                      patch.object(sessions, "session_liveness", return_value=sessions.LiveSessionProcess(456)
-                                   if family == "claude" else sessions.SessionNotLive()),
-                      patch.object(herdr, "read_conversation", return_value=herdr.LiveConversation("codex", (456,))),
+                      patch.object(sessions, "session_liveness", side_effect=claude_liveness),
+                      patch.object(herdr, "read_conversation", side_effect=codex_liveness),
                       patch.object(account, "process_codex_home", side_effect=process_home),
                       patch.object(stop_resume, "_same_process", return_value=False) as observed,
                       patch.object(showrunners, "tell", return_value="told director") as tell):
@@ -4210,16 +6263,18 @@ class StopResumeTests(unittest.TestCase):
         self.entry["config_dir"] = str(self.root / ".claude1")
         pane_record.write("agents", self.entry)
 
-        def stop_after_request(_session: str) -> stop_resume.NotRunning:
+        def stop_after_request(_pid: int, _number: int) -> None:
             self.assertEqual([entry["kind"] for entry in moves.read_moves()], ["requested"])
-            return stop_resume.NotRunning(identity)
 
         up = stop_resume.ClaudeUp(identity, "w1:p2", "claude4")
+        self.live.return_value = sessions.LiveSessionProcess(123)
+        self.process.side_effect = [sessions.LiveSessionProcess(123), sessions.SessionNotLive()]
+        self.kill.side_effect = stop_after_request
         with (patch.object(staff, "initial_snapshot", return_value=staff.StaffSnapshot((row,))),
-              patch.object(stop_resume, "running_on_account", return_value=stop_resume.ClaudeUp(identity, "w1:p2", "claude3")),
-              patch.object(stop_resume, "_stop", side_effect=stop_after_request),
+              patch.object(herdr, "check_native_target", return_value=True),
               patch.object(stop_resume, "resume", return_value=up)):
             self.assertEqual(stop_resume.move_sessions(["alpha"], "claude4", why="weekly limit", cause="auto"), [up])
+        self.kill.assert_called_once_with(123, signal.SIGTERM)
         entries = moves.read_moves()
         self.assertEqual([entry["kind"] for entry in entries], ["requested", "confirmed"])
         request, confirmed = entries
@@ -4267,7 +6322,7 @@ class StopResumeTests(unittest.TestCase):
     def test_move_already_on_the_target_does_not_write_the_log(self) -> None:
         identity = self.entry["session_id"]
         up = stop_resume.ClaudeUp(identity, "w1:p2", "claude4")
-        with (patch.object(stop_resume, "running_on_account", return_value=up),
+        with (patch.object(stop_resume, "running_on_account", return_value=stop_resume.LiveMoveSource(up, 123, "generation-1")),
               patch.object(stop_resume, "_stop") as stopped):
             self.assertEqual(stop_resume.move_sessions(["alpha"], "claude4", why="rerun"), [up])
         self.assertFalse(moves.store_file().exists())
@@ -4338,44 +6393,227 @@ class StopResumeTests(unittest.TestCase):
                 self.assertEqual(current.home, staff.SessionHome(self.root / ".claude3" if unreadable else home))
 
     def test_batch_logs_each_session_independently(self) -> None:
-        def stop_one(identity: str) -> stop_resume.StopFailed | stop_resume.NotRunning:
-            return stop_resume.StopFailed(identity, "cannot stop") if identity == "bad" else stop_resume.NotRunning(identity)
+        parent = fixture_member("showrunner", name="move-parent")
+        worker = fixture_worker("move-worker", parent.id)
+        snapshot = staff.initial_snapshot
+        for failed_read in (False, True):
+            with self.subTest(failed_read=failed_read):
+                first_entry = len(moves.read_moves())
+                refused = worker.id if failed_read else "bad"
+                subject = f"{worker.current_session}: {worker.name}" if failed_read else refused
+                read_failed = False
 
-        with (patch.object(stop_resume, "_stop", side_effect=stop_one),
-              patch.object(stop_resume, "resume", return_value=stop_resume.ClaudeUp("good", "own-pane", "claude4"))):
-            _ = stop_resume.move_sessions(["bad", "good"], "claude4", why="move", cause="auto")
-        entries = moves.read_moves()
-        for subject, kind in (("bad", "failed"), ("good", "confirmed")):
-            trail = [entry for entry in entries if entry["subject"] == subject]
-            self.assertEqual([entry["kind"] for entry in trail], ["requested", kind])
-            self.assertEqual(trail[0]["move_id"], trail[1]["move_id"])
-        self.assertNotEqual(entries[0]["move_id"], entries[1]["move_id"])
+                def read_staff() -> staff.StaffSnapshot:
+                    nonlocal read_failed
+                    if (failed_read and not read_failed
+                            and len(moves.read_moves()) == first_entry + 2):
+                        read_failed = True
+                        raise staff.StaffUnreadable("fixture staff read failed")
+                    return snapshot()
 
-    def test_move_log_write_errors_do_not_stop_the_move(self) -> None:
+                def stop_one(identity: str) -> stop_resume.StopFailed | stop_resume.NotRunning:
+                    if identity == "bad":
+                        return stop_resume.StopFailed(identity, "cannot stop")
+                    return stop_resume.NotRunning(identity)
+
+                def resume_one(identity: str, *, to: str, **_options: object) -> stop_resume.ClaudeUp:
+                    return stop_resume.ClaudeUp(identity, "own-pane", to)
+
+                up = stop_resume.ClaudeUp("good", "own-pane", "claude4")
+                with (patch.object(staff, "initial_snapshot", side_effect=read_staff),
+                      patch.object(stop_resume, "_stop", side_effect=stop_one) as stop,
+                      patch.object(stop_resume, "resume", side_effect=resume_one) as resume):
+                    failed, moved = stop_resume.move_sessions([refused, "good"], "claude4", why="move", cause="auto")
+                entries = moves.read_moves()[first_entry:]
+                for name, kind in ((subject, "failed"), ("good", "confirmed")):
+                    trail = [entry for entry in entries if entry["subject"] == name]
+                    self.assertEqual([entry["kind"] for entry in trail], ["requested", kind])
+                    self.assertEqual(trail[0]["move_id"], trail[1]["move_id"])
+                self.assertNotEqual(entries[0]["move_id"], entries[1]["move_id"])
+                self.assertEqual(moved, up)
+                if failed_read:
+                    self.assertTrue(read_failed)
+                    stop.assert_called_once_with("good")
+                    resume.assert_called_once_with("good", why="move", to="claude4", client=self.client)
+                    self.assertIsInstance(failed, stop_resume.StopFailed)
+                    assert isinstance(failed, stop_resume.StopFailed)
+                    self.assertEqual(failed.session_id, worker.current_session)
+                    self.assertIn("fixture staff read failed", failed.reason)
+                    outcome, = [entry for entry in entries if entry["kind"] == "failed"]
+                    self.assertEqual(outcome["reason"], failed.reason)
+
+    def test_batch_logs_a_worker_refused_by_the_role_check(self) -> None:
+        parent = fixture_member("showrunner", name="move-parent")
+        worker = fixture_worker("move-worker", parent.id)
+        sibling = fixture_worker("move-sibling", parent.id)
+        _ = staff.set_worker_role(sibling.id, staff.KnownWorkerRole("impl"))
+        _ = staff.set_home(worker.id, staff.SessionHome(self.root / ".claude3"))
+        source = stop_resume.LiveMoveSource(
+            stop_resume.ClaudeUp(worker.current_session, "worker-pane", "claude3"), 123, "generation-1")
+        sibling_source = stop_resume.LiveMoveSource(
+            stop_resume.ClaudeUp(sibling.current_session, "sibling-pane", "claude3"), 124, "generation-2")
+        up = stop_resume.ClaudeUp(sibling.current_session, "sibling-pane", "claude4")
+        subject = f"{worker.current_session}: {worker.name}"
+
+        write = os.write
+        append = moves.append_move
+        read_journal = worker_names.migrate_locked_journal
+        for live, fail_read in ((True, False), (False, False), (False, True)):
+            with self.subTest(live=live, fail_read=fail_read):
+                moves.store_file().unlink(missing_ok=True)
+                first_id = ""
+                append_failed = False
+                read_failed = False
+
+                def write_request(descriptor: int, data: bytes) -> int:
+                    nonlocal first_id, append_failed
+                    if first_id and not append_failed and data == b"\n":
+                        append_failed = True
+                        raise OSError("write failed after the request JSON")
+                    if (not live and not fail_read and not append_failed and b'"kind": "requested"' in data
+                            and worker.current_session.encode() in data):
+                        first_id = str(cast(dict[str, object], json.loads(data))["move_id"])
+                        return write(descriptor, data[:-1])
+                    return write(descriptor, data)
+
+                def append_request(entry: moves.MoveWriteEntry) -> None:
+                    nonlocal first_id, append_failed
+                    append(entry)
+                    if fail_read and not append_failed and entry["kind"] == "requested" and entry["subject"] == subject:
+                        first_id = entry["move_id"]
+                        append_failed = True
+                        raise OSError("could not confirm the saved request")
+
+                def read_requests(source: io.TextIOWrapper, path: Path) -> list[str]:
+                    nonlocal read_failed
+                    if fail_read and append_failed and not read_failed:
+                        read_failed = True
+                        raise OSError("read failed after the request JSON")
+                    return read_journal(source, path)
+
+                def running(identity: str, _pane: str, **_options: object) -> stop_resume.LiveMoveSource | sessions.SessionNotLive:
+                    if live and identity == worker.current_session:
+                        return source
+                    if fail_read and identity == sibling.current_session:
+                        return sibling_source
+                    return sessions.SessionNotLive()
+
+                sibling_conversation = herdr.StoppedConversation()
+                if fail_read:
+                    sibling_conversation = herdr.LiveConversation("claude", (sibling_source.pid,))
+                    self.process.side_effect = [sessions.LiveSessionProcess(sibling_source.pid), sessions.SessionNotLive()]
+                with (patch.object(os, "write", write_request),
+                      patch.object(moves, "append_move", side_effect=append_request),
+                      patch.object(worker_names, "migrate_locked_journal", read_requests),
+                      patch.object(stop_resume, "running_on_account", running),
+                      patch.object(herdr, "read_conversation", return_value=sibling_conversation),
+                      patch.object(herdr, "native_process", return_value=herdr.NativeAgentProcess(
+                          herdr.PaneSessionReport(sibling.current_session), sibling_source.started, {})),
+                      patch.object(herdr, "check_native_target", return_value=True),
+                      patch.object(stop_resume, "_stop", wraps=stop_resume._stop) as stop,  # pyright: ignore[reportPrivateUsage]
+                      patch.object(stop_resume, "resume", return_value=up) as resume):
+                    failed, moved = stop_resume.move_sessions([worker.id, sibling.id], "claude4", why="move")
+
+                self.assertEqual(append_failed, not live)
+                self.assertEqual(read_failed, fail_read)
+                self.assertIsInstance(failed, stop_resume.StopFailed)
+                assert isinstance(failed, stop_resume.StopFailed)
+                self.assertEqual(failed.session_id, worker.current_session)
+                self.assertIn(worker_panes.StartRefusal.ROLE_UNAVAILABLE.value, failed.reason)
+                self.assertEqual(moved, up)
+                stop.assert_called_once_with(sibling.id)
+                if fail_read:
+                    self.kill.assert_called_once_with(sibling_source.pid, signal.SIGTERM)
+                else:
+                    self.kill.assert_not_called()
+                resume.assert_called_once_with(sibling.current_session, why="move", to="claude4", client=self.client)
+                trail = [entry for entry in moves.read_moves() if entry["subject"] == subject]
+                self.assertEqual([entry["kind"] for entry in trail], ["requested"] if fail_read else ["requested", "failed"])
+                request = trail[0]
+                assert request["kind"] == "requested"
+                self.assertEqual(request["from"], "claude3")
+                if not live:
+                    self.assertEqual(request["move_id"], first_id)
+                if not fail_read:
+                    outcome = trail[1]
+                    assert outcome["kind"] == "failed"
+                    self.assertEqual(outcome["move_id"], request["move_id"])
+                    self.assertEqual(outcome["reason"], failed.reason)
+
+    def test_detached_append_failure_rolls_back_and_keeps_the_request(self) -> None:
         identity = self.entry["session_id"]
         up = stop_resume.ClaudeUp(identity, "w1:p2", "claude4")
-        with (patch.object(moves, "append_move", side_effect=OSError("disk failed")) as append,
-              patch.object(stop_resume, "_stop", return_value=stop_resume.NotRunning(identity)),
-              patch.object(stop_resume, "resume", return_value=up) as resumed,
-              redirect_stderr(io.StringIO()) as output):
-            self.assertEqual(stop_resume.move_sessions(["alpha"], "claude4", why="move"), [up])
-        resumed.assert_called_once()
-        self.assertEqual(append.call_count, 1)
-        self.assertIn(f"{identity}: move log anomaly: disk failed", output.getvalue())
+        state = shutdown_state_root()
+        state.mkdir()
+        log = state / "move.log"
+        path = moves.store_file()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        before = (b'{"kind":"requested","at":"2026-01-01T00:00:00Z","tool":"claude",'
+                  + b'"subject":"older","move_id":"older","from":"claude2","to":"claude3","why":"fixture","window":"unknown"}\n')
+        _ = path.write_bytes(before)
+        replay = moves.read_replay_evidence()
+        self.assertIsInstance(replay, moves.MoveReplayEvidence)
+        with (patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": identity}),
+              patch.object(stop_resume, "_load_batch_modules"),
+              patch.object(stop_resume, "_record_launches"),
+              patch.object(stop_resume, "_stop", return_value=stop_resume.NotRunning(identity)) as stopped,
+              patch.object(stop_resume, "_send_move_push") as send,
+              patch.object(stop_resume, "_resume_move", return_value=up) as resumed):
+            self.assertEqual(stop_resume.move(identity, "claude4", why="first"), stop_resume.MoveHandedOff(identity))
+            argv = cast(list[str], self.detach.call_args.args[0])
+            _ = os.environ.pop("CLAUDE_CODE_SESSION_ID", None)
+            batch_id = argv[argv.index("--request-id") + 1]
+            self.assertEqual(path.read_bytes(), before)
+            real_write = os.write
 
-    def test_launch_names_read_failure_does_not_stop_the_move(self) -> None:
+            def partial_write(descriptor: int, data: bytes) -> int:
+                if data == b"\n":
+                    raise OSError("disk failed")
+                count = real_write(descriptor, data.removesuffix(b"\n"))
+                self.assertEqual(path.read_bytes(), before + data.removesuffix(b"\n"))
+                return count
+
+            with patch.object(os, "write", side_effect=partial_write) as write:
+                self.assertEqual(stop_resume.main(["batch", "--log", str(log), *argv[1:]]), 1)
+                self.assertEqual(write.call_count, 2)
+            stopped.assert_not_called()
+            resumed.assert_not_called()
+            send.assert_called_once()
+            self.assertIn("could not record the move request: disk failed", log.read_text())
+            self.assertEqual(path.read_bytes(), before)
+            self.assertEqual(moves.read_replay_evidence(), replay)
+            self.assertEqual(moves.read_latest_request(identity), moves.LatestMoveRequest(batch_id, "claude4"))
+            self.assertEqual(stop_resume.main(["retry", batch_id]), 0)
+            stopped.assert_called_once_with(identity)
+            resumed.assert_called_once()
+        self.assertFalse(moves.latest_request_path(identity).exists())
+        self.assertEqual([entry["to"] for entry in moves.read_moves() if entry["kind"] == "requested"], ["claude3", "claude4"])
+
+    def test_failed_request_append_prevents_a_signal_to_a_proved_live_process(self) -> None:
         identity = self.entry["session_id"]
-        up = stop_resume.ClaudeUp(identity, "w1:p2", "claude4")
+        self.live.return_value = sessions.LiveSessionProcess(123)
+        self.process.side_effect = [sessions.LiveSessionProcess(123), sessions.SessionNotLive()]
+        with (patch.object(herdr, "check_native_target", return_value=True),
+              patch.object(moves, "append_move", side_effect=OSError("disk failed")) as append,
+              patch.object(stop_resume, "_resume_move") as resumed):
+            self.assertEqual(stop_resume.move(identity, "claude4", why="move"),
+                             stop_resume.StopFailed(identity, "could not record the move request: disk failed"))
+        append.assert_called_once()
+        self.kill.assert_not_called()
+        resumed.assert_not_called()
+
+    def test_launch_names_read_failure_refuses_the_move(self) -> None:
+        identity = self.entry["session_id"]
         with (patch.object(stop_resume, "_tab_of", return_value=stop_resume.SessionNotFound(identity)),
               patch.object(LaunchNames, "read", side_effect=RuntimeError("names failed")) as read,
-              patch.object(stop_resume, "_stop", return_value=stop_resume.NotRunning(identity)),
-              patch.object(stop_resume, "resume", return_value=up) as resumed,
-              redirect_stderr(io.StringIO()) as output):
-            self.assertEqual(stop_resume.move_sessions([identity], "claude4", why="move"), [up])
+              patch.object(stop_resume, "_stop") as stopped,
+              patch.object(stop_resume, "resume") as resumed):
+            self.assertEqual(stop_resume.move_sessions([identity], "claude4", why="move"),
+                             [stop_resume.StopFailed(identity, "could not record the move request: names failed")])
         read.assert_called_once()
-        resumed.assert_called_once()
+        stopped.assert_not_called()
+        resumed.assert_not_called()
         self.assertFalse(moves.store_file().exists())
-        self.assertEqual(output.getvalue(), f"{identity}: move log anomaly: names failed\n")
 
     def test_outcome_write_failure_does_not_lose_the_batch_results(self) -> None:
         results = [stop_resume.ClaudeUp("bad", "bad-pane", "claude3"),
@@ -4387,7 +6625,7 @@ class StopResumeTests(unittest.TestCase):
             return results[0] if identity == "bad" else results[1]
 
         append = moves.append_move
-        def fail_one(entry: moves.MoveEntry) -> None:
+        def fail_one(entry: moves.MoveWriteEntry) -> None:
             if entry["kind"] == "confirmed" and entry["subject"] == "bad":
                 raise OSError("TEST receipt write failed")
             append(entry)
@@ -4455,6 +6693,516 @@ class StopResumeTests(unittest.TestCase):
             stop_resume.ResumePending("resume-error", "claude4", "cannot run"),
             stop_resume.ResumePending("gone-tab", "claude4", "session has no tab after stop"), stop_resume.ClaudeUp("good", "own-pane", "claude4")])
 
+    def test_two_watcher_failures_send_one_phone_alert(self) -> None:
+        rows = tuple(staff.StaffRow(staff.StaffId(f"staff-{index}"), "showrunner", f"runner-{index}-" + "x" * 70,
+                                   staff.StaffRoot(), current_session=staff.StaffId(f"native-{index}"))
+                     for index in range(10))
+        record = staff.StaffSnapshot(rows)
+        selected = [str(row.current_session) for row in rows]
+        attempts: list[str] = []
+        posted: list[str] = []
+        receipt = self.root / "push-receipt"
+
+        def phone(_url: str, data: bytes) -> tuple[int, bytes]:
+            posted.append(parse_qs(data.decode())["message"][0])
+            return 200, b'{"status":1}'
+
+        def send(command: list[str], **_options: object) -> subprocess.CompletedProcess[str]:
+            self.assertEqual(command[command.index("--repeat-minutes") + 1],
+                             str(conf.read("shutdown").whole("move_alert_repeat_minutes")))
+            action = next(argument.removeprefix("action=") for argument in command if argument.startswith("action="))
+            self.assertLessEqual(len(action), pushover.ACTION_TEXT_MAX)
+            key = command[command.index("--key") + 1]
+            attempts.append(key)
+            if receipt.is_file() and receipt.read_text() == key:
+                return subprocess.CompletedProcess(command, 0, "SKIPPED: repeat window\n", "")
+            _ = receipt.write_text(key)
+            values = {entry.split("=", 1)[0]: entry.split("=", 1)[1] for entry in command
+                      if entry.partition("=")[0] in ("sender", "action", "body", "title")}
+            push = render("alert.decision", **values)
+            full = render(push.id, **(values | {"body": "These sessions did not finish their move for showrunners: "
+                                                + ", ".join(row.name for row in rows) + "."}))
+            self.assertGreater(len(full.message), phone_message_limit(full.sender, full.id))
+            self.assertLessEqual(len(full.message), MESSAGE_MAX)
+            with (patch.object(pushover, "read_keys", return_value={"user": "fixture", "token": "fixture"}),
+                  patch.object(pushover, "log"), redirect_stdout(io.StringIO())):
+                self.assertEqual(pushover.post_message(push.sender, "1", push.title, push.message,
+                                                       self.root / "phone-keys", phone, "", key, push.id), 0)
+            return subprocess.CompletedProcess(command, 0, "SENT: fixture\n", "")
+
+        def stop_member(reference: str) -> stop_resume.NotRunning:
+            member = record.by_id(staff.StaffId(reference))
+            assert member is not None
+            return stop_resume.NotRunning(member.current_session)
+
+        def fail(identity: str, **_options: object) -> stop_resume.ResumeFailed:
+            return stop_resume.ResumeFailed(identity, "fixture start failed")
+
+        with (patch.object(staff, "initial_snapshot", return_value=record),
+              patch.object(staff, "snapshot", return_value=record),
+              patch.object(stop_resume, "_tab_of", side_effect=stop_resume.SessionNotFound),
+              patch.object(stop_resume, "_stop", side_effect=stop_member) as stop,
+              patch.object(stop_resume, "resume", side_effect=fail),
+              patch.object(accounts, "current_move_account", return_value="claude4"),
+              patch.object(stop_resume, "_send_move_push", SEND_MOVE_PUSH),
+              patch.object(remote, "local_machine", return_value="natedev"),
+              patch.object(showrunners, "tell", return_value="told fixture") as tell,
+              patch.object(subprocess, "run", side_effect=send)):
+            for _pass in range(2):
+                self.assertEqual(stop_resume.move_sessions(selected, "claude4", why="move", requester="director", cause="auto",
+                                                          intent=moves.FollowGroupAccount("showrunners")),
+                                 [stop_resume.ResumePending(identity, "claude4", "fixture start failed")
+                                  for identity in selected])
+            with redirect_stdout(io.StringIO()) as result:
+                self.assertEqual(stop_resume.main(["result"]), 0)
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual(len(posted), 1)
+        self.assertEqual(attempts, ["account-move:showrunners:claude4"] * 2)
+        self.assertEqual(stop.call_count, 20)
+        self.assertEqual(tell.call_count, 20)
+        shown = posted[0]
+        self.assertIn("stop_resume.py retry", shown)
+        self.assertIn("stop_resume.py result", shown)
+        self.assertIn("10 sessions did not finish their move for showrunners.", shown)
+        self.assertTrue(shown.endswith("Sent by: shutdown · Template: alert.decision"))
+        self.assertLessEqual(len(shown), MESSAGE_MAX)
+        self.assertEqual(len(moves.pending_move_requests()), len(rows))
+        for row in rows:
+            self.assertIn(f"{row.name}: group:showrunners", result.getvalue().splitlines())
+            self.assertNotIn(row.current_session, shown)
+        self.assertEqual([entry["kind"] for entry in moves.read_moves()].count("failed"), 20)
+
+    def test_an_unusable_sender_limit_preserves_the_pending_move_results(self) -> None:
+        _ = write_config_fixture(self.root / "configuration/notify.conf", "pushover.max_source_chars=0\n")
+        session = "019b3a40-4250-7000-8000-000000000102"
+        with (patch.object(stop_resume, "_stop", side_effect=stop_resume.NotRunning),
+              patch.object(stop_resume, "resume", side_effect=OSError("fixture start failed")),
+              patch.object(stop_resume, "_send_move_push") as send):
+            results = stop_resume.move_sessions([session], "claude4", why="move")
+        self.assertEqual(results, [stop_resume.ResumePending(session, "claude4", "fixture start failed")])
+        self.assertEqual([request.member.reference for request in moves.pending_move_requests()], [session])
+        send.assert_called_once()
+
+    def test_a_move_by_hand_takes_a_busy_row_when_its_operation_ends(self) -> None:
+        busy = staff.StaffId("busy")
+        rows = staff.StaffSnapshot((
+            staff.StaffRow(busy, "showrunner", "busy", staff.StaffRoot(), current_session=busy),
+        ))
+        original = staff.slot_operation
+        attempts = 0
+        stopped: list[str] = []
+
+        @contextmanager
+        def acquire(key: str, name: str, *, join: bool = True) -> Generator[None]:
+            nonlocal attempts
+            if key == busy:
+                attempts += 1
+                if attempts == 1:
+                    raise staff.StaffRefused("another move holds this row")
+                # The free row moved before the wait for the busy row.
+                self.assertEqual(stopped, ["available"])
+            with original(key, name, join=join):
+                yield
+
+        def stop(identity: str) -> stop_resume.NotRunning:
+            stopped.append(identity)
+            return stop_resume.NotRunning(identity)
+
+        up = stop_resume.ClaudeUp("available", "own-pane", "claude4")
+        with (patch.object(staff, "initial_snapshot", return_value=rows),
+              patch.object(staff, "slot_operation", side_effect=acquire),
+              patch.object(stop_resume, "_tab_of", side_effect=stop_resume.SessionNotFound),
+              patch.object(stop_resume, "running_on_account", return_value=sessions.SessionNotLive()),
+              patch.object(stop_resume, "_stop", side_effect=stop),
+              patch.object(stop_resume, "_resume_move", return_value=up),
+              patch.object(stop_resume, "_send_move_push") as send):
+            results = stop_resume.move_sessions([busy, "available"], "claude4", why="move", user_command=True)
+        self.assertEqual(results, [up, up])
+        self.assertEqual(attempts, 2)
+        self.assertEqual(stopped, ["available", busy])
+        self.detach.assert_not_called()
+        send.assert_not_called()
+        self.assertEqual(moves.pending_move_requests(), ())
+
+    def test_busy_batch_prints_its_own_target_instead_of_retrying_the_saved_move(self) -> None:
+        identity = self.entry["session_id"]
+        saved = moves.LatestMoveRequest("a" * 32, "claude4")
+        key = moves.native_row_key(identity)
+        log = self.root / "busy-move.log"
+        with (staff.session_operation(identity, native_key=key), staff.mark_row_move(key, "claude4"),
+              patch.object(stop_resume, "_load_batch_modules"), patch.object(stop_resume, "_stop") as stopped):
+            moves.write_latest_request(identity, saved, name="alpha")
+            self.assertEqual(stop_resume.main(["batch", "--target", "claude3", "--log", str(log), "--", identity]), 1)
+        stopped.assert_not_called()
+        self.assertEqual(moves.read_latest_request(identity), saved)
+        line, = log.read_text().splitlines()
+        self.assertIn("another operation holds this row", line)
+        self.assertIn(f"batch --target claude3 -- {identity}", line)
+        self.assertNotIn(moves.RETRY_COMMAND, line)
+
+    def test_busy_group_command_moves_to_the_current_group_account(self) -> None:
+        identity = self.entry["session_id"]
+        key = moves.native_row_key(identity)
+        log = self.root / "group-move.log"
+        selected = role_map.RoleMap(role_map.StoredGroupSelections(showrunners="claude3"), "codex1")
+
+        def read_role() -> role_map.RoleMap:
+            self.assertIsInstance(staff.row_activity(key), staff.RowBusy)
+            return selected
+
+        def resume_member(session: str, target: str, *_args: object) -> stop_resume.ClaudeUp:
+            return stop_resume.ClaudeUp(session, "own-pane", target)
+
+        with (patch.object(stop_resume, "_tab_of", side_effect=stop_resume.SessionNotFound),
+              patch.object(stop_resume, "running_on_account", return_value=sessions.SessionNotLive()),
+              patch.object(stop_resume, "_load_batch_modules"),
+              patch.object(stop_resume, "_stop", side_effect=stop_resume.NotRunning) as stop,
+              patch.object(stop_resume, "_resume_move", side_effect=resume_member) as resume):
+            with staff.session_operation(identity, native_key=key):
+                waiting, = stop_resume.move_sessions([identity], "claude4", why="move",
+                    intent=moves.FollowGroupAccount("showrunners"))
+            assert isinstance(waiting, moves.MoveWaitingForRow)
+            stop.assert_not_called()
+            command = shlex.split(waiting.command)[2:]
+            with (patch.object(role_map, "is_role_map_host", return_value=True),
+                  patch.object(role_map, "_local_role_map", side_effect=read_role) as read):
+                self.assertEqual(stop_resume.main([command[0], "--log", str(log), *command[1:]]), 0)
+        self.assertEqual(resume.call_args.args[1], "claude3")
+        self.assertEqual(command[1:3], ["--group", "showrunners"])
+        self.assertNotIn("--target", command)
+        read.assert_called_once()
+
+    def test_busy_batch_command_creates_the_default_move_log_directory(self) -> None:
+        identity = self.entry["session_id"]
+        state = self.root / "missing" / "shutdown"
+        moved = stop_resume.ClaudeUp(identity, "own-pane", "claude4")
+        with (patch.dict(os.environ, {"SHUTDOWN_STATE_DIR": str(state)}),
+              patch.object(stop_resume, "_tab_of", side_effect=stop_resume.SessionNotFound),
+              patch.object(stop_resume, "running_on_account", return_value=sessions.SessionNotLive()),
+              patch.object(stop_resume, "_load_batch_modules"),
+              patch.object(stop_resume, "_stop", side_effect=stop_resume.NotRunning) as stop,
+              patch.object(stop_resume, "_resume_move", return_value=moved)):
+            with staff.session_operation(identity, native_key=moves.native_row_key(identity)):
+                waiting, = stop_resume.move_sessions([identity], "claude4", why="move")
+            assert isinstance(waiting, moves.MoveWaitingForRow)
+            stop.assert_not_called()
+            self.assertFalse(state.parent.exists())
+            command = shlex.split(waiting.command)[2:]
+            self.assertNotIn("--log", command)
+            self.assertEqual(stop_resume.main(command), 0)
+        stop.assert_called_once()
+        self.assertIn('"result": "ClaudeUp"', (state / "move.log").read_text())
+
+    def test_same_target_move_reports_in_progress_without_stopping_its_member(self) -> None:
+        row = staff.StaffRow(staff.StaffId("fixed"), "showrunner", "renamed", staff.StaffRoot(),
+                             current_session=staff.StaffId("current"))
+        # The holder record includes argv. Use the command of the fixture holder.
+        with (patch.object(sys, "argv", ["stop_resume.py", "batch", "--target", "claude4", "--", str(row.id)]),
+              staff.slot_operation(row.id, row.name), staff.mark_row_move(row.id, "claude4"),
+              patch.object(staff, "initial_snapshot", return_value=staff.StaffSnapshot((row,))),
+              patch.object(stop_resume, "_stop") as stop):
+            result = stop_resume.move_sessions([row.name], "claude4", why="move")
+        self.assertEqual(result, [moves.MoveInProgress(row.name, "claude4")])
+        stop.assert_not_called()
+        progress, = moves.read_move_progress()
+        saved, = progress.members
+        self.assertIsInstance(saved.state, moves.MemberMoveFailed)
+        assert isinstance(saved.state, moves.MemberMoveFailed)
+        self.assertEqual(saved.state.reason, "Another move is in progress.")
+        self.assertIs(saved.state.failure_kind, moves.MoveFailureKind.MOVE_IN_PROGRESS)
+
+    def test_delayed_group_handoff_cannot_reverse_a_newer_move(self) -> None:
+        row = staff.StaffRow(staff.StaffId("fixed"), "showrunner", "fixture", staff.StaffRoot(),
+                             current_session=staff.StaffId("current"))
+        up = stop_resume.ClaudeUp(row.current_session, "fixture-pane", "claude3")
+        cached = role_map.RoleMap(role_map.StoredGroupSelections(showrunners="claude4"), "codex1")
+        latest = role_map.RoleMap(role_map.StoredGroupSelections(showrunners="claude3"), "codex1")
+
+        role_reads = iter((cached, latest))
+
+        def read_role() -> role_map.RoleMap:
+            self.assertIsInstance(staff.row_activity(row.id), staff.RowBusy)
+            return next(role_reads)
+
+        with (role_map.supplied_role_map(cached),
+              patch.object(role_map, "is_role_map_host", return_value=True),
+              patch.object(role_map, "_local_role_map", side_effect=read_role) as read,
+              patch.object(staff, "initial_snapshot", return_value=staff.StaffSnapshot((row,))),
+              patch.object(stop_resume, "_tab_of", side_effect=stop_resume.SessionNotFound),
+              patch.object(stop_resume, "running_on_account", return_value=stop_resume.LiveMoveSource(up, 123, "generation-1")),
+              patch.object(stop_resume, "_load_batch_modules"),
+              patch.object(stop_resume, "_stop") as stop,
+              patch.object(stop_resume, "_send_move_push") as push):
+            with stop_resume.detached_moves():
+                result = stop_resume.move_sessions([row.id], "claude4", why="move",
+                    intent=moves.FollowGroupAccount("showrunners"))
+            self.assertEqual(result, [stop_resume.MoveHandedOff(row.id)])
+            read.assert_called_once()
+            self.detach.assert_called_once()
+            argv = cast(list[str], self.detach.call_args.args[0])
+            self.assertIn("--group", argv)
+            self.assertEqual(argv[argv.index("--target") + 1], "claude4")
+            log = self.root / "move.log"
+            self.assertEqual(stop_resume.main(["batch", "--log", str(log), *argv[1:]]), 0)
+        self.assertEqual(read.call_count, 2)
+        self.assertIn('"account": "claude3"', log.read_text())
+        stop.assert_not_called()
+        push.assert_not_called()
+
+    def test_handoff_moves_to_the_current_role_without_a_prior_row_marker(self) -> None:
+        row = staff.StaffRow(staff.StaffId("fixed"), "showrunner", "fixture", staff.StaffRoot(),
+                             current_session=staff.StaffId("current"))
+        up = stop_resume.ClaudeUp(row.current_session, "fixture-pane", "claude3")
+        intent = moves.FollowGroupAccount("showrunners")
+        request_id = "b" * 32
+        moves.write_latest_request(row.current_session, moves.LatestMoveRequest(request_id, "group:showrunners"))
+        with (patch.object(staff, "initial_snapshot", return_value=staff.StaffSnapshot((row,))),
+              patch.object(accounts, "current_move_account", return_value="claude3"),
+              patch.object(stop_resume, "_tab_of", side_effect=stop_resume.SessionNotFound),
+              patch.object(stop_resume, "running_on_account", return_value=sessions.SessionNotLive()),
+              patch.object(stop_resume, "_stop", return_value=stop_resume.NotRunning(row.current_session)) as stop,
+              patch.object(stop_resume, "_resume_move", return_value=up) as resume):
+            result = stop_resume.move_sessions([row.id], "claude4", why="move",
+                intent=intent, request=stop_resume.DetachedMoveRequest(request_id, frozenset({row.id})))
+        self.assertEqual(result, [up])
+        stop.assert_called_once_with(row.id)
+        self.assertEqual(resume.call_args.args[:2], (row.current_session, "claude3"))
+
+    def test_detached_group_checks_the_destination_after_its_warning(self) -> None:
+        row = staff.StaffRow(staff.StaffId("fixed"), "showrunner", "fixture", staff.StaffRoot(),
+                             current_session=staff.StaffId("current"))
+        destination = self.root / ".claude4"
+        notes = self.root / "notes"
+        notes.mkdir(exist_ok=True)
+        _ = (notes / "claude4.md").write_text("---\nlogin: fixture@example.invalid\n---\n")
+        _ = (destination / ".claude.json").write_text(json.dumps({
+            "oauthAccount": {"emailAddress": "fixture@example.invalid"},
+        }))
+        write_claude_move_credentials(destination)
+        self.assertIsInstance(CHECK_MOVE_TARGET("claude4", datetime.now(timezone.utc), repair=False),
+                              accounts.MoveTargetReady)
+        log = self.root / "move.log"
+        batch_id = "d" * 32
+        moves.write_latest_request(row.current_session, moves.LatestMoveRequest(batch_id, "group:showrunners"))
+
+        def wait(*_args: object) -> None:
+            _ = destination.rename(self.root / "unavailable")
+
+        with (patch.object(staff, "initial_snapshot", return_value=staff.StaffSnapshot((row,))),
+              patch.object(accounts, "current_move_account", return_value="claude4"),
+              patch.object(accounts, "check_move_target", wraps=CHECK_MOVE_TARGET) as check,
+              patch.object(stop_resume, "_tab_of", side_effect=stop_resume.SessionNotFound),
+              patch.object(stop_resume, "running_on_account", return_value=sessions.SessionNotLive()),
+              patch.object(stop_resume, "_warn_moves", side_effect=wait),
+              patch.object(stop_resume, "_load_batch_modules"),
+              patch.object(stop_resume, "_stop") as stop,
+              patch.object(stop_resume, "_resume_move") as resume,
+              patch.object(stop_resume, "_send_move_push") as send):
+            code = stop_resume.main(["batch", "--group", "showrunners", "--cause", "auto", "--warn-seconds", "1", "--request-id", batch_id, "--staff-member", row.id, "--log", str(log), "--", row.id])
+        self.assertEqual(code, 1)
+        check.assert_called_once()
+        stop.assert_not_called()
+        resume.assert_not_called()
+        send.assert_called_once()
+        self.assertIn("claude4 has no usable account directory", log.read_text())
+        self.assertEqual(moves.read_latest_request(row.current_session), moves.LatestMoveRequest(batch_id, "group:showrunners"))
+
+    def test_move_rechecks_target_sign_in_before_request_or_stop(self) -> None:
+        identity = self.entry["session_id"]
+        destination = self.root / ".claude4"
+        notes = self.root / "notes"
+        notes.mkdir(exist_ok=True)
+        _ = (notes / "claude4.md").write_text("---\nlogin: fixture@example.invalid\n---\n")
+        _ = (destination / ".claude.json").write_text(json.dumps({
+            "oauthAccount": {"emailAddress": "fixture@example.invalid"},
+        }))
+        write_claude_move_credentials(destination)
+        self.assertIsInstance(CHECK_MOVE_TARGET("claude4", datetime.now(timezone.utc), repair=False),
+                              accounts.MoveTargetReady)
+
+        def lose_sign_in(row: stop_resume.LockedMoveRow, account: str, record: staff.StaffSnapshot, *,
+                         check_presence: bool) -> object:
+            _ = (destination / ".credentials.json").write_text(json.dumps({"claudeAiOauth": {
+                "refreshTokenExpiresAt": int(datetime(2100, 1, 1, tzinfo=timezone.utc).timestamp() * 1000),
+            }}))
+            return REAL_PREPARE_MOVE(row, account, record, check_presence=check_presence)
+
+        with (patch.object(accounts, "check_move_target", wraps=CHECK_MOVE_TARGET),
+              patch.object(stop_resume, "_prepare_move", side_effect=lose_sign_in),
+              patch.object(stop_resume, "_stop", return_value=stop_resume.NotRunning(identity)) as stopped,
+              patch.object(stop_resume, "_resume_move", return_value=stop_resume.ClaudeUp(identity, "pane", "claude4"))):
+            result = stop_resume.move_sessions([identity], "claude4", why="move", cause="auto")
+        failed, = result
+        self.assertIsInstance(failed, stop_resume.StopFailed)
+        assert isinstance(failed, stop_resume.StopFailed)
+        self.assertIn("claude4 has no sign-in on this machine", failed.reason)
+        stopped.assert_not_called()
+        self.assertEqual(moves.read_moves(), [])
+
+    def test_a_detached_native_move_switches_to_the_staff_lock_on_admission(self) -> None:
+        row = staff.StaffRow(staff.StaffId("fixed"), "showrunner", "fixture", staff.StaffRoot(),
+                             current_session=staff.StaffId("current"))
+        record = staff.StaffSnapshot(())
+        native_key = moves.native_row_key(row.current_session)
+        original = staff.slot_operation
+
+        @contextmanager
+        def acquire(key: str, name: str, *, join: bool = True) -> Generator[None]:
+            nonlocal record
+            with original(key, name, join=join):
+                if key == native_key:
+                    record = staff.StaffSnapshot((row,))
+                yield
+
+        def stop(reference: str) -> stop_resume.NotRunning:
+            self.assertEqual(reference, row.id)
+            self.assertIsInstance(staff.row_activity(native_key), staff.RowBusy)
+            self.assertEqual(staff.row_activity(row.id), staff.RowMoving("claude4"))
+            return stop_resume.NotRunning(row.current_session)
+
+        up = stop_resume.ClaudeUp(row.current_session, "fixture-pane", "claude4")
+        request_id = "c" * 32
+        moves.write_latest_request(row.current_session, moves.LatestMoveRequest(request_id, "claude4"))
+        with (patch.object(staff, "initial_snapshot", side_effect=lambda: record),
+              patch.object(staff, "slot_operation", side_effect=acquire),
+              patch.object(stop_resume, "_tab_of", side_effect=stop_resume.SessionNotFound),
+              patch.object(stop_resume, "running_on_account", return_value=sessions.SessionNotLive()),
+              patch.object(stop_resume, "_stop", side_effect=stop) as stopped,
+              patch.object(stop_resume, "_resume_move", return_value=up)):
+            result = stop_resume.move_sessions([row.current_session], "claude4", why="move",
+                request=stop_resume.DetachedMoveRequest(request_id, frozenset()))
+        self.assertEqual(result, [up])
+        stopped.assert_called_once_with(row.id)
+
+    def test_staff_and_conversation_references_share_one_stop_and_resume(self) -> None:
+        row = staff.StaffRow(staff.StaffId("fixed"), "showrunner", "fixture", staff.StaffRoot(),
+                             current_session=staff.StaffId("current"))
+        up = stop_resume.ClaudeUp(row.current_session, "fixture-pane", "claude4")
+        with (patch.object(staff, "initial_snapshot", return_value=staff.StaffSnapshot((row,))),
+              patch.object(stop_resume, "_tab_of", side_effect=stop_resume.SessionNotFound),
+              patch.object(stop_resume, "_stop", return_value=stop_resume.NotRunning(row.current_session)) as stop,
+              patch.object(stop_resume, "_resume_move", return_value=up) as resume):
+            results = stop_resume.move_sessions([row.current_session, row.id], "claude4", why="move")
+        self.assertEqual(results, [up, up])
+        stop.assert_called_once_with(row.id)
+        resume.assert_called_once()
+
+    def test_handoffs_report_busy_rows_without_sending_them_to_the_child(self) -> None:
+        rows = tuple(staff.StaffRow(staff.StaffId(name), "showrunner", name, staff.StaffRoot(),
+                                   current_session=staff.StaffId(f"native-{name}"))
+                     for name in ("busy", "available"))
+        busy, available = rows
+        up = stop_resume.ClaudeUp(available.current_session, "fixture-pane", "claude4")
+        log = self.root / "move.log"
+        with (patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": available.current_session}),
+              patch.object(staff, "initial_snapshot", return_value=staff.StaffSnapshot(rows)),
+              patch.object(stop_resume, "_tab_of", side_effect=stop_resume.SessionNotFound),
+              patch.object(stop_resume, "running_on_account", return_value=sessions.SessionNotLive()),
+              patch.object(stop_resume, "_stop", return_value=stop_resume.NotRunning(available.current_session)) as stop,
+              patch.object(stop_resume, "_resume_move", return_value=up),
+              patch.object(stop_resume, "_load_batch_modules"),
+              patch.object(stop_resume, "_send_move_push") as send):
+            with staff.slot_operation(busy.id, busy.name), staff.mark_row_move(busy.id, "claude3"):
+                results = stop_resume.move_sessions([busy.id, available.id], "claude4", why="move", cause="auto")
+            self.assertIsInstance(results[0], moves.MoveWaitingForRow)
+            self.assertIsInstance(results[1], stop_resume.MoveHandedOff)
+            send.assert_not_called()
+            self.detach.assert_called_once()
+            argv = cast(list[str], self.detach.call_args.args[0])
+            self.assertEqual(argv[argv.index("--") + 1:], [available.current_session])
+            self.assertEqual(stop_resume.main(["batch", "--log", str(log), *argv[1:]]), 0)
+        stop.assert_called_once_with(available.id)
+        send.assert_not_called()
+        self.assertEqual(moves.pending_move_requests(), ())
+
+    def test_a_self_move_by_hand_sends_its_held_rows_to_the_child_which_gives_the_batch_command(self) -> None:
+        rows = tuple(staff.StaffRow(staff.StaffId(name), "showrunner", name, staff.StaffRoot(),
+                                   current_session=staff.StaffId(f"native-{name}"))
+                     for name in ("busy", "available"))
+        busy, available = rows
+        up = stop_resume.ClaudeUp(available.current_session, "fixture-pane", "claude4")
+        log = self.root / "move.log"
+        number = conf.ConfigRead.number
+        clock = [120.0]
+
+        def short_move_limit(settings: conf.ConfigRead, key: str) -> float:
+            return 1.0 if key == "move.stuck_seconds" else number(settings, key)
+
+        with (patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": available.current_session}),
+              patch.object(staff, "initial_snapshot", return_value=staff.StaffSnapshot(rows)),
+              patch.object(stop_resume, "_tab_of", side_effect=stop_resume.SessionNotFound),
+              patch.object(stop_resume, "running_on_account", return_value=sessions.SessionNotLive()),
+              patch.object(stop_resume, "_stop", return_value=stop_resume.NotRunning(available.current_session)) as stop,
+              patch.object(stop_resume, "_resume_move", return_value=up),
+              patch.object(stop_resume, "_load_batch_modules"),
+              patch.object(stop_resume, "monotonic", side_effect=lambda: clock[0]),
+              patch.object(conf.ConfigRead, "number", new=short_move_limit)):
+            with staff.slot_operation(busy.id, busy.name):
+                results = stop_resume.move_sessions([busy.id, available.id], "claude4", why="move", user_command=True)
+                self.assertTrue(all(isinstance(result, stop_resume.MoveHandedOff) for result in results), results)
+                self.detach.assert_called_once()
+                argv = cast(list[str], self.detach.call_args.args[0])
+                self.assertIn("--user-command", argv)
+                self.assertEqual(argv[argv.index("--move-deadline") + 1], "121.0")
+                self.assertIsInstance(cast(object, self.detach.call_args.kwargs["log_fd"]), int)
+                self.assertEqual(set(argv[argv.index("--") + 1:]), {busy.current_session, available.current_session})
+                clock[0] = 122.0
+                with patch.object(time, "sleep", side_effect=AssertionError("the handoff extended the deadline")):
+                    self.assertEqual(stop_resume.main(["batch", "--log", str(log), *argv[1:]]), 1)
+        stop.assert_called_once_with(available.id)
+        text = log.read_text()
+        self.assertIn(moves.batch_move_command(busy.current_session, "claude4", user_command=True), text)
+        self.assertNotIn(moves.RETRY_COMMAND, text)
+        self.assertEqual(moves.pending_move_requests(), ())
+
+    def test_a_dead_owner_target_is_not_a_live_move_on_a_busy_row(self) -> None:
+        row = staff.StaffRow(staff.StaffId("fixed"), "showrunner", "fixture", staff.StaffRoot(),
+                             current_session=staff.StaffId("current"))
+        with staff.slot_operation(row.id, row.name):
+            lock = self.root / "rows" / f"{row.id}.lock"
+            _ = lock.write_text(json.dumps({"at": 1, "pid": 73, "start": "old", "target": "claude4"}))
+            with patch.object(process_start, "process_start", return_value=process_start.Started("replacement")):
+                self.assertEqual(staff.row_activity(row.id), staff.RowBusy())
+
+    def test_freestanding_resume_failure_uses_the_saved_name(self) -> None:
+        identity = self.entry["session_id"]
+        with (patch.object(stop_resume, "_stop", return_value=stop_resume.NotRunning(identity)),
+              patch.object(stop_resume, "resume", return_value=stop_resume.ResumeFailed(identity, "fixture")),
+              patch.object(stop_resume, "_send_move_push") as send):
+            result = stop_resume.move_sessions([identity], "claude4", why="move")
+        self.assertEqual(result, [stop_resume.ResumePending(identity, "claude4", "fixture")])
+        send.assert_called_once()
+        pushed = cast(RenderedPush, send.call_args.args[0])
+        member = moves.MoveMember(identity, "alpha")
+        self.assertIn(member.name, pushed.values["body"])
+        self.assertNotIn(identity, pushed.values["body"])
+        self.assertEqual(tuple(item.member for item in moves.pending_move_requests()), (member,))
+
+    def test_retry_keeps_units_with_equal_names_in_distinct_productions(self) -> None:
+        parents = tuple(staff.StaffRow(staff.StaffId(name), "showrunner", name, staff.StaffRoot(),
+                                      current_session=staff.StaffId(f"native-{name}"))
+                        for name in ("orchard", "studio"))
+        units = tuple(staff.StaffRow(staff.StaffId(f"{parent.id}-build"), "unit", "build",
+                                    staff.ReportsTo(parent.id), current_session=staff.StaffId(f"native-{parent.id}-build"))
+                      for parent in parents)
+        record = staff.StaffSnapshot((*parents, *units))
+        with (patch.object(staff, "initial_snapshot", return_value=record),
+              patch.object(stop_resume, "_tab_of", side_effect=stop_resume.SessionNotFound),
+              patch.object(stop_resume, "_stop", side_effect=partial(stop_resume.StopFailed, reason="fixture")),
+              patch.object(stop_resume, "_send_move_push") as send):
+            _ = stop_resume.move_sessions([row.id for row in units], "claude4", why="move")
+        send.assert_called_once()
+        pushed = cast(RenderedPush, send.call_args.args[0])
+        self.assertIn("orchard/build, studio/build", pushed.values["body"])
+        with (patch.object(staff, "initial_snapshot", return_value=record),
+              patch.object(stop_resume, "_tab_of", side_effect=stop_resume.SessionNotFound),
+              patch.object(stop_resume, "move_sessions", return_value=[stop_resume.ClaudeUp("unit", "pane", "claude4")]) as move):
+            self.assertEqual(stop_resume.main(["retry"]), 0)
+        self.assertCountEqual([call.args for call in move.call_args_list], [([row.current_session], "claude4") for row in units])
+        for invoked in move.call_args_list:
+            request = cast(moves.PendingMoveRequest, invoked.kwargs["request"])
+            self.assertEqual(request.member.reference, cast(list[str], invoked.args[0])[0])
+
     def test_cli_prints_one_line_and_uses_the_result_exit_status(self) -> None:
         for arguments, expected in ((["stop", "alpha"], 0), (["resume", "alpha", "--why", "maintenance"], 0),
                                     (["stop", "elsewhere"], 2)):
@@ -4488,97 +7236,202 @@ class StopResumeTests(unittest.TestCase):
         self.assertEqual(launched["name"], row.name)
 
 
-REAL_BUILD_HOLDERS = stop_resume._build_holders  # pyright: ignore[reportPrivateUsage]
-_BUILD_QUEUE_ISOLATION = ExitStack()
-
-
-def setUpModule() -> None:
-    # No test reads the live build queue; BuildWaitTests calls the real reader against a fake view.
-    _ = _BUILD_QUEUE_ISOLATION.enter_context(patch.object(stop_resume, "_build_holders", return_value={}))
-
-
-def tearDownModule() -> None:
-    _BUILD_QUEUE_ISOLATION.close()
+REAL_PREPARE_MOVE = stop_resume._prepare_move  # pyright: ignore[reportPrivateUsage]
+REAL_MOVE_NOW = stop_resume._move_now  # pyright: ignore[reportPrivateUsage]
+REAL_HUNG_ROW_HOLDER = stop_resume._hung_row_holder  # pyright: ignore[reportPrivateUsage]
+# A slow step waits for the deadline to end the holders. Under a load of 60 that takes more than 5 s.
+# This bound only stops a test that hangs; the deadline under test stays 0.5 s.
+HOLDER_END_WAIT_SECONDS = 120
 
 
 @final
-class BuildWaitTests(unittest.TestCase):
-    """An automatic move waits for the build steps a session owns; a move by hand does not."""
+class MoveNowTests(unittest.TestCase):
+    """A move stops and moves each session at once; a move by hand wins over an automatic move on the row."""
     moved: list[list[str]] = []
-    up: dict[str, stop_resume.ClaudeUp] = {}
     root: Path = Path()
 
     @override
     def setUp(self) -> None:
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        configuration = self.root / "config"
+        environment = config_environment(configuration)
+        environment.update(HOME=str(self.root), STAFF_FILE=str(self.root / "staff.json"), HERDR_BIN=MISSING_HERDR_BIN)
+        _ = write_config_fixture(configuration / "shutdown.conf", "move_stop_margin_seconds=3\nmove.stuck_seconds=75\n")
+        _ = cast(object, self.enterContext(patch.dict(os.environ, environment)))
         _ = self.enterContext(patch.object(sys, "platform", "linux"))
-        _ = cast(object, self.enterContext(patch.dict(os.environ, {
-            "VERIFY_STEPS_DIR": str(self.root / "records"), "VERIFY_PROC_ROOT": str(self.root / "proc"),
-        })))
         self.moved = []
-        self.up = {name: stop_resume.ClaudeUp(name, "w1:p1", "claude3") for name in ("alpha", "beta")}
 
-        def move_now(selected: list[str], *_args: object, **_options: object) -> list[stop_resume.MoveResult]:
+        def move_now(selected: list[str], target: str, **_options: object) -> list[stop_resume.MoveResult]:
             self.moved.append(list(selected))
-            return [self.up[name] for name in selected]
+            return [self.up(name, target) for name in selected]
 
         _ = self.enterContext(patch.object(stop_resume, "_move_now", side_effect=move_now))
+        _ = self.enterContext(patch.object(pane_record, "RECORD_DIR", self.root / "panes"))
+        _ = self.enterContext(patch.object(pane_launch, "current_kind", return_value="claude"))
+        _ = self.enterContext(patch.object(stop_resume, "_tab_of", side_effect=stop_resume.SessionNotFound))
+        _ = self.enterContext(patch.object(stop_resume, "running_on_account", return_value=sessions.SessionNotLive()))
+        _ = self.enterContext(patch.object(stop_resume, "_send_move_push"))
         _ = self.enterContext(patch.object(time, "sleep"))
 
-    def batch(self) -> None:
-        token = stop_resume._batch_process.set(True)  # pyright: ignore[reportPrivateUsage]
-        self.addCleanup(stop_resume._batch_process.reset, token)  # pyright: ignore[reportPrivateUsage]
+    @staticmethod
+    def up(name: str, target: str = "claude3") -> stop_resume.ClaudeUp:
+        return stop_resume.ClaudeUp(name, "w1:p1", target)
 
-    def test_a_move_by_hand_never_reads_the_build_queue(self) -> None:
-        with patch.object(stop_resume, "_build_holders", side_effect=AssertionError("queue read")):
-            results = stop_resume.move_sessions(["alpha"], "claude3", why="by hand")
-        self.assertEqual(results, [self.up["alpha"]])
+    def test_move_progress_records_the_order_and_each_result_before_the_batch_ends(self) -> None:
+        from threading import Event
 
-    def test_a_caller_hands_build_owners_to_the_batch_and_moves_the_others(self) -> None:
-        with patch.object(stop_resume, "_build_holders", return_value={"alpha": ("nextest in /w",)}), \
-                patch.object(stop_resume, "_handoff_batch") as handoff:
-            results = stop_resume.move_sessions(["alpha", "beta"], "claude3", why="auto: head", cause="auto")
-        self.assertEqual(results, [stop_resume.MoveHandedOff("alpha"), self.up["beta"]])
-        self.assertEqual(handoff.call_args.args[:2], (["alpha"], "claude3"))
-        self.assertEqual(self.moved, [["beta"]])
+        recorded = Event()
+        during: list[moves.MoveProgress] = []
+        publish = moves.write_move_progress
 
-    def test_the_batch_moves_an_owner_when_its_steps_end(self) -> None:
-        self.batch()
-        held = {"alpha": ("nextest in /w",)}
-        with patch.object(stop_resume, "_build_holders", side_effect=[held, held, {}]), \
-                redirect_stdout(io.StringIO()) as shown:
-            results = stop_resume.move_sessions(["alpha", "beta"], "claude3", why="auto: head", cause="refusal")
-        self.assertEqual(results, [self.up["alpha"], self.up["beta"]])
-        self.assertEqual(self.moved, [["beta"], ["alpha"]])
-        self.assertEqual(shown.getvalue(), "build wait: alpha owns nextest in /w; the move waits for its steps to end\n")
+        def record(progress: moves.TrackedMove) -> None:
+            publish(progress)
+            if any(row.member.reference == "alpha" and isinstance(row.state, moves.MemberMoved)
+                   for row in progress.progress.members):
+                recorded.set()
 
-    def test_memory_wait_defers_at_the_move_deadline(self) -> None:
-        self.batch()
-        held = {"alpha": ("nextest in /w", "check in /w")}
-        with patch.object(stop_resume, "_build_holders", return_value=held), \
-                patch.object(stop_resume, "monotonic", side_effect=[0.0, 0.0, 30 * 60.0]), \
-                redirect_stdout(io.StringIO()) as shown:
-            results = stop_resume.move_sessions(["alpha"], "claude3", why="auto: head", cause="auto")
-        self.assertIsInstance(results[0], stop_resume.StopFailed)
+        def resume(identity: str, target: str, *_args: object) -> stop_resume.ResumeResult:
+            if identity == "alpha":
+                return self.up(identity, target)
+            if recorded.wait(5):
+                during.extend(moves.read_move_progress())
+            return stop_resume.ResumeFailed(identity, "Fixture start failed.")
+
+        with (patch.object(stop_resume, "_move_now", new=REAL_MOVE_NOW),
+              patch.object(accounts, "check_move_target", return_value=accounts.MoveTargetReady(
+                  accounts.NamedAccount("claude3", self.root / ".claude3"))),
+              patch.object(stop_resume, "_record_launches"),
+              patch.object(stop_resume, "_stop", side_effect=stop_resume.NotRunning),
+              patch.object(stop_resume, "_resume_move", new=resume),
+              patch.object(moves, "write_move_progress", new=record)):
+            self.assertEqual(stop_resume.move_sessions(["beta", "alpha"], "claude3", why="fixture", cause="auto"),
+                             [stop_resume.ResumePending("beta", "claude3", "Fixture start failed."), self.up("alpha")])
+        active, = during
+        self.assertEqual([item.member.reference for item in active.members], ["beta", "alpha"])
+        self.assertEqual(active.initiator, moves.MoveInitiator.AUTOMATIC)
+        self.assertIsInstance(active.members[0].state, moves.MemberMoving)
+        self.assertIsInstance(active.members[1].state, moves.MemberMoved)
+        final, = moves.read_move_progress()
+        failure = final.members[0].state
+        assert isinstance(failure, moves.MemberMoveFailed)
+        self.assertEqual((failure.target, failure.reason), ("claude3", "Fixture start failed."))
+        self.assertFalse(final.active)
+
+    def test_failed_member_write_does_not_stop_the_move_and_the_end_keeps_the_result(self) -> None:
+        already = stop_resume.ClaudeUp("alpha", "w1:p1", "claude3", start_state=ClaudeStartState.ALREADY_RUNNING)
+        publish = moves.write_move_progress
+
+        def record(progress: moves.TrackedMove) -> None:
+            if isinstance(progress.ended, moves.MoveNotEnded) and not progress.progress.active:
+                raise OSError("fixture member write failed")
+            publish(progress)
+
+        with (patch.object(stop_resume, "_prepare_move", return_value=already),
+              patch.object(moves, "write_move_progress", side_effect=record),
+              redirect_stderr(io.StringIO()) as errors):
+            self.assertEqual(stop_resume.move_sessions(["alpha"], "claude3", why="fixture"), [already])
+        result, = moves.read_move_progress()
+        self.assertIsInstance(result.members[0].state, moves.MemberAlreadyOnTarget)
+        self.assertIsInstance(moves.read_tracked_move(result.batch_id).ended, datetime)
+        self.assertEqual(errors.getvalue(), "shutdown: could not write move progress (OSError)\n")
         self.assertEqual(self.moved, [])
-        self.assertIn("move deferred", shown.getvalue())
 
-    def test_an_unread_queue_holds_the_owner_until_a_read_proves_its_steps_ended(self) -> None:
-        self.batch()
-        held = {"alpha": ("nextest in /w",)}
-        unread = stop_resume.BuildQueueUnreadable("no socket")
-        with patch.object(stop_resume, "_build_holders", side_effect=[held, unread, {}]), \
-                redirect_stdout(io.StringIO()):
-            _ = stop_resume.move_sessions(["alpha"], "claude3", why="auto: head", cause="auto")
-        self.assertEqual(self.moved, [["alpha"]])
+    def test_move_progress_records_the_missing_session_kind(self) -> None:
+        identity = "c278a59b-8f28-4b73-9e28-32dbfca17648"
+        missing = stop_resume.SessionNotFound(identity)
+        with (patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": identity, "CODEX_THREAD_ID": ""}),
+              patch.object(stop_resume, "_prepare_move", return_value=missing)):
+            self.assertEqual(stop_resume.move_sessions([identity], "claude3", why="fixture"), [missing])
+        batch, = moves.read_move_progress()
+        member, = batch.members
+        self.assertEqual(member.member, moves.MoveMember(identity, "unnamed session"))
+        self.assertEqual(batch.initiator, moves.HandMoveSession("unnamed"))
+        data = (moves.store_file().parent / "move-progress" / f"{batch.batch_id}.json").read_text()
+        self.assertIn('"name": "unnamed session"', data)
+        self.assertIn('"session": "unnamed"', data)
+        failure = member.state
+        assert isinstance(failure, moves.MemberMoveFailed)
+        self.assertEqual(failure.reason, "No saved session was found.")
+        self.assertIs(failure.failure_kind, moves.MoveFailureKind.NO_SAVED_SESSION)
 
-    def test_an_unread_queue_at_the_start_defers_without_a_stop(self) -> None:
-        with patch.object(stop_resume, "_build_holders", return_value=stop_resume.BuildQueueUnreadable("no socket")), \
-                redirect_stdout(io.StringIO()) as shown:
-            results = stop_resume.move_sessions(["alpha"], "claude3", why="auto: head", cause="auto")
-        self.assertIsInstance(results[0], stop_resume.StopFailed)
-        self.assertEqual(self.moved, [])
-        self.assertIn("move deferred", shown.getvalue())
+    def test_group_refusal_records_the_group_name(self) -> None:
+        stop_resume.record_refused_hand_move("units", "claude3", "Fixture target refused.",
+                                             moves.FollowGroupAccount("units"), request_only=True)
+        batch, = moves.read_move_progress()
+        member, = batch.members
+        self.assertEqual(member.member, moves.MoveMember("units", "units"))
+        self.assertIs(member.kind, moves.MoveMemberKind.REQUEST)
+
+    def test_move_without_a_member_lookup_keeps_the_diagnostic(self) -> None:
+        identity = "c278a59b-8f28-4b73-9e28-32dbfca17648"
+        reason = "Fixture staff record unavailable."
+        with patch.object(staff, "initial_snapshot", side_effect=OSError(reason)):
+            self.assertEqual(stop_resume.move_sessions([identity], "claude3", why="fixture"),
+                             [stop_resume.StopFailed(identity, reason)])
+        batch, = moves.read_move_progress()
+        member, = batch.members
+        self.assertEqual(member.member, moves.MoveMember(identity, "unnamed session"))
+        assert isinstance(member.state, moves.MemberMoveFailed)
+        self.assertEqual(member.state.reason, reason)
+
+    def test_failed_resume_cleanup_does_not_report_the_member_as_stopped(self) -> None:
+        reason = "Fixture cleanup failed for fixture@example.invalid."
+        with (patch.object(stop_resume, "_move_now", new=REAL_MOVE_NOW),
+              patch.object(accounts, "check_move_target", return_value=accounts.MoveTargetReady(
+                  accounts.NamedAccount("claude3", self.root / ".claude3"))),
+              patch.object(stop_resume, "_record_launches"),
+              patch.object(stop_resume, "_stop", return_value=stop_resume.NotRunning("alpha")),
+              patch.object(stop_resume, "_resume_move", side_effect=OSError(reason))):
+            result, = stop_resume.move_sessions(["alpha"], "claude3", why="fixture")
+        self.assertEqual(result, stop_resume.ResumePending("alpha", "claude3", reason))
+        batch, = moves.read_move_progress()
+        state = batch.members[0].state
+        assert isinstance(state, moves.MemberMoveFailed)
+        self.assertFalse(state.stopped)
+        self.assertEqual(state.reason, "Fixture cleanup failed for [account identity].")
+
+    def test_move_progress_survives_a_detached_batch_handoff(self) -> None:
+        log = self.root / "child.log"
+
+        def prepare(row: stop_resume.LockedMoveRow, target: str, record: staff.StaffSnapshot, *,
+                    check_presence: bool) -> object:
+            return (self.up("alpha", target) if row.session == "alpha"
+                    else REAL_PREPARE_MOVE(row, target, record, check_presence=check_presence))
+
+        publish = moves.write_move_progress
+        attempts: list[moves.TrackedMove] = []
+        adopted = moves.ClaimOwner(31, "child")
+
+        def write(record: moves.TrackedMove) -> None:
+            attempts.append(record)
+            if record.owner == adopted and sum(item.owner == adopted for item in attempts) == 1:
+                raise OSError("fixture adoption failed")
+            publish(record)
+
+        with (patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": "beta", "CODEX_THREAD_ID": ""}),
+              patch.object(stop_resume, "_prepare_move", new=prepare),
+              patch.object(stop_resume, "_record_launches"),
+              patch.object(moves, "write_move_progress", side_effect=write),
+              patch.object(stop_resume, "_detach", return_value=log) as detach):
+            self.assertEqual(stop_resume.move_sessions(["beta", "alpha"], "claude3", why="fixture", user_command=True),
+                             [stop_resume.MoveHandedOff("beta"), self.up("alpha")])
+            original, = moves.read_move_progress()
+            self.assertEqual(original.initiator, moves.HandMoveSession("unnamed"))
+            self.assertIsInstance(original.members[0].state, moves.MoveQueued)
+            self.assertIsInstance(original.members[1].state, moves.MemberMoved)
+            arguments = cast(list[str], detach.call_args.args[0])
+            self.assertIsInstance(moves.read_tracked_move(original.batch_id).ended, moves.MoveNotEnded)
+            with (patch.object(stop_resume, "_own_claim_owner", return_value=adopted),
+                  redirect_stderr(io.StringIO()) as errors):
+                self.assertEqual(stop_resume.main(["batch", "--log", str(log), *arguments[1:]]), 0)
+            self.assertEqual(errors.getvalue(), "shutdown: could not write move progress (OSError)\n")
+            self.assertEqual(moves.read_tracked_move(original.batch_id).owner, adopted)
+        continued, = moves.read_move_progress()
+        self.assertEqual(continued.initiator, original.initiator)
+        self.assertEqual(continued.started, original.started)
+        self.assertEqual(continued.members[1], original.members[1])
+        self.assertEqual(continued.members[0].member, original.members[0].member)
+        self.assertIsInstance(continued.members[0].state, moves.MemberMoved)
 
     def verify_call(self, session: str = "alpha", *, pid: int = 4242, start: str = "123") -> None:
         record = step_record.StepRecord("v20261116T225500-4242-1", pid, start, Path("/w"), "build",
@@ -4590,147 +7443,1207 @@ class BuildWaitTests(unittest.TestCase):
         _ = (process / "stat").write_text(f"{pid} (bash) S 1 " + "0 " * 17 + start + "\n")
         _ = (process / "environ").write_bytes(f"CLAUDE_CODE_SESSION_ID={session}\0".encode())
 
-    def empty_view(self) -> object:
-        from types import SimpleNamespace
-        return SimpleNamespace(view=SimpleNamespace(running=(), waiting=()))
+    def join_before_cleanup(self, worker: Thread) -> None:
+        """The thread ends while HOME is the fixture; a late write never reaches the live move files."""
+        self.addCleanup(lambda: worker.join() if worker.ident is not None else None)
 
-    def test_live_verify_outside_the_snapshot_holds_its_owner(self) -> None:
-        from scripts.build_queue import admission_client
-        self.verify_call()
-        with patch.object(admission_client, "view", return_value=self.empty_view()):
-            self.assertEqual(REAL_BUILD_HOLDERS(["alpha", "beta"]), {"alpha": ("verify.sh build in /w",)})
+    def hold_row(self, session: str = "alpha") -> ExitStack:
+        holder = ExitStack()
+        self.addCleanup(holder.close)
+        _ = holder.enter_context(staff.session_operation(session, native_key=moves.native_row_key(session)))
+        return holder
 
-    def test_token_wait_defers_at_the_move_deadline(self) -> None:
-        from scripts.build_queue import admission_client
-        self.batch()
-        self.verify_call()
-        with patch.object(admission_client, "view", return_value=self.empty_view()), \
-                patch.object(stop_resume, "_build_holders", new=REAL_BUILD_HOLDERS), \
-                patch.object(stop_resume, "monotonic", side_effect=[0.0, 0.0, 1800.0]), \
-                redirect_stdout(io.StringIO()):
-            results = stop_resume.move_sessions(["alpha"], "claude3", why="auto: head", cause="auto")
-        self.assertIsInstance(results[0], stop_resume.StopFailed)
+    @contextmanager
+    def hung_operation(self, command: str, *, row: str = "alpha",
+                       ignore_term: bool = False) -> Generator[subprocess.Popen[str]]:
+        code = """
+import signal
+import sys
+from contextlib import ExitStack
+from scripts.accounts import moves
+from scripts.agents import shutdown_record
+from scripts.production import staff
+
+if sys.argv[-1] == "ignore":
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+row = sys.argv[2]
+operation = (shutdown_record.active_operation() if sys.argv[1].startswith("restart")
+             else open(sys.argv[-1], sys.argv[1]) if sys.argv[1] in ("rb", "a+b")
+             else staff.slot_operation(moves.native_row_key(row), row))
+with operation as activity, ExitStack() as locks:
+    if isinstance(activity, shutdown_record.RestartActivity):
+        if sys.argv[1] == "restart-slot":
+            locks.enter_context(staff.slot_operation(row, row))
+        else:
+            activity.claim_rows([row])
+            if sys.argv[1] == "restart-released":
+                activity.release_rows([row])
+    print("ready", flush=True)
+    signal.pause()
+"""
+        checkout = Path(__file__).resolve().parents[2]
+        env = dict(os.environ)
+        env.update(SHUTDOWN_STATE_DIR=str(self.root / "shutdown"), VERIFY_PROC_ROOT="/proc")
+        slot = self.root / "rows" / f"{moves.native_row_key('alpha')}.lock"
+        argument = str(slot) if command in ("rb", "a+b") else "ignore" if ignore_term else ""
+        with subprocess.Popen([sys.executable, "-c", code, command, row, argument],
+                              cwd=checkout, env=env, stdout=subprocess.PIPE, text=True) as child:
+            try:
+                assert child.stdout is not None
+                ready, _, _ = select.select([child.stdout], [], [], 5)
+                self.assertTrue(ready, "the fixture command did not start")
+                self.assertEqual(child.stdout.readline(), "ready\n")
+                def fixture_process(pid: int) -> bool:
+                    return pid == child.pid
+
+                with patch.dict(os.environ, {"SHUTDOWN_STATE_DIR": env["SHUTDOWN_STATE_DIR"]}):
+                    # The fixture owns the child. A real move runs in a separate process.
+                    with patch.object(lock_holder, "_outside_move", new=fixture_process):
+                        yield child
+            finally:
+                if child.poll() is None:
+                    child.kill()
+                _ = child.wait(timeout=5)
+
+    def move_at_the_limit(self, reference: str = "alpha", *, source_account: str = "") -> stop_resume.MoveResult:
+        result, = self.moves_at_the_limit(reference, source_account=source_account)
+        return result
+
+    def moves_at_the_limit(self, *references: str, source_account: str = "",
+                           grace_seconds: float = 0.2) -> list[stop_resume.MoveResult]:
+        clock = [0.0]
+        number = conf.ConfigRead.number
+        text = conf.ConfigRead.text
+
+        def value(settings: conf.ConfigRead, key: str) -> float:
+            return 0.01 if key == "move.stuck_seconds" else number(settings, key)
+
+        def text_value(settings: conf.ConfigRead, key: str, *, recover_invalid: bool = True) -> str:
+            return f"{grace_seconds:g}" if key == "kill_grace_seconds" else text(settings, key, recover_invalid=recover_invalid)
+
+        def advance(seconds: float) -> None:
+            clock[0] += seconds
+
+        with (patch.object(conf.ConfigRead, "number", new=value),
+              patch.object(conf.ConfigRead, "text", new=text_value),
+              patch.object(stop_resume, "monotonic", side_effect=lambda: clock[0]),
+              patch.object(time, "sleep", side_effect=advance)):
+            return stop_resume.move_sessions(list(references), "claude3", why="by hand", user_command=True,
+                                             source_accounts=dict.fromkeys(references, source_account))
+
+    @unittest.skipUnless(process_stop.supported(), "requires Linux pidfds")
+    def test_a_hand_move_ends_a_proved_slot_holder_and_moves_the_row(self) -> None:
+        with (self.hung_operation("resume") as child, redirect_stdout(io.StringIO()) as output,
+              patch.object(limit_stops, "record") as stop):
+            self.assertEqual(self.move_at_the_limit(), self.up("alpha"))
+            self.assertEqual(child.wait(timeout=5), -signal.SIGTERM)
+        self.assertEqual(self.moved, [["alpha"]])
+        self.assertEqual(output.getvalue(), f"alpha: ended a hung resume (pid {child.pid}) after 0.01 s "
+                         + "and moved it to claude3\n")
+        stop.assert_called_once_with(limit_stops.ConfigLimit("shutdown", "move.stuck_seconds"), 0.01,
+                                     f"account move ended a hung resume (pid {child.pid}) that held alpha")
+
+    @unittest.skipUnless(process_stop.supported(), "requires Linux pidfds")
+    def test_a_hand_move_records_an_unknown_holder_as_a_task(self) -> None:
+        with self.hung_operation("fixture-task") as child, redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(self.move_at_the_limit(), self.up("alpha"))
+            self.assertEqual(child.wait(timeout=5), -signal.SIGTERM)
+        self.assertIn("ended a hung task", output.getvalue())
+        batch, = moves.read_move_progress()
+        state = batch.members[0].state
+        assert isinstance(state, moves.MemberMoved)
+        self.assertEqual(state.recovered_holder, "task")
+
+    @unittest.skipUnless(process_stop.supported(), "requires Linux pidfds")
+    def test_a_hand_move_uses_the_kernel_lock_when_the_holder_record_is_stale(self) -> None:
+        with (self.hung_operation("resume") as child, self.hung_operation("a+b") as waiter,
+              self.hung_operation("rb") as reader):
+            slot = self.root / "rows" / f"{moves.native_row_key('alpha')}.lock"
+            _ = slot.write_text(json.dumps({"pid": 2147483647, "start": "gone", "command": "restart"}))
+
+            def fixture_process(pid: int) -> bool:
+                return pid in (child.pid, waiter.pid, reader.pid)
+
+            with patch.object(lock_holder, "_outside_move", new=fixture_process):
+                self.assertEqual(self.move_at_the_limit(), self.up("alpha"))
+            self.assertEqual(child.wait(timeout=5), -signal.SIGTERM)
+            self.assertIsNone(waiter.poll())
+            self.assertIsNone(reader.poll())
+        self.assertEqual(self.moved, [["alpha"]])
+
+    @unittest.skipUnless(process_stop.supported(), "requires Linux pidfds")
+    def test_a_hand_move_leaves_a_holder_with_a_wrong_record_start(self) -> None:
+        with self.hung_operation("resume") as child:
+            path = self.root / "rows" / f"{moves.native_row_key('alpha')}.lock"
+            _ = path.write_text(json.dumps({"pid": child.pid, "start": "wrong start", "command": "resume alpha"}))
+            with patch.object(signal, "pidfd_send_signal", side_effect=AssertionError("unexpected signal")):
+                result = self.move_at_the_limit()
+            self.assertIsNone(child.poll())
+        assert isinstance(result, moves.MoveWaitingForRow)
+        self.assertIn(f"pid {child.pid}: resume alpha", result.reason)
+        self.assertEqual(result.command, moves.batch_move_command("alpha", "claude3", user_command=True))
         self.assertEqual(self.moved, [])
 
-    def test_a_workers_waiting_verify_call_holds_its_director(self) -> None:
-        from scripts.build_queue import admission_client
+    @unittest.skipUnless(process_stop.supported(), "requires Linux pidfds")
+    def test_a_hand_move_reports_a_holder_that_stays_live_after_kill(self) -> None:
+        sent: list[int] = []
 
-        self.batch()
-        run = self.root / "run"
-        director = staff.StaffRow(staff.StaffId("director"), "unit", "alpha", staff.STAFF_ROOT,
-            current_session=staff.StaffId("alpha"), run=staff.OpenRun(run))
-        for identity in ("CODEX_THREAD_ID", "CLAUDE_CODE_SESSION_ID"):
-            with self.subTest(identity=identity):
-                self.verify_call("worker")
-                _ = (self.root / "proc/4242/environ").write_bytes(
-                    f"{identity}=worker\0UNIT_RUN_DIR={run}\0".encode())
-                with patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot((director,))), \
-                        patch.object(admission_client, "view", return_value=self.empty_view()), \
-                        patch.object(stop_resume, "_build_holders", new=REAL_BUILD_HOLDERS), \
-                        patch.object(stop_resume, "monotonic", side_effect=[0.0, 0.0, 1800.0]), \
-                        redirect_stdout(io.StringIO()):
-                    results = stop_resume.move_sessions(["alpha"], "claude3", why="auto: head", cause="auto")
-                self.assertIsInstance(results[0], stop_resume.BuildMoveDeferred)
-                self.assertEqual(self.moved, [])
+        def signal_fixture(_descriptor: int, number: int) -> None:
+            sent.append(number)
 
-    def test_unreadable_staff_with_a_workers_live_verify_call_defers_the_move(self) -> None:
-        from scripts.build_queue import admission_client
-
-        self.verify_call("worker")
-        run = self.root / "run"
-        _ = (self.root / "proc/4242/environ").write_bytes(
-            f"CLAUDE_CODE_SESSION_ID=worker\0UNIT_RUN_DIR={run}\0".encode())
-        record = self.root / "staff.json"
-        _ = record.write_text("unreadable staff record")
-        with patch.dict(os.environ, {"STAFF_FILE": str(record)}), \
-                patch.object(admission_client, "view", return_value=self.empty_view()), \
-                patch.object(stop_resume, "_build_holders", new=REAL_BUILD_HOLDERS), \
-                redirect_stdout(io.StringIO()) as shown:
-            results = stop_resume.move_sessions(["alpha"], "claude3", why="auto: head", cause="auto")
-        self.assertIsInstance(results[0], stop_resume.BuildMoveDeferred)
+        with (self.hung_operation("start", ignore_term=True) as child,
+              patch.object(signal, "pidfd_send_signal", new=signal_fixture)):
+            result = self.move_at_the_limit()
+            self.assertIsNone(child.poll())
+        assert isinstance(result, moves.MoveWaitingForRow)
+        self.assertIn(f"pid {child.pid}:", result.reason)
+        self.assertEqual(result.command, moves.batch_move_command("alpha", "claude3", user_command=True))
+        self.assertEqual(sent, [signal.SIGTERM, signal.SIGKILL])
         self.assertEqual(self.moved, [])
-        self.assertIn("ownership is unreadable", shown.getvalue())
 
-    def test_unread_verify_identity_cannot_prove_the_build_ended(self) -> None:
-        from scripts.build_queue import admission_client
-        self.verify_call()
-        _ = (self.root / "proc/4242/stat").write_text("unreadable identity")
-        with patch.object(admission_client, "view", return_value=self.empty_view()):
-            self.assertIsInstance(REAL_BUILD_HOLDERS(["alpha"]), stop_resume.BuildQueueUnreadable)
+    @unittest.skipUnless(process_stop.supported(), "requires Linux pidfds")
+    def test_a_hand_move_ends_a_restart_and_forgets_only_its_row(self) -> None:
+        row = self.restart_row()
+        up = self.up(row.current_session)
+        forget_moved = shutdown_record.forget_moved
 
-    def test_verify_identity_rechecks_and_preserves_unreadable_evidence(self) -> None:
-        from scripts.build_queue import admission_client
-        from scripts.lib import process_start
+        def confirm(*_args: object) -> stop_resume.ClaudeUp:
+            self.assertEqual(shutdown_record.read(), [row.id, "another-row"])
+            return up
 
-        for state in (process_start.Gone(), process_start.Started("999"),
-                      process_start.Zombie("123"), process_start.Unreadable("denied")):
-            with self.subTest(state=type(state).__name__):
-                self.verify_call()
-                with patch.object(admission_client, "view", return_value=self.empty_view()), \
-                        patch.object(process_start, "process_start", side_effect=[process_start.Started("123"), state]):
-                    result = REAL_BUILD_HOLDERS(["alpha"])
-                if isinstance(state, process_start.Unreadable):
-                    self.assertIsInstance(result, stop_resume.BuildQueueUnreadable)
-                else:
-                    self.assertEqual(result, {})
+        def record_outcome(*_args: object) -> None:
+            self.assertEqual(shutdown_record.read(), ["another-row"])
 
-    def test_verify_records_keep_unknown_ownership_and_ignore_other_sessions(self) -> None:
-        from scripts.build_queue import admission_client
+        def forget_under_lock(row_id: str) -> None:
+            path = self.root / "rows" / f"{row.id}.lock"
+            with path.open("rb") as lock, self.assertRaises(BlockingIOError):
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            forget_moved(row_id)
 
-        for owner in ("beta", ""):
-            with self.subTest(owner=owner):
-                self.verify_call(owner)
-                with patch.object(admission_client, "view", return_value=self.empty_view()):
-                    result = REAL_BUILD_HOLDERS(["alpha"])
-                if owner:
-                    self.assertEqual(result, {})
-                else:
-                    self.assertIsInstance(result, stop_resume.BuildQueueUnreadable)
-        self.verify_call()
-        (self.root / "proc/4242/environ").unlink()
-        with patch.object(admission_client, "view", return_value=self.empty_view()):
-            self.assertIsInstance(REAL_BUILD_HOLDERS(["alpha"]), stop_resume.BuildQueueUnreadable)
+        for already_on_target in (False, True):
+            source = (stop_resume.LiveMoveSource(up, 123, "fixture") if already_on_target
+                      else stop_resume.StoppedMoveSource())
+            with (self.subTest(already_on_target=already_on_target), self.hung_operation("restart") as child,
+                  redirect_stdout(io.StringIO()) as output,
+                  patch.object(stop_resume, "_move_now", new=REAL_MOVE_NOW),
+                  patch.object(accounts, "check_move_target", return_value=accounts.MoveTargetReady(
+                      accounts.NamedAccount("claude3", self.root / ".claude3"))),
+                  patch.object(stop_resume, "_read_move_source", return_value=source),
+                  patch.object(member_account, "repair_home", side_effect=confirm) as repair,
+                  patch.object(stop_resume, "_record_launches"),
+                  patch.object(stop_resume, "_stop", return_value=stop_resume.NotRunning(row.current_session)) as stop,
+                  patch.object(stop_resume, "_resume_move", side_effect=confirm) as resume,
+                  patch.object(shutdown_record, "forget_moved", side_effect=forget_under_lock) as forget,
+                  patch.object(stop_resume, "_record_move_outcome", new=record_outcome)):
+                shutdown_record.save([row.id, "another-row"])
+                self.assertEqual(self.move_at_the_limit(row.id), up)
+                self.assertEqual(child.wait(timeout=5), -signal.SIGTERM)
+                self.assertEqual(shutdown_record.read(), ["another-row"])
+            forget.assert_called_once_with(row.id)
+            if already_on_target:
+                repair.assert_called_once()
+                resume.assert_not_called()
+                stop.assert_not_called()
+            else:
+                resume.assert_called_once()
+            self.assertEqual(output.getvalue(), f"{row.name}: ended a hung restart (pid {child.pid}) after 0.01 s "
+                             + "and moved it to claude3. Restart left 1 rows. Run ~/.claude/scripts/lib/py "
+                             + "~/.claude/scripts/agents/shutdown.py restart to finish them\n")
 
-    def test_dead_and_reused_verify_records_do_not_hold_the_director(self) -> None:
-        from scripts.build_queue import admission_client
+    @unittest.skipUnless(process_stop.supported(), "requires Linux pidfds")
+    def test_a_hand_move_preserves_a_restart_of_a_different_row(self) -> None:
+        row = self.restart_row()
+        with (self.hung_operation("restart", row="beta") as child,
+              patch.object(signal, "pidfd_send_signal") as send):
+            shutdown_record.save([row.id, "beta"])
+            result = self.move_at_the_limit(row.id)
+            self.assertIsNone(child.poll())
+            self.assertEqual(shutdown_record.read(), [row.id, "beta"])
+        send.assert_not_called()
+        self.assertIsInstance(result, moves.MoveWaitingForRow)
+        self.assertEqual(self.moved, [])
 
-        self.verify_call()
-        process = self.root / "proc/4242/stat"
-        for stat in ("4242 (bash) S 1 " + "0 " * 17 + "999\n", ""):
-            with self.subTest(stat=stat):
-                if stat:
-                    _ = process.write_text(stat)
-                else:
-                    process.unlink()
-                with patch.object(admission_client, "view", return_value=self.empty_view()):
-                    self.assertEqual(REAL_BUILD_HOLDERS(["alpha"]), {})
+    @unittest.skipUnless(process_stop.supported(), "requires Linux pidfds")
+    def test_a_hand_move_needs_a_current_restart_claim_or_a_recorded_slot_holder(self) -> None:
+        row = self.restart_row()
+        for operation in ("restart-released", "restart-slot"):
+            with (self.subTest(operation=operation), self.hung_operation(operation) as child,
+                  patch.object(signal, "pidfd_send_signal") as send):
+                shutdown_record.save([row.id])
+                if operation == "restart-slot":
+                    (shutdown_record.record_path().with_suffix(".holders") / str(child.pid)).unlink()
+                self.assertIsInstance(self.move_at_the_limit(row.id), moves.MoveWaitingForRow)
+                self.assertIsNone(child.poll())
+                send.assert_not_called()
 
-    def test_mixed_batch_moves_only_the_free_director_at_the_deadline(self) -> None:
-        self.batch()
-        held = {"alpha": ("build in /w",)}
-        with patch.object(stop_resume, "_build_holders", return_value=held), \
-                patch.object(stop_resume, "monotonic", side_effect=[0.0, 0.0, 1800.0]), \
-                redirect_stdout(io.StringIO()):
-            results = stop_resume.move_sessions(["alpha", "beta"], "claude3", why="auto: head", cause="auto")
-        self.assertIsInstance(results[0], stop_resume.StopFailed)
-        self.assertEqual(results[1], self.up["beta"])
+    @unittest.skipUnless(process_stop.supported(), "requires Linux pidfds")
+    def test_a_hand_move_keeps_the_restart_row_when_the_target_refuses(self) -> None:
+        row = self.restart_row()
+        with (self.hung_operation("restart") as child,
+              patch.object(stop_resume, "_move_now", new=REAL_MOVE_NOW),
+              patch.object(accounts, "check_move_target", return_value=accounts.MoveRefused("fixture refused"))):
+            shutdown_record.save([row.id, "another-row"])
+            result = self.move_at_the_limit(row.id)
+            self.assertEqual(child.wait(timeout=5), -signal.SIGTERM)
+            self.assertEqual(shutdown_record.read(), [row.id, "another-row"])
+        assert isinstance(result, stop_resume.StopFailed)
+        self.assertIn("fixture refused", result.reason)
+
+    @unittest.skipUnless(process_stop.supported(), "requires Linux pidfds")
+    def test_a_hand_move_reports_pending_cleanup_after_restart_recovery(self) -> None:
+        row = self.restart_row()
+        up = self.up(row.current_session)
+        with (self.hung_operation("restart") as child, redirect_stdout(io.StringIO()) as output,
+              redirect_stderr(io.StringIO()) as errors,
+              patch.object(stop_resume, "_move_now", new=REAL_MOVE_NOW),
+              patch.object(accounts, "check_move_target", return_value=accounts.MoveTargetReady(
+                  accounts.NamedAccount("claude3", self.root / ".claude3"))),
+              patch.object(stop_resume, "_record_launches"),
+              patch.object(stop_resume, "_stop", return_value=stop_resume.NotRunning(row.current_session)),
+              patch.object(stop_resume, "_resume_move", return_value=up),
+              patch.object(shutdown_record, "forget_moved", side_effect=shutdown_record.RecordBusy("fixture busy"))):
+            shutdown_record.save([row.id, "another-row"])
+            self.assertEqual(self.move_at_the_limit(row.id, source_account="claude1"), up)
+            self.assertEqual(child.wait(timeout=5), -signal.SIGTERM)
+            self.assertEqual(shutdown_record.read(), [row.id, "another-row"])
+            self.assertEqual(errors.getvalue(), f"{row.name}: could not remove the row from "
+                             + f"{shutdown_record.record_path()}: fixture busy\n")
+        self.assertEqual(output.getvalue(), f"{row.name}: ended a hung restart (pid {child.pid}) after 0.01 s "
+                         + "and moved it to claude3\n")
+
+    def test_an_ordinary_move_leaves_the_restart_record_alone(self) -> None:
+        row = self.restart_row()
+        up = self.up(row.current_session)
+        with (patch.object(stop_resume, "_move_now", new=REAL_MOVE_NOW),
+              patch.object(accounts, "check_move_target", return_value=accounts.MoveTargetReady(
+                  accounts.NamedAccount("claude3", self.root / ".claude3"))),
+              patch.object(stop_resume, "_record_launches"),
+              patch.object(stop_resume, "_stop", return_value=stop_resume.NotRunning(row.current_session)),
+              patch.object(stop_resume, "_resume_move", return_value=up),
+              patch.object(shutdown_record, "forget_moved") as forget):
+            for user_command in (False, True):
+                with self.subTest(user_command=user_command):
+                    shutdown_record.save([row.id])
+                    self.assertEqual(stop_resume.move_sessions([row.id], "claude3", why="fixture",
+                                                               user_command=user_command), [up])
+                    self.assertEqual(shutdown_record.read(), [row.id])
+            forget.assert_not_called()
+
+    def test_holder_record_errors_do_not_change_the_restart_result(self) -> None:
+        real_unlink = Path.unlink
+
+        def unlink_holder(path: Path, *, missing_ok: bool = False) -> None:
+            if path.parent.name == "restart.holders" and path.name == str(os.getpid()):
+                raise OSError("fixture cleanup")
+            real_unlink(path, missing_ok=missing_ok)
+
+        for publishing in (True, False):
+            with (self.subTest(publishing=publishing), redirect_stderr(io.StringIO()) as output,
+                  patch.object(restart, "_restart", return_value=17) as action):
+                error = "fixture write" if publishing else "fixture cleanup"
+                failure = (patch.object(shutdown_record, "write_text_atomic", side_effect=OSError(error))
+                           if publishing else patch.object(Path, "unlink", new=unlink_holder))
+                with failure:
+                    self.assertEqual(restart.restart(), 17)
+                action.assert_called_once()
+                self.assertEqual(output.getvalue(), f"restart: holder record anomaly: {error}\n")
+
+    @unittest.skipUnless(process_stop.supported(), "requires Linux pidfds")
+    def test_a_hand_move_ends_both_holders_before_a_slow_first_start(self) -> None:
+        with self.hung_operation("resume") as first, self.hung_operation("resume", row="beta") as second:
+            sent: list[int] = []
+            real_send = signal.pidfd_send_signal
+
+            def outside_move(pid: int) -> bool:
+                return pid in (first.pid, second.pid)
+
+            def send(descriptor: int, sig: int) -> None:
+                sent.append(sig)
+                real_send(descriptor, sig)
+
+            def start(selected: list[str], target: str, **_options: object) -> list[stop_resume.MoveResult]:
+                if not self.moved:
+                    self.assertEqual(sent, [signal.SIGTERM, signal.SIGTERM])
+                    child = first if selected == ["alpha"] else second
+                    self.assertEqual(child.poll(), -signal.SIGTERM)
+                    time.sleep(2)
+                self.moved.append(selected)
+                return [self.up(name, target) for name in selected]
+
+            with (patch.object(lock_holder, "_outside_move", new=outside_move),
+                  patch.object(signal, "pidfd_send_signal", new=send),
+                  patch.object(stop_resume, "_move_now", side_effect=start)):
+                self.assertEqual(self.moves_at_the_limit("alpha", "beta"), [self.up("alpha"), self.up("beta")])
+            self.assertEqual(first.wait(timeout=5), -signal.SIGTERM)
+            self.assertEqual(second.wait(timeout=5), -signal.SIGTERM)
+        self.assertCountEqual(self.moved, [["alpha"], ["beta"]])
+
+    @unittest.skipUnless(process_stop.supported(), "requires Linux pidfds")
+    def test_deadline_sends_both_terms_during_a_free_rows_start(self) -> None:
+        from threading import Event
+
+        number = conf.ConfigRead.number
+        text = conf.ConfigRead.text
+        sent: list[int] = []
+        escalated = Event()
+        starting = Event()
+        real_send = signal.pidfd_send_signal
+
+        def seconds(settings: conf.ConfigRead, key: str) -> float:
+            return 0.5 if key == "move.stuck_seconds" else number(settings, key)
+
+        def grace(settings: conf.ConfigRead, key: str, *, recover_invalid: bool = True) -> str:
+            return "0.2" if key == "kill_grace_seconds" else text(settings, key, recover_invalid=recover_invalid)
+
+        def send(descriptor: int, sig: int) -> None:
+            self.assertTrue(starting.is_set())
+            sent.append(sig)
+            real_send(descriptor, sig)
+            if sig == signal.SIGKILL:
+                escalated.set()
+
+        def prepare(row: stop_resume.LockedMoveRow, target: str, record: staff.StaffSnapshot, *,
+                    check_presence: bool) -> object:
+            if row.session == "free" and slow_step == "prepare":
+                starting.set()
+                self.assertTrue(escalated.wait(HOLDER_END_WAIT_SECONDS))
+            return REAL_PREPARE_MOVE(row, target, record, check_presence=check_presence)
+
+        def start(selected: list[str], target: str, **_options: object) -> list[stop_resume.MoveResult]:
+            if selected == ["free"] and slow_step == "start":
+                starting.set()
+                self.assertTrue(escalated.wait(HOLDER_END_WAIT_SECONDS))
+            self.moved.append(selected)
+            return [self.up(name, target) for name in selected]
+
+        for slow_step in ("prepare", "start"):
+            sent.clear()
+            escalated.clear()
+            starting.clear()
+            self.moved.clear()
+            with (self.subTest(slow_step=slow_step), self.hung_operation("resume", ignore_term=True) as first,
+                  self.hung_operation("resume", row="beta") as second):
+                def outside_move(pid: int) -> bool:
+                    return pid in (first.pid, second.pid)
+
+                with (patch.object(lock_holder, "_outside_move", new=outside_move),
+                      patch.object(conf.ConfigRead, "number", new=seconds),
+                      patch.object(conf.ConfigRead, "text", new=grace),
+                      patch.object(signal, "pidfd_send_signal", new=send),
+                      patch.object(stop_resume, "_prepare_move", side_effect=prepare),
+                      patch.object(stop_resume, "_move_now", side_effect=start)):
+                    names = ["alpha", "beta", "free"]
+                    self.assertEqual(stop_resume.move_sessions(names, "claude3", why="fixture", user_command=True),
+                                     [self.up(name) for name in names])
+                self.assertEqual(first.wait(timeout=5), -signal.SIGKILL)
+                self.assertEqual(second.wait(timeout=5), -signal.SIGTERM)
+                self.assertEqual(sent, [signal.SIGTERM, signal.SIGTERM, signal.SIGKILL])
+                self.assertEqual(self.moved[0], ["free"])
+                self.assertCountEqual(self.moved[1:], [["alpha"], ["beta"]])
+
+    @unittest.skipUnless(process_stop.supported(), "requires Linux pidfds")
+    def test_a_row_retries_while_another_holder_still_runs(self) -> None:
+        with self.hung_operation("resume", row="beta", ignore_term=True) as second, self.hung_operation("resume") as first:
+            def outside_move(pid: int) -> bool:
+                return pid in (first.pid, second.pid)
+
+            def start(selected: list[str], target: str, **_options: object) -> list[stop_resume.MoveResult]:
+                if selected == ["alpha"]:
+                    self.assertEqual(first.poll(), -signal.SIGTERM)
+                    self.assertIsNone(second.poll())
+                    second.send_signal(signal.SIGKILL)
+                self.moved.append(selected)
+                return [self.up(name, target) for name in selected]
+
+            with (patch.object(lock_holder, "_outside_move", new=outside_move),
+                  patch.object(stop_resume, "_move_now", side_effect=start)):
+                self.assertEqual(self.moves_at_the_limit("beta", "alpha", grace_seconds=5),
+                                 [self.up("beta"), self.up("alpha")])
+            self.assertEqual(second.wait(timeout=5), -signal.SIGKILL)
+        self.assertEqual(self.moved, [["alpha"], ["beta"]])
+
+    @unittest.skipUnless(process_stop.supported(), "requires Linux pidfds")
+    def test_the_watch_leaves_a_row_the_move_already_took(self) -> None:
+        from threading import Event
+
+        alpha = self.hold_row()
+        beta = self.hold_row("beta")
+        checking = Event()
+        replaced = Event()
+        checked = Event()
+        number = conf.ConfigRead.number
+        end_all = lock_holder.end_all
+        children: list[subprocess.Popen[str]] = []
+        proofs: list[lock_holder.ProvedLockHolder] = []
+
+        def seconds(settings: conf.ConfigRead, key: str) -> float:
+            return 0.1 if key == "move.stuck_seconds" else number(settings, key)
+
+        def prove(row: stop_resume.RowHeld) -> lock_holder.ProvedLockHolder | None:
+            if row.session == "alpha":
+                checking.set()
+                self.assertTrue(replaced.wait(5))
+            proof = REAL_HUNG_ROW_HOLDER(row)
+            if proof is not None:
+                proofs.append(proof)
+            return proof
+
+        def retry(_deadline: float) -> bool:
+            self.assertTrue(checking.wait(5))
+            alpha.close()
+            beta.close()
+            return True
+
+        def end(holders: Mapping[lock_holder.ProvedLockHolder, Callable[[], lock_holder.ProvedLockHolder | None]],
+                seconds: float, *, publish: lock_holder.HolderOutcome,
+                send_if_waiting: lock_holder.SignalGuard | None = None) -> None:
+            try:
+                end_all(holders, seconds, publish=publish, send_if_waiting=send_if_waiting)
+            finally:
+                checked.set()
+
+        with ExitStack() as replacement:
+            def prepare(row: stop_resume.LockedMoveRow, target: str, record: staff.StaffSnapshot, *,
+                        check_presence: bool) -> object:
+                if row.session == "alpha":
+                    return self.up("alpha")
+                children.append(replacement.enter_context(self.hung_operation("resume")))
+                replaced.set()
+                self.assertTrue(checked.wait(5))
+                return REAL_PREPARE_MOVE(row, target, record, check_presence=check_presence)
+
+            with (patch.object(conf.ConfigRead, "number", new=seconds),
+                  patch.object(stop_resume, "_await_row_operation", new=retry),
+                  patch.object(stop_resume, "_hung_row_holder", new=prove),
+                  patch.object(lock_holder, "end_all", new=end),
+                  patch.object(stop_resume, "_prepare_move", new=prepare)):
+                self.assertEqual(stop_resume.move_sessions(["alpha", "beta"], "claude3", why="fixture", user_command=True),
+                                 [self.up("alpha"), self.up("beta")])
+            child, = children
+            self.assertEqual([proof.record.pid for proof in proofs], [child.pid])
+            self.assertIsNone(child.poll())
         self.assertEqual(self.moved, [["beta"]])
 
-    def test_the_reader_names_running_and_waiting_steps_of_the_selected_sessions(self) -> None:
-        from types import SimpleNamespace
-        from scripts.build_queue import admission_client, admission_protocol
+    def test_mac_rechecks_the_lock_and_process_start_before_kill(self) -> None:
+        path = self.root / "slot.lock"
+        path.touch()
+        target = path.stat()
+        record = lock_holder.HolderRecord(12345, "resume", "fixture-start")
+        proof = lock_holder.ProvedLockHolder(record, path, "WRITE", target.st_dev, target.st_ino)
+        for lock_held, same_start, still_waiting in ((False, True, True), (False, False, True), (True, False, True),
+                                                    (True, True, True), (True, True, False)):
+            with self.subTest(lock_held=lock_held, same_start=same_start, still_waiting=still_waiting):
+                calls: list[str] = []
+                outcomes: list[tuple[lock_holder.ProvedLockHolder, lock_holder.HolderEnd]] = []
 
-        def step(session: str, name: str, folder: str) -> SimpleNamespace:
-            return SimpleNamespace(session_id=session, step=name, folder=folder)
+                def publish(checked: lock_holder.ProvedLockHolder, outcome: lock_holder.HolderEnd) -> None:
+                    outcomes.append((checked, outcome))
 
-        reading = SimpleNamespace(view=SimpleNamespace(
-            running=(step("alpha", "nextest", "/w"), step("", "compile", ""), step("gamma", "check", "/g")),
-            waiting=(step("alpha", "clippy", ""),)))
-        with patch.object(admission_client, "view", return_value=reading):
-            self.assertEqual(REAL_BUILD_HOLDERS(["alpha", "beta"]), {"alpha": ("nextest in /w", "clippy")})
-        with patch.object(admission_client, "view", side_effect=admission_protocol.AdmissionUnavailable("no socket")):
-            self.assertEqual(REAL_BUILD_HOLDERS(["alpha"]), stop_resume.BuildQueueUnreadable("no socket"))
+                def recheck() -> lock_holder.ProvedLockHolder | None:
+                    second = bool(calls)
+                    calls.append("lock")
+                    return proof if not second or lock_held else None
 
+                def read_start(pid: int) -> process_start.Started:
+                    self.assertEqual(pid, record.pid)
+                    second = "start" in calls
+                    calls.append("start")
+                    return process_start.Started("new-start" if second and not same_start else record.start)
 
-if __name__ == "__main__":
-    _ = unittest.main()
+                def send(pid: int, sig: int) -> None:
+                    self.assertEqual(pid, record.pid)
+                    calls.append(signal.Signals(sig).name)
+
+                def send_if_waiting(_proof: lock_holder.ProvedLockHolder, send_signal: Callable[[], None]) -> bool:
+                    if "SIGTERM" in calls and not still_waiting:
+                        return False
+                    send_signal()
+                    return True
+
+                def observe(pending: list[lock_holder.SignalGroup],
+                            report: lock_holder.HolderOutcome,
+                            _seconds: float) -> None:
+                    if "SIGKILL" in calls:
+                        report(proof, lock_holder.HolderEnd.ENDED)
+                        pending.clear()
+
+                with (patch.object(sys, "platform", "darwin"),
+                      patch.object(process_start, "process_start", new=read_start),
+                      patch.object(lock_holder, "_wait_for_exits", new=observe),
+                      patch.object(os, "kill", new=send)):
+                    lock_holder.end_all({proof: recheck}, 0.2, publish=publish, send_if_waiting=send_if_waiting)
+                expected = ["lock", "start", "SIGTERM", "lock"]
+                if lock_held:
+                    expected.append("start")
+                if lock_held and same_start and still_waiting:
+                    expected.append("SIGKILL")
+                else:
+                    expected.append("start")
+                self.assertEqual(calls, expected)
+                ended = not same_start or (lock_held and still_waiting)
+                self.assertEqual(outcomes, [(proof, lock_holder.HolderEnd.ENDED if ended
+                                             else lock_holder.HolderEnd.RELEASED)])
+
+    def test_an_automatic_move_with_a_live_step_moves_at_once(self) -> None:
+        from scripts.build_queue import admission_client
+
+        # A live verify call and a queue row exist; the move reads neither.
+        live_step = {"VERIFY_STEPS_DIR": str(self.root / "records"), "VERIFY_PROC_ROOT": str(self.root / "proc")}
+        with patch.dict(os.environ, live_step):
+            self.verify_call()
+        for cause in ("auto", "refusal", "credits off"):
+            with self.subTest(cause=cause), \
+                    patch.object(admission_client, "view", side_effect=AssertionError("queue read")):
+                self.moved = []
+                results = stop_resume.move_sessions(["alpha", "beta"], "claude3", why="auto: head", cause=cause)
+                self.assertEqual(results, [self.up("alpha"), self.up("beta")])
+                self.assertEqual(self.moved, [["alpha", "beta"]])
+
+    def test_a_caller_hands_the_whole_batch_to_a_child(self) -> None:
+        with patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": "alpha"}), \
+                patch.object(stop_resume, "_record_launches"), \
+                patch.object(stop_resume, "_handoff_batch") as handoff:
+            results = stop_resume.move_sessions(["alpha", "beta"], "claude3", why="auto: head", cause="auto")
+        self.assertEqual(results, [stop_resume.MoveHandedOff("alpha"), stop_resume.MoveHandedOff("beta")])
+        self.assertEqual(handoff.call_args.args[:2], (["alpha", "beta"], "claude3"))
+        self.assertEqual(self.moved, [])
+
+    def test_failed_handoff_reports_each_member(self) -> None:
+        with patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": "alpha"}), \
+                patch.object(stop_resume, "_record_launches"), \
+                patch.object(stop_resume, "_detach", side_effect=OSError("fixture launch failed")):
+            results = stop_resume.move_sessions(["alpha", "beta"], "claude3", why="move", cause="auto")
+        self.assertEqual(results, [stop_resume.StopFailed("alpha", "fixture launch failed"),
+                                   stop_resume.StopFailed("beta", "fixture launch failed")])
+        self.assertEqual(self.moved, [])
+        progress, = moves.read_move_progress()
+        saved = moves.read_tracked_move(progress.batch_id)
+        self.assertIsInstance(saved.ended, datetime)
+        self.assertEqual([row.state.reason for row in saved.progress.members
+                          if isinstance(row.state, moves.MemberMoveFailed)], ["fixture launch failed"] * 2)
+
+    def test_linux_launch_refusal_ends_the_batch(self) -> None:
+        refusal = subprocess.CalledProcessError(1, ["systemd-run"], stderr=
+            "Failed to start transient service unit: Access denied for fixture@example.invalid.\n")
+        reason = "Failed to start transient service unit: Access denied for [account identity]."
+        with (patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": "alpha", "CODEX_THREAD_ID": ""}),
+              patch.object(stop_resume, "_record_launches"),
+              patch.object(showrunners, "own_name", return_value=""),
+              patch.object(subprocess, "run", side_effect=refusal) as launch):
+            results = stop_resume.move_sessions(["alpha", "beta"], "claude3", why="fixture")
+        self.assertEqual(launch.call_count, 1)
+        argv = cast(list[str], launch.call_args.args[0])
+        self.assertEqual(argv[0], "systemd-run")
+        self.assertIn("--service-type=notify", argv)
+        self.assertEqual(results, [stop_resume.StopFailed(member, reason) for member in ("alpha", "beta")])
+        self.assertEqual(self.moved, [])
+        progress, = moves.read_move_progress()
+        saved = moves.read_tracked_move(progress.batch_id)
+        self.assertIsInstance(saved.ended, datetime)
+        self.assertEqual([row.state.reason for row in saved.progress.members
+                          if isinstance(row.state, moves.MemberMoveFailed)], [reason] * 2)
+
+    def test_an_unconfirmed_linux_launch_preserves_the_childs_record(self) -> None:
+        child_owner = moves.ClaimOwner(31, "child")
+        launcher = ["systemd-run"]
+        for error in (subprocess.CalledProcessError(-signal.SIGTERM, launcher),
+                      subprocess.TimeoutExpired(launcher, 15),
+                      subprocess.CalledProcessError(1, launcher, stderr="Failed to request invocation ID for unit: fixture")):
+            adopted: list[moves.TrackedMove] = []
+
+            def launch(argv: list[str], **_options: object) -> Never:
+                batch = argv[argv.index("--request-id") + 1]
+
+                def read_adopted(*_args: object, **_kwargs: object) -> list[stop_resume.MoveResult]:
+                    adopted.append(moves.read_tracked_move(batch))
+                    return []
+
+                with (patch.dict(os.environ), patch.object(stop_resume, "notify_ready"),
+                      patch.object(stop_resume, "_own_claim_owner", return_value=child_owner),
+                      patch.object(stop_resume, "move_sessions", new=read_adopted)):
+                    self.assertEqual(Context().run(stop_resume.main, argv[argv.index("batch"):]), 0)
+                raise error
+
+            with (self.subTest(error=error),
+                  patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": "alpha", "CODEX_THREAD_ID": ""}),
+                  patch.object(stop_resume, "_record_launches"),
+                  patch.object(showrunners, "own_name", return_value=""),
+                  patch.object(subprocess, "run", new=launch),
+                  patch.object(limit_stops, "record") as stop):
+                results = stop_resume.move_sessions(["alpha"], "claude3", why="fixture", user_command=True)
+                self.assertEqual(results, [stop_resume.StopFailed("alpha", "The launcher could not confirm the move start.")])
+                self.assertEqual(stop.call_args_list, [call(
+                    limit_stops.CodeLimit("scripts/agents/stop_resume.py _DETACHED_START_SECONDS"), 15,
+                    "detached batch start not confirmed")] if isinstance(error, subprocess.TimeoutExpired) else [])
+                record, = adopted
+                self.assertEqual(record.owner, child_owner)
+                self.assertIsInstance(record.ended, moves.MoveNotEnded)
+                self.assertEqual(moves.read_tracked_move(record.progress.batch_id), record)
+                claim = moves.read_latest_request("alpha")
+                self.assertIsInstance(claim, moves.LatestMoveRequest)
+                assert isinstance(claim, moves.LatestMoveRequest)
+                self.assertEqual(claim.owner, child_owner)
+
+    def test_a_replacement_conversation_during_the_warning_is_not_moved(self) -> None:
+        row = staff.StaffRow(staff.StaffId("alpha"), "showrunner", "fixture", staff.StaffRoot(),
+                             current_session=staff.StaffId("conversation-before"))
+        snapshot = staff.StaffSnapshot((row,))
+        request_id = "c" * 32
+        moves.write_latest_request(row.current_session, moves.LatestMoveRequest(request_id, "claude3"))
+
+        def warn(*_args: object) -> None:
+            nonlocal snapshot
+            self.assertIsInstance(staff.row_activity(moves.native_row_key(row.current_session)), staff.RowBusy)
+            snapshot = staff.StaffSnapshot((replace(row, current_session=staff.StaffId("conversation-after")),))
+
+        with (patch.object(staff, "initial_snapshot", side_effect=lambda: snapshot),
+              patch.object(stop_resume, "_warn_moves", side_effect=warn) as warned):
+            results = stop_resume.move_sessions([row.id], "claude3", why="move", cause="refusal", warn_seconds=1,
+                request=stop_resume.DetachedMoveRequest(request_id, frozenset({row.id})))
+        self.assertEqual(results, [moves.MoveWaitingForRow(row.current_session, "the move owner changed while holding its row")])
+        warned.assert_called_once()
+        self.assertEqual(self.moved, [])
+        self.assertEqual(moves.read_latest_request(row.current_session), moves.LatestMoveRequest(request_id, "claude3"))
+
+    def test_batch_retires_a_prompt_after_an_import_changes_on_disk(self) -> None:
+        module = self.root / "unit_lookup.py"
+        _ = module.write_bytes(Path(unit_lookup.__file__).read_bytes())
+        checkout = Path(__file__).resolve().parents[2]
+        code = r"""
+import sys
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path.cwd()))
+from scripts import production
+
+root = Path(sys.argv[1])
+production.__path__ = [str(root), *production.__path__]
+from scripts.agents import stop_resume
+
+def replace_module(*_args):
+    (root / "unit_lookup.py").write_text("# This revision lacks LiveSession.\n")
+
+def move_now(selected, target, **_options):
+    stop_resume._retire_prompt(selected[0])
+    return [stop_resume.ClaudeUp(selected[0], "w1:p1", target)]
+
+with (patch.object(stop_resume, "_tab_of", side_effect=stop_resume.SessionNotFound),
+      patch.object(stop_resume, "running_on_account", return_value=stop_resume.sessions.SessionNotLive()),
+      patch.object(stop_resume, "_warn_moves", side_effect=replace_module),
+      patch.object(stop_resume, "_move_now", side_effect=move_now)):
+    raise SystemExit(stop_resume.main(["batch", "--target", "claude3", "--cause", "auto", "--warn-seconds", "1",
+                                      "--log", str(root / "batch.log"), "alpha"]))
+"""
+        result = subprocess.run([sys.executable, "-I", "-B", "-c", code, str(self.root)], cwd=checkout,
+            env={"HOME": str(self.root), "TMPDIR": str(self.root), "CONF_DIR": str(self.root / "config"),
+                 "STALL_WATCH_STATE_DIR": str(self.root)}, capture_output=True, text=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("lacks LiveSession", module.read_text())
+        cancellations = list(self.root.glob("*.prompt.cancel.json"))
+        self.assertEqual(len(cancellations), 1, result.stderr)
+        cancellation = cast(dict[str, object], json.loads(cancellations[0].read_text()))
+        self.assertEqual(cancellation["session_id"], "alpha")
+
+    def test_batch_moves_every_member_when_main_changes_during_its_warning(self) -> None:
+        checkout = Path(__file__).resolve().parents[2]
+        code = """
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path.cwd()))
+from scripts.agents.test_stop_resume import StopResumeTests
+
+case = StopResumeTests()
+try:
+    case.setUp()
+    case.check_batch_moves_across_main_change()
+finally:
+    case.doCleanups()
+"""
+        result = subprocess.run([sys.executable, "-I", "-B", "-c", code], cwd=checkout,
+            env={"HOME": str(self.root), "TMPDIR": str(self.root), "PATH": os.environ.get("PATH", "")},
+            capture_output=True, text=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_a_move_by_hand_takes_the_row_of_an_automatic_move(self) -> None:
+        from threading import Event, current_thread, main_thread
+
+        for target in ("claude3", "claude4"):
+            with self.subTest(target=target):
+                self.moved = []
+                moves.latest_request_path("alpha").unlink(missing_ok=True)
+                hand: list[list[stop_resume.MoveResult]] = []
+                workers: list[Thread] = []
+
+                def prepare(row: stop_resume.LockedMoveRow, account: str, record: staff.StaffSnapshot, *,
+                            check_presence: bool) -> object:
+                    prepared = REAL_PREPARE_MOVE(row, account, record, check_presence=check_presence)
+                    if current_thread() is main_thread() and not workers:
+                        automatic = moves.read_latest_request("alpha")
+                        worker = Thread(target=lambda: hand.append(
+                            stop_resume.move_sessions(["alpha"], target, why="by hand", user_command=True)))
+                        workers.append(worker)
+                        self.join_before_cleanup(worker)
+                        worker.start()
+                        limit = time.monotonic() + 10
+                        while moves.read_latest_request("alpha") == automatic and time.monotonic() < limit:
+                            _ = Event().wait(0.01)
+                    return prepared
+
+                with patch.object(stop_resume, "_prepare_move", side_effect=prepare):
+                    automatic = stop_resume.move_sessions(["alpha"], "claude3", why="auto: head", cause="auto")
+                    workers[0].join(30)
+                self.assertEqual(automatic, [moves.MoveSuperseded("alpha")])
+                self.assertEqual(hand, [[self.up("alpha", target)]])
+                self.assertEqual(self.moved, [["alpha"]])
+
+    def automatic_move_at_a_poll(self, *, past_limit: bool = False,
+                                 child: stop_resume.DetachedHandMoveRequest | None = None) -> list[stop_resume.MoveResult]:
+        """The holder ends, and an automatic move tries the row before the next try of the waiting hand move."""
+        holder = self.hold_row()
+        clock = [0.0]
+        automatic: list[list[stop_resume.MoveResult]] = []
+
+        def poll(_seconds: float) -> None:
+            if past_limit:
+                clock[0] = conf.read("shutdown").number("move.stuck_seconds") + 1
+            if not automatic:
+                holder.close()
+                automatic.append(stop_resume.move_sessions(["alpha"], "claude3", why="auto: head", cause="auto"))
+
+        with patch.object(stop_resume, "monotonic", side_effect=lambda: clock[0]), \
+                patch.object(time, "sleep", side_effect=poll) as sleep:
+            hand = stop_resume.move_sessions(["alpha"], "claude4", why="by hand", user_command=True,
+                                             request=child or stop_resume.NewMoveRequest())
+        sleep.assert_called_once()
+        self.assertEqual(automatic, [[moves.MoveSuperseded("alpha")]])
+        self.assertEqual(self.moved, [["alpha"]])
+        return hand
+
+    def test_an_automatic_move_never_takes_the_row_of_a_waiting_move_by_hand(self) -> None:
+        self.assertEqual(self.automatic_move_at_a_poll(), [self.up("alpha", "claude4")])
+
+    def test_a_waiting_move_by_hand_takes_its_row_at_the_last_try_after_an_automatic_move(self) -> None:
+        self.assertEqual(self.automatic_move_at_a_poll(past_limit=True), [self.up("alpha", "claude4")])
+
+    def test_the_child_of_a_self_move_by_hand_keeps_its_row_from_an_automatic_move(self) -> None:
+        request = stop_resume.DetachedHandMoveRequest("d" * 32, frozenset(), conf.read("shutdown").number("move.stuck_seconds"))
+        # The parent wrote the claim before the handoff and then ended; the child takes the claim at its first try.
+        parent = moves.ClaimOwner(os.getpid(), "the parent process ended")
+        moves.write_latest_request("alpha", moves.LatestMoveRequest(request.request_id, "claude4", owner=parent))
+        self.assertEqual(self.automatic_move_at_a_poll(child=request), [self.up("alpha", "claude4")])
+
+    def test_the_child_takes_the_claims_of_its_parent_before_it_confirms_its_start(self) -> None:
+        parent = moves.ClaimOwner(os.getpid(), "the parent process ended")
+        moves.write_latest_request("alpha", moves.LatestMoveRequest("d" * 32, "claude3", owner=parent), name="alpha")
+        confirmed: list[moves.LatestMoveRequest | moves.NoLatestMoveRequest] = []
+
+        def confirm(ready_fd: int | None, *, systemd: bool, acknowledge: bool) -> None:
+            self.assertEqual((ready_fd, systemd, acknowledge), (7, True, True))
+            confirmed.append(moves.read_latest_request("alpha"))
+
+        with patch.object(stop_resume, "notify_ready", side_effect=confirm), \
+                patch.object(stop_resume, "_load_batch_modules"), \
+                patch.object(stop_resume, "move_sessions", return_value=[self.up("alpha")]) as batch:
+            self.assertEqual(stop_resume.main(["batch", "--log", str(self.root / "move.log"), "--ready-fd", "7",
+                                               "--notify-systemd", "--user-command", "--request-id", "d" * 32,
+                                               "--move-deadline", "100", "--target", "claude3", "--", "alpha"]), 0)
+        claim, = confirmed
+        assert isinstance(claim, moves.LatestMoveRequest)
+        self.assertEqual(claim.owner, moves.own_claim_owner())
+        self.assertTrue(moves.claim_is_live(claim))
+        batch.assert_called_once()
+
+    def test_the_child_does_not_confirm_a_batch_when_one_claim_cannot_transfer(self) -> None:
+        request_id = "d" * 32
+        for failure in (False, OSError("fixture write failed")):
+            with (self.subTest(failure=failure), redirect_stderr(io.StringIO()) as errors,
+                  patch.object(moves, "set_claim_owner", side_effect=[True, failure]) as transfer,
+                  patch.object(stop_resume, "notify_ready") as confirm,
+                  patch.object(stop_resume, "move_sessions") as move):
+                self.assertEqual(stop_resume.main(["batch", "--notify-systemd", "--user-command",
+                                                   "--request-id", request_id, "--move-deadline", "100", "--target", "claude3",
+                                                   "--", "alpha", "beta"]), 1)
+                self.assertIn("beta: cannot take the move request:", errors.getvalue())
+            self.assertEqual(transfer.call_args_list, [call(name, request_id, moves.own_claim_owner())
+                                                       for name in ("alpha", "beta")])
+            confirm.assert_not_called()
+            move.assert_not_called()
+
+    def test_failed_handoff_removes_the_partially_transferred_held_claim(self) -> None:
+        _ = self.hold_row()
+        transfer_owner = moves.ClaimOwner(os.getpid(), "fixture child")
+        take = moves.set_claim_owner
+        requests: list[str] = []
+
+        def transfer(identity: str, request_id: str, owner: moves.ClaimOwner | None) -> bool:
+            if identity == "beta" and owner == transfer_owner:
+                claim = moves.read_latest_request("alpha")
+                assert isinstance(claim, moves.LatestMoveRequest)
+                self.assertEqual(claim.owner, transfer_owner)
+                return False
+            return take(identity, request_id, owner)
+
+        def launch(argv: list[str], *_args: object, **_options: object) -> None:
+            boundary = argv.index("--")
+            requests.append(argv[argv.index("--request-id") + 1])
+            with (patch.object(stop_resume, "_own_claim_owner", return_value=transfer_owner),
+                  patch.object(moves, "set_claim_owner", new=transfer),
+                  redirect_stderr(io.StringIO())):
+                self.assertEqual(stop_resume.main([*argv[:boundary + 1], "alpha", "beta"]), 1)
+            raise OSError("fixture handoff failed")
+
+        with (patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": "beta"}),
+              patch.object(stop_resume, "_record_launches"),
+              patch.object(stop_resume, "_detach", side_effect=launch)):
+            results = stop_resume.move_sessions(["alpha", "beta"], "claude3", why="fixture", user_command=True)
+        self.assertEqual(results, [stop_resume.StopFailed(name, "fixture handoff failed") for name in ("alpha", "beta")])
+        request_id, = requests
+        self.assertIsInstance(moves.read_latest_request("alpha"), moves.NoLatestMoveRequest)
+        self.assertEqual(moves.read_latest_request("beta"), moves.LatestMoveRequest(request_id, "claude3"))
+        for name in ("alpha", "beta"):
+            self.assertFalse(moves.hand_move_is_queued(name, request_id))
+        self.assertEqual(self.moved, [])
+
+    def test_the_child_starts_no_move_when_the_parent_cannot_acknowledge(self) -> None:
+        for close_parent in (True, False):
+            parent, child = socket.socketpair()
+            with (self.subTest(close_parent=close_parent), parent, child,
+                  patch.object(stop_resume, "move_sessions") as move, redirect_stderr(io.StringIO()) as output):
+                if close_parent:
+                    parent.close()
+                else:
+                    parent.shutdown(socket.SHUT_WR)
+                self.assertEqual(stop_resume.main(["batch", "--ready-fd", str(child.detach()),
+                                                   "--target", "claude3", "--", "alpha"]), 1)
+                move.assert_not_called()
+                self.assertIn("could not confirm readiness", output.getvalue())
+
+    @unittest.skipUnless(process_stop.supported(), "requires Linux pidfds")
+    def test_a_handed_off_held_row_is_recovered_and_reported_by_the_child(self) -> None:
+        from threading import Event
+
+        clock = [0.0]
+        limit = conf.read("shutdown").number("move.stuck_seconds")
+        real_send = signal.pidfd_send_signal
+        for caller in ("alpha", "free"):
+            clock[0] = 0.0
+            self.moved.clear()
+            log = self.root / f"move-{caller}.log"
+            names = ["alpha"] if caller == "alpha" else ["alpha", caller]
+            signaled = Event()
+            with (self.subTest(caller=caller), self.hung_operation("resume") as holder,
+                  patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": caller}),
+                  patch.object(stop_resume, "monotonic", side_effect=lambda: clock[0]),
+                  patch.object(stop_resume, "_record_launches"),
+                  patch.object(stop_resume, "_detach") as detach,
+                  patch.object(stop_resume, "_load_batch_modules")):
+                with patch.object(stop_resume, "_prepare_move", side_effect=AssertionError("parent source lookup")):
+                    self.assertEqual(stop_resume.move_sessions(names, "claude3", why="fixture", user_command=True),
+                                     [stop_resume.MoveHandedOff(name) for name in names])
+                self.assertIsNone(holder.poll())
+                self.assertEqual(self.moved, [])
+                argv = cast(list[str], detach.call_args.args[0])
+
+                def send(descriptor: int, sig: int) -> None:
+                    real_send(descriptor, sig)
+                    signaled.set()
+
+                def prepare(row: stop_resume.LockedMoveRow, target: str, record: staff.StaffSnapshot, *,
+                            check_presence: bool) -> object:
+                    if row.session == "free":
+                        self.assertTrue(signaled.wait(10), "the child did not signal during source lookup")
+                        return self.up("free")
+                    return REAL_PREPARE_MOVE(row, target, record, check_presence=check_presence)
+
+                clock[0] = limit + 1
+                with (patch.object(stop_resume, "_prepare_move", new=prepare),
+                      patch.object(signal, "pidfd_send_signal", new=send)):
+                    result = stop_resume.main(["batch", "--log", str(log), *argv[1:]])
+                self.assertEqual(result, 0, log.read_text())
+                self.assertEqual(holder.wait(timeout=5), -signal.SIGTERM)
+                self.assertIn(f"alpha: ended a hung resume (pid {holder.pid}) after {limit:g} s "
+                              + "and moved it to claude3\n", log.read_text())
+                self.assertEqual(self.moved, [["alpha"]])
+
+    def test_detached_hand_and_automatic_moves_take_different_deadline_arguments(self) -> None:
+        common = ["batch", "--request-id", "d" * 32, "--target", "claude3"]
+        for options in (["--user-command"], ["--move-deadline", "100"],
+                        ["--user-command", "--move-deadline", "nan"]):
+            with (self.subTest(options=options), patch.object(stop_resume, "move_sessions") as move,
+                  redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as failed):
+                _ = stop_resume.main([*common, *options, "--", "alpha"])
+            self.assertEqual(failed.exception.code, 2)
+            move.assert_not_called()
+
+    def test_a_claim_with_no_start_is_live_while_its_pid_exists(self) -> None:
+        with patch.object(process_start, "process_start", return_value=process_start.Unreadable("fixture")) as read:
+            owner = moves.own_claim_owner()
+        self.assertEqual(read.call_count, 2)
+        self.assertEqual(owner, moves.ClaimOwner(os.getpid(), ""))
+        ended = subprocess.Popen(["true"])
+        _ = ended.wait()
+        self.assertTrue(moves.claim_is_live(moves.LatestMoveRequest("e" * 32, "claude3", owner=owner)))
+        self.assertFalse(moves.claim_is_live(moves.LatestMoveRequest("e" * 32, "claude3",
+                                                                     owner=moves.ClaimOwner(ended.pid, ""))))
+
+    def test_the_child_counts_the_limit_from_the_start_of_its_parent(self) -> None:
+        limit = conf.read("shutdown").number("move.stuck_seconds")
+        request = stop_resume.DetachedHandMoveRequest("d" * 32, frozenset(), deadline=limit)
+        moves.write_latest_request("alpha", moves.LatestMoveRequest(request.request_id, "claude3",
+                                                                    owner=moves.own_claim_owner()))
+        _ = self.hold_row()
+        with patch.object(stop_resume, "monotonic", return_value=limit + 1), patch.object(time, "sleep") as sleep:
+            waiting, = stop_resume.move_sessions(["alpha"], "claude3", why="by hand", user_command=True, request=request)
+        # The parent used the whole limit, so the child makes its last try at once.
+        sleep.assert_not_called()
+        assert isinstance(waiting, moves.MoveWaitingForRow)
+        self.assertEqual(waiting.command, moves.batch_move_command("alpha", "claude3", user_command=True))
+        self.assertEqual(self.moved, [])
+
+    def test_only_a_live_user_claim_stops_an_automatic_move(self) -> None:
+        ended = subprocess.Popen(["true"])
+        _ = ended.wait()
+        for owner, stops in ((moves.own_claim_owner(), True), (moves.ClaimOwner(os.getpid(), "an older process"), False),
+                             (moves.ClaimOwner(ended.pid, "a killed process"), False)):
+            with self.subTest(owner=owner):
+                self.moved = []
+                claim = moves.LatestMoveRequest("e" * 32, "claude4", owner=owner)
+                moves.write_latest_request("alpha", claim, name="alpha")
+                result = stop_resume.move_sessions(["alpha"], "claude3", why="auto: head", cause="auto")
+                self.assertEqual(result, [moves.MoveSuperseded("alpha")] if stops else [self.up("alpha")])
+                self.assertEqual(self.moved, [] if stops else [["alpha"]])
+
+    def moves_remove_their_requests(self) -> list[Callable[[], None]]:
+        """Like the real _move_now, a success removes the request of its own batch; a hook runs during the move."""
+        hooks: list[Callable[[], None]] = []
+
+        def move_now(selected: list[str], target: str, **_options: object) -> list[stop_resume.MoveResult]:
+            self.moved.append([*selected, target])
+            while hooks:
+                hooks.pop(0)()
+            request_id = stop_resume._move_batch.get().request_id  # pyright: ignore[reportPrivateUsage]
+            for name in selected:
+                moves.remove_latest_request(name, request_id)
+            return [self.up(name, target) for name in selected]
+
+        _ = self.enterContext(patch.object(stop_resume, "_move_now", side_effect=move_now))
+        return hooks
+
+    def test_hand_moves_take_the_row_in_arrival_order(self) -> None:
+        from threading import Event, current_thread, main_thread
+
+        _ = self.moves_remove_their_requests()
+        holder = self.hold_row()
+        newer_is_waiting = Event()
+        older_finished = Event()
+        newer: list[list[stop_resume.MoveResult]] = []
+        worker = Thread(target=lambda: newer.append(
+            stop_resume.move_sessions(["alpha"], "claude4", why="second", user_command=True)), daemon=True)
+        self.join_before_cleanup(worker)
+
+        def poll(_seconds: float) -> None:
+            if current_thread() is main_thread():
+                before = moves.read_latest_request("alpha")
+                worker.start()
+                self.assertTrue(newer_is_waiting.wait(5))
+                self.assertEqual(moves.read_latest_request("alpha"), before)
+                holder.close()
+            else:
+                newer_is_waiting.set()
+                self.assertTrue(older_finished.wait(5))
+
+        with patch.object(time, "sleep", side_effect=poll):
+            try:
+                older = stop_resume.move_sessions(["alpha"], "claude3", why="first", user_command=True)
+            finally:
+                older_finished.set()
+                worker.join(5)
+        self.assertEqual(older, [self.up("alpha", "claude3")])
+        self.assertEqual(newer, [[self.up("alpha", "claude4")]])
+        self.assertEqual(self.moved, [["alpha", "claude3"], ["alpha", "claude4"]])
+
+    def test_the_claim_stays_live_through_a_long_pass(self) -> None:
+        hooks = self.moves_remove_their_requests()
+        holder = self.hold_row()
+        clock = [0.0]
+        automatic: list[list[stop_resume.MoveResult]] = []
+
+        def during_beta() -> None:
+            # The move of beta ends after the limit; the holder of alpha ends during it.
+            clock[0] = conf.read("shutdown").number("move.stuck_seconds") + 5
+            holder.close()
+            automatic.append(stop_resume.move_sessions(["alpha"], "claude5", why="auto: head", cause="auto"))
+
+        hooks.append(during_beta)
+        with patch.object(stop_resume, "monotonic", side_effect=lambda: clock[0]):
+            hand = stop_resume.move_sessions(["alpha", "beta"], "claude3", why="by hand", user_command=True)
+        self.assertEqual(automatic, [[moves.MoveSuperseded("alpha")]])
+        self.assertEqual(hand, [self.up("alpha"), self.up("beta")])
+        self.assertEqual(self.moved, [["beta", "claude3"], ["alpha", "claude3"]])
+
+    def test_a_move_by_hand_waits_for_an_operation_in_flight_then_moves(self) -> None:
+        holder = self.hold_row()
+
+        def operation_ends(_seconds: float) -> None:
+            holder.close()
+
+        with patch.object(time, "sleep", side_effect=operation_ends) as sleep:
+            results = stop_resume.move_sessions(["alpha"], "claude3", why="by hand", user_command=True)
+        self.assertEqual(results, [self.up("alpha")])
+        sleep.assert_called_once()
+        self.assertEqual(self.moved, [["alpha"]])
+
+    def test_a_move_by_hand_moves_the_free_rows_before_it_waits(self) -> None:
+        holder = self.hold_row()
+
+        def operation_ends(_seconds: float) -> None:
+            self.assertEqual(self.moved, [["beta"]])
+            self.assertIsInstance(staff.row_activity(moves.native_row_key("beta")), staff.RowAvailable)
+            self.assertEqual(moves.read_latest_request("alpha"), moves.read_latest_request("beta"))
+            holder.close()
+
+        with patch.object(time, "sleep", side_effect=operation_ends) as sleep:
+            results = stop_resume.move_sessions(["alpha", "beta"], "claude3", why="by hand", user_command=True)
+        self.assertEqual(results, [self.up("alpha"), self.up("beta")])
+        sleep.assert_called_once()
+        self.assertEqual(self.moved, [["beta"], ["alpha"]])
+
+    def restart_row(self) -> staff.StaffRow:
+        row = staff.StaffRow(staff.StaffId("alpha"), "showrunner", "fixture", staff.StaffRoot(),
+                             current_session=staff.StaffId("conversation-alpha"))
+        _ = self.enterContext(patch.object(staff, "initial_snapshot", return_value=staff.StaffSnapshot((row,))))
+        return row
+
+    def test_a_move_by_hand_that_starts_in_a_restart_gap_waits_for_the_start(self) -> None:
+        row = self.restart_row()
+        # The restart stopped the row and holds no row lock now; the row is in its record.
+        shutdown_record.save([row.id])
+        _ = self.enterContext(shutdown_record.active_operation())
+        polls: list[bool] = []
+
+        def restart_runs(_seconds: float) -> None:
+            polls.append(True)
+            self.assertEqual(self.moved, [])
+            self.assertIsInstance(moves.read_latest_request(row.current_session), moves.LatestMoveRequest)
+            # The restart starts the row; it still runs for other rows.
+            shutdown_record.save([])
+
+        with patch.object(time, "sleep", side_effect=restart_runs):
+            results = stop_resume.move_sessions([row.id], "claude3", why="by hand", user_command=True)
+        self.assertEqual(results, [self.up(row.id)])
+        self.assertEqual(len(polls), 1)
+        self.assertEqual(self.moved, [[row.id]])
+
+    def test_a_restart_pauses_only_the_rows_in_its_record(self) -> None:
+        row = self.restart_row()
+        _ = self.enterContext(shutdown_record.active_operation())
+        with patch.object(time, "sleep", side_effect=AssertionError("the move waited")):
+            shutdown_record.save([row.id])
+            waiting, = stop_resume.move_sessions([row.id], "claude3", why="auto: head", cause="auto")
+            assert isinstance(waiting, moves.MoveWaitingForRow)
+            self.assertEqual(waiting.reason, "a restart holds this row")
+            self.assertFalse(moves.latest_request_path(row.current_session).exists())
+            self.assertEqual(self.moved, [])
+
+            shutdown_record.save(["another-row"])
+            results = stop_resume.move_sessions([row.id], "claude3", why="by hand", user_command=True)
+        self.assertEqual(results, [self.up(row.id)])
+        self.assertEqual(self.moved, [[row.id]])
+
+    def test_an_interrupted_move_by_hand_removes_its_claim(self) -> None:
+        _ = self.hold_row()
+
+        def interrupt(_seconds: float) -> None:
+            self.assertTrue(moves.latest_request_path("alpha").exists())
+            raise KeyboardInterrupt
+
+        with patch.object(time, "sleep", side_effect=interrupt), self.assertRaises(KeyboardInterrupt):
+            _ = stop_resume.move_sessions(["alpha"], "claude3", why="by hand", user_command=True)
+        self.assertFalse(moves.latest_request_path("alpha").exists())
+        self.assertEqual(self.moved, [])
+
+    def test_an_interrupt_in_the_first_pass_ends_each_claim(self) -> None:
+        _ = self.hold_row()
+
+        def interrupted(*_args: object, **_options: object) -> list[stop_resume.MoveResult]:
+            raise KeyboardInterrupt
+
+        with patch.object(stop_resume, "_move_now", side_effect=interrupted), self.assertRaises(KeyboardInterrupt):
+            _ = stop_resume.move_sessions(["alpha", "beta"], "claude3", why="by hand", user_command=True)
+        # The held row was never taken; the free row keeps its request for a retry, as a plain request.
+        self.assertFalse(moves.latest_request_path("alpha").exists())
+        pending, = moves.pending_move_requests()
+        self.assertEqual(pending.member.reference, "beta")
+        self.assertIsNone(pending.request.owner)
+        self.assertEqual(stop_resume.move_sessions(["beta"], "claude4", why="auto: head", cause="auto"),
+                         [self.up("beta", "claude4")])
+
+    def test_a_failed_move_by_hand_leaves_a_plain_request(self) -> None:
+        with patch.object(stop_resume, "_move_now", return_value=[stop_resume.StopFailed("alpha", "fixture")]):
+            failed, = stop_resume.move_sessions(["alpha"], "claude3", why="by hand", user_command=True)
+        self.assertEqual(failed, stop_resume.StopFailed("alpha", "fixture"))
+        pending = moves.read_latest_request("alpha")
+        assert isinstance(pending, moves.LatestMoveRequest)
+        self.assertIsNone(pending.owner)
+
+    def test_a_retry_by_hand_waits_for_a_busy_row(self) -> None:
+        moves.write_latest_request("alpha", moves.LatestMoveRequest("a" * 32, "claude3"), name="alpha")
+        holder = self.hold_row()
+
+        def operation_ends(_seconds: float) -> None:
+            claim = moves.read_latest_request("alpha")
+            assert isinstance(claim, moves.LatestMoveRequest)
+            self.assertIsNotNone(claim.owner)
+            holder.close()
+
+        def stopped(row: stop_resume.LockedMoveRow, *_args: object, **_options: object) -> stop_resume.MoveStopTarget:
+            return stop_resume.MoveStopTarget(row.member, row.identity, stop_resume.StoppedMoveSource())
+
+        with patch.object(time, "sleep", side_effect=operation_ends) as sleep, redirect_stdout(io.StringIO()), \
+                patch.object(stop_resume, "_prepare_move", side_effect=stopped):
+            self.assertEqual(stop_resume._pending_move_command("retry", ""), 0)  # pyright: ignore[reportPrivateUsage]
+        sleep.assert_called_once()
+        self.assertEqual(self.moved, [["alpha"]])
+
+    def test_a_move_by_hand_names_a_hung_holder_after_its_limit(self) -> None:
+        arguments = ["fixture", "resume", "x" * 6000]
+        with patch.object(sys, "argv", arguments):
+            _ = self.hold_row()
+        clock = [0.0]
+
+        def advance(seconds: float) -> None:
+            clock[0] += max(seconds, 1.0)
+
+        with patch.object(stop_resume, "monotonic", side_effect=lambda: clock[0]), \
+                patch.object(time, "sleep", side_effect=advance):
+            waiting, = stop_resume.move_sessions(["alpha"], "claude3", why="by hand", user_command=True)
+        assert isinstance(waiting, moves.MoveWaitingForRow)
+        self.assertEqual(waiting.reason, f"another operation holds this row (pid {os.getpid()}: {shlex.join(arguments)})")
+        self.assertEqual(waiting.command, moves.batch_move_command("alpha", "claude3", user_command=True))
+        self.assertGreaterEqual(clock[0], conf.read("shutdown").number("move.stuck_seconds"))
+        self.assertFalse(moves.latest_request_path("alpha").exists())
+        self.assertEqual(self.moved, [])
+        # The command at the limit runs as a user command.
+        argv = shlex.split(waiting.command)
+        with patch.object(stop_resume, "move_sessions", return_value=[self.up("alpha")]) as again:
+            self.assertEqual(stop_resume.main(["batch", "--log", str(self.root / "again.log"),
+                                               *argv[argv.index("batch") + 1:]]), 0)
+        self.assertTrue(again.call_args.kwargs["user_command"])
+
+    def test_an_automatic_move_with_the_cause_by_hand_does_not_wait_or_claim(self) -> None:
+        _ = self.hold_row()
+        with patch.object(time, "sleep", side_effect=AssertionError("an automatic move waited")):
+            waiting, = stop_resume.move_sessions(["alpha"], "claude3", why="group completion", cause="by hand")
+        self.assertIsInstance(waiting, moves.MoveWaitingForRow)
+        self.assertFalse(moves.latest_request_path("alpha").exists())
+        self.assertEqual(self.moved, [])
+
+    def test_an_automatic_move_reports_a_busy_row_without_a_wait(self) -> None:
+        _ = self.hold_row()
+        with patch.object(time, "sleep", side_effect=AssertionError("an automatic move waited")):
+            results = stop_resume.move_sessions(["alpha", "beta"], "claude3", why="auto: head", cause="auto")
+        self.assertIsInstance(results[0], moves.MoveWaitingForRow)
+        self.assertEqual(results[1], self.up("beta"))
+        self.assertEqual(self.moved, [["beta"]])

@@ -16,6 +16,7 @@ import tempfile
 import unittest
 from contextlib import closing, redirect_stdout
 from pathlib import Path
+from types import SimpleNamespace
 from typing import cast, final
 from unittest import mock
 
@@ -29,6 +30,7 @@ from scripts.lib import berth_board
 from scripts.style import fake_fmt
 from scripts.style import rules
 from scripts.style import style_ledger
+from scripts.style.approved_renames import NoAppliedCheck
 
 from scripts.style.style_plan_test_support import StylePlanFixture, unit_staff_id
 
@@ -110,7 +112,7 @@ class StylePlanTests(StylePlanFixture):
                     case.tearDown()
                     case.doCleanups()
 
-    def test_proved_item_with_unread_body_passes_gate_and_checkpoint(self) -> None:
+    def test_item_with_unread_body_refuses_gate_and_accepts_a_persons_reading_after_merge(self) -> None:
         from scripts.style.test_approved_renames import UNREAD_ITEM_BODIES
         for label, source in UNREAD_ITEM_BODIES:
             with self.subTest(body=label):
@@ -121,17 +123,20 @@ class StylePlanTests(StylePlanFixture):
                 try:
                     ticket, ledger, finding, issue, path = case.outer_binding_ticket(source)
                     case.write(path, source.replace("fn g(", "fn checkout_info("))
-                    self.assertEqual(case.reference_gate(ticket), (0, "approved proposal\n"))
+                    result, output = case.reference_gate(ticket)
+                    self.assertEqual(result, 1, output)
+                    self.assertIn("has no applied proof", output)
                     checkpoint = case.commit()
                     ledger = case.ledger()
                     ledger.set_tip(checkpoint, "main")
                     ledger.ticket_checkpoint(ticket, checkpoint)
                     refused = ledger.ticket_merge(ticket)
-                    self.assertFalse(any(isinstance(row.cause, style_ledger.OuterBindingBlocked | style_ledger.OuterBindingUnproved)
-                                         for row in refused), refused)
+                    self.assertEqual(refused, (style_ledger.FindingNotBuilt(finding.finding_id, NoAppliedCheck("rename")),))
                     current, = case.ledger().proposal_findings(issue)
                     self.assertEqual(current.finding_id, finding.finding_id)
                     self.assertNotIsInstance(current.rename_disposition, style_ledger.OuterBindingBlocked | style_ledger.OuterBindingUnproved)
+                    built, = ledger.mark_built_at_merge((finding.finding_id,), checkpoint, style_ledger.ReadByPerson("reader"))
+                    self.assertEqual(built.reading, style_ledger.ReadByPerson("reader"))
                 finally:
                     case.tearDown()
                     case.doCleanups()
@@ -942,13 +947,15 @@ class StylePlanTests(StylePlanFixture):
         self.assertEqual(result, 1, output)
         self.assertIn(self.sources[1], output)
 
-    def test_a_bare_rename_beside_a_qualified_pair_leaves_the_pair_approved_and_approves_nothing_itself(self) -> None:
+    def test_an_unproved_bare_rename_beside_a_qualified_pair_refuses_the_gate(self) -> None:
         before = "fn read() { Outcome::OldName; helper(); }\n"
         self.write(self.sources[1], before)
         _ = self.commit()
         ticket = self.approved_reference_ticket((("Outcome::OldName", "Outcome::NewName"), ("helper", "assistant")))
         self.write(self.sources[1], before.replace("OldName", "NewName"))
-        self.assertEqual(self.reference_gate(ticket), (0, "approved proposal\n"))
+        result, output = self.reference_gate(ticket)
+        self.assertEqual(result, 1, output)
+        self.assertIn(f"helper -> assistant has no applied proof in {self.sources[0]}", output)
         for after in (before.replace("helper", "assistant"), before.replace("OldName", "NewName").replace("read", "load")):
             with self.subTest(after=after):
                 self.write(self.sources[1], after)
@@ -963,7 +970,7 @@ class StylePlanTests(StylePlanFixture):
         self.write(self.sources[1], "fn read() { Outcome::NewName; }\n")
         result, output = self.reference_gate(ticket)
         self.assertEqual(result, 1, output)
-        self.assertIn(self.sources[1], output)
+        self.assertIn("cannot parse all file renames", output)
 
     def test_type_approval_still_allows_any_change_in_the_finding_file(self) -> None:
         ticket = self.approved_reference_ticket(kinds=("type",))
@@ -1058,9 +1065,10 @@ class StylePlanTests(StylePlanFixture):
             _ = ledger.ticket_base("3001")
         self.record(first, "crates/alpha", self.tip, "3001")
         output = io.StringIO()
+        footprint = mock.Mock(return_value=subprocess.CompletedProcess([], 0))
         with (style_ledger.open_ledger(self.repo) as ledger,
               mock.patch.object(style_ledger, "open_ledger", return_value=ledger),
-              mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as footprint,
+              mock.patch.object(style_plan, "subprocess", SimpleNamespace(run=footprint)),
               redirect_stdout(output)):
             self.assertEqual(style_plan.gate(self.repo, "3001"), 1)
             footprint.assert_not_called()
@@ -1071,7 +1079,7 @@ class StylePlanTests(StylePlanFixture):
               mock.patch.object(style_ledger, "open_ledger", return_value=ledger),
               mock.patch.object(style_plan, "synced_style_branch", return_value=""),
               mock.patch.object(style_plan, "format_check", return_value=0),
-              mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as footprint):
+              mock.patch.object(style_plan, "subprocess", SimpleNamespace(run=footprint))):
             self.assertEqual(style_plan.gate(self.repo, "3001"), 0)
             footprint.assert_called_once()
         arguments = cast(list[str], footprint.call_args.args[0])
@@ -1092,10 +1100,11 @@ class StylePlanTests(StylePlanFixture):
                 self.record(rule, path, self.tip, "1")
         _ = ledger.ticket_yield("1", self.sources[0])
         self.assertEqual({(cell.rule, cell.path): cell.state for cell in ledger.cells() if cell.path == self.sources[0]}, before)
+        footprint = mock.Mock(return_value=subprocess.CompletedProcess([], 0))
         with (mock.patch.object(style_ledger, "open_ledger", return_value=ledger),
               mock.patch.object(style_plan, "synced_style_branch", return_value=""),
               mock.patch.object(style_plan, "format_check", return_value=0),
-              mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as footprint):
+              mock.patch.object(style_plan, "subprocess", SimpleNamespace(run=footprint))):
             self.assertEqual(style_plan.gate(self.repo, "1"), 0)
             footprint.assert_called_once()
         with style_ledger.open_ledger(self.repo) as reopened:
@@ -1111,14 +1120,15 @@ class StylePlanTests(StylePlanFixture):
             for path in ticket["files"]:
                 self.record(rule, path, self.tip, ticket["id"])
         origin = style_ledger.SelectedByCoverage("base-from-origin")
+        footprint = mock.Mock(return_value=subprocess.CompletedProcess([], 0))
         with (style_ledger.open_ledger(self.repo) as ledger,
               mock.patch.object(style_ledger, "open_ledger", return_value=ledger),
               mock.patch.object(style_ledger.Ledger, "ticket_origin", return_value=origin),
               mock.patch.object(style_plan, "synced_style_branch", return_value=""),
               mock.patch.object(style_plan, "format_check", return_value=0),
-              mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as run):
+              mock.patch.object(style_plan, "subprocess", SimpleNamespace(run=footprint))):
             self.assertEqual(style_plan.gate(self.repo, "1"), 0)
-        arguments = cast(list[str], run.call_args.args[0])
+        arguments = cast(list[str], footprint.call_args.args[0])
         self.assertEqual(arguments[arguments.index("--base") + 1], "base-from-origin")
 
     def test_coverage_gate_excludes_direct_branch_point_work_taken_in_from_the_style_branch(self) -> None:

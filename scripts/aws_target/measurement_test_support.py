@@ -17,6 +17,7 @@ from scripts.aws_target.ledger_test_support import REAL_POPEN, CostFixture, char
 from scripts.buildlog import index, store
 from scripts.lib import conf
 from scripts.buildlog.test_index import COORDINATION_VARIABLES, call, encode, step
+from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE
 
 
 DAY = "2026-01-15"
@@ -67,7 +68,7 @@ class MeasurementFixture(CostFixture):
         super().setUp()
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
             "BUILDLOG_DIR": str(self.root / "buildlog"),
-            "BUILD_TARGETS_CONFIG": str(self.root / "build_targets.conf"),
+            "CONF_DIR": str(self.root),
             **{name: str(self.root / name) for name in COORDINATION_VARIABLES},
             "BUILDLOG_PEER": "", "USER_ZONE": "UTC", "TZ": "UTC",
         })))
@@ -75,7 +76,8 @@ class MeasurementFixture(CostFixture):
             "targets=natedev,mac\nkind.natedev=local\nplatform.natedev=linux\n"
             + "kind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n"
             + "kind.aws=ssh\nplatform.aws=linux\nsettings.aws=aws_target.conf\n"
-            + "sync.hosts.natedev=natedev\nsync.hosts.mac=Mac,mac\nsync.hosts.aws=aws-build\n")
+            + "sync.hosts.natedev=natedev\nsync.hosts.mac=Mac,mac\nsync.hosts.aws=aws-build\n"
+            + UNREACHABLE_WAIT_FIXTURE)
 
     def book(self) -> ledger.CostLedger:
         return ledger.CostLedger(self.state)

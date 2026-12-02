@@ -1,18 +1,16 @@
-"""Write the status line's counts row for one production: its `For you: …` line, as its footer counts it.
+"""Write session review counts.
 
 Usage: counts_row.py <notifier instance dir>
        counts_row.py --unit <staff id>
 
-assignment.py calls this module when a source changes or a deadline passes.
-The cache is `<showrunner state>/counts/<staff id>`:
-
-  line 1  the counts line, empty when nothing is counted;
-  line 2  the epoch second for a deferred question or a failed read retry, empty when neither applies;
-  then    each file the counts were read from, one per line. A file that does not exist yet is
-          named by its folder, which changes when the file appears.
-  last    `source=unit:<staff id>` for a unit cache.
-
-The cache's time is when the reading began, so a file changed while it ran is newer than it.
+assignment.py updates review counts when a source changes or a deadline passes.
+The review cache is `<showrunner state>/counts/<staff id>`.
+Its first line contains the review counts.
+Its second line contains the next deadline, or an empty value.
+The watched paths and optional `source=unit:<staff id>` follow.
+The final line contains the format tag.
+Failed reads save a blank count line with a retry deadline when available.
+The cache time records when the read began.
 """
 from __future__ import annotations
 try:
@@ -28,21 +26,22 @@ from zoneinfo import ZoneInfo
 
 from scripts.lib import conf
 from scripts.hooks import showrunner_footer  # noqa: E402
-from scripts.production import staff
+from scripts.production import footer_counts, staff
 from scripts.review_links import review_items, review_later
-from scripts.production.update_registration import QuestionStaff
-from scripts.lib.user_zone import user_zone
+from scripts.production.update_registration import InputError, QuestionStaff, RegistrationFailure
+from scripts.statusline.rebuild_row import write_status_cache as write_cache
+
+# Match the format tag in assignment.py.
+REVIEW_CACHE_FORMAT = "review-cache=2"
+
+try:
+    from scripts.review_links import for_you
+except Exception:
+    for_you = None
 
 
 def cache_path(name: str) -> Path:
     return showrunner_footer.state_root() / "counts" / name
-
-
-def watched(path: Path) -> Path:
-    """The path itself, or for one that does not exist yet its nearest folder that does."""
-    while not path.exists() and path.parent != path:
-        path = path.parent
-    return path
 
 
 def retry_due(sources: list[Path]) -> str:
@@ -57,33 +56,27 @@ def retry_due(sources: list[Path]) -> str:
 def question_counts(owner: staff.StaffRow, zone: ZoneInfo, identities: QuestionStaff, sources: list[Path] | None,
                     source: str = "") -> tuple[int, str]:
     """Read question counts through the shared review reader."""
-    from scripts.review_links import review_items
     return review_items.question_counts(owner, zone, identities, sources, source)
+
 
 def row(instance: Path, sources: list[Path], *, identities: QuestionStaff | None = None,
         source: str = "", require_complete: bool = False) -> tuple[str, str]:
     """Return counts and sources. Cache writes require complete reads; library callers retain available counts."""
-    from scripts.production import footer_counts, proposals_folder
+    from scripts.production import proposals_folder
     read_sources = sources if require_complete else None
     record = identities.record if identities is not None else staff.snapshot()
     member = record.by_id(staff.StaffId(instance.name.removeprefix("showrunner-")))
     if member is not None and member.kind == "producer":
         identities = identities if identities is not None else QuestionStaff.for_record(record)
-        questions, deadline = question_counts(member, user_zone(), identities, sources)
-        count = review_items.ready_investigations(member.id, sources=sources)
-        return footer_counts.counts_line(footer_counts.FooterCounts(questions=questions, investigations=count)) or "", deadline
+        work = review_items.question_work(member, identities, sources)
+        counts = footer_counts.FooterCounts(questions=work.for_session)
+        return footer_counts.counts_line(counts) or "", work.deadline
     doc = showrunner_footer.production_doc(instance)
     if doc is not None:
         sources.append(doc)
     production = showrunner_footer.read_production(instance)
     if production is None:
-        if not source:
-            if member is None or member.kind != "showrunner":
-                return "", ""
-            source = member.id
-        count = review_items.ready_investigations(staff.StaffId(source), sources=sources)
-        return footer_counts.counts_line(footer_counts.FooterCounts(investigations=count)) or "", ""
-    from scripts.production.update_registration import RegistrationFailure
+        return "", ""
     if identities is None:
         identities = QuestionStaff.read() if read_sources is None else QuestionStaff.read(sources=read_sources)
     own = None
@@ -107,16 +100,17 @@ def row(instance: Path, sources: list[Path], *, identities: QuestionStaff | None
         return line, ""
     outstanding = showrunner_footer.outstanding_path(owner.id, identities=identities)
     sources.append(outstanding)
-    if require_complete:
-        questions, deadline = question_counts(owner, ZoneInfo(production.zone), identities, read_sources, source)
-    else:
-        questions = showrunner_footer.open_questions([production], identities=identities, source=source)
-        after = showrunner_footer.deferred_until([owner.id], production.zone, identities=identities)
-        deadline = "" if after is None else str(int(after.timestamp()))
-    line = footer_counts.counts_line(footer_counts.read_counts(
-        production.doc, questions=questions or 0, record=identities.record, source=source, sources=read_sources,
-        own=own)) or ""
-    return line, deadline
+    try:
+        work = review_items.question_work(owner, identities, read_sources, source)
+    except (InputError, OSError, ValueError, RegistrationFailure, staff.StaffRefused) as error:
+        if require_complete:
+            raise showrunner_footer.FooterError(str(error)) from error
+        print(f"questions: unavailable — {error}", file=sys.stderr)
+        work = review_items.QuestionWork()
+    counts = footer_counts.read_counts(
+        production.doc, questions=work.for_session, record=identities.record, source=source, sources=read_sources,
+        own=own)
+    return footer_counts.counts_line(counts) or "", work.deadline
 
 
 def write(instance: Path) -> Path:
@@ -130,9 +124,8 @@ def write(instance: Path) -> Path:
         later = review_later.deadline()
         due = str(min(int(value) for value in (due,later) if value)) if due or later else ''
     except (OSError, ValueError, showrunner_footer.FooterError):
-        line = ""
-        due = retry_due(sources)
-    write_cache(cache, line, due, sources, began)
+        line, due = "", retry_due(sources)
+    write_cache(cache, line, due, sources, began, details=REVIEW_CACHE_FORMAT)
     return cache
 
 
@@ -151,9 +144,7 @@ def write_unit(identity: str) -> Path:
         if owner is None:
             if unit is None:
                 raise ValueError(f"{identity}: no staff row")
-            from scripts.production import footer_counts
-            count = review_items.ready_investigations(unit.id, sources=sources)
-            line, due = footer_counts.counts_line(footer_counts.FooterCounts(investigations=count)) or "", ""
+            line, due = "", ""
         else:
             instance = Path(os.environ.get("NOTIFIER_STATE_DIR") or Path.home() / ".local/state/notifier") / f"showrunner-{owner.id}"
             sources.append(instance / "conf")
@@ -162,23 +153,15 @@ def write_unit(identity: str) -> Path:
         later = review_later.deadline()
         due = str(min(int(value) for value in (due,later) if value)) if due or later else ''
     except (OSError, ValueError, staff.StaffRefused, showrunner_footer.FooterError):
-        line = ""
-        due = retry_due(sources)
-    write_cache(cache, line, due, sources, began, details=f"source=unit:{identity}")
+        line, due = "", retry_due(sources)
+    write_cache(cache, line, due, sources, began, details=f"source=unit:{identity}\n{REVIEW_CACHE_FORMAT}")
     return cache
 
 
-def write_cache(cache: Path, line: str, due: str, sources: list[Path], began: int, details: str = "") -> None:
-    """Replace the cache with the answer, deadline, source paths, and optional result details."""
-    cache.parent.mkdir(parents=True, exist_ok=True)
-    scratch = cache.with_name(f".{cache.name}.{os.getpid()}")
-    named = dict.fromkeys(str(watched(path)) for path in sources)
-    _ = scratch.write_text("\n".join([line, due, *named, *([details] if details else [])]) + "\n", encoding="utf-8")
-    os.utime(scratch, ns=(began, began))
-    _ = scratch.replace(cache)
-
-
 def main(argv: list[str]) -> int:
+    if argv in (["--for-you"], ["--for-you-console"]):
+        print(for_you.action_count(argv[0]) if for_you is not None else "unavailable")
+        return 0
     if len(argv) == 2 and argv[0] == "--unit":
         _ = write_unit(argv[1])
         return 0

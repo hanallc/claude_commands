@@ -10,6 +10,7 @@ import re
 import subprocess
 import sys
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from datetime import datetime, timedelta, timezone
 from typing import Literal, cast
@@ -22,28 +23,70 @@ from scripts.production.update_registration_test_support import RegistrationFixt
 
 from scripts.production.update_registration_test_support import setUpModule as setUpModule
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
-from scripts.production import delivery_state, staff
+from scripts.production import delivery_state, record_store, staff
 from scripts.production.staff_test_support import fixture_member
 
 
 class RegistrationTests(RegistrationFixture):
-    def test_native_reply_selects_the_open_followup_among_same_title_records(self) -> None:
+    def test_scoped_reply_reviews_without_question_locks_and_refuses_a_changed_record(self) -> None:
+        from scripts.review_links import new_item_dialog, review_page, test_review_page
+
+        case = test_review_page.ReviewPageTests("runTest")
+        case.setUp()
+        self.addCleanup(case.doCleanups)
+        owner = case.ready_submission_recipient()
+        cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
+        saved = cache.create_submission(case.submission_request(new_item_dialog.SubmissionKind.QUESTION, owner.id)).saved
+        key = new_item_dialog.read_submission_key(saved.key)
+        text = "Use the wide layout."
+        owner_lock = registration.outstanding_path_for_owner(owner.id).with_suffix(".lock")
+        number_lock = owner_lock.parent.parent / "review-folders" / owner.id / "question-numbers.lock"
+
+        def read_draft(*_args: object, **_kwargs: object) -> review.QuestionAccepted:
+            for lock in (owner_lock, number_lock):
+                with lock.open("a") as handle:
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with registration.wrap_question_locks(owner.id):
+                current = registration.read_review_question(saved.path, owner.id)
+                current.item["waiting_why"] = "The owner must check the narrow layout."
+                registration.write_question_record(current)
+            return review.QuestionAccepted(text)
+
+        with mock.patch.object(review, "review_question", side_effect=read_draft) as reader:
+            with self.assertRaisesRegex(record_store.SubmissionError, "The selected Question changed"):
+                _ = registration.reply_to_submission(saved.path, key, text, saved.reply_token, owner=owner.id)
+        reader.assert_called_once()
+        self.assertNotIn(text, saved.path.read_text())
+
+    def test_native_reply_requires_a_key_when_two_same_title_records_are_open(self) -> None:
         for earlier_status in ('closed', 'open'):
             with self.subTest(earlier_status=earlier_status):
                 self.write_open_for('example', {'since': '2026-10-06T08:00', 'text': 'retry?',
-                                               'question': 'Retry it?', 'asked_by': 'alpha'})
+                                               'question': 'Retry it?', 'asked_by': 'alpha', 'review_id': 'Q1'})
                 current_path = self.question_record_path('retry?')
-                earlier_text = current_path.read_text().replace('status: open\n', 'status: '+earlier_status+'\n', 1)
                 with mock.patch.dict(os.environ, self.env):
                     scope = read_production('example')
                     identities = registration.QuestionStaff.read()
-                    _ = registration.followup(scope, 'retry?', 'Check the current case.', identities=identities)
-                earlier_path = current_path.with_name('question-000-earlier.md')
-                _ = earlier_path.write_text(earlier_text)
+                    current, = registration.selected_question_records([current_path], (), None)
+                    earlier_path = current_path.with_name('question-000-earlier.md')
+                    registration.write_question_record(replace(current, path=earlier_path, status=earlier_status,
+                                                                item={**current.item, 'review_id': 'Q2'}))
+                    _ = registration.followup(scope, registration.ByQuestionKey(
+                        registration.open_item_key(current)), 'Check the current case.', identities=identities)
                 before = earlier_path.read_bytes()
-                result = self.run_command('reply', '--item', 'retry?', '--text', 'The current case passes.',
-                                          env={**self.env, 'REVIEW_LINKS_ROOT': str(self.state/'reviews')})
-                self.assertEqual(result.returncode, 0, result.stdout+result.stderr)
+                env = {**self.env, 'REVIEW_LINKS_ROOT': str(self.state/'reviews')}
+                pending = current_path.read_bytes()
+                result = self.run_command('reply', '--item', 'retry?', '--text', 'The current case passes.', env=env)
+                if earlier_status == 'open':
+                    owner = self.fixture_staff_id(name='example')
+                    key = f'question/{owner}/Q1'
+                    self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                    self.assertIn(f'question/{owner}/Q2', result.stdout)
+                    self.assertIn(key, result.stdout)
+                    self.assertEqual(current_path.read_bytes(), pending)
+                    self.assertEqual(earlier_path.read_bytes(), before)
+                    result = self.run_command('reply', '--key', key, '--text', 'The current case passes.', env=env)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertIn('reply: ok', result.stdout)
                 self.assertEqual(earlier_path.read_bytes(), before)
                 current = registration.selected_question_records([current_path], (), None)[0]
@@ -78,7 +121,7 @@ class RegistrationTests(RegistrationFixture):
             self.assertEqual(result, 0, output.getvalue())
             current = next(item for item in review_items.read(case.root) if item.key == key)
             assert isinstance(current.source, review_items.QuestionSource)
-            self.assertEqual(current.state, review_items.ReviewState.FOR_YOU)
+            self.assertEqual(current.state, review_items.ReviewState.OPEN)
             self.assertNotIn('followup', current.source.record.item)
             self.assertEqual(current.source.record.item.get('followups', [])[-1],
                              {'followup': 'Check the new native case.', 'reply': 'The new native case passes.'})
@@ -123,7 +166,7 @@ class RegistrationTests(RegistrationFixture):
             self.assertTrue(change_page.answer_item(key, 'The new case passes.', new_request.question_id, case.status))
             self.assertIsInstance(case.status.slots(new.page, new.row).question, change_page.AnsweredQuestion)
             current = next(item for item in review_items.read(case.root) if item.key == key)
-            self.assertEqual(current.state, review_items.ReviewState.FOR_YOU)
+            self.assertEqual(current.state, review_items.ReviewState.OPEN)
             self.assertNotIn('The old case passes.', path.read_text())
             self.assertIn('The new case passes.', path.read_text())
         finally:
@@ -137,6 +180,7 @@ class RegistrationTests(RegistrationFixture):
             key = case.question()
             for words in ('Check the old case.', 'Check the new case.'):
                 delivery, _ = review_page.submit(case.root, case.body(key, 'question', words), case.status)
+                assert isinstance(delivery, change_page.MessageDelivery)
                 change_page.deliver(delivery, case.status)
             item = next(item for item in review_items.read(case.root) if item.key == key)
             assert isinstance(item.source, review_items.QuestionSource)
@@ -231,20 +275,25 @@ class RegistrationTests(RegistrationFixture):
         before = {path: path.read_bytes() for path in self.root.rglob("*") if path.is_file()}
         result = self.run_command("withdraw", "--item", "sync decision")
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
-        self.assertEqual(result.stdout.strip(),
-                         "withdraw: failed — 2 open items match 'sync decision'; name one by its exact text")
+        own, child = (self.fixture_staff_id(name=name) for name in ("example", "kid"))
+        self.assertRegex(result.stdout.strip(),
+                         rf"^withdraw: failed — 2 open items match 'sync decision'\. Matching keys: " +
+                         rf"reminder/{own}/[0-9a-f]{{64}}, reminder/{child}/[0-9a-f]{{64}}$")
         self.assertEqual({path: path.read_bytes() for path in self.root.rglob("*") if path.is_file()}, before)
 
     def test_ask_files_a_units_question_with_its_review_and_shows_the_asker(self) -> None:
         full = "Keep the old key binding? Keep (recommended — users know it) or drop it."
-        with mock.patch.object(review, "review_question", return_value=review.QuestionAccepted(full + " Reviewed.")):
-            printed = self.run_ask("alpha: keep the old key binding?", full, "alpha")
-        self.assertIn("filed question: " + full + " Reviewed.", printed)
+        title = "alpha: keep the old key binding?"
+        draft = f"## {title}\n\n{full}"
+        with mock.patch.object(review, "review_question", return_value=review.QuestionAccepted(draft)) as reader:
+            printed = self.run_ask(title, full, "alpha")
+        reader.assert_called_once_with(review.QuestionKey("example", title), draft, console_kind="question")
+        self.assertIn("filed question: " + full + "\n", printed)
         self.assertNotIn("reviewed question:", printed)
         rows = self.open_rows()
         self.assertEqual([(row["text"], row["asked_by"], row["question"]) for row in rows],
                          [("alpha: keep the old key binding?", self.fixture_staff_id("alpha"), full)])
-        self.assertEqual(rows[0]["reviewed"], full + " Reviewed.")
+        self.assertEqual(rows[0]["reviewed"], full)
         history = self.outstanding().with_suffix(".history.jsonl").read_text()
         self.assertIn("alpha: keep the old key binding?", history)
         listed = self.open_lines()

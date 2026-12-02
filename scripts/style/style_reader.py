@@ -1,4 +1,4 @@
-"""Build the local reader on use and read tree inventories and blob names."""
+"""Check the installed cargo-style and read tree inventories and blob names."""
 
 from __future__ import annotations
 
@@ -8,34 +8,27 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from enum import Enum
-import fcntl
+from functools import cache
 import json
 import os
 from pathlib import Path
-import platform
+import re
 import shutil
 import subprocess
 import tempfile
-import time
+from threading import Lock
 from typing import TYPE_CHECKING, BinaryIO, Literal, cast
-from uuid import uuid4
 import zlib
 
-from scripts.lib import time_limit
 from scripts.style import style_config
-from scripts.style.git_process import GitReadFailed, TreeEntry, run_git
+from scripts.style.git_process import TreeEntry
 
 if TYPE_CHECKING:
     from scripts.style import declarations, style_footprint
 
 
-CHECKOUT = Path(__file__).resolve().parents[2]
-VERIFY_SCRIPT = Path.home() / ".claude/scripts/direct/verify.sh"
-BUILD_ARGUMENTS = ("build", "style_reader", "--release", "--attached")
-
-
 class ReaderError(RuntimeError):
-    """The reader cannot build, execute, or provide the requested facts."""
+    """The reader installation is incompatible or cannot provide the requested facts."""
 
 
 class NameWordClass(Enum):
@@ -181,7 +174,7 @@ class BlobFacts:
         """Restore the existing declaration type from the reader's compact facts."""
         from scripts.style import declarations
         try:
-            value = _object(cast(object, json.loads(zlib.decompress(self.archived_declarations))))
+            value = json_object(cast(object, json.loads(zlib.decompress(self.archived_declarations))))
             return declarations.decode_reader_fact(text, self.tokens(), value, tuple(self.token_lines))
         except (KeyError, TypeError, ValueError) as error:
             raise ReaderError(f"the reader returned invalid declaration facts: {error}") from error
@@ -191,14 +184,14 @@ class BlobFacts:
         try:
             from scripts.style import declarations
             readings: list[declarations.NameSites | declarations.UnreadableBody] = []
-            values = _list(cast(object, json.loads(zlib.decompress(self.archived_name_sites))))
+            values = json_list(cast(object, json.loads(zlib.decompress(self.archived_name_sites))))
             for item, value in zip(file.declared_items, values, strict=True):
                 body = declarations.item_body(file, item)
                 if value == "unreadable" or isinstance(body, declarations.UnreadableBody):
                     readings.append(declarations.UnreadableBody())
                 else:
-                    sites = tuple((_integer(pair[0]), _integer(pair[1]))
-                                  for pair in (_list(site) for site in _list(_object(value)["sites"])))
+                    sites = tuple((json_integer(pair[0]), json_integer(pair[1]))
+                                  for pair in (json_list(site) for site in json_list(json_object(value)["sites"])))
                     readings.append(declarations.NameSites("\n".join(body.lines), sites))
             return tuple(readings)
         except (KeyError, IndexError, TypeError, ValueError) as error:
@@ -209,38 +202,38 @@ class BlobFacts:
         try:
             if isinstance(self.archived_modules, UnreadableFact):
                 return self.archived_modules
-            value = _object(cast(object, json.loads(zlib.decompress(self.archived_modules))))
+            value = json_object(cast(object, json.loads(zlib.decompress(self.archived_modules))))
             found: list[ModuleDeclarationFact] = []
-            for entry in _list(value["declarations"]):
-                row = _object(entry)
+            for entry in json_list(value["declarations"]):
+                row = json_object(entry)
                 path = row["path"]
-                location = ModulePathForm(path) if isinstance(path, str) else _text(_object(path)["literal"])
-                found.append(ModuleDeclarationFact(_text(row["name"]),
-                             tuple(_text(name) for name in _list(row["scope"])), location))
+                location = ModulePathForm(path) if isinstance(path, str) else json_text(json_object(path)["literal"])
+                found.append(ModuleDeclarationFact(json_text(row["name"]),
+                             tuple(json_text(name) for name in json_list(row["scope"])), location))
             return ModuleScanFact(tuple(found))
         except (KeyError, IndexError, TypeError, ValueError) as error:
             raise ReaderError(f"the reader returned invalid module declarations: {error}") from error
 
 
-def _object(value: object) -> dict[str, object]:
+def json_object(value: object) -> dict[str, object]:
     if not isinstance(value, dict):
         raise ReaderError("the reader returned a JSON value that is not an object")
     return cast(dict[str, object], value)
 
 
-def _text(value: object) -> str:
+def json_text(value: object) -> str:
     if not isinstance(value, str):
         raise ReaderError("the reader returned a field that is not text")
     return value
 
 
-def _list(value: object) -> list[object]:
+def json_list(value: object) -> list[object]:
     if not isinstance(value, list):
         raise ReaderError("the reader returned a field that is not a list")
     return cast(list[object], value)
 
 
-def _integer(value: object) -> int:
+def json_integer(value: object) -> int:
     if not isinstance(value, int):
         raise ReaderError("the reader returned a field that is not an integer")
     return value
@@ -248,25 +241,25 @@ def _integer(value: object) -> int:
 
 def _blob_facts(rows: dict[str, dict[str, object]]) -> BlobFacts | UnreadableFact:
     if "unreadable" in rows["tokens"]:
-        return UnreadableFact(UnreadableReason(_text(rows["tokens"]["unreadable"])))
+        return UnreadableFact(UnreadableReason(json_text(rows["tokens"]["unreadable"])))
     words: list[str] = []
     kinds: list[str] = []
     starts = array("I")
     lines = array("I")
-    for entry in _list(rows["tokens"]["value"]):
-        token = _object(entry)
-        words.append(_text(token["value"]))
-        kinds.append(_text(token["kind"]))
-        starts.append(_integer(token["start"]))
-        lines.append(_integer(token["line"]))
+    for entry in json_list(rows["tokens"]["value"]):
+        token = json_object(entry)
+        words.append(json_text(token["value"]))
+        kinds.append(json_text(token["kind"]))
+        starts.append(json_integer(token["start"]))
+        lines.append(json_integer(token["line"]))
     module = rows["module_scan"]
     code = rows["rust_code"]
     return BlobFacts(_archive(words), _archive(kinds), starts, lines,
-                     _archive(_object(rows["declarations"]["value"])),
-                     _archive(_list(rows["name_sites"]["value"])),
-                     UnreadableFact(UnreadableReason(_text(module["unreadable"]))) if "unreadable" in module else _archive(_object(module["value"])),
-                     UnreadableFact(UnreadableReason(_text(code["unreadable"]))) if "unreadable" in code
-                     else CodeIdentity(bytes.fromhex(_text(code["value"]))))
+                     _archive(json_object(rows["declarations"]["value"])),
+                     _archive(json_list(rows["name_sites"]["value"])),
+                     UnreadableFact(UnreadableReason(json_text(module["unreadable"]))) if "unreadable" in module else _archive(json_object(module["value"])),
+                     UnreadableFact(UnreadableReason(json_text(code["unreadable"]))) if "unreadable" in code
+                     else CodeIdentity(bytes.fromhex(json_text(code["value"]))))
 
 
 def _archive(value: object) -> bytes:
@@ -278,9 +271,47 @@ def _reply_lines(output: BinaryIO) -> Iterator[dict[str, object]]:
     """Parse one reply line at a time."""
     for line in output:
         try:
-            yield _object(cast(object, json.loads(line)))
+            yield json_object(cast(object, json.loads(line)))
         except (ValueError, UnicodeError) as error:
             raise ReaderError(f"the reader returned an invalid JSON line: {error}") from error
+
+
+SITES_SCHEMA = 2
+
+
+@dataclass(frozen=True)
+class ListedRuleSite:
+    """One stored site of a listing rule, as `listed_sites` keeps it."""
+
+    path: str
+    line: int
+    text: str
+
+
+@dataclass(frozen=True)
+class ListedRules:
+    """The `cargo style sites --all` reply: the sites of every listing rule at one commit."""
+
+    tip: str
+    rule_pins: dict[str, str]
+    sites: dict[str, tuple[ListedRuleSite, ...]]
+
+
+def _listed_rules(line: str) -> ListedRules:
+    try:
+        reply = json_object(cast(object, json.loads(line)))
+        if (schema := json_integer(reply["schema"])) != SITES_SCHEMA:
+            raise ReaderError(f"cargo style sites replied with schema {schema}, not {SITES_SCHEMA}")
+        observed = json_object(reply["observed"])
+        if (revision := json_text(observed["ledger_revision"])) != "absent":
+            raise ReaderError(f"cargo style sites observed ledger revision {revision}, not absent")
+        pins = {rule: json_text(pin) for rule, pin in json_object(observed["rule_pins"]).items()}
+        sites = {rule: tuple(ListedRuleSite(json_text(row["file"]), json_integer(row["line"]), json_text(row["text"]))
+                             for row in map(json_object, json_list(rows)))
+                 for rule, rows in json_object(reply["rules"]).items()}
+        return ListedRules(json_text(observed["tip"]), pins, sites)
+    except (KeyError, ValueError) as error:
+        raise ReaderError(f"cargo style sites returned an invalid reply: {error}") from error
 
 
 @dataclass(frozen=True)
@@ -288,6 +319,22 @@ class ReaderClient:
     """Execute one local binary without selecting or building another binary."""
 
     binary: Path
+
+    def read_listed_rules(self, repository: Path, ledger: Path, checkout: Path, commit: str) -> ListedRules:
+        """List the sites of every listing rule at `commit` with `cargo style sites --all`."""
+        try:
+            result = subprocess.run([str(self.binary), "sites", "--repo", str(repository), "--ledger", str(ledger),
+                                     "--checkout", str(checkout), "--tip", commit, "--all"],
+                                    stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False)
+        except OSError as error:
+            raise ReaderError(f"cannot start the reader at {self.binary}: {error}") from error
+        if result.returncode != 0:
+            detail = result.stderr.strip().splitlines()
+            raise ReaderError(detail[-1] if detail else f"cargo style sites exited {result.returncode}")
+        lines = result.stdout.splitlines()
+        if len(lines) != 1:
+            raise ReaderError(f"cargo style sites printed {len(lines)} reply lines, not 1")
+        return _listed_rules(lines[0])
 
     @contextmanager
     def _request(self, repository: Path, **fields: object) -> Generator[Iterator[dict[str, object]]]:
@@ -320,14 +367,14 @@ class ReaderClient:
         with self._request(repository, commits=list(commits), trees=True, extensions=[]) as rows:
             for row in rows:
                 entries: dict[str, TreeEntry] = {}
-                for value in _list(row.get("entries")):
-                    fields = tuple(_text(field) for field in _list(value))
+                for value in json_list(row.get("entries")):
+                    fields = tuple(json_text(field) for field in json_list(value))
                     if len(fields) != 4:
                         raise ReaderError("the reader returned a tree entry without four fields")
                     path, mode, kind, blob = fields
                     entries[path] = TreeEntry(mode, kind, blob)
-                commit = _text(row.get("commit"))
-                inventories[commit] = TreeInventory(commit, _text(row.get("tree")), entries)
+                commit = json_text(row.get("commit"))
+                inventories[commit] = TreeInventory(commit, json_text(row.get("tree")), entries)
         if set(inventories) != set(commits):
             raise ReaderError("the reader did not return every requested tree")
         return inventories
@@ -338,11 +385,11 @@ class ReaderClient:
         names: dict[str, frozenset[str] | UnreadableNames] = {}
         with self._request(repository, blobs=list(blobs), facts=["names"], name_word_class=word_class.value) as rows:
             for row in rows:
-                blob = _text(row.get("blob"))
+                blob = json_text(row.get("blob"))
                 if row.get("fact") != "names":
                     raise ReaderError("the reader returned a fact other than names")
-                names[blob] = (UnreadableNames(_text(row["unreadable"])) if "unreadable" in row
-                               else frozenset(_text(word) for word in _list(row.get("value"))))
+                names[blob] = (UnreadableNames(json_text(row["unreadable"])) if "unreadable" in row
+                               else frozenset(json_text(word) for word in json_list(row.get("value"))))
         if set(names) != set(blobs):
             raise ReaderError("the reader did not return every requested blob")
         return names
@@ -356,9 +403,9 @@ class ReaderClient:
             readings: dict[str, BlobFacts | UnreadableFact] = {}
             with self._request(repository, blobs=list(blobs), commits=list(commits), facts=sorted(kinds)) as rows:
                 for row in rows:
-                    blob = _text(row["blob"])
+                    blob = json_text(row["blob"])
                     facts = grouped.setdefault(blob, {})
-                    facts[_text(row["fact"])] = row
+                    facts[json_text(row["fact"])] = row
                     if set(facts) == kinds:
                         readings[blob] = _blob_facts(facts)
                         del grouped[blob]
@@ -375,16 +422,16 @@ class ReaderClient:
             results: dict[tuple[str, str], tuple[bool | ModuleSiteRefusal, ...] | UnreadableFact] = {}
             with self._request(repository, module_sites=[query.wire() for query in queries]) as rows:
                 for row in rows:
-                    key = (_text(row["blob"]), _text(row["path"]))
+                    key = (json_text(row["blob"]), json_text(row["path"]))
                     if "unreadable" in row:
-                        results[key] = UnreadableFact(UnreadableReason(_text(row["unreadable"])))
+                        results[key] = UnreadableFact(UnreadableReason(json_text(row["unreadable"])))
                     else:
                         values: list[bool | ModuleSiteRefusal] = []
-                        for value in _list(row["value"]):
+                        for value in json_list(row["value"]):
                             if isinstance(value, str):
                                 values.append(ModuleSiteRefusal(value))
                             else:
-                                sites = _object(value)["module_sites"]
+                                sites = json_object(value)["module_sites"]
                                 if not isinstance(sites, bool):
                                     raise ReaderError("the reader returned module sites that are not boolean")
                                 values.append(sites)
@@ -396,98 +443,125 @@ class ReaderClient:
             raise ReaderError(f"the reader returned invalid module sites: {error}") from error
 
 
+class ReaderInstallFailure(Enum):
+    """The installed cargo-style cannot meet the client's requirements."""
+
+    MISSING_BINARY = "missing binary"
+    OLDER_VERSION = "older version"
+    DIFFERENT_PROTOCOL = "different protocol"
+    UNREADABLE_VERSION = "unreadable version"
+
+
 @dataclass(frozen=True)
-class ReaderBuildNeeded:
-    """The local installation does not match the requested reader source."""
+class UnavailableReader:
+    """The installation failure and its specific cause."""
+
+    state: ReaderInstallFailure
+    detail: str
 
 
-def _installed(folder: Path, tree: str) -> Path | ReaderBuildNeeded:
-    """Return a complete installation with the requested stamp."""
-    current = (folder / "current").resolve()
+@dataclass(frozen=True)
+class CompatibleReader:
+    """An installed binary with a checked crate version and protocol."""
+
+    binary: Path
+    version_line: str
+
+
+type CrateVersion = tuple[int, int, int]
+
+
+class ReaderSearch(Enum):
+    """Find the installed reader when no explicit binary is selected."""
+
+    PATH = "path"
+
+
+_installation_lock = Lock()
+
+
+def _reader_location() -> Path | ReaderSearch:
+    """Distinguish an explicit reader from the normal PATH search."""
+    selected = os.environ.get("STYLE_READER_BINARY")
+    return Path(selected) if selected else ReaderSearch.PATH
+
+
+def _crate_version(value: str) -> CrateVersion:
+    """Parse the major, minor and patch integers of a crate version."""
+    match = re.fullmatch(r"([0-9]+)\.([0-9]+)\.([0-9]+)", value)
+    if match is None:
+        raise ValueError(f"invalid crate version {value!r}")
+    return int(match[1]), int(match[2]), int(match[3])
+
+
+def _inspect_reader_installation(location: Path | ReaderSearch) -> CompatibleReader | UnavailableReader:
+    """Check the selected binary against the configured version and protocol."""
+    selected = str(location) if isinstance(location, Path) else shutil.which("cargo-style")
+    if selected is None:
+        return UnavailableReader(ReaderInstallFailure.MISSING_BINARY, "cargo-style is not on PATH")
+    binary = Path(selected)
     try:
-        if (current / "stamp").read_text(encoding="ascii").strip() == tree:
-            binary = current / "style_reader"
-            if os.access(binary, os.X_OK):
-                return binary
-    except (OSError, UnicodeError):
-        pass
-    return ReaderBuildNeeded()
+        result = subprocess.run([str(binary), "--version"], stdin=subprocess.DEVNULL,
+                                capture_output=True, text=True, check=False)
+    except FileNotFoundError as error:
+        return UnavailableReader(ReaderInstallFailure.MISSING_BINARY, str(error))
+    except (OSError, UnicodeError) as error:
+        return UnavailableReader(ReaderInstallFailure.UNREADABLE_VERSION, str(error))
+    line = result.stdout.strip()
+    match = re.fullmatch(r"cargo-style (\S+) protocol ([0-9]+)", line)
+    if result.returncode or match is None:
+        detail = f"{binary} --version exited {result.returncode}: {line!r}; {result.stderr.strip()}"
+        return UnavailableReader(ReaderInstallFailure.UNREADABLE_VERSION, detail)
+    try:
+        version = _crate_version(match[1])
+    except ValueError as error:
+        return UnavailableReader(ReaderInstallFailure.UNREADABLE_VERSION, str(error))
+    protocol = style_config.reader_protocol()
+    if int(match[2]) != protocol:
+        return UnavailableReader(ReaderInstallFailure.DIFFERENT_PROTOCOL,
+                                 f"installed protocol {match[2]}; required protocol {protocol}")
+    minimum = style_config.reader_minimum_version()
+    if version < _crate_version(minimum):
+        return UnavailableReader(ReaderInstallFailure.OLDER_VERSION,
+                                 f"installed version {match[1]}; minimum version {minimum}")
+    return CompatibleReader(binary, line)
 
 
-def _source_tree() -> str:
-    """Read the source stamp from the current checkout."""
-    return run_git(("git", "-C", str(CHECKOUT), "rev-parse", "HEAD:rust/style_reader")).stdout.decode().strip()
+@cache
+def _reader_installation(location: Path | ReaderSearch) -> CompatibleReader | UnavailableReader:
+    """Retain the selected installation's success or failure for this process."""
+    return _inspect_reader_installation(location)
 
 
-@dataclass(frozen=True)
-class ReaderSourceChanged:
-    """The build finished after the checkout changed to another source tree."""
+def _require_reader(installation: CompatibleReader | UnavailableReader) -> CompatibleReader:
+    """Return the checked installation or name its failure and install command."""
+    if isinstance(installation, UnavailableReader):
+        raise ReaderError(f"cargo-style {installation.state.value}: {installation.detail}. "
+                          + "Run scripts/install-cargo-style.sh in cargo-liner.")
+    return installation
 
 
-def _build(folder: Path, tree: str) -> Path | ReaderSourceChanged:
-    limit = style_config.reader_build_limit_seconds()
-    grace = style_config.reader_build_stop_grace_seconds()
-    runner = Path(time_limit.__file__).resolve()
-    command = [str(runner.with_name("py")), str(runner), f"{limit:g}", f"{grace:g}",
-               "bash", str(VERIFY_SCRIPT), *BUILD_ARGUMENTS]
-    if platform.system() == "Darwin":
-        command.extend(("--mac", "build the local style reader"))
-    environment = {key: value for key, value in os.environ.items() if key != "CONF_DIR"}
-    # The limit runner has its own session, so the limit holds after this process ends. Files, not pipes,
-    # take the output: a process that outlives the build cannot keep this call waiting.
-    with tempfile.TemporaryFile("w+") as output, tempfile.TemporaryFile("w+") as errors:
-        started = time.monotonic()
-        returncode = subprocess.run(command, cwd=CHECKOUT, stdin=subprocess.DEVNULL, stdout=output, stderr=errors,
-                                    env=environment, start_new_session=True, check=False).returncode
-        if returncode == time_limit.TIMED_OUT and time.monotonic() - started >= limit:
-            raise ReaderError(f"reader build passed its {limit:g} s limit (style_reader build_limit_seconds); "
-                              + "its process group was ended")
-        _ = output.seek(0)
-        _ = errors.seek(0)
-        stdout, stderr = output.read(), errors.read()
-    if _source_tree() != tree:
-        return ReaderSourceChanged()
-    if returncode:
-        raise ReaderError(f"reader build exited {returncode}: {stdout}\n{stderr}")
-    paths = [line.removeprefix("binary: ") for line in stdout.splitlines() if line.startswith("binary: ")]
-    if len(paths) != 1 or not Path(paths[0]).is_absolute():
-        raise ReaderError(f"the reader build did not return one local binary path: {stdout}")
-    with tempfile.TemporaryDirectory(prefix=".install-", dir=folder) as temporary:
-        staged = Path(temporary) / "bundle"
-        staged.mkdir()
-        _ = shutil.copy2(paths[0], staged / "style_reader")
-        _ = (staged / "stamp").write_text(tree + "\n", encoding="ascii")
-        installed = folder / f"{tree}-{uuid4().hex}"
-        _ = staged.rename(installed)
-        link = Path(temporary) / "current"
-        link.symlink_to(installed.name, target_is_directory=True)
-        os.replace(link, folder / "current")
-    return installed / "style_reader"
+def reset_reader_cache() -> None:
+    """Clear the process installation check for tests with a different environment."""
+    with _installation_lock:
+        _reader_installation.cache_clear()
 
 
 def reader_binary() -> Path:
-    """Resolve the source stamp and install one matching binary under the build lock."""
-    if binary := os.environ.get("STYLE_READER_BINARY"):
-        return Path(binary)
-    try:
-        tree = _source_tree()
-        folder = style_config.reader_install_folder()
-        installed = _installed(folder, tree)
-        if isinstance(installed, Path):
-            return installed
-        folder.mkdir(parents=True, exist_ok=True)
-        with (folder / "build.lock").open("a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            while True:
-                tree = _source_tree()
-                installed = _installed(folder, tree)
-                if isinstance(installed, Path):
-                    return installed
-                built = _build(folder, tree)
-                if isinstance(built, Path):
-                    return built
-    except (OSError, UnicodeError, GitReadFailed) as error:
-        raise ReaderError(f"cannot resolve the local reader: {error}") from error
+    """Resolve the compatible installed cargo-style without building it."""
+    with _installation_lock:
+        return _require_reader(_reader_installation(_reader_location())).binary
+
+
+def reader_version_line() -> str:
+    """Read the version line from the same installation check as reader_binary."""
+    with _installation_lock:
+        return _require_reader(_reader_installation(_reader_location())).version_line
+
+
+def observe_reader_version_line() -> str:
+    """Check the live installation without changing the cached execution prerequisite."""
+    return _require_reader(_inspect_reader_installation(_reader_location())).version_line
 
 
 class ReaderSelection(Enum):
@@ -538,3 +612,10 @@ def read_module_sites(repository: Path, queries: Sequence[ModuleQuery]
     selected = _client.get()
     client = selected if isinstance(selected, ReaderClient) else ReaderClient(reader_binary())
     return client.read_module_sites(repository, queries)
+
+
+def read_listed_rules(repository: Path, ledger: Path, checkout: Path, commit: str) -> ListedRules:
+    """List the sites of every listing rule with the selected client."""
+    selected = _client.get()
+    client = selected if isinstance(selected, ReaderClient) else ReaderClient(reader_binary())
+    return client.read_listed_rules(repository, ledger, checkout, commit)

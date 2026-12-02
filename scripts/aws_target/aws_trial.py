@@ -7,14 +7,16 @@ except FileNotFoundError:
 
 import argparse
 from collections.abc import Callable, Sequence
-from contextlib import redirect_stdout
+from contextlib import redirect_stdout, suppress
 from dataclasses import asdict, dataclass
 from decimal import Decimal
 from datetime import UTC, datetime
 import json
 import multiprocessing
+import os
 import re
 import sys
+from multiprocessing.connection import wait
 from multiprocessing.process import BaseProcess
 from pathlib import Path
 import signal
@@ -29,16 +31,19 @@ from scripts.aws_target.gate_box import (
     boot_trap as boot_trap, log_push_loop as log_push_loop,
     RUN_FIELDS as RUN_FIELDS, validate_paired_result as validate_paired_result,
 )
-from scripts.aws_target import ledger, cloud_gate
+from scripts.aws_target import cloud_gate, gate_source, ledger
 from scripts.aws_target.s3_presign import SigningKey as SigningKey, presign as presign
 from scripts.aws_target.aws_target import AwsCli, AwsUnavailable
 from scripts.aws_target.config import read_settings, account_settings_path, gate_deployment, gate_regions
-from scripts.lib import conf
+from scripts.lib import conf, origin_deletion
+from scripts.build_queue import snapshot_codec
+from scripts.build_queue.admission_jobs import StepJob
 from scripts.lib.process_group import send_process_group
-from scripts.lib import cancellation
+from scripts.lib import cancellation, process_stop
+from scripts.build_queue.admission_records import process_start_time
+from scripts.build_queue.admission_wire import CloudGroup, Owner
 from scripts.build_targets import target_config
 from scripts.production.gate_modules import GateRefused
-from scripts.production.merge_gate import SuiteMode
 
 
 NIXOS_LOCK = Path('/etc/nixos/flake.lock')
@@ -54,6 +59,7 @@ def host_nixpkgs_revision() -> str:
 
 
 TRIAL_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+PAIRED_TRIAL_JOB = StepJob('test-modules', modules=1)
 
 
 def main(argv: Sequence[str], settings_path: Path, directory: Path) -> int:
@@ -86,7 +92,7 @@ def checked_git(repo: Path, *arguments: str) -> str:
 
 
 def network_git(repo: Path, *arguments: str) -> str:
-    """Bound network Git calls and stop their process groups on cancellation."""
+    """Bound network Git calls and stop unreaped Git groups on failure."""
     command = ['git', '-C', str(repo), *arguments]
     timeout = cloud_gate.settings().number('git_network_timeout_s')
     with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -94,11 +100,13 @@ def network_git(repo: Path, *arguments: str) -> str:
         try:
             output, errors = process.communicate(timeout=timeout)
         except BaseException:
-            try:
-                send_process_group(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            _ = process.communicate()
+            if process.returncode is None:
+                with cancellation.defer_cleanup_signals():
+                    try:
+                        send_process_group(process.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    _ = process.wait()
             raise
         if process.returncode:
             raise subprocess.CalledProcessError(process.returncode, command, output=output, stderr=errors)
@@ -141,11 +149,14 @@ def delete_trial_branches(repo: Path, clone_url: str, prefix: str, expires: int,
         fields = line.split()
         if len(fields) != 2 or not fields[1].startswith(namespace):
             continue
-        branch = fields[1]
-        try:
-            _ = checked_git(repo, 'push', clone_url, '--delete', branch)
-        except (OSError, ValueError, subprocess.SubprocessError):
-            print(f'paired trial: could not delete branch {branch.removeprefix("refs/heads/")}', file=sys.stderr)
+        delete_trial_ref(repo, clone_url, fields[1], fields[0])
+
+
+def delete_trial_ref(repo: Path, clone_url: str, ref: str, commit: str) -> None:
+    result = origin_deletion.delete(repo, clone_url, ref, commit,
+                                    timeout=cloud_gate.settings().number('git_network_timeout_s'))
+    if isinstance(result, origin_deletion.Kept):
+        print(f'paired trial: kept {ref}: {result.reason}', file=sys.stderr)
 
 
 def sweep_trial_branches(repo: Path, clone_url: str, prefix: str, now: int) -> None:
@@ -160,7 +171,7 @@ def sweep_trial_branches(repo: Path, clone_url: str, prefix: str, now: int) -> N
             name = fields[1].removeprefix(namespace)
             match = re.fullmatch(r'([0-9]{1,12})-([0-9a-f]{32})-(base|changed)', name)
             if match and int(match[1]) < now:
-                _ = checked_git(repo, 'push', clone_url, '--delete', fields[1])
+                delete_trial_ref(repo, clone_url, fields[1], fields[0])
     except (OSError, ValueError, subprocess.SubprocessError):
         print(f'paired trial: could not sweep old branches for {prefix}', file=sys.stderr)
 
@@ -170,7 +181,8 @@ def module_request(trial: PairedTrialRequest, module: str, attempt: str, expires
             'commit': trial.changed.commit, 'tree': trial.changed.tree, 'head': trial.changed.commit,
             'origin': trial.clone_url, 'clone_url': trial.clone_url, 'mode': 'targeted-test',
             'module': module, 'modules': ['scripts/' + module], 'rounds': trial.rounds, 'source_key': '',
-            'expires': expires, 'module_time_limit_s': cloud_gate.settings().number('module_time_limit_s'),
+            'expires': expires, 'gate_job': snapshot_codec.snapshot_value(PAIRED_TRIAL_JOB),
+            'module_time_limit_s': cloud_gate.settings().number('module_time_limit_s'),
             'delivery_s': cloud_gate.settings().number('termination_timeout_s') + 2 * cloud_gate.settings().number('api_timeout_s')}
 
 
@@ -196,10 +208,14 @@ def module_summary(module: str, rounds: int, runs: Sequence[dict[str, object]]) 
 
 
 def reserve_trial(worker: cloud_gate.GateWorker, requests: Sequence[dict[str, object]],
-                  record_query: Callable[[Decimal], None] = lambda _fee: None) -> None:
+                  record_query: Callable[[Decimal], None] = lambda _fee: None, *,
+                  check_workers: Callable[[], None] = lambda: None) -> None:
     """Reserve every box before the coordinator permits any launch."""
+    check_workers()
     worker.reconcile()
+    check_workers()
     worker.charges(record_query)
+    check_workers()
     fallback = Decimal(str(cloud_gate.settings().number('spot_max_usd_per_hour')))
     readings = worker.book.read_bills()
     day = datetime.fromtimestamp(worker.clock(), UTC).date().isoformat()
@@ -210,8 +226,8 @@ def reserve_trial(worker: cloud_gate.GateWorker, requests: Sequence[dict[str, ob
     now = int(worker.clock())
     costs = ledger.costs_from_evidence(state, policy, now)
     daily_future, monthly_future = ledger.gate_future_costs(state, policy, now)
-    daily_room = policy.daily_limit_usd - costs.daily.usd - daily_future - policy.limit_reserve_usd
-    monthly_room = policy.monthly_limit_usd - costs.monthly.usd - monthly_future - policy.limit_reserve_usd
+    daily_room = policy.daily_limit_usd - costs.daily.usd - daily_future
+    monthly_room = policy.monthly_limit_usd - costs.monthly.usd - monthly_future
     estimate = sum((ledger.box_cost(ledger.BoxRate(rate, 'trial reserve'), ledger.instant(row, 'expires') - now,
                    policy.box_minimum_seconds) + Decimal(str(cloud_gate.settings().number('attempt_allowance_usd')))
                     for row in requests), Decimal(0))
@@ -219,6 +235,7 @@ def reserve_trial(worker: cloud_gate.GateWorker, requests: Sequence[dict[str, ob
     reserved: list[str] = []
     try:
         for request in requests:
+            check_workers()
             attempt = ledger.text(request, 'attempt')
             # Use the highest rate until AWS confirms the actual type.
             reply = worker.book.reserve_gate(worker.settings_path, ledger.GateReservation(
@@ -227,6 +244,7 @@ def reserve_trial(worker: cloud_gate.GateWorker, requests: Sequence[dict[str, ob
             if isinstance(reply, (ledger.GateCapReached, ledger.GateAttemptEnded)):
                 raise GateRefused(reply.reason)
             reserved.append(attempt)
+        check_workers()
     except BaseException:
         for attempt in reserved:
             worker.book.resolve_gate(attempt, ledger.GateAbsent(int(worker.clock())))
@@ -245,9 +263,14 @@ def trial_cost(book: ledger.CostLedger, attempts: set[str], settings_path: Path,
             continue
         confirmed = isinstance(reservation.state, ledger.GateTerminated)
         complete = complete and confirmed
-        total += sum((row.usd for row in intervals if row.source == 'gate:' + reservation.attempt), Decimal(0))
+        total += sum((row.usd for row in intervals if row.source == ledger.gate_charge_source(reservation.attempt)), Decimal(0))
         total += ledger.gate_allowance(reservation).usd
     return total, complete
+
+
+def trial_query_cost(folder: Path) -> Decimal:
+    path = folder / 'query-cost.json'
+    return Decimal(str(cloud_gate.read(path)['usd'])) if path.exists() else Decimal(0)
 
 
 def cleanup_trial(folder: Path, worker: cloud_gate.GateWorker) -> bool:
@@ -256,16 +279,18 @@ def cleanup_trial(folder: Path, worker: cloud_gate.GateWorker) -> bool:
 
 def sweep_trial_resources(folder: Path, worker: cloud_gate.GateWorker) -> None:
     """Clean expired trials before a new trial reserves boxes."""
-    unresolved = {row.attempt for row in worker.book.read_snapshot().gate_reservations
-                  if not isinstance(row.state, (ledger.GateAbsent, ledger.GateTerminated)) and worker.cleanup_due(row)}
-    for previous in sorted(folder.parent.iterdir()):
-        if previous == folder or not previous.is_dir():
-            continue
+    previous_trials = [path for path in sorted(folder.parent.iterdir()) if path != folder and path.is_dir()]
+    for previous in previous_trials:
+        cloud_gate.recover_attempt_controllers(previous)
+    unresolved = {row.attempt for row in worker.book.read_snapshot().gate_reservations if worker.cleanup_due(row)}
+    for previous in previous_trials:
         requests = [(path, cloud_gate.read(path)) for path in sorted(previous.glob('*/request.json'))]
         if requests and all(ledger.instant(row, 'expires') <= worker.clock() for _, row in requests):
             due = [path for path, row in requests if ledger.text(row, 'attempt') in unresolved]
             if due:
                 _ = cloud_gate.cleanup_requests(due, worker)
+            if (previous / gate_source.SOURCE_ARCHIVE).is_file():
+                discard_unowned_trial_archive(previous, worker.book.directory)
 
 
 def paired_cleanup_main(argv: Sequence[str], settings_path: Path, directory: Path) -> int:
@@ -279,7 +304,10 @@ def paired_cleanup_main(argv: Sequence[str], settings_path: Path, directory: Pat
         cloud_gate.settings().number('api_timeout_s')), ledger.CostLedger(directory), settings_path,
         args.paired_cleanup / 'reservation.cgroup', clock=time.time)
     with cancellation.defer_cleanup_signals():
-        return int(not cleanup_trial(args.paired_cleanup, worker))
+        if not cleanup_trial(args.paired_cleanup, worker):
+            return 1
+        process_stop.record_gate_controller_cleanup()
+        return 0
 
 
 class LaunchBarrier(Protocol):
@@ -288,22 +316,29 @@ class LaunchBarrier(Protocol):
     def close(self) -> None: ...
 
 
-def paired_module(folder: Path, directory: Path, settings_path: Path, connection: LaunchBarrier) -> None:
+def paired_module(folder: Path, directory: Path, settings_path: Path, connection: LaunchBarrier, *,
+                  group: CloudGroup) -> None:
     """Keep one queue slot while the shared worker owns its box."""
     policy = conf.read(settings_path)
     worker = cloud_gate.GateWorker(AwsCli(policy.text('credentials_profile'), policy.text('region'),
         cloud_gate.settings().number('api_timeout_s')), ledger.CostLedger(directory), settings_path, folder / 'reservation.cgroup', clock=time.time)
     try:
-        with redirect_stdout(sys.stderr), cloud_gate.cloud_reservation(folder, worker.sidecar, SuiteMode.TARGETED_TEST) as slot:
+        with redirect_stdout(sys.stderr), cloud_gate.cloud_reservation(
+                folder, worker.sidecar, PAIRED_TRIAL_JOB, group=group) as slot:
             try:
                 connection.send('ready')
-                if connection.recv() != 'launch':
+                try:
+                    decision = connection.recv()
+                except EOFError:
+                    return
+                if decision != 'launch':
                     return
                 if (folder / 'outcome.json').exists():
                     return
                 # The coordinator sets the box expiry at launch, so read the request now.
                 request = cloud_gate.read(folder / 'request.json')
-                outcome = worker.execute(folder, request, cloud_gate.read(folder / 'deployment.json'))
+                deployment = cloud_gate.read(folder / 'deployment.json')
+                outcome = worker.execute(folder, request, deployment)
                 cloud_gate.save(folder / 'outcome.json', outcome)
                 slot.status = int(outcome.get('status') != 'complete')
             finally:
@@ -316,36 +351,121 @@ def paired_module(folder: Path, directory: Path, settings_path: Path, connection
         connection.close()
 
 
-def coordinate_trial(folder: Path, directory: Path, settings_path: Path) -> int:
+def _start_paired_module(folder: Path, directory: Path, settings_path: Path, connection: LaunchBarrier, *,
+                         group: CloudGroup, coordinator_ends: tuple[LaunchBarrier, ...]) -> None:
+    # Only the coordinator keeps these ends so its exit sends EOF to each worker.
+    for end in coordinator_ends:
+        end.close()
+    paired_module(folder, directory, settings_path, connection, group=group)
+
+
+@dataclass(frozen=True)
+class CoordinatorIsCaller:
+    """The caller runs the coordinator in its own process."""
+
+
+COORDINATOR_IS_CALLER = CoordinatorIsCaller()
+
+
+def coordinate_trial(folder: Path, directory: Path, settings_path: Path, *,
+                     caller: Owner | CoordinatorIsCaller = COORDINATOR_IS_CALLER) -> int:
     """Launch all modules after every slot and cost reservation succeeds."""
     from scripts.aws_target.aws_target import control_lock
+    started_at = time.time()
     policy = conf.read(settings_path)
     book = ledger.CostLedger(directory)
     worker = cloud_gate.GateWorker(AwsCli(policy.text('credentials_profile'), policy.text('region'),
         cloud_gate.settings().number('api_timeout_s')), book, settings_path, folder / 'reservation.cgroup', clock=time.time)
     requests = [cloud_gate.read(path) for path in sorted(folder.glob('*/request.json'))]
     children: list[tuple[BaseProcess, LaunchBarrier]] = []
+    workers: dict[int, tuple[str, LaunchBarrier]] = {}
+    waiting: set[int] = set()
+    launched_count = 0
+    abort_sent = False
     failed = False
     fee_path = folder / 'query-cost.json'
-    query_fee = Decimal(str(cloud_gate.read(fee_path)['usd'])) if fee_path.exists() else Decimal(0)
+    query_fee = trial_query_cost(folder)
     def record_query(fee: Decimal) -> None:
         nonlocal query_fee
         query_fee += fee
         cloud_gate.save(fee_path, {'usd': str(query_fee)})
+
+    def check_workers() -> None:
+        # A worker sends no more messages after it reports ready.
+        for descriptor in wait(list(workers), timeout=0):
+            assert isinstance(descriptor, int)
+            attempt, _connection = workers[descriptor]
+            raise GateRefused(f'{attempt}: The module ended before launch')
+
+    def check_caller(owner: Owner) -> None:
+        if process_start_time(owner.pid) != owner.start_time:
+            raise GateRefused('The trial caller is no longer live')
+
+    def abort_unlaunched() -> None:
+        nonlocal abort_sent
+        if abort_sent or launched_count == len(children):
+            return
+        abort_sent = True
+        pending = children[launched_count:]
+        for process, connection in pending:
+            if process.is_alive():
+                try:
+                    connection.send('abort')
+                except (OSError, ValueError, EOFError):
+                    pass
+        if not waiting:
+            deadline = (time.monotonic() + cloud_gate.settings().number('termination_timeout_s')
+                        + 2 * cloud_gate.settings().number('api_timeout_s'))
+            for process, _connection in pending:
+                process.join(timeout=max(0, deadline - time.monotonic()))
+        for process, _connection in pending:
+            if process.is_alive():
+                process.terminate()
+
     try:
         sweep_trial_resources(folder, worker)
+        pid = os.getpid()
+        start = process_start_time(pid)
+        if start is None:
+            raise GateRefused('The trial coordinator has no live process identity')
+        coordinator = Owner(pid, start)
+        trial_caller = caller if isinstance(caller, Owner) else coordinator
+        context = multiprocessing.get_context('fork')
+        for request in requests:
+            attempt = ledger.text(request, 'attempt')
+            parent, child = context.Pipe()
+            coordinator_ends = tuple(connection for _, connection in children) + (parent,)
+            process = context.Process(target=_start_paired_module,
+                args=(folder / attempt, directory, settings_path, child),
+                kwargs={'group': CloudGroup(folder.name, len(requests), started_at, coordinator),
+                        'coordinator_ends': coordinator_ends})
+            try:
+                with child:
+                    process.start()
+            except BaseException:
+                parent.close()
+                raise
+            children.append((process, parent))
+            descriptor = parent.fileno()
+            workers[descriptor] = (attempt, parent)
+            waiting.add(descriptor)
+        while waiting:
+            for descriptor in wait(list(workers)):
+                assert isinstance(descriptor, int)
+                attempt, connection = workers[descriptor]
+                if descriptor not in waiting:
+                    raise GateRefused(f'{attempt}: The module ended before launch')
+                try:
+                    if connection.recv() == 'ready':
+                        waiting.remove(descriptor)
+                        continue
+                except EOFError:
+                    pass
+                outcome = folder / attempt / 'outcome.json'
+                reason = cloud_gate.read(outcome).get('reason') if outcome.exists() else None
+                raise GateRefused(f'{attempt}: {reason or "The module exited before cloud admission"}')
+        # The lock protects the batch of cost reservations across trials.
         with control_lock(directory / 'paired-trial-slots'):
-            context = multiprocessing.get_context('fork')
-            for request in requests:
-                parent, child = context.Pipe()
-                process = context.Process(target=paired_module,
-                    args=(folder / ledger.text(request, 'attempt'), directory, settings_path, child))
-                process.start()
-                child.close()
-                children.append((process, parent))
-            for _process, connection in children:
-                if connection.recv() != 'ready':
-                    raise GateRefused('The module has no cloud slot')
             pending = [request for request in requests
                        if not (folder / ledger.text(request, 'attempt') / 'outcome.json').exists()]
             # The box lifetime starts at launch, so a queue wait does not shorten the run budget.
@@ -353,10 +473,22 @@ def coordinate_trial(folder: Path, directory: Path, settings_path: Path) -> int:
             for request in pending:
                 request['expires'] = expires
                 cloud_gate.save(folder / ledger.text(request, 'attempt') / 'request.json', request)
-            reserve_trial(worker, pending, record_query)
+            check_caller(trial_caller)
+            reserve_trial(worker, pending, record_query, check_workers=check_workers)
+        check_workers()
+        try:
             for _process, connection in children:
+                check_caller(trial_caller)
                 connection.send('launch')
-        for process, _connection in children:
+                launched_count += 1
+        except (OSError, ValueError, EOFError, GateRefused) as error:
+            failed = True
+            # Let launched modules finish if the caller closed stderr.
+            with suppress(OSError):
+                print('paired trial: ' + str(error), file=sys.stderr)
+            with cancellation.defer_cleanup_signals():
+                abort_unlaunched()
+        for process, _connection in children[:launched_count]:
             process.join()
     except (OSError, ValueError, EOFError, GateRefused, AwsUnavailable, subprocess.SubprocessError,
             KeyboardInterrupt) as error:
@@ -364,6 +496,7 @@ def coordinate_trial(folder: Path, directory: Path, settings_path: Path) -> int:
         failed = True
     finally:
         with cancellation.defer_cleanup_signals():
+            abort_unlaunched()
             for process, connection in children:
                 if process.is_alive():
                     process.terminate()
@@ -417,30 +550,52 @@ def coordinate_trial(folder: Path, directory: Path, settings_path: Path) -> int:
 def paired_worker_main(argv: Sequence[str], settings_path: Path, directory: Path) -> int:
     parser = argparse.ArgumentParser()
     _ = parser.add_argument('--paired-worker', type=Path, required=True)
+    _ = parser.add_argument('--caller-pid', type=int, required=True)
+    _ = parser.add_argument('--caller-start-time', required=True)
     class WorkerArguments(argparse.Namespace):
         paired_worker: Path = Path()
+        caller_pid: int = 0
+        caller_start_time: str = ''
     args = parser.parse_args(list(argv), namespace=WorkerArguments())
-    return coordinate_trial(args.paired_worker, directory, settings_path)
-
-
-def paired_service(command: Sequence[str], unit: str) -> int:
-    """Stop the service if its terminal command raises an exception."""
-    completed = False
-    try:
-        status = subprocess.call(command)
-        completed = True
-        return status
-    except KeyboardInterrupt:
+    if not process_stop.start_gate_controller():
         return 1
-    finally:
-        if not completed:
-            with cancellation.defer_cleanup_signals():
-                _ = subprocess.run(['systemctl', '--user', 'stop', unit], check=False)
+    return coordinate_trial(args.paired_worker, directory, settings_path,
+                            caller=Owner(args.caller_pid, args.caller_start_time))
+
+
+def paired_service(command: Sequence[str], folder: Path, stop_timeout: float) -> int:
+    """Run the paired controller and stop it after an interrupt."""
+    try:
+        return cloud_gate.run_gate_controller(command, paired_unit(folder), folder, stop_timeout,
+                                              cloud_gate.run_user_service)
+    except KeyboardInterrupt as interrupted:
+        if isinstance(interrupted.__cause__, process_stop.GateControllerStopFailed):
+            raise interrupted.__cause__ from None
+        return 1
+
+
+def paired_unit(folder: Path) -> str:
+    return 'cloud-paired-trial-' + folder.name
+
+
+def discard_unowned_trial_archive(folder: Path, directory: Path) -> None:
+    """Remove the package after systemd and the ledger confirm that it has no owner."""
+    try:
+        unit = process_stop.read_user_unit(paired_unit(folder), cloud_gate.settings().number('api_timeout_s'))
+        if unit.state is not process_stop.UserUnitState.GONE:
+            return
+        attempts = {path.parent.name for path in folder.glob('*/request.json')}
+        book = ledger.CostLedger(directory)
+        rows = book.read_snapshot().gate_reservations if book.path.exists() else ()
+        if not any(row.attempt in attempts and ledger.gate_is_open(row) for row in rows):
+            cloud_gate.discard_source_archive(folder)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        print(f'Paired source archive cleanup could not confirm ownership. {error}', file=sys.stderr)
 
 
 def paired_main(argv: Sequence[str], directory: Path) -> int:
     parser = argparse.ArgumentParser(description='Compare two local revisions on disposable gate boxes',
-                                     epilog='aws_trial.py pushes and deletes its own trial branches; never push or delete a trial branch by hand.')
+                                     epilog='Legacy deployments manage their own trial branches.')
     _ = parser.add_argument('--base', required=True)
     _ = parser.add_argument('--changed', required=True)
     _ = parser.add_argument('--modules', nargs='+', required=True)
@@ -457,7 +612,17 @@ def paired_main(argv: Sequence[str], directory: Path) -> int:
     prefix = ''
     clone_url = ''
     expires = 0
+    folder = directory / 'paired-trials' / uuid4().hex
+    unit = paired_unit(folder)
+    folder_created = False
+    submission_attempted = False
+    attempts: set[str] = set()
+    status = 1
     try:
+        pid = os.getpid()
+        start = process_start_time(pid)
+        if start is None:
+            raise GateRefused('The trial caller has no live process identity')
         modules = args.modules
         if len(modules) > cloud_gate.settings().whole('slots'):
             raise GateRefused('The trial needs more cloud slots than configured')
@@ -465,31 +630,60 @@ def paired_main(argv: Sequence[str], directory: Path) -> int:
         home = conf.read(account_settings_path()).text('region')
         _ = gate_regions(home)
         deployment = gate_deployment(directory / 'gate-deployment.json', home)
-        clone_url = trial.clone_url
-        prefix = cloud_gate.settings().text('trial_branch_prefix')
-        sweep_trial_branches(args.repo, clone_url, prefix, int(time.time()))
+        source = gate_source.deployment_source(deployment)
         expires = int(time.time()) + cloud_gate.settings().whole('lifetime_minutes') * 60
-        folder = directory / 'paired-trials' / uuid4().hex
         folder.mkdir(parents=True)
-        trial_id = folder.name
-        for variant, revision in (('base', trial.base), ('changed', trial.changed)):
-            branch = f'{prefix}-{expires}-{folder.name}-{variant}'
-            _ = checked_git(args.repo, 'check-ref-format', 'refs/heads/' + branch)
-            _ = checked_git(args.repo, 'push', clone_url, revision.commit + ':refs/heads/' + branch)
+        folder_created = True
+        source_fields: dict[str, object] = {}
+        if isinstance(source, gate_source.CurrentFilesSource):
+            origin_main = checked_git(args.repo, 'rev-parse', '--verify', 'refs/remotes/origin/main^{commit}')
+            gate_source.archive(args.repo, folder, (trial.base.commit, trial.changed.commit, origin_main))
+            source_fields = {'source_form': gate_source.SOURCE_FORM, 'origin_main': origin_main,
+                             'origin_main_tree': gate_source.git(args.repo, 'rev-parse', origin_main + '^{tree}')}
+        else:
+            clone_url = trial.clone_url
+            prefix = cloud_gate.settings().text('trial_branch_prefix')
+            sweep_trial_branches(args.repo, clone_url, prefix, int(time.time()))
+            trial_id = folder.name
+            for variant, revision in (('base', trial.base), ('changed', trial.changed)):
+                branch = f'{prefix}-{expires}-{folder.name}-{variant}'
+                _ = checked_git(args.repo, 'check-ref-format', 'refs/heads/' + branch)
+                _ = checked_git(args.repo, 'push', clone_url, revision.commit + ':refs/heads/' + branch)
         for module in trial.modules:
             path = folder / uuid4().hex
             path.mkdir()
-            cloud_gate.save(path / 'request.json', module_request(trial, module, path.name, expires))
+            cloud_gate.save(path / 'request.json', {**module_request(trial, module, path.name, expires), **source_fields})
             cloud_gate.save(path / 'deployment.json', deployment)
-        command = cloud_gate.service_command('scripts.aws_target.aws_trial', ['--paired-worker', str(folder)],
-                                             'cloud-paired-trial-' + folder.name, paired=True)
-        return paired_service(command, 'cloud-paired-trial-' + folder.name)
+            attempts.add(path.name)
+        stop_timeout = cloud_gate.controller_stop_timeout(cloud_gate.settings())
+        arguments = ['--paired-worker', str(folder), '--caller-pid', str(pid), '--caller-start-time', start]
+        command = cloud_gate.controller_service_command('scripts.aws_target.aws_trial', arguments,
+                                                        unit, paired=True, stop_timeout=stop_timeout)
+        submission_attempted = True
+        status = paired_service(command, folder, stop_timeout)
+        return status
     except (OSError, ValueError, GateRefused, subprocess.SubprocessError, KeyboardInterrupt) as error:
         print('paired trial: ' + str(error), file=sys.stderr)
-        print(json.dumps({'total_cost_usd': 0, 'cost_basis': 'estimate', 'cleanup_complete': True}))
+        cost: float | None = 0
+        cleanup = not submission_attempted
+        if submission_attempted:
+            try:
+                recorded, settled = trial_cost(ledger.CostLedger(directory), attempts, account_settings_path(), int(time.time()))
+                cost = float(recorded + trial_query_cost(folder))
+                cleanup = settled and not (isinstance(error, process_stop.GateControllerStopFailed)
+                                           or isinstance(error.__cause__, process_stop.GateControllerStopFailed))
+            except (OSError, ValueError, KeyError, TypeError, ArithmeticError) as cost_error:
+                print(f'Paired trial costs are unavailable. {cost_error}', file=sys.stderr)
+                cost = None
+        print(json.dumps({'total_cost_usd': cost, 'cost_basis': 'estimate', 'cleanup_complete': cleanup}))
         return 1
     finally:
         with cancellation.defer_cleanup_signals():
+            if folder_created and status and (folder / gate_source.SOURCE_ARCHIVE).is_file():
+                if submission_attempted:
+                    discard_unowned_trial_archive(folder, directory)
+                else:
+                    cloud_gate.discard_source_archive(folder)
             if trial_id:
                 delete_trial_branches(args.repo, clone_url, prefix, expires, trial_id)
 

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import contextlib
+from contextvars import copy_context
 import io
 import json
 import os
@@ -15,7 +16,7 @@ from unittest.mock import patch
 from scripts.lib import session_folder, unit_runs  # noqa: E402
 from scripts.lib.session_folder import Member
 from scripts.lib.atomic_file import write_text_atomic
-from scripts.lib.unit_runs_test_support import bind_private_run_roots
+from scripts.lib.unit_runs_test_support import bind_private_run_roots, start_new_command
 from scripts.production import staff
 from scripts.production.staff_test_support import StaffTestCase, fixture_member, fixture_runtime_id, fixture_worker, showrunner_relationship
 
@@ -116,6 +117,16 @@ class UnitRunsTest(StaffTestCase):
                     self.write_json(helper / unit_runs.STATE_FILE, fields)
                     self.assertEqual(unit_runs.run_is_open(helper), expected)
 
+    def test_a_history_scan_reads_a_retired_owner_without_an_error(self) -> None:
+        owner = fixture_member("showrunner", name="current-owner")
+        record = staff.snapshot()
+        retired = {unit_runs.OWNER_FIELD: "da82452f-3640-4dec-b6c5-0c783d77e79f"}
+        self.assertEqual(unit_runs.recorded_run_owner(retired, record),
+                         unit_runs.RunOwnerRetired("da82452f-3640-4dec-b6c5-0c783d77e79f"))
+        with self.assertRaisesRegex(staff.StaffUnreadable, "unit staff row is unavailable"):
+            _ = unit_runs.run_owner(retired, record)
+        self.assertEqual(unit_runs.recorded_run_owner({unit_runs.OWNER_FIELD: owner.id}, record), record.by_id(owner.id))
+
     def test_anomaly_prints_once_across_both_import_names(self) -> None:
         repository = Path(__file__).resolve().parents[2]
         imports = ("from scripts.lib import unit_runs", "import scripts.lib.unit_runs as packaged")
@@ -130,8 +141,7 @@ class UnitRunsTest(StaffTestCase):
                 self.assertEqual(result.stderr.splitlines(), ["anomaly: import test"])
 
     def test_director_prints_each_anomaly_once_but_keeps_changed_causes(self) -> None:
-        unit_runs.report_anomaly.cache_clear()
-        self.addCleanup(unit_runs.report_anomaly.cache_clear)
+        start_new_command(self)
         _ = fixture_member("showrunner", name="anomaly-fixture")
         first, second = self.root / "first", self.root / "second"
         for run in (first, second):
@@ -148,6 +158,16 @@ class UnitRunsTest(StaffTestCase):
             f"anomaly: {first}: this run has no owner because {unit_runs.STATE_FILE} names no staff row",
             f"anomaly: {second}: this run has no owner because {unit_runs.STATE_FILE} names no staff row",
             f"anomaly: {first}: run owner gone: unit staff row is unavailable"])
+
+    def test_each_command_prints_an_anomaly_once(self) -> None:
+        # verify_helper.py runs each call in a copy of its context, as a new process starts a new context.
+        def command() -> None:
+            for _ in range(2):
+                unit_runs.report_anomaly("anomaly: once in each command")
+        with contextlib.redirect_stderr(io.StringIO()) as errors:
+            for _ in range(2):
+                copy_context().run(command)
+        self.assertEqual(errors.getvalue().splitlines(), ["anomaly: once in each command"] * 2)
 
 
 

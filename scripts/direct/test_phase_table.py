@@ -26,6 +26,7 @@ from scripts.message import sessions
 from scripts.direct.recorder_fixture import invoke_recorder
 from scripts.production.cli_fixture import invoke_cli
 from scripts.lib.socket_test_support import short_socket_directory
+from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.production import fake_showrunner, fake_unit_host, session_staff, showrunners, staff
 from scripts.production.staff_test_support import (
     isolated_staff_file, production_membership, showrunner_relationship, recorded_showrunner, recorded_unit, unit_membership,
@@ -65,7 +66,10 @@ class PhaseTableTests(unittest.TestCase):
         self.root = Path(self.temporary.name)
         _ = cast(object, self.enterContext(patch.dict(os.environ, {"SCRATCH_ROOT": str(self.root / "scratch")})))
         _ = self.enterContext(patch.object(unit_runs, "RUN_ROOT", self.root / "unit"))
-        _ = self.enterContext(isolated_staff_file(self.root / "staff.json", {}))
+        config = self.root / "configuration"
+        environment = config_environment(config)
+        _ = write_config_fixture(config / "direct.conf", "plan_history.max_rate_factor=2.0\n")
+        _ = self.enterContext(isolated_staff_file(self.root / "staff.json", environment))
         production_membership("show")
         self.history_dir = self.root / "history"
         self.working_dir = self.root / "worktree"
@@ -127,6 +131,22 @@ class PhaseTableTests(unittest.TestCase):
         with self.assertRaisesRegex(phase_table.NoState, "no available owner folder.*staff record must be an object"):
             _ = phase_table.build(self.session_dir)
 
+    def write_open_phases(
+        self, folder: Path, row: staff.StaffRow, events: tuple[dict[str, object], ...],
+    ) -> None:
+        open_phases: dict[str, dict[str, object]] = {}
+        for event in events:
+            instance = event.get("phase_instance_id")
+            if not isinstance(instance, str):
+                continue
+            if event.get("event_type") == "phase_started":
+                open_phases[instance] = {"id": event.get("phase_id"), "instance_id": instance, "status": "active"}
+            elif event.get("event_type") == "phase_finished":
+                _ = open_phases.pop(instance, None)
+        _ = (folder / unit_runs.STATE_FILE).write_text(json.dumps({
+            "owner_staff_id": row.id, "open_phases": list(open_phases.values()),
+        }))
+
     def write_run(
         self,
         name: str,
@@ -141,7 +161,7 @@ class PhaseTableTests(unittest.TestCase):
             row = staff.set_worktree(row.id, staff.PresentWorktree(remote.local_machine(), self.working_dir), expected=row.worktree)
         folder = self.root / "unit" / name
         folder.mkdir(parents=True, exist_ok=True)
-        _ = (folder / unit_runs.STATE_FILE).write_text(json.dumps({"owner_staff_id": row.id}))
+        self.write_open_phases(folder, row, events)
         if any(event.get("event_type") == "run_finished" for event in events):
             if isinstance(row.run, staff.OpenRun):
                 _ = staff.clear_run(row.id, row.run.path)
@@ -207,8 +227,6 @@ class PhaseTableTests(unittest.TestCase):
                 "## Production Context",
                 "",
                 "- **Merge branch:** main",
-                f"- **Showrunner checkout:** {self.working_dir}",
-                "- **Log:** docs/show.log",
                 "- **User zone:** UTC",
             ),
             encoding="utf-8",
@@ -221,8 +239,8 @@ class PhaseTableTests(unittest.TestCase):
         *rows: tuple[str, str, Path],
         checkout: Path | None = None,
     ) -> Path:
-        path = self.working_dir / "docs" / "different-document.md"
-        checkout_path = checkout or self.working_dir
+        path = (checkout or self.working_dir) / "docs" / "different-document.md"
+        path.parent.mkdir(parents=True, exist_ok=True)
         _ = path.write_text(
             plan_text(
                 "# Production — show",
@@ -230,8 +248,6 @@ class PhaseTableTests(unittest.TestCase):
                 "## Production Context",
                 "",
                 "- **Merge branch:** main",
-                f"- **Showrunner checkout:** {checkout_path}",
-                "- **Log:** docs/show.log",
                 "- **User zone:** America/Los_Angeles",
             ),
             encoding="utf-8",
@@ -263,7 +279,7 @@ class PhaseTableTests(unittest.TestCase):
         row = staff.set_worktree(row.id, staff.PresentWorktree(remote.local_machine(), worktree), expected=row.worktree)
         folder = self.root / "unit" / name
         folder.mkdir(parents=True, exist_ok=True)
-        _ = (folder / unit_runs.STATE_FILE).write_text(json.dumps({"owner_staff_id": row.id}))
+        self.write_open_phases(folder, row, events)
         _ = staff.set_run(row.id, staff.OpenRun(folder))
         started = {
             "event_type": "run_started",
@@ -683,11 +699,14 @@ class PhaseTableTests(unittest.TestCase):
             }
             _ = environment.pop("CODEX_THREAD_ID", None)
             _ = environment.pop("CLAUDE_CODE_SESSION_ID", None)
-            result = invoke_recorder(
-                [command, "--session-dir", str(self.session_dir), *arguments],
-                environment,
-                self.working_dir,
-            )
+            # This test reads the built table. The note refresh is a separate
+            # process that cannot change the recorder result, so it is not started.
+            with patch.object(phase_table, "vault_present", return_value=False):
+                result = invoke_recorder(
+                    [command, "--session-dir", str(self.session_dir), *arguments],
+                    environment,
+                    self.working_dir,
+                )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
         record(
@@ -2637,7 +2656,7 @@ class PhaseTableTests(unittest.TestCase):
             ),
         )
         showrunner_checkout = self.root / "showrunner-checkout"
-        showrunner_checkout.mkdir()
+        _ = subprocess.run(["git", "init", "-q", str(showrunner_checkout)], check=True, capture_output=True)
         production = self.write_units_production(
             ("worker", "docs/unit-plan.md commentary", worktree),
             checkout=showrunner_checkout,
@@ -3274,7 +3293,7 @@ class PhaseTableTests(unittest.TestCase):
     def test_invalid_production_document_is_one_line_refusal(self) -> None:
         self.write_production_plan()
         production = self.working_dir / "docs" / "different-document.md"
-        _ = production.write_text("# Incomplete production\n", encoding="utf-8")
+        _ = production.write_text("# Invalid production\n- **Merge checkout:** relative\n", encoding="utf-8")
 
         result = self.run_refresh()
 
@@ -3525,8 +3544,6 @@ class PhaseTableTests(unittest.TestCase):
                 "## Production Context",
                 "",
                 "- **Merge branch:** main",
-                f"- **Showrunner checkout:** {self.working_dir}",
-                "- **Log:** docs/other.log",
                 "- **User zone:** UTC",
             ),
             encoding="utf-8",

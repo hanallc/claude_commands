@@ -11,12 +11,13 @@ import re
 import subprocess
 import sys
 from dataclasses import dataclass, replace
+from enum import Enum
 from pathlib import Path
 from typing import NoReturn, TypedDict, cast
 
 from scripts.agents import worker_lifecycle
 from scripts.direct import claude_worker, phase_reservation, worker_state
-from scripts.lib import models_registry
+from scripts.lib import agent_program, models_registry
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.production import session_staff, staff, worker_admission
 
@@ -117,7 +118,17 @@ def _claim(launch: ClaudeLaunch, name: str, env: dict[str, str]) -> None:
         claim.unlink(missing_ok=True)
         if stale or (status.exists() and status.read_text().strip() == "implementing"):
             _ = status.write_text("error\n")
-        claude = env.get("CLAUDE_BIN") or str(Path.home() / ".local/bin/claude")
+        override = env.get("CLAUDE_BIN", "")
+        search_env = env
+        if not override:
+            search_path = os.pathsep.join((str(Path.home() / ".local/bin"), env.get("PATH", os.defpath)))
+            search_env = {**env, "PATH": search_path}
+        try:
+            claude = agent_program.resolve_program("claude", environment=search_env, override=override)
+        except PermissionError as error:
+            _fail(str(error))
+        except OSError:
+            _fail("cannot read claude agents")
         try:
             result = subprocess.run([claude, "agents", "--json"], env=env, capture_output=True, text=True)
             rows = cast(list[ClaudeAgentRecord], json.loads(result.stdout))
@@ -159,17 +170,22 @@ def run(launch: ClaudeLaunch) -> int:
     return code
 
 
-def claim_phase(run: Path, phase: str, cwd: Path, log: Path, status: Path,
+class UnclaimedPhaseStatus(Enum):
+    PRESERVE = "preserve the slot status"
+
+
+def claim_phase(run: Path, phase: str, cwd: Path, log: Path, status: Path | UnclaimedPhaseStatus,
                 slot: str, env: dict[str, str]) -> bool:
     """Claim the phase files before the worker opens."""
     if phase:
         with log.open("a") as output:
             reserved = subprocess.run([PYTHON, str(SCRIPTS / "phase_reservation.py"), "claim",
-                "--session-dir", str(run), "--phase", phase, "--repo", str(cwd)],
+                "--session-dir", str(run), "--phase", phase, "--launch-cwd", str(cwd)],
                 env=env, stdout=output, stderr=subprocess.STDOUT)
         if reserved.returncode:
             print(f"ERROR: phase {phase} could not claim its files before its worker opens; see {log}.", file=sys.stderr)
-            write_text_atomic(status, "error\n")
+            if isinstance(status, Path):
+                write_text_atomic(status, "error\n")
             _ = subprocess.run(["bash", str(SCRIPTS / "board.sh"), "post", str(run), slot, "blocked",
                 f"launcher: phase {phase} could not claim its files; its worker did not open"],
                 env=env, text=True, check=False)
@@ -187,7 +203,9 @@ def _run(launch: ClaudeLaunch) -> int:
             name = "UNIT_RUN_DIR" if key == "PLAN_DELEGATE_BOARD_DIR" else key.replace("PLAN_DELEGATE_", "UNIT_", 1)
             _ = env.setdefault(name, value)
     env["UNIT_TEAM_ROLE"] = launch.slot
-    env["MODELS_CONFIG_FILE"] = str(models_registry.launch_configuration(env).path)
+    configuration = models_registry.launch_configuration(env)
+    env = configuration.environment(env)
+    env["MODELS_CONFIG_FILE"] = str(configuration.path)
 
     def child(arguments: list[str], *, check: bool = True, capture: bool = False) -> subprocess.CompletedProcess[str]:
         return subprocess.run(arguments, env=env, text=True, check=check, capture_output=capture)
@@ -238,6 +256,8 @@ def _run(launch: ClaudeLaunch) -> int:
             worker_state.publish_worker_claim(claim, name)
     if not claim_phase(launch.run, launch.phase, launch.cwd, log, status, launch.slot, env):
         return 1
+    if launch.phase:
+        launch = replace(launch, cwd=phase_reservation.claimed_launch_directory(directory, launch.cwd))
     env["UNIT_RUN_DIR"] = str(launch.run)
     env["UNIT_PASS_OWNER"] = "launcher"
     build_folders = str(SCRIPTS / "../lib/build_folders.py")
@@ -271,7 +291,7 @@ def _run(launch: ClaudeLaunch) -> int:
     phase_options = ["--phase-id", launch.phase] if launch.phase else []
     worker_options = ["--worker-id", slot.row.id] if isinstance(slot, worker_admission.ExistingWorkerSlot) else []
     if progress.is_file():
-        started = child([PYTHON, str(SCRIPTS / "progress_history.py"), "start-pass", "--session-dir", str(launch.run),
+        started = child([PYTHON, str(SCRIPTS / "pass_record.py"), "start-pass", "--session-dir", str(launch.run),
             "--pass-kind", launch.role, "--prompt-file", str(launch.prompt), "--fix-cause", launch.fix_cause,
             "--fix-pass", str(launch.fix_pass), "--activity", launch.role, "--called-task", task,
             "--worker-name", name, "--called-family", "claude", "--called-model", launch.model,
@@ -321,7 +341,7 @@ def _run(launch: ClaudeLaunch) -> int:
     resolves = env.get("UNIT_RESOLVES_ROUND", "1" if launch.role == "fix" and launch.slot == "impl" else "0") == "1"
     repair_options = ["--phase", launch.phase] if launch.phase else []
     if code == 0:
-        if progress.is_file() and child([PYTHON, str(SCRIPTS / "progress_history.py"), "finish-pass",
+        if progress.is_file() and child([PYTHON, str(SCRIPTS / "pass_record.py"), "finish-pass",
                 "--session-dir", str(launch.run), "--status", "completed"], check=False).returncode:
             print(f"ERROR: unable to record the {launch.role} pass completion.", file=sys.stderr)
             _ = status.write_text("error\n")
@@ -338,7 +358,7 @@ def _run(launch: ClaudeLaunch) -> int:
         board("done", f"launcher: {launch.role} finished; summary at impl_summary_{launch.slot}.txt")
     else:
         ledger_error = 0
-        if progress.is_file() and child([PYTHON, str(SCRIPTS / "progress_history.py"), "finish-pass",
+        if progress.is_file() and child([PYTHON, str(SCRIPTS / "pass_record.py"), "finish-pass",
                 "--session-dir", str(launch.run), "--status", "error"], check=False).returncode:
             print(f"ERROR: unable to record the {launch.role} pass error.", file=sys.stderr)
             ledger_error = 1

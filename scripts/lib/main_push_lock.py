@@ -23,7 +23,6 @@ from scripts.lib import conf
 
 
 _HELD_LOCKS: set[str] = set()
-_INHERITED_LOCK = os.environ.get("MAIN_PUSH_LOCK_HELD", "")
 RECORD_NAME = "main-push-lock.jsonl"
 
 
@@ -80,7 +79,9 @@ def main_push_lock(checkout: Path, holder: str = "", *, wait: bool = True) -> Ge
     if path in _HELD_LOCKS:
         yield
         return
-    if _INHERITED_LOCK == path:
+    # The hold a parent gave this process. It is read at each use, because verify_helper.py
+    # runs many commands in one process.
+    if os.environ.get("MAIN_PUSH_LOCK_HELD", "") == path:
         _HELD_LOCKS.add(path)
         try:
             yield
@@ -104,6 +105,44 @@ def main_push_lock(checkout: Path, holder: str = "", *, wait: bool = True) -> Ge
             finally:
                 _HELD_LOCKS.remove(path)
                 fcntl.flock(lock, fcntl.LOCK_UN)
+
+
+MERGE_LOCK_PREFIX = "showrunner-merge-"
+
+
+def common_directory(checkout: Path) -> Path:
+    """The absolute Git common directory of `checkout`; OSError when it is not in Git."""
+    common = subprocess.run(
+        ["git", "-C", str(checkout), "rev-parse", "--path-format=absolute", "--git-common-dir"],
+        capture_output=True, text=True, check=False,
+    )
+    if common.returncode:
+        raise OSError(f"{checkout}: no git directory for the merge lock: {common.stderr.strip()}")
+    return Path(common.stdout.strip())
+
+
+@contextmanager
+def merge_lock(checkout: Path, name: str) -> Generator[None]:
+    """Hold a production's lock for checkpoint integration and unit renames."""
+    with (common_directory(checkout) / f"{MERGE_LOCK_PREFIX}{name}.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print(f"merge lock: waiting — another operation holds {name}'s checkpoint lock", flush=True)
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def merge_running(checkout: Path) -> bool:
+    """Whether a process holds any production's merge lock in this repository."""
+    for path in common_directory(checkout).glob(f"{MERGE_LOCK_PREFIX}*.lock"):
+        with path.open("a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+            fcntl.flock(lock, fcntl.LOCK_UN)
+    return False
 
 
 class LockCommand(argparse.Namespace):

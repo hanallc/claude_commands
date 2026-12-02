@@ -14,7 +14,7 @@ import math
 import os
 import posixpath
 import re
-import signal
+import select
 import sqlite3
 import subprocess
 import sys
@@ -31,14 +31,14 @@ from functools import cached_property
 from itertools import accumulate
 from pathlib import Path, PurePosixPath
 
-from types import FrameType, MappingProxyType
-from typing import Literal, assert_never, cast, override
+from types import MappingProxyType
+from typing import IO, Literal, TextIO, TypedDict, assert_never, cast, override
 
 SCRIPTS = Path(__file__).resolve().parents[1]
 
 from scripts.copies import copies
 from scripts.direct import phase_reservation
-from scripts.lib import berth_board, build_folders
+from scripts.lib import berth_board, build_folders, unit_runs
 from scripts.whoami import quota_state
 from scripts.lib.git_blob import git_blob_id
 from scripts.lib.process_failure import failure_detail
@@ -50,21 +50,24 @@ from scripts.style.approved_renames import (BindingProof, AppliedInCode, Applied
                               DefaultModulePath, FileRename, Folder, InlineModule, LiteralModulePath, MissingFile, ModuleDeclaration,
                               ModuleDeclarations, NoAppliedCheck, OuterBindingBlocked, OuterBindingUnproved, RenameNotApplied,
                               UncertainDeclarationPath, UncertainScan, UnreadableDeclarationText, applied_check, approved_rename,
-                              binding_rename, binding_rename_check, binding_admission_check, declaration_sites, enclosing, file_rename,
+                              binding_rename, binding_rename_check, binding_admission_check, declaration_sites, enclosing,
                               inline_modules, module_name)
 from scripts.style import rules, style_config
 from scripts.style import style_ledger
+from scripts.style.worker_group import worker_group
 from scripts.style import style_reader
+from scripts.style import style_next_adapter
 from scripts.style.refill_findings import FindingFootprint, decode_proof, encode_proof, proof_types
-from scripts.style.style_ledger import publication_lock, publication_path
+from scripts.style.style_ledger import (PendingPublication, SplitDeadline as SplitDeadline,
+                                       SplitTimedOut as SplitTimedOut, atomic_write, publication_lock, publication_path)
 from scripts.style import approved_renames
 from scripts.style import style_footprint
 from scripts.style import style_proposals
 from scripts.production.issues import Issue, frontmatter
 from scripts.production import session_staff, staff
-from scripts.production.production_doc import Refusal, production_field
+from scripts.production.production_doc import Refusal
 from scripts.production.proposal_issue import ApprovedDecision, decision_answer, require_generated_body
-from scripts.style.unit_files import changed_files, git, report_unit_problems_once, unit_file_holders, unit_worktrees
+from scripts.style.unit_files import UnitWorktree, changed_files, git, report_unit_problems_once, unit_file_holders, unit_worktrees
 from scripts.style.unit_plans import (AllCrates, PilotScope, crate_in_scope, delegation_context, family_plan_texts, family_pilot_scopes,
                         parse_pilot_scope, unit_plan_path)
 
@@ -119,17 +122,6 @@ def family_plan_settings(doc: Path, repo: Path, *, unit: str = "") -> Mapping[ru
 class FamilyIdleReason:
     family: rules.Family
     reason: str
-
-
-@dataclass(frozen=True)
-class BuildableFindings:
-    count: int
-    reason: str
-
-
-class FamilySelection(Enum):
-    OWN = "own"
-    COUNT = "count"
 
 
 @dataclass(frozen=True)
@@ -385,9 +377,11 @@ class TicketSelection:
 class BusyFiles:
     board: berth_board.Board
     paths: frozenset[str]
+    crate_roots: frozenset[str] = frozenset()
 
     def contains(self, path: str) -> bool:
-        return path in self.paths or any(reservation.blocks(path) for reservation in self.board.reservations())
+        return (path in self.paths or any(PurePosixPath(path).is_relative_to(root) for root in self.crate_roots)
+                or any(reservation.blocks(path) for reservation in self.board.reservations()))
 
 
 NextPhase = (PhaseWritten | Resumed | PhasesReady | RepairFirst | WaitingForMerge | WaitingForSync | WaitingForStructure
@@ -415,24 +409,20 @@ def busy_files(repo: Path, doc: Path, ledger: style_ledger.Ledger, unit: str, bo
     # Expand every other open ticket with the ledger's no-overlap proof, rather than
     # maintaining a selection-specific approximation of widened paths and references.
     busy = {path for paths in holders.values() for path in paths}
+    roots: set[str] = set()
     for ticket in ledger.open_tickets():
         if ticket["unit"] != unit:
-            commits: set[str] = set()
-            # Coverage footprints contain recorded paths only; they need no source trees.
-            if ticket["kind"] == "proposal":
-                commits.update((synced_tip(ledger), *(commit for commit in (ticket["base"], ticket["checkpoint"]) if commit)))
-                if ticket["branch"]:
-                    commits.add(git(repo, "rev-parse", "--verify", f"{ticket['branch']}^{{commit}}").strip())
-            # The ledger owns this proof; keep selection and mutation guards on that implementation.
-            busy.update(ledger.pipeline_footprint(ticket, frozenset(commits)))
-    return BusyFiles(board, frozenset(busy))
+            reservation = ledger.open_ticket_reservation(ticket)
+            busy.update(reservation.paths)
+            roots.update(reservation.crate_roots)
+    return BusyFiles(board, frozenset(busy), frozenset(roots))
 
 
 def approved_rename_pairs(findings: tuple[style_ledger.HeldFinding, ...]) -> tuple[ApprovedRename, ...]:
     pairs: list[ApprovedRename] = []
     for finding in findings:
         # A file rename's edits in other files are judged by approved_module_file.
-        if isinstance(file_rename(finding.kind, finding.path, finding.after), FileRename):
+        if approved_renames.stated_file_renames(finding.kind, finding.path, finding.after, before=finding.before):
             continue
         pair = approved_rename(finding.kind, finding.before, finding.after)
         if isinstance(pair, ApprovedRename):
@@ -621,11 +611,6 @@ def approved_reference_file(
 def rename_pair_text(pair: ApprovedRename) -> str:
     parent = "::".join((*pair.qualifier, pair.parent))
     return f"`{parent}::{pair.old}` -> `{parent}::{pair.new}`"
-
-
-def approved_file_renames(findings: tuple[style_ledger.HeldFinding, ...]) -> tuple[FileRename, ...]:
-    return tuple(moved for finding in findings
-                 if isinstance(moved := file_rename(finding.kind, finding.path, finding.after), FileRename))
 
 
 @dataclass(frozen=True)
@@ -1051,12 +1036,9 @@ def module_site_readings(repo: Path, path: str, before: str, moves: tuple[FileRe
 
 
 def renamed_text(repo: Path, path: str, before: str, moves: tuple[FileRename, ...],
-                 pairs: tuple[ApprovedRename, ...]) -> RenamedText | NoRenamedText | UncertainModulePath:
-    """The HEAD text of the Rust file at path with the edits of the approved renames made.
-
-    Each module site of an approved file rename takes its new word (`_module_renames`), then each qualified reference
-    of an approved rename, which reads its parent from the HEAD words.
-    """
+                 pairs: tuple[ApprovedRename, ...], *,
+                 declarations: tuple[ApprovedRename, ...] = ()) -> RenamedText | NoRenamedText | UncertainModulePath:
+    """Apply approved edits to module sites, declarations, and qualified references in the HEAD text."""
     old = _head_spans(before)
     if isinstance(old, NoRenamedText):
         return old
@@ -1064,6 +1046,11 @@ def renamed_text(repo: Path, path: str, before: str, moves: tuple[FileRename, ..
     if not isinstance(renames, _ModuleRenames):
         return renames
     words, renamed = renames.words, list(renames.renamed)
+    for pair in declarations:
+        sites = declaration_sites(words, path, pair, pair.old)
+        if isinstance(sites, Declarations):
+            for index in sites.sites:
+                renamed[index] = pair.new
     use_parents = use_reference_parents(words)
     for index, word in enumerate(words):
         for pair in pairs:
@@ -1153,7 +1140,7 @@ def approved_module_file(repo: Path, path: str, moves: tuple[FileRename, ...], p
 
 
 def approved_renamed_file(repo: Path, moved: FileRename, moves: tuple[FileRename, ...],
-                          pairs: tuple[ApprovedRename, ...]) -> bool:
+                          pairs: tuple[ApprovedRename, ...], *, declarations: tuple[ApprovedRename, ...] = ()) -> bool:
     """Whether the new file of an approved file rename is the old file at HEAD with only the edits approved_module_file
     allows, so no definition moves into or out of it.
 
@@ -1171,7 +1158,7 @@ def approved_renamed_file(repo: Path, moved: FileRename, moves: tuple[FileRename
     # An unchanged file needs no scan, so a file outside every crate root, as in `tests/`, can move too.
     if texts[0] == texts[1]:
         return True
-    expected = renamed_text(repo, moved.old, texts[0], moves, pairs)
+    expected = renamed_text(repo, moved.old, texts[0], moves, pairs, declarations=declarations)
     return isinstance(expected, RenamedText) and expected.matches(texts[1])
 
 
@@ -1191,9 +1178,12 @@ def worktree_file(repo: Path, path: str) -> bytes | Folder | MissingFile:
     return target.read_bytes() if target.is_file() else MissingFile()
 
 
-def worktree_check(repo: Path, finding: style_ledger.HeldFinding) -> AppliedCheck:
+def worktree_check(repo: Path, finding: style_ledger.HeldFinding, moves: Mapping[str, str]) -> AppliedCheck:
     """Whether the finding's change is in the worktree."""
-    return applied_check(finding.kind, finding.before, finding.after, finding.path, lambda path: worktree_file(repo, path))
+    pair = approved_rename(finding.kind, finding.before, finding.after)
+    paths: Mapping[str, str] = moves if isinstance(pair, ApprovedRename) else {}
+    return applied_check(finding.kind, finding.before, finding.after, finding.path,
+                         lambda path: worktree_file(repo, paths.get(path, path)))
 
 
 def binding_pairs(findings: tuple[style_ledger.HeldFinding, ...]) -> Mapping[str, tuple[BindingRename, ...]]:
@@ -1266,13 +1256,14 @@ def approved_ticket(
                                    if isinstance(finding.state, style_ledger.Filed) and finding.state.proposal == issue)
         if not decision_approves(decision, selected_rules, crate):
             raise style_ledger.LedgerError("proposal approval or filed findings changed")
-    moves = approved_file_renames(findings)
-    allowed = frozenset({finding.path for finding in findings} | {moved.new for moved in moves}
-                        | {path for finding in findings for path in ledger.finding_needs(finding.finding_id)})
-    return ApprovedTicket(findings, moves, allowed)
+    ticket = ledger.ticket_get(ticket_id)
+    reservation = ledger.reservation_plan(ticket, origin.base, frozenset())
+    if isinstance(reservation, style_ledger.RefusedReservation):
+        raise style_ledger.LedgerError(reservation.reason)
+    return ApprovedTicket(findings, reservation.moves, reservation.editable_paths)
 
 
-def widen(repo: Path, ticket_id: str, paths: tuple[str, ...], reason: str, by: str) -> None:
+def widen(repo: Path, ticket_id: str, paths: tuple[str, ...], reason: str, by: str, *, session_dir: str = "") -> None:
     """Allow paths outside the findings of an approved proposal ticket, and print the ticket's widened paths."""
     with style_ledger.open_ledger(repo) as ledger:
 
@@ -1282,8 +1273,47 @@ def widen(repo: Path, ticket_id: str, paths: tuple[str, ...], reason: str, by: s
                 raise style_ledger.LedgerError(f"{ticket_id}: only a proposal ticket widens")
             return approved_ticket(ledger, ticket_id, origin).allowed
 
-        for widened in ledger.ticket_widen(ticket_id, paths, reason, by, allowed):
-            print(style_ledger.widened_line(widened))
+        widened = ledger.ticket_widen(ticket_id, paths, reason, by, allowed)
+        run = session_dir or os.environ.get("UNIT_RUN_DIR", "")
+        if run:
+            widen_live_dispatch(Path(run), ticket_id, tuple(entry["path"] for entry in widened))
+        for entry in widened:
+            print(style_ledger.widened_line(entry))
+
+
+def widen_live_dispatch(run: Path, ticket_id: str, widened: tuple[str, ...]) -> None:
+    """Add the widened paths to the active ticket's path list and dispatch manifest."""
+    record = run / unit_runs.STATE_FILE
+    if not record.is_file():
+        return
+    state = cast(dict[str, object], json.loads(record.read_text()))
+    passes = cast(dict[str, dict[str, object]], state.get("pass", {}))
+    slot = f"style-ticket-{ticket_id}"
+    active = passes.get(slot, {})
+    if active.get("status") != "active":
+        return
+    phase = cast(dict[str, str], active["phase"])
+    directory = phase_reservation.phase_directory(run, phase["id"])
+    with (directory / "ticket-paths.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        manifests = sorted(directory.glob("dispatch_[0-9]*_paths.json"),
+                           key=lambda path: int(path.name.split("_")[1]), reverse=True)
+        for manifest_path in manifests:
+            manifest = cast(dict[str, object], json.loads(manifest_path.read_text()))
+            if manifest.get("worker") == slot:
+                break
+        else:
+            raise style_ledger.LedgerError(f"{ticket_id}: active dispatch has no path manifest; rerun widen")
+        paths_file = directory / "ticket-paths.txt"
+        previous = paths_file.read_text() if paths_file.exists() else ""
+        dispatched = cast(list[str], manifest["paths"])
+        updated = list(dict.fromkeys((*dispatched, *widened)))
+        if updated != dispatched:
+            manifest["paths"] = updated
+            atomic_write(manifest_path, json.dumps(manifest).encode())
+        current = "\n".join(updated) + "\n"
+        if current != previous:
+            atomic_write(paths_file, current.encode())
 
 
 def run_verification_step(repo: Path, stage: str, package: str) -> subprocess.CompletedProcess[bytes]:
@@ -1300,11 +1330,9 @@ class TicketSourceView:
 
 
 def ticket_paths(ledger: style_ledger.Ledger, ticket: style_ledger.TicketRecord, repo: Path) -> tuple[str, ...]:
-    """Use the ledger's conservative footprint for snapshots and worker authority."""
-    commits = frozenset(commit for commit in (ticket["base"], ticket["checkpoint"],
-                        git(repo, "rev-parse", "HEAD").strip(), ledger.synced_commit()) if commit)
-    paths = ledger.pipeline_footprint(ticket, commits)
-    return tuple(sorted(paths))
+    """Read the reservation paths for snapshots and worker dispatch."""
+    base = git(repo, "rev-parse", "HEAD").strip() if ticket["state"] == "queued" and not ticket["base"] else ""
+    return tuple(sorted(ledger.open_ticket_reservation(ticket, base=base).paths))
 
 
 def ticket_snapshot(ledger: style_ledger.Ledger, ticket: style_ledger.TicketRecord, repo: Path) -> str:
@@ -1382,17 +1410,6 @@ def verified_package(sources: style_footprint.RevisionTree, crate: str) -> str:
     return package if isinstance(package, str) else ""
 
 
-@dataclass(frozen=True)
-class PendingPublication:
-    ticket: str
-    branch: str
-    parent: str
-    commit: str
-    paths: tuple[str, ...]
-    session_dir: str
-    phase: str
-
-
 def update_ticket_index(repo: Path, publication: PendingPublication) -> None:
     """Update the index entries for the published paths."""
     paths = [":(literal)" + path for path in publication.paths]
@@ -1413,7 +1430,6 @@ def complete_publication(repo: Path, ledger: style_ledger.Ledger, publication: P
     """Recover the publication before another publication can move HEAD."""
     head = git(repo, "rev-parse", "HEAD").strip()
     if head == publication.parent:
-        ledger.check_ticket_pipeline(publication.ticket)
         _ = git(repo, "update-ref", publication.branch, publication.commit, publication.parent)
     elif head != publication.commit:
         raise style_ledger.LedgerError("publication recovery requires its parent or checkpoint at HEAD")
@@ -1425,18 +1441,18 @@ def complete_publication(repo: Path, ledger: style_ledger.Ledger, publication: P
     ledger.ticket_checkpoint(publication.ticket, publication.commit, publication.session_dir, publication.phase)
     if state.get("kind") in (phase_reservation.ACTIVE, phase_reservation.PENDING):
         _ = phase_reservation.release_held(directory, publication.ticket, publication.commit)
-    publication_path(repo, "publication.json").unlink()
-    _ = git(repo, "update-ref", "-d", "refs/style-publication/" + publication.branch.removeprefix("refs/heads/"), publication.commit)
+        if phase_reservation.read_state(directory).get("kind") in (phase_reservation.ACTIVE, phase_reservation.PENDING):
+            raise style_ledger.LedgerError(f"{publication.ticket}: publication reservation is still held")
+    _ = git(repo, "update-ref", "-d", "refs/style-publication/" + publication.branch.removeprefix("refs/heads/"))
+    ledger.finish_publication(publication)
     return publication.commit
 
 
 def recover_publication(repo: Path, ledger: style_ledger.Ledger) -> str:
-    path = publication_path(repo, "publication.json")
-    if not path.exists():
+    branch = git(repo, "rev-parse", "--symbolic-full-name", "HEAD").strip()
+    publication = ledger.pending_publication(branch)
+    if isinstance(publication, style_ledger.NoPendingPublication):
         return ""
-    record = cast(dict[str, object], json.loads(path.read_text()))
-    publication = PendingPublication(str(record["ticket"]), str(record["branch"]), str(record["parent"]), str(record["commit"]),
-                                     tuple(cast(list[str], record["paths"])), str(record["session_dir"]), str(record["phase"]))
     return complete_publication(repo, ledger, publication)
 
 
@@ -1457,6 +1473,8 @@ def publish_checkpoint(repo: Path, ticket_id: str, session_dir: Path, phase: str
         with publication_lock(repo):
             _ = recover_publication(repo, ledger)
             ticket = ledger.ticket_get(ticket_id)
+            ledger.check_blocked_needs(ticket)
+            checked_plan = ledger.open_ticket_reservation(ticket)
             if ticket["state"] == "checkpointed":
                 return ticket["checkpoint"]
             ledger.check_ticket_pipeline(ticket_id)
@@ -1483,7 +1501,6 @@ def publish_checkpoint(repo: Path, ticket_id: str, session_dir: Path, phase: str
                     or git(repo, "rev-parse", current + "^{tree}").strip()
                     != git(repo, "rev-parse", snapshot + "^{tree}").strip()):
                 raise style_ledger.LedgerError("ticket source changed during verification; repeat checkpoint")
-            ledger.check_ticket_pipeline(ticket_id)
             tree = git(repo, "rev-parse", snapshot + "^{tree}").strip()
             made = subprocess.run(["git", "-C", str(repo), "commit-tree", tree, "-p", parent],
                                   input=message, text=True, capture_output=True, check=False)
@@ -1494,8 +1511,13 @@ def publish_checkpoint(repo: Path, ticket_id: str, session_dir: Path, phase: str
                      frozenset(path for path in git(repo, "diff", "--no-renames", "--name-only", "-z", parent, snapshot).split("\0") if path))
             publication = PendingPublication(ticket_id, git(repo, "symbolic-ref", "HEAD").strip(), parent,
                                              commit, tuple(sorted(paths)), str(session_dir.resolve()), phase)
-            _ = git(repo, "update-ref", "refs/style-publication/" + publication.branch.removeprefix("refs/heads/"), commit)
-            atomic_write(publication_path(repo, "publication.json"), json.dumps(asdict(publication)).encode())
+            ref = "refs/style-publication/" + publication.branch.removeprefix("refs/heads/")
+            _ = git(repo, "update-ref", ref, commit)
+            try:
+                ledger.prepare_publication(ticket_id, publication, ticket, checked_plan)
+            except (OSError, sqlite3.Error, ValueError):
+                _ = git(repo, "update-ref", "-d", ref, commit)
+                raise
             return complete_publication(repo, ledger, publication)
 
 
@@ -1563,6 +1585,10 @@ def gate(repo: Path, ticket_id: str) -> int:
 
 def gate_source(ledger: style_ledger.Ledger, repo: Path, ticket_id: str, source_base: str = "") -> int:
     """Read source from repo and approvals from the original ledger."""
+    ticket = ledger.ticket_get(ticket_id)
+    if ticket["state"] != "assigned":
+        raise style_ledger.LedgerError(f"{ticket_id}: gate requires an assigned ticket")
+    ledger.check_blocked_needs(ticket)
     origin = ledger.ticket_origin(ticket_id)
     if isinstance(origin, style_ledger.SelectedByCoverage):
         # The worktree is what the checkpoint commits: a removed cell's path is looked for there, its removal in HEAD.
@@ -1597,16 +1623,22 @@ def gate_source(ledger: style_ledger.Ledger, repo: Path, ticket_id: str, source_
         if refused:
             raise style_ledger.LedgerError("files outside approved findings: " + ", ".join(
                 outside_refusal(path, moves) for path in refused))
-    # A finding path is free, and a renamed file that another finding names moves under that approval.
-    free = {finding.path for finding in findings
-            if not isinstance(file_rename(finding.kind, finding.path, finding.after), FileRename)}
-    # A rename with its old file still there and no new file is not applied: the check below reports it.
-    changed = [moved for moved in moves if not {moved.old, moved.new} & free
-               and (os.path.lexists(repo / moved.new) or not os.path.lexists(repo / moved.old))
-               and not approved_renamed_file(repo, moved, moves, pairs)]
+    changed: list[FileRename] = []
+    for move in moves:
+        if not os.path.lexists(repo / move.new) and os.path.lexists(repo / move.old):
+            continue
+        declarations = approved_rename_pairs(tuple(finding for finding in findings if finding.path == move.old))
+        if not approved_renamed_file(repo, move, moves, pairs, declarations=declarations):
+            changed.append(move)
     if changed:
         raise style_ledger.LedgerError("renamed files with other changes: " + ", ".join(
             f"{moved.new} (renamed from {moved.old}: change is not only the rename)" for moved in changed))
+    for move in moves:
+        check = approved_renames.file_move_applied(move, lambda path: worktree_file(repo, path))
+        if isinstance(check, RenameNotApplied):
+            raise style_ledger.LedgerError(f"file rename not applied in {move.old}: expected {move.new}")
+        if isinstance(check, NoAppliedCheck):
+            raise style_ledger.LedgerError(f"cannot verify file rename from {move.old} to {move.new}")
     binding_checks = binding_worktree_checks(repo, bindings, origin.base)
     admission_failures: list[tuple[style_ledger.HeldFinding, OuterBindingBlocked | OuterBindingUnproved]] = []
     for finding in findings:
@@ -1623,13 +1655,21 @@ def gate_source(ledger: style_ledger.Ledger, repo: Path, ticket_id: str, source_
             ledger.record_rename_block(finding.finding_id, check)
             print(f"review: {finding.finding_id}: {check.reason} in {finding.path}")
         return 1
-    unapplied = tuple(finding for finding in findings if isinstance(
-        binding_checks[finding.path][rename] if isinstance(rename := binding_rename(
-            finding.kind, finding.before, finding.after, finding.line, finding.text), BindingRename)
-        else worktree_check(repo, finding), RenameNotApplied))
-    if unapplied:
-        for finding in unapplied:
-            print(f"review: {finding.finding_id}: {finding.before} -> {finding.after} not applied in {finding.path}")
+    refusals: list[tuple[str, str]] = []
+    moved_sources = {move.old: move.new for move in moves}
+    for finding in findings:
+        if finding.kind != "rename":
+            continue
+        rename = binding_rename(finding.kind, finding.before, finding.after, finding.line, finding.text)
+        check = (binding_checks[finding.path][rename] if isinstance(rename, BindingRename)
+                 else worktree_check(repo, finding, moved_sources))
+        if not isinstance(check, AppliedInCode):
+            reason = "not applied" if isinstance(check, RenameNotApplied) else "has no applied proof"
+            refusals.append((finding.finding_id, f"{finding.before} -> {finding.after} {reason} in {finding.path}"))
+    ledger.record_gate_rename_refusals(ticket_id, refusals)
+    if refusals:
+        for finding, reason in refusals:
+            print(f"review: {finding}: {reason}")
         return 1
     if format_check(repo):
         return 1
@@ -1980,6 +2020,8 @@ class RefillContext:
         self.rule_texts: dict[tuple[str, str], bool] = {}
         self.current_held_texts: dict[tuple[str, str], bool] = {}
         self.blobs: dict[tuple[str, str], str] = {}
+        # Paths deleted on the unit tip since the synced tip, by (synced tip, unit tip).
+        self.deleted: dict[tuple[str, str], frozenset[str]] = {}
         self.reader: style_proposals.GitProposalReader = style_proposals.GitProposalReader(ledger)
 
     def observe(self) -> None:
@@ -1993,6 +2035,7 @@ class RefillContext:
             self.rule_texts.clear()
             self.current_held_texts.clear()
             self.blobs.clear()
+            self.deleted.clear()
             self.held.clear()
             for finding in self.ledger.held_findings(style_ledger.AllHeldFindings()):
                 if not isinstance(finding.state, style_ledger.Waived | style_ledger.Built | style_ledger.Withdrawn):
@@ -2116,10 +2159,13 @@ def _refill_cells(ledger: style_ledger.Ledger, cells: tuple[style_ledger.Cell, .
     own = (cell for cell in result if _unit_tickets(family, cell) and crate_in_scope(scope, cell.crate))
     if not isinstance(base, UnitBranchTip):
         return RefillCells(result, frozenset(), frozenset(), waits)
-    # Three dots diff from the merge base, so only commits on the unit tip after the synced tip count as deletes.
-    absent = git(ledger.repo, "diff", "-z", "--no-renames", "--name-only", "--diff-filter=D",
-                 f"{synced_tip(ledger)}...{base.commit}").split("\0")
-    return RefillCells(result, frozenset(ledger.judged_at_base(own, base.commit)), frozenset(filter(None, absent)), waits)
+    commits = (synced_tip(ledger), base.commit)
+    absent = context.deleted.get(commits)
+    if absent is None:
+        # Three dots diff from the merge base, so only commits on the unit tip after the synced tip count as deletes.
+        absent = context.deleted[commits] = frozenset(filter(None, git(
+            ledger.repo, "diff", "-z", "--no-renames", "--name-only", "--diff-filter=D", "...".join(commits)).split("\0")))
+    return RefillCells(result, frozenset(ledger.judged_at_base(own, base.commit)), absent, waits)
 
 
 def candidate_tickets(repo: Path, ledger: style_ledger.Ledger, busy: BusyFiles,
@@ -2434,9 +2480,12 @@ def phase_text(ticket: style_ledger.TicketRecord, texts: tuple[style_ledger.Pinn
                     + [f"- {finding.finding_id} · {finding.rule} · {finding.path}:{finding.line} · {finding.text}"
                        for finding in waived_findings]) if per_file_structure and waived_findings else []
     approved = ticket["kind"] == "proposal"
+    file_plans = style_ledger.ticket_file_renames(held_findings) if approved else {}
+    if isinstance(file_plans, style_ledger.RefusedReservation):
+        raise style_ledger.LedgerError(file_plans.reason)
     # The gate takes reference edits in other files only for these pairs, so the text names them.
     pairs = approved_rename_pairs(held_findings)
-    own_file_renames = any(finding.kind == "rename" and not isinstance(file_rename(finding.kind, finding.path, finding.after), FileRename)
+    own_file_renames = any(finding.kind == "rename" and not file_plans.get(finding.finding_id)
                            and approved_rename(finding.kind, finding.before, finding.after) not in pairs
                            for finding in held_findings)
     # A proposal ticket names its exact cells, because the ledger refuses a tier B cell at a file with no listed site.
@@ -2569,9 +2618,11 @@ def phase_text(ticket: style_ledger.TicketRecord, texts: tuple[style_ledger.Pinn
         "Product work wins. Skip reserved, unmerged or dirty files; follow the yielding procedure in ~/.claude/docs/style_production.md.",
         *(["Record each reserved, unmerged or dirty file that the finding needs outside this ticket. Use "
            + "`style_ledger.py held need --repo . --finding <finding id> --path <file>`.",
-           f"When a finding's file, or a file its change edits, is reserved, unmerged or dirty, yield the finding's file with "
-           + f"`style_ledger.py ticket yield --repo . --id {ticket_id} --path <finding file>`: its findings stay filed for a "
-           + "later ticket, and the gate skips them."] if approved else []),
+           "Yield each finding that needs a reserved, unmerged or dirty file. Use "
+           + f"`style_ledger.py ticket yield --repo . --id {ticket_id} --finding <finding id>`.",
+           "Add a required new file that the findings do not name. Use "
+           + f"`style_plan.py widen --repo . --ticket {ticket_id} --files <new file> --reason <reason> --by <name>`.",
+           "Read the updated ticket path list before you edit the new file."] if approved else []),
         (("Apply the approved findings. "
           + ("For each of these renames, find every use through the compiler, not a text search, and update each one "
              + "in other files: " + ", ".join(rename_pair_text(pair) for pair in dict.fromkeys(pairs)) + ". "
@@ -2583,7 +2634,7 @@ def phase_text(ticket: style_ledger.TicketRecord, texts: tuple[style_ledger.Pinn
              if own_file_renames else "")
           + ("For a file rename, rename the file, then update its `mod` line and each path that names the module "
              + "in other files; change nothing else in those files, comments included. "
-             if approved_file_renames(held_findings) else "")
+             if any(file_plans.values()) else "")
           + "Hold other findings: ") if approved else "Apply only mechanical fixes under ~/.claude/docs/style_production.md. Hold every other finding: ")
         + f"`style_ledger.py held add --ticket {ticket_id}` with the pinned rule blob, rule, site path, line and text, kind, before and after; "
         + "record that cell with `record --verdict held`. " + style_ledger.FINDING_REPLACEMENT_GUIDANCE,
@@ -2607,23 +2658,6 @@ def phase_text(ticket: style_ledger.TicketRecord, texts: tuple[style_ledger.Pinn
     ])
 
 
-def atomic_write(path: Path, data: bytes) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.", delete=False) as temporary:
-        staged = Path(temporary.name)
-        try:
-            _ = temporary.write(data)
-            temporary.flush()
-            os.fsync(temporary.fileno())
-        except BaseException:
-            staged.unlink(missing_ok=True)
-            raise
-    try:
-        os.replace(staged, path)
-    finally:
-        staged.unlink(missing_ok=True)
-
-
 def _waived_ticket_findings(ledger: style_ledger.Ledger, ticket: style_ledger.TicketRecord,
                             rule_paths: Mapping[str, Path]) -> tuple[style_ledger.HeldFinding, ...]:
     """Map waived sites with the ticket's pinned rules and repository layout."""
@@ -2638,6 +2672,30 @@ def _waived_ticket_findings(ledger: style_ledger.Ledger, ticket: style_ledger.Ti
     return tuple(finding for finding in ledger.held_findings(style_ledger.HeldFindingsInState("waived"))
                  if (finding.rule, style_proposals.crate_for(directories, finding.path)
                      if finding.rule in manifest_rules else finding.path) in cells)
+
+
+@dataclass(frozen=True)
+class PhaseTextInputs:
+    """What phase_text reads for one ticket besides the ticket row."""
+
+    texts: tuple[style_ledger.PinnedRuleText, ...]
+    held: tuple[style_ledger.HeldFinding, ...]
+    file_windows: Mapping[str, tuple[ReadWindow, ...]]
+    crate_targets: CrateTargets
+    cells: tuple[style_ledger.ProposalCell, ...]
+    waived: tuple[style_ledger.HeldFinding, ...]
+    review: ReviewScope
+    needs_by_finding: Mapping[str, tuple[str, ...]]
+
+
+def _pin_rule_files(plan: Path, texts: tuple[style_ledger.PinnedRuleText, ...]) -> dict[str, Path]:
+    """Write each pinned rule text beside the plan once, and return the rule file of each rule."""
+    rule_paths = {pinned.rule_id: plan.parent.parent / "rules" / (pinned.blob + ".md") for pinned in texts}
+    for pinned in texts:
+        path = rule_paths[pinned.rule_id]
+        if not path.exists() or git_blob_id(path.read_bytes()) != pinned.blob:
+            atomic_write(path, pinned.text)
+    return rule_paths
 
 
 def write_phase(ledger: style_ledger.Ledger, ticket: style_ledger.TicketRecord, plan: Path, text: str) -> None:
@@ -2661,16 +2719,61 @@ def write_phase(ledger: style_ledger.Ledger, ticket: style_ledger.TicketRecord, 
     if ticket["kind"] == "proposal":
         held = ledger.named_held(ticket["finding_ids"])
     cells = ledger.proposal_cells(ticket["id"]) if ticket["kind"] == "proposal" else ()
-    rule_paths = {pinned.rule_id: plan.parent.parent / "rules" / (pinned.blob + ".md") for pinned in texts}
-    for pinned in texts:
-        path = rule_paths[pinned.rule_id]
-        if not path.exists() or git_blob_id(path.read_bytes()) != pinned.blob:
-            atomic_write(path, pinned.text)
+    rule_paths = _pin_rule_files(plan, texts)
     waived = _waived_ticket_findings(ledger, ticket, rule_paths)
     review = ticket_review_scope(ledger.repo, ticket, held) if ticket["kind"] == "proposal" else ReviewScope.PRODUCTION
     needs_by_finding = {identity: ledger.finding_needs(identity) for identity in ticket["finding_ids"]}
-    phase = phase_text(ticket, texts, plan, delegation_context(text), held, file_windows, crate_targets, cells, waived, review,
-                       needs_by_finding=needs_by_finding)
+    _write_phase_text(ticket, plan, text, PhaseTextInputs(texts, held, file_windows, crate_targets, cells, waived,
+                                                          review, needs_by_finding))
+
+
+def _phase_findings(ledger: style_ledger.Ledger, values: Iterable[object]) -> tuple[style_ledger.HeldFinding, ...]:
+    """The ledger rows of the findings that a reply names, in reply order; each must have the reply's site."""
+    named = [style_reader.json_object(value) for value in values]
+    rows = {finding.finding_id: finding
+            for finding in ledger.named_held(style_reader.json_text(value["finding_id"]) for value in named)}
+    findings: list[style_ledger.HeldFinding] = []
+    for value in named:
+        finding = rows[style_reader.json_text(value["finding_id"])]
+        site = (style_reader.json_text(value["path"]), style_reader.json_integer(value["line"]))
+        if site != (finding.path, finding.line):
+            raise style_next_adapter.StaleSelection(
+                f"stale selection: finding {finding.finding_id} is at {finding.path}:{finding.line}, "
+                + f"but cargo style read {site[0]}:{site[1]}")
+        findings.append(finding)
+    return tuple(findings)
+
+
+def write_rust_phase(ledger: style_ledger.Ledger, ticket: style_ledger.TicketRecord, plan: Path, text: str,
+                     phase: Mapping[str, object]) -> None:
+    """Write the phase of a ticket that cargo style selected, from the phase data of its reply."""
+    json_text, json_list, json_object = style_reader.json_text, style_reader.json_list, style_reader.json_object
+    texts = ledger.pinned_rule_texts(ticket["id"])
+    replied = [json_object(value) for value in json_list(phase["rule_texts"])]
+    if [(pinned.rule_id, pinned.blob) for pinned in texts] != [(json_text(value["rule"]), json_text(value["blob"]))
+                                                               for value in replied]:
+        raise style_next_adapter.StaleSelection(f"stale selection: ticket {ticket['id']} pins other rule texts")
+    ticket["base"] = ledger.ticket_base(ticket["id"])
+    _ = _pin_rule_files(plan, texts)
+    windows = {path: tuple(ReadWindow(style_reader.json_integer(json_object(window)["start"]),
+                                      style_reader.json_integer(json_object(window)["end"]))
+                           for window in json_list(values))
+               for path, values in json_object(phase["read_windows"]).items()}
+    cells = tuple(style_ledger.ProposalCell(json_text(json_object(cell)["rule"]), json_text(json_object(cell)["path"]))
+                  for cell in json_list(phase["proposal_cells"]))
+    needs = {identity: tuple(json_text(path) for path in json_list(paths))
+             for identity, paths in json_object(phase["finding_needs"]).items()}
+    _write_phase_text(ticket, plan, text, PhaseTextInputs(
+        texts, _phase_findings(ledger, json_list(phase["held_findings"])), windows,
+        CrateTargets(json_text(phase["crate_targets"])), cells,
+        _phase_findings(ledger, json_list(phase["waived_findings"])),
+        ReviewScope(json_text(phase["review_scope"])), needs))
+
+
+def _write_phase_text(ticket: style_ledger.TicketRecord, plan: Path, text: str, inputs: PhaseTextInputs) -> None:
+    phase = phase_text(ticket, inputs.texts, plan, delegation_context(text), inputs.held, inputs.file_windows,
+                       inputs.crate_targets, inputs.cells, inputs.waived, inputs.review,
+                       needs_by_finding=inputs.needs_by_finding)
     if any(match.group("id") == ticket["id"] and "status: todo" not in match.group(0).splitlines()[0]
            for match in PHASE.finditer(text)):
         return
@@ -2717,6 +2820,15 @@ class NoAvailableWork:
 def made_before_decisions(ticket_id: str) -> str:
     """Why a proposal ticket with no finding ids cannot build, and what to do."""
     return f"{ticket_id}: made before decisions; drop it with style_ledger.py ticket drop, then run migrate"
+
+
+def finding_edit_paths(ledger: style_ledger.Ledger, base: str, tip: str,
+                       findings: tuple[style_ledger.HeldFinding, ...]) -> dict[str, tuple[str, ...]]:
+    """Read edit paths at the ticket base and synced tip for a yield by finding."""
+    edits = EditedFiles(ledger.repo, ledger, UnitBranchTip(base) if base else NoUnitBranch())
+    edits.tip = tip
+    edits.prepare(findings)
+    return {finding.finding_id: edits.footprint(finding).files for finding in findings}
 
 
 class EditedFiles:
@@ -2774,14 +2886,15 @@ class EditedFiles:
             if finding.finding_id in self.footprints:
                 continue
             stored = self.ledger.stored_finding_footprint(finding, *self._footprint_view(finding))
-            moved = file_rename(finding.kind, finding.path, finding.after)
             if isinstance(stored, FindingFootprint):
                 self.footprints[finding.finding_id] = stored
-            elif isinstance(moved, FileRename) and moved not in self.readings:
-                self.pending[moved] = None
+            else:
+                for move in approved_renames.stated_file_renames(finding.kind, finding.path, finding.after, before=finding.before):
+                    if move not in self.readings:
+                        self.pending[move] = None
 
     def _source_reads(self, finding: style_ledger.HeldFinding) -> bool:
-        return (isinstance(file_rename(finding.kind, finding.path, finding.after), FileRename)
+        return (bool(approved_renames.stated_file_renames(finding.kind, finding.path, finding.after, before=finding.before))
                 or isinstance(approved_rename(finding.kind, finding.before, finding.after), ApprovedRename)
                 or approved_renames.edits_module_owners(finding.kind, finding.path, finding.after))
 
@@ -2790,20 +2903,27 @@ class EditedFiles:
         if not self._source_reads(finding):
             return "recorded", ()
         view = f"synced-and-{self.role.value}" if isinstance(self.base, UnitBranchTip) else "synced"
-        return view, (self.commits(), self.root_inputs)
+        moves = approved_renames.stated_file_renames(finding.kind, finding.path, finding.after, before=finding.before)
+        return view, (self.commits(), self.root_inputs, tuple((move.old, move.new) for move in moves),
+                      self._split_edit_paths(finding))
+
+    def _split_edit_paths(self, finding: style_ledger.HeldFinding) -> tuple[str, ...]:
+        if finding.kind != "restructure":
+            return ()
+        base = self.base.commit if isinstance(self.base, UnitBranchTip) else self.commits()[0]
+        return self.ledger.split_destinations(finding, base).paths
 
     def footprint(self, finding: style_ledger.HeldFinding) -> FindingFootprint:
         if finding.finding_id not in self.footprints:
             if not self.footprints:
                 self.ledger.prepare_finding_footprints()
-            moved = file_rename(finding.kind, finding.path, finding.after)
+            moves = approved_renames.stated_file_renames(finding.kind, finding.path, finding.after, before=finding.before)
             source_reads = self._source_reads(finding)
             def calculate() -> FindingFootprint:
                 self.required_blobs = set()
                 files = self._computed_files(finding)
-                uncertain = (tuple(dict.fromkeys(path for path, renamed in self.module_readings(moved)
+                uncertain = tuple(dict.fromkeys(path for move in moves for path, renamed in self.module_readings(move)
                                                 if isinstance(renamed, UncertainModulePath)))
-                             if isinstance(moved, FileRename) else ())
                 if source_reads:
                     self.ledger.record_finding_sources(self.commits(), tuple(self.required_blobs))
                 return FindingFootprint(files, uncertain)
@@ -2818,12 +2938,12 @@ class EditedFiles:
     def _computed_files(self, finding: style_ledger.HeldFinding) -> tuple[str, ...]:
         if finding.finding_id in self.edited:
             return self.edited[finding.finding_id]
-        moved = file_rename(finding.kind, finding.path, finding.after)
+        moves = approved_renames.stated_file_renames(finding.kind, finding.path, finding.after, before=finding.before)
         pair = approved_rename(finding.kind, finding.before, finding.after)
-        if isinstance(moved, FileRename):
-            edited = (path for path, renamed in self.module_readings(moved)
+        if moves:
+            edited = (path for move in moves for path, renamed in self.module_readings(move)
                       if not isinstance(renamed, ModuleSiteReading) or renamed.module_sites)
-            computed = (finding.path, moved.new, *edited)
+            computed = (finding.path, *(path for move in moves for path in (move.old, move.new)), *edited)
         elif isinstance(pair, ApprovedRename):
             named_files = (path for commit in self.commits()
                            for path in self.ledger.files_naming(commit, pair.old, ("*.rs", "*.md")) if path != finding.path)
@@ -2832,7 +2952,7 @@ class EditedFiles:
             owners = (path for path, blob in self.declaring_versions(module_name(finding.path))
                       if path != finding.path and declares_module(self.repo, path, self.declaration_text(blob), finding.path,
                                                                  folders=self.ledger.crate_root_folders))
-            computed = (finding.path, *owners)
+            computed = (finding.path, *owners, *self._split_edit_paths(finding))
         else:
             computed = (finding.path,)
         self.edited[finding.finding_id] = tuple(dict.fromkeys((*computed, *self.ledger.finding_needs(finding.finding_id))))
@@ -3149,26 +3269,9 @@ def checkpoint_selection(work: WaitingCheckpoint | NoCheckpointBlock, ledger: st
     if isinstance(changes, MainChanges) and changes.paths and findings:
         edits = main_edits or EditedFiles(ledger.repo, ledger, UnitBranchTip(changes.pushed_tip), FootprintRole.MAIN)
         if any(edits.uncertain(finding) for finding in findings):
-            raise style_ledger.LedgerError("selected footprint at main is uncertain")
+            return WaitingForMerge(work.ticket_id, work.commit, "footprint unknown: selected footprint at main is uncertain")
         files = (*files, *(path for finding in findings for path in edits.of(finding)))
     return work.check(files)
-
-
-def projected_follow_findings(reading: style_ledger.DeclarationReading) -> dict[str, style_ledger.HeldFinding]:
-    """The kept finding rows a successful follow would write, without changing the ledger."""
-    findings: dict[str, style_ledger.HeldFinding] = {}
-    for outcome in reading.outcomes:
-        finding = outcome.finding
-        if isinstance(outcome, (style_ledger.DeclarationRemoved, style_ledger.DeclarationRenamed)):
-            continue
-        if isinstance(outcome, style_ledger.DeclarationMoved):
-            finding = replace(finding, path=outcome.path, line=outcome.line,
-                              follow=style_ledger.FollowedDeclaration(finding.path, finding.line, reading.tip))
-        elif isinstance(outcome, style_ledger.FindingSite) and isinstance(outcome.evidence, style_ledger.UnchangedSite):
-            finding = replace(finding, path=outcome.evidence.path, line=outcome.evidence.line,
-                              follow=style_ledger.FollowedDeclaration(finding.path, finding.line, reading.tip))
-        findings[finding.finding_id] = finding
-    return findings
 
 
 @dataclass(frozen=True)
@@ -3244,19 +3347,31 @@ def catalog_definition(definitions: Mapping[str, rules.Rule], rule: str) -> rule
     return definitions.get(style_ledger.base_rule(rule))
 
 
+def structure_blocked_files(ledger: style_ledger.Ledger, cells: tuple[style_ledger.Cell, ...]) -> frozenset[str]:
+    """Find the files that pending or open structure work holds."""
+    with closing(sqlite3.connect(ledger.database, timeout=style_ledger.BUSY_TIMEOUT_SECONDS)) as connection:
+        rows = cast(list[tuple[str]], connection.execute(
+            "SELECT id FROM tickets WHERE kind='structure' AND state IN ('queued','assigned','checkpointed')",
+        ).fetchall())
+    paths = {str(PurePosixPath(cell.crate) / "Cargo.toml") if cell.path == cell.crate else cell.path
+             for cell in cells if cell.tier == "D" and cell.state != "current"}
+    for (ticket_id,) in rows:
+        paths.update(ledger.pipeline_footprint(ledger.ticket_get(ticket_id), frozenset()))
+    return frozenset(paths)
+
+
 def _select_phase(
     ledger: style_ledger.Ledger, unit: str, branch: str, plan: Path, repo: Path,
     doc: Path, text: str, scope: PilotScope, busy: BusyFiles, first_files: frozenset[str],
     definitions: Mapping[str, rules.Rule],
     changes: MainChanges | UnknownMainChanges,
     predecessor: WaitingCheckpoint | NoCheckpointBlock = _NO_CHECKPOINT_BLOCK,
-    *, family: rules.Family,
-    selection: FamilySelection = FamilySelection.OWN, families: tuple[rules.Family, ...] = (),
-) -> BuildableFindings | PhaseWritten | NoAvailableWork | WaitingForStructure | MergeStyleBranchFirst | UnitNeedsSyncedTip | WaitingForSync | WaitingForMerge:
+    *, family: rules.Family, families: tuple[rules.Family, ...] = (),
+) -> PhaseWritten | NoAvailableWork | WaitingForStructure | MergeStyleBranchFirst | UnitNeedsSyncedTip | WaitingForSync | WaitingForMerge:
     with ledger.finding_reads():
         return _select_observed_phase(
             ledger, unit, branch, plan, repo, doc, text, scope, busy, first_files, definitions, changes, predecessor,
-            family=family, selection=selection, families=families, context=RefillContext(ledger))
+            family=family, families=families, context=RefillContext(ledger))
 
 
 def _select_observed_phase(
@@ -3265,27 +3380,22 @@ def _select_observed_phase(
     definitions: Mapping[str, rules.Rule],
     changes: MainChanges | UnknownMainChanges,
     predecessor: WaitingCheckpoint | NoCheckpointBlock = _NO_CHECKPOINT_BLOCK,
-    *, family: rules.Family, context: RefillContext,
-    selection: FamilySelection = FamilySelection.OWN, families: tuple[rules.Family, ...] = (),
-) -> BuildableFindings | PhaseWritten | NoAvailableWork | WaitingForStructure | MergeStyleBranchFirst | UnitNeedsSyncedTip | WaitingForSync | WaitingForMerge:
+    *, family: rules.Family, context: RefillContext, families: tuple[rules.Family, ...] = (),
+) -> PhaseWritten | NoAvailableWork | WaitingForStructure | MergeStyleBranchFirst | UnitNeedsSyncedTip | WaitingForSync | WaitingForMerge:
     families = families or (family,)
     queued: list[style_ledger.TicketRecord] = []
-    for ticket in ledger.queued_tickets(unit) if selection == FamilySelection.OWN else ():
+    for ticket in ledger.queued_tickets(unit):
         if ticket["family"] not in families:
             continue
         if ticket["kind"] == "proposal" and not ticket["finding_ids"]:
             print("waiting " + made_before_decisions(ticket["id"]))
         else:
             queued.append(ticket)
-    buildable = 0
-    refusals: Counter[str] = Counter()
     try:
-        folder = Path(production_field(doc.read_text().splitlines(), "Proposals")).expanduser()
+        folder = style_config.proposals_folder(doc)
     except Refusal:
         decisions: tuple[Issue, ...] = ()
     else:
-        if not folder.is_absolute():
-            folder = doc.parent.parent / folder
         decisions = tuple(issue for issue in style_proposals.approved_decisions(folder, ledger.unit_name(unit))
                           if (definition := catalog_definition(definitions, issue.value("style_rule"))) is not None
                           and definition.family in families)
@@ -3299,20 +3409,6 @@ def _select_observed_phase(
 
     unbuilt = {issue.path: decision_members(issue.path) for issue in decisions
                if catalog_definition(definitions, issue.value("style_rule")) is not None}
-    if selection != FamilySelection.OWN:
-        for issue in decisions:
-            findings = unbuilt.get(issue.path, ())
-            current = tuple(finding for finding in findings if not style_ledger.rule_changed_since_judged(finding, definitions))
-            refusals["all stale"] += len(findings) - len(current)
-            definition = catalog_definition(definitions, issue.value("style_rule"))
-            unbuilt[issue.path] = current if definition is not None and definition.family in families else ()
-            refusals["held by build ticket"] += sum(
-                isinstance(finding.state, style_ledger.Filed) and isinstance(finding.build_ticket, style_ledger.BuildTicket)
-                for finding in ledger.proposal_findings(issue.path))
-        # A family with no eligible approved findings needs no coverage, source or follow scan.
-        if not any(unbuilt.values()):
-            reason = ", ".join(f"{reason} ({count})" for reason, count in sorted(refusals.items()) if count) or "none approved"
-            return BuildableFindings(0, reason)
     base = unit_base(repo, branch)
     edits = EditedFiles(repo, ledger, base)
     tip = synced_tip(ledger)
@@ -3357,18 +3453,17 @@ def _select_observed_phase(
                       for finding in ledger.named_held(ticket["finding_ids"])})
     follow = (style_proposals.run_follow(style_proposals.decision_writer(
                   ledger, next(finding.state.proposal.parent for finding in following.values()
-                               if isinstance(finding.state, style_ledger.Filed)), ""), following.values(), dry_run=selection == FamilySelection.COUNT)
+                               if isinstance(finding.state, style_ledger.Filed)), ""), following.values(), dry_run=False)
               if any(isinstance(finding.state, style_ledger.Filed) for finding in following.values())
               else style_proposals.FollowRun(style_ledger.DeclarationReading(tip, ()), (), ()))
     outcomes = {outcome.finding.finding_id: outcome for outcome in follow.reading.outcomes}
-    # Read followed locations once for both scheduling and the decision loop. COUNT uses the rows
-    # follow proved without writing them; reloading the ledger there would restore the old sites.
-    decision_findings = {
-        issue: (tuple(projected_follow_findings(style_ledger.DeclarationReading(
-                    follow.reading.tip, tuple(outcomes[finding.finding_id] for finding in findings))).values())
-                if selection == FamilySelection.COUNT and issue not in follow.skipped else decision_members(issue))
-        for issue, findings in unbuilt.items()}
+    # Read followed locations once for both scheduling and the decision loop.
+    decision_findings = {issue: decision_members(issue) for issue in unbuilt}
     pending_decision_files = frozenset(finding.path for findings in decision_findings.values() for finding in findings)
+    has_build_work = bool(pending_decision_files) or any(ticket["kind"] == "proposal" for ticket in queued)
+    structure_files: frozenset[str] = (structure_blocked_files(ledger, context.eligible_cells(cells, definitions))
+                                       if has_build_work else frozenset())
+    build_turn = has_build_work and ledger.last_issued_ticket_kind(unit) == "structure"
     blocking_counts = blocked_cell_counts(cells, scopes)
     queued.sort(key=lambda ticket: work_order(ticket["kind"], cast(rules.Family, ticket["family"]), ticket["crate"], blocking_counts))
     coverage_families: tuple[rules.Family, ...] = tuple(
@@ -3376,7 +3471,18 @@ def _select_observed_phase(
         or (queued and queued[0]["kind"] != "structure"
             and family_rank(owned) < family_rank(cast(rules.Family, queued[0]["family"]))))
     coverage = (ranked_candidates(repo, ledger, busy, coverage_families, scope, scopes, base, first_files, definitions, cells, context=context)
-                if selection == FamilySelection.OWN and queued and coverage_families else ())
+                if not build_turn and queued and coverage_families else ())
+    # On a build turn, all candidates have priority over the first wait in selection order.
+    saved_waits: list[WaitingForMerge | WaitingForSync] = []
+
+    def wait_for_destination(ticket: style_ledger.TicketRecord) -> bool:
+        try:
+            _ = ledger.check_assignment_paths(ticket)
+        except style_ledger.TicketPathOverlap as error:
+            print(f"waiting {ticket['id']}: {error}")
+            return True
+        return False
+
     def take_queued(tickets: tuple[style_ledger.TicketRecord, ...]) -> (
             PhaseWritten | WaitingForMerge | WaitingForSync | NoAvailableWork):
         for ticket in tickets:
@@ -3388,35 +3494,46 @@ def _select_observed_phase(
             skipped = any(issue in follow.skipped for issue in ledger.ticket_proposals(ticket["id"]))
             ranked = (("skipped by the declaration step",) if skipped else
                       _rank_waits(ledger, ticket, ticket_family, ranked_work.waits(ticket_family), scopes, tip)) if in_scope and not uncertain else ()
-            if (in_scope and ticket["kind"] != "proposal"
+            if (in_scope and ticket["kind"] not in ("structure", "proposal")
                     and pending_decision_files.intersection(ticket["files"])):
                 ranked = (*ranked, "approved findings await build")
+            if in_scope and ticket["kind"] == "proposal" and structure_files.intersection(edits.of_ticket(ticket)):
+                continue
             if in_scope and isinstance(predecessor, WaitingCheckpoint):
                 if uncertain:
+                    if build_turn:
+                        continue
                     raise style_ledger.LedgerError("selected footprint is uncertain")
                 origin = ledger.ticket_origin(ticket["id"])
                 findings = edits.ticket_findings(origin) if isinstance(origin, style_ledger.ApprovedProposal) else ()
                 checkpoint = checkpoint_selection(predecessor, ledger, changes, edits.of_ticket(ticket), findings)
                 if isinstance(checkpoint, WaitingForMerge):
-                    return checkpoint
+                    if not build_turn:
+                        return checkpoint
+                    saved_waits.append(checkpoint)
+                    continue
             if (in_scope and not uncertain and not ranked
                     and not any(busy.contains(path) for path in edits.of_ticket(ticket))):
                 origin = ledger.ticket_origin(ticket["id"])
                 findings = edits.ticket_findings(origin) if isinstance(origin, style_ledger.ApprovedProposal) else ()
-                checkpoint = checkpoint_selection(predecessor, ledger, changes, edits.of_ticket(ticket), findings)
-                if isinstance(checkpoint, WaitingForMerge):
-                    return checkpoint
                 sync = ticket_sync_wait(ledger, changes, ticket["kind"], ticket["crate"], ticket["rule"],
                                         edits.of_ticket(ticket), findings)
                 if isinstance(sync, WaitingForSync):
-                    return sync
+                    if not build_turn:
+                        return sync
+                    saved_waits.append(sync)
+                    continue
                 ledger.ticket_assign(ticket["id"], branch)
                 for extra in ledger.queued_tickets(unit):
                     if extra["id"] == ticket["id"]:
                         continue
                     if extra["family"] != ticket["family"]:
                         continue
+                    if {ticket["kind"], extra["kind"]} == {"structure", "proposal"}:
+                        continue
                     if style_config.config_for_unit(unit, ledger.staff_resolver().record).assignment(ledger.unit_name(unit)).open_tickets > 1:
+                        continue
+                    if wait_for_destination(extra):
                         continue
                     ledger.ticket_drop(extra["id"])
                     print(f"dropped {extra['id']}: files busy")
@@ -3425,6 +3542,8 @@ def _select_observed_phase(
                         style_proposals.proposal_command("start", str(issue))
                 write_phase(ledger, ledger.ticket_get(ticket["id"]), plan, text)
                 return PhaseWritten(ticket["id"])
+            if in_scope and wait_for_destination(ticket):
+                continue
             ledger.ticket_drop(ticket["id"])
             reason = ((f"{uncertain[0]} has a path attribute the rename gate cannot read" if uncertain
                        else ranked[0] if ranked else "files busy")
@@ -3432,17 +3551,24 @@ def _select_observed_phase(
             print(f"dropped {ticket['id']}: {reason}")
         return NoAvailableWork()
 
-    priorities = [work_order(candidate.kind, candidate.family, candidate.crate, blocking_counts)
-                  for candidate in coverage if not pending_decision_files.intersection(candidate.files)]
-    priorities.extend(work_order("structure" if definition.tier == "D" else "proposal",
-                                 cast(rules.Family, definition.family),
-                                 style_proposals.crate_for(directories, findings[0].path), blocking_counts)
-                      for issue, findings in unbuilt.items() if findings
-                      and (definition := catalog_definition(definitions, frontmatter(issue).get("style_rule", [""])[0])) is not None)
-    deferred = tuple(ticket for ticket in queued
-                     if not pending_decision_files.intersection(ticket["files"])
-                     and any(priority < work_order(ticket["kind"], cast(rules.Family, ticket["family"]),
-                                                   ticket["crate"], blocking_counts) for priority in priorities))
+    if build_turn:
+        deferred = tuple(ticket for ticket in queued if ticket["kind"] != "proposal")
+    else:
+        priorities = [work_order(candidate.kind, candidate.family, candidate.crate, blocking_counts)
+                      for candidate in coverage if candidate.kind == "structure"
+                      or not pending_decision_files.intersection(candidate.files)]
+        priorities.extend(work_order("structure" if definition.tier == "D" else "proposal",
+                                     cast(rules.Family, definition.family),
+                                     style_proposals.crate_for(directories, findings[0].path), blocking_counts)
+                          for issue, findings in unbuilt.items() if queued and findings
+                          and (definition := catalog_definition(definitions, frontmatter(issue).get("style_rule", [""])[0]))
+                          is not None)
+        has_structure_candidate = any(candidate.kind == "structure" for candidate in coverage)
+        deferred = tuple(ticket for ticket in queued
+                         if (ticket["kind"] == "proposal" and has_structure_candidate)
+                         or ((ticket["kind"] == "structure" or not pending_decision_files.intersection(ticket["files"]))
+                             and any(priority < work_order(ticket["kind"], cast(rules.Family, ticket["family"]),
+                                                           ticket["crate"], blocking_counts) for priority in priorities)))
     immediate = take_queued(tuple(ticket for ticket in queued if ticket not in deferred))
     if not isinstance(immediate, NoAvailableWork):
         return immediate
@@ -3456,7 +3582,10 @@ def _select_observed_phase(
         for selected in candidates:
             checkpoint = checkpoint_selection(predecessor, ledger, changes, selected.files)
             if isinstance(checkpoint, WaitingForMerge):
-                overlap_wait = checkpoint
+                if build_turn:
+                    saved_waits.append(checkpoint)
+                else:
+                    overlap_wait = checkpoint
                 continue
             # Code-changing tickets wait for these inputs; a structure read judges the unit's current source.
             changed: list[UnsyncedChange] = ([unsynced[path] for path in selected.files if path in unsynced]
@@ -3467,7 +3596,10 @@ def _select_observed_phase(
                 continue
             sync = ticket_sync_wait(ledger, changes, selected.kind, selected.crate, selected.rule, selected.files)
             if isinstance(sync, WaitingForSync):
-                return sync
+                if not build_turn:
+                    return sync
+                saved_waits.append(sync)
+                continue
             retained = next((ticket for ticket in ledger.queued_tickets(unit)
                              if ticket["kind"] == selected.kind and ticket["family"] == selected.family
                              and ticket["crate"] == selected.crate and tuple(ticket["files"]) == selected.files
@@ -3483,14 +3615,15 @@ def _select_observed_phase(
             return PhaseWritten(ticket_id)
         return overlap_wait if isinstance(overlap_wait, WaitingForMerge) else NoAvailableWork()
 
-    if selection == FamilySelection.OWN and "modules" in families:
-        priority = tuple(ticket for ticket in ranked_candidates(
-            repo, ledger, busy, families, scope, scopes, base, first_files, definitions, cells, context=context)
-            if ticket.kind == "structure" and not pending_decision_files.intersection(ticket.files))
-        if priority:
-            result = take_reads(priority)
-            if isinstance(result, PhaseWritten):
-                return result
+    def take_structure(structure_busy: BusyFiles) -> PhaseWritten | WaitingForMerge | WaitingForSync | NoAvailableWork:
+        return take_reads(tuple(ticket for ticket in ranked_candidates(
+            repo, ledger, structure_busy, families, scope, scopes, base, first_files, definitions, cells, context=context)
+            if ticket.kind == "structure"))
+
+    if "modules" in families and not build_turn:
+        result = take_structure(busy)
+        if isinstance(result, PhaseWritten):
+            return result
 
     # One line for each waiting file that holds the unit's own work: a pending cell in scope or an unbuilt finding.
     own = {cell.path for cell in cells if cell.family in families and cell.state in ("open", "stale")
@@ -3509,7 +3642,6 @@ def _select_observed_phase(
             continue
         # The step wrote none of a skipped decision's findings, so the gone-file and moved-site waives must not write them either.
         if issue.path in follow.skipped:
-            refusals["source proof or decision refresh refused"] += len(findings)
             print(f"waiting {issue.path}: skipped by the declaration step")
             continue
         own = tuple(outcomes[finding.finding_id] for finding in findings)
@@ -3546,8 +3678,7 @@ def _select_observed_phase(
         withdrew = any(isinstance(outcome, style_ledger.DeclarationRemoved) for outcome in own)
         built = any(isinstance(outcome, style_ledger.DeclarationRenamed) for outcome in own)
         findings = tuple(finding for finding in decision_findings[issue.path]
-                         if finding.finding_id not in left and (selection == FamilySelection.OWN
-                             or not style_ledger.rule_changed_since_judged(finding, definitions)))
+                         if finding.finding_id not in left)
         # File presence is current even for a previously read declaration; moved-site proof needs only unread findings.
         unread_findings = tuple(finding for finding in findings if finding.finding_id not in read)
         present = style_proposals.files_at(repo, tip, tuple(sorted({finding.path for finding in findings})))
@@ -3556,7 +3687,7 @@ def _select_observed_phase(
         gone: dict[str, list[str]] = defaultdict(list)
         blocked = {finding.path for finding in findings
                    if not crate_in_scope(scope, style_proposals.crate_for(directories, finding.path))
-                   or busy.contains(finding.path) or finding.path in unsynced}
+                   or busy.contains(finding.path) or finding.path in structure_files or finding.path in unsynced}
         lower = {finding.finding_id for finding in findings
                  if style_proposals.ranked_below_unit(family, style_proposals.crate_for(directories, finding.path), scopes)
                  and finding.finding_id not in moved and (finding.finding_id in read or finding.path in present)}
@@ -3565,8 +3696,7 @@ def _select_observed_phase(
         superseding = {finding.finding_id: ledger.judged_again_without(finding, definition)
                        for finding in findings if finding.finding_id in lower and finding.path in blocked}
         site_evidence = ledger.finding_sites(
-            (outcomes[finding.finding_id].finding if selection == FamilySelection.COUNT else finding
-             for finding in findings if finding.finding_id in lower
+            (finding for finding in findings if finding.finding_id in lower
              and (finding.path not in blocked or isinstance(superseding[finding.finding_id], style_ledger.SupersedingJudgment))), tip)
         site_waits: Counter[tuple[str, str]] = Counter()
         for finding in findings:
@@ -3592,21 +3722,22 @@ def _select_observed_phase(
         style_proposals.print_finding_waits(issue.path, site_waits)
         # A finding in a removed file, whose site a merge moved to another file, or whose changed file a later judgment
         # read without it, can never build at its site, so it is waived and the decision can close.
-        for words, finding_ids in sorted(gone.items()) if selection != FamilySelection.COUNT else ():
+        for words, finding_ids in sorted(gone.items()):
             _ = ledger.decline_findings(finding_ids, words, style_ledger.WaiveByLedger())
             print(f"waived {len(finding_ids)} findings in {issue.path}: {words}")
-        if selection != FamilySelection.COUNT and (gone or withdrew or built) and style_proposals.close_finished_decision(ledger, issue.path):
+        if (gone or withdrew or built) and style_proposals.close_finished_decision(ledger, issue.path):
             closed = True
             continue
         outside = {path for path in by_file if not crate_in_scope(scope, style_proposals.crate_for(directories, path))}
         if outside:
             print(f"waiting {issue.path}: outside pilot scope")
         for path in by_file.keys() & waits.keys() - blocked:
-            previous_count = len(by_file[path])
             by_file[path] = [finding for finding in by_file[path] if exemptions.allows(finding, family)]
-            refusals["waiting for rank"] += previous_count - len(by_file[path])
-        held = {path for path in by_file if path not in outside and (not by_file[path] or busy.contains(path))}
-        for path in sorted(held - set(waits)):
+        structure_held = by_file.keys() & structure_files - outside
+        for path in sorted(structure_held):
+            print(f"waiting {issue.path}: {path} has pending or open structure work")
+        held = structure_held | {path for path in by_file if path not in outside and (not by_file[path] or busy.contains(path))}
+        for path in sorted(held - structure_held - set(waits)):
             print(f"waiting {issue.path}: {path} busy")
         # A file that a commit on the unit base changed waits for the sync that reads it.
         changed = sorted(path for path in set(by_file) - outside - held if path in unsynced)
@@ -3623,6 +3754,10 @@ def _select_observed_phase(
                 if uncertain:
                     footprint_waits[(finding.path, f"{uncertain[0]} has a path attribute the rename gate cannot read")] += 1
                     continue
+                structure_path = next((path for path in edits.of(finding) if path in structure_files), None)
+                if structure_path is not None:
+                    footprint_waits[(finding.path, f"edits {structure_path}, waiting for structure")] += 1
+                    continue
                 edited = next((edited for edited in edits.of(finding) if busy.contains(edited)), None)
                 if edited is None:
                     free.append(finding)
@@ -3630,9 +3765,6 @@ def _select_observed_phase(
                     footprint_waits[(finding.path, f"edits {edited}, busy")] += 1
             by_file[path] = free
         style_proposals.print_finding_waits(issue.path, footprint_waits)
-        refusals["outside pilot scope"] += sum(len(by_file[path]) for path in outside)
-        refusals["busy or rank held"] += sum(len(by_file[path]) for path in held)
-        refusals["waiting for sync"] += sum(len(by_file[path]) for path in changed)
         main_edits = edits_at_main(ledger, changes)
         if main_edits is not None:
             main_edits.prepare(finding for path in set(by_file) - outside - held - set(changed) for finding in by_file[path])
@@ -3645,18 +3777,13 @@ def _select_observed_phase(
             sync = ticket_sync_wait(ledger, changes, "proposal", style_proposals.crate_for(directories, path), rule,
                                     footprint, members, main_edits)
             if isinstance(checkpoint, WaitingForMerge) or isinstance(sync, WaitingForSync):
-                refusals["waiting for merge" if isinstance(checkpoint, WaitingForMerge) else "waiting for sync"] += len(members)
                 by_file[path] = []
                 if isinstance(decision_wait, NoAvailableWork):
                     if isinstance(checkpoint, WaitingForMerge):
                         decision_wait = checkpoint
                     elif isinstance(sync, WaitingForSync):
                         decision_wait = sync
-            else:
-                buildable += len(members)
         available = tuple(sorted(path for path in set(by_file) - outside - held - set(changed) if by_file[path]))
-        if selection == FamilySelection.COUNT:
-            continue
         if not available:
             continue
         for crate in dict.fromkeys(style_proposals.crate_for(directories, path) for path in available):
@@ -3669,16 +3796,17 @@ def _select_observed_phase(
             cast(rules.Family, candidate.definition.family), candidate.crate, blocking_counts)))
         primary = ordered_decisions[0]
         family = next(owned for owned in families if owned == primary.definition.family)
-        earlier = take_queued(tuple(ticket for ticket in deferred
-                             if work_order(ticket["kind"], cast(rules.Family, ticket["family"]),
-                                           ticket["crate"], blocking_counts)
-                             < work_order("structure" if primary.definition.tier == "D" else "proposal",
-                                          family, primary.crate, blocking_counts)))
-        if not isinstance(earlier, NoAvailableWork):
-            return earlier
+        if not build_turn:
+            earlier = take_queued(tuple(ticket for ticket in deferred
+                                 if work_order(ticket["kind"], cast(rules.Family, ticket["family"]),
+                                               ticket["crate"], blocking_counts)
+                                 < work_order("structure" if primary.definition.tier == "D" else "proposal",
+                                              family, primary.crate, blocking_counts)))
+            if not isinstance(earlier, NoAvailableWork):
+                return earlier
         higher_families: tuple[rules.Family, ...] = (tuple(
             owned for owned in families if family_rank(owned) < family_rank(family))
-            if primary.definition.tier != "D" else ())
+            if primary.definition.tier != "D" and not build_turn else ())
         higher = (tuple(ticket for ticket in ranked_candidates(
             repo, ledger, busy, higher_families, scope, scopes, base, first_files, definitions, cells, context=context)
             if ticket.kind != "structure") if higher_families else ())
@@ -3703,18 +3831,34 @@ def _select_observed_phase(
     # As complete does, one renumber follows every decision this refill closed.
     if closed:
         style_proposals.renumber()
-    if selection == FamilySelection.OWN and deferred:
+    if build_turn and not isinstance(decision_wait, NoAvailableWork):
+        saved_waits.append(decision_wait)
+    coverage_busy = busy
+    if build_turn and "modules" in families:
+        queued_structure = take_queued(tuple(ticket for ticket in deferred if ticket["kind"] == "structure"))
+        if isinstance(queued_structure, PhaseWritten):
+            return queued_structure
+        deferred = tuple(ticket for ticket in deferred if ticket["kind"] != "structure")
+        queued_structure_paths = frozenset(path for ticket in ledger.queued_tickets(unit)
+                                           if ticket["kind"] == "structure"
+                                           for path in ledger.pipeline_footprint(ticket, frozenset()))
+        coverage_busy = replace(busy, paths=busy.paths | queued_structure_paths)
+        result = take_structure(coverage_busy)
+        if isinstance(result, PhaseWritten):
+            return result
+    if deferred:
         queued_result = take_queued(deferred)
         if not isinstance(queued_result, NoAvailableWork):
             return queued_result
-    if selection != FamilySelection.COUNT and not isinstance(decision_wait, NoAvailableWork):
+    if not build_turn and not isinstance(decision_wait, NoAvailableWork):
         return decision_wait
-    if selection == FamilySelection.COUNT:
-        reason = ", ".join(f"{reason} ({count})" for reason, count in sorted(refusals.items()) if count) or "none approved"
-        return BuildableFindings(buildable, reason)
-    candidates = ranked_candidates(repo, ledger, busy, families, scope, scopes, base, first_files, definitions, cells, context=context)
+    candidates = ranked_candidates(repo, ledger, coverage_busy, families, scope, scopes, base, first_files, definitions, cells, context=context)
     if candidates:
-        return take_reads(candidates)
+        result = take_reads(candidates)
+        if isinstance(result, PhaseWritten) or not saved_waits:
+            return result
+    if saved_waits:
+        return saved_waits[0]
     blocked_crates: set[str] = set()
     for family in families:
         refill = _refill_cells(ledger, cells, base, family, scope, ranked_work.waits(family), definitions, context)
@@ -3748,19 +3892,6 @@ def family_idle_reason(family: rules.Family, result: PhaseWritten | NoAvailableW
     return FamilyIdleReason(family, reason)
 
 
-def count_refill(ledger: style_ledger.Ledger, unit: str, branch: str, plan: Path, repo: Path,
-                 doc: Path, text: str, scope: PilotScope, busy: BusyFiles, first_files: frozenset[str],
-                 definitions: Mapping[str, rules.Rule], changes: MainChanges | UnknownMainChanges,
-                 predecessor: WaitingCheckpoint | NoCheckpointBlock) -> (BuildableFindings | PhaseWritten | NoAvailableWork |
-                 WaitingForStructure | MergeStyleBranchFirst | UnitNeedsSyncedTip | WaitingForSync | WaitingForMerge):
-    """Count buildable work for the unit's assigned families without publishing tickets or decisions."""
-    config = style_config.config_for_unit(unit, ledger.staff_resolver().record)
-    families = config.assignment(ledger.unit_name(unit)).families
-    return _select_phase(ledger, unit, branch, plan, repo, doc, text, scope, busy, first_files,
-                         definitions, changes, predecessor, family=min(families, key=family_rank),
-                         families=families, selection=FamilySelection.COUNT)
-
-
 def select_family_work(ledger: style_ledger.Ledger, unit: str, branch: str, plan: Path, repo: Path,
                        doc: Path, text: str, scope: PilotScope, busy: BusyFiles, first_files: frozenset[str],
                        definitions: Mapping[str, rules.Rule], changes: MainChanges | UnknownMainChanges,
@@ -3771,7 +3902,6 @@ def select_family_work(ledger: style_ledger.Ledger, unit: str, branch: str, plan
     family = min(families, key=family_rank)
     result = _select_phase(ledger, unit, branch, plan, repo, doc, text, scope, busy, first_files,
                            definitions, changes, predecessor, family=family, families=families)
-    assert not isinstance(result, BuildableFindings)
     if isinstance(result, PhaseWritten):
         return result
     return replace(result, families=tuple(family_idle_reason(family, result) for family in families))
@@ -3797,22 +3927,24 @@ def restore_ticket_worker(run: Path, worktree: Path, plan: Path, ticket_id: str,
     directory = build_folders.create_build_folder(build_folders.StableOwnerFolder(
         directory.name, build_folders.ExplicitBuildParent(directory.parent)))
     prompt = directory / "ticket-work-order.md"
+    paths = directory / "ticket-paths.txt"
     if not prompt.exists():
         header = (
             "We believe in three gods, Simple, Fast and Beautiful, with correctness as the floor beneath them.\n"
             "Type Design Contract: ~/.claude/docs/type_design.md applies to the code you change.\n"
             "Edit only the listed paths.\n"
+            f"Read the current authorized paths in {paths}. A successful widen updates this list.\n"
             "Run no git add, commit, stash, reset or checkout.\n"
             "After you start a detached run, end your turn. Its result arrives as your next message.\n"
             "Write your summary after the last result arrives.\n\n"
         )
         atomic_write(prompt, (header + match.group(0)).encode())
-    paths = directory / "ticket-paths.txt"
-    atomic_write(paths, ("\n".join(authorized) + "\n").encode())
-    record_path = run / "progress_history_state.json"
+    record_path = run / unit_runs.STATE_FILE
     record = cast(dict[str, object], json.loads(record_path.read_text())) if record_path.exists() else {}
     passes = cast(dict[str, dict[str, object]], record.get("pass", {}))
     passed = passes.get(slot, {})
+    if passed.get("status") != "active" or not paths.exists():
+        atomic_write(paths, ("\n".join(authorized) + "\n").encode())
     commands: list[list[str]] = []
     if not record:
         commands.append([str(SCRIPTS / "lib/py"), str(SCRIPTS / "direct/progress_history.py"), "start-run",
@@ -3874,6 +4006,9 @@ def _next_phase(unit: str, plan: Path, repo: Path, run: Path | NoWorkerDispatch)
         if isinstance(run, Path):
             for ticket in assigned:
                 restore_ticket_worker(run, row.worktree, plan, ticket["id"], ticket_paths(ledger, ticket, row.worktree))
+        if style_config.refill_selection() == style_config.ReaderSource.RUST:
+            return _rust_next_phase(RustRefill(ledger, row, config, doc, plan, repo, text, settings.first_files, limit),
+                                    resolver.record)
         waiting = tuple(ticket for ticket in opened if ticket["state"] == "checkpointed")
         if len(waiting) >= 2:
             ticket = waiting[0]
@@ -3977,6 +4112,158 @@ def _next_phase(unit: str, plan: Path, repo: Path, run: Path | NoWorkerDispatch)
             return WaitingForSync(len(ledger.unclassified_rules()), families=selected.families)
 
 
+@dataclass(frozen=True)
+class RustRefill:
+    """The inputs of one refill that takes its selection from `cargo style next`."""
+
+    ledger: style_ledger.Ledger
+    row: UnitWorktree
+    config: style_config.StyleRepositoryConfig
+    doc: Path
+    plan: Path
+    repo: Path
+    text: str
+    first_files: frozenset[str]
+    limit: int
+
+
+def _rust_next_phase(refill: RustRefill, record: staff.StaffSnapshot) -> NextPhase:
+    """Select with `cargo style next`, then write its effects and the selected phase with the Python writers."""
+    ledger, row = refill.ledger, refill.row
+    unit = str(row.staff_id)
+    branch_point = refill.config.route.branch_point
+    with style_ledger.refill_lock(refill.repo):
+        # The board goes to cargo style even when it is unavailable: a merge wait comes before the board.
+        state = _selection_state(ledger, row, refill.config, refill.doc, refill.repo, refill.first_files, refill.limit,
+                                 berth_board.read_board(refill.repo), record)
+        reply = style_next_adapter.run_cargo_style("next", refill.repo, ledger.database, unit, state)
+        observed = style_next_adapter.observation(reply["observed"])
+        style_next_adapter.check_current(
+            observed, style_next_adapter.live_observation(refill.repo, ledger, branch_point, row.branch))
+        style_next_adapter.apply_effects(style_next_adapter.EffectContext(ledger, row.worktree),
+                                         style_next_adapter.reply_list(reply, "effects"))
+        for note in style_next_adapter.reply_list(reply, "notes"):
+            print(_note_line(note))
+        return _rust_outcome(reply, refill)
+
+
+def _selection_state(ledger: style_ledger.Ledger, row: UnitWorktree, config: style_config.StyleRepositoryConfig,
+                     doc: Path, repo: Path, first_files: frozenset[str], limit: int,
+                     board: berth_board.Board | berth_board.BoardUnavailable,
+                     record: staff.StaffSnapshot) -> style_next_adapter.SelectionState:
+    """The production inputs of one unit that `cargo style next` and `cargo style queue` read."""
+    unit = str(row.staff_id)
+    holder = record.by_id(row.staff_id)
+    owner = record.parent_of(holder) if holder is not None else None
+    pending = publication_path(row.worktree, "pending-sync")
+    return style_next_adapter.SelectionState(
+        unit=style_next_adapter.UnitIdentity(unit, row.unit, row.branch),
+        branch_point=config.route.branch_point,
+        families=config.assignment(row.unit).families,
+        first_files=first_files,
+        family_pilot_scopes=family_pilot_scopes(doc, repo),
+        board=board,
+        unit_file_holders=unit_file_holders(repo, doc, ledger, unit),
+        open_tickets=limit,
+        worktree=row.worktree,
+        pending_sync=pending.read_text().strip() if pending.exists() else None,
+        proposals_folder=style_config.proposals_folder(doc),
+        production_id=str(owner.id) if owner is not None else "",
+        mechanical_rules=frozenset(name for entry in mechanical_classes.classes() for name in entry.rules),
+    )
+
+
+def _rust_queue_lines(ledger: style_ledger.Ledger, row: UnitWorktree, doc: Path, repo: Path,
+                      board: berth_board.Board, record: staff.StaffSnapshot) -> tuple[str, ...]:
+    """The queue lines of one unit from `cargo style queue`, in the form of the Python queue command."""
+    config = style_config.config_for_unit(row.unit, record)
+    first_files = family_plan_settings(doc, repo, unit=row.unit)[config.assignment(row.unit).families[0]].first_files
+    state = _selection_state(ledger, row, config, doc, repo, first_files, config.assignment(row.unit).open_tickets,
+                             board, record)
+    reply = style_next_adapter.run_cargo_style("queue", repo, ledger.database, str(row.staff_id), state)
+    text = style_reader.json_text
+    lines: list[str] = []
+    for ticket in style_next_adapter.reply_list(reply, "tickets"):
+        files = [text(path) for path in style_reader.json_list(ticket["files"])]
+        rules_text = text(ticket["rule"]) or ",".join(text(rule) for rule in style_reader.json_list(ticket["rules"]))
+        lines.append(f"{row.unit}: {text(ticket['kind'])} {text(ticket['crate'])} {rules_text} — "
+                     + f"{len(files)} files: {', '.join(files)}")
+    return tuple(lines)
+
+
+def _note_line(note: Mapping[str, object]) -> str:
+    """The refill line for one reply note, in the Python selection's form where the note carries its fields."""
+    value = style_reader.json_text
+    match value(note["kind"]):
+        case "rank_wait":
+            return f"waiting: {value(note['path'])} has open {value(note['higher_family'])} work"
+        case "unsynced_change":
+            return (f"waiting for sync: {value(note['ticket'])}: {value(note['path'])} changed in "
+                    + f"{value(note['commit'])[:7]}, not in the synced tip {value(note['synced_tip'])[:7]}")
+        case "assignment_wait":
+            return f"waiting {value(note['ticket'])}: {value(note['reason'])}"
+        case "follow":
+            return (f"follow {value(note['finding_id'])} {value(note['path'])}:{style_reader.json_integer(note['line'])}: "
+                    + json.dumps(note["outcome"], sort_keys=True))
+        case "decision_skip":
+            return f"skipped {value(note['issue'])}: {value(note['reason'])}"
+        case "decision_close":
+            return f"closed {value(note['issue'])}: {value(note['reason'])}"
+        case "decision_wait":
+            return f"waiting {value(note['issue'])}: {value(note['reason'])}"
+        case "finding_wait":
+            count = style_reader.json_integer(note["count"])
+            return (f"waiting {value(note['issue'])}: {value(note['path'])} {value(note['reason'])} "
+                    + f"({count} finding{'s' if count != 1 else ''})")
+        case "decision_waive":
+            return (f"waived {style_reader.json_integer(note['count'])} findings in {value(note['issue'])}: "
+                    + value(note["reason"]))
+        case "made_before_decisions":
+            return f"waiting {made_before_decisions(value(note['ticket']))}"
+        case kind:
+            raise style_ledger.LedgerError(f"cargo style next replied with an unknown note {kind!r}")
+
+
+def _family_reasons(outcome: Mapping[str, object]) -> tuple[FamilyIdleReason, ...]:
+    return tuple(FamilyIdleReason(style_next_adapter.reply_family(style_reader.json_text(item["family"])),
+                                  style_reader.json_text(item["reason"]))
+                 for item in style_next_adapter.reply_list(outcome, "families"))
+
+
+def _rust_outcome(reply: Mapping[str, object], refill: RustRefill) -> NextPhase:
+    """The Python refill result for one reply outcome; a selected ticket gets its phase written."""
+    text, number = style_reader.json_text, style_reader.json_integer
+    families = _family_reasons(reply)
+    match text(reply["status"]):
+        case "selected":
+            ticket = style_reader.json_object(reply["ticket"])
+            identity = text(ticket["id"])
+            write_rust_phase(refill.ledger, refill.ledger.ticket_get(identity), refill.plan, refill.text,
+                             style_reader.json_object(ticket["phase"]))
+            return PhaseWritten(identity)
+        case "resume":
+            return Resumed(text(reply["ticket"]))
+        case "merge_wait":
+            return WaitingForMerge(text(reply["ticket"]), text(reply["checkpoint"]), text(reply["reason"]), families)
+        case "sync_wait":
+            return WaitingForSync(number(reply["count"]), text(reply["reason"]), families)
+        case "no_work":
+            return WaitingForSync(0, families=families)
+        case "structure_wait":
+            crates = tuple(text(item) for item in style_reader.json_list(reply["crates"]))
+            return WaitingForStructure(crates, number(reply["count"]), families)
+        case "merge_style_branch_first":
+            return MergeStyleBranchFirst(number(reply["cell_count"]), text(reply["unit_tip"]),
+                                         text(reply["style_branch"]), families)
+        case "unit_needs_synced_tip":
+            return UnitNeedsSyncedTip(text(reply["unit_tip"]), text(reply["synced_tip"]), families)
+        case "unavailable":
+            prerequisite = style_reader.json_object(reply["prerequisite"])
+            return berth_board.BoardUnavailable(text(prerequisite["reason"]))
+        case status:
+            raise style_ledger.LedgerError(f"cargo style next replied with an unknown status {status!r}")
+
+
 def next_phase(unit: str, plan: Path, repo: Path, run: Path | NoWorkerDispatch = _NO_WORKER_DISPATCH) -> NextPhase:
     original = plan.expanduser().read_text()
     if any("repair" in line.lower() and re.search(r"status:\s*todo", line)
@@ -4074,12 +4361,10 @@ def classify_split(ledger: style_ledger.Ledger, unit: str, doc: Path, base: Unit
     unsynced = unsynced_changes(ledger.repo, base, tip)
     directories = cache.tip(tip).crate_dirs
     try:
-        folder = Path(production_field(doc.read_text().splitlines(), "Proposals")).expanduser()
+        folder = style_config.proposals_folder(doc)
     except Refusal:
         selected: tuple[Issue, ...] = ()
     else:
-        if not folder.is_absolute():
-            folder = doc.parent.parent / folder
         selected = style_proposals.approved_decisions(folder, name)
     population: list[tuple[style_ledger.HeldFinding, Path]] = []
     decisions: dict[Path, bool] = {}
@@ -4163,68 +4448,140 @@ def classify_split(ledger: style_ledger.Ledger, unit: str, doc: Path, base: Unit
     return style_ledger.RecordedSplit(counts["ready"], counts["changed"], counts["structure"], counts["other"], measured_at)
 
 
-@dataclass(frozen=True)
-class SplitDeadline:
-    at: float
-    timeout_minutes: float
-
-    def timeout_error(self) -> TimeoutError:
-        return TimeoutError(f"time limit of {self.timeout_minutes:g} min reached")
-
-    def remaining_seconds(self) -> float:
-        remaining = self.at - time.monotonic()
-        if remaining <= 0:
-            raise self.timeout_error()
-        return remaining
-
-
 @contextmanager
 def split_time_limit(minutes: float) -> Generator[SplitDeadline]:
     if not math.isfinite(minutes) or minutes <= 0:
         raise style_ledger.LedgerError("timeout-minutes must be positive and finite")
 
-    began = time.monotonic()
-    deadline = SplitDeadline(began + minutes * 60, minutes)
+    yield SplitDeadline(time.monotonic() + minutes * 60, minutes, time.monotonic)
 
-    def expired(_signum: int, _frame: FrameType | None) -> None:
-        raise deadline.timeout_error()
 
-    previous_handler = signal.signal(signal.SIGALRM, expired)
-    previous_timer = signal.setitimer(signal.ITIMER_REAL, minutes * 60)
+def measure_split(unit: str, repo: Path, database: Path, measured_at: str,
+                  deadline: SplitDeadline) -> style_ledger.RecordedSplit:
+    style_ledger.require_split_table(database)
+    _ = deadline.remaining_seconds()
+    doc = style_document(repo, unit)
+    row = next((row for row in unit_worktrees(doc) if row.unit == unit), None)
+    if row is None:
+        raise style_ledger.LedgerError(f"{unit}: no staff row under {doc}")
+    plan = unit_plan_path(unit, row.worktree)
+    scope = unit_plan_settings(plan.read_text(), repo).pilot_scope
+    _ = deadline.remaining_seconds()
+    board = berth_board.read_board(repo)
+    if isinstance(board, berth_board.BoardUnavailable):
+        raise style_ledger.LedgerError(f"board unavailable: {board.reason}")
+    _ = deadline.remaining_seconds()
+    cache = style_ledger.GitReadCache(repo)
+    with style_ledger.preview_ledger(repo, git_cache=cache) as ledger:
+        _ = deadline.remaining_seconds()
+        busy = busy_files(repo, doc, ledger, unit, board)
+        definitions = {rule.rule_id: rule for rule in rules.load_rules(repo)}
+        _ = deadline.remaining_seconds()
+        result = classify_split(ledger, unit, doc, unit_base(repo, row.branch), scope, busy, definitions, cache,
+                                measured_at)
+    _ = deadline.remaining_seconds()
+    return result
+
+
+@dataclass(frozen=True)
+class MeasuredSplit:
+    database: Path
+    split: style_ledger.RecordedSplit
+
+
+class SplitCounts(TypedDict):
+    ready: int
+    changed: int
+    structure: int
+    other: int
+    measured_at: str
+
+
+class SplitMeasured(TypedDict):
+    database: str
+    split: SplitCounts
+
+
+class SplitMeasurementFailed(TypedDict):
+    error: str
+
+
+class SplitMeasurementExpired(TypedDict):
+    expired: Literal[True]
+
+
+def keep_split_measurement(unit: str, repo: Path, measured_at: str, deadline: SplitDeadline,
+                           caller: IO[bytes], reply: TextIO) -> None:
+    """Own the temporary files until the scan ends or the caller exits."""
     try:
-        yield deadline
-    finally:
-        _ = signal.setitimer(signal.ITIMER_REAL, 0)
-        _ = signal.signal(signal.SIGALRM, previous_handler)
-        if previous_timer[0] > 0:
-            _ = signal.setitimer(signal.ITIMER_REAL, max(0.000001, previous_timer[0] - (time.monotonic() - began)),
-                                 previous_timer[1])
+        _ = deadline.remaining_seconds()
+        with build_folders.temporary_build_folder(build_folders.UniqueBuildFolder("style-split-")) as directory:
+            def work() -> None:
+                os.environ["TMPDIR"] = str(directory)
+                tempfile.tempdir = str(directory)
+                result: dict[str, object]
+                try:
+                    location = style_ledger.ledger_location(repo)
+                    database = location.database.resolve()
+                    recorded = measure_split(unit, location.repo, database, measured_at, deadline)
+                    result = {"database": str(database), "split": asdict(recorded)}
+                except SplitTimedOut:
+                    result = {"expired": True}
+                except Exception as error:
+                    result = {"error": str(error)}
+                json.dump(result, reply)
+                reply.flush()
+
+            with worker_group(work) as worker:
+                ready, _, _ = select.select([caller, worker.ended], [], [], deadline.remaining_seconds())
+                if not ready:
+                    raise deadline.timeout_error()
+    except SplitTimedOut:
+        # The worker has stopped, so only the keeper can write the reply.
+        _ = reply.seek(0)
+        _ = reply.truncate()
+        json.dump({"expired": True}, reply)
+        reply.flush()
+
+
+def bounded_split_measurement(unit: str, repo: Path, measured_at: str, deadline: SplitDeadline) -> MeasuredSplit:
+    """Bound the read-only scan, including the Git lookup for the final write."""
+    _ = deadline.remaining_seconds()
+    with tempfile.TemporaryFile(mode="w+t") as reply:
+        read_fd, write_fd = os.pipe()
+        with os.fdopen(read_fd, "rb") as caller, os.fdopen(write_fd, "wb") as alive:
+            keeper = os.fork()
+            if keeper == 0:
+                try:
+                    alive.close()
+                    os.setsid()
+                    keep_split_measurement(unit, repo, measured_at, deadline, caller, reply)
+                except Exception as error:
+                    _ = reply.seek(0)
+                    _ = reply.truncate()
+                    json.dump({"error": str(error)}, reply)
+                    reply.flush()
+                finally:
+                    os._exit(0)
+            caller.close()
+            _ = os.waitpid(keeper, 0)
+            _ = deadline.remaining_seconds()
+        _ = reply.seek(0)
+        measured = cast(SplitMeasured | SplitMeasurementFailed | SplitMeasurementExpired, json.load(reply))
+        if "expired" in measured:
+            raise deadline.timeout_error()
+        if "error" in measured:
+            raise style_ledger.LedgerError(measured["error"])
+        return MeasuredSplit(Path(measured["database"]), style_ledger.RecordedSplit(**measured["split"]))
 
 
 def split(unit: str, repo: Path, timeout_minutes: float = 90) -> style_ledger.RecordedSplit:
     """Scan a backup copy, then store only a complete split on the original ledger."""
     measured_at = datetime.now(UTC).isoformat()
     with split_time_limit(timeout_minutes) as deadline:
-        repo = repo.expanduser().resolve()
-        style_ledger.require_split_table(repo)
-        doc = style_document(repo, unit)
-        row = next((row for row in unit_worktrees(doc) if row.unit == unit), None)
-        if row is None:
-            raise style_ledger.LedgerError(f"{unit}: no staff row under {doc}")
-        plan = unit_plan_path(unit, row.worktree)
-        scope = unit_plan_settings(plan.read_text(), repo).pilot_scope
-        board = berth_board.read_board(repo)
-        if isinstance(board, berth_board.BoardUnavailable):
-            raise style_ledger.LedgerError(f"board unavailable: {board.reason}")
-        cache = style_ledger.GitReadCache(repo)
-        with style_ledger.preview_ledger(repo, git_cache=cache) as ledger:
-            busy = busy_files(repo, doc, ledger, unit, board)
-            definitions = {rule.rule_id: rule for rule in rules.load_rules(repo)}
-            result = classify_split(ledger, unit, doc, unit_base(repo, row.branch), scope, busy, definitions, cache,
-                                    measured_at)
-        style_ledger.record_split(repo, unit, result,
-                                  busy_timeout_seconds=min(style_ledger.BUSY_TIMEOUT_SECONDS, deadline.remaining_seconds()))
-    return result
+        measured = bounded_split_measurement(unit, repo, measured_at, deadline)
+        style_ledger.record_split_at(measured.database, unit, measured.split, deadline=deadline)
+    return measured.split
 
 
 def split_line(unit: str, result: style_ledger.RecordedSplit, minutes: float) -> str:
@@ -4285,6 +4642,7 @@ def main(argv: list[str]) -> int:
     _ = ticket_widen.add_argument("--files", nargs="+", required=True)
     _ = ticket_widen.add_argument("--reason", required=True)
     _ = ticket_widen.add_argument("--by", required=True)
+    _ = ticket_widen.add_argument("--session-dir", default="")
     args = cast(PlanArguments, parser.parse_args(argv))
     if args.command == "split":
         began = time.monotonic()
@@ -4304,7 +4662,7 @@ def main(argv: list[str]) -> int:
         if args.command == "verify":
             return verify_ticket(args.repo, args.ticket)
         if args.command == "widen":
-            widen(args.repo, args.ticket, tuple(args.files), args.reason, args.by)
+            widen(args.repo, args.ticket, tuple(args.files), args.reason, args.by, session_dir=args.session_dir)
             return 0
         if args.command == "queue":
             board = berth_board.read_board(args.repo)
@@ -4323,6 +4681,10 @@ def main(argv: list[str]) -> int:
                         continue
                     assignment = next((item for item in config.assignments if item.unit == row.unit), None)
                     if assignment is None:
+                        continue
+                    if style_config.refill_selection() == style_config.ReaderSource.RUST:
+                        for line in _rust_queue_lines(ledger, row, doc, args.repo, board, staff.snapshot()):
+                            print(line)
                         continue
                     options = settings[assignment.families[0]]
                     base = unit_base(args.repo, row.branch)

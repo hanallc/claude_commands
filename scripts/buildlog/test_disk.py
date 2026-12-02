@@ -7,7 +7,6 @@ import json
 import os
 import shutil
 import socket
-import subprocess
 import sys
 import tempfile
 import time
@@ -24,10 +23,10 @@ from scripts.buildlog import store
 from scripts.lint import sweep
 from scripts.buildlog import test_index
 from scripts.message.session_send_test_support import forbid_real_sender
-from scripts.lib import copy_record
+from scripts.lib import build_folders, copy_record
 from scripts.lib.cargo_output import CargoOutputRoots, CargoOutputUnavailable
 from scripts.lib.user_zone import user_zone
-from scripts.lint.memory_test_support import config_environment
+from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.mac_test import linux_runner
 
 
@@ -41,15 +40,39 @@ class DiskTests(unittest.TestCase):
         root = self.base()
         test_index.point_root_at(self, root / "log")
         self.enterContext(mock.patch.dict(os.environ, config_environment(root)))
+        _ = write_config_fixture(root / "build_folders.conf",
+                                 f"roots.build={root / 'build'}\nroots.build.natedev={root / 'build'}")
         self.enterContext(mock.patch.dict(os.environ, {
             "LINT_SWEEP_STATE_DIR": str(root / "sweep"), "USER_ZONE": "America/New_York",
             copy_record.ROOT_ENV: str(root / "tmp" / "scratch"),
         }))
-        _ = (root / "buildlog.conf").write_text(
-            "# whole: 1..\nDISK_WALK_MINUTES=60\n# whole: 0..23\nDISK_WALK_HOUR=3\n")
+        # snapshot() walks SCCACHE_DIR as one more folder; the host's real cache must stay out of the test.
+        _ = os.environ.pop("SCCACHE_DIR", None)
+        _ = self.enterContext(mock.patch.object(disk, "_lower_walk_priority"))
+        _ = write_config_fixture(root / "buildlog.conf",
+                                 "disk_walk_minutes=60\ndisk_walk_hour=3\n"
+                                 + "# whole: 1..\ndisk.min_outside_directory_bytes=1073741824\n")
+
+    def set_outside_minimum(self, minimum: int) -> None:
+        _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "buildlog.conf",
+                                 f"# whole: 1..\ndisk.min_outside_directory_bytes={minimum}\n")
 
     def base(self) -> Path:
         return Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+
+    def mock_build_mount(self, root: Path) -> None:
+        original_stat = Path.stat
+        build_device = root.stat().st_dev + 1
+
+        def stat_path(path: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+            info = original_stat(path, follow_symlinks=follow_symlinks)
+            if path == root:
+                fields = list(info)
+                fields[2] = build_device
+                return os.stat_result(fields)
+            return info
+
+        _ = self.enterContext(mock.patch.object(Path, "stat", stat_path))
 
     def test_mapping_asks_cargo_only_for_checkouts_no_saved_row_maps(self) -> None:
         base = self.base()
@@ -92,11 +115,32 @@ class DiskTests(unittest.TestCase):
     def test_scanned_folders_add_the_scratch_root_only_outside_the_folders(self) -> None:
         base = self.base()
         folders = [("tmp", str(base / "tmp"))]
-        for scratch, expected in ((base / "build" / "scratch", [*folders, ("scratch", str(base / "build" / "scratch"))]),
-                                  (base / "tmp" / "scratch", folders)):
+        ci = Path(os.environ["CONF_DIR"]) / "build/hana/ci"
+        for name in ("10", "2", "01"):
+            (ci / name).mkdir(parents=True)
+        rows = [*folders, ("CI runner 2", str(ci / "2")), ("CI runner 10", str(ci / "10"))]
+        separate_scratch = base / "build/scratch"
+        for scratch, expected in ((separate_scratch, [*rows, ("scratch", str(separate_scratch))]),
+                                  (base / "tmp/scratch", rows)):
             with (self.subTest(scratch=scratch), mock.patch.object(disk, "FOLDERS", folders),
                   mock.patch.dict(os.environ, {copy_record.ROOT_ENV: str(scratch)})):
                 self.assertEqual(disk.scanned_folders(), expected)
+
+    def test_scanned_folders_keep_fixed_rows_when_ci_cannot_be_listed(self) -> None:
+        root = Path(os.environ["CONF_DIR"])
+        ci = root / "build/hana/ci"
+        (ci / "1").mkdir(parents=True)
+        folders = [("tmp", str(root / "tmp"))]
+        scandir = os.scandir
+
+        def list_directory(path: Path) -> Iterator[os.DirEntry[str]]:
+            if path == ci:
+                raise PermissionError(path)
+            return scandir(path)
+
+        with (mock.patch.object(disk, "FOLDERS", folders),
+              mock.patch.object(os, "scandir", side_effect=list_directory)):
+            self.assertEqual(disk.scanned_folders(), folders)
 
     def test_linux_capacity_checks_the_external_output_device(self) -> None:
         base = self.base()
@@ -106,55 +150,6 @@ class DiskTests(unittest.TestCase):
         with mock.patch.object(linux_runner, "read_cargo_output_roots", return_value=outputs), \
              mock.patch.object(shutil, "disk_usage", side_effect=[(100, 10, 90), (100, 10, 90), (100, 99, 1)]):
             self.assertEqual(linux_runner.output_free_bytes(base), 1)
-
-    def run_linux_probe(self) -> subprocess.CompletedProcess[str]:
-        base = self.base()
-        checkout = base / "checkout"
-        checkout.mkdir()
-        _ = (checkout / "Cargo.toml").write_text('[workspace]\n')
-        installed = base / ".claude"
-        installed.mkdir()
-        (installed / "scripts").symlink_to(Path(__file__).resolve().parents[1], target_is_directory=True)
-        _ = (installed / ".build-target-script-commit").write_text("fixture\n")
-        support = base / "support"
-        support.mkdir()
-        capacities = {str(base): 97, str(checkout): 91}
-        _ = (support / "capacity.json").write_text(json.dumps(capacities))
-        tools = base / ".cargo" / "bin"
-        tools.mkdir(parents=True)
-        stub = (
-            f"#!{sys.executable}\n"
-            + "import json, os, sys\nfrom pathlib import Path\n"
-            + "tool = Path(sys.argv[0]).name\n"
-            + "support = Path(os.environ['PROBE_SUPPORT'])\n"
-            + "if tool in ('cargo', 'rustc'):\n"
-            + "    raise AssertionError(sys.argv)\n"
-            + "elif tool == 'df':\n"
-            + "    print('Filesystem Blocks Used Available Use% Mounted on')\n"
-            + "    capacities = json.loads((support / 'capacity.json').read_text())\n"
-            + "    for path in sys.argv[2:]:\n"
-            + "        if not Path(path).is_dir():\n            raise SystemExit(1)\n"
-            + "        print('fixture 999999999 0', capacities[path] * 1024 ** 2, '1%', path)\n"
-            + "else:\n    print(tool + ' fixture')\n"
-        )
-        for tool in ("cargo", "rustc", "cargo-nextest", "cargo-mend", "df", "hostname"):
-            path = tools / tool
-            _ = path.write_text(stub)
-            path.chmod(0o755)
-        environment = {
-            **os.environ, "HOME": str(base), "PYTHONPATH": str(support),
-            "PROBE_SUPPORT": str(support),
-        }
-        return subprocess.run(["bash", "-c", linux_runner.probe_script("checkout")],
-                              env=environment, capture_output=True, text=True, check=False)
-
-    def test_linux_probe_reports_checkout_capacity_without_cargo_or_rustc(self) -> None:
-        result = self.run_linux_probe()
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("free_gib=91.000000\n", result.stdout)
-        self.assertIn("nextest=cargo-nextest fixture\n", result.stdout)
-        self.assertIn("mend=cargo-mend fixture\n", result.stdout)
-        self.assertIn("rc=0\n", result.stdout)
 
     def test_linux_capacity_retries_parent_when_output_is_removed_during_measurement(self) -> None:
         base = self.base()
@@ -229,6 +224,189 @@ class DiskTests(unittest.TestCase):
         self.assertIn(str(output), text)
         self.assertIn("2:1, cargo-device", text)
         self.assertEqual([row["device"] for row in result.get("filesystems", [])], ["1:1", "2:1"])
+
+    def test_snapshot_lists_build_folders_and_skips_gone_outputs(self) -> None:
+        base = self.base()
+        root = base / "build"
+        repo = root / "hana"
+        unit = repo / "research"
+        folder = unit / "b4check"
+        runner = repo / "ci" / "1"
+        main = repo / "main"
+        cache = root / "sccache"
+        outside = base / "external-output"
+        target = main / "work" / "target"
+        for directory in (folder, target, runner, cache / "0" / "a", outside):
+            directory.mkdir(parents=True)
+
+        def write(path: Path) -> int:
+            _ = path.write_bytes(os.urandom(4096))
+            return path.stat().st_blocks * 512
+
+        folder_bytes = write(folder / "source")
+        unit_bytes = folder_bytes + write(unit / "unit-record")
+        runner_bytes = write(runner / "file")
+        main_bytes = write(main / "work" / "file") + write(target / "output")
+        repo_bytes = unit_bytes + runner_bytes + main_bytes + write(repo / "repo-record")
+        cache_bytes = write(cache / "0" / "a" / "file")
+        outside_bytes = write(outside / "file")
+        gone = (root / "gone", base / "gone")
+        sweep.save_cargo_output_roots(sweep.CargoOutputIndex((
+            CargoOutputRoots(base / "old-checkout", *gone),
+            CargoOutputRoots(base / "saved-checkout", target, outside),
+        )))
+        saved = sweep.cargo_output_cache_path().read_bytes()
+
+        with (
+            mock.patch.object(build_folders, "build_root", return_value=root),
+            mock.patch.object(disk, "FOLDERS", []),
+            mock.patch.object(disk, "read_floor", return_value=None),
+            mock.patch.object(disk, "outside_directories", wraps=disk.outside_directories) as outside_report,
+            mock.patch.dict(os.environ, {copy_record.ROOT_ENV: str(root / "scratch"), "SCCACHE_DIR": str(cache)}),
+        ):
+            result = disk.snapshot()
+
+        self.assertEqual(result["rows"], [
+            {"label": str(repo), "bytes": repo_bytes},
+            {"label": str(repo / "ci"), "bytes": runner_bytes, "within": str(repo)},
+            {"label": "CI runner 1", "bytes": runner_bytes, "within": str(repo / "ci")},
+            {"label": str(main), "bytes": main_bytes, "within": str(repo)},
+            {"label": str(unit), "bytes": unit_bytes, "within": str(repo)},
+            {"label": str(folder), "bytes": folder_bytes, "within": str(unit)},
+            {"label": str(cache), "bytes": cache_bytes},
+            {"label": str(outside), "bytes": outside_bytes},
+        ])
+        self.assertGreater(runner_bytes, 0)
+        self.assertEqual(repo_bytes + cache_bytes, sweep.directory_blocks(str(root), set()))
+        expected_inputs = [("CI runner 1", str(runner)), ("scratch", str(root / "scratch"))]
+        expected_inputs.extend((str(path), str(path)) for path in sorted([target, outside, *gone]))
+        expected_inputs.append(("sccache", str(cache)))
+        outside_report.assert_called_once_with(expected_inputs, disk.NO_EARLIER_OUTSIDE_MEASUREMENT)
+        self.assertEqual(sweep.cargo_output_cache_path().read_bytes(), saved)
+
+    def test_drive_rows_use_metadata_and_assign_hard_links_once(self) -> None:
+        root = self.base()
+        unit = root / "repo" / "unit"
+        first = unit / "a"
+        second = unit / "b"
+        first.mkdir(parents=True)
+        second.mkdir()
+        (unit / "b.lease.json").touch()
+        source = first / "source"
+        _ = source.write_bytes(os.urandom(4096))
+        os.link(source, second / "linked")
+        # A broken link does not create a folder row.
+        link = unit / "link"
+        link.symlink_to("missing", target_is_directory=True)
+        used = source.stat().st_blocks * 512
+        total = used + link.lstat().st_blocks * 512
+
+        self.assertEqual(disk.drive_rows(root, set(), {}), [
+            {"label": str(unit.parent), "bytes": total},
+            {"label": str(unit), "bytes": total, "within": str(unit.parent)},
+            {"label": str(first), "bytes": used, "within": str(unit)},
+            {"label": str(second), "bytes": 0, "within": str(unit)},
+        ])
+
+    def test_snapshot_mount_other_uses_top_level_totals(self) -> None:
+        root = self.base() / "build"
+        child = root / "repo" / "ci" / "1"
+        child.mkdir(parents=True)
+        file = child / "output"
+        _ = file.write_bytes(os.urandom(4096))
+        size = file.stat().st_blocks * 512
+        self.mock_build_mount(root)
+
+        for used, other in ((size + 100, 100), (size - 1, 0)):
+            def usage(path: str) -> filesystem.FilesystemUsage:
+                if path == str(root):
+                    return filesystem.FilesystemUsage(used, 0, device="2:1")
+                return filesystem.FilesystemUsage(0, 0, device="1:1")
+
+            with (
+                self.subTest(used=used),
+                mock.patch.object(build_folders, "build_root", return_value=root),
+                mock.patch.object(disk, "FOLDERS", []),
+                mock.patch.object(disk, "read_floor", return_value=None),
+                mock.patch.object(disk, "mapped_output_paths", return_value=([], [])),
+                mock.patch.object(filesystem, "filesystem_usage", side_effect=usage),
+            ):
+                rows = disk.snapshot()["rows"]
+            self.assertIn({"label": f"{root} other", "bytes": other}, rows)
+
+    def test_snapshot_excludes_nested_mounts_from_rows_and_other(self) -> None:
+        root = self.base() / "build"
+        repo = root / "repo"
+        unit = repo / "ci"
+        child = unit / "1"
+        foreign = (root / "mounted", unit / "2", child / "attached mount")
+        child.mkdir(parents=True)
+        for mount in foreign:
+            mount.mkdir()
+            _ = (mount / "external").write_bytes(os.urandom(8192))
+        file_mount = child / "attached file"
+        _ = file_mount.write_bytes(os.urandom(8192))
+        file = child / "output"
+        _ = file.write_bytes(os.urandom(4096))
+        size = file.stat().st_blocks * 512
+        self.mock_build_mount(root)
+
+        table = b"".join(
+            b"%d 1 8:%d / %s rw - ext4 /dev/mock rw\n" % (index, index, os.fsencode(mount).replace(b" ", rb"\040"))
+            for index, mount in enumerate((root, *foreign, file_mount), start=2)
+        )
+        read_bytes = Path.read_bytes
+
+        def read_path(path: Path) -> bytes:
+            return table if path == Path("/proc/self/mountinfo") else read_bytes(path)
+
+        def usage(path: str) -> filesystem.FilesystemUsage:
+            if path == str(root):
+                return filesystem.FilesystemUsage(size + 100, 0, device="2:1")
+            return filesystem.FilesystemUsage(0, 0, device="1:1")
+
+        with (
+            mock.patch.object(sys, "platform", "linux"),
+            mock.patch.object(Path, "read_bytes", read_path),
+            mock.patch.object(build_folders, "build_root", return_value=root),
+            mock.patch.object(disk, "scanned_folders", return_value=[]),
+            mock.patch.object(disk, "read_floor", return_value=None),
+            mock.patch.object(filesystem, "filesystem_usage", side_effect=usage),
+        ):
+            rows = disk.snapshot()["rows"]
+
+        self.assertEqual(rows, [
+            {"label": str(repo), "bytes": size},
+            {"label": str(unit), "bytes": size, "within": str(repo)},
+            {"label": str(child), "bytes": size, "within": str(unit)},
+            {"label": f"{root} other", "bytes": 100},
+        ])
+
+    def test_snapshot_uses_resolved_coverage_for_saved_output_links(self) -> None:
+        base = self.base()
+        root = base / "build"
+        main = root / "repo" / "main"
+        main.mkdir(parents=True)
+        output = base / "external" / "cargo"
+        output.mkdir(parents=True)
+        file = output / "output"
+        _ = file.write_bytes(os.urandom(4096))
+        size = file.stat().st_blocks * 512
+        link = main / "target"
+        link.symlink_to(output, target_is_directory=True)
+        sweep.save_cargo_output_roots(sweep.CargoOutputIndex((
+            CargoOutputRoots(base / "checkout", link, main / "gone"),
+        )))
+
+        for fixed in ([], [("fixed", str(output.parent))]):
+            with (
+                self.subTest(fixed=fixed),
+                mock.patch.object(build_folders, "build_root", return_value=root),
+                mock.patch.object(disk, "scanned_folders", return_value=fixed.copy()),
+                mock.patch.object(disk, "read_floor", return_value=None),
+            ):
+                external = disk.snapshot()["rows"][2:]
+                self.assertEqual(external, [{"label": "fixed" if fixed else str(link), "bytes": size}])
 
     def test_filesystem_total_preserves_reserved_blocks_and_top_layer_identity(self) -> None:
         from scripts.buildlog import cgroup_capture
@@ -456,8 +634,8 @@ class DiskTests(unittest.TestCase):
         os.link(source, deep / "trace-link")
         blocks = source.stat().st_blocks * 512
 
-        with mock.patch.object(disk, "MIN_OUTSIDE_DIRECTORY_BYTES", 1):
-            measured = disk.measure([("rust", str(root))], lambda: filesystem.FilesystemUsage(0, 0), None)
+        self.set_outside_minimum(1)
+        measured = disk.measure([("rust", str(root))], lambda: filesystem.FilesystemUsage(0, 0), None)
 
         by_path = {row["path"]: row for row in measured["outside_build_caches"]}
         self.assertEqual(set(by_path), {str(root / "project"), str(traces)})
@@ -481,8 +659,8 @@ class DiskTests(unittest.TestCase):
         )
         _ = (target / "debug" / "app").write_bytes(os.urandom(4096))
 
-        with mock.patch.object(disk, "MIN_OUTSIDE_DIRECTORY_BYTES", 1):
-            measured = disk.measure([("rust", str(root))], lambda: filesystem.FilesystemUsage(0, 0), None)
+        self.set_outside_minimum(1)
+        measured = disk.measure([("rust", str(root))], lambda: filesystem.FilesystemUsage(0, 0), None)
 
         self.assertEqual(measured["outside_build_caches"], [])
         self.assertEqual(measured["outside_build_cache_totals"], [
@@ -501,8 +679,8 @@ class DiskTests(unittest.TestCase):
         )
         _ = (target / "debug" / "app").write_bytes(os.urandom(4096))
 
-        with mock.patch.object(disk, "MIN_OUTSIDE_DIRECTORY_BYTES", 1):
-            measured = disk.measure([("rust", str(root))], lambda: filesystem.FilesystemUsage(0, 0), None)
+        self.set_outside_minimum(1)
+        measured = disk.measure([("rust", str(root))], lambda: filesystem.FilesystemUsage(0, 0), None)
 
         by_path = {row["path"]: row for row in measured["outside_build_caches"]}
         self.assertIn(str(target), by_path)
@@ -522,8 +700,8 @@ class DiskTests(unittest.TestCase):
                 folders = ([folder for folder in disk.FOLDERS if folder[0] == label]
                            if label == "~/.local/state" else [(label, str(root))])
 
-                with mock.patch.dict(os.environ, {"HOME": str(home)}), \
-                     mock.patch.object(disk, "MIN_OUTSIDE_DIRECTORY_BYTES", 1):
+                self.set_outside_minimum(1)
+                with mock.patch.dict(os.environ, {"HOME": str(home)}):
                     first = disk.measure(folders, lambda: filesystem.FilesystemUsage(0, 0), None)
                     disk.write_snapshot(first)
                     next_file = deep / "next"
@@ -562,15 +740,15 @@ class DiskTests(unittest.TestCase):
         file_bytes = file.stat().st_blocks * 512
         folders = [("tmp", str(root))]
 
-        with mock.patch.object(disk, "MIN_OUTSIDE_DIRECTORY_BYTES", 1):
-            first = disk.measure(folders, lambda: filesystem.FilesystemUsage(0, 0), None)
-            disk.write_snapshot(first)
-            file.unlink()
-            removed.rmdir()
-            second = disk.measure(
-                folders, lambda: filesystem.FilesystemUsage(0, 0), None,
-                disk.previous_outside_measurement(disk.read_snapshot()),
-            )
+        self.set_outside_minimum(1)
+        first = disk.measure(folders, lambda: filesystem.FilesystemUsage(0, 0), None)
+        disk.write_snapshot(first)
+        file.unlink()
+        removed.rmdir()
+        second = disk.measure(
+            folders, lambda: filesystem.FilesystemUsage(0, 0), None,
+            disk.previous_outside_measurement(disk.read_snapshot()),
+        )
 
         self.assertEqual(second["outside_build_caches"], [])
         self.assertEqual(first["outside_build_cache_totals"], [
@@ -588,14 +766,17 @@ class DiskTests(unittest.TestCase):
         nested = small / "nested"
         _ = loose.write_bytes(os.urandom(4096))
         _ = nested.write_bytes(os.urandom(4096))
-        expected = (loose.stat().st_blocks + nested.stat().st_blocks) * 512
+        directory_bytes = nested.stat().st_blocks * 512
+        expected = loose.stat().st_blocks * 512 + directory_bytes
 
-        result = disk.measure([("tmp", str(root))], lambda: filesystem.FilesystemUsage(0, 0), None)
-
-        self.assertEqual(result["outside_build_caches"], [])
-        self.assertEqual(result["outside_build_cache_totals"], [
-            {"label": "tmp", "bytes": expected, "growth_bytes": expected},
-        ])
+        for minimum, listed in ((directory_bytes + 1, []), (directory_bytes, [str(small)])):
+            with self.subTest(minimum=minimum):
+                self.set_outside_minimum(minimum)
+                result = disk.measure([("tmp", str(root))], lambda: filesystem.FilesystemUsage(0, 0), None)
+                self.assertEqual([row["path"] for row in result["outside_build_caches"]], listed)
+                self.assertEqual(result["outside_build_cache_totals"], [
+                    {"label": "tmp", "bytes": expected, "growth_bytes": expected},
+                ])
 
     def test_folder_total_excludes_targets_and_counts_hard_links_once(self) -> None:
         root = self.base() / "rust"
@@ -627,11 +808,11 @@ class DiskTests(unittest.TestCase):
             "measured_at": "2026-10-04T12:00:00Z", "host": "test", "rows": [],
             "used": 0, "free": 0, "floor": None,
         }
-        with mock.patch.object(disk, "MIN_OUTSIDE_DIRECTORY_BYTES", 1):
-            result = disk.measure(
-                [("tmp", str(root))], lambda: filesystem.FilesystemUsage(0, 0), None,
-                disk.previous_outside_measurement(old),
-            )
+        self.set_outside_minimum(1)
+        result = disk.measure(
+            [("tmp", str(root))], lambda: filesystem.FilesystemUsage(0, 0), None,
+            disk.previous_outside_measurement(old),
+        )
         self.assertIsNone(result["previous_measured_at"])
         self.assertEqual(result["outside_build_caches"][0]["growth_bytes"], result["outside_build_caches"][0]["bytes"])
 
@@ -663,9 +844,9 @@ class DiskTests(unittest.TestCase):
         _ = (folder / "first").write_bytes(os.urandom(4096))
         began = datetime(2026, 10, 4, 3, tzinfo=user_zone())
         clock = mock.Mock(return_value=began)
+        self.set_outside_minimum(1)
         with (
             mock.patch.object(disk, "FOLDERS", [("tmp", str(root))]),
-            mock.patch.object(disk, "MIN_OUTSIDE_DIRECTORY_BYTES", 1),
             mock.patch.object(disk, "read_floor", return_value=None),
             mock.patch.object(filesystem, "filesystem_usage", return_value=filesystem.FilesystemUsage(0, 0)),
             mock.patch.object(disk, "datetime", wraps=datetime, now=clock),

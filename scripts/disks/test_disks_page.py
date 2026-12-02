@@ -1,29 +1,36 @@
 from __future__ import annotations
 
 import html
+import io
 import json
-import math
 import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
+import threading
 import unittest
+from contextlib import redirect_stderr
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import cast
+from xml.etree import ElementTree
+from typing import cast, override
 from unittest import mock
 
 from scripts.build_queue import memory_files
-from scripts.build_queue.test_memory_hover import RAM_FIXTURE, SWAP_FIXTURE
-from scripts.review_links.test_page_frame import assert_status_states
+from scripts.review_links.browser_test_support import assert_status_states, firefox_probe_results
 from scripts.disks import disks_page
-from scripts.lib import file_lock, test_hang_guard
-from scripts.review_links import page_frame, test_page_frame
+from scripts.production import staff
+from scripts.lib import file_lock, session_folder, test_hang_guard
+from scripts.lib.process_group import run_process_group
+from scripts.lint.memory_test_support import write_config_fixture
+from scripts.review_links import page_frame, record_table, test_page_frame
 
 GIB = 1 << 30
 KEEP = 256 << 20
 SETTINGS: disks_page.PageSettings = {"slider_min_gib": 1, "slider_default_gib": 10, "cache_seconds": 600, "poll_seconds": 5,
-                                     "wait_seconds": 3600, "builds_data": "../builds/memory.json", "builds_max_age_seconds": 30,
+                                     "wait_seconds": 3600,
                                      "names": {"/build": "Build </script> drive"}}
 
 
@@ -33,24 +40,14 @@ def folder(name: str, size: int, children: list[dict[str, object]] | None = None
 
 
 TREE = folder("/build", 100 * GIB, [
-    folder("cargo", 60 * GIB, [folder("slot1", 30 * GIB, [folder("debug", 20 * GIB)]), folder("slot2", 20 * GIB),
-                               folder("slot3", 5 * GIB), folder("slot4", 4 * GIB)]),
+    folder("cargo", 60 * GIB, [folder("1", 30 * GIB, [folder("debug", 20 * GIB)]), folder("2", 20 * GIB),
+                               folder("3", 5 * GIB), folder("4", 4 * GIB)]),
     folder("paths", 30 * GIB, [folder("home", 2 * GIB)]),
     folder("small", 3 * GIB),
 ])
 
 
 NOW = 1000 * 86400
-SLOTS: dict[str, object] = {"root": "/build/slot", "groups": [
-    {"repository": "hana", "maximum": 8, "slots": [
-        {"name": "hana-slot1", "number": 1, "size": 70 * GIB, "last_used": NOW, "deleted_tonight": False,
-         "used_by": {"name": "report integrate", "showrunner": "builds"}},
-        {"name": "hana-slot2", "number": 2, "size": 0, "last_used": NOW - 9 * 86400, "used_by": None,
-         "deleted_tonight": True}]},
-    {"repository": "<b>", "maximum": None, "slots": [
-        {"name": "x-slot1", "number": 1, "size": None, "last_used": None, "used_by": None, "deleted_tonight": False}]}]}
-
-
 def session(name: str, size: int | None, state: str, held: list[dict[str, object]] | None = None) -> dict[str, object]:
     return {"name": name, "size": size, "state": state, "held": held or []}
 
@@ -58,18 +55,146 @@ def session(name: str, size: int | None, state: str, held: list[dict[str, object
 SESSIONS: dict[str, object] = {"root": "/session", "sessions": [
     session("fps", 28 * GIB, "running", [{"name": "run", "task": "phase:fps/3", "ended": False},
                                          {"name": "center-shot", "task": "phase:fps/3", "ended": True}]),
-    session("lfo", 7 * GIB, "ended"), session("demo", GIB, "running"), session("<b>", 0, "unknown"), session("sdlc", None, "running")]}
+    session("lfo", 7 * GIB, "ended"),
+    session("demo", GIB, "running", [{"name": "<scratch>", "task": "phase:demo/1", "ended": False}]),
+    session("<b>", 0, "unknown"), session("sdlc", None, "running")]}
 
 
 class DisksPageTests(unittest.TestCase):
+    @override
+    def setUp(self) -> None:
+        configuration = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        _ = write_config_fixture(configuration / "disks.conf", "cache_seconds=600\n")
+        _ = write_config_fixture(configuration / "statusline.conf",
+            "role.unit-director=#ffaf02\nrole.showrunner=#a379fd\nrole.producer=#90fe42\nrole.worker=#ff9898\n")
+        staff_file = configuration / "staff.json"
+        _ = staff_file.write_text('{"schema": 1, "rows": []}')
+        session_root = configuration / "sessions"
+        session_root.mkdir()
+        # Staff reads the machine list.
+        _ = shutil.copy(Path(__file__).parents[2] / "config" / "machines.conf", configuration)
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
+            "CONF_DIR": str(configuration), "STAFF_FILE": str(staff_file), session_folder.ROOT_ENV: str(session_root),
+            "USER_ZONE": "America/New_York",
+        })))
+
+    def test_session_names_use_owner_roles_and_held_folder_names_stay_plain(self) -> None:
+        members = staff.StaffSnapshot((
+            staff.StaffRow(staff.StaffId("runner-id"), "showrunner", "builds", staff.StaffRoot(),
+                           current_session=staff.StaffId("runner-session")),
+            staff.StaffRow(staff.StaffId("report-id"), "unit", "report", staff.StaffRoot(),
+                           current_session=staff.StaffId("report-session")),
+            staff.StaffRow(staff.StaffId("tracker-id"), "producer", "tracker", staff.StaffRoot(),
+                           current_session=staff.StaffId("tracker-session")),
+            staff.StaffRow(staff.StaffId("worker-id"), "worker", "impl", staff.StaffRoot(),
+                           current_session=staff.StaffId("worker-session")),
+        ))
+        session_root = Path(os.environ[session_folder.ROOT_ENV])
+        for folder, owner in (("report-impl-2", "worker-id"), ("impl", "unknown")):
+            path = session_root / folder
+            path.mkdir()
+            session_folder.write_record(path, {"owner": owner, "session_id": "test-session"})
+        cases = (("builds", "role.showrunner", "#a379fd"), ("report", "role.unit-director", "#ffaf02"),
+                 ("tracker", "role.producer", "#90fe42"), ("report-impl-2", "role.worker", "#ff9898"),
+                 ("impl", "", ""), ("<b>", "", ""))
+        report = {"sessions": [session(name, GIB, "running", [{"name": "builds", "task": "builds", "ended": False}])
+                               for name, _, _ in cases]}
+        with mock.patch.object(staff, "snapshot", return_value=members):
+            registry = re.search(r"<script>(window\.staffNames=.*?)</script>", self.page_html(), re.DOTALL)
+            assert registry is not None
+            rendered = cast(list[str], self.run_drive("globalThis.window = globalThis;" + registry[1] + """
+                sessionReport = input.report;
+                result = [sessionRows(sessionReport, KEEP, 0),
+                    ...sessionReport.sessions.map(row => tipFor("session:" + row.name))];
+            """, extra={"report": report}))
+        rows = ElementTree.fromstring(f"<tbody>{rendered[0]}</tbody>")
+        for row, tip, (name, role, color) in zip(rows, rendered[1:], cases, strict=True):
+            with self.subTest(name=name):
+                grid = ElementTree.fromstring(tip)
+                for label in (row[0], grid[0]):
+                    self.assertEqual("".join(label.itertext()), name)
+                    if role:
+                        span = label.find("span")
+                        assert span is not None
+                        self.assertEqual((span.get("data-color-text"), span.get("style")), (role, f"color:{color}"))
+                    else:
+                        self.assertEqual(list(label), [])
+                self.assertEqual(grid[4].text, "builds")
+                self.assertEqual(grid[5].text, "held · Task builds")
+                self.assertEqual((list(grid[4]), list(grid[5])), ([], []))
+
+    def test_a_refresh_colors_a_new_session_folder(self) -> None:
+        page = self.page_html()
+        registry = re.search(r"<script>(window\.staffNames=.*?)</script>", page, re.DOTALL)
+        assert registry is not None
+        name = "report-impl-2"
+        root = Path(os.environ[session_folder.ROOT_ENV])
+        path = root / name
+        path.mkdir()
+        session_folder.write_record(path, {"owner": "worker-id", "session_id": "worker-session"})
+        member = staff.StaffRow(staff.StaffId("worker-id"), "worker", "impl", staff.StaffRoot(),
+                                current_session=staff.StaffId("worker-session"))
+        with mock.patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((member,))):
+            answer = {"state": "current", "sessions": {"root": str(root), "sessions": [session(name, GIB, "running")]},
+                      "staff_names": disks_page.session_name_registry(disks_page.current_session_folders())}
+        rendered = cast(list[str], self.run_drive(page_frame.ACTION_STATUS_SCRIPT
+            + "globalThis.window = globalThis;" + registry[1] + """
+            const card = new Element();
+            const measureFailure = new Element();
+            document.getElementById = () => card;
+            const updateSessions = sessionsView(card);
+            const fetch = async () => ({ok: true, json: async () => input.answer});
+            const before = window.staffNames.html(input.name);
+            result = askMeasure(() => true).then(() => [
+                before, card.querySelector("tbody").innerHTML, tipFor("session:" + input.name)
+            ]);
+        """, extra={"answer": answer, "name": name}, page=page))
+        self.assertEqual(rendered[0], name)
+        row = ElementTree.fromstring(f"<tbody>{rendered[1]}</tbody>")[0]
+        tip = ElementTree.fromstring(rendered[2])
+        for label in (row[0], tip[0]):
+            span = label.find("span")
+            assert span is not None
+            self.assertEqual((span.text, span.get("data-color-text"), span.get("style")),
+                             (name, "role.worker", "color:#ff9898"))
+
+    def test_session_tooltip_keeps_held_folder_names_plain(self) -> None:
+        runner = staff.StaffRow(staff.StaffId("runner-id"), "showrunner", "builds", staff.StaffRoot(),
+                                current_session=staff.StaffId("runner-session"))
+        with mock.patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((runner,))):
+            page = self.page_html()
+        self.assertIn('"roleLabels": {}', page)
+        registry = re.search(r"<script>(window\.staffNames=.*?)</script>", page, re.DOTALL)
+        assert registry is not None
+        row = session("builds", 0, "running", [{"name": "builds", "task": "builds", "ended": False}])
+        session_body = cast(str, self.run_drive("globalThis.window = globalThis;" + registry[1] + """
+            result = stepTip.tipRowsHtml(sessionTip(input.row, 0));
+        """, extra={"row": row}, page=page))
+        session_grid = ElementTree.fromstring(session_body)
+        name = session_grid[0].find("span")
+        assert name is not None
+        self.assertEqual(name.text, "builds")
+        self.assertEqual(name.get("data-color-text"), "role.showrunner")
+        self.assertEqual(name.get("style"), "color:#a379fd")
+        folder = next(cell for cell in session_grid if cell.tag == "dt" and cell.text == "builds")
+        self.assertEqual(list(folder), [])
+
     def test_publish_writes_the_frame_style_and_settings_into_the_page(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             page = disks_page.publish(Path(directory) / "page", SETTINGS).read_text()
         self.assertIn(page_frame.STYLE, page)
+        self.assertIn(page_frame.action_failure("measure-failure"), page)
+        self.assertIn(page_frame.ACTION_STATUS_SCRIPT, page)
+        button = re.search(r'<button type="button" id="measure-now"[^>]*>.*?</button>', page, re.DOTALL)
+        assert button is not None
+        self.assertIn('aria-label="Measure now" title="Measure now"', button[0])
+        self.assertIn(page_frame.icon_svg("refresh-cw"), button[0])
+        self.assertIn('<span class="page-status-state">' + button[0], page)
         self.assertIn('</h1><p class="page-status"', page)
         self.assertIn('data-status-age hidden></span><span data-status-trip hidden></span>', page)
         self.assertIn('data-status-render hidden></span><span data-status-reason hidden></span>', page)
-        self.assertNotIn("__", page.split("<script>", 1)[0].split("</style>", 1)[1])
+        body = re.sub(r'<script\b[^>]*>.*?</script>', '', page.split('<body>', 1)[1], flags=re.DOTALL)
+        self.assertNotIn("__", body)
         settings_text = page.split('type="application/json">', 1)[1].split("</script>", 1)[0]
         self.assertEqual(json.loads(settings_text.replace("<\\/", "</")), SETTINGS)
         # The step tooltip rules and code come from the Builds page as they are, so the two pages share them.
@@ -94,7 +219,7 @@ class DisksPageTests(unittest.TestCase):
         # The user, 11-16: the size filter is for the top level only; the Other row opens.
         rows = self.rows(10 * GIB, ["/build/cargo"])
         self.assertEqual([(row["name"], row["depth"], row["kind"]) for row in rows], [
-            ("/build/cargo", 0, "open"), ("slot1", 1, "shut"), ("slot2", 1, "leaf"), ("slot3", 1, "leaf"), ("slot4", 1, "leaf"),
+            ("/build/cargo", 0, "open"), ("1", 1, "shut"), ("2", 1, "leaf"), ("3", 1, "leaf"), ("4", 1, "leaf"),
             ("Files and small folders", 1, "files"), ("/build/paths", 0, "shut"), ("/build/small", 0, "leaf"),
             ("Files and small folders", 0, "files")])
         rows = self.rows(31 * GIB, ["other:/build", "/build/paths"])
@@ -106,9 +231,9 @@ class DisksPageTests(unittest.TestCase):
             ("/build/small", 1, "leaf", 3, 40, 90), ("Files and small folders", 1, "files", 7, 40, 93)])
 
     def test_each_row_starts_where_the_row_before_it_ends_inside_its_parent(self) -> None:
-        rows = self.rows(GIB, ["/build/cargo", "/build/cargo/slot1"])
+        rows = self.rows(GIB, ["/build/cargo", "/build/cargo/1"])
         debug = next(row for row in rows if row["name"] == "debug")
-        self.assertEqual((debug["path"], debug["start"], debug["parentStart"]), ("/build/cargo/slot1/debug", 0, 0))
+        self.assertEqual((debug["path"], debug["start"], debug["parentStart"]), ("/build/cargo/1/debug", 0, 0))
         top = [row for row in rows if row["depth"] == 0]
         self.assertEqual([row["start"] for row in top], [0, 60 * GIB, 90 * GIB, 93 * GIB])
         self.assertEqual(sum(cast(int, row["size"]) for row in top), 100 * GIB)
@@ -123,14 +248,40 @@ class DisksPageTests(unittest.TestCase):
                                   "The cleanup floor is unknown."])
 
     def test_the_slider_runs_on_a_log_scale_from_the_least_value_to_the_largest_top_folder(self) -> None:
-        calls = ("range.min", "range.max", "toSlider(range.min, range)", "toSlider(range.max, range)",
-                 "fromSlider(SLIDER_STEPS / 2, range)", "startLimit(range, data.settings)")
-        result = cast(list[float], self.run_page(
-            f"(() => {{ const range = sliderRange(data.tree, data.settings); return [{', '.join(calls)}]; }})()"))
-        self.assertEqual(result[:4], [GIB, 60 * GIB, 0, 1000])
-        middle: float = result[4]
-        self.assertAlmostEqual(middle, GIB * math.sqrt(60), delta=1)
-        self.assertEqual(result[5], 10 * GIB)
+        result = self.run_page("""(() => {
+            const range = sliderRange(data.tree, data.settings);
+            const limits = [0, SLIDER_STEPS / 2, SLIDER_STEPS].map(step => fromSlider(step, range));
+            const precise = sliderRange(data.tree, {slider_min_gib: 1.04});
+            const minimum = fromSlider(0, precise);
+            const drive = sliderRange({children: [{size: 27 * GIB}]}, {slider_min_gib: 0.7});
+            const sessions = sessionRange({sessions: [{size: 3 * GIB}]}, Math.ceil(0.7 * GIB));
+            const uneven = fromSlider(SLIDER_STEPS, {...range, max: range.max + 1});
+            const nearTib = 1023.99 * GIB;
+            const largeRange = {...range, max: 2048 * GIB};
+            const snapped = snapLimit(nearTib, largeRange);
+            const boundary = snapLimit(999.99 * GIB, largeRange);
+            const threeDigits = snapLimit(99.94 * GIB, largeRange);
+            return {
+                limits, labels: limits.map(limitLabel),
+                positions: [toSlider(range.min, range), toSlider(range.max, range)],
+                start: startLimit(range, data.settings),
+                minimum: [minimum, limitLabel(minimum)],
+                top: [fromSlider(SLIDER_STEPS, drive), sizeLimitAt(SLIDER_STEPS, sessions)],
+                uneven: [uneven, limitLabel(uneven)],
+                large: [limitLabel(nearTib), snapped, limitLabel(snapped), limitLabel(boundary),
+                        limitLabel(999.94 * GIB), threeDigits, limitLabel(threeDigits)],
+            };
+        })()""")
+        self.assertEqual(result, {
+            "limits": [GIB, 7.75 * GIB, 60 * GIB],
+            "labels": ["1.0 GiB", "7.75 GiB", "60 GiB"],
+            "positions": [0, 1000],
+            "start": 10 * GIB,
+            "minimum": [1.04 * GIB, "1.04 GiB"],
+            "top": [27 * GIB, 3 * GIB],
+            "uneven": [60 * GIB + 1, "≈60 GiB"],
+            "large": ["≈1.0 TiB", 1024 * GIB, "1.0 TiB", "0.98 TiB", "≈0.98 TiB", 99.9 * GIB, "99.9 GiB"],
+        })
 
     def test_the_status_line_uses_the_shared_reader_and_measured_facts(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -139,17 +290,18 @@ class DisksPageTests(unittest.TestCase):
         self.assertIn(page_frame.REFRESH_SCRIPT, page)
         self.assertIn("createPageRefresh(loadDisks,()=>settings.poll_seconds)", page)
         self.assertIn('readAt:data.measured_at,renderSeconds:data.render_seconds', page)
-        self.assertIn('throw new Error("The measure did not finish.")', page)
+        self.assertIn('showActionFailure(measureFailure, "The measure did not finish.")', page)
         scenario = r"""
 const failures=[],check=(ok,label)=>{if(!ok) failures.push(label);};
-let fileAt=now/1000-4200,measureState='current',stalled=false,failedReads=false;
+let generation=0,fileAt=now/1000-4200,measureState='current',stalled=false,failedReads=false;
 const pendingReads=[];
 const release=()=>pendingReads.splice(0).forEach(resolve=>resolve({ok:true,json:async()=>payload()}));
 function render(){}
 function renderCards(){}
-const payload=()=>({measured_at:fileAt,render_seconds:.03,drives:[]});
+const payload=()=>({generation,measured_at:fileAt,render_seconds:.03,drives:[]});
 const fetch=async(url)=>{
- if(url==='measure') return {ok:true,json:async()=>({state:measureState})};
+ if(url==='measure' && measureState==='refused') return {ok:false,status:503,json:async()=>({reason:'Measure refused.'})};
+ if(url==='measure') return {ok:true,json:async()=>({state:measureState,target:generation+(measureState==='current' ? 0 : 1)})};
  if(failedReads) return {ok:false,status:502};
  if(stalled) return new Promise(resolve=>pendingReads.push(resolve));
  return {ok:true,json:async()=>payload()};
@@ -166,28 +318,33 @@ START
  now+=180000;await pageRefresh.refresh();
  check(line.dataset.state==='Paused' && parts.reason.textContent==='Measuring…',
   'Measuring must remain visible during a three-minute measure.');
- fileAt=now/1000;measureState='current';await pageRefresh.refresh();pageRefresh.changed();
+ generation++;fileAt=now/1000;measureState='current';await pageRefresh.refresh();pageRefresh.changed();
  await Promise.resolve();await Promise.resolve();
  check(line.dataset.state==='Live' && parts.age.textContent==='0 s ago',
   'A completed measure must return to Live with its new age.');
  measureState='started';await pageRefresh.refresh();
- now+=(settings.wait_seconds+1)*1000;await pageRefresh.refresh();pageRefresh.changed();
+ advanceTime((settings.wait_seconds+1)*1000);pageRefresh.changed();
  await Promise.resolve();await Promise.resolve();
- check(line.dataset.state==='Failed' && parts.reason.textContent==='The measure did not finish.',
+ check(!measureIssue.hidden && measureIssue.textContent==='The measure did not finish.',
   'A measure timeout must keep its failure after the age clock runs.');
+ measureState='refused';await pageRefresh.refresh();
+ check(line.dataset.state==='Live' && !measureIssue.hidden && measureIssue.textContent==='Measure refused.',
+  'A refused automatic measure must show its reason with the old sizes.');
  measureState='current';await pageRefresh.refresh();
- check(line.dataset.state==='Live','A server answer must recover with the old sizes.');
+ check(line.dataset.state==='Live' && measureIssue.hidden,'A server answer must clear the measure failure.');
  measureState='started';await pageRefresh.refresh();
  failedReads=true;await pageRefresh.refresh();pageRefresh.changed();
  await Promise.resolve();await Promise.resolve();
  check(line.dataset.state==='Failed' && parts.reason.textContent==='HTTP 502',
   'A failed read during a measure must show Failed and HTTP 502.');
  check(measuring!==null,'A failed read before the wait limit must retain the measure start.');
- now+=(settings.wait_seconds+1)*1000;await pageRefresh.refresh();pageRefresh.changed();
+ advanceTime((settings.wait_seconds+1)*1000);await pageRefresh.refresh();pageRefresh.changed();
  await Promise.resolve();await Promise.resolve();
  check(measuring===null,'Failed reads after the wait limit must clear measuring.');
  check(line.dataset.state==='Failed' && parts.reason.textContent==='HTTP 502',
   'Failed reads after the wait limit must show Failed and HTTP 502.');
+ check(!measureIssue.hidden && measureIssue.textContent==='The measure did not finish.',
+  'The timeout notice must show beside the read failure.');
  failedReads=false;measureState='current';await pageRefresh.refresh();
  check(line.dataset.state==='Live','A good read after failed reads must return to Live.');
  stalled=true;const pendingRead=pageRefresh.refresh();
@@ -212,6 +369,22 @@ START
 """
         self.assert_status_scenario(scenario)
 
+    def test_a_refused_first_measure_shows_failed_without_data(self) -> None:
+        self.assert_status_scenario(r"""
+function render(){}
+function renderCards(){}
+const fetch=async(url)=>url==='measure'
+ ? {ok:false,status:503,json:async()=>({reason:'Measure refused.'})}
+ : {ok:false,status:404};
+START
+(async()=>{
+ await pageRefresh.refresh();
+ if(line.dataset.state!=='Failed' || parts.reason.textContent!=='Measure refused.' || !measureIssue.hidden)
+  throw new Error('A refused first measure must show its reason in the Failed status.');
+ console.log('PASS');
+})().catch(error=>{console.error(error);process.exitCode=1;});
+""")
+
     def test_the_first_measure_keeps_its_data_age_when_the_next_read_stalls(self) -> None:
         self.assert_status_scenario(r"""
 const failures=[],check=(ok,label)=>{if(!ok) failures.push(label);};
@@ -220,8 +393,8 @@ let stalled=false;
 function render(){}
 function renderCards(){}
 const fetch=async(url)=>{
- if(url==='measure') return {ok:true,json:async()=>({state:'started'})};
- if(stalled) return new Promise(resolve=>pendingReads.push(resolve));
+ if(url==='measure') return {ok:true,json:async()=>({state:'started',target:1})};
+ if(stalled) return new Promise(()=>pendingReads.push(url.split('?')[0]));
  return {ok:true,json:async()=>({measured_at:fileAt,render_seconds:.03,drives:[]})};
 };
 START
@@ -232,13 +405,242 @@ START
  check(!parts.age.hidden && parts.age.textContent==='70 min ago',
   'The first measure must record the old data age.');
  stalled=true;void pageRefresh.refresh();
- check(pendingReads.length===2,'The Disks and Builds reads must have separate pending resolvers.');
+ check(pendingReads.length===1 && pendingReads[0]===DATA_FILE,'Only the Disks data read must be pending.');
  const ageLimit=JSON.parse(line.dataset.statusOptions).ageLimit;
  now+=(Math.max(settings.wait_seconds,ageLimit)+1)*1000;pageRefresh.changed();
  check(line.dataset.state==='Late' && parts.reason.textContent==='The feed has stopped.',
   'The first measure must show Late after the wait and age limits.');
  check(!parts.age.hidden && parts.age.textContent===Math.floor((now/1000-fileAt)/60)+' min ago',
   'The stalled first measure must keep the data age.');
+ if(failures.length) throw new Error(failures.join('\n'));
+ console.log('PASS');
+})().catch(error=>{console.error(error);process.exitCode=1;});
+""")
+
+    def test_the_refresh_button_forces_a_measure_and_recovers_after_completion_timeout_or_failure(self) -> None:
+        self.assert_status_scenario(r"""
+const failures=[],check=(ok,label)=>{if(!ok) failures.push(label);};
+let generation=0,fileAt=now/1000,failed=false;
+const posts=[];
+function render(){}
+function renderCards(){}
+const fetch=async(url,options)=>{
+ if(url==='measure'){
+  posts.push(options.body);
+  if(options.body==='force=1' && failed) return {ok:false,status:503,json:async()=>({reason:'Launch failed.'})};
+  return {ok:true,json:async()=>({state:options.body==='force=1' ? 'started' : 'current',target:generation+(options.body==='force=1' ? 1 : 0)})};
+ }
+ return {ok:true,json:async()=>({generation,measured_at:fileAt,render_seconds:.03,drives:[]})};
+};
+START
+(async()=>{
+ await pageRefresh.refresh();
+ check(!measureButton.disabled && line.dataset.state==='Live','Current data enables the button.');
+ const press=measureButton.press();
+ check(measureButton.disabled,'A press disables the button before the request ends.');
+ await press;
+ check(posts.filter(body=>body==='force=1').length===1,'A press sends force=1 with current data.');
+ check(line.dataset.state==='Paused' && parts.reason.textContent==='Measuring…','A press shows Measuring.');
+ await measureButton.press();
+ check(posts.filter(body=>body==='force=1').length===1,'A disabled button sends no second request.');
+ now+=1000;generation++;fileAt=now/1000;await pageRefresh.refresh();
+ check(!measureButton.disabled && line.dataset.state==='Live','New data enables the button.');
+ failed=true;await measureButton.press();
+ check(!measureButton.disabled && !measureIssue.hidden && measureIssue.textContent==='Launch failed.' && line.dataset.state==='Live',
+  'A failed press shows its reason and enables the button.');
+ failed=false;await measureButton.press();
+ advanceTime((settings.wait_seconds+1)*1000);
+ check(!measureButton.disabled && !measureIssue.hidden && measureIssue.textContent==='The measure did not finish.',
+  'The wait limit enables the button and shows the failure.');
+ if(failures.length) throw new Error(failures.join('\n'));
+ console.log('PASS');
+})().catch(error=>{console.error(error);process.exitCode=1;});
+""")
+
+    def test_a_press_owns_its_request_and_its_deadline_despite_stalled_or_older_reads(self) -> None:
+        self.assert_status_scenario(r"""
+const failures=[],check=(ok,label)=>{if(!ok) failures.push(label);};
+let generation=0,fileAt=now/1000,stallData=false,missing=false,stallPost=false;
+const pendingData=[],pendingPosts=[],posts=[];
+const flush=async()=>{for(let i=0;i<20;i++) await Promise.resolve();};
+const payload=()=>({generation,measured_at:fileAt,render_seconds:.03,drives:[]});
+const dataReply=()=>({ok:true,json:async()=>payload()});
+const postReply=()=>({ok:true,json:async()=>({state:'started',target:generation+1})});
+function render(){}
+function renderCards(){}
+const fetch=async(url,options)=>{
+ if(url==='measure'){
+  posts.push(options.body);
+  if(options.body==='force=1'){
+   check(measuring!==null && measureButton.disabled && line.dataset.state==='Paused'
+    && parts.reason.textContent==='Measuring…','The press must set its state before the POST.');
+   if(stallPost) return new Promise(resolve=>pendingPosts.push(resolve));
+   return postReply();
+  }
+  return {ok:true,json:async()=>({state:'current',target:generation})};
+ }
+ if(missing) return {ok:false,status:404};
+ if(stallData) return new Promise(resolve=>pendingData.push(resolve));
+ return dataReply();
+};
+const forced=()=>posts.filter(body=>body==='force=1').length;
+START
+(async()=>{
+ await pageRefresh.refresh();
+ stallData=true;const older=pageRefresh.refresh();
+ check(pendingData.length===1,'The older refresh must wait for Disks data.');
+ stallPost=true;const press=measureButton.press();
+ check(forced()===1 && pendingPosts.length===1,'The press must POST before the older data read ends.');
+ check(measuring.since===now/1000 && measuring.target===null,'The press must record its start before the target arrives.');
+ pendingData.shift()(dataReply());await older;
+ check(measureButton.disabled && measuring!==null,'The older refresh must not enable the button.');
+ await measureButton.press();
+ check(forced()===1,'A second press must not send another POST.');
+ stallData=false;stallPost=false;pendingPosts.shift()(postReply());await press;
+ now+=1000;generation++;fileAt=now/1000;await pageRefresh.refresh();
+ check(!measureButton.disabled && measuring===null,'New data must end the measure state.');
+
+ missing=true;await pageRefresh.refresh();
+ check(line.dataset.state==='Failed' && parts.reason.textContent==='HTTP 404','The data read must fail after earlier data.');
+ const after404=measureButton.press();
+ check(forced()===2 && line.dataset.state==='Paused','A missing data file must not stop the forced POST.');
+ await after404;
+ missing=false;now+=1000;generation++;fileAt=now/1000;await pageRefresh.refresh();
+ check(!measureButton.disabled,'New data must recover from the missing file.');
+
+ stallData=true;const timedPress=measureButton.press();await flush();
+ check(forced()===3 && pendingData.length===1,'The next read must remain pending after the forced POST.');
+ advanceTime(settings.wait_seconds*1000);
+ check(measuring===null && !measureButton.disabled,'The timer must end the measure state at the wait limit.');
+ check(!measureIssue.hidden && measureIssue.textContent==='The measure did not finish.',
+  'The timer must show the failure before the stalled read ends.');
+ stallData=false;pendingData.shift()(dataReply());await timedPress;
+ check(!measureButton.disabled && !measureIssue.hidden && measureIssue.textContent==='The measure did not finish.',
+  'The abandoned read must keep the timeout failure.');
+ if(failures.length) throw new Error(failures.join('\n'));
+ console.log('PASS');
+})().catch(error=>{console.error(error);process.exitCode=1;});
+""")
+
+    def test_polls_keep_a_pending_press_and_only_newer_data_ends_an_answered_press(self) -> None:
+        self.assert_status_scenario(r"""
+const failures=[],check=(ok,label)=>{if(!ok) failures.push(label);};
+let generation=0,fileAt=now/1000;
+const pendingPosts=[],posts=[];
+function render(){}
+function renderCards(){}
+const fetch=async(url,options)=>{
+ if(url==='measure'){
+  posts.push(options.body);
+  if(options.body==='force=1') return new Promise(resolve=>pendingPosts.push(resolve));
+  return {ok:true,json:async()=>({state:'current',target:generation})};
+ }
+ return {ok:true,json:async()=>({generation,measured_at:fileAt,render_seconds:.03,drives:[]})};
+};
+START
+(async()=>{
+ await pageRefresh.refresh();
+ const failedPress=measureButton.press(),pending=measuring;
+ fileAt+=1;await pageRefresh.refresh();
+ check(data.measured_at===fileAt,'A poll may show data during a pending POST.');
+ check(measuring===pending && measureButton.disabled,'A poll must retain the pending press and disabled button.');
+ check(line.dataset.state==='Paused' && parts.reason.textContent==='Measuring…',
+  'A poll must retain Measuring during the pending POST.');
+ await measureButton.press();
+ check(posts.filter(body=>body==='force=1').length===1,'A poll must not permit another press.');
+ pendingPosts.shift()({ok:false,status:503,json:async()=>({reason:'Forced launch failed.'})});
+ await failedPress;
+ check(measuring===null && !measureButton.disabled,'A failed POST must clear the press after a poll.');
+ check(!measureIssue.hidden && measureIssue.textContent==='Forced launch failed.',
+  'The failed POST must show its reason after a poll.');
+
+ const answeredPress=measureButton.press(),before=fileAt;
+ fileAt=before-1;
+ pendingPosts.shift()({ok:true,json:async()=>({state:'started',target:1})});
+ await answeredPress;
+ check(measuring!==null && measureButton.disabled && line.dataset.state==='Paused',
+  'Older data must not end an answered press.');
+ fileAt=before;await pageRefresh.refresh();
+ check(measuring!==null && measureButton.disabled && parts.reason.textContent==='Measuring…',
+  'Data at the prior measure time must not end an answered press.');
+ generation=1;fileAt=before+1;await pageRefresh.refresh();
+ check(measuring===null && !measureButton.disabled && line.dataset.state==='Live',
+  'Newer data must end an answered press.');
+
+ generation=1;fileAt=100;await pageRefresh.refresh();
+ const polledPress=measureButton.press();
+ generation=2;fileAt=150;await pageRefresh.refresh();
+ pendingPosts.shift()({ok:true,json:async()=>({state:'started',target:3})});
+ await polledPress;
+ await pageRefresh.refresh();
+ check(measuring!==null && measureButton.disabled && line.dataset.state==='Paused'
+  && parts.reason.textContent==='Measuring…',
+  'Data below the target must not end the press after the reply.');
+ generation=3;fileAt=200;await pageRefresh.refresh();
+ check(measuring===null && !measureButton.disabled && line.dataset.state==='Live',
+  'Data at the target generation must end the press.');
+ if(failures.length) throw new Error(failures.join('\n'));
+ console.log('PASS');
+})().catch(error=>{console.error(error);process.exitCode=1;});
+""")
+
+    def test_the_target_ends_a_press_at_the_reply_or_data_arrival(self) -> None:
+        self.assert_status_scenario(r"""
+const failures=[],check=(ok,label)=>{if(!ok) failures.push(label);};
+let generation=0,omitGeneration=true;
+const pendingPosts=[];
+const payload=()=>({...(omitGeneration ? {} : {generation}),measured_at:100-generation,render_seconds:.03,drives:[]});
+const reply=()=>({ok:true,json:async()=>payload()});
+function render(){}
+function renderCards(){}
+const fetch=async(url,options)=>{
+ if(url==='measure'){
+  if(options.body==='force=1') return new Promise(resolve=>pendingPosts.push(resolve));
+  return {ok:true,json:async()=>({state:'current',target:generation})};
+ }
+ return reply();
+};
+START
+(async()=>{
+ await pageRefresh.refresh();
+ const delayed=measureButton.press();
+ await pageRefresh.refresh();
+ check(measuring!==null && measureButton.disabled,'Legacy data must count as generation zero during a press.');
+ omitGeneration=false;generation=1;await pageRefresh.refresh();
+ check(measuring!==null && measureButton.disabled,'Target data must wait for the POST target.');
+ pendingPosts.shift()({ok:true,json:async()=>({state:'started',target:1})});
+ await delayed;
+ check(measuring===null && !measureButton.disabled && line.dataset.state==='Live',
+  'Target data received before the reply must end the press at the reply.');
+
+ const press=measureButton.press();
+ pendingPosts.shift()({ok:true,json:async()=>({state:'running',target:2})});
+ await press;
+ generation=1;await pageRefresh.refresh();
+ check(measuring!==null && measureButton.disabled,'Older data received after the reply must retain the press.');
+ generation=3;await pageRefresh.refresh(true);
+ check(measuring===null && !measureButton.disabled && line.dataset.state==='Live',
+  'A later generation must end the press.');
+ if(failures.length) throw new Error(failures.join('\n'));
+ console.log('PASS');
+})().catch(error=>{console.error(error);process.exitCode=1;});
+""")
+
+    def test_the_wait_timer_reports_failure_without_earlier_data(self) -> None:
+        self.assert_status_scenario(r"""
+const failures=[],check=(ok,label)=>{if(!ok) failures.push(label);};
+function render(){}
+function renderCards(){}
+const fetch=async(url)=>url==='measure'
+ ? {ok:true,json:async()=>({state:'started',target:1})} : {ok:false,status:404};
+START
+(async()=>{
+ await pageRefresh.refresh();
+ check(data===null && measuring!==null && measureButton.disabled,'The first measure must start without earlier data.');
+ advanceTime(settings.wait_seconds*1000);
+ check(measuring===null && !measureButton.disabled,'The timer must clear the first measure at the wait limit.');
+ check(!measureIssue.hidden && measureIssue.textContent==='The measure did not finish.',
+  'The timer must report failure without earlier data.');
  if(failures.length) throw new Error(failures.join('\n'));
  console.log('PASS');
 })().catch(error=>{console.error(error);process.exitCode=1;});
@@ -251,16 +653,21 @@ START
         assert match is not None
         environment = test_page_frame.PageStatusTests.environment(html.unescape(match[1])) + """
 const settingsText=SETTINGS;
-document.getElementById=()=>({textContent:JSON.stringify(settingsText)});
+const measureButton={disabled:false,addEventListener:(key,run)=>{
+ measureButton.press=()=>measureButton.disabled ? undefined : run({currentTarget:measureButton});
+}};
+const measureIssue={hidden:true,textContent:''};
+const elements={'measure-now':measureButton,'measure-failure':measureIssue};
+document.getElementById=key=>elements[key] || {textContent:JSON.stringify(settingsText)};
 const localStorage={getItem:()=>null};
 """.replace("SETTINGS", json.dumps(SETTINGS))
         functions = page[page.index("const GIB ="):page.index("const updateSessions =")]
-        start = re.search(r'const pageRefresh=createPageRefresh[^\n]+', page)
+        start = re.search(r'const pageRefresh=createPageRefresh.*?(?=void pageRefresh.refresh\(\);)', page, re.DOTALL)
         assert start is not None
         scenario = scenario.replace("START", start[0])
         node = shutil.which("node") or str(next(Path("/nix/store").glob("*nodejs*/bin/node")))
-        done = subprocess.run([node, "--unhandled-rejections=strict", "-e",
-                               environment + functions + page_frame.REFRESH_SCRIPT + scenario],
+        script = environment + functions + page_frame.REFRESH_SCRIPT + page_frame.ACTION_STATUS_SCRIPT + scenario
+        done = subprocess.run([node, "--unhandled-rejections=strict", "-"], input=script,
                               capture_output=True, text=True, timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
         self.assertEqual((done.returncode, done.stdout.strip()), (0, "PASS"), done.stderr)
 
@@ -273,44 +680,212 @@ const localStorage={getItem:()=>null};
             _ = disks_page.publish(Path(directory), {**SETTINGS, "poll_seconds": 6})
             self.assertNotEqual(page.stat().st_mtime, 0)
 
-    def test_the_slots_card_shows_each_group_and_each_slot_with_its_use(self) -> None:
-        now = 1000 * 86400
-        report = SLOTS
-        def cells(opened: list[str]) -> tuple[str, list[str]]:
-            html = cast(str, self.run_page(f"slotsHtml({json.dumps(report)}, {KEEP}, {now}, new Set({json.dumps(opened)}))"))
-            rows = cast(list[str], re.findall(r"<tr[^>]*>(.*?)</tr>", re.sub(r'<div class="narrow">.*?</div>', "", html)))
-            return html, ["|".join(part for part in re.split(r"<[^>]+>", row) if part) for row in rows[1:]]
-
-        # The card starts with one band per repository; an open band lists its slots.
-        self.assertEqual(cells([])[1], ["hana|2 of 8 slots · 70 GiB", "&lt;b&gt;|1 slot · —"])
-        html, shown = cells(["hana", "<b>"])
-        self.assertEqual(shown, ["hana|2 of 8 slots · 70 GiB", "hana-slot1|70 GiB|now|report integrate|builds",
-                                 "hana-slot2|&lt; 256 MiB|9 days ago|deleted tonight", "&lt;b&gt;|1 slot · —",
-                                 "x-slot1|—|—|—"])
-        self.assertEqual(re.findall(r'aria-expanded="(\w+)" data-group="([^"]*)"', cells(["hana"])[0]),
-                         [("true", "hana"), ("false", "&lt;b&gt;")])
-        self.assertEqual(re.findall(r'<div class="narrow">(.*?)</div>', html), [
-            '<span class="tag run">report integrate</span><span class="dim">builds</span>', '<span class="tag go">deleted tonight</span>'])
-        empty = cast(str, self.run_page(f"slotsHtml({json.dumps({'root': '/s', 'groups': []})}, {KEEP}, {now}, new Set())"))
-        self.assertIn("No slots yet.", empty)
-
     def test_the_sessions_card_shows_every_session_and_a_size_filter_joins_the_smaller_ones(self) -> None:
         # The user, 11-16: "sessions should show all sessions and have a filter that limits the minimum size - like disks".
+        self.assertRegex(self.page_html(), r'id="cards">\s*<section[^>]+id="sessions"[^>]*></section>')
+
         def cells(limit: int) -> list[str]:
             html = cast(str, self.run_page(f"sessionRows({json.dumps(SESSIONS)}, {KEEP}, {limit})"))
             rows = cast(list[str], re.findall(r"<tr[^>]*>(.*?)</tr>", html))
             return ["|".join(part for part in re.split(r"<[^>]+>", row) if part.strip()) for row in rows]
 
-        self.assertEqual(cells(0), ["fps|28 GiB|run, center-shot |(unsaved work)|running", "lfo|7.0 GiB|—|ended",
-                                    "demo|1.0 GiB|—|running", "&lt;b&gt;|&lt; 256 MiB|—|—", "sdlc|—|—|running"])
-        self.assertEqual(cells(5 * GIB), ["fps|28 GiB|run, center-shot |(unsaved work)|running", "lfo|7.0 GiB|—|ended",
-                                          "3 smaller|1.0 GiB"])
+        self.assertEqual(cells(0), ["fps|28 GiB|run, center-shot |(unsaved work)|2 folders|running", "lfo|7.0 GiB|—|ended",
+                                    "demo|1.0 GiB|&lt;scratch&gt;|running", "&lt;b&gt;|&lt; 256 MiB|—|—", "sdlc|—|—|running"])
+        self.assertEqual(cells(5 * GIB), ["fps|28 GiB|run, center-shot |(unsaved work)|2 folders|running",
+                                          "lfo|7.0 GiB|—|ended", "3 smaller|1.0 GiB"])
         html = cast(str, self.run_page(f"sessionRows({json.dumps(SESSIONS)}, {KEEP}, 0)"))
+        self.assertEqual(re.findall(r'<td class="held">(.*?)</td>', html), [
+            '<div class="line"><span class="names">run, center-shot <span class="dim">(unsaved work)</span></span>'
+            + '<span class="count">2 folders</span></div>',
+            '<span class="dim">—</span>',
+            '<div class="line"><span class="names">&lt;scratch&gt;</span></div>',
+            '<span class="dim">—</span>',
+            '<span class="dim">—</span>',
+        ])
         self.assertEqual(re.findall(r'<i style="width:([0-9.]+)%">', html), ["100.0", "25.0", "3.6"])
         self.assertEqual(re.findall(r'data-tip="([^"]*)"', cast(str, self.run_page(f"sessionRows({json.dumps(SESSIONS)}, {KEEP}, {5 * GIB})"))),
                          ["session:fps", "session:lfo", "smaller:sessions"])
-        self.assertEqual(self.run_page(f"[sessionRange({json.dumps(SESSIONS)}, {KEEP}), sessionLimitAt(0, {{min: 1, max: 2}})]"),
+        self.assertEqual(self.run_page(f"[sessionRange({json.dumps(SESSIONS)}, {KEEP}), sizeLimitAt(0, {{min: 1, max: 2}})]"),
                          [{"min": KEEP, "max": 28 * GIB}, 0])
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
+    def test_empty_folder_size_filter_keeps_the_other_row_and_resets_the_limit(self) -> None:
+        small = folder("hana", GIB // 2)
+        small_folders = [small, folder("nate", GIB // 2)]
+        trees = {
+            "empty": folder("/build", GIB, small_folders),
+            "single": folder("/build", GIB // 2, [small]),
+            "minimum": folder("/build", 62 * GIB, [folder("cargo", 60 * GIB), folder("exact", GIB), *small_folders]),
+        }
+        probe = r'''<script>
+const failures=[];
+try{
+ const card=document.createElement('section');document.body.append(card);
+ const trees=TREES;
+ data={keep_bytes:256*1024**2};
+ const update=driveView(card);
+ const showTree=tree=>update({mount:'/build',tree,total:100*GIB,used:tree.size,free:100*GIB-tree.size,floor:null});
+ showTree(trees.empty);
+ const empty=card.querySelector('table > [data-empty-result]');
+ const other=card.querySelector('[data-path^="other:"]');
+ if(empty?.querySelector('[role="status"]').textContent!=='No folder matches the 1.0 GiB minimum size.' || !other)
+  failures.push('The empty row names the size filter and keeps Other.');
+ other.click();
+ if(!card.querySelector('[data-empty-result]') || !card.querySelector('.tree td.path[title="/build/hana"]'))
+  failures.push('The empty row stays visible when Other shows its folders.');
+ empty.querySelector('[data-reset-empty-filters]').click();
+ const slider=card.querySelector('input');
+ if(card.querySelector('[data-empty-result], [data-path^="other:"]') ||
+  card.querySelectorAll('.tree tbody tr > td.path').length!==2 || slider.value!=='0' ||
+  card.querySelector('.end.low').textContent!=='any' || document.activeElement!==slider)
+  failures.push('Show all items names every folder and focuses the slider.');
+
+ showTree(trees.single);
+ slider.value='1';
+ slider.dispatchEvent(new Event('input'));
+ if(card.querySelector('output').textContent!=='1.0 GiB' ||
+  card.querySelector('.tree tbody tr > td.path')?.textContent!=='/build/hana' ||
+  card.querySelector('[data-empty-result]'))
+  failures.push('The only folder stays visible below the minimum size.');
+
+ showTree(trees.minimum);
+ slider.value='1';
+ slider.dispatchEvent(new Event('input'));
+ if(card.querySelector('output').textContent!=='1.0 GiB' ||
+  !card.querySelector('.tree td.path[title="/build/exact"]'))
+  failures.push('Step 1 keeps the folder at the exact minimum size visible.');
+}catch(error){failures.push(String(error));}
+fetch('/results',{method:'POST',body:JSON.stringify(failures)});
+</script>'''.replace("TREES", json.dumps(trees))
+        self.assertEqual(firefox_probe_results(self.page_html().replace("</body>", probe + "</body>", 1).encode()), [[]])
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
+    def test_session_rows_and_the_full_tooltip_show_in_the_browser(self) -> None:
+        held: list[dict[str, object]] = [
+            {"name": f"scratch/phase-review-{index:02d}/long-folder-name-for-the-layout-check",
+             "task": "phase:disksdesign/1", "ended": index % 2 == 0} for index in range(40)]
+        measure = json.dumps({"state": "current", "sessions": {"root": "/session", "sessions": [
+            session("report", 28 * GIB, "running", held), session("other", 9 * GIB, "ended")]}}).encode()
+        reading = json.dumps({"measured_at": NOW, "render_seconds": 0.01, "keep_bytes": KEEP, "drives": []}).encode()
+        probe = """
+async function checkSessionLayout() {
+  const failures = [];
+  const check = (passed, detail) => { if (!passed) failures.push(detail); };
+  const bounds = element => element.getBoundingClientRect();
+  const close = (first, second) => Math.abs(first - second) < 1;
+  try {
+    check(matchMedia('(prefers-color-scheme: dark)').matches, 'Firefox uses the dark color scheme.');
+    const rows = [...document.querySelectorAll('.sessions tbody tr')];
+    check(rows.length === 2, 'The Sessions card shows both rows.');
+    const cell = rows[0].querySelector('.held');
+    if (innerWidth === 1440) {
+      const cards = bounds(document.querySelector('#cards'));
+      const sessions = bounds(document.querySelector('#sessions'));
+      check(close(sessions.left, cards.left) && close(sessions.right, cards.right),
+            'The Sessions card uses the full width.');
+      const count = rows[0].querySelector('.count');
+      const names = rows[0].querySelector('.names');
+      check(count.textContent === '40 folders' && close(bounds(count).right, bounds(cell).right),
+            'The count is at the right edge of the cell.');
+      check(getComputedStyle(names).textOverflow === 'ellipsis',
+            'The cell shortens the list with an ellipsis.');
+    }
+    rows[0].scrollIntoView({block: 'center'});
+    rows[0].dispatchEvent(new PointerEvent('pointermove', {
+      bubbles: true, pointerType: 'mouse', clientX: bounds(cell).left, clientY: bounds(cell).top + 8
+    }));
+    const tip = document.querySelector('#tip.on');
+    const folders = [...tip.querySelectorAll('dt')].slice(2);
+    const box = bounds(tip);
+    check(innerHeight === 900 && box.top >= 0 && box.bottom <= innerHeight,
+          'The tooltip fits in the 900 px window. Bounds: ' + JSON.stringify(box));
+    check(box.left >= 0 && box.right <= innerWidth, 'The tooltip fits the window width.');
+    check(folders.every((folder, index) => {
+      const details = folder.nextElementSibling;
+      const state = index % 2 === 0 ? 'unsaved work' : 'held';
+      const number = String(index).padStart(2, '0');
+      return folder.textContent === 'scratch/phase-review-' + number + '/long-folder-name-for-the-layout-check'
+        && details.textContent === state + ' · Task phase:disksdesign/1'
+        && Number(getComputedStyle(details).opacity) < 1;
+    }), 'Every displayed folder name has its dim details.');
+    const summary = tip.querySelector('dl').lastElementChild;
+    check(summary.textContent === '+' + (40 - folders.length) + ' more folders'
+      && Number(getComputedStyle(summary).opacity) < 1, 'A dim last line gives the number of omitted folders.');
+    if (innerWidth === 1440) {
+      check(folders.length === 30 && folders.every(folder =>
+        close(bounds(folder).top, bounds(folder.nextElementSibling).top)),
+        'The tooltip shows the first 30 folders, each in line with its details.');
+    } else {
+      check(folders.length > 0 && folders.length <= 30, 'The phone tooltip shows at most 30 folders.');
+    }
+  } catch (error) {
+    failures.push(String(error));
+  }
+  await fetch('/results', {method: 'POST', body: JSON.stringify({width: innerWidth, failures})});
+}
+"""
+        page = self.page_html().replace("void pageRefresh.refresh();",
+            "void pageRefresh.refresh().then(checkSessionLayout);" + probe)
+        page_bytes = page.replace("</body>", '<img hidden src="/complete"></body>').encode()
+        results: list[object] = []
+        complete = threading.Event()
+
+        class LayoutProbe(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                if self.path == "/":
+                    body, mime = page_bytes, "text/html; charset=utf-8"
+                elif self.path.startswith("/disks.json?"):
+                    body, mime = reading, "application/json"
+                elif self.path == "/complete":
+                    _ = complete.wait(test_hang_guard.TEST_HANG_GUARD_SECS)
+                    self.send_error(404)
+                    return
+                else:
+                    self.send_error(404)
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", mime)
+                self.end_headers()
+                _ = self.wfile.write(body)
+
+            def do_POST(self) -> None:
+                body = self.rfile.read(int(self.headers["Content-Length"]))
+                if self.path == "/results":
+                    results.append(cast(object, json.loads(body)))
+                    self.send_response(204)
+                    self.end_headers()
+                    complete.set()
+                else:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    _ = self.wfile.write(measure)
+
+            @override
+            def log_message(self, format: str, *args: object) -> None:
+                pass
+
+        with tempfile.TemporaryDirectory() as directory, ThreadingHTTPServer(("127.0.0.1", 0), LayoutProbe) as server:
+            thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": .01}, daemon=True)
+            thread.start()
+            try:
+                for width in (1440, 390):
+                    with self.subTest(width=width):
+                        results.clear()
+                        complete.clear()
+                        profile = Path(directory) / f"profile-{width}"
+                        profile.mkdir()
+                        _ = (profile / "user.js").write_text('user_pref("ui.systemUsesDarkTheme", 1);\n')
+                        done = run_process_group(
+                            ["firefox", "--headless", "--no-remote", "--profile", str(profile),
+                             "--window-size", f"{width},900", "--screenshot", str(profile / "disks.png"),
+                             f"http://127.0.0.1:{server.server_port}/"],
+                            timeout=45)
+                        self.assertEqual(done.returncode, 0, done.stderr)
+                        self.assertEqual(results, [{"width": width, "failures": []}])
+            finally:
+                server.shutdown()
+                thread.join(test_hang_guard.TEST_HANG_GUARD_SECS)
 
     def test_the_sessions_filter_keeps_its_card_and_limit_across_new_data(self) -> None:
         result = cast(dict[str, object], self.run_drive("""
@@ -334,75 +909,213 @@ const localStorage={getItem:()=>null};
         self.assertEqual(result, {"writes": 1, "sameSlider": True, "all": [5, "any size"], "top": [2, "28 GiB"],
                                   "after": [2, "7.0 GiB"], "small": [2, "any size", True], "empty": True})
 
-    def test_each_row_and_card_title_has_a_tooltip_and_a_slot_in_use_shows_its_builds_step(self) -> None:
-        # The user, 11-16: "every row should contain a tooltip that for slots should be the same tooltip that is shown in
-        # the build queue so they share code and data".
-        now = NOW
-        step = {"name": "report integrate", "unit": "report", "showrunner": "builds", "started_at": now - 600, "used": 2.0,
-                "slot": 1, "slot_folder": "hana-slot1", "pid": 4242, "progress": {"kind": "NoProgress", "reason": "none"}}
-        builds = {"read_at": now, "waiters": [], "swap_by": [], "ram": RAM_FIXTURE, "swap": SWAP_FIXTURE,
-                  "walk": [{**step, "key": "mac-run", "slot_machine": "mac"}, {**step, "key": "run", "slot_machine": "natedev"},
-                           {**step, "key": "free-run", "slot_folder": "hana-slot2", "slot_machine": "natedev"}]}
+    def test_session_rows_and_title_have_tooltips(self) -> None:
         result = cast(dict[str, str], self.run_drive("""
-            Date.now = () => input.now * 1000;
             data = {keep_bytes: KEEP};
-            slotReport = input.slots;
             sessionReport = input.sessions;
-            builds = input.builds;
             sessionLimit = 5 * GIB;
             const text = html => html.replace(/<[/](dt|dd)>/g, "|").replace(/<[^>]+>/g, "");
-            result = {run: tipFor("slot:hana-slot1"), shared: stepTip.tooltipHtml("row:run", builds),
-                      free: text(tipFor("slot:hana-slot2")), group: text(tipFor("group:hana")), slots: text(tipFor("about:slots")),
-                      sessions: text(tipFor("about:sessions")), session: text(tipFor("session:fps")),
-                      smaller: text(tipFor("smaller:sessions")), gone: tipFor("slot:gone")};
-            const usedBy = () => slotsHtml(slotReport, KEEP, input.now, new Set(["hana"]), slotStep).match(/<td class="use wide">(.*?)<[/]td>/)[1];
-            result.runName = usedBy();
-            // A step that waits in a held slot names the slot and gives its tooltip, as the Builds page waiting row does.
-            builds.walk = builds.walk.filter(row => row.key !== "run");
-            builds.waiters = [{...input.wait, key: "wait", slot_folder: "hana-slot1", slot_machine: "natedev"}];
-            result.wait = [tipFor("slot:hana-slot1") === stepTip.tooltipHtml("wait:wait", builds), usedBy()];
-            // Builds data older than the configured age gives the Disks rows and the lease's name.
-            builds.read_at = input.now - 31;
-            result.stale = text(tipFor("slot:hana-slot1"));
-            result.staleName = usedBy();
-            // Builds data with no read time is not current.
-            delete builds.read_at;
-            result.noTime = usedBy();
-        """, extra={"slots": {**SLOTS, "machine": "natedev", "unused_days": 7}, "sessions": SESSIONS, "builds": builds,
-                    "now": now, "wait": {"name": "report test named", "unit": "report", "showrunner": "builds", "pid": 4343,
-                                         "since": now - 60, "need": 3.0, "reason": "its turn", "fits": False, "why": "turn",
-                                         "place": 1}}))
-        self.assertEqual(result["run"], result["shared"])
-        # The builds showrunner, 11-16: "map the Disks "Used by" lease words through the same build_steps names that the
-        # Builds page uses, so one step has one name on both pages."
-        self.assertEqual(result["runName"], '<span class="tag run">report integrate</span><span class="dim">builds</span>')
-        self.assertEqual(result["wait"], [True, '<span class="tag run">report test named</span><span class="dim">builds</span>'])
-        self.assertIn("report · integrate", result["run"])
-        self.assertEqual(result["free"], "|".join(["hana-slot2", "deleted tonight", "Repository", "hana", "Size", "&lt; 256 MiB",
-                                                   "Last used", "9 days ago", "No run used it for 7 days, so the nightly sweep deletes it.", ""]))
-        self.assertEqual(result["group"], "hana|2 slots|Size|70 GiB|In use|1 of 2|Limit|8 slots|")
-        self.assertIn("The nightly sweep deletes a free slot unused for 7 days.", result["slots"])
+            result = {sessions: text(tipFor("about:sessions")), session: text(tipFor("session:fps")),
+                      smaller: text(tipFor("smaller:sessions")), gone: tipFor("session:gone")};
+        """, extra={"sessions": SESSIONS}))
         self.assertIn("A session folder holds the temporary files of one Claude session", result["sessions"])
-        self.assertEqual(result["session"], "fps|running|Size|28 GiB|run|held|Task phase:fps/3|center-shot|unsaved work|Task phase:fps/3|")
+        self.assertEqual(result["session"], "fps|running|Size|28 GiB|run|held · Task phase:fps/3|center-shot|unsaved work · Task phase:fps/3|")
         self.assertEqual(result["smaller"], "3 smaller sessions|1.0 GiB|Each is below 5.0 GiB. Move the size filter to the left to show them.|")
         self.assertEqual(result["gone"], "")
-        self.assertTrue(result["stale"].startswith("hana-slot1|in use|Repository|hana|"), result["stale"])
-        self.assertEqual(result["staleName"], result["runName"])
-        self.assertEqual(result["noTime"], result["runName"])
 
     def test_a_measure_starts_only_when_the_sizes_are_old_and_no_measure_runs(self) -> None:
         launches: list[str] = []
         with tempfile.TemporaryDirectory() as directory, mock.patch.object(disks_page, "output_folder", return_value=Path(directory)):
             folder = Path(directory)
-            self.assertIs(disks_page.start_measure(1000, lambda: launches.append("missing")), disks_page.MeasureStart.STARTED)
+            self.assertIs(disks_page.start_measure(1000, lambda _generation, _lock: launches.append("missing")).state, disks_page.MeasureStart.STARTED)
             _ = (folder / disks_page.DATA_FILE).write_text(json.dumps({"measured_at": 900}))
-            self.assertIs(disks_page.start_measure(1000, lambda: launches.append("current")), disks_page.MeasureStart.CURRENT)
+            self.assertIs(disks_page.start_measure(1000, lambda _generation, _lock: launches.append("current")).state, disks_page.MeasureStart.CURRENT)
+            _ = (folder / disks_page.ACTIVE_FILE).write_text("1\n")
             with file_lock.exclusive(folder / disks_page.LOCK_FILE, wait=False):
-                self.assertIs(disks_page.start_measure(5000, lambda: launches.append("running")), disks_page.MeasureStart.RUNNING)
-            self.assertIs(disks_page.start_measure(5000, lambda: launches.append("old")), disks_page.MeasureStart.STARTED)
+                self.assertIs(disks_page.start_measure(5000, lambda _generation, _lock: launches.append("running")).state, disks_page.MeasureStart.RUNNING)
+            self.assertIs(disks_page.start_measure(5000, lambda _generation, _lock: launches.append("old")).state, disks_page.MeasureStart.STARTED)
             _ = (folder / disks_page.DATA_FILE).write_text("[]")
             self.assertIsNone(disks_page.measured_at(folder))
         self.assertEqual(launches, ["missing", "old"])
+
+    def test_a_forced_measure_starts_with_current_data_but_keeps_the_running_lock(self) -> None:
+        launches: list[str] = []
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(disks_page, "output_folder", return_value=Path(directory)):
+            folder = Path(directory)
+            _ = (folder / disks_page.DATA_FILE).write_text(json.dumps({"measured_at": 900}))
+            self.assertIs(disks_page.start_measure(1000, lambda _generation, _lock: launches.append("forced"), force=True).state,
+                          disks_page.MeasureStart.STARTED)
+            _ = (folder / disks_page.ACTIVE_FILE).write_text("1\n")
+            with file_lock.exclusive(folder / disks_page.LOCK_FILE, wait=False):
+                self.assertIs(disks_page.start_measure(1000, lambda _generation, _lock: launches.append("running"), force=True).state,
+                              disks_page.MeasureStart.RUNNING)
+        self.assertEqual(launches, ["forced"])
+
+    def test_a_measure_request_selects_the_published_or_active_generation(self) -> None:
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(disks_page, "output_folder", return_value=Path(directory)):
+            folder = Path(directory)
+            published = folder / disks_page.DATA_FILE
+            _ = published.write_text(json.dumps({"measured_at": 900, "generation": 7}))
+            launch = mock.Mock()
+            self.assertEqual(disks_page.start_measure(1000, launch),
+                             disks_page.MeasureRequest(disks_page.MeasureStart.CURRENT, 7))
+            with file_lock.exclusive(folder / disks_page.LOCK_FILE, wait=False):
+                _ = (folder / disks_page.ACTIVE_FILE).write_text("8\n")
+                self.assertEqual(disks_page.start_measure(1000, launch, force=True),
+                                 disks_page.MeasureRequest(disks_page.MeasureStart.RUNNING, 8))
+            launch.assert_not_called()
+
+    def test_a_started_request_passes_its_lock_and_target_to_the_child(self) -> None:
+        child_code = """
+import subprocess
+import sys
+from pathlib import Path
+from scripts.disks import measure
+from scripts.disks.test_measure import settings, no_floors
+from scripts.lib import file_lock
+folder, generation, descriptor = Path(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3])
+assert sys.stdin.read(1) == 'x'
+reservation = measure.MeasureReservation(generation, file_lock.ExclusiveLock(descriptor))
+raise SystemExit(measure.measure(settings(folder, str(folder)), floors=no_floors,
+    runner=lambda argv, timeout: subprocess.CompletedProcess(argv, 0, f'1\\t{folder}\\0', ''),
+    reservation=reservation))
+"""
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(disks_page, "output_folder", return_value=Path(directory)):
+            folder = Path(directory)
+            _ = (folder / disks_page.DATA_FILE).write_text('{"generation":7}')
+            children: list[subprocess.Popen[str]] = []
+
+            def launch(generation: int, lock: file_lock.ExclusiveLock) -> None:
+                self.assertEqual(generation, 8)
+                self.assertEqual((folder / disks_page.ACTIVE_FILE).read_text(), "8\n")
+                with file_lock.exclusive(folder / disks_page.COORD_FILE, wait=False) as coordination:
+                    self.assertIs(coordination, file_lock.LockResult.BUSY)
+                children.append(subprocess.Popen(
+                    [sys.executable, "-c", child_code, str(folder), str(generation), str(lock.descriptor)],
+                    pass_fds=(lock.descriptor,), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    text=True))
+
+            try:
+                first = disks_page.start_measure(1000, launch, force=True)
+                self.assertEqual(first, disks_page.MeasureRequest(disks_page.MeasureStart.STARTED, 8))
+                self.assertEqual(json.loads((folder / disks_page.DATA_FILE).read_text()), {"generation": 7})
+                with file_lock.exclusive(folder / disks_page.LOCK_FILE, wait=False) as held:
+                    self.assertIs(held, file_lock.LockResult.BUSY)
+                second = disks_page.start_measure(1000, launch, force=True)
+                self.assertEqual(second, disks_page.MeasureRequest(disks_page.MeasureStart.RUNNING, 8))
+                self.assertEqual(len(children), 1)
+            finally:
+                for child in children:
+                    output, error = child.communicate("x", timeout=10)
+                    self.assertEqual(child.returncode, 0, output + error)
+            self.assertEqual(json.loads((folder / disks_page.DATA_FILE).read_text())["generation"], 8)
+            self.assertFalse((folder / disks_page.ACTIVE_FILE).exists())
+            with file_lock.exclusive(folder / disks_page.LOCK_FILE, wait=False) as released:
+                self.assertIs(released, file_lock.LockResult.ACQUIRED)
+
+    def test_a_stale_active_file_does_not_change_the_next_target(self) -> None:
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(disks_page, "output_folder", return_value=Path(directory)):
+            folder = Path(directory)
+            _ = (folder / disks_page.DATA_FILE).write_text('{"generation":7}')
+            _ = (folder / disks_page.ACTIVE_FILE).write_text("99\n")
+
+            def launch(generation: int, lock: file_lock.ExclusiveLock) -> None:
+                self.assertEqual(generation, 8)
+                self.assertEqual((folder / disks_page.ACTIVE_FILE).read_text(), "8\n")
+                with file_lock.exclusive(folder / disks_page.LOCK_FILE, wait=False) as held:
+                    self.assertIs(held, file_lock.LockResult.BUSY)
+                self.assertGreaterEqual(lock.descriptor, 0)
+
+            self.assertEqual(disks_page.start_measure(1000, launch, force=True),
+                             disks_page.MeasureRequest(disks_page.MeasureStart.STARTED, 8))
+
+    def test_a_reaper_failure_keeps_the_child_lock_and_target(self) -> None:
+        child_code = """
+import sys
+from pathlib import Path
+from scripts.disks import disks_page
+from scripts.lib import file_lock
+folder, descriptor = Path(sys.argv[1]), int(sys.argv[2])
+assert sys.stdin.buffer.read(1) == b'x'
+with file_lock.exclusive(folder / disks_page.COORD_FILE):
+    (folder / disks_page.ACTIVE_FILE).unlink()
+    file_lock.ExclusiveLock(descriptor).release()
+"""
+        for failure in ("construct", "start"):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as directory, \
+                    mock.patch.object(disks_page, "output_folder", return_value=Path(directory)):
+                folder = Path(directory)
+                _ = (folder / disks_page.DATA_FILE).write_text('{"generation":7}')
+                children: list[subprocess.Popen[bytes]] = []
+
+                def launch(_generation: int, lock: file_lock.ExclusiveLock) -> None:
+                    child = subprocess.Popen(
+                        [sys.executable, "-c", child_code, str(folder), str(lock.descriptor)],
+                        pass_fds=(lock.descriptor,), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE)
+                    children.append(child)
+                    disks_page.reap_measure(child)
+
+                start_reaper = mock.Mock(side_effect=RuntimeError("cannot start reaper"))
+                reaper = mock.Mock(start=start_reaper)
+                make_reaper = mock.Mock(return_value=reaper)
+                if failure == "construct":
+                    make_reaper.side_effect = RuntimeError("cannot construct reaper")
+                errors = io.StringIO()
+                try:
+                    with mock.patch("scripts.disks.disks_page.threading.Thread", make_reaper), redirect_stderr(errors):
+                        first = disks_page.start_measure(1000, launch, force=True)
+                    self.assertEqual(first, disks_page.MeasureRequest(disks_page.MeasureStart.STARTED, 8))
+                    self.assertIn(f"review-links disks reaper: cannot {failure} reaper", errors.getvalue())
+                    self.assertEqual((folder / disks_page.ACTIVE_FILE).read_text(), "8\n")
+                    with file_lock.exclusive(folder / disks_page.LOCK_FILE, wait=False) as held:
+                        self.assertIs(held, file_lock.LockResult.BUSY)
+                    second = disks_page.start_measure(1000, launch, force=True)
+                    self.assertEqual(second, disks_page.MeasureRequest(disks_page.MeasureStart.RUNNING, 8))
+                    self.assertEqual(len(children), 1)
+                finally:
+                    for child in children:
+                        output, error = child.communicate(b"x", timeout=10)
+                        self.assertEqual(child.returncode, 0, (output + error).decode())
+                self.assertFalse((folder / disks_page.ACTIVE_FILE).exists())
+                with file_lock.exclusive(folder / disks_page.LOCK_FILE, wait=False) as released:
+                    self.assertIs(released, file_lock.LockResult.ACQUIRED)
+
+    def test_a_launch_failure_keeps_a_stale_active_file_and_releases_the_lock(self) -> None:
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(disks_page, "output_folder", return_value=Path(directory)):
+            folder = Path(directory)
+            with mock.patch.object(disks_page, "REPOSITORY", folder / "missing"), self.assertRaises(FileNotFoundError):
+                _ = disks_page.start_measure(1000, force=True)
+            self.assertEqual((folder / disks_page.ACTIVE_FILE).read_text(), "1\n")
+            self.assertFalse((folder / disks_page.DATA_FILE).exists())
+            with file_lock.exclusive(folder / disks_page.LOCK_FILE, wait=False) as held:
+                self.assertIs(held, file_lock.LockResult.ACQUIRED)
+            launch = mock.Mock()
+            self.assertEqual(disks_page.start_measure(1000, launch, force=True),
+                             disks_page.MeasureRequest(disks_page.MeasureStart.STARTED, 1))
+            launch.assert_called_once_with(1, mock.ANY)
+
+    def test_the_launcher_passes_the_reserved_descriptor_and_generation(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            lock = file_lock.take_exclusive(Path(directory) / disks_page.LOCK_FILE)
+            assert isinstance(lock, file_lock.ExclusiveLock)
+            collect_exit = mock.Mock()
+            start_collector = mock.Mock()
+            process = mock.Mock(wait=collect_exit)
+            collector = mock.Mock(start=start_collector)
+            try:
+                with mock.patch("scripts.disks.disks_page.subprocess.Popen", return_value=process) as launch, \
+                        mock.patch("scripts.disks.disks_page.threading.Thread", return_value=collector) as thread:
+                    disks_page.launch_measure(8, lock)
+                    launch.assert_called_once_with(
+                        [sys.executable, "-m", "scripts.disks.measure", "--generation", "8",
+                         "--lock-fd", str(lock.descriptor)], cwd=disks_page.REPOSITORY, stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
+                        pass_fds=(lock.descriptor,))
+                    thread.assert_called_once_with(target=collect_exit, name="disks-measure", daemon=True)
+                    start_collector.assert_called_once_with()
+            finally:
+                lock.release()
 
     def test_a_slider_step_a_toggle_and_new_data_keep_the_card_so_a_drag_goes_on(self) -> None:
         # The browser ends a drag when the slider it moves leaves the page.
@@ -425,7 +1138,7 @@ const localStorage={getItem:()=>null};
         """))
         self.assertEqual(result, {"writes": 1, "sameSlider": True, "output": "60 GiB", "rows": [4, 9, 7]})
 
-    def test_open_rows_stay_open_across_a_reload_until_their_folder_or_repository_is_gone(self) -> None:
+    def test_open_rows_stay_open_across_a_reload_until_their_folder_is_gone(self) -> None:
         # The user, 11-16: "disks should start out collapsed and should remember it's collapse points as long as they are
         # still valid between data updates and page refreshes".
         load = """
@@ -437,18 +1150,16 @@ const localStorage={getItem:()=>null};
         first = cast(dict[str, object], self.run_drive(load + """
             const closed = shown();
             card.querySelector("tbody").fire("click", {target: {closest: () => ({dataset: {path: "/build/cargo"}})}});
-            toggleOpen(opened.groups, "hana");
             result = {closed, open: shown(), storage: localStorage.getItem(OPEN_KEY)};
         """))
         self.assertEqual((first["closed"], first["open"]), ([], ["/build/cargo"]))
         second = cast(dict[str, object], self.run_drive(load + """
             const reloaded = shown();
-            slotReport = {groups: [{repository: "cargo-liner", slots: []}]};
             data.drives[0].tree = {...input.tree, children: input.tree.children.filter(child => child.name !== "cargo")};
             forgetGone();
             result = {reloaded, storage: JSON.parse(localStorage.getItem(OPEN_KEY))};
         """, storage=cast(str, first["storage"])))
-        self.assertEqual(second, {"reloaded": ["/build/cargo"], "storage": {"folders": [], "groups": []}})
+        self.assertEqual(second, {"reloaded": ["/build/cargo"], "storage": {"folders": []}})
         # A joined name, a folder named "|other", and a gone folder on a drive inside a drive with no tree.
         drives = [{"mount": "/", "tree": None},
                   {"mount": "/build", "tree": folder("/build", 2 * GIB, [folder("cargo/project", GIB), folder("|other", GIB)])}]
@@ -456,9 +1167,10 @@ const localStorage={getItem:()=>null};
         kept = self.run_page(f"[...knownFolders({json.dumps(drives)}, {json.dumps(paths)})]")
         self.assertEqual(kept, ["/build/cargo/project", "/build/|other", "other:/build", "/home/kept", "other:/"])
 
-    def run_drive(self, script: str, storage: str | None = None, extra: dict[str, object] | None = None) -> object:
+    def run_drive(self, script: str, storage: str | None = None, extra: dict[str, object] | None = None,
+                  page: str | None = None) -> object:
         """Run the page code on a fake document: each element counts its innerHTML writes and keeps its listeners."""
-        html = self.page_html()
+        html = self.page_html() if page is None else page
         functions = html[html.index("const GIB ="):html.index("const updateSessions =")]
         fake = ("""
             const input = JSON.parse(require("fs").readFileSync(0, "utf8"));
@@ -480,7 +1192,7 @@ const localStorage={getItem:()=>null};
             const localStorage = {getItem: key => saved.has(key) ? saved.get(key) : null, setItem: (key, value) => saved.set(key, value)};
             let result = null;
         """)
-        javascript = fake + functions + script + "\nprocess.stdout.write(JSON.stringify(result));\n"
+        javascript = fake + record_table.EMPTY_RESULT_SCRIPT + functions + script + "\nPromise.resolve(result).then(value => process.stdout.write(JSON.stringify(value)));\n"
         executable = shutil.which("node") or str(next(Path("/nix/store").glob("*nodejs*/bin/node")))
         completed = subprocess.run([executable, "-e", javascript], input=json.dumps({"tree": TREE, "settings": SETTINGS, "keep": KEEP, "storage": storage,
                                                                                 **(extra or {})}),

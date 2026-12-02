@@ -1,7 +1,9 @@
 #!/usr/bin/env -S ${HOME}/.claude/scripts/lib/py
 from __future__ import annotations
 
+from scripts.lint.memory_test_support import copy_config_file_fixture, write_config_fixture
 from scripts.agents import remote
+from scripts.console_text.test_support import accepting_console_text
 
 import contextlib
 import io
@@ -16,6 +18,7 @@ from unittest import mock
 
 from scripts.production import change_review
 from scripts.production import footer_counts
+from scripts.production import investigation
 from scripts.production import next_item
 from scripts.production import proposal_issue
 from scripts.production import proposals_folder
@@ -24,12 +27,14 @@ from scripts.production import showrunners
 from scripts.production import showrunner_tree
 from scripts.production import staff
 from scripts.production.test_change_review import producer_rows
+from scripts.review_links import review_items
 from scripts.statusline import counts_row
 from scripts.production.footer_counts import FooterCounts
 from scripts.production.staff_test_support import (
     fixture_member, isolated_source_readers, isolated_staff_file, production_staff_record,
     recorded_showrunner, source_environment, unit_membership,
 )
+from scripts.herdr.missing_binary import MISSING_HERDR_BIN
 
 LIST = """# Change review
 
@@ -92,7 +97,7 @@ class FooterCountsTests(unittest.TestCase):
     def setUp(self) -> None:
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
-            "HOME": str(self.root), "HERDR_BIN": "/nonexistent/herdr"})))
+            "HOME": str(self.root), "HERDR_BIN": MISSING_HERDR_BIN})))
         _ = self.enterContext(isolated_staff_file(self.root / "staff.json", {}))
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, source_environment(self.root / "sources"))))
         _ = self.enterContext(isolated_source_readers())
@@ -140,12 +145,12 @@ class FooterCountsTests(unittest.TestCase):
         _ = listing.write_text(LIST, encoding="utf-8")
         doc = self.doc(f"- **Change review:** `{listing}`")
         record = staff.snapshot()
-        with (mock.patch.object(change_review, "routed_review_entries", wraps=change_review.routed_review_entries) as routed,
+        with (mock.patch.object(change_review, "review_snapshot", wraps=change_review.review_snapshot) as snapshot,
               mock.patch.object(staff, "snapshot", side_effect=AssertionError("use the supplied snapshot"))):
             counts = footer_counts.read_counts(doc, record=record)
         self.assertEqual(counts.changes, 2)
         self.assertEqual(counts.unrouted, 0)
-        routed.assert_called_once_with(listing, doc, record=record)
+        snapshot.assert_called_once_with(listing, include_reviewed=False, collect_owners=False)
 
     def test_footer_counts_and_watches_questions_without_a_proposals_line(self) -> None:
         doc = self.root / "example-production.md"
@@ -167,7 +172,7 @@ class FooterCountsTests(unittest.TestCase):
         sources: list[Path] = []
         with mock.patch.dict(os.environ, {"SHOWRUNNER_STATE_DIR": str(state), "USER_ZONE": "UTC"}):
             line, due = counts_row.row(instance, sources)
-        self.assertEqual(line, "For you: 1 question")
+        self.assertEqual(line, "Review: 1 question")
         self.assertEqual(due, "")
         self.assertIn(folder, sources)
         self.assertIn(record, sources)
@@ -213,8 +218,14 @@ class FooterCountsTests(unittest.TestCase):
         _ = efficiency.write_text(EFFICIENCY_LEDGER, encoding="utf-8")
         doc = self.doc(f"- **Change review:** `{listing}`", f"- **Proposals:** {folder}",
                        f"- **Improvement queue:** {ledger}", f"- **Efficiency ledger:** `{efficiency}`")
-        self.assertEqual(footer_counts.read_counts(doc, questions=1),
-                         FooterCounts(changes=2, proposals=2, questions=1, efficiency=1))
+        with accepting_console_text():
+            item = investigation.file(self.production, "Find the cause", "What caused this?",
+                                      waiting_why="The owner must complete the investigation.")
+            _ = investigation.answer(self.production, item.id, "The cause is known.")
+        self.assertEqual(review_items.investigations(doc, staff.snapshot()), 1)
+        counts = footer_counts.read_counts(doc, questions=1)
+        self.assertEqual(counts, FooterCounts(changes=2, proposals=2, questions=1, efficiency=1))
+        self.assertEqual(footer_counts.counts_line(counts), "Review: 1 question, 2 changes, 1 efficiency, 2 proposals")
 
     def test_a_source_counts_only_its_waiting_items_and_omits_unrouted_rows(self) -> None:
         own = unit_membership("production", "own").id
@@ -270,7 +281,7 @@ class FooterCountsTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(out.getvalue(), f"proposal\nFaster tests\n{ledger}\n")
         row = footer_counts.counts_line(counts)
-        self.assertEqual(row, "For you: 1 proposal")
+        self.assertEqual(row, "Review: 1 proposal")
         self.assertNotIn("project", row or "")
         self.assertIn(ledger, footer_counts.sources(doc))
 
@@ -398,7 +409,7 @@ class FooterCountsTests(unittest.TestCase):
         source = configuration / "change_review.conf"
         _ = source.write_text(f"lists_directory={self.root}\nreview_links_directory={self.root / 'links'}\n")
         root_configuration = configuration / "review_links.conf"
-        _ = root_configuration.write_text("unrouted_alert_recipient=top\n")
+        _ = root_configuration.write_text("unrouted_alert_recipient=top\npage_typing_quiet_seconds=2\n")
         with mock.patch.dict(os.environ, {"CONF_DIR": str(configuration)}):
             paths = footer_counts.routing_sources(staff.snapshot())
         self.assertIn(source, paths)
@@ -414,8 +425,9 @@ class FooterCountsTests(unittest.TestCase):
         config = self.root / "config"
         config.mkdir()
         source = Path(__file__).resolve().parents[2] / "config/change_review.conf"
-        _ = (config / "change_review.conf").write_text(source.read_text())
-        _ = (config / "review_links.conf").write_text("unrouted_alert_recipient=top\n")
+        _ = copy_config_file_fixture(source, config / "change_review.conf")
+        _ = (config / "review_links.conf").write_text("unrouted_alert_recipient=top\npage_typing_quiet_seconds=2\n")
+        _ = write_config_fixture(config / "user_zone.conf")
         self.enterContext(mock.patch.dict(os.environ, {"CONF_DIR": str(config)}))
         listing = self.root / "change-review - top.md"
         doc = self.root / "top-production.md"
@@ -431,6 +443,7 @@ class FooterCountsTests(unittest.TestCase):
         broken = replace(snapshot, rows=tuple(replace(row, parent=None) if row.id == one.id else row
                                                for row in snapshot.rows))
         with (mock.patch.object(staff, "snapshot", return_value=broken), production_staff_record(),
+              mock.patch.object(staff, "authority_snapshot", lambda: broken),
               mock.patch.object(unrouted_alert, "send_message") as send, contextlib.redirect_stderr(io.StringIO()) as errors):
             self.assertEqual(footer_counts.changes(doc), 0)
             self.assertEqual(footer_counts.unrouted_changes(doc), 2)
@@ -451,7 +464,7 @@ class FooterCountsTests(unittest.TestCase):
         self.tree = {name: self.root / f"{name}-production.md" for name in ("top", "kid", "grandkid")}
         self.below = {"top": ["kid", "grandkid"]}
         for name, doc in self.tree.items():
-            _ = doc.write_text(f"# {name}\n- **Change review:** `{listing}`\n- **Showrunner checkout:** `{self.root}`\n")
+            _ = doc.write_text(f"# {name}\n- **Change review:** `{listing}`\n")
             _ = fixture_member("showrunner", name=name, doc=staff.LiveDoc(remote.local_machine(), doc))
         with mock.patch.object(page_review, "lists_directory", return_value=self.root):
             forms = BrowserForms()
@@ -472,9 +485,11 @@ class FooterCountsTests(unittest.TestCase):
         self.tree = {"top": doc}
         config = self.root / "config"
         config.mkdir()
-        _ = (config / "review_links.conf").write_text("unrouted_alert_recipient=top\nchanges_first_root=top\n")
+        _ = (config / "review_links.conf").write_text(
+            "unrouted_alert_recipient=top\nchanges_first_root=top\npage_typing_quiet_seconds=2\n")
         _ = (config / "change_review.conf").write_text(
             f"lists_directory={self.root}\nreview_links_directory={self.root / 'links'}\n")
+        _ = write_config_fixture(config / "user_zone.conf")
         with (mock.patch.dict(os.environ, {"CONF_DIR": str(config)}),
               mock.patch.object(page_review, "lists_directory", return_value=self.root)):
             for document in (self.root / "missing-production.md", doc):
@@ -514,7 +529,7 @@ class FooterCountsTests(unittest.TestCase):
         doc = self.doc(f"- **Proposals:** {folder}")
         self.assertEqual(len(proposals_folder.open_proposals(doc)), 4)
         self.assertEqual(footer_counts.proposals(doc), 1)
-        self.assertEqual(footer_counts.counts_line(footer_counts.read_counts(doc)), "For you: 1 proposal")
+        self.assertEqual(footer_counts.counts_line(footer_counts.read_counts(doc)), "Review: 1 proposal")
 
     def test_an_approved_plain_proposal_leaves_the_footer_count(self) -> None:
         folder = self.root / "issues"
@@ -536,20 +551,20 @@ class FooterCountsTests(unittest.TestCase):
 
     def test_the_line_names_each_count_once_and_leaves_out_zeros(self) -> None:
         self.assertEqual(footer_counts.counts_line(FooterCounts(changes=2, proposals=1, questions=1)),
-                         "For you: 1 question, 2 changes, 1 proposal")
+                         "Review: 1 question, 2 changes, 1 proposal")
         self.assertEqual(footer_counts.counts_line(FooterCounts(changes=1, questions=2)),
-                         "For you: 2 questions, 1 change")
+                         "Review: 2 questions, 1 change")
         self.assertIsNone(footer_counts.counts_line(FooterCounts()))
 
     def test_the_line_orders_questions_changes_efficiency_then_proposals(self) -> None:
         self.assertEqual(footer_counts.counts_line(FooterCounts(changes=2, proposals=4, questions=5,
                                                                 efficiency=130)),
-                         "For you: 5 questions, 2 changes, 130 efficiency, 4 proposals")
+                         "Review: 5 questions, 2 changes, 130 efficiency, 4 proposals")
 
     def test_each_count_of_one_takes_the_singular_and_efficiency_has_no_plural(self) -> None:
         self.assertEqual(footer_counts.counts_line(FooterCounts(1, 1, 1, 1)),
-                         "For you: 1 question, 1 change, 1 efficiency, 1 proposal")
-        self.assertEqual(footer_counts.counts_line(FooterCounts(efficiency=2)), "For you: 2 efficiency")
+                         "Review: 1 question, 1 change, 1 efficiency, 1 proposal")
+        self.assertEqual(footer_counts.counts_line(FooterCounts(efficiency=2)), "Review: 2 efficiency")
 
     def test_counts_add_across_productions(self) -> None:
         self.assertEqual(footer_counts.total([FooterCounts(1, 0, 0, 4), FooterCounts(0, 3, 0, 7)]),

@@ -1,4 +1,4 @@
-"""The color tokens and base type of the console pages: the Accounts, AWS prices and Builds pages.
+"""The color tokens and base type of the console pages, in the light, dark and High contrast themes.
 
 page_frame owns the main column and the page title; this module holds no main or h1 rule.
 """
@@ -8,14 +8,76 @@ from __future__ import annotations
 TOKENS_PLACEHOLDER = "/*__CONSOLE_TOKENS__*/"
 PLACEHOLDER = "/*__CONSOLE_THEME__*/"
 
-_LIGHT = ("--bg:#f6f5f2;--card:#fcfcfb;--line:#dcdad4;--hover:#efede8;--ink:#0b0b0b;--ink-2:#52514e;--ink-3:#66645f;"
-          "--accent:#2a78d6;--room:#1baf7a;--error:#c22d2c;--warning:#8a5a00;--edge:rgb(0 0 0 / 0.18)")
-_DARK = ("--bg:#121211;--card:#1a1a19;--line:#34332f;--hover:#242422;--ink:#f0efec;--ink-2:#c3c2b7;--ink-3:#9a988f;"
-         "--accent:#3987e5;--room:#199e70;--error:#ef7372;--warning:#e3a83f;--edge:rgb(0 0 0 / 0.6)")
+_LIGHT_QUOTA = "--error:#c22d2c;--warning:#8a5a00"
+_DARK_QUOTA = "--error:#ef7372;--warning:#e3a83f"
+_CONTRAST_QUOTA = "--error:#ffffff;--warning:#d6d6d6"
 
-TOKENS = (f":root{{color-scheme:light;{_LIGHT}}}\n"
-          f'@media (prefers-color-scheme:dark){{:root:not([data-theme="light"]){{color-scheme:dark;{_DARK}}}}}\n'
-          f':root[data-theme="dark"]{{color-scheme:dark;{_DARK}}}\n')
+_LIGHT = ("--bg:#f6f5f2;--card:#fcfcfb;--line:#dcdad4;--hover:#efede8;--ink:#0b0b0b;--ink-2:#52514e;--ink-3:#66645f;"
+          "--filter-selected-bg:#19467f;--filter-selected-ink:#fcfcfb;"
+          f"--accent:#2a78d6;--room:#1baf7a;{_LIGHT_QUOTA};--edge:rgb(0 0 0 / 0.18)")
+_DARK = ("--bg:#121211;--card:#1a1a19;--line:#34332f;--hover:#242422;--ink:#f0efec;--ink-2:#c3c2b7;--ink-3:#9a988f;"
+         "--filter-selected-bg:#24599a;--filter-selected-ink:#f0efec;"
+         f"--accent:#3987e5;--room:#199e70;{_DARK_QUOTA};--edge:rgb(0 0 0 / 0.6)")
+_CONTRAST = ("--bg:#000000;--card:#101010;--line:#7c7c7c;--hover:#1c1c1c;--ink:#ffffff;--ink-2:#dedede;--ink-3:#bdbdbd;"
+             "--filter-selected-bg:var(--accent);--filter-selected-ink:var(--bg);"
+             f"--accent:#8cd2ff;--room:#eeeeee;{_CONTRAST_QUOTA};--edge:#7c7c7c")
+
+_HC = ':root[data-theme="contrast"]'
+# The High contrast theme marks links, controls and focus more strongly than the token values alone can.
+_CONTRAST_RULES = f"""{_HC} a{{color:var(--accent);text-decoration:underline}}
+{_HC} :is(input,textarea)::placeholder{{color:var(--ink-3);opacity:1}}
+{_HC} :is(button,input,select,textarea){{accent-color:var(--accent)}}
+{_HC} :is(input:not([type=hidden]),textarea,select){{border-color:var(--ink-3)}}
+{_HC} button{{color:var(--ink)}}
+{_HC} :is(button,summary):is(:hover,:active){{box-shadow:none}}
+{_HC} :is(button,summary):is(:hover,:active):not([aria-pressed=true]){{text-decoration:underline}}
+{_HC} button:disabled{{color:var(--ink-3);opacity:1}}
+{_HC} :is(.list-tell [value="tell"]:enabled,.list-schedule-dialog :is(.primary,[aria-pressed=true]),
+[data-later-menu] .primary,[data-later-menu] [aria-selected=true],[data-later-menu] [role=option]:hover,
+[data-later-menu] [role=menuitem]:focus){{color:var(--bg)}}
+{_HC} .list-tell [value="tell"]:disabled{{background:var(--card);border-color:var(--ink-3)}}
+{_HC} [data-filter-row] button{{border-color:var(--ink-3)}}
+{_HC} [data-filter-row] button[data-filter-count="0"][aria-pressed=false]{{color:var(--ink-3);opacity:1}}
+{_HC} [data-filter-row] button[aria-pressed=true]{{color:var(--bg);border-color:var(--accent)}}
+{_HC} .studio-tabs [data-filter-row] button[aria-pressed=true]{{background:var(--card);color:var(--ink)}}
+{_HC} .studio-tabs [data-filter-row] button:hover{{background:var(--hover)}}
+{_HC} .studio-tabs [data-filter-row] button::after{{background:var(--card);height:24px}}
+{_HC} .studio-initial{{background:var(--hover);color:var(--ink)}}
+{_HC} .studio-tabs button[aria-pressed=true] .studio-initial{{background:var(--accent);color:var(--bg)}}
+{_HC} .staff-name{{color:inherit !important}}
+{_HC} .list-table th[data-list-producer] button{{color:inherit}}
+{_HC} .list-toggle{{color:var(--ink-2)}}
+{_HC} .list-top-band{{background:var(--card);border-color:var(--line)}}
+{_HC} .list-state.scheduled{{color:var(--ink-2);background:var(--hover)}}
+{_HC} .list-log>li.question{{--type-color:var(--line)}}
+{_HC} .list-ask button:enabled{{color:var(--bg)}}
+{_HC} .list-ask button:disabled{{background:var(--card);border:1px solid var(--ink-3)}}
+{_HC} :is(:focus-visible,textarea:focus){{outline:2px solid var(--accent);outline-offset:3px}}
+{_HC} .list-row[data-record-highlight]{{background:var(--hover)}}
+@media (prefers-reduced-motion:reduce){{{_HC} *,{_HC} *::before,{_HC} *::after{{animation-duration:0s !important;transition-duration:0s !important}}}}
+"""
+
+
+def palette(light: str, dark: str, contrast: str, *, scheme: bool = False, scope: str = "") -> str:
+    """Give the light, dark and High contrast values for the saved theme, or for the system mode when none is saved.
+
+    `scope` names elements below the root that take the values, for example `" .workspace"`.
+    """
+    light_scheme = "color-scheme:light;" if scheme else ""
+    dark_scheme = "color-scheme:dark;" if scheme else ""
+    return (f":root{scope}{{{light_scheme}{light}}}\n"
+            + f'@media (prefers-color-scheme:dark){{:root:not([data-theme="light"]){scope}{{{dark_scheme}{dark}}}}}\n'
+            + f':root[data-theme="dark"]{scope}{{{dark_scheme}{dark}}}\n'
+            + f':root[data-theme="contrast"]{scope}{{{dark_scheme}{contrast}}}\n')
+
+
+def scoped_tokens(scope: str) -> str:
+    """Give the console colors to the elements that `scope` names, below the root."""
+    return palette(_LIGHT, _DARK, _CONTRAST, scheme=True, scope=scope)
+
+
+TOKENS = scoped_tokens("") + _CONTRAST_RULES
+QUOTA_TOKENS = palette(_LIGHT_QUOTA, _DARK_QUOTA, _CONTRAST_QUOTA)
 CSS = TOKENS + (
        "*{box-sizing:border-box}\n"
        'body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}\n'

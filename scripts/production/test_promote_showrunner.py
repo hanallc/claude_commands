@@ -5,7 +5,9 @@ from __future__ import annotations
 
 from scripts.production.staff_test_support import fixture_member, fixture_runtime_id
 from scripts.herdr import herdr_types
+from scripts.lib import models_registry
 from scripts.lib.atomic_file import write_text_atomic
+from scripts.lib.git_test_support import fixture_git_environment
 
 import io
 import json
@@ -22,8 +24,9 @@ from unittest import mock
 
 
 from scripts.production import add_showrunner
-from scripts.production import promote_showrunner
+from scripts.production import production_doc, promote_showrunner
 from scripts.production import showrunners, worker
+from scripts.lint.memory_test_support import write_config_fixture
 from scripts.agents import stop_resume
 from scripts.production import showrunner_tree
 from scripts.production import unit_effort
@@ -37,6 +40,8 @@ from scripts.herdr.test_worker_panes import PaneWorld
 from scripts.whoami import account
 
 from scripts.production.staff_test_support import StaffTestCase
+from scripts.production.add_showrunner_test_support import write_guard_proof
+from scripts.production.production_names import GUARD_READY_FILE, LIVE_DOCUMENT_SUFFIX, MERGE_CHECKOUT_FIELD
 from scripts.production import staff, staff_sources, unit_config
 from scripts.production.fake_unit_host import process, private_process_registry
 
@@ -59,11 +64,9 @@ def setUpModule() -> None:
     unittest.enterModuleContext(mock.patch.dict(os.environ, {"USER_ZONE": "America/Los_Angeles"}))
 
 
-def doc_text(checkout: Path) -> str:
+def doc_text() -> str:
     return ("# Production\n\n"
-            + "- **Merge branch:** main\n"
-            + f"- **Showrunner checkout:** {checkout}\n"
-            + "- **Log:** log.md\n")
+            + "- **Merge branch:** main\n")
 
 
 def repo(path: Path) -> Path:
@@ -235,6 +238,7 @@ class PromoteShowrunnerTests(unittest.TestCase):
     root: Path = Path()
     parent_doc: Path = Path()
     child_doc: Path = Path()
+    child_integration: Path = Path()
     worktree: Path = Path()
     events: list[str] = []
     alive: list[bool] = []
@@ -251,11 +255,16 @@ class PromoteShowrunnerTests(unittest.TestCase):
         self.staff = StaffTestCase()
         self.staff.setUp()
         self.addCleanup(self.staff.doCleanups)
+        configuration = Path(os.environ["CONF_DIR"])
+        _ = write_config_fixture(configuration / "showrunners.conf", "faults_to=fixture\nalways=\n")
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
+            **fixture_git_environment(self.root), "GIT_CONFIG_SYSTEM": os.devnull,
+            "CONF_DIR": str(configuration),
+        }, clear=True)))
         for name, path in {
             "NOTIFIER_STATE_DIR": self.root / "notifier",
             "SHOWRUNNER_STATE_DIR": self.root / "showrunner-state",
-            "CONFIG": self.root / "showrunners.json",
         }.items():
             _ = self.enterContext(mock.patch.object(showrunners, name, path))
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
@@ -266,13 +275,19 @@ class PromoteShowrunnerTests(unittest.TestCase):
         _ = self.staff.production("parent")
         parent = repo(self.root / "parent")
         self.parent_doc = parent / "parent-production.md"
-        _ = self.parent_doc.write_text(doc_text(parent))
+        _ = self.parent_doc.write_text(doc_text())
         _ = (parent / "log.md").write_text("log\n")
         commit_all(parent)
         self.worktree = repo(self.root / "demo")
-        self.child_doc = self.worktree / "future-production.md"
-        _ = self.child_doc.write_text(doc_text(self.worktree))
+        _ = (self.worktree / "plan.md").write_text("# Unit plan\n")
         commit_all(self.worktree)
+        self.child_integration = self.root / "child-integration"
+        _ = subprocess.run(["git", "-C", str(self.worktree), "worktree", "add", "-qb", "child",
+                            str(self.child_integration), "main"], check=True, capture_output=True)
+        self.child_doc = self.worktree / f"future-production{LIVE_DOCUMENT_SUFFIX}"
+        self.write_child_doc(self.child_doc)
+        write_guard_proof(self.root, self.root / "showrunner-state", self.worktree)
+        _ = self.enterContext(mock.patch.object(production_doc, "GUARD_REPOSITORY", self.worktree))
         self.staff.register_production("parent", self.parent_doc)
         parent_row = fixture_member("showrunner", name="parent", doc=staff.LiveDoc("natedev", self.parent_doc))
         _ = fixture_member("unit", name="demo", parent=parent_row.id, runtime_id=SESSION,
@@ -407,10 +422,23 @@ class PromoteShowrunnerTests(unittest.TestCase):
     def test_promote_keeps_worker_rows_after_restore(self) -> None:
         unit = self.staff_unit()
         worker = fixture_member("worker", name="impl1", parent=unit.id)
+        plan = self.worktree / "plan.md"
+        plan_bytes = plan.read_bytes()
+        proof = self.root / "showrunner-state" / GUARD_READY_FILE
+        saved = proof.read_bytes()
+        proof.unlink()
+        with self.subTest(guard_proof=False):
+            code, output, errors = self.run_main()
+            self.assertEqual(code, 2, output + errors)
+            self.assertIn(GUARD_READY_FILE, errors)
+            self.assert_nothing_stopped()
+            self.assertEqual(staff.by_id(unit.id), unit)
+        _ = proof.write_bytes(saved)
         code, output, errors = self.run_main()
         self.assertEqual(code, 0, output + errors)
         self.assert_native_promotion(unit)
         self.assertEqual(staff.by_id(worker.id), worker)
+        self.assertEqual(plan.read_bytes(), plan_bytes)
         self.assertTrue(any(row.name == "child" for row in staff.find(kind="showrunner")))
 
     def test_promote_showrunner_rerun(self) -> None:
@@ -434,10 +462,10 @@ class PromoteShowrunnerTests(unittest.TestCase):
             before = self.staff.staff_file.read_bytes()
 
             def interrupted(identity: staff.StaffId, *, name: str, parent: staff.StaffId,
-                            doc: staff.LiveDoc) -> staff.StaffRow:
+                            doc: staff.LiveDoc, showrunner_log: staff.ShowrunnerLog) -> staff.StaffRow:
                 self.assertEqual(identity, unit.id)
                 if after:
-                    _ = original(identity, name=name, parent=parent, doc=doc)
+                    _ = original(identity, name=name, parent=parent, doc=doc, showrunner_log=showrunner_log)
                 raise RuntimeError("stopped at native promotion")
 
             with mock.patch.object(staff, "promote_unit", side_effect=interrupted):
@@ -493,7 +521,9 @@ class PromoteShowrunnerTests(unittest.TestCase):
         def start_child(_child: ProductionDocument, _model: str, _effort: str, resume: str | None,
                         cwd: Path, _selected: accounts.ClaudeLaunchAccount,
                         *, identity: add_showrunner.ShowrunnerLaunch,
-                        before_prompt: Callable[[herdr.SessionTranscript], object]) -> herdr.PromptSubmitted:
+                        before_prompt: Callable[[herdr.SessionTranscript], object],
+                        configuration: models_registry.LaunchModelConfiguration) -> herdr.PromptSubmitted:
+            _ = configuration
             self.assertEqual((resume, cwd), (SESSION, self.worktree))
             self.assertEqual(identity.session_id, SESSION)
             _ = before_prompt(herdr.SessionTranscript(_selected.dir, SESSION))
@@ -515,7 +545,7 @@ class PromoteShowrunnerTests(unittest.TestCase):
         place = herdr.HerdrPlace("agents", "w8:p1")
         with (mock.patch.object(showrunners, "current_name", return_value=""),
               mock.patch.object(sessions, "session_liveness", return_value=sessions.LiveSessionProcess(5151)),
-              mock.patch.object(herdr, "herdr_place_of", return_value=place),
+              mock.patch.object(herdr, "process_placement", return_value=place),
               mock.patch.object(herdr.Herdr, "panes", return_value=[pane_identity(place.pane, "child")]),
               mock.patch.object(herdr.Herdr, "native_session", return_value=SESSION),
               mock.patch.object(herdr, "submitted_prompt", return_value=submitted),
@@ -569,6 +599,31 @@ class PromoteShowrunnerTests(unittest.TestCase):
         self.assertIn("sent parent", out)
         self.assertFalse(pending.exists())
 
+    def test_pending_promotion_with_empty_composer_reports_manual_recovery(self) -> None:
+        parent = read_production("parent")
+        child = read_new_production(self.child_doc, "child")
+        marked = self.marked["demo"]
+        assert isinstance(marked.claude, unit_lookup.LiveClaude)
+        promotion = promote_showrunner.Promotion("demo", parent, child, marked, marked.claude, self.worktree)
+        promote_showrunner.save_promotion(promotion, self.unit_account.dir)
+        pending = promote_showrunner.promotion_record(parent, "demo")
+        errors = io.StringIO()
+
+        with (mock.patch.object(herdr, "process_placement", return_value=herdr.HerdrPlace("agents", "w8:p1")),
+              mock.patch.object(herdr.Herdr, "native_session", return_value=SESSION),
+              mock.patch.object(herdr.Herdr, "run", return_value="────────\n❯ \n────────"),
+              mock.patch.object(herdr.Herdr, "_wait_for_submit", return_value=None),
+              mock.patch.object(herdr.Herdr, "_prompt") as typed,
+              mock.patch.object(herdr.Herdr, "_send_keys") as keys,
+              redirect_stderr(errors)):
+            result = promote_showrunner.finish_child(promotion, self.unit_account.dir, pending, PID)
+        self.assertEqual(result, add_showrunner.SESSION_NOT_READY)
+        self.assertIn("sent once, not confirmed", errors.getvalue())
+        self.assertIn("Check the retained pane and send the prompt by hand if absent.", errors.getvalue())
+        self.assertTrue(pending.exists())
+        typed.assert_not_called()
+        keys.assert_not_called()
+
     def test_each_refusal_names_its_cause_and_stops_nothing(self) -> None:
         def no_production() -> None:
             self.runs_production = False
@@ -608,15 +663,21 @@ class PromoteShowrunnerTests(unittest.TestCase):
                 self.assertIn(cause, err)
                 self.assert_nothing_stopped()
 
-    def test_an_uncommitted_child_doc_is_refused(self) -> None:
-        outside = repo(self.root / "elsewhere")
-        _ = (outside / "seed").write_text("seed")
-        commit_all(outside)
-        self.child_doc = outside / "child-production.md"
-        _ = self.child_doc.write_text(doc_text(outside))
+    def write_child_doc(self, path: Path) -> None:
+        write_text_atomic(path, doc_text().replace("- **Merge branch:** main\n", "")
+                          + f"- **{MERGE_CHECKOUT_FIELD}:** {self.child_integration}\n")
+        with (self.worktree / ".git/info/exclude").open("a", encoding="utf-8") as excluded:
+            relative = path.relative_to(self.worktree)
+            for name in (relative, relative.with_name("child-log.md"), relative.with_name("demo-log.md")):
+                _ = excluded.write(f"\n/{name.as_posix()}\n")
+
+    def test_a_tracked_child_live_doc_is_refused(self) -> None:
+        _ = subprocess.run(["git", "-C", str(self.worktree), "add", "-f", str(self.child_doc)],
+                           check=True, capture_output=True)
+        commit_all(self.worktree)
         code, _out, err = self.run_main()
         self.assertEqual(code, 2)
-        self.assertIn("is not committed; the unit commits it first", err)
+        self.assertIn("tracked", err)
         self.assert_nothing_stopped()
 
     def test_a_retired_or_unlisted_unit_is_refused(self) -> None:
@@ -632,15 +693,15 @@ class PromoteShowrunnerTests(unittest.TestCase):
     def test_default_document_reads_valid_markdown_with_any_name(self) -> None:
         self.child_doc.unlink()
         first = self.worktree / "docs/child.md"
-        write_text_atomic(first, doc_text(self.worktree))
+        self.write_child_doc(first)
         for ignored in (".git/ignored.md", "target/ignored.md", "docs/incomplete-production.md"):
             write_text_atomic(self.worktree / ignored,
-                "- **Showrunner checkout:** invalid\n" if "incomplete" in ignored else doc_text(self.worktree))
+                "# Incomplete production\n" if "incomplete" in ignored else doc_text())
         second = self.worktree / "other.md"
         for count in (1, 2):
             with self.subTest(documents=count):
                 if count == 2:
-                    write_text_atomic(second, doc_text(self.worktree))
+                    write_text_atomic(second, doc_text())
                 commit_all(self.worktree)
                 with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors:
                     code = promote_showrunner.main(["demo", "--model", "opus", "--effort", "high", "--check"])
@@ -667,7 +728,7 @@ class PromoteShowrunnerTests(unittest.TestCase):
         _ = unit_config.write(self.worktree, config)
         for another_document in (False, True):
             if another_document:
-                write_text_atomic(self.worktree / "other-production.md", doc_text(self.worktree))
+                write_text_atomic(self.worktree / "other-production.md", doc_text())
                 commit_all(self.worktree)
             with (self.subTest(another_document=another_document),
                   redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors):
@@ -922,7 +983,7 @@ class PromoteShowrunnerTests(unittest.TestCase):
 
     def child_with_open_tabs(self, panes: list[herdr.PaneIdentity]) -> ProductionDocument:
         child_doc = self.worktree / "builds-production.md"
-        _ = child_doc.write_text(doc_text(self.worktree))
+        self.write_child_doc(child_doc)
         child = read_new_production(child_doc, "child")
         _ = self.enterContext(mock.patch.object(add_showrunner, "running", return_value=False))
         _ = self.enterContext(mock.patch.object(showrunner_tree, "descendants_of", return_value=[]))

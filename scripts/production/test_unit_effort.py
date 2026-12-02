@@ -24,6 +24,7 @@ from scripts.production.fake_unit_host import HostedUnit
 from scripts.production.unit_effort import Ready, Skipped
 
 from scripts.lib import models_registry  # noqa: E402
+from scripts.lib.conf_fixture import write_session_retries_fixture
 from scripts.production.staff_test_support import StaffTestCase, isolated_staff_file, fixture_runtime_id, fixture_member
 
 RULE_TOP = "──── review ──────────"
@@ -76,6 +77,7 @@ class UnitEffortTests(unittest.TestCase):
         self.records = self.root / "sessions"
         self.records.mkdir()
         self.registry = self.root / "models.conf"
+        write_session_retries_fixture(self.registry.parent)
         _ = write_registry(self.registry, {'assignments': {'production': 'claude'}, 'production.claude': {'director': 'opus:xhigh'}, 'claude.agents': {'opus': 'low,medium,high,xhigh,max'}})
         _ = (self.root / "herdr-responses.json").write_text(json.dumps({"default": {"code": 0, "stdout": '{"sessions": []}'}}))
         synced = self.root / "catalog-sync-success"
@@ -88,11 +90,10 @@ class UnitEffortTests(unittest.TestCase):
             "CONVERSATION_PAUSE_STATE_DIR": str(self.root / "conversation-pause"),
             "FAKE_HERDR_LOG": str(self.root / "herdr.log"),
             "FAKE_HERDR_RESPONSES": str(self.root / "herdr-responses.json"),
-            "NOTIFIER_SESSIONS_DIR": str(self.records), "MODELS_CONFIG_FILE": str(self.registry),
+            "NOTIFIER_SESSIONS_DIR": str(self.records), "CONF_DIR": str(self.registry.parent),
             "CODEX_CONFIG_FILE": str(self.root / "codex.toml"),
             "CODEX_MODELS_CACHE_FILE": str(self.root / "models.json"),
             "CODEX_CATALOG_SYNC_STATE_FILE": str(synced)}))
-        _ = self.enterContext(mock.patch.object(unit_lookup, "live_session", return_value=True))
         _ = self.enterContext(fake_unit_host.private_process_registry())
         units = [
             labeled_host("review", "w1:p1", "review", production_name="build-followups", screen=EMPTY),
@@ -241,6 +242,14 @@ class UnitEffortTests(unittest.TestCase):
 
 
 class NativeDirectorEffortTests(StaffTestCase):
+    def test_director_lines_report_an_unreadable_pane_list(self) -> None:
+        from scripts.production import session_staff
+
+        every = unit_lookup.LabeledProductions({}, {"show": ("unit",)}, unreadable_pane_lists=(
+            session_staff.UnreadablePaneList("agents", "pane list denied"),))
+        lines = unit_effort.director_lines(every, "high", True)
+        self.assertTrue(any("unknown" in line and "pane list denied" in line for line in lines), lines)
+
     def test_unknown_and_stopped_directors_require_no_pane_io(self) -> None:
         for state in (unit_lookup.ClaudeUnknown("unreadable session"), unit_lookup.ClaudeNotRunning()):
             with self.subTest(state=state):

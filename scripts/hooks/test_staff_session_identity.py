@@ -15,10 +15,12 @@ from typing import Callable, cast, override
 from unittest import mock
 
 from scripts.hooks import staff_session_identity
-from scripts.message import sessions
+from scripts.message import review_hold, sessions
+from scripts.message.test_review_hold import write_legacy_hold
 from scripts.production import staff
 from scripts.production.staff_test_support import StaffTestCase, fixture_runtime_id
-from scripts.herdr import pane_launch
+from scripts.herdr import herdr, pane_launch
+from scripts.herdr.test_herdr import ClaudeForegroundSocket
 from scripts.agents import pane_record
 
 
@@ -74,10 +76,14 @@ class StaffSessionIdentityTests(StaffTestCase):
         hook = Path(staff_session_identity.__file__).with_name("session-start-pane-record.py")
         namespace = runpy.run_path(str(hook))
         record_start = cast(Callable[[], None], namespace["main"])
+        pid = os.getpid()
+        proof = ClaudeForegroundSocket(self.fixture.environment["HERDR_SESSION"],
+                                      self.fixture.environment["HERDR_PANE_ID"], pid)
         with (mock.patch.dict(os.environ, self.fixture.environment),
+              mock.patch.object(herdr, "session_socket_request", side_effect=proof.request),
               mock.patch("sys.stdin", io.StringIO(json.dumps(self.fixture.payload))),
-              mock.patch.object(pane_record, "claude_arguments", return_value=["claude"]),
-              mock.patch.object(os, "getppid", return_value=os.getpid()),
+              mock.patch.object(pane_record, "process_arguments", return_value=["claude"]),
+              mock.patch.object(os, "getppid", return_value=pid),
               mock.patch.object(staff, "runtime_id", return_value=self.fixture.new_id)):
             record_start()
 
@@ -95,6 +101,41 @@ class StaffSessionIdentityTests(StaffTestCase):
         self.assertEqual(self.fixture.parked.read_bytes(), parked)
         self.assertEqual(staff.by_id(self.fixture.worker.id), replace(
             self.fixture.worker, current_session=staff.native_id(self.fixture.new_id)))
+
+        with self.subTest(first_event="clear with an old review hold"):
+            case = StaffSessionIdentityTests()
+            case.setUp()
+            try:
+                row = case.fixture.worker
+                reports = write_legacy_hold(Path.home(), str(row.current_session), 10.0)
+                case.record_start()
+                current = staff.by_id(row.id)
+                assert current is not None
+                self.assertEqual(current.current_session, case.fixture.new_id)
+                key = review_hold.BatchRecipientKey(str(row.id))
+                self.assertTrue(review_hold.import_legacy_review(key, str(current.current_session), release_now=True))
+                with review_hold.pause_lock(row.id):
+                    batch = review_hold.reserve_producer_batch(key, 15.0)
+                assert isinstance(batch, review_hold.ReservedMessageBatch)
+                self.assertEqual(tuple(item.text for item in batch.messages), reports)
+            finally:
+                case.doCleanups()
+
+        with self.subTest(first_event="clear with an unreadable old review hold"):
+            case = StaffSessionIdentityTests()
+            case.setUp()
+            try:
+                row = case.fixture.worker
+                hold = Path.home() / ".local/state/adhoc_review/.holds" / f"{row.current_session}.json"
+                hold.parent.mkdir(parents=True, exist_ok=True)
+                _ = hold.write_text("{not json", encoding="utf-8")
+                case.record_start()
+                current = staff.by_id(row.id)
+                assert current is not None
+                self.assertEqual(current.current_session, case.fixture.new_id)
+                self.assertEqual(hold.read_text(encoding="utf-8"), "{not json")
+            finally:
+                case.doCleanups()
 
         with self.subTest(pane_key="another process"):
             case = StaffSessionIdentityTests()

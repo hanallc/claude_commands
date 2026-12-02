@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import NamedTuple, cast
 
 
-from scripts.production import add_unit, completion_receipt, staff, staff_sources, unit_config, worker
+from scripts.production import add_unit, completion_receipt, production_doc, session_staff, staff, staff_sources, unit_config, worker
 from scripts.herdr import herdr_types
 from scripts.agents import remote, stop_resume
 from scripts.agents import worker_lifecycle
@@ -102,12 +102,6 @@ def _settled(unit: str, claude: unit_lookup.LiveClaude, worktree: Path, *,
         raise Refusal(f"{unit}'s worktree {worktree} has uncommitted work; it checkpoints first")
 
 
-def _committed(doc: Path) -> None:
-    tracked = _git(doc.parent, "ls-files", "--error-unmatch", "--", doc.name)
-    if tracked.returncode != 0 or _git(doc.parent, "status", "--porcelain", "--", doc.name).stdout.strip():
-        raise Refusal(f"{doc} is not committed; the unit commits it first")
-
-
 def check_director(name: str, marked: unit_lookup.LabeledSession, claude: unit_lookup.LiveClaude,
                    worktree: Path, *, skip_path: Path | CheckAllFiles = CHECK_ALL_FILES) -> None:
     """Require an idle director and no uncommitted work outside the skipped path."""
@@ -116,17 +110,24 @@ def check_director(name: str, marked: unit_lookup.LabeledSession, claude: unit_l
 
 
 def checked(name: str, child_name: str, doc: Path, *,
-            record: staff.StaffSnapshot | None = None) -> Promotion:
+            record: staff.StaffSnapshot | None = None,
+            log: production_doc.ProductionLog = production_doc.DefaultShowrunnerLog.NEW_PRODUCTION) -> Promotion:
     """Everything the promotion needs. Raises Refusal naming what is in the way."""
     parent_name = showrunners.own_name()
     if not parent_name:
         raise Refusal("this session runs no production, so it has no unit to promote")
     record = staff.snapshot() if record is None else record
     parent = read_production(parent_name, record=record)
-    child = read_new_production(doc, child_name)
     pending = promotion_record(parent, name)
     if pending.exists():
         fields = cast(dict[str, str], json.loads(pending.read_text(encoding="utf-8")))
+        saved_log = fields.get("showrunner_log")
+        if saved_log:
+            retained_log = staff.ShowrunnerLog(Path(saved_log))
+            if isinstance(log, staff.ShowrunnerLog) and log != retained_log:
+                raise Refusal(f"{name}: --log differs from the pending promotion")
+            log = retained_log
+        child = read_new_production(doc, child_name, log=log)
         if Path(fields["child_doc"]).resolve() != child.doc.expanduser().resolve():
             raise Refusal(f"{name} has an unfinished promotion to {fields['child_doc']}")
         owner = record.by_current_session(fields["session_id"])
@@ -144,6 +145,10 @@ def checked(name: str, child_name: str, doc: Path, *,
         claude = unit_lookup.LiveClaude(fields["session"], fields["session_id"], fields["socket"], int(fields["pid"]))
         marked = unit_lookup.LabeledSession(name, claude, herdr.HerdrPlace(fields["session"], fields["pane"]))
         return Promotion(name, parent, child, marked, claude, worktree, add_unit.saved_unit_type(fields))
+    from scripts.production.production_lifecycle import require_new_document
+
+    child = read_new_production(doc, child_name, log=log)
+    require_new_document(child)
     try:
         selected = staff_sources.member(staff_sources.UnitMember(parent.name, name), record)
         if isinstance(selected, staff_sources.NoSuchMember):
@@ -159,7 +164,6 @@ def checked(name: str, child_name: str, doc: Path, *,
         raise Refusal(f"{name} has no live session under {parent.name}")
     claude = marked.claude
     check_director(name, marked, claude, worktree)
-    _committed(child.doc)
     # Only the unit's herdr tab will end before the same-named destination starts.
     directory = showrunner_account_directory()
     ending = add_showrunner.EndingUnitTab(marked.place.pane)
@@ -187,6 +191,7 @@ def save_promotion(promotion: Promotion, target: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     write_text_atomic(path, json.dumps({
         "unit": promotion.unit, "child_doc": str(promotion.child.doc), "target": str(target),
+        "showrunner_log": promotion.child.log_binding.path.as_posix(),
         "session_id": promotion.claude.session_id, "session": promotion.marked.place.session,
         "pane": promotion.marked.place.pane, "socket": promotion.claude.socket, "pid": str(promotion.claude.pid),
         "worktree": str(promotion.worktree),
@@ -197,7 +202,9 @@ def save_promotion(promotion: Promotion, target: Path) -> None:
 
 def finish_child(promotion: Promotion, target: Path, pending: Path, pid: int) -> int:
     """Finish our saved conversation in its child tab, without launching it again."""
-    place = herdr.herdr_place_of(pid)
+    place = herdr.process_placement(pid)
+    if isinstance(place, herdr.UnprovedHerdrPlacement):
+        raise Refusal(place.reason)
     if (isinstance(place, herdr.NotInHerdr)
             or herdr.Herdr(place.session).native_session(place.pane, "claude", herdr.PROGRAM_TIMEOUT_SECONDS)
             != promotion.claude.session_id):
@@ -207,10 +214,11 @@ def finish_child(promotion: Promotion, target: Path, pending: Path, pid: int) ->
     prompt = f"/showrunner:produce {promotion.child.doc} resume"
     transcript = herdr.SessionTranscript(target, promotion.claude.session_id)
     outcome = herdr.submitted_prompt(transcript, prompt, at)
-    if not isinstance(outcome, herdr.PromptSubmitted):
+    if outcome.state != "confirmed":
         outcome = herdr.Herdr(place.session).submit_opening_prompt(
-            place.pane, herdr.OpeningPrompt(prompt, transcript), at, 90_000)
-    if isinstance(outcome, herdr.PromptNotSubmitted):
+            place.pane, herdr.OpeningPrompt(prompt, transcript, may_type=False), at, 90_000)
+    if outcome.state != "confirmed":
+        print(f"promote_showrunner: {outcome.reason}", file=sys.stderr)
         return add_showrunner.SESSION_NOT_READY
     if not add_showrunner.showrunner_appeared(promotion.child.name):
         return 1
@@ -302,7 +310,7 @@ def default_document(parent: Production, name: str, record: staff.StaffSnapshot)
         saved = unit_config.read(worktree, cleanup=False)
         if isinstance(saved, unit_config.UnitConfig) and isinstance(saved.plan, unit_config.PlanFile):
             try:
-                return read_new_production(worktree / saved.plan.path, name).doc
+                return production_candidate(worktree / saved.plan.path, name)
             except Refusal:
                 pass
         found: list[Path] = []
@@ -312,7 +320,7 @@ def default_document(parent: Production, name: str, record: staff.StaffSnapshot)
                 if Path(filename).suffix.casefold() != ".md":
                     continue
                 try:
-                    found.append(read_new_production(folder / filename, name).doc)
+                    found.append(production_candidate(folder / filename, name))
                 except Refusal:
                     continue
         if len(found) == 1:
@@ -322,18 +330,32 @@ def default_document(parent: Production, name: str, record: staff.StaffSnapshot)
     raise Refusal(f"doc default is missing; looked in staff row {name} under {parent.name}")
 
 
+def production_candidate(path: Path, name: str) -> Path:
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeError) as error:
+        raise Refusal(f"{path}: cannot read the production document: {error}") from error
+    if not staff.declares_merge_checkout(lines) and not any(
+        line == "# Production" or line.startswith(("# Production — ", "> **Status: PRODUCTION")) for line in lines
+    ):
+        raise Refusal(f"{path}: no production heading")
+    return read_new_production(path, name).doc
+
+
 def _main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description="Promote a running unit to the showrunner of its own production.")
     _ = parser.add_argument("unit")
     _ = parser.add_argument("--production", default="", help="the child's staff name")
     _ = parser.add_argument("--doc", type=Path, default=ProductionDocumentDefault(), help="the new production doc")
+    _ = parser.add_argument("--log", type=Path, help="the log path relative to the showrunner checkout")
     _ = parser.add_argument("--model", required=True, help="pass your own model id")
     _ = parser.add_argument("--effort", required=True, help="pass your own effort level")
     _ = parser.add_argument("--check", action="store_true", help="run every refusal and stop nothing")
     args = parser.parse_args(argv)
-    record = staff.snapshot()
     unit_name = cast(str, args.unit)
     child_name = cast(str, args.production) or unit_name
+    staff.validate_unit_name_for_write(child_name)
+    record = staff.snapshot()
     document = cast(Path | ProductionDocumentDefault, args.doc)
     model = cast(str, args.model)
     effort = cast(str, args.effort)
@@ -356,7 +378,9 @@ def _main(argv: list[str]) -> int:
                     return 0
         if isinstance(document, ProductionDocumentDefault):
             document = default_document(read_production(parent_name, record=record), unit_name, record)
-        promotion = checked(unit_name, child_name, document, record=record)
+        path = cast(Path | None, args.log)
+        binding = staff.ShowrunnerLog(path) if path is not None else production_doc.DefaultShowrunnerLog.NEW_PRODUCTION
+        promotion = checked(unit_name, child_name, document, record=record, log=binding)
         pending = promotion_record(promotion.parent, promotion.unit)
         target_directory = (Path(cast(dict[str, str], json.loads(pending.read_text(encoding="utf-8")))["target"])
                             if pending.exists() else showrunner_account_directory())
@@ -366,8 +390,9 @@ def _main(argv: list[str]) -> int:
         return 2
     unit = promotion.unit
     if cast(bool, args.check):
+        directory = session_staff.production_session_directory(promotion.child.doc)
         print(f"check: ok — would stop {unit} (herdr {promotion.marked.place.session}), resume it as the showrunner of "
-              + f"{promotion.child.name} in {promotion.worktree} under {promotion.parent.name}, and preserve its native row; {moved}")
+              + f"{promotion.child.name} in {directory} under {promotion.parent.name}, and preserve its native row; {moved}")
         return 0
     parent_member = staff_sources.member(staff_sources.ShowrunnerMember(promotion.parent.name), record)
     parent_row = parent_member.row if isinstance(parent_member, staff_sources.MemberFound) else None
@@ -384,7 +409,7 @@ def _main(argv: list[str]) -> int:
             raise Refusal(f"{unit} now runs a different conversation; kept its promotion record")
         stopped = stop(promotion._replace(marked=current, claude=current.claude)
             if current is not None and isinstance(current.claude, unit_lookup.LiveClaude) else promotion)
-    except Refusal as refusal:
+    except (OSError, Refusal) as refusal:
         print(f"promote_showrunner: {refusal}", file=sys.stderr)
         return 2
     if not stopped:
@@ -396,10 +421,11 @@ def _main(argv: list[str]) -> int:
     if (retained is not None and retained.kind == "showrunner"
             and (retained.name, retained.parent, retained.doc) == (promotion.child.name, staff.ReportsTo(parent_row.id), document)):
         print("unchanged", file=sys.stderr)
-        new_member = staff_sources.MemberFound(retained)
+        new_member = staff_sources.MemberFound(staff_sources.ensure_staff_showrunner(promotion.child))
     else:
         new_member = staff_sources.MemberFound(staff.promote_unit(
-            retained.id if retained is not None else native, name=promotion.child.name, parent=parent_row.id, doc=document))
+            retained.id if retained is not None else native, name=promotion.child.name, parent=parent_row.id,
+            doc=document, showrunner_log=promotion.child.log_binding))
     try:
         from scripts.production import showrunner_parent
         showrunner_parent.save_notice(promotion.child.name, showrunner_parent.PendingParentNotice("attach", promotion.parent.name))
@@ -429,6 +455,7 @@ def _main(argv: list[str]) -> int:
         code = int(worker.restore(new_member.row.id))
     if code == 0:
         fields = cast(dict[str, object], json.loads(pending.read_text(encoding="utf-8")))
+        _ = fields.pop("showrunner_log", None)
         completion_receipt.write_receipt(pending.with_suffix(".done.json"), new_member.row.id, fields)
         pending.unlink(missing_ok=True)
     return code

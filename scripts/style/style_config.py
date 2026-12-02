@@ -10,7 +10,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import cast, get_args
 
-from scripts.production import production_doc, staff
+from scripts.production import production_doc, session_staff, staff
 from scripts.lib import conf
 from scripts.style import rules
 
@@ -20,32 +20,41 @@ class StyleConfigError(ValueError):
 
 
 class ReaderSource(StrEnum):
-    """The reader that supplies tree inventories and name searches."""
+    """The code that supplies one style refill input: Python or the installed cargo-style."""
 
     PYTHON = "python"
     RUST = "rust"
 
 
-def refill_reader() -> ReaderSource:
-    """Read the configured reader for the next operation."""
-    if source := os.environ.get("STYLE_TEST_READER_SOURCE"):
+def _configured_source(key: str, override: str) -> ReaderSource:
+    if source := os.environ.get(override):
         return ReaderSource(source)
-    return ReaderSource(conf.read_or_repository("style_reader").text("reader"))
+    return ReaderSource(conf.read_or_repository("style_reader").text(key))
 
 
-def reader_install_folder() -> Path:
-    """Read the local folder that holds the reader binary and its stamp."""
-    return Path(conf.read_or_repository("style_reader").text("install_folder")).expanduser()
+def refill_reader() -> ReaderSource:
+    """Read the source of tree inventories and name searches."""
+    return _configured_source("reader", "STYLE_TEST_READER_SOURCE")
 
 
-def reader_build_limit_seconds() -> float:
-    """Read how long the reader build may run, its memory queue wait included."""
-    return conf.read_or_repository("style_reader").number("build_limit_seconds")
+def refill_selection() -> ReaderSource:
+    """Read the source that selects the next ticket and lists the queue."""
+    return _configured_source("selection", "STYLE_TEST_SELECTION_SOURCE")
 
 
-def reader_build_stop_grace_seconds() -> float:
-    """Read how long a stopped reader build has to end after TERM before KILL."""
-    return conf.read_or_repository("style_reader").number("build_stop_grace_seconds")
+def refill_membership() -> ReaderSource:
+    """Read the source of the listed sites that the refill stores for each candidate rule."""
+    return _configured_source("membership", "STYLE_TEST_MEMBERSHIP_SOURCE")
+
+
+def reader_protocol() -> int:
+    """Read the required cargo-style protocol number."""
+    return conf.read_or_repository("style_reader").whole("protocol")
+
+
+def reader_minimum_version() -> str:
+    """Read the minimum cargo-style crate version."""
+    return conf.read_or_repository("style_reader").text("minimum_version")
 
 
 @dataclass(frozen=True)
@@ -154,8 +163,8 @@ def read_config(doc: Path) -> StyleRepositoryConfig:
     try:
         lines = doc.read_text(encoding="utf-8").splitlines()
         assignments = _assignments(lines)
-        receiving_branch = production_doc.production_field(lines, "Merge branch")
-        checkout = Path(production_doc.production_field(lines, "Showrunner checkout")).expanduser().resolve()
+        location = session_staff.production_merge_git(doc, lines)
+        checkout, receiving_branch = location.folder, location.branch
         if production_doc.optional_field(lines, "Kind") == production_doc.FieldPresent("style"):
             branch_point = production_doc.production_field(lines, "Branch point").removeprefix("refs/heads/")
             route = StyleShowrunnerRoute(receiving_branch, branch_point, doc, checkout)
@@ -164,6 +173,15 @@ def read_config(doc: Path) -> StyleRepositoryConfig:
         return StyleRepositoryConfig(assignments, route)
     except (OSError, UnicodeError, production_doc.Refusal) as error:
         raise StyleConfigError(f"{doc}: {error}") from error
+
+
+def proposals_folder(doc: Path) -> Path:
+    """Resolve the proposals folder from the live document."""
+    lines = doc.read_text(encoding="utf-8").splitlines()
+    folder = Path(production_doc.production_field(lines, "Proposals")).expanduser()
+    if folder.is_absolute():
+        return folder
+    return session_staff.showrunner_folder(doc) / folder
 
 
 def config_for_unit(unit: str | staff.StaffRow, record: staff.StaffSnapshot) -> StyleRepositoryConfig:

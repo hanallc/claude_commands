@@ -10,6 +10,7 @@ import json
 import math
 import os
 import subprocess
+import tempfile
 import sys
 import unittest
 from contextlib import redirect_stderr
@@ -18,43 +19,53 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import cast, override
-from unittest.mock import patch
+from unittest.mock import call, patch
+from uuid import UUID
 
 
 from scripts.accounts import accounts
+from scripts.agents import worker_lifecycle
 from scripts.production import add_showrunner
 from scripts.production.production_doc import ProductionDocument, read_new_production, read_production
+from scripts.production.production_names import GUARD_READY_FILE, MERGE_CHECKOUT_FIELD
 from scripts.production import showrunners
 from scripts.whoami import usage_store
 from scripts.whoami.account_test_support import stored_room
-from scripts.herdr import herdr
+from scripts.herdr import herdr, herdr_types
 from scripts.herdr.test_worker_panes import PaneWorld
 from scripts.herdr.fake_herdr import CommandResponse
 
 from scripts.production.add_showrunner_test_support import AddShowrunnerFixture, SCRIPT
-from scripts.production.add_unit_test_support import LINUX_LAUNCHER_CLI
+from scripts.production.add_unit_test_support import LINUX_LAUNCHER_CLI, fixture_claude_pane_launch
 
 
 from scripts.production import staff
 from scripts.production import completion_receipt
 from scripts.production.fake_unit_host import process as write_process
+from scripts.lib import models_registry, operation_deadline, script_prompts
 from scripts.lib.atomic_file import write_text_atomic
+from scripts.lib.test_models_registry import write_registry
 from scripts.message import sessions
+from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.lint.memory_test_support import write_config_fixture
 
 class NativeClaudeShowrunnerTests(StaffTestCase):
     def test_resume_uses_the_row_name_after_rename_and_conversation_change(self) -> None:
-        document = self.production("demo")
-        _ = document.write_text(document.read_text() + "\n- **Merge branch:** `main`\n"
-                                + f"- **Showrunner checkout:** `{self.root}`\n- **Log:** `demo-log.md`\n")
-        owner = fixture_member("showrunner", name="demo", doc=staff.LiveDoc("natedev", document))
+        _ = self.fixture_git(self.root, "init", "-qb", "main")
+        document = self.root / "demo-production.md"
+        _ = document.write_text("# Demo production\n")
+        binding = staff.ShowrunnerLog(Path("logs/recorded.md"))
+        owner = fixture_member("showrunner", name="demo", doc=staff.LiveDoc("natedev", document), showrunner_log=binding)
         current = staff.native_id(fixture_runtime_id("renamed-showrunner-current"))
         _ = staff.update_current_session(owner.current_session, current)
         _ = staff.rename(owner.id, "row-name")
         _ = fixture_member("showrunner", name="demo", runtime_id=fixture_runtime_id("decoy-showrunner"))
         with (patch.object(herdr, "start_server"), patch.object(herdr, "launch_agent", return_value=
               herdr.AgentLaunched("w1:p1", herdr.PromptSubmitted(datetime.now(timezone.utc)))) as launch):
-            _ = add_showrunner.launch(read_production("row-name"), "fixture", "high", current,
+            resumed = read_production("row-name")
+            self.assertEqual(resumed.log, self.root / binding.path)
+            _ = add_showrunner.launch(resumed, "fixture", "high", current,
                                       self.root, accounts.NamedAccount("claude1", self.root))
         arguments = cast(list[str], launch.call_args.kwargs["agent_arguments"])
         self.assertEqual(arguments[arguments.index("-n") + 1], "row-name")
@@ -63,23 +74,28 @@ class NativeClaudeShowrunnerTests(StaffTestCase):
         self.assertNotIn("STAFF_ID", cast(dict[str, str], launch.call_args.args[4]))
 
     def test_fresh_showrunner_uses_the_observed_claude_id_before_its_opening_prompt(self) -> None:
+        _ = self.fixture_git(self.root, "init", "-qb", "main")
         document = self.root / "different-production.md"
         _ = document.write_text("# New production\n")
-        _ = document.write_text(document.read_text() + "\n- **Merge branch:** `main`\n"
-                                + f"- **Showrunner checkout:** `{self.root}`\n- **Log:** `demo-log.md`\n")
+        _ = document.write_text(document.read_text() + "\n- **Merge branch:** `main`\n")
         child = read_new_production(document, "demo")
         self.assertIsNone(staff.initial_snapshot().by_path("demo"))
         identity = fixture_runtime_id("fresh-Claude-showrunner")
         backend = ClaudeBackendFixture(identity, self.root / "claude-account")
+        models = write_registry(self.root / "models.conf", {"compact_windows": {"showrunner": "250k"}})
         with (patch.object(herdr, "start_server"), patch.object(herdr, "launch_agent", side_effect=backend.launch)):
-            outcome = add_showrunner.launch(child, "fixture", "high", None, self.root,
-                accounts.NamedAccount("claude1", backend.configuration))
+            with patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(models), "MODELS_LAUNCH_CONFIGURATION": ""}):
+                outcome = add_showrunner.launch(child, "fixture", "high", None, self.root,
+                    accounts.NamedAccount("claude1", backend.configuration))
         self.assertIsInstance(outcome, herdr.PromptSubmitted)
         row = backend.before_opening.by_id(staff.StaffId(identity))
         assert row is not None
         self.assertEqual((row.id, row.name, row.parent), (identity, "demo", staff.StaffRoot()))
+        self.assertEqual(row.showrunner_log, staff.ShowrunnerLog(Path("demo-log.md")))
         self.assertNotIn("--session-id", backend.arguments)
         self.assertNotIn("--resume", backend.arguments)
+        self.assertEqual(backend.arguments.count("--autocompact"), 1)
+        self.assertEqual(backend.arguments[backend.arguments.index("--autocompact") + 1], "250k")
         self.assertNotIn("STAFF_ID", backend.environment)
 
 
@@ -95,6 +111,13 @@ class AddShowrunnerTests(AddShowrunnerFixture):
         self.assertEqual(staff.by_id(owner.id), owner)
 
     def test_new_showrunner_and_missing_parent_are_admitted_with_their_live_docs(self) -> None:
+        proof = Path(self.env["SHOWRUNNER_STATE_DIR"]) / GUARD_READY_FILE
+        saved = proof.read_bytes()
+        proof.unlink()
+        with self.subTest(guard_proof=False):
+            self.refused(self.run_command("kid"), GUARD_READY_FILE)
+            self.assertIsNone(staff.by_path("kid"))
+        _ = proof.write_bytes(saved)
         self.starts("cfc4564d-fed3-5803-9a4c-e3119733bb53", registers="kid")
         result = self.run_command("kid")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -105,18 +128,35 @@ class AddShowrunnerTests(AddShowrunnerFixture):
         self.assertEqual(parent.doc, staff.LiveDoc("natedev", self.doc("top")))
         self.assertEqual(child.parent, staff.ReportsTo(parent.id))
 
+    @classmethod
+    @override
+    def setUpClass(cls) -> None:
+        directory = Path(cls.enterClassContext(tempfile.TemporaryDirectory()))
+        _ = cast(object, cls.enterClassContext(patch.dict(os.environ, {
+            **fixture_git_environment(directory), "GIT_CONFIG_SYSTEM": os.devnull,
+        }, clear=True)))
+        super().setUpClass()
+
     @override
     def setUp(self) -> None:
         super().setUp()
+        self.env["CONF_DIR"] = os.environ["CONF_DIR"]
+        _ = write_config_fixture(Path(self.env["CONF_DIR"]) / "accounts.conf", "claude_credit_accounts=all\n")
+        self.env["XDG_CONFIG_HOME"] = str(self.root / "config")
+        registry = models_registry.registry_path(self.env)
+        registry.parent.mkdir(parents=True, exist_ok=True)
+        _ = write_registry(registry)
         _ = self.enterContext(patch.object(add_showrunner, "local_machine", return_value="natedev"))
-        _ = self.enterContext(patch.object(herdr.Herdr, "run_in_pane"))
         _ = fixture_member("showrunner", name="top", doc=staff.LiveDoc("natedev", self.doc("top")))
 
     @override
     def invoke(self, arguments: list[str], *, cwd: Path | None = None,
                subprocess_cli: bool = False) -> subprocess.CompletedProcess[str]:
         if subprocess_cli:
-            return subprocess.run([sys.executable, "-c", LINUX_LAUNCHER_CLI, str(SCRIPT), *arguments],
+            bootstrap = ("import sys\nfrom pathlib import Path\nfrom scripts.production import production_doc\n"
+                         + "production_doc.GUARD_REPOSITORY = Path(sys.argv.pop(1))\n" + LINUX_LAUNCHER_CLI)
+            return subprocess.run([sys.executable, "-c", bootstrap, str(self.root / "kid-checkout"),
+                                   str(SCRIPT), *arguments],
                                   env=self.env, capture_output=True, text=True, check=False, cwd=cwd,
                                   timeout=TEST_HANG_GUARD_SECS)
         return super().invoke(arguments, cwd=cwd)
@@ -207,7 +247,7 @@ class AddShowrunnerTests(AddShowrunnerFixture):
         self.assertNotIn("session_id", receipt.fields)
         self.assertEqual(receipt.fields["doc"], str(self.doc("kid")))
         self.assertEqual(receipt.fields["config_dir"], str(identity.config_dir))
-        self.assertEqual(sum(row[2:4] == ["agent", "start"] for row in self.herdr_calls()), 1)
+        self.assertEqual(sum(fixture_claude_pane_launch(row) for row in self.herdr_calls()), 1)
         self.assertFalse(any(row[2:4] == ["agent", "prompt"] for row in self.herdr_calls()))
         old_pid = int(self.env["FAKE_CLAUDE_PID"])
         old_process = next(process for process in self.processes if process.pid == old_pid)
@@ -221,13 +261,21 @@ class AddShowrunnerTests(AddShowrunnerFixture):
             write_text_atomic(transcript, '{}\n')
         recovered = self.run_command("kid")
         self.assertEqual(recovered.returncode, 0, recovered.stdout + recovered.stderr)
-        starts = [row for row in self.herdr_calls() if row[2:4] == ["agent", "start"]]
+        starts = self.claude_arguments()
         self.assertEqual(len(starts), 2)
         if transcript_exists:
             self.assertEqual(starts[-1][starts[-1].index("--resume") + 1], identity.session_id)
         else:
             self.assertNotIn("--resume", starts[-1])
-        self.assertTrue(all("--session-id" not in command for command in starts))
+        self.assertEqual(starts[0][0], "--session-id")
+        self.assertEqual(UUID(starts[0][1]).version, 4)
+        self.assertEqual(starts[0].count("--session-id"), 1)
+        if transcript_exists:
+            self.assertNotIn("--session-id", starts[-1])
+        else:
+            self.assertEqual(starts[-1][0], "--session-id")
+            self.assertEqual(UUID(starts[-1][1]).version, 4)
+            self.assertEqual(starts[-1].count("--session-id"), 1)
         prompt = f"/showrunner:produce {self.doc('kid')}" + (" resume" if transcript_exists else "")
         self.assertEqual([row[-1] for row in self.herdr_calls() if row[2:4] == ["agent", "prompt"]], [prompt])
         self.assertEqual(self.parent_of("kid"), "top")
@@ -271,13 +319,14 @@ class AddShowrunnerTests(AddShowrunnerFixture):
         current = staff.native_id(fixture_runtime_id("owned-launch-after-account-move"))
         _ = staff.update_current_session(owner.current_session, current)
         _ = staff.rename(owner.id, "renamed-kid")
-        document = self.root / "renamed-kid-production.md"
-        _ = self.doc("kid").rename(document)
+        previous = self.doc("kid")
+        document = previous.with_name("renamed-" + previous.name)
+        _ = previous.rename(document)
         _ = staff.set_doc(owner.id, staff.LiveDoc("natedev", document))
         home = self.named_account()
         _ = staff.set_home(owner.id, staff.SessionHome(home))
         for copied_facts, stale_owner in (({"session_id": native}, False),
-                                         ({"doc": str(self.root / "kid-production.md")}, False),
+                                         ({"doc": str(previous)}, False),
                                          ({"config_dir": str(Path(self.env["HOME"]) / ".claude2")}, False),
                                          ({"config_dir": str(Path(self.env["HOME"]) / ".claude2")}, True)):
             with self.subTest(copied_facts=copied_facts, stale_owner=stale_owner):
@@ -301,12 +350,12 @@ class AddShowrunnerTests(AddShowrunnerFixture):
                 self.assertEqual(json.loads(receipt_path.read_text()), saved.fields)
         transcript = home / "projects/fixture" / f"{current}.jsonl"
         write_text_atomic(transcript, '{}\n')
-        self.starts(current, registers="renamed-kid")
-
-        recovered = self.run_command("renamed-kid")
+        with patch.object(self, "doc", return_value=document):
+            self.starts(current, registers="renamed-kid")
+            recovered = self.run_command("renamed-kid")
 
         self.assertEqual(recovered.returncode, 0, recovered.stdout + recovered.stderr)
-        starts = [row for row in self.herdr_calls() if row[2:4] == ["agent", "start"]]
+        starts = self.claude_arguments()
         self.assertEqual(len(starts), 2)
         self.assertEqual(starts[-1][starts[-1].index("--resume") + 1], current)
         workspaces = [row for row in self.herdr_calls() if row[2:4] == ["workspace", "create"]]
@@ -322,8 +371,21 @@ class AddShowrunnerTests(AddShowrunnerFixture):
         for copied_fact in ("session_id", "doc", "config_dir"):
             self.assertNotIn(copied_fact, recovered_receipt.fields)
 
+    def prepare_retained_showrunner_draft(self, native: str) -> None:
+        text = f"/showrunner:produce {self.doc('kid')}"
+        path = Path(self.env["HOME"]) / ".claude2" / "projects/fixture" / f"{native}.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        turn = json.dumps({"type": "user", "timestamp": datetime.now(timezone.utc).isoformat(),
+                           "message": {"role": "user", "content": text}}) + "\n"
+        files = {**self.on_start, str(path): turn, str(self.state / "live-agents"): ""}
+        self.herdr_overrides["--session agents pane read w1:p1 --source visible --format ansi"] = CommandResponse(
+            code=0, stdout=f"────────\n❯ {text}\n────────")
+        self.herdr_overrides["--session agents pane send-keys w1:p1 Enter"] = CommandResponse(
+            code=0, stdout="", write_files=files)
+
     def assert_open_launch_recovers(self, prompt_submitted: bool) -> None:
-        self.starts("cfc4564d-fed3-5803-9a4c-e3119733bb53", registers="kid")
+        native = "cfc4564d-fed3-5803-9a4c-e3119733bb53"
+        self.starts(native, registers="kid")
         _ = self.on_start.pop(str(self.timer_conf("kid")))
         if prompt_submitted:
             with patch.object(add_showrunner, "showrunner_appeared", side_effect=RuntimeError("stopped before timer")):
@@ -333,9 +395,11 @@ class AddShowrunnerTests(AddShowrunnerFixture):
             with patch.object(herdr.Herdr, "submit_opening_prompt", return_value=herdr.PromptNotSubmitted("pane busy")):
                 first = self.run_command("kid")
             self.assertEqual(first.returncode, add_showrunner.SESSION_NOT_READY, first.stderr)
-        starts = sum(row[2:4] == ["agent", "start"] for row in self.herdr_calls())
+        starts = sum(fixture_claude_pane_launch(row) for row in self.herdr_calls())
         self.assertEqual(starts, 1)
         self.assertNotIn("TARGET=session:cfc4564d-fed3-5803-9a4c-e3119733bb53", self.timer_conf("kid").read_text())
+        if not prompt_submitted:
+            self.prepare_retained_showrunner_draft(native)
 
         def register(production_name: str) -> bool:
             self.assertEqual(production_name, "kid")
@@ -343,14 +407,16 @@ class AddShowrunnerTests(AddShowrunnerFixture):
             return True
 
         with (patch.object(sessions, "session_liveness", return_value=sessions.LiveSessionProcess(12345)),
-              patch.object(herdr, "herdr_place_of", return_value=herdr.HerdrPlace("agents", "w1:p1")),
+              patch.object(herdr, "process_placement", return_value=herdr.HerdrPlace("agents", "w1:p1")),
               patch.object(add_showrunner, "showrunner_appeared", side_effect=register)):
             recovered = self.run_command("kid")
         self.assertEqual(recovered.returncode, 0, recovered.stdout + recovered.stderr)
-        self.assertEqual(sum(row[2:4] == ["agent", "start"] for row in self.herdr_calls()), starts)
+        self.assertEqual(sum(fixture_claude_pane_launch(row) for row in self.herdr_calls()), starts)
         self.assertEqual(self.parent_of("kid"), "top")
         prompt_calls = sum(row[2:4] == ["agent", "prompt"] for row in self.herdr_calls())
-        self.assertEqual(prompt_calls, 1)
+        self.assertEqual(prompt_calls, int(prompt_submitted))
+        enter_calls = sum(row[2:] == ["pane", "send-keys", "w1:p1", "Enter"] for row in self.herdr_calls())
+        self.assertEqual(enter_calls, int(not prompt_submitted))
         child = staff.by_path("kid")
         parent = staff.by_path("top")
         assert child is not None and parent is not None
@@ -361,6 +427,25 @@ class AddShowrunnerTests(AddShowrunnerFixture):
 
     def test_open_showrunner_submits_its_owed_prompt_without_second_launch(self) -> None:
         self.assert_open_launch_recovers(False)
+
+    def test_pending_showrunner_with_empty_composer_reports_manual_recovery(self) -> None:
+        self.starts("cfc4564d-fed3-5803-9a4c-e3119733bb53", registers="kid")
+        _ = self.on_start.pop(str(self.timer_conf("kid")))
+        with patch.object(herdr.Herdr, "submit_opening_prompt", return_value=herdr.PromptNotSubmitted("interrupted")):
+            first = self.run_command("kid")
+        self.assertEqual(first.returncode, add_showrunner.SESSION_NOT_READY, first.stderr)
+
+        with (patch.object(sessions, "session_liveness", return_value=sessions.LiveSessionProcess(12345)),
+              patch.object(herdr, "process_placement", return_value=herdr.HerdrPlace("agents", "w1:p1")),
+              patch.object(herdr.Herdr, "_wait_for_submit", return_value=None),
+              patch.object(herdr.Herdr, "_prompt") as typed,
+              patch.object(herdr.Herdr, "_send_keys") as keys):
+            rerun = self.run_command("kid")
+        self.assertEqual(rerun.returncode, add_showrunner.SESSION_NOT_READY, rerun.stderr)
+        self.assertIn("sent once, not confirmed", rerun.stderr)
+        self.assertIn("Check the retained pane and send the prompt by hand if absent.", rerun.stderr)
+        typed.assert_not_called()
+        keys.assert_not_called()
 
     def assert_observed_callback_recovers(self, after_publication: bool) -> None:
         native = "cfc4564d-fed3-5803-9a4c-e3119733bb53"
@@ -396,10 +481,13 @@ class AddShowrunnerTests(AddShowrunnerFixture):
             self.assertIsInstance(completion_receipt.read_receipt(receipt_path, staff.initial_snapshot()),
                                   completion_receipt.NoReceipt)
             self.assertEqual(self.staff.staff_file.read_bytes(), before)
-        starts = [row for row in self.herdr_calls() if row[2:4] == ["agent", "start"]]
+        starts = self.claude_arguments()
         self.assertEqual(len(starts), 1)
-        self.assertNotIn("--session-id", starts[0])
+        self.assertEqual(starts[0][0], "--session-id")
+        self.assertEqual(UUID(starts[0][1]).version, 4)
+        self.assertEqual(starts[0].count("--session-id"), 1)
         self.assertEqual([row for row in self.herdr_calls() if row[2:4] == ["agent", "prompt"]], [])
+        self.prepare_retained_showrunner_draft(native)
         submit = herdr.Herdr.submit_opening_prompt
 
         def published_before_work(client: herdr.Herdr, pane: str, opening: herdr.OpeningPrompt,
@@ -412,12 +500,13 @@ class AddShowrunnerTests(AddShowrunnerFixture):
             return submit(client, pane, opening, launched_at, timeout_ms)
 
         with (patch.object(herdr.Herdr, "submit_opening_prompt", new=published_before_work),
-              patch.object(herdr, "herdr_place_of", return_value=herdr.HerdrPlace("agents", "w1:p1"))):
+              patch.object(herdr, "process_placement", return_value=herdr.HerdrPlace("agents", "w1:p1"))):
             recovered = self.run_command("kid")
         self.assertEqual(recovered.returncode, 0, recovered.stdout + recovered.stderr)
-        self.assertEqual(sum(row[2:4] == ["agent", "start"] for row in self.herdr_calls()), 1)
-        self.assertEqual([row[-1] for row in self.herdr_calls() if row[2:4] == ["agent", "prompt"]],
-                         [f"/showrunner:produce {self.doc('kid')}"])
+        self.assertEqual(sum(fixture_claude_pane_launch(row) for row in self.herdr_calls()), 1)
+        self.assertEqual([row[-1] for row in self.herdr_calls() if row[2:4] == ["agent", "prompt"]], [])
+        self.assertEqual([row[2:] for row in self.herdr_calls() if row[2:4] == ["pane", "send-keys"]],
+                         [["pane", "send-keys", "w1:p1", "Enter"]])
         self.assertEqual(self.parent_of("kid"), "top")
         self.assertEqual([row.id for row in staff.find(kind="showrunner") if row.name == "kid"], [native])
         child, parent = staff.by_path("kid"), staff.by_path("top")
@@ -445,7 +534,7 @@ class AddShowrunnerTests(AddShowrunnerFixture):
         other_native = fixture_runtime_id("another-showrunner-backend")
         with (patch.object(completion_receipt, "read_launch_receipt",
                            wraps=completion_receipt.read_launch_receipt) as read,
-              patch.object(herdr, "herdr_place_of", return_value=herdr.HerdrPlace("agents", "w1:p1")),
+              patch.object(herdr, "process_placement", return_value=herdr.HerdrPlace("agents", "w1:p1")),
               patch.object(herdr.Herdr, "native_session", return_value=other_native)):
             retry = self.run_command("kid")
         self.assertEqual(retry.returncode, 2, retry.stdout + retry.stderr)
@@ -470,7 +559,7 @@ class AddShowrunnerTests(AddShowrunnerFixture):
         other_native = fixture_runtime_id("another-showrunner-backend")
         with (patch.object(completion_receipt, "read_launch_receipt",
                            wraps=completion_receipt.read_launch_receipt) as read,
-              patch.object(herdr, "herdr_place_of", return_value=herdr.HerdrPlace("agents", "w1:p1")),
+              patch.object(herdr, "process_placement", return_value=herdr.HerdrPlace("agents", "w1:p1")),
               patch.object(herdr.Herdr, "native_session", side_effect=[native, other_native])):
             with patch.object(add_showrunner, "running", return_value=False):
                 retry = self.run_command("kid")
@@ -500,13 +589,13 @@ class AddShowrunnerTests(AddShowrunnerFixture):
         parent = next(row for row in rows if row.name == "top")
         self.assertEqual(child.parent, staff.ReportsTo(parent.id))
         data, edge = self.staff.staff_file.read_bytes(), self.parent_of("kid")
-        calls = sum(row[2:4] == ["agent", "start"] for row in self.herdr_calls())
-        with patch.object(herdr, "herdr_place_of", return_value=herdr.HerdrPlace("agents", "w1:p1")):
+        calls = sum(fixture_claude_pane_launch(row) for row in self.herdr_calls())
+        with patch.object(herdr, "process_placement", return_value=herdr.HerdrPlace("agents", "w1:p1")):
             again = self.run_command("kid")
         self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
         self.assertIn("already started", again.stdout)
         self.assertEqual((self.staff.staff_file.read_bytes(), self.parent_of("kid")), (data, edge))
-        self.assertEqual(sum(row[2:4] == ["agent", "start"] for row in self.herdr_calls()), calls)
+        self.assertEqual(sum(fixture_claude_pane_launch(row) for row in self.herdr_calls()), calls)
 
     def test_new_showrunner_launches_on_picked_default_account_and_attaches_it(self) -> None:
         self.starts("cfc4564d-fed3-5803-9a4c-e3119733bb53", registers="kid")
@@ -529,20 +618,34 @@ class AddShowrunnerTests(AddShowrunnerFixture):
                           "CLAUDE_CONFIG_DIR": str(Path(self.env["HOME"]) / ".claude2"),
                           "CLAUDE_CODE_REMOTE_MEMORY_DIR": str(Path(self.env["HOME"]) / ".claude")})
         self.assertEqual(opened[-1], "--no-focus")
-        started = self.started()
-        self.assertEqual(started[started.index("--") + 1:], ["--model", "opus", "--effort", "high",
+        started, = self.claude_arguments()
+        self.assertEqual(UUID(started[1]).version, 4)
+        self.assertEqual(started, ["--session-id", started[1], "--model", "opus", "--effort", "high",
             "--remote-control", "kid", "-n", "kid", "--settings", '{"disableAgentView": true}'])
         self.assertEqual([row for row in calls if row[2:4] == ["agent", "prompt"]], [[
             "--session", "agents", "agent", "prompt", "w1:p1", f"/showrunner:produce {self.doc('kid')}"]])
 
+    def test_resume_refuses_an_unreadable_registry(self) -> None:
+        _ = self.doc("kid")
+        identity = fixture_runtime_id("unreadable-showrunner")
+        before = self.herdr_calls()
+        with patch.object(sessions, "session_liveness", return_value=sessions.SessionLivenessUnknown("registry denied")):
+            result = self.run_command("kid", "--resume", identity, "--cwd", str(self.root))
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("registry denied", result.stderr)
+        self.assertFalse(any(fixture_claude_pane_launch(call) for call in self.herdr_calls()[len(before):]))
+
     def test_resume_starts_in_the_given_directory_with_the_resume_prompt(self) -> None:
+        doc = self.doc("kid")
+        _ = doc.write_text("".join(line for line in doc.read_text().splitlines(keepends=True)
+                                   if not line.startswith(f"- **{MERGE_CHECKOUT_FIELD}:**")))
         self.starts("cfc4564d-fed3-5803-9a4c-e3119733bb53", registers="kid")
         elsewhere = self.root / "elsewhere"
         elsewhere.mkdir()
         result = self.run_command("kid", "--resume", "cfc4564d-fed3-5803-9a4c-e3119733bb53", "--cwd", str(elsewhere), "--account", "claude2")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.opened()[7], str(elsewhere))
-        args = self.started()
+        args, = self.claude_arguments()
         self.assertEqual(args[args.index("--resume") + 1], "cfc4564d-fed3-5803-9a4c-e3119733bb53")
         self.assertIn(["--session", "agents", "agent", "prompt", "w1:p1",
                        f"/showrunner:produce {self.doc('kid')} resume"], self.herdr_calls())
@@ -563,22 +666,36 @@ class AddShowrunnerTests(AddShowrunnerFixture):
         text = f"/showrunner:produce {child.doc} resume"
         elapsed = 0.0
         screen = "────────\n❯ \n────────"
+        shell = 998040
+        write_process(self.env, shell, 1, ["zsh"], {})
 
         def advance(seconds: float) -> None:
             nonlocal elapsed
             elapsed += seconds
 
+        clock = SimpleNamespace(monotonic=lambda: elapsed, sleep=advance)
+
         def visible(*args: str, deadline: float = math.inf) -> str:
             del deadline
             if args[:2] == ("pane", "process-info"):
+                running = Path(path).exists()
+                foreground, command = (pid, "claude") if running else (shell, "zsh")
                 return json.dumps({"result": {"process_info": {
-                    "shell_pid": 998040, "foreground_process_group_id": pid,
-                    "foreground_processes": [{"pid": pid, "name": "claude", "argv": ["claude"]}]}}})
+                    "shell_pid": shell, "foreground_process_group_id": foreground,
+                    "foreground_processes": [{"pid": foreground, "name": command, "argv": [command]}]}}})
+            if args[:2] == ("pane", "run"):
+                if args[3].startswith("if "):
+                    self.assertIn(" exec-claude --prepared ", args[3])
+                    _ = Path(path).write_text(record)
+                return ""
+            if args[:2] == ("agent", "get"):
+                if args[2] != "destination:p1":
+                    raise herdr_types.HerdrFailure("agent is absent", "agent_not_found")
+                self.assertTrue(Path(path).is_file())
+                return json.dumps({"result": {"agent": {"agent": "claude", "agent_status": "idle"}}})
+            if args[:2] == ("agent", "rename"):
+                return ""
             return screen
-
-        def started(*_args: object, **_kwargs: object) -> subprocess.CompletedProcess[str]:
-            _ = Path(path).write_text(record)
-            return subprocess.CompletedProcess([], 0, "", "")
 
         def turn(*, meta: bool) -> None:
             with transcript.open("a") as output:
@@ -613,9 +730,11 @@ class AddShowrunnerTests(AddShowrunnerFixture):
               patch.object(herdr, "shared_session", return_value="agents"),
               patch.object(herdr, "start_server"),
               patch.object(herdr, "open_tab", return_value="destination:p1") as tab,
-              patch.object(herdr, "time", SimpleNamespace(monotonic=lambda: elapsed, sleep=advance)),
+              patch.object(herdr, "time", clock),
+              patch.object(operation_deadline, "time", clock),
+              patch.object(script_prompts, "time", clock),
+              patch.object(worker_lifecycle, "time", clock),
               patch.object(herdr.Herdr, "panes", return_value=[{"pane_id": "destination:p1", "terminal_id": "destination-terminal", "workspace_id": "destination", "label": "kid"}]),
-              patch.object(herdr.Herdr, "start_command", side_effect=started),
               patch.object(herdr.Herdr, "readiness", return_value={"agent_status": herdr.AgentStatus.IDLE, "interactive_ready": True}) as readiness,
               patch.object(herdr.Herdr, "_prompt", autospec=True, side_effect=typed) as prompt,
               patch.object(herdr.Herdr, "run", side_effect=visible),
@@ -624,7 +743,7 @@ class AddShowrunnerTests(AddShowrunnerFixture):
         self.assertIsInstance(outcome, herdr.PromptSubmitted)
         self.assertEqual(prompt.call_count, 1)
         self.assertEqual(keys.call_count, 1)
-        readiness.assert_called_once_with("destination:p1")
+        self.assertEqual(readiness.call_args_list, [call("destination:p1")] * 3)
         self.assertEqual(tab.call_args.args[:3], ("agents", "kid", "kid"))
         self.assertGreaterEqual(elapsed, 5)
 
@@ -636,6 +755,7 @@ class AddShowrunnerTests(AddShowrunnerFixture):
                   patch.object(add_showrunner, "checked"),
                   patch.object(herdr, "shared_session", return_value="agents"),
                   patch.object(herdr, "start_server"), patch.object(herdr, "open_tab", return_value="destination:p1"),
+                  patch.object(herdr.Herdr, "run_in_pane"),
                   patch.object(herdr, "start_agent", return_value=outcome) as start,
                   patch.object(sessions, "session_liveness", return_value=sessions.SessionNotLive()),
                   patch.object(add_showrunner, "showrunner_appeared", return_value=True) as appeared,
@@ -808,11 +928,7 @@ class AddShowrunnerTests(AddShowrunnerFixture):
 
     def test_recorded_herdr_resume_without_an_account_passes_check_using_configured_group(self) -> None:
         self.resume_record()
-        for pid, parent, argv, environment in (
-            (991000, 0, ["herdr", "--session", "kid", "server"], {}),
-            (991001, 991000, ["claude"], {"HERDR_PANE_ID": "w1:p1"}),
-        ):
-            write_process(self.env, pid, parent, argv, environment)
+        write_process(self.env, 991000, 0, ["herdr", "--session", "kid", "server"], {})
         result = self.run_command("kid", "--resume", "cfc4564d-fed3-5803-9a4c-e3119733bb53", "--cwd", str(self.root), "--check")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("check: ok", result.stdout)
@@ -853,7 +969,7 @@ class AddShowrunnerTests(AddShowrunnerFixture):
         self.assertNotIn("caller-token", json.dumps(self.herdr_calls()))
 
     def test_showrunner_start_not_ready_returns_a_distinct_status_and_sends_no_prompt_or_key(self) -> None:
-        self.herdr_overrides["agent start"] = CommandResponse(code=1, stdout=json.dumps({
+        self.herdr_overrides["--session agents agent get w1:p1"] = CommandResponse(code=1, stdout=json.dumps({
             "error": {"code": "agent_not_ready", "message": "permission dialog"}}))
         screen = "Do you trust this folder?\n1. Yes\n2. No"
         self.herdr_overrides["--session agents pane read w1:p1 --source visible"] = CommandResponse(
@@ -872,7 +988,7 @@ class AddShowrunnerTests(AddShowrunnerFixture):
         result = self.run_command("kid")
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
         self.assertIn("fixture could not open workspace", result.stderr)
-        self.assertFalse(any(row[2:4] == ["agent", "start"] for row in self.herdr_calls()))
+        self.assertFalse(any(fixture_claude_pane_launch(row) for row in self.herdr_calls()))
         self.assertEqual(self.parent_of("kid"), "")
 
     def test_unreadable_herdr_inventory_refuses_before_starting_the_child(self) -> None:
@@ -1028,7 +1144,7 @@ class AddShowrunnerTests(AddShowrunnerFixture):
         result = self.run_command("kid")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertNotIn("SECRET", result.stdout + result.stderr)
-        self.assertEqual(self.started()[2:4], ["agent", "start"])
+        self.assertEqual(self.started()[2:4], ["pane", "run"])
         with patch.dict(os.environ, self.env):
             self.assertIsInstance(herdr.claude_trust(checkout, config), herdr.Trusted)
 
@@ -1041,6 +1157,9 @@ class AddShowrunnerTests(AddShowrunnerFixture):
             _ = subprocess.run(["git", "-C", str(main), *command], check=True, capture_output=True)
         (main / "sub").mkdir()
         self.trust(main)
+        document = self.doc("kid")
+        _ = document.write_text("\n".join(line for line in document.read_text().splitlines()
+                                           if not line.startswith(f"- **{MERGE_CHECKOUT_FIELD}:**")) + "\n")
         for folder in (main / "sub", self.root / "side"):
             with self.subTest(folder=folder.name):
                 result = self.run_command("kid", "--resume", "cfc4564d-fed3-5803-9a4c-e3119733bb53", "--cwd", str(folder), "--account", "claude2", "--check")
@@ -1058,7 +1177,7 @@ class AddShowrunnerTests(AddShowrunnerFixture):
         settings = cast(dict[str, dict[str, dict[str, bool]]], json.loads(config.read_text()))
         self.assertTrue(settings["projects"][str(checkout.resolve())]["hasTrustDialogAccepted"])
         self.assertTrue(settings["projects"][str(self.root)]["hasTrustDialogAccepted"])
-        self.assertEqual(self.started()[2:4], ["agent", "start"])
+        self.assertEqual(self.started()[2:4], ["pane", "run"])
 
     def test_an_unreadable_account_config_prints_one_anomaly_without_starting(self) -> None:
         config = Path(self.env["HOME"]) / ".claude2/.claude.json"
@@ -1068,7 +1187,7 @@ class AddShowrunnerTests(AddShowrunnerFixture):
         self.assertEqual(len(result.stderr.splitlines()), 1, result.stderr)
         self.assertIn(f"{self.root / 'kid-checkout'}: trust anomaly: {config}: JSONDecodeError", result.stderr)
         self.assertNotIn("SECRET", result.stderr)
-        self.assertFalse(any(row[2:4] == ["agent", "start"] for row in self.herdr_calls()))
+        self.assertFalse(any(fixture_claude_pane_launch(row) for row in self.herdr_calls()))
 
     def test_a_session_that_runs_no_production_is_refused(self) -> None:
         self.env["CODEX_THREAD_ID"] = fixture_runtime_id("unattached-showrunner-caller")

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from scripts.lint.memory_test_support import config_environment, write_config_fixture
+
 from scripts.production.staff_test_support import unit_membership, fixture_member, fixture_runtime_id
 
 import json
@@ -23,6 +25,7 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.atomic_file import write_bytes_atomic, write_text_atomic
 
 
+from scripts.agents import remote
 from scripts.production import fake_unit_host
 from scripts.production.cli_fixture import invoke_cli
 from scripts.production import showrunners, staff_sources
@@ -31,7 +34,7 @@ from scripts.production.fake_unit_host import HostedUnit
 from scripts.lib.socket_test_support import short_socket_directory
 from scripts.production import staff
 from scripts.production.staff_test_support import StaffTestCase
-from scripts.production.rename_test_support import bind_staff_fixture
+from scripts.production.bind_staff_test_support import bind_staff_fixture
 
 
 SCRIPT = Path(__file__).with_name("showrunners.py")
@@ -70,7 +73,8 @@ class ShowrunnerFixture(StaffTestCase):
     def setUp(self) -> None:
         super().setUp()
         self.config = self.root / "config" / "showrunners.conf"
-        self.config.parent.mkdir()
+        _ = config_environment(self.config.parent)
+        self.config.unlink()
         self.notifier = self.root / "notifier"
         self.notifier.mkdir()
         self.sessions = self.root / "sessions"
@@ -178,7 +182,7 @@ raise SystemExit(1)
 
     def environment(self, pane: str = "", caller: str = "") -> dict[str, str]:
         # Keep the caller identity and host observations isolated from the running suite.
-        return {**os.environ, "SHOWRUNNERS_CONFIG": str(self.config),
+        return {**os.environ, "CONF_DIR": str(self.config.parent),
                 "NOTIFIER_STATE_DIR": str(self.notifier), "NOTIFIER_SESSIONS_DIR": str(self.sessions),
                 "SHOWRUNNERS_SESSIONS": str(self.sessions_script),
                 "SHOWRUNNER_STATE_DIR": str(self.state), "SHOWRUNNERS_SEND": str(self.send_script),
@@ -211,7 +215,7 @@ raise SystemExit(1)
         doc = self.root / f"{production_name}-production.md"
         row = fixture_member("showrunner", name=production_name)
         self.instance(f"showrunner-{production_name}", target=f"session:{row.id}", doc=doc)
-        _ = staff.set_doc(row.id, staff.LiveDoc("natedev", doc))
+        _ = staff.set_doc(row.id, staff.LiveDoc(remote.local_machine(), doc))
         if running:
             pid = self.record(name or production_name, row.id)
             path = self.sessions / f"{pid}.json"
@@ -486,7 +490,9 @@ class ShowrunnerRegistryTests(ShowrunnerFixture):
 
     def test_failed_lookup_keeps_healthy_rows_and_reserves_inspection_budget(self) -> None:
         self.instance("showrunner-a-stalled", target="session:stalled-id", doc=self.doc)
-        self.instance("showrunner-b-healthy", target="session:healthy-id", doc=self.doc)
+        healthy_doc = self.root / "healthy-production.md"
+        _ = healthy_doc.write_text("# Healthy production\n")
+        self.instance("showrunner-b-healthy", target="session:healthy-id", doc=healthy_doc)
         for failure in (TimeoutError, OSError):
             clock = [100.0]
             errors = io.StringIO()
@@ -790,21 +796,33 @@ class ShowrunnerRegistryTests(ShowrunnerFixture):
         self.assertEqual((self.root / "herdr-responses.json").read_bytes(), before)
 
     def test_settings_read_each_file_change(self) -> None:
-        source = Path(__file__).parents[2] / "config/showrunners.conf"
-        text = source.read_text()
-        _ = self.config.write_text(text)
-        self.assertEqual(showrunners.load_settings_from(self.config)["stall_minutes"], 5)
-        _ = self.config.write_text(text.replace("stall_minutes=5", "stall_minutes=9"))
-        self.assertEqual(showrunners.load_settings_from(self.config)["stall_minutes"], 9)
+        home = self.root / "config-home"
+        _ = write_config_fixture(home / ".claude/config/showrunners.conf", "stall_minutes=12\n")
+        with mock.patch.dict(os.environ, {"CONF_DIR": str(self.config.parent), "HOME": str(home)}):
+            _ = write_config_fixture(self.config, "stall_minutes=5\n")
+            self.assertEqual(showrunners.load_settings()["stall_minutes"], 5)
+            _ = write_config_fixture(self.config, "stall_minutes=9\n")
+            self.assertEqual(showrunners.load_settings()["stall_minutes"], 9)
+            del os.environ["CONF_DIR"]
+            self.assertEqual(showrunners.load_settings()["stall_minutes"], 12)
 
     def test_settings_read_exact_staff_recipient_ids(self) -> None:
         row = fixture_member("showrunner", name="director")
         _ = self.config.write_text("# range: 0..100\nthreshold_percent=2\n"
-                                   + "# range: 0..\nrepeat_minutes=30\n# range: 0..\nstall_minutes=5\n"
+                                   + "# range: 0..\nstall_minutes=5\n"
                                    + f"faults_to={row.id}\nalways={row.id}\n")
         settings = showrunners.load_settings_from(self.config)
         self.assertEqual(settings["always"], [str(row.id)])
         self.assertEqual(settings["faults_to"], str(row.id))
+
+    def test_settings_ignore_the_removed_repeat_interval(self) -> None:
+        settings = ("# range: 0..100\nthreshold_percent=2\n"
+                    + "# range: 0..\nstall_minutes=5\nfaults_to=fixture\nalways=\n")
+        expected = showrunners.ShowrunnerSettings(threshold_percent=2, stall_minutes=5, faults_to="fixture", always=[])
+        for extra in ("", "# range: 0..\nrepeat_minutes=30\n", "# range: 0..\nrepeat_minutes=invalid\n"):
+            with self.subTest(extra=extra):
+                _ = self.config.write_text(settings + extra)
+                self.assertEqual(showrunners.load_settings_from(self.config), expected)
 
     def test_an_absent_or_invalid_settings_file_names_the_file(self) -> None:
         for contents in (None, "invalid configuration", "always=wrong"):

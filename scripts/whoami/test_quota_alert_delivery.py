@@ -1,23 +1,25 @@
 """Quota alerts: delivery."""
 
 from __future__ import annotations
+from scripts.lib import conf
+from scripts.lint.memory_test_support import write_config_fixture
 
 import io
+import os
+from pathlib import Path
 import json
-import shutil
 import subprocess
 import sys
 import unittest
-from pathlib import Path
 from contextlib import redirect_stdout
 from datetime import timedelta
 from typing import cast, override
 from unittest import mock
 
 from scripts.lib.test_models_registry import write_registry
+from scripts.accounts import role_map
 from scripts.accounts.home_test_support import scratch_accounts_config
 from scripts.message import send_budget
-from scripts.agents import remote
 from scripts.whoami import quota_alert_test_support as support
 from scripts.whoami import quota_alert
 from scripts.notify import review
@@ -54,23 +56,24 @@ class QuotaAlertTests(support.SeededQuotaReminderFixture):
         for summary, text, ask in self.pushed:
             self.assertLess(len(summary), 45)
             self.assertLess(len("Action: " + ask.action + "\n" + text), 500)
-            self.assertTrue(remote.local_machine() in ask.action or "chatgpt.com/codex/settings/usage" in ask.action)
+            self.assertTrue("natedev Claude session" in ask.action or "chatgpt.com/codex/settings/usage" in ask.action)
             self.assertLessEqual(text.count("recommended"), 1)
 
     def test_every_user_push_states_its_action_as_send_py_requires(self) -> None:
-        _ = write_registry(quota_alert.REGISTRY, {"direct.claude": {"impl": "opus:ultra"}}, base_text=REGISTRY)
+        _ = write_registry(conf.path("models"), {"direct.claude": {"impl": "opus:ultra"}}, base_text=REGISTRY)
         claude = self.note("claude2.md", "active", "0", limit_reset_count="3")
         codex = self.note("codex1.md", "active", "0")
         spare = self.note("claude1.md", "inactive", "80", login="spare@example.invalid")
-        sends = self.user_sends(lambda: self.alert([claude, codex, spare], self.now))
-        sends |= self.user_sends(lambda: self.block([codex], self.now))
+        with mock.patch("socket.gethostname", return_value=role_map.ROLE_MAP_HOST):
+            sends = self.user_sends(lambda: self.alert([claude, codex, spare], self.now))
+            sends |= self.user_sends(lambda: self.block([codex], self.now))
         notes = [title for title, (need, _action) in sends.items() if need == "note"]
         self.assertEqual(len(notes), 1)
         for title in notes:
             _ = sends.pop(title)
         self.assertEqual(sends, {
-            "quota_alert: codex1 now uses paid credits": ("decision", ActionRequired(
-                f"To stop it, remove codex1 from codex_credit_accounts in ~/.claude/config/accounts.conf on {remote.local_machine()}")),
+            "codex1 uses credits: balance unknown": ("decision", ActionRequired(
+                "To stop it, run in a natedev Claude session: /tune accounts codex_credit_accounts codex2 codex3 codex4")),
             "Codex work stopped for lack of usage": ("decision", ActionRequired(REFUSAL_ACTION)),
         })
 
@@ -85,11 +88,11 @@ class QuotaAlertTests(support.SeededQuotaReminderFixture):
             self.assertEqual(REAL_TELL_USER(push), quota_alert.PushFailed("sender unavailable"))
 
     def test_user_send_uses_configured_review_limit_without_shortening_agent_relays(self) -> None:
-        config = self.root / "notify.conf"
-        _ = config.write_text("REVIEW_TIMEOUT_SECONDS=90\n")
+        settings = Path(os.environ["CONF_DIR"]) / "accounts.conf"
+        _ = write_config_fixture(settings, "quota_relay_timeout_seconds=40\n")
+        _ = write_config_fixture(settings.with_name("notify.conf"), "review_timeout_seconds=90\n")
         done = subprocess.CompletedProcess(["send.py"], 0, "SENT: to the user", "")
-        with (mock.patch.object(review, "NOTIFY_CONFIG", config),
-              mock.patch.object(subprocess, "run", return_value=done) as run):
+        with mock.patch.object(subprocess, "run", return_value=done) as run:
             self.assertIsInstance(REAL_TELL_USER(render("quota.claude_next_move", account="claude2", remaining="0%")), quota_alert.PushSent)
             command = cast(list[str], run.call_args.args[0])
             self.assertEqual(float(command[command.index("--timeout") + 1]), review.user_send_seconds())
@@ -103,11 +106,10 @@ class QuotaAlertTests(support.SeededQuotaReminderFixture):
     def test_relay_reads_the_current_account_timeout(self) -> None:
         config = self.enterContext(scratch_accounts_config()) / "accounts.conf"
         for name in ("send", "postmaster", "codex_daemon"):
-            _ = shutil.copyfile(Path(__file__).resolve().parents[2] / "config" / f"{name}.conf", config.with_name(f"{name}.conf"))
-        original = config.read_text()
+            _ = write_config_fixture(config.with_name(f'{name}.conf'))
         done = subprocess.CompletedProcess([], 0, "SENT: fixture", "")
         for limit in (40, 55):
-            _ = config.write_text(original.replace("quota_relay_timeout_seconds=40", f"quota_relay_timeout_seconds={limit}"))
+            _ = write_config_fixture(config, f"quota_relay_timeout_seconds={limit}\n")
             with self.subTest(limit=limit), mock.patch.object(subprocess, "run", return_value=done) as run:
                 self.assertIsNone(REAL_RELAY("fixture", "message", None))
                 command = cast(list[str], run.call_args.args[0])
@@ -115,7 +117,7 @@ class QuotaAlertTests(support.SeededQuotaReminderFixture):
                 self.assertEqual(run.call_args.kwargs["timeout"], send_budget.seconds(limit - quota_alert.KILL_GRACE))
 
     def test_failed_codex_reminder_retries_phone_delivery_without_session_alerts(self) -> None:
-        _ = quota_alert.CONFIG.write_text(quota_alert.CONFIG.read_text().replace("threshold_percent=1", "threshold_percent=2"))
+        _ = conf.path("showrunners").write_text(conf.path("showrunners").read_text().replace("threshold_percent=1", "threshold_percent=2"))
         note = self.note("codex1.md", "active", "2")
         self.push_errors.append(quota_alert.PushFailed("fixture offline"))
         log = self.alert([note], self.now)

@@ -9,31 +9,33 @@ except FileNotFoundError:
 
 import argparse
 import json
-from collections.abc import Iterator, Mapping
+from collections.abc import Mapping
 from contextlib import chdir
 import os
 import shlex
 import subprocess
 import sys
 import time
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, NamedTuple, TypedDict, cast, override
+from typing import TYPE_CHECKING, NamedTuple, cast, override
 
-from scripts.production import staff, unit_lookup, staff_sources, unit_config, session_staff
+from scripts.production import production_log, staff, unit_lookup, staff_sources, unit_config, session_staff
 from scripts.herdr import herdr_types
 from scripts.herdr import pane_launch
 from scripts.herdr import herdr
-from scripts.agents import remote
-from scripts.lib import build_folders, git_exclude, git_files, models_registry
-from scripts.lib.transcripts import open_transcript, transcript_paths
+from scripts.agents import pane_record, remote
+from scripts.lib import autocompact, build_folders, git_exclude, git_files, models_registry
+from scripts.worktree import worktree_records, worktrees
 
 SCRIPTS = Path(__file__).resolve().parents[1]
-from scripts.production import autocompact
 from scripts.message import sessions
 from scripts.production import unit_names
-from scripts.production.production_doc import Production, Refusal, read_production
+from scripts.production.production_doc import (
+    EnrolledPaths, LegacyProduction, Production, ProductionPathsError, Refusal,
+    read_production, resolve_production_paths,
+)
 
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.production.staff_sources import ensure_staff_showrunner as ensure_staff_showrunner
@@ -62,35 +64,6 @@ class BriefGiven(NamedTuple):
 class Standby(NamedTuple):
     # A permanent unit is a standby unit that wrap never retires.
     permanent: bool = False
-
-
-class StandardLaunch(NamedTuple):
-    pass
-
-
-class ProfiledLaunch(NamedTuple):
-    """A unit that runs outside its worktree, with flags of its own and one more line of duty."""
-
-    cwd: Path
-    flags: tuple[str, ...]
-    duty: str
-
-
-LaunchProfile = StandardLaunch | ProfiledLaunch
-
-
-def launch_profile(responsibilities: tuple[str, ...]) -> LaunchProfile:
-    """The nightly-review unit reads every repository from ~/rust under its own read-only settings."""
-    if "nightly-review" not in responsibilities:
-        return StandardLaunch()
-    home = Path.home()
-    return ProfiledLaunch(
-        home / "rust",
-        ("--add-dir", "/etc/nixos", "--add-dir", str(home / ".claude"),
-         "--settings", str(SCRIPTS / "nightly_review" / "settings.json")),
-        "You run read-only from ~/rust; your worktree holds no work. Each night the nightly timer sends you "
-        + "the night's review: follow ~/.claude/commands/nightly_review.md for the night and modes it names.",
-    )
 
 
 class NewSession(NamedTuple):
@@ -143,6 +116,8 @@ class Effort(NamedTuple):
 class DirectorAgent(NamedTuple):
     model: str
     effort: DefaultEffort | Effort
+    configuration: models_registry.LaunchModelConfiguration | models_registry.FreshLaunchConfiguration = (
+        models_registry.FreshLaunchConfiguration())
 
 
 class OmittedCell(NamedTuple):
@@ -182,6 +157,7 @@ class UnitLaunchConfiguration:
     timeout: float
     responsibilities: tuple[str, ...] = ()
     unit_type: staff.UnitType = "direct"
+    code_mode: staff.CodeMode | staff.NoCodeMode = field(default_factory=staff.NoCodeMode)
 
     @property
     def plan_path(self) -> Path:
@@ -204,21 +180,15 @@ class UnitLaunchConfiguration:
         return "brief" if isinstance(self.plan, BriefGiven) else self.plan_cell
 
     @property
-    def profile(self) -> LaunchProfile:
-        return launch_profile(self.responsibilities)
-
-    @property
     def unit_id(self) -> str:
         raise NotImplementedError
 
     @property
     def session_cwd(self) -> Path:
-        """Where the session runs: a resumed one where its transcript lives, a new one in the worktree
-        or where its launch profile names."""
+        """Where the session runs: a resumed one where its transcript lives, a new one in the worktree."""
         if isinstance(self.session, ResumedSession):
             return self.session.cwd
-        profile = self.profile
-        return profile.cwd if isinstance(profile, ProfiledLaunch) else self.worktree
+        return self.worktree
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -279,7 +249,7 @@ def require_merge_branch(production: Production) -> None:
     """Require the parent checkout on its merge branch before any change."""
     branch = git(production, "branch", "--show-current").stdout.strip()
     if branch != production.merge_branch:
-        raise Refusal(f"Showrunner checkout is not on {production.merge_branch}")
+        raise Refusal(f"The production checkout is not on {production.merge_branch}")
 
 
 def relative_plan(production: Production, raw: str) -> Path:
@@ -288,15 +258,51 @@ def relative_plan(production: Production, raw: str) -> Path:
     try:
         return resolved.relative_to(production.checkout)
     except ValueError as error:
-        raise Refusal("plan must be inside Showrunner checkout") from error
+        raise Refusal("the plan must be inside the production checkout") from error
 
 
-def stub_plan(production: Production, branch: str) -> Path:
-    """Name a brief's stub plan beside the production doc, relative to Showrunner checkout."""
+def document_paths(production: Production) -> EnrolledPaths | LegacyProduction:
     try:
-        return production.doc.parent.relative_to(production.checkout) / f"{branch}.md"
+        return resolve_production_paths(production.doc)
+    except ProductionPathsError as error:
+        raise Refusal(str(error)) from error
+
+
+def require_serving_merge_unit(production: Production, unit_type: staff.UnitType,
+                               paths: EnrolledPaths | LegacyProduction) -> None:
+    """Require an existing merge unit before an enrolled production adds another unit."""
+    if (unit_type != "merge" and isinstance(paths, EnrolledPaths)
+            and staff.serving_merge_unit(production.owner.id) is None):
+        raise Refusal(f"{production.name}: add a merge unit before adding other units")
+
+
+def stub_plan(production: Production, unit: str) -> Path:
+    """Place the tracked brief beside the document's relative path."""
+    name = unit_names.branch(production.name, unit_names.stem(unit))
+    paths = document_paths(production)
+    checkout = paths.main if isinstance(paths, EnrolledPaths) else production.checkout
+    try:
+        return production.doc.parent.relative_to(checkout) / f"{name}.md"
     except ValueError as error:
-        raise Refusal("production doc must be inside Showrunner checkout") from error
+        raise Refusal(f"production doc must be inside {checkout}") from error
+
+
+def require_unit_worktree(production: Production, worktree: Path, branch: str) -> None:
+    """Keep a unit out of the showrunner checkout and the production merge branch."""
+    if worktree.resolve() == production.checkout.resolve():
+        raise Refusal(f"{worktree}: a unit cannot use the showrunner checkout")
+    if branch == production.merge_branch:
+        raise Refusal(f"{worktree}: a unit cannot use the production merge branch {branch}")
+
+
+def default_worktree(production: Production, unit: str) -> Path:
+    word = build_folders.repo_word(production.checkout)
+    path = build_folders.worktree_path(word, unit, worktrees.UNIT_WORKTREE_NAME)
+    legacy = path.with_name("director")
+    if not os.path.lexists(path) and worktree_records.checkout_record(path) is None:
+        if worktree_records.checkout_record(legacy) is not None:
+            return legacy
+    return path
 
 
 def launch_request(args: argparse.Namespace, *,
@@ -307,6 +313,8 @@ def launch_request(args: argparse.Namespace, *,
         name = unit_names.name(cast(str, args.name))
     except unit_names.BadName as error:
         raise Refusal(str(error)) from error
+    if name in ("main", "ci"):
+        raise Refusal(f"unit name {name!r} is reserved")
     given_plan = cast(str | None, args.plan)
     given_brief = cast(str | None, args.brief)
     standby = cast(bool, args.standby)
@@ -333,11 +341,14 @@ def launch_request(args: argparse.Namespace, *,
         member = checked_unit_member(production, name, record)
         folder = (member.row.worktree.path if isinstance(member, staff_sources.MemberFound)
                   and isinstance(member.row.worktree, staff.PresentWorktree)
-                  else unit_names.worktree(production.checkout, unit_names.stem(name)))
+                  else default_worktree(production, name))
         try:
-            saved_plan = unit_config.default_plan(folder, production.doc, name)
+            saved = unit_config.read(folder, cleanup=False)
         except unit_config.ConfigRefused as error:
             raise Refusal(str(error)) from error
+        if isinstance(saved, unit_config.ConfigMissing):
+            raise Refusal(f"plan default is missing from {folder / '.unit.toml'}")
+        saved_plan = saved.plan
         if isinstance(saved_plan, unit_config.PlanFile):
             given_plan = str(saved_plan.path)
         else:
@@ -345,15 +356,12 @@ def launch_request(args: argparse.Namespace, *,
             permanent = isinstance(saved_plan, unit_config.PermanentPlan)
     if sum((given_plan is not None, given_brief is not None, standby, permanent)) != 1:
         raise Refusal("give exactly one of --plan, --brief, --standby, or --permanent")
-    kebab = unit_names.stem(name)
-    branch = unit_names.branch(production.name, kebab)
-    worktree = unit_names.worktree(production.checkout, kebab)
     plan: PlanGiven | BriefGiven | Standby
     if given_plan is not None:
         plan = PlanGiven(relative_plan(production, given_plan))
     elif given_brief is not None:
         assert given_brief is not None
-        plan = BriefGiven(given_brief, stub_plan(production, branch))
+        plan = BriefGiven(given_brief, stub_plan(production, name))
     else:
         plan = Standby(permanent)
     identity = attached if attached is not None else resumed
@@ -384,6 +392,27 @@ def launch_request(args: argparse.Namespace, *,
         requested_type = saved_type
     member = checked_unit_member(production, name, record,
         identity=session_staff.LiveSession(identity) if identity is not None else session_staff.NO_SESSION)
+    worktree = default_worktree(production, name)
+    branch = worktrees.main_unit_branch(name)
+    if isinstance(member, staff_sources.MemberFound) and isinstance(member.row.worktree, staff.PresentWorktree):
+        recorded = unit_lookup.local_worktree(member).path
+        if isinstance(session, NewSession) or recorded != worktree or os.path.lexists(recorded):
+            saved_make = worktree_records.checkout_record(recorded)
+            if saved_make is not None and worktrees.pending_checkout(recorded, production.checkout, saved_make.branch):
+                branch = saved_make.branch
+            else:
+                observed = git(replace(production, checkout=recorded), "branch", "--show-current", check=False)
+                branch = observed.stdout.strip()
+                if observed.returncode or not branch:
+                    raise Refusal(f"{recorded}: cannot read the recorded worktree branch")
+            require_unit_worktree(production, recorded, branch)
+            worktree = recorded
+    else:
+        legacy_branch = worktrees.extra_unit_branch(name, worktree.name)
+        if (worktrees.pending_checkout(worktree, production.checkout, legacy_branch)
+                or (os.path.lexists(worktree)
+                    and worktree_records.registered_checkout(worktree, production.checkout, legacy_branch))):
+            branch = legacy_branch
     unit_type = requested_type or "direct"
     if isinstance(member, staff_sources.MemberFound):
         if not isinstance(member.row.unit_type, staff.UnitDetails):
@@ -403,6 +432,7 @@ def launch_request(args: argparse.Namespace, *,
         timeout=timeout,
         responsibilities=tuple(cast(list[str], getattr(args, "responsibility", None) or [])),
         unit_type=unit_type,
+        code_mode=staff.CodeMode() if getattr(args, "code_mode", False) else staff.NoCodeMode(),
     )
 
 
@@ -414,8 +444,8 @@ def plan_text(config: unit_config.UnitConfig) -> str:
 
 
 def row_is_present(request: RequestedUnitLaunch, member: staff_sources.MemberFound | staff_sources.NoSuchMember,
-                   record: staff.StaffSnapshot) -> NoUnitRow | ExistingUnitRow:
-    """Read an admitted unit from its staff worktree; a resumed session keeps that worktree and branch."""
+                   record: staff.StaffSnapshot, *, pending: bool) -> NoUnitRow | ExistingUnitRow:
+    """Read the unit configuration in its recorded worktree."""
     holder = record.unit_by_worktree(remote.local_machine(), request.worktree)
     if holder is not None and (isinstance(member, staff_sources.NoSuchMember) or holder.id != member.row.id):
         raise Refusal(f"worktree {request.worktree} for {request.unit} is already used by {holder.name}")
@@ -423,6 +453,9 @@ def row_is_present(request: RequestedUnitLaunch, member: staff_sources.MemberFou
                 else request.worktree)
     config = unit_config.read(worktree, cleanup=False)
     if isinstance(config, unit_config.ConfigMissing):
+        if (not pending and isinstance(request.session, NewSession) and isinstance(member, staff_sources.MemberFound)
+                and isinstance(member.row.worktree, staff.PresentWorktree)):
+            raise Refusal(config.reason)
         return NoUnitRow()
     branch = subprocess.run(["git", "-C", str(worktree), "branch", "--show-current"],
                             text=True, capture_output=True, check=False).stdout.strip()
@@ -445,7 +478,7 @@ def recorded_mode(request: UnitLaunch, plan: str) -> str:
             return subject.removeprefix(subject_prefix).removesuffix(")")
     if plan in ("standby", "permanent"):
         return plan
-    stub = stub_plan(request.production, request.branch)
+    stub = stub_plan(request.production, request.identity.unit)
     if plan == stub.as_posix():
         path = request.production.checkout / stub
         # A missing stub is a brief whose stub write stopped after its config was published.
@@ -456,6 +489,7 @@ def recorded_mode(request: UnitLaunch, plan: str) -> str:
 
 def worktree_on_branch(request: UnitLaunch) -> bool:
     worktree = request.worktree
+    require_unit_worktree(request.production, worktree, request.branch)
     if not worktree.exists() and not worktree.is_symlink():
         return False
     top = subprocess.run(["git", "-C", str(worktree), "rev-parse", "--show-toplevel"],
@@ -500,7 +534,7 @@ def director_agent(request: UnitLaunch) -> DirectorAgent:
     family, model, effort = values
     if family != "claude":
         raise Refusal(f"unit directors launch only on claude; production.director resolves to {family} ({model})")
-    return DirectorAgent(model, Effort(effort) if effort else DefaultEffort())
+    return DirectorAgent(model, Effort(effort) if effort else DefaultEffort(), configuration)
 
 
 def _is_excluded_standing_plan(production: Production, plan: Path) -> bool:
@@ -513,7 +547,7 @@ def _is_excluded_standing_plan(production: Production, plan: Path) -> bool:
 
 
 def preflight(request: RequestedUnitLaunch, selected: ClaudeLaunchAccount, *,
-              record: staff.StaffSnapshot | None = None) -> ReadyToLaunch:
+              record: staff.StaffSnapshot | None = None, director: DirectorAgent | None = None) -> ReadyToLaunch:
     del selected
 
     handoff: NoSessionHandoff | RunningSessionHandoff = NoSessionHandoff()
@@ -538,12 +572,15 @@ def preflight(request: RequestedUnitLaunch, selected: ClaudeLaunchAccount, *,
     member = checked_unit_member(production, request.unit, record,
                                  identity=(session_staff.LiveSession(request.session.session_id)
                                            if isinstance(request.session, ResumedSession) else session_staff.NO_SESSION))
+    paths = document_paths(production)
+    if isinstance(paths, LegacyProduction) and not production.doc.is_relative_to(production.checkout):
+        raise Refusal("the production document must be inside its Git checkout")
+    if isinstance(member, staff_sources.NoSuchMember):
+        with staff.supplied_snapshot(record):
+            require_serving_merge_unit(production, request.unit_type, paths)
     require_merge_branch(production)
-    try:
-        _ = production.doc.relative_to(production.checkout)
-    except ValueError as error:
-        raise Refusal("production doc must be inside Showrunner checkout") from error
-    existing = row_is_present(request, member, record)
+    pending = worktrees.pending_checkout(request.worktree, production.checkout, request.branch)
+    existing = row_is_present(request, member, record, pending=pending)
     plan_context: ProductionPlanRequired | ExistingConversationPlan = ProductionPlanRequired()
     if (isinstance(existing, ExistingUnitRow)
             and isinstance(request.session, ResumedSession)
@@ -553,6 +590,7 @@ def preflight(request: RequestedUnitLaunch, selected: ClaudeLaunchAccount, *,
         if request.session.cwd != existing.worktree.resolve() and not resuming_opening:
             raise Refusal(f"unit {request.unit} resumes in {request.session.cwd}; its staff row names {existing.worktree}")
         request = replace(request, worktree=existing.worktree, branch=existing.branch)
+        pending = worktrees.pending_checkout(request.worktree, production.checkout, request.branch)
     launch = UnitLaunch(
         production=request.production,
         identity=UnitIdentity(request.unit, request.requested_name),
@@ -564,8 +602,9 @@ def preflight(request: RequestedUnitLaunch, selected: ClaudeLaunchAccount, *,
         timeout=request.timeout,
         responsibilities=request.responsibilities,
         unit_type=request.unit_type,
+        code_mode=request.code_mode,
     )
-    if launch.worktree.exists():
+    if not pending and launch.worktree.exists():
         git_exclude.require_untracked_ignored(launch.worktree, ".unit.toml", planned_pattern="/.unit.toml")
     plan_transition: NoPlanTransition | BriefToPlanTransition = NoPlanTransition()
     if isinstance(existing, ExistingUnitRow):
@@ -585,10 +624,11 @@ def preflight(request: RequestedUnitLaunch, selected: ClaudeLaunchAccount, *,
     config = configuration_for(launch)
     launch = replace(launch, responsibilities=config.responsibilities,
                      port=SuppliedCell(str(config.port.number)) if isinstance(config.port, unit_config.AppPort) else launch.port)
-    has_worktree = worktree_on_branch(launch)
+    require_unit_worktree(production, launch.worktree, launch.branch)
+    has_worktree = False if pending else worktree_on_branch(launch)
     local_branch = git(production, "show-ref", "--verify", "--quiet",
                        f"refs/heads/{request.branch}", check=False).returncode == 0
-    if (local_branch or remote_head(production, request.branch)) and not has_worktree:
+    if not has_worktree and ((local_branch and not pending) or remote_head(production, request.branch)):
         raise Refusal(f"branch {request.branch} already exists")
     if isinstance(launch.plan, PlanGiven) and isinstance(plan_context, ProductionPlanRequired):
         result = git(production, "show", f"{production.merge_branch}:{launch.plan.path.as_posix()}", check=False)
@@ -602,7 +642,7 @@ def preflight(request: RequestedUnitLaunch, selected: ClaudeLaunchAccount, *,
         saved_words = source[1].split("\n\n", 1) if len(source) == 2 else []
         if len(saved_words) != 2 or saved_words[1] != launch.plan.words + "\n":
             raise Refusal(f"stub plan {launch.plan.stub} already exists with different content")
-    return ReadyToLaunch(launch, existing, director_agent(launch), handoff, plan_transition)
+    return ReadyToLaunch(launch, existing, director_agent(launch) if director is None else director, handoff, plan_transition)
 
 
 def attach_source(session_id: str, pid: int) -> RunningSessionHandoff:
@@ -723,11 +763,16 @@ def ensure_worktree(request: UnitLaunch) -> None:
     """
     production = request.production
     worktree = request.worktree
-    if worktree.exists():
-        _ = worktree_on_branch(request)
-    else:
-        _ = build_folders.create_build_folder(build_folders.LinkedEditableRepository(
-            worktree, production.checkout, build_folders.NewWorktreeBranch(request.branch, production.merge_branch)))
+    require_unit_worktree(production, worktree, request.branch)
+    word = build_folders.repo_word(production.checkout)
+    layout = worktrees.unit_checkout_output(worktree, word, request.identity.unit)
+    try:
+        _ = worktrees.create_checkout(
+            worktree, production.checkout, build_folders.NewWorktreeBranch(request.branch, production.merge_branch),
+            layout, owner=request.identity.unit, merge_branch=production.merge_branch,
+            allow_existing=True, record_adoption=True)
+    except worktree_records.Refused as error:
+        raise Refusal(str(error)) from error
     if isinstance(request.plan, PlanGiven):
         destination = worktree / request.plan.path
         if not destination.exists():
@@ -754,10 +799,8 @@ def prompt_for(request: UnitLaunch) -> str:
                   f"~/.claude/scripts/production/showrunners.py address {production.name}` prints (look it up "
                   "before each message: it changes when the showrunner restarts)")
     if isinstance(request.plan, Standby):
-        profile = request.profile
         kept = " You are permanent: wrap never retires you." if request.plan.permanent else ""
-        place = (f" {profile.duty} Do nothing until it or the showrunner sends you work." if isinstance(profile, ProfiledLaunch)
-                 else f" Work only in your worktree {request.worktree}, branch {request.branch}. "
+        place = (f" Work only in your worktree {request.worktree}, branch {request.branch}. "
                  + "Do nothing until the showrunner sends you work.")
         prompt = (f"You are {request.identity.unit} in production {production.name} (doc {doc}), under "
                   f"{showrunner}, on standby.{kept}{place}")
@@ -833,13 +876,20 @@ def launch_session(
         arguments.extend(["--resume", session_id])
     else:
         session_id = ""
-    if autocompact_window:
-        arguments.extend(["--autocompact", autocompact_window])
+    configuration = (models_registry.optional_launch_snapshot()
+                     if isinstance(director.configuration, models_registry.FreshLaunchConfiguration)
+                     else director.configuration)
+    arguments.extend(models_registry.compact_window_arguments(
+        "unit", configuration=configuration, unit_window=autocompact_window))
+    environment = configuration.environment(environment)
     saved_name = request.identity.session
     session_name = LaunchNames.read().name(session_id, saved_name)
-    profile = request.profile
-    flags = profile.flags if isinstance(profile, ProfiledLaunch) else ("--settings", '{"disableAgentView": true}')
-    arguments.extend(["--remote-control", session_name, "-n", session_name, *flags])
+    if isinstance(request.code_mode, staff.CodeMode):
+        # Code Mode has no remote control, so the session keeps only its name.
+        environment["CLAUDE_CODE_EXPERIMENTAL_CODE_MODE"] = "1"
+    else:
+        arguments.extend(["--remote-control", session_name])
+    arguments.extend(["-n", session_name, "--settings", '{"disableAgentView": true}'])
     timeout_ms = int(request.timeout * 1000)
     pending = opening_record(request.production, request.unit_id)
     pending.parent.mkdir(parents=True, exist_ok=True)
@@ -849,21 +899,22 @@ def launch_session(
             "unit_type": request.unit_type,
             "prompt": prompt, "launched_at": datetime.now(UTC).isoformat(),
         }) + "\n")
-        _ = ensure_staff_unit(request.production, request.unit_id,
+        row = ensure_staff_unit(request.production, request.unit_id,
             worktree=staff.PresentWorktree(remote.local_machine(), request.worktree.resolve()),
             runtime_id=transcript.session_id, unit_type=request.unit_type)
+        if isinstance(request.code_mode, staff.CodeMode):
+            _ = staff.set_code_mode(row.id)
     host = herdr.shared_session()
     _ = herdr.start_server(host, timeout_ms)
     production = request.production
     launched = herdr.launch_agent(host, production.name,
         session_name, str(request.session_cwd), environment, kind="claude", agent=host_session_name(request),
-        agent_arguments=arguments, opening=herdr.OpeningPrompt(prompt, herdr.SessionTranscript(selected.dir, session_id),
-            published),
+        agent_arguments=arguments, opening=herdr.OpeningPrompt(prompt, herdr.SessionTranscript(selected.dir, session_id), published),
         timeout_ms=timeout_ms)
     if isinstance(launched, herdr.nix_env.Refused):
         raise Refusal(launched.reason)
     outcome = launched.outcome
-    if isinstance(outcome, herdr.PromptSubmitted):
+    if isinstance(outcome, herdr.PromptSubmitted) and outcome.publication_error is None:
         pending.unlink(missing_ok=True)
     return outcome if isinstance(outcome, (herdr.PromptSubmitted, herdr.PromptNotSubmitted)) else herdr.PromptNotSubmitted("launcher returned no submit proof")
 
@@ -929,22 +980,23 @@ def finish_opening(request: UnitLaunch, marked: LabeledSessionFound) -> herdr.Pr
         runtime_id=transcript.session_id, unit_type=saved_unit_type(fields))
     at = datetime.fromisoformat(fields["launched_at"])
     outcome = herdr.submitted_prompt(transcript, fields["prompt"], at)
-    if not isinstance(outcome, herdr.PromptSubmitted):
-        outcome = herdr.Herdr(marked.unit.place.session).submit_opening_prompt(
-            marked.unit.place.pane, herdr.OpeningPrompt(fields["prompt"], transcript), at, int(request.timeout * 1000))
-    if isinstance(outcome, herdr.PromptSubmitted):
+    if outcome.state != "confirmed":
+        place = marked.unit.place
+        opening = herdr.OpeningPrompt(fields["prompt"], transcript, may_type=False)
+        outcome = herdr.Herdr(place.session).submit_opening_prompt(place.pane, opening, at, int(request.timeout * 1000))
+    if outcome.state == "confirmed" and outcome.publication_error is None:
         pending.unlink(missing_ok=True)
     return outcome
 
 
-def close_untyped_session(request: UnitLaunch, outcome: herdr.PromptNotSubmitted) -> str:
+def close_unsent_session(request: UnitLaunch, outcome: herdr.PromptSubmitOutcome) -> str:
     """Close a new session that never got its prompt, so no half-started unit stays behind.
 
     The staff row, .unit.toml and worktree stay: the same command finds them and starts the session
     again. A prompt typed even once may have started work, so that session stays open.
     """
 
-    if not outcome.never_typed:
+    if outcome.state != "not_sent":
         return ""
     found = launched_unit(request)
     if isinstance(found, NoLabeledSession):
@@ -996,7 +1048,9 @@ def launched_unit(request: UnitLaunch | RequestedUnitLaunch) -> LabeledSessionFo
     pending = _pending_launch(request)
     if isinstance(pending, LivePendingOpening):
         native = pending.session_id
-        place = herdr.herdr_place_of(pending.process.pid)
+        place = herdr.process_placement(pending.process.pid)
+        if isinstance(place, herdr.UnprovedHerdrPlacement):
+            raise Refusal(place.reason)
         if isinstance(place, herdr.NotInHerdr):
             raise Refusal(f"pending session {native} runs outside herdr")
         observed = herdr.Herdr(place.session).native_session(place.pane, "claude", request.timeout)
@@ -1004,8 +1058,11 @@ def launched_unit(request: UnitLaunch | RequestedUnitLaunch) -> LabeledSessionFo
             raise Refusal(f"pending session {native} differs from pane identity {observed}")
         return LabeledSessionFound(unit_lookup.LabeledSession(name,
             unit_lookup.LiveClaude(name, native, "", pending.process.pid), place, identity=unit_lookup.LiveSession(native)))
-    unit = unit_lookup.labeled_session(request.production.name, name)
-    return NoLabeledSession() if unit is None else LabeledSessionFound(unit)
+    try:
+        pane = unit_lookup.labeled_session(request.production.name, name)
+    except OSError as error:
+        raise Refusal(f"cannot tell whether Claude runs for {name}: {error}") from error
+    return NoLabeledSession() if pane is None else LabeledSessionFound(pane)
 
 
 def registry_remote_control(claude: unit_lookup.Claude) -> bool:
@@ -1054,8 +1111,7 @@ def record(request: UnitLaunch) -> None:
     if production.log.exists() and any(log_line in line for line in production.log.read_text(encoding="utf-8").splitlines()):
         return
     stamp = datetime.now(production.zone).strftime("%H:%M %Z")
-    with production.log.open("a", encoding="utf-8") as log:
-        _ = log.write(f"- {stamp}: {log_line}\n")
+    _ = production_log.append_lines(production.log, (f"- {stamp}: {log_line}",))
 
 
 def account_for_launch(request: RequestedUnitLaunch, target: str = "", config_dir: str = "",
@@ -1066,7 +1122,12 @@ def account_for_launch(request: RequestedUnitLaunch, target: str = "", config_di
         if isinstance(request.session, ResumedSession) and not config_dir:
             from scripts.production import unit_move
 
-            conversation = unit_move.unit_conversation(None, session_id=request.session.session_id)
+            try:
+                conversation = unit_move.unit_conversation(None, session_id=request.session.session_id)
+            except staff.StaffUnreadable:
+                raise
+            except (OSError, unit_move.RenameRefused):
+                conversation = unit_move.NoUnitConversation()
             if source_fallback and (not isinstance(conversation, unit_move.UnitConversation)
                                     or conversation.account != target):
                 raise Refusal("--source-fallback must name the pane launch's source account")
@@ -1081,74 +1142,41 @@ def account_for_launch(request: RequestedUnitLaunch, target: str = "", config_di
         raise Refusal(str(error)) from error
 
 
-class TranscriptMessage(TypedDict, total=False):
-    model: str
-
-
-class TranscriptEntry(TypedDict, total=False):
-    type: str
-    message: TranscriptMessage
-
-
-def transcript_lines_from_end(path: Path) -> Iterator[str]:
-    """Read newest entries first without loading the whole conversation."""
-    with open_transcript(path) as stream:
-        offset = stream.seek(0, os.SEEK_END)
-        pending = b""
-        while offset:
-            size = min(offset, 65536)
-            offset -= size
-            _ = stream.seek(offset)
-            lines = (stream.read(size) + pending).split(b"\n")
-            pending = lines[0]
-            for line in reversed(lines[1:]):
-                yield line.decode("utf-8", errors="replace")
-        if pending:
-            yield pending.decode("utf-8", errors="replace")
-
-
 def transcript_model(session_id: str) -> str:
-    """The newest real assistant model in the newest transcript for this session."""
-    try:
-        matches = transcript_paths(Path.home() / ".claude/projects", f"**/{session_id}.jsonl")
-        if not matches:
-            return ""
-        path = max(matches, key=lambda path: path.stat().st_mtime)
-        for line in transcript_lines_from_end(path):
-            try:
-                value = cast(object, json.loads(line))
-            except ValueError:
-                continue
-            if not isinstance(value, dict):
-                continue
-            entry = cast(TranscriptEntry, cast(object, value))
-            message = cast(object, entry.get("message"))
-            if entry.get("type") != "assistant" or not isinstance(message, dict):
-                continue
-            model = cast(object, cast(TranscriptMessage, cast(object, message)).get("model", ""))
-            if isinstance(model, str) and model and model != "<synthetic>":
-                return model
-    except OSError:
-        pass
-    return ""
+    """Read the model of the latest real assistant turn."""
+    turn = pane_record.claude_turn_settings(session_id)
+    return turn.model if isinstance(turn, pane_record.ClaudeTurnSettings) else ""
 
 
 def model_for_resume(request: RequestedUnitLaunch, explicit: str = "") -> str:
-    """Use the pane launch model when available, with --model as the restore boundary."""
+    """Read the model for a unit resume."""
+    return settings_for_resume(request, explicit).model
+
+
+def settings_for_resume(request: RequestedUnitLaunch, explicit: str = "", *config_dirs: Path) -> pane_record.ClaudeResumeSettings:
+    """Use the latest Claude turn, with an explicit model override."""
     if isinstance(request.session, NewSession):
         if explicit:
             raise Refusal("--model requires --resume")
-        return ""
-    if explicit:
-        return explicit
-    from scripts.agents import pane_record
+        return pane_record.ClaudeResumeSettings()
+    identity = request.session.session_id
+    record = staff.initial_snapshot()
+    owner = record.by_current_session(identity)
+    if owner is not None and isinstance(owner.home, staff.SessionHome):
+        config_dirs = (*config_dirs, owner.home.path)
+    turn = pane_record.claude_turn_settings(identity, *config_dirs)
     try:
-        entry = pane_record.launch_for_session(request.session.session_id)
+        entry = pane_record.launch_for_session(identity)
     except (OSError, ValueError) as error:
-        raise Refusal(f"pane launch unreadable: {error}") from error
-    if entry is not None and entry["model"]:
-        return entry["model"]
-    return transcript_model(request.session.session_id) if isinstance(launched_unit(request), LabeledSessionFound) else ""
+        if not explicit and isinstance(turn, pane_record.NoClaudeTurn):
+            raise Refusal(f"pane launch unreadable: {error}") from error
+        entry = None
+    if entry is not None:
+        home = pane_launch.config_home(entry, record=record)
+        if isinstance(home, staff.SessionHome) and home.path not in (*config_dirs, *sessions.config_dirs()):
+            turn = pane_record.claude_turn_settings(identity, *config_dirs, home.path)
+    fallback = pane_record.ClaudeResumeSettings(model=entry["model"] if entry is not None else "")
+    return pane_record.claude_resume_settings(turn, fallback=fallback, explicit_model=explicit)
 
 
 def autocompact_for_resume(request: RequestedUnitLaunch, explicit: str = "") -> str:
@@ -1178,17 +1206,15 @@ def registered_unit(request: RequestedUnitLaunch, record: staff.StaffSnapshot) -
     return isinstance(unit_config.read(worktree, cleanup=False), unit_config.UnitConfig)
 
 
-def set_autocompact(request: RequestedUnitLaunch, session_id: str, value: str, check: bool) -> None:
+def set_autocompact(request: RequestedUnitLaunch, session_id: str, value: str) -> None:
     """Record a registered unit's window for its next restart; a running unit is not relaunched."""
     try:
         value = autocompact.checked(value)
-        if not check:
-            autocompact.record(session_id, value)
+        autocompact.record(session_id, value)
     except (autocompact.BadAutocompact, OSError, UnicodeError) as error:
         raise Refusal(f"auto-compact record: {error}") from error
-    verb = "would apply" if check else "applies"
     setting = "the saved setting" if value == autocompact.AUTO else f"auto-compact {value}"
-    print(f"{request.unit}: {setting} {verb} to session {session_id} at its next restart")
+    print(f"{request.unit}: {setting} applies to session {session_id} at its next restart")
 
 
 def configuration_for(request: UnitLaunch) -> unit_config.UnitConfig:
@@ -1212,7 +1238,7 @@ def configuration_for(request: UnitLaunch) -> unit_config.UnitConfig:
     config = unit_config.UnitConfig(plan, port, responsibilities)
     if isinstance(existing, unit_config.UnitConfig):
         comparable = replace(existing, port=port) if isinstance(existing.port, unit_config.NoAppPort) else existing
-        stub = stub_plan(request.production, request.branch)
+        stub = stub_plan(request.production, request.identity.unit)
         if (isinstance(request.plan, PlanGiven) and existing.plan == unit_config.PlanFile(stub)
                 and recorded_mode(request, stub.as_posix()) == "brief"):
             comparable = replace(comparable, plan=plan)
@@ -1239,6 +1265,7 @@ class UnitMembershipPublished:
 def admit_unit(request: UnitLaunch, *,
                record: staff.StaffSnapshot | None = None) -> UnitAdmissionPending | UnitMembershipPublished:
     """Create the actual worktree before the row, then publish the checked config."""
+    staff.validate_unit_name_for_write(request.unit_id)
     record = staff.initial_snapshot() if record is None else record
     config = configuration_for(request)
     ensure_worktree(request)
@@ -1292,7 +1319,12 @@ def checked_unit_member(production: Production, unit: str,
         found = staff_sources.member(staff_sources.ObservedUnit(unit, identity), record)
     else:
         # A new admission checks reserved names in staff, without observing a process.
-        reservations = [row.id for row in record.find(kind="unit") if row.name == unit_names.name(unit)]
+        rows = record.find(kind="unit")
+        for row in rows:
+            if (row.parent == staff.ReportsTo(production.owner.id) and row.name != unit
+                    and unit_names.stem(row.name) == unit_names.stem(unit)):
+                raise Refusal(f"unit {unit} conflicts with the existing name {row.name}")
+        reservations = [row.id for row in rows if row.name == unit_names.name(unit)]
         if len(reservations) > 1:
             raise staff.StaffUnreadable(f"{unit}: no unique staff entry")
         row = record.by_id(reservations[0]) if reservations else None
@@ -1302,7 +1334,7 @@ def checked_unit_member(production: Production, unit: str,
             raise Refusal(f"{unit}: native session conflicts with retained staff identity")
     if isinstance(found, staff_sources.MemberFound):
         if isinstance(found.row.worktree, staff.RemovedWorktree):
-            raise Refusal(f"unit {unit} is retired; resume that unit, or remove it for good to free the name")
+            raise Refusal(f"unit {unit} has a removed worktree. Use agents retire {found.row.id} to free the name.")
         if found.row.parent != staff.ReportsTo(production.owner.id):
             owner = record.by_id(found.row.parent.id) if isinstance(found.row.parent, staff.ReportsTo) else None
             if owner is None or owner.kind != "showrunner":
@@ -1317,7 +1349,7 @@ def ensure_staff_unit(production: Production, unit: str, *,
                       runtime_id: str = "",
                       record: staff.StaffSnapshot | None = None,
                       unit_type: staff.UnitType | None = None) -> staff.StaffRow:
-    """Admit a unit with its location; only agents resume --retired reactivates a removed row."""
+    """Admit a unit with its location."""
     record = staff.initial_snapshot() if record is None else record
     found = checked_unit_member(production, unit, record,
                                 identity=session_staff.LiveSession(runtime_id) if runtime_id else session_staff.NO_SESSION)
@@ -1331,6 +1363,7 @@ def ensure_staff_unit(production: Production, unit: str, *,
         return pane_launch.staff_admitted(staff.set_worktree(found.row.id, worktree, expected=found.row.worktree))
     if isinstance(worktree, staff.WorktreeUnfilled):
         raise Refusal(f"unit {unit}: no filled worktree for admission")
+    staff.validate_unit_name_for_write(unit)
     runner = ensure_staff_showrunner(production)
     return pane_launch.staff_admitted(staff.ensure("unit", name=unit_names.name(unit), parent=staff.ReportsTo(runner.id),
                                                   worktree=worktree, runtime_id=runtime_id, unit_type=unit_type))
@@ -1356,13 +1389,18 @@ def _main(argv: list[str]) -> int:
     _ = parser.add_argument("--autocompact", default="", help="auto or 100k-1M; kept for every relaunch of --resume; a listed unit only records it")
     _ = parser.add_argument("--config-dir", default="", help=argparse.SUPPRESS)
     _ = parser.add_argument("--cwd")
-    _ = parser.add_argument("--check", action="store_true")
+    _ = parser.add_argument("--code-mode", action="store_true",
+                            help="start in Code Mode, with no remote control; restarts leave the unit alone")
     args = parser.parse_args(argv)
+    staff.validate_unit_name_for_write(cast(str, args.name))
     try:
+        from scripts.accounts import moves
+
         request = launch_request(args)
-        with staff.row_operation(request.session.session_id if isinstance(request.session, ResumedSession)
-                                 else request.unit_id):
-            identity_record = staff.initial_snapshot()
+        session = request.session
+        with (staff.session_operation(session.session_id, native_key=moves.native_row_key(session.session_id))
+              if isinstance(session, ResumedSession) else staff.row_operation(request.unit_id)) as locked:
+            identity_record = locked if isinstance(locked, staff.StaffSnapshot) else staff.initial_snapshot()
             request = launch_request(args, record=identity_record)
             explicit_autocompact = cast(str, args.autocompact)
             if (explicit_autocompact and isinstance(request.session, ResumedSession)
@@ -1370,7 +1408,7 @@ def _main(argv: list[str]) -> int:
                     and registered_unit(request, identity_record)
                     and not pending_opening(request.production, request.unit, request.session.session_id)):
                 # Setting a registered unit's window is not new work: no new-work check or launch applies.
-                set_autocompact(request, request.session.session_id, explicit_autocompact, cast(bool, args.check))
+                set_autocompact(request, request.session.session_id, explicit_autocompact)
                 return 0
             # Readers import this module from copied trees without accounts.
             from scripts.accounts import accounts
@@ -1382,26 +1420,27 @@ def _main(argv: list[str]) -> int:
                 raise Refusal(
                     f"unit account {unit_account.label}: {problems[0]}; see Hana console, Accounts"
                 )
-            resume_model = model_for_resume(request, cast(str, args.model))
+            explicit_model = cast(str, args.model)
+            resume = settings_for_resume(request, explicit_model, unit_account.dir)
             resume_autocompact = autocompact_for_resume(request, cast(str, args.autocompact))
 
             handoff: NoSessionHandoff | StoppedSessionHandoff = NoSessionHandoff()
+            attach_director = None
             if isinstance(request.session, ResumedSession) and isinstance(request.session.handoff, AttachRunningSession):
                 attach_ready = preflight(request, unit_account, record=identity_record)
+                attach_director = attach_ready.director
                 source = attach_ready.handoff
-                if cast(bool, args.check):
-                    return 0
                 assert isinstance(source, RunningSessionHandoff)
                 stop_for_attach(source)
                 require_stopped_session(source)
+                resume = settings_for_resume(request, explicit_model, unit_account.dir)
                 handoff = StoppedSessionHandoff(source)
                 request = replace(request, session=request.session._replace(handoff=ResumeStoppedSession()))
 
             outcome = herdr.PromptNotSubmitted("restore reused a session without submit proof")
-            ready = preflight(request, unit_account, record=identity_record)
+            ready = (preflight(request, unit_account, record=identity_record) if attach_director is None else
+                     preflight(request, unit_account, record=identity_record, director=attach_director))
             request = ready.launch
-            if cast(bool, args.check):
-                return 0
             pending = _pending_launch(request)
             if isinstance(pending, DeadPendingOpening):
                 pending.record.unlink()
@@ -1441,8 +1480,13 @@ def _main(argv: list[str]) -> int:
                 autocompact.record(request.session.session_id, cast(str, args.autocompact))
             if isinstance(labeled_session, NoLabeledSession):
                 prompt = prompt_for(request)
-                outcome = launch_session(request, ready.director, prompt, unit_account, target=unit_account.label
-                               if isinstance(request.session, ResumedSession) else "", model=resume_model,
+                role_effort = ready.director.effort
+                launch_settings = pane_record.claude_resume_settings(resume, fallback=pane_record.ClaudeResumeSettings(
+                    effort=role_effort.value if isinstance(role_effort, Effort) else ""))
+                director = ready.director._replace(
+                    effort=Effort(launch_settings.effort) if launch_settings.effort else DefaultEffort())
+                outcome = launch_session(request, director, prompt, unit_account, target=unit_account.label
+                               if isinstance(request.session, ResumedSession) else "", model=launch_settings.model,
                                autocompact_window=resume_autocompact)
             elif opening_record(request.production, request.unit_id).exists():
                 recovered = finish_opening(request, labeled_session)
@@ -1452,17 +1496,20 @@ def _main(argv: list[str]) -> int:
                     raise Refusal(f"{request.identity.unit}: opening prompt not submitted: {recovered.reason}")
             if isinstance(outcome, herdr.ClaudeTrustNotWritten):
                 return 1
-            if isinstance(outcome, herdr.PromptNotSubmitted) and isinstance(labeled_session, NoLabeledSession):
+            if outcome.state == "confirmed" and outcome.publication_error is not None:
+                raise RuntimeError(f"{request.identity.unit}: staff publication failed: {outcome.publication_error}")
+            if outcome.state != "confirmed" and isinstance(labeled_session, NoLabeledSession):
                 if isinstance(handoff, StoppedSessionHandoff):
                     raise Refusal(f"ATTACH UNPROVEN for {handoff.session_id}: opening prompt not submitted: {outcome.reason}")
                 raise RuntimeError(f"{request.identity.unit}: opening prompt not submitted: {outcome.reason}"
-                                   + close_untyped_session(request, outcome))
+                                   + close_unsent_session(request, outcome))
             if isinstance(handoff, StoppedSessionHandoff):
                 pid = finish_attach(handoff, unit_account, outcome, request.timeout)
                 record(request)
                 print(f"attached {handoff.session_id} as {request.identity.unit}: one process, pid {pid}")
                 return 0
-            _ = wait_for_remote_control(request)
+            if isinstance(request.code_mode, staff.NoCodeMode):
+                _ = wait_for_remote_control(request)
             record(request)
             print(f"{request.identity.unit} started: {attach_hint(request)}")
             return 0

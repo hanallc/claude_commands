@@ -6,17 +6,20 @@ import json
 import tempfile
 import unittest
 from collections.abc import Generator
-from contextlib import contextmanager, redirect_stdout
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+import math
 from pathlib import Path
 from typing import cast, override
-from unittest.mock import patch
+from unittest.mock import ANY, patch
 
 from scripts.accounts.home_test_support import scratch_account_home
 from scripts.accounts import accounts, next_moves, refusal_watch, refusals, role_map, test_refusal_watch as watch_tests
 from scripts.lib.conf import UseConfiguredValue
 from scripts.lib import conf
-from scripts.whoami import run_out, usage_store
+from scripts.lint.memory_test_support import write_config_fixture
+from scripts.whoami import agent_accounts, run_out, usage_store
 from scripts.whoami import quota_alert
 
 NOW = datetime(2026, 10, 17, tzinfo=timezone.utc)
@@ -52,6 +55,48 @@ class NextMovesTests(unittest.TestCase):
         self.assertNotIn('"else"', document)
         self.assertEqual(next_moves.decode_next_moves(document), (legacy,))
         self.assertEqual(legacy.fallback_targets, ())
+
+    def test_legacy_log_defaults_to_all_models_and_fable_round_trips(self) -> None:
+        legacy = {"id": "old", "group": "units", "at_percent": 7, "to": "claude2", "added_at": NOW.isoformat()}
+        old, = next_moves.decode_next_moves(json.dumps([legacy]))
+        assert isinstance(old, next_moves.ClaudeGroupMove)
+        self.assertIs(old.measure, next_moves.QuotaMeasure.ALL_MODELS)
+        fable = next_moves.add_next_move("producers", 4.5, "claude4", measure=next_moves.QuotaMeasure.FABLE)
+        self.assertIn('"measure": "fable"', next_moves.encode_next_moves((fable,)))
+        self.assertEqual(next_moves.read_next_moves(), (fable,))
+        with self.assertRaisesRegex(next_moves.NextMoveError, "measure must be"):
+            _ = next_moves.decode_next_moves(json.dumps([{**legacy, "measure": "weekly"}]))
+
+    def test_signed_zero_formats_as_zero_for_both_measures(self) -> None:
+        signed_zero = float("-0")
+        self.assertEqual(next_moves.format_next_move_threshold(signed_zero, next_moves.QuotaMeasure.ALL_MODELS), "0%")
+        self.assertEqual(next_moves.format_next_move_threshold(signed_zero, next_moves.QuotaMeasure.FABLE), "0% Fable")
+
+    def test_producers_have_an_independent_next_move_list(self) -> None:
+        runner = next_moves.add_next_move("showrunners", 1, "claude2")
+        producer = next_moves.add_next_move("producers", 2, "claude3")
+        self.assertEqual(next_moves.read_next_moves(), (runner, producer))
+        self.assertIn("producers 1: at 2% → claude3", next_moves.list_next_moves())
+        next_moves.remove_next_move("producers", next_moves.FIRST_GROUP_POSITION)
+        self.assertEqual(next_moves.read_next_moves(), (runner,))
+
+    def test_unknown_groups_keep_known_moves_readable_and_survive_an_edit(self) -> None:
+        unit = next_moves.ClaudeGroupMove("unit", "units", 1, 0, "claude2", NOW)
+        runner = next_moves.ClaudeGroupMove("runner", "showrunners", 1, 0, "claude2", NOW)
+        future = {"id": "future", "group": "future-role", "hold_mode": "future-mode", "to": "future-account"}
+        path = next_moves.next_moves_file()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        known = cast(list[dict[str, object]], json.loads(next_moves.encode_next_moves((unit, runner))))
+        _ = path.write_text(json.dumps([known[0], future, known[1]]))
+
+        with redirect_stderr(io.StringIO()) as errors:
+            self.assertEqual(next_moves.read_next_moves(), (unit, runner))
+        self.assertEqual(errors.getvalue().splitlines(), ["next: anomaly: skipped entries for unknown groups 'future-role'"])
+
+        with redirect_stderr(io.StringIO()):
+            next_moves.remove_next_move("units", next_moves.FIRST_GROUP_POSITION)
+            self.assertEqual(next_moves.read_next_moves(), (runner,))
+        self.assertIn(future, cast(list[dict[str, object]], json.loads(path.read_text())))
 
     def test_workers_keep_their_existing_target_form(self) -> None:
         with self.assertRaisesRegex(next_moves.NextMoveError, "workers entries cannot use --else"):
@@ -132,8 +177,62 @@ class NextMovesTests(unittest.TestCase):
                 entry = next_moves.add_next_move("units", 1, target, fallback_targets=fallbacks)
                 self.assertEqual(refusal_watch.run_auto_moves(watch_tests.NOW, dry_run=True), ["units: unchanged"])
                 self.assertEqual(next_moves.read_next_moves(), (entry,))
-                self.assertEqual(refusal_watch.run_auto_moves(watch_tests.NOW), ["units: unchanged"])
+                output = io.StringIO()
+                with redirect_stdout(output):
+                    self.assertEqual(refusal_watch.run_auto_moves(watch_tests.NOW), [])
+                self.assertEqual(output.getvalue().splitlines(), [f"Removed next move units 1 at 1% to {target}."])
                 self.assertEqual(next_moves.read_next_moves(), ())
+                self.assertEqual(fixture.moves.calls, [])
+                self.assertEqual(fixture.notifications, [])
+
+    def test_current_account_fallback_stays_queued_after_the_selection_changes(self) -> None:
+        with self.watch_fixture() as fixture:
+            _ = fixture.groups()
+            fixture.reading("main@example.invalid", 0)
+            entry = next_moves.add_next_move("units", 1, "claude2", fallback_targets=("claude1",))
+            choose = refusal_watch._choose_auto_move_target  # pyright: ignore[reportPrivateUsage]
+
+            def change_after_choice(rule: refusal_watch.AutoMoveRule, account: str, now: datetime,
+                                    account_config: conf.ConfigRead) -> refusal_watch.AutoMoveRule | refusal_watch.BlockedAutoMoveTargets:
+                chosen = choose(rule, account, now, account_config)
+                assert isinstance(chosen, refusal_watch.AutoMoveRule)
+                self.assertEqual(chosen.to, "claude1")
+                _ = accounts.set_group_account("units", "claude3", why="operator selection", now=now)
+                return chosen
+
+            with patch.object(refusal_watch, "_choose_auto_move_target", side_effect=change_after_choice):
+                self.assertEqual(refusal_watch.run_auto_moves(watch_tests.NOW), [])
+            self.assertEqual(next_moves.read_next_moves(), (entry,))
+            self.assertEqual(fixture.moves.calls, [])
+
+    def test_due_entry_cannot_replace_a_selection_changed_during_the_quota_check(self) -> None:
+        for selected in ("claude3", "claude1"):
+            with self.subTest(selected=selected), self.watch_fixture() as fixture:
+                _ = fixture.groups()
+                _ = fixture.owner("unit", host="unit")
+                _ = accounts.set_group_account("units", "claude1", why="initial selection", now=watch_tests.NOW)
+                fixture.reading(watch_tests.SOURCE_LOGIN, 1)
+                fixture.reading(watch_tests.TARGET_LOGIN, 80)
+                entry = next_moves.add_next_move("units", 1, "claude3" if selected == "claude1" else "claude2")
+                choose = refusal_watch._choose_auto_move_target  # pyright: ignore[reportPrivateUsage]
+                hand_state: list[dict[str, bytes]] = []
+
+                def change_after_choice(rule: refusal_watch.AutoMoveRule, account: str, now: datetime,
+                                        config: conf.ConfigRead) -> refusal_watch.AutoMoveRule:
+                    chosen = choose(rule, account, now, config)
+                    assert isinstance(chosen, refusal_watch.AutoMoveRule)
+                    self.assertEqual(chosen.to, entry.to)
+                    _ = accounts.set_group_account("units", "claude3", why="operator move", now=now)
+                    if selected == "claude1":
+                        _ = accounts.set_group_account("units", selected, why="operator return", now=now)
+                    hand_state.append(fixture.snapshot())
+                    return chosen
+
+                with patch.object(refusal_watch, "_choose_auto_move_target", side_effect=change_after_choice):
+                    self.assertEqual(refusal_watch.run_auto_moves(watch_tests.NOW), [])
+                self.assertEqual(accounts.group_label(accounts.group_accounts(), "units"), selected)
+                self.assertEqual(next_moves.read_next_moves(), (entry,))
+                self.assertEqual([fixture.snapshot()], hand_state)
                 self.assertEqual(fixture.moves.calls, [])
                 self.assertEqual(fixture.notifications, [])
 
@@ -157,6 +256,9 @@ class NextMovesTests(unittest.TestCase):
 
     def test_fallback_hold_uses_the_selected_account_and_keeps_its_clock(self) -> None:
         with self.watch_fixture() as fixture:
+            pace_minutes = 30
+            _ = write_config_fixture(conf.path("accounts"), f"half_point_pace_minutes={pace_minutes}\n")
+            hold_minutes = math.ceil(pace_minutes / 2)
             _ = fixture.groups()
             fixture.reading("main@example.invalid", 0)
             fixture.reading(watch_tests.TARGET_LOGIN, 80)
@@ -164,15 +266,15 @@ class NextMovesTests(unittest.TestCase):
                                              fallback_targets=("claude3",))
             with (patch.object(next_moves, "account_pace", return_value=next_moves.PaceEstimate(2)) as pace,
                   patch.object(next_moves, "render_time", return_value=watch_tests.NOW)):
-                self.assertIn("else claude3, hold half a point (≈15 min)", next_moves.list_next_moves())
-                pace.assert_called_once_with("claude1", watch_tests.NOW)
+                self.assertIn(f"else claude3, hold half a point (≈{hold_minutes} min)", next_moves.list_next_moves())
+                pace.assert_called_once_with("claude1", watch_tests.NOW, account_config=ANY)
                 pace.reset_mock()
                 _ = refusal_watch.run_auto_moves(watch_tests.NOW)
-                pace.assert_called_once_with("claude1", watch_tests.NOW)
+                pace.assert_called_once_with("claude1", watch_tests.NOW, account_config=ANY)
                 _ = refusal_watch.run_auto_moves(watch_tests.NOW + timedelta(minutes=1))
                 self.assertEqual(pace.call_count, 1)
             self.assertEqual(next_moves.read_next_moves(), (entry,))
-            later = watch_tests.NOW + timedelta(minutes=15)
+            later = watch_tests.NOW + timedelta(minutes=hold_minutes)
             fixture.reading(watch_tests.SOURCE_LOGIN, 0, at=later)
             fixture.reading("main@example.invalid", 0, at=later)
             fixture.reading(watch_tests.TARGET_LOGIN, 80, at=later)
@@ -187,9 +289,37 @@ class NextMovesTests(unittest.TestCase):
             _ = accounts.set_group_account("units", "claude3", why="auto: " + entry.id,
                                            now=watch_tests.NOW, origin=accounts.AutoOrigin())
             accounts.roles_history_file().unlink()
-            _ = refusal_watch.run_auto_moves(watch_tests.NOW)
+            output = io.StringIO()
+            with redirect_stdout(output):
+                self.assertEqual(refusal_watch.run_auto_moves(watch_tests.NOW), [])
+            self.assertEqual(output.getvalue().splitlines(), ["Removed next move units 1 at 1% to claude2."])
             self.assertEqual(next_moves.read_next_moves(), ())
             self.assertIn("auto: " + entry.id, accounts.roles_history_file().read_text())
+            self.assertEqual(fixture.moves.calls, [])
+
+    def test_replay_does_not_consume_a_saved_rule_after_an_interrupted_removal(self) -> None:
+        with self.watch_fixture() as fixture:
+            _ = fixture.groups()
+            fixture.reading(watch_tests.SOURCE_LOGIN, 1)
+            fixture.reading("main@example.invalid", 80)
+            fixture.reading(watch_tests.TARGET_LOGIN, 80)
+            earlier = next_moves.add_next_move("showrunners", 1, "claude4")
+            entry = next_moves.add_next_move("units", 1, "claude2", next_moves.FixedHold(0), fallback_targets=("claude3",))
+            later = next_moves.add_next_move("units", 1, "claude4")
+            with (patch.object(next_moves, "write_next_moves", side_effect=OSError("fixture removal failed")),
+                  self.assertRaisesRegex(OSError, "fixture removal failed")):
+                _ = refusal_watch.run_auto_moves(watch_tests.NOW)
+            self.assertEqual(next_moves.read_next_moves(), (earlier, entry, later))
+            self.assertEqual(accounts.group_label(accounts.group_accounts(), "units"), "claude2")
+            self.assertIn("auto: " + entry.id, accounts.roles_history_file().read_text())
+
+            saved = next_moves.set_first_next_move("units", 2, "claude4")
+            self.assertEqual(saved, replace(entry, id=saved.id, at_percent=2, to="claude4"))
+            self.assertEqual(next_moves.read_next_moves(), (earlier, saved, later))
+            self.assertEqual(refusal_watch.run_auto_moves(watch_tests.NOW), [])
+            self.assertEqual(next_moves.read_next_moves(), (earlier, saved, later))
+            self.assertNotEqual(saved.id, entry.id)
+            self.assertEqual(accounts.group_label(accounts.group_accounts(), "units"), "claude2")
             self.assertEqual(fixture.moves.calls, [])
 
     def test_add_and_remove_keep_entry_order_and_preserve_the_other_groups_plan(self) -> None:
@@ -217,30 +347,38 @@ class NextMovesTests(unittest.TestCase):
         self.assertEqual((added.group, added.at_percent, next_moves.target_label(added)), ("units", 1, "claude3"))
         later = next_moves.add_next_move("units", 5, "claude4", next_moves.HalfPointHold())
         replaced = next_moves.set_first_next_move("units", 1, "claude2")
+        self.assertNotEqual(replaced.id, added.id)
         self.assertEqual(next_moves.read_next_moves(), (runner, replaced, later))
         self.assertIsInstance(replaced, next_moves.ClaudeGroupMove)
         self.assertEqual(cast(next_moves.ClaudeGroupMove, replaced).hold_mode, next_moves.FixedHold(0))
+        self.assertEqual(next_moves.set_first_next_move("units", 1, "claude2"), replaced)
+        changed_percent = next_moves.set_first_next_move("units", 1.5, "claude2")
+        self.assertNotEqual(changed_percent.id, replaced.id)
+        self.assertEqual(changed_percent, replace(replaced, id=changed_percent.id, at_percent=1.5))
         with self.assertRaises(next_moves.NextMoveError):
             _ = next_moves.set_first_next_move("units", 1, "codex2")
-        self.assertEqual(next_moves.read_next_moves(), (runner, replaced, later))
+        self.assertEqual(next_moves.read_next_moves(), (runner, changed_percent, later))
 
-    def test_remote_set_first_removes_the_hosts_first_entry_then_inserts_at_one(self) -> None:
-        for queued, expected in (("[]", [("next-read",), ("next-write", "--at", "1")]),
-                                 (json.dumps([{"id": "old", "group": "units", "at_percent": 1, "hold_minutes": 0,
-                                               "to": "claude2", "added_at": NOW.isoformat()}]),
-                                  [("next-read",), ("next", "remove", "units", "1"), ("next-write", "--at", "1")])):
-            calls: list[tuple[str, ...]] = []
+    def test_remote_set_first_keeps_the_hosts_hold_and_fallback_in_one_write(self) -> None:
+        original = next_moves.add_next_move("units", 1, "claude2", next_moves.HalfPointHold(),
+                                            fallback_targets=("claude4", "claude5"))
+        assert isinstance(original, next_moves.ClaudeGroupMove)
 
-            def remote(arguments: tuple[str, ...], queued: str = queued) -> str:
-                calls.append(arguments[:1] + arguments[2:] if arguments[0] == "next-write" else arguments)
-                return queued if arguments == ("next-read",) else arguments[1] if arguments[0] == "next-write" else ""
+        def remote(arguments: tuple[str, ...]) -> str:
+            self.assertEqual((arguments[0], *arguments[2:]), ("next-write", "--replace-first"))
+            with (patch.object(role_map, "is_role_map_host", return_value=True),
+                  patch.object(accounts, "claude_account_dir", return_value=self.home / "claude2"),
+                  redirect_stdout(io.StringIO()) as output):
+                self.assertEqual(accounts.main(list(arguments)), 0)
+            return output.getvalue()
 
-            with (self.subTest(queued=queued), patch.object(role_map, "is_role_map_host", return_value=False),
-                  patch.object(role_map, "ssh_role_map", side_effect=remote)):
-                entry = next_moves.set_first_next_move("units", 1, "claude3")
-            self.assertEqual(calls, expected)
-            self.assertEqual(next_moves.target_label(entry), "claude3")
-        self.assertFalse(next_moves.next_moves_file().exists())
+        with (patch.object(role_map, "is_role_map_host", return_value=False),
+              patch.object(role_map, "ssh_role_map", side_effect=remote) as write):
+            entry = next_moves.set_first_next_move("units", 1, "claude2", measure=next_moves.QuotaMeasure.FABLE)
+        write.assert_called_once()
+        self.assertNotEqual(entry.id, original.id)
+        self.assertEqual(entry, replace(original, id=entry.id, measure=next_moves.QuotaMeasure.FABLE))
+        self.assertEqual(next_moves.read_next_moves(), (entry,))
 
     def test_group_positions_are_one_based_and_out_of_range_edits_preserve_the_log(self) -> None:
         for value in (0, -1, True):
@@ -490,45 +628,112 @@ class NextMovesTests(unittest.TestCase):
                 _ = next_moves.decode_next_moves(document)
 
     def test_half_point_duration_keeps_the_callers_settings_after_a_live_change(self) -> None:
-        account_config = conf.read("accounts")
         path = conf.path("accounts")
-        contents = path.read_text()
-        if not path.write_text(contents.replace("hold_default_minutes=40", "hold_default_minutes=99")):
-            self.fail("The hold configuration fixture is empty")
+        default = 48
+        _ = write_config_fixture(path, f"hold_default_minutes={default}\n")
+        account_config = conf.read("accounts")
+        _ = write_config_fixture(path, "hold_default_minutes=99\n")
         with (patch.object(next_moves, "account_pace", return_value=next_moves.NoUsablePace()),
               patch.object(conf, "read", side_effect=AssertionError("hold read the configuration again"))):
             resolved = next_moves.resolve_hold(next_moves.HalfPointHold(), "claude1", NOW,
                                                 account_config=account_config)
-        self.assertEqual(resolved, next_moves.ResolvedHold(40, next_moves.NoUsablePace()))
+        self.assertEqual(resolved, next_moves.ResolvedHold(default, next_moves.NoUsablePace()))
 
     def test_half_point_hold_reads_current_settings_for_the_named_request(self) -> None:
+        default = 48
+        _ = write_config_fixture(conf.path("accounts"), f"hold_default_minutes={default}\n")
         with (patch.object(conf, "read", wraps=conf.read) as reads,
               patch.object(next_moves, "account_pace", return_value=next_moves.NoUsablePace())):
             resolved = next_moves.resolve_hold(next_moves.HalfPointHold(), "claude1", NOW,
                                                 account_config=UseConfiguredValue.CURRENT)
-        self.assertEqual(resolved, next_moves.ResolvedHold(40, next_moves.NoUsablePace()))
+        self.assertEqual(resolved, next_moves.ResolvedHold(default, next_moves.NoUsablePace()))
         reads.assert_called_once_with("accounts")
 
-    def test_half_point_duration_uses_selected_accounts_pace_in_points_per_second(self) -> None:
-        path = self.home / "pace.jsonl"
-        _ = path.write_text("\n".join(json.dumps({"account": label, "at": NOW.isoformat(), "remaining": left})
-                                    for label, left in (("claude1", 1), ("claude2", 80))))
-        readings = run_out.read_readings(path)
-        with (patch.object(run_out, "READINGS_LOG", path),
-              patch.object(run_out, "weighted_rate", return_value=1 / 3600) as pace):
-            resolved = next_moves.resolve_hold(next_moves.HalfPointHold(), "claude1", NOW)
-        pace.assert_called_once_with(readings["claude1"], NOW.timestamp())
-        self.assertEqual(resolved, next_moves.ResolvedHold(30, next_moves.PaceEstimate(1)))
-        with (patch.object(run_out, "READINGS_LOG", path),
-              patch.object(run_out, "weighted_rate", return_value=0.7 / 3600)):
-            self.assertEqual(next_moves.resolve_hold(next_moves.HalfPointHold(), "claude1", NOW).minutes, 43)
+    def save_weekly_pace_reading(self, left: float, reset: datetime) -> accounts.AccountStatus:
+        login = "fixture-pace@example.invalid"
+        usage = usage_store.StoredUsage(weekly=usage_store.StoredWindow(
+            left=left, at=NOW.isoformat(), resets=reset.isoformat()))
+        usage_store.write({usage_store.key("Claude", login): usage})
+        return accounts.AccountStatus("~/.claude1", self.home / ".claude1", True, True, True,
+                                      "claude1", login, "", (), (), accounts.McpServerDifferences())
+
+    def save_pace_history(self, samples: list[tuple[str, int, float]]) -> None:
+        _ = run_out.READINGS_LOG.write_text("\n".join(json.dumps({"account": label,
+            "at": (NOW - timedelta(minutes=age)).isoformat(), "remaining": left})
+            for label, age, left in samples), encoding="utf-8")
+
+    def test_half_point_duration_uses_selected_accounts_recent_rate(self) -> None:
+        lookback = 45
+        pace_minutes = 41
+        config = conf.path("accounts")
+        _ = write_config_fixture(config, f"rate.lookback_minutes={lookback}\nhalf_point_pace_minutes={pace_minutes}\n")
+        account_config = conf.read(config)
+        ages = range(lookback, -1, -15)
+        for recent in (1.0, 0.7):
+            with self.subTest(recent=recent):
+                samples = [("claude1", age, 51 - recent * (lookback - age) / 60) for age in ages]
+                samples += [("claude2", age, 80 - (lookback - age) / 3) for age in ages]
+                samples.append(("claude1", lookback + 15, 91))
+                self.save_pace_history(samples)
+                status = self.save_weekly_pace_reading(51 - recent * lookback / 60, NOW + timedelta(days=1))
+                with patch.object(accounts, "account_statuses", return_value=[status]):
+                    resolved = next_moves.resolve_hold(next_moves.HalfPointHold(), "claude1", NOW,
+                                                       account_config=account_config)
+                self.assertEqual(resolved.minutes, math.ceil(pace_minutes / recent))
+                assert isinstance(resolved.source, next_moves.PaceEstimate)
+                self.assertAlmostEqual(resolved.source.points_per_hour, recent)
 
     def test_unusable_pace_uses_the_named_default_and_fixed_holds_do_not_read_history(self) -> None:
-        for rate in (None, 0, -1):
-            with (self.subTest(rate=rate), patch.object(run_out, "READINGS_LOG", self.home / "missing-history"),
-                  patch.object(run_out, "weighted_rate", return_value=rate)):
-                self.assertEqual(next_moves.resolve_hold(next_moves.HalfPointHold(), "claude1", NOW),
-                                 next_moves.ResolvedHold(40, next_moves.NoUsablePace()))
-        with patch.object(run_out, "read_readings", side_effect=AssertionError("fixed hold read pace")):
+        """Nate: "you should use the last hour just as we do on the accounts page - it's obvious"."""
+        default = 48
+        lookback = 60
+        _ = write_config_fixture(conf.path("accounts"), f"hold_default_minutes={default}\nrate.lookback_minutes={lookback}\n")
+        status = self.save_weekly_pace_reading(60, NOW + timedelta(days=1))
+        with patch.object(accounts, "account_statuses", return_value=[status]):
+            self.assertEqual(next_moves.resolve_hold(next_moves.HalfPointHold(), "claude1", NOW),
+                             next_moves.ResolvedHold(default, next_moves.NoUsablePace()))
+            self.save_pace_history([("claude1", 5, 61), ("claude1", 0, 60)])
+            self.assertEqual(next_moves.resolve_hold(next_moves.HalfPointHold(), "claude1", NOW),
+                             next_moves.ResolvedHold(default, next_moves.NoUsablePace()))
+        with patch.object(run_out, "read_account_history", side_effect=AssertionError("fixed hold read pace")):
             self.assertEqual(next_moves.resolve_hold(next_moves.FixedHold(7.5), "claude1", NOW),
                              next_moves.ResolvedHold(7.5, next_moves.FixedHold(7.5)))
+
+    def test_half_point_hold_uses_the_page_rate_across_a_weekly_reset(self) -> None:
+        lookback, pace_minutes, default = 60, 42, 48
+        _ = write_config_fixture(conf.path("accounts"), f"rate.lookback_minutes={lookback}\n"
+                                 + f"half_point_pace_minutes={pace_minutes}\nhold_default_minutes={default}\n")
+        settings = conf.read("accounts")
+        reset = NOW + timedelta(weeks=1, minutes=-6)
+        status = self.save_weekly_pace_reading(60, reset)
+        row = accounts.StatusRow("claude1", "claude", status.folder, status.login, (), 60, reset,
+                                 accounts.StatusUnavailable(), "", False, NOW, agent_accounts.UsageReadOutcome.OK,
+                                 accounts.StatusUnavailable(), stored_weekly_reset=reset)
+        self.save_pace_history([("claude1", age, left) for age, left in
+                                ((60, 27), (45, 25), (30, 23), (15, 21), (7, 19), (5, 61), (0, 60))])
+        with patch.object(accounts, "account_statuses", return_value=[status]):
+            inputs = accounts.read_account_usage_rate_inputs((row,), NOW, account_config=settings, role_arrivals=())
+            rate = accounts.account_usage_rate("claude1", NOW, account_config=settings, inputs=inputs)
+            hold = next_moves.resolve_hold(next_moves.HalfPointHold(), "claude1", NOW, account_config=settings)
+        assert isinstance(rate, run_out.WholeWindowRate)
+        self.assertEqual(rate.usage, run_out.ObservedUsage(9, timedelta(minutes=58), NOW - timedelta(hours=1), NOW))
+        self.assertEqual(hold, next_moves.ResolvedHold(math.ceil(pace_minutes / rate.points_per_hour),
+                                                      next_moves.PaceEstimate(rate.points_per_hour)))
+
+    def test_half_point_hold_uses_the_default_for_zero_usage_across_a_reset(self) -> None:
+        lookback, default = 60, 48
+        _ = write_config_fixture(conf.path("accounts"), f"rate.lookback_minutes={lookback}\nhold_default_minutes={default}\n")
+        settings = conf.read("accounts")
+        reset = NOW + timedelta(weeks=1, minutes=-6)
+        status = self.save_weekly_pace_reading(60, reset)
+        row = accounts.StatusRow("claude1", "claude", status.folder, status.login, (), 60, reset,
+                                 accounts.StatusUnavailable(), "", False, NOW, agent_accounts.UsageReadOutcome.OK,
+                                 accounts.StatusUnavailable(), stored_weekly_reset=reset)
+        self.save_pace_history([("claude1", age, 40.0) for age in (60, 45, 30, 15, 7)]
+                               + [("claude1", 5, 60.0), ("claude1", 0, 60.0)])
+        with patch.object(accounts, "account_statuses", return_value=[status]):
+            inputs = accounts.read_account_usage_rate_inputs((row,), NOW, account_config=settings, role_arrivals=())
+            rate = accounts.account_usage_rate("claude1", NOW, account_config=settings, inputs=inputs)
+            hold = next_moves.resolve_hold(next_moves.HalfPointHold(), "claude1", NOW, account_config=settings)
+        self.assertEqual(rate, run_out.NoUsageRate())
+        self.assertEqual(hold, next_moves.ResolvedHold(default, next_moves.NoUsablePace()))

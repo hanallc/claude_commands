@@ -17,11 +17,13 @@ from dataclasses import dataclass, field
 from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone, tzinfo
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Self, cast, override
 from unittest.mock import ANY, MagicMock, call, patch
 
 from scripts.lib.signal_test_support import install_signal_pid_guard
 from scripts.lib import conf
+from scripts.lint.memory_test_support import write_config_fixture
 from scripts.whoami.note_file import note_name
 
 
@@ -32,6 +34,7 @@ from scripts.whoami import account
 from scripts.whoami import agent_accounts
 from scripts.whoami import codex_pacer
 from scripts.whoami import five_hour
+from scripts.whoami import github_unlock
 from scripts.whoami import quota_alert
 from scripts.whoami import usage_store
 from scripts.whoami import whoami
@@ -41,7 +44,6 @@ from scripts.whoami.agent_notes import local_reset
 from scripts.whoami.note_file import Note, read_note
 from scripts.whoami.notes_state_test_support import private_notes_state
 from scripts.accounts import accounts, refusal_watch, refusals, role_map
-from scripts.accounts.home_test_support import scratch_accounts_config
 from scripts.production import showrunners
 from scripts.maintenance.schedule import ScheduleBusy, locked_history
 
@@ -98,12 +100,9 @@ class AgentNotesTests(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
-        _ = self.enterContext(scratch_accounts_config())
-        self.job_config = self.root / "agent_notes.toml"
-        _ = self.job_config.write_text("[mac_usage]\ninterval_seconds = 60\n")
         home_context = cast(object, self.enterContext(patch.dict(os.environ, {
             "HOME": str(self.root), "AGENT_NOTES_DIR": str(self.root),
-            "XDG_STATE_HOME": str(self.root / "state"), "AGENT_NOTES_JOB_CONFIG": str(self.job_config),
+            "XDG_STATE_HOME": str(self.root / "state"),
         })))
         del home_context
         _ = os.environ.pop("CLAUDE_CONFIG_DIR", None)
@@ -111,6 +110,9 @@ class AgentNotesTests(unittest.TestCase):
         _ = os.environ.pop("CODEX_HOME", None)
         _ = self.enterContext(patch.object(note_file, "AGENTS_DIR", self.root))
         _ = self.enterContext(private_notes_state(self.root))
+        self.job_config = Path(os.environ["CONF_DIR"]) / "agent_notes.conf"
+        _ = write_config_fixture(self.job_config, "mac_usage.interval_seconds=60\nmac_usage.codex_interval_seconds=1800\n")
+        _ = self.enterContext(patch.object(github_unlock, "publish"))
         _ = self.enterContext(patch.object(showrunners, "NOTIFIER_STATE_DIR", self.root / "notifier"))
         self.rows = cast(MagicMock, self.enterContext(patch.object(session_table, "live_sessions", return_value=session_table.ReadSessions({}, frozenset()))))
         _ = self.enterContext(patch("scripts.message.sessions.live_sessions", return_value=[]))
@@ -131,6 +133,7 @@ class AgentNotesTests(unittest.TestCase):
             quotas=[Quota("Weekly", 25, self.future)],
             usage_read_outcome=agent_accounts.UsageReadOutcome.OK)
         with (patch.object(sys, "argv", ["agent_notes.py", "usage-only"]),
+              patch.object(github_unlock, "publish") as publish,
               patch.object(accounts, "claude_account_selection", return_value=selection),
               patch.object(agent_notes, "resolve_workers_home", return_value=home),
               patch.object(agent_notes, "live_reports", return_value=[report]) as reads,
@@ -141,6 +144,7 @@ class AgentNotesTests(unittest.TestCase):
               patch.object(codex_pacer, "tick", side_effect=AssertionError("pacer")),
               patch.object(refusal_watch, "run", side_effect=AssertionError("routing"))):
             _ = agent_notes.main()
+        publish.assert_called_once_with()
         _ = reads.assert_awaited_once()
         self.assertEqual(reads.call_args.args, (selection, home))
         self.assertIsInstance(cast(object, reads.call_args.kwargs["schedule"]), agent_accounts.ScheduledUsageReads)
@@ -154,6 +158,62 @@ class AgentNotesTests(unittest.TestCase):
         self.assertFalse(usage_store.timer_file().exists())
         self.assertFalse((self.root / "readings.jsonl").exists())
         self.rows.assert_not_called()
+
+    def test_mac_usage_only_saves_the_reading_and_completes_groups(self) -> None:
+        note = self.note("claude2.md", "desktop@example.invalid")
+        before = note.path.read_bytes()
+        owner = agent_accounts.NumberedAccount(note.label, self.root / ".claude2", "desktop@example.invalid")
+        selection = agent_accounts.ClaudeAccountsInUse(owner, False, (), frozenset())
+        report = Report("Claude", email=owner.login, source=ClaudeDirectorySource(owner.home),
+            quotas=[Quota("Weekly", 100, self.future)], usage_read_outcome=agent_accounts.UsageReadOutcome.OK)
+
+        def complete_usage(*, poll_seconds: float, report_seconds: float) -> None:
+            del poll_seconds, report_seconds
+            weekly = usage_store.load()[owner.login].get("weekly")
+            assert weekly is not None
+            self.assertEqual(weekly["left"], 0)
+
+        with (patch.object(agent_notes, "sys", SimpleNamespace(platform="darwin")),
+              patch.object(role_map, "is_role_map_host", return_value=False),
+              patch.object(agent_notes, "_publish_mac_token", return_value=[]),
+              patch.object(accounts, "claude_account_selection", return_value=selection),
+              patch.object(agent_notes, "resolve_workers_home", return_value=agent_accounts.NoWorkersHome("fixture")),
+              patch.object(agent_notes, "live_reports", return_value=[report]),
+              patch.object(refusal_watch, "renew_expired_logins", return_value=[]),
+              patch.object(quota_alert, "enforce_claude_credit_use") as check,
+              patch.object(agent_notes, "complete_local_groups", side_effect=complete_usage) as complete):
+            agent_notes.usage_only()
+        check.assert_not_called()
+        complete.assert_called_once()
+        self.assertEqual(note.path.read_bytes(), before)
+
+    def test_notes_timer_reports_a_github_unlock_publish_failure(self) -> None:
+        selection = agent_accounts.ClaudeAccountsInUse(
+            agent_accounts.UnreadableIdentity(self.root / ".claude", "fixture"), False, (), frozenset())
+        home = agent_accounts.NoWorkersHome("fixture")
+        with (patch.object(github_unlock, "publish", side_effect=OSError("fixture")) as publish,
+              patch.object(accounts, "claude_account_selection", return_value=selection),
+              patch.object(agent_notes, "resolve_workers_home", return_value=home),
+              patch.object(agent_notes, "update_alert_pass", return_value=agent_notes.UpdatedAgentNotes(
+                  ("notes updated",), quota_alert.CodexAlertPassReadings(home, home, ()))) as update):
+            self.assertEqual(agent_notes.update(include_warnings=False),
+                             ["GitHub unlock: could not publish status", "notes updated"])
+        publish.assert_called_once_with()
+        update.assert_called_once_with(selection, home, include_warnings=False)
+
+    def test_notes_timer_reports_one_github_unlock_peer_read_failure(self) -> None:
+        selection = agent_accounts.ClaudeAccountsInUse(
+            agent_accounts.UnreadableIdentity(self.root / ".claude", "fixture"), False, (), frozenset())
+        home = agent_accounts.NoWorkersHome("fixture")
+        with (patch.object(github_unlock, "publish", return_value=github_unlock.PeerReadFailed("mac")) as publish,
+              patch.object(accounts, "claude_account_selection", return_value=selection),
+              patch.object(agent_notes, "resolve_workers_home", return_value=home),
+              patch.object(agent_notes, "update_alert_pass", return_value=agent_notes.UpdatedAgentNotes(
+                  ("notes updated",), quota_alert.CodexAlertPassReadings(home, home, ()))) as update):
+            self.assertEqual(agent_notes.update(include_warnings=False),
+                             ["GitHub unlock: could not read status from mac", "notes updated"])
+        publish.assert_called_once_with()
+        update.assert_called_once_with(selection, home, include_warnings=False)
 
     @contextmanager
     def usage_only_renewal_read(self, outcome: agent_accounts.UsageReadOutcome) -> Generator[list[Report]]:
@@ -378,7 +438,7 @@ class AgentNotesTests(unittest.TestCase):
             clock.set_time(self.now + timedelta(seconds=150))
             agent_notes.usage_only()
             self.assertEqual(http.call_count, 1)
-            _ = self.job_config.write_text("[mac_usage]\ninterval_seconds = 30\n")
+            _ = write_config_fixture(self.job_config, "mac_usage.interval_seconds=30\n")
             agent_notes.usage_only()
         self.assertEqual(http.call_count, 2)
 
@@ -406,6 +466,25 @@ class AgentNotesTests(unittest.TestCase):
             clock.set_time(self.now + timedelta(seconds=209.9))
             agent_notes.usage_only()
             self.assertEqual(http.call_count, 2)
+
+    def test_usage_only_reads_a_codex_home_on_its_own_interval_less_the_poll_allowance(self) -> None:
+        _ = write_config_fixture(self.job_config, "mac_usage.interval_seconds=120\nmac_usage.codex_interval_seconds=600\n")
+        home = self.root / ".codex2"
+        with (self.live_usage_reader() as (clock, http),
+              patch.object(agent_accounts, "codex_homes", return_value=[home]),
+              patch.object(agent_accounts, "codex_live", return_value=Report("Codex", source=CodexHomeSource(home))) as codex):
+            for seconds, claude_reads, codex_reads in (
+                (0, 1, 1),
+                (104.9, 1, 1),
+                (105, 2, 1),
+                (584.9, 3, 1),
+                (585, 3, 2),
+            ):
+                with self.subTest(seconds=seconds):
+                    clock.set_time(self.now + timedelta(seconds=seconds))
+                    agent_notes.usage_only(poll_seconds=30)
+                    self.assertEqual(http.call_count, claude_reads)
+                    self.assertEqual(codex.await_args_list, [call(home)] * codex_reads)
 
     def test_usage_only_selection_failure_does_not_delay_the_next_read(self) -> None:
         directory = self.root / "state/agent-notes/usage-only"
@@ -580,11 +659,14 @@ class AgentNotesTests(unittest.TestCase):
             self.assertEqual(times[str(self.root / ".claude2")], (self.now + timedelta(seconds=179.9)).timestamp())
 
     def test_usage_only_refuses_missing_or_invalid_interval_with_file_and_key(self) -> None:
-        for text in ("", "[mac_usage]\n", "mac_usage = 60", "[mac_usage]\ninterval_seconds = 0",
-                     "[mac_usage]\ninterval_seconds = -1", "[mac_usage]\ninterval_seconds = true",
-                     '[mac_usage]\ninterval_seconds = "60"', "[mac_usage]\ninterval_seconds = nan",
-                     "[mac_usage]\ninterval_seconds = inf", "[mac_usage",
-                     "[mac_usage]\ninterval_seconds = " + "9" * 400):
+        cases = [(text, "interval_seconds") for text in ("", "[mac_usage]\n", "mac_usage = 60", "[mac_usage")]
+        for key, valid in (("interval_seconds", "mac_usage.codex_interval_seconds=1800"),
+                           ("codex_interval_seconds", "mac_usage.interval_seconds=120")):
+            base = f"# range: 5e-324..\n{valid}\n"
+            cases.append((base, key))
+            cases.extend((f"{base}\n# range: 5e-324..\nmac_usage.{key}={value}\n", key)
+                         for value in ("0", "-1", "true", '"60"', "nan", "inf", "9" * 400))
+        for text, key in cases:
             with self.subTest(config=text):
                 _ = self.job_config.write_text(text)
                 with (patch.object(sys, "argv", ["agent_notes.py", "usage-only"]),
@@ -592,7 +674,7 @@ class AgentNotesTests(unittest.TestCase):
                       self.assertRaises(SystemExit) as refusal):
                     agent_notes.main()
                 self.assertEqual(str(refusal.exception),
-                    f"{self.job_config}: mac_usage.interval_seconds must be a finite positive number")
+                    f"{self.job_config}: mac_usage.{key} must be a finite positive number")
                 read.assert_not_called()
                 self.assertFalse((self.root / "state/agent-notes/usage-only").exists())
         self.job_config.unlink()
@@ -900,8 +982,8 @@ class AgentNotesTests(unittest.TestCase):
         self.rows.return_value = session_table.ReadSessions({"claude1": (row,)}, frozenset())
         _ = self.snapshot([])
         notes = {current.label: current for current in note_file.read_notes()}
-        self.assertEqual(notes["claude1"].get_list("role"), ("showrunner", "unit"))
-        self.assertIn("role:\n  - showrunner\n  - unit\n", note.path.read_text())
+        self.assertEqual(notes["claude1"].get_list("role"), ("showrunner", "unit", "producer"))
+        self.assertIn("role:\n  - showrunner\n  - unit\n  - producer\n", note.path.read_text())
         self.assertEqual(notes["codex2"].get_list("role"), ("worker",))
         self.assertIn("role: []", notes["claude2"].text)
         self.assertTrue(all(current.get("state") is None for current in notes.values()))
@@ -1079,7 +1161,7 @@ class AgentNotesTests(unittest.TestCase):
         replace.assert_not_called()
         self.assertEqual(note.path.read_bytes(), before)
         self.assertEqual(result.updates["codex2"]["weekly_remaining_usage"], "60")
-        self.assertEqual([(reading["account"], reading["remaining"]) for reading in result.readings], [("codex2", 60)])
+        self.assertEqual([(reading["account"], reading.get("remaining")) for reading in result.readings], [("codex2", 60)])
         self.assertFalse((self.root / "readings.jsonl").exists())
 
     def test_mark_tier_clears_the_former_worker_after_the_role_moves(self) -> None:
@@ -1675,7 +1757,7 @@ class AgentNotesTests(unittest.TestCase):
         })
         readings = [cast(agent_notes.StoredReading, json.loads(line))
                     for line in (self.root / "readings.jsonl").read_text().splitlines()]
-        self.assertCountEqual([(reading["account"], reading["remaining"]) for reading in readings],
+        self.assertCountEqual([(reading["account"], reading.get("remaining")) for reading in readings],
                               [("claude2", 80), ("claude3", 4), ("claude1", 90)])
         watched = cast(list[Report], watch.call_args.args[0])
         self.assertEqual({report.plan for report in watched}, {"max"})
@@ -2110,23 +2192,47 @@ class AgentNotesTests(unittest.TestCase):
         _ = apply_quota_and_write([note], Report("Codex", email="a@example.com", credit_balance="null"), self.now)
         self.assertEqual(note.get("credit_balance"), "null")
 
-    def test_codex_reading_includes_numeric_credit_balance_from_the_note(self):
-        note = self.note("codex1.md", "a@example.com", "credit_balance: 60498\n")
+    def test_codex_reading_logs_only_the_reported_credit_balance(self):
+        note = self.note("codex1.md", "a@example.com", "credit_balance: 60500\n")
         weekly = Quota("Weekly", 40, self.future)
-        _ = apply_quota_and_write([note], Report("Codex", email="a@example.com", quotas=[weekly]), self.now)
+        _ = apply_quota_and_write([note], Report("Codex", email="a@example.com", quotas=[weekly],
+                                                 credit_balance="60498"), self.now)
+        later = self.now + timedelta(minutes=5)
+        _ = apply_quota_and_write([note], Report("Codex", email="a@example.com", quotas=[weekly]), later)
+        self.assertEqual(note.get("credit_balance"), "60498")
         records = [json.loads(line) for line in (self.root / "readings.jsonl").read_text().splitlines()]
         self.assertEqual(records, [{
             "account": "codex1",
             "at": self.now.isoformat(timespec="seconds"),
             "remaining": 60,
             "credits": 60498.0,
-        }])
+        }, {"account": "codex1", "at": later.isoformat(timespec="seconds"), "remaining": 60}])
+
+    def test_claude_spend_history_keeps_credit_only_readings(self) -> None:
+        from scripts.whoami import run_out
+
+        login = "credits@example.invalid"
+        note = self.note("claude1.md", login)
+        for minute, spent in ((0, 12.5), (5, 13)):
+            credits = agent_accounts.ClaudeCreditUsage(agent_accounts.ClaudeProviderCreditUse.ENABLED,
+                                                       spent_usd=spent, limit_usd=25)
+            _ = apply_quota_and_write([note], Report("Claude", email=login, claude_credits=credits),
+                                      self.now + timedelta(minutes=minute))
+        history = run_out.read_account_history(self.root / "readings.jsonl")
+        self.assertEqual(history.claude_spend, {"claude1": [
+            run_out.ClaudeSpendReading(self.now, {"limit_usd": 25, "spent_usd": 12.5}),
+            run_out.ClaudeSpendReading(self.now + timedelta(minutes=5), {"limit_usd": 25, "spent_usd": 13}),
+        ]})
+        self.assertEqual(history.weekly, {})
+        self.assertEqual(history.credits, {})
 
     def test_codex_reading_omits_absent_or_non_numeric_credit_balance(self):
         absent = self.note("codex1.md", "a@example.com")
         unlimited = self.note("codex2.md", "a@example.com", "credit_balance: unlimited\n")
         weekly = Quota("Weekly", 40, self.future)
-        _ = apply_quota_and_write([absent, unlimited], Report("Codex", email="a@example.com", quotas=[weekly]), self.now)
+        _ = apply_quota_and_write([absent], Report("Codex", email="a@example.com", quotas=[weekly]), self.now)
+        _ = apply_quota_and_write([unlimited], Report("Codex", email="a@example.com", quotas=[weekly],
+                                                      credit_balance="unlimited"), self.now)
         records = [json.loads(line) for line in (self.root / "readings.jsonl").read_text().splitlines()]
         self.assertCountEqual(records, [
             {"account": "codex1", "at": self.now.isoformat(timespec="seconds"), "remaining": 60},

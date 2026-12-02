@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import cast
 
 from scripts.lib.shell_test_support import shell_function
+from scripts.lib.helper_tree_test_support import verify_test_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.direct.memory_kill_test_support import (
     EARLYOOM_MESSAGE, KILL_AT, failed_compile_log, install_journal, journal_event,
@@ -21,13 +22,9 @@ from scripts.direct.memory_kill_test_support import (
 
 
 VERIFY = Path(__file__).with_name("verify.sh")
-# A Codex worker running this suite must not make verify.sh detach its call,
-# and an outer detached run must not take its exit status.
-WORKER_FREE_ENVIRONMENT = {name: value for name, value in os.environ.items()
-                           if name not in {"CODEX_THREAD_ID", "CODEX_SESSION_ID"}
-                           and not name.startswith("UNIT_DETACHED_")}
-
-WORKER_FREE_ENVIRONMENT.update({"VERIFY_START_DIR": str(VERIFY.parent), "PY": sys.executable})
+WORKER_FREE_ENVIRONMENT = {
+    **verify_test_environment(), "VERIFY_START_DIR": str(VERIFY.parent), "PY": sys.executable,
+}
 
 
 def classifier_functions() -> str:
@@ -42,7 +39,8 @@ def classifier_functions() -> str:
         (VERIFY.parent.parent / "lint" / "invoke.sh", "buildlog_step_compiles"),
         *((VERIFY, name) for name in (
             "verify_helper", "memory_kill_in_journal", "step_was_killed_for_memory", "lint_failure_is_the_tree",
-            "release_wait_claim", "step_writes_tree", "finish_step_token", "run", "run_step", "note_event")),
+            "release_wait_claim", "step_writes_tree", "finish_step_token", "run", "run_step", "note_event",
+            "wait_for_verify_child", "wait_for_verify_step_group")),
     ):
         functions.append(shell_function(path.read_text(), name))
     return "\n".join(functions)
@@ -151,6 +149,29 @@ class MemoryKillTests(unittest.TestCase):
             self.assertIn("status=1 tree=0 kills=1", result.stdout)
             self.assertIn("signal: 9", (root / "run.log").read_text())
             self.assertIn("error: unused import", (root / "run.log").read_text())
+
+    def test_only_the_retry_after_a_memory_kill_asks_the_queue_as_a_retry(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            install_journal(root, "Memory cgroup out of memory\n")
+            script = "set -o pipefail\n" + classifier_functions() + "\n" + (
+                'route_compiling_step() { STEP_RAN_ON_MAC=0; STEP_RUNS_ON=natedev_only; '
+                'printf "%s\\n" "${RUN_MEMORY_KILL_RETRY:-unset}" >> "$ROUTES"; }; '
+                'run_once() { printf x >> "$ATTEMPTS"; if [[ $(wc -c < "$ATTEMPTS") == 1 ]]; '
+                'then echo "signal: 15"; return 143; fi; return 0; }; '
+                'run cargo test > /dev/null; printf "status=%s\\n" "$?"; '
+                'printf "after=%s\\n" "${RUN_MEMORY_KILL_RETRY:-unset}"'
+            )
+            result = subprocess.run(
+                ["bash", "-c", script],
+                env={**WORKER_FREE_ENVIRONMENT, "PATH": f"{root}:{os.environ['PATH']}", "TMPDIR": str(root),
+                     "ATTEMPTS": str(root / "attempts"), "ROUTES": str(root / "routes"),
+                     "MEM_KILL_FILE": str(root / "kills")},
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.splitlines(), ["status=0", "after=unset"])
+            self.assertEqual((root / "routes").read_text().splitlines(), ["0", "1"])
 
     def test_memory_kill_retries_once_then_exits_137_on_second_kill(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

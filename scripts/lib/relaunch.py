@@ -9,20 +9,20 @@ except FileNotFoundError:
 
 import json
 import os
-import signal
 import subprocess
 import sys
 import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from types import FrameType
+from queue import SimpleQueue
+from threading import Lock, Thread
 from typing import NotRequired, TypedDict, cast
 
-from scripts.herdr import herdr
-from scripts.production import staff, worker
+from scripts.production import staff
 from scripts.agents import pane_record
 from scripts.agents.launch_names import LaunchNames
+from scripts.lib import session_folder
 from scripts.lib.agent_program import resolve_program
 from scripts.lib.models_registry import agent_environment, claude_arguments
 from scripts.lib.resume_message import NO_WORKERS, ResumeWorkers, WorkersHeld, resume_message, worker_mode
@@ -40,6 +40,8 @@ def restored_launch(argv: list[str], environment: dict[str, str]) -> tuple[list[
     identity = parsed.value(pane_record.RESUME_FLAGS)
     if not identity:
         return argv, environment
+    # herdr and worker cost about half of this file's start; only a restored Claude pane uses them.
+    from scripts.herdr import herdr
     place = herdr.HerdrPlace(environment.get("HERDR_SESSION", "default"),
                             environment.get("HERDR_PANE_ID", ""))
     entry = pane_record.matching_launch(place, identity)
@@ -56,6 +58,7 @@ def restored_launch(argv: list[str], environment: dict[str, str]) -> tuple[list[
             if row is not None:
                 workers = worker_mode()
                 if not isinstance(workers, WorkersHeld):
+                    from scripts.production import worker
                     workers = worker.resume_workers(row.id, record)
         except (OSError, ValueError) as error:
             print(f"{identity}: workers anomaly: {error}", file=sys.stderr)
@@ -137,7 +140,9 @@ def _execute_request(path: Path) -> None:
         _ = environment.pop(key, None)
     environment.update(request["environment"])
     if "cwd" in request:
-        os.chdir(request["cwd"])
+        from scripts.worktree.worktree_records import resolve_saved_path
+
+        os.chdir(resolve_saved_path(Path(request["cwd"])))
     print(" ".join(request["note"].splitlines()), flush=True)
     script = str(Path(__file__).resolve())
     os.execvpe(sys.executable, [sys.executable, script, "run", "--", *request["argv"]], environment)
@@ -159,34 +164,48 @@ def child_launch(argv: list[str], environment: dict[str, str]) -> tuple[list[str
 def run(argv: list[str]) -> int:
     """Run a child on this terminal, then consume a restart or wait under a hold."""
     argv, environment = child_launch(argv, dict(os.environ))
-    child: subprocess.Popen[bytes] | None = None
+    environment = agent_environment({**environment, "RELAUNCH_SUPERVISED": "1"})
+    launch: SimpleQueue[bool] = SimpleQueue()
+    finished = Lock()
+    _ = finished.acquire()
+    result: list[int | BaseException] = []
 
-    def ignore(_number: int, _frame: FrameType | None) -> None:
-        pass
+    def launch_and_wait() -> None:
+        try:
+            if launch.get():
+                if argv and Path(argv[0]).name == "claude" and session_folder.claude_starts_session(argv[1:]):
+                    claude = session_folder.claude_launch(argv[1:])
+                    with session_folder.prepare_launch(claude, environment, Path.cwd()) as folder:
+                        child = subprocess.Popen([argv[0], *claude.arguments], env=folder,
+                                                 pass_fds=folder.pass_fds, restore_signals=False)
+                else:
+                    child = subprocess.Popen(argv, env=environment, restore_signals=False)
+                result.append(child.wait())
+        except BaseException as error:
+            result.append(error)
+        finally:
+            finished.release()
 
-    def forward(number: int, _frame: FrameType | None) -> None:
-        if child is not None:
-            try:
-                child.send_signal(number)
-            except ProcessLookupError:
-                pass
-
-    previous = {number: signal.getsignal(number) for number in (
-        signal.SIGINT, signal.SIGQUIT, signal.SIGTSTP, signal.SIGTERM, signal.SIGHUP,
-    )}
+    # Python raises KeyboardInterrupt in the main thread. The other thread owns the child.
     try:
-        # A caught handler becomes the default on exec; SIG_IGN would also make
-        # the child ignore keyboard signals.
-        for number in (signal.SIGINT, signal.SIGQUIT, signal.SIGTSTP):
-            _ = signal.signal(number, ignore)
-        for number in (signal.SIGTERM, signal.SIGHUP):
-            _ = signal.signal(number, forward)
-        child = subprocess.Popen(argv, env=agent_environment({**environment, "RELAUNCH_SUPERVISED": "1"}))
-        code = child.wait()
-    finally:
-        for number, handler in previous.items():
-            _ = signal.signal(number, handler)
-    code = code if code >= 0 else 128 - code
+        Thread(target=launch_and_wait, daemon=True).start()
+    except BaseException:
+        launch.put(False)
+        raise
+    published = False
+    # SIGINT can interrupt the retry jump, and the worker takes only one token even if publication repeats.
+    while not result:
+        try:
+            if not published:
+                launch.put(True)
+                published = True
+            _ = finished.acquire()
+        except KeyboardInterrupt:
+            continue
+    status, = result
+    if isinstance(status, BaseException):
+        raise status
+    code = status if status >= 0 else 128 - status
     request = request_path(os.getpid())
     hold = hold_path(os.getpid())
     announced = False

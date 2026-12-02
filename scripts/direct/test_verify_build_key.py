@@ -8,17 +8,26 @@ import shlex
 import subprocess
 import sys
 import unittest
+from contextlib import chdir, redirect_stdout
+from io import StringIO
 from typing import cast, override
+from unittest.mock import patch
 
-from scripts.direct import verify_lint_scope_test_support as support
+from scripts.direct import tree_watch, verify_lint_scope_test_support as support
 from scripts.lib.shell_test_support import shell_function
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.lint.memory_test_support import write_config_fixture
 
 
 class VerifyBuildKeyTests(support.VerifyLintScopeFixture):
     @override
     def setUp(self) -> None:
         super().setUp()
+        _ = write_config_fixture(self.config.with_name('direct.conf'),
+            'verify_result_env_names=NO_COLOR CLICOLOR CLICOLOR_FORCE FORCE_COLOR CI TZ LANG LC_ALL LC_COLLATE '
+            + 'LC_CTYPE LC_MESSAGES LC_MONETARY LC_NUMERIC LC_TIME LC_ADDRESS LC_IDENTIFICATION LC_MEASUREMENT '
+            + 'LC_NAME LC_PAPER LC_TELEPHONE\nverify_result_env_prefixes=HANA_ WGPU_ BEVY_ INSTA_ TRACE_\n'
+            + 'verify_test_fixed_env=TERM=xterm-256color COLORTERM=truecolor TERM_PROGRAM=verify COLUMNS=80 LINES=24\n')
         (self.root / "bin/git").unlink()
         (self.root / ".git").rmdir()
         self.environment.update({"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"})
@@ -49,20 +58,22 @@ class VerifyBuildKeyTests(support.VerifyLintScopeFixture):
         metadata["target_directory"] = target or str(self.root / "configured-target")
         output = self.root / "test-build-inputs"
         output.unlink(missing_ok=True)
-        result = subprocess.run(
-            [sys.executable, str(support.VERIFY.with_name("tree_watch.py")), "--key",
-             "--package", "sample", str(support.VERIFY),
-             str(support.SCRIPTS / "lint/invoke.sh"), str(self.config), "--", command, "sample", *arguments],
-            input=json.dumps(metadata), cwd=self.root,
-            env={**self.environment, "TEST_METADATA": json.dumps(metadata), "VERIFY_COMPUTE_TEST_BUILD": "1",
-                 "VERIFY_TEST_BUILD_INPUTS_FILE": str(output), **(extra_environment or {})},
-            capture_output=True, text=True, check=True, timeout=TEST_HANG_GUARD_SECS,
-        )
+        # The calculator runs in this process with the command line's input, environment and folder.
+        # Each child of the calculator captures its own output.
+        printed = StringIO()
+        with patch.dict(os.environ, {**self.environment, "TEST_METADATA": json.dumps(metadata),
+                                     "VERIFY_COMPUTE_TEST_BUILD": "1", "VERIFY_TEST_BUILD_INPUTS_FILE": str(output),
+                                     **(extra_environment or {})}, clear=True), \
+                patch("sys.stdin", StringIO(json.dumps(metadata))), chdir(self.root), redirect_stdout(printed):
+            status = tree_watch.main(["--key", "--package", "sample", str(support.VERIFY),
+                                      str(support.SCRIPTS / "lint/invoke.sh"), str(self.config), "--", command,
+                                      "sample", *arguments])
+        self.assertEqual(status, 0)
         lines = output.read_text(encoding="utf-8").splitlines()
         self.assertEqual(len(lines), 3)
         self.assertRegex(lines[0], r"^[0-9a-f]{64}$")
         self.assertEqual(lines[2], lines[1])
-        return result.stdout.strip(), lines[0], lines[1]
+        return printed.getvalue().strip(), lines[0], lines[1]
 
     def test_build_input_key_changes_with_features_profile_flags_and_toolchain(self) -> None:
         arguments = ("--filter", "native_rate", "--features", "a")
@@ -195,7 +206,7 @@ Path('admission.json').write_text(json.dumps({{'fresh': fresh,
             r'''CMD=test
 HOLD_WAIT_DIR="$PWD/tmp"
 tree_key() {
-  VERIFY_TEST_BUILD_INPUTS_FILE="$HOLD_WAIT_DIR/test-build-inputs" "$PY" "$TREE_WATCH_SCRIPT" --key "$@" --package sample "$VERIFY" "$HOME/.claude/scripts/lint/invoke.sh" "$LINT_CONFIG_FILE" -- test sample --filter native_rate <<< "$TEST_METADATA"
+  VERIFY_TEST_BUILD_INPUTS_FILE="$HOLD_WAIT_DIR/test-build-inputs" "$PY" "$TREE_WATCH_SCRIPT" --key "$@" --package sample "$VERIFY" "$HOME/.claude/scripts/lint/invoke.sh" "$CONF_DIR/lint.conf" -- test sample --filter native_rate <<< "$TEST_METADATA"
 }
 build_hold_wait_local() {
   printf "// edited during hold\n" >> src/lib.rs
