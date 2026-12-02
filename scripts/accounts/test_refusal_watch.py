@@ -503,6 +503,21 @@ class RefusalWatchTests(unittest.TestCase):
         self.assertEqual(accounts.login_renewal_attempts()["claude2"].result,
                          accounts.LoginRenewalFailed("probe exited with status 7"))
 
+    def test_a_probe_refused_by_the_credit_check_does_not_ask_for_a_login(self) -> None:
+        _ = self.groups()
+        self.next_entries(self.low_rule())
+        self.reading("main@example.invalid", 80, at=NOW - timedelta(hours=3, minutes=55))
+        self.expired_login()
+        detail = ("accounts: claude2 has credit use off and no weekly usage left. "
+                  "Weekly usage resets at 2026-10-24 12:54 -0400.")
+        with patch.object(accounts, "renew_login", return_value=accounts.LoginProbeRefused(detail)) as probe:
+            lines = refusal_watch.run(NOW)
+        probe.assert_called_once_with("claude2", account_config=ANY)
+        self.assertIn(f"claude2 login probe refused: {detail}", lines)
+        self.assertIn("units 1 → claude2 due, claude2 has no fresh reading since 04:05", lines)
+        self.assertNotIn("by hand", "\n".join(lines))
+        self.assertEqual(accounts.login_renewal_attempts()["claude2"].result, accounts.LoginProbeRefused(detail))
+
     def test_expired_login_dry_run_and_fresh_account_do_not_probe(self) -> None:
         self.expired_login()
         before = self.snapshot()
@@ -3423,6 +3438,30 @@ class RefusalWatchTests(unittest.TestCase):
         self.assertEqual({command.target for command in self.moves.calls}, {"claude2"})
         self.assertEqual({command.why for command in self.moves.calls}, {"claude1 at 1%", "claude3 at 1%"})
         self.assertEqual(self.notifications, [])
+
+    def test_next_pass_moves_a_member_that_another_task_held_during_an_automatic_move(self) -> None:
+        path = self.groups()
+        _ = self.owner("unit", host="unit")
+        _ = self.owner("held", host="unit")
+        self.reading(SOURCE_LOGIN, 1)
+        self.reading(TARGET_LOGIN, 50)
+        self.next_entries(self.low_rule())
+        member = self.membership().by_current_session("held")
+        assert member is not None
+        self.moves.failures["held"] = "Another task held its row. Try again when it ends."
+        with staff.slot_operation(member.id, member.name):
+            _ = self.cli()
+            self.assertEqual(stored_group_labels(path)["units"], "claude2")
+            self.assertEqual(sorted((call.session_id, call.target) for call in self.moves.calls),
+                             [("held", "claude2"), ("unit", "claude2")])
+            # The next pass skips the member while the other task still holds its row.
+            _ = refusal_watch.run(NOW + timedelta(minutes=1))
+            self.assertEqual(len(self.moves.calls), 2)
+        del self.moves.failures["held"]
+        _ = refusal_watch.run(NOW + timedelta(minutes=2))
+        self.assertEqual([(call.session_id, call.target) for call in self.moves.calls[2:]], [("held", "claude2")])
+        _ = refusal_watch.run(NOW + timedelta(minutes=3))
+        self.assertEqual(len(self.moves.calls), 3)
 
     def test_automatic_move_commits_while_the_refusal_watch_lock_is_held(self) -> None:
         _ = self.groups()
