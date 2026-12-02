@@ -5747,12 +5747,19 @@ class SweepNotices:
                 try:
                     info = path.lstat()
                 except FileNotFoundError:
-                    marker.unlink(missing_ok=True)
-                    continue
-                if not stat.S_ISDIR(info.st_mode):
-                    marker.unlink(missing_ok=True)
-                    continue
-                key = f"sweep-folder:{info.st_dev}:{info.st_ino}:{marker.name}"
+                    if failure is None:
+                        continue
+                    pending = build_folders.numbered_copy_record(path)
+                    if not isinstance(pending, build_folders.NumberedCopyRemovalPending):
+                        marker.unlink(missing_ok=True)
+                        continue
+                    identity = pending.copy.checkout_identity
+                else:
+                    if not stat.S_ISDIR(info.st_mode):
+                        marker.unlink(missing_ok=True)
+                        continue
+                    identity = build_folders.CopyDirectoryIdentity.from_stat(info)
+                key = f"sweep-folder:{identity.device}:{identity.inode}:{marker.name}"
                 if unsafe is not None:
                     send_sweep_keep(path, key, unsafe.value)
                 elif failure is not None:

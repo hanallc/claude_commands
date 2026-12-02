@@ -656,7 +656,7 @@ def _finish_claimed_removal(copy: build_folders.NumberedCopySource, known_missin
         _recover_copy_stage(record, lease.directory, known_missing)
         try:
             _remove_worktree_entry(copy, known_missing)
-        except FileNotFoundError as error:
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
             raise CopyGitFailure(str(error)) from error
     if not build_folders.remove_build_folder(path, wait=False):
         raise BuildFolderInUse(f"{path}: the guarded removal kept the copy records")
@@ -705,13 +705,13 @@ def _remove_worktree_entry(copy: build_folders.NumberedCopySource, known_missing
             or not stat.S_ISDIR(info.st_mode) or entry.resolve(strict=True) != entry
             or build_folders.CopyDirectoryIdentity.from_stat(info) != copy.git_identity
             or not build_folders.may_remove_folder_tree(entry)):
-        raise BuildFolderInUse(f"{entry}: the Git worktree entry changed or is protected")
+        raise BuildFolderGuardRefusal(f"{entry}: the Git worktree entry changed or is protected")
     with build_folders.git_directory_lock(entry, exclusive=True):
         if (not os.path.samestat(entry.lstat(), info)
                 or entry.resolve(strict=True) != entry
                 or build_folders.CopyDirectoryIdentity.from_stat(copy.common_directory.lstat()) != copy.common_identity
                 or not build_folders.may_remove_folder_tree(entry)):
-            raise BuildFolderInUse(f"{entry}: the Git worktree entry changed or is protected")
+            raise BuildFolderGuardRefusal(f"{entry}: the Git worktree entry changed or is protected")
         _check_worktree_pointer(copy)
         _check_copy_borrowers(copy.path, (copy.path, entry), known_missing)
         shutil.rmtree(entry)

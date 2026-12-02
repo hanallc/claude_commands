@@ -16,8 +16,9 @@ import subprocess
 import sys
 import time
 from typing import Literal, TypeGuard, cast, overload, override
+from urllib.parse import unquote, urlsplit
 
-from scripts.buildlog.repository import build_repository_name, checkout_git_environment, remote_identity
+from scripts.buildlog.repository import build_repository_name, checkout_git_environment
 from scripts.lib import build_copies, build_folder_lock, build_folders, conf, copy_record, git_files, machines, removal_guard
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.cargo_target_config import NoCargoManifest, cargo_build_folder, cargo_folder_settings, cargo_home_folder
@@ -70,14 +71,33 @@ ALL_SWEEP_FOLDERS = AllSweepFolders()
 SweepScope = AllSweepFolders | RepositorySweep
 
 
-def push_origin_identities(checkout: Path, *, push: bool) -> frozenset[str]:
+@dataclass(frozen=True)
+class SweepOrigin:
+    """The path in an origin URL and the destination it names."""
+
+    url_path: str
+    destination: Path | str
+
+    @classmethod
+    def from_url(cls, checkout: Path, url: str) -> SweepOrigin:
+        if "://" in url:
+            parsed = urlsplit(url)
+            if parsed.scheme == "file" and not parsed.netloc:
+                return cls(parsed.path, (checkout / unquote(parsed.path)).resolve())
+            return cls(parsed.path, url)
+        if remote := re.match(r"(?:[^/:]*\[[^\]]+\]|[^/:]+):", url):
+            return cls(url[remote.end():], url)
+        return cls(url, (checkout / Path(url).expanduser()).resolve())
+
+
+def origin_urls(checkout: Path, *, push: bool) -> list[str]:
     """Read the effective origin URLs that Git uses for this checkout."""
     arguments = ("--push", "--all") if push else ()
     reply = subprocess.run(["git", "remote", "get-url", *arguments, "origin"],
                            cwd=checkout, capture_output=True, text=True, check=True,
                            env=None if push else checkout_git_environment(),
                            timeout=build_folders.repository_git_timeout())
-    return frozenset(remote_identity(url, str(checkout)) for url in reply.stdout.splitlines() if url)
+    return reply.stdout.splitlines()
 
 
 def _submit_repository_sweep(repository: Path) -> None:
@@ -98,19 +118,23 @@ def submit_unused_folder_sweep(source: Path) -> None:
     """Submit a sweep for each managed repository that an origin push URL names."""
     try:
         checkout = git_files.locate(source).toplevel
-        destinations = push_origin_identities(checkout, push=True)
+        urls = origin_urls(checkout, push=True)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         print(f"lint sweep: submission failed: {removal_guard.single_line(error)}", file=sys.stderr, flush=True)
         return
     submitted: set[Path] = set()
-    for destination in sorted(destinations):
+    for url in urls:
         try:
-            word = build_repository_name(destination.rsplit("/", 1)[-1])
+            origin = SweepOrigin.from_url(checkout, url)
+            name = origin.url_path.rstrip("/").rsplit("/", 1)[-1].removesuffix(".git")
+            word = build_repository_name(name)
             configured = worktree_records.main_checkout_path(word)
             if not (configured / ".git").is_dir() or configured.is_symlink():
                 continue
             repository = RepositorySweep(configured.resolve()).checkout
-            if repository in submitted or destination not in push_origin_identities(repository, push=False):
+            if repository in submitted or not any(
+                    origin.destination == SweepOrigin.from_url(repository, candidate).destination
+                    for candidate in origin_urls(repository, push=False)):
                 continue
             _submit_repository_sweep(repository)
             submitted.add(repository)
@@ -1124,27 +1148,26 @@ def remove_finished_numbered_copy(row: FinishedNumberedCopy, *, cutoff: float,
                                   on_failure: Callable[[Path, SweepFailure], None] = ignore_sweep_failure) -> int:
     """Use the numbered copy claim to check a listed copy again before removal."""
     path = str(row.path)
-    status = 0
+    checkout_present = os.path.lexists(row.path)
+    size = 0
     try:
         size = _folder_file_bytes(path)
-        try:
-            _ = build_copies.remove_numbered_copy(row.path, unused_before=cutoff)
-        except build_copies.CopyGitFailure as error:
-            detail = removal_guard.single_line(error)
-            print(f"kept Git entry for {path!r}: {detail}")
-            on_failure(row.path, SweepFailure(SweepFailureKind.INCOMPLETE_REMOVAL, detail))
-            status = 1
-        else:
-            print(f"removed numbered copy {path!r}")
+        _ = build_copies.remove_numbered_copy(row.path, unused_before=cutoff)
     except build_copies.CopyNoLongerExpired as error:
         print(f"kept {path!r}: {error}")
         return 0
-    except (build_copies.BuildFolderInUse, OSError, subprocess.SubprocessError) as error:
+    except (build_copies.BuildFolderInUse, build_copies.CopyGitFailure, OSError, ValueError,
+            subprocess.SubprocessError) as error:
         detail = removal_guard.single_line(error)
-        print(f"kept {path!r}: {detail}")
+        prefix = "kept Git entry for" if isinstance(error, build_copies.CopyGitFailure) else "kept"
+        print(f"{prefix} {path!r}: {detail}")
         if isinstance(error, build_copies.BuildFolderGuardRefusal):
             on_failure(row.path, SweepFailure(SweepFailureKind.GUARD_REFUSAL, detail))
         elif not isinstance(error, build_copies.BuildFolderInUse):
             on_failure(row.path, SweepFailure(SweepFailureKind.INCOMPLETE_REMOVAL, detail))
+        if checkout_present and not os.path.lexists(row.path) and isinstance(
+                build_folders.numbered_copy_record(row.path), build_folders.NumberedCopyRemovalPending):
+            _ = record_sweep_removal(path, "copy release", size, "whole", time.time())
         return 1
-    return status if record_sweep_removal(path, "copy release", size, "whole", time.time()) else 1
+    print(f"removed numbered copy {path!r}")
+    return 0 if record_sweep_removal(path, "copy release", size, "whole", time.time()) else 1

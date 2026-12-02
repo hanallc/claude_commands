@@ -430,6 +430,33 @@ class FinishedNumberedCopyTests(unittest.TestCase):
     def test_remove_mode_records_a_copy_when_git_registration_file_is_missing(self) -> None:
         self.assert_registration_cleanup_failure_records_copy(FileNotFoundError("Git entry file is missing"))
 
+    def test_remove_mode_records_a_copy_when_git_registration_cleanup_denies_access(self) -> None:
+        self.assert_registration_cleanup_failure_records_copy(PermissionError("Git entry access denied"))
+
+    def test_remove_mode_notices_a_protected_git_entry_after_checkout_removal(self) -> None:
+        path = self.idle_copy(1)
+        record = build_folders.numbered_copy_record(path)
+        assert isinstance(record, build_folders.NumberedCopySource)
+        may_remove = build_folders.may_remove_folder_tree
+
+        def protect_git_entry(*candidates: Path) -> bool:
+            return candidates != (record.git_directory,) and may_remove(*candidates)
+
+        with (mock.patch.object(build_folders, "may_remove_folder_tree", side_effect=protect_git_entry),
+              mock.patch.object(sweep, "send_sweep_keep") as send):
+            for expected in (0, 1):
+                status, printed = self.run_sweep("remove")
+                self.assertEqual(status, 1, printed)
+                self.assertFalse(path.exists())
+                self.assertTrue(record.git_directory.is_dir())
+                self.assertIsInstance(build_folders.numbered_copy_record(path),
+                                      build_folders.NumberedCopyRemovalPending)
+                self.assertEqual(send.call_count, expected)
+        assert send.call_args is not None
+        self.assertEqual(send.call_args.args[0], path)
+        self.assertEqual(send.call_args.args[2], f"{record.git_directory}: the Git worktree entry changed or is protected")
+        self.assertEqual(self.records().count('"copy release"'), 1)
+
     def test_remove_mode_keeps_a_copy_when_folder_removal_fails(self) -> None:
         path = self.idle_copy(1)
         failure = OSError("cannot remove the checkout")

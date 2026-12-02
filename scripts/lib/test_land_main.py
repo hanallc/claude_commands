@@ -202,6 +202,38 @@ with Path({str(log)!r}).open("a") as out:
                    sys.executable, "-u", str(SCRIPTS / "lint/sweep.py"), "--unused-folders", "--repo", str(self.repo)]
         self.assertEqual(submissions, [command, command])
 
+    def test_a_relative_ssh_push_path_does_not_match_an_absolute_origin(self) -> None:
+        relative = "git@example.invalid:group/remote.git"
+        absolute = "ssh://git@example.invalid/group/remote.git"
+        _ = self.git("remote", "set-url", "origin", absolute)
+        _ = self.git("remote", "set-url", "--push", "origin", relative)
+        config = config_environment(self.root / "config")
+        _ = write_config_fixture(Path(config["CONF_DIR"]) / "build_folders.conf",
+                                 f"main_checkout.remote={self.repo}\n")
+
+        with mock.patch.dict(os.environ, config), self.capture_sweep_submissions() as submissions:
+            finished_output.submit_unused_folder_sweep(self.repo)
+            self.assertEqual(submissions, [])
+            _ = self.git("remote", "set-url", "origin", relative)
+            finished_output.submit_unused_folder_sweep(self.repo)
+        self.assertEqual(len(submissions), 1)
+        self.assertEqual(submissions[0][-3:], ["--unused-folders", "--repo", str(self.repo)])
+
+    def test_a_local_push_uses_the_origin_symlink_name_for_the_checkout(self) -> None:
+        alias = self.root / "alias.git"
+        alias.symlink_to(self.remote, target_is_directory=True)
+        _ = self.git("remote", "set-url", "origin", str(alias))
+        config = config_environment(self.root / "config")
+        _ = write_config_fixture(Path(config["CONF_DIR"]) / "build_folders.conf",
+                                 f"main_checkout.alias={self.repo}\n")
+        commit = self.next_commit()
+
+        with mock.patch.dict(os.environ, config), self.capture_sweep_submissions() as submissions:
+            _ = land_main.push_to_origin(self.repo, f"{commit}:refs/heads/main", land_main.checked_git)
+        self.assertEqual(self.git("ls-remote", "origin", "refs/heads/main").stdout.split()[0], commit)
+        self.assertEqual(len(submissions), 1)
+        self.assertEqual(submissions[0][-3:], ["--unused-folders", "--repo", str(self.repo)])
+
     def test_an_unchanged_tip_with_a_completion_record_skips_the_push_and_hook(self) -> None:
         self.install_hook()
         commit = self.next_commit()
