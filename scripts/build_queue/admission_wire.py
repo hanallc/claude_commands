@@ -200,6 +200,8 @@ class Identity:
     job: StepJob | GateJobNotRecorded = GATE_JOB_NOT_RECORDED
     what: str = field(default="", kw_only=True)
     gate_targets: placement.GateTargets | None = field(default=None, kw_only=True)
+    # The waiting runs of the unit that this new run replaces; it takes the earliest of their places (List 590).
+    replaces: tuple[RunIdentity, ...] = field(default=(), kw_only=True)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -250,6 +252,9 @@ class AdmitRequest(CallerCode):
     # The session that owns the run; a natedev hold of this session does not hold the step.
     session: OwningSession | NoOwningSession | SessionNotSent = field(default=SessionNotSent(), kw_only=True)
     trace_sampling: TraceSampling = field(default=ScopeTraceSampling(), kw_only=True)
+    # The place the run already holds on another target; a live one lets the step skip the natedev line (List 1142).
+    held_place: placement.ProviderClaimReference | placement.NoProviderClaim = field(
+        default_factory=lambda: placement.NoProviderClaim(), kw_only=True)
     # A memory stop killed the first attempt of this step: the retry takes no slot loan (List 888).
     memory_kill_retry: bool = field(default=False, kw_only=True)
 
@@ -414,6 +419,22 @@ class KeptPlaceEndRequest(CallerCode):
 
 
 @dataclass(frozen=True)
+class ServiceReloadRequest(CallerCode):
+    """A producer or a showrunner reloads the service in place; the service records who and why (List 1066)."""
+    request_id: str
+    session: str
+    words: str
+
+
+@dataclass(frozen=True)
+class RunWithdrawRequest(CallerCode):
+    """A unit removes one of its own waiting runs from the line (List 590)."""
+    request_id: str
+    run: RunIdentity
+    unit: str
+
+
+@dataclass(frozen=True)
 class QueueMoved:
     row_id: str
     line: records.QueueMoveLine
@@ -535,6 +556,8 @@ class Refused:
 
 PLACEMENT_REQUEST_MISSING_REASON = "placement request is missing"
 REPLACED_REASON = "a newer run of this unit took its place"
+# A withdrawn run records itself as the run that took its place, so this reason needs no saved field (List 590).
+WITHDRAWN_REASON = "its unit withdrew this waiting run"
 # A refusal under the List 845 rule starts with this text; the client prints it as a rule, not an outage.
 NAMED_MACHINES_RULE = "List 845: a named machine needs a showrunner."
 
@@ -789,7 +812,8 @@ class DispatchStatus:
 Request = (VerifyRunSlotRequest | ServiceEstimateRequest | AdmitRequest | LaunchRequest
            | ReleaseRequest | WidthRequest | ParentGateTargets | ViewRequest
            | BuildHistoryRequest | ExplainRequest | MineRequest | PrioritySetRequest | PriorityClearRequest
-           | QueueMoveRequest | QueueUndoRequest | KeptPlaceEndRequest | TokenWaitRequest
+           | QueueMoveRequest | QueueUndoRequest | KeptPlaceEndRequest | ServiceReloadRequest | RunWithdrawRequest
+           | TokenWaitRequest
            | PlacementRequest | PlacementStatusRequest | ClaimFailure | ConsumePermission | ExecutionReport
            | SettlementRequest | PrerequisiteReport | CancelPlacement)
 
@@ -806,6 +830,7 @@ _REQUESTS: dict[str, type] = {
     "width": WidthRequest, "parent_gate_targets": ParentGateTargets, "view": ViewRequest, "explain": ExplainRequest,
     "build_history": BuildHistoryRequest, "mine": MineRequest,
     "queue_move": QueueMoveRequest, "queue_undo": QueueUndoRequest, "kept_place_end": KeptPlaceEndRequest,
+    "service_reload": ServiceReloadRequest, "run_withdraw": RunWithdrawRequest,
     "priority_set": PrioritySetRequest, "priority_clear": PriorityClearRequest, "token_wait": TokenWaitRequest,
     "placement": PlacementRequest, "placement_status": PlacementStatusRequest, "claim_failure": ClaimFailure,
     "consume_permission": ConsumePermission, "execution_report": ExecutionReport, "settlement": SettlementRequest,
@@ -890,6 +915,9 @@ def _write_wire_record(value: object) -> object:
     if (record.get("kind") in ("AdmitRequest", "LocalAdmissionContext")
             and record.get("trace_sampling") == {"kind": "ScopeTraceSampling"}):
         del record["trace_sampling"]
+    # An older reader has no held place; a step that holds none leaves it out (List 1142).
+    if record.get("kind") == "AdmitRequest" and record.get("held_place") == {"kind": "NoProviderClaim"}:
+        del record["held_place"]
     # An older reader has no retry mark; a first attempt leaves it out (List 888).
     if record.get("kind") in ("AdmitRequest", "LocalAdmissionContext") and record.get("memory_kill_retry") is False:
         del record["memory_kill_retry"]

@@ -698,6 +698,8 @@ A live detached run never holds an account move.
 The move stops and resumes its worker on the target account, even when the worker is idle.
 The preview and resume text name each run, its result record, its log, and the command that reads them.
 The detached run continues and delivers its result through the worker's stable staff ID.
+A unit director's or showrunner's typed `copies.py run` and `verify.sh` calls detach in the same way (List 1079).
+A move keeps those runs and their queue places, and the results reach the resumed session through its staff ID.
 The normal delivery route uses the current session or its holder.
 The new-assignment check still refuses a worker with a live run.
 The preview prints `kept open: <reason>;` before its resume text.
