@@ -5,6 +5,7 @@ from scripts.console_text.test_support import accepting_console_text
 from scripts.lint.memory_test_support import copy_config_fixture, write_config_fixture
 
 import contextlib
+import errno
 import fcntl
 import base64
 import hashlib
