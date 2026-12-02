@@ -79,6 +79,7 @@ scripts/lib/python_startup/sitecustomize.py
 scripts/lib/release_waiter.py
 scripts/lib/removal_guard.py
 scripts/lib/scratch.py
+scripts/lib/session_call.py
 scripts/lib/session_folder.py
 scripts/lib/session_paths.py
 scripts/lib/showrunner_state.py
@@ -105,6 +106,7 @@ scripts/message/process_table.py
 scripts/message/relay_identity.py
 scripts/message/session_records.py
 scripts/message/sessions.py
+scripts/production/gate_modules.py
 scripts/production/production_names.py
 scripts/production/staff.py
 scripts/test_times/gate_record.py

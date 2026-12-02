@@ -344,13 +344,13 @@ GATE_RED = re.compile(r"^--- (\S+) (?:rerun alone )?exit=(-?\d+) ---$", re.MULTI
 GATE_GREEN_ALONE = re.compile(r"^--- (\S+) passed on rerun alone; first run exit=", re.MULTILINE)
 
 
-def runs_merge_gate(command: Sequence[str]) -> bool:
+def runs_gate(command: Sequence[str]) -> bool:
     return any(Path(word).name in GATE_SCRIPTS for word in command)
 
 
 def red_names(command: Sequence[str], output: str) -> frozenset[str]:
     """Return the failed modules for a gate command or the failed nextest tests for another command."""
-    if not runs_merge_gate(command):
+    if not runs_gate(command):
         return failed_tests(output)
     green = frozenset(GATE_GREEN_ALONE.findall(output))
     return frozenset(match[1] for match in GATE_RED.finditer(output) if match[2] != "0") - green
@@ -358,7 +358,7 @@ def red_names(command: Sequence[str], output: str) -> frozenset[str]:
 
 def gate_rerun_red(command: Sequence[str], output: str) -> frozenset[str]:
     """Read modules that failed before passing a rerun."""
-    return frozenset(GATE_GREEN_ALONE.findall(output)) if runs_merge_gate(command) else frozenset()
+    return frozenset(GATE_GREEN_ALONE.findall(output)) if runs_gate(command) else frozenset()
 
 
 def gate_command_words(command: Sequence[str]) -> Sequence[str]:
@@ -414,7 +414,7 @@ def batch_probe_reproduced(command: Sequence[str], output: str, modules: frozens
 
 def only_tests(command: list[str], names: frozenset[str]) -> list[str]:
     """Restrict the command to the named gate modules, or tests with verify.sh --filter or nextest -E test(=name)."""
-    if runs_merge_gate(command):
+    if runs_gate(command):
         return [*command, *(word for name in sorted(names) for word in ("--module", name))]
     if any(Path(word).name == "verify.sh" for word in command):
         return [*command, *(word for name in sorted(names) for word in ("--filter", name))]

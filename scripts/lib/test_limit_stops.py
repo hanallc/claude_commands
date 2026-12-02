@@ -4,6 +4,7 @@ import io
 import json
 import os
 import stat
+import sys
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -12,9 +13,11 @@ from pathlib import Path
 from typing import cast, final, override
 from unittest.mock import patch
 
-from scripts.lib import limit_stops
+from scripts.lib import build_folders, limit_stops
+from scripts.lint.memory_test_support import write_config_fixture
 
 ZONE = "America/New_York"
+LIVE_THIS_MACHINE = limit_stops._this_machine  # pyright: ignore[reportPrivateUsage]
 
 
 @final
@@ -62,6 +65,31 @@ class LimitStopsTests(unittest.TestCase):
         [line] = self.lines()
         self.assertEqual((line["limit"], line["value"], line["work"]),
                          ("shutdown.conf start_seconds", 20, "resume of Codex session a: start not confirmed"))
+
+    def test_this_machine_is_the_configured_alias_of_this_platform_read_with_no_warning(self) -> None:
+        config = self.root / "config"
+        _ = write_config_fixture(config / "machines.conf",
+                                 "aliases=desk laptop\ndesk.platform=linux\nlaptop.platform=darwin\n")
+        errors = io.StringIO()
+        with (patch.dict(os.environ, {"CONF_DIR": str(config)}), redirect_stderr(errors),
+              patch.object(limit_stops, "_this_machine", new=LIVE_THIS_MACHINE)):
+            alias = limit_stops._this_machine()  # pyright: ignore[reportPrivateUsage]
+        self.assertEqual(alias, "laptop" if sys.platform == "darwin" else "desk")
+        self.assertEqual(errors.getvalue(), "")
+
+    def test_a_test_run_gets_a_refusal_for_the_live_record_and_writes_nothing(self) -> None:
+        home = self.root / "home"
+        environment = {name: value for name, value in os.environ.items() if name != "XDG_STATE_HOME"}
+        limit = limit_stops.ConfigLimit("shutdown", "stop_grace_seconds")
+        with (patch.dict(os.environ, {**environment, "HOME": str(home)}, clear=True),
+              patch.object(limit_stops, "_account_home", return_value=home)):
+            with (build_folders.mark_test_run_folder(self.root),
+                  self.assertRaisesRegex(limit_stops.LiveRecordInTest, "Give the test its own XDG_STATE_HOME")):
+                limit_stops.record(limit, 2, "session a still ran")
+            self.assertFalse(home.exists())
+            with patch.object(build_folders, "active_test_run_folder", return_value=None):
+                limit_stops.record(limit, 2, "session a still ran")
+        self.assertTrue((home / ".local/state" / limit_stops.RECORD_NAME).is_file())
 
     def test_a_failed_write_prints_one_anomaly_and_returns(self) -> None:
         _ = (self.root / "state").write_text("not a folder", encoding="utf-8")
