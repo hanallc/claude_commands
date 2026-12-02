@@ -666,12 +666,18 @@ An empty hold directory starts no subprocess.
 One line names the holder when a wait starts; another reports the wait when it ends.
 `Gate tests:` excludes hold wait; a separate line reports that wait when it exceeds zero.
 
-**Passed trees.** `${GATE_PASSED_DIR:-~/.local/state/gate}/passed-trees.jsonl` has one JSON line per passing run, with `kind: full` or `kind: affected` (a legacy record without `kind` is full). Fields are `tree` (`HEAD^{tree}`), `commit`, `at` (UTC), `host`, `checkout`, sorted `suites`, and `source` (`tests-only` or `checkpoint`). Full passes also record `reason`; older records without it remain valid. The checkout must have an empty `git status --porcelain`, including untracked files; ignored files do not count. It must still be clean with the same tree after the run. Failed runs and reused results add no record. Each append uses one write. A read or write error prints one reason and leaves the gate result unchanged; a ledger unavailable at lookup makes all modules run.
+**Passed trees.** `${GATE_PASSED_DIR:-~/.local/state/gate}/passed-trees.jsonl` has one JSON line per recorded pass.
+The record has `kind: full` or `kind: affected`. A legacy record without `kind` is full.
+Fields include `tree` (`HEAD^{tree}`), `commit`, `at` (UTC), `host`, `checkout`, sorted `suites`, and `source` (`tests-only` or `checkpoint`).
+Full passes also record `reason`. Older records can omit it.
+The checkout must start and finish clean, with the same tree. Untracked files count, and ignored files do not count.
+Failed runs and reused results add no record. Each append uses one write.
+A ledger error prints one reason and leaves the gate verdict unchanged. A ledger unavailable during selection makes the gate run all modules.
 
-Before modules start, a clean checkout can reuse the most recent full record for the same tree, host, and sorted suite names.
-Affected records certify neither reuse nor a selection base.
+Before modules start, a clean checkout can reuse the most recent local full record for the same tree, host, and sorted suite names.
+Local reuse and selection base checks read records without a `target` field. A local affected record certifies no reuse or selection base.
 Commits and checkout paths may differ.
-The runner prints `tests reused from <short tree> (<user-zone time>, <source>, <checkout>)` and marks each suite `OK reused`.
+For local reuse, the runner prints `tests reused from <short tree> (<user-zone time>, <source>, <checkout>)` and marks each suite `OK reused`.
 Explicit type checks, settings, ancestry, production doc checks, and change-review checks still run.
 A dirty tree records no reusable pass.
 Without exact reuse, a targeted test selects affected modules as described below.
@@ -679,6 +685,27 @@ Without exact reuse, a targeted test selects affected modules as described below
 A red nightly marker bypasses reuse only for full gate runs.
 
 An added or removed test folder changes the ledger suite set and prevents reuse of a pass with another suite set.
+
+**AWS passes.** After the final checkout check, natedev records a passing AWS result once per attempt.
+The result must show exactly one passing execution for each selected module.
+A stop, memory stop, restart, tripwire, lost box, or time limit prevents recording.
+Named module runs and reused passes add no AWS record.
+The full AWS gate uses the tested Git tree to find the modules and suite names for its record.
+If a listing or ledger error prevents recording, the gate reports the reason and keeps its verdict.
+The record adds `target: aws` and the AWS `attempt`.
+It uses the box host name, which prevents older gates on natedev from reusing it.
+The record is full when the run selected all modules. Otherwise, it is affected and stores sorted repository paths in `modules`.
+
+Only a targeted gate with an AWS assignment can reuse these records. Named runs and `--full` bypass the lookup.
+After selection, the gate finds the newest AWS pass for the same tree and suite names.
+A full record covers all modules. An affected record must cover each selected module.
+The gate checks the checkout again and returns through the existing unused assignment path. It starts no box and incurs no AWS charge.
+The gate log and the `reason` in the `selection: reused` run record use one of these forms.
+
+- `tests reused from AWS attempt <attempt> (<user-zone time>, full, all modules) for tree <12 characters>`
+- `tests reused from AWS attempt <attempt> (<user-zone time>, affected, <N> modules) for tree <12 characters>`
+
+The Builds page has no result row for a completed gate.
 
 **Affected modules for targeted tests** (`scripts/production/affected_modules.py`).
 The certified base is the newest full record on this host with the complete suite set and an ancestor of `HEAD`.

@@ -6545,9 +6545,17 @@ print('200', end='')
             assert isinstance(outcome, cloud_gate.CloudCompleted)
             return outcome.run
 
-        for expected_service_calls in (0, 1):
+        for expected_service_calls, earlier_box_lost in ((0, False), (1, False), (0, True)):
+            if earlier_box_lost:
+                folder = self._unimported_gate()
+                request_path = folder / 'request.json'
+                request = cloud_gate.read(request_path)
+                request[cloud_gate.LOST_BOXES] = [{'attempt': 'lost-box', 'aws_ended': True, 'kept': []}]
+                cloud_gate.save(request_path, request)
             finish.reset_mock()
-            with (self.subTest(expected_service_calls=expected_service_calls), redirect_stdout(StringIO()),
+            with (self.subTest(expected_service_calls=expected_service_calls, earlier_box_lost=earlier_box_lost),
+                  redirect_stdout(StringIO()),
+                  mock.patch.dict(os.environ, {'GATE_PASSED_DIR': str(self.root / 'passed')}),
                   mock.patch.object(cloud_gate, 'route', side_effect=route),
                   mock.patch.object(gate, 'run_suites') as local,
                   mock.patch.object(gate, 'finalize_gate', wraps=gate.finalize_gate) as finalize):
@@ -6555,6 +6563,11 @@ print('200', end='')
                 self.assertTrue(run.passed)
                 self.assertTrue((folder / 'imported.json').is_file())
                 self.assertEqual(finish.call_count, expected_service_calls)
+                attempt = ledger.text(cloud_gate.read(folder.parent / 'current.json'), 'attempt')
+                self.assertIsInstance(run, gate.AwsGateRun)
+                assert isinstance(run, gate.AwsGateRun)
+                self.assertEqual(run.aws_attempt, gate.AwsGateAttempt(attempt, 'fixture-guest'))
+                self.assertEqual(run.earlier_box_lost, earlier_box_lost)
                 local.assert_not_called()
                 finalize.assert_called_once()
                 self.assertIs(run, cast(object, finalize.call_args.args[-1]))

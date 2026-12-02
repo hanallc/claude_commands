@@ -13,7 +13,9 @@ from typing import ClassVar, cast, override
 import unittest
 from unittest import mock
 
+from scripts.aws_target import cloud_gate
 from scripts.build_queue import admission_records
+from scripts.build_targets import mac_linux
 from scripts.copies import copies
 from scripts.production import gate
 from scripts.build_queue.admission_jobs import StepJob
@@ -22,6 +24,7 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.user_zone import user_zone
 from scripts.production.affected_modules import AffectedSelection, CertifiedBase, NoCertifiedBase, RecordsFresh
 from scripts.production.gate_test_support import MergeGateFixture, SUITE_MODULE, gate_suites
+from scripts.production.test_gate_default_placement import placed
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.test_times.gate_record_test_support import gate_run
 
@@ -243,6 +246,98 @@ argparse.ArgumentParser.exit = checked_exit
         self.assertIn("full suite: --full", explicit.stdout)
         self.assertEqual(marker.read_text(), notice)
 
+    def aws_pass_fixture(self) -> tuple[gate.PassedTreeLedger, dict[str, object]]:
+        subject, _ = self.prepare_affected_subject()
+        first = self.run_gate()
+        self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+        base, = self.pass_records()
+        self.clear_gate_events()
+        self.write(subject, "VALUE = 2\n")
+        commit = self.commit(self.checkout, "Change the tested dependency")
+        ledger = gate.PassedTreeLedger(self.checkout, "tests-only", gate.clean_test_tree(self.checkout), sorted(self.suites))
+        return ledger, {**base, "commit": commit, "tree": self.git(self.checkout, "rev-parse", "HEAD^{tree}"),
+                        "at": "2026-01-07T12:34:56+00:00", "host": "fixture-box", "kind": "affected",
+                        "target": "aws", "attempt": "newest-pass", "modules": ["scripts/hooks/test_first.py"]}
+
+    @gate_suites("hooks", "lib")
+    def test_aws_reuse_uses_the_newest_covering_pass_and_records_the_reason(self) -> None:
+        ledger, newest = self.aws_pass_fixture()
+        base, = self.pass_records()
+        older = {**newest, "attempt": "older-pass", "at": "2026-01-06T12:34:56+00:00"}
+        target = gate.placement_target(placed("claude-aws"))
+        self.environment["USER_ZONE"] = "America/New_York"
+        when = "2026-01-07 07:34:56 EST"
+        tree = cast(str, newest["tree"])
+        affected = {**newest, "modules": ["scripts/hooks/test_first.py", "scripts/lib/test_first.py"]}
+        full = {**newest, "kind": "full"}
+        del full["modules"]
+        for selection, records, coverage in (
+            ("affected: 1 of", [base, affected, older], "affected, 2 modules"),
+            ("affected: 1 of", [base, full, older], "full, all modules"),
+            ("full suite: no certified base", [full, older], "full, all modules"),
+        ):
+            with self.subTest(selection=selection, coverage=coverage):
+                with mock.patch.dict(os.environ, self.environment):
+                    self.write(ledger.path, "".join(json.dumps(row) + "\n" for row in records))
+                before = len(self.gate_run_records())
+                with (mock.patch.object(gate, "checked_gate_target", return_value=target),
+                      mock.patch.object(cloud_gate, "route", return_value=gate.GateRun((), 0, 0)) as route):
+                    result = self.run_gate()
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                route.assert_not_called()
+                self.assertEqual(self.module_events(), [])
+                self.assertEqual(self.pass_records(), records)
+                self.assertIn(selection, result.stdout)
+                line = f"tests reused from AWS attempt newest-pass ({when}, {coverage}) for tree {tree[:12]}"
+                self.assertIn(line, result.stdout.splitlines())
+                run, = self.gate_run_records()[before:]
+                self.assertEqual((run["selection"], run["tree"], run["status"]), ("reused", tree, 0))
+                self.assertEqual(run["reason"], line)
+
+    @gate_suites("hooks", "lib")
+    def test_aws_pass_must_match_the_tree_suites_modules_mode_and_target(self) -> None:
+        ledger, aws_pass = self.aws_pass_fixture()
+        base, = self.pass_records()
+        aws = gate.placement_target(placed("claude-aws"))
+        mac = gate.placement_target(placed("mac-linux"))
+        _ = write_config_fixture(Path(self.environment["CONF_DIR"]) / "build_targets.conf", "enabled.mac-linux=on\n")
+        matching = {**aws_pass, "kind": "full"}
+        del matching["modules"]
+        hook = gate.GateJobResult("hooks", "test_first.py", 0, 1, "")
+        remote = gate.GateRun((hook,), 1, 1)
+        for name, row, mode, target, full, named in (
+            ("other tree", {**aws_pass, "tree": base["tree"]}, gate.SuiteMode.TARGETED, aws, False, ()),
+            ("other suites", {**aws_pass, "suites": ["hooks"]}, gate.SuiteMode.TARGETED, aws, False, ()),
+            ("module outside the set", {**aws_pass, "modules": ["scripts/lib/test_first.py"]},
+             gate.SuiteMode.TARGETED, aws, False, ()),
+            ("merge gate", matching, gate.SuiteMode.GATE, aws, False, ()),
+            ("full flag", matching, gate.SuiteMode.TARGETED, aws, True, ()),
+            ("named", matching, gate.SuiteMode.TARGETED, aws, False, ("hooks/test_first.py",)),
+            ("natedev", matching, gate.SuiteMode.TARGETED, "natedev", False, ()),
+            ("Mac Linux", matching, gate.SuiteMode.TARGETED, mac, False, ()),
+        ):
+            with (self.subTest(case=name), mock.patch.dict(os.environ, self.environment),
+                  redirect_stdout(StringIO()) as output,
+                  mock.patch.object(cloud_gate, "route", return_value=remote) as cloud,
+                  mock.patch.object(mac_linux, "route", return_value=remote) as guest):
+                self.write(ledger.path, json.dumps(base) + "\n" + json.dumps(row) + "\n")
+                self.clear_gate_events()
+                run = gate.run_gate_suites(self.checkout, mode=mode, target=target, full=full, named=named)
+                self.assertTrue(run.passed, output.getvalue())
+                self.assertFalse(run.tests_reused)
+                self.assertNotIn("tests reused from AWS", output.getvalue())
+                if target == aws:
+                    cloud.assert_called_once()
+                    guest.assert_not_called()
+                elif target == mac:
+                    cloud.assert_not_called()
+                    guest.assert_called_once()
+                else:
+                    cloud.assert_not_called()
+                    guest.assert_not_called()
+                    starts = [(row["suite"], row["module"]) for row in self.module_events() if row["event"] == "start"]
+                    self.assertEqual(starts, [("hooks", "test_first.py")])
+
     @gate_suites("lib", "hooks", "message")
     def test_a_dirty_path_selects_affected_modules_without_reuse_or_a_pass_record(self) -> None:
         subject, base = self.prepare_affected_subject()
@@ -275,6 +370,18 @@ argparse.ArgumentParser.exit = checked_exit
         self.assertIn(f"affected: 0 of {self.module_count} modules", result.stdout)
         self.assertEqual(self.module_events(), [])
         self.assertEqual(self.pass_records()[-1]["kind"], "affected")
+
+        with (self.subTest(target="aws"), mock.patch.dict(os.environ, self.environment),
+              redirect_stdout(StringIO()) as output,
+              mock.patch.object(cloud_gate, "route", side_effect=AssertionError("An empty selection needs no box")) as route):
+            run = gate.run_gate_suites(self.checkout, mode=gate.SuiteMode.TARGETED,
+                                       target=gate.placement_target(placed("claude-aws")))
+        self.assertTrue(run.passed, output.getvalue())
+        self.assertFalse(run.tests_reused)
+        self.assertEqual(run.jobs, ())
+        self.assertIn(f"affected: 0 of {self.module_count} modules", output.getvalue())
+        self.assertEqual(self.module_events(), [])
+        route.assert_not_called()
 
 
 class SelectionReportTests(unittest.TestCase):

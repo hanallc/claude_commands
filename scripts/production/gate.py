@@ -78,7 +78,7 @@ import subprocess
 import tempfile
 import threading
 import time
-from typing import TYPE_CHECKING, BinaryIO, Literal, NoReturn, Protocol, TextIO, cast
+from typing import TYPE_CHECKING, BinaryIO, Literal, NoReturn, Protocol, TextIO, cast, override
 
 from scripts.agents import remote
 from scripts.aws_target.daily_limit import (COUNTED_IN_DAILY_LIMIT, OUTSIDE_DAILY_LIMIT_FLAG, DailyLimitScope,
@@ -94,6 +94,7 @@ from scripts.lib.build_steps import (
     CLAIM_FAILURE_SUFFIX, gate_job_for_command, gate_job_from_process, gate_natedev_only_flag,
     gate_target_kind, read_step_names,
 )
+from scripts.lib.file_lock import exclusive
 from scripts.lint import memory_admit
 from scripts.production import affected_modules, showrunners, staff  # noqa: E402
 from scripts.production.gate_modules import GateRefused, discover_test_modules, is_test_module, test_module_name
@@ -1765,6 +1766,41 @@ class ValidatedTestPass:
     required: FullSuite | NoFullRunRequired
 
 
+@dataclass(frozen=True)
+class AwsGateAttempt:
+    attempt: str
+    host: str
+
+
+@dataclass(frozen=True)
+class AwsGateRun(GateRun):
+    aws_attempt: AwsGateAttempt = field(kw_only=True)
+    earlier_box_lost: bool = field(default=False, kw_only=True)
+
+    @classmethod
+    def from_run(cls, run: GateRun, attempt: AwsGateAttempt, *, earlier_box_lost: bool) -> AwsGateRun:
+        return cls(run.jobs, run.seconds, run.peak_memory_mib, run.tests_reused, run.selection_certified,
+                   run.executions, run.time_limit_report, coverage=run.coverage, aws_attempt=attempt,
+                   earlier_box_lost=earlier_box_lost)
+
+
+@dataclass(frozen=True)
+class AwsTestPass:
+    attempt: str
+    at: datetime
+    kind: Literal["full", "affected"]
+    modules: tuple[str, ...]
+
+    def reuse_message(self, tree: str) -> str:
+        when = self.at.astimezone(user_zone()).strftime("%Y-%m-%d %H:%M:%S %Z")
+        coverage = "full, all modules" if self.kind == "full" else f"affected, {len(self.modules)} modules"
+        return f"tests reused from AWS attempt {self.attempt} ({when}, {coverage}) for tree {tree[:12]}"
+
+
+class NoAwsTestPass(Enum):
+    NO_MATCH = auto()
+
+
 @dataclass
 class PassedTreeLedger:
     repo: Path
@@ -1817,7 +1853,7 @@ class PassedTreeLedger:
             return False
         try:
             for record in reversed(self.records()):
-                if (record.get("kind", "full") == "full"
+                if ("target" not in record and record.get("kind", "full") == "full"
                         and record["tree"] == self.tree.tree and record["host"] == host_name()
                         and record["suites"] == self.suites):
                     if report:
@@ -1829,11 +1865,43 @@ class PassedTreeLedger:
             self.report_error(error)
         return False
 
+    def reuse_aws(self, selected: Sequence[str]) -> AwsTestPass | NoAwsTestPass:
+        """Find the newest AWS pass that covers the selected modules."""
+        if isinstance(self.tree, UnrecordableTestTree) or not matches_routed_gate_tree(self.repo, self.tree.tree):
+            return NoAwsTestPass.NO_MATCH
+        needed = set(selected)
+        newest: AwsTestPass | NoAwsTestPass = NoAwsTestPass.NO_MATCH
+        try:
+            for record in self.records():
+                if (record.get("target") != "aws" or record["tree"] != self.tree.tree
+                        or record["suites"] != self.suites):
+                    continue
+                attempt, kind = record.get("attempt"), record.get("kind")
+                if not isinstance(attempt, str) or not attempt or (kind != "full" and kind != "affected"):
+                    continue
+                passed: tuple[str, ...] = ()
+                if kind == "affected":
+                    modules = record.get("modules")
+                    if not isinstance(modules, list) or not modules:
+                        continue
+                    paths = cast(list[object], modules)
+                    if not all(isinstance(path, str) for path in paths):
+                        continue
+                    passed = tuple(cast(list[str], paths))
+                    if not needed.issubset(passed):
+                        continue
+                at = datetime.fromisoformat(cast(str, record["at"]))
+                if not isinstance(newest, AwsTestPass) or at >= newest.at:
+                    newest = AwsTestPass(attempt, at, "full" if kind == "full" else "affected", passed)
+        except (OSError, ValueError) as error:
+            self.report_error(error)
+        return newest
+
     def certified_base(self) -> CertifiedBase | NoCertifiedBase:
         try:
             records = sorted(self.records(), key=lambda record: datetime.fromisoformat(cast(str, record["at"])), reverse=True)
             for record in records:
-                if (record.get("kind", "full") != "full" or record["host"] != host_name()
+                if ("target" in record or record.get("kind", "full") != "full" or record["host"] != host_name()
                         or record["suites"] != self.suites):
                     continue
                 commit = cast(str, record["commit"])
@@ -1852,22 +1920,57 @@ class PassedTreeLedger:
         if self.unavailable:
             return
         try:
-            record = {"tree": passed.tree.tree, "commit": passed.tree.commit,
-                      "at": datetime.now(UTC).isoformat(), "host": host_name(),
-                      "checkout": str(self.repo.resolve()), "suites": self.suites, "source": self.source,
-                      "kind": "full" if isinstance(passed.selection, FullSuite) else "affected"}
-            if isinstance(passed.selection, FullSuite):
-                record["reason"] = passed.selection.reason
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            with self.path.open("a", encoding="utf-8") as ledger:
-                line = (json.dumps(record) + "\n").encode("utf-8")
-                if os.write(ledger.fileno(), line) != len(line):
-                    raise OSError("incomplete test pass write")
+            self.append_record(self.pass_record(passed, host_name()))
         except (OSError, ValueError) as error:
             self.report_error(error)
         else:
             if isinstance(passed.required, FullSuite):
                 (gate_state_dir() / "full-required").unlink(missing_ok=True)
+
+    def append_aws_pass(self, passed: ValidatedTestPass, run: AwsGateRun, selected: Sequence[str]) -> None:
+        from scripts.production.land_runs import GateStateMoveRequired
+
+        attempt = run.aws_attempt
+        if (self.unavailable or not run.passed or run.tests_reused or run.earlier_box_lost or not selected
+                or not attempt.attempt or not attempt.host or attempt.host == host_name()):
+            return
+        modules = sorted(selected)
+        for jobs in (run.jobs, run.executions):
+            tests = [job for job in jobs if job.kind is GateJobKind.TEST_MODULE]
+            if (any(job.returncode or job.killed_for or job.tripwire_tripped or job.restart or job.memory_stopped
+                    for job in tests)
+                    or sorted(f"scripts/{job.suite}/{job.module}" for job in tests) != modules):
+                return
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            with exclusive(self.path.with_suffix(".lock")):
+                if any(record.get("target") == "aws" and record.get("attempt") == attempt.attempt
+                       for record in self.records()):
+                    return
+                record = self.pass_record(passed, attempt.host)
+                record.update(target="aws", attempt=attempt.attempt)
+                if isinstance(passed.selection, AffectedSelection):
+                    record["modules"] = modules
+                self.append_record(record)
+        except (GateStateMoveRequired, OSError, ValueError) as error:
+            self.report_error(error)
+
+    def pass_record(self, passed: ValidatedTestPass, host: str) -> dict[str, object]:
+        record: dict[str, object] = {
+            "tree": passed.tree.tree, "commit": passed.tree.commit, "at": datetime.now(UTC).isoformat(),
+            "host": host, "checkout": str(self.repo.resolve()), "suites": self.suites, "source": self.source,
+            "kind": "full" if isinstance(passed.selection, FullSuite) else "affected",
+        }
+        if isinstance(passed.selection, FullSuite):
+            record["reason"] = passed.selection.reason
+        return record
+
+    def append_record(self, record: dict[str, object]) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with self.path.open("a", encoding="utf-8") as ledger:
+            line = (json.dumps(record) + "\n").encode("utf-8")
+            if os.write(ledger.fileno(), line) != len(line):
+                raise OSError("incomplete test pass write")
 
 
 @dataclass(frozen=True)
@@ -1903,6 +2006,32 @@ class PendingEmptyAffectedPass(PendingTestPass):
     started_at: float
 
 
+@dataclass(frozen=True)
+class PendingAwsTestPass(PendingTestPass):
+    run: AwsGateRun
+    selected: tuple[str, ...]
+
+    @override
+    def coverage_matches(self) -> bool:
+        try:
+            return super().coverage_matches()
+        except (GateRefused, OSError, ValueError) as error:
+            self.ledger.report_error(error)
+            return False
+
+    @override
+    def publish_if_eligible(self, clean_tree: str, modules_match: bool) -> None:
+        tested = self.ledger.tree
+        if modules_match and isinstance(tested, CleanTestTree) and tested.tree == clean_tree:
+            self.ledger.append_aws_pass(ValidatedTestPass(tested, self.selection, self.required), self.run, self.selected)
+
+
+@dataclass(frozen=True)
+class PendingAwsReuse(PendingTestPass):
+    reused: AwsTestPass
+    started_at: float
+
+
 def finalize_gate(cloud: AssignedCloudGateRoute, routed: RoutedGateTree, run: GateRun) -> GateRun:
     """Validate the checkout and publish an eligible pass."""
     pending = routed.pending_pass
@@ -1918,7 +2047,16 @@ def finalize_gate(cloud: AssignedCloudGateRoute, routed: RoutedGateTree, run: Ga
     tree, dirty = read_gate_checkout(cloud, routed.repo)
     if tree != routed.tree or not tested_tree_matches:
         raise GateRefused("The checkout changed during the gate")
-    if run.passed and not dirty and isinstance(pending, PendingTestPass):
+    if isinstance(pending, PendingAwsReuse):
+        if dirty or not modules_match:
+            raise GateRefused("The checkout changed during the gate")
+        reason = pending.reused.reuse_message(tree)
+        print(reason, flush=True)
+        record_gate_run(pending.ledger, (), (), {}, {}, started_at=pending.started_at, wall_s=0.0,
+                        hold_wait_s=0.0, selection=pending.selection, reused=True, reason=reason,
+                        status=int(not run.passed), max_jobs=0, peak_mib=0.0, cap_mib=0.0, aborted=False,
+                        mode=SuiteMode.TARGETED)
+    elif run.passed and not dirty and isinstance(pending, PendingTestPass):
         pending.publish_if_eligible(tree, modules_match)
     if isinstance(pending, PendingEmptyAffectedPass):
         record_gate_run(pending.ledger, (), (), {}, {}, started_at=pending.started_at, wall_s=0.0,
@@ -4589,6 +4727,8 @@ class AssignedCloudGateRoute(Protocol):
 
     def working_tree(self, repo: Path) -> tuple[str, set[str]]: ...
 
+    def request_test_modules(self, repo: Path, tree: str, selected: AllModules | TreeSelection) -> list[str]: ...
+
     def route(self, repo: Path, *, mode: SuiteMode, full: bool,
               module_time_limit_s: float, selected: AllModules | TreeSelection,
               gate_job: StepJob | GateJobNotRecorded, type_dirs: Sequence[str],
@@ -4688,7 +4828,7 @@ def run_gate_suites(repo: Path, type_dirs: Sequence[str] = (),
             raise
         if isinstance(outcome, str):
             raise GateRefused(f"AWS gate failed: {outcome}")
-        return finish_remote(outcome)
+        return outcome
 
     def run_guest(assignment: placement.PlacementAssignment, selection: AllModules | TreeSelection,
                   record: RecordSelection | NoGateRecord) -> GateRun:
@@ -4797,44 +4937,70 @@ def run_gate_suites(repo: Path, type_dirs: Sequence[str] = (),
         case _:
             raise GateRefused(f"The gate does not support the assigned target {target}")
 
+    def finish_selected(run: GateRun) -> GateRun:
+        return finish_remote(run) if isinstance(target, AwsGateAssignment) else run
+
     def select_and_run(routed: RoutedGateTree, dirty: set[str]) -> GateRun:
         if types_only:
-            return run_selected(TreeSelection((), routed.tree), NoGateRecord())
+            return finish_selected(run_selected(TreeSelection((), routed.tree), NoGateRecord()))
         if named:
             selection = TreeSelection(tuple(f"scripts/{name}" for name in named), routed.tree)
             # A named run writes no gate_run on any machine, as run_suites does for NamedModules.
-            run = run_selected(selection, NoGateRecord())
+            run = finish_selected(run_selected(selection, NoGateRecord()))
             return replace(run, selection_certified=False, coverage=ModuleCoverage.SUBSET)
-        if mode is SuiteMode.GATE:
-            return run_selected(ALL_MODULES, RecordSelection("full"))
+        if mode is SuiteMode.GATE or full:
+            run = run_selected(ALL_MODULES, RecordSelection("full"))
+            if isinstance(target, AwsGateAssignment) and isinstance(run, AwsGateRun) and run.passed and not dirty:
+                try:
+                    tested = head_test_tree(repo)
+                    paths = tuple(cloud_route().request_test_modules(repo, routed.tree, ALL_MODULES))
+                except (GateRefused, OSError, ValueError) as error:
+                    ledger = PassedTreeLedger(repo, source, UnrecordableTestTree(str(error), ()), [])
+                    ledger.report_error(error)
+                else:
+                    suites = sorted({Path(path).parts[1] for path in paths})
+                    ledger = PassedTreeLedger(repo, source, tested, suites)
+                    routed.pending_pass = PendingAwsTestPass(
+                        ledger, FullSuite("--full" if full else "all modules"), (), NO_FULL_RUN_REQUIRED, run, paths)
+            return finish_selected(run)
 
-        selected: AllModules | TreeSelection = ALL_MODULES
-        record = RecordSelection("full")
-        if not full:
-            tested_tree = (UnrecordableTestTree("checkout is dirty", tuple(sorted(dirty))) if dirty
-                           else head_test_tree(repo))
-            if isinstance(tested_tree, CleanTestTree) and tested_tree.tree != routed.tree:
-                raise GateRefused("The checkout changed before test selection")
-            modules = discover_test_modules(repo)
-            selection, ledger = select_targeted_modules(repo, tested_tree, modules, source=source)
-            if ledger.reuse(report=not type_dirs):
-                if type_dirs and isinstance(target, MacLinuxAssignment):
-                    return run_selected(TreeSelection((), routed.tree), NoGateRecord())
-                return finish_remote(GateRun((), 0.0, 0.0, tests_reused=True))
-            paths = selection.modules if isinstance(selection, AffectedSelection) else tuple(path for _, path in modules)
-            selected = TreeSelection(tuple(str(path.relative_to(repo)) for path in paths), routed.tree)
-            if isinstance(selection, AffectedSelection):
-                record = RecordSelection("affected")
-            if isinstance(selection, AffectedSelection) and not selection.modules:
-                if type_dirs:
-                    if isinstance(target, MacLinuxAssignment):
-                        return run_selected(selected, NoGateRecord())
-                    return finish_remote(GateRun((), 0.0, 0.0, selection_certified=True))
-                routed.pending_pass = PendingEmptyAffectedPass(ledger, selection, modules, NO_FULL_RUN_REQUIRED,
-                                                              started_at=time.time())
-                return GateRun((), 0.0, 0.0, selection_certified=True)
+        started = time.time()
+        tested_tree = (UnrecordableTestTree("checkout is dirty", tuple(sorted(dirty))) if dirty
+                       else head_test_tree(repo))
+        if isinstance(tested_tree, CleanTestTree) and tested_tree.tree != routed.tree:
+            raise GateRefused("The checkout changed before test selection")
+        modules = discover_test_modules(repo)
+        selection, ledger = select_targeted_modules(repo, tested_tree, modules, source=source)
+        paths = selection.modules if isinstance(selection, AffectedSelection) else tuple(path for _, path in modules)
+        selected = TreeSelection(tuple(path.relative_to(repo).as_posix() for path in paths), routed.tree)
+        if isinstance(target, AwsGateAssignment):
+            previous = ledger.reuse_aws(selected.paths)
+            if isinstance(previous, AwsTestPass):
+                routed.pending_pass = PendingAwsReuse(
+                    ledger, selection, modules, NO_FULL_RUN_REQUIRED, previous, started)
+                run = finish_remote(GateRun((), 0.0, 0.0, tests_reused=True))
+                return replace(run, tests_reused=True)
+        if ledger.reuse(report=not type_dirs):
+            if type_dirs and isinstance(target, MacLinuxAssignment):
+                return run_selected(TreeSelection((), routed.tree), NoGateRecord())
+            return finish_remote(GateRun((), 0.0, 0.0, tests_reused=True))
+        if isinstance(selection, AffectedSelection) and not selection.modules:
+            if type_dirs:
+                if isinstance(target, MacLinuxAssignment):
+                    return run_selected(selected, NoGateRecord())
+                return finish_remote(GateRun((), 0.0, 0.0, selection_certified=True))
+            routed.pending_pass = PendingEmptyAffectedPass(ledger, selection, modules, NO_FULL_RUN_REQUIRED,
+                                                          started_at=time.time())
+            return GateRun((), 0.0, 0.0, selection_certified=True)
 
-        return run_selected(selected, record)
+        record = RecordSelection("affected" if isinstance(selection, AffectedSelection) else "full")
+        run = run_selected(selected, record)
+        if isinstance(target, AwsGateAssignment) and isinstance(run, AwsGateRun) and not dirty:
+            passed = (FullSuite("the affected selection includes every module")
+                      if isinstance(selection, AffectedSelection) and len(paths) == len(modules) else selection)
+            routed.pending_pass = PendingAwsTestPass(
+                ledger, passed, modules, NO_FULL_RUN_REQUIRED, run, selected.paths)
+        return finish_selected(run)
 
     return run_routed(select_and_run)
 

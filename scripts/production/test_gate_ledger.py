@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import unittest
 
+from dataclasses import replace
 from datetime import UTC, datetime
 import json
 import io
@@ -18,14 +19,17 @@ from collections.abc import Sequence
 from contextlib import ExitStack, redirect_stdout
 from unittest import mock
 from zoneinfo import ZoneInfo
+from scripts.aws_target import cloud_gate
 from scripts.production import gate, land_runs
 from scripts.lib import build_folders, conf
 from scripts.lib.checkout_test_support import write_stdlib_tool
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
-from scripts.lint.memory_test_support import ADMISSION_CONFIG_FIXTURE
+from scripts.lint.memory_test_support import ADMISSION_CONFIG_FIXTURE, write_config_fixture
 from scripts.production.affected_modules import CertifiedBase, FullSuite
 from scripts.buildlog.store import host_name
+from scripts.production.gate_modules import GateRefused
 from scripts.production.gate_test_support import FIXTURE_FOLDERS, GATE_TEST_SETTINGS, MergeGateFixture, gate_suites
+from scripts.production.test_gate_default_placement import placed
 
 
 # Run the same fixture test in one child. The suite tests cover the full runner.
@@ -355,6 +359,126 @@ class MergeGateLedgerTests(MergeGateFixture):
                     self.assertEqual(self.gate_run_records()[-1]["dirty_paths"], [path])
                     self.assertIn("Dirty checkout: 1 paths", result.stdout)
 
+    @gate_suites("hooks", "lib")
+    def test_clean_aws_runs_record_the_box_attempt_and_selected_modules(self) -> None:
+        subject, _ = self.prepare_affected_subject()
+        _ = write_config_fixture(Path(self.environment["CONF_DIR"]) / "gate.conf",
+                                 "landing_branches=fixture-landing\nscan_roots=\n")
+        first = self.run_gate("--tests-only")
+        self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+        baseline, = self.pass_records()
+        target = gate.placement_target(placed("claude-aws"))
+        hooks = gate.GateJobResult("hooks", "test_first.py", 0, 1, "")
+        full_jobs = (gate.GateJobResult("lib", "test_second.py", 0, 1, ""),
+                     gate.GateJobResult("lib", "test_first.py", 0, 1, ""), hooks)
+        with mock.patch.dict(os.environ, self.environment), redirect_stdout(io.StringIO()) as output:
+            local = gate.PassedTreeLedger(self.checkout, "tests-only", gate.clean_test_tree(self.checkout),
+                                         sorted(self.suites))
+            for attempt, kind, mode, full, jobs, ignored in (
+                ("merge-box", "full", gate.SuiteMode.GATE, False, full_jobs, ""),
+                ("full-box", "full", gate.SuiteMode.TARGETED, True, full_jobs, ""),
+                ("ignored-suite-box", "full", gate.SuiteMode.GATE, False, full_jobs,
+                 "scripts/extra_suite/test_ignored.py"),
+                ("stray-module-box", "full", gate.SuiteMode.TARGETED, True, full_jobs, "scripts/test_stray.py"),
+                ("affected-box", "affected", gate.SuiteMode.TARGETED, False, (hooks,), ""),
+            ):
+                with self.subTest(attempt=attempt), ExitStack() as fixture:
+                    if kind == "affected":
+                        self.write(subject, "VALUE = 2\n")
+                        _ = self.commit(self.checkout, "Change the tested dependency")
+                    if ignored:
+                        with (self.checkout / ".git/info/exclude").open("a") as excludes:
+                            _ = excludes.write(f"\n/{ignored}\n")
+                        path = self.checkout / ignored
+                        self.write(path, "# This module is absent from the tested Git tree.\n")
+                        _ = fixture.callback(path.unlink)
+                        self.assertEqual(self.git(self.checkout, "status", "--porcelain"), "")
+                    before = self.pass_records()
+                    started = datetime.now(UTC)
+                    box = gate.AwsGateAttempt(attempt, "fixture-box")
+                    remote = gate.AwsGateRun(jobs, 1, 1, executions=jobs, aws_attempt=box)
+                    with mock.patch.object(cloud_gate, "route", return_value=remote) as route:
+                        self.assertTrue(gate.run_gate_suites(self.checkout, mode=mode, full=full, target=target).passed)
+                    route.assert_called_once()
+                    records = self.pass_records()
+                    self.assertEqual(records[:-1], before, output.getvalue())
+                    record = records[-1]
+                    at = datetime.fromisoformat(cast(str, record.pop("at")))
+                    self.assertEqual(at.utcoffset(), UTC.utcoffset(at))
+                    self.assertLessEqual(started, at)
+                    self.assertLessEqual(at, datetime.now(UTC))
+                    self.assertEqual({key: record[key] for key in (
+                        "tree", "commit", "checkout", "suites", "source", "kind", "host", "target", "attempt"
+                    )}, {"tree": self.git(self.checkout, "rev-parse", "HEAD^{tree}"),
+                        "commit": self.git(self.checkout, "rev-parse", "HEAD"),
+                        "checkout": baseline["checkout"], "suites": baseline["suites"], "source": "tests-only",
+                        "kind": kind, "host": "fixture-box", "target": "aws", "attempt": attempt})
+                    if kind == "full":
+                        self.assertNotIn("modules", record)
+                    else:
+                        self.assertEqual(record["modules"], ["scripts/hooks/test_first.py"])
+                    self.assertNotEqual(record["host"], host_name())
+                    self.assertEqual(len(local.records()), len(records))
+
+    @gate_suites("hooks", "lib")
+    def test_ineligible_aws_runs_do_not_record_a_pass(self) -> None:
+        target = gate.placement_target(placed("claude-aws"))
+        box = gate.AwsGateAttempt("fixture-attempt", "fixture-box")
+        hook = gate.GateJobResult("hooks", "test_first.py", 0, 1, "")
+        jobs = (hook, gate.GateJobResult("lib", "test_first.py", 0, 1, ""),
+                gate.GateJobResult("lib", "test_second.py", 0, 1, ""))
+        clean = gate.AwsGateRun(jobs, 1, 1, executions=jobs, aws_attempt=box)
+        failed = replace(hook, returncode=1)
+        subject = self.checkout / "subject.txt"
+        cases = (
+            ("red", replace(clean, jobs=(failed, *jobs[1:]), executions=(failed, *jobs[1:]))),
+            ("stopped", replace(clean, executions=(replace(hook, killed_for="fixture stop"), *jobs[1:]))),
+            ("memory stop", replace(clean, executions=(replace(hook, memory_stopped=True), *jobs[1:]))),
+            ("rerun alone", replace(clean, executions=(failed, *jobs))),
+            ("restarted", replace(clean, executions=(replace(hook, restart="hold"), *jobs[1:]))),
+            ("tripped", replace(clean, executions=(replace(hook, tripwire_tripped=True), *jobs[1:]))),
+            ("no executions", replace(clean, executions=())),
+            ("time limit", replace(clean, time_limit_report="fixture time limit")),
+            ("missing job", replace(clean, jobs=jobs[1:], executions=jobs[1:])),
+            ("reused", replace(clean, tests_reused=True)),
+            ("earlier box lost", replace(clean, earlier_box_lost=True)),
+            ("named", replace(clean, jobs=(hook,), executions=(hook,))),
+            ("module listing error", clean),
+            ("dirty", clean),
+            ("tree changed", clean),
+        )
+
+        def finish(*_args: object, **_kwargs: object) -> gate.GateRun:
+            if case == "dirty":
+                self.write(subject, "Change only the index\n")
+                _ = self.git(self.checkout, "add", "subject.txt")
+                _ = self.git(self.checkout, "restore", "--source=HEAD", "--worktree", "subject.txt")
+            elif case == "tree changed":
+                self.write(subject, "Change the tested tree\n")
+                _ = self.commit(self.checkout, "Change the tree during the AWS gate")
+            return remote
+
+        for case, remote in cases:
+            with (self.subTest(case=case), mock.patch.dict(os.environ, self.environment),
+                  redirect_stdout(io.StringIO()) as output, ExitStack() as fixture,
+                  mock.patch.object(cloud_gate, "route", side_effect=finish) as route):
+                named = ("hooks/test_first.py",) if case == "named" else ()
+                if case == "module listing error":
+                    _ = cast(object, fixture.enter_context(mock.patch.object(cloud_gate, "request_test_modules",
+                        side_effect=GateRefused("fixture module listing failed"))))
+                if case == "tree changed":
+                    with self.assertRaisesRegex(GateRefused, "The checkout changed during the gate"):
+                        _ = gate.run_gate_suites(self.checkout, target=target)
+                else:
+                    run = gate.run_gate_suites(self.checkout, named=named, target=target)
+                    self.assertEqual(run.passed, case not in ("red", "time limit"))
+                route.assert_called_once()
+                self.assertEqual(self.pass_records(), [])
+                if case == "module listing error":
+                    self.assertEqual(output.getvalue().count("fixture module listing failed"), 1)
+                if case == "dirty":
+                    _ = self.git(self.checkout, "restore", "--staged", "subject.txt")
+
     @gate_suites("lib", "hooks")
     def test_full_flag_and_red_marker_force_all_modules_and_green_clears_the_marker(self) -> None:
         first = self.run_gate("--tests-only")
@@ -469,13 +593,16 @@ class MergeGateLedgerTests(MergeGateFixture):
         self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
         original = self.pass_records()[0]
         path = Path(self.environment["GATE_PASSED_DIR"]) / "passed-trees.jsonl"
-        for mismatch in ("host", "suites", "dirty"):
+        for mismatch in ("host", "suites", "AWS target", "dirty"):
             with self.subTest(mismatch=mismatch):
                 record = dict(original)
                 if mismatch == "host":
                     record["host"] = "other-host"
                 elif mismatch == "suites":
                     record["suites"] = [*self.suites, "other-suite"]
+                elif mismatch == "AWS target":
+                    record.update(target="aws", attempt="fixture-attempt",
+                                  modules=["scripts/hooks/test_first.py"])
                 else:
                     self.write(self.checkout / "subject.txt", "new tree\n")
                 self.write(path, json.dumps(record) + "\n")
@@ -514,6 +641,8 @@ class MergeGateLedgerTests(MergeGateFixture):
             for index, changes in enumerate((
                 {"kind": "affected", "commit": head}, {"host": "another-host", "commit": head},
                 {"suites": ["hooks"], "commit": head}, {"commit": detached},
+                {"target": "aws", "attempt": "fixture-attempt", "modules": ["scripts/hooks/test_first.py"],
+                 "commit": head},
             )):
                 records.append({**original, "at": f"2099-01-0{index + 1}T00:00:00+00:00", **changes})
             self.write(ledger.path, "".join(json.dumps(record) + "\n" for record in records))

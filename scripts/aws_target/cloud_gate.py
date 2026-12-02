@@ -2805,7 +2805,8 @@ def _complete_outcome(repo: Path, folder: Path, request: dict[str, object],
         head = ledger.text(request, 'head')
         selection = gate_box.completion_selection(ledger.text(request, 'mode'), split=request.get('split') is True)
         run, box_record = join_kept_passes(request, gate_box.decode_run(row['gate']), ledger.mapping(row['record']))
-        completed = CloudCompleted(run)
+        attempt = gate.AwsGateAttempt(ledger.text(request, 'attempt'), ledger.text(row, 'host'))
+        completed = CloudCompleted(gate.AwsGateRun.from_run(run, attempt, earlier_box_lost=bool(request.get(LOST_BOXES))))
     except (OSError, ValueError, KeyError, TypeError) as error:
         return CloudDeclined(str(error))
     if gate.checked_git(repo, 'rev-parse', 'HEAD') != head:
