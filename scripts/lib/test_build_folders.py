@@ -3007,6 +3007,25 @@ assert not loaded, loaded
             with folders.mark_test_run_folder(outside):
                 self.assertEqual(folders.build_root(), live)
 
+    def test_fixture_with_the_live_root_may_use_a_folder_outside_it(self) -> None:
+        # A test socket folder sits under roots.system, outside the build root (List 431 base red on natedev).
+        template = self.root / "template"
+        write_private_build_roots(template / "build_folders.conf", self.root / "live", host_name())
+        live = folders.build_root(settings=conf.read(template / "build_folders.conf"))
+        run = live / folders.TEST_RUNS_NAME / "r1"
+        outside, inside = self.root / "sockets", live / "inside"
+        outside.mkdir()
+        inside.mkdir(parents=True)
+        with (mock.patch.dict(os.environ, {"CONF_DIR": str(template)}),
+              mock.patch.object(folders, "_template_build_root", return_value=str(live)),
+              folders.mark_test_run_folder(run)):
+            with folders.temporary_build_folder(folders.UniqueBuildFolder("probe-", folders.ExplicitBuildParent(outside))) as path:
+                self.assertTrue(path.is_dir())
+            self.assertFalse(path.exists())
+            with (self.assertRaisesRegex(folders.LiveBuildRootInTest, "private build root"),
+                  folders.temporary_build_folder(folders.UniqueBuildFolder("probe-", folders.ExplicitBuildParent(inside)))):
+                pass
+
     def test_private_fixture_build_root_that_holds_the_test_run_folder_is_used(self) -> None:
         private = self.root / "private" / "build"
         run = private / folders.TEST_RUNS_NAME / "r1"

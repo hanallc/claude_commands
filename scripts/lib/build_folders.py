@@ -889,21 +889,30 @@ def _check_fixed_build_root(root: Path, settings: ConfigRead, *, allow_managed_c
     return canonical
 
 
-def build_root(*, settings: ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT,
-               form: PerUnitBuildFolders | FixedRepositoryBuildFolders = _PER_UNIT_BUILD_FOLDERS) -> Path:
-    """Read the build root. Check placement for the fixed layout."""
+def _configured_build_root(settings: ConfigRead | UseConfiguredValue) -> tuple[Path, str | None]:
+    """Return the build root and its configured text; a root that use_build_root selected has no text."""
     if isinstance(settings, UseConfiguredValue):
         root = _selected_build_root.get()
         if isinstance(root, Path):
-            if isinstance(form, PerUnitBuildFolders):
-                return root
+            return root, None
+        settings = _settings()
+    configured = settings.text("roots.build")
+    return Path(configured).expanduser(), configured
+
+
+def build_root(*, settings: ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT,
+               form: PerUnitBuildFolders | FixedRepositoryBuildFolders = _PER_UNIT_BUILD_FOLDERS) -> Path:
+    """Read the build root. Check placement for the fixed layout."""
+    if isinstance(form, PerUnitBuildFolders):
+        root, configured = _configured_build_root(settings)
+        if configured is not None:
+            _refuse_live_root_in_test(root, configured)
+        return root
+    if isinstance(settings, UseConfiguredValue):
+        root = _selected_build_root.get()
+        if isinstance(root, Path):
             return _check_fixed_build_root(root, _settings())
         settings = _settings()
-    if isinstance(form, PerUnitBuildFolders):
-        configured = settings.text("roots.build")
-        root = Path(configured).expanduser()
-        _refuse_live_root_in_test(root, configured)
-        return root
     try:
         configured = settings.text("roots.build", recover_invalid=False)
     except (RuntimeError, Unusable) as error:
@@ -933,6 +942,19 @@ def build_folder_form(machine: str, *, settings: ConfigRead | UseConfiguredValue
             raise InvalidFolderForm(f"{key}: the build folder form is missing")
         case _:
             raise InvalidFolderForm(f"{key}: unknown build folder form {value!r}")
+
+
+def _root_for_paths(*paths: Path) -> Path:
+    """Return the resolved build root to test whether the paths are in it.
+
+    A path outside the root does not use the root, so only a path in the root gets the fixture check.
+    A test socket folder under roots.system is outside the root (List 431 base red on natedev).
+    """
+    root, configured = _configured_build_root(UseConfiguredValue.CURRENT)
+    resolved = root.resolve()
+    if configured is not None and any(_claim_locations(path, resolved) or path.resolve() == resolved for path in paths):
+        _refuse_live_root_in_test(root, configured)
+    return resolved
 
 
 def repo_word(repository: Path) -> str:
@@ -1094,7 +1116,7 @@ def _claim_locations(path: Path, root: Path) -> set[Path]:
 @contextmanager
 def build_folder_use(*paths: Path) -> Generator[tuple[int, ...]]:
     """Take shared claim locks for numbered copies and temporary folders that contain the paths."""
-    root = build_root().resolve()
+    root = _root_for_paths(*paths)
     folders: set[Path] = set()
     for path in paths:
         for location in _claim_locations(path, root):
@@ -1132,7 +1154,7 @@ def _shared_claims(folders: set[Path], root: Path) -> Generator[tuple[int, ...]]
 def build_folder_creation(path: Path, *, publish_lease: bool = False,
                           reserve_repository: bool = False) -> Generator[tuple[int, ...]]:
     """Hold claim locks before creation. Reserve a repository during a mirror transfer."""
-    root = build_root().resolve()
+    root = _root_for_paths(path)
     locations = _claim_locations(path, root)
     folders = {folder for location in locations for folder in (location, *location.parents)
                if folder.is_relative_to(root) and folder != root}
@@ -1765,7 +1787,7 @@ def _linux_mount_points() -> tuple[Path, ...]:
 def may_remove_build_path(path: Path) -> bool:
     """Keep the build root and repository folders owned by another user."""
     physical = path.resolve()
-    root = build_root().resolve()
+    root = _root_for_paths(physical)
     if (path_within(root, physical) or physical == Path("/build")
             or path_within(physical, root / _UNIT_LOCKS) or path_within(physical, root / _CLAIM_LOCKS)):
         return False
@@ -1835,7 +1857,7 @@ def is_temporary_build_folder(path: Path, *, require_lease: bool = True,
 def _temporary_claim_location(path: Path, root: Path | None = None) -> Path | None:
     if is_temporary_build_folder(path):
         canonical = path.parent.resolve() / path.name
-        root = build_root().resolve() if root is None else root
+        root = _root_for_paths(canonical) if root is None else root
         if root in (canonical.parent, canonical.parent.parent):
             return canonical
     return None
@@ -4456,7 +4478,7 @@ def _finish_temporary(path: Path, directory: int, allocated: os.stat_result, *,
     if callable(keep_on_exit) and keep_on_exit():
         return
     with ExitStack() as claim:
-        root = build_root().resolve()
+        root = _root_for_paths(path)
         canonical = _temporary_claim_location(path, root)
         if canonical is not None:
             try:

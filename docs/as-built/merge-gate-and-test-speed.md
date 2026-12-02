@@ -745,6 +745,12 @@ The selection reads three record kinds from the caller's build log: config reads
 Each kind comes from the newest full, non-aborted gate that recorded it.
 The selection skips records from `mac-linux`.
 A changed config file selects each module that reads it in its source or in its config read record. A module with no record is selected.
+A folder scan that the source facts cannot resolve, such as an `os.walk` over a computed folder, matches every changed file.
+A module with both a folder scan record and a content read record uses those records in place of its unresolved scans.
+The newest full run with records must be inside `affected.record_max_age_hours` (`config/gate.conf`, 48 hours).
+With older records or no such full run, a tree with an unresolved scan runs the full suite.
+The reason is `read records are <h> h old; limit 48 h` or `no full run has read records`.
+A replay supplies its own records and always uses them.
 The targeted gate keeps the caller's build log, and it writes its own gate record there. Each test module has its own private build log.
 Only a direct test run (`start_test_run`) moves an unset `BUILDLOG_DIR` into its run folder.
 
@@ -758,6 +764,7 @@ Extraction time includes serial reads and extraction in both graphs.
 In pool mode, it includes the wall time of the pool phase once, from startup through worker exit.
 It also includes the wall time of serial reads before the pool and serial extraction for slices that need a retry.
 The lock result shows when selection publishes facts or reads the old snapshot with the lock busy.
+A live selection that read the record age prints `read records: newest full run <user-zone time>, <h> h old; limit 48 h`.
 It prints module names when ten or fewer modules are selected.
 A full run prints `full suite: <reason>` and repeats the reason in the final `Gate tests:` summary.
 An untouched suite prints `skipped (not affected)`.

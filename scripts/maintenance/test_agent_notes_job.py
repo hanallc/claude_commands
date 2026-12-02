@@ -353,6 +353,23 @@ class JobTests(unittest.TestCase):
         self.assertEqual((good.outcome, good.exit_code, good.output.strip()), (job.Outcome.SUCCESS, 0, "completed"))
         self.assertEqual((bad.outcome, bad.exit_code), (job.Outcome.TIMED_OUT, 124))
         self.assertLess(bad.seconds, 2)
+        [stop] = self.limit_stops()
+        self.assertEqual((stop["limit"], stop["value"], stop["work"]),
+                         ("agent_notes.conf parts.notes.timeout_seconds", 0.2, "agent-notes part notes ended"))
+
+    def test_a_part_after_the_job_limit_records_the_job_limit(self) -> None:
+        result = job.run_part(Part.QUOTA, Schedule(1, 300), time.monotonic() - 1)
+        self.assertEqual((result.outcome, result.exit_code), (job.Outcome.TIMED_OUT, 124))
+        [stop] = self.limit_stops()
+        self.assertEqual((stop["limit"], stop["value"], stop["work"]),
+                         ("agent_notes.conf job.timeout_seconds", settings().job.timeout_seconds,
+                          "agent-notes part quota not started"))
+
+    def limit_stops(self) -> list[dict[str, object]]:
+        from scripts.lib import limit_stops
+
+        text = (self.root / limit_stops.RECORD_NAME).read_text(encoding="utf-8")
+        return [cast(dict[str, object], json.loads(line)) for line in text.splitlines()]
 
     def test_unexpected_part_exits_still_fail_the_job(self) -> None:
         script = self.root / "part.py"
