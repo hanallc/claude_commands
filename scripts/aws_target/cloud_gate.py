@@ -1103,7 +1103,8 @@ class GateWorker:
 
     def rank_variants(self, variants: Sequence[GateLaunchVariant], mode: str,
                       live_prices: Sequence[ledger.RegionalSpotPrice] = (), *,
-                      outside_daily_limit: bool = False) -> list[GateLaunchVariant]:
+                      outside_daily_limit: bool = False,
+                      request_expiry: int | None = None) -> list[GateLaunchVariant]:
         """Prefer available capacity, then a type with few runs, then the lowest Spot USD per hour, then the type order.
 
         A type with fewer than min_runs_per_type finished runs of this kind in run_cost_days comes first, so
@@ -1114,10 +1115,12 @@ class GateWorker:
         def type_rank(variant: GateLaunchVariant) -> int:
             return types.index(variant.instance_type) if variant.instance_type in types else len(types)
         policy = conf.read(self.settings_path)
-        now = self.clock()
         max_age = policy.whole('price_max_age_seconds')
         cooldown = values.whole('capacity_cooldown_seconds')
-        history = run_cost.read_placement_run_history(self.book.directory, now, values, policy, self.api.region)
+        source = (self.book.directory if request_expiry is None else
+                  ledger.GateSpendingReader(self.book.directory).read_ranking_launch_history(request_expiry, self.clock))
+        now = self.clock()
+        history = run_cost.read_placement_run_history(source, now, values, policy, self.api.region)
         zones = history.cooling_zones
         cap = values.whole('max_gate_minutes')
         evidence = history.run_history.evidence
@@ -1231,6 +1234,7 @@ class GateWorker:
         if not variants and not resuming:
             self.book.resolve_gate(ledger.text(request, 'attempt'), ledger.GateAbsent(int(self.clock())))
             return CloudDeclined(f'No deployed gate subnet matches {pin.words()}')
+        expires = ledger.instant(request, 'expires')
         if not resuming:
             if 'retry_launch' in request:
                 launch = ledger.mapping(request['retry_launch'])
@@ -1238,7 +1242,8 @@ class GateWorker:
                 readings = self.live_spot_prices(variants)
                 live_prices = [price for reading in readings if reading.used for price in reading.prices]
                 variants = self.rank_variants(variants, gate.SuiteMode.step(ledger.text(request, 'mode')), live_prices,
-                                              outside_daily_limit=OUTSIDE_DAILY_LIMIT in request)
+                                              outside_daily_limit=OUTSIDE_DAILY_LIMIT in request,
+                                              request_expiry=expires)
                 if not variants:
                     self.book.resolve_gate(ledger.text(request, 'attempt'), ledger.GateAbsent(int(self.clock())))
                     return CloudDeclined(NO_GATE_RUN_TIME_VARIANT)
@@ -1261,7 +1266,6 @@ class GateWorker:
             and row.get('error_code') in run_cost.QUOTA_REFUSALS
         }
         fresh_assignment = request.get('placement_claim') is not None
-        expires = ledger.instant(request, 'expires')
 
         @cache
         def startup_seconds() -> float | GateStartupUnmeasured:
