@@ -28,7 +28,7 @@ def slider(identity: str, label: str, *, minimum: Decimal, maximum: Decimal, ste
         f'<input type="range" id="{identity}-value" min="{minimum:f}" max="{maximum:f}" step="{step:f}" '
         f'value="{value:f}" aria-valuetext="{chosen}" aria-describedby="{identity}-now">'
         '<div class="setting-slider-marks">'
-        '<span class="setting-slider-tick" aria-hidden="true"></span>'
+        f'<span class="setting-slider-tick" aria-hidden="true"{hidden}></span>'
         f'<span class="setting-slider-now" id="{identity}-now"{hidden}>Now {escape(current)}</span>'
         '</div></div></div>'
     )
@@ -111,6 +111,7 @@ const pageSettingControls=(()=>{
  function connectSlider(root){
   const input=root.querySelector('input');
   const output=root.querySelector('[data-slider-value]');
+  const tick=root.querySelector('.setting-slider-tick');
   const now=root.querySelector('.setting-slider-now');
   const min=Number(input.min),max=Number(input.max),decimals=Number(root.dataset.decimals);
   const suffix=root.dataset.unit ? ' '+root.dataset.unit : '';
@@ -119,10 +120,12 @@ const pageSettingControls=(()=>{
   const position=value=>Math.min(100,Math.max(0,(value-min)/(max-min)*100))+'%';
   function draw(){
    const value=input.valueAsNumber;
+   const matchesSaved=value===live;
    output.value=format(value);
    input.setAttribute('aria-valuetext',output.value);
    root.style.setProperty('--setting-fill',position(value));
-   now.hidden=value===live;
+   tick.hidden=matchesSaved;
+   now.hidden=matchesSaved;
   }
   input.addEventListener('input',draw);
   draw();

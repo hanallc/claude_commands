@@ -77,12 +77,15 @@ GO_PROBE = r"""<script>
    slider.input.dispatchEvent(new Event('input',{bubbles:true}));
    check(now.hidden===hidden && slider.input.getAttribute('aria-describedby')===now.id,
     'Dragging shows the saved value only when it differs from the choice.');
+   check([tick,now].every(mark=>(mark.getClientRects().length===0)===hidden),
+    'Dragging hides the tick and caption when the values match and shows both when they differ.');
   }
-  for(const [value,percent] of [[1,0],[2,50],[3,100]]){
+  for(const [value,percent,other] of [[1,0,2],[2,50,1],[3,100,1]]){
    slider.setValue(value);
    slider.setLive(value);
-   const rect=track.getBoundingClientRect();
    check(limit.style.getPropertyValue('--setting-fill')===percent+'%', 'The fill reaches '+percent+'%.');
+   slider.setValue(other);
+   const rect=track.getBoundingClientRect();
    check(Math.abs(tick.getBoundingClientRect().left-rect.left-rect.width*percent/100)<1,
     'The live mark reaches '+percent+'%.');
   }
@@ -107,7 +110,7 @@ GO_PROBE = r"""<script>
   check(line.hidden && controls.every(control=>!control.disabled),'Success restores the controls.');
   check(now.textContent==='Now 1.50' && limit.style.getPropertyValue('--setting-live')==='25%',
    'Success moves the live mark to the saved value.');
-  check(now.hidden,'Success hides the saved value when it matches the choice.');
+  check(now.hidden && tick.hidden,'A save hides the tick and caption when the values match.');
 
   let changes=0;
   amount.addEventListener('change',()=>{changes++;slider.setValue(amount.valueAsNumber/10);});
@@ -195,6 +198,7 @@ class SettingControlsTests(unittest.TestCase):
                 self.assertIn('aria-describedby="limit-now"', markup)
                 hidden = " hidden" if choice == live else ""
                 self.assertIn(f'class="setting-slider-now" id="limit-now"{hidden}>', markup)
+                self.assertIn(f'class="setting-slider-tick" aria-hidden="true"{hidden}>', markup)
 
     def test_slider_shows_its_unit_after_each_value(self) -> None:
         markup = unlock_days("30", "7")
