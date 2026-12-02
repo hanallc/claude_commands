@@ -590,6 +590,16 @@ class NotAClone:
 
 
 @dataclass(frozen=True)
+class CodeMode:
+    """The unit runs in Code Mode, which a normal launch cannot resume."""
+
+
+@dataclass(frozen=True)
+class NoCodeMode:
+    """The unit runs with the normal tools."""
+
+
+@dataclass(frozen=True)
 class PriorityRequestKey:
     """Identify one priority request with the key of its words delivery."""
 
@@ -667,6 +677,7 @@ class StaffRow:
     resume_pending: ResumePending | NoPendingResume = field(default_factory=NoPendingResume, kw_only=True)
     clone_of: ProducerClone | NotAClone = field(default_factory=NotAClone, kw_only=True)
     design_claim: DesignWorkerClaim | NoDesignWorkerClaim = field(default=NO_DESIGN_WORKER_CLAIM, kw_only=True)
+    code_mode: CodeMode | NoCodeMode = field(default_factory=NoCodeMode, kw_only=True)
     unknown_fields: dict[str, object] = field(default_factory=dict, kw_only=True, compare=False)
 
     @property
@@ -722,6 +733,10 @@ class StaffRow:
             value["clone_of"] = self.clone_of.source
         if isinstance(self.design_claim, DesignWorkerClaim):
             value["design_claim"] = str(self.design_claim)
+        if isinstance(self.code_mode, CodeMode):
+            if self.kind != "unit":
+                raise StaffRefused(f"{self.kind} cannot hold code_mode")
+            value["code_mode"] = True
         return value
 
     @classmethod
@@ -790,6 +805,12 @@ class StaffRow:
                 raise StaffUnreadable("invalid producer clone source")
             clone_of = ProducerClone(StaffId(source))
             known_fields.add("clone_of")
+        code_mode: CodeMode | NoCodeMode = NoCodeMode()
+        if "code_mode" in fields:
+            if kind != "unit" or fields["code_mode"] is not True:
+                raise StaffUnreadable("invalid code_mode")
+            code_mode = CodeMode()
+            known_fields.add("code_mode")
         invalid: list[str] = []
         for key, fact in (("role", parsed_role), ("home", parsed_home)):
             if isinstance(fact, (KnownWorkerRole, SessionHome)):
@@ -822,7 +843,7 @@ class StaffRow:
                    exited=Exited.from_json(fields["exited"]) if "exited" in fields else Active(),
                    resume_pending=ResumePending.from_json(fields["resume_pending"])
                    if "resume_pending" in fields else NoPendingResume(),
-                   clone_of=clone_of, design_claim=design_claim, showrunner_log=showrunner_log,
+                   clone_of=clone_of, design_claim=design_claim, showrunner_log=showrunner_log, code_mode=code_mode,
                    unknown_fields=_unknown_fields(fields, known_fields))
 
 
@@ -3358,6 +3379,24 @@ def set_worktree(unit: StaffId, worktree: PresentWorktree | RemovedWorktree, *,
     return _transaction(edit)
 
 
+def set_code_mode(unit: StaffId) -> StaffRow:
+    """Mark one unit as a Code Mode session, so a restart leaves it alone."""
+    if not is_owner():
+        return _remote_row(["set-code-mode", unit])
+
+    def edit(rows: list[StaffRow]) -> StaffRow:
+        row = _required(rows, unit)
+        if row.kind != "unit":
+            raise StaffRefused("set-code-mode requires a unit")
+        if isinstance(row.code_mode, CodeMode):
+            return row
+        changed = replace(row, code_mode=CodeMode())
+        rows[rows.index(row)] = changed
+        return changed
+
+    return _transaction(edit)
+
+
 @dataclass(frozen=True)
 class NoExpectedDocument:
     """The caller did not supply a prior binding."""
@@ -4353,6 +4392,9 @@ def _parser() -> argparse.ArgumentParser:
     _ = producer_top_item.add_argument("--number", required=True, help="a List item number")
     _ = producer_top_item.add_argument("--clear", metavar="REVISION")
     _ = producer_top_item.add_argument("--json", action="store_true")
+    code_mode_parser = verbs.add_parser("set-code-mode", help=argparse.SUPPRESS)
+    _ = code_mode_parser.add_argument("target")
+    _ = code_mode_parser.add_argument("--json", action="store_true")
     priority_request = verbs.add_parser("settle-priority-request", help=argparse.SUPPRESS)
     _ = priority_request.add_argument("--producer", default="")
     _ = priority_request.add_argument("--number", default="")
@@ -4494,6 +4536,8 @@ def _mutate(arguments: _Arguments, seed_text: str) -> StaffRow | StaffSnapshot |
                              design_claim=arguments.design_role)
     if arguments.verb == "update-current-session":
         return update_current_session(StaffId(arguments.target), native_id(arguments.new_id))
+    if arguments.verb == "set-code-mode":
+        return set_code_mode(StaffId(arguments.target))
     if arguments.verb == "set-producer-top-item":
         if not (arguments.number.isascii() and arguments.number.isdecimal()):
             raise StaffRefused("--number takes a List item number")

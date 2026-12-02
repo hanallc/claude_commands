@@ -16,10 +16,11 @@ from typing import cast, override
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
+from scripts.agents.remote import local_machine
 from scripts.console_text.test_support import accepting_console_text
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.lib import conf
-from scripts.production import investigation, record_store, staff
+from scripts.production import investigation, producer_map, record_store, staff
 from scripts.review_links import (console_theme, new_item_dialog, page_frame, reply_proofs, reply_tokens, review_page,
                                   review_submissions)
 from scripts.review_links.browser_test_support import firefox_probe_results, firefox_until_complete
@@ -158,7 +159,7 @@ async function sendSaved() {
    check(dialog.open && dialog.matches(':modal'), 'The dialog opens as a native modal.');
    check(document.activeElement.id === 'new-item-title' &&
          dialog.querySelector('[name="kind"]:checked').value === 'bug', 'Bug is selected when the dialog opens.');
-   check(dialog.querySelectorAll('[name="kind"]').length === 6, 'Six keyboard-selectable types are present.');
+   check(dialog.querySelectorAll('[name="kind"]').length === 7, 'Seven keyboard-selectable types are present.');
    check(!!recipient() && recipient().tabIndex === 0, 'To uses native keyboard-selectable radios.');
    check(send.disabled, 'Send needs words and a recipient.');
    dialog.querySelector('[name="include_page"]').click();
@@ -358,7 +359,7 @@ async function sendSaved() {
     check(morty() && !morty().checked, 'The page dialog also offers morty.');
     check(to()[0].nextElementSibling.hasAttribute('data-button-face'), 'The owner chip uses the shared button style.');
     const shown = [...dialog.querySelectorAll('[data-kind]:not([hidden])')].map(chip=>chip.textContent.trim());
-    check(shown.join(',') === 'Bug,Question,Proposal,Investigation,Enhancement,Scheduled', 'The dialog has all six types.');
+    check(shown.join(',') === 'Bug,Question,Proposal,Investigation,Enhancement,Task,Scheduled', 'The dialog has all seven types.');
    }
    async function sendOwner() {
     selectType('investigation');
@@ -727,7 +728,7 @@ OWNER_OPTIONS_PROBE = r"""
   if (!dialog.open) throw new Error('The owner button must open the dialog.');
   await loaded;
   const types = [...dialog.querySelectorAll('[data-kind-label]')].map(label => label.textContent);
-  check(types.join(',') === 'Bug,Question,Proposal,Investigation,Enhancement,Scheduled', 'All six types appear in order.');
+  check(types.join(',') === 'Bug,Question,Proposal,Investigation,Enhancement,Task,Scheduled', 'All seven types appear in order.');
   check(dialog.querySelector('[name="kind"]:checked').value === 'bug', 'Bug starts selected.');
   const inputs = () => [...recipients.querySelectorAll('input')];
   check(inputs().map(input => input.value).join() === __RECIPIENTS__.map(row => row.id).join(),
@@ -1051,8 +1052,10 @@ ROW_EVIDENCE_PROBE = r"""
    observer.observe(dialog, {attributes: true, childList: true, subtree: true, characterData: true});
   });
   const selected = () => dialog.querySelector('[name="recipient_id"]:checked')?.value;
+  const reason = () => field('[data-owner-reason]');
+  const hasProducer = __HAS_PRODUCER__;
   async function openRow(trigger, data) {
-   dialog = window.reviewNewItem.open({trigger, recipientName: 'builds', evidence: data});
+   dialog = window.reviewNewItem.open({trigger, recipientPage: 'builds', evidence: data});
    await until(() => loading().hidden);
   }
   async function save(id, trigger) {
@@ -1068,7 +1071,14 @@ ROW_EVIDENCE_PROBE = r"""
   check(window.reviewNewItem.evidenceLimits.tipEntries === 64, 'The launcher API exposes the evidence limits.');
   await openRow(first, capture);
   check(dialog.querySelector('[name="kind"]:checked').value === 'question', 'A row opens a Question.');
-  check(selected() === 'builds-staff', 'A row selects builds by name.');
+  check(selected() === (hasProducer ? 'bob-staff' : undefined), 'The row selects the page owner’s producer when present.');
+  check(hasProducer
+    ? !reason().hidden && reason().firstElementChild.textContent ===
+      '(why bob? because bob is the producer of builds, and builds owns the Builds page)'
+    : reason().hidden, 'The reason appears above the choices when the page owner has a producer.');
+  field('[name="recipient_id"][value="cargo-liner"]').click();
+  check(selected() === 'cargo-liner' && reason().hidden, 'The user can select another producer.');
+  field('[name="recipient_id"][value="bob-staff"]').click();
   check(!evidence().hidden && evidence().querySelector('h4').textContent === 'hana nextest', 'The row evidence shows.');
   const memory = evidence().querySelector('.new-item-memory');
   check(memory.querySelector('strong').textContent === '17.9 GiB' &&
@@ -1092,6 +1102,7 @@ ROW_EVIDENCE_PROBE = r"""
   check(error().textContent === 'Fixture rejected the first send.' && words().value, 'A failed send keeps the draft.');
   await save('I1', first);
   await openRow(second, other);
+  if (!hasProducer) field('[name="recipient_id"][value="bob-staff"]').click();
   type('What does this step run?');
   await save('Q1', second);
   document.querySelector('[data-owner-new]').click();
@@ -1107,7 +1118,7 @@ ROW_EVIDENCE_PROBE = r"""
 """
 
 
-def row_evidence_page() -> bytes:
+def row_evidence_page(*, has_producer: bool) -> bytes:
     captured = asdict(EVIDENCE)
     captured["memory"] = {
         "free_for_next_gib": EVIDENCE.memory.free_for_next_gib, "queue_cap_gib": EVIDENCE.memory.queue_cap_gib,
@@ -1115,7 +1126,9 @@ def row_evidence_page() -> bytes:
         "segments": [{**asdict(segment), "text": text} for segment, text in zip(
             EVIDENCE.memory.segments, ("9.9 GiB", "30.0 GiB", "2.0 GiB", "8.0 GiB", "29.0 GiB"), strict=True)],
     }
-    return fixture_page(1440, photo=False, script=ROW_EVIDENCE_PROBE.replace("__CAPTURE__", json.dumps(captured)))
+    script = (ROW_EVIDENCE_PROBE.replace("__CAPTURE__", json.dumps(captured))
+              .replace("__HAS_PRODUCER__", json.dumps(has_producer)))
+    return fixture_page(1440, photo=False, script=script)
 
 
 CAPTURE_TEXT = r"""
@@ -2295,6 +2308,7 @@ class DialogFixture:
     retire_recipient_on_restart: bool = False
     owner_reason: str = ""
     list_row_saved: bool = True
+    route_from_staff: bool = False
 
     def __post_init__(self) -> None:
         self.root.mkdir(parents=True, exist_ok=True)
@@ -2370,6 +2384,13 @@ def capture_dialogs(fixtures: dict[int, DialogFixture], *, pages: dict[int, byte
                         self.response(200, "image/png", image.png)
                         return
                 fixture.recipient_reads += 1
+                if fixture.route_from_staff:
+                    with patch.dict(os.environ, fixture.environment()):
+                        page = fields.get("page", [""])[0]
+                        routing = review_submissions.new_item_routing(
+                            page, conf.read(fixture.root / "config" / "console.conf"), staff.snapshot())
+                    self.send_json(200, {"token": fixture.token, **routing})
+                    return
                 recipients = RECIPIENTS
                 if fixture.retire_recipient_on_restart and fixture.token == RESTARTED_TOKEN:
                     recipients = [row for row in RECIPIENTS if row["id"] != OTHER_RECIPIENT]
@@ -3785,7 +3806,7 @@ window.fetch = (path, options = {}) => {
         self.assertEqual(fixture.results, [])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
-    def test_owner_button_opens_six_types_and_selects_the_owner_from_all_recipients(self) -> None:
+    def test_owner_button_opens_seven_types_and_selects_the_owner_from_all_recipients(self) -> None:
         temporary = Path(self.enterContext(tempfile.TemporaryDirectory()))
         owner_probe = OWNER_OPTIONS_PROBE.replace("__SEND_SCHEDULED__", "true")
         probes = {1440: owner_probe, 390: owner_probe}
@@ -3875,19 +3896,37 @@ window.fetch = (path, options = {}) => {
                 self.assertIn(new_item_dialog.MOCKUP_FIRST, record.question)
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
-    def test_builds_row_sends_its_evidence_to_builds_without_the_page(self) -> None:
+    def test_builds_row_selects_its_page_producer_and_sends_only_row_evidence(self) -> None:
         temporary = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        recipient = staff.StaffRow(OWNER, "producer", "builds", staff.StaffRoot(), current_session=OWNER)
-        _ = self.enterContext(patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((recipient,))))
-        fixture = DialogFixture(temporary / "row")
-        (fixture.root / "config").mkdir(parents=True)
-        capture_dialogs({1440: fixture}, pages={1440: row_evidence_page()})
+        document = temporary / "builds.md"
+        _ = document.write_text("> **Status: PRODUCTION — running.**\n")
+        owner = staff.StaffRow(OWNER, "showrunner", "builds", staff.StaffRoot(), current_session=OWNER,
+                               doc=staff.LiveDoc(local_machine(), document))
+        producer_id = staff.StaffId("bob-staff")
+        producer = staff.StaffRow(producer_id, "producer", "bob", staff.StaffRoot(), current_session=producer_id)
+        alternate = replace(producer, id=OTHER_RECIPIENT, name="cargo-liner", current_session=OTHER_RECIPIENT)
+        _ = self.enterContext(patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((owner, producer, alternate))))
+        cases = {1440: True, 900: False}
+        fixtures = {width: DialogFixture(temporary / str(width), route_from_staff=True) for width in cases}
+        for width, has_producer in cases.items():
+            configuration = fixtures[width].root / "config"
+            configuration.mkdir()
+            _ = (configuration / "console.conf").write_text(f"page.builds.owner={OWNER}\npage.builds.label=Builds\n")
+            mapping = f"{OWNER}={producer_id}\n" if has_producer else ""
+            _ = (configuration / f"{producer_map.STEM}.conf").write_text(mapping)
+        capture_dialogs(fixtures, pages={width: row_evidence_page(has_producer=value) for width, value in cases.items()})
+        for width, fixture in fixtures.items():
+            with self.subTest(has_producer=cases[width]):
+                self.check_row_evidence(fixture, producer_id)
+
+    def check_row_evidence(self, fixture: DialogFixture, producer_id: staff.StaffId) -> None:
         self.assertEqual(fixture.results, [])
         rejected, request, other = fixture.posts
         self.assertEqual(rejected, request)
         self.assertEqual((request.kind, request.recipient_id, request.page), (
-            review_submissions.SubmissionKind.INVESTIGATION, OWNER, ""))
-        self.assertEqual((other.kind, other.recipient_id, other.page), (review_submissions.SubmissionKind.QUESTION, OWNER, ""))
+            review_submissions.SubmissionKind.INVESTIGATION, producer_id, ""))
+        self.assertEqual((other.kind, other.recipient_id, other.page),
+                         (review_submissions.SubmissionKind.QUESTION, producer_id, ""))
         self.assertNotEqual(other.request_id, request.request_id)
         assert isinstance(other.evidence, new_item_dialog.BuildStepEvidence)
         self.assertEqual(other.evidence.step_id, "other-step")
@@ -3897,7 +3936,7 @@ window.fetch = (path, options = {}) => {
         assert isinstance(request.evidence, new_item_dialog.BuildStepEvidence)
         self.assertEqual((request.evidence.step_id, request.evidence.memory.free_text), ("build-step-50", "17.9 GiB"))
         with patch.dict(os.environ, fixture.environment()):
-            saved, = investigation.records(OWNER)
+            saved, = investigation.records(producer_id)
         assert isinstance(saved.submission, new_item_dialog.ReviewSubmission)
         card = review_page.submission_assets("investigation/fixture/I1", saved.submission)
         self.assertIn("17.9 GiB free for the next step · Queue cap 27.9 GiB", card)
@@ -3906,18 +3945,20 @@ window.fetch = (path, options = {}) => {
         self.assertIn("18 GiB free for the next step · Queue cap 28 GiB", legacy)
         self.assertIn("Builds 10 GiB · Free RAM 30 GiB", legacy)
 
-    def test_render_mounts_one_dialog_with_six_types(self) -> None:
+    def test_render_mounts_one_dialog_with_seven_types(self) -> None:
         markup = new_item_dialog.render()
         self.assertEqual(markup.count('<dialog id="review-new-item"'), 1)
         self.assertIn('name="words" rows="4"', markup)
-        self.assertEqual(markup.count('type="radio" name="kind"'), 6)
+        self.assertEqual(markup.count('type="radio" name="kind"'), 7)
         self.assertEqual(markup.count('type="radio" name="mockup"'), 2)
-        self.assertEqual(markup.count('<span data-button-face>'), 8)
+        self.assertEqual(markup.count('<span data-button-face>'), 9)
         self.assertNotIn('data-kind="feedback"', markup)
         self.assertIn('data-kind="bug"', markup)
         self.assertIn('data-kind="scheduled"', markup)
         self.assertIn('data-kind="enhancement"', markup)
         self.assertIn('class="lucide lucide-sparkles"', markup)
+        self.assertIn('data-kind="task"', markup)
+        self.assertIn('class="lucide lucide-list-checks"', markup)
         self.assertIn('<svg aria-hidden="true"', markup)
         self.assertIn('name="include_page" checked', markup)
         self.assertIn('data-sent-details aria-labelledby="sent-details-title"', markup)
@@ -3999,7 +4040,8 @@ window.fetch = (path, options) => {
                                      "evidence": {"kind": "none"}, "images": []}
         cases = (({"kind": "bug"}, "Fix the row.\n\n" + new_item_dialog.MOCKUP_FIRST),
                  ({"kind": "enhancement", "mockup_first": False}, "Enhancement: Fix the row.\n\n" + new_item_dialog.NO_MOCKUP),
-                 ({"kind": "question", "mockup_first": False}, "Fix the row."))
+                 ({"kind": "question", "mockup_first": False}, "Fix the row."),
+                 ({"kind": "task", "mockup_first": True}, "Fix the row."))
         for extra, words in cases:
             with self.subTest(extra=extra):
                 request = new_item_dialog.read_request({**fields, **extra})

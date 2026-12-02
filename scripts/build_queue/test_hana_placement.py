@@ -855,6 +855,37 @@ class HanaQueueTests(unittest.TestCase):
             self.assertTrue(fixture.server.pass_stale)
             self.assertEqual(fixture.server.host_observations[key], updated)
 
+    def test_worker_wakes_the_loop_only_for_a_changed_or_allowed_reading(self) -> None:
+        with PlacementFixture() as fixture:
+            request = placement_request(fixture)
+            key = fixture.server.host_evidence_key(request, request.constraints.candidates[0].destination)
+            assert isinstance(key, placement.HostEvidenceKey)
+            at = fixture.clock.now() - 60
+            refusal = placement.TemporaryExclusion('daily_limit')
+            answers = [placement.FreshHostEvidence(key, at, 'boot', refusal),
+                       placement.FreshHostEvidence(key, at + 1, 'boot', refusal),
+                       placement.FreshHostEvidence(key, at + 2, 'boot', placement.TemporaryExclusion('busy')),
+                       placement.FreshHostEvidence(key, at + 3, 'boot', placement.AllowedHost()),
+                       placement.FreshHostEvidence(key, at + 4, 'boot', placement.AllowedHost())]
+            remaining = list(answers)
+            wake = os.eventfd(0, os.EFD_NONBLOCK | os.EFD_CLOEXEC)
+            self.addCleanup(os.close, wake)
+            worker = service.HostEvidenceWorker(key, lambda _key: remaining.pop(0), fixture.clock, wake, 3600)
+            self.addCleanup(worker.close)
+            woken: list[bool] = []
+            for index, answer in enumerate(answers):
+                if index:
+                    worker.expedite(key)
+                deadline = time.monotonic() + TEST_HANG_GUARD_SECS
+                while worker.evidence(key) != answer and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertEqual(worker.evidence(key), answer)
+                try:
+                    woken.append(os.eventfd_read(wake) > 0)
+                except BlockingIOError:
+                    woken.append(False)
+            self.assertEqual(woken, [True, False, True, True, True])
+
 
 class HanaGpuQueueTests(unittest.TestCase):
     def test_pinned_route_reports_settled_refusal_without_local_fallback(self) -> None:
@@ -951,7 +982,7 @@ class HanaGpuQueueTests(unittest.TestCase):
                     assert isinstance(answer, wire.FirstAuthorization)
                     return answer
 
-                def decline(_repo: Path, _commit: str, _request: gpu_size_trial.HanaGpuNextestRequest, *,
+                def decline(_repo: Path, _commit: str, _request: gpu_size_trial.HanaGpuRequest, *,
                             launch: gpu_size_trial.AssignedHanaGpuLaunch) -> gpu_size_trial.HanaGpuNextestResult:
                     launch.before_service()
                     gpu_size_trial.confirm_assigned_gpu_service(launch.trial)

@@ -11,26 +11,21 @@ from contextlib import AbstractContextManager, ExitStack, contextmanager, suppre
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
-import ctypes
 import fcntl
-import json
 import os
 import errno
 import re
-import secrets
 import signal
 import stat
 import subprocess
 from enum import Enum, auto
+from functools import cache
 from importlib import import_module
 from pathlib import Path
 import sys
-import tempfile
 from threading import Lock, Thread, current_thread
 import time
 from typing import TYPE_CHECKING, Literal, Protocol, cast, final, overload, override
-
-from urllib.parse import urlsplit
 
 from scripts.lib import build_folder_lock, git_files, process_start
 from scripts.lib.boot_identity import boot_identity
@@ -41,6 +36,8 @@ if TYPE_CHECKING:
     from scripts.lib.conf import ConfigRead
 
 TEST_RUN_FOLDER_ENV = "DEVTOOLS_TEST_RUN_FOLDER"
+# gate.py gives each test module its own TMPDIR folder and names it in this variable.
+GATE_MODULE_FOLDER_ENV = "MERGE_GATE_MODULE_DIR"
 
 # Python's mkdtemp allocator uses this suffix.
 MKDTEMP_SUFFIX_PATTERN = r"[a-z0-9_]{8}"
@@ -328,7 +325,11 @@ EditableRepositoryRequest = LinkedEditableRepository | RemoteEditableRepository
 
 def inherited_temporary_parent() -> Path:
     """Read the caller's current temporary parent."""
-    return Path(os.environ.get("TMPDIR") or tempfile.gettempdir())
+    if inherited := os.environ.get("TMPDIR"):
+        return Path(inherited)
+    import tempfile
+
+    return Path(tempfile.gettempdir())
 
 
 def configured_gate_root() -> Path:
@@ -534,6 +535,62 @@ def _parse_number(name: str) -> int:
 
 _selected_build_root: ContextVar[Path | UseConfiguredValue] = ContextVar(
     "selected_build_root", default=UseConfiguredValue.CURRENT)
+# The private folder of the test run in this process. A test can clear the environment, so the process keeps it too.
+_test_run_folder: Path | None = None
+
+
+class LiveBuildRootInTest(AssertionError):
+    """A test fixture configuration gives the live build root."""
+
+
+@cache
+def _template_build_root() -> str:
+    """Return the build root that the repository configuration gives this host."""
+    from scripts.lib import conf
+
+    return conf.read(conf.repository_root() / "config" / "build_folders.conf").text("roots.build")
+
+
+@contextmanager
+def mark_test_run_folder(folder: Path) -> Generator[None]:
+    """Name the private folder of the test run in this process."""
+    global _test_run_folder
+    previous = _test_run_folder
+    _test_run_folder = folder.resolve()
+    try:
+        yield
+    finally:
+        _test_run_folder = previous
+
+
+def active_test_run_folder() -> Path | None:
+    """The private folder of the test run in this process or its parent; None outside a test run."""
+    if _test_run_folder is not None:
+        return _test_run_folder
+    inherited = os.environ.get(TEST_RUN_FOLDER_ENV)
+    return Path(inherited).resolve() if inherited else None
+
+
+def _private_test_folders(root: Path) -> list[Path]:
+    """The folders in the root that only this test run uses: its run folder and its gate module folder."""
+    run = active_test_run_folder()
+    module = os.environ.get(GATE_MODULE_FOLDER_ENV)
+    folders = [run, Path(module).resolve() if module else None]
+    return [folder for folder in folders if folder is not None and folder != root and folder.is_relative_to(root)]
+
+
+def _refuse_live_root_in_test(root: Path, configured: str) -> None:
+    """Refuse a fixture build root that keeps the template value and holds the test run folder: it is the live root."""
+    if "CONF_DIR" not in os.environ:
+        return
+    run = active_test_run_folder()
+    if run is None:
+        return
+    resolved = root.resolve()
+    if run == resolved or not run.is_relative_to(resolved) or configured != _template_build_root():
+        return
+    raise LiveBuildRootInTest(f"{root}: the fixture keeps the live build root, which holds the test run folder {run}. "
+                              + "Give the fixture a private build root.")
 
 
 @contextmanager
@@ -546,14 +603,41 @@ def use_build_root(root: Path) -> Generator[None]:
         _selected_build_root.reset(token)
 
 
-def build_root(*, settings: ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT) -> Path:
-    """Return the configured root for the local build folders."""
+def _configured_build_root(settings: ConfigRead | UseConfiguredValue) -> tuple[Path, str | None]:
+    """Return the build root and its configured text; a root that use_build_root selected has no text."""
     if isinstance(settings, UseConfiguredValue):
         root = _selected_build_root.get()
         if isinstance(root, Path):
-            return root
+            return root, None
         settings = _settings()
-    return Path(settings.text("roots.build")).expanduser()
+    configured = settings.text("roots.build")
+    return Path(configured).expanduser(), configured
+
+
+def build_root(*, settings: ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT) -> Path:
+    """Return the configured root for the local build folders."""
+    root, configured = _configured_build_root(settings)
+    if configured is not None:
+        _refuse_live_root_in_test(root, configured)
+    return root
+
+
+def _root_for_paths(*paths: Path) -> Path:
+    """Return the resolved build root to test whether the paths are in it.
+
+    A path outside the root does not use the root, so only a path in the root gets the fixture check.
+    A test socket folder under roots.system is outside the root (List 431 base red on natedev).
+    A path in the test run folder or the gate module folder is private to the test. On natedev both
+    folders, and the TMPDIR in them, are under /build, so such a path gets no check either.
+    """
+    root, configured = _configured_build_root(UseConfiguredValue.CURRENT)
+    resolved = root.resolve()
+    private = _private_test_folders(resolved)
+    if configured is not None and any((_claim_locations(path, resolved) or path.resolve() == resolved)
+                                      and not any(path.resolve().is_relative_to(folder) for folder in private)
+                                      for path in paths):
+        _refuse_live_root_in_test(root, configured)
+    return resolved
 
 
 def repo_word(repository: Path) -> str:
@@ -565,6 +649,8 @@ def repo_word(repository: Path) -> str:
             timeout=repository_git_timeout(),
         ).stdout.rstrip("\n")
         if "://" in origin:
+            from urllib.parse import urlsplit
+
             location = urlsplit(origin).path
         else:
             location = re.sub(r"^(?:[^/:]+@)?(?:\[[^\]]+\]|[^/:]+):", "", origin, count=1)
@@ -695,7 +781,7 @@ def _claim_locations(path: Path, root: Path) -> set[Path]:
 @contextmanager
 def build_folder_use(*paths: Path) -> Generator[tuple[int, ...]]:
     """Take shared claim locks for numbered copies and temporary folders that contain the paths."""
-    root = build_root().resolve()
+    root = _root_for_paths(*paths)
     folders: set[Path] = set()
     for path in paths:
         for location in _claim_locations(path, root):
@@ -732,7 +818,7 @@ def _shared_claims(folders: set[Path], root: Path) -> Generator[tuple[int, ...]]
 @contextmanager
 def build_folder_creation(path: Path, *, publish_lease: bool = False) -> Generator[tuple[int, ...]]:
     """Take shared claim locks before creating a build folder or any parent."""
-    root = build_root().resolve()
+    root = _root_for_paths(path)
     locations = _claim_locations(path, root)
     folders = {folder for location in locations for folder in (location, *location.parents)
                if folder.is_relative_to(root) and folder != root}
@@ -882,6 +968,8 @@ def repository_key(repository: Path) -> str:
 
 
 def _new_suffix(length: int, settings: ConfigRead) -> str:
+    import secrets
+
     if length <= 0:
         raise ValueError("a unique build folder needs a suffix")
     characters = settings.text("names.suffix_characters")
@@ -1318,7 +1406,7 @@ def _linux_mount_points() -> tuple[Path, ...]:
 def may_remove_build_path(path: Path) -> bool:
     """Keep the build root and repository folders owned by another user."""
     physical = path.resolve()
-    root = build_root().resolve()
+    root = _root_for_paths(physical)
     if (path_within(root, physical) or physical == Path("/build")
             or path_within(physical, root / _UNIT_LOCKS) or path_within(physical, root / _CLAIM_LOCKS)):
         return False
@@ -1388,13 +1476,15 @@ def is_temporary_build_folder(path: Path, *, require_lease: bool = True,
 def _temporary_claim_location(path: Path, root: Path | None = None) -> Path | None:
     if is_temporary_build_folder(path):
         canonical = path.parent.resolve() / path.name
-        root = build_root().resolve() if root is None else root
+        root = _root_for_paths(canonical) if root is None else root
         if root in (canonical.parent, canonical.parent.parent):
             return canonical
     return None
 
 
 def _read_folder_lease(path: Path, directory: int, *, allow_empty: bool = False) -> dict[str, object]:
+    import json
+
     sidecar = lease_path(path)
     descriptor = os.open(sidecar.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
     with os.fdopen(descriptor, encoding="utf-8") as record:
@@ -2128,6 +2218,43 @@ def recheck_kept_copy(copy: KeptCopy, scan: CheckoutProcessScan) -> KeptCopyChec
         return CheckFailed(str(error))
 
 
+def removed_copy_pair(path: Path) -> bool:
+    """Check that a numbered copy folder is gone, that no removal is pending, and that no process holds its lock.
+
+    A removal of the folder by hand, or the end of a process that was killed, leaves the lock and lease pair.
+    That copy uses no Git objects, so it is not a borrower. A maker holds the lock while it creates the copy.
+    A pending removal keeps its record, because its Git directory can remain.
+    """
+    try:
+        with build_folder_lock.folder_parent(path, build_root(), create=False) as directory:
+            if _folder_exists(path, directory) or _read_folder_lease(path, directory).get("removing") is True:
+                return False
+            try:
+                descriptor = build_folder_lock.open_lock(path, directory, create=False)
+            except FileNotFoundError:
+                return not _folder_exists(path, directory)
+            try:
+                return (_take_lock(descriptor, fcntl.LOCK_EX, wait=False)
+                        and build_folder_lock.lock_current(path, directory, descriptor)
+                        and not _folder_exists(path, directory))
+            finally:
+                os.close(descriptor)
+    except (OSError, ValueError):
+        return False
+
+
+def remove_copy_pair(path: Path) -> bool:
+    """Remove the lock and lease pair of a numbered copy whose folder is gone, under its free lock.
+
+    The removal keeps a folder that a maker created after the check. Return True when the pair is gone.
+    """
+    _ = _record_numbered_copy_path(path)
+    if not removed_copy_pair(path):
+        return False
+    _ = _remove_build_folder(path, wait=False, prepare=lambda: False)
+    return not os.path.lexists(path) and not os.path.lexists(lease_path(path))
+
+
 def numbered_copy_records() -> Iterator[NumberedSourceEvidence]:
     """List numbered copy records, including interrupted removals and unreadable entries."""
     for unit in copy_unit_folders(build_root()):
@@ -2141,6 +2268,8 @@ def numbered_copy_records() -> Iterator[NumberedSourceEvidence]:
             continue
         for number in sorted(numbers):
             path = unit / str(number)
+            if not numbers[number] and removed_copy_pair(path):
+                continue
             record = numbered_copy_record(path)
             if not isinstance(record, NoNumberedCopySource):
                 yield record
@@ -2171,6 +2300,9 @@ def _write_lease(path: Path, directory: int, spec: BuildFolderSpec, *, released:
 
 
 def _publish_lease(path: Path, directory: int, record: Mapping[str, object]) -> None:
+    import json
+    import secrets
+
     name = path.name + ".lease.json"
     try:
         existing = os.stat(name, dir_fd=directory, follow_symlinks=False)
@@ -2503,6 +2635,8 @@ def _delete_renamed_folder(path: Path, directory: int, expected: os.stat_result,
 
 def _rename_without_replacing(directory: int, source: str, destination: str) -> None:
     """Rename entries in one parent and refuse an occupied destination."""
+    import ctypes
+
     library = ctypes.CDLL(None, use_errno=True)
     try:
         if sys.platform == "linux":
@@ -2584,6 +2718,8 @@ def _remove_folder(path: Path, directory: int, allocated: os.stat_result, *,
                    child_locks: tuple[int, ...] = (), delete: RemovalTreeAction | None = None,
                    before_stage: RemovalTreeAction | None = None, review_temporary: bool = False) -> bool:
     """Rename the checked tree, check for new leases, and delete it."""
+    import secrets
+
     if not stat.S_ISDIR(allocated.st_mode) or not may_remove_folder_tree(path):
         return False
     hidden = path.with_name(f".removing-{os.getpid()}-{secrets.token_hex(8)}")
@@ -3248,6 +3384,35 @@ def remove_folder(path: Path) -> None:
         raise PermissionError(f"{path}: {removal.value}")
 
 
+def _form_children(parent: Path) -> Iterator[Path]:
+    """List real child directories without following links."""
+    with os.scandir(parent) as entries:
+        for entry in entries:
+            if entry.is_dir(follow_symlinks=False):
+                yield Path(entry.path)
+
+
+def form_folders(root: Path, protected: Container[str]) -> Iterator[tuple[Path, FolderForm]]:
+    """List each folder with a form under the repository folders of the build root.
+
+    Skip the root exceptions, the protected names, old-* folders and links. Report an unverified path.
+    """
+    for repo in sorted(_form_children(root)):
+        if repo.name in BUILD_ROOT_EXCEPTIONS or repo.name in protected or repo.name.startswith("old-"):
+            continue
+        yield from _form_paths(repo)
+
+
+def _form_paths(repo: Path) -> Iterator[tuple[Path, FolderForm]]:
+    for entry in _form_children(repo):
+        for path in (entry,) if entry.name == "main" else _form_children(entry):
+            form = parse_form(path)
+            if isinstance(form, (WorktreeOutput, BuildCopy, MainOutput, CiOutput)):
+                yield path, form
+            elif isinstance(form, UnverifiedFolderPath):
+                print(f"build folders: {path}: {form.error}", file=sys.stderr)
+
+
 def expired_folder(path: Path, *, cutoff: float) -> bool:
     """Check an old use stamp while the folder is free."""
     form = parse_form(path)
@@ -3353,7 +3518,7 @@ def _finish_temporary(path: Path, directory: int, allocated: os.stat_result, *,
     if callable(keep_on_exit) and keep_on_exit():
         return
     with ExitStack() as claim:
-        root = build_root().resolve()
+        root = _root_for_paths(path)
         canonical = _temporary_claim_location(path, root)
         if canonical is not None:
             try:

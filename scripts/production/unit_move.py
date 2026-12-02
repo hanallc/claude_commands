@@ -36,7 +36,7 @@ from scripts.herdr import herdr  # noqa: E402
 from scripts.agents import pane_record, detached_run_process  # noqa: E402
 from scripts.lib.process_failure import failure_detail  # noqa: E402
 from scripts.lib.atomic_file import write_bytes_atomic, write_text_atomic
-from scripts.lib import build_folders, conf, copy_record, git_files, unit_runs  # noqa: E402
+from scripts.lib import build_folders, conf, copy_record, git_files, limit_stops, unit_runs  # noqa: E402
 from scripts.lib.file_lock import LockResult, exclusive
 from scripts.agents import worker_lifecycle  # noqa: E402
 from scripts.production import staff  # noqa: E402
@@ -1476,7 +1476,9 @@ def _move_folder(unit: staff.StaffId, destination: Path, *, branch: str | KeepBr
         try:
             if move_source:
                 move_lock_created = _lock_move(folder, unit)
-            stop_deadline = time.monotonic() + _move_timeout("rename_run_stop_wait_seconds")
+            stop_limit = conf.read("production").number("rename_run_stop_wait_seconds")
+            stop_seconds = _move_timeout("rename_run_stop_wait_seconds")
+            stop_deadline = time.monotonic() + stop_seconds
             with worker_lifecycle.operation_deadline(deadline=stop_deadline):
                 for member in members:
                     if member.id in live:
@@ -1496,6 +1498,9 @@ def _move_folder(unit: staff.StaffId, destination: Path, *, branch: str | KeepBr
                             print(f"unit_move: anomaly: {member.name}: stop is incomplete", file=sys.stderr)
                             return False
                 if not _wait_folder_rows(observe, live, running=False):
+                    if stop_seconds == stop_limit:
+                        limit_stops.record(limit_stops.ConfigLimit("production", "rename_run_stop_wait_seconds"),
+                                           stop_limit, f"folder move of {row.name}: its sessions did not stop")
                     print(f"unit_move: anomaly: {row.name}: stop is incomplete", file=sys.stderr)
                     return False
             if showrunner_changes is not None:

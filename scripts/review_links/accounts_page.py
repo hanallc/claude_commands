@@ -293,6 +293,27 @@ def save_next_move_settings(group: str, target: str, percent: str, measure: str)
     return Saved()
 
 
+def save_reset_move(group: str, target: str, reset: str, now: datetime | None = None) -> Saved | Refused | SaveFailed:
+    """Set the group's first entry to move when the target's weekly quota resets."""
+    try:
+        at = next_moves.TargetReset(datetime.fromisoformat(reset))
+    except (ValueError, next_moves.NextMoveError):
+        return Refused("next: the reset time is not valid")
+    if at.at <= (now or datetime.now(timezone.utc)):
+        return Refused("The reset time has passed. Reload the page.")
+    if group not in ("units", "showrunners", "producers"):
+        return Refused("Choose units, showrunners, or producers.")
+    try:
+        _ = accounts.claude_account_dir(target)
+    except accounts.AccountsError as error:
+        return Refused(" ".join(str(error).split()))
+    try:
+        _ = next_moves.set_first_next_move(group, 0, target, at_reset=at)
+    except (OSError, ValueError) as error:
+        return SaveFailed(" ".join(str(error).split()))
+    return Saved()
+
+
 def move_group_now(group: str, target: str) -> Saved | Refused | SaveFailed | MoveInProgress:
     """Start the accounts hand move outside the request."""
     from scripts.agents import stop_resume
@@ -377,10 +398,17 @@ def _spans(spans: list[accounts.BoardSpan], *, title: str = "") -> str:
 
 
 NextMove = accounts.BoardNextMoveTarget | accounts.NextMovesUnavailable | Literal["unselected", "none", "auto"]
+# Label, all models left, color, its tone, Fable left, its tone, weekly reset time, and the shown reset time.
+MoveTarget = tuple[str, str, str, accounts.BoardTone, str, accounts.BoardTone, str, str]
+
+
+def _reset_text(at: datetime, zone: tzinfo) -> str:
+    """Show a weekly reset time in the user zone, as the move dialog and the Next cell show it."""
+    return at.astimezone(zone).strftime(next_moves.RESET_TIME_FORMAT)
 
 
 def _next_cell(row: accounts.BoardRow, move: NextMove,
-               labels: dict[str, accounts.BoardSpan]) -> str:
+               labels: dict[str, accounts.BoardSpan], zone: tzinfo) -> str:
     """Render the selected group's target or the reason this line has no target."""
     if row["cells"]["label"] and row["cells"]["label"][0]["text"] == "total":
         return ""
@@ -389,7 +417,7 @@ def _next_cell(row: accounts.BoardRow, move: NextMove,
         return ('<span class="next-muted next-minus" title="Not the selected account for a role">'
                 + page_frame.icon_svg("minus") + '</span>')
     target = move.label if isinstance(move, accounts.BoardNextMoveTarget) else ""
-    content = _next_text(move, labels)
+    content = _next_text(move, labels, zone)
     if editable:
         content += (f'<button type="button" class="next-button" data-next-button data-next-target="{html.escape(target, quote=True)}" '
                     + f'data-move-account="{html.escape(editable["account"], quote=True)}" data-move-group="{editable["group"]}" '
@@ -399,10 +427,14 @@ def _next_cell(row: accounts.BoardRow, move: NextMove,
 
 
 def _next_text(move: accounts.BoardNextMoveTarget | accounts.NextMovesUnavailable | Literal["none", "auto"],
-               labels: dict[str, accounts.BoardSpan]) -> str:
+               labels: dict[str, accounts.BoardSpan], zone: tzinfo) -> str:
     """Render a next move target or state as text, without the move control."""
     if isinstance(move, accounts.BoardNextMoveTarget):
-        return _spans([labels.get(move.label, accounts.BoardSpan(text=move.label, tone="default", kind="bold"))])
+        name = _spans([labels.get(move.label, accounts.BoardSpan(text=move.label, tone="default", kind="bold"))])
+        if isinstance(move.at_reset, next_moves.TargetReset):
+            title = html.escape(f"Moves when {move.label} resets, {_reset_text(move.at_reset.at, zone)}", quote=True)
+            name += f' <span class="next-muted" title="{title}">at reset</span>'
+        return name
     if isinstance(move, accounts.NextMovesUnavailable):
         return '<span class="next-muted" title="' + html.escape(move.reason, quote=True) + '">unavailable</span>'
     if move == "none":
@@ -772,7 +804,7 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
     # One Codex account has nothing to take turns with, so it keeps the plain auto text.
     pair_text = _pair_text(pair) if len(pair) > 1 else ""
     pair_row = f' class="auto-pair"{_pair_tint(colors)}' if pair_text else ""
-    targets: list[tuple[str, str, str, accounts.BoardTone]] = []
+    targets: list[MoveTarget] = []
     for label, lines in rows_by_account.items():
         row, cells = facts[label], lines[0]["cells"]
         dot = "Current reading" if cells["dot"][0]["tone"] == "success" else "Reading unavailable or stale"
@@ -851,8 +883,13 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
         }
         if row.tool == "claude":
             color = accounts.account_color(labels[label].get("color", ""))
+            weekly_reset = row.resets_at if isinstance(row.resets_at, datetime) and row.resets_at > now else None
             targets.append((label, "".join(span["text"] for span in left_spans),
-                            color.css if isinstance(color, accounts.AccountColor) else "", left_tone))
+                            color.css if isinstance(color, accounts.AccountColor) else "", left_tone,
+                            f"{round(fable)}%" if fable is not None else "—",
+                            accounts.weekly_left_tone(fable) if fable is not None else "default",
+                            weekly_reset.isoformat() if weekly_reset else "",
+                            _reset_text(weekly_reset, reading.zone) if weekly_reset else ""))
         name = _spans(cells["label"], title=_account_login_title(row.login))
         account_start = (
             _cell(f'<span title="{dot}" aria-label="{dot}">{_spans(cells["dot"])}</span>')
@@ -877,18 +914,24 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
                         + (account_start if index == 0 else _cell("") + '<td class="left" data-account-name></td>'
                            + _cell("") + _cell("", "right") * 4)
                         + _cell(_spans(visible_role)) + _cell(_swatch(visible_role))
-                        + _cell(_tip_target(f"pair-auto-{label}", "next-muted", "", "auto", pair_text) if paired else _next_cell(line, move, labels), "left next-cell")
+                        + _cell(_tip_target(f"pair-auto-{label}", "next-muted", "", "auto", pair_text) if paired else _next_cell(line, move, labels, reading.zone), "left next-cell")
                         + (account_end if index == 0 else _cell("", "right") * 3 + _cell("")) + "</tr>")
             values.append({**account_values, "role": role.casefold() or None, "next": _next_sort_value(move)})
             labels_in_row_order.append(label)
     steps = "".join(f"<li>{html.escape(note.removeprefix('* '))}</li>" for note in reading.hand_steps)
     targets_json = html.escape(json.dumps(targets), quote=True)
     first = reading.first_next_moves
-    settings = ({group: [next_moves.format_next_move_percent(entry.at_percent), entry.measure.value]
+    percent = next_moves.format_next_move_percent(next_moves.console_next_move_percent())
+    # A reset entry offers the configured percent for the percent choice.
+    # Its time shows until it passes; the entry then waits for room, and the dialog offers the target's next reset.
+    settings = ({group: [*((percent, next_moves.QuotaMeasure.ALL_MODELS.value) if isinstance(entry.at_reset, next_moves.TargetReset)
+                           else (next_moves.format_next_move_percent(entry.at_percent), entry.measure.value)),
+                         *((entry.at_reset.at.isoformat(), _reset_text(entry.at_reset.at, reading.zone))
+                           if isinstance(entry.at_reset, next_moves.TargetReset) and entry.at_reset.at > now
+                           else ("", ""))]
                  for group, entry in first.entries.items() if isinstance(entry, next_moves.ClaudeGroupMove)}
                 if isinstance(first, accounts.FirstNextMoveEntries) else None)
     settings_json = html.escape(json.dumps(settings), quote=True)
-    percent = next_moves.format_next_move_percent(next_moves.console_next_move_percent())
     descending = ("credits", "enabled")
     orders = {
         key: [accounts.AccountRowPlacement(index=index, details=offset == 0
@@ -973,6 +1016,13 @@ def _role_assignment_order(assignment: tuple[str, accounts.BoardRow]) -> tuple[i
     return (-int(total) if total.isdecimal() else 0, label)
 
 
+def _less(spans: list[accounts.BoardSpan], count: int | None) -> list[accounts.BoardSpan]:
+    """The count spans less a count that the row does not show; a count that is not a number stays."""
+    if not count or not spans or not (text := spans[0]["text"]).isdecimal():
+        return spans
+    return [{**spans[0], "text": str(max(int(text) - count, 0))}, *spans[1:]]
+
+
 def _role_counts(row_id: str, assignments: list[tuple[str, accounts.BoardRow]], not_running: str, icon: str,
                  *, show_breakdown: bool) -> str:
     cells: list[str] = []
@@ -1045,20 +1095,37 @@ def _roles_table(reading: accounts.StatusReading, groups: dict[str, list[tuple[s
     placements: list[list[accounts.AccountRowPlacement]] = []
     facts = {row.label: row for row in reading.rows}
     role_names = sorted(set(groups) | set(accounts.CLAUDE_GROUPS) | {accounts.CODEX_ROLE})
-    not_running = {role: _not_running(role, groups.get(role, []), facts) for role in role_names}
+    # With no worker capacity, leftover Codex processes are not workers: the row and the total count none.
+    no_workers = worker_quota_state.no_worker_mode()
+    counted = {role: [] if no_workers and role == accounts.CODEX_ROLE else groups.get(role, []) for role in role_names}
+    not_running = {role: _not_running(role, counted[role], facts) for role in role_names}
     all_counts = sum((counts for counts, _ in not_running.values()), Counter[str]())
     all_names = {state: [name for _, names in not_running.values() for name in names[state]]
                  for state in NOT_RUNNING_STATES}
     all_text = _not_running_text(all_counts, all_names)
     icon = page_frame.icon_svg("triangle-alert") if all_text else ""
     for role in role_names:
+        if no_workers and role == accounts.CODEX_ROLE:
+            values.append({"role": role.casefold(), "account": None, "next": _next_sort_value("unselected"),
+                           **{key: 0 for key in ROLE_COUNT_COLUMNS}})
+            placements.append([accounts.AccountRowPlacement(index=len(rows), details=True)])
+            role_span = [accounts.board_role_span(role, colors)]
+            color = accounts.account_color(role_span[0].get("color", ""))
+            zero = "".join(_cell("0" + (_not_running_slot(f"role-not-running-{role}", "", icon) if key == "total" else ""),
+                                 "right") for key in ROLE_COUNT_COLUMNS)
+            rows.append("<tr>" + _cell(_spans(role_span)) + _cell(_swatch(role_span))
+                        + _cell(_busy_line(role, color.css if isinstance(color, accounts.AccountColor) else "", samples,
+                                           reading.checked_at, reading.zone), "left busy-cell")
+                        + _cell('<span class="next-muted">no capacity</span>') + _cell(DASH, "left next-cell")
+                        + zero + "</tr>")
+            continue
         assignments = groups.get(role, [])
         selected_assignment = next((item for item in assignments if role in selected[item[0]]), None)
         role_span = (selected_assignment or assignments[0])[1]["cells"]["roles"][:1] if assignments else [
             accounts.board_role_span(role, colors)]
         move = (accounts.account_board_next_move(selected_assignment[1], reading.first_next_moves)
                 if selected_assignment else "unselected")
-        next_text = DASH if move == "unselected" else _next_text(move, labels)
+        next_text = DASH if move == "unselected" else _next_text(move, labels, reading.zone)
         if selected_assignment is None:
             name = '<span class="inactive">no account</span>'
             account_value = None
@@ -1097,11 +1164,13 @@ def _roles_table(reading: accounts.StatusReading, groups: dict[str, list[tuple[s
                                        show_breakdown=line["cells"]["total"][0]["text"] == "unknown")
             group_rows.append(accounts.AccountRowPlacement(index=len(rows), details=False))
             rows.append("<tr>" + _cell("") * 3 + _cell(_spans([account_span]))
-                        + _cell(_next_text("none", labels), "left next-cell") + count_cells + "</tr>")
+                        + _cell(_next_text("none", labels, reading.zone), "left next-cell") + count_cells + "</tr>")
     cells = total["cells"]
+    left_out = groups.get(accounts.CODEX_ROLE, []) if no_workers else []
     rows.append('<tr data-summary>' + _cell(_spans(cells["label"])) + _cell("") * 4
-                + "".join(_cell(_spans(cells[key]) + (_not_running_slot("role-not-running-total", all_text, icon)
-                                                      if key == "total" else ""), "right")
+                + "".join(_cell(_spans(_less(cells[key], _role_count_total(left_out, key)))
+                                + (_not_running_slot("role-not-running-total", all_text, icon)
+                                   if key == "total" else ""), "right")
                           for key in ROLE_COUNT_COLUMNS) + "</tr>")
     orders = {key: [row for index in order for row in placements[index]]
               for key, order in _sort_orders(values, ROLE_COUNT_COLUMNS).items()}
@@ -1276,11 +1345,12 @@ def _move_cause(move: moves.MoveProgress) -> str:
     return f"by hand · {html.escape(source)}"
 
 
-def _move_result(moved: int, total: int, failed: int, already: int) -> str:
+def _move_result(moved: int, total: int, failed: int, already: int, stopped: int = 0) -> str:
     counts = f"{moved} of {total} moved"
     if moved == total:
         return f'<span class="success bold">{counts}</span>'
     return (f'<span class="bold">{counts}</span>'
+            + (f' · <span class="next-muted">{stopped} stopped</span>' if stopped else "")
             + (f' · <span class="error">{failed} failed</span>' if failed else "")
             + (f' · <span class="next-muted">{already} already on target</span>' if already else ""))
 
@@ -1327,6 +1397,10 @@ def move_failure_text(kind: moves.MoveFailureKind, member_name: str = "") -> str
             return "Another move is in progress. Try again when it ends."
         case moves.MoveFailureKind.NO_SAVED_SESSION:
             return f"{member_name} has no saved session."
+        case moves.MoveFailureKind.ROW_HELD:
+            return "Another task held its row. Try again when it ends."
+        case moves.MoveFailureKind.MOVE_ENDED:
+            return "The move ended before it reached this row. Try again."
         case moves.MoveFailureKind.OTHER:
             return "The retry did not start. Try again."
 
@@ -1358,13 +1432,17 @@ def _move_members(move: moves.MoveProgress) -> str:
             word = f'<span class="success">moved{destination}</span>'
             if state.recovered_holder:
                 word += f' <span class="next-muted">after a hung {html.escape(state.recovered_holder)}</span>'
-            elapsed = _move_duration(state.elapsed)
+            if state.later:
+                word += ' <span class="next-muted">at a later start</span>'
+            elapsed = "" if state.later else _move_duration(state.elapsed)
         elif isinstance(state, moves.MemberAlreadyOnTarget):
             word = f'<span class="next-muted">already on {html.escape(state.target)}</span>'
             elapsed = _move_duration(state.elapsed)
         elif isinstance(state, moves.MemberMoveFailed):
             word = f'<span class="error">{"did not start" if state.stopped else "did not move"}</span>'
             elapsed = _move_duration(state.elapsed)
+        elif isinstance(state, moves.MemberMoving) and not state.stopped:
+            word = '<span class="mv-starting">stops</span>'
         elif isinstance(state, moves.MemberMoving):
             label = state.target if isinstance(state.target, str) else move.target
             word = (f'<span class="mv-starting">starts on {html.escape(label)}</span>' if isinstance(label, str)
@@ -1375,7 +1453,7 @@ def _move_members(move: moves.MoveProgress) -> str:
     if not rows:
         return ""
     return (f'<details class="mv-units" data-move-details="{html.escape(move.batch_id, quote=True)}">'
-            + f'<summary>All {len(rows)} units</summary><div class="scroll"><table aria-label="Units of this move">'
+            + f'<summary>All {len(rows)} {html.escape(move.group)}</summary><div class="scroll"><table aria-label="Units of this move">'
             + '<thead><tr><th class="left">unit</th><th class="left">state</th><th class="right">time</th></tr></thead>'
             + "<tbody>" + "".join(rows) + "</tbody></table></div></details>")
 
@@ -1398,12 +1476,16 @@ def _move_current(move: moves.MoveProgress, now: datetime, zone: tzinfo, wait_se
     moved = [row.state for row in move.members if isinstance(row.state, moves.MemberMoved)]
     already = [row.state for row in move.members if isinstance(row.state, moves.MemberAlreadyOnTarget)]
     failed = [(row.member, row.state) for row in move.members if isinstance(row.state, moves.MemberMoveFailed)]
-    moving = [row for row in move.members if isinstance(row.state, moves.MemberMoving)]
+    moving = [(row, row.state) for row in move.members if isinstance(row.state, moves.MemberMoving)]
+    stopping = [(row, state) for row, state in moving if not state.stopped]
+    starting = [(row, state) for row, state in moving if state.stopped]
     queued = [row.member.name for row in move.members if isinstance(row.state, moves.MoveQueued)]
     ended = [state.ended for state in (*moved, *already)] + [state.ended for _, state in failed]
     total = len(move.members)
     target = html.escape(move.target) if isinstance(move.target, str) else "destination unavailable"
-    if ended:
+    if not move.active:
+        timing = f"ended {_move_time(_move_ended_at(move), zone)}"
+    elif ended:
         rate = (max(ended) - move.started) / len(ended)
         remaining = max(rate, rate * total - (now - move.started))
         timing = f"about {_move_duration(remaining)} left"
@@ -1414,22 +1496,30 @@ def _move_current(move: moves.MoveProgress, now: datetime, zone: tzinfo, wait_se
             + f'<span class="next-muted"> · {cause} · started {_move_time(move.started, zone)}</span></p>')
     lines = [head]
     if any(row.kind is not moves.MoveMemberKind.REQUEST for row in move.members):
-        segments = (("done", len(moved)), ("now", len(moving)), ("failed", len(failed)))
+        segments = (("done", len(moved)), ("stopped", len(starting)), ("now", len(stopping)), ("failed", len(failed)))
         bar = "".join(f'<span class="mv-{state}" style="width:{count / total:.3%}"></span>'
                       for state, count in segments if count)
-        lines.extend((f'<div class="mv-bar" role="img" aria-label="{len(moved)} of {total} moved">{bar}</div>',
-                      f'<p class="mv-line">{_move_result(len(moved), total, len(failed), len(already))}'
+        label = f"{len(moved)} of {total} moved" + (f", {len(starting)} stopped" if starting else "")
+        lines.extend((f'<div class="mv-bar" role="img" aria-label="{label}">{bar}</div>',
+                      f'<p class="mv-line">{_move_result(len(moved), total, len(failed), len(already), len(starting))}'
                       + f'<span class="next-muted"> · {timing}</span></p>'))
     else:
         lines.append(f'<p class="mv-line"><span class="next-muted">{timing}</span></p>')
-    if moving:
-        names = html.escape(_joined([row.member.name for row in moving]))
-        verb = "starts" if len(moving) == 1 else "start"
-        targets = {row.state.target if isinstance(row.state.target, str) else move.target
-                   for row in moving if isinstance(row.state, moves.MemberMoving)}
+    for row in move.members:
+        if isinstance(row.state, moves.MemberWaiting):
+            lines.append(f'<p class="mv-line"><span class="next-muted">Now:</span> '
+                         + f'Waits for {html.escape(row.state.holder)} to end.</p>')
+    if stopping:
+        verb = "stops" if len(stopping) == 1 else "stop"
+        names = html.escape(_joined([row.member.name for row, _ in stopping]))
+        lines.append(f'<p class="mv-line"><span class="next-muted">Now:</span> {names} {verb}.</p>')
+    if starting:
+        verb = "starts" if len(starting) == 1 else "start"
+        targets = {state.target if isinstance(state.target, str) else move.target for _, state in starting}
         destination = next(iter(targets)) if len(targets) == 1 else moves.MoveDestinationUnselected()
         motion = f"{verb} on {html.escape(destination)}" if isinstance(destination, str) else (
-            "is moving" if len(moving) == 1 else "are moving")
+            "is moving" if len(starting) == 1 else "are moving")
+        names = html.escape(_joined([row.member.name for row, _ in starting]))
         lines.append(f'<p class="mv-line"><span class="next-muted">Now:</span> {names} {motion}.</p>')
     if queued:
         waiting = f" {len(queued) - 1} more units wait." if len(queued) > 1 else ""
@@ -1472,15 +1562,34 @@ def _move_history(history: Sequence[moves.MoveProgress], zone: tzinfo, wait_seco
             + "<tbody>" + "".join(rows) + "</tbody></table></div>")
 
 
+def _move_ended_at(move: moves.MoveProgress) -> datetime:
+    """Give the time of the last member result, or the start when no member has a result."""
+    return max((row.state.ended for row in move.members
+                if isinstance(row.state, (moves.MemberMoved, moves.MemberAlreadyOnTarget, moves.MemberMoveFailed))),
+               default=move.started)
+
+
 def moves_board(history: Sequence[moves.MoveProgress], now: datetime, zone: tzinfo,
                 wait_seconds: float | Literal["configured"] = "configured",
-                retryable: Collection[tuple[str, str]] = ()) -> str:
-    """Show the running moves. With no running move, the card is not on the page."""
-    current = [f'<div class="mv-current">{_move_current(move, now, zone, wait_seconds, retryable)}</div>'
-               for move in history if move.active]
+                retryable: Collection[tuple[str, str]] = (), *,
+                shown_after_end: timedelta | Literal["configured"] = "configured") -> str:
+    """Show each running move, by hand or automatic, and each move that ended within the shown time.
+
+    With no such move, the card is not on the page.
+    """
+    if shown_after_end == "configured":
+        shown_after_end = timedelta(minutes=conf.read("review_links").whole(MOVES_SHOWN_AFTER_END_KEY))
+    current = [f'<div class="mv-current"{" data-move-active" if move.active else ""}>'
+               + f'{_move_current(move, now, zone, wait_seconds, retryable)}</div>'
+               for move in history
+               if move.active or (shown_after_end > timedelta() and now - _move_ended_at(move) < shown_after_end)]
     if not current:
         return ""
     return '<section class="card mv-card" aria-label="Moves"><h2>Moves</h2>' + "".join(current) + "</section>"
+
+
+MOVES_SHOWN_AFTER_END_KEY = "accounts_moves_shown_after_end_minutes"
+MOVE_REFRESH_KEY = "accounts_move_refresh_seconds"
 
 
 def page_actions() -> tuple[str, ...]:
@@ -1628,11 +1737,13 @@ def page() -> bytes:
             + models_board(reading) + tokens_board(reading))
     settings = conf.read("review_links")
     refresh_seconds = settings.number("page_refresh_seconds")
+    move_refresh_seconds = settings.number(MOVE_REFRESH_KEY)
     request_timeout = settings.whole("page_request_timeout_seconds")
     retry_failure = html.escape(move_failure_text(moves.MoveFailureKind.OTHER), quote=True)
     return ('<!doctype html><html lang="en"><head><meta charset="utf-8">'
             + '<meta name="viewport" content="width=device-width,initial-scale=1"><title>Accounts</title>'
             + f'{STYLE}</head><body><main data-refresh-seconds="{refresh_seconds}"'
+            + f' data-move-refresh-seconds="{move_refresh_seconds}"'
             + f' data-request-timeout-seconds="{request_timeout}" data-retry-failure="{retry_failure}">'
             + page_frame.title("Accounts", "accounts", SCRIPT_VERSION)
             + f'<div data-accounts>{body}</div></main>' + POPUP + MOVE_DIALOG + QUOTA_PANEL
@@ -1674,6 +1785,7 @@ h2{margin:16px 0 4px}
 .mv-head{margin-bottom:8px}
 .mv-bar{display:flex;height:10px;margin:0 0 8px;border-radius:5px;overflow:hidden;background:var(--line)}
 .mv-done{background:var(--room)}
+.mv-stopped{background:color-mix(in srgb,var(--room) 70%,var(--line))}
 .mv-now{background:color-mix(in srgb,var(--room) 45%,var(--line))}
 .mv-failed{background:var(--error)}
 .mv-current+.mv-current,.mv-units{margin-top:10px;padding-top:10px;border-top:1px solid var(--line)}
@@ -1789,7 +1901,7 @@ border:1px solid var(--line);border-radius:12px;background:var(--card);color:var
 background:linear-gradient(to top,#000,transparent),linear-gradient(to right,#fff,transparent),var(--picked-hue)}
 .color-cursor{position:absolute;width:10px;height:10px;box-sizing:border-box;border:2px solid #fff;
 border-radius:50%;box-shadow:0 0 0 1px #000;transform:translate(-50%,-50%);pointer-events:none}
-.color-picker .sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip-path:inset(50%)}
+.color-picker .sr-only,.move-dialog .sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip-path:inset(50%)}
 .color-picker input[type=range]{display:block;width:100%;height:16px;margin:4px 0;appearance:none;
 border:1px solid var(--ink-3);border-radius:8px;box-sizing:border-box;
 background:linear-gradient(to right,#f00,#ff0,#0f0,#0ff,#00f,#f0f,#f00)}
@@ -1812,7 +1924,7 @@ background:var(--bg);color:var(--ink);cursor:pointer}
 background:transparent;color:var(--ink-2);cursor:pointer}
 .next-button:focus-visible{background:var(--hover)}
 .next-button svg,.next-minus svg{width:14px;height:14px;vertical-align:middle}
-.move-dialog{position:fixed;inset:auto;margin:0;width:330px;max-width:calc(100vw - 16px);
+.move-dialog{position:fixed;inset:auto;margin:0;width:fit-content;min-width:330px;max-width:calc(100vw - 16px);
 max-height:calc(100vh - 16px);overflow:auto;padding:14px 16px;box-sizing:border-box;
 border:1px solid var(--line);border-radius:10px;background:var(--card);color:var(--ink);box-shadow:0 4px 20px var(--edge);
 font-size:.86rem;font-variant-numeric:tabular-nums}
@@ -1823,13 +1935,28 @@ font-size:.86rem;font-variant-numeric:tabular-nums}
 .move-group legend{margin:0 0 4px;padding:0;font-size:.74rem;font-weight:600;letter-spacing:.06em;
 text-transform:uppercase;color:var(--ink-2)}
 .move-choice{display:flex;align-items:center;gap:9px;margin:0 -8px;padding:5px 8px;border-radius:6px}
-.move-choice:has(:checked){background:var(--hover)}
-.move-choice input{appearance:none;flex:none;box-sizing:border-box;width:14px;height:14px;margin:0;
+.move-choice:has(>input:checked){background:var(--hover)}
+.move-choice input[type=radio],.move-measure input{appearance:none;flex:none;box-sizing:border-box;width:14px;height:14px;margin:0;
 border:1.5px solid var(--ink-2);border-radius:50%}
-.move-choice input:checked{border-color:var(--accent);background:radial-gradient(circle,var(--accent) 0 3.2px,transparent 3.8px)}
-.move-name{font-weight:600}.move-left{margin-left:auto;color:var(--ink-2)}
+.move-choice input:checked,.move-measure input:checked{border-color:var(--accent);
+background:radial-gradient(circle,var(--accent) 0 3.2px,transparent 3.8px)}
+.move-choice:has(>input:disabled){opacity:.5}
+.move-name{font-weight:600}.move-left{margin-left:auto;color:var(--ink-2);text-align:right}
 .move-left.warning{color:var(--warning)}.move-left.error{color:var(--error)}
-.move-when{display:flex;align-items:center;gap:7px;padding:2px 0 6px}
+.move-head{display:flex;gap:9px;padding:0 0 2px;font-size:.74rem;color:var(--ink-2);white-space:nowrap}
+.move-head>:first-child{margin-right:auto;font-weight:600;letter-spacing:.06em;text-transform:uppercase}
+/* The head labels are smaller than the rows; widths in rem keep both columns on one right edge. */
+.move-all{width:calc(5.2 * .86rem);text-align:right}.move-fable{width:calc(4.2 * .86rem);text-align:right}
+.move-choice .move-all{margin-left:auto}.move-choice .move-fable{margin-left:0}
+.move-reason{margin:0 0 4px 23px;color:var(--ink-2)}
+/* The dialog grows to fit a choice line; the text paragraphs wrap and add no width. */
+.move-choice,.move-head{white-space:nowrap}
+.move-current,.move-hint,.move-error,.move-reason{contain:inline-size}
+.move-percent{display:grid;grid-template-columns:auto 1fr;column-gap:9px;row-gap:6px}
+.move-percent-body{display:contents}.move-measures{grid-column:2}
+.move-measures{display:flex;gap:16px}
+.move-measure{display:flex;align-items:center;gap:9px;cursor:pointer}
+.move-when{display:flex;align-items:center;gap:7px}
 .move-when input{appearance:textfield;box-sizing:border-box;width:3.8em;padding:3px 6px;border:1px solid var(--line);
 border-radius:6px;background:var(--bg);color:var(--ink);font:inherit;text-align:right}
 .move-when input::-webkit-inner-spin-button,.move-when input::-webkit-outer-spin-button{appearance:none}
@@ -1840,7 +1967,7 @@ border-radius:6px;background:var(--bg);color:var(--ink);font:inherit;text-align:
 font:inherit;font-weight:600;cursor:pointer}
 .move-actions button:disabled{opacity:.5;cursor:default}
 .move-actions [data-move-submit]{border-color:var(--filter-selected-bg);background:var(--filter-selected-bg);color:var(--filter-selected-ink)}
-.move-actions [data-move-now]{margin-right:auto}
+.move-actions [data-move-cancel]{margin-left:auto}
 .move-dialog :focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 .quota-icon{display:inline-grid;place-items:center;vertical-align:middle;width:22px;height:22px;margin:-3px 5px -3px 0;
 padding:2px;border:0;border-radius:5px;background:transparent;cursor:pointer}
@@ -1879,20 +2006,26 @@ MOVE_DIALOG = """<dialog class="move-dialog" aria-labelledby="move-title" data-m
 <div id="move-title" class="move-title"></div>
 <p class="move-current" data-move-current></p>
 <p class="move-error" hidden data-move-unavailable>The next moves cannot be read now.</p>
-<fieldset class="move-group"><legend>Move to</legend><div data-move-choices></div></fieldset>
-<fieldset class="move-group"><legend>When</legend>
-<div class="move-when">
-<span><span class="move-name" data-move-source></span> has</span>
+<fieldset class="move-group"><legend class="sr-only">Move to</legend>
+<div class="move-head" aria-hidden="true"><span>Move to</span><span class="move-all">all models</span><span class="move-fable">Fable</span></div>
+<div data-move-choices></div></fieldset>
+<fieldset class="move-group" data-move-when><legend>When</legend>
+<label class="move-choice"><input type="radio" name="when" value="now">now</label>
+<label class="move-choice"><input type="radio" name="when" value="reset" data-move-reset>
+<span>when <span class="move-name" data-move-reset-name></span> resets</span><span class="move-left" data-move-reset-time></span></label>
+<p class="move-reason" hidden data-move-reset-reason></p>
+<div class="move-choice move-percent"><input type="radio" name="when" value="percent" aria-label="When the percent left is reached" data-move-percent-choice>
+<div class="move-percent-body" data-move-percent-body>
+<span class="move-when"><span><span class="move-name" data-move-source></span> has</span>
 <input name="percent" aria-label="Percent left" type="number" inputmode="decimal" min="0" max="100" step="any" required>
-<span>% left of</span>
-</div>
-<label class="move-choice"><input type="radio" name="measure" value="all-models">all models</label>
-<label class="move-choice"><input type="radio" name="measure" value="fable">Fable</label>
+<span>% left of</span></span>
+<span class="move-measures"><label class="move-measure"><input type="radio" name="measure" value="all-models">all models</label>
+<label class="move-measure"><input type="radio" name="measure" value="fable">Fable</label></span>
+</div></div>
 </fieldset>
-<p class="move-hint" data-move-instructions>Save keeps these settings.<span data-move-hint></span></p>
+<p class="move-hint" data-move-instructions><span data-move-hint></span></p>
 <p class="move-error" role="alert" hidden data-move-error></p>
 <div class="move-actions">
-<button type="button" data-move-now>Move now</button>
 <button type="button" data-move-cancel>Cancel</button>
 <button type="submit" data-move-submit>Save</button>
 </div></form></dialog>"""
@@ -2030,11 +2163,13 @@ message.setAttribute('role','status');message.setAttribute('aria-live','polite')
 document.querySelector('[data-page-status]').append(message);
 let selected=null;
 const moveDialog=document.querySelector('[data-move-dialog]'), moveForm=moveDialog.querySelector('form');
-const moveChoices=moveForm.querySelector('[data-move-choices]'), moveNow=moveForm.querySelector('[data-move-now]');
-const moveError=moveForm.querySelector('[data-move-error]'), moveHint=moveForm.querySelector('[data-move-hint]');
+const moveChoices=moveForm.querySelector('[data-move-choices]'), moveWhen=moveForm.querySelector('[data-move-when]');
+const moveError=moveForm.querySelector('[data-move-error]'), moveReset=moveForm.querySelector('[data-move-reset]');
+const moveHint=moveForm.querySelector('[data-move-hint]');
 const moveSubmit=moveForm.querySelector('[data-move-submit]'), moveCancel=moveForm.querySelector('[data-move-cancel]');
 const movePercent=moveForm.elements.namedItem('percent');
-let moveButton=null, moveSaving=false;
+// The open dialog's targets and the group's saved reset entry.
+let moveButton=null, moveSaving=false, moveTargets=[], moveSaved={target:'',reset:'',resetText:''};
 const pendingMoves=new Set();
 const pendingCreditChanges=new Set();
 let loginReading=false, loginReadError='';
@@ -2195,7 +2330,9 @@ async function refresh(supersede=false,current=()=>true,pauseForTyping=()=>{}) {
   const restoreFocus = countCell(document.activeElement) ? restoreFocusAfterRefresh() : keepStepFocus() || keepMoveFocus();
   keepOpenSteps(fresh);
   keepMoveDetails(fresh);
+  const moving = movePeriod();
   view.replaceWith(fresh);view = fresh;
+  if (movePeriod() !== moving) updates.restart();
   refreshMovesHistory(page);
   applySorts();
   scrollTo({top, behavior: 'instant'});
@@ -2207,7 +2344,12 @@ async function refresh(supersede=false,current=()=>true,pauseForTyping=()=>{}) {
   showCountTooltip(countCell(document.activeElement));
   return pageRefreshFacts(page);
 }
-const updates=createPageRefresh(refresh, () => document.querySelector('main').dataset.refreshSeconds, hold);
+// A running move asks the server more often, so each stop and start shows at once.
+function movePeriod(){
+ const main=document.querySelector('main');
+ return view.querySelector('[data-move-active]') ? main.dataset.moveRefreshSeconds : main.dataset.refreshSeconds;
+}
+const updates=createPageRefresh(refresh, movePeriod, hold);
 function position(){
  if(!selected) return;
  const box=selected.getBoundingClientRect(), size=popup.getBoundingClientRect();
@@ -2301,26 +2443,49 @@ function moveAccountName(label,color){
  if(color) name.style.color=color;
  return name;
 }
-function moveChoice([label,left,color,tone],target){
+function moveChoice([label,left,color,tone,fable,fableTone],target){
  const choice=document.createElement('label'), radio=document.createElement('input');
  choice.className='move-choice';radio.type='radio';radio.name='target';radio.value=label;
  radio.checked=label===target;
  choice.append(radio, label ? moveAccountName(label,color) : 'No next move');
- if(left && left!=='—'){
-  const room=document.createElement('span');
-  room.className='move-left'+(tone==='default' ? '' : ' '+tone);room.textContent=left+' left';
-  choice.append(room);
+ if(label){
+  for(const [text,column,shade] of [[left,'move-all',tone],[fable,'move-fable',fableTone]]){
+   const room=document.createElement('span');
+   room.className='move-left '+column+(shade && shade!=='default' ? ' '+shade : '');room.textContent=text;
+   choice.append(room);
+  }
  }
  return choice;
 }
+function moveWhenChoice(value){
+ return moveWhen.querySelector(`input[name=when][value=${value}]`);
+}
+function updateMoveWhen(){
+ const label=moveChoices.querySelector(':checked')?.value ?? '';
+ const target=moveTargets.find(([name])=>name===label);
+ const saved=moveSaved.target===label && moveSaved.reset;
+ const [reset,resetText]=saved ? [moveSaved.reset,moveSaved.resetText] : [target?.[6] ?? '',target?.[7] ?? ''];
+ const name=moveWhen.querySelector('[data-move-reset-name]');
+ name.textContent=label;name.style.color=target?.[2] ?? '';
+ moveWhen.querySelector('[data-move-reset-time]').textContent=resetText;
+ moveReset.dataset.reset=reset;moveReset.disabled=!reset;
+ const reason=moveWhen.querySelector('[data-move-reset-reason]');
+ reason.textContent=label+' has no known reset time.';reason.hidden=!label || Boolean(reset);
+ if(moveReset.disabled && moveReset.checked) moveWhenChoice('percent').checked=true;
+ moveWhen.disabled=!label;
+ updateMoveHint();
+}
+// The hint names only what Save does with the selected choices.
 function updateMoveHint(){
- const selected=moveChoices.querySelector(':checked');
- moveNow.disabled=!selected?.value;
- moveHint.replaceChildren();
- if(selected?.value){
-  moveHint.append(' Move now moves the '+moveButton.dataset.moveGroup+' to ',
-   selected.nextElementSibling.cloneNode(true),' at once.');
- }
+ const label=moveChoices.querySelector(':checked')?.value ?? '';
+ if(!label){moveHint.replaceChildren('Save removes the next move.');return;}
+ const name=text=>moveAccountName(text,moveTargets.find(([account])=>account===text)?.[2] ?? '');
+ const when=moveWhen.querySelector('input[name=when]:checked')?.value;
+ const source=moveWhen.querySelector('[data-move-source]');
+ const measure=moveForm.elements.namedItem('measure').value==='fable' ? 'Fable' : 'all models';
+ moveHint.replaceChildren('Save moves the '+moveButton.dataset.moveGroup+' to ',name(label),
+  ...(when==='now' ? [' now.'] : when==='reset' ? [' when ',name(label),' resets.']
+   : [' when ',moveAccountName(source.textContent,source.style.color),' has '+movePercent.value+'% left of '+measure+'.']));
 }
 function positionMoveDialog(){
  if(!moveButton) return;
@@ -2339,7 +2504,7 @@ function openMoveDialog(button){
  const targets=JSON.parse(card.dataset.moveTargets);
  const color=targets.find(([label])=>label===account)?.[2];
  const choices=targets.filter(([label])=>label!==account);
- if(target && !choices.some(([label])=>label===target)) choices.push([target,'','','default']);
+ if(target && !choices.some(([label])=>label===target)) choices.push([target,'','','default','','default','','']);
  moveButton=button;button.setAttribute('aria-expanded','true');
  moveDialog.querySelector('#move-title').textContent='Next move of '+group;
  moveForm.querySelector('[data-move-current]').replaceChildren('The '+group+' run on ',moveAccountName(account,color),' now.');
@@ -2354,11 +2519,15 @@ function openMoveDialog(button){
  moveSubmit.disabled=unavailable;
  if(!unavailable){
   moveChoices.append(...choices.map(choice=>moveChoice(choice,target)),moveChoice(['','','','default'],target));
-  const [percent,measure]=settings[group] ?? [card.dataset.movePercent,'all-models'];
+  const [percent,measure,reset,resetText]=settings[group] ?? [card.dataset.movePercent,'all-models','',''];
   movePercent.value=percent;
   moveForm.elements.namedItem('measure').value=measure;
+  moveTargets=targets;moveSaved={target:target ?? '',reset,resetText};
  }
  moveError.hidden=true;
+ moveWhenChoice('percent').checked=true;
+ updateMoveWhen();
+ if(moveSaved.reset && moveReset.dataset.reset===moveSaved.reset) moveReset.checked=true;
  updateMoveHint();
  moveDialog.showModal();positionMoveDialog();
  (moveChoices.querySelector(':checked') ?? moveCancel).focus({preventScroll:true});
@@ -2480,7 +2649,12 @@ document.addEventListener('keydown',event=>{
  if(!button || !['Enter',' '].includes(event.key)) return;
  event.preventDefault();button.click();
 });
-moveChoices.addEventListener('change',updateMoveHint);
+moveChoices.addEventListener('change',updateMoveWhen);
+for(const kind of ['input','change','click']) moveWhen.addEventListener(kind,updateMoveHint);
+// A typed percent, or a click on the percent or its measure, picks the percent choice.
+for(const kind of ['input','change','click']){
+ moveWhen.querySelector('[data-move-percent-body]').addEventListener(kind,()=>{moveWhenChoice('percent').checked=true;});
+}
 moveCancel.addEventListener('click',closeMoveDialog);
 moveDialog.addEventListener('cancel',event=>{event.preventDefault();closeMoveDialog();});
 moveDialog.addEventListener('keydown',event=>{
@@ -2499,16 +2673,17 @@ function showMoveFailure(now,busy,focus,reason){
   : now ? 'The move did not start. Try again.' : reason || 'The settings were not saved. Try again.';
  moveError.hidden=false;positionMoveDialog();focus.focus({preventScroll:true});
 }
-async function submitMoveDialog(now){
+async function submitMoveDialog(){
  if(!moveButton || moveSaving || moveSubmit.disabled) return;
  const {moveGroup:group,nextTarget:savedTarget}=moveButton.dataset;
- const {target,percent,measure}=Object.fromEntries(new FormData(moveForm));
- if(now && !target) return;
+ const {target,when,percent,measure}=Object.fromEntries(new FormData(moveForm));
+ const now=Boolean(target) && when==='now';
  if(!target && !savedTarget){closeMoveDialog();return;}
- if(!now && target && !movePercent.validity.valid){
+ if(target && when==='percent' && !movePercent.validity.valid){
   showMoveFailure(false,false,movePercent);return;
  }
- const fields=now ? {group,move_now:target} : target ? {group,to:target,percent,measure} : {group,clear:'first'};
+ const fields=!target ? {group,clear:'first'} : now ? {group,move_now:target}
+  : when==='reset' ? {group,to:target,reset:moveReset.dataset.reset} : {group,to:target,percent,measure};
  moveSaving=true;moveError.hidden=true;moveForm.setAttribute('aria-busy','true');
  const focused=document.activeElement;
  const controls=[...moveForm.querySelectorAll('fieldset,button:not(:disabled)')];
@@ -2527,13 +2702,13 @@ async function submitMoveDialog(now){
   // Use the action's message for a failed request.
  }finally{
   for(const control of controls) control.disabled=false;
+  updateMoveWhen();
   moveSaving=false;moveForm.removeAttribute('aria-busy');
   if(accepted){closeMoveDialog();void updates.refresh(true);}
   else showMoveFailure(now,busy,focused,reason);
  }
 }
-moveNow.addEventListener('click',()=>void submitMoveDialog(true));
-moveForm.addEventListener('submit',event=>{event.preventDefault();void submitMoveDialog(false);});
+moveForm.addEventListener('submit',event=>{event.preventDefault();void submitMoveDialog();});
 function closeQuota(restoreFocus){
  if(!quotaButton) return;
  const button=quotaButton;

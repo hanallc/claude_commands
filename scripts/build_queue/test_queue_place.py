@@ -759,6 +759,25 @@ with queue_place('rust-analyzer', Path(sys.argv[1])) as place:
             self.assertTrue(requests.call_args_list)
             self.assertTrue(all(call.args[0] == argv for call in requests.call_args_list))
 
+    def test_repository_row_shows_its_repository_and_holds_no_verify_place(self) -> None:
+        verify = {"BUILDLOG_VERIFY_VERB": "test", "BUILDLOG_VERIFY_CALL": "fixture-call",
+                  "BUILDLOG_VERIFY_POSITION": "1", "BUILDLOG_VERIFY_TOTAL": "1"}
+        sizing = records.HistoryPeakSizing(4 * GIB, records.FirstProgramPeak(4 * GIB), 0.0)
+        with QueuePlaceFixture() as fixture, mock.patch.dict(os.environ, verify):
+            cases: tuple[tuple[queue.ClaudeProgramRow | queue.RepositoryProgramRow, str, bool], ...] = (
+                (queue.CLAUDE_PROGRAM_ROW, str(Path.home() / ".claude"), True),
+                (queue.RepositoryProgramRow("hana"), "hana", False))
+            source = fixture.root / "trial/source"
+            source.mkdir(parents=True)
+            for row, repository, verified in cases:
+                with self.subTest(repository=repository):
+                    with queue.queue_place("build", source, sizing=sizing, row=row):
+                        record, = fixture.admission.server.reservations.values()
+                        self.assertEqual((record.repo, record.step, record.worktree, record.need),
+                                         (repository, "build", str(source.resolve()), 4 * GIB))
+                        self.assertEqual(record.queue_waiter.get("repository_name"), repository)
+                        self.assertEqual("verify" in record.queue_waiter, verified)
+
     def test_cargo_command_sizes_from_its_step_history(self) -> None:
         with QueuePlaceFixture() as fixture:
             argv = ["/tools/cargo", "check", "--workspace"]
@@ -1298,6 +1317,11 @@ with queue_place('rust-analyzer', Path(sys.argv[1])) as place:
                     os.close(fixture.lifeline_write)
                     _ = signal.alarm(TEST_HANG_GUARD_SECS)
                     os.close(read_fd)
+                    # The SIGINT handler runs only at a signal check. A SIGINT just before a blocking read() starts
+                    # never interrupts it, so the holder waits in select, and the wakeup pipe makes select see that SIGINT.
+                    wake_read, wake_write = os.pipe()
+                    os.set_blocking(wake_write, False)
+                    _ = signal.set_wakeup_fd(wake_write)
                     status = 99
                     try:
                         fixture.supply_process(os.getpid(), 0, parent=1)
@@ -1305,7 +1329,8 @@ with queue_place('rust-analyzer', Path(sys.argv[1])) as place:
                             _ = fixture.start_blocked(place)
                             place.observe(GIB, GIB)
                             _ = os.write(write_fd, b"ready")
-                            _ = os.read(fixture.lifeline_read, 1)
+                            while fixture.lifeline_read not in select.select([fixture.lifeline_read, wake_read], [], [])[0]:
+                                _ = os.read(wake_read, 64)
                     except SystemExit as error:
                         status = cast(int, error.code)
                     except KeyboardInterrupt:

@@ -31,7 +31,7 @@ from enum import Enum
 from functools import cache, partial
 from hashlib import sha256
 from pathlib import Path
-from threading import Barrier, Lock, local
+from threading import Barrier, Lock, Thread, local
 from typing import Literal, Never, cast, final, override
 from unittest.mock import Mock, call, patch
 from urllib.parse import parse_qs
@@ -43,7 +43,7 @@ from scripts.whoami import account, agent_accounts, quota_state, usage_store
 from scripts.whoami.account_test_support import write_codex_auth
 from scripts.agents import (member_account, producer_creation, producer_transfer, restart, restart_support, shutdown_record,
                             stop_resume, stop_results)
-from scripts.lib import (agent_program, atomic_file, autocompact, conf, lock_holder, models_registry, operation_deadline,
+from scripts.lib import (agent_program, atomic_file, autocompact, conf, limit_stops, lock_holder, models_registry, operation_deadline,
                          process_start, process_stop, unit_runs)
 from scripts.lib.conf_fixture import write_session_retries_fixture
 from scripts.lib.transcript_test_support import compressed_copy
@@ -58,6 +58,7 @@ from scripts.lib.resume_message import ClaudeChildResume
 from scripts.production.staff_test_support import StaffTestCase, fixture_member, fixture_worker, fixture_runtime_id, isolated_staff_file
 from scripts.usage import agents_log
 from scripts.herdr import herdr, pane_launch
+from scripts.worktree import worktree_links
 from scripts.herdr.test_herdr import codex_foreground_cases
 from scripts.agents import pane_record, shutdown
 from scripts.message import codex_daemon, session_records, sessions
@@ -309,6 +310,9 @@ class WorkerResumeTests(unittest.TestCase):
         self.assertIn(f"Detached run {opened.row.name} remains live.", prompt)
         self.assertIn(f"{case.run_dir}/detached_runs/{opened.row.name}.json", prompt)
         self.assertNotIn("ended with no result", prompt)
+
+
+NO_PROMPT_SUBMISSION = herdr.PromptSubmissionNotRequired()
 
 
 @final
@@ -1577,7 +1581,9 @@ class StopResumeTests(unittest.TestCase):
         tab = stop_resume._tab_of(identity, names=LaunchNames(staff.StaffSnapshot(())))  # pyright: ignore[reportPrivateUsage]
         self.assertEqual(tab, stop_resume.SessionNotFound(identity))
 
-    def resume_codex_staff(self, observed: herdr.LiveConversation | herdr.UnknownConversation) -> tuple[stop_resume.ResumeResult, Mock, Mock, Mock, str]:
+    def resume_codex_staff(self, observed: herdr.LiveConversation | herdr.UnknownConversation,
+                           outcome: herdr.PromptSubmissionNotRequired | herdr.PromptNotSubmitted = NO_PROMPT_SUBMISSION,
+                           ) -> tuple[stop_resume.ResumeResult, Mock, Mock, Mock, str]:
         identity = self.entry["session_id"]
         _ = write_registry(self.root / "configuration/models.conf", {"producers": {"alpha": "codex:gpt-test:high"}}, update=True)
         row = staff.StaffRow(staff.StaffId("codex-holder"), "producer", "alpha", staff.STAFF_ROOT,
@@ -1603,12 +1609,22 @@ class StopResumeTests(unittest.TestCase):
               patch.object(accounts, "codex_home_label", return_value="codex1"),
               patch.object(herdr, "prepare_session_environment", return_value=herdr.PreparedAgentEnvironment(
                   self.root, {"CODEX_HOME": str(self.root / ".codex1")})),
-              patch.object(herdr, "launch_prepared_agent", return_value=herdr.AgentLaunched(
-                  "w1:p2", herdr.PromptSubmissionNotRequired())) as launch,
+              patch.object(herdr, "launch_prepared_agent", return_value=herdr.AgentLaunched("w1:p2", outcome)) as launch,
               patch.object(self.client, "prompt") as prompt,
               redirect_stderr(io.StringIO()) as errors):
             result = stop_resume.resume("alpha", to="codex1")
         return result, launch, prompt, source_label, errors.getvalue()
+
+    def test_an_unconfirmed_codex_resume_passes_the_start_limit_to_the_stop_record(self) -> None:
+        with patch.object(limit_stops, "record_spent") as spent:
+            result, _launch, prompt, _label, _errors = self.resume_codex_staff(
+                herdr.LiveConversation("codex", (456,)), herdr.PromptNotSubmitted("start not confirmed"))
+        self.assertNotIsInstance(result, stop_resume.ClaudeUp)
+        prompt.assert_not_called()
+        (limit, value, allowed, elapsed, work), = [cast(tuple[object, ...], stop.args) for stop in spent.call_args_list]
+        self.assertEqual((limit, value, allowed, work), (limit_stops.ConfigLimit("shutdown", "start_seconds"), 20.0, 20.0,
+                         f"resume of Codex session {self.entry['session_id']}: start not confirmed"))
+        self.assertGreaterEqual(cast(float, elapsed), 0)
 
     def test_codex_staff_resume_uses_native_prompt_delivery(self) -> None:
         result, launch, prompt, _label, _errors = self.resume_codex_staff(herdr.LiveConversation("codex", (456,)))
@@ -1975,9 +1991,11 @@ class StopResumeTests(unittest.TestCase):
         remove.assert_not_called()
 
     def test_admitted_pane_run_with_no_start_fails_after_one_attempt(self) -> None:
-        with patch.object(self.client, "run", self.start):
+        with patch.object(self.client, "run", self.start), patch.object(limit_stops, "record") as stop:
             result = stop_resume.resume("alpha", why="maintenance")
         self.assertEqual(result, stop_resume.ResumeFailed("019b3a40-4250-7000-8000-000000000102", "never started"))
+        stop.assert_called_once_with(limit_stops.ConfigLimit("shutdown", "start_seconds"), 20.0,
+                                     "resume of session 019b3a40-4250-7000-8000-000000000102: never started")
         self.assertEqual(self.start.call_count, 1)
         self.assertEqual(self.clock.elapsed, 20.0)
         self.assertEqual({invocation.args[2] for invocation in self.start.call_args_list}, {"w1:p2"})
@@ -4061,6 +4079,16 @@ class StopResumeTests(unittest.TestCase):
         self.assertIsInstance(result, stop_resume.StopFailed)
         self.kill.assert_not_called()
 
+    def test_a_move_warning_stopped_by_its_send_limit_writes_one_stop_line(self) -> None:
+        tab = herdr.TabSession("w1:p2", "alpha", "w1", "019b3a40-4250-7000-8000-000000000102")
+        with (patch.object(stop_resume, "_tab_of", return_value=tab),
+              patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired("send", 15)),
+              patch.object(limit_stops, "record") as stop,
+              self.assertRaises(subprocess.TimeoutExpired)):
+            stop_resume._warn_session("alpha", "claude3", "quota", 30)  # pyright: ignore[reportPrivateUsage]
+        stop.assert_called_once_with(limit_stops.CodeLimit("scripts/agents/stop_resume.py _WARN_SEND_SECONDS"), 15,
+                                     "account move warning to alpha")
+
     def test_stop_sends_term_then_kill_to_the_same_claude_and_only_marks_its_launch_ended(self) -> None:
         self.live.return_value = sessions.LiveSessionProcess(123)
         def signal_delivered(_pid: int, sig: int) -> None:
@@ -4069,7 +4097,10 @@ class StopResumeTests(unittest.TestCase):
                 self.process.return_value = sessions.SessionNotLive()
         self.kill.side_effect = signal_delivered
         before = {path: path.read_bytes() for path in self.root.rglob("*") if path.is_file()}
-        self.assertEqual(stop_resume.stop("alpha"), stop_resume.Stopped("019b3a40-4250-7000-8000-000000000102", 123))
+        with patch.object(limit_stops, "record") as stop:
+            self.assertEqual(stop_resume.stop("alpha"), stop_resume.Stopped("019b3a40-4250-7000-8000-000000000102", 123))
+        stop.assert_called_once_with(limit_stops.ConfigLimit("shutdown", "stop_grace_seconds"), 2.0,
+                                     "session 019b3a40-4250-7000-8000-000000000102 (pid 123) still ran after SIGTERM")
         self.assertEqual(self.kill.call_args_list, [call(123, signal.SIGTERM), call(123, signal.SIGKILL)])
         self.assertTrue(all(0 < invocation.args[0] <= 0.1
                             for invocation in cast(Mock, cast(Mock, self.wait.return_value).wait).call_args_list))
@@ -4508,21 +4539,29 @@ class StopResumeTests(unittest.TestCase):
             holder = ExitStack()
             _ = holder.enter_context(staff.slot_operation(moves.native_row_key(identity), "alpha", join=False))
 
-            def operation_ends(_seconds: float) -> None:
+            waits: list[float] = []
+
+            def operation_ends(deadline: float) -> bool:
+                # Under load a later pass can find the row lock busy for a moment and wait again.
+                waits.append(deadline)
+                if len(waits) > 1:
+                    time.sleep(0.05)
+                    return time.monotonic() < deadline
                 # The move by hand claims the busy row before it waits, so the older handoff cannot win.
                 claim = moves.read_latest_request(identity)
                 assert isinstance(claim, moves.LatestMoveRequest)
                 self.assertNotEqual(claim, latest)
                 self.assertEqual(claim.target, "claude3")
                 holder.close()
+                return True
 
             # alpha is on claude3, so the busy move skips the quota check, the same as on a free row.
             # Only the batch checks the target, before it resumes the stopped session.
-            with (patch("scripts.agents.stop_resume.time.sleep", side_effect=operation_ends) as waited,
+            with (patch.object(stop_resume, "_await_row_operation", side_effect=operation_ends),
                   patch.object(accounts, "check_move_target", return_value=accounts.MoveTargetReady(
                       accounts.NamedAccount("claude3", self.root / ".claude3"))) as checked):
                 moved = accounts.move("alpha", "claude3")
-            waited.assert_called_once()
+            self.assertTrue(waits)
             checked.assert_called_once()
             # The fixture has no live process for alpha, so the move by hand resumes it on claude3.
             self.assertEqual(moved, accounts.MoveStarted(
@@ -5428,7 +5467,7 @@ class StopResumeTests(unittest.TestCase):
         self.detach.assert_called()
 
     def test_resume_prepares_the_transcript_cursor_before_launch(self) -> None:
-        path = Path(str(cast(staff.SessionHome, pane_launch.config_home(self.entry)).path)) / "projects" / "fixture" / f"{self.entry['session_id']}.jsonl"
+        path = Path(str(cast(staff.SessionHome, pane_launch.config_home(self.entry)).path)) / "projects" / worktree_links.project_folder(Path(self.entry["cwd"])) / f"{self.entry['session_id']}.jsonl"
         path.parent.mkdir(parents=True, exist_ok=True)
         _ = path.write_text('{"type":"assistant","message":{"content":"old context"}}\n')
         before = path.stat().st_size
@@ -5656,6 +5695,32 @@ class StopResumeTests(unittest.TestCase):
         self.start.assert_called_once()
         command = self._typed(cast(tuple[str, ...], self.start.call_args.args))
         self.assertEqual(command[command.index("resume") + 1], str(new / "crates"))
+
+    def test_saved_launch_resume_moves_the_conversation_to_the_moved_folder_project(self) -> None:
+        from scripts.worktree import worktrees
+
+        old = self.root / "old checkout"
+        new = self.root / "new checkout"
+        (old / "crates").mkdir(parents=True)
+        self.entry["cwd"] = str(old / "crates")
+        pane_record.write("agents", self.entry)
+        identity = self.entry["session_id"]
+        earlier = self.root / ".claude3" / "projects" / worktree_links.project_folder(old / "crates")
+        earlier.mkdir(parents=True)
+        for transcript in (self.root / ".claude3" / "projects").glob(f"*/{identity}.jsonl"):
+            _ = transcript.rename(earlier / transcript.name)
+        folder_identity = worktrees.FolderIdentity.read(old)
+        _ = old.rename(new)
+        move = worktrees.WorktreeMove(old, new, "origin", "alpha", "test", worktrees.MoveOutput.LIVE_UNIT)
+        journal = worktrees.MoveJournal(move, folder_identity, folder_identity, "", Path(".git"), (),
+                                        worktrees.MoveStage.FINISHED)
+        with patch.dict(os.environ, {"WORKTREES_STATE_DIR": str(self.root / "worktrees")}):
+            worktrees.write_move(journal)
+            result = stop_resume.resume("alpha", why="account move")
+        self.assertIsInstance(result, stop_resume.ClaudeUp)
+        destination = self.root / ".claude3" / "projects" / worktree_links.project_folder(new / "crates")
+        self.assertTrue((destination / f"{identity}.jsonl").is_file())
+        self.assertFalse((earlier / f"{identity}.jsonl").exists())
 
     def test_resume_uses_the_saved_folder_with_an_incomplete_move_record(self) -> None:
         from scripts.worktree import worktrees
@@ -7182,6 +7247,9 @@ class StopResumeTests(unittest.TestCase):
 REAL_PREPARE_MOVE = stop_resume._prepare_move  # pyright: ignore[reportPrivateUsage]
 REAL_MOVE_NOW = stop_resume._move_now  # pyright: ignore[reportPrivateUsage]
 REAL_HUNG_ROW_HOLDER = stop_resume._hung_row_holder  # pyright: ignore[reportPrivateUsage]
+# A slow step waits for the deadline to end the holders. Under a load of 60 that takes more than 5 s.
+# This bound only stops a test that hangs; the deadline under test stays 0.5 s.
+HOLDER_END_WAIT_SECONDS = 120
 
 
 @final
@@ -7256,6 +7324,32 @@ class MoveNowTests(unittest.TestCase):
         assert isinstance(failure, moves.MemberMoveFailed)
         self.assertEqual((failure.target, failure.reason), ("claude3", "Fixture start failed."))
         self.assertFalse(final.active)
+
+    def test_move_progress_marks_each_member_stopped_before_any_start(self) -> None:
+        from threading import Lock
+
+        at_start: list[moves.MoveProgress] = []
+        first = Lock()
+
+        def resume(identity: str, target: str, *_args: object) -> stop_resume.ResumeResult:
+            with first:
+                if not at_start:
+                    at_start.extend(moves.read_move_progress())
+            return self.up(identity, target)
+
+        with (patch.object(stop_resume, "_move_now", new=REAL_MOVE_NOW),
+              patch.object(accounts, "check_move_target", return_value=accounts.MoveTargetReady(
+                  accounts.NamedAccount("claude3", self.root / ".claude3"))),
+              patch.object(stop_resume, "_record_launches"),
+              patch.object(stop_resume, "_stop", side_effect=stop_resume.NotRunning),
+              patch.object(stop_resume, "_resume_move", new=resume)):
+            self.assertEqual(stop_resume.move_sessions(["beta", "alpha"], "claude3", why="fixture", cause="auto"),
+                             [self.up("beta"), self.up("alpha")])
+        active, = at_start
+        states = [row.state for row in active.members]
+        self.assertEqual([isinstance(state, moves.MemberMoving) and state.stopped for state in states], [True, True])
+        final, = moves.read_move_progress()
+        self.assertEqual([type(row.state) for row in final.members], [moves.MemberMoved, moves.MemberMoved])
 
     def test_failed_member_write_does_not_stop_the_move_and_the_end_keeps_the_result(self) -> None:
         already = stop_resume.ClaudeUp("alpha", "w1:p1", "claude3", start_state=ClaudeStartState.ALREADY_RUNNING)
@@ -7383,6 +7477,10 @@ class MoveNowTests(unittest.TestCase):
         _ = (process / "stat").write_text(f"{pid} (bash) S 1 " + "0 " * 17 + start + "\n")
         _ = (process / "environ").write_bytes(f"CLAUDE_CODE_SESSION_ID={session}\0".encode())
 
+    def join_before_cleanup(self, worker: Thread) -> None:
+        """The thread ends while HOME is the fixture; a late write never reaches the live move files."""
+        self.addCleanup(lambda: worker.join() if worker.ident is not None else None)
+
     def hold_row(self, session: str = "alpha") -> ExitStack:
         holder = ExitStack()
         self.addCleanup(holder.close)
@@ -7469,12 +7567,15 @@ with operation as activity, ExitStack() as locks:
 
     @unittest.skipUnless(process_stop.supported(), "requires Linux pidfds")
     def test_a_hand_move_ends_a_proved_slot_holder_and_moves_the_row(self) -> None:
-        with self.hung_operation("resume") as child, redirect_stdout(io.StringIO()) as output:
+        with (self.hung_operation("resume") as child, redirect_stdout(io.StringIO()) as output,
+              patch.object(limit_stops, "record") as stop):
             self.assertEqual(self.move_at_the_limit(), self.up("alpha"))
             self.assertEqual(child.wait(timeout=5), -signal.SIGTERM)
         self.assertEqual(self.moved, [["alpha"]])
         self.assertEqual(output.getvalue(), f"alpha: ended a hung resume (pid {child.pid}) after 0.01 s "
                          + "and moved it to claude3\n")
+        stop.assert_called_once_with(limit_stops.ConfigLimit("shutdown", "move.stuck_seconds"), 0.01,
+                                     f"account move ended a hung resume (pid {child.pid}) that held alpha")
 
     @unittest.skipUnless(process_stop.supported(), "requires Linux pidfds")
     def test_a_hand_move_records_an_unknown_holder_as_a_task(self) -> None:
@@ -7739,13 +7840,13 @@ with operation as activity, ExitStack() as locks:
                     check_presence: bool) -> object:
             if row.session == "free" and slow_step == "prepare":
                 starting.set()
-                self.assertTrue(escalated.wait(5))
+                self.assertTrue(escalated.wait(HOLDER_END_WAIT_SECONDS))
             return REAL_PREPARE_MOVE(row, target, record, check_presence=check_presence)
 
         def start(selected: list[str], target: str, **_options: object) -> list[stop_resume.MoveResult]:
             if selected == ["free"] and slow_step == "start":
                 starting.set()
-                self.assertTrue(escalated.wait(5))
+                self.assertTrue(escalated.wait(HOLDER_END_WAIT_SECONDS))
             self.moved.append(selected)
             return [self.up(name, target) for name in selected]
 
@@ -8001,9 +8102,13 @@ with operation as activity, ExitStack() as locks:
                   patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": "alpha", "CODEX_THREAD_ID": ""}),
                   patch.object(stop_resume, "_record_launches"),
                   patch.object(showrunners, "own_name", return_value=""),
-                  patch.object(subprocess, "run", new=launch)):
+                  patch.object(subprocess, "run", new=launch),
+                  patch.object(limit_stops, "record") as stop):
                 results = stop_resume.move_sessions(["alpha"], "claude3", why="fixture", user_command=True)
                 self.assertEqual(results, [stop_resume.StopFailed("alpha", "The launcher could not confirm the move start.")])
+                self.assertEqual(stop.call_args_list, [call(
+                    limit_stops.CodeLimit("scripts/agents/stop_resume.py _DETACHED_START_SECONDS"), 15,
+                    "detached batch start not confirmed")] if isinstance(error, subprocess.TimeoutExpired) else [])
                 record, = adopted
                 self.assertEqual(record.owner, child_owner)
                 self.assertIsInstance(record.ended, moves.MoveNotEnded)
@@ -8096,7 +8201,7 @@ finally:
         self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_a_move_by_hand_takes_the_row_of_an_automatic_move(self) -> None:
-        from threading import Event, Thread, current_thread, main_thread
+        from threading import Event, current_thread, main_thread
 
         for target in ("claude3", "claude4"):
             with self.subTest(target=target):
@@ -8113,6 +8218,7 @@ finally:
                         worker = Thread(target=lambda: hand.append(
                             stop_resume.move_sessions(["alpha"], target, why="by hand", user_command=True)))
                         workers.append(worker)
+                        self.join_before_cleanup(worker)
                         worker.start()
                         limit = time.monotonic() + 10
                         while moves.read_latest_request("alpha") == automatic and time.monotonic() < limit:
@@ -8360,7 +8466,7 @@ finally:
         return hooks
 
     def test_hand_moves_take_the_row_in_arrival_order(self) -> None:
-        from threading import Event, Thread, current_thread, main_thread
+        from threading import Event, current_thread, main_thread
 
         _ = self.moves_remove_their_requests()
         holder = self.hold_row()
@@ -8369,6 +8475,7 @@ finally:
         newer: list[list[stop_resume.MoveResult]] = []
         worker = Thread(target=lambda: newer.append(
             stop_resume.move_sessions(["alpha"], "claude4", why="second", user_command=True)), daemon=True)
+        self.join_before_cleanup(worker)
 
         def poll(_seconds: float) -> None:
             if current_thread() is main_thread():

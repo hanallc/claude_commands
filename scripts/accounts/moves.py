@@ -7,6 +7,7 @@ import os
 import re
 import shlex
 import sys
+import time
 from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
@@ -223,6 +224,7 @@ MoveDestination = str | MoveDestinationUnselected
 class MemberMoving:
     started: datetime
     target: MoveDestination = field(default_factory=MoveDestinationUnselected)
+    stopped: bool = False
 
 
 @dataclass(frozen=True)
@@ -231,6 +233,8 @@ class MemberMoved:
     elapsed: timedelta
     recovered_holder: str = ""
     target: MoveDestination = field(default_factory=MoveDestinationUnselected)
+    # The move skipped the held row; the row started on the target later. Only a read sets it.
+    later: bool = False
 
 
 @dataclass(frozen=True)
@@ -243,7 +247,13 @@ class MemberAlreadyOnTarget:
 class MoveFailureKind(Enum):
     MOVE_IN_PROGRESS = "move in progress"
     NO_SAVED_SESSION = "no saved session"
+    ROW_HELD = "row held"
+    MOVE_ENDED = "move ended"
     OTHER = "other"
+
+
+ROW_HELD_REASON = "Another operation held this row."
+MOVE_ENDED_REASON = "The move process ended before this row moved."
 
 
 @dataclass(frozen=True)
@@ -256,7 +266,16 @@ class MemberMoveFailed:
     failure_kind: MoveFailureKind = MoveFailureKind.OTHER
 
 
-MoveMemberState = MoveQueued | MemberMoving | MemberMoved | MemberAlreadyOnTarget | MemberMoveFailed
+@dataclass(frozen=True)
+class MemberWaiting:
+    """A move by hand waits for the task that holds the group lock, then starts."""
+
+    started: datetime
+    holder: str
+    target: MoveDestination = field(default_factory=MoveDestinationUnselected)
+
+
+MoveMemberState = MoveQueued | MemberWaiting | MemberMoving | MemberMoved | MemberAlreadyOnTarget | MemberMoveFailed
 
 
 class MoveMemberKind(Enum):
@@ -285,7 +304,7 @@ class MoveProgress:
 
     @property
     def active(self) -> bool:
-        return any(isinstance(row.state, (MoveQueued, MemberMoving)) for row in self.members)
+        return any(isinstance(row.state, (MoveQueued, MemberWaiting, MemberMoving)) for row in self.members)
 
 
 @dataclass(frozen=True)
@@ -319,10 +338,26 @@ class TrackedMove:
     ended: datetime | MoveNotEnded = field(default_factory=MoveNotEnded)
 
 
+def _progress_folder() -> Path:
+    return store_file().parent / "move-progress"
+
+
 def _progress_path(batch_id: str) -> Path:
     if not re.fullmatch(r"[a-f0-9]{32}", batch_id):
         raise ValueError("invalid move batch id")
-    return store_file().parent / "move-progress" / f"{batch_id}.json"
+    return _progress_folder() / f"{batch_id}.json"
+
+
+def progress_revision() -> tuple[tuple[str, int, int], ...]:
+    """Name, change time and size of each move progress record; a write changes the result."""
+    revision: list[tuple[str, int, int]] = []
+    for path in _progress_folder().glob("*.json"):
+        try:
+            info = path.stat()
+        except FileNotFoundError:
+            continue
+        revision.append((path.name, info.st_mtime_ns, info.st_size))
+    return tuple(sorted(revision))
 
 
 def move_destination(target: object) -> MoveDestination:
@@ -371,13 +406,17 @@ def _progress_time(value: object) -> datetime:
 def _read_failure_kind(fields: dict[str, object], reason: str) -> MoveFailureKind:
     if "failure_kind" in fields:
         try:
-            return MoveFailureKind(fields["failure_kind"])
+            kind = MoveFailureKind(fields["failure_kind"])
         except ValueError:
             return MoveFailureKind.OTHER
+        # Rows from before ROW_HELD saved a held row as OTHER; only the held-row path writes this reason.
+        return MoveFailureKind.ROW_HELD if kind is MoveFailureKind.OTHER and reason == ROW_HELD_REASON else kind
     if reason == "Another move is in progress.":
         return MoveFailureKind.MOVE_IN_PROGRESS
     if reason == "No saved session was found.":
         return MoveFailureKind.NO_SAVED_SESSION
+    if reason == ROW_HELD_REASON:
+        return MoveFailureKind.ROW_HELD
     return MoveFailureKind.OTHER
 
 
@@ -402,8 +441,11 @@ def _progress_member(value: object, target: MoveDestination) -> MoveMemberProgre
     destination = move_destination(fields["target"]) if "target" in fields else target
     if state == "queued":
         return MoveMemberProgress(member, MoveQueued(), kind)
+    if state == "waiting" and isinstance(holder := fields.get("holder"), str) and holder:
+        return MoveMemberProgress(member, MemberWaiting(_progress_time(fields.get("started")), holder, destination), kind)
     if state == "moving":
-        return MoveMemberProgress(member, MemberMoving(_progress_time(fields.get("started")), destination), kind)
+        return MoveMemberProgress(member, MemberMoving(_progress_time(fields.get("started")), destination,
+                                                       fields.get("stopped") is True), kind)
     elapsed = fields.get("elapsed")
     if not isinstance(elapsed, (int, float)) or isinstance(elapsed, bool) or not 0 <= elapsed < timedelta.max.total_seconds():
         raise ValueError("invalid move duration")
@@ -426,8 +468,11 @@ def _encode_member(row: MoveMemberProgress) -> dict[str, object]:
     if isinstance(state, MoveQueued):
         return fields | {"state": "queued"}
     fields["target"] = state.target if isinstance(state.target, str) else None
+    if isinstance(state, MemberWaiting):
+        return fields | {"state": "waiting", "started": state.started.isoformat(), "holder": state.holder}
     if isinstance(state, MemberMoving):
-        return fields | {"state": "moving", "started": state.started.isoformat()}
+        return fields | {"state": "moving", "started": state.started.isoformat()} | (
+            {"stopped": True} if state.stopped else {})
     fields |= {"ended": state.ended.isoformat(), "elapsed": state.elapsed.total_seconds()}
     if isinstance(state, MemberMoved):
         return fields | {"state": "moved", "recovered_holder": state.recovered_holder}
@@ -498,7 +543,7 @@ class ActiveMoveNotCleared(ValueError):
 
 def clear_moves(batch_id: str | None) -> int:
     """Remove one ended move, or all ended moves when batch_id is None; give the count removed."""
-    directory = store_file().parent / "move-progress"
+    directory = _progress_folder()
     paths = [_progress_path(batch_id)] if batch_id is not None else sorted(directory.glob("*.json"))
     removed = 0
     for path in paths:
@@ -542,24 +587,56 @@ def visible_move_progress(record: TrackedMove) -> MoveProgress:
         return progress
     members: list[MoveMemberProgress] = []
     for row in progress.members:
-        if isinstance(row.state, (MoveQueued, MemberMoving)):
-            began = row.state.started if isinstance(row.state, MemberMoving) else progress.started
-            state = MemberMoveFailed(record.updated, max(timedelta(), record.updated - began),
-                                     "The move ended before it recorded a result.",
-                                     row.state.target if isinstance(row.state, MemberMoving) else progress.target)
+        if isinstance(row.state, (MoveQueued, MemberWaiting, MemberMoving)):
+            began = row.state.started if isinstance(row.state, (MemberWaiting, MemberMoving)) else progress.started
+            state = MemberMoveFailed(record.updated, max(timedelta(), record.updated - began), MOVE_ENDED_REASON,
+                                     row.state.target if isinstance(row.state, (MemberWaiting, MemberMoving)) else progress.target,
+                                     failure_kind=MoveFailureKind.MOVE_ENDED)
             row = replace(row, state=state)
         members.append(row)
     return replace(progress, members=tuple(members))
 
 
+_SETTLED_LATER = frozenset({MoveFailureKind.ROW_HELD, MoveFailureKind.MOVE_ENDED})
+
+
+def _unfinished_row(row: MoveMemberProgress) -> bool:
+    """The move did not finish this staff row: a held row, or a move process that ended first."""
+    return (row.kind is MoveMemberKind.STAFF and isinstance(row.state, MemberMoveFailed)
+            and row.state.failure_kind in _SETTLED_LATER)
+
+
+def _staff_accounts() -> dict[str, str]:
+    """The account that each staff row last started on, by staff id."""
+    try:
+        rows = staff.initial_snapshot().rows
+    except (OSError, ValueError, staff.StaffRefused):
+        return {}
+    return {str(row.id): row.home.path.name.removeprefix(".") for row in rows if isinstance(row.home, staff.SessionHome)}
+
+
+def _settle_held_rows(progress: MoveProgress, accounts: dict[str, str]) -> MoveProgress:
+    """A member that the move did not finish shows as moved when its row started on the target later."""
+    members: list[MoveMemberProgress] = []
+    for row in progress.members:
+        state = row.state
+        if _unfinished_row(row) and isinstance(state, MemberMoveFailed) and accounts.get(row.member.reference) == state.target:
+            row = replace(row, state=MemberMoved(state.ended, state.elapsed, target=state.target, later=True))
+        members.append(row)
+    return replace(progress, members=tuple(members))
+
+
 def read_move_progress() -> tuple[MoveProgress, ...]:
-    directory = store_file().parent / "move-progress"
+    directory = _progress_folder()
     records: list[MoveProgress] = []
     for path in directory.glob("*.json"):
         try:
             records.append(visible_move_progress(read_tracked_move(path.stem)))
         except (OSError, ValueError):
             continue
+    if any(_unfinished_row(row) for record in records for row in record.members):
+        accounts = _staff_accounts()
+        records = [_settle_held_rows(record, accounts) for record in records]
     return tuple(sorted(records, key=lambda move: (move.started, move.batch_id), reverse=True))
 
 
@@ -599,25 +676,135 @@ def claim_lock() -> Generator[None]:
         os.close(descriptor)
 
 
+class GroupLockHolder(Enum):
+    """The task that holds a group lock, as the Moves card names it."""
+
+    MOVE = "a move"
+    QUOTA_CHECK = "the quota check"
+
+
+UNKNOWN_LOCK_HOLDER = "another task"
+
+
+def _group_lock_path(group: role_map.ClaudeGroup) -> Path:
+    return store_file().parent / f"move-{group}.lock"
+
+
+def group_lock_holder(group: role_map.ClaudeGroup) -> str:
+    """Name the task that holds the group lock; a lock file without a known name gives another task."""
+    try:
+        text = _group_lock_path(group).read_text(encoding="utf-8").strip()
+    except OSError:
+        return UNKNOWN_LOCK_HOLDER
+    return text if text in {holder.value for holder in GroupLockHolder} else UNKNOWN_LOCK_HOLDER
+
+
+@dataclass(frozen=True)
+class HandMoveWait:
+    """The progress record of a move by hand while another task holds the group lock."""
+
+    group: role_map.ClaudeGroup
+    target: str
+    initiator: MoveInitiator
+    batch_id: str = field(default_factory=lambda: uuid4().hex)
+
+    def begin(self, holder: str) -> None:
+        now = datetime.now(timezone.utc)
+        destination = move_destination(self.target)
+        member = MoveMemberProgress(MoveMember(self.group, self.group), MemberWaiting(now, holder, destination),
+                                    MoveMemberKind.REQUEST)
+        progress = MoveProgress(self.batch_id, self.group, destination, "", self.initiator, now, (member,))
+        write_move_progress(TrackedMove(progress, own_claim_owner(), now))
+        print(f"{self.group}: waits for {holder} to end.", file=sys.stderr, flush=True)
+
+    def end(self) -> None:
+        _progress_path(self.batch_id).unlink(missing_ok=True)
+
+
+QUOTA_CHECK_HOLDS_REASON = "The quota check holds the group. The move tries again when it ends."
+
+
+class QuotaCheckHolds(Exception):
+    """The quota check holds the group lock and no move runs."""
+
+
+@dataclass(frozen=True)
+class ForwardedHandMove:
+    """A move by hand from the other machine: it waits there, so the quota check here refuses it with its own reason."""
+
+    batch_id: str = ""
+
+    def begin(self, holder: str) -> None:
+        raise QuotaCheckHolds(holder)
+
+    def end(self) -> None:
+        pass
+
+
+def _group_move_running(group: role_map.ClaudeGroup, wait: HandMoveWait | ForwardedHandMove | None) -> bool:
+    own = wait.batch_id if wait is not None else ""
+    active = tuple(move for move in read_move_progress()
+                   if move.group == group and move.active and move.batch_id != own)
+    if any(move.initiator is MoveInitiator.CONSOLE for move in active):
+        return True
+    active_ids = {move.batch_id for move in active}
+    return bool(active_ids) and any(
+        saved.request.request_id in active_ids and saved.request.target == f"group:{group}"
+        and claim_is_live(saved.request) for saved in pending_move_requests())
+
+
+# A holder writes its name just after it takes the lock; read the file again before a refusal.
+UNNAMED_HOLDER_READS = 10
+
+
+def _take_for_hand_move(group: role_map.ClaudeGroup,
+                        wait: HandMoveWait | ForwardedHandMove) -> file_lock.ExclusiveLock | None:
+    """Take the lock, waiting with no time limit while the quota check holds it; None when a move holds it."""
+    path = _group_lock_path(group)
+    waiting = False
+    unnamed = 0
+    try:
+        while (lock := file_lock.take_exclusive(path)) is file_lock.LockResult.BUSY:
+            holder = group_lock_holder(group)
+            if holder == GroupLockHolder.QUOTA_CHECK.value:
+                if not waiting:
+                    if _group_move_running(group, wait):
+                        return None
+                    wait.begin(holder)
+                    waiting = True
+            elif holder == UNKNOWN_LOCK_HOLDER and unnamed < UNNAMED_HOLDER_READS:
+                unnamed += 1
+            else:
+                return None
+            time.sleep(file_lock.LOCK_RETRY_SECONDS)
+        return lock
+    finally:
+        if waiting:
+            wait.end()
+
+
 @contextmanager
-def group_move_lock(group: role_map.ClaudeGroup) -> Generator[file_lock.LockResult]:
-    """Keep the group selection stable while a move requests its members."""
-    path = store_file().parent / f"move-{group}.lock"
+def group_move_lock(group: role_map.ClaudeGroup, holder: GroupLockHolder = GroupLockHolder.MOVE,
+                    wait: HandMoveWait | ForwardedHandMove | None = None) -> Generator[file_lock.LockResult]:
+    """Keep the group selection stable while a move requests its members.
+
+    With a wait, a move by hand waits for the quota check, then starts; another move holding the lock refuses it.
+    """
+    path = _group_lock_path(group)
     path.parent.mkdir(parents=True, exist_ok=True)
-    lock = file_lock.take_exclusive(path)
-    if lock is file_lock.LockResult.BUSY:
+    lock = file_lock.take_exclusive(path) if wait is None else _take_for_hand_move(group, wait)
+    if not isinstance(lock, file_lock.ExclusiveLock):
         yield file_lock.LockResult.BUSY
         return
     try:
-        active = tuple(move for move in read_move_progress() if move.group == group and move.active)
-        console_busy = any(move.initiator is MoveInitiator.CONSOLE for move in active)
-        active_ids = {move.batch_id for move in active}
-        hand_busy = not console_busy and bool(active_ids) and any(
-            saved.request.request_id in active_ids and saved.request.target == f"group:{group}"
-            and claim_is_live(saved.request) for saved in pending_move_requests())
-        yield file_lock.LockResult.BUSY if console_busy or hand_busy else file_lock.LockResult.ACQUIRED
+        os.ftruncate(lock.descriptor, 0)
+        _ = os.pwrite(lock.descriptor, holder.value.encode(), 0)
+        yield file_lock.LockResult.BUSY if _group_move_running(group, wait) else file_lock.LockResult.ACQUIRED
     finally:
-        lock.release()
+        try:
+            os.ftruncate(lock.descriptor, 0)
+        finally:
+            lock.release()
 
 
 def own_claim_owner() -> ClaimOwner:
