@@ -14,6 +14,7 @@ def slider(identity: str, label: str, *, minimum: Decimal, maximum: Decimal, ste
     suffix = f" {unit}" if unit else ""
     chosen = f"{value:.{decimals}f}{suffix}"
     current = f"{live:.{decimals}f}{suffix}" + (f", {live_note}" if live_note else "")
+    hidden = " hidden" if value == live else ""
     fill = _position(value, minimum, maximum)
     mark = _position(live, minimum, maximum)
     return (
@@ -28,7 +29,7 @@ def slider(identity: str, label: str, *, minimum: Decimal, maximum: Decimal, ste
         f'value="{value:f}" aria-valuetext="{chosen}" aria-describedby="{identity}-now">'
         '<div class="setting-slider-marks">'
         '<span class="setting-slider-tick" aria-hidden="true"></span>'
-        f'<span class="setting-slider-now" id="{identity}-now">Now {escape(current)}</span>'
+        f'<span class="setting-slider-now" id="{identity}-now"{hidden}>Now {escape(current)}</span>'
         '</div></div></div>'
     )
 
@@ -71,7 +72,8 @@ STYLE = r'''
 .setting-slider>output{display:block;margin:2px 0 8px;font-size:1.9rem;font-weight:700;font-variant-numeric:tabular-nums}
 .setting-slider-scale{position:relative}
 .setting-slider-track{position:absolute;inset:12px 10px auto;height:6px;border-radius:3px;pointer-events:none;
-background:linear-gradient(90deg,var(--accent) var(--setting-fill),var(--line) var(--setting-fill))}
+background:linear-gradient(90deg,var(--accent) var(--setting-fill),
+color-mix(in srgb,var(--ink-2) 65%,var(--card)) var(--setting-fill))}
 .setting-slider input{display:block;position:relative;appearance:none;width:100%;height:30px;margin:0;padding:0;
 border:0;background:transparent;cursor:pointer}
 .setting-slider input::-webkit-slider-runnable-track{height:6px;background:transparent}
@@ -120,6 +122,7 @@ const pageSettingControls=(()=>{
    output.value=format(value);
    input.setAttribute('aria-valuetext',output.value);
    root.style.setProperty('--setting-fill',position(value));
+   now.hidden=value===live;
   }
   input.addEventListener('input',draw);
   draw();
@@ -132,6 +135,7 @@ const pageSettingControls=(()=>{
     live=Number(value);
     now.textContent='Now '+format(live)+(note ? ', '+note : '');
     root.style.setProperty('--setting-live',position(live));
+    draw();
    }
   };
  }

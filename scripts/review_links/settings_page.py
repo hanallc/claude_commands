@@ -323,7 +323,7 @@ def _studio_closed_form(shown: bool, token: str) -> str:
     control = record_table.labelled_chip_row(
         "Show closed items in The Studio", switch, filter_key="studio-closed",
         label_html='<strong>Show closed items in The Studio</strong><span id="studio-closed-help">'
-        + 'When off, the Studio hides closed items. A link to a closed item in an open item still opens it.</span>')
+        + 'A link to a closed item in an open item still opens it.</span>')
     return (f'<form method="post" action="{PAGE_PATH}" class="settings-row" id="studio-closed">'
             + f'<input type="hidden" name="token" value="{html.escape(token, quote=True)}">'
             + control + page_frame.action_failure("studio-closed-error") + '</form>')
@@ -435,7 +435,7 @@ main{max-width:920px}
 .settings-row .record-filter-row strong{margin-bottom:3px}
 [data-filter-row=theme]>div{padding:3px;border:1px solid var(--line);border-radius:8px;background:var(--bg);gap:2px}
 [data-filter-row=theme] button{justify-content:center;min-height:26px;padding:0 10px;border:0;border-radius:5px;background:none}
-[data-filter-row=theme] button[aria-pressed=true]{background:var(--filter-selected-bg)}
+[data-filter-row=theme] button[aria-pressed=true]{background:color-mix(in srgb,var(--filter-selected-bg) 75%,var(--accent))}
 .settings-columns,#undo-time .setting-slider{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,340px);
 align-items:center;gap:0 20px}
 .setting-description{grid-row:span 2}
@@ -463,6 +463,8 @@ border-top:1px solid var(--line);font-size:13px}
 [data-filter-row=theme]>div{width:fit-content}}
 [data-filter-row=studio-closed] button.mac-switch{all:unset;position:relative;display:inline-block;flex:none;
 width:38px;height:22px;border-radius:11px;background:rgba(120,120,128,.36);cursor:pointer;transition:background-color .15s}
+[data-filter-row=studio-closed] button.mac-switch[aria-checked=false]::after{
+content:"";position:absolute;inset:0;border:2px solid var(--ink-3);border-radius:inherit;pointer-events:none}
 [data-filter-row=studio-closed] button.mac-switch i{position:absolute;top:2px;left:2px;width:18px;height:18px;
 border-radius:50%;background:#fff;box-shadow:0 1px 1px rgba(0,0,0,.18),0 1.5px 4px rgba(0,0,0,.32);transition:left .15s}
 [data-filter-row=studio-closed] button.mac-switch[aria-checked=true]{background:#0a84ff}

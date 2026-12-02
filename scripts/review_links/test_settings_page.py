@@ -40,6 +40,15 @@ class UndoTimeTests(TestCase):
 
 
 class StudioClosedSwitchTests(TestCase):
+    def test_the_help_only_describes_links_to_closed_items(self) -> None:
+        config = conf.read(Path(__file__).resolve().parents[2] / "config/review_links.conf")
+        with TemporaryDirectory() as folder, patch.object(settings_page, "unlock_card", return_value=""):
+            page = settings_page.render(Path(folder), config, "token")
+        self.assertNotIn(b"When off, the Studio hides closed items.", page)
+        self.assertIn(b'aria-describedby="studio-closed-help"', page)
+        self.assertIn(b'<span id="studio-closed-help">A link to a closed item in an open item still opens it.</span>',
+                      page)
+
     def test_the_switch_is_off_until_saved_and_a_damaged_file_reads_off(self) -> None:
         with TemporaryDirectory() as folder:
             root = Path(folder)

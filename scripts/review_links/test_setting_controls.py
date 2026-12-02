@@ -72,6 +72,12 @@ GO_PROBE = r"""<script>
 
   const track=limit.querySelector('.setting-slider-track');
   const tick=limit.querySelector('.setting-slider-tick');
+  for(const [value,hidden] of [[1,true],[2,false],[1,true]]){
+   slider.input.valueAsNumber=value;
+   slider.input.dispatchEvent(new Event('input',{bubbles:true}));
+   check(now.hidden===hidden && slider.input.getAttribute('aria-describedby')===now.id,
+    'Dragging shows the saved value only when it differs from the choice.');
+  }
   for(const [value,percent] of [[1,0],[2,50],[3,100]]){
    slider.setValue(value);
    slider.setLive(value);
@@ -101,6 +107,7 @@ GO_PROBE = r"""<script>
   check(line.hidden && controls.every(control=>!control.disabled),'Success restores the controls.');
   check(now.textContent==='Now 1.50' && limit.style.getPropertyValue('--setting-live')==='25%',
    'Success moves the live mark to the saved value.');
+  check(now.hidden,'Success hides the saved value when it matches the choice.');
 
   let changes=0;
   amount.addEventListener('change',()=>{changes++;slider.setValue(amount.valueAsNumber/10);});
@@ -185,6 +192,9 @@ class SettingControlsTests(unittest.TestCase):
                 self.assertIn(f'min="1.00" max="3.00" step="0.05" value="{choice}"', markup)
                 self.assertIn(f'data-slider-value>{choice}</output>', markup)
                 self.assertIn(f'Now {live}' + (', off' if live == "1.00" else '') + '</span>', markup)
+                self.assertIn('aria-describedby="limit-now"', markup)
+                hidden = " hidden" if choice == live else ""
+                self.assertIn(f'class="setting-slider-now" id="limit-now"{hidden}>', markup)
 
     def test_slider_shows_its_unit_after_each_value(self) -> None:
         markup = unlock_days("30", "7")
