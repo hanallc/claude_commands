@@ -5569,6 +5569,7 @@ def main(arguments: list[str]) -> int:
                 raise ValueError(f"List fixture folder is missing or is not a directory: {fixture}")
             fixture = fixture.resolve(strict=True)
         address = tailscale_ip(), cast(int, args.port)
+        change_routing.set_unrouted_alert_policy(change_routing.UnroutedAlertPolicy.LOG_ONLY)
         if fixture is None:
             root = change_routing.review_root()
             root.mkdir(parents=True, exist_ok=True)

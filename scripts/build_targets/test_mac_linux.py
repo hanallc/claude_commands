@@ -5271,9 +5271,7 @@ with (patch.object(conf, 'read', read_config),
         root = self.guest_home / 'configured-output'
         settings = self.repo / 'config/build_folders.conf'
         checkout_settings = settings.read_text(encoding='utf-8')
-        host = conf.local_host_key_name()
-        _ = write_config_fixture(settings, f'roots.build={root}\nroots.build.{host}={root}\n'
-                                 + f'roots.gate.mac-linux={self.gate_root}\n')
+        write_private_build_roots(settings, root)
         _ = self.git('commit', '-qam', 'Set the guest account build root')
         _ = self.git('update-ref', 'refs/remotes/origin/main', 'HEAD')
         _ = settings.write_text(checkout_settings, encoding='utf-8')
@@ -5550,7 +5548,7 @@ with (patch.object(conf, 'read', read_config),
     def test_run_guest_uses_the_configured_fixed_folder_and_recovers_its_saved_path(self) -> None:
         name = 'fixture-build'
         config = self.repo / 'config/build_folders.conf'
-        _ = write_config_fixture(config, f'roots.build=~/{name}\nroots.gate.mac-linux={self.root / "guest-gate-root"}\n')
+        write_private_build_roots(config, Path('~') / name)
         _ = self.git('commit', '-qam', 'configure the guest build root')
         _ = self.git('update-ref', 'refs/remotes/origin/main', 'HEAD')
         checkout = self.guest_home / name / 'claude/mac-linux'
@@ -5563,7 +5561,7 @@ with (patch.object(conf, 'read', read_config),
             try:
                 self.assertEqual(record.read_text(encoding='utf-8').strip(), str(checkout))
                 self.assertEqual(marker.read_text(encoding='utf-8').strip(), str(record))
-                _ = write_config_fixture(guest_config, 'roots.build=~/other-build\n')
+                write_private_build_roots(guest_config, Path('~/other-build'))
             finally:
                 finish(wait)
             self.assertFalse(record.exists())
@@ -5633,7 +5631,7 @@ with (patch.object(conf, 'read', read_config),
 
     def test_run_guest_refuses_a_build_root_inside_its_checkout(self) -> None:
         config = self.repo / 'config/build_folders.conf'
-        _ = write_config_fixture(config, 'roots.build=~/.claude/build\n')
+        write_private_build_roots(config, Path('~/.claude/build'))
         _ = self.git('commit', '-qam', 'configure an invalid guest build root')
         _ = self.git('update-ref', 'refs/remotes/origin/main', 'HEAD')
 
@@ -5758,7 +5756,7 @@ with (patch.object(conf, 'read', read_config),
         _ = old_bootstrap.write_text('Keep the earlier bootstrap.')
         config = self.repo / 'config/build_folders.conf'
         original_config = config.read_bytes()
-        _ = write_config_fixture(config, 'roots.build=~/.claude/build\n')
+        write_private_build_roots(config, Path('~/.claude/build'))
         _ = (self.repo / 'history.txt').write_text('The incoming source.\n')
         _ = self.git('commit', '-qam', 'configure an invalid guest build root')
         rejected_revision = self.git('rev-parse', 'HEAD')
@@ -6141,7 +6139,7 @@ with (patch.object(conf, 'read', read_config),
                     environment['CARGO_HOME'] = cargo_home.name
                 else:
                     config = self.repo / 'config/build_folders.conf'
-                    _ = write_config_fixture(config, 'roots.build=~/.claude/output\n')
+                    write_private_build_roots(config, Path('~/.claude/output'))
                     (self.repo / 'output').mkdir()
                     _ = (self.repo / 'output/proof').write_text('The incoming directory.')
                     _ = self.git('add', 'config/build_folders.conf', 'output/proof')

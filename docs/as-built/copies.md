@@ -151,6 +151,8 @@ This exception applies only if the folder contains none of `.git`, `HEAD`, `obje
 The check inspects these entries without following symbolic links.
 
 `copies.py list` reads numbered copy leases and remote mirror rows.
+It checks the numbered copy lock before it looks for a holder.
+A free copy can appear as idle with an unprepared source record.
 `copies.py remove` removes owned legacy editable copies and remote mirrors.
 It also releases the caller unit's idle numbered copies in each repository, or only in the `--repo` repository (List 1091).
 Each copy is checked under its claim lock with `build_copies.claim_unused_build_folder`.
@@ -163,6 +165,8 @@ Each release prints `removed <path>`.
 Each completed release writes a `sweep_trim` row with the `copy release` cause and the `whole` extent.
 
 `copies.py remove --copy <path>` removes one numbered copy of the caller's unit, or of a unit that the caller runs as showrunner.
+A showrunner can also remove a copy whose unit name no active staff row holds, an empty unit name included (List 969).
+When removed staff rows name that unit, only the showrunner that the unit reported to can remove the copy.
 It removes the copy and its Git worktree entry under the claim lock, and it refuses a busy, kept, borrowed or unverified copy.
 It reads the Git link files and runs Git prune through the held directories.
 When the copy folder is gone, it removes only the lock and lease pair, under the free lock.
@@ -225,20 +229,27 @@ Cargo paths outside the checkout identify retained output for the removal report
 The command removes finished worktree output at `/build/<repo>/<unit>/<short>` in either sweep mode.
 The command and the sweep share the checks in `scripts/lib/finished_output.py`.
 Removal checks that the worktree is absent and holds the move lock, output claim, and output lease.
+The output must pass the process use and removal guard checks.
+The guard recognizes `claude` as a build repository and checks its output against the configured path templates.
+The guard reserves the unit name `scratch` and refuses legacy `claude/scratch` paths.
 The command records finished output removal in the build log.
 In remove mode, the sweep also removes idle numbered copies that still meet the expiry cutoff under the claim.
 The numbered copy check and removal use the same held parent and checkout identity.
 The command releases the remaining lock and lease through the mount-checked walk.
 The second prune uses the unit identity from the first prune.
 
-The retired unit's showrunner can remove its claim locks and allocation lock.
+The retired unit's showrunner can remove its claim locks and allocation lock once the build unit folder is absent.
 Any showrunner can remove the locks if the staff record has no row for the unit.
+An active unit's locks stay.
 The command requires every existing lock to be free.
 It checks the lock tree for links and mounts before removal.
 It holds both coordination locks and all existing child locks during the check.
-It syncs each existing lock's path and the caller's name before unlinking the checked inode.
+It creates either coordination lock if it is absent.
+If the lock tree changes before removal, the command keeps the existing locks.
+The command syncs the existing lock path and caller's staff name to the build log before each unlink.
+If the sync or inode check fails, the command keeps the lock and stops.
 It removes the allocation lock last.
-The command removes temporary coordination locks without a build log row.
+The command removes temporary coordination locks without a build log row or removal line.
 
 A lint retry uses the saved registration identity and file list when `gitdir` is absent.
 A scratch retry keeps the intent if it cannot prove that the recorded Git registration was removed.

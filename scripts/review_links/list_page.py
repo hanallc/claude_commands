@@ -537,7 +537,9 @@ def field_html(field: str, value: object, today: datetime, names: staff_names.St
     if field in ("next_step", "latest_status", "done_when", "closing_words", "description"):
         return item_text_html(cast(str, value) or "Not recorded", paragraphs=True)
     if field == "unit":
-        return names.html(cast(str, value)) or "Not recorded"
+        reference = cast(str, value)
+        member = names.members.by_id(staff.StaffId(reference))
+        return names.html(reference, member.name if member is not None else "") or "Not recorded"
     if field == "blocked_by":
         dependencies = cast(tuple[the_list.ItemDependency, ...], value)
         return item_text_html(", ".join(f"L{entry.number} ({entry.condition})" for entry in dependencies)) or "None"
@@ -1065,9 +1067,31 @@ def top_button(mark: TopPriorityMark) -> str:
     return '<button name="action" value="top">Make top priority</button>' if mark is TopPriorityMark.MAKE_TOP else ''
 
 
-def repair_buttons(entry: ListRecord, members: staff.StaffSnapshot, *, repaired: bool) -> str:
+class SuggestedAction(StrEnum):
+    WORKS = "works"
+    MARK_READ = "read"
+    NONE = ""
+
+
+def suggested_action(state: the_list.ItemState, *, works_shown: bool, unread: bool) -> SuggestedAction:
+    """Choose the action to highlight on an open item."""
+    if state is the_list.ItemState.DELIVERED and works_shown:
+        return SuggestedAction.WORKS
+    if unread and state is not the_list.ItemState.CLOSED:
+        return SuggestedAction.MARK_READ
+    return SuggestedAction.NONE
+
+
+def mark_read_button(suggestion: SuggestedAction, *, tooltip: str = '') -> str:
+    highlight = 'data-suggested ' if suggestion is SuggestedAction.MARK_READ else ''
+    return f'<button {tooltip}{highlight}name="action" value="read">Mark read</button>'
+
+
+def repair_buttons(entry: ListRecord, members: staff.StaffSnapshot, *, repaired: bool,
+                   suggested: bool = False) -> str:
     works = (page_frame.verdict_button(page_frame.VerdictItemType.LIST_REPAIR, page_frame.VerdictAction.WORKS,
-                                     receiver=page_frame.SendWithoutName.SAVE_ONLY) if repaired else '')
+                                      receiver=page_frame.SendWithoutName.SAVE_ONLY, suggested=suggested)
+             if repaired else '')
     receivers = " and ".join(dict.fromkeys((owner_name(members, entry.item.owner),
                                           owner_name(members, entry.item.producer))))
     not_fixed = page_frame.verdict_button(page_frame.VerdictItemType.LIST_REPAIR, page_frame.VerdictAction.NOT_FIXED,
@@ -1111,7 +1135,10 @@ def feedback_form(entry: ListRecord, secret: str, *, members: staff.StaffSnapsho
                   unread_answers: frozenset[the_list.UnreadAnswerId],
                   mark: TopPriorityMark = TopPriorityMark.HIDDEN, change_read: str = '') -> str:
     question = the_list.question_item(entry.item) is not the_list.NoQuestionItem.ORDINARY
+    unread = (bool(change_read or unread_answers) or the_list.ItemMark.NEW_ANSWER in entry.item.marks
+              or isinstance(entry.item.unread_at, datetime))
     if question and entry.item.state is the_list.ItemState.ANSWERED:
+        suggestion = suggested_action(entry.item.state, works_shown=False, unread=unread)
         owner = entry.item.owner
         receiver = html.escape(owner_name(members, owner), quote=True)
         field = "words-" + entry.key.replace("/", "-")
@@ -1127,11 +1154,14 @@ def feedback_form(entry: ListRecord, secret: str, *, members: staff.StaffSnapsho
                 + '<input type="hidden" name="until" value="">'
                 + review_page.words_field(field, "words", 4, maxlength=10000).replace('<textarea', '<div class="list-composer"><textarea', 1)
                 + '<div class="list-composer-bar"><div class="list-tell"><span role="status" data-send-status hidden></span>'
-                + ask + f'<button {tooltip}name="action" value="read">Mark read</button>'
+                + ask + mark_read_button(suggestion, tooltip=tooltip)
                 + work_item_menu(entry.item.number) + '</div></div></div></form>')
     can_read = (the_list.question_can_mark_read(entry.item, unread_answers, shown_linked_answer=bool(change_read))
-                if question else bool(change_read) or isinstance(entry.item.unread_since, datetime))
-    read = '<button name="action" value="read">Mark read</button>' if can_read else ''
+                if question else unread)
+    has_report = isinstance(entry.item.report, the_list.ListReport)
+    works_shown = has_report and entry.item.state is the_list.ItemState.DELIVERED
+    suggestion = suggested_action(entry.item.state, works_shown=works_shown, unread=unread and can_read)
+    read = mark_read_button(suggestion) if can_read else ''
     top = top_button(mark)
     key = html.escape(entry.key.replace('/', '-'), quote=True)
     scheduled = not isinstance(schedule, the_list.NoSchedule)
@@ -1149,11 +1179,10 @@ def feedback_form(entry: ListRecord, secret: str, *, members: staff.StaffSnapsho
     remove = ('<button name="action" value="remove">Close item</button>'
               if entry.item.question_kind is the_list.NoQuestionItem.ORDINARY else '')
     repair = ''
-    if isinstance(entry.item.report, the_list.ListReport):
-        repaired = entry.item.state is the_list.ItemState.DELIVERED
-        if repaired:
+    if has_report:
+        if works_shown:
             words_label = "Your words about this repair"
-        repair = repair_buttons(entry, members, repaired=repaired)
+        repair = repair_buttons(entry, members, repaired=works_shown, suggested=suggestion is SuggestedAction.WORKS)
     ask = ''
     ask_signature: the_list.ListQuestionSignature | the_list.ListQuestionRoute = the_list.ListQuestionRoute.CURRENT
     if not scheduled:
@@ -2471,8 +2500,9 @@ def waiting_feedback_form(entry: ListRecord, secret: str, parking_label: str, me
     unpark = parked if entry.item.state != the_list.ItemState.CLOSED else ' hidden'
     key = html.escape(entry.key.replace('/', '-'), quote=True)
     note = 'Parked until ' + parking_label if parking_label else ''
-    read = '<button name="action" value="read">Mark read</button>' if unread else ''
-    return (FEEDBACK_FORM + ' data-waiting-actions>' + signed_form_fields(entry, secret, change_read=change_read)
+    read = mark_read_button(suggested_action(entry.item.state, works_shown=False, unread=unread)) if unread else ''
+    closed = ' data-closed-actions' if entry.item.state is the_list.ItemState.CLOSED else ''
+    return (FEEDBACK_FORM + f' data-waiting-actions{closed}>' + signed_form_fields(entry, secret, change_read=change_read)
             + '<input type="hidden" name="words"><input type="hidden" name="until">'
             + f'<p data-parked-detail{parked}>{note}</p>'
             + '<div class="list-actions">' + read + top
@@ -5034,7 +5064,6 @@ overflow-wrap:anywhere}
 .work-item-menu [role=menuitem]:is(:hover,:focus-visible){background:color-mix(in srgb,var(--ink) 8%,transparent)}
 .work-item-menu [role=menuitem] b{font-weight:600}
 .work-item-menu [role=menuitem] span{color:var(--ink-2)}
-.list-tell [value="tell"]{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:600}
 .list-tell button:disabled{opacity:.45;cursor:default}.list-tell [data-send-status]{margin-left:0}
 [data-action-words-retries]{list-style:none;margin:10px 0 0;padding:0;display:grid;gap:8px}
 [data-words-retry]{display:flex;align-items:flex-start;justify-content:space-between;gap:10px;flex-wrap:wrap}
@@ -5171,8 +5200,14 @@ border:1px solid var(--line);border-radius:6px;overflow-wrap:anywhere}
 .list-composer-bar .list-tell{margin-left:auto;gap:8px}
 [data-feedback-form] .list-composer-bar :is(button,[data-later-toggle]){min-height:32px;padding:0 12px;border-radius:8px;
  font-size:14px;font-weight:500}
-.list-composer-bar :is(.list-actions,.list-parking-actions)>button,.list-composer-bar .list-park [data-later-toggle]{
- border-color:var(--line);background:transparent;color:var(--ink-2)}
+[data-feedback-form] .list-composer-bar :is(.list-actions,.list-parking-actions)>button,
+[data-feedback-form]:where(:not([data-closed-actions])) .list-repair-actions>button,
+[data-waiting-actions]:where(:not([data-closed-actions])) :is(.list-actions,.list-parking-actions)>button,
+[data-feedback-form] .list-park [data-later-toggle],
+[data-feedback-form] .list-tell>button[value="read"]{
+ border-color:var(--ink-3);background:color-mix(in srgb,var(--ink) 14%,transparent);color:var(--ink);font-weight:600}
+.list-tell [value="tell"],[data-feedback-form] :is(.list-actions,.list-tell)>button[data-suggested]{
+ border-color:var(--filled-accent);background:var(--filled-accent);color:var(--filled-accent-ink)}
 .list-composer-bar .list-tell [value="question"]{border:1px solid #55534d;background:var(--hover);color:var(--ink)}
 .list-composer-bar .list-tell [value="tell"]{font-weight:600}
 .list-panel-column [data-feedback-form]{margin-top:18px;padding-top:0;border-top:0}
@@ -5662,6 +5697,11 @@ function showEtaLines(span,text){
 }
 const shows=''' + json.dumps(list(ListChip)) + r''';
 const chipByState=''' + json.dumps({state.value: chip.value for state, chip in CHIP_BY_STATE.items()}) + r''';
+const suggestedActions=''' + json.dumps({
+    state.value: [[suggested_action(state, works_shown=works_shown, unread=unread)
+                   for unread in (False, True)] for works_shown in (False, True)]
+    for state in the_list.ItemState
+}) + r''';
 const showAliases=''' + json.dumps(SHOW_ALIASES) + r''';
 const filterFacets=''' + json.dumps(FILTER_FACETS) + r''';
 const staffFilters=''' + json.dumps(STAFF_FILTERS) + r''';
@@ -6275,6 +6315,18 @@ function matchesWords(data,search){
  return searchFields.some(([field,pattern])=>pattern && text(field).includes(search.replace(pattern,''))) ||
   fuzzyMatches(search,searchFields.map(([field])=>text(field)));
 }
+function hasNewAnswer(data){
+ return data.unreadAnswer==='true' || data.unreadChange==='true' || itemMarks(data).includes('New answer');
+}
+function syncSuggestedAction(item,form){
+ const data=item.dataset;
+ const worksShown=Boolean(form.querySelector('.list-repair-actions:not([hidden]) [value="works"]:not([hidden])'));
+ const unread=Boolean(form.querySelector('[value="read"]')) && (data.unread==='true' || hasNewAnswer(data));
+ const action=suggestedActions[data.state]?.[Number(worksShown)][Number(unread)];
+ for(const button of form.querySelectorAll('button:is([value="read"],[value="works"])')){
+  button.toggleAttribute('data-suggested',button.value===action);
+ }
+}
 function syncUnread(item,form,unread,unreadSort){
  item.dataset.unread=String(unread);
  const sortValues=JSON.parse(item.dataset.sortValues);
@@ -6292,20 +6344,23 @@ function syncUnread(item,form,unread,unreadSort){
  }else answerMark?.remove();
  if(!form) return;
  const canRead=Boolean(form.elements.change_read) || (item.dataset.questionItem!==undefined ? questionNeedsRead(item.dataset)
-  : unread && (!form.hasAttribute('data-waiting-actions') ||
-   item.dataset.unreadDelivery==='true' || item.dataset.unreadAnswer==='true'));
+  : form.hasAttribute('data-waiting-actions')
+   ? unread && (item.dataset.unreadDelivery==='true' || item.dataset.unreadAnswer==='true')
+   : unread || hasNewAnswer(item.dataset));
  if(!canRead) read?.remove();
  if(canRead){
   const button=read ?? document.createElement('button');
   if(item.dataset.questionItem===questionFromNate && item.dataset.state==='Answered')
    button.setAttribute('aria-description',markReadCloses);
   else button.removeAttribute('aria-description');
-  if(read) return;
-  button.name='action';button.value='read';button.textContent='Mark read';button.disabled=Boolean(form.dataset.sending);
-  const remove=form.querySelector('[value="remove"]');
-  if(remove) remove.after(button);
-  else form.querySelector('.list-actions,.list-tell')?.prepend(button);
+  if(!read){
+   button.name='action';button.value='read';button.textContent='Mark read';button.disabled=Boolean(form.dataset.sending);
+   const remove=form.querySelector('[value="remove"]');
+   if(remove) remove.after(button);
+   else form.querySelector('.list-actions,.list-tell')?.prepend(button);
+  }
  }
+ syncSuggestedAction(item,form);
 }
 function installListDetail(item,view=tableView){
   const detail=recordDetails(item);
@@ -7443,7 +7498,13 @@ function bindFeedbackForm(form,view=tableView){
    const retryRepair=repairRequests.get(key);
    const canReject=Boolean(!closed && notFixed && (repaired || retryRepair));
    if(repairActions) repairActions.hidden=!canReject;
-   if(works) works.hidden=!repaired || Boolean(retryRepair);
+   if(works){
+    const hidden=!repaired || Boolean(retryRepair);
+    if(works.hidden!==hidden){
+     works.hidden=hidden;
+     syncSuggestedAction(item,form);
+    }
+   }
    if(notFixed){
     const name=retryRepair?.payload.receiver ?? repairReceiver;
     if(name) notFixed.dataset.sendReceiver=name;
