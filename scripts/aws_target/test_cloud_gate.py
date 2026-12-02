@@ -1548,7 +1548,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
 
     def test_a_type_with_few_runs_of_the_kind_takes_the_next_run(self) -> None:
         worker, variants = self.steering_fixture()
-        override_fixture_settings(self.root / 'cloud_gate.conf', '# whole: 0..100\nmin_runs_per_type=5')
+        override_fixture_settings(self.root / 'cloud_gate.conf', '# whole: 0..100\nmin_runs_per_instance_type=5')
         # The 16 CPU type is the cheapest, and the window has only 16 CPU runs.
         self.variant_prices(variants, {(row.region, row.instance_type, row.zone): rate for row in variants
             for size, rate in (('m7a.4xlarge', '.1'), ('c7a.8xlarge', '.3')) if row.instance_type == size})
@@ -1560,7 +1560,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertEqual(ranked[-2:], [row for row in variants if row.instance_type == 'm7a.4xlarge'
                                        and row.region == 'us-west-2'])
         self.assertIn('Cloud gate places this run on c7a.8xlarge: it has 0 finished gate runs in run_cost_days; '
-                      + 'min_runs_per_type=5.', output.getvalue())
+                      + 'min_runs_per_instance_type=5.', output.getvalue())
         # A run outside the daily limit keeps the price order.
         with redirect_stdout(StringIO()) as output:
             self.assertEqual(worker.rank_variants(variants, 'gate', outside_daily_limit=True)[0].instance_type,

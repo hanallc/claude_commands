@@ -1576,7 +1576,7 @@ Placement skips a type and region when the median box time, including boot, exce
 The user, 2026-11-14: a slow type costs more gate time than its lower price saves.
 The median uses the type's runs in that region, or its runs in all regions when the region has none.
 Placement can try a type without run history.
-A type with fewer than `min_runs_per_type=5` finished runs of the run kind in `run_cost_days` ranks first, after capacity.
+A type with fewer than `min_runs_per_instance_type=5` finished runs of the run kind in `run_cost_days` ranks first, after capacity.
 Among those types, price decides; a run outside the daily limit keeps the price order.
 nate, 2026-12-01 (List 1062): each size gets run evidence while the day's spend is under the limit.
 A box that expires without a final result writes an `expired` launch history row.
